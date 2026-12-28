@@ -191,15 +191,22 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
     staleTime: 60_000,
     refetchOnWindowFocus: false,
   });
+  const accessMembersView = useQueryView(accessMembersQuery);
   const teamsQuery = useQuery({
     ...teamsListQueryOptions(companyId),
     enabled: teamsEnabled && (shareOpen || Boolean(routine?.ownerTeamId)),
   });
+  const teamsView = useQueryView(teamsQuery);
   const isOwnerTeamLead = useMemo(() => {
     if (!routine?.ownerTeamId) return false;
     const ownerTeam = teamsQuery.data?.teams.find((team) => team.id === routine.ownerTeamId);
     return ownerTeam?.currentActorRole === "lead";
   }, [routine?.ownerTeamId, teamsQuery.data?.teams]);
+  const ownerTeamPermissionsLoading = Boolean(
+    routine?.ownerTeamId &&
+      teamsEnabled &&
+      (teamsView.kind === "loading" || teamsView.kind === "reconnecting"),
+  );
   const canManagePrivacy = useMemo(
     () => canManageRoutinePrivacy(routine, userId ?? null, boardAccessQuery.data, { isOwnerTeamLead }),
     [boardAccessQuery.data, isOwnerTeamLead, routine, userId],
@@ -535,7 +542,7 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
   };
   const hasRoutine = Boolean(routine);
   const runPending = runRoutine.isPending;
-  const privacyPending = setVisibility.isPending;
+  const privacyPending = setVisibility.isPending || ownerTeamPermissionsLoading;
   const actions = useMemo(
     () =>
       hasRoutine && routine && view === "routine" ? (
@@ -764,8 +771,11 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
     ...(linksView.kind === "error"
       ? [{ action: "load this routine’s responsibilities", error: linksView.error, retry: linksView.retry, retrying: linksView.isFetching }]
       : []),
-    ...(isPrivateRoutine && accessMembersQuery.isError
-      ? [{ action: "load who has access to this routine", error: accessMembersQuery.error, retry: () => void accessMembersQuery.refetch(), retrying: accessMembersQuery.isFetching }]
+    ...(isPrivateRoutine && accessMembersView.kind === "error"
+      ? [{ action: "load who has access to this routine", error: accessMembersView.error, retry: accessMembersView.retry, retrying: accessMembersView.isFetching }]
+      : []),
+    ...(teamsEnabled && (shareOpen || Boolean(routine.ownerTeamId)) && teamsView.kind === "error"
+      ? [{ action: "load teams for routine permissions", error: teamsView.error, retry: teamsView.retry, retrying: teamsView.isFetching }]
       : []),
     // An "Edit" request waits for the settings read; if it failed, say so instead of never opening the editor.
     ...(editRequest.pending && responsibilitiesFlag.error
@@ -788,8 +798,8 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
         responsibleUser={responsibleUser}
         responsibilities={pageResponsibilities}
         accessPrincipals={accessEntities}
-        accessLoading={accessMembersQuery.isLoading}
-        accessError={isPrivateRoutine && accessMembersQuery.isError}
+        accessLoading={accessMembersView.kind === "loading" || accessMembersView.kind === "reconnecting"}
+        accessError={isPrivateRoutine && accessMembersView.kind === "error"}
         onManageAccess={() => setShareOpen(true)}
         history={history}
         historyLoading={historyView.kind === "loading" || historyView.kind === "reconnecting"}
@@ -954,16 +964,35 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
         entities={accessEntities}
         candidates={accessCandidates}
         canManage={canManagePrivacy}
-        disabled={setVisibility.isPending || addAccessMember.isPending || removeAccessMember.isPending}
+        disabled={
+          setVisibility.isPending ||
+          addAccessMember.isPending ||
+          removeAccessMember.isPending ||
+          ownerTeamPermissionsLoading
+        }
         error={
-          isPrivateRoutine && accessMembersQuery.isError ? (
-            <QueryErrorState
-              size="inline"
-              error={accessMembersQuery.error}
-              action="load who has access to this routine"
-              onRetry={() => void accessMembersQuery.refetch()}
-              retrying={accessMembersQuery.isFetching}
-            />
+          (isPrivateRoutine && accessMembersView.kind === "error") ||
+          (teamsEnabled && (shareOpen || Boolean(routine.ownerTeamId)) && teamsView.kind === "error") ? (
+            <div className="flex flex-col gap-2">
+              {isPrivateRoutine && accessMembersView.kind === "error" ? (
+                <QueryErrorState
+                  size="inline"
+                  error={accessMembersView.error}
+                  action="load who has access to this routine"
+                  onRetry={accessMembersView.retry}
+                  retrying={accessMembersView.isFetching}
+                />
+              ) : null}
+              {teamsEnabled && (shareOpen || Boolean(routine.ownerTeamId)) && teamsView.kind === "error" ? (
+                <QueryErrorState
+                  size="inline"
+                  error={teamsView.error}
+                  action="load teams for routine permissions"
+                  onRetry={teamsView.retry}
+                  retrying={teamsView.isFetching}
+                />
+              ) : null}
+            </div>
           ) : null
         }
         onAddEntity={({ entityType, entityId }) =>

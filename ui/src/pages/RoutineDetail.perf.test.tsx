@@ -842,4 +842,30 @@ describe("RoutineDetail and AgentCommentary performance", () => {
     expect(shareDialog?.textContent).toContain("Access list unavailable");
     expect(shareDialog?.textContent).toContain("Retry");
   });
+
+  it("surfaces a teams error with Retry when loading owner-team permissions fails", async () => {
+    mocks.teamsEnabled = true;
+    mocks.getRoutine.mockResolvedValue({
+      ...sampleRoutine,
+      visibility: "private",
+      ownerTeamId: "team-1",
+    });
+    mocks.listTeams.mockRejectedValue(new Error("Teams service unavailable"));
+
+    renderRoutineAt(`/routines/${ROUTINE_ID}`);
+    await flushMicrotasks();
+
+    expect(container.textContent).toContain("Teams service unavailable");
+    expect(container.textContent).toContain("Retry");
+
+    const openShareButton = container.querySelector('[data-testid="open-share-dialog"]') as HTMLButtonElement | null;
+    await act(async () => {
+      openShareButton!.click();
+    });
+    await flushMicrotasks();
+
+    const shareDialog = container.querySelector('[data-testid="routine-share-dialog"]');
+    expect(shareDialog?.textContent).toContain("Teams service unavailable");
+    expect(shareDialog?.textContent).toContain("Retry");
+  });
 });

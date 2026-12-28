@@ -481,13 +481,14 @@ Routines have a `visibility` field (`"open"` by default, or `"private"`). Privat
 
 ### Inherited vs. Explicit Access
 
-When a routine is `private`, access is granted to:
+When a routine is `private`, read access is granted strictly to:
 
 - **Inherited principals**: the routine's `responsibleUserId`, `createdByUserId`, `assigneeAgentId`, `createdByAgentId`, and active members of `ownerTeamId` (when set).
 - **Explicit access members**: people (`user`), agents (`agent`), and teams (`team`) added to `routine_access_members` via the access-member endpoints below.
-- **Company admins / instance admins**: board callers with company `owner` or `admin` role (or `instance_admin` / `local_implicit`).
 
-Changing `visibility` via `PATCH /api/routines/{routineId}` — or changing `ownerTeamId`, `responsibleUserId`, or `assigneeAgentId` on a private routine — requires a board caller who can manage routine privacy (routine `responsibleUserId`, `createdByUserId`, company `owner`/`admin`, instance admin, or a `lead` of `ownerTeamId`). Changing `ownerTeamId` to a team also enforces team grant policy.
+Private routine reads do not have an admin bypass: a company or instance admin without inherited or explicit access still receives `404 Not Found`.
+
+Changing `visibility` via `PATCH /api/routines/{routineId}` — or changing `ownerTeamId`, `responsibleUserId`, or `assigneeAgentId` on a private routine — requires a board caller who can both access the routine and manage routine privacy (routine `responsibleUserId`, `createdByUserId`, company `owner`/`admin`, instance admin, or a `lead` of `ownerTeamId`). Changing `ownerTeamId` to a team also enforces team grant policy.
 
 ### List Routine Access Members
 
@@ -537,4 +538,4 @@ DELETE /api/routines/{routineId}/access-members/{memberId}
 
 - **Permissions**: Board-only; caller must be able to manage routine privacy (`403 Forbidden` otherwise).
 - **Behavior**: Removes the explicit membership row by `memberId`. Does not remove inherited access from `responsibleUserId`, `createdByUserId`, `ownerTeamId`, `assigneeAgentId`, or `createdByAgentId`.
-- **Response (`200 OK`)**: `{ "ok": true }`.
+- **Response (`200 OK`)**: The deleted `routine_access_members` row (`{ id, companyId, routineId, subjectType, subjectId, createdAt }`).
