@@ -617,7 +617,7 @@ export function chatShareService(db: Db) {
       const rows = await db
         .select()
         .from(chatShares)
-        .where(and(eq(chatShares.companyId, companyId), inArray(chatShares.id, shareIds)));
+        .where(and(eq(chatShares.companyId, companyId), inUuidArray(chatShares.id, shareIds)));
       return new Map((await hydrate(await keepReadable(rows, actor))).map((share) => [share.id, share]));
     },
 
