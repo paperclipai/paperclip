@@ -6,7 +6,7 @@ import { InboxRunHistory } from "./InboxRunHistory";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ArrowLeft, ArrowUpRight, ChevronDown, FileText, Image as ImageIcon, Loader2, X } from "lucide-react";
+import { ArrowLeft, ArrowUpRight, ChevronDown, FileText, Image as ImageIcon, Loader2, Settings, X } from "lucide-react";
 import { LayoutGroup, motion, useReducedMotion } from "motion/react";
 import { attentionCardType, type AttentionCloseMode, type AttentionItem, type AttentionPersonalView, type DecisionHistoryItem } from "@paperclipai/shared";
 import { useOptionalToastActions } from "@/context/ToastContext";
@@ -37,6 +37,7 @@ import { AttentionInteractionResolver } from "@/components/AttentionInteractionR
 import { ApprovalResolver, JoinRequestResolver } from "@/components/AttentionQueueRow";
 import { AttentionObligationEvidence } from "@/components/AttentionObligationEvidence";
 import { DecisionHistoryPanel } from "@/components/DecisionHistoryPanel";
+import { DecisionPrioritizationModal } from "@/components/DecisionPrioritizationModal";
 import { DecisionResolver } from "@/components/DecisionResolver";
 import { DecisionCardFooter } from "@/components/DecisionCardFooter";
 import { useSidePanelTabs } from "@/components/side-panel";
@@ -230,6 +231,7 @@ export function CoordinatorNeedsYou({ threeColumn = false }: { threeColumn?: boo
   useEffect(() => { setWaitingFilters({ agentId: "", projectId: "" }); }, [selectedCompanyId, userId, folder]);
   const archivedView = view === "archived";
   const [renderLimit, setRenderLimit] = useState(40);
+  const [prioritizationModalOpen, setPrioritizationModalOpen] = useState(false);
   const [readyHistoryCompanyId, setReadyHistoryCompanyId] = useState<string | null>(null);
   useEffect(() => {
     if (!historyOpen) setReadyHistoryCompanyId(null);
@@ -883,8 +885,27 @@ export function CoordinatorNeedsYou({ threeColumn = false }: { threeColumn?: boo
             <DropdownMenuItem asChild><Link to={folderHref("history")} onClick={(event) => { if (isPlainPrimaryClick(event)) resetFolderSearch(); }}>Decision history</Link></DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
+        {feed.data?.prioritization?.experimentalEnabled && selectedCompanyId ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            onClick={() => setPrioritizationModalOpen(true)}
+            aria-label="Decision prioritization settings"
+            title="Decision prioritization"
+          >
+            <Settings className="size-4" />
+          </Button>
+        ) : null}
       </div>
     </div>
+    {selectedCompanyId && feed.data?.prioritization?.experimentalEnabled ? (
+      <DecisionPrioritizationModal
+        companyId={selectedCompanyId}
+        open={prioritizationModalOpen}
+        onOpenChange={setPrioritizationModalOpen}
+      />
+    ) : null}
     {folders}
     {feed.data && !waitingOpen && summarySections.length > 0 ? <p className="text-sm text-muted-foreground" data-needs-you-summary>
       {summarySections.map((section, index) => {

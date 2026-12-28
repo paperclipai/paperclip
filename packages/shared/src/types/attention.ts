@@ -99,10 +99,39 @@ export interface AttentionPrioritizationMeta {
   active: boolean;
   experimentalEnabled: boolean;
   decisionModelReady: boolean;
-  profileSource: "llm" | "fallback" | null;
+  profileSource: "llm" | "fallback" | "manual" | null;
   profileUpdatedAt: string | null;
   scoredCount: number;
   pendingCount: number;
+}
+
+export interface DecisionPrioritizationGuidance {
+  active: boolean;
+  experimentalEnabled: boolean;
+  decisionModelReady: boolean;
+  profileText: string;
+  profileSource: "llm" | "fallback" | "manual" | null;
+  profileVersion: number;
+  recordedActionCount: number;
+  minActionsRequired: number;
+  updatedAt: string | null;
+}
+
+export interface DecisionPrioritizationRunEntry {
+  id: string;
+  kind: "mining" | "scoring";
+  status: "succeeded" | "pending" | "fallback" | "failed";
+  title: string;
+  createdAt: string;
+  decisionInvocationId: string | null;
+  profileVersion: number | null;
+  previousProfileText: string | null;
+  profileText: string | null;
+  issueId: string | null;
+  issueIdentifier: string | null;
+  priorityScore: number | null;
+  quickUnblockProb: number | null;
+  errorCode: string | null;
 }
 
 export interface AttentionFeedQuery {

@@ -127,3 +127,35 @@ export const userDecisionBehaviorEvents = pgTable(
     ),
   }),
 );
+
+/**
+ * Append-only history of per-user profile mining (distillation) runs so users
+ * can inspect how their learned /decisions guidance evolved over time.
+ */
+export const userDecisionProfileRuns = pgTable(
+  "user_decision_profile_runs",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    companyId: uuid("company_id")
+      .notNull()
+      .references(() => companies.id, { onDelete: "cascade" }),
+    userId: text("user_id").notNull(),
+    profileVersion: integer("profile_version").notNull(),
+    trigger: text("trigger").notNull().default("scheduled"),
+    status: text("status").notNull().default("succeeded"),
+    source: text("source").notNull().default("fallback"),
+    previousProfileText: text("previous_profile_text"),
+    profileText: text("profile_text"),
+    actionCount: integer("action_count").notNull().default(0),
+    decisionInvocationId: uuid("decision_invocation_id"),
+    errorCode: text("error_code"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    companyUserCreatedIdx: index("user_decision_profile_runs_company_user_created_idx").on(
+      table.companyId,
+      table.userId,
+      table.createdAt,
+    ),
+  }),
+);

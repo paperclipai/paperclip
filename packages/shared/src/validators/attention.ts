@@ -41,3 +41,10 @@ export const attentionTransferSchema = z.object({
 }).strict();
 
 export type AttentionTransfer = z.infer<typeof attentionTransferSchema>;
+
+/** Body of `PUT /companies/:companyId/attention/prioritization/guidance`. */
+export const updateDecisionPrioritizationGuidanceSchema = z.object({
+  profileText: z.string().max(16000),
+}).strict();
+
+export type UpdateDecisionPrioritizationGuidance = z.infer<typeof updateDecisionPrioritizationGuidanceSchema>;

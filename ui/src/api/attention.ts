@@ -12,6 +12,8 @@ import type {
   AttentionTransferResult,
   DecisionHistoryPage,
   DecisionHistoryQuery,
+  DecisionPrioritizationGuidance,
+  DecisionPrioritizationRunEntry,
 } from "@paperclipai/shared";
 import { api, type RequestOptions } from "./client";
 
@@ -76,4 +78,16 @@ export const attentionApi = {
   /** Clear the requesting user's learned /decisions priority profile and cached scores. */
   resetPrioritization: (companyId: string) =>
     api.post<{ ok: boolean }>(`/companies/${companyId}/attention/prioritization/reset`, {}),
+  prioritizationGuidance: (companyId: string) =>
+    api.get<DecisionPrioritizationGuidance>(`/companies/${companyId}/attention/prioritization/guidance`),
+  updatePrioritizationGuidance: (companyId: string, profileText: string) =>
+    api.put<DecisionPrioritizationGuidance>(`/companies/${companyId}/attention/prioritization/guidance`, {
+      profileText,
+    }),
+  prioritizationRuns: (companyId: string, limit = 40) =>
+    api.get<DecisionPrioritizationRunEntry[]>(
+      `/companies/${companyId}/attention/prioritization/runs?limit=${limit}`,
+    ),
+  triggerPrioritizationRun: (companyId: string) =>
+    api.post<DecisionPrioritizationRunEntry>(`/companies/${companyId}/attention/prioritization/runs`, {}),
 };
