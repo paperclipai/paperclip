@@ -225,3 +225,18 @@ test("handoff keeps a committed agent mention when the click times out", async (
   await sendHireHandoffMessage(page, text, references, Date.now() + 20_000);
   await expect.poll(() => saved(page, key)).toEqual([{ id: "1", body: text }]);
 });
+
+test("reuse waits for a slow project chip before completing the handoff", async ({ page }) => {
+  const key = "slow-project-chip";
+  await open(page, key);
+  await page.addStyleTag({ content: `
+    @keyframes revealProject { from { visibility: hidden } to { visibility: visible } }
+    a[data-mention-kind="project"] { animation: revealProject 6s steps(1, end) }
+  ` });
+  const text = message(true);
+  await sendHireHandoffMessage(page, text, references, Date.now() + 20_000, async () => {
+    await expect(page.locator('a[data-mention-kind="project"]')).toBeVisible();
+    expect(await saved(page, key)).toEqual([]);
+  });
+  await expect.poll(() => saved(page, key)).toEqual([{ id: "1", body: text }]);
+});

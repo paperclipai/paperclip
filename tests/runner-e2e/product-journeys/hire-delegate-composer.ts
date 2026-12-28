@@ -56,8 +56,10 @@ export async function sendHireHandoffMessage(page: Page, text: string, reference
         if (!(error instanceof Error && error.name === "TimeoutError") || !await chip.isVisible()) throw error;
       }
       operation = `verify-${token.kind}-mention`;
-      await chip.waitFor({ state: "visible", timeout: timeout() });
-      if (await chip.getAttribute("href") !== token.href) throw new JourneyError("failed", "hire_handoff_mention_mismatch");
+      await chip.waitFor({ state: "visible", timeout: timeout(30_000) });
+      operation = `read-${token.kind}-mention`;
+      if (await chip.getAttribute("href", { timeout: timeout(30_000) }) !== token.href) throw new JourneyError("failed", "hire_handoff_mention_mismatch");
+      operation = `restore-${token.kind}-caret`;
       await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
       // Mention insertion leaves the caret after one editor-added space. Remove
       // that space through the normal keyboard path; the next source slice owns
@@ -70,7 +72,7 @@ export async function sendHireHandoffMessage(page: Page, text: string, reference
           && node.textContent?.slice(selection.anchorOffset - 1, selection.anchorOffset) === " ");
       });
       if (!hasInsertedSpace) throw new JourneyError("failed", "hire_handoff_caret_mismatch");
-      await editable.press("Backspace");
+      await editable.press("Backspace", { timeout: timeout(30_000) });
       offset = token.at + token.markdown.length;
     }
     operation = "complete-draft";
