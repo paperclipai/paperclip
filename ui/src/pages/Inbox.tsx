@@ -1115,6 +1115,8 @@ function StreamlinedInbox({
     data: directChatList,
     error: directChatsError,
     refetch: refetchDirectChats,
+    isLoading: isDirectChatsLoading,
+    failureCount: directChatsFailureCount,
   } = useQuery(directChatListQueryOptions(selectedCompanyId, { enabled: chatSharingEnabled }));
   const directChats = chatSharingEnabled && !isDismissalsLoading ? directChatList ?? NO_DIRECT_CHATS : NO_DIRECT_CHATS;
   // Reading a conversation from its row reads it on the server, shares in it included.
@@ -2826,6 +2828,11 @@ function StreamlinedInbox({
   // User names only fill row text, except when they name and order assignee groups.
   const userLabelsAffectRows = groupBy === "assignee";
   const isMembersFirstAttemptPending = isMembersLoading && membersFailureCount === 0;
+  // A conversation with unread messages is a row like the others. Wait for its
+  // first attempt only, so the Inbox does not say it is empty while messages
+  // are still on their way; a failure reveals the rows and shows its own notice.
+  const directChatsAffectRows = chatSharingEnabled && tab !== "blocked" && (tab !== "all" || showSharedMessagesCategory);
+  const isDirectChatsFirstAttemptPending = isDirectChatsLoading && directChatsFailureCount === 0;
   const initialSourcesSettled =
     ![sourceSearchView, mineIssuesView, touchedIssuesView].some(view => view.kind === "reconnecting") &&
     !isSourceSearchLoading && !isSessionLoading &&
@@ -2838,6 +2845,7 @@ function StreamlinedInbox({
     !(workspaceDataAffectsRows && workspaceLookupEnabled && (isWorkspacesLoading || isWorkspacesPlaceholder)) &&
     !(joinRequestsAffectRows && isJoinRequestsFirstAttemptPending) &&
     !(approvalsAffectRows && isApprovalsFirstAttemptPending) &&
+    !(directChatsAffectRows && isDirectChatsFirstAttemptPending) &&
     !isDashboardLoading &&
     !isContextIssuesLoading &&
     !isContextIssuesPlaceholder &&
