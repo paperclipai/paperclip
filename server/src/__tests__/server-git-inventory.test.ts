@@ -147,7 +147,7 @@ describe("starts of Git by the server", () => {
     for (const entry of findHiddenErrors(sources)) if (ABOUT_REPOSITORIES.test(entry) && !CLEANS_UP.test(entry)) (found[entry.slice(0, entry.indexOf(": "))] ??= []).push(entry);
     expect(Object.entries(found).filter(([file, entries]) => entries.length !== REPORTS_THE_ERROR[file])).toEqual([]);
     expect(Object.keys(REPORTS_THE_ERROR).filter((file) => !found[file])).toEqual([]);
-  }, 240_000); // tolerate contended CI runners: this is a wall-clock-sensitive static scan, not a timing test
+  }, 240_000);
 
   it("continue without a result only in the known status checks", () => {
     const found = Object.fromEntries(sources.map((file) => [file, (read(file).match(/ifGitGivesNoResult\(\(\)/g) ?? []).length] as const).filter(([, count]) => count > 0));
