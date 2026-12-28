@@ -3663,11 +3663,32 @@ function SecretsFiltersPopover({
   onProviderChange: (value: SecretProvider | "all") => void;
   onProvidedByChange: (value: ProvidedByFilter) => void;
 }) {
+  const activeFilterCount =
+    (statusFilter !== "current" ? 1 : 0) +
+    (providerFilter !== "all" ? 1 : 0) +
+    (providedByFilter !== "all" ? 1 : 0);
+
   return (
     <Popover>
       <PopoverTrigger asChild>
-        <Button variant="outline" size="sm">
-          <Filter className="mr-1 h-3.5 w-3.5" /> Filter
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          className="relative shrink-0"
+          title={activeFilterCount > 0 ? `Filters: ${activeFilterCount}` : "Filter"}
+          aria-label={activeFilterCount > 0 ? `Filter secrets (${activeFilterCount})` : "Filter secrets"}
+          data-active={activeFilterCount > 0 || undefined}
+        >
+          <Filter className="h-3.5 w-3.5" aria-hidden="true" />
+          {activeFilterCount > 0 ? (
+            <span
+              aria-hidden="true"
+              className={`absolute -right-1 -top-1 ${uiStyle("flex size-3.5 items-center justify-center rounded-full bg-primary text-(length:--text-nano) font-semibold text-primary-foreground", "count-badge count-compact count-filter")}`}
+            >
+              {activeFilterCount}
+            </span>
+          ) : null}
         </Button>
       </PopoverTrigger>
       <PopoverContent align="start" className="flex w-64 flex-col gap-4 p-3">

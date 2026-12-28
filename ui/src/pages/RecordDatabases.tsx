@@ -319,16 +319,14 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
               <DropdownMenuTrigger asChild>
                 <Button
                   type="button"
-                  variant="outline"
-                  size="sm"
+                  variant="ghost"
+                  size="icon"
                   aria-label="Sort databases"
-                  className="shrink-0 gap-1.5 text-xs"
+                  title={`Sort: ${RECORD_DATABASE_LIST_SORT_OPTIONS.find((opt) => opt.value === sortBy)?.label ?? "Sort"}`}
+                  data-active={sortBy !== "name" || undefined}
+                  className="shrink-0"
                 >
-                  <ArrowUpDown className="size-3.5 text-muted-foreground" aria-hidden="true" />
-                  <span>
-                    {RECORD_DATABASE_LIST_SORT_OPTIONS.find((opt) => opt.value === sortBy)?.label ??
-                      "Sort"}
-                  </span>
+                  <ArrowUpDown className="size-3.5" aria-hidden="true" />
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" className={ANALYTICS_WORK_CONTENT_CLASS}>

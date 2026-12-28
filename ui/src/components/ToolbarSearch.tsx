@@ -7,7 +7,7 @@ import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 
 /** Shared collection search field: one surface, focus ring and clear affordance.
- *  Pass `expandable` to render a backgrounded search icon that animates open on click. */
+ *  Pass `expandable` to render a ghost-until-hover search icon that animates open on click. */
 export function ToolbarSearch({ query, onQueryChange, label, placeholder, clearLabel = "Clear search", inputRef, inputType = "text", maxLength, pageSearchTarget, command, expandable = false, size = "default", className }: {
   query: string;
   onQueryChange: (value: string) => void;
