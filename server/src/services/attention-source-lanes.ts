@@ -22,7 +22,7 @@ import {
   issueSummaryMap,
   loadBlockedAttentionRootsFast,
   loadIdleExternalChatIssueIds,
-  scopedApprovalExecutionIssueCondition,
+  scopedApprovalAttentionIssueCondition,
   scopedExecutionIssueCondition,
   type IssueSubjectRow,
   type IssueSummaryRow,
@@ -157,7 +157,7 @@ async function loadApprovalLane(
       .where(and(
         eq(approvals.companyId, companyId),
         eq(approvals.status, "pending"),
-        scopedApprovalExecutionIssueCondition(idleExternalChatIssueIds),
+        scopedApprovalAttentionIssueCondition(idleExternalChatIssueIds),
       ))
       .orderBy(desc(approvals.updatedAt), desc(approvals.id)),
   );
@@ -898,7 +898,11 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
         .map((row) => row.issueId)
         .filter((id) => !alreadyLoaded(id));
       const allNeededIssueIds = [...neededExecutionIssueIds, ...neededInteractionIssueIds];
-      const hasInteractionIssueIds = neededInteractionIssueIds.length > 0;
+      // Chats are loaded for questions, and for approvals and decisions asked in
+      // a chat (PAP-15194). Other sources still skip them in `attention.ts`.
+      const hasInteractionIssueIds = neededInteractionIssueIds.length > 0
+        || (includeApprovals && pendingApprovals.some((row) => row.linkedIssueId))
+        || (includeAllSources && openDecisions.some((decision) => decision.originIssueId));
 
       // Project/workspace context is loaded only for the final visible page in
       // `attention.ts`; keep this lookup lean (`includeContext = false`) for
