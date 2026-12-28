@@ -223,6 +223,21 @@ describe("LiveUpdatesProvider issue invalidation", () => {
       client.clear();
     });
 
+    it("refreshes conversations, share lists and open share pages on a conversation event", () => {
+      const client = new QueryClient();
+      const own = [
+        queryKeys.directChats.list("company-1"), queryKeys.chatShares.received("company-1"),
+        queryKeys.chatShares.sent("company-1"), queryKeys.chatShares.detail("company-1", "share-9"),
+      ];
+      seed(client, [...own, queryKeys.chatShares.detail("company-2", "share-9")]);
+      __liveUpdatesTestUtils.invalidateActivityQueries(client, "company-1", {
+        entityType: "direct_chat", entityId: "user-2", action: "direct_chat.read",
+      }, { userId: "user-1", agentId: null });
+      for (const key of own) expect(invalidated(client, key)).toBe(true);
+      expect(invalidated(client, queryKeys.chatShares.detail("company-2", "share-9"))).toBe(false);
+      client.clear();
+    });
+
     it("refreshes received shares and the sidebar badges when a chat share arrives", () => {
       const client = new QueryClient();
       const own = [

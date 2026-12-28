@@ -138,6 +138,22 @@ describe("DirectChat", () => {
     expect(vi.mocked(Element.prototype.scrollIntoView).mock.contexts).toContain(card);
   });
 
+  it("keeps the messages and shows a notice when a refresh fails", async () => {
+    const mine: DirectChatMessage = { id: "m2", authorUserId: "user-1", body: "Thanks", shareId: null, share: null, createdAt: "2026-12-01T13:00:00.000Z" };
+    api.getThread.mockResolvedValueOnce(thread([mine])).mockRejectedValueOnce(new Error("offline")).mockResolvedValue(thread([mine]));
+    await render();
+    expect(container.textContent).toContain("Thanks");
+
+    await act(async () => { await client.refetchQueries({ queryKey: ["direct-chats"] }).catch(() => {}); });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(container.textContent).toContain("Thanks");
+    expect(container.textContent).toContain("offline");
+    const retry = [...container.querySelectorAll("button")].find((button) => /retry|try again/i.test(button.textContent ?? ""))!;
+    await act(async () => { retry.click(); await new Promise((resolve) => setTimeout(resolve, 0)); });
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(container.textContent).not.toContain("offline");
+  });
+
   it("stops looking for the share when earlier messages fail to load, and offers a retry", async () => {
     const newer: DirectChatMessage = { id: "m5", authorUserId: "user-2", body: "Later", shareId: null, share: null, createdAt: "2026-12-02T12:00:00.000Z" };
     api.getThread.mockImplementation(async (_company: string, _user: string, before?: string | null) => {
