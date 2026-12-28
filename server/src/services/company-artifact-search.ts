@@ -307,9 +307,38 @@ export function dedupeWorkProductTextMatchCondition(pattern: string): SQL<boolea
 }
 
 export function dedupeWorkProductNotExistsCondition(options?: {
+  companyId?: string;
+  scopedToIssues?: boolean;
   kindCondition?: SQL;
   pattern?: string;
 }): SQL<boolean> {
+  // On company-wide non-search attachment reads, materialize the company's
+  // attachment-backed work product keys once (`OFFSET 0`) so generic plans use
+  // a single-pass Hash Anti Join instead of N correlated Nested Loop probes
+  // into `issue_work_products_company_issue_type_idx`.
+  if (options?.companyId && !options.scopedToIssues && !options.pattern) {
+    const innerConditions: SQL[] = [
+      sql`"dedupe_work_product"."company_id" = ${options.companyId}`,
+      sql`"dedupe_work_product"."type" = 'artifact'`,
+      sql`"dedupe_work_product"."provider" = 'paperclip'`,
+      sql`("dedupe_work_product"."metadata"->>'attachmentId') IS NOT NULL`,
+    ];
+    if (options.kindCondition) innerConditions.push(options.kindCondition);
+    return sql<boolean>`NOT EXISTS (
+      SELECT 1
+      FROM (
+        SELECT
+          "dedupe_work_product"."issue_id" AS "wp_issue_id",
+          ("dedupe_work_product"."metadata"->>'attachmentId') AS "wp_attachment_id"
+        FROM ${issueWorkProducts} AS "dedupe_work_product"
+        WHERE ${sql.join(innerConditions, sql` AND `)}
+        OFFSET 0
+      ) AS "dedupe_wp"
+      WHERE "dedupe_wp"."wp_issue_id" = ${issueAttachments.issueId}
+        AND "dedupe_wp"."wp_attachment_id" = ${issueAttachments.id}::text
+    )`;
+  }
+
   const conditions: SQL[] = [
     sql`"dedupe_work_product"."company_id" = ${issueAttachments.companyId}`,
     sql`"dedupe_work_product"."issue_id" = ${issueAttachments.issueId}`,

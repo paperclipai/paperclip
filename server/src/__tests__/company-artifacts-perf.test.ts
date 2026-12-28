@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
+import express from "express";
 import { eq, sql } from "drizzle-orm";
+import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   agents,
@@ -20,7 +22,10 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
-import { captureClientQueries, captureTransactionQueries, explainGenericPlan, explainGenericPlanTree, flattenPlan } from "./helpers/query-plan.js";
+import { captureClientQueries, captureTransactionQueries, explainGenericPlan, explainGenericPlanTree, flattenPlan, flattenRawPlan } from "./helpers/query-plan.js";
+import { errorHandler } from "../middleware/index.js";
+import { companyRoutes } from "../routes/companies.js";
+import { issueReadSqlCondition } from "../services/authorization.js";
 import { companyArtifactsService } from "../services/company-artifacts.js";
 import { companySearchService } from "../services/company-search.js";
 
@@ -743,5 +748,239 @@ describeEmbeddedPostgres("companyArtifactsService flat-view document body deferr
       await naturalPlanDb.$client.unsafe("RESET random_page_cost").catch(() => {});
       await naturalPlanDb.$client.end({ timeout: 1 });
     }
+  });
+
+  it("parallelizes non-search grouped reads, uses Hash Anti Join for attachment dedupe under prepared generic plans, caches document previews by revision, adapts parent_task first-page reads, and emits Server-Timing", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "GroupedPerfCo",
+      issuePrefix: "GPF",
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Builder", role: "engineer" });
+
+    // 40 root tasks + 40 child tasks (each child attached to its matching root).
+    const rootCount = 40;
+    const baseMs = Date.parse("2026-06-01T00:00:00.000Z");
+    const rootIds = Array.from({ length: rootCount }, () => randomUUID());
+    const childIds = Array.from({ length: rootCount }, () => randomUUID());
+
+    await db.insert(issues).values([
+      ...rootIds.map((id, idx) => ({
+        id,
+        companyId,
+        identifier: `GPF-R-${idx + 1}`,
+        title: `Root task ${idx + 1}`,
+        status: "done" as const,
+        priority: "medium" as const,
+        updatedAt: new Date(baseMs + idx * 1_000),
+      })),
+      ...childIds.map((id, idx) => ({
+        id,
+        companyId,
+        parentId: rootIds[idx]!,
+        identifier: `GPF-C-${idx + 1}`,
+        title: `Child task ${idx + 1}`,
+        status: "done" as const,
+        priority: "medium" as const,
+        updatedAt: new Date(baseMs + idx * 1_000 + 500),
+      })),
+    ]);
+
+    // 40 roots * 6 child attachment-backed work products = 240 (> 180 adaptive first-page window),
+    // plus 2 older archive work products on the newest root (root 40) sitting beyond rank 240!
+    const assetRows: Array<typeof assets.$inferInsert> = [];
+    const attachmentRows: Array<typeof issueAttachments.$inferInsert> = [];
+    const wpRows: Array<typeof issueWorkProducts.$inferInsert> = [];
+    let seq = 0;
+    for (let round = 0; round < 6; round += 1) {
+      for (let idx = 0; idx < rootCount; idx += 1) {
+        seq += 1;
+        const assetId = randomUUID();
+        const attId = randomUUID();
+        const updatedAt = new Date(baseMs + 50_000 + (round * 100 + idx) * 1_000);
+        assetRows.push({
+          id: assetId,
+          companyId,
+          provider: "local_disk",
+          objectKey: `gpf-${seq}.png`,
+          contentType: "image/png",
+          byteSize: 1024,
+          sha256: `gpf-sha-${seq}`,
+          originalFilename: `gpf-${seq}.png`,
+          createdByAgentId: agentId,
+          createdAt: updatedAt,
+          updatedAt,
+        });
+        attachmentRows.push({
+          id: attId,
+          companyId,
+          issueId: childIds[idx]!,
+          assetId,
+          createdAt: updatedAt,
+          updatedAt,
+        });
+        wpRows.push({
+          id: randomUUID(),
+          companyId,
+          issueId: childIds[idx]!,
+          type: "artifact",
+          provider: "paperclip",
+          title: `Work product ${seq}`,
+          summary: `Summary ${seq}`,
+          status: "ready",
+          metadata: { attachmentId: attId, contentType: "image/png" },
+          createdAt: updatedAt,
+          updatedAt,
+        });
+      }
+    }
+    for (let archiveIdx = 0; archiveIdx < 2; archiveIdx += 1) {
+      const archiveAt = new Date(baseMs + archiveIdx * 100);
+      wpRows.push({
+        id: randomUUID(),
+        companyId,
+        issueId: rootIds[rootCount - 1]!,
+        type: "artifact",
+        provider: "paperclip",
+        title: `Root archive ${archiveIdx + 1}`,
+        summary: `Old root artifact ${archiveIdx + 1}`,
+        status: "ready",
+        createdAt: archiveAt,
+        updatedAt: archiveAt,
+      });
+    }
+    await db.insert(assets).values(assetRows);
+    await db.insert(issueAttachments).values(attachmentRows);
+    await db.insert(issueWorkProducts).values(wpRows);
+
+    // Seed 1 newest TOAST-sized report document on root 40 to test document preview LRU cache + invalidation.
+    const reportDocId = randomUUID();
+    const reportAt = new Date(baseMs + 900_000);
+    await db.insert(documents).values({
+      id: reportDocId,
+      companyId,
+      title: "Architecture Report",
+      format: "markdown",
+      latestBody: `# Architecture Report\n\nInitial cached summary. ${"payload ".repeat(2_000)}`,
+      latestRevisionNumber: 1,
+      createdByAgentId: agentId,
+      updatedByAgentId: agentId,
+      createdAt: reportAt,
+      updatedAt: reportAt,
+    });
+    await db.insert(issueDocuments).values({
+      companyId,
+      issueId: rootIds[rootCount - 1]!,
+      documentId: reportDocId,
+      key: "architecture-report",
+      createdAt: reportAt,
+      updatedAt: reportAt,
+    });
+
+    await db.execute(sql.raw("VACUUM ANALYZE issues, documents, issue_documents, assets, issue_attachments, issue_work_products"));
+
+    const readCondition = await issueReadSqlCondition(db, {
+      type: "board",
+      userId: "user-1",
+      source: "cloud_tenant",
+    });
+    const svc = companyArtifactsService(db);
+
+    // 1. Cold parent_task read: uses adaptive first-page window (180) + descendant tree top-up (not 1,000-row scan),
+    //    rolls child + archive artifacts into newest root (6 child WPs + 2 root archive WPs + 1 doc = 9),
+    //    and opens ZERO REPEATABLE READ transactions when only work products saturate.
+    const coldParentCapture = await captureClientQueries(db, () =>
+      captureTransactionQueries(db, (txDb) =>
+        companyArtifactsService(txDb).list(companyId, { groupBy: "parent_task", limit: 30 }, { readCondition }),
+      ),
+    );
+    expect(coldParentCapture.result.queries).toHaveLength(0);
+    expect(coldParentCapture.result.result.groups).toHaveLength(30);
+    expect(coldParentCapture.result.result.groups?.[0]?.issue.identifier).toBe(`GPF-R-${rootCount}`);
+    expect(coldParentCapture.result.result.groups?.[0]?.count).toBe(9);
+    expect(coldParentCapture.result.result.groups?.[0]?.previewArtifacts[0]?.previewText).toContain("Initial cached summary.");
+
+    const parentWpQueries = coldParentCapture.queries.filter(
+      (q) => /from\s+"issue_work_products"/i.test(q.query) && !/from\s+"issue_attachments"/i.test(q.query),
+    );
+    expect(parentWpQueries).toHaveLength(2);
+    expect(parentWpQueries[0]!.query).toMatch(/\blimit\s+180\b/i);
+    expect(parentWpQueries[1]!.query).toMatch(/"issue_work_products"\."issue_id"\s+in\s*\(/i);
+
+    // 2. Prepared generic-plan check (`PREPARE` + `EXPLAIN (ANALYZE, BUFFERS) EXECUTE`):
+    //    Company-wide attachment query uses Hash Anti Join against `issue_work_products`
+    //    instead of 240 correlated Nested Loop B-tree lookups.
+    const attQuery = coldParentCapture.queries.find((q) => /from\s+"issue_attachments"/i.test(q.query));
+    expect(attQuery).toBeDefined();
+    const attGenericTree = await explainGenericPlanTree(db, attQuery!);
+    const attRawNodes = flattenRawPlan(attGenericTree);
+    const antiJoinNode = attRawNodes.find(
+      (n) => n["Node Type"] === "Hash Join" && String(n["Join Type"] ?? "").includes("Anti"),
+    );
+    expect(antiJoinNode).toBeDefined();
+    const wpScanNodes = attRawNodes.filter((n) => n["Relation Name"] === "issue_work_products");
+    expect(wpScanNodes).toHaveLength(1);
+    expect(Number(wpScanNodes[0]?.["Actual Loops"] ?? 0)).toBe(1);
+
+    // 3. Revision-keyed document preview LRU cache on shared service instance:
+    //    First call hydrates from `documents`; second call across `groupBy=task` executes 0 `documents` preview queries;
+    //    bumping `latestRevisionNumber` immediately invalidates and fetches the updated preview.
+    const coldSvcCapture = await captureClientQueries(db, () =>
+      svc.list(companyId, { groupBy: "parent_task", limit: 30 }, { readCondition }),
+    );
+    expect(
+      coldSvcCapture.queries.filter((q) => /select\s+"id",\s*left\("latest_body"/i.test(q.query)),
+    ).toHaveLength(1);
+
+    const warmTaskCapture = await captureClientQueries(db, () =>
+      svc.list(companyId, { groupBy: "task", limit: 30 }, { readCondition }),
+    );
+    expect(
+      warmTaskCapture.queries.filter((q) => /select\s+"id",\s*left\("latest_body"/i.test(q.query)),
+    ).toHaveLength(0);
+    expect(warmTaskCapture.result.groups?.[0]?.previewArtifacts[0]?.previewText).toContain("Initial cached summary.");
+
+    await db
+      .update(documents)
+      .set({
+        latestBody: "# Architecture Report\n\nUpdated revision two summary.",
+        latestRevisionNumber: 2,
+        updatedAt: new Date(baseMs + 950_000),
+      })
+      .where(eq(documents.id, reportDocId));
+
+    const updatedCapture = await captureClientQueries(db, () =>
+      svc.list(companyId, { groupBy: "task", limit: 30 }, { readCondition }),
+    );
+    expect(
+      updatedCapture.queries.filter((q) => /select\s+"id",\s*left\("latest_body"/i.test(q.query)),
+    ).toHaveLength(1);
+    expect(updatedCapture.result.groups?.[0]?.previewArtifacts[0]?.previewText).toContain("Updated revision two summary.");
+
+    // 4. Route-level Server-Timing header emits phases without leaking companyId or search literals.
+    const app = express();
+    app.use((req, _res, next) => {
+      (req as any).actor = {
+        type: "board",
+        userId: "user-1",
+        source: "local_implicit",
+        isInstanceAdmin: true,
+      };
+      next();
+    });
+    app.use("/api/companies", companyRoutes(db));
+    app.use(errorHandler);
+
+    const res = await request(app).get(`/api/companies/${companyId}/artifacts?groupBy=task&limit=5`);
+    expect(res.status).toBe(200);
+    const serverTiming = String(res.headers["server-timing"] ?? "");
+    expect(serverTiming).toContain("paperclip_artifacts;dur=");
+    expect(serverTiming).toContain("artifacts_auth;dur=");
+    expect(serverTiming).toContain("artifacts_sources;dur=");
+    expect(serverTiming).toContain("artifacts_previews;dur=");
+    expect(serverTiming).not.toContain(companyId);
   });
 });
