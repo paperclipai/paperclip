@@ -81,9 +81,13 @@ describe.skipIf(!support.supported)("resetTables", () => {
     });
     await written;
     const reset = resetTables(db, "reset_root");
-    await expect.poll(async () => (await db.execute(sql`select count(*)::int as waiting from pg_locks where not granted`))[0])
-      .toEqual({ waiting: 1 });
-    finishWrite();
+    try {
+      await expect.poll(async () => (await db.execute(sql`select count(*)::int as waiting from pg_locks where not granted`))[0])
+        .toEqual({ waiting: 1 });
+    } finally {
+      finishWrite();
+      await Promise.allSettled([write, reset]);
+    }
     await Promise.all([write, reset]);
     expect(await state()).toMatchObject({ roots: 0, children: 0, grandchildren: 0 });
   });
