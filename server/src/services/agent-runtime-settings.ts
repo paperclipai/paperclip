@@ -1,24 +1,48 @@
 import { isDeepStrictEqual } from "node:util";
 import { agentRuntimeSettingsHarness, type UpdateAgent } from "@paperclipai/shared";
-import { claudeLocalReasoningEffortsForModel } from "@paperclipai/adapter-claude-local";
-import { codexLocalReasoningEffortsForModel } from "@paperclipai/adapter-codex-local";
-import { grokLocalReasoningEffortsForModel } from "@paperclipai/adapter-grok-local";
+import {
+  claudeLocalReasoningEffortsForModel,
+  models as claudeLocalModels,
+} from "@paperclipai/adapter-claude-local";
+import {
+  codexLocalReasoningEffortsForModel,
+  models as codexLocalModels,
+  normalizeCodexModel,
+} from "@paperclipai/adapter-codex-local";
+import {
+  grokLocalReasoningEffortsForModel,
+  models as grokLocalModels,
+} from "@paperclipai/adapter-grok-local";
 import type { AgentConfigurationRecord } from "../lib/agent-records.js";
 import { conflict, unprocessable } from "../errors.js";
 
 const THINKING_EFFORT_KEYS = ["modelReasoningEffort", "reasoningEffort", "effort"] as const;
+const KNOWN_CODEX_MODELS = new Set(codexLocalModels.map((m) => normalizeCodexModel(m.id)));
+const KNOWN_CLAUDE_MODELS = new Set(claudeLocalModels.map((m) => m.id.trim().toLowerCase()));
+const KNOWN_GROK_MODELS = new Set(grokLocalModels.map((m) => m.id.trim().toLowerCase()));
 
 export function supportedThinkingEffortsForHarnessModel(
   harness: string,
   model: string,
 ): readonly string[] | null {
+  const trimmed = model.trim();
+  if (!trimmed) return null;
   switch (harness) {
-    case "codex_local":
-      return codexLocalReasoningEffortsForModel(model);
-    case "claude_local":
-      return claudeLocalReasoningEffortsForModel(model);
-    case "grok_local":
-      return grokLocalReasoningEffortsForModel(model);
+    case "codex_local": {
+      const normalized = normalizeCodexModel(trimmed);
+      if (!KNOWN_CODEX_MODELS.has(normalized)) return null;
+      return codexLocalReasoningEffortsForModel(normalized);
+    }
+    case "claude_local": {
+      const normalized = trimmed.toLowerCase();
+      if (!KNOWN_CLAUDE_MODELS.has(normalized)) return null;
+      return claudeLocalReasoningEffortsForModel(trimmed);
+    }
+    case "grok_local": {
+      const normalized = trimmed.toLowerCase();
+      if (!KNOWN_GROK_MODELS.has(normalized)) return null;
+      return grokLocalReasoningEffortsForModel(trimmed);
+    }
     default:
       return null;
   }

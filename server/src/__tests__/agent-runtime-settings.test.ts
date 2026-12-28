@@ -59,5 +59,20 @@ describe("roster runtime settings patches", () => {
       { model: "gpt-6.2-sol", modelReasoningEffort: "minimal" },
     );
     expect(unchanged).toEqual({ model: "gpt-6.2-sol", modelReasoningEffort: "minimal" });
+
+    // Manually entered / custom models outside the built-in catalog preserve max/ultra efforts.
+    const customMax = clearUnsupportedThinkingEffortsOnModelChange(
+      "codex_local",
+      { model: "gpt-6.1-sol", modelReasoningEffort: "max" },
+      { model: "custom-future-codex-model", modelReasoningEffort: "max" },
+    );
+    expect(customMax).toEqual({ model: "custom-future-codex-model", modelReasoningEffort: "max" });
+
+    const customUltra = clearUnsupportedThinkingEffortsOnModelChange(
+      "codex_local",
+      { model: "gpt-6.1-sol", modelReasoningEffort: "ultra" },
+      { model: "custom-future-codex-model", modelReasoningEffort: "ultra" },
+    );
+    expect(customUltra).toEqual({ model: "custom-future-codex-model", modelReasoningEffort: "ultra" });
   });
 });
