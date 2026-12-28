@@ -280,4 +280,19 @@ describe("executeEnvironmentTask RPC timeouts", () => {
       90_000,
     );
   });
+
+  it("gives stop operations a 30s timeout while keeping status and connection at 15s", async () => {
+    const stopWorkers = makeWorker({ kind: "accepted", taskId: "attempt-1" });
+    await executeEnvironmentTask(makeDb(), stopWorkers as never, {
+      companyId: "company",
+      leaseId,
+      operation: { kind: "stop" },
+    });
+    expect(stopWorkers.call).toHaveBeenCalledWith(
+      "original",
+      "environmentTask",
+      expect.objectContaining({ operation: { kind: "stop" } }),
+      30_000,
+    );
+  });
 });

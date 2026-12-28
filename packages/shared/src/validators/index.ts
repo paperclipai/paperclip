@@ -795,12 +795,14 @@ export {
   runRoutineSchema,
   rotateRoutineTriggerPublicIdSchema,
   rotateRoutineTriggerSecretSchema,
+  addRoutineAccessMemberSchema,
   type CreateRoutine,
   type UpdateRoutine,
   type CreateRoutineTrigger,
   type UpdateRoutineTrigger,
   type RunRoutine,
   type RotateRoutineTriggerSecret,
+  type AddRoutineAccessMember,
 } from "./routine.js";
 
 export {

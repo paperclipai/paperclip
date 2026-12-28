@@ -295,6 +295,8 @@ export const queryKeys = {
       ["records", companyId, "database", dbRef, "views"] as const,
     permissions: (companyId: string, dbRef: string) =>
       ["records", companyId, "database", dbRef, "permissions"] as const,
+    folderPermissions: (companyId: string, prefix: string) =>
+      ["records", companyId, "folder-permissions", prefix] as const,
     query: (companyId: string, dbRef: string, query: object) =>
       ["records", companyId, "query", dbRef, query] as const,
     detail: (companyId: string, recordId: string) =>
@@ -494,6 +496,7 @@ export const queryKeys = {
         filters?.projectId ?? "__all-projects__",
       ] as const,
     detail: (id: string) => ["routines", "detail", id] as const,
+    accessMembers: (id: string) => ["routines", "access-members", id] as const,
     runs: (id: string) => ["routines", "runs", id] as const,
     historyPrefix: (companyId: string) => ["routines", "history", companyId] as const,
     history: (companyId: string, routineId: string) => ["routines", "history", companyId, routineId] as const,

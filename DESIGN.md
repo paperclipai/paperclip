@@ -221,9 +221,11 @@ the keyboard.
 The message scroller drives both bars, measured from the latest message. The
 composer overlays the bottom of the thread above the navigation so reading back
 through the thread slides both bars away together on the compositor without
-resizing the scroller or shifting the reading position. Moving back toward the
-latest message, or reaching it, brings both back with zero layout jump. An open
-keyboard keeps the composer in flow above the keyboard.
+resizing the scroller or shifting the reading position. Scrolling downward
+mid-thread keeps both bars hidden so they never rise back up over earlier text;
+returning to the latest message brings both back cleanly into the reserved
+bottom space with zero layout jump. An open keyboard keeps the composer in flow
+above the keyboard.
 
 Cold task opens reveal the instruction and recent conversation independently of
 recovery, related metadata, and historical run activity. Saved document cards,

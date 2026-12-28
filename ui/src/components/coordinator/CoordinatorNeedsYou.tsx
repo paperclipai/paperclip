@@ -19,12 +19,13 @@ import { usePanel } from "@/context/PanelContext";
 import { useSidebar } from "@/context/SidebarContext";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
+import { useAttentionPrioritization } from "@/hooks/useAttentionPrioritization";
 import { useAttentionCloseActions, useAttentionEveryoneAccess, useClaimAttentionItem, useCoordinatorAttentionCounts, useDismissAttentionReceipt } from "@/hooks/useAttentionViews";
 import { Link, useLocation, useNavigate, useSearchParams } from "@/lib/router";
 import { buildDocumentAnnotationHash } from "@/lib/document-annotation-hash";
 import { queryKeys } from "@/lib/queryKeys";
 import { COORDINATOR_ASSIGNEE_PARAM, COORDINATOR_RECENT_DECISION_MS, DEFAULT_DECISION_HISTORY_SCOPE, coordinatorAssignee, coordinatorAssigneeNeedsEveryone, coordinatorAssigneeTarget, coordinatorAudienceKey, coordinatorCardDetail, coordinatorCardTitle, loadNeedsYouToolbar, needsYouToolbarStorageKey, openingCoordinatorAssignee, recentDecisionReceipts, saveNeedsYouToolbar, type CoordinatorAssignee, type NeedsYouGroup, type NeedsYouToolbar } from "@/lib/coordinator-attention";
-import { attentionDetailLine, isInlineResolvable } from "@/lib/attention";
+import { attentionDetailLine, buildPriorityShelves, isInlineResolvable, sortAttentionItems } from "@/lib/attention";
 import { ATTENTION_VIEW_PARAM, EMPTY_ATTENTION_VIEW_COUNTS, attentionAudienceLineNamesResponders, parseAttentionView } from "@/lib/attention-views";
 import { splitArchivedAttentionItems, splitStaleAttentionItems } from "@/lib/attention-close";
 import { useCoordinatorDecisionKeyboard } from "./useCoordinatorDecisionKeyboard";
@@ -42,6 +43,7 @@ import { useSidePanelTabs } from "@/components/side-panel";
 import { EmptyState } from "@/components/EmptyState";
 import { ToolbarSearch } from "@/components/ToolbarSearch";
 import { CoordinatorNeedsYouFiltersPopover } from "./CoordinatorNeedsYouFiltersPopover";
+import { CoordinatorNeedsYouSortPopover } from "./CoordinatorNeedsYouSortPopover";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet";
@@ -434,10 +436,17 @@ export function CoordinatorNeedsYou({ threeColumn = false }: { threeColumn?: boo
       return settlingIds.has(key) || (!receipts.has(key) && !locallyHidden);
     }).map(([, item]) => item);
   }, [obligations, archivedView, restoredItems, settling, settlingIds, recentItems, savedIds, feed.dataUpdatedAt]);
-  const filtered = useMemo(() => pendingItems.filter((item) => {
-    if (forUserId && coordinatorAudienceKey(item) !== `user:${forUserId}`) return false;
-    return inboxCardMatchesFilters(obligations, item, { query, agentId: agentFilter, agentName: agentMap.get(agentFilter)?.name, projectId: projectFilter });
-  }).sort((a, b) => Date.parse(b.activityAt) - Date.parse(a.activityAt)), [pendingItems, obligations, agentFilter, projectFilter, forUserId, query, agentMap]);
+  const { prioritizationActive, sortOrder, updateSortOrder, resetPrioritization, resettingPrioritization } = useAttentionPrioritization({ companyId: selectedCompanyId, view, meta: waitingOpen ? undefined : feed.data?.prioritization });
+  const feedNow = useMemo(() => (feed.data?.generatedAt ? new Date(feed.data.generatedAt).getTime() : Date.now()), [feed.data?.generatedAt]);
+  const filtered = useMemo(() => {
+    const matched = pendingItems.filter((item) => {
+      if (forUserId && coordinatorAudienceKey(item) !== `user:${forUserId}`) return false;
+      return inboxCardMatchesFilters(obligations, item, { query, agentId: agentFilter, agentName: agentMap.get(agentFilter)?.name, projectId: projectFilter });
+    });
+    return sortOrder === "priority" && prioritizationActive
+      ? buildPriorityShelves(matched, feedNow).flatMap((shelf) => shelf.items)
+      : sortAttentionItems(matched, sortOrder);
+  }, [pendingItems, obligations, agentFilter, projectFilter, forUserId, query, agentMap, sortOrder, prioritizationActive, feedNow]);
   // Stale cards go to the collapsed group at the bottom of each view (Rule 10).
   // The Archived view keeps stale cards in place with their chip, and puts
   // snoozed cards in their own group (plan §3).
@@ -449,8 +458,12 @@ export function CoordinatorNeedsYou({ threeColumn = false }: { threeColumn?: boo
     return { ...splitStaleAttentionItems(filtered), snoozed: [] as AttentionItem[] };
   }, [archivedView, filtered]);
   const groups = useMemo(() => {
+    const visible = currentItems.slice(0, renderLimit);
+    if (groupBy === "none" && sortOrder === "priority" && prioritizationActive) {
+      return buildPriorityShelves(visible, feedNow).map((shelf) => [shelf.label, shelf.items] as [string, AttentionItem[]]);
+    }
     const result = new Map<string, AttentionItem[]>();
-    for (const item of currentItems.slice(0, renderLimit)) {
+    for (const item of visible) {
       const label = groupBy === "type" ? needsYouSection(item) : groupBy === "task" ? item.relatedIssue?.identifier ?? item.relatedIssue?.title ?? "Other decisions"
         : groupBy === "agent" ? item.originAgentName ?? "Other agents" : groupBy === "project" ? item.project?.name ?? "No project" : "";
       const group = result.get(label);
@@ -459,7 +472,7 @@ export function CoordinatorNeedsYou({ threeColumn = false }: { threeColumn?: boo
     }
     // By type, decisions come before problems (Paper "A · Compact cards").
     return groupBy === "type" ? [...result].sort(([a], [b]) => (a === "decisions" ? 0 : 1) - (b === "decisions" ? 0 : 1)) : [...result];
-  }, [currentItems, groupBy, renderLimit]);
+  }, [currentItems, groupBy, renderLimit, sortOrder, prioritizationActive, feedNow]);
   const keyboardItems = useMemo(() => {
     const list = groups.flatMap(([, items]) => items);
     if (staleOpen) list.push(...staleItems);
@@ -840,8 +853,10 @@ export function CoordinatorNeedsYou({ threeColumn = false }: { threeColumn?: boo
     data-shortcut-platform={isMac ? "mac" : "other"}>
     {archivedView ? <div className="flex items-center gap-2"><Button asChild variant="ghost" size="icon-sm"><Link to={viewHref(null)} replace aria-label="Back to Needs You"><ArrowLeft className="size-4" /></Link></Button><h1 className="text-2xl font-medium">Archived</h1></div> : null}
     <div data-canonical-toolbar="inbox" className="design-page-toolbar" role="toolbar" aria-label="Decisions controls">
-      <ToolbarSearch query={query} onQueryChange={setQuery} label="Search decisions" placeholder="Search…" />
       <div className="design-toolbar-actions">
+        <ToolbarSearch expandable query={query} onQueryChange={setQuery} label="Search decisions" placeholder="Search…" />
+        <CoordinatorNeedsYouSortPopover sortOrder={sortOrder} onSortOrderChange={updateSortOrder} prioritizationActive={prioritizationActive}
+          onResetPrioritization={resetPrioritization} resettingPrioritization={resettingPrioritization} />
         <div className="design-toolbar-filter">
           <CoordinatorNeedsYouFiltersPopover
             agentFilter={agentFilter}

@@ -152,6 +152,7 @@ import {
   // Routine
   createRoutineSchema,
   updateRoutineSchema,
+  addRoutineAccessMemberSchema,
   createRoutineTriggerSchema,
   updateRoutineTriggerSchema,
   rotateRoutineTriggerPublicIdSchema,
@@ -1625,6 +1626,8 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "PUT /api/companies/{companyId}/resource-memberships/me/projects/{projectId}",
   "POST /api/projects/{id}/access-members",
   "DELETE /api/projects/{id}/access-members/{memberId}",
+  "POST /api/routines/{id}/access-members",
+  "DELETE /api/routines/{id}/access-members/{memberId}",
   "GET /api/companies/{companyId}/secret-provider-configs",
   "POST /api/companies/{companyId}/secret-provider-configs",
   "GET /api/companies/{companyId}/secret-providers/health",
@@ -1758,6 +1761,7 @@ const CREATED_OPERATIONS = new Set([
   "POST /api/companies/{companyId}/issues/{issueId}/attachments",
   "POST /api/companies/{companyId}/projects",
   "POST /api/projects/{id}/access-members",
+  "POST /api/routines/{id}/access-members",
   "POST /api/projects/{id}/workspaces",
   "POST /api/companies/{companyId}/routines",
   "POST /api/companies/{companyId}/folders",
@@ -4104,15 +4108,24 @@ registry.registerPath({
   path: "/api/agents/{id}",
   tags: ["agents"],
   summary: "Update an agent",
+  description:
+    "Update agent configuration or pause, resume, or terminate an agent. Manage instruction files through PUT /api/agents/{id}/instructions-bundle/file.",
   request: {
     params: z.object({ id: z.string() }),
-    body: jsonBody(updateAgentSchema.omit({ permissions: true, spentMonthlyCents: true })),
+    body: jsonBody(
+      updateAgentSchema.omit({
+        permissions: true,
+        spentMonthlyCents: true,
+        instructionsBundle: true,
+      }),
+    ),
   },
   responses: {
     200: r.ok(),
     400: r.badRequest,
     401: r.unauthorized,
     404: r.notFound,
+    409: r.conflict,
   },
 });
 
@@ -5672,7 +5685,10 @@ registry.registerPath({
   summary: "Discover GitHub repositories available to the current user",
   description:
     "Deduplicates repositories across usable personal and company-shared GitHub connections. Failed connections are reported without discarding successful results.",
-  request: { params: z.object({ companyId: z.string() }) },
+  request: {
+    params: z.object({ companyId: z.string() }),
+    query: z.object({ refresh: z.enum(["true", "false", "1", "0"]).optional() }),
+  },
   responses: {
     200: r.ok(
       z.object({
@@ -6042,6 +6058,49 @@ registry.registerPath({
     body: jsonBody(updateRoutineSchema),
   },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/routines/{id}/access-members",
+  tags: ["routines"],
+  summary: "List routine access members",
+  request: { params: z.object({ id: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/routines/{id}/access-members",
+  tags: ["routines"],
+  summary: "Add a routine access member",
+  request: {
+    params: z.object({ id: z.string() }),
+    body: jsonBody(addRoutineAccessMemberSchema),
+  },
+  responses: {
+    201: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    422: r.unprocessable,
+  },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/api/routines/{id}/access-members/{memberId}",
+  tags: ["routines"],
+  summary: "Remove a routine access member",
+  request: { params: z.object({ id: z.string(), memberId: z.string() }) },
+  responses: {
+    200: r.ok(),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    422: r.unprocessable,
+  },
 });
 
 registry.registerPath({
@@ -8195,6 +8254,29 @@ registry.registerPath({
   summary: "End a task drain and restore run admission",
   request: { query: z.object({ ownerId: z.string().uuid().optional() }) },
   responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 409: r.conflict },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/instance/managed-config",
+  tags: ["instance"],
+  summary: "Live-reload Cloud managed feature flags and experimental visibility without restarting",
+  description:
+    "Requires a body-bound managed-config:apply Cloud control assertion. Applies feature and visibleExperimentalSettings updates in memory without persisting to the database, or returns 409 Conflict when boot-time sections changed.",
+  request: {
+    body: jsonBody(
+      z.object({
+        serialized: z.string().min(1).describe("Serialized PAPERCLIP_MANAGED_CONFIG JSON document"),
+      }).strict(),
+    ),
+  },
+  responses: {
+    200: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    409: r.conflict,
+  },
 });
 
 registry.registerPath({

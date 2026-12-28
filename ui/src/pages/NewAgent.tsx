@@ -162,7 +162,6 @@ export function NewAgent() {
       initialName={initialName}
       initialAdapter={initialAdapter}
       initialStep={initialStep}
-      onHireFoundry={azureFoundryEnabled ? () => setHireFoundry(true) : undefined}
       onClose={() => navigate("/agents/all")}
       onComplete={(agent) => navigate(`${agentUrl(agent)}/runtime`, { replace: true })}
     />

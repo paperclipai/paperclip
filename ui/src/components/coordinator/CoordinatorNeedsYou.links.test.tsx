@@ -103,6 +103,30 @@ describe("Decisions page real anchor links", () => {
     });
   }
 
+  it("names a chat card's chat and opens it at the card (PAP-15194)", async () => {
+    await renderInRouter(
+      <NeedsYouTaskLink
+        task={{
+          kind: "issue",
+          id: "chat-1",
+          companyId: "company-1",
+          identifier: "PAP-14000",
+          title: "Chat with Nibbler",
+          status: "in_review",
+          href: "/PAP/chats/agent-1#interaction-int-1",
+          metadata: { conversationAgentId: "agent-1", conversationAgentName: "Nibbler" },
+        }}
+      />,
+    );
+
+    const link = container.querySelector<HTMLAnchorElement>("a[data-attention-task-link]");
+    expect(link?.getAttribute("href")).toBe("/PAP/chats/agent-1#interaction-int-1");
+    expect(link?.getAttribute("data-attention-chat-link")).toBe("agent-1");
+    expect(link?.textContent).toBe("Chat with Nibbler");
+    expect(link?.textContent).not.toContain("Open task");
+    expect(link?.textContent).not.toContain("PAP-14000");
+  });
+
   it("renders NeedsYouTaskLink as a real anchor with href so right-click and Cmd-click open in a new tab", async () => {
     const onOpen = vi.fn();
     await renderInRouter(

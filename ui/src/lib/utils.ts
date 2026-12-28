@@ -280,6 +280,16 @@ export function agentUrl(agent: { id: string; urlKey?: string | null; name?: str
   return `/agents/${agentRouteRef(agent)}`;
 }
 
+/** Build an agent chat URL using the short URL key for active agents or ID for terminated agents. */
+export function agentChatUrl(agent: {
+  id: string;
+  urlKey?: string | null;
+  name?: string | null;
+  status?: string | null;
+}): string {
+  return `/chats/${encodeURIComponent(agent.status === "terminated" ? agent.id : agentRouteRef(agent))}`;
+}
+
 /** Build a project route reference, falling back to UUID when the derived key is ambiguous. */
 export function projectRouteRef(project: { id: string; urlKey?: string | null; name?: string | null }): string {
   const key = project.urlKey ?? deriveProjectUrlKey(project.name, project.id);
