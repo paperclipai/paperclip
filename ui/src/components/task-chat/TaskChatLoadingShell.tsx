@@ -40,10 +40,9 @@ export function TaskChatLoadingShell({ mobile, streamlined, coordinator }: {
       <Skeleton className="h-16 w-3/4 shrink-0" />
     </div>
     <TaskChatComposerDock mobile={mobile} streamlined={streamlined} placeholder>
-      {/* Matches the empty composer: one compact row in the streamlined layout. */}
       <div aria-hidden="true" className={taskChatComposerSurfaceClasses(mobile, streamlined, streamlined)}>
         {streamlined ? (
-          <div className={cn("flex items-center gap-2", mobile ? "h-11" : "h-8")}>
+          <div className="flex h-8 items-center gap-2 pointer-coarse:h-11">
             <Skeleton className="h-8 w-8 rounded-md" />
             <Skeleton className="h-4 w-1/2" />
             <Skeleton className="ml-auto h-8 w-8 rounded-md" />
