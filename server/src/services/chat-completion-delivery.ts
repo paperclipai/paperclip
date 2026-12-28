@@ -177,22 +177,38 @@ async function supersede(tx: Connection, deliveryIds: string[]) {
   if (deliveryIds.length) await tx.update(deliveries).set({ status: "superseded" }).where(inArray(deliveries.id, deliveryIds));
 }
 
-async function taskResult(tx: Connection, task: Issue, outcome: ChatTaskOutcome = "done") {
+async function taskResults(tx: Connection, companyId: string, entries: readonly { task: Issue; outcome: ChatTaskOutcome }[]) {
+  if (!entries.length) return [];
+  const taskIds = entries.map(entry => entry.task.id);
   // Never copy worker-authored titles, comments or document bodies into the
   // source agent's instructions. These links and lifecycle facts are generated
   // by the server; the saved work remains on its normal access-controlled task.
-  const documents = await tx.select({ id: issueDocuments.documentId }).from(issueDocuments)
-    .where(and(eq(issueDocuments.companyId, task.companyId), eq(issueDocuments.issueId, task.id))).limit(1);
-  const [company] = await tx.select({ prefix: companies.issuePrefix }).from(companies).where(eq(companies.id, task.companyId));
-  const url = `/${company!.prefix}/issues/${task.identifier ?? task.id}`;
+  const documented = new Set((await tx.selectDistinct({ taskId: issueDocuments.issueId }).from(issueDocuments)
+    .where(and(eq(issueDocuments.companyId, companyId), inArray(issueDocuments.issueId, taskIds)))).map(row => row.taskId));
+  const [company] = await tx.select({ prefix: companies.issuePrefix }).from(companies).where(eq(companies.id, companyId));
   // A bounded receipt projection gives the coordinator actual verdicts to link,
   // rather than asking it to infer whether the worker's prose needs another review.
   // These are historical decisions on their named versions, not publication authority.
-  const reviews = await tx.select().from(issueThreadInteractions).where(and(
-    eq(issueThreadInteractions.companyId, task.companyId), eq(issueThreadInteractions.issueId, task.id),
+  const ranked = tx.select({ id: issueThreadInteractions.id,
+    position: sql<number>`row_number() over (partition by ${issueThreadInteractions.issueId} order by ${issueThreadInteractions.resolvedAt} desc, ${issueThreadInteractions.id} desc)`.as("position"),
+  }).from(issueThreadInteractions).where(and(
+    eq(issueThreadInteractions.companyId, companyId), inArray(issueThreadInteractions.issueId, taskIds),
     inArray(issueThreadInteractions.kind, ["request_confirmation", "request_item_verdicts"]),
     inArray(issueThreadInteractions.status, ["accepted", "answered"]),
-  )).orderBy(desc(issueThreadInteractions.resolvedAt), desc(issueThreadInteractions.id)).limit(20);
+  )).as("ranked_reviews");
+  const reviews = (await tx.select({ review: issueThreadInteractions }).from(issueThreadInteractions)
+    .innerJoin(ranked, eq(ranked.id, issueThreadInteractions.id)).where(lte(ranked.position, 20))
+    .orderBy(desc(issueThreadInteractions.resolvedAt), desc(issueThreadInteractions.id))).map(row => row.review);
+  return entries.map(({ task, outcome }) => taskResult(task, outcome, {
+    url: `/${company!.prefix}/issues/${task.identifier ?? task.id}`, hasSavedDocuments: documented.has(task.id),
+    reviews: reviews.filter(review => review.issueId === task.id),
+  }));
+}
+
+function taskResult(task: Issue, outcome: ChatTaskOutcome, facts: {
+  url: string; hasSavedDocuments: boolean; reviews: (typeof issueThreadInteractions.$inferSelect)[];
+}) {
+  const { url, hasSavedDocuments, reviews } = facts;
   const recordedOutputDecisions = reviews.flatMap(review => {
     const payload = review.payload as Record<string, any>, result = (review.result ?? {}) as Record<string, any>;
     const candidates = review.kind === "request_confirmation" ? [{ target: payload.target, outcome: "approve", human: Boolean(review.resolvedByUserId) && !review.resolvedByAgentId }]
@@ -211,7 +227,7 @@ async function taskResult(tx: Connection, task: Issue, outcome: ChatTaskOutcome 
   }).slice(0, 30);
   return { id: task.id, identifier: task.identifier, status: task.status, outcome,
     completedAt: task.completedAt, url,
-    hasSavedDocuments: documents.length > 0, recordedOutputDecisions };
+    hasSavedDocuments, recordedOutputDecisions };
 }
 
 /** A completed onboarding parent still owes the result of its own child handoff.
@@ -320,7 +336,7 @@ export async function prepareChatCompletionTurn(db: Db, run: Run): Promise<Run> 
     if (source.originKind === "onboarding_first_task" && run.contextSnapshot?.wakeReason === "issue_children_completed") {
       const children = await tx.select().from(issues).where(and(eq(issues.companyId, run.companyId), eq(issues.parentId, source.id), eq(issues.status, "done"))).orderBy(issues.createdAt).limit(20);
       const contextSnapshot = { ...run.contextSnapshot, onboardingCompletion: true,
-        chatCompletionUpdates: await Promise.all(children.map(child => taskResult(tx, child))) };
+        chatCompletionUpdates: await taskResults(tx, run.companyId, children.map(task => ({ task, outcome: "done" as const }))) };
       await tx.update(heartbeatRuns).set({ contextSnapshot }).where(eq(heartbeatRuns.id, run.id));
       return { ...run, contextSnapshot };
     }
@@ -334,21 +350,18 @@ export async function prepareChatCompletionTurn(db: Db, run: Run): Promise<Run> 
         inArray(deliveries.status, [...pending]),
         sql`(${deliveries.targetRunId} is null or ${deliveries.targetRunId} = ${run.id})`))
       .orderBy(asc(deliveries.createdAt)).limit(20);
-    const updates: Awaited<ReturnType<typeof taskResult>>[] = [];
-    const accepted: string[] = [];
+    const news: Audience[] = [];
     const reported: string[] = [];
     const audiences = await loadAudiences(tx, rows.map(row => row.delivery.id));
     const states = await dueStates(tx, source, audiences);
     await supersede(tx, rows.map(row => row.delivery.id).filter(id => (states.get(id) ?? "no") === "no"));
     for (const row of audiences.filter(audience => states.get(audience.delivery.id) === "yes")) {
-      const { delivery } = row;
-      if (await deliverByEarlierReply(tx, row, run.id)) {
-        reported.push(delivery.id);
-        continue;
-      }
-      accepted.push(delivery.id); updates.push(await taskResult(tx, row.task, row.delivery.outcome));
-      await tx.update(deliveries).set({ status: "queued", targetRunId: run.id }).where(eq(deliveries.id, delivery.id));
+      if (await deliverByEarlierReply(tx, row, run.id)) reported.push(row.delivery.id);
+      else news.push(row);
     }
+    const accepted = news.map(row => row.delivery.id);
+    const updates = await taskResults(tx, run.companyId, news.map(row => ({ task: row.task, outcome: row.delivery.outcome })));
+    if (accepted.length) await tx.update(deliveries).set({ status: "queued", targetRunId: run.id }).where(inArray(deliveries.id, accepted));
     if (accepted.length === 0 && reported.length > 0) {
       const contextSnapshot = { ...run.contextSnapshot, chatCompletionDeliveryIds: [], chatCompletionAlreadyReported: reported };
       await tx.update(heartbeatRuns).set({ contextSnapshot }).where(eq(heartbeatRuns.id, run.id));
