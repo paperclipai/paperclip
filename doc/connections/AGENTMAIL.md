@@ -205,6 +205,10 @@ A new send request:
 }
 ```
 
+`text` is required. It is the plain-text body. You can also send an optional
+`html` body. Paperclip sends `html` to AgentMail together with `text`, so mail
+clients that show HTML show real links. A send or a reply can use `html`.
+
 A reply request uses `conversationId` and `replyToMessageId` from the bound task:
 
 ```json

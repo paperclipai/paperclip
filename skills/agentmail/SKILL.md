@@ -28,8 +28,9 @@ mail only through `paperclipai email reply --file <request.json>` or
 an email child task. Reply uses the bound `conversationId` and exact
 `replyToMessageId`, with `replyAll: false` unless replying to all is intended.
 New sends require `endpointId`, `parentIssueId`, `to`, `subject`, and `text`;
-optional `cc`, `bcc`, and `attachmentIds` are explicit. Attachments must already
-belong to the source task. Both operations require a new UUID `idempotencyKey`.
+optional `cc`, `bcc`, `html`, and `attachmentIds` are explicit. `html` is an
+optional formatted body. `text` stays required as the plain-text version.
+Attachments must already belong to the source task. Both operations require a new UUID `idempotencyKey`.
 Preserve that key and the identical payload across retries. The CLI supplies
 `X-Paperclip-Run-Id` from the run environment. Provider keys are held by Paperclip.
 
