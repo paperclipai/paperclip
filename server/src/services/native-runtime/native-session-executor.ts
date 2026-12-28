@@ -15072,8 +15072,6 @@ async function executePaperclipNativeSessionAttempt(
       try {
         const result = await (scope && activeControllerTrace
           ? activeControllerTrace.run(scope, () => withControllerOperation(phase, work))
-          // Warm restore can fail before the native trace exists. Its live
-          // span must survive that exit. Only replay its local row below.
           : rawTimeController(phase, work));
         outcome = "ok";
         if (phase === "assigned_mcp" && result && typeof result === "object" && "cacheMeta" in result) {

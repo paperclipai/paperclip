@@ -3,8 +3,6 @@ import { once } from "node:events";
 import { expect, it, vi } from "vitest";
 import { checkExactPeerVersions } from "../peer-version-check.js";
 
-// Opt in with node scripts/sleep-qualification/setup-otel.mjs. Run this file
-// alone, then use the same command with --cleanup to restore missing-peer tests.
 const peers = checkExactPeerVersions([
   "@opentelemetry/sdk-node", "@opentelemetry/auto-instrumentations-node",
   "@opentelemetry/exporter-trace-otlp-http", "@opentelemetry/resources",

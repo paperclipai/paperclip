@@ -3,8 +3,6 @@ import { ROOT_CONTEXT, SpanStatusCode, trace, TraceFlags, type SpanContext } fro
 
 export const RUN_TRACE_VERSION = 4;
 
-// The SDK asks for both IDs synchronously in startSpan. Consume each override
-// once, before processors can start nested spans. Never retain per-run state.
 let nextRoot: Partial<Pick<SpanContext, "traceId" | "spanId">> | undefined;
 
 export function runIdGenerator(random: { generateTraceId(): string; generateSpanId(): string }) {
@@ -24,8 +22,6 @@ export function runIdGenerator(random: { generateTraceId(): string; generateSpan
 
 let sampleRoot = (_traceId: string) => true;
 
-// Only ParentBased needs the deferred root's decision in advance. Other
-// samplers evaluate the stable trace ID directly on every span.
 export function configureRunSampling(RatioSampler: new (ratio: number) => {
   shouldSample(context: typeof ROOT_CONTEXT, traceId: string): { decision: number };
 }) {
@@ -50,7 +46,6 @@ export function runParent(runId: string) {
   });
 }
 
-// Called only from the post-commit terminal transition notification.
 export function finishRunTrace(run: { id: string; status: string; createdAt?: Date; finishedAt: Date | null }) {
   if (!process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim()) return;
   try {
@@ -76,5 +71,5 @@ export function finishRunTrace(run: { id: string; status: string; createdAt?: Da
       try { span.setStatus({ code: SpanStatusCode.ERROR }); } catch {}
     }
     span.end(run.finishedAt!);
-  } catch { /* Diagnostics cannot affect a committed transition. */ }
+  } catch {}
 }

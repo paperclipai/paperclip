@@ -20,7 +20,6 @@ import {
 import { noteRunStartupStep } from "../run-startup-stage.js";
 
 export const NATIVE_RUN_SPAN_EVENT_TYPE = "run.performance.span";
-// Persisted run-log rows keep their original schema independently of OTLP.
 export const NATIVE_RUN_TRACE_SCHEMA_VERSION = 3;
 
 export type NativeRunSpanOutcome = "ok" | "failed";
@@ -325,7 +324,6 @@ export function createNativeRunTrace(input: {
   /** Start times of the provider's saved-session loads (restart recovery split). */
   const providerLoadStartsMs: number[] = [];
   const runIdHash = hashedId(input.runId);
-  // Capture ownership now. Finish may run long after the attempt returns.
   let rootContext = ROOT_CONTEXT;
   let trigger: SpanContext | undefined;
   try {
@@ -336,7 +334,7 @@ export function createNativeRunTrace(input: {
         trigger = ambient;
       }
     }
-  } catch { /* Never inherit unrelated ambient work. */ }
+  } catch {}
 
   const scopeStorage = new AsyncLocalStorage<
     NativeRunSpanScopeState | undefined
@@ -814,7 +812,7 @@ export function createNativeRunTrace(input: {
       }, rootContext);
       if (outcome === "failed") { try { marker.setStatus({ code: 2 }); } catch {} }
       marker.end(traceStartedAtMs);
-    } catch { /* Preserve the local history even without an exporter. */ }
+    } catch {}
     // Preserve the historical run-log record without emitting a duplicate
     // full-width child span into the OpenTelemetry waterfall.
     await emitCompletedSpanEvent({

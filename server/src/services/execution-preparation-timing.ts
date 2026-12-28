@@ -437,7 +437,6 @@ export function measureToolDiscovery<T>(schedule: (work: () => Promise<T>) => Pr
   });
 }
 
-// A native scope already owns this operation's span and startup status.
 export function withControllerOperation<T>(phase: PreparationPhase, work: () => T | Promise<T>): Promise<T> {
   return withDatabaseOperation(`native.controller.${phase}`, async () => work());
 }
