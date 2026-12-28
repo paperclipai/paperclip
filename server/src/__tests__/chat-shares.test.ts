@@ -440,6 +440,8 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
     expect(repeat.status).toBe(200);
     expect(repeat.body.id).toBe(first.body.id);
     await ctx.as(ctx.recipient).post(`${chats}/${ctx.sender}/messages`).send({ body: "Yes" });
+    // A retry of the first send, after the reply arrived, does not read that reply.
+    expect((await ctx.as(ctx.sender).post(`${chats}/${ctx.recipient}/messages`).send({ body: "Lunch?", clientRequestId: "r1" })).body.id).toBe(first.body.id);
 
     const thread = await ctx.as(ctx.sender).get(`${chats}/${ctx.recipient}`);
     expect(thread.body.messages.map((message: { body: string }) => message.body)).toEqual(["Lunch?", "Yes"]);
