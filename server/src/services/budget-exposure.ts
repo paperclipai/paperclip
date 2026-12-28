@@ -182,8 +182,23 @@ function scopeCovers(
   return a.scopeType === b.scopeType && a.scopeId === b.scopeId;
 }
 
+function ledgerScopeCovers(
+  a: Pick<SpendPolicy, "companyId" | "scopeType" | "scopeId">,
+  b: Pick<SpendPolicy, "companyId" | "scopeType" | "scopeId">,
+): boolean {
+  if (a.companyId !== b.companyId) return false;
+  // Team ledger aggregates execute in isolated per-team subqueries (`team_ledger_k`)
+  // rather than `ledger_base`, so a company-scope policy never covers a team
+  // policy's scan bounds; only another window on the same team can subsume it.
+  if (a.scopeType === "team" || b.scopeType === "team") {
+    return a.scopeType === "team" && b.scopeType === "team" && a.scopeId === b.scopeId;
+  }
+  if (a.scopeType === "company") return true;
+  return a.scopeType === b.scopeType && a.scopeId === b.scopeId;
+}
+
 function ledgerCovers(a: BudgetLedgerSpendRequest, b: BudgetLedgerSpendRequest): boolean {
-  if (!scopeCovers(a.policy, b.policy)) return false;
+  if (!ledgerScopeCovers(a.policy, b.policy)) return false;
   if (a.policy.windowKind === "lifetime") return true;
   if (b.policy.windowKind === "lifetime") return false;
   return (

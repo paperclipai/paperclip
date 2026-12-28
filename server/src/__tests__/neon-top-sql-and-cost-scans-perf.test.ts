@@ -568,6 +568,8 @@ describe("Neon top-SQL & cost_events scan regressions", () => {
     const recent = new Date("2026-12-15T11:00:00.000Z");
     const fiveDaysAgo = new Date("2026-12-10T12:00:00.000Z");
     const monthStart = new Date("2026-12-01T00:00:00.000Z");
+    const earlyMonthNow = new Date("2026-12-03T12:00:00.000Z");
+    const priorMonthInRolling7d = new Date("2026-11-29T12:00:00.000Z");
 
     const [teamCo] = await db
       .insert(companies)
@@ -656,6 +658,7 @@ describe("Neon top-SQL & cost_events scan regressions", () => {
       { companyId: teamCompanyId, agentId: memberAgent!.id, projectId: null, provider: "openai", model: "gpt-5", costCents: 10, occurredAt: recent },
       { companyId: teamCompanyId, agentId: ownedAgent!.id, projectId: null, provider: "openai", model: "gpt-5", costCents: 20, occurredAt: recent },
       { companyId: teamCompanyId, agentId: ownedAgent!.id, projectId: null, provider: "openai", model: "gpt-5", costCents: 15, occurredAt: fiveDaysAgo },
+      { companyId: teamCompanyId, agentId: ownedAgent!.id, projectId: null, provider: "openai", model: "gpt-5", costCents: 25, occurredAt: priorMonthInRolling7d },
       { companyId: teamCompanyId, agentId: dualAgent!.id, projectId: null, provider: "openai", model: "gpt-5", costCents: 5, occurredAt: recent },
       { companyId: teamCompanyId, agentId: noiseAgent!.id, projectId: ownedProject!.id, provider: "openai", model: "gpt-5", costCents: 30, occurredAt: recent },
       {
@@ -897,6 +900,40 @@ describe("Neon top-SQL & cost_events scan regressions", () => {
     expect(txBeta.result[4]).toMatchObject({
       total: 2,
       attemptBreakdown: { manual: 1, scheduled: 0, delegated: 0, webhook: 1, retried: 0, preLeaseFailed: 0 },
+    });
+
+    // 3. Early-month cross-scope regression: batching a company `rolling_7d` policy alongside
+    // team `rolling_7d` and `calendar_month_utc` policies must NOT drop prior-month charges
+    // from the team's `rolling_7d` envelope.
+    const companyRolling7d: SpendPolicy = {
+      companyId: teamCompanyId,
+      scopeType: "company",
+      scopeId: teamCompanyId,
+      windowKind: "rolling_7d",
+      metric: "billed_cents",
+    };
+    const teamAlphaRolling7d: SpendPolicy = {
+      companyId: teamCompanyId,
+      scopeType: "team",
+      scopeId: teamA!.id,
+      windowKind: "rolling_7d",
+      metric: "billed_cents",
+    };
+    const earlyMonthResults = await db.transaction((tx) =>
+      computeObservedSpends(
+        tx as unknown as Db,
+        [companyRolling7d, teamAlphaRolling7d, teamAlphaBillable],
+        earlyMonthNow,
+      ),
+    );
+    expect(earlyMonthResults[1]).toMatchObject({
+      ledgerCents: "25.0000000",
+      totalExact: "25.0000000",
+    });
+    expect(earlyMonthResults[2]).toMatchObject({
+      ledgerCents: "127.0000000",
+      totalExact: "127.0000000",
+      unpricedEventCount: 1,
     });
   });
 });
