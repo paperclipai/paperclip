@@ -38,7 +38,7 @@ describe("CLI exit code on failure", () => {
   );
 });
 
-describe("bootstrap-ceo exit code", () => {
+describe("CLI exit code with a config file", () => {
   function writeConfig(home: string, options: { deploymentMode: "local_trusted" | "authenticated"; connectionString?: string }) {
     const configPath = path.join(home, "config.json");
     const runtimeRoot = path.join(home, "runtime");
@@ -62,22 +62,43 @@ describe("bootstrap-ceo exit code", () => {
     return configPath;
   }
 
-  function runBootstrap(configPath: string, home: string) {
+  function runCli(args: string[], configPath: string, home: string, env: Record<string, string> = {}) {
     return spawnSync(
       process.execPath,
-      ["--import", loader, cliEntry, "auth", "bootstrap-ceo", "--config", configPath],
+      ["--import", loader, cliEntry, ...args, "--config", configPath],
       {
         encoding: "utf8",
-        env: { ...process.env, HOME: home, USERPROFILE: home, PAPERCLIP_UPDATE_CHECK: "0", DATABASE_URL: "" },
+        env: { ...process.env, HOME: home, USERPROFILE: home, PAPERCLIP_UPDATE_CHECK: "0", DATABASE_URL: "", ...env },
         timeout: 120_000,
       },
     );
   }
 
-  it("exits 0 when deployment mode is local_trusted", () => {
+  it("doctor exits 0 with warnings and no failures", () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-exit-code-"));
     try {
-      const result = runBootstrap(writeConfig(home, { deploymentMode: "local_trusted" }), home);
+      // The config has no secrets key file yet, which doctor reports as a warning.
+      const result = runCli(["doctor"], writeConfig(home, { deploymentMode: "local_trusted" }), home, {
+        PAPERCLIP_HOME: path.join(home, ".paperclip"),
+        PAPERCLIP_AGENT_JWT_SECRET: "test-secret",
+        PAPERCLIP_SECRETS_MASTER_KEY: "",
+        PAPERCLIP_SECRETS_MASTER_KEY_FILE: "",
+        PAPERCLIP_IN_WORKTREE: "",
+        PAPERCLIP_SERVICE_MANAGED: "1",
+      });
+      expect(result.error).toBeUndefined();
+      expect(result.stdout).toContain("warnings");
+      expect(result.stdout).not.toContain("failed");
+      expect(result.status, result.stderr).toBe(0);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  }, 150_000);
+
+  it("bootstrap-ceo exits 0 when deployment mode is local_trusted", () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-exit-code-"));
+    try {
+      const result = runCli(["auth", "bootstrap-ceo"], writeConfig(home, { deploymentMode: "local_trusted" }), home);
       expect(result.error).toBeUndefined();
       expect(result.stdout).toContain("local_trusted");
       expect(result.status, result.stderr).toBe(0);
@@ -86,14 +107,14 @@ describe("bootstrap-ceo exit code", () => {
     }
   });
 
-  it("exits 1 when the database cannot be reached in authenticated mode", () => {
+  it("bootstrap-ceo exits 1 when the database cannot be reached in authenticated mode", () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "paperclip-exit-code-"));
     try {
       const configPath = writeConfig(home, {
         deploymentMode: "authenticated",
         connectionString: "postgres://paperclip:paperclip@127.0.0.1:1/paperclip",
       });
-      const result = runBootstrap(configPath, home);
+      const result = runCli(["auth", "bootstrap-ceo"], configPath, home);
       expect(result.error).toBeUndefined();
       expect(result.stdout).toContain("Could not create bootstrap invite");
       expect(result.status, result.stderr).toBe(1);
