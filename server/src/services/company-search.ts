@@ -630,6 +630,7 @@ export function companySearchService(db: Db) {
                 contextProbe,
                 literalCandidateIds: extra?.literalCandidateIds,
                 useFuzzyTrgmPrefilter: extra?.useFuzzyTrgmPrefilter,
+                preserveFuzzyContextFlags: true,
               })}
               ${sql.join(branches, sql` UNION ALL `)}
             `) as unknown as Promise<Array<SearchAggregateRow & Omit<IssueSearchRow, "commentSnippet" | "commentId" | "documentSnippet" | "documentTitle" | "documentKey">>>,

@@ -1275,4 +1275,34 @@ describeEmbeddedPostgres("companySearchService", () => {
     );
     expect(separateArtifactCountQueries).toHaveLength(0);
   });
+
+  it("preserves comment and document matches on multi-token fuzzy fallback when rare-token pruning returns empty", async () => {
+    const companyId = await createCompany("Fuzzy Context Co");
+    const issueId = await createIssue(companyId, {
+      identifier: "FUZ-1",
+      title: "Onboarding wizard",
+      description: "Initial setup flow",
+    });
+    await db.insert(issueComments).values({
+      companyId,
+      issueId,
+      body: "Follow-up notes for the wizard step",
+    });
+
+    const allScope = await svc.search(
+      companyId,
+      companySearchQuerySchema.parse({ q: "onbordng wizard", scope: "all", limit: 10 }),
+    );
+    expect(allScope.countsByType.issue).toBe(1);
+    expect(allScope.countsByType.comment).toBe(1);
+    expect(allScope.results.map((row) => row.id)).toContain(issueId);
+    expect(allScope.results.find((row) => row.id === issueId)?.matchedFields).toContain("comment");
+
+    const commentsScope = await svc.search(
+      companyId,
+      companySearchQuerySchema.parse({ q: "onbordng wizard", scope: "comments", limit: 10 }),
+    );
+    expect(commentsScope.countsByType.comment).toBe(1);
+    expect(commentsScope.results.map((row) => row.id)).toEqual([issueId]);
+  });
 });

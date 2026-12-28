@@ -21,7 +21,8 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
-import { captureClientQueries, captureTransactionQueries } from "./helpers/query-plan.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
+import { captureClientQueries, captureTransactionQueries, flattenRawPlan } from "./helpers/query-plan.js";
 import { companySearchService } from "../services/company-search.js";
 import { issueService } from "../services/issues.js";
 
@@ -53,6 +54,7 @@ function makeToastPayload(seed: number, wordCount: number, suffix: string): stri
 describeEmbeddedPostgres("search performance baseline & regression", () => {
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
   let db!: ReturnType<typeof createDb>;
+  let connectionString = "";
   const companyId = randomUUID();
   const agentId = randomUUID();
   const projectId = randomUUID();
@@ -60,10 +62,12 @@ describeEmbeddedPostgres("search performance baseline & regression", () => {
 
   beforeAll(async () => {
     if (externalDatabaseUrl) {
+      connectionString = externalDatabaseUrl;
       db = createDb(externalDatabaseUrl, { maxConnections: 6 });
       await db.execute(sql`TRUNCATE TABLE companies CASCADE`);
     } else {
       tempDb = await startEmbeddedPostgresTestDatabase("paperclip-search-bench-");
+      connectionString = tempDb.connectionString;
       db = createDb(tempDb.connectionString, { maxConnections: 6 });
     }
     await db.execute(sql.raw("CREATE EXTENSION IF NOT EXISTS pg_trgm"));
@@ -262,15 +266,51 @@ describeEmbeddedPostgres("search performance baseline & regression", () => {
     expect(multiCap.result.result.countsByType.issue).toBe(3);
     expect(multiCap.result.result.countsByType.comment).toBe(4);
 
-    // 3. Fuzzy /search and /issues set pg_trgm.word_similarity_threshold and use `<% issues.title`.
+    // 3. Fuzzy /search and /issues set pg_trgm.word_similarity_threshold and use `<% issues.title` backed by GIN index.
     const fuzzyCap = await captureClientQueries(db, () =>
       captureTransactionQueries(db, (txDb) =>
         companySearchService(txDb).search(companyId, companySearchQuerySchema.parse({ q: "workflwo", scope: "issues", limit: 20 })),
       ),
     );
     expect(fuzzyCap.result.queries.some((q) => /SET\s+LOCAL\s+pg_trgm\.word_similarity_threshold/i.test(q.query))).toBe(true);
-    expect(fuzzyCap.result.queries.some((q) => q.query.includes("<% issues.title"))).toBe(true);
+    const fuzzyMainQuery = fuzzyCap.result.queries.find((q) => q.query.includes("<% issues.title"));
+    expect(fuzzyMainQuery).toBeDefined();
     expect(fuzzyCap.result.result.results).toHaveLength(20);
+
+    // EXPLAIN (ANALYZE, BUFFERS) proof that GIN trigram index is used on fuzzy `<%` and rare-token probe.
+    async function explainUsedIndexes(
+      queryText: string,
+      params: unknown[],
+      settings: string[],
+    ): Promise<Set<string>> {
+      const used = new Set<string>();
+      await db.$client.begin(async (tx) => {
+        for (const stmt of settings) await tx.unsafe(stmt);
+        const rows = await tx.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${queryText}`, params as never[]);
+        const plan = (rows[0] as unknown as { "QUERY PLAN": Array<Record<string, unknown>> })["QUERY PLAN"][0]!;
+        for (const node of flattenRawPlan(plan.Plan as Record<string, unknown>)) {
+          if (typeof node["Index Name"] === "string") used.add(node["Index Name"]);
+        }
+      });
+      return used;
+    }
+
+    const fuzzyIndexes = await explainUsedIndexes(
+      fuzzyMainQuery!.query,
+      fuzzyMainQuery!.params,
+      ["SET LOCAL random_page_cost = 2.0", "SET LOCAL pg_trgm.word_similarity_threshold = 0.15"],
+    );
+    expect(fuzzyIndexes.has("issues_title_search_idx")).toBe(true);
+
+    const rareProbeQuery = multiTxQueries.find((q) => q.query.includes("'dt'::text AS src"));
+    expect(rareProbeQuery).toBeDefined();
+    const rareProbeIndexes = await explainUsedIndexes(
+      rareProbeQuery!.query,
+      rareProbeQuery!.params,
+      ["SET LOCAL random_page_cost = 2.0"],
+    );
+    expect(rareProbeIndexes.has("issues_title_search_idx")).toBe(true);
+    expect(rareProbeIndexes.has("issue_comments_body_search_idx")).toBe(true);
 
     // 4. Selective /issues search runs inside random_page_cost=2.0 tx and prunes candidates via rare-token probe.
     const selectiveIssuesCap = await captureClientQueries(db, () =>
@@ -281,5 +321,26 @@ describeEmbeddedPostgres("search performance baseline & regression", () => {
     expect(selectiveIssuesCap.result.queries.some((q) => /SET\s+LOCAL\s+random_page_cost/i.test(q.query))).toBe(true);
     expect(selectiveIssuesCap.result.queries.some((q) => q.query.includes("comment_masks AS MATERIALIZED") && q.query.includes("issues.id = ANY("))).toBe(true);
     expect(selectiveIssuesCap.result.result).toHaveLength(4);
+
+    // 5. Statement metering proves overlapped enrichment wave on /search scope=issues and minimal queries on scope=agents.
+    const meteredDb = createDb(connectionString, { maxConnections: 6 });
+    const meter = meterDatabaseStatements(meteredDb, connectionString);
+    try {
+      await companySearchService(meteredDb).search(companyId, companySearchQuerySchema.parse({ q: "agent", scope: "agents", limit: 20 }));
+      const beforeAgents = meter.read();
+      await companySearchService(meteredDb).search(companyId, companySearchQuerySchema.parse({ q: "agent", scope: "agents", limit: 20 }));
+      const afterAgents = meter.read();
+      expect(afterAgents.statements - beforeAgents.statements).toBeLessThanOrEqual(3);
+      expect(afterAgents.waits - beforeAgents.waits).toBeLessThanOrEqual(2);
+
+      const beforeIssues = meter.read();
+      await companySearchService(meteredDb).search(companyId, companySearchQuerySchema.parse({ q: "quantumflux", scope: "issues", limit: 20 }));
+      const afterIssues = meter.read();
+      // One tx (company + search) + one overlapped enrichment wave (snippets + externalConversationState + blockerAttention).
+      expect(afterIssues.waits - beforeIssues.waits).toBeLessThanOrEqual(6);
+    } finally {
+      meter.uninstall();
+      await meteredDb.$client.end({ timeout: 1 });
+    }
   }, 180_000);
 });

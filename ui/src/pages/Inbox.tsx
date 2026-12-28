@@ -1257,7 +1257,10 @@ function StreamlinedInbox({
     enabled: !!selectedCompanyId && debouncedRemoteSearchQuery.length > 0 && sourceSearchIds.length > 0,
     staleTime: 30_000,
     refetchOnWindowFocus: false,
-    placeholderData: (previousData) => (debouncedRemoteSearchQuery.length > 0 ? previousData : undefined),
+    placeholderData: (previousData, previousQuery) =>
+      previousQuery?.queryKey[1] === selectedCompanyId && debouncedRemoteSearchQuery.length > 0
+        ? previousData
+        : undefined,
   });
   const { data: sourceSearchMatches = [], isLoading: isSourceSearchLoading, error: sourceSearchError } = sourceSearchQuery;
   const sourceSearchView = useQueryView(sourceSearchQuery);
@@ -1286,7 +1289,10 @@ function StreamlinedInbox({
     enabled: shouldUseIssueSearchSupplement,
     staleTime: 30_000,
     refetchOnWindowFocus: false,
-    placeholderData: (previousData) => (debouncedRemoteSearchQuery.length > 0 ? previousData : undefined),
+    placeholderData: (previousData, previousQuery) =>
+      previousQuery?.queryKey[1] === selectedCompanyId && debouncedRemoteSearchQuery.length > 0
+        ? previousData
+        : undefined,
   });
   const liveIssueIds = useMemo(
     () => collectLiveIssueIds(liveRuns, [
