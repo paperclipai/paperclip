@@ -14,7 +14,6 @@ import { JourneyError, type JourneyContext, type JourneyEvidence, type TargetSes
 type Row = Record<string, any>;
 const id = "agent-settings-persistence";
 
-// Match the journey browser action timeout while the board loads the bundle and file.
 const settingsReady = { timeout: 30_000 };
 
 export async function openAgentSettingsInstructions(page: Page, url: string, entry: string, expectedContent: string, reload = false) {

@@ -133,7 +133,7 @@ async function fixture(nativeFailure = false, unscopedActivity = false, delayedR
   const session = { async own(resource: any) { owns.push(resource); } } as TargetSession;
   const evidence: JourneyEvidence = { outcome: "passed", startingState: "recipe", phases: [], checks: [], resourceDisposition: "retained", privacy: "private" };
   const directory = await mkdtemp(path.join(os.tmpdir(), "qa-settings-flow-")); directories.push(directory);
-  return { context, session, evidence, directory, api, saves, savedPaths, selectedPaths, availablePaths, owns, apiWrites, activityReads, unrelatedActivity, original: f.original,
+  return { context, session, evidence, directory, api, save, saves, savedPaths, selectedPaths, availablePaths, owns, apiWrites, activityReads, unrelatedActivity, original: f.original,
     currentContent: () => content, options: { directory, deadlineAt: Date.now() + 30000 } };
 }
 
@@ -188,6 +188,19 @@ describe("agent settings production-surface orchestration", () => {
     await expect(runAgentSettings(f.context, f.session, "campaign-1", f.evidence, f.options)).rejects.toThrow("agent_settings_read_coverage_unavailable");
     expect(f.saves).toEqual([]); expect(f.owns).toEqual([]);
   });
+  it("retains the failed restore step and propagates the original save error", async () => {
+    const f = await fixture();
+    const failure = new Error("private restore failure");
+    const click = f.save.click;
+    vi.spyOn(f.save, "click").mockImplementationOnce(click).mockRejectedValueOnce(failure);
+
+    await expect(runAgentSettings(f.context, f.session, "campaign-1", f.evidence, f.options)).rejects.toBe(failure);
+    const artifact = await readFile(path.join(f.directory, "agent-settings-observations.json"), "utf8");
+    expect(artifact).not.toContain(failure.message);
+    expect(JSON.parse(artifact)).toMatchObject({ restoreStep: "save", checkpoints: { restored: null } });
+    expect(f.saves).toHaveLength(1);
+  });
+
   it("confirms a delayed restore audit and bytes before navigating away from the editor", async () => {
     const f = await fixture(false, false, true);
     await runAgentSettings(f.context, f.session, "campaign-1", f.evidence, f.options);
