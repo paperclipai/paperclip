@@ -53,6 +53,16 @@ GET /api/companies/{companyId}/costs/by-project
 
 Returns per-project cost breakdown.
 
+## Agent run efficiency
+
+```
+GET /api/companies/{companyId}/costs/efficiency
+```
+
+Requires a direct board session with company cost access and task visibility checks. The report groups visible agent runs by wake reason. Each group includes the run count, fresh input, cached input, output, priced cost in cents, estimated and unpriced event counts, and up to five example runs. Repeats come first, followed by higher spend and token usage.
+
+The period filters cost records by occurrence time. Multiple records for one run count as one run. Service charges and records without a matching visible agent run are excluded, so totals can differ from the company summary. `repeatedMeteredCents` includes only priced metered API usage on flagged runs. `priorSessionRuns` counts runs with a session ID before execution, and `sessionKnownRuns` counts runs with a session ID before or after execution.
+
 ## Report Period
 
 The cost reports above use the current UTC calendar month by default. To change the period, add query parameters:

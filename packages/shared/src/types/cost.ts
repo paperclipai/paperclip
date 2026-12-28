@@ -224,3 +224,29 @@ export interface CostByProject {
   cachedInputTokens: number;
   outputTokens: number;
 }
+
+export interface RunEfficiencyGroup {
+  reason: "retry" | "assignment" | "timer" | "comment" | "automation" | "on_demand" | "other";
+  runCount: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  costCents: number;
+  estimatedEventCount: number;
+  unpricedEventCount: number;
+  repeatedRuns: number;
+  repeatedMeteredCents: number;
+  priorSessionRuns: number;
+  sessionKnownRuns: number;
+  runs: Array<{
+    runId: string;
+    agentId: string;
+    agentName: string;
+    createdAt: string;
+    status: string;
+    repeated: boolean;
+    costCents: number;
+    unpricedEventCount: number;
+    tokens: number;
+  }>;
+}

@@ -239,6 +239,14 @@ The dashboard shows the spend of the current month against the monthly company b
 
 Select **Costs** in the sidebar. The page shows spend for the period you select, with breakdowns by agent, project, provider, and biller.
 
+### Investigate repeated runs
+
+Open **Costs → Efficiency** and select a period. Expand a wake reason to compare fresh input, cached input, output, and prior sessions. Follow a run link to inspect what the agent did.
+
+For the same agent and task, Paperclip flags a retry within one hour of another retry, or a timer or assignment within five minutes of the same trigger. Only runs with usage recorded in the period participate. A repeated run can be useful. For example, a second assignment may follow a genuine handoff.
+
+Use the slider to estimate how much lower the bill could be if you reduced metered API spending on flagged runs. The estimate excludes subscription usage and unknown prices. Moving the slider leaves agent settings and budgets unchanged.
+
 ### Cost Breakdown API
 
 ```

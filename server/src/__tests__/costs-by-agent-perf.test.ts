@@ -3,11 +3,14 @@ import { sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   agents,
+  agentWakeupRequests,
+  issues,
   companies,
   costEvents,
   createDb,
   heartbeatRuns,
 } from "@paperclipai/db";
+import { runEfficiencyReport } from "../services/run-efficiency.js";
 import { costService } from "../services/costs.js";
 import {
   getEmbeddedPostgresTestSupport,
@@ -34,6 +37,8 @@ describeEmbeddedPostgres("costService.byAgent parity and aggregation plan", () =
   afterEach(async () => {
     await db.delete(costEvents);
     await db.delete(heartbeatRuns);
+    await db.delete(agentWakeupRequests);
+    await db.delete(issues);
     await db.delete(agents);
     await db.delete(companies);
   });
@@ -41,6 +46,63 @@ describeEmbeddedPostgres("costService.byAgent parity and aggregation plan", () =
   afterAll(async () => {
     if (db) await db.$client.end();
     await tempDb?.cleanup();
+  });
+
+  it("groups visible receipts once per run and isolates repeated wakes by task, reason and time", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
+    const other = randomUUID(), otherAgent = randomUUID();
+    await db.insert(companies).values([{ id: companyId, name: "Main", issuePrefix: "MAIN" },
+      { id: other, name: "Elsewhere", issuePrefix: "OTHER" }]);
+    await db.insert(agents).values([{ companyId, id: agentId, name: "Builder", adapterType: "process" },
+      { companyId: other, id: otherAgent, name: "Other", adapterType: "process" }]);
+    await db.insert(issues).values({ companyId, id: issueId, title: "Private work" });
+    const at = (minute: number) => new Date(Date.UTC(2026, 2, 1, 0, minute));
+    const base = { companyId, agentId, issueId, scopeKind: "issue" as const, status: "succeeded" };
+    const [wake, comment, retryWake] = await db.insert(agentWakeupRequests).values([
+      { companyId, agentId, source: "automation", reason: "issue_assigned" },
+      { companyId, agentId, source: "automation", reason: "issue_commented" },
+      { companyId, agentId, source: "on_demand", reason: "task_retry" },
+    ]).returning();
+    const [first] = await db.insert(heartbeatRuns).values({ ...base, createdAt: at(0),
+      invocationSource: "automation", wakeupRequestId: wake.id, sessionIdAfter: "private-session" }).returning();
+    const runs = await db.insert(heartbeatRuns).values([
+      { ...base, createdAt: at(5), invocationSource: "assignment", sessionIdBefore: "private-session" },
+      { ...base, createdAt: at(11), invocationSource: "assignment" },
+      { ...base, createdAt: at(12), retryOfRunId: first.id },
+      { ...base, createdAt: at(72), wakeupRequestId: retryWake.id },
+      { ...base, createdAt: at(133), retryOfRunId: first.id },
+      { ...base, createdAt: at(73), invocationSource: "automation", wakeupRequestId: comment.id },
+      ...Array.from({ length: 7 }, (_, i) => ({ companyId, agentId, createdAt: at(i), invocationSource: "timer" })),
+      { companyId: other, agentId: otherAgent, invocationSource: "timer" },
+    ]).returning();
+    const event = { companyId, agentId, occurredAt: at(1), provider: "openai", model: "gpt-5",
+      inputTokens: 100, cachedInputTokens: 20, outputTokens: 5, costCents: 10, billingType: "metered_api" };
+    await db.insert(costEvents).values([
+      ...[first, ...runs].map(run => ({ ...event, companyId: run.companyId, agentId: run.agentId, heartbeatRunId: run.id })),
+      { ...event, heartbeatRunId: runs[0].id, receiptHash: "new", billingType: "subscription_included",
+        costStatus: "unpriced", costCents: 0 },
+      { ...event, heartbeatRunId: runs[0].id, occurredAt: at(2), costCents: 500 },
+      { ...event, heartbeatRunId: runs[3].id, costStatus: "unpriced", costCents: 0 },
+      { ...event, heartbeatRunId: null },
+    ]);
+    const range = { from: at(1), to: at(1) };
+    const { result, queries } = await captureClientQueries(db, () =>
+      runEfficiencyReport(db, companyId, sql<boolean>`true`, range));
+    expect(queries).toHaveLength(1);
+    expect(result).toHaveLength(4);
+    expect(result.find(row => row.reason === "comment")).toMatchObject({ runCount: 1, repeatedRuns: 0, costCents: 10 });
+    expect(result.find(row => row.reason === "assignment")).toMatchObject({
+      runCount: 3, repeatedRuns: 1, costCents: 30, repeatedMeteredCents: 10, unpricedEventCount: 0,
+      priorSessionRuns: 1, sessionKnownRuns: 2, inputTokens: 340, cachedInputTokens: 80, outputTokens: 20,
+    });
+    const retry = result.find(row => row.reason === "retry");
+    expect(retry).toMatchObject({ runCount: 3, repeatedRuns: 1, repeatedMeteredCents: 10, unpricedEventCount: 1 });
+    expect(retry?.runs[0]).toMatchObject({ runId: runs[3].id, repeated: true, tokens: 210, agentName: "Builder" });
+    expect(JSON.stringify(result)).not.toContain("private-session");
+    const hidden = await runEfficiencyReport(db, companyId, sql<boolean>`false`, range);
+    expect(hidden).toMatchObject([{ reason: "timer", runCount: 7, repeatedRuns: 0, costCents: 70 }]);
+    expect(hidden[0].runs).toHaveLength(5);
+    expect(await runEfficiencyReport(db, companyId, sql<boolean>`true`, { to: at(0) })).toEqual([]);
   });
 
   it("preserves exact parity across null runs, mixed billing types, zero-cent events, windows, and agent statuses", async () => {
@@ -487,6 +549,9 @@ describeEmbeddedPostgres("costService.byAgent parity and aggregation plan", () =
         costService(planDb).byAgent(companyId, range),
       );
 
+      const efficiency = await runEfficiencyReport(planDb, companyId, sql<boolean>`true`, range);
+      expect(efficiency).toMatchObject([{ runCount: 5000, outputTokens: 3000000, repeatedRuns: 0 }]);
+      expect(efficiency[0].runs).toHaveLength(5);
       expect(result).toHaveLength(30);
       expect(queries).toHaveLength(1);
 

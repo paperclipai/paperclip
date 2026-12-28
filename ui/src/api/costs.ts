@@ -1,5 +1,6 @@
 import type {
   CostSummary,
+  RunEfficiencyGroup,
   CostDataQualityReport,
   CostByAgent,
   CostByUserReport,
@@ -26,6 +27,8 @@ function dateParams(from?: string, to?: string): string {
 }
 
 export const costsApi = {
+  efficiency: (companyId: string, from?: string, to?: string, options?: RequestOptions) =>
+    api.get<RunEfficiencyGroup[]>(`/companies/${companyId}/costs/efficiency${dateParams(from, to)}`, options),
   dataQuality: (companyId: string, from?: string, to?: string, options?: RequestOptions) =>
     api.get<CostDataQualityReport>(`/companies/${companyId}/costs/data-quality${dateParams(from, to)}`, options),
   retryAccounting: (companyId: string, runId: string) =>
