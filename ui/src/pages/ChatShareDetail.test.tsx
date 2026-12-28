@@ -166,6 +166,18 @@ describe("ChatShareDetail", () => {
     expect(api.markRead).not.toHaveBeenCalled();
   });
 
+  it("shows a failed read of the settings with a retry, not as a missing share", async () => {
+    api.experimentalSettings.mockRejectedValueOnce(new Error("settings down"));
+    await render();
+    await vi.waitFor(() => expect(container.textContent).toContain("settings down"));
+    expect(container.textContent).not.toContain("Shared messages not found.");
+    expect(api.getShare).not.toHaveBeenCalled();
+    await act(async () => {
+      [...container.querySelectorAll("button")].find((button) => /retry|try again/i.test(button.textContent ?? ""))!.click();
+    });
+    await vi.waitFor(() => expect(api.getShare).toHaveBeenCalled());
+  });
+
   it("requests nothing about the share while Chat sharing is off", async () => {
     api.experimentalSettings.mockResolvedValue({ enableChatSharing: false });
     await render();

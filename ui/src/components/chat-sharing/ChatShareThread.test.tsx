@@ -16,7 +16,7 @@ vi.mock("@/hooks/useChatSharingEnabled", () => ({ useChatSharingEnabled: () => t
 const id = (n: number) => `${String(n).repeat(8)}-1111-4111-8111-111111111111`;
 const ITEMS: TaskChatItem[] = [1, 2, 3].map((n) => ({ id: id(n), kind: "message", author: "agent", authorName: `Agent ${n}`, text: `Message ${n}` }));
 
-function Thread({ provider }: { provider: boolean }) {
+function Thread({ provider, mobile = false }: { provider: boolean; mobile?: boolean }) {
   const body = (
     <>
       <ChatShareSelectionHeader />
@@ -26,7 +26,7 @@ function Thread({ provider }: { provider: boolean }) {
           <ChatShareMessageButton itemId={item.id} />
         </ChatShareRow>
       ))}
-      <ChatShareDock companyId="c1" issueId="i1" currentUserId="u1" mobile={false} streamlined attachments={[]} />
+      <ChatShareDock companyId="c1" issueId="i1" currentUserId="u1" mobile={mobile} streamlined attachments={[]} />
     </>
   );
   return provider ? <ChatShareSelectionProvider items={ITEMS}>{body}</ChatShareSelectionProvider> : body;
@@ -35,11 +35,11 @@ function Thread({ provider }: { provider: boolean }) {
 describe("chat share thread", () => {
   let container: HTMLDivElement | null = null;
   let root: ReturnType<typeof createRoot> | null = null;
-  const mount = (provider: boolean) => {
+  const mount = (provider: boolean, mobile = false) => {
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
-    act(() => root!.render(<Thread provider={provider} />));
+    act(() => root!.render(<Thread provider={provider} mobile={mobile} />));
     return container;
   };
   const click = (element: Element | null | undefined, init: MouseEventInit = {}) =>
@@ -80,6 +80,9 @@ describe("chat share thread", () => {
     expect(docks()).toHaveLength(2);
     expect(docks()[0]!.classList.contains("hidden")).toBe(true);
     expect(docks()[1]!.querySelector("[role=toolbar]")).not.toBeNull();
+    // The selection actions stay on screen when a scroll hides the mobile navigation bar.
+    expect(docks()[1]!.getAttribute("data-dock-pinned")).toBe("true");
+    expect(docks()[0]!.hasAttribute("data-dock-pinned")).toBe(false);
     // The share dock reports its height even while an open question holds the thread's sizing flag.
     expect(view.querySelector<HTMLElement>('[data-testid="task-chat-thread"]')!.style.getPropertyValue("--task-composer-dock-height")).not.toBe("");
     // The composer was not remounted: the same element still holds the draft.
@@ -201,5 +204,21 @@ describe("chat share thread", () => {
       [...view.querySelectorAll("button")].find((button) => button.textContent === "Copy")!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
     expect(writeText).toHaveBeenCalledWith("**Agent 1**\n\nMessage 1\n\n---\n\n**Agent 2**\n\nMessage 2\n\n---\n\n**Agent 3**\n\nMessage 3");
+  });
+
+  it("says so when the browser refuses the copy", async () => {
+    Object.defineProperty(navigator, "clipboard", { value: { writeText: vi.fn().mockRejectedValue(new Error("denied")) }, configurable: true });
+    const execCommand = vi.fn().mockReturnValue(false);
+    Object.defineProperty(document, "execCommand", { value: execCommand, configurable: true });
+    for (const mobile of [false, true]) {
+      const view = mount(true, mobile);
+      click(view.querySelectorAll('button[aria-label="Share message"]')[0]);
+      await act(async () => {
+        [...view.querySelectorAll("button")].find((button) => button.textContent === "Copy")!.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+      });
+      expect(view.querySelector('[role="toolbar"] [role="status"]')!.textContent).toBe("Couldn’t copy");
+      act(() => root?.unmount());
+      view.remove();
+    }
   });
 });

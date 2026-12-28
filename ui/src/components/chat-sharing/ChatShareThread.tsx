@@ -69,7 +69,7 @@ function ActionBar({
       <div role="toolbar" aria-label="Selected messages" data-testid="chat-share-action-bar" className={cn(surface, "flex items-stretch gap-1")}>
         <button type="button" disabled={none} className={cn(item, "text-foreground hover:bg-(--selected)")} onClick={copy}>
           {text.copied ? <Check className="size-5" /> : <Copy className="size-5" />}
-          {text.copied ? "Copied" : "Copy"}
+          <span role="status">{text.copied ? "Copied" : text.failed ? "Couldn’t copy" : "Copy"}</span>
         </button>
         <button
           type="button"
@@ -90,7 +90,7 @@ function ActionBar({
       </p>
       <Button variant="ghost" size="sm" disabled={none} onClick={copy}>
         {text.copied ? <Check /> : <Copy />}
-        {text.copied ? "Copied" : "Copy"}
+        <span role="status">{text.copied ? "Copied" : text.failed ? "Couldn’t copy" : "Copy"}</span>
       </Button>
       <Button size="sm" disabled={none} onClick={() => selection.setStage("share")}>
         <Share />
@@ -156,7 +156,7 @@ export function ChatShareDockHost({
     <>
       {children(active)}
       {active ? (
-        <TaskChatComposerDock mobile={mobile} streamlined={streamlined}>
+        <TaskChatComposerDock mobile={mobile} streamlined={streamlined} pinned>
           <ChatShareDock mobile={mobile} streamlined={streamlined} {...dock} />
         </TaskChatComposerDock>
       ) : null}
