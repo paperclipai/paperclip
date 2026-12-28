@@ -1,3 +1,4 @@
+import { isUuidLike } from "@paperclipai/shared";
 import type {
   FeedbackDataSharingPreference,
   FeedbackVoteValue,
@@ -44,7 +45,7 @@ export function TaskChatBubbleActions({
 
   return (
     <div className="flex items-center gap-0.5" data-testid="task-chat-bubble-actions">
-      {message ? <>
+      {message && isUuidLike(message.id) ? <>
         <MessageReplyButton target={{ id: message.id, authorName: message.isCurrentUser ? "yourself" : message.authorName ?? "Agent",
           excerpt: messageExcerpt(message.text) || "Attachment" }} />
         <MessageReactButton messageId={message.id} reactions={message.reactions ?? []} />

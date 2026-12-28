@@ -270,6 +270,25 @@ const support = await getEmbeddedPostgresTestSupport();
     await service.sweepPending();
     expect((await recorded()).filter(row => row.status === "pending")).toMatchObject([{ taskId: again.sourceIssueId, eventKey: next.id }]);
   });
+  it("reports a finished task while an earlier blocked task still runs", async () => {
+    const { companyId, agentId, chat } = await fixture("idle");
+    await db.update(issues).set({ status: "in_progress", responsibleUserId: chat.conversationUserId }).where(eq(issues.id, chat.id));
+    const [busy, finished] = await db.insert(issues).values([
+      { companyId, title: "Busy", status: "blocked", statusVersion: 2 }, { companyId, title: "Finished", status: "done", statusVersion: 2 },
+    ]).returning();
+    await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", issueId: busy.id, contextSnapshot: { issueId: busy.id } });
+    await db.insert(chatTaskHandoffs).values([busy, finished].map(task => ({ companyId, taskId: task.id, conversationId: chat.id, agentId, sessionGeneration: 0 })));
+    const [held, ready] = await db.insert(chatCompletionDeliveries).values([
+      { companyId, taskId: busy.id, statusVersion: 2, outcome: "blocked" as const, nextAttemptAt: new Date(0), createdAt: new Date(1_000) },
+      { companyId, taskId: finished.id, statusVersion: 2, nextAttemptAt: new Date(0), createdAt: new Date(2_000) },
+    ]).returning();
+    const wakeup = vi.fn(async () => null), service = chatCompletionDeliveryService(db, { wakeup });
+    await service.deliver(held.id);
+    expect(wakeup).not.toHaveBeenCalled();
+    await service.deliver(ready.id);
+    expect(wakeup).toHaveBeenCalledExactlyOnceWith(agentId, expect.objectContaining({
+      payload: expect.objectContaining({ chatCompletionDeliveryIds: [ready.id] }) }));
+  });
   it("names a blocking task only to a person who can read it", async () => {
     const { companyId } = await fixture();
     const [task, blocker, child] = await db.insert(issues).values([
@@ -282,6 +301,9 @@ const support = await getEmbeddedPostgresTestSupport();
       (await loadTaskGroups(db, { companyId, taskIds: [task.id], viewerUserId: "viewer", readable })).get(task.id);
     expect(await group(sql`true`)).toEqual({ group: "working", reason: "Waits for GRP-2" });
     expect(await group(sql`${issues.id} <> ${blocker.id}`)).toEqual({ group: "working", reason: "Waits for another task" });
+    await db.update(issues).set({ status: "cancelled" }).where(eq(issues.id, blocker.id));
+    expect(await group(sql`true`)).toEqual({ group: "waiting_on_you", reason: "Waits for GRP-2, which was cancelled" });
+    await db.update(issues).set({ status: "todo" }).where(eq(issues.id, blocker.id));
     await db.update(issues).set({ parentId: task.id }).where(eq(issues.id, child.id));
     expect(await group(sql`true`)).toEqual({ group: "waiting_on_you", reason: "A subtask needs you" });
     expect(await group(sql`${issues.id} <> ${child.id}`)).toEqual({ group: "working", reason: "Waits for GRP-2" });

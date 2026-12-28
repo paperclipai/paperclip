@@ -5,6 +5,7 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ComposerReplyTarget, MessageReplyButton, MessageThreadProvider, useMessageThreadControl, useThreadComposerRef } from "./MessageThreadControls";
+import { TaskChatBubbleActions } from "./TaskChatBubbleActions";
 
 vi.mock("@/context/ToastContext", () => ({ useToastActions: () => ({ pushToast: vi.fn() }) }));
 
@@ -55,4 +56,23 @@ it("focuses the composer of the thread whose message is replied to", () => {
     expect(document.activeElement?.getAttribute("aria-label")).toBe(name);
     expect(thread.querySelector('[data-testid="composer-reply-target"]')?.textContent).toContain("Mayer");
   }
+});
+
+function Answer({ id }: { id: string }) {
+  const control = useMessageThreadControl({ issueRefs: ["chat"], currentUserId: "me", scope: "chat" });
+  return (
+    <MessageThreadProvider control={control}>
+      <TaskChatBubbleActions copyText="36." message={{ id, text: "36." }} />
+    </MessageThreadProvider>
+  );
+}
+
+it("offers reply and react only once the answer is saved", () => {
+  const client = new QueryClient();
+  const labels = (id: string) => {
+    act(() => root.render(<QueryClientProvider client={client}><Answer id={id} /></QueryClientProvider>));
+    return [...container.querySelectorAll("button")].map(button => button.getAttribute("aria-label"));
+  };
+  expect(labels("run-1:msg:4")).toEqual(["Copy message"]);
+  expect(labels("6f1c1c52-0a5e-4c39-9f0e-0f4b8d1c2a77").length).toBeGreaterThan(1);
 });

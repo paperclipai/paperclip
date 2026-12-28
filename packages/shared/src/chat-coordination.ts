@@ -53,7 +53,7 @@ export interface TaskGroupFacts {
   retrying: boolean;
   nextCheckAt: string | null;
   agentReview: boolean;
-  openBlockers: { identifier: string | null }[];
+  openBlockers: { identifier: string | null; cancelled: boolean }[];
   assignee: "agent" | "viewer" | "other_person" | null;
   everRan: boolean;
 }
@@ -69,6 +69,10 @@ export function deriveTaskGroup(task: TaskGroupFacts, subtasks: TaskGroupState[]
   if (task.request) return is("waiting_on_you", task.request === "question" ? "Has a question for you" : "Needs your decision");
   if (!task.run && !task.retrying) {
     if (task.stopped) return is("waiting_on_you", "Stopped and needs your help");
+    const cancelled = task.openBlockers.find(blocker => blocker.cancelled);
+    if (cancelled && task.status !== "backlog" && task.assignee !== "other_person") {
+      return is("waiting_on_you", `Waits for ${cancelled.identifier ?? "another task"}, which was cancelled`);
+    }
     if (task.status === "blocked" && !task.openBlockers.length && task.assignee !== "other_person") return is("waiting_on_you", "Blocked");
     if (task.status === "in_review" && !task.agentReview && task.assignee !== "other_person") return is("waiting_on_you", "Ready for your review");
     if (task.assignee === "viewer" && task.status !== "backlog" && !task.openBlockers.length) return is("waiting_on_you", "Assigned to you");
