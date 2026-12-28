@@ -38,6 +38,11 @@ import {
   PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED,
 } from "./native-runtime/native-staged-attachment-diagnostics.js";
 import { isProviderAccessActionRequired, providerAccessFailureSql } from "./ai-auth-failure.js";
+import {
+  REVIEWED_CHAT_BINDING_DENIAL_REASONS,
+  REVIEWED_CHAT_BINDING_NOT_AUTHORIZED,
+  readReviewedChatBindingDenialReason,
+} from "./reviewed-chat-binding-diagnostics.js";
 
 export const NON_RETRYABLE_PREFLIGHT_FAILURE_CODES = new Set<string>([
   "project_access_denied",
@@ -221,6 +226,13 @@ function isNonRetryableWorkspaceProviderFailure(
   return true;
 }
 
+function isReviewedChatBindingDenial(
+  run: { error?: string | null; resultJson?: unknown },
+): boolean {
+  return run.error === REVIEWED_CHAT_BINDING_NOT_AUTHORIZED
+    || readReviewedChatBindingDenialReason(object(run.resultJson).reviewedChatBinding) !== null;
+}
+
 export function continuationCauseIsSystemOwned(
   run: Pick<ClassifiedRun, "status" | "errorCode" | "error" | "runnerProfileJson" | "resultJson">,
 ): boolean {
@@ -228,6 +240,7 @@ export function continuationCauseIsSystemOwned(
   if (isProviderAccessActionRequired(run)) return false;
   if (isGitAuthenticationFailure(run.resultJson)) return false;
   if (isNonRetryableWorkspaceProviderFailure(run.resultJson, { allowBindingMismatch: true })) return false;
+  if (isReviewedChatBindingDenial(run)) return false;
   const provider = object(object(object(run.runnerProfileJson).nativeExecutionInput).provider).kind;
   if ((EXTERNAL_STOP_UNCONFIRMED_PROVIDERS as readonly unknown[]).includes(provider)) return false;
   if (run.errorCode !== REUSABLE_SANDBOX_RESUME_FAILED) return true;
@@ -256,10 +269,13 @@ export function canContinueRecoveryRunAutomatically(run: ClassifiedRun): boolean
  * and never reach it. Repetition is bounded by the per-task continuation
  * allowance and the company-wide automatic run brake, not by this test.
  */
-export function isSetupFailureBeforeProviderWork(run: Pick<ClassifiedRun, "errorCode" | "resultJson">): boolean {
+export function isSetupFailureBeforeProviderWork(
+  run: Pick<ClassifiedRun, "errorCode" | "resultJson"> & { error?: string | null },
+): boolean {
   if (isProviderAccessActionRequired(run)) return false;
   if (isGitAuthenticationFailure(run.resultJson)) return false;
   if (isNonRetryableWorkspaceProviderFailure(run.resultJson)) return false;
+  if (isReviewedChatBindingDenial(run)) return false;
   const recovery = object(object(run.resultJson).executionRecovery);
   return (SETUP_FAILURE_CODES as readonly unknown[]).includes(run.errorCode)
     && recovery.kind === "bootstrap" && recovery.providerWorkStarted === false;
@@ -296,6 +312,12 @@ function nonRetryableWorkspaceProviderFailureSql(
     : sql`coalesce(${resultJson}#>>'{workspaceProviderFailure,retryable}', '') = 'false'`;
 }
 
+function reviewedChatBindingDenialSql(alias: string): SQL {
+  const column = (name: string) => sql.raw(`${alias}.${name}`);
+  return sql`(coalesce(${column("error")}, '') = ${REVIEWED_CHAT_BINDING_NOT_AUTHORIZED}
+    or coalesce(${column("result_json")}#>>'{reviewedChatBinding,denialReason}', '') in (${list(REVIEWED_CHAT_BINDING_DENIAL_REASONS)}))`;
+}
+
 export function continuationCauseIsSystemOwnedSql(alias: string): SQL {
   const column = (name: string) => sql.raw(`${alias}.${name}`);
   const code = column("error_code");
@@ -304,6 +326,7 @@ export function continuationCauseIsSystemOwnedSql(alias: string): SQL {
     and not (${providerAccessFailureSql(alias)})
     and not (${gitAuthenticationFailureSql(alias)})
     and not (${nonRetryableWorkspaceProviderFailureSql(alias, { allowBindingMismatch: true })})
+    and not (${reviewedChatBindingDenialSql(alias)})
     and coalesce(${column("runner_profile_json")}#>>'{nativeExecutionInput,provider,kind}', '') not in (${list(EXTERNAL_STOP_UNCONFIRMED_PROVIDERS)})
     and (${code} <> ${REUSABLE_SANDBOX_RESUME_FAILED}
       or substring(coalesce(${column("error")}, '') from '\\(cause=([a-z_]+)') in (${list(TRANSIENT_SANDBOX_CAUSES)})))`;
@@ -326,6 +349,7 @@ export function setupFailureBeforeProviderWorkSql(alias: string): SQL {
     and not (${providerAccessFailureSql(alias)})
     and not (${gitAuthenticationFailureSql(alias)})
     and not (${nonRetryableWorkspaceProviderFailureSql(alias)})
+    and not (${reviewedChatBindingDenialSql(alias)})
     and ${column("result_json")}#>>'{executionRecovery,kind}' = 'bootstrap'
     and ${column("result_json")}#>>'{executionRecovery,providerWorkStarted}' = 'false')`;
 }
