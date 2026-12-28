@@ -9,7 +9,9 @@ import {
   activityLog, agentWakeupRequests, agents, approvals, authUsers, chatActions, companies, createDb, environmentLeases, environments, executionWorkspaces, heartbeatRuns, issueApprovals, issueRecoveryActions, issueThreadInteractions,
   heartbeatRunEvents, issueComments, issues, nativeRunFinalizations, toolInvocations, companyMemberships,
 } from "@paperclipai/db";
-import { DurablePrpControlPlane } from "../vendor/paperclip-runner/index.js";
+import { buildNativeModelEnvelope, DurablePrpControlPlane } from "../vendor/paperclip-runner/index.js";
+import { buildNativeExecutionInput } from "./native-runtime/native-execution-input.js";
+import { nativeRuntimeContextFixture } from "./native-runtime/runtime-context.test-fixture.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "./execution-recovery-resolution.js";
 import { PENDING_CONTINUATION_BOUND_MS } from "./recovery-continuation-pacing.js";
@@ -128,6 +130,62 @@ suite("fresh-continuation fallback", () => {
     expect(prompt).toContain(rejected.body);
     expect(prompt).toContain(latest.body);
     expect(prompt).not.toContain("Review the old validation check.");
+
+    const issueSummary = { id: issueId, identifier: "FCF-1", title: "Review a change", description: null, workMode: "standard" as const };
+    const latestWakeComment = {
+      id: latest.id,
+      body: latest.body,
+      authorType: "user",
+      authorId: userId,
+      author: { type: "user", id: userId },
+      createdByRunId: null,
+      createdAt: latest.createdAt.toISOString(),
+      updatedAt: latest.updatedAt.toISOString(),
+    };
+    const nativeExecution = buildNativeExecutionInput({
+      companyId,
+      runId: randomUUID(),
+      agentId,
+      issue: issueSummary,
+      taskPrompt: "Review the pull request.",
+      resumedSession: true,
+      previousTurn: { runId: rejectedId, task: { title: issueSummary.title, description: issueSummary.description } },
+      wakePayload: {
+        reason: "External chat message received",
+        externalChatProvider: "github",
+        checkedOutByHarness: true,
+        issue: issueSummary,
+        commentIds: [latest.id],
+        latestCommentId: latest.id,
+        comments: [latestWakeComment],
+        commentWindow: { requestedCount: 1, includedCount: 1, missingCount: 0 },
+        fallbackFetchNeeded: false,
+        executionContinuation: resumed,
+      },
+      workspace: { id: randomUUID(), cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
+      normalizedSessionId: `session-${randomUUID()}`,
+      provider: "codex",
+      completionContract: {
+        id: randomUUID(),
+        sha256: `sha256:${"a".repeat(64)}`,
+        schemaVersion: "paperclip.run-result.v1",
+        contract: {
+          revision: "1",
+          objective: "Review the pull request.",
+          criteria: [{ id: "objective", requirement: "Respond to all unread review requests." }],
+        },
+      },
+      runtimeContext: nativeRuntimeContextFixture(),
+    });
+    expect(nativeExecution.continuationPrompt).toBeTruthy();
+    expect(nativeExecution.continuationPrompt).toContain(rejected.body);
+    expect(nativeExecution.continuationPrompt).toContain(latest.body);
+    expect(nativeExecution.continuationPrompt).not.toContain("Review the old validation check.");
+    const resumedEnvelope = JSON.stringify(buildNativeModelEnvelope(nativeExecution, { resumedSession: true }));
+    expect(resumedEnvelope).toContain("paperclip.native-continuation.v1");
+    expect(resumedEnvelope).toContain(rejected.body);
+    expect(resumedEnvelope).toContain(latest.body);
+    expect(resumedEnvelope).not.toContain("Review the old validation check.");
   });
 
   /** A run that ended without finishing, in the shape today's release leaves it. */

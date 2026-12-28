@@ -491,34 +491,52 @@ export async function buildExecutionContinuation(input: {
   const priorInputRejected = previousRun?.status === "failed" &&
     isProviderInputLimitError(previousRun.errorCode, previousRun.error);
   const priorDelta = object(priorEnvelope.resumeDelta).messages;
-  const rejectedMessageIds = priorInputRejected && Array.isArray(priorDelta)
-    ? new Set(priorDelta.map(message => object(message).id))
+  const priorRejectedIds = priorInputRejected
+    ? new Set(
+        (Array.isArray(priorDelta)
+          ? priorDelta
+          : Array.isArray(priorEnvelope.messages)
+            ? priorEnvelope.messages
+            : [])
+          .map((message) => object(message).id)
+          .filter((id): id is string => typeof id === "string" && id.length > 0),
+      )
     : null;
   const deliveredMessages = Array.isArray(priorEnvelope.messages)
-    ? priorEnvelope.messages.map(object).filter(message =>
-        !priorInputRejected || (rejectedMessageIds !== null && !rejectedMessageIds.has(message.id)))
+    ? priorEnvelope.messages.map(object).filter((message) =>
+        !priorRejectedIds || !priorRejectedIds.has(String(message.id ?? "")))
     : null;
-  const resumeDelta =
+  const deltaMessages =
     deliveredMessages && input.previousContextRunId
+      ? messages.filter(
+          (message) =>
+            originCommentIds.includes(message.id) ||
+            !deliveredMessages.some(
+              (prior) =>
+                prior.id === message.id &&
+                prior.updatedAt === message.updatedAt &&
+                prior.body === message.body &&
+                prior.deleted === message.deleted &&
+                prior.authorId === message.authorId &&
+                (prior.createdByRunId ?? null) === message.createdByRunId &&
+                JSON.stringify(prior.sourceTrust) ===
+                  JSON.stringify(message.sourceTrust) &&
+                JSON.stringify(prior.pageContext ?? null) ===
+                  JSON.stringify(message.pageContext ?? null),
+            ),
+        )
+      : null;
+  const rejectedMessageIds = priorRejectedIds && deltaMessages
+    ? deltaMessages
+        .filter((message) => !message.deleted && !message.createdByRunId && priorRejectedIds.has(message.id))
+        .map((message) => message.id)
+    : [];
+  const resumeDelta =
+    deltaMessages && input.previousContextRunId
       ? {
           baseRunId: input.previousContextRunId,
-          messages: messages.filter(
-            (message) =>
-              originCommentIds.includes(message.id) ||
-              !deliveredMessages.some(
-                (prior) =>
-                  prior.id === message.id &&
-                  prior.updatedAt === message.updatedAt &&
-                  prior.body === message.body &&
-                  prior.deleted === message.deleted &&
-                  prior.authorId === message.authorId &&
-                  (prior.createdByRunId ?? null) === message.createdByRunId &&
-                  JSON.stringify(prior.sourceTrust) ===
-                    JSON.stringify(message.sourceTrust) &&
-                  JSON.stringify(prior.pageContext ?? null) ===
-                    JSON.stringify(message.pageContext ?? null),
-              ),
-          ),
+          messages: deltaMessages,
+          ...(rejectedMessageIds.length > 0 ? { rejectedMessageIds } : {}),
         }
       : undefined;
   const latestRequest = messages.findLast(
