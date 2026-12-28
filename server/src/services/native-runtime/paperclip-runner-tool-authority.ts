@@ -504,6 +504,8 @@ function hireAgentApiRequest(input: Record<string, unknown>, binding: Pick<Bindi
   if (input.role !== undefined) body.role = input.role;
   if (input.title !== undefined) body.title = input.title;
   if (input.capabilities !== undefined) body.capabilities = input.capabilities;
+  if (input.visibility !== undefined) body.visibility = input.visibility;
+  if (input.accessMembers !== undefined) body.accessMembers = input.accessMembers;
   if (typeof input.instructions === "string" && input.instructions.trim()) {
     body.instructionsBundle = { entryFile: "AGENTS.md", files: { "AGENTS.md": input.instructions } };
   }

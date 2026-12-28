@@ -1052,6 +1052,9 @@ export type {
   ClearAgentErrorResponse,
   AgentPermissions,
   AgentProjectAccess,
+  AgentVisibility,
+  AgentAccessSubjectType,
+  AgentAccessMember,
   AgentPublicIdentity,
   AgentInstructionsBundleMode,
   AgentInstructionsFileSummary,
@@ -2154,6 +2157,12 @@ export {
   agentPermissionsSchema,
   updateAgentPermissionsSchema,
   addAgentProjectAccessSchema,
+  agentVisibilitySchema,
+  agentAccessMemberInputSchema,
+  addAgentAccessMemberSchema,
+  setAgentAccessMembersSchema,
+  type AddAgentAccessMember,
+  type SetAgentAccessMembers,
   type CreateAgent,
   type BuiltInAgentProvision,
   type BuiltInAgentReset,
@@ -3318,6 +3327,7 @@ export {
   type EnvironmentAccessMember,
   type EnvironmentAccessSubjectType,
 } from "./types/environment.js";
+export { AGENT_VISIBILITIES, AGENT_ACCESS_SUBJECT_TYPES } from "./types/agent.js";
 export { PROJECT_ACCESS_SUBJECT_TYPES, PROJECT_CONTEXT_ITEM_KINDS } from "./types/project.js";
 export { ISSUE_ACCESS_SUBJECT_TYPES, ISSUE_ACCESS_GRANT_SOURCES } from "./types/issue.js";
 export {

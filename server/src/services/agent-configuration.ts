@@ -252,6 +252,9 @@ export async function completeAgentConfiguration(txDb: Db, existing: AgentConfig
       });
     }
   }
+  if (options?.afterUpdate) {
+    await options.afterUpdate(txDb, normalizedUpdated);
+  }
 }
 
 function configurationText(value: unknown): string[] {

@@ -91,7 +91,9 @@ import {
   updateAgentPermissionGrantSchema,
   updateAgentInteractionPermissionsSchema,
   agentInteractionPermissionsSchema,
+  addAgentAccessMemberSchema,
   addAgentProjectAccessSchema,
+  setAgentAccessMembersSchema,
   updateAgentInstructionsPathSchema,
   updateAgentInstructionsBundleSchema,
   upsertAgentInstructionsFileSchema,
@@ -1623,7 +1625,6 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "PUT /api/companies/{companyId}/resource-memberships/me/agents/{agentId}",
   "PUT /api/companies/{companyId}/resource-memberships/me/documents/{documentId}",
   "PUT /api/companies/{companyId}/resource-memberships/me/projects/{projectId}",
-  "POST /api/projects/{id}/access-members",
   "DELETE /api/projects/{id}/access-members/{memberId}",
   "POST /api/routines/{id}/access-members",
   "DELETE /api/routines/{id}/access-members/{memberId}",
@@ -4197,6 +4198,68 @@ registry.registerPath({
   request: { params: z.object({ id: z.string() }), body: jsonBody(addAgentProjectAccessSchema) },
   responses: { 200: r.ok(agentProjectAccessResponse), 400: r.badRequest, 401: r.unauthorized,
     403: r.forbidden, 404: r.notFound, 409: r.conflict },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/agents/{id}/access-members",
+  tags: ["agents"],
+  summary: "List private agent access members",
+  request: { params: z.object({ id: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/agents/{id}/access-members",
+  tags: ["agents"],
+  summary: "Add an access member to an agent",
+  request: {
+    params: z.object({ id: z.string() }),
+    body: jsonBody(addAgentAccessMemberSchema),
+  },
+  responses: {
+    201: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    422: r.unprocessable,
+  },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/agents/{id}/access-members",
+  tags: ["agents"],
+  summary: "Atomically set agent visibility and access members without self-lockout",
+  request: {
+    params: z.object({ id: z.string() }),
+    body: jsonBody(setAgentAccessMembersSchema),
+  },
+  responses: {
+    200: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    422: r.unprocessable,
+  },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/api/agents/{id}/access-members/{memberId}",
+  tags: ["agents"],
+  summary: "Remove an access member from an agent",
+  request: { params: z.object({ id: z.string(), memberId: z.string() }) },
+  responses: {
+    200: r.ok(),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    422: r.unprocessable,
+  },
 });
 
 registry.registerPath({
