@@ -718,7 +718,33 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
       expect(container.querySelector('.design-sidebar-pinned-row a[href="/PAP/routines"]')).not.toBeNull();
       expect(container.querySelector('.design-sidebar-pinned-row a[href="/PAP/chats/codie"]')).toBeNull();
       expect(container.querySelector('.design-sidebar-pinned-row a[href="/PAP/chats/mayer"]')).toBeNull();
+      expect(grid!.querySelector('[data-slot="sidebar-group-label"]')).toBeNull();
     } finally {
+      saveExperimentalPinnedAgentGrid(false);
+    }
+  });
+
+  it("shows the first agent and any unread agents in the top grid even when no agents are pinned", () => {
+    saveExperimentalPinnedAgentGrid(true);
+    mockChatsOverride = [
+      { id: "chat-codie", conversationAgentId: "agent-codie", updatedAt: new Date(5_000), isUnreadForMe: false },
+      { id: "chat-mayer", conversationAgentId: "agent-mayer", updatedAt: new Date(4_000), isUnreadForMe: false },
+      { id: "chat-speko", conversationAgentId: "agent-speko", updatedAt: new Date(9_000), isUnreadForMe: true, unreadMessageCount: 2 },
+    ] as unknown as Issue[];
+    try {
+      seedPins([]);
+      renderSidebar("/PAP/issues");
+
+      const grid = container.querySelector<HTMLElement>('[data-slot="pinned-agent-grid"]');
+      expect(grid).not.toBeNull();
+      const gridLinks = Array.from(grid!.querySelectorAll<HTMLAnchorElement>('[data-slot="pinned-agent-tile"]'));
+      expect(gridLinks.map((link) => link.getAttribute("href"))).toEqual([
+        "/PAP/chats/codie",
+        "/PAP/chats/speko",
+      ]);
+      expect(grid!.querySelector('[data-slot="pin-agent-tile"]')).not.toBeNull();
+    } finally {
+      mockChatsOverride = undefined;
       saveExperimentalPinnedAgentGrid(false);
     }
   });

@@ -31,7 +31,7 @@ export function ExperimentalPinnedAgentGridSetting() {
       }
     >
       <p id="experimental-pinned-agent-grid-description">
-        Show pinned agent chats as a 3-across avatar grid at the top of the sidebar, above New task. Click any agent to jump straight to their chat, drag tiles to reorder, or pin and unpin agents from the grid.
+        Show an agent avatar grid at the top of the sidebar, above New task. Always includes your primary agent, automatically surfaces agents with unread messages, and lets you pin, reorder, or add agents with +.
       </p>
       <p className="text-xs">
         Applies immediately in this browser. Uses your existing pinned agent chats.

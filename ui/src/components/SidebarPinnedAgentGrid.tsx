@@ -17,7 +17,7 @@ import {
   useSortable,
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { Plus, Search, X } from "lucide-react";
+import { Pin, Plus, Search, X } from "lucide-react";
 import type { Agent, Issue } from "@paperclipai/shared";
 import { NavLink } from "@/lib/router";
 import { useSidebar } from "@/context/SidebarContext";
@@ -40,43 +40,134 @@ export interface SidebarPinnedAgentItem {
   isRunning: boolean;
   hasError: boolean;
   isPaused: boolean;
+  isPinned: boolean;
+  isPrimary: boolean;
 }
 
+type AgentGridChatInput = Pick<Issue, "conversationAgentId" | "isUnreadForMe" | "unreadMessageCount"> & {
+  updatedAt?: Date | string | null;
+};
+
+function chatUpdatedAtMs(chat: AgentGridChatInput | undefined): number {
+  if (!chat?.updatedAt) return 0;
+  const ms = chat.updatedAt instanceof Date ? chat.updatedAt.getTime() : new Date(chat.updatedAt).getTime();
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function makeGridItem(
+  key: string,
+  agent: Agent,
+  chat: AgentGridChatInput | undefined,
+  flags: { isPinned: boolean; isPrimary: boolean },
+): SidebarPinnedAgentItem {
+  const unreadCount = chat?.unreadMessageCount ?? 0;
+  return {
+    key,
+    agent,
+    to: `/chats/${encodeURIComponent(agentRouteRef(agent))}`,
+    unreadCount,
+    isUnread: Boolean(chat?.isUnreadForMe) || unreadCount > 0,
+    isRunning: agent.status === "running",
+    hasError: agent.status === "error",
+    isPaused: agent.status === "paused",
+    isPinned: flags.isPinned,
+    isPrimary: flags.isPrimary,
+  };
+}
+
+/**
+ * Builds the top-of-sidebar agent grid items:
+ * 1. Always includes the user's primary/first active agent (prepended if not explicitly pinned).
+ * 2. Includes all explicitly pinned active agents in pin order.
+ * 3. Automatically surfaces any other active agent that has an unread message (most recent first).
+ */
 export function buildPinnedAgentGridItems(
   pins: readonly string[],
   agents: readonly Agent[],
-  chats: readonly Pick<Issue, "conversationAgentId" | "isUnreadForMe" | "unreadMessageCount">[],
+  chats: readonly AgentGridChatInput[],
+  primaryAgentId?: string | null,
 ): SidebarPinnedAgentItem[] {
-  if (!pins.length || !agents.length) return [];
-  const chatByAgentId = new Map<
-    string,
-    Pick<Issue, "conversationAgentId" | "isUnreadForMe" | "unreadMessageCount">
-  >();
+  if (!agents.length) return [];
+  const chatByAgentId = new Map<string, AgentGridChatInput>();
   for (const chat of chats) {
     if (chat.conversationAgentId) chatByAgentId.set(chat.conversationAgentId, chat);
   }
+  const activeAgents: Array<{ agent: Agent; pinKey: string; index: number }> = [];
   const agentByPinKey = new Map<string, Agent>();
-  for (const agent of agents) {
+  let primaryAgent: { agent: Agent; pinKey: string } | null = null;
+  let firstActiveAgent: { agent: Agent; pinKey: string } | null = null;
+  for (let index = 0; index < agents.length; index += 1) {
+    const agent = agents[index]!;
     if (agent.status === "terminated") continue;
-    agentByPinKey.set(agentChatPinKey(agent.companyId, agent.id), agent);
+    const pinKey = agentChatPinKey(agent.companyId, agent.id);
+    agentByPinKey.set(pinKey, agent);
+    activeAgents.push({ agent, pinKey, index });
+    if (!firstActiveAgent) firstActiveAgent = { agent, pinKey };
+    if (primaryAgentId && agent.id === primaryAgentId) {
+      primaryAgent = { agent, pinKey };
+    }
   }
+  const resolvedPrimary = primaryAgent ?? firstActiveAgent;
+  if (!resolvedPrimary) return [];
+
   const items: SidebarPinnedAgentItem[] = [];
+  const includedAgentIds = new Set<string>();
   for (const key of pins) {
     const agent = agentByPinKey.get(key);
-    if (!agent) continue;
-    const chat = chatByAgentId.get(agent.id);
-    const unreadCount = chat?.unreadMessageCount ?? 0;
-    items.push({
-      key,
-      agent,
-      to: `/chats/${encodeURIComponent(agentRouteRef(agent))}`,
-      unreadCount,
-      isUnread: Boolean(chat?.isUnreadForMe) || unreadCount > 0,
-      isRunning: agent.status === "running",
-      hasError: agent.status === "error",
-      isPaused: agent.status === "paused",
+    if (!agent || includedAgentIds.has(agent.id)) continue;
+    includedAgentIds.add(agent.id);
+    items.push(
+      makeGridItem(key, agent, chatByAgentId.get(agent.id), {
+        isPinned: true,
+        isPrimary: agent.id === resolvedPrimary.agent.id,
+      }),
+    );
+  }
+
+  if (!includedAgentIds.has(resolvedPrimary.agent.id)) {
+    includedAgentIds.add(resolvedPrimary.agent.id);
+    items.unshift(
+      makeGridItem(
+        resolvedPrimary.pinKey,
+        resolvedPrimary.agent,
+        chatByAgentId.get(resolvedPrimary.agent.id),
+        { isPinned: false, isPrimary: true },
+      ),
+    );
+  }
+
+  const unreadEntries: Array<{
+    agent: Agent;
+    pinKey: string;
+    chat: AgentGridChatInput;
+    updatedAtMs: number;
+    index: number;
+  }> = [];
+  for (const entry of activeAgents) {
+    if (includedAgentIds.has(entry.agent.id)) continue;
+    const chat = chatByAgentId.get(entry.agent.id);
+    if (!chat) continue;
+    const hasUnread = Boolean(chat.isUnreadForMe) || (chat.unreadMessageCount ?? 0) > 0;
+    if (!hasUnread) continue;
+    unreadEntries.push({
+      agent: entry.agent,
+      pinKey: entry.pinKey,
+      chat,
+      updatedAtMs: chatUpdatedAtMs(chat),
+      index: entry.index,
     });
   }
+  unreadEntries.sort((a, b) => b.updatedAtMs - a.updatedAtMs || a.index - b.index);
+  for (const entry of unreadEntries) {
+    includedAgentIds.add(entry.agent.id);
+    items.push(
+      makeGridItem(entry.pinKey, entry.agent, entry.chat, {
+        isPinned: false,
+        isPrimary: false,
+      }),
+    );
+  }
+
   return items;
 }
 
@@ -115,15 +206,18 @@ function tileTooltipSummary(item: SidebarPinnedAgentItem): string {
 function SortableAgentGridTile({
   item,
   canPin,
+  onPin,
   onUnpin,
   onNavigate,
 }: {
   item: SidebarPinnedAgentItem;
   canPin: boolean;
+  onPin: (key: string) => void;
   onUnpin: (key: string) => void;
   onNavigate: () => void;
 }) {
-  const sortable = useSortable({ id: item.key, disabled: !canPin });
+  const canDrag = canPin && item.isPinned;
+  const sortable = useSortable({ id: item.key, disabled: !canDrag });
   const unreadLabel =
     item.unreadCount > 0
       ? `${item.unreadCount} unread ${item.unreadCount === 1 ? "message" : "messages"} from ${item.agent.name}`
@@ -135,8 +229,8 @@ function SortableAgentGridTile({
     <div
       ref={sortable.setNodeRef}
       style={{ transform: CSS.Transform.toString(sortable.transform) }}
-      {...(canPin ? sortable.attributes : undefined)}
-      {...(canPin ? sortable.listeners : undefined)}
+      {...(canDrag ? sortable.attributes : undefined)}
+      {...(canDrag ? sortable.listeners : undefined)}
       className={cn(
         "group/agent-tile relative min-w-0",
         !sortable.isDragging && "motion-safe:transition-transform",
@@ -204,7 +298,7 @@ function SortableAgentGridTile({
         />
       ) : null}
 
-      {canPin && (
+      {canPin && item.isPinned && (
         <button
           type="button"
           aria-label={`Unpin ${item.agent.name}`}
@@ -219,6 +313,24 @@ function SortableAgentGridTile({
           className="absolute left-0.5 top-0.5 flex size-5 items-center justify-center rounded-full bg-sidebar/90 text-muted-foreground opacity-0 transition-opacity hover:bg-sidebar-accent hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring group-hover/agent-tile:opacity-100 group-focus-within/agent-tile:opacity-100 pointer-coarse:opacity-100"
         >
           <X aria-hidden className="size-3" />
+        </button>
+      )}
+
+      {canPin && !item.isPinned && !item.isPrimary && (
+        <button
+          type="button"
+          aria-label={`Pin ${item.agent.name}`}
+          title={`Pin ${item.agent.name}`}
+          onPointerDown={(event) => event.stopPropagation()}
+          onMouseDown={(event) => event.stopPropagation()}
+          onClick={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            onPin(item.key);
+          }}
+          className="absolute left-0.5 top-0.5 flex size-5 items-center justify-center rounded-full bg-sidebar/90 text-muted-foreground opacity-0 transition-opacity hover:bg-sidebar-accent hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring group-hover/agent-tile:opacity-100 group-focus-within/agent-tile:opacity-100 pointer-coarse:opacity-100"
+        >
+          <Pin aria-hidden className="size-3" />
         </button>
       )}
     </div>
@@ -368,14 +480,17 @@ export function SidebarPinnedAgentGrid({
   const handleNavigate = useCallback(() => {
     if (isMobile) setSidebarOpen(false);
   }, [isMobile, setSidebarOpen]);
-  const keys = useMemo(() => items.map((item) => item.key), [items]);
+  const pinnedKeys = useMemo(
+    () => items.filter((item) => item.isPinned).map((item) => item.key),
+    [items],
+  );
 
   function handleDragEnd({ active, over }: DragEndEvent) {
     if (!over || active.id === over.id) return;
-    const from = keys.indexOf(String(active.id));
-    const to = keys.indexOf(String(over.id));
+    const from = pinnedKeys.indexOf(String(active.id));
+    const to = pinnedKeys.indexOf(String(over.id));
     if (from >= 0 && to >= 0) {
-      onReorder(arrayMove(keys, from, to));
+      onReorder(arrayMove(pinnedKeys, from, to));
     }
   }
 
@@ -405,46 +520,48 @@ export function SidebarPinnedAgentGrid({
     <section
       aria-label="Pinned agents"
       data-slot="pinned-agent-grid"
-      className="mx-2 mb-2 flex flex-col gap-1"
+      className="mx-2 mb-2 flex flex-col"
     >
-      <div className="flex items-center justify-between px-1">
-        <span data-slot="sidebar-group-label" className="select-none">
-          Agents
-        </span>
-        {canPin && availableAgents.length > 0 && (
-          <PinAgentFlyout
-            availableAgents={availableAgents}
-            onPin={onPin}
-            isMobile={isMobile}
-            trigger={
-              <button
-                type="button"
-                aria-label="Pin agent"
-                title="Pin agent"
-                className="flex size-5 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              >
-                <Plus aria-hidden className="size-3.5" />
-              </button>
-            }
-          />
-        )}
-      </div>
       <div
         onScroll={handleScroll}
         className="max-h-60 overflow-y-auto scrollbar-while-scrolling"
       >
         <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd}>
-          <SortableContext items={keys} strategy={rectSortingStrategy}>
-            <div className="grid grid-cols-3 gap-1">
+          <SortableContext items={pinnedKeys} strategy={rectSortingStrategy}>
+            <div className="grid grid-cols-[repeat(auto-fill,minmax(68px,1fr))] gap-1">
               {items.map((item) => (
                 <SortableAgentGridTile
                   key={item.key}
                   item={item}
                   canPin={canPin}
+                  onPin={onPin}
                   onUnpin={onUnpin}
                   onNavigate={handleNavigate}
                 />
               ))}
+              {canPin && availableAgents.length > 0 && (
+                <PinAgentFlyout
+                  availableAgents={availableAgents}
+                  onPin={onPin}
+                  isMobile={isMobile}
+                  trigger={
+                    <button
+                      type="button"
+                      aria-label="Pin agent"
+                      title="Pin agent"
+                      data-slot="pin-agent-tile"
+                      className="flex w-full min-w-0 flex-col items-center gap-1 rounded-lg px-1 pt-2 pb-1.5 text-center text-muted-foreground transition-colors outline-none hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      <span className="inline-flex size-12 items-center justify-center rounded-xl border border-dashed border-border bg-sidebar-accent/30">
+                        <Plus aria-hidden className="size-4" />
+                      </span>
+                      <span className="w-full truncate text-(length:--text-micro) font-medium leading-tight">
+                        Add
+                      </span>
+                    </button>
+                  }
+                />
+              )}
             </div>
           </SortableContext>
         </DndContext>

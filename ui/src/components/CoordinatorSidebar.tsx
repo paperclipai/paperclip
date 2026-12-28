@@ -40,6 +40,7 @@ import { taskPinKey } from "@/lib/navigation-pin-keys";
 import { PinnedNavigationList, type PinnedNavigationItem } from "./SortablePinnedDnd";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { NavigationPinButton, type PinControls } from "./NavigationPinButton";
+import { usePrimaryAgentPresentation } from "@/components/primary-agent/PrimaryAgentPresentation";
 import { useExperimentalPinnedAgentGrid } from "@/lib/experimental-pinned-agent-grid";
 import {
   SidebarPinnedAgentGrid,
@@ -262,13 +263,19 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   const agentList = agents.data ?? NO_AGENTS;
   const chatList = chats.data ?? NO_CHATS;
   const projectList = projects ?? NO_PROJECTS;
+  const primaryAgent = usePrimaryAgentPresentation(companyId);
   const pinnedAgentGridEnabled = useExperimentalPinnedAgentGrid();
   const pinnedAgentGridItems = useMemo(
     () =>
       pinnedAgentGridEnabled
-        ? buildPinnedAgentGridItems(pinnedNavigation.pins, agentList, chatList)
+        ? buildPinnedAgentGridItems(
+            pinnedNavigation.pins,
+            agentList,
+            chatList,
+            primaryAgent?.primaryAgentId,
+          )
         : NO_PINNED_AGENT_GRID_ITEMS,
-    [pinnedAgentGridEnabled, pinnedNavigation.pins, agentList, chatList],
+    [pinnedAgentGridEnabled, pinnedNavigation.pins, agentList, chatList, primaryAgent?.primaryAgentId],
   );
   const pinnedAgentGridKeys = useMemo(
     () => new Set(pinnedAgentGridItems.map((item) => item.key)),

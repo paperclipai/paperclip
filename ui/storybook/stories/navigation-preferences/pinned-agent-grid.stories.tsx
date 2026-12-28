@@ -205,7 +205,7 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 
 export const ThreePinnedDark: Story = {
-  name: "01 · 3 pinned · Dark",
+  name: "01 · 3 pinned + unread · Dark",
   args: { pinnedCount: 3 },
   globals: { theme: "dark" },
   play: async ({ canvasElement }) => {
@@ -214,23 +214,27 @@ export const ThreePinnedDark: Story = {
     await expect(within(grid).getByRole("link", { name: /Codie/ })).toHaveAttribute("aria-current", "page");
     await expect(within(grid).getByLabelText("3 unread messages from Codie")).toHaveTextContent("3");
     await expect(within(grid).getByLabelText("Unread messages from Mayer")).toBeVisible();
+    // Nova, Quinn, and Iris auto-surface because they have unread messages.
+    await expect(within(grid).getByRole("link", { name: /Nova/ })).toBeVisible();
+    await expect(within(grid).getByRole("button", { name: "Pin agent" })).toBeVisible();
   },
 };
 
 export const ThreePinnedLight: Story = {
-  name: "02 · 3 pinned · Light",
+  name: "02 · 3 pinned + unread · Light",
   args: { pinnedCount: 3 },
   globals: { theme: "light" },
 };
 
 export const SixPinnedMultiRow: Story = {
-  name: "03 · 6 pinned · 2 rows",
+  name: "03 · 6 pinned · Multi-row",
   args: { pinnedCount: 6 },
   globals: { theme: "dark" },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     const grid = await canvas.findByRole("region", { name: "Pinned agents" });
-    await expect(within(grid).getAllByRole("link")).toHaveLength(6);
+    // 6 pinned + Iris (auto-surfaced with 2 unread messages).
+    await expect(within(grid).getAllByRole("link")).toHaveLength(7);
   },
 };
 
@@ -258,13 +262,17 @@ export const PinAgentFlyoutOpen: Story = {
   },
 };
 
-export const EmptyState: Story = {
-  name: "06 · Empty · Pin agents prompt",
+export const DefaultPrimaryAndUnread: Story = {
+  name: "06 · Zero pins · Primary + unread",
   args: { pinnedCount: 0 },
   globals: { theme: "dark" },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await expect(await canvas.findByRole("button", { name: "Pin agents to top" })).toBeVisible();
+    const grid = await canvas.findByRole("region", { name: "Pinned agents" });
+    // First agent (Codie) always shows, plus unread agents (Mayer, Nova, Quinn, Iris).
+    await expect(within(grid).getByRole("link", { name: /Codie/ })).toBeVisible();
+    await expect(within(grid).getByRole("link", { name: /Nova/ })).toBeVisible();
+    await expect(within(grid).getByRole("button", { name: "Pin agent" })).toBeVisible();
   },
 };
 

@@ -89,9 +89,29 @@ describe("buildPinnedAgentGridItems", () => {
     ];
     const items = buildPinnedAgentGridItems(pins, agents, chats);
     expect(items.map((item) => item.agent.id)).toEqual(["agent-mayer", "agent-codie", "agent-speko"]);
-    expect(items[0]).toMatchObject({ unreadCount: 0, isUnread: true, isRunning: false });
-    expect(items[1]).toMatchObject({ unreadCount: 3, isUnread: true, isRunning: true });
-    expect(items[2]).toMatchObject({ unreadCount: 0, isUnread: false, isPaused: true });
+    expect(items[0]).toMatchObject({ unreadCount: 0, isUnread: true, isRunning: false, isPinned: true, isPrimary: false });
+    expect(items[1]).toMatchObject({ unreadCount: 3, isUnread: true, isRunning: true, isPinned: true, isPrimary: true });
+    expect(items[2]).toMatchObject({ unreadCount: 0, isUnread: false, isPaused: true, isPinned: true, isPrimary: false });
+  });
+
+  it("always includes the primary or first active agent and auto-surfaces unread unpinned agents newest first", () => {
+    const unreadChats = [
+      { conversationAgentId: "agent-nova", isUnreadForMe: true, unreadMessageCount: 2, updatedAt: new Date(9_000) },
+      { conversationAgentId: "agent-speko", isUnreadForMe: true, unreadMessageCount: 0, updatedAt: new Date(5_000) },
+      { conversationAgentId: "agent-retired", isUnreadForMe: true, unreadMessageCount: 4, updatedAt: new Date(12_000) },
+    ] as unknown as Pick<Issue, "conversationAgentId" | "isUnreadForMe" | "unreadMessageCount" | "updatedAt">[];
+
+    // No pins, explicit primaryAgentId -> Mayer first, then Nova (9000) and Speko (5000); terminated Retired skipped.
+    const withPrimary = buildPinnedAgentGridItems([], agents, unreadChats, "agent-mayer");
+    expect(withPrimary.map((item) => item.agent.id)).toEqual(["agent-mayer", "agent-nova", "agent-speko"]);
+    expect(withPrimary[0]).toMatchObject({ isPrimary: true, isPinned: false });
+    expect(withPrimary[1]).toMatchObject({ isPrimary: false, isPinned: false, isUnread: true, unreadCount: 2 });
+    expect(withPrimary[2]).toMatchObject({ isPrimary: false, isPinned: false, isUnread: true, unreadCount: 0 });
+
+    // No pins, no primaryAgentId -> falls back to first active agent (Codie).
+    const fallbackFirst = buildPinnedAgentGridItems([], agents, []);
+    expect(fallbackFirst.map((item) => item.agent.id)).toEqual(["agent-codie"]);
+    expect(fallbackFirst[0]).toMatchObject({ isPrimary: true, isPinned: false });
   });
 });
 
@@ -172,6 +192,8 @@ describe("SidebarPinnedAgentGrid", () => {
     expect(container.querySelector('[aria-label="Unread messages from Mayer"]')).not.toBeNull();
     expect(container.querySelector('[aria-label="Codie is working"]')).not.toBeNull();
     expect(container.querySelector('[aria-label="Speko is paused"]')).not.toBeNull();
+    expect(container.querySelector('[data-slot="sidebar-group-label"]')).toBeNull();
+    expect(container.querySelector('[data-slot="pin-agent-tile"]')).not.toBeNull();
 
     const unpinButton = container.querySelector<HTMLButtonElement>('button[aria-label="Unpin Mayer"]');
     expect(unpinButton).not.toBeNull();
@@ -179,6 +201,40 @@ describe("SidebarPinnedAgentGrid", () => {
       unpinButton!.click();
     });
     expect(onUnpin).toHaveBeenCalledWith(agentChatPinKey(COMPANY_ID, "agent-mayer"));
+  });
+
+  it("omits Unpin on the default unpinned primary tile and offers Pin on auto-surfaced unread tiles", () => {
+    const onPin = vi.fn();
+    const items = buildPinnedAgentGridItems([], agents, [
+      { conversationAgentId: "agent-nova", isUnreadForMe: true, unreadMessageCount: 2 },
+    ] as unknown as Pick<Issue, "conversationAgentId" | "isUnreadForMe" | "unreadMessageCount">[]);
+
+    root = createRoot(container);
+    act(() => {
+      root!.render(
+        <MemoryRouter initialEntries={["/PAP/issues"]}>
+          <TooltipProvider>
+            <SidebarPinnedAgentGrid
+              items={items}
+              availableAgents={[agents[1]!, agents[2]!]}
+              canPin={true}
+              onPin={onPin}
+              onUnpin={vi.fn()}
+              onReorder={vi.fn()}
+            />
+          </TooltipProvider>
+        </MemoryRouter>,
+      );
+    });
+
+    expect(container.querySelector('button[aria-label="Unpin Codie"]')).toBeNull();
+    expect(container.querySelector('button[aria-label="Pin Codie"]')).toBeNull();
+    const pinNova = container.querySelector<HTMLButtonElement>('button[aria-label="Pin Nova"]');
+    expect(pinNova).not.toBeNull();
+    act(() => {
+      pinNova!.click();
+    });
+    expect(onPin).toHaveBeenCalledWith(agentChatPinKey(COMPANY_ID, "agent-nova"));
   });
 
   it("shows an empty-state pin trigger when no agents are pinned", () => {
