@@ -12,6 +12,7 @@ import {
   parseDecisionViewDraft,
 } from "./decision-view-host";
 import { DecisionViewCard } from "./DecisionViewCard";
+import { TaskChatComposerTakeoverActionsContext } from "../task-chat/TaskChatComposerTakeoverContext";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -469,5 +470,87 @@ describe("DecisionViewCard trusted host commit boundary", () => {
 
     expect(document.querySelector('[data-testid="decision-view-fullscreen"]')).toBeNull();
     expect(container.querySelector('iframe[data-testid="decision-view-frame"]')?.getAttribute("data-display-mode")).toBe("inline");
+  });
+
+  it("flattens nested chrome, portals Expand into takeover controls, and flex-sizes frame in takeover mode", async () => {
+    const controlsSlot = document.createElement("div");
+    controlsSlot.setAttribute("data-testid", "mock-takeover-controls");
+    document.body.appendChild(controlsSlot);
+
+    try {
+      await act(async () => {
+        root.render(
+          <TaskChatComposerTakeoverActionsContext.Provider
+            value={{
+              mobile: false,
+              skipButton: null,
+              dismiss: vi.fn(),
+              headerSlot: null,
+              controlsSlot,
+              setHeaderClaimed: vi.fn(),
+            }}
+          >
+            <DecisionViewCard
+              interaction={BASE_INTERACTION}
+              presentation="takeover"
+              onSubmitDecision={() => {}}
+              onCancelDecision={() => {}}
+            />
+          </TaskChatComposerTakeoverActionsContext.Provider>,
+        );
+      });
+
+      const card = container.querySelector('[data-testid="decision-view-card"]') as HTMLElement;
+      expect(card).toBeTruthy();
+      expect(card.getAttribute("data-presentation")).toBe("takeover");
+      // No duplicate inner title heading or nested bordered card chrome
+      expect(card.querySelector("h3")).toBeNull();
+      expect(card.className).not.toContain("border-border");
+      expect(card.className).toContain("min-h-0");
+
+      // Expand button is portaled into the outer takeover header controls slot
+      const expandBtn = controlsSlot.querySelector('button[data-testid="decision-view-expand"]') as HTMLButtonElement;
+      expect(expandBtn).toBeTruthy();
+      expect(expandBtn.textContent).toContain("Expand");
+
+      // Frame accepts reported heights above 640px so flex container dictates its viewport ceiling
+      const iframe = container.querySelector('iframe[data-testid="decision-view-frame"]') as HTMLIFrameElement;
+      expect(iframe.className).toContain("min-h-0");
+      await act(async () => {
+        window.dispatchEvent(
+          new MessageEvent("message", {
+            source: iframe.contentWindow,
+            data: {
+              jsonrpc: "2.0",
+              method: "ui/notifications/size-changed",
+              params: { height: 920 },
+            },
+          }),
+        );
+      });
+      expect(iframe.style.height).toBe("920px");
+
+      // Trusted footer stays shrink-0 pinned at the bottom
+      const footer = container.querySelector('[data-testid="decision-view-footer"]') as HTMLElement;
+      expect(footer.className).toContain("shrink-0");
+    } finally {
+      controlsSlot.remove();
+    }
+  });
+
+  it("sets data-overflow based on the iframe viewport height instead of a hardcoded 640px ceiling", () => {
+    const doc = decisionViewDocument('<div class="pv-root">Dynamic content</div>', {
+      data: {},
+      media: {},
+      readOnly: false,
+      initialDraft: null,
+      resolvedValue: null,
+      theme: "dark",
+      displayMode: "inline",
+      styleVariables: {},
+    });
+
+    expect(doc).toContain("var vh=window.innerHeight||doc.clientHeight||0;");
+    expect(doc).toContain("var overflows=vh>0?contentH>vh+2:h>640;");
   });
 });
