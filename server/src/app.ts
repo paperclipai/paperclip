@@ -138,6 +138,7 @@ import {
 import { createComputerFileUploadService } from "./services/computer-file-upload.js";
 import { agentInteractionPermissionRoutes } from "./routes/agent-interaction-permissions.js";
 import { agentPermissionGrantRoutes } from "./routes/agent-permission-grants.js";
+import { approvedAuditReaderGrantRoutes, type AuditReaderDelegation } from "./routes/approved-audit-reader-grants.js";
 import { resolveAgentRunnerTargetForCompany } from "./services/agent-runner-selection.js";
 import type { SetupTokenSessionService } from "./services/setup-token-session.js";
 import {
@@ -516,6 +517,7 @@ export function createManagedBundledPluginWorkerRecovery(input: {
 export async function createApp(
   db: Db,
   opts: {
+    auditReaderDelegations?: readonly AuditReaderDelegation[];
     cloudWarmStandby?: CloudWarmStandby;
     uiMode: UiMode;
     serverPort: number;
@@ -982,6 +984,7 @@ export async function createApp(
     }),
   );
   apiDispatch.use(agentPermissionGrantRoutes(db));
+  apiDispatch.use(approvedAuditReaderGrantRoutes(db, opts.auditReaderDelegations));
   apiDispatch.use(agentInteractionPermissionRoutes(db));
   apiDispatch.use(assetRoutes(db, opts.storageService));
   apiDispatch.use(agentProfileAvatarRoutes(db, opts.storageService));
