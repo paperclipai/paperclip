@@ -14523,6 +14523,9 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           (patch.status !== undefined || patch.assigneeAgentId !== undefined || patch.assigneeUserId !== undefined))) {
           await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
         }
+        if (patch.status !== undefined || patch.assigneeAgentId !== undefined || patch.assigneeUserId !== undefined) {
+          await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueTimers);
+        }
         if (patch.status === "done" || patch.status === "cancelled") {
           await notifyDecisionTargetWork(tx, `issue:${id}`);
         }
@@ -15079,6 +15082,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           }
           await notifyDecisionTargetIssueRemoval(tx, id);
           await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
+          await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueTimers);
           // A deleted task releases its dependents and parent without changing their rows.
           await notifyRunDispatch(tx, owner ? { companyId: owner.companyId, everyTask: true } : undefined);
           if (owner) {

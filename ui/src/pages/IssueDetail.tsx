@@ -446,6 +446,11 @@ import {
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { IssuePrivacyActions } from "@/components/IssuePrivacyActions";
+import {
+  IssueTimersHeaderPill,
+  useIssueTimerMutations,
+  useIssueTimers,
+} from "@/components/IssueTimersSurface";
 import type { ShareSheetImplicitPrincipal } from "@/components/IssueShareSheet";
 import {
   deriveOriginatingActor,
@@ -2998,6 +3003,15 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     () => extractIssueWorkModeChanges(resolvedActivity),
     [resolvedActivity],
   );
+  const timerIssueId = issueId && !issueId.startsWith("chat:") ? issueId : "";
+  const issueTimersQuery = useIssueTimers(timerIssueId, {
+    includeCompleted: true,
+    enabled: Boolean(timerIssueId) && (!conversationMode || secondaryQueriesReady),
+  });
+  const issueTimerMutations = useIssueTimerMutations(timerIssueId);
+  const issueTimersBusy =
+    issueTimerMutations.cancelMutation.isPending ||
+    issueTimerMutations.rescheduleMutation.isPending;
 
   const scrollingHistory = conversationMode ? {
     hasMore: !!hasOlderComments,
@@ -3089,6 +3103,20 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             onOpenSkill={onOpenSkill}
             browsers={browsers}
             onOpenBrowser={onOpenBrowser}
+            issueTimers={issueTimersQuery.data}
+            issueTimersBusy={issueTimersBusy}
+            issueTimerErrors={issueTimerMutations.actionErrors}
+            onCancelTimer={
+              timerIssueId
+                ? (timerId) => issueTimerMutations.cancelMutation.mutateAsync(timerId)
+                : undefined
+            }
+            onRescheduleTimer={
+              timerIssueId
+                ? (timerId, fireAt) =>
+                    issueTimerMutations.rescheduleMutation.mutateAsync({ timerId, fireAt })
+                : undefined
+            }
             hasOlderComments={hasOlderComments}
             preferImmediateReveal={preferImmediateReveal}
             initialHistoryPending={!!issueId && (
@@ -7060,26 +7088,41 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       Boolean(issue?.id) &&
       (!panelVisible || suppressPanelUntilPlan);
 
+    const showConversationTimersPill =
+      isConversationMode &&
+      Boolean(issue?.id) &&
+      !issue!.id.startsWith("chat:") &&
+      secondaryQueriesReady;
+
     setBreadcrumbToolbar(
-      showTaskPanelLauncher ? (
-        <TooltipProvider>
-          <SidePanelToggleButton
-            open={false}
-            onToggle={openTaskSidePanel}
-            shortcut="]"
-            className="shrink-0"
-          />
-        </TooltipProvider>
+      showTaskPanelLauncher || showConversationTimersPill ? (
+        <div className="flex items-center gap-1.5">
+          {showConversationTimersPill ? (
+            <IssueTimersHeaderPill issueId={issue!.id} />
+          ) : null}
+          {showTaskPanelLauncher ? (
+            <TooltipProvider>
+              <SidePanelToggleButton
+                open={false}
+                onToggle={openTaskSidePanel}
+                shortcut="]"
+                className="shrink-0"
+              />
+            </TooltipProvider>
+          ) : null}
+        </div>
       ) : null,
     );
 
     return () => setBreadcrumbToolbar(null);
   }, [
+    isConversationMode,
     isEmbeddedPanel,
     isMobile,
     issue?.id,
     openTaskSidePanel,
     panelVisible,
+    secondaryQueriesReady,
     setBreadcrumbToolbar,
     streamlinedTaskDetailEnabled,
     suppressPanelUntilPlan,
@@ -9228,6 +9271,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
               <SlidersHorizontal className="h-4 w-4" />
             </Button>
           ) : null}
+          <IssueTimersHeaderPill issueId={issue.id} />
           <IssuePrivacyActions
                 issue={issue}
                 companyId={issue.companyId}
