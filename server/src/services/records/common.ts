@@ -1422,10 +1422,7 @@ export async function putPermissionsForDatabase(
       actor?.actorType === "agent" &&
       actor.agentId
     ) {
-      if (
-        lockedDatabase.accessMode !== "restricted" &&
-        !seenPrincipals.has(`agent:${actor.agentId}`)
-      ) {
+      if (!seenPrincipals.has(`agent:${actor.agentId}`)) {
         seenPrincipals.add(`agent:${actor.agentId}`);
         grantsToInsert.push({
           principalType: "agent",
