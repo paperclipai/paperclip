@@ -3456,4 +3456,271 @@ describe("plugin runner task error cause preservation", () => {
       now.mockRestore();
     }
   });
+
+  describe("check_project_auth transient RPC retries", () => {
+    const retryableCheckAuthError = () =>
+      Object.assign(
+        new Error("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying"),
+        {
+          pluginTaskError: {
+            operation: "check_project_auth" as const,
+            rpcErrorCode: "worker_error" as const,
+            cause: "worker_exception" as const,
+            retryable: true,
+          },
+        },
+      );
+
+    it("retries transient retryable worker_exception in authorizeRunnerAdoption after a 20s refusal and succeeds", async () => {
+      let clock = 1_000_000;
+      const now = vi.spyOn(Date, "now").mockImplementation(() => clock);
+      try {
+        const { task } = provider();
+        const perform = task.getMockImplementation()!;
+        let attempts = 0;
+        task.mockImplementation(async op => {
+          if (op.kind === "check_project_auth") {
+            attempts += 1;
+            if (attempts === 1) {
+              clock += 20_400;
+              throw retryableCheckAuthError();
+            }
+          }
+          return perform(op);
+        });
+        const owner = createPluginRunnerTaskOwner({
+          taskId: "task",
+          task,
+          projectIds: ["project-retained"],
+          harness: "antigravity",
+          projectAuthCheckVersion: 1,
+          adoptIdentity: requirements.identity,
+          pollMs: 1,
+        });
+
+        await expect(
+          owner.driver.authorizeRunnerAdoption!("retained-configuration", requirements.identity),
+        ).resolves.toBeUndefined();
+        expect(attempts).toBe(2);
+      } finally {
+        now.mockRestore();
+      }
+    });
+
+    it("retries transient retryable worker_exception during prepareLaunch check_project_auth", async () => {
+      const { task } = provider();
+      const perform = task.getMockImplementation()!;
+      let attempts = 0;
+      task.mockImplementation(async op => {
+        if (op.kind === "prepare") {
+          const { projectAuthChecked: _, projectAuthCheckAtSubmit: __, ...prepared } =
+            await perform(op) as Record<string, unknown>;
+          return prepared;
+        }
+        if (op.kind === "check_project_auth") {
+          attempts += 1;
+          if (attempts === 1) throw retryableCheckAuthError();
+        }
+        return perform(op);
+      });
+      const owner = createPluginRunnerTaskOwner({
+        taskId: "task",
+        task,
+        projectIds: [],
+        harness: "codex",
+        projectAuthCheckVersion: 1,
+        pollMs: 1,
+      });
+
+      await expect(owner.driver.prepareLaunch!(requirements)).resolves.toMatchObject({ configurationId: "configuration" });
+      expect(attempts).toBe(2);
+    });
+
+    it.each([
+      [
+        "non-retryable capability_denied",
+        Object.assign(new Error("capability denied"), {
+          pluginTaskError: {
+            operation: "check_project_auth" as const,
+            rpcErrorCode: "capability_denied" as const,
+            cause: "capability_denied" as const,
+            retryable: false,
+          },
+        }),
+        /capability denied/,
+      ],
+      [
+        "non-retryable invalid_request without explicit retryable flag",
+        Object.assign(new Error("invalid request"), {
+          pluginTaskError: {
+            operation: "check_project_auth" as const,
+            rpcErrorCode: "worker_error" as const,
+            cause: "invalid_request" as const,
+          },
+        }),
+        /invalid request/,
+      ],
+      [
+        "unclassified plain error",
+        new Error("unexpected plain auth failure"),
+        /unexpected plain auth failure/,
+      ],
+    ])("fails closed without retrying on %s", async (_label, failureError, expectedMessage) => {
+      const { task } = provider();
+      const perform = task.getMockImplementation()!;
+      let attempts = 0;
+      task.mockImplementation(async op => {
+        if (op.kind === "check_project_auth") {
+          attempts += 1;
+          throw failureError;
+        }
+        return perform(op);
+      });
+      const owner = createPluginRunnerTaskOwner({
+        taskId: "task",
+        task,
+        projectIds: ["project-retained"],
+        harness: "codex",
+        projectAuthCheckVersion: 1,
+        adoptIdentity: requirements.identity,
+        pollMs: 1,
+      });
+
+      await expect(
+        owner.driver.authorizeRunnerAdoption!("retained-configuration", requirements.identity),
+      ).rejects.toThrow(expectedMessage);
+      expect(attempts).toBe(1);
+    });
+
+    it("fails closed without retrying when project auth is denied (allowed: false)", async () => {
+      const { task } = provider();
+      const perform = task.getMockImplementation()!;
+      let attempts = 0;
+      task.mockImplementation(async op => {
+        if (op.kind === "check_project_auth") {
+          attempts += 1;
+          return { ...(await perform(op) as object), allowed: false };
+        }
+        return perform(op);
+      });
+      const owner = createPluginRunnerTaskOwner({
+        taskId: "task",
+        task,
+        projectIds: ["project-retained"],
+        harness: "codex",
+        projectAuthCheckVersion: 1,
+        adoptIdentity: requirements.identity,
+        pollMs: 1,
+      });
+
+      await expect(
+        owner.driver.authorizeRunnerAdoption!("retained-configuration", requirements.identity),
+      ).rejects.toThrow("project authentication conflicts");
+      expect(attempts).toBe(1);
+    });
+
+    it("stops after bounded attempt exhaustion (3 attempts) on persistent retryable check_project_auth failures", async () => {
+      const { task } = provider();
+      const perform = task.getMockImplementation()!;
+      let attempts = 0;
+      task.mockImplementation(async op => {
+        if (op.kind === "check_project_auth") {
+          attempts += 1;
+          throw retryableCheckAuthError();
+        }
+        return perform(op);
+      });
+      const owner = createPluginRunnerTaskOwner({
+        taskId: "task",
+        task,
+        projectIds: ["project-retained"],
+        harness: "codex",
+        projectAuthCheckVersion: 1,
+        adoptIdentity: requirements.identity,
+        pollMs: 1,
+      });
+
+      await expect(
+        owner.driver.authorizeRunnerAdoption!("retained-configuration", requirements.identity),
+      ).rejects.toThrow("Plugin-provided Runner execution operation unavailable");
+      expect(attempts).toBe(3);
+    });
+
+    it("does not retry once the 45s retry window is exceeded (e.g. a 60s rpc_timeout)", async () => {
+      let clock = 1_000_000;
+      const now = vi.spyOn(Date, "now").mockImplementation(() => clock);
+      try {
+        const { task } = provider();
+        const perform = task.getMockImplementation()!;
+        let attempts = 0;
+        task.mockImplementation(async op => {
+          if (op.kind === "check_project_auth") {
+            attempts += 1;
+            clock += 60_000;
+            throw Object.assign(new Error("Plugin-provided Runner execution operation unavailable"), {
+              pluginTaskError: {
+                operation: "check_project_auth" as const,
+                rpcErrorCode: "timeout" as const,
+                cause: "rpc_timeout" as const,
+                retryable: true,
+              },
+            });
+          }
+          return perform(op);
+        });
+        const owner = createPluginRunnerTaskOwner({
+          taskId: "task",
+          task,
+          projectIds: ["project-retained"],
+          harness: "codex",
+          projectAuthCheckVersion: 1,
+          adoptIdentity: requirements.identity,
+          pollMs: 1,
+        });
+
+        await expect(
+          owner.driver.authorizeRunnerAdoption!("retained-configuration", requirements.identity),
+        ).rejects.toThrow("Plugin-provided Runner execution operation unavailable");
+        expect(attempts).toBe(1);
+      } finally {
+        now.mockRestore();
+      }
+    });
+
+    it("cancels immediately when executionContext aborts during check_project_auth retry backoff", async () => {
+      const { task } = provider();
+      const perform = task.getMockImplementation()!;
+      const controller = new AbortController();
+      let attempts = 0;
+      task.mockImplementation(async op => {
+        if (op.kind === "check_project_auth") {
+          attempts += 1;
+          setTimeout(() => controller.abort(new Error("lease lost")), 10);
+          throw retryableCheckAuthError();
+        }
+        return perform(op);
+      });
+      const executionContext = {
+        active: true,
+        signal: controller.signal,
+        deadlineAtMs: Date.now() + 60_000,
+        execution: { binding: { runId: "run" } },
+      } as unknown as NativeExecutionContext;
+      const owner = createPluginRunnerTaskOwner({
+        taskId: "task",
+        task,
+        projectIds: ["project-retained"],
+        harness: "codex",
+        projectAuthCheckVersion: 1,
+        adoptIdentity: requirements.identity,
+        executionContext,
+        pollMs: 5_000,
+      });
+
+      await expect(
+        owner.driver.authorizeRunnerAdoption!("retained-configuration", requirements.identity),
+      ).rejects.toThrow("Plugin Runner preparation cancelled");
+      expect(attempts).toBe(1);
+    });
+  });
 });
