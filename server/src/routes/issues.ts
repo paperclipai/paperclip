@@ -11439,9 +11439,39 @@ export function issueRoutes(
     });
   });
 
+  async function assertIssueTimerAccess(
+    req: Request,
+    res: Response,
+    issue: NonNullable<Awaited<ReturnType<typeof getIssueById>>>,
+    mode: "read" | "write",
+  ): Promise<boolean> {
+    if (!(await assertIssueReadAllowed(req, res, issue))) return false;
+    if (issue.conversationAgentId) {
+      if (req.actor.type === "board") {
+        if (!req.actor.userId || req.actor.userId !== issue.conversationUserId) {
+          throw forbidden("Only the conversation owner can access or manage timers in this chat");
+        }
+      } else if (
+        req.actor.type === "agent" &&
+        req.actor.agentId !== issue.conversationAgentId &&
+        req.actor.agentId !== issue.assigneeAgentId
+      ) {
+        throw forbidden("Only the conversation agent can access or manage timers in this chat");
+      }
+    }
+    if (mode === "write") {
+      if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return false;
+      const decision = await decideIssueAccess(req, issue, "issue:mutate");
+      if (!decision.allowed) {
+        throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+      }
+    }
+    return true;
+  }
+
   router.get("/issues/:id/timers", async (req, res) => {
-    const issue = await getAccessibleResource(req, res, getIssueReadAccessContext(req, req.params.id as string), "Issue not found");
-    if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
+    const issue = await getAccessibleResource(req, res, getIssueById(req, req.params.id as string), "Issue not found");
+    if (!issue || !(await assertIssueTimerAccess(req, res, issue, "read"))) return;
     const includeCompleted = req.query.includeCompleted !== "false";
     res.json(await issueTimersSvc.listForIssue(issue.companyId, issue.id, { includeCompleted }));
   });
@@ -11451,9 +11481,7 @@ export function issueRoutes(
     validate(createIssueTimerSchema),
     async (req, res) => {
       const issue = await getAccessibleResource(req, res, getIssueById(req, req.params.id as string), "Issue not found");
-      if (!issue) return;
-      if (!(await assertIssueReadAllowed(req, res, issue))) return;
-      if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return;
+      if (!issue || !(await assertIssueTimerAccess(req, res, issue, "write"))) return;
       const actor = getActorInfo(req);
       const result = await issueTimersSvc.schedule(issue.companyId, issue.id, req.body, {
         actorType: actor.actorType,
@@ -11471,9 +11499,7 @@ export function issueRoutes(
     validate(updateIssueTimerSchema),
     async (req, res) => {
       const issue = await getAccessibleResource(req, res, getIssueById(req, req.params.id as string), "Issue not found");
-      if (!issue) return;
-      if (!(await assertIssueReadAllowed(req, res, issue))) return;
-      if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return;
+      if (!issue || !(await assertIssueTimerAccess(req, res, issue, "write"))) return;
       const actor = getActorInfo(req);
       const updated = await issueTimersSvc.reschedule(
         issue.companyId,
@@ -11494,9 +11520,7 @@ export function issueRoutes(
 
   router.post("/issues/:id/timers/:timerId/cancel", async (req, res) => {
     const issue = await getAccessibleResource(req, res, getIssueById(req, req.params.id as string), "Issue not found");
-    if (!issue) return;
-    if (!(await assertIssueReadAllowed(req, res, issue))) return;
-    if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return;
+    if (!issue || !(await assertIssueTimerAccess(req, res, issue, "write"))) return;
     const actor = getActorInfo(req);
     const result = await issueTimersSvc.cancel(
       issue.companyId,
@@ -11515,9 +11539,7 @@ export function issueRoutes(
 
   router.post("/issues/:id/timers/:timerId/run-now", async (req, res) => {
     const issue = await getAccessibleResource(req, res, getIssueById(req, req.params.id as string), "Issue not found");
-    if (!issue) return;
-    if (!(await assertIssueReadAllowed(req, res, issue))) return;
-    if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return;
+    if (!issue || !(await assertIssueTimerAccess(req, res, issue, "write"))) return;
     const actor = getActorInfo(req);
     const triggered = await issueTimersSvc.triggerNow(
       issue.companyId,
