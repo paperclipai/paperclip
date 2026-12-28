@@ -71,8 +71,7 @@ export function registerAgentAccessMemberRoutes(router: Router, db: Db) {
       }
       const subjectType = req.body.subjectType as "user" | "agent" | "team";
       const subjectId = (req.body.subjectId as string).trim();
-      const privacyOwnerUserId = resolveInitialAgentPrivacyOwnerUserId(req.actor, agent.privacyOwnerUserId);
-      const visibility = (agent.visibility === "private" ? "private" : "open") as AgentVisibility;
+      let forbiddenAdd = false;
 
       await db.transaction(async (tx) => {
         const txDb = tx as unknown as Db;
@@ -84,7 +83,22 @@ export function registerAgentAccessMemberRoutes(router: Router, db: Db) {
           targetAgentId: agent.id,
           lock: "update",
         });
-        if (!agent.privacyOwnerUserId && privacyOwnerUserId) {
+        const [lockedAgent] = await tx
+          .select()
+          .from(agents)
+          .where(and(eq(agents.id, agent.id), eq(agents.companyId, agent.companyId)))
+          .for("update")
+          .limit(1);
+        if (!lockedAgent || !(await canActorManageAgentPrivacy(txDb, req, lockedAgent))) {
+          forbiddenAdd = true;
+          return;
+        }
+        const visibility = (lockedAgent.visibility === "private" ? "private" : "open") as AgentVisibility;
+        const privacyOwnerUserId = resolveInitialAgentPrivacyOwnerUserId(
+          req.actor,
+          lockedAgent.privacyOwnerUserId,
+        );
+        if (!lockedAgent.privacyOwnerUserId && privacyOwnerUserId) {
           await tx
             .update(agents)
             .set({ privacyOwnerUserId, updatedAt: new Date() })
@@ -100,6 +114,12 @@ export function registerAgentAccessMemberRoutes(router: Router, db: Db) {
           replace: false,
         });
       });
+      if (forbiddenAdd) {
+        res.status(403).json({
+          error: "Only the agent privacy owner, manager agent, team lead, or an administrator can change agent access",
+        });
+        return;
+      }
 
       const rows = await db
         .select()
