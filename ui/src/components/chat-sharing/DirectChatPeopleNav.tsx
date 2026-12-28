@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { authApi } from "@/api/auth";
+import { useAccountSessionQuery } from "@/api/companies-query";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { QueryErrorState } from "@/components/QueryView";
 import { Badge } from "@/components/ui/badge";
@@ -53,7 +53,7 @@ export interface DirectChatPerson {
 export function useDirectChatPeople(companyId: string | null, search = "") {
   const sharing = useChatSharingEnabled();
   const enabled = sharing && !!companyId;
-  const { data: session } = useQuery({ queryKey: queryKeys.auth.session, queryFn: () => authApi.getSession(), enabled });
+  const { data: session } = useAccountSessionQuery();
   const currentUserId = session?.user.id ?? session?.session.userId ?? null;
   const directoryQuery = useQuery(companyUserDirectoryQueryOptions(companyId, { enabled }));
   const chatsQuery = useQuery(directChatListQueryOptions(companyId, { enabled }));

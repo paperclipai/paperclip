@@ -16,14 +16,23 @@ export function chatShareDetailPath(shareId: string): string {
   return `/shares/${shareId}`;
 }
 
-/** Where a received share is read: the conversation with the person who sent it, opened at the share. */
-export function receivedChatSharePath(share: Pick<ReceivedChatShareSummary, "id" | "createdByUserId">): string {
+/**
+ * Where a received share is read: the conversation with the person who sent
+ * it, opened at the share. A share that the viewer sent to themself has no
+ * conversation, so it opens on the share page.
+ */
+export function receivedChatSharePath(
+  share: Pick<ReceivedChatShareSummary, "id" | "createdByUserId">,
+  viewerUserId?: string | null,
+): string {
+  if (viewerUserId && share.createdByUserId === viewerUserId) return chatShareDetailPath(share.id);
   return directChatPath(share.createdByUserId, share.id);
 }
 
 /** A received share in the Inbox list. The whole row opens the conversation it arrived in. */
 export function ChatShareInboxRow({
   share,
+  viewerUserId,
   senderName,
   unreadState = null,
   onMarkRead,
@@ -33,6 +42,8 @@ export function ChatShareInboxRow({
   className,
 }: {
   share: ReceivedChatShareSummary;
+  /** The signed-in person, so a share they sent to themself opens on the share page. */
+  viewerUserId?: string | null;
   senderName: string;
   unreadState?: ChatShareInboxUnreadState;
   onMarkRead?: () => void;
@@ -72,7 +83,7 @@ export function ChatShareInboxRow({
           </span>
         ) : null}
         <Link
-          to={receivedChatSharePath(share)}
+          to={receivedChatSharePath(share, viewerUserId)}
           className={cn(
             "flex min-w-0 flex-1 items-start gap-2 no-underline text-inherit transition-colors",
             selected ? "hover:bg-transparent" : "hover:bg-accent/50",
