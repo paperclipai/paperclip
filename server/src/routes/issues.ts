@@ -19320,6 +19320,8 @@ export function issueRoutes(
             shouldWakeAssigneeForComment &&
             !(await assigneeWakeHeldByWorkspace(assigneeId))
           ) {
+            const scheduledRetryRunNow = actor.actorType === "user" &&
+              (await decideIssueAccess(req, issue, "issue:mutate")).allowed;
             addWakeup(assigneeId, {
               source: "automation",
               triggerDetail: "system",
@@ -19345,6 +19347,7 @@ export function issueRoutes(
               },
               requestedByActorType: actor.actorType,
               requestedByActorId: actor.actorId,
+              ...(scheduledRetryRunNow ? { scheduledRetryRunNow: true } : {}),
               contextSnapshot: {
                 issueId: id,
                 taskId: id,
@@ -23486,6 +23489,8 @@ export function issueRoutes(
           shouldWakeAssigneeForComment &&
           !wakeHeldByWorkspace
         ) {
+          const scheduledRetryRunNow = actor.actorType === "user" &&
+            (await decideIssueAccess(req, currentIssue, "issue:mutate")).allowed;
           if (reopened) {
             addWakeup(assigneeId, {
               source: "automation",
@@ -23503,6 +23508,7 @@ export function issueRoutes(
               },
               requestedByActorType: actor.actorType,
               requestedByActorId: actor.actorId,
+              ...(scheduledRetryRunNow ? { scheduledRetryRunNow: true } : {}),
               contextSnapshot: {
                 issueId: currentIssue.id,
                 ...wakeProjectContext,
@@ -23542,6 +23548,7 @@ export function issueRoutes(
               },
               requestedByActorType: actor.actorType,
               requestedByActorId: actor.actorId,
+              ...(scheduledRetryRunNow ? { scheduledRetryRunNow: true } : {}),
               contextSnapshot: {
                 issueId: currentIssue.id,
                 ...wakeProjectContext,

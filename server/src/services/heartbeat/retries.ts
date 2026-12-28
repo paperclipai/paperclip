@@ -2188,8 +2188,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       };
     }
 
-    const contextSnapshot = {
-      ...parseObject(scheduled.run.contextSnapshot),
+    const retryNowContext = {
       scheduledRetryAt: now.toISOString(),
       retryNowRequestedAt: now.toISOString(),
       retryNowRequestedByActorType: input.actor?.actorType ?? null,
@@ -2202,7 +2201,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         .update(heartbeatRuns)
         .set({
           scheduledRetryAt: now,
-          contextSnapshot,
+          contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify(retryNowContext)}::jsonb`,
           updatedAt: now,
         })
         .where(
@@ -2216,21 +2215,14 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       if (!row) return null;
 
       if (row.wakeupRequestId) {
-        const wakeupPayload = {
-          ...parseObject(
-            await tx
-              .select({ payload: agentWakeupRequests.payload })
-              .from(agentWakeupRequests)
-              .where(eq(agentWakeupRequests.id, row.wakeupRequestId))
-              .then((rows) => rows[0]?.payload ?? null),
-          ),
+        const wakeupRetryNow = {
           scheduledRetryAt: now.toISOString(),
           retryNowRequestedAt: now.toISOString(),
         };
         await tx
           .update(agentWakeupRequests)
           .set({
-            payload: wakeupPayload,
+            payload: sql`coalesce(${agentWakeupRequests.payload}, '{}'::jsonb) || ${JSON.stringify(wakeupRetryNow)}::jsonb`,
             updatedAt: now,
           })
           .where(eq(agentWakeupRequests.id, row.wakeupRequestId));
