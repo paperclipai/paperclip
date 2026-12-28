@@ -14,6 +14,13 @@ export const listDirectChatMessagesQuerySchema = z.object({
 });
 export type ListDirectChatMessagesQuery = z.infer<typeof listDirectChatMessagesQuerySchema>;
 
+export const listDirectChatsQuerySchema = z.object({
+  /** The `lastMessageAt` of entry number `limit` of the previous page, for conversations that are older. */
+  before: z.string().datetime().optional(),
+  limit: z.coerce.number().int().min(1).max(200).optional(),
+});
+export type ListDirectChatsQuery = z.infer<typeof listDirectChatsQuerySchema>;
+
 export const markDirectChatReadSchema = z.object({
   /**
    * The time of the newest message the reader has on screen. The conversation

@@ -56,6 +56,7 @@ export interface AgentConversationSidebarProps {
   /** The same people for the chat picker, where they are keyboard entries. */
   pickerPeople?: AgentChatPickerProps["people"];
   pickerPeopleFailure?: AgentChatPickerProps["peopleFailure"];
+  pickerPeopleOlder?: AgentChatPickerProps["peopleOlder"];
   onSelectPerson?: (personId: string) => void;
   /** The person whose conversation is open, named on the switcher in place of an agent. */
   activePersonName?: string | null;
@@ -65,7 +66,7 @@ const NO_PINNED_AGENTS: readonly string[] = [];
 const contactRowClassName = "agent-pin-row agent-contact-pin-row group/agent-pin relative rounded-md";
 
 /** Searchable navigation for one conversation per agent. */
-export function AgentConversationSidebar({ agents, renderPeople, pickerPeople, pickerPeopleFailure, onSelectPerson, activePersonName, compact = false, mobileSwitcher = false, topNavSwitcher = false, topNavActions = false, existingChatAgentIds, availableAgents = agents, activeId, activeAgent: providedActiveAgent, previews = {}, unreadAgentIds = [], unreadMessageCounts, loading = false, error, onRetry, initialSearch = "", onSelect, onBrowse, onAddChat, historyLoading, historyError, onRetryHistory, onCreateAgent, onConfigureAgent, onViewAgentTasks, renderAgentAction, pinnedAgentIds = NO_PINNED_AGENTS, pinError, onReorderPins }: AgentConversationSidebarProps) {
+export function AgentConversationSidebar({ agents, renderPeople, pickerPeople, pickerPeopleFailure, pickerPeopleOlder, onSelectPerson, activePersonName, compact = false, mobileSwitcher = false, topNavSwitcher = false, topNavActions = false, existingChatAgentIds, availableAgents = agents, activeId, activeAgent: providedActiveAgent, previews = {}, unreadAgentIds = [], unreadMessageCounts, loading = false, error, onRetry, initialSearch = "", onSelect, onBrowse, onAddChat, historyLoading, historyError, onRetryHistory, onCreateAgent, onConfigureAgent, onViewAgentTasks, renderAgentAction, pinnedAgentIds = NO_PINNED_AGENTS, pinError, onReorderPins }: AgentConversationSidebarProps) {
   const navigate = useNavigate();
   const [pickerOpen, setPickerOpen] = useState(false);
   const [openMenuAgentId, setOpenMenuAgentId] = useState<string | null>(null);
@@ -196,6 +197,7 @@ export function AgentConversationSidebar({ agents, renderPeople, pickerPeople, p
     unreadMessageCounts={unreadMessageCounts}
     people={pickerPeople}
     peopleFailure={pickerPeopleFailure}
+    peopleOlder={pickerPeopleOlder}
     onSelectPerson={onSelectPerson}
     existingChatAgentIds={existingChatAgentIds ?? activeAgents.map(agent => agent.id)} loading={loading} error={error} onRetry={onRetry}
     renderAgentIcon={agent => <AgentAvatar agent={agent} size={32} />}

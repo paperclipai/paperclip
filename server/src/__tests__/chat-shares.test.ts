@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
-import { eq, sql } from "drizzle-orm";
+import { eq, inArray, sql } from "drizzle-orm";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
@@ -521,6 +521,30 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
     const logged = await db.select().from(activityLog).where(eq(activityLog.action, "direct_chat.message_created"));
     expect(logged).toHaveLength(3);
     expect(JSON.stringify(logged.map((row) => row.details))).not.toContain("Lunch");
+  });
+
+  it("pages through the caller's conversations, so an older one stays reachable", async () => {
+    const ctx = await seed();
+    const chats = `/api/companies/${ctx.companyId}/direct-chats`;
+    const others = [ctx.recipient, await ctx.human(), await ctx.human(), await ctx.human(), await ctx.human()];
+    for (const other of others) await ctx.as(ctx.sender).post(`${chats}/${other}/messages`).send({ body: "Hello" });
+    // Two conversations last active in the same millisecond straddle a page boundary.
+    const at = new Date("2026-12-01T10:00:00.000Z");
+    await db.update(directChats).set({ lastMessageAt: at }).where(inArray(directChats.userHighId, [others[1]!, others[2]!]));
+    await db.update(directChats).set({ lastMessageAt: at }).where(inArray(directChats.userLowId, [others[1]!, others[2]!]));
+
+    const seen: string[] = [];
+    let before: string | null = null;
+    let pages = 0;
+    do {
+      const page = await ctx.as(ctx.sender).get(chats).query({ limit: 2, ...(before ? { before } : {}) });
+      expect(page.status).toBe(200);
+      seen.push(...page.body.map((chat: { userId: string }) => chat.userId));
+      before = page.body.length >= 2 ? page.body[1].lastMessageAt : null;
+      pages += 1;
+    } while (before && pages < 10);
+    expect([...seen].sort()).toEqual([...others].sort());
+    expect((await ctx.as(ctx.sender).get(chats).query({ before: "yesterday" })).status).toBeGreaterThanOrEqual(400);
   });
 
   it("answers 404 while the experimental setting is off", async () => {

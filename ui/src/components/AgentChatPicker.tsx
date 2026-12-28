@@ -8,6 +8,8 @@ import { Button } from "@/components/ui/button";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
 import { personInitials } from "@/components/chat-sharing/DirectChatPeopleNav";
+import { directChatPath } from "@/lib/direct-chat-path";
+import { Link } from "@/lib/router";
 import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Command, CommandInput, CommandList, CommandEmpty, CommandGroup, CommandItem } from "@/components/ui/command";
 
@@ -42,6 +44,8 @@ export interface AgentChatPickerProps {
    */
   people?: readonly AgentChatPickerPerson[];
   onSelectPerson?: (personId: string) => void;
+  /** Set while the viewer has conversations older than the ones listed; `load` reads the next page of them. */
+  peopleOlder?: { load: () => void; loading: boolean } | null;
   /** A failed read of the people, shown above the list with a retry. */
   peopleFailure?: { message: string; onRetry: () => void } | null;
   trigger?: ReactNode;
@@ -63,7 +67,7 @@ export function AgentChatPicker({ open, onOpenChange, trigger, ...props }: Agent
   );
 }
 
-function AgentChatPickerResults({ agents, onSelect, onComplete, loading, error, onRetry, existingChatAgentIds, unreadMessageCounts, renderAgentIcon, people, onSelectPerson, peopleFailure }: Omit<AgentChatPickerProps, "open" | "onOpenChange"> & { onComplete: () => void }) {
+function AgentChatPickerResults({ agents, onSelect, onComplete, loading, error, onRetry, existingChatAgentIds, unreadMessageCounts, renderAgentIcon, people, onSelectPerson, peopleFailure, peopleOlder }: Omit<AgentChatPickerProps, "open" | "onOpenChange"> & { onComplete: () => void }) {
   const existingIds = useMemo(() => new Set(existingChatAgentIds), [existingChatAgentIds]);
   const orderedAgents = useMemo(() => {
     if (!unreadMessageCounts || unreadMessageCounts.size === 0) return agents;
@@ -108,7 +112,7 @@ function AgentChatPickerResults({ agents, onSelect, onComplete, loading, error, 
   }, [people, search]);
   const visiblePeople = matchedPeople.slice(0, peopleShown);
   const hiddenPeople = matchedPeople.length - visiblePeople.length;
-  const peopleGroup = visiblePeople.length > 0 ? (
+  const peopleGroup = visiblePeople.length > 0 || peopleOlder ? (
             <CommandGroup heading="People">
               {visiblePeople.map((person) => (
                 <CommandItem
@@ -117,17 +121,29 @@ function AgentChatPickerResults({ agents, onSelect, onComplete, loading, error, 
                   keywords={[person.name]}
                   onSelect={() => { onSelectPerson?.(person.id); onComplete(); }}
                   disabled={openingId !== null}
-                  className="gap-3 px-3 py-3"
+                  className="p-0"
                 >
-                  <Avatar className="size-8">
-                    {person.image ? <AvatarImage src={person.image} alt="" /> : null}
-                    <AvatarFallback>{personInitials(person.name)}</AvatarFallback>
-                  </Avatar>
-                  <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                    <span className="truncate font-medium">{person.name}</span>
-                    <span className={cn("truncate text-xs text-muted-foreground", person.hasMessages ? ANALYTICS_WORK_CONTENT_CLASS : null)}>{person.preview}</span>
-                  </span>
-                  {person.unread > 0 && <Badge variant="ghost" aria-label={`${person.unread} unread ${person.unread === 1 ? "message" : "messages"} from ${person.name}`} className="count-unread shrink-0">{person.unread}</Badge>}
+                  {/* The row is a link, so the conversation opens in a new tab and its
+                      address can be copied. A plain click and Enter select the row. */}
+                  <Link
+                    to={directChatPath(person.id)}
+                    tabIndex={-1}
+                    onClick={(event) => {
+                      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) event.stopPropagation();
+                      else event.preventDefault();
+                    }}
+                    className="flex min-w-0 flex-1 items-center gap-3 px-3 py-3 text-inherit no-underline"
+                  >
+                    <Avatar className="size-8">
+                      {person.image ? <AvatarImage src={person.image} alt="" /> : null}
+                      <AvatarFallback>{personInitials(person.name)}</AvatarFallback>
+                    </Avatar>
+                    <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+                      <span className="truncate font-medium">{person.name}</span>
+                      <span className={cn("truncate text-xs text-muted-foreground", person.hasMessages ? ANALYTICS_WORK_CONTENT_CLASS : null)}>{person.preview}</span>
+                    </span>
+                    {person.unread > 0 && <Badge variant="ghost" aria-label={`${person.unread} unread ${person.unread === 1 ? "message" : "messages"} from ${person.name}`} className="count-unread shrink-0">{person.unread}</Badge>}
+                  </Link>
                 </CommandItem>
               ))}
               {hiddenPeople > 0 ? (
@@ -138,6 +154,17 @@ function AgentChatPickerResults({ agents, onSelect, onComplete, loading, error, 
                   className="px-3 py-2 text-xs text-muted-foreground"
                 >
                   Show {Math.min(hiddenPeople, PICKER_PEOPLE_BATCH)} more {hiddenPeople === 1 ? "person" : "people"}
+                </CommandItem>
+              ) : peopleOlder ? (
+                // Mounted during a search too: the person searched for may be in an older conversation.
+                <CommandItem
+                  value="people:older"
+                  forceMount
+                  disabled={peopleOlder.loading}
+                  onSelect={() => { setPeopleShown((count) => count + PICKER_PEOPLE_BATCH); peopleOlder.load(); }}
+                  className="px-3 py-2 text-xs text-muted-foreground"
+                >
+                  {peopleOlder.loading ? "Loading older conversations…" : "Show older conversations"}
                 </CommandItem>
               ) : null}
             </CommandGroup>

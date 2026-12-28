@@ -1,6 +1,8 @@
 import { useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { useAccountSessionQuery } from "@/api/companies-query";
+import { directChatsApi } from "@/api/directChats";
+import { olderDirectChatsCursor } from "@/lib/direct-chat-pages";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { QueryErrorState } from "@/components/QueryView";
 import { Badge } from "@/components/ui/badge";
@@ -57,8 +59,34 @@ export function useDirectChatPeople(companyId: string | null, search = "") {
   const currentUserId = session?.user.id ?? session?.session.userId ?? null;
   const directoryQuery = useQuery(companyUserDirectoryQueryOptions(companyId, { enabled }));
   const chatsQuery = useQuery(directChatListQueryOptions(companyId, { enabled }));
+  // The first page holds the most recent conversations. Older ones are read a
+  // page at a time, on request, so a long history stays reachable.
+  const firstCursor = chatsQuery.data ? olderDirectChatsCursor(chatsQuery.data) : null;
+  const olderQuery = useInfiniteQuery({
+    queryKey: [...queryKeys.directChats.list(companyId ?? ""), "older"],
+    queryFn: ({ pageParam }) => directChatsApi.list(companyId!, pageParam),
+    initialPageParam: firstCursor ?? "",
+    getNextPageParam: (page) => olderDirectChatsCursor(page) ?? undefined,
+    enabled: false,
+  });
   const directory = directoryQuery.data;
-  const chats = chatsQuery.data;
+  const olderPages = olderQuery.data?.pages;
+  const chats = useMemo(() => {
+    const first = chatsQuery.data;
+    if (!first || !olderPages) return first;
+    // A conversation that became active since an older page was read is in the first page too.
+    const firstIds = new Set(first.map((chat) => chat.id));
+    const seen = new Set<string>();
+    const older = olderPages.flat().filter((chat) => !firstIds.has(chat.id) && !seen.has(chat.id) && seen.add(chat.id));
+    return [...first, ...older];
+  }, [chatsQuery.data, olderPages]);
+  const hasOlder = olderPages ? olderQuery.hasNextPage : firstCursor !== null;
+  const loadingOlder = olderQuery.isFetchingNextPage || (olderQuery.isFetching && !olderPages);
+  const fetchOlder = olderQuery.fetchNextPage;
+  const older = useMemo(
+    () => (hasOlder ? { load: () => void fetchOlder(), loading: loadingOlder } : null),
+    [hasOlder, loadingOlder, fetchOlder],
+  );
 
   const people = useMemo((): DirectChatPerson[] => {
     if (!currentUserId) return [];
@@ -101,8 +129,10 @@ export function useDirectChatPeople(companyId: string | null, search = "") {
     ? { error: directoryQuery.error, action: "load people", retry: () => void directoryQuery.refetch(), retrying: directoryQuery.isFetching }
     : chatsQuery.error
       ? { error: chatsQuery.error, action: "load your conversations with people", retry: () => void chatsQuery.refetch(), retrying: chatsQuery.isFetching }
-      : null;
-  return { enabled: enabled && !!currentUserId, people, failure };
+      : olderQuery.error
+        ? { error: olderQuery.error, action: "load older conversations", retry: () => void olderQuery.fetchNextPage(), retrying: olderQuery.isFetching }
+        : null;
+  return { enabled: enabled && !!currentUserId, people, failure, older };
 }
 
 /**
@@ -121,7 +151,7 @@ export function DirectChatPeopleNav({
 }) {
   const { pathname } = useLocation();
   const activeUserId = decodeURIComponent(pathname.split("/chats/people/")[1]?.split("/")[0] ?? "");
-  const { enabled, people, failure } = useDirectChatPeople(companyId, search);
+  const { enabled, people, failure, older } = useDirectChatPeople(companyId, search);
   const [shown, setShown] = useState(batchSize);
 
   if (!enabled || (people.length === 0 && !failure)) return null;
@@ -183,6 +213,17 @@ export function DirectChatPeopleNav({
           onClick={() => setShown((count) => count + batchSize)}
         >
           Show {Math.min(hidden, batchSize)} more
+        </Button>
+      ) : older ? (
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="justify-start px-2.5 text-muted-foreground"
+          disabled={older.loading}
+          onClick={() => { setShown((count) => count + batchSize); older.load(); }}
+        >
+          {older.loading ? "Loading older conversations…" : "Show older conversations"}
         </Button>
       ) : null}
     </nav>

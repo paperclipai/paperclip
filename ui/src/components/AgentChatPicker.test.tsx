@@ -6,6 +6,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent } from "@paperclipai/shared";
 import { AgentChatPicker } from "./AgentChatPicker";
 
+vi.mock("@/lib/router", () => ({
+  Link: ({ children, to, ...props }: React.ComponentProps<"a"> & { to: string }) => <a href={to} {...props}>{children}</a>,
+}));
+
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 if (typeof ResizeObserver === "undefined") {
@@ -114,6 +118,37 @@ describe("AgentChatPicker", () => {
     });
     expect(onSelectPerson).toHaveBeenCalledWith("user-5");
     expect(onOpenChange).toHaveBeenCalledWith(false);
+  });
+
+  it("offers older conversations, also while a search is on", async () => {
+    const load = vi.fn();
+    renderPicker({ people: [{ id: "user-1", name: "Dana Sender", image: null, preview: "Lunch?", unread: 0 }], peopleOlder: { load, loading: false } });
+    const input = document.body.querySelector<HTMLInputElement>("input")!;
+    const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    await act(async () => {
+      setValue.call(input, "someone from long ago");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const older = Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]')).find((option) => option.textContent === "Show older conversations")!;
+    act(() => older.click());
+    expect(load).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders each person as a link, so a modified click leaves the picker alone", () => {
+    const onSelectPerson = vi.fn();
+    renderPicker({ people: [{ id: "user-1", name: "Dana Sender", image: null, preview: "Lunch?", unread: 0 }], onSelectPerson });
+    const link = document.body.querySelector<HTMLAnchorElement>('[role="option"] a')!;
+    expect(link.getAttribute("href")).toBe("/chats/people/user-1");
+    // The browser opens the new tab; the picker does not also move this one.
+    const modified = new MouseEvent("click", { bubbles: true, cancelable: true, metaKey: true });
+    act(() => { link.dispatchEvent(modified); });
+    expect(modified.defaultPrevented).toBe(false);
+    expect(onSelectPerson).not.toHaveBeenCalled();
+    // A plain click selects the entry and the picker opens the conversation.
+    const plain = new MouseEvent("click", { bubbles: true, cancelable: true });
+    act(() => { link.dispatchEvent(plain); });
+    expect(plain.defaultPrevented).toBe(true);
+    expect(onSelectPerson).toHaveBeenCalledWith("user-1");
   });
 
   it("keeps people reachable while agents fail to load, and reveals more on demand", () => {

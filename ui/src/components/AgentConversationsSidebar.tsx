@@ -312,6 +312,7 @@ export function AgentConversationsSidebar({
         renderPeople={renderPeople}
         pickerPeople={directChatPeople.enabled ? directChatPeople.people : undefined}
         pickerPeopleFailure={pickerPeopleFailure}
+        pickerPeopleOlder={directChatPeople.older}
         onSelectPerson={onSelectPerson}
         activePersonName={activePersonName}
         // Loaded chats stay listed through an outage (the banner covers it); an
@@ -350,6 +351,7 @@ export function AgentConversationsSidebar({
       directChatPeople.enabled,
       directChatPeople.people,
       pickerPeopleFailure,
+      directChatPeople.older,
       onSelectPerson,
       activePersonName,
       sidebarLoading,

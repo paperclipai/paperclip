@@ -6,7 +6,13 @@ const withPerson = (companyId: string, userId: string) => `${base(companyId)}/${
 
 /** Conversations between two people. Part of Chat sharing. */
 export const directChatsApi = {
-  list: (companyId: string) => api.get<DirectChatSummary[]>(base(companyId)),
+  /**
+   * One page of the viewer's conversations, most recently active first. A page
+   * of `DIRECT_CHAT_LIST_LIMIT` entries or more may have older ones after it:
+   * `olderDirectChatsCursor` (lib/direct-chat-pages) gives the `before` that requests them.
+   */
+  list: (companyId: string, before?: string | null) =>
+    api.get<DirectChatSummary[]>(`${base(companyId)}${before ? `?before=${encodeURIComponent(before)}` : ""}`),
   /** One page of the conversation with a person, oldest first. Pass the previous page's `nextBefore` for older messages. */
   getThread: (companyId: string, userId: string, before?: string | null, options?: RequestOptions) =>
     api.get<DirectChatThread>(`${withPerson(companyId, userId)}${before ? `?before=${encodeURIComponent(before)}` : ""}`, options),
