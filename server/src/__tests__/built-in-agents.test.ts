@@ -22,6 +22,7 @@ import {
   companyMemberships,
   companySkillVersions,
   companySkills,
+  costEvents,
   createDb,
   issueThreadInteractions,
   issues,
@@ -38,6 +39,7 @@ import { agentInstructionRevisionService } from "../services/agent-instruction-r
 import { agentInstructionsService } from "../services/agent-instructions.ts";
 import { agentService } from "../services/agents.ts";
 import { approvalService } from "../services/approvals.ts";
+import { budgetService } from "../services/budgets.ts";
 import {
   builtInAgentService as createBuiltInAgentService,
   deriveBuiltInAgentStatus,
@@ -359,6 +361,25 @@ describeEmbeddedPostgres("built-in agents", () => {
 
     expect(enabled.state.agent?.createdByUserId).toBe("board-user");
     expect(automatic.state.agent?.createdByUserId).toBeNull();
+  });
+
+  it("holds a built-in agent that an agent provisions while unpriced usage is blocked", async () => {
+    const companyId = await seedCompany({ requireApproval: false });
+    const [creator] = await db.insert(agents).values({ companyId, name: "Creator", role: "engineer", status: "active", adapterType: "codex_local" }).returning();
+    await db.insert(budgetPolicies).values({ companyId, scopeType: "company", scopeId: companyId, windowKind: "calendar_month_utc", amount: 5000 });
+    await db.insert(costEvents).values({ companyId, agentId: creator!.id, provider: "google", biller: "google", billingType: "metered_api",
+      model: "gemini-unpriced", inputTokens: 100, outputTokens: 20, costCents: 0, costStatus: "unpriced", occurredAt: new Date() });
+    const builtIns = builtInAgentService(db);
+    const byAgent = await builtIns.provision(companyId, "briefs", {}, { requestedByAgentId: creator!.id });
+    const byPerson = await builtIns.provision(companyId, "reflection-coach", {}, { requestedByUserId: "board-user" });
+    const agentId = byAgent.state.agentId!;
+    const [held] = await db.select().from(agents).where(eq(agents.id, agentId));
+    const [free] = await db.select().from(agents).where(eq(agents.id, byPerson.state.agentId!));
+    const block = await budgetService(db).getInvocationBlock(companyId, agentId);
+    await db.delete(costEvents);
+    expect(held!.lifecycleHolds).toContain("budget_unpriced");
+    expect(free!.lifecycleHolds).not.toContain("budget_unpriced");
+    expect(block).toMatchObject({ cause: "budget_exhausted", scopeType: "company" });
   });
 
   it("routes policy-gated built-in provisioning through a pending hire approval", async () => {
