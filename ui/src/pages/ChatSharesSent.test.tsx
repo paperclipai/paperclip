@@ -8,7 +8,8 @@ import { ChatSharesSent, describeSentReadState } from "./ChatSharesSent";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const api = vi.hoisted(() => ({ sent: vi.fn(), experimentalSettings: vi.fn(), directory: vi.fn() }));
+const api = vi.hoisted(() => ({ sent: vi.fn(), experimentalSettings: vi.fn(), directory: vi.fn(), agents: vi.fn() }));
+vi.mock("@/api/agents", () => ({ agentsApi: { list: api.agents } }));
 vi.mock("@/api/chatShares", () => ({ chatSharesApi: { listSentPage: api.sent } }));
 vi.mock("@/api/instanceSettings", () => ({ instanceSettingsApi: { getExperimental: api.experimentalSettings } }));
 vi.mock("@/api/access", () => ({ accessApi: { listUserDirectory: api.directory } }));
@@ -75,6 +76,22 @@ describe("ChatSharesSent", () => {
     expect(describeSentReadState([{ type: "user", readAt: "x" }, { type: "agent", readAt: null }])).toEqual({ label: "Read", allRead: true });
     expect(describeSentReadState([{ type: "agent", readAt: null }])).toEqual({ label: "Sent to its chat", allRead: false });
     expect(describeSentReadState([{ type: "agent", readAt: null }, { type: "agent", readAt: null }])).toEqual({ label: "Sent to their chats", allRead: false });
+  });
+
+  it("names agent recipients, and shows a failed agent lookup with a retry", async () => {
+    const toAgent = sent({ recipients: [{ type: "agent", id: "buyer", readAt: null }] });
+    api.sent.mockResolvedValue({ shares: [toAgent], nextBefore: null });
+    api.agents.mockRejectedValueOnce(new Error("offline")).mockResolvedValue([{ id: "other", name: "Other" }]);
+    await render();
+    await vi.waitFor(() => expect(container.querySelector('[data-testid="sent-shares-agents-error"]')).not.toBeNull());
+    const row = () => container.querySelector('[data-sent-share-row="share-1"]')!.textContent;
+    expect(row()).toContain("To An agent");
+    expect(row()).toContain("Sent to its chat");
+
+    // Loaded without this agent: it was removed, which is not the same as unknown.
+    await act(async () => container.querySelector<HTMLButtonElement>('[data-testid="sent-shares-agents-error"] button')!.click());
+    await vi.waitFor(() => expect(container.querySelector('[data-testid="sent-shares-agents-error"]')).toBeNull());
+    expect(row()).toContain("To A removed agent");
   });
 
   it("lists sent shares with their recipients and read state, and loads older ones on demand", async () => {

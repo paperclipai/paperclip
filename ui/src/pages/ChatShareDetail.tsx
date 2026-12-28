@@ -50,10 +50,11 @@ export function ChatShareDetail() {
   const users = useMemo(() => buildCompanyUserProfileMap(directory?.users), [directory]);
   const needsAgents = !!share
     && (share.items.some((item) => item.snapshot.authorAgentId) || share.recipients.some((recipient) => recipient.type === "agent"));
-  const { data: agents } = useQuery({
+  const agentsQuery = useQuery({
     ...companyAgentsQuery(selectedCompanyId ?? ""),
     enabled: !!selectedCompanyId && needsAgents,
   });
+  const agents = agentsQuery.data;
 
   const waitingForShare = sharingEnabled && !!selectedCompanyId && !isQueryViewSettled(shareView.kind);
   usePageContentReady(!shareId || (settingsSettled && !waitingForShare));
@@ -126,12 +127,21 @@ export function ChatShareDetail() {
         {note ? (
           <p className={cn("text-sm whitespace-pre-wrap break-words", ANALYTICS_WORK_CONTENT_CLASS)}>{note}</p>
         ) : null}
+        {sentByMe && agentsQuery.error && !agents && share.recipients.some((recipient) => recipient.type === "agent") ? (
+          <QueryErrorState
+            size="inline"
+            error={agentsQuery.error}
+            action="load agent names"
+            onRetry={() => void agentsQuery.refetch()}
+            retrying={agentsQuery.isFetching}
+          />
+        ) : null}
         {sentByMe ? (
           <ul data-testid="chat-share-recipients" className="flex list-none flex-col gap-1 p-0 pt-2 border-t border-border/60">
             {share.recipients.map((recipient) => (
               <li key={`${recipient.type}:${recipient.id}`} className="flex items-center justify-between gap-2 text-xs">
                 {recipient.type === "agent" ? (
-                  <Identity name={agents?.find((agent) => agent.id === recipient.id)?.name ?? "An agent"} size="sm" />
+                  <Identity name={agents?.find((agent) => agent.id === recipient.id)?.name ?? (agents ? "A removed agent" : "An agent")} size="sm" />
                 ) : (
                   <Identity name={users.get(recipient.id)?.label ?? "Someone"} avatarUrl={users.get(recipient.id)?.image} size="sm" />
                 )}

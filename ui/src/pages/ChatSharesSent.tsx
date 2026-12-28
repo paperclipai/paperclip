@@ -99,10 +99,14 @@ export function ChatSharesSent() {
   const { data: directory } = useQuery(companyUserDirectoryQueryOptions(selectedCompanyId, { enabled: shares.length > 0 }));
   const users = useMemo(() => buildCompanyUserProfileMap(directory?.users), [directory]);
   const needsAgents = shares.some((share) => share.recipients.some((recipient) => recipient.type === "agent"));
-  const { data: agents } = useQuery({ ...companyAgentsQuery(selectedCompanyId ?? ""), enabled: !!selectedCompanyId && needsAgents });
+  const agentsQuery = useQuery({ ...companyAgentsQuery(selectedCompanyId ?? ""), enabled: !!selectedCompanyId && needsAgents });
+  const agents = agentsQuery.data;
   const agentNames = useMemo(() => new Map((agents ?? []).map((agent) => [agent.id, agent.name])), [agents]);
+  // An agent missing from a loaded list was removed; before the list loads its name is only unknown.
   const nameOf = (recipient: Pick<ChatShareRecipient, "type" | "id">) =>
-    recipient.type === "agent" ? agentNames.get(recipient.id) ?? "An agent" : users.get(recipient.id)?.label ?? "Someone";
+    recipient.type === "agent"
+      ? agentNames.get(recipient.id) ?? (agents ? "A removed agent" : "An agent")
+      : users.get(recipient.id)?.label ?? "Someone";
 
   const waiting = sharingEnabled && !!selectedCompanyId && sent.data === undefined && !sent.error;
   usePageContentReady(settingsFetched && !waiting);
@@ -120,6 +124,14 @@ export function ChatSharesSent() {
         <div role="alert" className="flex items-center gap-2 text-sm text-destructive">
           <p>Unable to load sent shares: {describeError(sent.error).body}</p>
           <Button variant="outline" size="sm" onClick={() => void sent.refetch()}>
+            Retry
+          </Button>
+        </div>
+      ) : null}
+      {needsAgents && agentsQuery.error && !agents ? (
+        <div role="alert" data-testid="sent-shares-agents-error" className="flex items-center gap-2 text-sm text-destructive">
+          <p>Unable to load agent names: {describeError(agentsQuery.error).body}</p>
+          <Button variant="outline" size="sm" disabled={agentsQuery.isFetching} onClick={() => void agentsQuery.refetch()}>
             Retry
           </Button>
         </div>
