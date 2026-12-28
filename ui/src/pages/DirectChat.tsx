@@ -27,11 +27,11 @@ import { cn } from "@/lib/utils";
 function SharedInChat({
   message,
   users,
-  agents,
+  agentById,
 }: {
   message: DirectChatMessage;
   users: ReadonlyMap<string, CompanyUserProfile>;
-  agents: ReadonlyArray<{ id: string; name: string }>;
+  agentById: ReadonlyMap<string, { id: string; name: string }>;
 }) {
   const share = message.share;
   if (!share) {
@@ -58,7 +58,7 @@ function SharedInChat({
         </Link>
       </div>
       {note ? <p className={cn("whitespace-pre-wrap break-words text-sm", ANALYTICS_WORK_CONTENT_CLASS)}>{note}</p> : null}
-      <ChatShareItems items={share.items} users={users} agents={agents} />
+      <ChatShareItems items={share.items} users={users} agentById={agentById} />
     </div>
   );
 }
@@ -111,6 +111,8 @@ function DirectChatConversation() {
   }, [thread.data]);
   const needsAgents = messages.some((message) => message.share?.items.some((item) => item.snapshot.authorAgentId));
   const { data: agents } = useQuery({ ...companyAgentsQuery(companyId), enabled: enabled && needsAgents });
+  // One lookup for the thread; the composer re-renders the page on each key press.
+  const agentById = useMemo(() => new Map((agents ?? []).map((agent) => [agent.id, agent])), [agents]);
 
   useEffect(() => {
     setBreadcrumbs([{ label: "Chat", href: "/chats" }, { label: otherName }]);
@@ -273,7 +275,7 @@ function DirectChatConversation() {
               </span>
               {message.shareId ? (
                 <div className="w-full max-w-(--pct-85)">
-                  <SharedInChat message={message} users={users} agents={agents ?? []} />
+                  <SharedInChat message={message} users={users} agentById={agentById} />
                 </div>
               ) : null}
               {body ? (

@@ -53,6 +53,7 @@ export function ChatShareDetail() {
     ...companyAgentsQuery(selectedCompanyId ?? ""),
     enabled: !!selectedCompanyId && needsAgents,
   });
+  const agentById = useMemo(() => new Map((agents ?? []).map((agent) => [agent.id, agent])), [agents]);
 
   const waitingForShare = sharingEnabled && !!selectedCompanyId && !isQueryViewSettled(shareView.kind);
   usePageContentReady(!shareId || (settingsSettled && !waitingForShare));
@@ -161,7 +162,7 @@ export function ChatShareDetail() {
 
       <div className="border border-border rounded-lg p-4 space-y-3">
         <h3 className="text-sm font-medium">{describeChatShareItems({ messageCount: share.items.filter((item) => item.type === "comment").length, artifactCount: share.items.filter((item) => item.type !== "comment").length })}</h3>
-        <ChatShareItems items={share.items} users={users} agents={agents ?? []} />
+        <ChatShareItems items={share.items} users={users} agentById={agentById} />
       </div>
     </div>
   );

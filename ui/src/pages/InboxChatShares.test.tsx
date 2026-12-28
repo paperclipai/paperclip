@@ -196,6 +196,14 @@ describe("Inbox received chat shares", () => {
     expect(container.querySelector('[data-chat-share-row="share-1"]')).not.toBeNull();
   });
 
+  it("opens a share the viewer sent to themself on the share page, where no conversation exists", async () => {
+    api.experimentalSettings.mockResolvedValue({ enableChatSharing: true });
+    api.receivedShares.mockResolvedValue({ shares: [receivedShare({ createdByUserId: "user-1" })], nextBefore: null });
+    await renderInbox();
+    await vi.waitFor(() => expect(container.querySelector('[data-chat-share-row="share-1"]')).not.toBeNull());
+    expect(container.querySelector('[data-chat-share-row="share-1"] a')?.getAttribute("href")).toBe("/shares/share-1");
+  });
+
   it("keeps only unread shares on the Unread tab", async () => {
     api.experimentalSettings.mockResolvedValue({ enableChatSharing: true });
     api.receivedShares.mockResolvedValue({ shares: [

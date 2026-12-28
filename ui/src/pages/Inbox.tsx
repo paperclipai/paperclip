@@ -933,6 +933,9 @@ function StreamlinedInbox({
     queryFn: () => authApi.getSession(),
   });
   const currentUserId = session?.user.id ?? session?.session.userId ?? null;
+  // Read by the keyboard handler, which is not rebuilt when the session loads.
+  const currentUserIdRef = useRef(currentUserId);
+  currentUserIdRef.current = currentUserId;
   const canArchiveTaskFromTab = canArchiveFromTab || (isTasksUnread && !!currentUserId);
   const minePages = useInboxMineIssues({ companyId: selectedCompanyId, userId: currentUserId, enabled: tab === "mine" });
   const { snapshot: mineSnapshot } = minePages;
@@ -2698,7 +2701,7 @@ function StreamlinedInbox({
             } else if (item.kind === "failed_run") {
               act.navigate(`/agents/${item.run.agentId}/runs/${item.run.id}`);
             } else if (item.kind === "chat_share") {
-              act.navigate(receivedChatSharePath(item.share));
+              act.navigate(receivedChatSharePath(item.share, currentUserIdRef.current));
             }
           }
           break;
@@ -3692,6 +3695,7 @@ function StreamlinedInbox({
                         <ChatShareInboxRow
                           key={shareKey}
                           share={item.share}
+                          viewerUserId={currentUserId}
                           selected={isSelected}
                           senderName={companyUserLabelMap.get(item.share.createdByUserId) ?? "Someone"}
                           unreadState={chatShareUnreadState(item.share)}
