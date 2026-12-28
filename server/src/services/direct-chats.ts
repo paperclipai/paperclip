@@ -97,7 +97,7 @@ export function directChatService(db: Db) {
             and(
               eq(directChats.companyId, companyId),
               or(eq(directChats.userLowId, userId), eq(directChats.userHighId, userId)),
-              notInArray(directChats.id, chats.map((chat) => chat.id)),
+              sql`${directChats.id} <> all(${sql.param(chats.map((chat) => chat.id))}::uuid[])`,
               sql`exists (select 1 from ${directChatMessages} where ${directChatMessages.chatId} = ${directChats.id} and ${directChatMessages.authorUserId} <> ${userId} and ${directChatMessages.body} is not null and ${directChatMessages.createdAt} > ${myLastReadAt})`,
             ),
           )
@@ -146,7 +146,7 @@ export function directChatService(db: Db) {
               createdAt: directChatMessages.createdAt,
             })
             .from(directChatMessages)
-            .where(inArray(directChatMessages.id, latestTextIds))
+            .where(inUuidArray(directChatMessages.id, latestTextIds))
         : [];
       const latestTextById = new Map(latestTextRows.map((row) => [row.id, row]));
       const lastByChat = new Map(lastRows.map((row) => [row.chatId, row]));
