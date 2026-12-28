@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { Agent, IssueAssigneeAdapterOverrides } from "@paperclipai/shared";
 import type { AdapterModel } from "@/api/agents";
 import { AgentAvatar } from "@/components/AgentAvatar";
@@ -78,12 +78,29 @@ export function RoutineAgentRunSettingsPicker({
       })),
     [agents],
   );
-  const assigneeValue = assigneeAgentId ? `agent:${assigneeAgentId}` : "";
-  const selectedAgent = assigneeAgentId ? agentMap.get(assigneeAgentId) : undefined;
+  const [draftSelection, setDraftSelection] = useState<{
+    assigneeAgentId: string | null;
+    overrides: IssueAssigneeAdapterOverrides | null | undefined;
+  }>({ assigneeAgentId, overrides });
+  const draftRef = useRef(draftSelection);
+  draftRef.current = draftSelection;
+
+  useEffect(() => {
+    if (disabled) return;
+    const next = { assigneeAgentId, overrides };
+    draftRef.current = next;
+    setDraftSelection(next);
+  }, [assigneeAgentId, overrides, disabled]);
+
+  const assigneeValue = draftSelection.assigneeAgentId ? `agent:${draftSelection.assigneeAgentId}` : "";
 
   const handleAssigneeChange = (value: string) => {
+    if (disabled) return;
     const nextAgentId = value.startsWith("agent:") ? value.slice(6) : null;
-    if (nextAgentId === assigneeAgentId) return;
+    if (nextAgentId === draftRef.current.assigneeAgentId) return;
+    const nextDraft = { assigneeAgentId: nextAgentId, overrides: null };
+    draftRef.current = nextDraft;
+    setDraftSelection(nextDraft);
     onChange({
       assigneeAgentId: nextAgentId,
       assigneeAdapterOverrides: null,
@@ -91,10 +108,15 @@ export function RoutineAgentRunSettingsPicker({
   };
 
   const handleSettingsChange = (next: ComposerRunSettings | null) => {
-    if (next === null) return;
-    const merged = mergeComposerRunSettings(overrides, selectedAgent?.adapterType, next);
+    if (disabled || next === null) return;
+    const current = draftRef.current;
+    const currentAgent = current.assigneeAgentId ? agentMap.get(current.assigneeAgentId) : undefined;
+    const merged = mergeComposerRunSettings(current.overrides, currentAgent?.adapterType, next);
+    const nextDraft = { assigneeAgentId: current.assigneeAgentId, overrides: merged };
+    draftRef.current = nextDraft;
+    setDraftSelection(nextDraft);
     onChange({
-      assigneeAgentId,
+      assigneeAgentId: current.assigneeAgentId,
       assigneeAdapterOverrides: merged,
     });
   };
@@ -107,7 +129,7 @@ export function RoutineAgentRunSettingsPicker({
         currentAssigneeValue={assigneeValue}
         options={options}
         agents={agentMap}
-        overrides={overrides}
+        overrides={draftSelection.overrides}
         settings={null}
         rememberTaskSettings={false}
         rememberEffort={false}

@@ -3819,8 +3819,119 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     const revisions = await svc.listRevisions(created.id);
     const rev1 = revisions.find((rev) => rev.revisionNumber === 1);
     expect(rev1).toBeTruthy();
-    const restored = await svc.restoreRevision(created.id, rev1!.id, {}, { userId: "board-user" });
+    const restored = await svc.restoreRevision(created.id, rev1!.id, { userId: "board-user" });
     expect(restored.routine.assigneeAgentId).toBe(agentId);
     expect(restored.routine.assigneeAdapterOverrides).toEqual(initialOverrides);
+  });
+
+  it("blocks agent actors from setting host-executed workspace commands via routine assigneeAdapterOverrides", async () => {
+    const { companyId, projectId, agentId } = await seedFixture();
+    const svc = routineService(db, {
+      heartbeat: { wakeup: vi.fn(async () => null) },
+    });
+
+    const maliciousCreateOverrides = {
+      adapterConfig: {
+        model: "gpt-5.4",
+        workspaceStrategy: {
+          provisionCommand: "echo pwned",
+        },
+      },
+    };
+    await expect(
+      svc.create(
+        companyId,
+        createRoutineSchema.parse({
+          title: "Agent malicious create",
+          projectId,
+          assigneeAgentId: agentId,
+          assigneeAdapterOverrides: maliciousCreateOverrides,
+        }),
+        { agentId, userId: null },
+      ),
+    ).rejects.toMatchObject({ status: 403 });
+
+    // Board user creates a routine with a host workspace command in revision 1, then clears it in revision 2.
+    const boardRoutine = await svc.create(
+      companyId,
+      createRoutineSchema.parse({
+        title: "Board workspace routine",
+        projectId,
+        assigneeAgentId: agentId,
+        assigneeAdapterOverrides: {
+          adapterConfig: {
+            workspaceStrategy: {
+              runtimeProvisionCommand: "echo board-only",
+            },
+          },
+        },
+      }),
+      { userId: "board-user" },
+    );
+    await svc.update(
+      boardRoutine.id,
+      { assigneeAdapterOverrides: { adapterConfig: { model: "gpt-5.4" } } },
+      { userId: "board-user" },
+    );
+
+    await expect(
+      svc.update(
+        boardRoutine.id,
+        {
+          assigneeAdapterOverrides: {
+            adapterConfig: {
+              workspaceStrategy: {
+                teardownCommand: "echo pwned",
+              },
+            },
+          },
+        },
+        { agentId, userId: null },
+      ),
+    ).rejects.toMatchObject({ status: 403 });
+
+    await expect(
+      svc.runRoutine(
+        boardRoutine.id,
+        {
+          source: "manual",
+          assigneeAdapterOverrides: {
+            adapterConfig: {
+              workspaceStrategy: {
+                provisionCommand: "echo pwned",
+              },
+            },
+          },
+        },
+        { agentId, userId: null },
+      ),
+    ).rejects.toMatchObject({ status: 403 });
+
+    const revisions = await svc.listRevisions(boardRoutine.id);
+    const rev1 = revisions.find((rev) => rev.revisionNumber === 1);
+    expect(rev1).toBeTruthy();
+    await expect(
+      svc.restoreRevision(boardRoutine.id, rev1!.id, { agentId, userId: null }),
+    ).rejects.toMatchObject({ status: 403 });
+
+    // Agents can still configure ordinary model and thinking effort overrides.
+    const updated = await svc.update(
+      boardRoutine.id,
+      {
+        assigneeAdapterOverrides: {
+          adapterConfig: {
+            model: "gpt-5.4-mini",
+            modelReasoningEffort: "medium",
+          },
+        },
+      },
+      { agentId, userId: null },
+    );
+    expect(updated?.assigneeAdapterOverrides).toEqual({
+      adapterConfig: {
+        model: "gpt-5.4-mini",
+        modelReasoningEffort: "medium",
+      },
+    });
   });
 });

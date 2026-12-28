@@ -1,4 +1,5 @@
 import { assertSupportSessionMayMintCredentials, type SupportSessionActor } from "./cloud-support-session.js";
+import { collectIssueWorkspaceCommandPaths } from "../routes/workspace-command-authz.js";
 import { persistRoutineRevision } from "./routine-revision-writes.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
@@ -225,6 +226,18 @@ function assertAgentMayNotConfigureRoutineEnv(actor: Actor, env: unknown) {
   if (actor.agentId && env !== undefined) {
     throw forbidden("Agents cannot configure routine environment variables");
   }
+}
+
+function assertAgentMayNotConfigureRoutineHostWorkspaceCommands(
+  actor: Actor | undefined,
+  input: { assigneeAdapterOverrides?: unknown; executionWorkspaceSettings?: unknown },
+) {
+  if (!actor?.agentId) return;
+  const paths = collectIssueWorkspaceCommandPaths(input);
+  if (paths.length === 0) return;
+  throw forbidden(
+    `Agent keys cannot modify host-executed workspace commands (${paths.join(", ")}).`,
+  );
 }
 type RoutineRow = typeof routines.$inferSelect;
 type RoutineTriggerRow = typeof routineTriggers.$inferSelect;
@@ -2576,6 +2589,7 @@ export function routineService(
             parent_issue_id,
             title,
             assignee_agent_id,
+            assignee_adapter_overrides,
             priority,
             status,
             concurrency_policy,
@@ -3147,6 +3161,9 @@ export function routineService(
       if (input.goalId) await assertGoal(companyId, input.goalId);
       if (input.parentIssueId) await assertParentIssue(companyId, input.parentIssueId);
       assertAgentMayNotConfigureRoutineEnv(actor, input.env);
+      assertAgentMayNotConfigureRoutineHostWorkspaceCommands(actor, {
+        assigneeAdapterOverrides: input.assigneeAdapterOverrides,
+      });
       const env = input.env === undefined || input.env === null
         ? null
         : await secretsSvc.normalizeEnvBindingsForPersistence(companyId, input.env, {
@@ -3262,6 +3279,9 @@ export function routineService(
       const nextTitle = patch.title ?? existing.title;
       const nextDescription = patch.description === undefined ? existing.description : patch.description;
       assertAgentMayNotConfigureRoutineEnv(actor, patch.env);
+      assertAgentMayNotConfigureRoutineHostWorkspaceCommands(actor, {
+        assigneeAdapterOverrides: patch.assigneeAdapterOverrides,
+      });
       const nextEnv = patch.env === undefined
         ? undefined
         : patch.env === null
@@ -4080,6 +4100,15 @@ export function routineService(
         }
         if (
           actor.agentId &&
+          JSON.stringify(canonicalizeJsonValue(locked.assigneeAdapterOverrides ?? null)) !==
+            JSON.stringify(canonicalizeJsonValue(routineSnapshot.assigneeAdapterOverrides ?? null))
+        ) {
+          assertAgentMayNotConfigureRoutineHostWorkspaceCommands(actor, {
+            assigneeAdapterOverrides: routineSnapshot.assigneeAdapterOverrides,
+          });
+        }
+        if (
+          actor.agentId &&
           routineSnapshot.assigneeAgentId !== locked.assigneeAgentId &&
           hasNonEmptyRoutineEnv(locked.env)
         ) {
@@ -4243,6 +4272,10 @@ export function routineService(
       ) {
         throw forbidden("Agents cannot override assigneeAgentId on routines with environment variables");
       }
+      assertAgentMayNotConfigureRoutineHostWorkspaceCommands(actor, {
+        assigneeAdapterOverrides: input.assigneeAdapterOverrides,
+        executionWorkspaceSettings: input.executionWorkspaceSettings,
+      });
       await assertAssignableAgent(db, routine.companyId, assigneeAgentId, { kind: "routine" });
       const trigger = input.triggerId ? await getTriggerById(input.triggerId) : null;
       if (trigger && trigger.routineId !== routine.id) throw forbidden("Trigger does not belong to routine");
