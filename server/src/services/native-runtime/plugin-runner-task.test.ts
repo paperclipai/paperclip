@@ -1981,6 +1981,46 @@ describe("verifyPluginRunnerTaskReattachment", () => {
     });
   });
 
+  it("retries verifyPluginRunnerTaskReattachment on retryable pluginTaskError status failures before succeeding", async () => {
+    let attempts = 0;
+    const task = vi.fn(async (operation: any): Promise<unknown> => {
+      if (operation.kind === "status") {
+        if (attempts++ === 0) {
+          throw Object.assign(new Error("plugin rpc timeout"), {
+            pluginTaskError: {
+              operation: "status" as const,
+              rpcErrorCode: "rpc_timeout" as const,
+              cause: "rpc_timeout" as const,
+              retryable: true,
+            },
+          });
+        }
+        return {
+          kind: "status",
+          taskId: "task",
+          phase: "running",
+          executionStopped: false,
+          sessionStateAvailable: true,
+        };
+      }
+      if (operation.kind === "read_state") {
+        return {
+          kind: "state",
+          taskId: "task",
+          state: {
+            schema: "paperclip.runner.durable.state.v1",
+            ...requirements.identity,
+            lifecycle: "ready",
+            outbox: [],
+          },
+        };
+      }
+      throw new Error(`unexpected operation: ${operation.kind}`);
+    });
+    await expect(verifyPluginRunnerTaskReattachment(task, requirements.identity)).resolves.toBeUndefined();
+    expect(task.mock.calls.map(([op]) => op.kind)).toEqual(["status", "status", "read_state"]);
+  });
+
   it("maps adoption activation reattachment errors through mapReattachmentError", async () => {
     const task = vi.fn(async (operation: any): Promise<unknown> => {
       if (operation.kind === "status") {
@@ -3362,5 +3402,58 @@ describe("plugin runner task error cause preservation", () => {
     );
     expect((failureError as Error).cause).toBe(transportError);
     await registration.release("detach");
+  });
+
+  it("recovers launcher status after an initial 15s rpc_timeout when a retry succeeds within 45s", async () => {
+    let clock = 1_000_000;
+    const now = vi.spyOn(Date, "now").mockImplementation(() => clock);
+    try {
+      const { task } = provider();
+      const perform = task.getMockImplementation()!;
+      let statusAttempts = 0;
+      const rpcTimeoutError = Object.assign(new Error("plugin rpc timeout"), {
+        pluginTaskError: {
+          operation: "status" as const,
+          rpcErrorCode: "rpc_timeout" as const,
+          cause: "rpc_timeout" as const,
+          retryable: true,
+        },
+      });
+      task.mockImplementation(async operation => {
+        if (operation.kind === "submit") {
+          throw Object.assign(new Error("submit socket closed"), {
+            pluginTaskError: {
+              operation: "submit" as const,
+              rpcErrorCode: "worker_unavailable" as const,
+              cause: "upstream_transport_error" as const,
+              retryable: true,
+            },
+          });
+        }
+        if (operation.kind === "status" && statusAttempts++ === 0) {
+          clock += 15_000;
+          throw rpcTimeoutError;
+        }
+        return perform(operation);
+      });
+      const owner = createPluginRunnerTaskOwner({
+        taskId: "task",
+        projectAuthCheckVersion: 1,
+        task,
+        projectIds: [],
+        harness: "codex",
+        pollMs: 1,
+      });
+      await prepare(owner);
+      const registration = await owner.registration({} as never, "run");
+      owner.launcher(launchSpec());
+      registration.activate();
+
+      await expect(registration.ready()).resolves.toBeUndefined();
+      expect(statusAttempts).toBeGreaterThanOrEqual(2);
+      await registration.release("detach");
+    } finally {
+      now.mockRestore();
+    }
   });
 });

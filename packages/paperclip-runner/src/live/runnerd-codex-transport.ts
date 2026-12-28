@@ -76,6 +76,7 @@ import type { DurableRecoveryCoreCommand } from "../control-plane/prp-transport-
 import type { NativeRunIdentity, NativeTurnControlCapabilities } from "../contracts/types.js";
 import type { PrpEvent } from "../protocol/replay-contract.js";
 import { NativeSessionCloseUnrecoverableError, NativeSessionProtocolIntegrityError } from "../contracts/native-session-backend.js";
+import { readSessionConsumptionFailureCause, type SessionConsumptionFailureCause } from "../native-session-consumption-cause.js";
 import type {
   HarnessSession,
   HarnessRuntimeRequestResolution,
@@ -1110,6 +1111,7 @@ function runnerdRecoveredTurnTerminal(
 
 type RunnerdStoppedTurnCommand = Pick<DurableRecoveryCoreCommand, "type" | "status" | "result"> & {
   controllerSeq?: number;
+  payload?: unknown;
 };
 
 function confirmedStopTurnId(command: RunnerdStoppedTurnCommand): string | null {
@@ -1146,12 +1148,34 @@ function runnerdTurnHasProposedResult(
   return hasProposedResult;
 }
 
-/**
- * Settles a persisted active turn that the runner explicitly stopped via
- * `turn.stop` before suspension (`status: "stopped"`, `providerExitConfirmed: true`).
- * Unlike provider process crashes, `turn.stop` clears `activeProviderTurnId`
- * and moves `lifecycle` to `prepared` without emitting a `turn.*` terminal event.
- */
+function readTurnConsumptionFailure(
+  commands: readonly RunnerdStoppedTurnCommand[],
+  stopIndex: number,
+  startIndex: number,
+  turnId: string,
+): string | null | undefined {
+  const stopPayload = record(commands[stopIndex]?.payload);
+  const stopReason = typeof stopPayload.reason === "string" ? stopPayload.reason : "";
+  const stopCause = typeof stopPayload.failureCause === "string" && stopPayload.failureCause.trim().length > 0
+    ? stopPayload.failureCause.trim()
+    : null;
+  if (stopReason === "Native session event consumption failed." || stopCause !== null) {
+    return stopCause;
+  }
+  for (let idx = stopIndex - 1; idx > startIndex; idx -= 1) {
+    const cmd = commands[idx];
+    if (cmd?.type !== "turn.interrupt") continue;
+    const interruptPayload = record(cmd.payload);
+    if (typeof interruptPayload.turnId === "string" && interruptPayload.turnId !== turnId) continue;
+    if (interruptPayload.reason === "Native session event consumption failed.") {
+      return typeof interruptPayload.failureCause === "string" && interruptPayload.failureCause.trim().length > 0
+        ? interruptPayload.failureCause.trim()
+        : null;
+    }
+  }
+  return undefined;
+}
+
 function runnerdStoppedTurnTerminal(
   commands: readonly RunnerdStoppedTurnCommand[],
   turnId: string,
@@ -1159,24 +1183,41 @@ function runnerdStoppedTurnTerminal(
   runId?: string,
 ): RunnerdRecoveredTurnTerminal | null {
   if (!turnId) return null;
-  let stopped = false;
-  for (const command of commands) {
+  let stoppedAt = -1;
+  let startedAt = -1;
+  for (let index = 0; index < commands.length; index += 1) {
+    const command = commands[index]!;
     if (command.type === "turn.stop" && command.status === "completed") {
-      if (confirmedStopTurnId(command) === turnId) stopped = true;
+      if (confirmedStopTurnId(command) === turnId) stoppedAt = index;
       continue;
     }
     if (
-      stopped &&
       command.type === "turn.start" &&
       command.status === "completed" &&
       record(record(command.result).result).providerTurnId === turnId
     ) {
-      stopped = false;
+      startedAt = index;
+      stoppedAt = -1;
     }
   }
-  if (!stopped) return null;
+  if (stoppedAt < 0) return null;
   if (runnerdTurnHasProposedResult(events, turnId, runId)) {
     return { status: "completed", error: null };
+  }
+  const consumptionCause = readTurnConsumptionFailure(commands, stoppedAt, startedAt, turnId);
+  if (consumptionCause !== undefined) {
+    return {
+      status: "failed",
+      error: {
+        code: "provider_turn_lost_on_restore",
+        recoverable: true,
+        eventConsumptionFailure: true,
+        ...(consumptionCause ? { cause: consumptionCause } : {}),
+        message: consumptionCause
+          ? `Native session event consumption failed before runner suspension: ${consumptionCause}`
+          : "Native session event consumption failed before runner suspension.",
+      },
+    };
   }
   return {
     status: "failed",
@@ -1763,11 +1804,16 @@ async function awaitAdoptedRunnerAuthentication(input: {
       const now = Date.now();
       if (now >= nextProbeAt) {
         if (probeIntervalMs > 0) nextProbeAt = now + probeIntervalMs;
-        const alive = await input.isAlive();
+        let alive: boolean | undefined;
+        try {
+          alive = await input.isAlive();
+        } catch {
+          alive = undefined;
+        }
         if (cancelled) return;
         input.throwIfFailed();
         checkDeadline();
-        if (!alive) {
+        if (alive === false) {
           const exitError = await Promise.resolve(input.readExitError?.()).catch(() => null);
           throw createAdoptedRunnerExitedError(
             "native_adopted_runner_exited: runner exited before PRP authentication",
@@ -4795,6 +4841,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   #closePromise: Promise<void> | null = null;
   #closeTimings: CloseTimings = {};
   #retainUnsettledRemoteRunner = false;
+  #consumptionFailure: SessionConsumptionFailureCause | null = null;
+  #adoptedLivenessUnverifiedSince: number | null = null;
   #pendingCloseCheckpointRetry: CloseCheckpointRetry | null = null;
   #failedCloseCheckpoint: CloseCheckpointRetry | null = null;
   #shutdownSettled = false;
@@ -5397,9 +5445,24 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           quiesceForWarmAttach: true,
         },
         deadline,
+        true,
       ),
       onBlocked: (blockers) => this.#diagnostic(`warm attachment awaiting quiescence: ${JSON.stringify(blockers)}`),
     });
+  }
+
+  async #raceStartupOpen<T>(operation: Promise<T>): Promise<T> {
+    this.#assertStartupOpen();
+    const value = await Promise.race([
+      operation,
+      this.#failureSignal,
+      this.#closedSignal.then(() => {
+        this.#assertStartupOpen();
+        throw new Error("runnerd transport closed during startup");
+      }),
+    ]);
+    this.#assertStartupOpen();
+    return value;
   }
 
   async #awaitWarmRunnerConnection(deadline: number): Promise<void> {
@@ -5409,6 +5472,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const reconnectPoll = createPollBackoff({ maxDelayMs: 25 });
     const exitProbe = { nextAdoptedProbeAt: Date.now() + 250 };
     while (Date.now() < deadline) {
+      this.#assertStartupOpen();
       this.#throwIfFailed();
       const connectionCount = core.activeRunnerConnectionCount();
       if (connectionCount === 1) {
@@ -5435,8 +5499,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           "native_runner_warm_attachment_runner_exited: runner exited before authority rotation",
         );
       }
-      await waitPollDelay(reconnectPoll.nextDelayMs(deadline - Date.now()), [this.#failureSignal]);
+      await waitPollDelay(reconnectPoll.nextDelayMs(deadline - Date.now()), [this.#closedSignal, this.#failureSignal]);
     }
+    this.#assertStartupOpen();
     throw new Error(
       `provider_transport_failed: warm runner did not re-authenticate within ${this.options.runnerReconnectGraceMs ?? 5_000}ms`,
     );
@@ -5674,7 +5739,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     currentRunGrant?: NativeRunRuntimeGrant;
     completionContract?: { revision: string; criterionIds: readonly string[] };
   }): Promise<void> {
-    const earlyClaim = this.#earlyClaim?.runId === input.runId ? this.#earlyClaim.operation : undefined;
+    const earlyClaim = this.#earlyClaim !== null && this.#earlyClaim.runId === input.runId ? this.#earlyClaim.operation : undefined;
     if (this.#attachmentOperation !== null && earlyClaim === undefined) {
       return Promise.reject(new Error("native_runner_run_attachment_in_progress"));
     }
@@ -5930,7 +5995,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
             startPreviousRelease();
             break;
           }
-          const physical = await this.options.readRunnerState!();
+          const physical = await this.#raceStartupOpen(this.options.readRunnerState!());
           if (isActivatedOnDesired()) {
             startPreviousRelease();
             break;
@@ -5948,12 +6013,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           if (registration?.connection?.mode === "listen") {
             await this.#waitForStateChange(statePoll.nextDelayMs(deadline - Date.now()));
           } else {
-            await waitPollDelay(statePoll.nextDelayMs(deadline - Date.now()));
+            await waitPollDelay(statePoll.nextDelayMs(deadline - Date.now()), [this.#closedSignal, this.#failureSignal]);
           }
         }
       });
       const runRegistrationActivate = () => measureAttachStep("runner.attach.registration_activate", async () => {
-        await registration?.activate?.();
+        if (registration?.activate) {
+          await this.#raceStartupOpen(Promise.resolve(registration.activate()));
+        }
         if (registration?.failure) {
           void registration.failure.catch((error: unknown) => {
             this.#failTransport(
@@ -6214,9 +6281,15 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       return false;
     }
     const commandId = `command_close_stop_${randomUUID().replaceAll("-", "")}`;
+    const redactedCause = this.#consumptionFailure?.causeMessage
+      ? this.#redactExitDiagnostic(this.#consumptionFailure.causeMessage)
+      : "";
     core.queueCommand(
       "turn.stop",
-      { reason: "transport closing after durable run terminal" },
+      {
+        reason: this.#consumptionFailure?.reason ?? "transport closing after durable run terminal",
+        ...(redactedCause ? { failureCause: redactedCause } : {}),
+      },
       commandId,
       true,
     );
@@ -6294,7 +6367,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     // must not suspend or signal the runner now owned by the next controller.
     if (this.#controllerDetachedForRestart)
       return this.#detachPromise ?? Promise.resolve();
-    if (this.#closePromise === null) this.#retainUnsettledRemoteRunner = options?.retainUnsettledRemoteRunner === true;
+    if (this.#closePromise === null) {
+      this.#retainUnsettledRemoteRunner = options?.retainUnsettledRemoteRunner === true;
+      this.#consumptionFailure = readSessionConsumptionFailureCause(this) ?? null;
+    }
     if (reason) {
       this.#diagnostic(
         `runner transport close requested: ${reason.replaceAll(/[\r\n]/g, " ").slice(0, 1_000)}`,
@@ -6412,6 +6488,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     this.#controllerDetachedForRestart = true;
     this.#closed = true;
     this.#resolveClosedSignal();
+    this.#notifyStateChangeWaiters();
     this.#turnStartAdmission?.resolve(false);
     await this.#retireControllerForRecovery(deadline);
     this.#handle = null;
@@ -6575,6 +6652,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   ): Promise<void> {
     this.#closed = true;
     this.#resolveClosedSignal();
+    this.#notifyStateChangeWaiters();
     const timings = this.#closeTimings;
     const initialBudget = this.#resolveCloseBudget(closeStartedAt);
     onCloseDeadline?.(initialBudget.closeDeadline);
@@ -10031,7 +10109,9 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     if (this.#recoveryTurnBindingPending || this.#turnStartResponsePending
       || !state.commands.some(command => command.type === "turn.stop" && command.controllerSeq <= restoredThroughControllerSeq)) return;
     const boundary = nextStart?.sourceSeq ?? this.#eventSourceSeq + 1;
-    const earlier = state.committedEvents.filter(event => event.sourceSeq < boundary);
+    const earlier = state.committedEvents.filter(
+      (event) => event.sourceSeq < boundary && event.envelope.runId === state.identity.runId,
+    );
     const turnId = (this.#providerStartedTurns() ? providerTurnStartBefore(earlier, boundary)?.turnId : null) ?? this.#turnId;
     const next = nextStart === null ? null : record(record(nextStart.envelope.payload).payload);
     if (this.#settledStoppedTurns.has(turnId) || next?.providerTurnId === turnId) return;
@@ -10321,7 +10401,21 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     }
     const adoptedRunner = this.options.adoptExistingRunner;
     if (!adoptedRunner) return true;
-    return !(await adoptedRunner.isAlive());
+    try {
+      const alive = await adoptedRunner.isAlive();
+      if (alive) this.#adoptedLivenessUnverifiedSince = null;
+      return !alive;
+    } catch (error) {
+      const graceMs = this.options.runnerReconnectGraceMs ?? 0;
+      if (graceMs > 0) {
+        const now = Date.now();
+        this.#adoptedLivenessUnverifiedSince ??= now;
+        if (now - this.#adoptedLivenessUnverifiedSince < graceMs) {
+          return false;
+        }
+      }
+      throw error;
+    }
   }
 
   #watchAdoptedRunner(
@@ -10330,13 +10424,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     >,
   ): void {
     let checking = false;
-    let unverifiedSince: number | null = null;
     this.#adoptedRunnerMonitor = setInterval(() => {
       if (checking || this.#closed || (this.#releaseEpisode && !this.#releaseEpisode.claimed)) return;
       checking = true;
       void Promise.resolve(adoptedRunner.isAlive())
         .then(async (alive) => {
-          unverifiedSince = null;
+          this.#adoptedLivenessUnverifiedSince = null;
           if (alive || this.#closed || (this.#releaseEpisode && !this.#releaseEpisode.claimed)) return;
           const exitError = await Promise.resolve(adoptedRunner.readExitError?.()).catch(() => null);
           if (this.#closed || (this.#releaseEpisode && !this.#releaseEpisode.claimed)) return;
@@ -10353,9 +10446,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         })
         .catch((error) => {
           const now = Date.now();
-          unverifiedSince ??= now;
-          if ((this.#core?.activeRunnerConnectionCount() ?? 0) > 0
-            && now - unverifiedSince < (this.options.runnerReconnectGraceMs ?? 0)) return;
+          this.#adoptedLivenessUnverifiedSince ??= now;
+          if (now - this.#adoptedLivenessUnverifiedSince < (this.options.runnerReconnectGraceMs ?? 0)) return;
           if (!this.#closed && !(this.#releaseEpisode && !this.#releaseEpisode.claimed)) {
             const errRecord = error && typeof error === "object"
               ? (error as { code?: unknown; remoteRunnerRecovery?: unknown })
@@ -11371,8 +11463,7 @@ export function resolveRunnerdCodexSkillInputs(
  * bound on loaded hosts, so they share Pi's and OpenCode's 60 s cold budget.
  * The runner's sidecar session.open bound matches.
  */
-export function coldAdmissionTimeoutMs(provider: string | undefined, agent: string | undefined, coldProcess: boolean): number {
-  if (!coldProcess) return 30_000;
+export function coldAdmissionTimeoutMs(provider: string | undefined, agent: string | undefined, _coldProcess: boolean): number {
   return (provider === "acpx" && (agent === "pi" || agent === "claude" || agent === "antigravity")) || provider === "opencode" ? 60_000 : 30_000;
 }
 
