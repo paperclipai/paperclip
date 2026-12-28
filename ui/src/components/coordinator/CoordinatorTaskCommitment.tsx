@@ -8,6 +8,7 @@ import { queryKeys } from "@/lib/queryKeys";
 import { Link } from "@/lib/router";
 import { StatusIcon } from "@/components/StatusIcon";
 import { CoordinatorRelativeTime } from "./CoordinatorRelativeTime";
+import { CoordinatorChatLine } from "./CoordinatorChatLine";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
@@ -121,8 +122,8 @@ export function CoordinatorTaskMotion({
 }
 
 
-/** A server-confirmed task identity. This is also shared by native create_task
- * handoffs, so both creation paths settle into the same card. */
+/** A server-confirmed task identity as a card row. An accepted suggestion settles
+ * into it, and the conversation's Tasks tab lists it. */
 export function CoordinatorCreatedTaskLink({ task, createdAt }: {
   createdAt?: Date | string | null;
   task: Pick<ConversationTaskHandoff, "issueId" | "identifier" | "title"> & { status?: ConversationTaskHandoff["status"] }
@@ -137,6 +138,25 @@ export function CoordinatorCreatedTaskLink({ task, createdAt }: {
     {createdAt ? <CoordinatorRelativeTime value={createdAt} className="shrink-0 text-xs text-muted-foreground" /> : null}
     <ArrowUpRight className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
   </Link>;
+}
+
+/** The same task identity as a quiet line, for a native create_task handoff in
+ * the chat feed. The status icon follows the task's current status. */
+export function CoordinatorCreatedTaskLine({ task, createdAt }: {
+  createdAt?: Date | string | null;
+  task: Pick<ConversationTaskHandoff, "issueId" | "identifier" | "title"> & { status?: ConversationTaskHandoff["status"] }
+    & Partial<Pick<IssueSummary, "displayStatus" | "externalConversationState" | "blockerAttention">>;
+}) {
+  return <CoordinatorChatLine
+    to={`/issues/${task.identifier ?? task.issueId}`}
+    data-testid="coordinator-chat-created-task"
+    icon={task.status ? <StatusIcon {...taskStatusIconProps({ ...task, status: task.status })} size="sm" /> : <FileCheck2 className="size-3.5" aria-label="Task created" />}
+    lead="Created"
+    title={task.title}
+    titleClassName={ANALYTICS_WORK_CONTENT_CLASS}
+    identifier={task.identifier}
+    at={createdAt}
+  />;
 }
 
 function CreatedTaskLinks({ interaction }: { interaction: SuggestTasksInteraction }) {
