@@ -454,6 +454,7 @@ export function setupLiveEventsWebSocketServer(
           ...(typeof details.clientMutationId === "string" ? { clientMutationId: details.clientMutationId } : {}),
         } };
       }
+      let privateChatEvent: LiveEvent | null = null;
       if (event.type === "activity.logged" && /^(chat_share|direct_chat)\./.test(String(event.payload.action ?? ""))) {
         // A share, like a conversation between two people, is between its
         // sender and the people it names: only their connections receive it,
@@ -467,10 +468,14 @@ export function setupLiveEventsWebSocketServer(
         // Everyone who receives the event can already see who acted: the
         // sender of a share or message, or the reader in the sender's read
         // states. Naming them lets the client say who it is from.
-        return { ...event, payload: {
+        privateChatEvent = { ...event, payload: {
           action: event.payload.action, entityType: event.payload.entityType, entityId: event.payload.entityId,
           actorType: event.payload.actorType, actorId: event.payload.actorId,
         } };
+        // The local operator has no membership to lose. Every other
+        // connection passes the active-member check below first, so a person
+        // removed from the company while connected receives nothing more.
+        if (context!.actor.source === "local_implicit") return privateChatEvent;
       }
       if (context!.actor.source === "local_implicit") {
         if (event.type === "activity.logged" && event.payload.entityType === "issue") {
@@ -548,6 +553,7 @@ export function setupLiveEventsWebSocketServer(
         return context!.actor.source !== "cloud_tenant" && await readInstanceAdmin(db, context!.actorId);
       });
       if (!principalActive) return null;
+      if (privateChatEvent) return privateChatEvent;
       const payload = event.payload;
       const detailsRecord =
         payload.details && typeof payload.details === "object" && !Array.isArray(payload.details)
