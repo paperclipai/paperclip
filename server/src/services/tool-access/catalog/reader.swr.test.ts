@@ -446,7 +446,7 @@ describe("tool-access catalog SWR, lightweight installs, and parallel grants aud
       [agents, () => [{ id: "agent-1" }]],
       [companyMemberships, () => {
         if (!grantsResolved) membersQueriedWhileGrantsPending = true;
-        return [{ userId: "user-1", name: "Admin User", email: "admin@example.com" }];
+        return [{ userId: "user-1", name: "Admin User", email: "admin@example.com", image: "/api/assets/admin/content" }];
       }],
       [authUsers, () => []],
       [toolConnectionInstalls, () => []],
@@ -468,7 +468,9 @@ describe("tool-access catalog SWR, lightweight installs, and parallel grants aud
     const res = await responsePromise;
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(res.body.capabilities.canConfigure).toBe(true);
-    expect(res.body.members).toHaveLength(1);
+    expect(res.body.members).toEqual([
+      { userId: "user-1", name: "Admin User", email: "admin@example.com", image: "/api/assets/admin/content" },
+    ]);
 
     // Non-manager company member must skip listConnectionAudienceMembers (which joins authUsers) and receive empty members array.
     const memberTableRows = new Map<unknown, () => unknown[]>([
