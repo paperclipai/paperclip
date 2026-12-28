@@ -1,4 +1,5 @@
 import { assertSupportSessionMayMintCredentials, type SupportSessionActor } from "./cloud-support-session.js";
+import { collectIssueWorkspaceCommandPaths } from "../routes/workspace-command-authz.js";
 import { persistRoutineRevision } from "./routine-revision-writes.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
@@ -50,6 +51,7 @@ import {
 import type {
   CreateRoutine,
   CreateRoutineTrigger,
+  IssueAssigneeAdapterOverrides,
   Routine,
   RoutineAutocompleteItem,
   RoutineDetail,
@@ -226,6 +228,18 @@ function assertAgentMayNotConfigureRoutineEnv(actor: Actor, env: unknown) {
   if (actor.agentId && env !== undefined) {
     throw forbidden("Agents cannot configure routine environment variables");
   }
+}
+
+function assertAgentMayNotConfigureRoutineHostWorkspaceCommands(
+  actor: Actor | undefined,
+  input: { assigneeAdapterOverrides?: unknown; executionWorkspaceSettings?: unknown },
+) {
+  if (!actor?.agentId) return;
+  const paths = collectIssueWorkspaceCommandPaths(input);
+  if (paths.length === 0) return;
+  throw forbidden(
+    `Agent keys cannot modify host-executed workspace commands (${paths.join(", ")}).`,
+  );
 }
 type RoutineRow = typeof routines.$inferSelect;
 type RoutineTriggerRow = typeof routineTriggers.$inferSelect;
@@ -573,6 +587,7 @@ function createRoutineDispatchFingerprint(input: {
   projectId: string | null;
   projectWorkspaceId: string | null;
   assigneeAgentId: string | null;
+  assigneeAdapterOverrides?: Record<string, unknown> | null;
   routineRevisionId: string | null;
   routineEnvFingerprint: string | null;
   executionWorkspaceId?: string | null;
@@ -629,6 +644,7 @@ function routineRevisionSnapshotRoutine(routine: RoutineRow): RoutineRevisionSna
     title: routine.title,
     description: routine.description,
     assigneeAgentId: routine.assigneeAgentId,
+    assigneeAdapterOverrides: routine.assigneeAdapterOverrides ?? null,
     priority: routine.priority as RoutineRevisionSnapshotV1["routine"]["priority"],
     status: routine.status as RoutineRevisionSnapshotV1["routine"]["status"],
     concurrencyPolicy: routine.concurrencyPolicy as RoutineRevisionSnapshotV1["routine"]["concurrencyPolicy"],
@@ -1972,6 +1988,7 @@ export function routineService(
     projectId?: string | null;
     projectWorkspaceId?: string | null;
     assigneeAgentId?: string | null;
+    assigneeAdapterOverrides?: IssueAssigneeAdapterOverrides | null;
     idempotencyKey?: string | null;
     rejectIdempotencyReplay?: boolean;
     replayAgentApiReceiptsFor?: string | null;
@@ -1990,6 +2007,12 @@ export function routineService(
     if (!assigneeAgentId) {
       throw unprocessable("Default agent required");
     }
+    const assigneeAdapterOverrides: IssueAssigneeAdapterOverrides | null =
+      input.assigneeAdapterOverrides !== undefined
+        ? input.assigneeAdapterOverrides
+        : input.assigneeAgentId && input.assigneeAgentId !== input.routine.assigneeAgentId
+          ? null
+          : (input.routine.assigneeAdapterOverrides ?? null);
     await assertAssignableAgent(db, input.routine.companyId, assigneeAgentId, { kind: "routine" });
     const automaticVariables: Record<string, string | number | boolean> = {};
     if (input.executionWorkspaceId && routineUsesWorkspaceBranch(input.routine)) {
@@ -2037,6 +2060,7 @@ export function routineService(
       projectId,
       projectWorkspaceId,
       assigneeAgentId,
+      ...(assigneeAdapterOverrides ? { assigneeAdapterOverrides: assigneeAdapterOverrides as Record<string, unknown> } : {}),
       routineRevisionId: input.routine.latestRevisionId,
       routineEnvFingerprint: createRoutineEnvFingerprint(input.routine.env),
       executionWorkspaceId: input.executionWorkspaceId ?? null,
@@ -2220,6 +2244,7 @@ export function routineService(
             status: "todo",
             priority: input.routine.priority,
             assigneeAgentId,
+            assigneeAdapterOverrides: assigneeAdapterOverrides as Record<string, unknown> | null,
             createdByAgentId: input.source === "manual" ? input.actor?.agentId ?? null : null,
             createdByUserId: manualRunnerUserId,
             responsibleUserId,
@@ -2610,6 +2635,7 @@ export function routineService(
         title: string;
         description?: string | null;
         assignee_agent_id: string | null;
+        assignee_adapter_overrides: IssueAssigneeAdapterOverrides | null;
         priority: string;
         status: string;
         concurrency_policy: string;
@@ -2685,6 +2711,7 @@ export function routineService(
             parent_issue_id,
             title,
             assignee_agent_id,
+            assignee_adapter_overrides,
             priority,
             status,
             concurrency_policy,
@@ -2832,6 +2859,7 @@ export function routineService(
           r.title,
           ${isListView ? sql.empty() : sql`r.description,`}
           r.assignee_agent_id,
+          r.assignee_adapter_overrides,
           r.priority,
           r.status,
           r.concurrency_policy,
@@ -3009,6 +3037,7 @@ export function routineService(
           title: row.title,
           description: isListView ? null : (row.description ?? null),
           assigneeAgentId: row.assignee_agent_id,
+          assigneeAdapterOverrides: row.assignee_adapter_overrides ?? null,
           priority: row.priority,
           status: row.status,
           concurrencyPolicy: row.concurrency_policy,
@@ -3254,6 +3283,9 @@ export function routineService(
       if (input.goalId) await assertGoal(companyId, input.goalId);
       if (input.parentIssueId) await assertParentIssue(companyId, input.parentIssueId);
       assertAgentMayNotConfigureRoutineEnv(actor, input.env);
+      assertAgentMayNotConfigureRoutineHostWorkspaceCommands(actor, {
+        assigneeAdapterOverrides: input.assigneeAdapterOverrides,
+      });
       const env = input.env === undefined || input.env === null
         ? null
         : await secretsSvc.normalizeEnvBindingsForPersistence(companyId, input.env, {
@@ -3312,6 +3344,7 @@ export function routineService(
             title: input.title,
             description: input.description ?? null,
             assigneeAgentId: input.assigneeAgentId ?? null,
+            assigneeAdapterOverrides: input.assigneeAgentId ? (input.assigneeAdapterOverrides ?? null) : null,
             priority: input.priority,
             status,
             concurrencyPolicy: input.concurrencyPolicy,
@@ -3368,6 +3401,9 @@ export function routineService(
       const nextTitle = patch.title ?? existing.title;
       const nextDescription = patch.description === undefined ? existing.description : patch.description;
       assertAgentMayNotConfigureRoutineEnv(actor, patch.env);
+      assertAgentMayNotConfigureRoutineHostWorkspaceCommands(actor, {
+        assigneeAdapterOverrides: patch.assigneeAdapterOverrides,
+      });
       const nextEnv = patch.env === undefined
         ? undefined
         : patch.env === null
@@ -3439,6 +3475,13 @@ export function routineService(
         if (!locked) return null;
         const lockedNextAssigneeAgentId =
           patch.assigneeAgentId === undefined ? locked.assigneeAgentId : patch.assigneeAgentId;
+        const lockedNextAssigneeAdapterOverrides = !lockedNextAssigneeAgentId
+          ? null
+          : patch.assigneeAdapterOverrides !== undefined
+            ? patch.assigneeAdapterOverrides
+            : patch.assigneeAgentId !== undefined && lockedNextAssigneeAgentId !== locked.assigneeAgentId
+              ? null
+              : locked.assigneeAdapterOverrides;
         if (
           actor.agentId &&
           lockedNextAssigneeAgentId !== locked.assigneeAgentId &&
@@ -3486,6 +3529,7 @@ export function routineService(
           title: nextTitle,
           description: nextDescription,
           assigneeAgentId: lockedNextAssigneeAgentId,
+          assigneeAdapterOverrides: lockedNextAssigneeAdapterOverrides,
           priority: patch.priority ?? locked.priority,
           status: nextStatus,
           concurrencyPolicy: patch.concurrencyPolicy ?? locked.concurrencyPolicy,
@@ -3577,6 +3621,7 @@ export function routineService(
             title: candidate.title,
             description: candidate.description,
             assigneeAgentId: candidate.assigneeAgentId,
+            assigneeAdapterOverrides: candidate.assigneeAdapterOverrides,
             priority: candidate.priority,
             status: candidate.status,
             concurrencyPolicy: candidate.concurrencyPolicy,
@@ -4177,6 +4222,15 @@ export function routineService(
         }
         if (
           actor.agentId &&
+          JSON.stringify(canonicalizeJsonValue(locked.assigneeAdapterOverrides ?? null)) !==
+            JSON.stringify(canonicalizeJsonValue(routineSnapshot.assigneeAdapterOverrides ?? null))
+        ) {
+          assertAgentMayNotConfigureRoutineHostWorkspaceCommands(actor, {
+            assigneeAdapterOverrides: routineSnapshot.assigneeAdapterOverrides,
+          });
+        }
+        if (
+          actor.agentId &&
           routineSnapshot.assigneeAgentId !== locked.assigneeAgentId &&
           hasNonEmptyRoutineEnv(locked.env)
         ) {
@@ -4222,6 +4276,7 @@ export function routineService(
             title: routineSnapshot.title,
             description: routineSnapshot.description,
             assigneeAgentId: routineSnapshot.assigneeAgentId,
+            assigneeAdapterOverrides: routineSnapshot.assigneeAdapterOverrides ?? null,
             priority: routineSnapshot.priority,
             status: routineSnapshot.status,
             concurrencyPolicy: routineSnapshot.concurrencyPolicy,
@@ -4339,6 +4394,10 @@ export function routineService(
       ) {
         throw forbidden("Agents cannot override assigneeAgentId on routines with environment variables");
       }
+      assertAgentMayNotConfigureRoutineHostWorkspaceCommands(actor, {
+        assigneeAdapterOverrides: input.assigneeAdapterOverrides,
+        executionWorkspaceSettings: input.executionWorkspaceSettings,
+      });
       await assertAssignableAgent(db, routine.companyId, assigneeAgentId, { kind: "routine" });
       const trigger = input.triggerId ? await getTriggerById(input.triggerId) : null;
       if (trigger && trigger.routineId !== routine.id) throw forbidden("Trigger does not belong to routine");
@@ -4355,6 +4414,7 @@ export function routineService(
         projectId: input.projectId ?? null,
         projectWorkspaceId: input.projectWorkspaceId ?? null,
         assigneeAgentId: input.assigneeAgentId ?? null,
+        ...(input.assigneeAdapterOverrides !== undefined ? { assigneeAdapterOverrides: input.assigneeAdapterOverrides } : {}),
         idempotencyKey: input.idempotencyKey,
         replayAgentApiReceiptsFor: input.source === "manual" ? actor?.agentId ?? null : null,
         executionWorkspaceId: input.executionWorkspaceId ?? null,

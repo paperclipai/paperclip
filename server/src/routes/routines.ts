@@ -51,6 +51,10 @@ import {
   resolveAgentRequestTrust,
 } from "./agent-person-authz.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
+import {
+  assertNoAgentHostWorkspaceCommandMutation,
+  collectIssueWorkspaceCommandPaths,
+} from "./workspace-command-authz.js";
 import { badRequest, forbidden, unauthorized, unprocessable, unsupportedMediaType } from "../errors.js";
 import { getTelemetryClient } from "../telemetry.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -410,6 +414,12 @@ export function routineRoutes(
     if (req.actor.type === "agent" && req.body.env !== undefined) {
       throw forbidden("Agents cannot configure routine environment variables");
     }
+    assertNoAgentHostWorkspaceCommandMutation(
+      req,
+      collectIssueWorkspaceCommandPaths({
+        assigneeAdapterOverrides: req.body.assigneeAdapterOverrides,
+      }),
+    );
     const created = await svc.create(companyId, req.body, {
       agentId: req.actor.type === "agent" ? req.actor.agentId : null,
       userId: req.actor.type === "board" ? req.actor.userId ?? "board" : null,
@@ -785,6 +795,12 @@ export function routineRoutes(
     if (req.actor.type === "agent" && req.body.env !== undefined) {
       throw forbidden("Agents cannot configure routine environment variables");
     }
+    assertNoAgentHostWorkspaceCommandMutation(
+      req,
+      collectIssueWorkspaceCommandPaths({
+        assigneeAdapterOverrides: req.body.assigneeAdapterOverrides,
+      }),
+    );
     if (assigneeWillChange) {
       await assertBoardCanAssignTasks(req, routine.companyId);
       // Taking a routine from another agent, or handing one on, is an assignment the person must be allowed to make.
@@ -1187,6 +1203,13 @@ export function routineRoutes(
     ) {
       throw forbidden("Agents cannot override assigneeAgentId on routines with environment variables");
     }
+    assertNoAgentHostWorkspaceCommandMutation(
+      req,
+      collectIssueWorkspaceCommandPaths({
+        executionWorkspaceSettings: req.body.executionWorkspaceSettings,
+        assigneeAdapterOverrides: req.body.assigneeAdapterOverrides,
+      }),
+    );
     const input = req.actor.type === "agent" ? { ...req.body, source: "manual" as const } : req.body;
     const run = await svc.runRoutine(routine.id, input, {
       agentId: req.actor.type === "agent" ? req.actor.agentId : null,

@@ -1156,7 +1156,7 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0581_round_northstar.sql",
   "0584_confused_jack_flag.sql",
   "0587_fancy_the_leader.sql",
-  "0589_dry_amazoness.sql",
+  "0590_outgoing_shocker.sql",
 ]);
 
 async function applyPendingMigrationsManually(

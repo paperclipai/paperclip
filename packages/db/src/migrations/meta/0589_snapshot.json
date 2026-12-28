@@ -1,5 +1,5 @@
 {
-  "id": "3ba92d1c-7e2a-47ae-aa9d-6a9b2631f1b6",
+  "id": "f2944f30-1583-4c5b-9011-31f3976eace7",
   "prevId": "8394efec-76e1-42d8-a448-938b9f38c796",
   "version": "7",
   "dialect": "postgresql",
@@ -44093,28 +44093,6 @@
           "method": "btree",
           "with": {}
         },
-        "heartbeat_runs_company_retry_of_idx": {
-          "name": "heartbeat_runs_company_retry_of_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "retry_of_run_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"heartbeat_runs\".\"retry_of_run_id\" IS NOT NULL",
-          "concurrently": true,
-          "method": "btree",
-          "with": {}
-        },
         "heartbeat_runs_company_retry_of_active_idx": {
           "name": "heartbeat_runs_company_retry_of_active_idx",
           "columns": [
@@ -64974,6 +64952,12 @@
         "assignee_agent_id": {
           "name": "assignee_agent_id",
           "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "assignee_adapter_overrides": {
+          "name": "assignee_adapter_overrides",
+          "type": "jsonb",
           "primaryKey": false,
           "notNull": false
         },
