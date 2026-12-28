@@ -10,10 +10,12 @@ import type {
   ListRecordDatabasesResponse,
   RecordColumn,
   RecordDatabase,
+  RecordDatabaseFolderPermissionsResponse,
   RecordDatabasePermissionsResponse,
   RecordHydratedAttachment,
 } from "@paperclipai/shared";
 import { DatabaseShareDialog } from "@/components/records/DatabaseShareDialog";
+import { NamespaceShareDialog } from "@/components/records/NamespaceShareDialog";
 import { RecordBoardView } from "@/components/records/RecordBoardView";
 import {
   AddViewDialog,
@@ -47,6 +49,8 @@ const mockRecordsApi = vi.hoisted(() => ({
   getRecord: vi.fn(),
   createDatabase: vi.fn(),
   renameFolder: vi.fn(),
+  getFolderPermissions: vi.fn(),
+  putFolderPermissions: vi.fn(),
   updateDatabase: vi.fn(),
   listRecords: vi.fn(),
   getPermissions: vi.fn(),
@@ -2377,5 +2381,88 @@ describe("Record UI safeguards (share loading guard, document draft preservation
     expect(urlInputClasses).toContain("border");
     expect(urlInputClasses).toContain("px-1.5");
     expect(urlInputClasses).toContain("py-0.5");
+  });
+});
+
+describe("NamespaceShareDialog & folder privacy UI", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    mockAccessApi.listUserDirectory.mockResolvedValue({ users: [] });
+    mockAgentsApi.list.mockResolvedValue([]);
+  });
+
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
+
+  it("renders namespace share controls, custom-access notice, and toggles privacy", async () => {
+    const folderPayload: RecordDatabaseFolderPermissionsResponse = {
+      prefix: "f500",
+      namespaceId: null,
+      accessMode: "company_open",
+      permissions: [],
+      canManage: true,
+      managedDatabaseCount: 3,
+      customDatabaseCount: 1,
+    };
+    mockRecordsApi.getFolderPermissions.mockResolvedValue(folderPayload);
+    mockRecordsApi.putFolderPermissions.mockResolvedValue({
+      ...folderPayload,
+      namespaceId: "ns-1",
+      accessMode: "restricted",
+      customDatabaseCount: 0,
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <NamespaceShareDialog
+              companyId="company-1"
+              folderPrefix="f500"
+              open
+              onOpenChange={() => {}}
+            />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+
+    expect(mockRecordsApi.getFolderPermissions).toHaveBeenCalledWith("company-1", "f500");
+    expect(document.body.textContent).toContain(
+      "Applies to all 3 databases in f500 and any new databases created here.",
+    );
+    expect(document.body.textContent).toContain("1 database in f500 has custom access");
+
+    const makePrivateBtn = Array.from(document.body.querySelectorAll("button")).find((btn) =>
+      btn.textContent?.includes("Make private"),
+    ) as HTMLButtonElement | undefined;
+    expect(makePrivateBtn).toBeDefined();
+
+    await act(async () => {
+      makePrivateBtn!.click();
+    });
+
+    expect(mockRecordsApi.putFolderPermissions).toHaveBeenCalledWith("company-1", {
+      prefix: "f500",
+      accessMode: "restricted",
+      permissions: [],
+    });
   });
 });
