@@ -18,6 +18,8 @@ import { execFile, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { promisify } from "node:util";
 import { getCACertificates } from "node:tls";
+import { createOpenCodeCompanyObservability } from "./company-observability.js";
+import { OpenCodeFailedToolResult } from "./stopped-tool-result.js";
 import { basename, dirname, join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
@@ -254,6 +256,8 @@ describe("OpenCodeServerDriver", () => {
     if (!address || typeof address === "string") throw new Error("collector did not bind");
     const root = await mkdtemp(join(tmpdir(), "paperclip-argument-diagnostics-")); roots.push(root);
     const calls: unknown[] = [];
+    const failure = { type: "inputText", text: "run_tool_unavailable" };
+    let returnFailure = false;
     const driver = new OpenCodeServerDriver({ model: "openrouter/test-model", command: fixture, runtimeDirectory: root,
       environment: { PATH: process.env.PATH, PAPERCLIP_OBSERVABILITY_OPENCODE: "1",
         OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: `http://127.0.0.1:${address.port}/v1/traces`,
@@ -263,6 +267,7 @@ describe("OpenCodeServerDriver", () => {
       dynamicToolHandler: async call => {
         calls.push(call.arguments);
         if (typeof (call.arguments as { name?: unknown }).name !== "string") throw new Error("name must be a string");
+        if (returnFailure) return new OpenCodeFailedToolResult(failure);
         return { receipt: "benign-receipt" };
       },
     });
@@ -270,6 +275,7 @@ describe("OpenCodeServerDriver", () => {
     try {
       session = await driver.openSession({ runId: "first", normalizedSessionId: "diagnostics", workingDirectory: root });
       for (const runId of ["first", "second"]) {
+        returnFailure = runId === "second";
         if (runId === "second") session.attachRun!({ runId });
         await session.startTurn({ message: { role: "user", text: JSON.stringify({ message: "argument-diagnostics", completionContract: createCodexTaskEnvelope({ objective: "argument-diagnostics" }).completionContract }) } });
         const events = await collectTurnEvents(session.events());
@@ -278,7 +284,13 @@ describe("OpenCodeServerDriver", () => {
         const receipts = JSON.parse(await readFile(join(root, "fake-diagnostic-receipts.json"), "utf8"));
         expect(receipts[0].result.isError).toBe(true);
         expect(receipts[1].result.isError).toBe(true);
-        expect(receipts[2].result.content[0].text).toContain("benign-receipt");
+        if (returnFailure) {
+          expect(receipts[2].result.content[0].text).toBe(JSON.stringify(failure));
+          expect(events).toContainEqual(expect.objectContaining({
+            eventType: "item.completed",
+            payload: expect.objectContaining({ item: expect.objectContaining({ result: failure, is_error: true }) }),
+          }));
+        } else expect(receipts[2].result.content[0].text).toContain("benign-receipt");
       }
       await session.close({ reason: "test" }); session = undefined;
       expect(calls).toHaveLength(4);
@@ -294,7 +306,7 @@ describe("OpenCodeServerDriver", () => {
         expect(attrs(native[0])).not.toHaveProperty("braintrust.input");
         expect(attrs(tools[0])["paperclip.tool.source"]).toBe("dispatch");
 
-        expect(tools.map((span: any) => span.status.code)).toEqual([2, 2, 1]);
+        expect(tools.map((span: any) => span.status.code)).toEqual([2, 2, index === 0 ? 1 : 2]);
         expect(attrs(tools[0])["paperclip.run.id"]).toBe(index === 0 ? "first" : "second");
         if (capture === "1") {
           expect(JSON.parse(attrs(tools[0])["braintrust.input"])).toMatchObject({ argumentType: "array", fields: {} });
@@ -3877,6 +3889,17 @@ describe("OpenCodeServerDriver", () => {
       channel: "final",
       providerPhase: "final_answer",
     });
+    await session.startTurn({ message: { role: "user", text: "finish" } });
+    const followUp = await collectTurnEvents(session.events());
+    const followUpReplies = followUp.filter(
+      (event) =>
+        event.eventType === "item.completed" &&
+        event.payload.kind === "agentMessage" &&
+        event.payload.channel === "final",
+    );
+    expect(followUpReplies.map((event) => event.payload.text)).toEqual([
+      "done [guide](guide.md)",
+    ]);
     await session.close({ reason: "test" });
   });
 
@@ -3925,6 +3948,56 @@ describe("OpenCodeServerDriver", () => {
       ),
     ).toBe(true);
     await session.close({ reason: "test" });
+  });
+
+  it.each([
+    ["final-after-tool-commentary I keep narrating tool calls. Emit the tool call now.", "Fake provider completed the task."],
+    ["I keep narrating tool calls. Emit the tool call now.", "Fake provider completed the task."],
+    ["That call didn't return a visible result. Let me call again?", "Fake provider completed the task."],
+    ["Wait I placed it after `</parameter>`? The assistant message includes only tool call?", "Fake provider completed the task."],
+    ["Reject `Emit the tool call now.` in tool calls.", "Reject `Emit the tool call now.` in tool calls."],
+    ["Changes requested. The retry loop can repeat a tool call.", "Changes requested. The retry loop can repeat a tool call."],
+  ])("settles review text after completion: %s", async (reply, expected) => {
+    await chmod(fixture, 0o755);
+    const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-driver-"));
+    const workspace = await mkdtemp(join(tmpdir(), "paperclip-opencode-workspace-"));
+    roots.push(root, workspace);
+    const driver = new OpenCodeServerDriver({
+      model: "openrouter/controlled-model",
+      runtimeDirectory: root,
+      command: fixture,
+      environment: { PATH: process.env.PATH, OPENROUTER_API_KEY: "fixture-key" },
+    });
+    const session = await driver.openSession({
+      runId: "run-review", normalizedSessionId: "review", workingDirectory: workspace,
+    });
+    try {
+      await session.startTurn({ message: { role: "user", text: `review-reply:${reply}` } });
+      const events = await collectTurnEvents(session.events());
+      expect(events.filter(event => event.eventType === "run.result.proposed")).toHaveLength(1);
+      const final = events.filter(event => event.eventType === "item.completed" && event.payload.channel === "final");
+      expect(final.map(event => event.payload)).toMatchObject([{ text: expected, item: { text: expected } }]);
+      const exports: string[] = [];
+      const observer = createOpenCodeCompanyObservability({
+        model: "openrouter/controlled-model",
+        environment: {
+          PAPERCLIP_OBSERVABILITY_OPENCODE: "1",
+          OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: "https://collector.example/v1/traces",
+          OTEL_LOG_ASSISTANT_RESPONSES: "1",
+        },
+        sensitiveValues: [],
+        fetch: async (_url, init) => {
+          exports.push(String(init?.body));
+          return new Response("{}");
+        },
+        onDiagnostic: () => {},
+      });
+      for (const event of events) observer!.observe(event);
+      await observer!.close();
+      expect(exports.join("")).toContain(JSON.stringify({ key: "braintrust.output", value: { stringValue: expected } }));
+    } finally {
+      await session.close({ reason: "test" });
+    }
   });
 
   it("uses provider structure rather than prose length to select a post-tool answer", async () => {
@@ -4406,6 +4479,117 @@ describe("OpenCodeServerDriver", () => {
       expect(observed.find(event => event.eventType === "provider.notice.recorded")?.payload.summary).toBe("Provider is busy.");
       expect(JSON.stringify(failure)).not.toContain("private-body");
     } finally { await session.close({ reason: "test complete" }); }
+  });
+
+  it("classifies OpenCode ContextOverflowError as context_window_exhausted", async () => {
+    await chmod(fixture, 0o755);
+    const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-overflow-"));
+    const workspace = await mkdtemp(join(tmpdir(), "paperclip-opencode-overflow-workspace-"));
+    roots.push(root, workspace);
+    let stream!: ReadableStreamDefaultController<Uint8Array>;
+    let streamOpened!: () => void;
+    const opened = new Promise<void>(resolve => { streamOpened = resolve; });
+    const driver = new OpenCodeServerDriver({
+      model: "paperclip/boundless/deepseek-v4.1-flash-1214-abliterated",
+      runtimeDirectory: root,
+      command: fixture,
+      environment: {
+        PATH: process.env.PATH,
+        PAPERCLIP_AI_PROVIDER_URL: "https://api.inference.boundless.network/v1",
+        PAPERCLIP_AI_PROVIDER_KEY: "fixture-key",
+        PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW: "1048576",
+        PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT: "65536",
+      },
+      fetch: async (input, init) => String(input).endsWith("/event")
+        ? new Response(new ReadableStream<Uint8Array>({ start(controller) { stream = controller; streamOpened(); } }), { headers: { "Content-Type": "text/event-stream" } })
+        : fetch(input, init),
+    });
+    const session = await driver.openSession({ runId: "overflow-run", normalizedSessionId: "overflow-session", workingDirectory: workspace });
+    try {
+      const sessionDirs = await readdir(root);
+      const config = JSON.parse(
+        await readFile(join(root, sessionDirs[0]!, "config", "opencode", "opencode.json"), "utf8"),
+      ) as { provider: { paperclip: { models: Record<string, { limit?: { context: number; output: number } }> } } };
+      expect(config.provider.paperclip.models["boundless/deepseek-v4.1-flash-1214-abliterated"]?.limit).toEqual({
+        context: 1048576,
+        output: 65536,
+      });
+
+      const events = collectTurnEvents(session.events());
+      await session.startTurn({ message: { role: "user", text: "continue analysis" } });
+      await opened;
+      const overflowMessage = "That request is too large for this model. Reduce the input or requested output and try again.";
+      stream.enqueue(new TextEncoder().encode(`data: ${JSON.stringify({
+        type: "session.error",
+        properties: {
+          sessionID: session.ids().providerSessionId,
+          error: {
+            name: "ContextOverflowError",
+            data: {
+              message: overflowMessage,
+              responseBody: JSON.stringify({
+                error: {
+                  message: overflowMessage,
+                  type: "invalid_request_error",
+                  param: null,
+                  code: "context_length_exceeded",
+                },
+              }),
+            },
+          },
+        },
+      })}\n\n`));
+      const observed = await events;
+      const failure = observed.find(event => event.eventType === "turn.failed");
+      expect(failure?.payload.error).toMatchObject({
+        code: "context_window_exhausted",
+        providerFailure: {
+          provider: "paperclip",
+          category: "invalid_request",
+          providerCode: "context_length_exceeded",
+          message: overflowMessage,
+        },
+      });
+      const notice = observed.find(event => event.eventType === "provider.notice.recorded");
+      expect(notice?.payload).toMatchObject({
+        category: "context_window_exhausted",
+        scope: "session",
+        recoverable: false,
+        summary: overflowMessage,
+      });
+    } finally {
+      await session.close({ reason: "test complete" });
+    }
+
+    const fallbackRoot = await mkdtemp(join(tmpdir(), "paperclip-opencode-fallback-limit-"));
+    roots.push(fallbackRoot);
+    const fallbackDriver = new OpenCodeServerDriver({
+      model: "paperclip/custom/my-model",
+      runtimeDirectory: fallbackRoot,
+      command: fixture,
+      environment: {
+        PATH: process.env.PATH,
+        PAPERCLIP_AI_PROVIDER_URL: "https://gateway.example/v1",
+        PAPERCLIP_AI_PROVIDER_KEY: "fixture-key",
+      },
+    });
+    const fallbackSession = await fallbackDriver.openSession({
+      runId: "fallback-limit-run",
+      normalizedSessionId: "fallback-limit-session",
+      workingDirectory: workspace,
+    });
+    try {
+      const dirs = await readdir(fallbackRoot);
+      const fallbackConfig = JSON.parse(
+        await readFile(join(fallbackRoot, dirs[0]!, "config", "opencode", "opencode.json"), "utf8"),
+      ) as { provider: { paperclip: { models: Record<string, { limit?: { context: number; output: number } }> } } };
+      expect(fallbackConfig.provider.paperclip.models["custom/my-model"]?.limit).toEqual({
+        context: 128000,
+        output: 0,
+      });
+    } finally {
+      await fallbackSession.close({ reason: "test complete" });
+    }
   });
 
   it("fails the running turn with the exit cause when OpenCode stops mid-turn", async () => {
@@ -5467,7 +5651,6 @@ describe("OpenCodeServerDriver", () => {
         "OPENCODE_DISABLE_EMBEDDED_WEB_UI",
         "OPENCODE_DISABLE_LSP_DOWNLOAD",
         "OPENCODE_DISABLE_AUTOUPDATE",
-        "OPENCODE_DISABLE_PRUNE",
         "OPENCODE_DISABLE_SHARE",
         "OPENCODE_DISABLE_TERMINAL_TITLE",
         "OPENCODE_DISABLE_CLAUDE_CODE_PROMPT",
@@ -5475,6 +5658,7 @@ describe("OpenCodeServerDriver", () => {
         "OPENCODE_PURE",
       ]));
       for (const disallowed of [
+        "OPENCODE_DISABLE_PRUNE",
         "OPENCODE_DISABLE_CLAUDE_CODE",
         "OPENCODE_DISABLE_CLAUDE_CODE_SKILLS",
         "OPENCODE_DISABLE_EXTERNAL_SKILLS",

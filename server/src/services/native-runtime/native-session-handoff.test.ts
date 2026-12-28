@@ -6,7 +6,6 @@ import { renderNativeSessionHandoff } from "./native-session-handoff.js";
 const modelFacingHistorySources = [
   "../../../../packages/shared/src/types/execution-continuation.ts",
   "../execution-continuation.ts",
-  "../source-trust.ts",
   "./child-review-outcomes.ts",
   "./native-session-handoff.ts",
 ];

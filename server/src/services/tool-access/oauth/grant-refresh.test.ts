@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { Db } from "@paperclipai/db";
 import type { connectionGrants, toolConnections } from "@paperclipai/db";
 import { createOAuthGrantRefresh } from "./grant-refresh.js";
-import { PaperclipCloudConnectorError } from "../../paperclip-cloud-connector.js";
+import { PaperclipCloudConnectorError } from "../../oauth-broker-types.js";
 import { LEGACY_OAUTH_BROKER_ID, pluginOAuthBrokerId } from "../../oauth-broker-plugin.js";
 
 type ConnectionRow = typeof toolConnections.$inferSelect;

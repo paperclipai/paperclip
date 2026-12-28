@@ -6,12 +6,18 @@ import type { IssueSummary } from "@paperclipai/shared";
 import type { ExecutionReconciliation } from "@paperclipai/shared";
 import type { IssueContextUsage } from "@paperclipai/shared";
 import type {
+  AcceptRoutineTemplateOfferInput,
   AcceptedPlanDecompositionSummary,
   AskUserQuestionsAnswer,
   Approval,
   CompactIssue,
+  DeclineRoutineTemplateOfferInput,
   InboxMineSnapshot,
+  InstallRoutineTemplateResult,
+  CreateIssueTimerInput,
   CreateIssueTreeHold,
+  IssueTimer,
+  UpdateIssueTimerInput,
   DocumentRevision,
   ExactDocumentRevision,
   FeedbackTargetType,
@@ -26,6 +32,7 @@ import type {
   IssueAttachment,
   IssueCostSummary,
   IssueComment,
+  UndoIssueMessageResult,
   IssueRecentComments,
   IssueQueuedCommentQueue,
   IssueDocument,
@@ -40,6 +47,7 @@ import type {
   IssueTreeHold,
   IssueWatchdog,
   IssueWorkProduct,
+  RecommendRoutineTemplateInteraction,
   RunnerGoalActionAccepted,
   RunnerGoalActionRequest,
   RunnerGoalProjection,
@@ -435,6 +443,18 @@ export const issuesApi = {
     api.put<IssueWatchdog>(`/issues/${id}/watchdog`, data),
   deleteWatchdog: (id: string) =>
     api.delete<{ ok: true }>(`/issues/${id}/watchdog`),
+  listTimers: (id: string, opts?: { includeCompleted?: boolean }) =>
+    api.get<IssueTimer[]>(
+      `/issues/${id}/timers${opts?.includeCompleted === false ? "?includeCompleted=false" : ""}`,
+    ),
+  createTimer: (id: string, data: CreateIssueTimerInput) =>
+    api.post<IssueTimer>(`/issues/${id}/timers`, data),
+  updateTimer: (id: string, timerId: string, data: UpdateIssueTimerInput) =>
+    api.patch<IssueTimer>(`/issues/${id}/timers/${timerId}`, data),
+  cancelTimer: (id: string, timerId: string) =>
+    api.post<IssueTimer>(`/issues/${id}/timers/${timerId}/cancel`, {}),
+  runTimerNow: (id: string, timerId: string) =>
+    api.post<IssueTimer>(`/issues/${id}/timers/${timerId}/run-now`, {}),
   markRead: (id: string, throughCommentId?: string) =>
     api.post<{ id: string; lastReadAt: Date }>(`/issues/${id}/read`, throughCommentId ? { throughCommentId } : {}),
   markUnread: (id: string) =>
@@ -728,6 +748,39 @@ export const issuesApi = {
       `/issues/${id}/interactions/${interactionId}/decision`,
       decision,
     ),
+  acceptRoutineTemplateOffer: (
+    issueId: string,
+    interactionId: string,
+    body: AcceptRoutineTemplateOfferInput,
+  ) =>
+    api.post<
+      {
+        interaction: RecommendRoutineTemplateInteraction;
+        installed?: InstallRoutineTemplateResult;
+        routine?: InstallRoutineTemplateResult["routine"];
+        triggerId?: string | null;
+        cadenceLabel?: string;
+        timezone?: string;
+        startPaused?: boolean;
+      }
+    >(
+      `/issues/${issueId}/routine-template-offers/${interactionId}/accept`,
+      body,
+    ),
+  declineRoutineTemplateOffer: (
+    issueId: string,
+    interactionId: string,
+    body?: DeclineRoutineTemplateOfferInput,
+  ) =>
+    api.post<RecommendRoutineTemplateInteraction>(
+      `/issues/${issueId}/routine-template-offers/${interactionId}/decline`,
+      body ?? {},
+    ),
+  undoDeclineRoutineTemplateOffer: (issueId: string, interactionId: string) =>
+    api.post<RecommendRoutineTemplateInteraction>(
+      `/issues/${issueId}/routine-template-offers/${interactionId}/undo-decline`,
+      {},
+    ),
   getComment: (id: string, commentId: string, options?: RequestOptions) =>
     api.get<IssueComment>(`/issues/${id}/comments/${encodeURIComponent(commentId)}`, options),
   listFeedbackVotes: (id: string) =>
@@ -768,6 +821,7 @@ export const issuesApi = {
     attachmentIds?: string[],
     clientRequestId?: string,
     nativeCommand?: "swarm",
+    pageContext?: import("@paperclipai/shared").MinichatPageContextPayload | null,
   ) =>
     confirmedCommentResponse(
       api.post<IssueComment>(`/issues/${id}/comments`, {
@@ -777,6 +831,7 @@ export const issuesApi = {
         ...(reopen === undefined ? {} : { reopen }),
         ...(interrupt === undefined ? {} : { interrupt }),
         ...(attachmentIds?.length ? { attachmentIds } : {}),
+        ...(pageContext ? { pageContext } : {}),
       }),
       hasCommentReceipt,
     ),
@@ -784,6 +839,8 @@ export const issuesApi = {
     api.delete<IssueComment>(`/issues/${id}/comments/${commentId}?mode=cancel`),
   deleteComment: (id: string, commentId: string) =>
     api.delete<IssueComment>(`/issues/${id}/comments/${commentId}`),
+  undoMessage: (id: string, commentId: string) =>
+    api.post<UndoIssueMessageResult>(`/issues/${id}/comments/${commentId}/undo`, {}),
   listDocuments: (id: string, options?: { includeSystem?: boolean }) =>
     api.get<IssueDocument[]>(
       `/issues/${id}/documents${options?.includeSystem ? "?includeSystem=true" : ""}`,
@@ -856,12 +913,25 @@ export const issuesApi = {
       : api.get<IssueAccessGrant[]>(`/issues/${id}/access-grants`),
   createAccessGrant: (
     id: string,
-    data: { subjectType: IssueAccessGrantSubjectType; subjectId: string },
+    data: {
+      subjectType: IssueAccessGrantSubjectType;
+      subjectId: string;
+      includeReferencedIssueIds?: string[];
+    },
   ) => api.post<IssueAccessGrant>(`/issues/${id}/access-grants`, data),
   revokeAccessGrant: (id: string, grantId: string) =>
     api.post<IssueAccessGrant>(`/issues/${id}/access-grants/${grantId}/revoke`, {}),
-  setVisibility: (id: string, visibility: IssueVisibility) =>
-    api.patch<IssueUpdateResponse>(`/issues/${id}`, { visibility }),
+  setVisibility: (
+    id: string,
+    visibility: IssueVisibility,
+    options?: { cascadePrivateSubtasks?: boolean },
+  ) =>
+    api.patch<IssueUpdateResponse>(`/issues/${id}`, {
+      visibility,
+      ...(options?.cascadePrivateSubtasks !== undefined
+        ? { cascadePrivateSubtasks: options.cascadePrivateSubtasks }
+        : {}),
+    }),
   updateKvLabels: (
     id: string,
     payload: {

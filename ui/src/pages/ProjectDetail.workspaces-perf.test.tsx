@@ -93,7 +93,6 @@ vi.mock("@/plugins/slots", () => ({
   usePluginSlots: () => ({ slots: [], isLoading: false }),
 }));
 vi.mock("@/plugins/launchers", () => ({ PluginLauncherOutlet: () => null }));
-vi.mock("@/components/SummarySlotCard", () => ({ SummarySlotCard: () => null }));
 vi.mock("@/components/ProjectProperties", () => ({
   ProjectProperties: ({ project }: { project: Project }) => <div data-project-config>{project.name}</div>,
 }));
@@ -102,8 +101,8 @@ vi.mock("@/components/ProjectWorkspacesContent", () => ({
     <div data-project-workspaces>{summaries.map((s) => s.key).join(",")}</div>
   ),
 }));
-vi.mock("@/components/IssuesList", () => ({
-  IssuesList: () => <div data-issues-list />,
+vi.mock("@/components/TaskCollection", () => ({
+  TaskCollection: () => <div data-issues-list />,
 }));
 vi.mock("@/components/PageSkeleton", () => ({
   PageSkeleton: ({ variant }: { variant?: string }) => <div data-page-skeleton={variant ?? "default"} />,

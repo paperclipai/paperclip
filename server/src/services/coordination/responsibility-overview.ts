@@ -56,8 +56,6 @@ import {
   type RecordServiceActor,
 } from "../records/common.js";
 import { resolveDatabaseOrThrow } from "../records/databases.js";
-import { shouldRedactQuarantinedRecordForActor } from "../records/trust-policy.js";
-import { LOW_TRUST_QUARANTINED_BODY } from "../source-trust.js";
 import { listRoutineEventTriggersForRoutinesInTx } from "./event-triggers.js";
 import { inspectWorkFrontier } from "./frontier.js";
 import { hydrateRequirementDtosInTx } from "./requirements.js";
@@ -272,6 +270,7 @@ export async function getResponsibilityCoordinationOverview(
         ? responsibility.metricUpdatedAt.toISOString()
         : null,
       metricSummary,
+      source: "bar",
     };
   } else if (primaryMetricRow) {
     const hasLatestReading =
@@ -311,6 +310,7 @@ export async function getResponsibilityCoordinationOverview(
       health,
       updatedAt: latestRecordedAt ? latestRecordedAt.toISOString() : null,
       metricSummary,
+      source: "metric",
     };
   }
 
@@ -605,7 +605,6 @@ export async function getResponsibilityCoordinationOverview(
       const progressByRecord = new Map(reqProgressRows.map((p) => [p.recordId, p]));
 
       const rows: ResponsibilityCoordinationDatabaseRowPreview[] = previewRecords.map((rec) => {
-        const redactRecord = shouldRedactQuarantinedRecordForActor(rec.sourceTrust, actor);
         let statusKey: string | null = null;
         let statusLabel: string | null = null;
         let statusGroup: RecordStatusGroup | null = null;
@@ -630,8 +629,6 @@ export async function getResponsibilityCoordinationOverview(
                 (o) => o.id === rawSec || o.key === rawSec,
               );
               secondaryLabel = matched?.label ?? rawSec;
-            } else if (redactRecord && secondaryCol.kind === "text") {
-              secondaryLabel = LOW_TRUST_QUARANTINED_BODY;
             } else {
               secondaryLabel = rawSec.slice(0, 60);
             }
@@ -641,8 +638,8 @@ export async function getResponsibilityCoordinationOverview(
         const prog = progressByRecord.get(rec.id);
         return {
           id: rec.id,
-          recordKey: redactRecord ? null : (rec.recordKey ?? null),
-          title: redactRecord ? LOW_TRUST_QUARANTINED_BODY : rec.title,
+          recordKey: rec.recordKey ?? null,
+          title: rec.title,
           statusKey,
           statusLabel,
           statusGroup,
@@ -789,6 +786,17 @@ export async function getResponsibilityCoordinationOverview(
     actor,
   );
 
+  // Personal company_open responsibilities keep coordination permissions (standards
+  // editing and sharing controls) separate from owner-only detail mutations on
+  // /api/responsibilities/:id (title, status, bar, readings, delete).
+  const isPersonalCompanyOpen =
+    !responsibility.ownerTeamId && (responsibility.accessMode ?? "company_open") !== "restricted";
+  const isPersonalOwner =
+    !actor || (actor.actorType === "user" && Boolean(actor.userId && actor.userId === responsibility.ownerUserId));
+  const detailPermissions = isPersonalCompanyOpen
+    ? { edit: isPersonalOwner, delete: isPersonalOwner }
+    : { edit: effective.edit, delete: effective.manage };
+
   return {
     responsibility: {
       id: responsibility.id,
@@ -822,6 +830,7 @@ export async function getResponsibilityCoordinationOverview(
           }
         : {}),
       effectivePermissions: effective,
+      detailPermissions,
     },
     routines: routineSummaries,
     databases: databaseSummaries,

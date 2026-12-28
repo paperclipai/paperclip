@@ -65,6 +65,7 @@ const FIXED = [
   "server/src/services/persisted-workspace-source.ts",
   "server/src/services/photon/media.ts",
   "server/src/services/railway-ssh.ts",
+  "server/src/services/remote-workspace-capture-deadline.ts",
   "server/src/services/remote-workspace-files.ts",
   "server/src/services/remote-workspace-migration-git.ts",
   "server/src/services/remote-workspace-readonly-inventory.ts",
@@ -76,7 +77,6 @@ const FIXED = [
   "server/src/services/server-git.ts",
   "server/src/services/skill-source-git-snapshot.ts",
   "server/src/services/systemd-notify.ts",
-  "server/src/services/workspace-compaction.ts",
   "server/src/services/workspace-instance-cleanup.ts",
   "server/src/version.ts",
 ];

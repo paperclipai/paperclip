@@ -17,7 +17,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, authUsers, companies, companyMemberships, environmentLeases, companySkills, companySkillTestRuns, createDb, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, projects, plugins, environments } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, connectionGrants, createDb, environmentLeases, companySkills, companySkillTestRuns, environments, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, plugins, projects, toolApplications, toolCatalogEntries, toolConnections } from "@paperclipai/db";
+import { createToolGatewayService } from "../services/tool-gateway.js";
+import { toolAccessService } from "../services/tool-access.js";
 import { environmentSkillConfig } from "../services/environment-skills.js";
 import { companySkillService } from "../services/company-skills.js";
 import { holdLegacySkillLock } from "./helpers/legacy-skill-lock.js";
@@ -37,7 +39,7 @@ import { aiConnectionService } from "../services/ai-connections.js";
 import * as aiRuntime from "../services/ai-connection-runtime.js";
 import * as connectorRuntime from "../services/connector-runtime.js";
 import * as assignedMcp from "../services/native-runtime/assigned-mcp-tools.js";
-import * as sentry from "../sentry.js";
+import * as errorReporter from "../error-reporter.js";
 import { waitForPendingRunFailureReports } from "../services/run-failure-report.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 import { selectHeartbeatEnvironment, resolveSshAuthenticationBeforeRouting, type HeartbeatEnvironmentSelectionInput } from "../services/heartbeat/environment-selection.js";
@@ -1194,7 +1196,7 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     vi.stubEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector.test");
     const f = await seed(true);
     skillFailures.set(f.companyId, `Invalid fixture skill configuration: ${f.credential}`);
-    const capturedFailure = vi.spyOn(sentry, "captureRunFailure").mockImplementation(() => false);
+    const capturedFailure = vi.spyOn(errorReporter, "reportServerRunFailure").mockImplementation(() => false);
     const prepare = aiRuntime.prepareManagedAiRuntime;
     let acquiredHome: string | undefined;
     vi.spyOn(aiRuntime, "prepareManagedAiRuntime").mockImplementation(async (...args) => {
@@ -1313,6 +1315,125 @@ describePostgres("heartbeat execution configuration through adapter dispatch", (
     if (!repaired.prepared) throw new Error("Skill repair did not finish");
     expect(repaired.runtimeSkillEntries).toContainEqual(expect.objectContaining({ key: skill.key,
       versionId: skill.currentVersionId, sourceStatus: "available" }));
+  });
+
+  it("reconciles stale contextSnapshot.projectId when an issue moves projects or becomes project-less before setup", async () => {
+    vi.stubEnv("PAPERCLIP_API_URL", "http://127.0.0.1:3100");
+    const f = await seed();
+    const [projectB] = await db.insert(projects).values({ companyId: f.companyId, name: "Moved project" }).returning();
+    const [initialIssue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    const originalProjectId = initialIssue!.projectId!;
+
+    const [application] = await db.insert(toolApplications).values({
+      companyId: f.companyId,
+      applicationKey: `moved-project-app-${randomUUID().slice(0, 8)}`,
+      name: "Moved project app",
+      type: "mcp_http",
+      status: "active",
+    }).returning();
+    const [connection] = await db.insert(toolConnections).values({
+      companyId: f.companyId,
+      applicationId: application!.id,
+      name: "Moved project connection",
+      uid: `test/${randomUUID()}`,
+      transport: "mcp_remote",
+      status: "active",
+      enabled: true,
+      healthStatus: "ok",
+      credentialPolicy: "shared",
+      config: { url: "https://8.8.8.8/mcp" },
+      agentInstructions: { enabled: true, text: "Check moved-project connection guidance." },
+    }).returning();
+    await db.insert(connectionGrants).values({
+      companyId: f.companyId,
+      connectionId: connection!.id,
+      kind: "organization",
+      credentialSecretRefs: [],
+      status: "active",
+      isDefault: true,
+    });
+    const [catalogEntry] = await db.insert(toolCatalogEntries).values({
+      companyId: f.companyId,
+      applicationId: application!.id,
+      connectionId: connection!.id,
+      entryKind: "tool",
+      name: `read-status-${randomUUID()}`,
+      toolName: "read_status",
+      title: "Read status",
+      description: "Read status",
+      inputSchema: { type: "object", properties: {} },
+      riskLevel: "read",
+      isReadOnly: true,
+      status: "active",
+      versionHash: randomUUID(),
+      schemaHash: randomUUID(),
+    }).returning();
+    await toolAccessService(db).finishGalleryAppConnection(f.companyId, connection!.id, {
+      enabledCatalogEntryIds: [catalogEntry!.id],
+      askFirstCatalogEntryIds: [],
+      access: { agentIds: [f.agentId] },
+    });
+    assignedMcp.registerAssignedMcpGateway(db, createToolGatewayService(db));
+
+    // Issue moved from originalProjectId (captured at enqueue) to projectB before setup.
+    await db.update(issues).set({ projectId: projectB!.id }).where(eq(issues.id, f.issueId));
+    const movedRun = await heartbeat.wakeup(f.agentId, {
+      source: "on_demand",
+      triggerDetail: "manual",
+      reason: "manual",
+      payload: { issueId: f.issueId },
+      contextSnapshot: { issueId: f.issueId, projectId: originalProjectId },
+    });
+    expect(movedRun).not.toBeNull();
+    await heartbeat.drainActiveRunExecutions();
+    const [finishedMoved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, movedRun!.id));
+    expect(finishedMoved?.status, finishedMoved?.error ?? undefined).toBe("succeeded");
+    expect(finishedMoved?.contextSnapshot?.projectId).toBe(projectB!.id);
+    expect(captured.get(movedRun!.id)?.config?.paperclipConnectionInstructions).toMatchObject({
+      text: expect.stringContaining("Check moved-project connection guidance."),
+    });
+
+    // Issue cleared to project-less after a run was queued with projectB.
+    await db.update(issues).set({ projectId: null, status: "todo" }).where(eq(issues.id, f.issueId));
+    const clearedRun = await heartbeat.wakeup(f.agentId, {
+      source: "on_demand",
+      triggerDetail: "manual",
+      reason: "manual",
+      payload: { issueId: f.issueId },
+      contextSnapshot: { issueId: f.issueId, projectId: projectB!.id },
+    });
+    expect(clearedRun).not.toBeNull();
+    await heartbeat.drainActiveRunExecutions();
+    const [finishedCleared] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, clearedRun!.id));
+    expect(finishedCleared?.status, finishedCleared?.error ?? undefined).toBe("succeeded");
+    expect(finishedCleared?.contextSnapshot?.projectId).toBeUndefined();
+    expect(captured.get(clearedRun!.id)?.config?.paperclipConnectionInstructions).toMatchObject({
+      text: expect.stringContaining("Check moved-project connection guidance."),
+    });
+
+    // Recovery of an already-admitted run must preserve the admitted project pin
+    // in Postgres and fail closed if the issue changed projects after admission.
+    await db.update(issues).set({ projectId: projectB!.id }).where(eq(issues.id, f.issueId));
+    const recovery = await configuration(
+      f,
+      { provider: "codex", homeMode: "isolated" },
+      { issueId: f.issueId, projectId: projectB!.id },
+      "paperclip_runner",
+      false,
+      "shared_workspace",
+      null,
+      undefined,
+      true,
+    );
+    await db
+      .update(heartbeatRuns)
+      .set({ contextSnapshot: { issueId: f.issueId, projectId: originalProjectId } })
+      .where(eq(heartbeatRuns.id, recovery.run.id));
+    await expect(recovery.prepare()).rejects.toMatchObject({
+      message: "Project context does not match issue context",
+    });
+    const [unchangedRecoveryRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, recovery.run.id));
+    expect(unchangedRecoveryRun?.contextSnapshot?.projectId).toBe(originalProjectId);
   });
 });
 

@@ -110,7 +110,7 @@ export function createLinkPreviewService(providers: readonly LinkPreviewProvider
       // provider is pending. That result wins over this older lookup.
       previous = newest(previous, cache.get(key));
       if (previous && previous.checkedAt > checkedAt) return remaining(previous);
-      const bounded = { ...result, maxAgeMs: Math.max(1_000, Math.min(result.maxAgeMs, 60 * 60_000)) };
+      const bounded = { ...result, maxAgeMs: Math.max(1_000, Math.min(result.maxAgeMs, 24 * 60 * 60_000)) };
       if (!bounded.preview && previous?.result.preview) bounded.preview = previous.result.preview;
       const entry = { result: bounded, expiresAt: now() + bounded.maxAgeMs,
         checkedAt: durableReadSucceeded || result.preview ? checkedAt : previous?.checkedAt ?? 0 };

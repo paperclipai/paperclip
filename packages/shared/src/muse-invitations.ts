@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { AgentLifecycleState } from "./types/agent-lifecycle.js";
-import type { MuseStopBoundary } from "./muse-protocol.js";
+import type { MUSE_ASSET_VERSIONS, MuseStopBoundary } from "./muse-protocol.js";
 
 /** Only transient pairing responses contain the ticket/setup instruction. */
 export interface MuseBinding {
@@ -23,7 +23,7 @@ export interface MuseConnection {
 }
 export interface MusePairing {
   bindingId: string; generation: number; revision: number; ticket: string; expiresAt: string;
-  setupInstruction: string; assetVersion: 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
+  setupInstruction: string; assetVersion: Exclude<typeof MUSE_ASSET_VERSIONS[number], 1>;
 }
 export interface MuseVerifyResult { bindingId: string; generation: number; revision: number; expiresAt: string; status: "pending" }
 export interface MuseInvitationInput { name: string; role: string }
@@ -50,6 +50,6 @@ export interface MuseQualificationEvidence {
   detectorCleanup?: MuseDetectorCleanupEvidence | null;
   authorityRevoked: boolean; persistenceLagMs: number; cadenceEvidenceComplete: boolean;
   contacts: Array<{ trust: "public_untrusted"; replicaId: string; bucketAt: string; firstAt: string; lastAt: string; contacts: number; gapsAtMostSevenSeconds: number; maxGapMs: number; timestamps: string[]; incomplete: boolean }>;
-  assignments: Array<{ id: string; runId: string; issueId: string | null; status: string; offeredAt: string; claimedAt: string | null; nativeAcceptedAt: string | null; acceptedResultAt: string | null; finalizedAt: string | null }>;
+  assignments: Array<{ id: string; runId: string; issueId: string | null; status: string; interventionObserved: boolean; offeredAt: string; claimedAt: string | null; nativeAcceptedAt: string | null; acceptedResultAt: string | null; finalizedAt: string | null }>;
   idleWindows: Array<{ startedAt: string; endedAt: string }>;
 }

@@ -85,7 +85,7 @@ describe("docker build-stamp wiring", () => {
 describe("Application image Runner", () => {
   it("takes the Runner build and its stamp from runner-artifacts, and checks them before any application build", () => {
     const build = stageBody(dockerfile, "build");
-    expect(build).toContain("FROM base AS build");
+    expect(build).toContain("FROM deps AS build");
     const source = build.search(/^COPY --exclude=docker\/remote-runtimes \. \.$/m);
     const output = build.search(/^COPY --from=runner-artifacts \/runner-package\/dist \/app\/packages\/paperclip-runner\/dist$/m);
     const stamp = build.search(
@@ -163,7 +163,7 @@ describe("Application image Runner", () => {
   it("compiles the Runner only in the runner-artifacts stages", () => {
     const names = [...dockerfile.matchAll(/^FROM \S+ AS (\S+)$/gm)].map((match) => match[1]);
     const application = names.filter((name) => !name.startsWith("runner-artifacts"));
-    expect(application).toEqual(["base", "tailscale-client", "gh-client", "runner-lockfile", "deps", "prod-deps", "build", "runner-provider-pack", "production-app-verify", "macos-runner-runtime-install", "production", "cloud-plugins", "cloud-server-deps", "cloud"]);
+    expect(application).toEqual(["base", "tailscale-client", "gh-client", "runner-lockfile", "deps", "prod-deps", "build", "runner-provider-pack", "production-app-verify", "macos-runner-runtime-install", "production", "cloud-plugins", "cloud"]);
     for (const name of application) {
       expect(stageBody(dockerfile, name), name).not.toMatch(/\b(?:cargo|rustup|rustc|gcc)\b/);
     }

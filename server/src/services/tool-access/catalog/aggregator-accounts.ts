@@ -131,13 +131,11 @@ export function createAggregatorAccounts(db: Db, { options, secrets, audit, cred
     actor: ActorInfo,
   ) {
     const { credentialKey, grant } = await composioCredentialKeyWithGrant(connection, actor);
-    const [[sync], apps] = await Promise.all([
-      db.select().from(toolConnectionAppSyncs).where(and(
-        eq(toolConnectionAppSyncs.companyId, connection.companyId), eq(toolConnectionAppSyncs.connectionId, connection.id),
-        eq(toolConnectionAppSyncs.userId, aggregatorUserId(actor)), eq(toolConnectionAppSyncs.credentialKey, credentialKey),
-      )),
-      cachedComposioApps(connection, actor, credentialKey),
-    ]);
+    const [sync] = await db.select().from(toolConnectionAppSyncs).where(and(
+      eq(toolConnectionAppSyncs.companyId, connection.companyId), eq(toolConnectionAppSyncs.connectionId, connection.id),
+      eq(toolConnectionAppSyncs.userId, aggregatorUserId(actor)), eq(toolConnectionAppSyncs.credentialKey, credentialKey),
+    ));
+    const apps = await cachedComposioApps(connection, actor, credentialKey);
     const response = buildComposioAppsResponse(apps, sync);
     return {
       response,

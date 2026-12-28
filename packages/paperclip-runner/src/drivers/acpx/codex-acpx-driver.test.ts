@@ -291,6 +291,39 @@ describe("Codex ACPX harness driver", () => {
     await session.close({ reason: "controls verified" });
   });
 
+  it("records each user message that Claude reads as a userMessage item", async () => {
+    const read = { type: "status", tag: "session_info_update", text: "", userInputRead: true };
+    const direct = { type: "status", tag: "session_info_update", text: "", _meta: { claudeCode: { userInputRead: true } } };
+    const fixture = driverFixture({ agent: "claude", model: "explicit-test-model" }, { runtimeEvents: [read, { type: "status", tag: "session_info_update", text: "title" }, direct] as never });
+    const session = await fixture.driver.openSession({ runId: "run-reads", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
+    await session.startTurn({ message: { role: "user", text: "Work" } });
+    fixture.finishTurn({ status: "completed" });
+    const events = await collectUntil(session.events(), "turn.completed");
+    const reads = events.filter(event => event.eventType === "item.started" && event.payload.kind === "userMessage");
+    expect(reads).toHaveLength(2);
+    expect(new Set(reads.map(event => event.itemId)).size).toBe(2);
+    for (const event of reads) expect(validatePrpEvent(event).ok).toBe(true);
+    await session.close({ reason: "input reads verified" });
+  });
+
+  it("starts a new assistant message for the answer to each live message", async () => {
+    const read = { type: "status", tag: "session_info_update", text: "", userInputRead: true };
+    const say = (text: string) => ({ type: "text_delta", stream: "output", text });
+    const fixture = driverFixture({ agent: "antigravity", model: "explicit-test-model" }, { runtimeEvents: [
+      read, say("Waiting."), read, say("Got it."), read, say("Understood."), read,
+    ] as never });
+    const session = await fixture.driver.openSession({ runId: "run-answers", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
+    await session.startTurn({ message: { role: "user", text: "Work" } });
+    fixture.finishTurn({ status: "completed" });
+    const events = await collectUntil(session.events(), "turn.completed");
+    const completed = events.filter(event => event.eventType === "item.completed" && event.payload.kind === "agentMessage");
+    expect(completed.map(event => [event.payload.channel, event.payload.text])).toEqual([
+      ["progress", "Waiting."], ["progress", "Got it."], ["final", "Understood."],
+    ]);
+    expect(new Set(completed.map(event => event.itemId)).size).toBe(3);
+    await session.close({ reason: "answers verified" });
+  });
+
   it("rejects unnegotiated controls and retains ambiguous delivery attempts", async () => {
     const fixture = driverFixture({ agent: "pi", model: "openrouter/deepseek/deepseek-v4-flash-0731", providerPolicy: { readOnly: true } }, { runtimeEvents: [] });
     const session = await fixture.driver.openSession({ runId: "run-controls", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
@@ -528,6 +561,36 @@ describe("Codex ACPX harness driver", () => {
     for (const event of events) validatePrpEvent(event);
     expect(fixture.host.interruptActiveTurn).not.toHaveBeenCalled();
     await session.close({ reason: "compaction with progress completed" });
+  });
+
+  it("does not abort an in-flight Claude compaction on 30-second Compacting... keepalive banners", async () => {
+    const fixture = driverFixture({ agent: "claude", model: "claude-fable-5-2" }, {
+      runtimeEvents: [
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "Compacting..." },
+        { type: "text_delta", stream: "thought", tag: "agent_thought_chunk", text: "Interleaved thought chunk." },
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "Compacting..." },
+        { type: "text_delta", stream: "output", tag: "agent_message_chunk", text: "\n\nCompacting completed." },
+        { type: "text_delta", stream: "output", messageId: "m1", text: "All ten frames render." },
+      ],
+    });
+    const session = await fixture.driver.openSession({ runId: "run-claude-compact-keepalive", normalizedSessionId: "session-1", workingDirectory: "/workspace" });
+    await session.startTurn({ message: { role: "user", text: "Render Phase 1 frames" } });
+    fixture.finishTurn({ status: "completed" });
+    const events = await collectUntil(session.events(), "turn.completed");
+    for (const event of events) validatePrpEvent(event);
+    expect(fixture.host.interruptActiveTurn).not.toHaveBeenCalled();
+    const notices = events
+      .filter(e => e.eventType === "provider.notice.recorded" && e.payload.category === "context_compaction")
+      .map(e => e.payload);
+    expect(notices.length).toBeGreaterThanOrEqual(2);
+    expect(new Set(notices.map(n => n.noticeId)).size).toBe(1);
+    expect(notices.at(-1)).toMatchObject({
+      category: "context_compaction",
+      details: [{ name: "Phase", value: "completed" }],
+    });
+    const final = events.find(e => e.eventType === "item.completed" && e.payload.channel === "final");
+    expect(final?.payload.text).toBe("All ten frames render.");
+    await session.close({ reason: "in-flight compaction keepalive completed" });
   });
 
   it("emits completed progress agentMessage at mid-turn text-to-tool boundaries", async () => {

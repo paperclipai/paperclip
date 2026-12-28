@@ -24,7 +24,7 @@ export function resolveIssueDocumentDeepLink(hash: string): IssueDocumentDeepLin
     return { kind: "continuation-summary" };
   }
   const maximize = target.viewer === "full";
-  if (target.documentKey === "plan" && !target.revisionId && !target.documentIssueId) {
+  if (target.documentKey === "plan" && !target.revisionId && !target.revisionNumber && !target.documentIssueId) {
     return { kind: "properties-pane", tab: "plans", documentKey: "plan", maximize };
   }
   return { kind: "properties-pane", tab: "document", documentKey: target.documentKey, maximize };

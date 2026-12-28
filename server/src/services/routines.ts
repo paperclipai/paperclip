@@ -1,8 +1,8 @@
 import { assertSupportSessionMayMintCredentials, type SupportSessionActor } from "./cloud-support-session.js";
+import { collectIssueWorkspaceCommandPaths } from "../routes/workspace-command-authz.js";
 import { persistRoutineRevision } from "./routine-revision-writes.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
-import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { notifyApprovalWork } from "./approval-work-notifications.js";
 import { notifyDecisionTargetIssueRemoval } from "./decision-targets.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -11,6 +11,7 @@ import { authenticateWebhookCreationRun, validateCreationRun } from "./task-crea
 import crypto from "node:crypto";
 import { verifyFirefliesWebhook } from "./fireflies-webhook.js";
 import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lte, ne, not, or, sql, type SQL } from "drizzle-orm";
+import { inTextArray } from "../database-id-filter.js";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -26,12 +27,15 @@ import {
   folders,
   goals,
   heartbeatRuns,
+  issueAccessGrants,
   issues,
   pluginManagedResources,
   plugins,
+  projectAccessMembers,
   projects,
   responsibilities,
   responsibilityLinks,
+  routineAccessMembers,
   routineRevisions,
   routineRuns,
   routineDocuments,
@@ -40,11 +44,14 @@ import {
   routineTriggerEventBuffer,
   routineTriggers,
   routineWebhookTestReceipts,
+  teamMembers,
+  teams,
   userWorkspacePreferences,
 } from "@paperclipai/db";
 import type {
   CreateRoutine,
   CreateRoutineTrigger,
+  IssueAssigneeAdapterOverrides,
   Routine,
   RoutineAutocompleteItem,
   RoutineDetail,
@@ -100,6 +107,13 @@ import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import { runtimePublicOrigin } from "./cloud-runtime-identity.js";
 import { planTriggerUpdate } from "./routine-trigger-update-plan.js";
 import { inUuidArray, sqlPositiveIntLiteral } from "../database-id-filter.js";
+import { actorHasTeamMembershipSql, getActorTeamIds, safeUuidTextSql } from "./authorization-read-scope.js";
+
+export type RoutineVisibilityActor = {
+  subjectType: "user" | "agent";
+  subjectId: string;
+  responsibleUserIds?: readonly string[];
+} | null;
 
 const OPEN_ISSUE_STATUSES = ["backlog", "todo", "in_progress", "in_review", "blocked"];
 const LIVE_HEARTBEAT_RUN_STATUSES = ["queued", "running", "scheduled_retry"];
@@ -186,6 +200,46 @@ export const AGENT_UNAUTHENTICATED_WEBHOOK_ERROR =
 
 function assertAgentWebhookAuthenticated(actor: Actor, signingMode: string | null | undefined) {
   if (actor.agentId && signingMode === "none") throw forbidden(AGENT_UNAUTHENTICATED_WEBHOOK_ERROR);
+}
+
+function canonicalizeJsonValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalizeJsonValue);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([key, entry]) => [key, canonicalizeJsonValue(entry)]),
+    );
+  }
+  return value ?? null;
+}
+
+function areRoutineEnvsEqual(a: unknown, b: unknown): boolean {
+  const normA = a && typeof a === "object" && !Array.isArray(a) && Object.keys(a).length === 0 ? null : a ?? null;
+  const normB = b && typeof b === "object" && !Array.isArray(b) && Object.keys(b).length === 0 ? null : b ?? null;
+  return JSON.stringify(canonicalizeJsonValue(normA)) === JSON.stringify(canonicalizeJsonValue(normB));
+}
+
+function hasNonEmptyRoutineEnv(env: unknown): boolean {
+  return Boolean(env && typeof env === "object" && !Array.isArray(env) && Object.keys(env).length > 0);
+}
+
+function assertAgentMayNotConfigureRoutineEnv(actor: Actor, env: unknown) {
+  if (actor.agentId && env !== undefined) {
+    throw forbidden("Agents cannot configure routine environment variables");
+  }
+}
+
+function assertAgentMayNotConfigureRoutineHostWorkspaceCommands(
+  actor: Actor | undefined,
+  input: { assigneeAdapterOverrides?: unknown; executionWorkspaceSettings?: unknown },
+) {
+  if (!actor?.agentId) return;
+  const paths = collectIssueWorkspaceCommandPaths(input);
+  if (paths.length === 0) return;
+  throw forbidden(
+    `Agent keys cannot modify host-executed workspace commands (${paths.join(", ")}).`,
+  );
 }
 type RoutineRow = typeof routines.$inferSelect;
 type RoutineTriggerRow = typeof routineTriggers.$inferSelect;
@@ -533,6 +587,7 @@ function createRoutineDispatchFingerprint(input: {
   projectId: string | null;
   projectWorkspaceId: string | null;
   assigneeAgentId: string | null;
+  assigneeAdapterOverrides?: Record<string, unknown> | null;
   routineRevisionId: string | null;
   routineEnvFingerprint: string | null;
   executionWorkspaceId?: string | null;
@@ -589,6 +644,7 @@ function routineRevisionSnapshotRoutine(routine: RoutineRow): RoutineRevisionSna
     title: routine.title,
     description: routine.description,
     assigneeAgentId: routine.assigneeAgentId,
+    assigneeAdapterOverrides: routine.assigneeAdapterOverrides ?? null,
     priority: routine.priority as RoutineRevisionSnapshotV1["routine"]["priority"],
     status: routine.status as RoutineRevisionSnapshotV1["routine"]["status"],
     concurrencyPolicy: routine.concurrencyPolicy as RoutineRevisionSnapshotV1["routine"]["concurrencyPolicy"],
@@ -1084,6 +1140,8 @@ export function routineService(
     if (pluginOrigin) actor = { ...actor, agentId: pluginOrigin.agentId, userId: null, runId: pluginOrigin.runId };
     await assertAgentInteraction(executor, { companyId: routine.companyId, actorAgentId: actor.agentId, actorCompanyId: actor.agentCompanyId,
       operation: "assign", targetAgentId: routine.assigneeAgentId, parentIssueId: routine.parentIssueId, lock: true });
+    const previousRevisionId = routine.latestRevisionId ?? null;
+    const previousRevisionNumber = routine.latestRevisionId ? routine.latestRevisionNumber : null;
     const snapshot = await buildRoutineRevisionSnapshot(executor, routine);
     const { revision, routine: routineForDocument } = await persistRoutineRevision(executor, routine, snapshot, {
       changeSummary: options.changeSummary ?? null,
@@ -1099,6 +1157,8 @@ export function routineService(
     return {
       routine: routineForDocument,
       revision: mapRoutineRevision(revision),
+      previousRevisionId,
+      previousRevisionNumber,
     };
   }
 
@@ -1218,6 +1278,204 @@ export function routineService(
       .then((rows) => rows[0] ?? null);
     if (!folder) throw notFound("Folder not found");
     if (folder.kind !== "routine") throw unprocessable("Folder kind must match routine");
+  }
+
+  async function assertOwnerTeam(companyId: string, ownerTeamId: string | null | undefined) {
+    if (!ownerTeamId) return;
+    const team = await db
+      .select({ id: teams.id, companyId: teams.companyId, archivedAt: teams.archivedAt })
+      .from(teams)
+      .where(eq(teams.id, ownerTeamId))
+      .then((rows) => rows[0] ?? null);
+    if (!team) throw notFound("Team not found");
+    if (team.companyId !== companyId) throw unprocessable("Team must belong to same company");
+    if (team.archivedAt) throw unprocessable("Cannot assign routine to an archived team");
+  }
+
+  async function isActorInTeam(
+    companyId: string,
+    teamId: string,
+    actor: RoutineVisibilityActor,
+  ): Promise<boolean> {
+    if (!actor) return false;
+    const teamIds = await getActorTeamIds(db, companyId, actor.subjectType, actor.subjectId);
+    if (!teamIds.includes(teamId)) return false;
+    if (actor.subjectType === "agent" && actor.responsibleUserIds && actor.responsibleUserIds.length > 0) {
+      for (const userId of actor.responsibleUserIds) {
+        const userTeamIds = await getActorTeamIds(db, companyId, "user", userId);
+        if (!userTeamIds.includes(teamId)) return false;
+      }
+    }
+    return true;
+  }
+
+  async function canPrincipalAccessPrivateProject(
+    companyId: string,
+    project: { id: string; ownerTeamId: string | null },
+    subjectType: "user" | "agent",
+    subjectId: string,
+  ): Promise<boolean> {
+    const actorTeamIds = await getActorTeamIds(db, companyId, subjectType, subjectId);
+    if (project.ownerTeamId && actorTeamIds.includes(project.ownerTeamId)) {
+      return true;
+    }
+    const directMember = await db
+      .select({ id: projectAccessMembers.id })
+      .from(projectAccessMembers)
+      .where(
+        and(
+          eq(projectAccessMembers.companyId, companyId),
+          eq(projectAccessMembers.projectId, project.id),
+          eq(projectAccessMembers.subjectType, subjectType),
+          eq(projectAccessMembers.subjectId, subjectId),
+        ),
+      )
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
+    if (directMember) return true;
+    if (actorTeamIds.length > 0) {
+      const sharedTeamMember = await db
+        .select({ id: projectAccessMembers.id })
+        .from(projectAccessMembers)
+        .where(
+          and(
+            eq(projectAccessMembers.companyId, companyId),
+            eq(projectAccessMembers.projectId, project.id),
+            eq(projectAccessMembers.subjectType, "team"),
+            inArray(projectAccessMembers.subjectId, actorTeamIds),
+          ),
+        )
+        .limit(1)
+        .then((rows) => rows[0] ?? null);
+      if (sharedTeamMember) return true;
+    }
+    return false;
+  }
+
+  async function canPrincipalAccessPrivateRoutine(
+    routine: Pick<
+      RoutineRow,
+      | "companyId"
+      | "ownerTeamId"
+      | "responsibleUserId"
+      | "createdByUserId"
+      | "assigneeAgentId"
+      | "createdByAgentId"
+    > & { id?: string },
+    subjectType: "user" | "agent",
+    subjectId: string,
+  ): Promise<boolean> {
+    const isDirectOwner = subjectType === "user"
+      ? routine.responsibleUserId === subjectId || routine.createdByUserId === subjectId
+      : routine.assigneeAgentId === subjectId || routine.createdByAgentId === subjectId;
+    if (isDirectOwner) return true;
+
+    const actorTeamIds = await getActorTeamIds(db, routine.companyId, subjectType, subjectId);
+    if (routine.ownerTeamId && actorTeamIds.includes(routine.ownerTeamId)) {
+      return true;
+    }
+
+    if (routine.id) {
+      const directMember = await db
+        .select({ id: routineAccessMembers.id })
+        .from(routineAccessMembers)
+        .where(
+          and(
+            eq(routineAccessMembers.companyId, routine.companyId),
+            eq(routineAccessMembers.routineId, routine.id),
+            eq(routineAccessMembers.subjectType, subjectType),
+            eq(routineAccessMembers.subjectId, subjectId),
+          ),
+        )
+        .limit(1)
+        .then((rows) => rows[0] ?? null);
+      if (directMember) return true;
+
+      if (actorTeamIds.length > 0) {
+        const sharedTeamMember = await db
+          .select({ id: routineAccessMembers.id })
+          .from(routineAccessMembers)
+          .where(
+            and(
+              eq(routineAccessMembers.companyId, routine.companyId),
+              eq(routineAccessMembers.routineId, routine.id),
+              eq(routineAccessMembers.subjectType, "team"),
+              inTextArray(routineAccessMembers.subjectId, actorTeamIds),
+            ),
+          )
+          .limit(1)
+          .then((rows) => rows[0] ?? null);
+        if (sharedTeamMember) return true;
+      }
+    }
+
+    return false;
+  }
+
+  async function canActorAccessRoutine(
+    routine: Pick<
+      RoutineRow,
+      | "companyId"
+      | "visibility"
+      | "ownerTeamId"
+      | "projectId"
+      | "responsibleUserId"
+      | "createdByUserId"
+      | "assigneeAgentId"
+      | "createdByAgentId"
+    > & { id?: string },
+    actor: RoutineVisibilityActor,
+  ): Promise<boolean> {
+    if (routine.visibility === "private") {
+      if (!actor) return false;
+      const principalCanRead = await canPrincipalAccessPrivateRoutine(
+        routine,
+        actor.subjectType,
+        actor.subjectId,
+      );
+      if (!principalCanRead) return false;
+      if (actor.subjectType === "agent" && actor.responsibleUserIds && actor.responsibleUserIds.length > 0) {
+        for (const userId of actor.responsibleUserIds) {
+          const userCanRead = await canPrincipalAccessPrivateRoutine(routine, "user", userId);
+          if (!userCanRead) return false;
+        }
+      }
+    }
+
+    if (routine.projectId) {
+      const project = await db
+        .select({
+          id: projects.id,
+          visibility: projects.visibility,
+          ownerTeamId: projects.ownerTeamId,
+        })
+        .from(projects)
+        .where(and(eq(projects.id, routine.projectId), eq(projects.companyId, routine.companyId)))
+        .then((rows) => rows[0] ?? null);
+      if (project && project.visibility === "private") {
+        if (!actor) return false;
+        const principalCanRead = await canPrincipalAccessPrivateProject(
+          routine.companyId,
+          project,
+          actor.subjectType,
+          actor.subjectId,
+        );
+        if (!principalCanRead) return false;
+        if (actor.subjectType === "agent" && actor.responsibleUserIds && actor.responsibleUserIds.length > 0) {
+          for (const userId of actor.responsibleUserIds) {
+            const userCanRead = await canPrincipalAccessPrivateProject(
+              routine.companyId,
+              project,
+              "user",
+              userId,
+            );
+            if (!userCanRead) return false;
+          }
+        }
+      }
+    }
+
+    return true;
   }
 
   function toRoutineDate(value: Date | string): Date {
@@ -1730,6 +1988,7 @@ export function routineService(
     projectId?: string | null;
     projectWorkspaceId?: string | null;
     assigneeAgentId?: string | null;
+    assigneeAdapterOverrides?: IssueAssigneeAdapterOverrides | null;
     idempotencyKey?: string | null;
     rejectIdempotencyReplay?: boolean;
     replayAgentApiReceiptsFor?: string | null;
@@ -1748,6 +2007,12 @@ export function routineService(
     if (!assigneeAgentId) {
       throw unprocessable("Default agent required");
     }
+    const assigneeAdapterOverrides: IssueAssigneeAdapterOverrides | null =
+      input.assigneeAdapterOverrides !== undefined
+        ? input.assigneeAdapterOverrides
+        : input.assigneeAgentId && input.assigneeAgentId !== input.routine.assigneeAgentId
+          ? null
+          : (input.routine.assigneeAdapterOverrides ?? null);
     await assertAssignableAgent(db, input.routine.companyId, assigneeAgentId, { kind: "routine" });
     const automaticVariables: Record<string, string | number | boolean> = {};
     if (input.executionWorkspaceId && routineUsesWorkspaceBranch(input.routine)) {
@@ -1795,6 +2060,7 @@ export function routineService(
       projectId,
       projectWorkspaceId,
       assigneeAgentId,
+      ...(assigneeAdapterOverrides ? { assigneeAdapterOverrides: assigneeAdapterOverrides as Record<string, unknown> } : {}),
       routineRevisionId: input.routine.latestRevisionId,
       routineEnvFingerprint: createRoutineEnvFingerprint(input.routine.env),
       executionWorkspaceId: input.executionWorkspaceId ?? null,
@@ -1811,6 +2077,20 @@ export function routineService(
       await tx.execute(
         sql`select id from ${routines} where ${routines.id} = ${input.routine.id} and ${routines.companyId} = ${input.routine.companyId} for update`,
       );
+      if (input.actor?.agentId && input.assigneeAgentId !== undefined && input.assigneeAgentId !== null) {
+        const lockedRoutine = await txDb
+          .select({ assigneeAgentId: routines.assigneeAgentId, env: routines.env })
+          .from(routines)
+          .where(and(eq(routines.id, input.routine.id), eq(routines.companyId, input.routine.companyId)))
+          .then((rows) => rows[0] ?? null);
+        if (
+          lockedRoutine &&
+          assigneeAgentId !== lockedRoutine.assigneeAgentId &&
+          hasNonEmptyRoutineEnv(lockedRoutine.env)
+        ) {
+          throw forbidden("Agents cannot override assigneeAgentId on routines with environment variables");
+        }
+      }
       const revisionActor = input.source !== "manual" && input.routine.latestRevisionId
         ? await tx.select({ agentId: routineRevisions.createdByAgentId, userId: routineRevisions.createdByUserId })
           .from(routineRevisions).where(and(eq(routineRevisions.companyId, input.routine.companyId),
@@ -1964,6 +2244,7 @@ export function routineService(
             status: "todo",
             priority: input.routine.priority,
             assigneeAgentId,
+            assigneeAdapterOverrides: assigneeAdapterOverrides as Record<string, unknown> | null,
             createdByAgentId: input.source === "manual" ? input.actor?.agentId ?? null : null,
             createdByUserId: manualRunnerUserId,
             responsibleUserId,
@@ -1976,7 +2257,59 @@ export function routineService(
             executionWorkspaceId: input.executionWorkspaceId ?? null,
             executionWorkspacePreference: input.executionWorkspacePreference ?? null,
             executionWorkspaceSettings: input.executionWorkspaceSettings ?? null,
+            ...(input.routine.visibility === "private" ? { visibility: "private" as const } : {}),
           });
+          if (input.routine.visibility === "private" && createdIssue) {
+            const grantValues: Array<{
+              issueId: string;
+              subjectType: "user" | "agent" | "team";
+              subjectId: string;
+              source: "explicit" | "team";
+              grantedByUserId: string | null;
+            }> = [];
+            const seenKeys = new Set<string>();
+            if (input.routine.ownerTeamId) {
+              seenKeys.add(`team:${input.routine.ownerTeamId}`);
+              grantValues.push({
+                issueId: createdIssue.id,
+                subjectType: "team",
+                subjectId: input.routine.ownerTeamId,
+                source: "team",
+                grantedByUserId: responsibleUserId,
+              });
+            }
+            const accessMembers = await txDb
+              .select({
+                subjectType: routineAccessMembers.subjectType,
+                subjectId: routineAccessMembers.subjectId,
+              })
+              .from(routineAccessMembers)
+              .where(
+                and(
+                  eq(routineAccessMembers.companyId, input.routine.companyId),
+                  eq(routineAccessMembers.routineId, input.routine.id),
+                ),
+              );
+            for (const member of accessMembers) {
+              const key = `${member.subjectType}:${member.subjectId}`;
+              if (seenKeys.has(key)) continue;
+              seenKeys.add(key);
+              const subjectType = member.subjectType as "user" | "agent" | "team";
+              grantValues.push({
+                issueId: createdIssue.id,
+                subjectType,
+                subjectId: member.subjectId,
+                source: subjectType === "team" ? "team" : "explicit",
+                grantedByUserId: responsibleUserId,
+              });
+            }
+            if (grantValues.length > 0) {
+              await txDb
+                .insert(issueAccessGrants)
+                .values(grantValues)
+                .onConflictDoNothing();
+            }
+          }
         } catch (error) {
           const isOpenExecutionConflict =
             !!error &&
@@ -2043,7 +2376,6 @@ export function routineService(
         if (createdIssue) {
           await notifyApprovalWork(txDb, createdIssue.companyId);
           await notifyDecisionTargetIssueRemoval(txDb, createdIssue.id);
-          await notifyStatusCardIssueChange(txDb, createdIssue.companyId);
           await txDb.delete(issues).where(eq(issues.id, createdIssue.id));
         }
         const failureReason = error instanceof Error ? error.message : String(error);
@@ -2106,6 +2438,8 @@ export function routineService(
 
   type RoutineListFilters = {
     projectId?: string | null;
+    ownerTeamId?: string | null;
+    allowedProjectIds?: string[];
     query?: string;
     status?: string;
     assigneeAgentId?: string;
@@ -2114,11 +2448,14 @@ export function routineService(
     ownerUserId?: string;
     unfiled?: boolean;
     view?: "list";
+    visibilityActor?: RoutineVisibilityActor;
   };
 
   function buildRoutineListConditions(companyId: string, filters?: RoutineListFilters) {
     const conditions: SQL[] = [eq(routines.companyId, companyId)];
     if (filters?.projectId) conditions.push(eq(routines.projectId, filters.projectId));
+    if (filters?.ownerTeamId) conditions.push(eq(routines.ownerTeamId, filters.ownerTeamId));
+    if (filters?.allowedProjectIds) conditions.push(inArray(routines.projectId, filters.allowedProjectIds));
     if (filters?.query) {
       const terms = [...new Set(filters.query.trim().split(/\s+/).filter(Boolean))];
       for (const term of terms) {
@@ -2136,11 +2473,118 @@ export function routineService(
         and (fl.routine_id = ${routines.id} or (${routines.projectId} is not null and fl.project_id = ${routines.projectId})))`;
     if (filters?.responsibilityId) conditions.push(filedUnder(sql`fr.id = ${filters.responsibilityId}`));
     if (filters?.unfiled) conditions.push(sql`not ${filedUnder(sql`fr.status in ('proposed', 'active')`)}`);
+    if (filters?.visibilityActor !== undefined) {
+      const actor = filters.visibilityActor;
+      if (!actor) {
+        conditions.push(eq(routines.visibility, "open"));
+        conditions.push(sql`(
+          ${routines.projectId} is null
+          or not exists (
+            select 1 from ${projects} vp
+            where vp.id = ${routines.projectId}
+              and vp.company_id = ${routines.companyId}
+              and vp.visibility = 'private'
+          )
+        )`);
+      } else {
+        const principals: Array<{ subjectType: "user" | "agent"; subjectId: string }> = [
+          { subjectType: actor.subjectType, subjectId: actor.subjectId },
+          ...(actor.subjectType === "agent" && actor.responsibleUserIds
+            ? actor.responsibleUserIds.map((userId) => ({ subjectType: "user" as const, subjectId: userId }))
+            : []),
+        ];
+        for (const principal of principals) {
+          const routineTeamMember = actorHasTeamMembershipSql({
+            companyIdColumn: routines.companyId,
+            teamIdColumn: routines.ownerTeamId,
+            subjectType: principal.subjectType,
+            subjectId: principal.subjectId,
+          });
+          const routineDirectOwner = principal.subjectType === "user"
+            ? sql<boolean>`(${routines.responsibleUserId} = ${principal.subjectId} or ${routines.createdByUserId} = ${principal.subjectId})`
+            : sql<boolean>`(${routines.assigneeAgentId} = ${principal.subjectId}::uuid or ${routines.createdByAgentId} = ${principal.subjectId}::uuid)`;
+          const routineAccessMember = sql<boolean>`exists (
+            select 1 from ${routineAccessMembers} ram
+            where ram.company_id = ${routines.companyId}
+              and ram.routine_id = ${routines.id}
+              and ram.subject_type = ${principal.subjectType}
+              and ram.subject_id = ${principal.subjectId}
+          )`;
+          const routineSharedTeamMember = sql<boolean>`exists (
+            select 1 from ${routineAccessMembers} ram
+            inner join ${teamMembers} tm
+              on tm.company_id = ram.company_id
+              and tm.team_id = ${safeUuidTextSql(sql`ram.subject_id`)}
+            inner join ${teams} t
+              on t.id = tm.team_id
+              and t.company_id = tm.company_id
+            where ram.company_id = ${routines.companyId}
+              and ram.routine_id = ${routines.id}
+              and ram.subject_type = 'team'
+              and tm.subject_type = ${principal.subjectType}
+              and tm.subject_id = ${principal.subjectId}
+              and t.archived_at is null
+          )`;
+          conditions.push(sql`(
+            ${routines.visibility} <> 'private'
+            or coalesce(${routineDirectOwner}, false)
+            or (${routines.ownerTeamId} is not null and ${routineTeamMember})
+            or ${routineAccessMember}
+            or ${routineSharedTeamMember}
+          )`);
+
+          const projectTeamMember = actorHasTeamMembershipSql({
+            companyIdColumn: sql`vp.company_id`,
+            teamIdColumn: sql`vp.owner_team_id`,
+            subjectType: principal.subjectType,
+            subjectId: principal.subjectId,
+          });
+          const projectAccessMember = sql<boolean>`exists (
+            select 1 from ${projectAccessMembers} pam
+            where pam.company_id = vp.company_id
+              and pam.project_id = vp.id
+              and pam.subject_type = ${principal.subjectType}
+              and pam.subject_id = ${principal.subjectId}
+          )`;
+          const projectSharedTeamMember = sql<boolean>`exists (
+            select 1 from ${projectAccessMembers} pam
+            inner join ${teamMembers} tm
+              on tm.company_id = pam.company_id
+              and tm.team_id = ${safeUuidTextSql(sql`pam.subject_id`)}
+            inner join ${teams} t
+              on t.id = tm.team_id
+              and t.company_id = tm.company_id
+            where pam.company_id = vp.company_id
+              and pam.project_id = vp.id
+              and pam.subject_type = 'team'
+              and tm.subject_type = ${principal.subjectType}
+              and tm.subject_id = ${principal.subjectId}
+              and t.archived_at is null
+          )`;
+          conditions.push(sql`(
+            ${routines.projectId} is null
+            or not exists (
+              select 1 from ${projects} vp
+              where vp.id = ${routines.projectId}
+                and vp.company_id = ${routines.companyId}
+                and vp.visibility = 'private'
+                and not (
+                  ${projectAccessMember}
+                  or (vp.owner_team_id is not null and ${projectTeamMember})
+                  or ${projectSharedTeamMember}
+                )
+            )
+          )`);
+        }
+      }
+    }
     return conditions;
   }
 
   return {
     evaluateActivityGate,
+    canActorAccessRoutine,
+    isActorInTeam,
     get: getRoutineById,
     getTrigger: getTriggerById,
 
@@ -2183,12 +2627,15 @@ export function routineService(
         id: string;
         company_id: string;
         project_id: string | null;
+        owner_team_id: string | null;
+        visibility: string;
         folder_id: string | null;
         goal_id: string | null;
         parent_issue_id: string | null;
         title: string;
         description?: string | null;
         assignee_agent_id: string | null;
+        assignee_adapter_overrides: IssueAssigneeAdapterOverrides | null;
         priority: string;
         status: string;
         concurrency_policy: string;
@@ -2257,11 +2704,14 @@ export function routineService(
             id,
             company_id,
             project_id,
+            owner_team_id,
+            visibility,
             folder_id,
             goal_id,
             parent_issue_id,
             title,
             assignee_agent_id,
+            assignee_adapter_overrides,
             priority,
             status,
             concurrency_policy,
@@ -2401,12 +2851,15 @@ export function routineService(
           r.id,
           r.company_id,
           r.project_id,
+          r.owner_team_id,
+          r.visibility,
           r.folder_id,
           r.goal_id,
           r.parent_issue_id,
           r.title,
           ${isListView ? sql.empty() : sql`r.description,`}
           r.assignee_agent_id,
+          r.assignee_adapter_overrides,
           r.priority,
           r.status,
           r.concurrency_policy,
@@ -2576,12 +3029,15 @@ export function routineService(
           id: row.id,
           companyId: row.company_id,
           projectId: row.project_id,
+          ownerTeamId: row.owner_team_id,
+          visibility: row.visibility as "open" | "private",
           folderId: row.folder_id,
           goalId: row.goal_id,
           parentIssueId: row.parent_issue_id,
           title: row.title,
           description: isListView ? null : (row.description ?? null),
           assigneeAgentId: row.assignee_agent_id,
+          assigneeAdapterOverrides: row.assignee_adapter_overrides ?? null,
           priority: row.priority,
           status: row.status,
           concurrencyPolicy: row.concurrency_policy,
@@ -2662,6 +3118,7 @@ export function routineService(
 
       return {
         ...row,
+        visibility: row.visibility as Routine["visibility"],
         managedByPlugin: managedByRoutine.get(row.id) ?? null,
         project,
         assignee,
@@ -2817,13 +3274,18 @@ export function routineService(
       companyId: string,
       input: CreateRoutine,
       actor: Actor,
-      options: { origin?: { kind: string; id: string } } = {},
+      options: { origin?: { kind: string; id: string; unique?: boolean } } = {},
     ): Promise<Routine> => {
       await assertProject(companyId, input.projectId ?? null);
+      await assertOwnerTeam(companyId, input.ownerTeamId ?? null);
       await assertRoutineFolder(companyId, input.folderId ?? null);
       await assertAssignableAgent(db, companyId, input.assigneeAgentId ?? null, { kind: "routine" });
       if (input.goalId) await assertGoal(companyId, input.goalId);
       if (input.parentIssueId) await assertParentIssue(companyId, input.parentIssueId);
+      assertAgentMayNotConfigureRoutineEnv(actor, input.env);
+      assertAgentMayNotConfigureRoutineHostWorkspaceCommands(actor, {
+        assigneeAdapterOverrides: input.assigneeAdapterOverrides,
+      });
       const env = input.env === undefined || input.env === null
         ? null
         : await secretsSvc.normalizeEnvBindingsForPersistence(companyId, input.env, {
@@ -2851,7 +3313,7 @@ export function routineService(
           targetAgentId: input.assigneeAgentId, parentIssueId: input.parentIssueId,
           texts: [input.title, input.description ?? ""], lock: true });
         const origin = options.origin;
-        if (origin) {
+        if (origin && origin.unique !== false) {
           // Serialize creates for one origin, then refuse a second live routine for it.
           await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`routine-origin:${companyId}:${origin.kind}:${origin.id}`}, 0))`);
           const [existing] = await txDb
@@ -2874,12 +3336,15 @@ export function routineService(
           .values({
             companyId,
             projectId: input.projectId ?? null,
+            ownerTeamId: input.ownerTeamId ?? null,
+            visibility: input.visibility ?? "open",
             folderId: input.folderId ?? null,
             goalId: input.goalId ?? null,
             parentIssueId: input.parentIssueId ?? null,
             title: input.title,
             description: input.description ?? null,
             assigneeAgentId: input.assigneeAgentId ?? null,
+            assigneeAdapterOverrides: input.assigneeAgentId ? (input.assigneeAdapterOverrides ?? null) : null,
             priority: input.priority,
             status,
             concurrencyPolicy: input.concurrencyPolicy,
@@ -2909,17 +3374,36 @@ export function routineService(
         }
         return routine;
       });
-      return createdRoutine;
+      return {
+        ...createdRoutine,
+        visibility: createdRoutine.visibility as Routine["visibility"],
+      };
     },
 
-    update: async (id: string, patch: UpdateRoutine, actor: Actor): Promise<(Routine & { previousResponsibleUserId: string | null }) | null> => {
+    update: async (
+      id: string,
+      patch: UpdateRoutine,
+      actor: Actor,
+    ): Promise<
+      (Routine & {
+        previousResponsibleUserId: string | null;
+        previousRevisionId?: string | null;
+        previousRevisionNumber?: number | null;
+      }) | null
+    > => {
       const existing = await getRoutineById(id);
       if (!existing) return null;
       const nextProjectId = patch.projectId === undefined ? existing.projectId : patch.projectId;
+      const nextOwnerTeamId = patch.ownerTeamId === undefined ? existing.ownerTeamId : patch.ownerTeamId;
+      const nextVisibility = patch.visibility === undefined ? existing.visibility : patch.visibility;
       const nextFolderId = patch.folderId === undefined ? existing.folderId : patch.folderId;
       const nextAssigneeAgentId = patch.assigneeAgentId === undefined ? existing.assigneeAgentId : patch.assigneeAgentId;
       const nextTitle = patch.title ?? existing.title;
       const nextDescription = patch.description === undefined ? existing.description : patch.description;
+      assertAgentMayNotConfigureRoutineEnv(actor, patch.env);
+      assertAgentMayNotConfigureRoutineHostWorkspaceCommands(actor, {
+        assigneeAdapterOverrides: patch.assigneeAdapterOverrides,
+      });
       const nextEnv = patch.env === undefined
         ? undefined
         : patch.env === null
@@ -2940,6 +3424,7 @@ export function routineService(
         patch.variables === undefined ? existing.variables : sanitizeRoutineVariableInputs(patch.variables),
       );
       if (patch.projectId !== undefined) await assertProject(existing.companyId, nextProjectId);
+      if (patch.ownerTeamId !== undefined) await assertOwnerTeam(existing.companyId, nextOwnerTeamId);
       if (patch.folderId !== undefined) await assertRoutineFolder(existing.companyId, nextFolderId);
       if (patch.assigneeAgentId !== undefined || patch.status === "active") {
         await assertAssignableAgent(db, existing.companyId, nextAssigneeAgentId, { kind: "routine" });
@@ -2981,7 +3466,6 @@ export function routineService(
       let previousResponsibleUserId: string | null = null;
       const updatedRoutine = await db.transaction(async (tx) => {
         const txDb = tx as unknown as Db;
-        await notifyDeliveryWork(txDb, DELIVERY_QUEUES.routineSchedules);
         await tx.execute(sql`select id from ${routines} where ${routines.id} = ${id} for update`);
         const locked = await txDb
           .select()
@@ -2989,8 +3473,24 @@ export function routineService(
           .where(eq(routines.id, id))
           .then((rows) => rows[0] ?? null);
         if (!locked) return null;
+        const lockedNextAssigneeAgentId =
+          patch.assigneeAgentId === undefined ? locked.assigneeAgentId : patch.assigneeAgentId;
+        const lockedNextAssigneeAdapterOverrides = !lockedNextAssigneeAgentId
+          ? null
+          : patch.assigneeAdapterOverrides !== undefined
+            ? patch.assigneeAdapterOverrides
+            : patch.assigneeAgentId !== undefined && lockedNextAssigneeAgentId !== locked.assigneeAgentId
+              ? null
+              : locked.assigneeAdapterOverrides;
+        if (
+          actor.agentId &&
+          lockedNextAssigneeAgentId !== locked.assigneeAgentId &&
+          hasNonEmptyRoutineEnv(locked.env)
+        ) {
+          throw forbidden("Agents cannot reassign routines with environment variables");
+        }
         await assertAgentInteraction(tx, { companyId: locked.companyId, actorAgentId: actor.agentId, actorCompanyId: actor.agentCompanyId, operation: "assign",
-          targetAgentId: patch.assigneeAgentId === undefined ? locked.assigneeAgentId : patch.assigneeAgentId,
+          targetAgentId: lockedNextAssigneeAgentId,
           parentIssueId: patch.parentIssueId === undefined ? locked.parentIssueId : patch.parentIssueId,
           texts: [
             ...(patch.title !== undefined && patch.title !== locked.title ? [patch.title] : []),
@@ -3021,12 +3521,15 @@ export function routineService(
         const candidate: RoutineRow = {
           ...locked,
           projectId: nextProjectId,
+          ownerTeamId: nextOwnerTeamId,
+          visibility: nextVisibility,
           folderId: nextFolderId,
           goalId: patch.goalId === undefined ? locked.goalId : patch.goalId,
           parentIssueId: patch.parentIssueId === undefined ? locked.parentIssueId : patch.parentIssueId,
           title: nextTitle,
           description: nextDescription,
-          assigneeAgentId: nextAssigneeAgentId,
+          assigneeAgentId: lockedNextAssigneeAgentId,
+          assigneeAdapterOverrides: lockedNextAssigneeAdapterOverrides,
           priority: patch.priority ?? locked.priority,
           status: nextStatus,
           concurrencyPolicy: patch.concurrencyPolicy ?? locked.concurrencyPolicy,
@@ -3042,22 +3545,38 @@ export function routineService(
 
         // The schedule changes under the same lock and in the same revision as the fields.
         // With the routine as it will be saved, so a schedule without a zone uses the new responsible person's.
+        await notifyDeliveryWork(txDb, DELIVERY_QUEUES.routineSchedules);
         const scheduleChanged = patch.schedule !== undefined && await replaceSchedule(txDb, candidate, patch.schedule, actor);
         const fieldsMatch = routineCurrentFieldsMatch(locked, candidate);
         const folderChanged = patch.folderId !== undefined && locked.folderId !== candidate.folderId;
+        const teamOrVisibilityChanged =
+          (patch.ownerTeamId !== undefined && locked.ownerTeamId !== candidate.ownerTeamId) ||
+          (patch.visibility !== undefined && locked.visibility !== candidate.visibility);
         if (locked.latestRevisionId && fieldsMatch && !scheduleChanged) {
-          if (!folderChanged) return locked;
+          if (!folderChanged && !teamOrVisibilityChanged) {
+            return {
+              ...locked,
+              previousRevisionId: locked.latestRevisionId,
+              previousRevisionNumber: locked.latestRevisionNumber,
+            };
+          }
           const [updated] = await txDb
             .update(routines)
             .set({
               folderId: candidate.folderId,
+              ownerTeamId: candidate.ownerTeamId,
+              visibility: candidate.visibility,
               updatedByAgentId: actor.agentId ?? null,
               updatedByUserId: actor.userId ?? null,
               updatedAt: new Date(),
             })
             .where(eq(routines.id, id))
             .returning();
-          return updated ?? locked;
+          return {
+            ...(updated ?? locked),
+            previousRevisionId: locked.latestRevisionId,
+            previousRevisionNumber: locked.latestRevisionNumber,
+          };
         }
 
         const nextSnapshot = await buildRoutineRevisionSnapshot(txDb, candidate);
@@ -3082,7 +3601,11 @@ export function routineService(
                 { db: tx },
               );
             }
-            return locked;
+            return {
+              ...locked,
+              previousRevisionId: locked.latestRevisionId ?? null,
+              previousRevisionNumber: locked.latestRevisionId ? locked.latestRevisionNumber : null,
+            };
           }
         }
 
@@ -3090,12 +3613,15 @@ export function routineService(
           .update(routines)
           .set({
             projectId: candidate.projectId,
+            ownerTeamId: candidate.ownerTeamId,
+            visibility: candidate.visibility,
             folderId: candidate.folderId,
             goalId: candidate.goalId,
             parentIssueId: candidate.parentIssueId,
             title: candidate.title,
             description: candidate.description,
             assigneeAgentId: candidate.assigneeAgentId,
+            assigneeAdapterOverrides: candidate.assigneeAdapterOverrides,
             priority: candidate.priority,
             status: candidate.status,
             concurrencyPolicy: candidate.concurrencyPolicy,
@@ -3115,7 +3641,7 @@ export function routineService(
         if (locked.status !== "active" && updated.status === "active") {
           await wakePendingEventTriggersOnRoutineResume(txDb, updated.companyId, updated.id);
         }
-        const { routine } = await appendRoutineRevision(txDb, updated, actor, {
+        const { routine, previousRevisionId, previousRevisionNumber } = await appendRoutineRevision(txDb, updated, actor, {
           changeSummary: !scheduleChanged ? "Updated routine" : fieldsMatch ? "Updated schedule" : "Updated routine and schedule",
         });
         if (patch.env !== undefined) {
@@ -3126,9 +3652,15 @@ export function routineService(
             { db: tx },
           );
         }
-        return routine;
+        return { ...routine, previousRevisionId, previousRevisionNumber };
       });
-      return updatedRoutine ? { ...updatedRoutine, previousResponsibleUserId } : null;
+      return updatedRoutine
+        ? {
+            ...updatedRoutine,
+            visibility: updatedRoutine.visibility as Routine["visibility"],
+            previousResponsibleUserId,
+          }
+        : null;
     },
 
     releaseDeletedAgentRoutines: async (executor: Db, companyId: string, agentId: string) => {
@@ -3201,7 +3733,13 @@ export function routineService(
       routineId: string,
       input: CreateRoutineTrigger,
       actor: RoutineActor,
-    ): Promise<{ trigger: RoutineTrigger; secretMaterial: RoutineTriggerSecretMaterial | null; revision: RoutineRevision }> => {
+    ): Promise<{
+      trigger: RoutineTrigger;
+      secretMaterial: RoutineTriggerSecretMaterial | null;
+      revision: RoutineRevision;
+      previousRevisionId: string | null;
+      previousRevisionNumber: number | null;
+    }> => {
       const routine = await getRoutineById(routineId);
       if (!routine) throw notFound("Routine not found");
 
@@ -3230,7 +3768,7 @@ export function routineService(
         };
       }
 
-      const { trigger, revision } = await db.transaction(async (tx) => {
+      const { trigger, revision, previousRevisionId, previousRevisionNumber } = await db.transaction(async (tx) => {
         const txDb = tx as unknown as Db;
         await notifyDeliveryWork(txDb, DELIVERY_QUEUES.routineSchedules);
         await tx.execute(sql`select id from ${routines} where ${routines.id} = ${routine.id} for update`);
@@ -3261,13 +3799,20 @@ export function routineService(
         const appended = await appendRoutineRevision(txDb, latestRoutine, actor, {
           changeSummary: `Created ${input.kind} trigger`,
         });
-        return { trigger: createdTrigger, revision: appended.revision };
+        return {
+          trigger: createdTrigger,
+          revision: appended.revision,
+          previousRevisionId: appended.previousRevisionId,
+          previousRevisionNumber: appended.previousRevisionNumber,
+        };
       });
 
       return {
         trigger: trigger as RoutineTrigger,
         secretMaterial,
         revision,
+        previousRevisionId,
+        previousRevisionNumber,
       };
     },
 
@@ -3275,7 +3820,12 @@ export function routineService(
       id: string,
       patch: UpdateRoutineTrigger,
       actor: Actor,
-    ): Promise<{ trigger: RoutineTrigger; revision: RoutineRevision } | null> => {
+    ): Promise<{
+      trigger: RoutineTrigger;
+      revision: RoutineRevision;
+      previousRevisionId: string | null;
+      previousRevisionNumber: number | null;
+    } | null> => {
       const existing = await getTriggerById(id);
       if (!existing) return null;
 
@@ -3370,14 +3920,24 @@ export function routineService(
           .then((rows) => rows[0] ?? null);
         if (!routine) throw notFound("Routine not found");
         const appended = await appendRoutineRevision(txDb, routine, actor, { changeSummary: plan.changeSummary });
-        return { trigger: updated as RoutineTrigger, revision: appended.revision };
+        return {
+          trigger: updated as RoutineTrigger,
+          revision: appended.revision,
+          previousRevisionId: appended.previousRevisionId,
+          previousRevisionNumber: appended.previousRevisionNumber,
+        };
       });
       return result;
     },
 
-    deleteTrigger: async (id: string, actor: Actor = {}): Promise<{ deleted: boolean; revision: RoutineRevision | null }> => {
+    deleteTrigger: async (id: string, actor: Actor = {}): Promise<{
+      deleted: boolean;
+      revision: RoutineRevision | null;
+      previousRevisionId: string | null;
+      previousRevisionNumber: number | null;
+    }> => {
       const existing = await getTriggerById(id);
-      if (!existing) return { deleted: false, revision: null };
+      if (!existing) return { deleted: false, revision: null, previousRevisionId: null, previousRevisionNumber: null };
       const result = await db.transaction(async (tx) => {
         const txDb = tx as unknown as Db;
         await notifyDeliveryWork(txDb, DELIVERY_QUEUES.routineSchedules);
@@ -3392,7 +3952,12 @@ export function routineService(
         const appended = await appendRoutineRevision(txDb, routine, actor, {
           changeSummary: `Deleted ${existing.kind} trigger`,
         });
-        return { deleted: true, revision: appended.revision };
+        return {
+          deleted: true,
+          revision: appended.revision,
+          previousRevisionId: appended.previousRevisionId,
+          previousRevisionNumber: appended.previousRevisionNumber,
+        };
       });
       if (result.deleted && existing.secretId) {
         try {
@@ -3410,7 +3975,13 @@ export function routineService(
     rotateTriggerSecret: async (
       id: string,
       actor: RoutineActor,
-    ): Promise<{ trigger: RoutineTrigger; secretMaterial: RoutineTriggerSecretMaterial; revision: RoutineRevision }> => {
+    ): Promise<{
+      trigger: RoutineTrigger;
+      secretMaterial: RoutineTriggerSecretMaterial;
+      revision: RoutineRevision;
+      previousRevisionId: string | null;
+      previousRevisionNumber: number | null;
+    }> => {
       const existing = await getTriggerById(id);
       if (!existing) throw notFound("Routine trigger not found");
       if (existing.kind !== "webhook" || !existing.publicId || !existing.secretId) {
@@ -3420,7 +3991,7 @@ export function routineService(
       assertSupportSessionMayMintCredentials(actor.requester);
       const secretValue = crypto.randomBytes(24).toString("hex");
       await secretsSvc.rotate(existing.secretId, { value: secretValue }, actor);
-      const { trigger, revision } = await db.transaction(async (tx) => {
+      const { trigger, revision, previousRevisionId, previousRevisionNumber } = await db.transaction(async (tx) => {
         const txDb = tx as unknown as Db;
         await tx.execute(sql`select id from ${routines} where ${routines.id} = ${existing.routineId} for update`);
         const [updated] = await txDb
@@ -3443,7 +4014,12 @@ export function routineService(
         const appended = await appendRoutineRevision(txDb, routine, actor, {
           changeSummary: "Rotated webhook trigger secret",
         });
-        return { trigger: updated, revision: appended.revision };
+        return {
+          trigger: updated,
+          revision: appended.revision,
+          previousRevisionId: appended.previousRevisionId,
+          previousRevisionNumber: appended.previousRevisionNumber,
+        };
       });
 
       return {
@@ -3453,6 +4029,8 @@ export function routineService(
           webhookSecret: secretValue,
         },
         revision,
+        previousRevisionId,
+        previousRevisionNumber,
       };
     },
 
@@ -3475,17 +4053,192 @@ export function routineService(
       return this.listRevisionsForRoutine(routine);
     },
 
+    getRevisionDiffForRoutine: async (
+      routine: { id: string; companyId: string },
+      targetRevisionId: string,
+      baseRevisionId?: string | null,
+    ): Promise<{
+      baseRevision: RoutineRevision | null;
+      targetRevision: RoutineRevision;
+      lookups: {
+        agents: Record<string, string>;
+        projects: Record<string, string>;
+        secrets: Record<string, string>;
+      };
+    }> => {
+      if (!isRoutineUuidInput(routine.id) || !isRoutineUuidInput(routine.companyId) || !isRoutineUuidInput(targetRevisionId)) {
+        throw notFound("Routine revision not found");
+      }
+      const suppressBase = baseRevisionId === "none";
+      if (baseRevisionId !== undefined && baseRevisionId !== null && !suppressBase && !isRoutineUuidInput(baseRevisionId)) {
+        throw badRequest("Invalid baseRevisionId");
+      }
+
+      let targetRow: typeof routineRevisions.$inferSelect | null = null;
+      let baseRow: typeof routineRevisions.$inferSelect | null = null;
+
+      if (baseRevisionId && !suppressBase) {
+        const ids = baseRevisionId === targetRevisionId ? [targetRevisionId] : [targetRevisionId, baseRevisionId];
+        const rows = await db
+          .select()
+          .from(routineRevisions)
+          .where(
+            and(
+              eq(routineRevisions.companyId, routine.companyId),
+              eq(routineRevisions.routineId, routine.id),
+              inArray(routineRevisions.id, ids),
+            ),
+          );
+        targetRow = rows.find((row) => row.id === targetRevisionId) ?? null;
+        baseRow = rows.find((row) => row.id === baseRevisionId) ?? null;
+        if (!targetRow) throw notFound("Routine revision not found");
+        if (!baseRow) throw notFound("Base routine revision not found");
+      } else {
+        targetRow = await db
+          .select()
+          .from(routineRevisions)
+          .where(
+            and(
+              eq(routineRevisions.companyId, routine.companyId),
+              eq(routineRevisions.routineId, routine.id),
+              eq(routineRevisions.id, targetRevisionId),
+            ),
+          )
+          .then((rows) => rows[0] ?? null);
+        if (!targetRow) throw notFound("Routine revision not found");
+        if (!suppressBase && targetRow.revisionNumber > 1) {
+          baseRow = await db
+            .select()
+            .from(routineRevisions)
+            .where(
+              and(
+                eq(routineRevisions.companyId, routine.companyId),
+                eq(routineRevisions.routineId, routine.id),
+                sql`${routineRevisions.revisionNumber} < ${targetRow.revisionNumber}`,
+              ),
+            )
+            .orderBy(desc(routineRevisions.revisionNumber))
+            .limit(1)
+            .then((rows) => rows[0] ?? null);
+        }
+      }
+
+      const sanitizeRevisionForDiff = (revision: RoutineRevision): RoutineRevision => {
+        const rawEnv = revision.snapshot.routine.env;
+        if (!rawEnv || typeof rawEnv !== "object") return revision;
+        const sanitizedEnv: Record<string, { type: "plain"; value: string } | { type: "secret_ref"; secretId: string; version?: number | "latest" }> = {};
+        for (const [key, binding] of Object.entries(rawEnv)) {
+          if (typeof binding === "string") {
+            sanitizedEnv[key] = {
+              type: "plain",
+              value: `sha256:${crypto.createHash("sha256").update(binding).digest("hex")}`,
+            };
+          } else if (binding && typeof binding === "object" && "type" in binding && binding.type === "plain") {
+            const plainValue = typeof binding.value === "string" ? binding.value : "";
+            sanitizedEnv[key] = {
+              type: "plain",
+              value: `sha256:${crypto.createHash("sha256").update(plainValue).digest("hex")}`,
+            };
+          } else if (binding && typeof binding === "object" && "type" in binding && binding.type === "secret_ref") {
+            sanitizedEnv[key] = binding;
+          }
+        }
+        return {
+          ...revision,
+          snapshot: {
+            ...revision.snapshot,
+            routine: {
+              ...revision.snapshot.routine,
+              env: sanitizedEnv,
+            },
+          },
+        };
+      };
+
+      const targetRevision = sanitizeRevisionForDiff(mapRoutineRevision(targetRow));
+      const baseRevision = baseRow ? sanitizeRevisionForDiff(mapRoutineRevision(baseRow)) : null;
+
+      const agentIds = new Set<string>();
+      const projectIds = new Set<string>();
+      const secretIds = new Set<string>();
+      for (const rev of [baseRevision, targetRevision]) {
+        if (!rev) continue;
+        const snap = rev.snapshot.routine;
+        if (snap.assigneeAgentId && isRoutineUuidInput(snap.assigneeAgentId)) {
+          agentIds.add(snap.assigneeAgentId);
+        }
+        if (snap.projectId && isRoutineUuidInput(snap.projectId)) {
+          projectIds.add(snap.projectId);
+        }
+        if (snap.env) {
+          for (const binding of Object.values(snap.env)) {
+            if (
+              binding &&
+              typeof binding === "object" &&
+              "type" in binding &&
+              binding.type === "secret_ref" &&
+              typeof binding.secretId === "string" &&
+              isRoutineUuidInput(binding.secretId)
+            ) {
+              secretIds.add(binding.secretId);
+            }
+          }
+        }
+      }
+
+      const [agentRows, projectRows, secretRows] = await Promise.all([
+        agentIds.size > 0
+          ? db
+              .select({ id: agents.id, name: agents.name })
+              .from(agents)
+              .where(and(eq(agents.companyId, routine.companyId), inArray(agents.id, [...agentIds])))
+          : Promise.resolve([]),
+        projectIds.size > 0
+          ? db
+              .select({ id: projects.id, name: projects.name })
+              .from(projects)
+              .where(and(eq(projects.companyId, routine.companyId), inArray(projects.id, [...projectIds])))
+          : Promise.resolve([]),
+        secretIds.size > 0
+          ? db
+              .select({ id: companySecrets.id, name: companySecrets.name })
+              .from(companySecrets)
+              .where(and(eq(companySecrets.companyId, routine.companyId), inArray(companySecrets.id, [...secretIds])))
+          : Promise.resolve([]),
+      ]);
+
+      return {
+        baseRevision,
+        targetRevision,
+        lookups: {
+          agents: Object.fromEntries(agentRows.map((row) => [row.id, row.name])),
+          projects: Object.fromEntries(projectRows.map((row) => [row.id, row.name])),
+          secrets: Object.fromEntries(secretRows.map((row) => [row.id, row.name])),
+        },
+      };
+    },
+
     restoreRevision: async (
       routineId: string,
       revisionId: string,
       actor: RoutineActor,
+      options?: { expectedLatestRevisionId?: string | null },
     ): Promise<{
       routine: Routine;
       revision: RoutineRevision;
       restoredFromRevisionId: string;
       restoredFromRevisionNumber: number;
+      previousRevisionId: string | null;
+      previousRevisionNumber: number | null;
       secretMaterials: RoutineTriggerSecretRestoreMaterial[];
     }> => {
+      if (
+        options?.expectedLatestRevisionId !== undefined &&
+        options.expectedLatestRevisionId !== null &&
+        !isRoutineUuidInput(options.expectedLatestRevisionId)
+      ) {
+        throw badRequest("Invalid expectedLatestRevisionId");
+      }
       const existingRoutine = await getRoutineById(routineId);
       if (!existingRoutine) throw notFound("Routine not found");
       const targetRevision = await db
@@ -3513,10 +4266,41 @@ export function routineService(
           .where(eq(routines.id, existingRoutine.id))
           .then((rows) => rows[0] ?? null);
         if (!locked) throw notFound("Routine not found");
+        if (
+          options?.expectedLatestRevisionId &&
+          locked.latestRevisionId !== options.expectedLatestRevisionId
+        ) {
+          throw conflict(
+            "Routine has been updated since this edit. Refresh to review the latest revision before restoring.",
+            {
+              currentRevisionId: locked.latestRevisionId,
+              currentRevisionNumber: locked.latestRevisionNumber,
+            },
+          );
+        }
         if (locked.latestRevisionId === targetRevision.id) {
           throw conflict("Selected revision is already the latest revision", {
             currentRevisionId: locked.latestRevisionId,
           });
+        }
+        if (actor.agentId && !areRoutineEnvsEqual(locked.env, routineSnapshot.env)) {
+          throw forbidden("Agents cannot modify routine environment variables by restoring a revision");
+        }
+        if (
+          actor.agentId &&
+          JSON.stringify(canonicalizeJsonValue(locked.assigneeAdapterOverrides ?? null)) !==
+            JSON.stringify(canonicalizeJsonValue(routineSnapshot.assigneeAdapterOverrides ?? null))
+        ) {
+          assertAgentMayNotConfigureRoutineHostWorkspaceCommands(actor, {
+            assigneeAdapterOverrides: routineSnapshot.assigneeAdapterOverrides,
+          });
+        }
+        if (
+          actor.agentId &&
+          routineSnapshot.assigneeAgentId !== locked.assigneeAgentId &&
+          hasNonEmptyRoutineEnv(locked.env)
+        ) {
+          throw forbidden("Agents cannot reassign routines with environment variables by restoring a revision");
         }
 
         const currentTriggers = await txDb
@@ -3558,6 +4342,7 @@ export function routineService(
             title: routineSnapshot.title,
             description: routineSnapshot.description,
             assigneeAgentId: routineSnapshot.assigneeAgentId,
+            assigneeAdapterOverrides: routineSnapshot.assigneeAdapterOverrides ?? null,
             priority: routineSnapshot.priority,
             status: routineSnapshot.status,
             concurrencyPolicy: routineSnapshot.concurrencyPolicy,
@@ -3647,10 +4432,15 @@ export function routineService(
           { db: tx },
         );
         return {
-          routine: appended.routine,
+          routine: {
+            ...appended.routine,
+            visibility: appended.routine.visibility as Routine["visibility"],
+          },
           revision: appended.revision,
           restoredFromRevisionId: targetRevision.id,
           restoredFromRevisionNumber: targetRevision.revisionNumber,
+          previousRevisionId: appended.previousRevisionId,
+          previousRevisionNumber: appended.previousRevisionNumber,
           secretMaterials: [...recreatedWebhookSecrets.values()].map((entry) => entry.secretMaterial),
         };
       });
@@ -3663,6 +4453,17 @@ export function routineService(
       if (routine.status === "archived") throw conflict("Routine is archived");
       await assertProject(routine.companyId, input.projectId ?? null);
       const assigneeAgentId = input.assigneeAgentId ?? routine.assigneeAgentId ?? null;
+      if (
+        actor?.agentId &&
+        assigneeAgentId !== routine.assigneeAgentId &&
+        hasNonEmptyRoutineEnv(routine.env)
+      ) {
+        throw forbidden("Agents cannot override assigneeAgentId on routines with environment variables");
+      }
+      assertAgentMayNotConfigureRoutineHostWorkspaceCommands(actor, {
+        assigneeAdapterOverrides: input.assigneeAdapterOverrides,
+        executionWorkspaceSettings: input.executionWorkspaceSettings,
+      });
       await assertAssignableAgent(db, routine.companyId, assigneeAgentId, { kind: "routine" });
       const trigger = input.triggerId ? await getTriggerById(input.triggerId) : null;
       if (trigger && trigger.routineId !== routine.id) throw forbidden("Trigger does not belong to routine");
@@ -3679,6 +4480,7 @@ export function routineService(
         projectId: input.projectId ?? null,
         projectWorkspaceId: input.projectWorkspaceId ?? null,
         assigneeAgentId: input.assigneeAgentId ?? null,
+        ...(input.assigneeAdapterOverrides !== undefined ? { assigneeAdapterOverrides: input.assigneeAdapterOverrides } : {}),
         idempotencyKey: input.idempotencyKey,
         replayAgentApiReceiptsFor: input.source === "manual" ? actor?.agentId ?? null : null,
         executionWorkspaceId: input.executionWorkspaceId ?? null,

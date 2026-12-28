@@ -1,4 +1,3 @@
-import { createPaperclipCloudConnector, paperclipCloudConnectorConfigFromEnv } from "../../paperclip-cloud-connector.js";
 import {
   hasRegisteredWebhookBrokerManager,
   resolveCompanyWebhookBrokerConnector,
@@ -27,28 +26,13 @@ import { readPhotonExternalState, parsePhotonExternalDelivery, photonHash, type 
 import { currentControllerProcess, UNKNOWN_PROCESS_SPACE } from "../../controller-process-identity.js";
 import { randomUUID, createHash } from "node:crypto";
 
-/** Resolve normal online enrollment only when this owner has admitted work.
- * Keep the same legacy connector while its full normal configuration is unchanged.
- * Always resolve an authorized broker plugin BEFORE the legacy-connector guard so
- * plugin-only deployments start cleanly, and never retain a stale plugin identity
- * across plugin disablement or legacy connector re-enrollment. */
+/** Resolve external Photon receiver access via an authorized operator-trusted
+ * `webhooks.broker.provide` plugin (`photon-receiver` channel), never retaining
+ * a stale plugin identity across disablement or credential rotation. */
 export function createPhotonConnectorAccess(
   db?: Db,
   options: { workerManager?: PluginWorkerManager | null; env?: NodeJS.ProcessEnv } = {},
 ) {
-  let configured: {
-    config: NonNullable<ReturnType<typeof paperclipCloudConnectorConfigFromEnv>>;
-    connector: ReturnType<typeof createPaperclipCloudConnector>;
-  } | undefined;
-  function legacyConnector() {
-    let config: ReturnType<typeof paperclipCloudConnectorConfigFromEnv>;
-    try { config = paperclipCloudConnectorConfigFromEnv(options.env); }
-    catch (error) { configured = undefined; throw error; }
-    if (!config) { configured = undefined; return undefined; }
-    if (!configured || !isDeepStrictEqual(configured.config, config))
-      configured = { config, connector: createPaperclipCloudConnector({ config }) };
-    return configured.connector;
-  }
   return async (companyId?: string): Promise<PhotonExternalBroker | undefined> => {
     if (db && hasRegisteredWebhookBrokerManager(db, options.workerManager)) {
       const pluginBroker = companyId
@@ -96,7 +80,7 @@ export function createPhotonConnectorAccess(
         }
       }
     }
-    return legacyConnector();
+    return undefined;
   };
 }
 

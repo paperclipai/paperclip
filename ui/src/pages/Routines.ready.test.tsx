@@ -26,6 +26,7 @@ vi.mock("@/lib/router", async () => {
   return {
     Link: router.Link,
     Navigate: router.Navigate,
+    useLocation: router.useLocation,
     useNavigate: router.useNavigate,
     useSearchParams: router.useSearchParams,
   };
@@ -125,8 +126,8 @@ vi.mock("../components/PageTabBar", () => ({
   PageTabBar: () => null,
 }));
 
-vi.mock("../components/IssuesList", () => ({
-  IssuesList: ({ isLoading, issues }: { isLoading?: boolean; issues: Array<{ title: string }> }) => (
+vi.mock("../components/TaskCollection", () => ({
+  TaskCollection: ({ isLoading, issues }: { isLoading?: boolean; issues: Array<{ title: string }> }) => (
     <div data-testid="issues-list" data-loading={String(Boolean(isLoading))}>
       {issues.map((issue) => issue.title).join(",")}
     </div>

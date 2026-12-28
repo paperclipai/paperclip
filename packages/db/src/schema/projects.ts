@@ -6,6 +6,7 @@ import { goals } from "./goals.js";
 import { agents } from "./agents.js";
 import { environments } from "./environments.js";
 import { connectionGrants } from "./tool_access.js";
+import { teams } from "./teams.js";
 
 export const projects = pgTable(
   "projects",
@@ -16,6 +17,7 @@ export const projects = pgTable(
     name: text("name").notNull(),
     description: text("description"),
     visibility: text("visibility").notNull().default("open"),
+    ownerTeamId: uuid("owner_team_id").references(() => teams.id, { onDelete: "set null" }),
     privacyOwnerUserId: text("privacy_owner_user_id"),
     personalOwnerUserId: text("personal_owner_user_id"),
     status: text("status").notNull().default("backlog"),
@@ -41,6 +43,9 @@ export const projects = pgTable(
   (table) => ({
     companyIdUq: uniqueIndex("projects_company_id_uq").on(table.companyId, table.id),
     companyIdx: index("projects_company_idx").on(table.companyId),
+    companyOwnerTeamIdx: index("projects_company_owner_team_idx")
+      .on(table.companyId, table.ownerTeamId)
+      .concurrently(),
     visibilityCheck: check("projects_visibility_check", sql`${table.visibility} in ('open', 'private')`),
     personalOwnerUq: uniqueIndex("projects_company_personal_owner_uq")
       .on(table.companyId, table.personalOwnerUserId)
