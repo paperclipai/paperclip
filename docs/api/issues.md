@@ -199,6 +199,11 @@ For `PATCH /api/issues/{issueId}`, `assigneeAgentId` may be either the agent UUI
 
 When updating `executionPolicy`, you can also send `expectedExecutionPolicy` with the complete policy object from your last task read (or `null` if no policy exists). The server compares this snapshot under the task row lock. If the policy has changed, the update returns `409` with code `execution_policy_changed`. Read the task again before retrying. Snapshot-guarded requests must contain only `executionPolicy` and `expectedExecutionPolicy`. They cannot change task status or ownership, including through a policy transition. Mixed requests return `422` before execution-control side effects. Omit this field to retain the existing update behavior.
 
+An agent cannot use `executionPolicy` to make itself a reviewer or approver:
+
+- Returns `403` with `{ code: "execution_stage_self_participation" }` when an agent adds itself to a stage. The agent that created the task can add itself, and an agent that is already a participant can send its stage again unchanged. Board users can name any agent.
+- Returns `422` when an agent removes the current participant of a pending stage and the stage would pass to that agent. Keep the current participant, or name a different agent.
+
 When submitting a review or approval stage decision (`status: "done"` to approve or `status: "in_progress"` to request changes, with the required `comment`), send `expectedExecutionStageId` (the active `executionState.currentStageId` GUID) and `expectedExecutionStageAttemptId` (`executionState.currentStageAttemptId ?? null`, which rotates whenever a stage enters `pending` or changes active participant). The server verifies the stage fence before writing and re-verifies it under the task row lock inside the transactional update path so the issue update, decision record, and comment commit atomically:
 
 - Returns `409` with `{ code: "execution_stage_changed", expectedExecutionStageId, expectedExecutionStageAttemptId?, currentStageId, currentStageAttemptId, currentStageStatus }` when the task is no longer on that pending stage or attempt (for example, a duplicate submit, an already-advanced stage, or a stale tab from an earlier review round before resubmission).
