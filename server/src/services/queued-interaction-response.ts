@@ -33,8 +33,7 @@ export function isToolActionConfirmation(interaction: { kind: string; payload?: 
 export function discardableQueuedInteractionUserId(interaction: {
   kind: string; status: string; resolvedByUserId?: string | null; resolvedByAgentId?: string | null;
 }): string | null {
-  return interaction.kind === "connection_intent" && interaction.status === "rejected"
-    && !interaction.resolvedByAgentId ? interaction.resolvedByUserId ?? null : null;
+  return !interaction.resolvedByAgentId ? interaction.resolvedByUserId ?? null : null;
 }
 
 /**

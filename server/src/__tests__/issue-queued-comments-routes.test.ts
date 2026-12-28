@@ -324,7 +324,7 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
       expect(queue.body.entries).toHaveLength(1);
       expect(queue.body.entries[0]).toMatchObject({
         source: { kind: "interaction", interactionId, interactionKind: kind },
-        canEdit: false, canDiscard: false,
+        canEdit: false, canDiscard: true,
       });
       expect(queue.body.targetRunId).toBe(seeded.runId);
       expect(queue.body.entries[0].comment.body).toContain(kind === "ask_user_questions" ? "Node.js" : "Accepted");
@@ -531,18 +531,22 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
     expect(await db.select().from(heartbeatRuns)).toHaveLength(3);
   });
 
-  it("keeps queued approval content immutable through comment mutation endpoints", async () => {
+  it("keeps queued approval content immutable through comment mutation endpoints while allowing its author to unqueue it", async () => {
     const seeded = await seedResponseQueue();
     const client = app(seeded.companyId);
+    const other = app(seeded.companyId, "other-operator");
     const queue = await request(client).get(`/api/issues/${seeded.issueId}/queued-comments`).expect(200);
     const body = { queueId: seeded.wakeId, revision: queue.body.revision };
     await request(client).patch(`/api/issues/${seeded.issueId}/queued-comments/${seeded.interactionId}`)
       .send({ ...body, body: "Reject instead" }).expect(409);
-    await request(client).delete(`/api/issues/${seeded.issueId}/queued-comments/${seeded.interactionId}`).send(body).expect(409);
     await request(client).put(`/api/issues/${seeded.issueId}/queued-comments/order`)
       .send({ ...body, orderedCommentIds: [seeded.interactionId] }).expect(409);
-    expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, seeded.interactionId)))[0].status).toBe("accepted");
+    await request(other).delete(`/api/issues/${seeded.issueId}/queued-comments/${seeded.interactionId}`).send(body).expect(409);
     expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, seeded.wakeId)))[0].status).toBe("deferred_issue_execution");
+
+    await request(client).delete(`/api/issues/${seeded.issueId}/queued-comments/${seeded.interactionId}`).send(body).expect(200);
+    expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, seeded.interactionId)))[0].status).toBe("accepted");
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, seeded.wakeId)))[0].status).toBe("cancelled");
   });
 
   it("does not let a viewer steer someone else's approval", async () => {
@@ -723,7 +727,7 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
     expect(queue.body.entries).toHaveLength(1);
     expect(queue.body.entries[0]).toMatchObject({
       source: { kind: "interaction", interactionId: seeded.interactionId, interactionKind: c.kind, summary: c.label },
-      canEdit: false, canDiscard: c.kind === "connection_intent" && c.status === "rejected",
+      canEdit: false, canDiscard: true,
     });
   });
 
@@ -750,6 +754,34 @@ describeEmbeddedPostgres("issue queued-comment routes", () => {
     expect(await hasQueuedInteractionResponse(db, seeded.companyId, seeded.issueId, seeded.agentId)).toBe(false);
     expect((await db.select().from(issueThreadInteractions)
       .where(eq(issueThreadInteractions.id, seeded.interactionId)))[0].status).toBe("rejected");
+  });
+
+  it("discards a queued ask_user_questions response from the composer queue for its author", async () => {
+    const answered = deliveredReceiptCases.find(c => c.kind === "ask_user_questions" && c.status === "answered")!;
+    const seeded = await seedDeliveredReceipt(answered, null);
+    const path = `/api/issues/${seeded.issueId}/queued-comments`;
+    const viewer = app(seeded.companyId, "other-operator");
+    const seen = await request(viewer).get(path).expect(200);
+    expect(seen.body.entries[0]).toMatchObject({ canDiscard: false });
+    expect((await request(viewer).delete(`${path}/${seeded.interactionId}`)
+      .send({ queueId: seen.body.queueId, revision: seen.body.revision })).status).toBeGreaterThanOrEqual(400);
+
+    const client = app(seeded.companyId);
+    const queue = await request(client).get(path).expect(200);
+    expect(queue.body.entries).toEqual([expect.objectContaining({
+      canEdit: false,
+      canDiscard: true,
+      source: expect.objectContaining({ interactionId: seeded.interactionId, summary: "Answered: Questions" }),
+    })]);
+    const discarded = await request(client).delete(`${path}/${seeded.interactionId}`)
+      .send({ queueId: queue.body.queueId, revision: queue.body.revision }).expect(200);
+    expect(discarded.body.entries).toEqual([]);
+    expect((await request(client).get(path).expect(200)).body.entries).toEqual([]);
+    expect((await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, seeded.staleWakeId)))[0].status)
+      .toBe("cancelled");
+    expect(await hasQueuedInteractionResponse(db, seeded.companyId, seeded.issueId, seeded.agentId)).toBe(false);
+    expect((await db.select().from(issueThreadInteractions)
+      .where(eq(issueThreadInteractions.id, seeded.interactionId)))[0].status).toBe("answered");
   });
 
   it("settles an unfinished delivery so a discarded declined notice is not sent again", async () => {

@@ -137,6 +137,7 @@ import { parseObject, asBoolean, asNumber } from "../../adapters/utils.js";
 import { canContinueRecoveryRunAutomatically } from "../continuation-cause.js";
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, strandedRunCauseIsTemporary, type StrandedHoldRun } from "./stranded-hold-continuation.js";
 import { runningProcesses } from "../../adapters/index.js";
+import { QUEUED_MESSAGE_DISCARD_REASON } from "../../modules/wake-queue/index.js";
 import {
   isNativeRunnerOwnershipHeld,
   nativeManualAdmissionHoldsExecution,
@@ -2516,6 +2517,30 @@ export function recoveryService(
             gte(heartbeatRuns.createdAt, since),
             gte(heartbeatRuns.finishedAt, since),
           ),
+        ),
+      )
+      .limit(1)
+      .then((rows) => Boolean(rows[0]));
+  }
+
+  async function hasDiscardedInteractionWake(
+    companyId: string,
+    issueId: string,
+    interactionId: string,
+    interactionStatus: string,
+  ) {
+    return db
+      .select({ id: agentWakeupRequests.id })
+      .from(agentWakeupRequests)
+      .where(
+        and(
+          eq(agentWakeupRequests.companyId, companyId),
+          eq(agentWakeupRequests.status, "cancelled"),
+          eq(agentWakeupRequests.error, QUEUED_MESSAGE_DISCARD_REASON),
+          sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
+          sql`${agentWakeupRequests.payload} ->> 'mutation' = 'interaction'`,
+          sql`${agentWakeupRequests.payload} ->> 'interactionId' = ${interactionId}`,
+          sql`${agentWakeupRequests.payload} ->> 'interactionStatus' = ${interactionStatus}`,
         ),
       )
       .limit(1)
@@ -5950,8 +5975,16 @@ export function recoveryService(
           acceptedInteractionResolvedAt,
           acceptedContinuationInteraction.id,
         );
+        const discardedInteractionWake = !successfulRunSinceResolution
+          ? await hasDiscardedInteractionWake(
+              issue.companyId,
+              issue.id,
+              acceptedContinuationInteraction.id,
+              acceptedContinuationInteraction.status,
+            )
+          : false;
 
-        if (!successfulRunSinceResolution) {
+        if (!successfulRunSinceResolution && !discardedInteractionWake) {
           if (
             recoveryNow.getTime() - acceptedInteractionResolvedAt.getTime() <
             INTERACTION_CONTINUATION_RECOVERY_GRACE_MS
