@@ -182,8 +182,18 @@ Both `full-ci` and `profile-ci` label events use this same authorization path.
 The labels request CI scope; they do not grant AWS access or move an authorized
 CODEOWNER run to GitHub-hosted capacity. Other label events do not request CI.
 Authorized test jobs and the final `verify` and `e2e` aggregates use the selected
-AWS fleet. A stale admission roster can allocate only the short metadata gate;
-the fresh CODEOWNERS check still denies PR execution for a removed owner.
+AWS fleet. The aggregates run even after a newer push cancels the run, and that
+push's CI cannot start until they finish. When they used the shared
+GitHub-hosted queue, both waits took up to 14 minutes in busy hours. Runs on
+GitHub-hosted runners keep their aggregates on `ubuntu-slim`.
+
+All workflows in the repository share one hourly REST quota for `GITHUB_TOKEN`.
+When it runs out, the gate cannot verify an owner and falls back to
+GitHub-hosted runners. The gate resolves CODEOWNERS through two GraphQL queries,
+which use a separate quota, and uses REST only if a query fails. Keep the number
+of REST requests per gate low; `ci-routing.test.mjs` enforces a limit.
+
+A stale admission roster can allocate only the short metadata gate; the fresh CODEOWNERS check still denies PR execution for a removed owner.
 
 AWS runners are sometimes lost mid-job. `ci-runner-loss-rerun.yml` re-runs the
 failed jobs of a PR's first CI attempt once when every failed or cancelled job
@@ -195,9 +205,9 @@ log is checked for the same messages. This evidence counts even if the job also 
 annotations, so a test that really failed just before a reclaim gets one
 wasted re-run. A cancelled job without this evidence, such as a job a person
 cancelled, counts as a real failure. The `verify` and `e2e` aggregates are not
-counted. Any other failure, a failed or cancelled routing gate, or a PR whose
-head has moved prevents the automatic re-run. The head check runs before any
-job is classified, so a run cancelled by a newer push costs no log reads. It
+counted, unless they are the only failed jobs. Any other failure, a failed or
+cancelled routing gate, or a PR whose head has moved prevents the automatic
+re-run. The head check runs before any job is classified, so a run cancelled by a newer push costs no log reads. It
 runs again just before the re-run, because a re-run of an old run joins the
 PR's `cancel-in-progress` concurrency group and would cancel the newer CI. The
 workflow job summary lists each failed or cancelled job and its evidence. Like a maintainer's "Re-run failed jobs", the re-run reuses the
