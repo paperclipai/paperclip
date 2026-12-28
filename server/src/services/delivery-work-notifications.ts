@@ -167,6 +167,7 @@ export const DELIVERY_QUEUES = {
   routineSchedules: "routine-schedules",
   coordinationDeadlines: "coordination-deadlines",
   issueMonitors: "issue-monitors",
+  issueTimers: "issue-timers",
   agentTimers: "agent-timers",
   nativeHarnessBackupExpiration: "native-harness-backup-expiration",
   nativeCheckpointExpiration: "native-checkpoint-expiration",

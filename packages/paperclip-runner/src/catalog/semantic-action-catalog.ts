@@ -6,6 +6,11 @@ import { listWorkspacesAction } from "../protocol-actions/list-workspaces.js";
 import { selectWorkspaceAction } from "../protocol-actions/select-workspace.js";
 import { prepareRepositoryAction } from "../protocol-actions/prepare-repository.js";
 import { setTaskMonitorInputSchema } from "../protocol-actions/set-task-monitor.js";
+import {
+  cancelTaskTimerInputSchema,
+  listTaskTimersInputSchema,
+  scheduleTimerInputSchema,
+} from "../protocol-actions/task-timers.js";
 import { listProjectsDescription, listProjectsInputSchema } from "../protocol-actions/list-projects.js";
 import { setTaskTitleAction } from "../protocol-actions/set-task-title.js";
 import { sendChatMessageAction } from "../protocol-actions/send-chat-message.js";
@@ -717,6 +722,24 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
     description: "Schedule, replace or clear a persisted one-shot monitor on an owned task.",
     placement: "optional", effect: "write", requiredClaims: [], allowedModes: ["standard"],
     inputSchema: setTaskMonitorInputSchema, outputSchema: openObject,
+  }),
+  descriptor({
+    operationId: "schedule_timer", title: "Schedule task timer",
+    description: "Schedule a non-blocking one-shot timer on the current chat or task.",
+    placement: "optional", effect: "write", requiredClaims: [], allowedModes: ["standard"],
+    inputSchema: scheduleTimerInputSchema, outputSchema: openObject,
+  }),
+  descriptor({
+    operationId: "list_task_timers", title: "List task timers",
+    description: "List scheduled (and optionally historical) timers on the current chat or task.",
+    placement: "optional", effect: "read", requiredClaims: [], allowedModes: ["standard"],
+    inputSchema: listTaskTimersInputSchema, outputSchema: openObject,
+  }),
+  descriptor({
+    operationId: "cancel_task_timer", title: "Cancel task timer",
+    description: "Cancel a scheduled timer on the current chat or task.",
+    placement: "optional", effect: "write", requiredClaims: [], allowedModes: ["standard"],
+    inputSchema: cancelTaskTimerInputSchema, outputSchema: openObject,
   }),
   descriptor({
     operationId: "schedule_wake",

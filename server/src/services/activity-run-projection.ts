@@ -265,6 +265,7 @@ export function activityRunProjectionRestColumns(viewerUserId: string | null) {
     _resultBundle: summarizedResultBundle(viewerUserId),
     _ctxBundle: summarizedContextBundle,
     logBytes: heartbeatRuns.logBytes,
+    hasLog: sql<boolean>`(${heartbeatRuns.logRef} is not null)`,
     retryOfRunId: heartbeatRuns.retryOfRunId,
     undoneFrom: runUndoneFrom(),
     scheduledRetryAt: heartbeatRuns.scheduledRetryAt,

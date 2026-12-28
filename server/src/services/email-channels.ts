@@ -1417,6 +1417,7 @@ export function emailChannelService(db: Db, options: EmailChannelOptions) {
               parentDepthPolicy: "allow_nested",
               ...(defaults.workspace ? { workspaceSelection: defaults.workspace, workspaceSelectionSource: "channel" as const } : {}),
               title: message.subject.slice(0, 200),
+              titleNeedsGeneration: true,
               description: `Email conversation for ${current.botExternalId}`,
               status: "todo",
               priority: "medium",
