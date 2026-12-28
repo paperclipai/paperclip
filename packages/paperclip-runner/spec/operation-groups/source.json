@@ -149,7 +149,10 @@
       "description": "Schedule a bounded continuation wake when the current task owns the future check.",
       "operationIds": [
         "schedule_wake",
-        "set_task_monitor"
+        "set_task_monitor",
+        "schedule_timer",
+        "list_task_timers",
+        "cancel_task_timer"
       ]
     },
     {
@@ -654,7 +657,10 @@
         "get_task_context",
         "get_task_history",
         "schedule_wake",
-        "set_task_monitor"
+        "set_task_monitor",
+        "schedule_timer",
+        "list_task_timers",
+        "cancel_task_timer"
       ],
       "controlPlaneOperationIds": [
         "select_work",

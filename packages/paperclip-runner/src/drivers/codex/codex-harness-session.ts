@@ -202,6 +202,8 @@ export class CodexHarnessSession
     message: NativeUserMessage;
     /** Set by orchestration only after successful provider-session recovery. */
     continuation?: true;
+    /** Set by orchestration only for the one-shot in-session disposition-only recovery turn. */
+    dispositionOnlyRecovery?: true;
     requestedCollaborationMode?: "default" | "plan";
     /** OpenCode/OpenRouter only. Applies to this turn, never subsequent turns. */
     reasoningMode?: "default" | "disabled";
@@ -214,7 +216,7 @@ export class CodexHarnessSession
     effectiveCollaborationMode: "default" | "plan";
   }> {
     this.assertProtocolIntegrity();
-    if (input.compact === true && (input.reasoningMode !== undefined || this.dispositionOnlyRecoveryAvailable)) {
+    if (input.compact === true && (input.reasoningMode !== undefined || this.dispositionOnlyRecoveryAvailable || input.dispositionOnlyRecovery === true)) {
       throw this.unsupported("context compaction", "compaction cannot combine with reasoning or disposition recovery");
     }
     // A compaction-only run resumes the session without a fresh usage report;
@@ -228,8 +230,17 @@ export class CodexHarnessSession
     if (this.protocolFailed && this.protocolFailureCode) {
       throw new NativeProviderTerminalFailure(this.protocolFailureCode, false, this.protocolFailureMessage ?? undefined);
     }
+    const inSessionDispositionRecovery =
+      input.dispositionOnlyRecovery === true &&
+      !this.dispositionOnlyRecoveryConsumed &&
+      this.result === null &&
+      ((this.conversationMode === "task" && this.terminal) ||
+        (this.conversationMode === "prepared" && !this.terminal)) &&
+      this.currentGoal?.status !== "active" &&
+      !this.awaitingProviderTurn;
     if (
-      this.terminal ||
+      (this.terminal && !inSessionDispositionRecovery) ||
+      (input.dispositionOnlyRecovery === true && !inSessionDispositionRecovery) ||
       this.protocolFailed ||
       this.activeTurnId !== null ||
       this.turnStartPending
@@ -241,12 +252,17 @@ export class CodexHarnessSession
           : `session failed protocol validation: ${this.protocolFailureCode} (${this.protocolFailureMessage ?? "no detail"})`,
       );
     }
-    const dispositionOnlyRecovery = this.dispositionOnlyRecoveryAvailable;
-    // A native continuation already carries just new events and the current
-    // completion IDs. Do not wrap it in the prior task objective/constraints
+    const dispositionOnlyRecovery =
+      this.dispositionOnlyRecoveryAvailable || inSessionDispositionRecovery;
+    const wasTerminal = this.terminal;
+    if (inSessionDispositionRecovery && wasTerminal) {
+      this.terminal = false;
+    }
+    // A native continuation or disposition-only recovery turn already runs in
+    // this session. Do not wrap it in the prior task objective/constraints
     // or re-invoke a skill whose instructions are already in this session.
     const continuationTurn = input.continuation === true;
-    const turnSkills = continuationTurn ? [] : this.skillInputs;
+    const turnSkills = continuationTurn || dispositionOnlyRecovery ? [] : this.skillInputs;
     const taskText =
       this.conversationMode === "direct" || this.conversationMode === "prepared"
         ? input.message.text
@@ -339,9 +355,10 @@ export class CodexHarnessSession
         if (error instanceof CodexRpcError) {
           // A JSON-RPC error is a definite provider rejection: no turn was
           // accepted, so the one-shot recovery allowance remains available.
-          this.dispositionOnlyRecoveryAvailable = true;
+          this.dispositionOnlyRecoveryAvailable = !inSessionDispositionRecovery;
           this.dispositionOnlyRecoveryConsumed = false;
           this.dispositionOnlyRecoveryTurnId = null;
+          if (inSessionDispositionRecovery && wasTerminal) this.terminal = true;
         } else {
           // A transport failure is ambiguous. Recovery must inspect the
           // provider thread before deciding whether this submission landed.

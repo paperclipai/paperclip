@@ -225,3 +225,39 @@ test("handoff keeps a committed agent mention when the click times out", async (
   await sendHireHandoffMessage(page, text, references, Date.now() + 20_000);
   await expect.poll(() => saved(page, key)).toEqual([{ id: "1", body: text }]);
 });
+
+test("handoff waits past five seconds for a mention option under load within the deadline", async ({ page }) => {
+  const key = "slow-mention-option";
+  await open(page, key, "valid", "streamlined");
+  await page.evaluate(() => {
+    // Delay the first mention dropdown's visibility past the old 5s per-step cap.
+    const observer = new MutationObserver(() => {
+      const menu = document.querySelector('[data-testid="mention-autocomplete-menu"]') as HTMLElement | null;
+      if (menu && !menu.dataset.delayedOnce) {
+        menu.dataset.delayedOnce = "1";
+        menu.style.visibility = "hidden";
+        window.setTimeout(() => { menu.style.visibility = ""; }, 5_500);
+        observer.disconnect();
+      }
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+  });
+  const text = message(true);
+  await sendHireHandoffMessage(page, text, references, Date.now() + 25_000);
+  await expect.poll(() => saved(page, key)).toEqual([{ id: "1", body: text }]);
+});
+
+test("reuse waits for a slow project chip before completing the handoff", async ({ page }) => {
+  const key = "slow-project-chip";
+  await open(page, key);
+  await page.addStyleTag({ content: `
+    @keyframes revealProject { from { visibility: hidden } to { visibility: visible } }
+    a[data-mention-kind="project"] { animation: revealProject 6s steps(1, end) }
+  ` });
+  const text = message(true);
+  await sendHireHandoffMessage(page, text, references, Date.now() + 20_000, async () => {
+    await expect(page.locator('a[data-mention-kind="project"]')).toBeVisible();
+    expect(await saved(page, key)).toEqual([]);
+  });
+  await expect.poll(() => saved(page, key)).toEqual([{ id: "1", body: text }]);
+});
