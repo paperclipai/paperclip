@@ -1739,6 +1739,40 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
         .from(heartbeatRuns)
         .where(eq(heartbeatRuns.id, f.run.id));
       expect(sqlRow).toEqual({ continues: false, setupBeforeWork: false });
+
+      // A retry child that later hits a binding denial must also be terminal in TS and SQL.
+      const retryChild = await fixture(
+        {
+          retryOfRunId: f.run.id,
+          scheduledRetryReason: "interaction_continuation_infra_retry",
+          contextSnapshot: {
+            ...contextSnapshot,
+            wakeReason: "interaction_continuation_infra_retry",
+          },
+        },
+        `RC${randomUUID().slice(0, 4)}`,
+      );
+      await retryChild.completion.failRunSetup(retryChild.setup(new ReviewedChatBindingDeniedError(denialReason)));
+      const failedChild = await read(retryChild.run.id);
+      expect(failedChild).toMatchObject({
+        status: "failed",
+        errorCode: "setup_failed",
+        error: "reviewed_chat_execution_binding_not_authorized",
+        resultJson: expect.objectContaining({
+          reviewedChatBinding: { denialReason },
+        }),
+      });
+      expect(retryChild.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+      expect(retryChild.deps.scheduleInteractionContinuationInfrastructureRetryIfEligible).not.toHaveBeenCalled();
+      expect(continuesAutomatically(failedChild!)).toBe(false);
+      const [childSqlRow] = await db
+        .select({
+          continues: sql<boolean>`coalesce(${continuesAutomaticallySql("heartbeat_runs")}, false)`,
+          setupBeforeWork: sql<boolean>`coalesce(${setupFailureBeforeProviderWorkSql("heartbeat_runs")}, false)`,
+        })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, retryChild.run.id));
+      expect(childSqlRow).toEqual({ continues: false, setupBeforeWork: false });
     },
   );
 
