@@ -1,6 +1,6 @@
 import { and, desc, eq, inArray, isNull, not, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, approvals, chatShareRecipients, directChatMessages, directChats, heartbeatRuns } from "@paperclipai/db";
+import { agents, approvals, chatShareRecipients, directChatMessages, directChats, heartbeatRuns, inboxDismissals } from "@paperclipai/db";
 import type { SidebarBadges } from "@paperclipai/shared";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
 import { getHeartbeatRunReadDecisions } from "./heartbeat-run-privacy.js";
@@ -78,21 +78,32 @@ const UNREAD_DIRECT_CHAT_LIMIT = 100;
 
 /**
  * The people whose conversation with this user holds a text message the user
- * has not read, with the time of the newest one. Shares in a conversation are
- * not counted here: each has its own Inbox row.
+ * has not read, with the time of the newest one, newest first. Shares in a
+ * conversation are not counted here: each has its own Inbox row.
+ *
+ * A conversation archived since its newest unread message is left out in the
+ * statement, before the limit, so archived rows never push a live one out of
+ * the count.
  */
 export function loadUnreadSidebarDirectChats(
   db: Db,
   companyId: string,
   userId: string,
 ): Promise<SidebarUnreadDirectChat[]> {
+  const otherUserId = sql<string>`case when ${directChats.userLowId} = ${userId} then ${directChats.userHighId} else ${directChats.userLowId} end`;
+  const latestAt = sql<Date | string>`max(${directChatMessages.createdAt})`;
   return db
-    .select({
-      userId: sql<string>`case when ${directChats.userLowId} = ${userId} then ${directChats.userHighId} else ${directChats.userLowId} end`,
-      latestAt: sql<Date | string>`max(${directChatMessages.createdAt})`,
-    })
+    .select({ userId: otherUserId, latestAt })
     .from(directChats)
     .innerJoin(directChatMessages, eq(directChatMessages.chatId, directChats.id))
+    .leftJoin(
+      inboxDismissals,
+      and(
+        eq(inboxDismissals.companyId, companyId),
+        eq(inboxDismissals.userId, userId),
+        sql`${inboxDismissals.itemKey} = 'dm:' || ${otherUserId}`,
+      ),
+    )
     .where(
       and(
         eq(directChats.companyId, companyId),
@@ -102,7 +113,9 @@ export function loadUnreadSidebarDirectChats(
         sql`${directChatMessages.createdAt} > coalesce(case when ${directChats.userLowId} = ${userId} then ${directChats.userLowLastReadAt} else ${directChats.userHighLastReadAt} end, '-infinity'::timestamptz)`,
       ),
     )
-    .groupBy(directChats.id)
+    .groupBy(directChats.id, inboxDismissals.dismissedAt)
+    .having(sql`${inboxDismissals.dismissedAt} is null or ${latestAt} > ${inboxDismissals.dismissedAt}`)
+    .orderBy(desc(latestAt))
     .limit(UNREAD_DIRECT_CHAT_LIMIT);
 }
 

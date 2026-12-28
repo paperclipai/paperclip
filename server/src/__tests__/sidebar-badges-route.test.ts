@@ -28,7 +28,7 @@ import {
 import { cacheInvalidationBus } from "../services/cache-invalidation-bus.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { issueService } from "../services/issues.js";
-import { sidebarBadgeService } from "../services/sidebar-badges.js";
+import { loadUnreadSidebarDirectChats, sidebarBadgeService } from "../services/sidebar-badges.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import {
   describeEmbeddedPostgres,
@@ -729,6 +729,12 @@ describeEmbeddedPostgres("sidebar-badges route fast path", () => {
     };
     await chatWith("writer", { body: "Lunch?" });
     await chatWith("sharer", { chatShareId: shareIds.unread });
+    // Archived after its message: left out by the statement, before its limit.
+    await chatWith("archived", { body: "Old news" });
+    await ctx.db.insert(inboxDismissals).values({
+      companyId, userId, itemKey: "dm:archived", dismissedAt: new Date("2026-10-02T00:00:00.000Z"),
+    });
+    expect((await loadUnreadSidebarDirectChats(ctx.db, companyId, userId)).map((row) => row.userId)).toEqual(["writer"]);
 
     const app = routeApp(ctx.db, actor, sidebarBadgeRoutes);
     const url = `/api/companies/${companyId}/sidebar-badges`;
