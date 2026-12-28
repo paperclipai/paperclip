@@ -3169,6 +3169,20 @@ describe("agent permission routes", () => {
       expect(mockAgentService.update).not.toHaveBeenCalled();
     });
 
+    it("refuses switching a provider API peer to a host runner without the host-command grant", async () => {
+      mockAgentService.getById.mockResolvedValue({ ...peerAgent, adapterType: "paperclip_runner",
+        adapterConfig: { provider: "cursor_cloud" }, defaultEnvironmentId: null });
+      const app = createApp(granteeActor());
+
+      const res = await requestApp(app, (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${agentId}`)
+        .send({ adapterConfig: { provider: "codex" } }));
+
+      expect(res.status, JSON.stringify(res.body)).toBe(403);
+      expect(res.body.error).toContain("out of its sandbox");
+      expect(mockAgentService.update).not.toHaveBeenCalled();
+    });
+
     it("does not ask for the host-command grant to move a peer to another sandbox", async () => {
       mockAgentService.getById.mockResolvedValue({ ...peerAgent, defaultEnvironmentId: "sandbox-env" });
       mockEnvironmentService.getById.mockResolvedValue({ id: "66666666-6666-4666-8666-666666666662", companyId, driver: "sandbox", config: {} });
