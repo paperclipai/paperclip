@@ -77,6 +77,7 @@ export interface RunTranscriptSource {
   adapterType: string;
   runtimeMode?: "legacy" | "native";
   hasStoredOutput?: boolean;
+  hasLog?: boolean;
   logBytes?: number | null;
   lastOutputBytes?: number | null;
   logRef?: string | null;
@@ -107,9 +108,8 @@ function isTerminalStatus(status: string): boolean {
 }
 
 function canReadPersistedLog(run: RunTranscriptSource): boolean {
-  if (isTerminalStatus(run.status)) {
-    if (run.logRef === null && run.hasStoredOutput !== true) return false;
-    if (run.hasStoredOutput === false && !run.logRef) return false;
+  if (isTerminalStatus(run.status) && run.hasStoredOutput !== true) {
+    if (run.logRef === null || run.hasLog === false) return false;
   }
   return run.status === "running" || isTerminalStatus(run.status);
 }

@@ -3,8 +3,8 @@ import type { TaskInterruptionPresentation } from "@paperclipai/shared";
 import { agentsApi } from "../api/agents";
 import { authApi } from "../api/auth";
 import { projectsApi } from "../api/projects";
-import { teamsApi } from "../api/teams";
 import { canManageProjectPrivacy, currentBoardAccessQueryOptions } from "../lib/issuePrivacy";
+import { teamDetailQueryOptions } from "../lib/teams-query";
 import { useNavigate } from "../lib/router";
 import { queryKeys } from "../lib/queryKeys";
 import { ProjectAccessNotice } from "./ProjectAccessNotice";
@@ -47,8 +47,7 @@ export function TaskProjectAccessNotice({ access, issueId, agentName, projectNam
     project && canManageProjectPrivacy(project, currentUserId, boardAccessQuery.data),
   );
   const ownerTeamQuery = useQuery({
-    queryKey: queryKeys.teams.detail(project?.companyId ?? "", project?.ownerTeamId ?? ""),
-    queryFn: () => teamsApi.get(project!.companyId, project!.ownerTeamId!),
+    ...teamDetailQueryOptions(project?.companyId ?? "", project?.ownerTeamId ?? ""),
     enabled: isPrivateProject && hasVisibleProject && Boolean(project?.ownerTeamId) && !canManagePrivacyBase && Boolean(currentUserId),
   });
   const canManagePrivateProject = canManagePrivacyBase || ownerTeamQuery.data?.currentActorRole === "lead";

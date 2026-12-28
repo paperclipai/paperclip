@@ -718,6 +718,18 @@ describe("useLiveRunTranscripts abort lifecycle", () => {
           createdAt: "2026-12-28T10:00:00Z",
           startedAt: null,
           hasStoredOutput: false,
+          hasLog: false,
+          logBytes: null,
+        },
+        {
+          runId: "run-stalled-bytes",
+          status: "failed",
+          agentId: "agent-1",
+          adapterType: "paperclip_runner",
+          createdAt: "2026-12-28T09:58:00Z",
+          startedAt: "2026-12-28T09:58:01Z",
+          hasStoredOutput: false,
+          hasLog: true,
           logBytes: null,
         },
         {
@@ -728,6 +740,7 @@ describe("useLiveRunTranscripts abort lifecycle", () => {
           createdAt: "2026-12-28T09:55:00Z",
           startedAt: "2026-12-28T09:55:01Z",
           hasStoredOutput: true,
+          hasLog: true,
           logBytes: 128,
         },
       ],
@@ -752,6 +765,7 @@ describe("useLiveRunTranscripts abort lifecycle", () => {
     });
 
     expect(logSpy).toHaveBeenCalledWith("run-with-log", expect.any(Number), expect.any(Number), expect.anything());
+    expect(logSpy).toHaveBeenCalledWith("run-stalled-bytes", expect.any(Number), expect.any(Number), expect.anything());
     expect(logSpy).not.toHaveBeenCalledWith("run-failed-prestart", expect.anything(), expect.anything(), expect.anything());
 
     await act(async () => {
