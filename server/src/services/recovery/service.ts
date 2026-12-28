@@ -137,7 +137,7 @@ import { parseObject, asBoolean, asNumber } from "../../adapters/utils.js";
 import { canContinueRecoveryRunAutomatically } from "../continuation-cause.js";
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, strandedRunCauseIsTemporary, type StrandedHoldRun } from "./stranded-hold-continuation.js";
 import { runningProcesses } from "../../adapters/index.js";
-import { QUEUED_MESSAGE_DISCARD_REASON } from "../../modules/wake-queue/domain/values.js";
+import { discardedInteractionWakeExists } from "../queued-interaction-response.js";
 import {
   isNativeRunnerOwnershipHeld,
   nativeManualAdmissionHoldsExecution,
@@ -2471,20 +2471,7 @@ export function recoveryService(
         sourceRunId: issueThreadInteractions.sourceRunId,
         resolvedAt: issueThreadInteractions.resolvedAt,
         updatedAt: issueThreadInteractions.updatedAt,
-        // Table-qualified on purpose: inside a select list Drizzle renders columns
-        // unqualified, which would bind them to agent_wakeup_requests instead of
-        // the outer issue_thread_interactions row.
-        discardedWake: sql<boolean>`exists (
-          select 1
-          from ${agentWakeupRequests}
-          where ${agentWakeupRequests.companyId} = ${companyId}
-            and ${agentWakeupRequests.status} = 'cancelled'
-            and ${agentWakeupRequests.error} = ${QUEUED_MESSAGE_DISCARD_REASON}
-            and ${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}
-            and ${agentWakeupRequests.payload} ->> 'mutation' = 'interaction'
-            and ${agentWakeupRequests.payload} ->> 'interactionId' = issue_thread_interactions.id::text
-            and ${agentWakeupRequests.payload} ->> 'interactionStatus' = issue_thread_interactions.status
-        )`,
+        discardedWake: discardedInteractionWakeExists(companyId, issueId),
       })
       .from(issueThreadInteractions)
       .where(

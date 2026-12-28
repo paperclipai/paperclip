@@ -1,10 +1,12 @@
 import { describe, expect, it } from "vitest";
 import type { IssueComment } from "@paperclipai/shared";
 import {
+  QUEUED_INTERACTION_DISCARD_REASON,
   discardableQueuedInteractionUserId,
   queuedInteractionEntry,
   type QueuedInteractionResponse,
 } from "./queued-interaction-response.js";
+import { QUEUED_MESSAGE_DISCARD_REASON } from "../modules/wake-queue/index.js";
 
 function makeResponse(overrides: {
   kind: string;
@@ -95,5 +97,9 @@ describe("discardableQueuedInteractionUserId & queuedInteractionEntry", () => {
     });
 
     expect(queuedInteractionEntry(response, { actorType: "user", actorId: "user-1" })).toBeNull();
+  });
+
+  it("keeps the interaction discard reason aligned with wake-queue", () => {
+    expect(QUEUED_INTERACTION_DISCARD_REASON).toBe(QUEUED_MESSAGE_DISCARD_REASON);
   });
 });
