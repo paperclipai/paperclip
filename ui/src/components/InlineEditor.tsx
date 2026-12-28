@@ -229,7 +229,7 @@ function OwnedInlineEditor({
     } else {
       setEditing(true);
     }
-    if (stored.base === value) void runInlineAutosave(stored.draft.trim());
+    if (readCurrentValueRef.current || stored.base === value) void runInlineAutosave(stored.draft.trim());
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [storageKey]);
 
