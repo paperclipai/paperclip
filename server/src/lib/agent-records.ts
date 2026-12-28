@@ -596,18 +596,32 @@ export function agentRecordQueries(db: Db) {
 
   function getSkillConfigById(
     id: string,
-  ): Promise<{ id: string; companyId: string; adapterType: string; adapterConfig: Record<string, unknown> } | null> {
+  ): Promise<{
+    id: string;
+    companyId: string;
+    adapterType: string;
+    adapterConfig: Record<string, unknown>;
+    visibility: string;
+    privacyOwnerUserId: string | null;
+    ownerTeamId: string | null;
+  } | null> {
     return selectAgentProjectionById<{
       id: string;
       companyId: string;
       adapterType: string;
       adapterConfig: Record<string, unknown>;
+      visibility: string;
+      privacyOwnerUserId: string | null;
+      ownerTeamId: string | null;
     }>(
       {
         id: agents.id,
         companyId: agents.companyId,
         adapterType: agents.adapterType,
         adapterConfig: agents.adapterConfig,
+        visibility: agents.visibility,
+        privacyOwnerUserId: agents.privacyOwnerUserId,
+        ownerTeamId: agents.ownerTeamId,
       },
       id,
     );
