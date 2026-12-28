@@ -112,11 +112,16 @@ export function TaskChatAgentIdentity({
   const taskAgents = useContext(TaskTranscriptAgents);
   const identity = (
     <>
-      <span data-testid="task-chat-agent-avatar"><AgentAvatar agent={agent} name={agentName} size={24} /></span>
+      <span
+        data-testid="task-chat-agent-avatar"
+        className="flex size-5 shrink-0 items-center justify-center"
+      >
+        <AgentAvatar agent={agent} name={agentName} size={24} />
+      </span>
       <span className={uiStyle("text-sm font-semibold text-foreground", "text-label font-label text-foreground")}>{agentName}</span>
     </>
   );
-  const className = "flex items-center gap-2 px-1";
+  const className = "flex items-center gap-2";
   if (!agent?.id) {
     return <span className={className} data-testid="task-chat-agent-identity">{identity}</span>;
   }
