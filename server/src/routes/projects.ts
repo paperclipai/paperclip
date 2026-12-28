@@ -396,8 +396,16 @@ export function projectRoutes(db: Db, storage?: StorageService) {
   router.get("/companies/:companyId/project-repositories", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
+    const refresh = req.query.refresh === "true" || req.query.refresh === "1";
+    if (refresh) {
+      assertBoard(req);
+    }
     const viewer = await repositoryViewer(req);
-    res.json(await toolAccessService(db).listProjectRepositories(companyId, viewer.userId, viewer.localTrusted));
+    res.json(
+      refresh
+        ? await toolAccessService(db).listProjectRepositories(companyId, viewer.userId, viewer.localTrusted, { refresh: true })
+        : await toolAccessService(db).listProjectRepositories(companyId, viewer.userId, viewer.localTrusted),
+    );
   });
 
   router.get("/companies/:companyId/project-git-authorizations", async (req, res) => {
@@ -668,7 +676,9 @@ export function projectRoutes(db: Db, storage?: StorageService) {
       const project = repositories && repositories.length > 0
         ? await service.createWithRepositories(companyId, projectData, repositories, environment, { defaultRepositoryId, repositoryRefs })
         : await service.create(companyId, projectData, environment);
-      if (project.visibility === "private" && !project.ownerTeamId) await addActorAsPrivateProjectPrincipal(req, project, tx as unknown as Db);
+      if (project.visibility === "private" && (!project.ownerTeamId || req.actor.type === "agent")) {
+        await addActorAsPrivateProjectPrincipal(req, project, tx as unknown as Db);
+      }
       const attachedUrls = new Set((repositories ?? []).map(repo => repo.url.toLowerCase()));
       const registeredUrls: typeof urlRepositories = [];
       for (const repo of urlRepositories) {

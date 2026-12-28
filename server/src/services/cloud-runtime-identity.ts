@@ -503,6 +503,7 @@ export const CLOUD_CONTROL_ACTIONS = [
   "task-drain:read-body",
   "task-drain:start",
   "task-drain:stop",
+  "managed-config:apply",
   "lifecycle:read",
   "lifecycle:unarchive-primary",
   "connector-events:wake",
@@ -646,8 +647,23 @@ export function verifyCloudControlAssertion(input: {
       throw new Error("Invalid Cloud idle status body");
     }
     payload.idleCapabilities = parseIdleCapabilities(Reflect.get(body, "idleCapabilities"));
+  } else if (payload.action === "managed-config:apply") {
+    if (
+      payload.idleCapabilities !== undefined
+      || typeof payload.bodySha256 !== "string"
+      || !/^[a-f0-9]{64}$/.test(payload.bodySha256)
+      || !input.rawBody
+      || input.rawBody.byteLength === 0
+      || input.rawBody.byteLength > DEFAULT_JSON_BODY_LIMIT_BYTES
+    ) {
+      throw new Error("Invalid Cloud managed-config body binding");
+    }
+    const raw = Buffer.from(input.rawBody);
+    if (createHash("sha256").update(raw).digest("hex") !== payload.bodySha256) {
+      throw new Error("Cloud managed-config body digest changed");
+    }
   } else {
-    if (payload.bodySha256 !== undefined) throw new Error("Cloud body binding requires task-drain:read-body");
+    if (payload.bodySha256 !== undefined) throw new Error("Cloud body binding requires task-drain:read-body or managed-config:apply");
     if (payload.idleCapabilities !== undefined) {
       if (payload.action !== "task-drain:read") throw new Error("Idle capabilities require task-drain:read");
       payload.idleCapabilities = parseIdleCapabilities(payload.idleCapabilities);

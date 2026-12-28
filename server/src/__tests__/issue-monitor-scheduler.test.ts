@@ -22,6 +22,7 @@ import {
   issueRecoveryActions,
   issueDocuments,
   issues,
+  issueTimers,
   nativeRunFinalizations,
   nativeRunResults,
   workspaceRuntimeServices,
@@ -31,6 +32,8 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.ts";
+import { shouldQueueFollowupForRunningIssueWake } from "../services/heartbeat/queue.ts";
+import { issueTimerService } from "../services/issue-timers.ts";
 import { deliverReconciledExecutions } from "../services/execution-recovery-resolution.ts";
 import { normalizeIssueExecutionPolicy, parseIssueExecutionState } from "../services/issue-execution-policy.ts";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
@@ -1147,5 +1150,407 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     const heartbeat = heartbeatService(db);
     expect(await heartbeat.nextIssueMonitorAt()).toBeNull();
     expect((await heartbeat.tickIssueMonitors(new Date("2026-04-11T12:31:00.000Z"))).triggered).toBe(0);
+  });
+
+  it("schedules, lists, reschedules, cancels, and fires multi-slot non-blocking issue timers without mutating issue status or monitor policy", async () => {
+    const fixture = await seedFixture();
+    const [issueBefore] = await db.select().from(issues).where(eq(issues.id, fixture.issueId));
+    const timersSvc = issueTimerService(db);
+    const baseNow = new Date("2026-04-11T12:00:00.000Z");
+
+    // Idle when no scheduled timers exist
+    expect(await timersSvc.nextDueTimerAt()).toBeNull();
+
+    const firstFireAt = "2026-04-11T14:00:00.000Z";
+    const secondFireAt = "2026-04-11T16:00:00.000Z";
+
+    // Schedule two timers on the same issue (multi-slot)
+    const first = await timersSvc.schedule(
+      fixture.companyId,
+      fixture.issueId,
+      {
+        fireAt: firstFireAt,
+        label: "Remind to switch routine to Private",
+        prompt: "Check if the routine UI is live and remind the user to switch it to Private.",
+        timezone: "America/Los_Angeles",
+        idempotencyKey: "timer-key-1",
+      },
+      { actorType: "agent", actorId: fixture.agentId, agentId: fixture.agentId },
+      baseNow,
+    );
+    expect(first.replayed).toBe(false);
+    expect(first.timer.status).toBe("scheduled");
+
+    // Idempotent replay
+    const replayed = await timersSvc.schedule(
+      fixture.companyId,
+      fixture.issueId,
+      {
+        fireAt: firstFireAt,
+        label: "Remind to switch routine to Private",
+        prompt: "Check if the routine UI is live and remind the user to switch it to Private.",
+        timezone: "America/Los_Angeles",
+        idempotencyKey: "timer-key-1",
+      },
+      { actorType: "agent", actorId: fixture.agentId, agentId: fixture.agentId },
+      baseNow,
+    );
+    expect(replayed.replayed).toBe(true);
+    expect(replayed.timer.id).toBe(first.timer.id);
+
+    const second = await timersSvc.schedule(
+      fixture.companyId,
+      fixture.issueId,
+      {
+        fireAt: secondFireAt,
+        label: "Follow up on PR",
+        prompt: "Check whether the PR has new review comments.",
+        idempotencyKey: "timer-key-2",
+      },
+      { actorType: "agent", actorId: fixture.agentId, agentId: fixture.agentId },
+      baseNow,
+    );
+    expect(second.replayed).toBe(false);
+
+    // Non-blocking: issue status, monitorNextCheckAt & executionPolicy remain completely untouched
+    const [issueRow] = await db.select().from(issues).where(eq(issues.id, fixture.issueId));
+    expect(issueRow!.status).toBe(issueBefore!.status);
+    expect(issueRow!.monitorNextCheckAt).toEqual(issueBefore!.monitorNextCheckAt);
+    expect(issueRow!.executionPolicy).toEqual(issueBefore!.executionPolicy);
+
+    // Earliest due deadline matches first timer
+    expect(await timersSvc.nextDueTimerAt()).toBe(Date.parse(firstFireAt));
+
+    // Reschedule second timer and then cancel it
+    const rescheduledFireAt = "2026-04-11T17:00:00.000Z";
+    const rescheduled = await timersSvc.reschedule(
+      fixture.companyId,
+      fixture.issueId,
+      second.timer.id,
+      { fireAt: rescheduledFireAt },
+      { actorType: "user", actorId: "user-1", userId: "user-1" },
+      baseNow,
+    );
+    expect(rescheduled.fireAt).toBe(rescheduledFireAt);
+
+    const cancelled = await timersSvc.cancel(
+      fixture.companyId,
+      fixture.issueId,
+      second.timer.id,
+      { actorType: "user", actorId: "user-1", userId: "user-1" },
+      baseNow,
+    );
+    expect(cancelled.timer.status).toBe("cancelled");
+
+    // Tick when first timer is due
+    const wakeups: Array<{ agentId: string; opts: Record<string, unknown> }> = [];
+    const tickResult = await timersSvc.tickDueTimers(
+      async (agentId, opts) => {
+        wakeups.push({ agentId, opts: opts as unknown as Record<string, unknown> });
+      },
+      new Date("2026-04-11T14:01:00.000Z"),
+    );
+    expect(tickResult.triggered).toBe(1);
+    expect(wakeups).toHaveLength(1);
+    expect(wakeups[0]!.agentId).toBe(fixture.agentId);
+    expect(wakeups[0]!.opts).toMatchObject({
+      reason: "issue_timer_due",
+      source: "automation",
+      contextSnapshot: {
+        source: "issue.timer",
+        issueId: fixture.issueId,
+        wakeReason: "issue_timer_due",
+        taskTimer: {
+          timerId: first.timer.id,
+          label: "Remind to switch routine to Private",
+        },
+      },
+    });
+
+    // Once fired/cancelled, scheduler becomes idle again
+    expect(await timersSvc.nextDueTimerAt()).toBeNull();
+
+    const remaining = await timersSvc.listForIssue(fixture.companyId, fixture.issueId, { includeCompleted: false });
+    expect(remaining).toHaveLength(0);
+    const allTimers = await timersSvc.listForIssue(fixture.companyId, fixture.issueId, { includeCompleted: true });
+    expect(allTimers).toHaveLength(2);
+  });
+
+  it("recovers expired manual timer claims, deduplicates durable wake receipts, queues running followups, and batches due ticks", async () => {
+    const fixture = await seedFixture();
+    const timersSvc = issueTimerService(db);
+    const baseNow = new Date("2026-04-11T10:00:00.000Z");
+
+    // 1. Timer wakes arriving during a running turn must queue a follow-up instead
+    //    of coalescing into a prompt that was already delivered.
+    expect(
+      shouldQueueFollowupForRunningIssueWake({
+        contextSnapshot: { wakeReason: "issue_timer_due" },
+        wakeCommentId: null,
+      }),
+    ).toBe(true);
+
+    // 2. Failed manual Run now on a timer scheduled days ahead releases the claim
+    //    immediately when unadmitted so Cancel/Reschedule are not locked.
+    const daysAheadFireAt = "2026-04-15T14:00:00.000Z";
+    const future = await timersSvc.schedule(
+      fixture.companyId,
+      fixture.issueId,
+      {
+        fireAt: daysAheadFireAt,
+        label: "Future check-in",
+        prompt: "Check status in 4 days.",
+      },
+      { actorType: "agent", actorId: fixture.agentId, agentId: fixture.agentId },
+      baseNow,
+    );
+
+    await expect(
+      timersSvc.triggerNow(
+        fixture.companyId,
+        fixture.issueId,
+        future.timer.id,
+        { actorType: "user", actorId: "user-1", userId: "user-1" },
+        async () => null,
+        baseNow,
+      ),
+    ).rejects.toThrow(/could not be admitted/i);
+
+    const rescheduledAfterFail = await timersSvc.reschedule(
+      fixture.companyId,
+      fixture.issueId,
+      future.timer.id,
+      { fireAt: "2026-04-16T14:00:00.000Z" },
+      { actorType: "user", actorId: "user-1", userId: "user-1" },
+      baseNow,
+    );
+    expect(rescheduledAfterFail.fireAt).toBe("2026-04-16T14:00:00.000Z");
+
+    // 3. Simulate a hard crash during manual Run now leaving an expired claim on a
+    //    future timer: nextDueTimerAt wakes at claim + 2m (not 6 days later) and
+    //    tickDueTimers clears the stale claim without firing the future timer early.
+    const crashedClaimAt = new Date("2026-04-11T10:05:00.000Z");
+    await db
+      .update(issueTimers)
+      .set({ wakeRequestedAt: crashedClaimAt })
+      .where(eq(issueTimers.id, future.timer.id));
+
+    expect(await timersSvc.nextDueTimerAt()).toBe(crashedClaimAt.getTime() + 2 * 60_000);
+    const recoveryWakeups: unknown[] = [];
+    const recoveryTick = await timersSvc.tickDueTimers(
+      async (_agentId, opts) => {
+        recoveryWakeups.push(opts);
+        return { id: randomUUID() };
+      },
+      new Date("2026-04-11T10:08:00.000Z"),
+    );
+    expect(recoveryTick.triggered).toBe(0);
+    expect(recoveryWakeups).toHaveLength(0);
+    expect(await timersSvc.nextDueTimerAt()).toBe(Date.parse("2026-04-16T14:00:00.000Z"));
+
+    // 4. Crash after wake commit (durable receipt exists in agent_wakeup_requests):
+    //    tickDueTimers finalizes the timer as fired without sending a duplicate wake.
+    const dedupeFireAt = "2026-04-11T11:00:00.000Z";
+    const dedupeTimer = await timersSvc.schedule(
+      fixture.companyId,
+      fixture.issueId,
+      {
+        fireAt: dedupeFireAt,
+        label: "One-shot action",
+        prompt: "Send exactly one follow-up.",
+      },
+      { actorType: "agent", actorId: fixture.agentId, agentId: fixture.agentId },
+      baseNow,
+    );
+    await db.insert(agentWakeupRequests).values({
+      companyId: fixture.companyId,
+      agentId: fixture.agentId,
+      source: "automation",
+      triggerDetail: "system",
+      reason: "issue_timer_due",
+      status: "queued",
+      idempotencyKey: `issue-timer:${dedupeTimer.timer.id}:${dedupeFireAt}`,
+      payload: { issueId: fixture.issueId, timerId: dedupeTimer.timer.id },
+    });
+    await db
+      .update(issueTimers)
+      .set({ wakeRequestedAt: new Date("2026-04-11T11:00:01.000Z") })
+      .where(eq(issueTimers.id, dedupeTimer.timer.id));
+
+    const dupWakeups: unknown[] = [];
+    const dedupeTick = await timersSvc.tickDueTimers(
+      async (_agentId, opts) => {
+        dupWakeups.push(opts);
+        return { id: randomUUID() };
+      },
+      new Date("2026-04-11T11:05:00.000Z"),
+    );
+    expect(dedupeTick.triggered).toBe(1);
+    expect(dupWakeups).toHaveLength(0);
+
+    // 4b. Unrelated wake with a colliding issue-timer:<id>:<fireAt> key (different reason/payload)
+    //     cannot spoof a durable timer receipt or suppress timer delivery.
+    const spoofFireAt = "2026-04-11T11:30:00.000Z";
+    const spoofTimer = await timersSvc.schedule(
+      fixture.companyId,
+      fixture.issueId,
+      {
+        fireAt: spoofFireAt,
+        label: "Protected one-shot timer",
+        prompt: "Must still fire despite unrelated wake key.",
+      },
+      { actorType: "agent", actorId: fixture.agentId, agentId: fixture.agentId },
+      baseNow,
+    );
+    await db.insert(agentWakeupRequests).values({
+      companyId: fixture.companyId,
+      agentId: fixture.agentId,
+      source: "on_demand",
+      triggerDetail: "manual",
+      reason: "manual_ping",
+      status: "queued",
+      idempotencyKey: `issue-timer:${spoofTimer.timer.id}:${spoofFireAt}`,
+      payload: {},
+    });
+    const spoofWakeups: Array<{ idempotencyKey: string; reason: string; payload: Record<string, unknown> }> = [];
+    const spoofTick = await timersSvc.tickDueTimers(
+      async (agentId, opts) => {
+        spoofWakeups.push(opts);
+        await db.insert(agentWakeupRequests).values({
+          companyId: fixture.companyId,
+          agentId,
+          source: opts.source,
+          triggerDetail: opts.triggerDetail,
+          reason: opts.reason,
+          status: "queued",
+          idempotencyKey: opts.idempotencyKey,
+          payload: opts.payload,
+        });
+        return { id: randomUUID() };
+      },
+      new Date("2026-04-11T11:35:00.000Z"),
+    );
+    expect(spoofTick.triggered).toBe(1);
+    expect(spoofWakeups).toHaveLength(1);
+    expect(spoofWakeups[0]?.payload.timerId).toBe(spoofTimer.timer.id);
+
+    // 4c. Completed (`done`) tasks authorize genuine timer wakes without reviving `cancelled` tasks.
+    const { isAuthorizedIssueTimerWake } = await import("../services/issue-timers.js");
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, fixture.issueId));
+    const timerContext = {
+      source: "issue.timer",
+      issueId: fixture.issueId,
+      taskId: fixture.issueId,
+      wakeReason: "issue_timer_due",
+      taskTimer: { timerId: spoofTimer.timer.id, fireAt: spoofFireAt },
+    };
+    expect(await isAuthorizedIssueTimerWake(db, {
+      companyId: fixture.companyId,
+      issueId: fixture.issueId,
+      agentId: fixture.agentId,
+      reason: "issue_timer_due",
+      contextSnapshot: timerContext,
+    })).toBe(true);
+    await db.update(issues).set({ status: "cancelled" }).where(eq(issues.id, fixture.issueId));
+    expect(await isAuthorizedIssueTimerWake(db, {
+      companyId: fixture.companyId,
+      issueId: fixture.issueId,
+      agentId: fixture.agentId,
+      reason: "issue_timer_due",
+      contextSnapshot: timerContext,
+    })).toBe(false);
+    await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, fixture.issueId));
+
+    // 5. Batch dispatch fires multiple due timers in deterministic deadline order
+    //    with constant O(1) PostgreSQL statements and waits regardless of batch size.
+    const url = external ?? tempDb!.connectionString;
+    const meteredDb = createDb(url);
+    const meter = meterDatabaseStatements(meteredDb, url);
+    const meteredTimersSvc = issueTimerService(meteredDb);
+    try {
+      await meteredDb.execute(sql`select 1`);
+
+      const singleFireAt = "2026-04-11T12:00:00.000Z";
+      const singleScheduled = await timersSvc.schedule(
+        fixture.companyId,
+        fixture.issueId,
+        {
+          fireAt: singleFireAt,
+          label: "Single metered timer",
+          prompt: "Run single metered action.",
+        },
+        { actorType: "agent", actorId: fixture.agentId, agentId: fixture.agentId },
+        baseNow,
+      );
+      const singleWakeups: Array<{ payload: Record<string, unknown> }> = [];
+      const singleBefore = meter.read();
+      const singleTick = await meteredTimersSvc.tickDueTimers(
+        async (_agentId, opts) => {
+          singleWakeups.push(opts);
+          return { id: randomUUID() };
+        },
+        new Date("2026-04-11T12:01:00.000Z"),
+      );
+      const singleAfter = meter.read();
+      expect(singleTick.triggered).toBe(1);
+      expect(singleWakeups.map((w) => w.payload.timerId)).toEqual([singleScheduled.timer.id]);
+
+      const batchFireAtA = "2026-04-11T13:00:00.000Z";
+      const batchFireAtB = "2026-04-11T13:01:00.000Z";
+      const scheduledBatch = [];
+      for (const [fireAt, label] of [
+        [batchFireAtB, "Batch timer 3"],
+        [batchFireAtA, "Batch timer 1"],
+        [batchFireAtB, "Batch timer 4"],
+        [batchFireAtA, "Batch timer 2"],
+      ] as const) {
+        scheduledBatch.push(
+          (
+            await timersSvc.schedule(
+              fixture.companyId,
+              fixture.issueId,
+              {
+                fireAt,
+                label,
+                prompt: `Run ${label}.`,
+              },
+              { actorType: "agent", actorId: fixture.agentId, agentId: fixture.agentId },
+              baseNow,
+            )
+          ).timer,
+        );
+      }
+      const expectedOrderedIds = [...scheduledBatch]
+        .sort(
+          (a, b) =>
+            Date.parse(a.fireAt) - Date.parse(b.fireAt) ||
+            Date.parse(a.createdAt) - Date.parse(b.createdAt) ||
+            a.id.localeCompare(b.id),
+        )
+        .map((t) => t.id);
+
+      const batchWakeups: Array<{ payload: Record<string, unknown> }> = [];
+      const batchBefore = meter.read();
+      const batchTick = await meteredTimersSvc.tickDueTimers(
+        async (_agentId, opts) => {
+          batchWakeups.push(opts);
+          return { id: randomUUID() };
+        },
+        new Date("2026-04-11T13:05:00.000Z"),
+      );
+      const batchAfter = meter.read();
+      expect(batchTick.triggered).toBe(4);
+      expect(batchWakeups.map((w) => w.payload.timerId)).toEqual(expectedOrderedIds);
+      expect({
+        statements: batchAfter.statements - batchBefore.statements,
+        waits: batchAfter.waits - batchBefore.waits,
+      }).toEqual({
+        statements: singleAfter.statements - singleBefore.statements,
+        waits: singleAfter.waits - singleBefore.waits,
+      });
+    } finally {
+      meter.uninstall();
+      await meteredDb.$client.end({ timeout: 1 });
+    }
   });
 });
