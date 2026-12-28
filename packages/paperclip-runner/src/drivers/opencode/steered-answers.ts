@@ -1,12 +1,6 @@
+import { withEarlierAnswers } from "../earlier-answers.js";
+
 interface AnswerPart { messageId: string | null; text: string }
-
-const words = (text: string) => new Set(text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []);
-
-/** Whether `later` already says what `earlier` said. */
-function restates(later: string, earlier: string): boolean {
-  const said = words(later), wanted = [...words(earlier)];
-  return wanted.filter((word) => said.has(word)).length >= wanted.length * 0.8;
-}
 
 /**
  * The answers of one OpenCode turn that took in further messages.
@@ -63,9 +57,7 @@ export class OpenCodeSteeredAnswers {
     if (reported && reported.step < last && !answers.has(reported.step) && report!.text.trim()) {
       answers.set(reported.step, { messageId: report!.messageId!, text: report!.text.trim() });
     }
-    const kept = [...answers].sort(([a], [b]) => a - b).map(([, answer]) => answer.text)
-      .filter((text, index, all) => ![...all.slice(index + 1), finalText].some((later) => restates(later, text)));
-    return kept.length ? [...kept, finalText.trim()].join("\n\n") : finalText;
+    return withEarlierAnswers([...answers].sort(([a], [b]) => a - b).map(([, answer]) => answer.text), finalText);
   }
 
   #stepOf(part: AnswerPart): number {

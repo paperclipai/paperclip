@@ -108,6 +108,7 @@ import {
   type AcpxRecoveryWorkspaceLease,
 } from "./runtime-sandbox.js";
 
+import { EarlierTurnAnswers } from "./earlier-turn-answers.js";
 import { claudeUserInputRead } from "../../governance-events.js";
 import { workspaceRootsFor } from "../../tool-file-changes.js";
 import { AcpxTurnControlLedger, parseAcpxTurnControl, type AcpxTurnControlMode } from "./turn-controls.js";
@@ -825,6 +826,7 @@ class CodexAcpxSession implements HarnessSession {
   #progressItemId: string | null = null;
   #progressSegmentCount = 0;
   #userMessageRead = false;
+  readonly #earlierAnswers = new EarlierTurnAnswers();
   #lastFlushedMessageId: string | null = null;
   /** Tracks Claude compaction notice pairing and unproductive compaction loops. */
   readonly #compactionTracker = createClaudeCompactionTracker();
@@ -971,6 +973,7 @@ class CodexAcpxSession implements HarnessSession {
     this.#progressItemId = null;
     this.#progressSegmentCount = 0;
     this.#userMessageRead = false;
+    this.#earlierAnswers.reset();
     this.#lastFlushedMessageId = null;
     this.#assistantMessageId = null;
     this.#emit("turn.submitted", { text: input.message.text }, { turnId });
@@ -1678,7 +1681,7 @@ class CodexAcpxSession implements HarnessSession {
             : this.#semanticTurnId === turnId
               ? this.#semanticFingerprint
               : null;
-        const finalText = this.#assistantText.trim();
+        const finalText = this.#earlierAnswers.finalText(this.#assistantText.trim());
         if (finalText) {
           this.#emit(
             "item.completed",
@@ -1949,6 +1952,7 @@ class CodexAcpxSession implements HarnessSession {
       if (!isReasoning && !event.piMessageHistory && !event.assistantMessageHistory && (this.#agent !== "copilot" || messageId)) {
         if (output && this.#userMessageRead) {
           this.#userMessageRead = false;
+          this.#earlierAnswers.beforeNextMessage(this.#progressText);
           this.#flushProgress(turnId);
           this.#assistantText = "";
         }
@@ -2007,6 +2011,7 @@ class CodexAcpxSession implements HarnessSession {
       this.#flushProgress(turnId);
     }
     if (event.type === "tool_call") {
+      this.#earlierAnswers.observeTool(event);
       this.#compactionTracker.observeProgress();
     }
     if (event.type === "status" && event.tag === "usage_update") {
