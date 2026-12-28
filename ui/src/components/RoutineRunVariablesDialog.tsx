@@ -252,6 +252,10 @@ export function RoutineRunVariablesDialog({
   const currentAssignee = selection.assigneeAgentId
     ? agents.find((agent) => agent.id === selection.assigneeAgentId) ?? null
     : null;
+  const selectableAgents = useMemo(
+    () => agents.filter((agent) => agent.status !== "terminated" || agent.id === selection.assigneeAgentId),
+    [agents, selection.assigneeAgentId],
+  );
   const [workspaceConfig, setWorkspaceConfig] = useState(() =>
     buildInitialWorkspaceConfig(selectedProject, defaultExecutionWorkspace));
   const [workspaceConfigValid, setWorkspaceConfigValid] = useState(true);
@@ -374,7 +378,7 @@ export function RoutineRunVariablesDialog({
               {companyId ? (
                 <RoutineAgentRunSettingsPicker
                   companyId={companyId}
-                  agents={agents.filter((agent) => agent.status !== "terminated" || agent.id === selection.assigneeAgentId)}
+                  agents={selectableAgents}
                   assigneeAgentId={selection.assigneeAgentId || null}
                   overrides={selection.assigneeAdapterOverrides}
                   unassignedLabel="Select an agent"

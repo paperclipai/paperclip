@@ -64,14 +64,53 @@ function readLookup(id: string | null | undefined, lookup: NameLookup | undefine
   return typeof value === "string" && value.length > 0 ? value : null;
 }
 
+const KNOWN_ADAPTER_CONFIG_OVERRIDE_KEYS = new Set([
+  "model",
+  "modelReasoningEffort",
+  "reasoningEffort",
+  "effort",
+  "thinking",
+  "variant",
+  "fastMode",
+]);
+
+function canonicalizeOverrideValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalizeOverrideValue);
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const entry = (value as Record<string, unknown>)[key];
+      if (entry !== undefined) out[key] = canonicalizeOverrideValue(entry);
+    }
+    return out;
+  }
+  return value;
+}
+
+function areAdapterOverridesEqual(
+  a: IssueAssigneeAdapterOverrides | null | undefined,
+  b: IssueAssigneeAdapterOverrides | null | undefined,
+): boolean {
+  return JSON.stringify(canonicalizeOverrideValue(a ?? null)) === JSON.stringify(canonicalizeOverrideValue(b ?? null));
+}
+
 export function formatAdapterOverridesSummary(overrides: IssueAssigneeAdapterOverrides | null | undefined): string {
-  const cfg = overrides?.adapterConfig;
-  if (!cfg || typeof cfg !== "object") return "Agent default";
+  if (!overrides || typeof overrides !== "object") return "Agent default";
   const parts: string[] = [];
-  if (typeof cfg.model === "string" && cfg.model.trim()) parts.push(cfg.model.trim());
-  const effort = cfg.modelReasoningEffort ?? cfg.reasoningEffort ?? cfg.effort ?? cfg.thinking ?? cfg.variant;
-  if (typeof effort === "string" && effort.trim()) parts.push(`effort: ${effort.trim()}`);
-  if (cfg.fastMode === true) parts.push("fast");
+  const cfg = overrides.adapterConfig;
+  if (cfg && typeof cfg === "object") {
+    if (typeof cfg.model === "string" && cfg.model.trim()) parts.push(cfg.model.trim());
+    const effort = cfg.modelReasoningEffort ?? cfg.reasoningEffort ?? cfg.effort ?? cfg.thinking ?? cfg.variant;
+    if (typeof effort === "string" && effort.trim()) parts.push(`effort: ${effort.trim()}`);
+    if (cfg.fastMode === true) parts.push("fast");
+    const extraKeys = Object.keys(cfg).filter((key) => !KNOWN_ADAPTER_CONFIG_OVERRIDE_KEYS.has(key) && cfg[key] !== undefined);
+    if (extraKeys.length > 0) {
+      parts.push(`+${extraKeys.length} ${extraKeys.length === 1 ? "custom setting" : "custom settings"}`);
+    }
+  }
+  if (typeof overrides.useProjectWorkspace === "boolean") {
+    parts.push(overrides.useProjectWorkspace ? "project workspace" : "no project workspace");
+  }
   return parts.length > 0 ? parts.join(" · ") : "Agent default";
 }
 
@@ -317,15 +356,15 @@ export function computeRoutineFieldChanges(
       after: resolveAgentName(newRoutine.assigneeAgentId, lookups.agents),
     });
   }
-  const oldOverridesSummary = formatAdapterOverridesSummary(oldRoutine.assigneeAdapterOverrides);
-  const newOverridesSummary = formatAdapterOverridesSummary(newRoutine.assigneeAdapterOverrides);
-  if (oldOverridesSummary !== newOverridesSummary) {
+  if (!areAdapterOverridesEqual(oldRoutine.assigneeAdapterOverrides, newRoutine.assigneeAdapterOverrides)) {
+    const oldOverridesSummary = formatAdapterOverridesSummary(oldRoutine.assigneeAdapterOverrides);
+    const newOverridesSummary = formatAdapterOverridesSummary(newRoutine.assigneeAdapterOverrides);
     changes.push({
       key: "assigneeAdapterOverrides",
       label: "Model & effort",
       kind: "assignee",
       before: oldOverridesSummary,
-      after: newOverridesSummary,
+      after: newOverridesSummary === oldOverridesSummary ? `${newOverridesSummary} (updated)` : newOverridesSummary,
     });
   }
   if (oldRoutine.projectId !== newRoutine.projectId) {
@@ -555,11 +594,15 @@ export function computeRoutineHistoryFieldChanges(
     resolveAgentName(oldRoutine.assigneeAgentId, lookups.agents),
     resolveAgentName(newRoutine.assigneeAgentId, lookups.agents),
   );
-  compareScalar(
-    "Model & effort",
-    formatAdapterOverridesSummary(oldRoutine.assigneeAdapterOverrides),
-    formatAdapterOverridesSummary(newRoutine.assigneeAdapterOverrides),
-  );
+  if (!areAdapterOverridesEqual(oldRoutine.assigneeAdapterOverrides, newRoutine.assigneeAdapterOverrides)) {
+    const oldSummary = formatAdapterOverridesSummary(oldRoutine.assigneeAdapterOverrides);
+    const newSummary = formatAdapterOverridesSummary(newRoutine.assigneeAdapterOverrides);
+    changes.push({
+      field: "Model & effort",
+      oldValue: oldSummary,
+      newValue: newSummary === oldSummary ? `${newSummary} (updated)` : newSummary,
+    });
+  }
   compareScalar(
     "Project",
     resolveProjectName(oldRoutine.projectId, lookups.projects),

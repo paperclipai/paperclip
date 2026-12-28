@@ -3819,7 +3819,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     const revisions = await svc.listRevisions(created.id);
     const rev1 = revisions.find((rev) => rev.revisionNumber === 1);
     expect(rev1).toBeTruthy();
-    const restored = await svc.restoreRevision(created.id, rev1!.id, { userId: "board-user" });
+    const restored = await svc.restoreRevision(created.id, rev1!.id, { userId: "board-user", requester: null });
     expect(restored.routine.assigneeAgentId).toBe(agentId);
     expect(restored.routine.assigneeAdapterOverrides).toEqual(initialOverrides);
   });
@@ -3911,7 +3911,7 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     const rev1 = revisions.find((rev) => rev.revisionNumber === 1);
     expect(rev1).toBeTruthy();
     await expect(
-      svc.restoreRevision(boardRoutine.id, rev1!.id, { agentId, userId: null }),
+      svc.restoreRevision(boardRoutine.id, rev1!.id, { agentId, userId: null, requester: null }),
     ).rejects.toMatchObject({ status: 403 });
 
     // Agents can still configure ordinary model and thinking effort overrides.

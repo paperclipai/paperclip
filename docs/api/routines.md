@@ -60,6 +60,7 @@ Fields:
 | `title` | yes | Routine name |
 | `description` | no | Human-readable description of the routine |
 | `assigneeAgentId` | yes | Agent who receives each run |
+| `assigneeAdapterOverrides` | no | Optional saved adapter overrides (such as `adapterConfig.model`, reasoning/thinking effort, `fastMode`, or `useProjectWorkspace`) forwarded to issues created by routine runs. Pass `null` to clear saved overrides. Agent callers cannot set host-executed workspace commands (`adapterConfig.workspaceStrategy.{provisionCommand,runtimeProvisionCommand,teardownCommand}`, `403 Forbidden`). |
 | `projectId` | yes | Project this routine belongs to |
 | `goalId` | no | Goal to link runs to |
 | `parentIssueId` | no | Parent issue for created run issues |
@@ -93,7 +94,7 @@ PATCH /api/routines/{routineId}
 }
 ```
 
-All fields from create are updatable. `baseRevisionId` is optional for backward compatibility; when provided, stale values return `409 Conflict` with the current revision id. **Standard-trust agents can only update routines assigned to themselves (or routines whose responsible person directed the run), cannot configure routine `env` bindings, and cannot reassign a routine to another agent (including when acting for a responsible person if the routine has `env` bindings, `403 Forbidden`).** Agents with `low_trust_review` or `denied` trust resolution cannot borrow a person's authority and cannot update, restore, trigger, or run any routine (`403 Forbidden`).
+All fields from create are updatable. `baseRevisionId` is optional for backward compatibility; when provided, stale values return `409 Conflict` with the current revision id. Changing `assigneeAgentId` without supplying `assigneeAdapterOverrides` clears previously saved overrides so stale model/effort settings from the prior agent are not carried over; passing `assigneeAdapterOverrides: null` also clears them explicitly. **Standard-trust agents can only update routines assigned to themselves (or routines whose responsible person directed the run), cannot configure routine `env` bindings or host-executed workspace commands in `assigneeAdapterOverrides` (including via revision restore), and cannot reassign a routine to another agent (including when acting for a responsible person if the routine has `env` bindings, `403 Forbidden`).** Agents with `low_trust_review` or `denied` trust resolution cannot borrow a person's authority and cannot update, restore, trigger, or run any routine (`403 Forbidden`).
 
 When `env` contains a variable that an active plugin environment sets on its
 own tasks (`protectedEnvironmentKeys`), create and update still save it. The
@@ -223,7 +224,7 @@ POST /api/routines/{routineId}/run
 
 Fires a run immediately, bypassing the schedule. Concurrency policy still applies.
 
-A run an agent starts through this endpoint is always recorded with source `manual`; the server ignores a `source` value an agent sends. Board callers may send `manual` or `api`. Agent callers cannot override `assigneeAgentId` to another agent without assignment authority, and cannot override `assigneeAgentId` to a different agent on routines carrying `env` bindings (`403 Forbidden`).
+A run an agent starts through this endpoint is always recorded with source `manual`; the server ignores a `source` value an agent sends. Board callers may send `manual` or `api`. Pass `assigneeAdapterOverrides` to replace the routine's saved overrides for this single run only (or `null` to run with the agent's default settings without changing the routine); when omitted, the routine's saved `assigneeAdapterOverrides` are forwarded to the created issue. Agent callers cannot override `assigneeAgentId` to another agent without assignment authority, cannot override `assigneeAgentId` to a different agent on routines carrying `env` bindings, and cannot supply host-executed workspace commands in `assigneeAdapterOverrides` or `executionWorkspaceSettings` (`403 Forbidden`).
 
 `triggerId` is optional. When supplied, the server validates the trigger belongs to this routine (`403`) and is enabled (`409`), then records the run against that trigger and updates its `lastFiredAt`. Omit it for a generic manual run with no trigger attribution.
 
