@@ -21,6 +21,7 @@ import { agentInstructionsBundleMode, agentInstructionsService } from "./agent-i
 import { agentService } from "./agents.js";
 import { resolveNewAgentRunnerForCompany } from "./agent-runner-selection.js";
 import { approvalService } from "./approvals.js";
+import { holdAgentCreatedByAgent } from "./budgets.js";
 import {
   readBuiltInAgentMarker,
   withBuiltInAgentMarker,
@@ -1741,6 +1742,7 @@ export function builtInAgentService(db: Db) {
         status: deriveBuiltInAgentStatus(created),
       },
     });
+    if (options.createdByAgentId) await holdAgentCreatedByAgent(db, options.createdByAgentId, created);
 
     await ensureBuiltInAgentDefaultGrants(created, definition);
     const resources = await reconcileBundleResources(created, definition, "reconcile");

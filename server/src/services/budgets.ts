@@ -1096,6 +1096,14 @@ async function filterProjectsClearOfHardStops(
  * stale `budget` hold only when no remaining applicable company, agent, or
  * active team policy is currently hard-stopped.
  */
+export async function holdAgentCreatedByAgent(db: Db, creatorAgentId: string, agent: { id: string; companyId: string; name: string; role: string }) {
+  await logActivity(db, { companyId: agent.companyId, actorType: "agent", actorId: creatorAgentId, agentId: creatorAgentId, action: "agent.created",
+    entityType: "agent", entityId: agent.id, details: { name: agent.name, role: agent.role } });
+  await reconcileAgentsBudgetHolds(db, agent.companyId, [agent.id]).catch((err) => {
+    logger.warn({ err, companyId: agent.companyId, agentId: agent.id }, "Budget hold for a new agent remains pending");
+  });
+}
+
 export async function reconcileAgentsBudgetHolds(
   db: Db,
   companyId: string,
