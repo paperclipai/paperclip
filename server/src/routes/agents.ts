@@ -2488,13 +2488,13 @@ function inlineAgentFileMimeType(filename: string): string | null {
     if (!resolved.agent) {
       throw notFound("Agent not found");
     }
-    const scope =
-      typeof svc.getScopeById === "function"
-        ? await svc.getScopeById(resolved.agent.id)
-        : await svc.getById(resolved.agent.id);
-    if (scope) {
-      resolvedAgentScopeByRequest.set(req, scope);
-    }
+    resolvedAgentScopeByRequest.set(req, {
+      id: resolved.agent.id,
+      companyId: resolved.agent.companyId,
+      visibility: resolved.agent.visibility ?? "open",
+      privacyOwnerUserId: resolved.agent.privacyOwnerUserId ?? null,
+      ownerTeamId: resolved.agent.ownerTeamId ?? null,
+    });
     return resolved.agent.id;
   }
 

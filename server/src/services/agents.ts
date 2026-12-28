@@ -582,6 +582,9 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
             name: agents.name,
             status: agents.status,
             reportsTo: agents.reportsTo,
+            visibility: agents.visibility,
+            privacyOwnerUserId: agents.privacyOwnerUserId,
+            ownerTeamId: agents.ownerTeamId,
           })
           .from(agents)
           .where(and(eq(agents.id, raw), eq(agents.companyId, companyId)))
@@ -609,7 +612,19 @@ export function agentService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
         return { agent: null, ambiguous: false } as const;
       }
 
-      const rows = await listCompanyAgentEligibilityRows(companyId);
+      const rows = await db
+        .select({
+          id: agents.id,
+          companyId: agents.companyId,
+          name: agents.name,
+          status: agents.status,
+          reportsTo: agents.reportsTo,
+          visibility: agents.visibility,
+          privacyOwnerUserId: agents.privacyOwnerUserId,
+          ownerTeamId: agents.ownerTeamId,
+        })
+        .from(agents)
+        .where(eq(agents.companyId, companyId));
       const matches = rows.filter(
         (row) => row.status !== "terminated" && (normalizeAgentUrlKey(row.name) ?? row.id) === urlKey,
       );
