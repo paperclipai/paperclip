@@ -257,7 +257,7 @@ import {
 import { lstat, readFile, readdir, readlink, stat } from "node:fs/promises";
 import { hostname, tmpdir, userInfo } from "node:os";
 import { DatabaseSync } from "node:sqlite";
-import { NATIVE_CHECKPOINT_HEADER_INSPECTION_MAX_BYTES, loadNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader, loadNativeUnclaimedBootstrapCheckpoint, nativeRunnerCheckpointError, nativeRunnerCheckpointPersistence, nativeRunnerCheckpointRemoteBootstrapEvidence, nativeRunnerNeverAuthenticated, nativeRunnerCheckpointRegistration, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
+import { NATIVE_CHECKPOINT_HEADER_INSPECTION_MAX_BYTES, hasNativeRunnerCheckpoint, loadNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader, loadNativeUnclaimedBootstrapCheckpoint, nativeRunnerCheckpointError, nativeRunnerCheckpointPersistence, nativeRunnerCheckpointRemoteBootstrapEvidence, nativeRunnerNeverAuthenticated, nativeRunnerCheckpointRegistration, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
 import { REMOTE_CONTROLLER_LEASE_MS, REMOTE_RUNNER_RECONNECT_GRACE_MS, localRunnerProcessReconnectGraceMs } from "./native-runner-recovery-contract.js";
 import type { NativeTaskSessionPublicationContext } from "./native-task-session-publication.js";
 import { basename, dirname, join, posix, resolve } from "node:path";
@@ -7299,9 +7299,14 @@ function readSettledRunnerdProjection(root: string, identity: Record<string, str
   try {
     if (!isSafeNativeStateDirectory(root)) return refuse("root_unsafe");
     const lifecycle = runnerdAuthorityLifecycle(root, identity as RunnerdDurableIdentity);
+    const pluginRunnerStatePath = resolve(root, "plugin-runner-state.json");
+    const pluginRunnerLifecycle = existsSync(pluginRunnerStatePath)
+      ? pluginRunnerdAuthorityLifecycle(root, identity as RunnerdDurableIdentity)
+      : "absent";
     const verifiedPluginReceipt = options.confirmedGonePluginTask && lifecycle === "suspended"
-      && !existsSync(resolve(root, "runner", "runner-state.json"))
-      && pluginRunnerdAuthorityLifecycle(root, identity as RunnerdDurableIdentity) === "suspended";
+      && (pluginRunnerLifecycle === "absent"
+        ? existsSync(resolve(root, "runner", "runner-state.json"))
+        : pluginRunnerLifecycle === "suspended");
     if (lifecycle !== "absent" && !(options.localRunner && lifecycle === "not_suspended") && !verifiedPluginReceipt) {
       return refuse(`runner_lifecycle_${lifecycle}`);
     }
@@ -8075,27 +8080,97 @@ async function recordPriorOwnerFenceRefusal(input: { db: Db; execution: NativeEx
   }).catch(() => undefined);
 }
 
+function reconcileControlPlaneIdentityLeaseId(
+  root: string,
+  expectedRunId: string,
+  previousLeaseId: unknown,
+  nextLeaseId: string,
+): void {
+  const controlPlanePath = resolve(root, "control-plane", "control-plane-state.json");
+  if (!existsSync(controlPlanePath)) return;
+  try {
+    const parsed = JSON.parse(
+      readBoundedNativeFile(controlPlanePath, NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "runner_durable_identity_too_large").toString("utf8"),
+    ) as Record<string, unknown>;
+    const identity = parsed.identity && typeof parsed.identity === "object" && !Array.isArray(parsed.identity)
+      ? (parsed.identity as Record<string, unknown>)
+      : null;
+    if (!identity || identity.runId !== expectedRunId || identity.environmentLeaseId !== previousLeaseId) return;
+    const updated = {
+      ...parsed,
+      identity: { ...identity, environmentLeaseId: nextLeaseId },
+    };
+    const tempPath = `${controlPlanePath}.tmp-${process.pid}-${randomUUID()}`;
+    writeFileSync(tempPath, JSON.stringify(updated), { mode: 0o600 });
+    renameSync(tempPath, controlPlanePath);
+  } catch {
+    // Best-effort local reconciliation; DurablePrpControlPlane enforces exact match on open.
+  }
+}
+
 async function assertPluginTaskReattachmentBinding(input: {
   db: Db;
   execution: NativeExecutionInput;
   restartRecovery?: NativeRestartRecoveryClaim;
-}, target: Extract<AdapterExecutionTarget, { kind: "remote" }>, identity: Record<string, unknown> | null | undefined) {
+}, target: Extract<AdapterExecutionTarget, { kind: "remote" }>, identity: Record<string, unknown> | null | undefined, root?: string): Promise<{ taskId: string | undefined; environmentLeaseId: string }> {
   const claim = input.restartRecovery;
   const leaseId = target.leaseId;
   if (claim?.kind !== "reattach_remote_runner" || claim.remote.kind !== "plugin_task" ||
       claim.runId !== input.execution.binding.runId || !leaseId || claim.remote.leaseId !== leaseId ||
       !identity || !durableIdentityMatchesExecution(identity, input.execution) ||
+      typeof identity.environmentLeaseId !== "string" || !identity.environmentLeaseId ||
       typeof identity.turnId !== "string" || !identity.turnId || typeof identity.itemId !== "string" || !identity.itemId) {
     throw new Error("native_plugin_recovery_lease_mismatch");
   }
   const taskId = target.transport === "sandbox" ? target.sandboxLeaseAcquisition?.providerLeaseId : undefined;
+  let effectiveEnvironmentLeaseId = identity.environmentLeaseId;
   if (identity.environmentLeaseId !== leaseId) {
     if (!taskId) throw new Error("native_plugin_recovery_lease_mismatch");
+    const [targetLease] = await input.db.select().from(environmentLeases).where(and(
+      eq(environmentLeases.companyId, input.execution.binding.companyId),
+      eq(environmentLeases.id, leaseId),
+    )).limit(1);
+    const meta = record(targetLease?.metadata);
+    const saved = record(meta.runnerTaskIdentity);
+    const isDirectNonPortableActiveOwner = Boolean(
+      targetLease
+      && targetLease.providerLeaseId === taskId
+      && targetLease.heartbeatRunId === claim.runId
+      && targetLease.status === "active"
+      && targetLease.releasedAt === null
+      && (targetLease.provider?.startsWith("plugin:") || meta.driver === "plugin")
+      && meta.runnerTaskLease === true
+      && meta.runnerTaskDispatched === true
+      && meta.runnerTaskExecutionStopped !== true
+      && meta.runnerTaskRetiring !== true
+      && meta.portableTaskSuccessor === undefined
+      && meta.portableTaskPredecessor === undefined
+      && meta.portableTaskPreviousLeaseId === undefined
+      && meta.reusableLeasePredecessor === undefined
+      && meta.runnerTaskReused !== true
+      && meta.runnerTaskPreviousLeaseId === undefined
+      && (meta.runnerTaskResumeFrom === null || meta.runnerTaskResumeFrom === undefined)
+      && saved.runnerId === identity.runnerInstanceId
+      && saved.runId === claim.runId
+      && saved.sessionId === identity.normalizedSessionId
+      && saved.turnId === identity.turnId
+      && saved.itemId === identity.itemId
+      && (saved.leaseId === leaseId || saved.leaseId === identity.environmentLeaseId),
+    );
+    if (isDirectNonPortableActiveOwner) {
+      if (saved.leaseId === leaseId) {
+        effectiveEnvironmentLeaseId = leaseId;
+        if (root) {
+          reconcileControlPlaneIdentityLeaseId(root, claim.runId, identity.environmentLeaseId, leaseId);
+        }
+      }
+      return { taskId, environmentLeaseId: effectiveEnvironmentLeaseId };
+    }
     await assertAttachedPortableTask(input.db, {
       companyId: input.execution.binding.companyId, leaseId, taskId, runId: claim.runId, identity,
     });
   }
-  return taskId;
+  return { taskId, environmentLeaseId: effectiveEnvironmentLeaseId };
 }
 
 type PluginRunnerTask = NonNullable<Extract<AdapterExecutionTarget, { kind: "remote"; transport: "sandbox" }>["runnerTask"]>;
@@ -8265,8 +8340,7 @@ async function migrateRunnerdStateRoot(input: {
     const taskTarget = input.runnerExecutionTarget;
     if (durableIdentityMatchesExecution(identity, input.execution)
       && taskTarget?.kind === "remote" && taskTarget.transport === "sandbox" && taskTarget.runnerTask && taskTarget.leaseId
-      && (input.restartRecovery?.kind === "resume_dead_runner"
-        || (!input.restartRecovery && identity.environmentLeaseId !== taskTarget.leaseId))) {
+      && input.restartRecovery?.kind === "resume_dead_runner") {
       const resumeFrom = taskTarget.sandboxLeaseAcquisition?.outcome === "resumed" ? undefined : await resolvePluginTaskResume(input.db, { companyId: input.execution.binding.companyId,
         leaseId: taskTarget.leaseId, priorIdentity: identity, inspectCheckpoint: true });
       if (resumeFrom !== undefined) await describePluginTaskBeforeRead(input, taskTarget.runnerTask);
@@ -8308,10 +8382,13 @@ async function migrateRunnerdStateRoot(input: {
         if (target?.kind !== "remote" || target.transport !== "sandbox" || !target.runnerTask) {
           throw new Error("native_plugin_recovery_lease_mismatch");
         }
-        const taskId = await assertPluginTaskReattachmentBinding(input, target, identity);
+        const { taskId, environmentLeaseId } = await assertPluginTaskReattachmentBinding(input, target, identity, scoped);
+        const reattachmentIdentity = environmentLeaseId === identity.environmentLeaseId
+          ? identity
+          : { ...identity, environmentLeaseId };
         try {
           await verifyPluginRunnerTaskReattachment(operation => target.runnerTask!(operation,
-            taskId ? { expectedTaskId: taskId } : undefined), identity);
+            taskId ? { expectedTaskId: taskId } : undefined), reattachmentIdentity);
         } catch (error) {
           throw withRemoteRunnerTurnProof(error, scoped);
         }
@@ -8351,17 +8428,35 @@ async function migrateRunnerdStateRoot(input: {
           return;
         }
         const taskLeaseTarget = input.runnerExecutionTarget;
+        let expectedPluginBootstrapLeaseId: string | undefined;
+        let priorAttemptBootstrapLease: typeof environmentLeases.$inferSelect | undefined;
+        if (taskLeaseTarget?.kind === "remote" && taskLeaseTarget.transport === "sandbox" && taskLeaseTarget.runnerTask && taskLeaseTarget.leaseId) {
+          if (identity.environmentLeaseId === taskLeaseTarget.leaseId) {
+            expectedPluginBootstrapLeaseId = taskLeaseTarget.leaseId;
+          } else if (typeof identity.environmentLeaseId === "string" && identity.environmentLeaseId.length > 0) {
+            const [priorLease] = await input.db.select().from(environmentLeases).where(and(
+              eq(environmentLeases.id, identity.environmentLeaseId),
+              eq(environmentLeases.companyId, input.execution.binding.companyId),
+              eq(environmentLeases.heartbeatRunId, input.execution.binding.runId),
+            )).limit(1);
+            const priorMeta = record(priorLease?.metadata);
+            if (priorLease
+              && (priorLease.provider?.startsWith("plugin:") || priorMeta.driver === "plugin")
+              && priorMeta.runnerTaskSessionRetained !== true
+              && priorMeta.portableTaskSuccessor === undefined) {
+              priorAttemptBootstrapLease = priorLease;
+              expectedPluginBootstrapLeaseId = priorLease.id;
+            }
+          }
+          expectedPluginBootstrapLeaseId ??= taskLeaseTarget.leaseId;
+        }
         const preProviderBootstrap = await admitPreProviderRemoteBootstrapRetry({
           db: input.db,
           execution: input.execution,
           leaseOwner: input.bootstrapRetryLeaseOwner,
           preparedExecutionAdmission: input.preparedExecutionAdmission,
           localStateContents,
-          expectedEnvironmentLeaseId: (
-            taskLeaseTarget?.kind === "remote" && taskLeaseTarget.transport === "sandbox" && taskLeaseTarget.runnerTask
-              ? taskLeaseTarget.leaseId
-              : undefined
-          ) ?? input.execution.binding.executionWorkspaceId,
+          expectedEnvironmentLeaseId: expectedPluginBootstrapLeaseId ?? input.execution.binding.executionWorkspaceId,
         });
         if (preProviderBootstrap) {
           const target = input.runnerExecutionTarget;
@@ -8383,12 +8478,72 @@ async function migrateRunnerdStateRoot(input: {
           archiveRunnerdStateKeepingBackup(scoped);
           return;
         }
+        if (taskLeaseTarget?.kind === "remote" && taskLeaseTarget.transport === "sandbox" && taskLeaseTarget.runnerTask && taskLeaseTarget.leaseId) {
+          let parsedLocalState: Record<string, unknown> = {};
+          try {
+            parsedLocalState = record(JSON.parse(localStateContents));
+          } catch {
+            parsedLocalState = {};
+          }
+          const noTicketsIssued = Object.keys(record(parsedLocalState.tickets)).length === 0;
+          const priorMeta = record(priorAttemptBootstrapLease?.metadata);
+          const preLaunchLeaseEligible = identity.environmentLeaseId === taskLeaseTarget.leaseId
+            || (priorAttemptBootstrapLease !== undefined
+              && priorMeta.runnerTaskDispatched !== true
+              && !priorMeta.runnerTaskIdentity
+              && priorMeta.runnerTaskSessionRetained !== true);
+          const preLaunchIdentity: DurableRecoveryIdentity | null =
+            typeof identity.runnerInstanceId === "string"
+            && identity.runnerInstanceId.length > 0
+            && typeof identity.environmentLeaseId === "string"
+            && identity.environmentLeaseId.length > 0
+              ? {
+                  runnerInstanceId: identity.runnerInstanceId,
+                  environmentLeaseId: identity.environmentLeaseId,
+                  runId: input.execution.binding.runId,
+                  normalizedSessionId: nativeSessionKey(input.execution),
+                  turnId: `turn-${input.execution.binding.runId}`,
+                  itemId: `item-${input.execution.binding.runId}`,
+                }
+              : null;
+          if (noTicketsIssued
+            && preLaunchLeaseEligible
+            && preLaunchIdentity !== null
+            && runnerdStateIsUnconnectedAuthority(parsedLocalState, preLaunchIdentity)
+            && !(await hasNativeRunnerCheckpoint(input.db, input.execution.binding))
+            && await hasScheduledRemoteBootstrapRetryProofInDb({
+              db: input.db,
+              execution: input.execution,
+              leaseOwner: input.bootstrapRetryLeaseOwner,
+              preparedExecutionAdmission: input.preparedExecutionAdmission,
+            })) {
+            const [providerOrProcessEvent] = await input.db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+              eq(heartbeatRunEvents.companyId, input.execution.binding.companyId),
+              eq(heartbeatRunEvents.runId, input.execution.binding.runId),
+              or(
+                isNotNull(heartbeatRunEvents.sourceEventId),
+                inArray(heartbeatRunEvents.eventType, ["adapter.invoke", PROCESS_IDENTITY_RECORDED, "tool.execution.started"]),
+              ),
+            )).limit(1);
+            if (!providerOrProcessEvent) {
+              scrubRunnerdQuarantineLaunchState(scoped);
+              archiveRunnerdStateKeepingBackup(scoped);
+              return;
+            }
+          }
+        }
       }
       if (!input.restartRecovery
         && taskTarget?.kind === "remote" && taskTarget.transport === "sandbox" && taskTarget.runnerTask && taskTarget.leaseId
-        && identity.environmentLeaseId === taskTarget.leaseId
         && runnerdAuthorityLifecycle(scoped, identity) === "absent") {
-        await readAndSavePluginRunnerCheckpoint(scoped, taskTarget.runnerTask, identity);
+        if (identity.environmentLeaseId !== taskTarget.leaseId) {
+          const resumeFrom = taskTarget.sandboxLeaseAcquisition?.outcome === "resumed" ? undefined : await resolvePluginTaskResume(input.db, { companyId: input.execution.binding.companyId,
+            leaseId: taskTarget.leaseId, priorIdentity: identity, inspectCheckpoint: true });
+          if (resumeFrom !== undefined) await describePluginTaskBeforeRead(input, taskTarget.runnerTask);
+          await readAndSavePluginRunnerCheckpoint(scoped, taskTarget.runnerTask, identity, resumeFrom);
+        } else {
+          await readAndSavePluginRunnerCheckpoint(scoped, taskTarget.runnerTask, identity);
+        }
       }
       if (
         runnerdAuthorityLifecycleWithVerifiedBackup({
@@ -16846,6 +17001,7 @@ async function executePaperclipNativeSessionAttempt(
         if (relaunchReleased && !relaunchReleased.owner) relaunchReleased.owner = owner;
         else if (remoteWarmRecovery?.releasedSource && !releasedRecoveryOwner) releasedRecoveryOwner = owner;
       },
+      onPriorOwnerRetired: () => { priorOwnerRetired = true; },
       beginRetainedRunAttachment: existingWarmSession && reusingReleasedRunner ? beginRetainedRunAttachment(existingWarmSession) : undefined,
       durableEnvironmentLeaseId: durableRunnerBinding?.environmentLeaseId,
       remoteWarmRecovery: remoteWarmRecovery ? (recovery => ({
@@ -22081,6 +22237,7 @@ export async function createRunnerdBackend(input: {
   retainedPluginTaskOwner?: ReturnType<typeof createPluginRunnerTaskOwner>;
   relaunchReleased?: { source: DurableRecoveryIdentity; runner: { version: string; digest: string } };
   onPluginTaskOwner?: (owner: ReturnType<typeof createPluginRunnerTaskOwner>) => void;
+  onPriorOwnerRetired?: () => void;
   beginRetainedRunAttachment?: () => void;
   pluginTaskDescription?: PluginTaskDescription;
   settledWarmPluginTaskResumeFrom?: string;
@@ -22995,11 +23152,13 @@ async function createRunnerdBackendWithinSessionClaim(
     if (!pluginTask || remoteTarget?.transport !== "sandbox" || input.execution.schema === "paperclip.native-execution-input.v6" || input.execution.schema === "paperclip.native-execution-input.v8") {
       throw new Error("Plugin Runner tasks require a workspace session");
     }
-    const { root, durableIdentity, durableBinding } = durableState ??= readDurableState();
+    let { root, durableIdentity, durableBinding } = durableState ??= readDurableState();
     const provider = input.execution.provider;
     if (provider.kind !== "codex" && provider.kind !== "opencode" && provider.kind !== "acpx") throw new Error("Plugin Runner tasks require a workspace harness");
+    let reattachedEnvironmentLeaseId: string | undefined;
     if (input.restartRecovery?.kind === "reattach_remote_runner") {
-      await assertPluginTaskReattachmentBinding(input, remoteTarget, durableBinding ? durableIdentity : null);
+      const reattached = await assertPluginTaskReattachmentBinding(input, remoteTarget, durableBinding ? durableIdentity : null, root);
+      reattachedEnvironmentLeaseId = reattached.environmentLeaseId;
     }
     let priorDescription = !prefetched?.afterRejectedBootstrap &&
       (input.settledWarmPluginTaskRelaunched || input.settledWarmPluginTaskResumeFrom || input.pluginTaskDescription?.taskId === remoteTarget.sandboxLeaseAcquisition?.providerLeaseId)
@@ -23036,8 +23195,9 @@ async function createRunnerdBackendWithinSessionClaim(
               environmentTaskResultSchema.parse(await pluginTask({ kind: "describe" }))));
     if (description.kind !== "description" || description.launchPreparationVersion !== 1 || description.projectAuthCheckVersion !== 1) throw new Error("Plugin Runner launch preparation v1 unavailable");
     const saved = durableBinding ? durableIdentity as RunnerdDurableIdentity : undefined;
-    const prior = saved ? {
-      runnerInstanceId: saved.runnerInstanceId, environmentLeaseId: saved.environmentLeaseId,
+    let prior = saved ? {
+      runnerInstanceId: saved.runnerInstanceId,
+      environmentLeaseId: reattachedEnvironmentLeaseId ?? saved.environmentLeaseId,
       runId: saved.runId, normalizedSessionId: saved.normalizedSessionId,
       turnId: typeof saved.turnId === "string" ? saved.turnId : "",
       itemId: typeof saved.itemId === "string" ? saved.itemId : "",
@@ -23065,13 +23225,45 @@ async function createRunnerdBackendWithinSessionClaim(
       prefetched.resumeFrom.allowSameProviderTask === allowSameAtPrepare
       ? await prefetched.resumeFrom.promise
       : undefined;
-    const resolvedResumeFrom = needsPluginTaskResume
-      ? (settledResumeFrom
-        ? (settledResumeFrom.status === "fulfilled"
-          ? settledResumeFrom.value
-          : (() => { throw settledResumeFrom.reason; })())
-        : await timeController("plugin_task_resume_lookup", () => lookupPluginTaskTransition(prior!, allowSameAtPrepare)))
-      : undefined;
+    let resolvedResumeFrom: string | undefined;
+    if (needsPluginTaskResume) {
+      try {
+        resolvedResumeFrom = settledResumeFrom
+          ? (settledResumeFrom.status === "fulfilled"
+            ? settledResumeFrom.value
+            : (() => { throw settledResumeFrom.reason; })())
+          : await timeController("plugin_task_resume_lookup", () => lookupPluginTaskTransition(prior!, allowSameAtPrepare));
+      } catch (error) {
+        if (
+          prior &&
+          prior.runId !== input.execution.binding.runId &&
+          durableBinding &&
+          durableIdentityMatchesSession(durableIdentity, input.execution) &&
+          error instanceof Error &&
+          error.message.includes("predecessor_candidate_missing_session_not_retained")
+        ) {
+          const retirement = await retireFinishedPerTurnRunnerdOwner({
+            db: input.db,
+            root,
+            identity: durableIdentity,
+            execution: input.execution,
+            runnerExecutionTarget: remoteTarget,
+            pluginCheckpointUnavailableConfirmed: true,
+            onLog: input.onLog,
+          });
+          if (retirement.retired) {
+            input.onPriorOwnerRetired?.();
+            prior = undefined;
+            durableState = { root, durableIdentity: null, durableBinding: null };
+            resolvedResumeFrom = undefined;
+          } else {
+            throw error;
+          }
+        } else {
+          throw error;
+        }
+      }
+    }
     const resumeFrom = resolvedResumeFrom || (
       prior &&
       prior.environmentLeaseId === remoteTarget.leaseId &&
@@ -23300,7 +23492,7 @@ async function createRunnerdBackendWithinSessionClaim(
       );
     };
     const buildBackend = () => {
-      const { provider, description, prior, adoptionIdentity, adopting, owner } = pluginTaskState;
+      const { provider, description, prior, adoptionIdentity, adopting, owner, ownerInput } = pluginTaskState;
       return createNativeSessionBackend(input.execution, {
         retainedSystemInstructions,
         // The plugin resolves the VM directory while preparing the launch. Core keeps
@@ -23379,7 +23571,9 @@ async function createRunnerdBackendWithinSessionClaim(
             criterionIds: input.execution.completionContract.contract.criteria.map(criterion => criterion.id) },
           resumeActiveTurnId: recovery?.persistedSession?.activeTurnId ?? null, resumeProviderSession: recovery?.persistedSession,
           prpIdentity: adoptionIdentity ?? { runnerInstanceId: prior?.runnerInstanceId ?? effectiveRunnerInstanceId,
-            environmentLeaseId: prior?.environmentLeaseId ?? effectiveEnvironmentLeaseId,
+            environmentLeaseId: adopting || ownerInput.resumeFrom || input.relaunchReleased
+              ? (prior?.environmentLeaseId ?? effectiveEnvironmentLeaseId)
+              : effectiveEnvironmentLeaseId,
             runId: input.execution.binding.runId, normalizedSessionId: nativeSessionKey(input.execution),
             turnId: adopting ? prior!.turnId : `turn-${input.execution.binding.runId}`,
             itemId: adopting ? prior!.itemId : `item-${input.execution.binding.runId}` },
