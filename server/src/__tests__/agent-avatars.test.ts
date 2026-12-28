@@ -25,7 +25,7 @@ import { createHttpLogger } from "../middleware/logger.js";
 import { privateHostnameGuard } from "../middleware/private-hostname-guard.js";
 import { apiServerTiming } from "../middleware/api-server-timing.js";
 import { authorizationReadScope } from "../services/authorization-read-scope.js";
-import { postHogRequestContextMiddleware } from "../services/posthog-direct/request-context.js";
+import { telemetryRequestContextMiddleware } from "../telemetry-request-context.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createAgentAvatarService, avatarCacheKey, type AgentAvatarRequest } from "../services/agent-avatars.js";
 import {
@@ -319,7 +319,7 @@ describe("on-demand agent avatars", () => {
     const app = express();
     app.use(idleAdmissionMiddleware);
     app.use(createHttpLogger(pino({ level: "silent" })));
-    app.use(postHogRequestContextMiddleware());
+    app.use(telemetryRequestContextMiddleware());
     app.use(authorizationReadScope);
     app.use("/api", agentAvatarRoutes(service).router);
     const server = await new Promise<Server>(resolve => { const running = app.listen(0, "127.0.0.1", () => resolve(running)); });

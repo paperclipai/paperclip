@@ -19,7 +19,7 @@ const registryWrite = /docker\/login-action|skopeo|imagetools create|actions\/at
 
 function expectPinnedAndExpressionFree(text: string) {
   const uses = [...text.matchAll(/^\s*(?:- )?uses: (\S+)/gm)].map((match) => match[1]);
-  expect(uses.length).toBeGreaterThanOrEqual(4);
+  expect(uses.length).toBeGreaterThanOrEqual(3);
   for (const action of uses) expect(action).toMatch(/^[\w.-]+\/[\w./-]+@[0-9a-f]{40}$/);
   const shell = scripts(text);
   expect(shell.length).toBeGreaterThanOrEqual(2);
@@ -124,7 +124,12 @@ describe("the Runner image an application image build copies in docker.yml", () 
     expect(/^ {4}needs: \[(.+)\]$/m.exec(legs)![1].split(", ")).toContain("runner_image");
     const reads = [...legs.matchAll(/needs\.runner_image\.[a-z_.]+/g)].map((match) => match[0]);
     expect(new Set(reads)).toEqual(new Set(["mode", "inputs_digest", "build_args", "build_contexts", "labels"].map((name) => `needs.runner_image.outputs.${name}`)));
-    for (const line of legs.split("\n").filter((entry) => entry.includes("needs.runner_image"))) expect(line).not.toContain("matrix.");
+    for (const line of legs.split("\n").filter((entry) => entry.includes("needs.runner_image") && !entry.trimStart().startsWith("key: cross-linux-ssh-v1-"))) {
+      expect(line).not.toContain("matrix.");
+    }
+    expect(named(legs, "Cache the cross-arch Linux SSH runtime")).toContain(
+      "key: cross-linux-ssh-v1-${{ matrix.arch }}-${{ needs.runner_image.outputs.inputs_digest }}-${{ needs.macos_runner_runtime.outputs.inputs_digest }}",
+    );
     expect(buildInputs(published)).toEqual({
       buildArgs: [...inlineBuild.buildArgs, BUILD_ARGS],
       buildContexts: [`runner-artifacts=docker-image://${IMAGE}`],
@@ -203,9 +208,10 @@ describe("the Runner image an application image build copies in docker.yml", () 
       "Find the published Runner image of these inputs",
       "Verify the attestation of the Runner image",
     ]);
-    const building = steps(resolver).filter((step) => /runner-image-resolve\.mjs inputs|docker buildx|setup-buildx/.test(step));
-    expect(building).toHaveLength(2);
+    const building = steps(resolver).filter((step) => /runner-image-resolve\.mjs inputs/.test(step));
+    expect(building).toHaveLength(1);
     for (const step of building) expect(step).not.toMatch(/\n {8}env:\n/);
+    expect(resolver).not.toMatch(/docker buildx|setup-buildx/);
     expect(resolver).not.toMatch(/github\.actor|REGISTRY_USERNAME|REGISTRY_PASSWORD/);
     expect(resolver).not.toMatch(registryWrite);
     expect(resolver).toContain("persist-credentials: false");
@@ -259,6 +265,7 @@ describe("the merge-queue build's Runner image in docker-merge-group.yml", () =>
     expect(permissions(resolver)).toEqual(["contents: read", "actions: read", "attestations: read"]);
     expect(resolver).toContain("\n    continue-on-error: true\n");
     expect(resolver).toContain("persist-credentials: false");
+    expect(resolver).not.toMatch(/docker buildx|setup-buildx/);
     expect(resolver).not.toMatch(registryWrite);
     expectPinnedAndExpressionFree(resolver);
     // Non-blocking lookup in the merge queue: never passes --wait.

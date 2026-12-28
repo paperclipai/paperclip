@@ -81,11 +81,30 @@ export function ExecutionBlockerNotice({ presentation, canRetry, onRetry, optimi
   projectName?: string;
 }) {
   useSecondTick(presentation?.state === "retry_scheduled");
-  if (presentation?.projectAccess && !optimistic && !takingLonger) return <TaskProjectAccessNotice
-    access={presentation.projectAccess} issueId={issueId} agentName={agentName} projectName={projectName}
-    canRetry={canRetry && presentation.canRetry} onRetry={onRetry} error={error} className={className} />;
-  if (error && !optimistic && !takingLonger) return <div role="alert" className={cn("flex items-center justify-between gap-2 text-sm text-destructive", className)}><span>{describeError(error).body}</span>{canRetry && <Button variant="outline" size="sm" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}</div>;
-  if (takingLonger) return <div role="status" className={cn("flex items-center justify-between gap-2 text-sm text-muted-foreground", className)}><span>Taking longer than usual…</span>{canRetry && <Button variant="outline" size="sm" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}</div>;
+  if (presentation?.projectAccess && !optimistic && !takingLonger) return (
+    <div className={cn("pt-4", className)}>
+      <TaskProjectAccessNotice
+        access={presentation.projectAccess} issueId={issueId} agentName={agentName} projectName={projectName}
+        canRetry={canRetry && presentation.canRetry} onRetry={onRetry} error={error} />
+    </div>
+  );
+  if (error && !optimistic && !takingLonger) return (
+    <div className={cn("pt-4", className)}>
+      <div role="alert" className="flex items-center justify-between gap-3 rounded-lg border border-destructive/25 bg-destructive/10 p-4 text-sm text-foreground">
+        <AlertCircle className="size-5 shrink-0 text-destructive" aria-hidden="true" />
+        <span className="min-w-0 flex-1">{describeError(error).body}</span>
+        {canRetry && <Button variant="outline" size="sm" className="shrink-0" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
+      </div>
+    </div>
+  );
+  if (takingLonger) return (
+    <div className={cn("pt-4", className)}>
+      <div role="status" className="flex items-center justify-between gap-3 rounded-lg border border-border bg-muted/50 px-4 py-3 text-sm text-muted-foreground">
+        <span className="min-w-0 flex-1">Taking longer than usual…</span>
+        {canRetry && <Button variant="outline" size="sm" className="shrink-0" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
+      </div>
+    </div>
+  );
   const step = !optimistic && presentation?.responsibility === "system" && presentation.recoveryStep
     && ["working", "retry_scheduled"].includes(presentation.state) ? recoveryStepText[presentation.recoveryStep] : null;
   const seconds = Math.max(0, Math.ceil((Date.parse(presentation?.nextRetryAt ?? "") - Date.now()) / 1000));
@@ -124,18 +143,22 @@ export function ExecutionBlockerNotice({ presentation, canRetry, onRetry, optimi
       !isBudgetWait(presentation);
     // Saved-work recovery is what the task waits for, so name it over the
     // generic automatic-retry line while keeping the provider explanation.
-    return <ProviderFailureNotice failure={presentation.providerFailure} tone={retryingAutomatically ? "info" : "danger"}
-      retryingAutomatically={retryingAutomatically} className={className}
-      actions={<>
-        {needsSignIn && <SignInActionButton preconfiguredHome={preconfiguredHome} agentConfigHref={agentConfigHref} />}
-        {presentation.userAction === "provider_billing" && <Button variant="outline" size="sm" asChild><Link to="/apps">Review AI account</Link></Button>}
-        {canRetry && presentation.canRetry && <Button variant="outline" size="sm" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
-      </>}>
-      {presentation.state === "retry_scheduled" && !needsSignIn && <p>{step ? `${step}. ${retryIn}` : `Paperclip will retry automatically. ${retryIn}`}</p>}
-      {needsSignIn && <p>{signInGuidanceText(preconfiguredHome, presentation.canRetry)}</p>}
-      {presentation.userAction === "provider_billing" && <p>Check your provider account’s billing and usage allowance, then retry.</p>}
-      {isBudgetWait(presentation) && <p data-testid="task-execution-waiting">It is waiting for the budget to allow new work. Raise the budget in Costs.</p>}
-    </ProviderFailureNotice>;
+    return (
+      <div className={cn(!retryingAutomatically && "pt-4", className)}>
+        <ProviderFailureNotice failure={presentation.providerFailure} tone={retryingAutomatically ? "info" : "danger"}
+          retryingAutomatically={retryingAutomatically}
+          actions={<>
+            {needsSignIn && <SignInActionButton preconfiguredHome={preconfiguredHome} agentConfigHref={agentConfigHref} />}
+            {presentation.userAction === "provider_billing" && <Button variant="outline" size="sm" asChild><Link to="/apps">Review AI account</Link></Button>}
+            {canRetry && presentation.canRetry && <Button variant="outline" size="sm" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
+          </>}>
+          {presentation.state === "retry_scheduled" && !needsSignIn && <p>{step ? `${step}. ${retryIn}` : `Paperclip will retry automatically. ${retryIn}`}</p>}
+          {needsSignIn && <p>{signInGuidanceText(preconfiguredHome, presentation.canRetry)}</p>}
+          {presentation.userAction === "provider_billing" && <p>Check your provider account’s billing and usage allowance, then retry.</p>}
+          {isBudgetWait(presentation) && <p data-testid="task-execution-waiting">It is waiting for the budget to allow new work. Raise the budget in Costs.</p>}
+        </ProviderFailureNotice>
+      </div>
+    );
   }
   if (step && presentation?.state === "working") return <div role="status" aria-label="Task status"
     className={cn("text-sm text-muted-foreground", className)}>{`${step}…`}</div>;
@@ -178,13 +201,15 @@ export function ExecutionBlockerNotice({ presentation, canRetry, onRetry, optimi
   // project access, ...). A budget hold has none, so name it here and keep the
   // failure visible. The saved attempt starts by itself once the budget allows.
   if (!optimistic && presentation?.state === "waiting_for_user" && needsSignIn && presentation.canRetry) return (
-    <InlineBanner tone="danger" title="Sign-in required" className={className}
-      actions={<>
-        <SignInActionButton preconfiguredHome={preconfiguredHome} agentConfigHref={agentConfigHref} />
-        {canRetry && <Button variant="outline" size="sm" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
-      </>}>
-      <p>{signInGuidanceText(preconfiguredHome, true)}</p>
-    </InlineBanner>
+    <div className={cn("pt-4", className)}>
+      <InlineBanner tone="danger" title="Sign-in required"
+        actions={<>
+          <SignInActionButton preconfiguredHome={preconfiguredHome} agentConfigHref={agentConfigHref} />
+          {canRetry && <Button variant="outline" size="sm" onClick={onRetry} data-testid="task-execution-retry">Retry</Button>}
+        </>}>
+        <p>{signInGuidanceText(preconfiguredHome, true)}</p>
+      </InlineBanner>
+    </div>
   );
   if (!optimistic && presentation && isBudgetWait(presentation)) return (
     <div className={cn("pt-4", className)}>

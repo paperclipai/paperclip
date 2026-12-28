@@ -43,6 +43,7 @@ type Run = typeof heartbeatRuns.$inferSelect;
 
 const native = vi.hoisted(() => ({
   closeIdle: vi.fn(async () => ({ closed: 0, failed: 0 })),
+  parkIdle: vi.fn(async () => ({ closed: 0, failed: 0 })),
   detach: vi.fn(async () => 0),
   finalizations: vi.fn(async (_db: Db, _ids?: string[], _options?: unknown) => undefined),
   cleanups: vi.fn<() => Promise<void>>(async () => undefined),
@@ -61,6 +62,7 @@ vi.mock("../hot-restart.js", async (importOriginal) => ({
 vi.mock("../native-runtime/index.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("../native-runtime/index.js")>(),
   closeIdleWarmNativeSessionsForRestart: native.closeIdle,
+  parkIdleWarmNativeSessionsForShutdown: native.parkIdle,
   detachNativeSessionsForRestart: native.detach,
   reconcileNativeFinalizations: native.finalizations,
   claimNativeRestartRecoveries: native.claims,
@@ -573,12 +575,14 @@ describePostgres("heartbeat recovery module ownership", () => {
   // reference is saved and its own sandbox lease is still active.
   type InheritedCase = "staging" | "own_turn" | "own_launch" | "own_checkpoint" | "no_predecessor"
     | "pending_side_effect" | "legacy_detail"
-    | "launch_never_authenticated" | "launch_authenticated" | "launch_identity_recorded";
+    | "launch_never_authenticated" | "launch_rotated_attach_unauthenticated" | "launch_rotated_empty_unauthenticated"
+    | "launch_authenticated" | "launch_identity_recorded";
 
   // The controller checkpoint of a runner this run asked for: run.prepare and
-  // session.open queued and a bootstrap ticket issued, all still unsent. An
-  // authenticated runner would have opened a connection.
-  async function saveLaunchedRunnerCheckpoint(runId: string, authenticated: boolean) {
+  // session.open (or a rotated continuation run.attach / empty overlap) queued
+  // and a bootstrap ticket issued, all still unsent. An authenticated runner
+  // would have opened a connection.
+  async function saveLaunchedRunnerCheckpoint(runId: string, condition: InheritedCase) {
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "c".repeat(64));
     const runnerInstanceId = randomUUID();
     const [run] = await db.update(heartbeatRuns).set({ runnerInstanceId }).where(eq(heartbeatRuns.id, runId)).returning();
@@ -590,14 +594,22 @@ describePostgres("heartbeat recovery module ownership", () => {
     core.setCheckpointPersistence(async value => { checkpoint = value; });
     try {
       const template = { provider: { provider: "opencode", command: "fixture" }, authorizedTools: {} };
-      core.persistRunAttachTemplate(template);
-      core.queueCommand("run.prepare", template);
-      core.queueCommand("session.open", { reuse: "same_session" });
-      core.issueBootstrapTicket(60_000);
+      if (condition === "launch_rotated_attach_unauthenticated") {
+        core.persistRunAttachTemplate(template);
+        core.queueCommand("run.attach", template);
+        core.issueBootstrapTicket(60_000);
+      } else if (condition === "launch_rotated_empty_unauthenticated") {
+        core.issueBootstrapTicket(60_000);
+      } else {
+        core.persistRunAttachTemplate(template);
+        core.queueCommand("run.prepare", template);
+        core.queueCommand("session.open", { reuse: "same_session" });
+        core.issueBootstrapTicket(60_000);
+      }
       await core.flushCheckpoint();
     } finally { await core.stop(); rmSync(root, { recursive: true, force: true }); }
     const records = new Map(checkpoint.records);
-    if (authenticated) {
+    if (condition === "launch_authenticated") {
       const header = JSON.parse(records.get("header")!);
       header.state.connectionCount = 1;
       records.set("header", JSON.stringify(header));
@@ -635,7 +647,7 @@ describePostgres("heartbeat recovery module ownership", () => {
     if (condition === "own_launch" || condition.startsWith("launch_")) await appendHeartbeatRunEvent(db, {
       companyId: f.run.companyId, runId: f.run.id, agentId: f.run.agentId, eventType: PROCESS_START_REQUESTED,
       stream: "system", level: "info" });
-    if (condition.startsWith("launch_")) await saveLaunchedRunnerCheckpoint(f.run.id, condition === "launch_authenticated");
+    if (condition.startsWith("launch_")) await saveLaunchedRunnerCheckpoint(f.run.id, condition);
     if (condition === "launch_identity_recorded") await appendHeartbeatRunEvent(db, { companyId: f.run.companyId,
       runId: f.run.id, agentId: f.run.agentId, eventType: PROCESS_IDENTITY_RECORDED, stream: "system", level: "info" });
     return { ...f, predecessorId, async cleanupAll() {
@@ -650,7 +662,12 @@ describePostgres("heartbeat recovery module ownership", () => {
   // launch_never_authenticated is the staging shape where the runner was
   // requested on a replacement sandbox, but staging it failed and no runner
   // process ever connected; reattaching found no runner state.
-  it.each(["staging", "launch_never_authenticated"] as const)(
+  it.each([
+    "staging",
+    "launch_never_authenticated",
+    "launch_rotated_attach_unauthenticated",
+    "launch_rotated_empty_unauthenticated",
+  ] as const)(
     "resumes a continuation that never ran its own runner in its retained sandbox, without reattaching: %s", async condition => {
     const child = await ownedProcess();
     const f = await inheritedRunnerRetry(child.pid, condition);
@@ -1739,6 +1756,34 @@ describePostgres("heartbeat recovery module ownership", () => {
     }
   });
 
+  it.each(["drains", "skips the drain"])("parks idle runners at once at a shutdown that %s, and waits for them", async mode => {
+    const run = await seedOwnedNativeRun(), recovery = createHeartbeatRecovery(db, callbacks(db));
+    const drains = mode === "drains";
+    if (!drains) hotRestart.read.mockResolvedValue({ version: 1, requestedAt: new Date().toISOString(), previousServerPid: process.pid,
+      previousServerVersion: null, drainRequired: false, requestedByRunId: null, preflightActiveRunIds: [] });
+    let finishDetach!: () => void, finishPark!: () => void;
+    if (drains) native.detach.mockImplementationOnce(() => new Promise<number>(resolve => { finishDetach = () => resolve(0); }));
+    native.parkIdle.mockClear().mockImplementationOnce(() => new Promise(resolve => { finishPark = () => resolve({ closed: 1, failed: 0 }); }));
+    try {
+      let handedOff = false;
+      const early = recovery.handOffNativeRunsForShutdown("SIGTERM").finally(() => { handedOff = true; });
+      expect(native.parkIdle).toHaveBeenCalledTimes(1);
+      if (drains) {
+        await vi.waitFor(() => expect(native.detach).toHaveBeenCalledTimes(1));
+        finishDetach();
+      }
+      await drainHasStarted();
+      expect(handedOff).toBe(false);
+      finishPark();
+      expect(await early).toEqual(drains ? [run.id] : []);
+      expect(native.detach).toHaveBeenCalledTimes(drains ? 1 : 0);
+    } finally {
+      finishDetach?.();
+      finishPark?.();
+      await removeNativeRun(run.id);
+    }
+  });
+
   it("hands off a run at the shutdown drain when its pending early hand-off fails", async () => {
     const run = await seedOwnedNativeRun(), recovery = createHeartbeatRecovery(db, callbacks(db));
     let failDetach!: (error: Error) => void;
@@ -1898,6 +1943,29 @@ describePostgres("heartbeat recovery module ownership", () => {
     const result = await createHeartbeatRecovery(db, deps).recoverNativeRunsAfterRestart();
     expect(result.scheduledRetryRunIds).toEqual([run.id]);
     expect(deps.scheduleNativeSessionResumeDispatch).toHaveBeenCalledWith(run.id, nextAttemptAt);
+    expect(deps.executeRun).not.toHaveBeenCalled();
+    await Promise.all([...deps.activeRunExecutionPromises]);
+    await db.delete(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id));
+    await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+  });
+
+  it("rearms interrupted bootstrap retries with the restart dispatch mode", async () => {
+    const run = await seedRun();
+    const nextAttemptAt = new Date(Date.now() + 60_000);
+    await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: run.issueId, status: "failed" }).where(eq(heartbeatRuns.id, run.id));
+    await db.insert(nativeRunFinalizations).values({
+      runId: run.id,
+      companyId: run.companyId,
+      issueId: run.issueId!,
+      phase: "retryable_failure",
+      recoveryState: "bootstrap_incomplete",
+      failureCode: "agent_directory_busy",
+      nextAttemptAt,
+    });
+    const deps = callbacks(db);
+    const result = await createHeartbeatRecovery(db, deps).recoverNativeRunsAfterRestart();
+    expect(result.scheduledRetryRunIds).toEqual([run.id]);
+    expect(deps.scheduleNativeSessionResumeDispatch).toHaveBeenCalledWith(run.id, nextAttemptAt, "restart");
     expect(deps.executeRun).not.toHaveBeenCalled();
     await Promise.all([...deps.activeRunExecutionPromises]);
     await db.delete(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id));

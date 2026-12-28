@@ -61,11 +61,12 @@ const CREATES_A_CREDENTIAL: Record<string, Record<string, number>> = {
   "insert(mcpOauthGrants)": { "services/public-mcp/oauth.ts": 2 },
   "insert(toolMcpGatewayTokens)": { "services/tool-gateway.ts": 1 },
   "insert(chatIdentityLinks)": {
-    "services/chat-channels/identity-links.ts": 1, "services/chat-channels/slack/commands.ts": 1, "services/chat-channels/slack/setup-services.ts": 1,
+    "services/chat-channels/identity-links.ts": 1, "services/chat-channels/microsoft-teams/commands.ts": 1,
+    "services/chat-channels/slack/commands.ts": 1, "services/chat-channels/slack/setup-services.ts": 1,
     "services/chat-channels/telegram/commands.ts": 1, "services/chat-github-management.ts": 1,
   },
   "update(chatIdentityLinks)": { "services/chat-channels/identity-links.ts": 2 },
-  // The chat side starts the links in the two `commands.ts` files: the person asks from their own account.
+  // The chat side starts the links in the three `commands.ts` files: the person asks from their own account.
   // Every other link writer takes who asked and refuses support sessions itself.
   "createLinkIntent(": { "routes/chat-channels.ts": 1, "services/chat-channels/identity-links.ts": 1, "services/connectors/slack/test-message.ts": 1 },
   "confirmIdentityLink(": { "routes/chat-channels.ts": 1, "services/chat-channels/identity-links.ts": 1 },

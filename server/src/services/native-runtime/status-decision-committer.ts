@@ -1727,6 +1727,33 @@ async function materializeDecisionEffect(input: {
   return assertNeverEffect(effect);
 }
 
+/**
+ * Reset `ask`/`planning` work mode back to `standard` only when the
+ * mode-bearing turn genuinely finishes (task done or entering completion
+ * review) without an internal continuation or retry. Passive waits (such as
+ * `native_plan_accepted_waiting_for_continuation`, `governed_gate_pending`,
+ * `board_response_waiting`, `external_chat_response_waiting`, and
+ * `scheduled_monitor_waiting`) and preserved/superseded runs keep their mode.
+ */
+export function shouldResetIssueWorkModeAfterDecision(
+  workMode: string | null | undefined,
+  decision: Pick<NativeStatusDecision, "statusAction" | "reasonCode" | "effects">,
+): boolean {
+  if (workMode !== "ask" && workMode !== "planning") return false;
+  const continuesTurn = decision.effects.some(
+    (effect) =>
+      effect.kind === "enqueue_continuation" ||
+      effect.kind === "schedule_retry" ||
+      effect.kind === "record_recovery" ||
+      effect.kind === "record_finalization_error",
+  );
+  if (continuesTurn) return false;
+  return (
+    decision.statusAction === "done" ||
+    decision.reasonCode === COMPLETION_REVIEW_STAGE_REASON
+  );
+}
+
 export async function commitNativeStatusDecision(input: {
   db: Db;
   companyId: string;
@@ -2495,6 +2522,11 @@ export async function commitNativeStatusDecision(input: {
       );
     }
 
+    const shouldResetWorkMode = shouldResetIssueWorkModeAfterDecision(
+      issue.workMode,
+      input.decision,
+    );
+
     let updated: typeof issues.$inferSelect;
     if (input.decision.statusAction === "preserve") {
       updated = (await tx
@@ -2531,6 +2563,7 @@ export async function commitNativeStatusDecision(input: {
           ...(materializedSchemaBlocks !== null
             ? { schemaBlocks: materializedSchemaBlocks }
             : {}),
+          ...(shouldResetWorkMode ? { workMode: "standard" as const } : {}),
           status: input.decision.toStatus,
           statusVersion: input.priorStatusVersion + 1,
           lastStatusDecisionId: decisionRow.id,

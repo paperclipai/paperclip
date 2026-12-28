@@ -23,35 +23,17 @@ import {
   deriveMonitorState,
   formatMonitorAbsolute,
   formatMonitorEta,
+  hasVisibleMonitorSurface,
+  isWaitingMonitorState,
   useMonitorCountdown,
   type DerivedMonitorState,
   type MonitorDisplayState,
 } from "@/lib/issue-monitor";
 
+export { hasVisibleMonitorSurface, isWaitingMonitorState };
+
 /** Matches the `Date | string` inputs accepted by the issue-monitor helpers. */
 type MonitorDate = Date | string;
-
-/**
- * States in which the waiting-monitor surfaces (top banner + composer strip)
- * are shown. `cleared` and `none` hide both surfaces entirely — see
- * wireframe 04 (PAP-14557).
- */
-const WAITING_STATES: readonly MonitorDisplayState[] = [
-  "scheduled",
-  "retrying",
-  "due-now",
-  "overdue",
-];
-
-export function isWaitingMonitorState(state: MonitorDisplayState): boolean {
-  return WAITING_STATES.includes(state);
-}
-
-export function hasVisibleMonitorSurface(issue: Issue, hasActiveRun = false): boolean {
-  const derived = deriveMonitorState(issue);
-  return isWaitingMonitorState(derived.state) && derived.nextCheckAt !== null
-    && !(derived.source === "monitor" && hasActiveRun);
-}
 
 export interface MonitorSurfaceCopy {
   /** Prominent lead for the top banner, e.g. "Waiting on monitor — resumes in 2h 12m". */

@@ -3,6 +3,20 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { environmentLeases, executionWorkspaces, heartbeatRuns, issues, workspaceOperations, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import { readNativeWorkspaceSyncReference, type NativeWorkspaceSyncReference } from "./native-runtime/native-workspace-sync.js";
+import { executeUnsafeSql, getUnsafeSqlClient } from "./prepared-statements.js";
+
+const LEGACY_WORKSPACE_TASK_RELATED_SQL = `
+  with recursive lineage(id, parent_id, depth, path) as (
+    select i.id, i.parent_id, 1, array[i.id]
+    from issues i
+    where i.company_id = $1::uuid and i.id = $2::uuid
+    union all
+    select p.id, p.parent_id, lineage.depth + 1, lineage.path || p.id
+    from lineage
+    join issues p on p.company_id = $1::uuid and p.id = lineage.parent_id
+    where lineage.depth < 32 and not (p.id = any(lineage.path)) and lineage.id <> $3::uuid
+  )
+  select exists (select 1 from lineage where id = $3::uuid) as related`;
 
 export type LegacyWorkspaceRecoverySource = {
   runId: string; issueId: string; reference: NativeWorkspaceSyncReference | null;
@@ -24,7 +38,18 @@ export function legacyWorkspaceRecoveryNotMigrated() {
 export async function isLegacyWorkspaceTaskRelated(db: Pick<Db, "select">, input: {
   companyId: string; issueId: string | null; sourceIssueId: string | null;
 }) {
-  let current = input.issueId;
+  if (!input.issueId || !input.sourceIssueId) return false;
+  if (input.issueId === input.sourceIssueId) return true;
+  const unsafeClient = getUnsafeSqlClient(db);
+  if (unsafeClient) {
+    const [row] = await executeUnsafeSql<{ related: boolean }>(
+      unsafeClient,
+      LEGACY_WORKSPACE_TASK_RELATED_SQL,
+      [input.companyId, input.issueId, input.sourceIssueId],
+    );
+    return row?.related === true;
+  }
+  let current: string | null = input.issueId;
   const visited = new Set<string>();
   while (current && visited.size < 32 && !visited.has(current)) {
     if (current === input.sourceIssueId) return true;

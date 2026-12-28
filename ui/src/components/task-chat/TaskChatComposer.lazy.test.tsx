@@ -11,6 +11,7 @@ import {
   loadMarkdownEditor,
 } from "@/components/LazyMarkdownEditor";
 import { ThemeProvider } from "@/context/ThemeContext";
+import { markAgentChatPainted, resetAgentChatPaintedForTest } from "@/hooks/useChatInitialLoadSettled";
 import { TaskChatComposer } from "./TaskChatComposer";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -82,6 +83,8 @@ describe("TaskChatComposer lazy MarkdownEditor shell", () => {
   beforeEach(() => {
     vi.useFakeTimers();
     __resetLazyMarkdownEditorForTest();
+    resetAgentChatPaintedForTest();
+    window.history.replaceState({}, "", "/");
     mockControl.mounts = 0;
     mockControl.focusCalls = 0;
     container = document.createElement("div");
@@ -95,6 +98,8 @@ describe("TaskChatComposer lazy MarkdownEditor shell", () => {
     });
     container.remove();
     __resetLazyMarkdownEditorForTest();
+    resetAgentChatPaintedForTest();
+    window.history.replaceState({}, "", "/");
     vi.useRealTimers();
     vi.restoreAllMocks();
   });
@@ -302,6 +307,99 @@ describe("TaskChatComposer lazy MarkdownEditor shell", () => {
     const alert = container.querySelector('[role="alert"]');
     expect(alert?.textContent).toContain("Upload rejected");
   });
+
+  it("defers idle MarkdownEditor load on /chats/:agentRef until Conversation messages paints, while still upgrading immediately on focus", async () => {
+    window.history.replaceState({}, "", "/ACME/chats/helper");
+
+    await act(async () => {
+      root.render(
+        <ThemeProvider>
+          <TaskChatComposer onAdd={vi.fn()} workMode="standard" />
+        </ThemeProvider>,
+      );
+    });
+
+    // Even after 1s of timers before Conversation messages paints, MarkdownEditor must NOT mount.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(mockControl.mounts).toBe(0);
+    expect(container.querySelector('[data-testid="lazy-markdown-editor-fallback"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="upgraded-markdown-editor"]')).toBeNull();
+
+    // Once Conversation messages paints and passes its rAF -> rAF boundary, the
+    // lightweight textarea shell stays mounted through the post-paint settle
+    // window (no immediate same-tick / sub-400ms MarkdownEditor upgrade).
+    await act(async () => {
+      markAgentChatPainted();
+      await vi.advanceTimersByTimeAsync(250);
+    });
+    expect(mockControl.mounts).toBe(0);
+    expect(container.querySelector('[data-testid="lazy-markdown-editor-fallback"]')).not.toBeNull();
+    expect(container.querySelector('[data-testid="upgraded-markdown-editor"]')).toBeNull();
+
+    // After the clean post-paint idle delay elapses, it upgrades automatically.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(750);
+    });
+    expect(mockControl.mounts).toBe(1);
+    expect(container.querySelector('[data-testid="upgraded-markdown-editor"]')).not.toBeNull();
+  });
+
+  it("keeps the lightweight textarea shell on /chats/:agentRef frame 0 even when agent chat paint already latched earlier", async () => {
+    window.history.replaceState({}, "", "/ACME/chats/helper");
+    await act(async () => {
+      markAgentChatPainted();
+      await vi.advanceTimersByTimeAsync(50);
+    });
+
+    await act(async () => {
+      root.render(
+        <ThemeProvider>
+          <TaskChatComposer onAdd={vi.fn()} workMode="standard" />
+        </ThemeProvider>,
+      );
+    });
+
+    // Even 250ms after mount, the textarea shell remains without eager upgrade.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(250);
+    });
+    expect(mockControl.mounts).toBe(0);
+    expect(container.querySelector('[data-testid="lazy-markdown-editor-fallback"]')).not.toBeNull();
+
+    // After the post-paint idle window elapses, it upgrades cleanly.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(750);
+    });
+    expect(mockControl.mounts).toBe(1);
+    expect(container.querySelector('[data-testid="upgraded-markdown-editor"]')).not.toBeNull();
+  });
+
+  it("upgrades immediately on user focus on /chats/:agentRef even before Conversation messages paints", async () => {
+    window.history.replaceState({}, "", "/ACME/chats/helper");
+
+    await act(async () => {
+      root.render(
+        <ThemeProvider>
+          <TaskChatComposer onAdd={vi.fn()} workMode="standard" />
+        </ThemeProvider>,
+      );
+    });
+
+    const fallback = container.querySelector<HTMLTextAreaElement>(
+      '[data-testid="lazy-markdown-editor-fallback"]',
+    )!;
+    expect(fallback).not.toBeNull();
+    expect(mockControl.mounts).toBe(0);
+
+    await act(async () => {
+      fallback.focus();
+    });
+
+    expect(mockControl.mounts).toBe(1);
+    expect(container.querySelector('[data-testid="upgraded-markdown-editor"]')).not.toBeNull();
+  });
 });
 
 describe("AgentChat / IssueDetail static import graph excludes @mdxeditor/editor", () => {
@@ -326,4 +424,13 @@ describe("AgentChat / IssueDetail static import graph excludes @mdxeditor/editor
       expect(source).not.toMatch(forbiddenRuntimeImport);
     });
   }
+
+  it("TaskChatThread.tsx and IssueDetail.tsx have no static runtime imports of heavy non-first-frame interaction/recovery/queue modules", () => {
+    const heavyDeferredImport =
+      /^\s*import\s+(?!type\b)(?:[^;"']*?\s+from\s+)?["'][^"']*(?:TaskChatInteractionCard|IssueThreadInteractionCard|ConnectionSetupFlow|AgentConfigForm|TaskChatQueuedMessages|WorkspaceExportRecovery)["']/m;
+    for (const relPath of ["components/TaskChatThread.tsx", "pages/IssueDetail.tsx"]) {
+      const source = readFileSync(path.join(uiSrcDir, relPath), "utf8");
+      expect(source, `${relPath} should lazy-load heavy deferred modules`).not.toMatch(heavyDeferredImport);
+    }
+  });
 });

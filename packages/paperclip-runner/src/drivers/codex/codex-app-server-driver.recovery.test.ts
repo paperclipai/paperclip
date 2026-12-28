@@ -42,8 +42,9 @@ import {
   type PrpEvent,
   type PrpStructuredRunResult,
 } from "./codex-app-server-driver.test-support.js";
+import { PROVIDER_STATE_INCOMPATIBLE } from "../../contracts/harness-driver.js";
 import { NativeProviderRecoveryDeadlineError, NativeSessionProtocolIntegrityError, nativeRestartInterruptedTurnId } from "../../contracts/native-session-backend.js";
-import { canonicalJson } from "./codex-driver-values.js";
+import { canonicalJson, parseProviderIdentity } from "./codex-driver-values.js";
 
 function cursorProviderIdentity(mode: unknown) {
   return {
@@ -186,7 +187,9 @@ describe("Codex app-server Codex driver", () => {
     await original.close({ reason: "controller disconnected" });
 
     await expect(driver.recoverSession(snapshot)).resolves.toEqual({
-      recovered: false, reason: "provider resumed with a different tagged session identity",
+      recovered: false,
+      reason: "provider resumed with a different tagged session identity",
+      failureClass: PROVIDER_STATE_INCOMPATIBLE,
     });
     expect(second.calls.some((call) => call.method === "turn/start")).toBe(false);
   });
@@ -477,7 +480,214 @@ describe("Codex app-server Codex driver", () => {
     await expect(driver.recoverSession?.(snapshot)).resolves.toEqual({
       recovered: false,
       reason: "provider resumed with a different tagged session identity",
+      failureClass: PROVIDER_STATE_INCOMPATIBLE,
     });
+  });
+
+  it.each([
+    { grokEffort: "minimal", grokDisableWebSearch: true },
+    { grokEffort: "low", grokDisableWebSearch: false },
+    { grokEffort: "medium", grokDisableWebSearch: undefined },
+    { grokEffort: "high", grokDisableWebSearch: true },
+    { grokEffort: "xhigh", grokDisableWebSearch: false },
+    { grokEffort: undefined, grokDisableWebSearch: true },
+    { grokEffort: undefined, grokDisableWebSearch: false },
+  ] as const)(
+    "persists and verifies Grok provider identity fields (%j) across checkpoint and recovery",
+    async ({ grokEffort, grokDisableWebSearch }) => {
+      const providerIdentity = {
+        kind: "acpx",
+        normalizedSessionId: "normalized-grok-recovery",
+        acpxRecordId: "acpx-record-grok-1",
+        backendSessionId: "backend-session-grok-1",
+        agentSessionId: "agent-session-grok-1",
+        profileDigest: `sha256:${"a".repeat(64)}`,
+        workspaceDigest: `sha256:${"b".repeat(64)}`,
+        requestedModel: "grok-4",
+        effectiveModel: "grok-4",
+        permissionMode: "approve-all",
+        ...(grokEffort === undefined ? {} : { grokEffort }),
+        ...(grokDisableWebSearch === undefined ? {} : { grokDisableWebSearch }),
+        providerLifetimeFenceCandidates: [60_001, 60_002, 60_003],
+      };
+      const mismatchedIdentities = [
+        ...(grokEffort !== undefined
+          ? [
+              {
+                ...providerIdentity,
+                grokEffort: grokEffort === "high" ? "low" : "high",
+              },
+            ]
+          : []),
+        ...(grokDisableWebSearch !== undefined
+          ? [
+              {
+                ...providerIdentity,
+                grokDisableWebSearch: !grokDisableWebSearch,
+              },
+            ]
+          : []),
+      ];
+      const first = new FakeCodexTransport(
+        "thread-grok-1",
+        "provider-session-grok-1",
+        providerIdentity,
+      );
+      const matchingSecond = new FakeCodexTransport(
+        "thread-grok-1",
+        "provider-session-grok-1",
+        providerIdentity,
+      );
+      const mismatchTransports = mismatchedIdentities.map(
+        (identity) =>
+          new FakeCodexTransport(
+            "thread-grok-1",
+            "provider-session-grok-1",
+            identity,
+          ),
+      );
+      const driver = makeDriver([first, matchingSecond, ...mismatchTransports]);
+      const original = await driver.openSession({
+        runId: "run-grok-recovery",
+        normalizedSessionId: "normalized-grok-recovery",
+        workingDirectory: WORKSPACE,
+      });
+      const snapshot = await original.snapshot();
+      expect(snapshot.providerIdentity).toEqual(providerIdentity);
+      expect(canonicalJson(snapshot.providerIdentity)).toBe(
+        canonicalJson(providerIdentity),
+      );
+      await original.close({ reason: "transport lost" });
+
+      const recovered = await driver.recoverSession?.(snapshot, {
+        signal: new AbortController().signal,
+      });
+      expect(recovered?.recovered).toBe(true);
+      expect((await recovered!.session!.snapshot()).providerIdentity).toEqual(
+        providerIdentity,
+      );
+      await recovered!.session!.close({ reason: "transport lost again" });
+
+      for (const _mismatch of mismatchedIdentities) {
+        await expect(
+          driver.recoverSession?.(snapshot, {
+            signal: new AbortController().signal,
+          }),
+        ).resolves.toEqual({
+          recovered: false,
+          reason: "provider resumed with a different tagged session identity",
+          failureClass: PROVIDER_STATE_INCOMPATIBLE,
+        });
+      }
+    },
+  );
+
+  it("refuses previous-release Grok checkpoints missing Grok fields as permanently incompatible", async () => {
+    const legacySnapshotIdentity = {
+      kind: "acpx" as const,
+      normalizedSessionId: "normalized-grok-legacy",
+      acpxRecordId: "acpx-record-grok-legacy",
+      backendSessionId: "backend-session-grok-legacy",
+      agentSessionId: "agent-session-grok-legacy",
+      profileDigest: `sha256:${"a".repeat(64)}`,
+      workspaceDigest: `sha256:${"b".repeat(64)}`,
+      requestedModel: "grok-4",
+      effectiveModel: "grok-4",
+      permissionMode: "approve-all" as const,
+      providerLifetimeFenceCandidates: [60_001, 60_002, 60_003] as const,
+    };
+    const liveIdentityWithGrokFields = {
+      ...legacySnapshotIdentity,
+      grokEffort: "high" as const,
+      grokDisableWebSearch: true,
+    };
+    const first = new FakeCodexTransport(
+      "thread-grok-legacy",
+      "provider-session-grok-legacy",
+      legacySnapshotIdentity,
+    );
+    const resumedDriverMismatch = new FakeCodexTransport(
+      "thread-grok-legacy",
+      "provider-session-grok-legacy",
+      liveIdentityWithGrokFields,
+    );
+    const resumedAdoptedMismatch = new FakeCodexTransport(
+      "thread-grok-legacy",
+      "provider-session-grok-legacy",
+      liveIdentityWithGrokFields,
+    );
+    resumedAdoptedMismatch.rejectMethods.set(
+      "thread/resume",
+      new Error(
+        "native_adopted_provider_identity_mismatch: session.resumed did not match the exact durable checkpoint (providerIdentity)",
+      ),
+    );
+    const driver = makeDriver([
+      first,
+      resumedDriverMismatch,
+      resumedAdoptedMismatch,
+    ]);
+    const original = await driver.openSession({
+      runId: "run-grok-legacy",
+      normalizedSessionId: "normalized-grok-legacy",
+      workingDirectory: WORKSPACE,
+    });
+    const legacySnapshot = await original.snapshot();
+    await original.close({ reason: "deploy cutover" });
+
+    await expect(
+      driver.recoverSession?.(legacySnapshot, {
+        signal: new AbortController().signal,
+      }),
+    ).resolves.toEqual({
+      recovered: false,
+      reason: "provider resumed with a different tagged session identity",
+      failureClass: PROVIDER_STATE_INCOMPATIBLE,
+    });
+    await expect(
+      driver.recoverSession?.(legacySnapshot, {
+        signal: new AbortController().signal,
+      }),
+    ).resolves.toMatchObject({
+      recovered: false,
+      failureClass: PROVIDER_STATE_INCOMPATIBLE,
+    });
+  });
+
+  it("rejects malformed Grok provider identity fields when parsing", () => {
+    const base = {
+      kind: "acpx",
+      normalizedSessionId: "normalized-grok-parse",
+      acpxRecordId: "acpx-record-grok-1",
+      backendSessionId: "backend-session-grok-1",
+      agentSessionId: "agent-session-grok-1",
+      profileDigest: `sha256:${"a".repeat(64)}`,
+      workspaceDigest: `sha256:${"b".repeat(64)}`,
+      requestedModel: "grok-4",
+      effectiveModel: "grok-4",
+      permissionMode: "approve-all",
+      providerLifetimeFenceCandidates: [60_001, 60_002, 60_003],
+    };
+    expect(
+      parseProviderIdentity({
+        ...base,
+        grokEffort: "high",
+        grokDisableWebSearch: false,
+      }),
+    ).toEqual({
+      ...base,
+      grokEffort: "high",
+      grokDisableWebSearch: false,
+    });
+    expect(() =>
+      parseProviderIdentity({ ...base, grokEffort: "ultra" }),
+    ).toThrow("Grok effort");
+    expect(() =>
+      parseProviderIdentity({ ...base, grokDisableWebSearch: "true" }),
+    ).toThrow("Grok web search policy");
+    expect(() =>
+      parseProviderIdentity({ ...base, grokDisableWebSearch: null }),
+    ).toThrow("Grok web search policy");
   });
 
   it("resumes and reconciles the exact provider thread after transport loss", async () => {
@@ -1090,6 +1300,151 @@ describe("Codex app-server Codex driver", () => {
       fourth.calls.filter((call) => call.method === "turn/start"),
     ).toHaveLength(0);
     await repeatedRecovery!.session!.close({ reason: "test complete" });
+  });
+
+  it("allows one in-session disposition-only recovery turn after a resultless clean turn.completed and refuses a third", async () => {
+    const transport = new FakeCodexTransport();
+    const driver = makeDriver([transport]);
+    const session = await driver.openSession({
+      runId: "run-in-session-disposition",
+      normalizedSessionId: "normalized-in-session-disposition",
+      workingDirectory: WORKSPACE,
+    });
+    const events = session.events()[Symbol.asyncIterator]();
+    await session.startTurn({ message: { role: "user", text: "Complete the task." } });
+    transport.push("turn/completed", {
+      threadId: "thread-1",
+      turn: { id: "turn-1", status: "completed", items: [] },
+    });
+    let next = await events.next();
+    while (!next.done && next.value.eventType !== "turn.completed") {
+      next = await events.next();
+    }
+    expect(await session.snapshot()).toMatchObject({
+      activeTurnId: null,
+      semanticResult: null,
+      dispositionOnlyRecoveryConsumed: false,
+      terminalTurns: [{ turnId: "turn-1" }],
+    });
+
+    // Ordinary startTurn without dispositionOnlyRecovery must remain rejected.
+    await expect(session.startTurn({
+      message: { role: "user", text: "Must not start ordinary turn." },
+    })).rejects.toThrow("session cannot start another turn");
+
+    transport.turnStartResponse = Promise.resolve({
+      turn: { id: "turn-2", status: "inProgress", items: [] },
+    });
+    await expect(session.startTurn({
+      message: { role: "user", text: "Report disposition only." },
+      dispositionOnlyRecovery: true,
+    })).resolves.toMatchObject({ turnId: "turn-2" });
+    expect(await session.snapshot()).toMatchObject({
+      activeTurnId: "turn-2",
+      dispositionOnlyRecoveryConsumed: true,
+      dispositionOnlyRecoveryTurnId: "turn-2",
+    });
+
+    transport.push("turn/completed", {
+      threadId: "thread-1",
+      turn: { id: "turn-2", status: "completed", items: [] },
+    });
+    next = await events.next();
+    while (!next.done && next.value.eventType !== "turn.completed") {
+      next = await events.next();
+    }
+    await expect(session.startTurn({
+      message: { role: "user", text: "Must not start a third turn." },
+      dispositionOnlyRecovery: true,
+    })).rejects.toThrow("session cannot start another turn");
+    await session.close({ reason: "test complete" });
+  });
+
+  it("persists disposition recovery consumption across restart in prepared mode and omits skill inputs on recovery turns", async () => {
+    const skillInputs = [{ type: "skill" as const, name: "first-task", path: "/runtime/assigned/first-task/SKILL.md" }];
+    const first = new FakeCodexTransport();
+    const second = new FakeCodexTransport();
+    second.readResponse = {
+      thread: {
+        id: "thread-1",
+        sessionId: "provider-session-1",
+        cwd: WORKSPACE,
+        turns: [
+          { id: "turn-1", status: "completed", items: [] },
+          { id: "turn-2", status: "completed", items: [] },
+        ],
+      },
+    };
+    const driver = makeDriver([first, second], { conversationMode: "prepared", skillInputs });
+    const session = await driver.openSession({
+      runId: "run-prepared-in-session-disposition",
+      normalizedSessionId: "normalized-prepared-in-session-disposition",
+      workingDirectory: WORKSPACE,
+    });
+    const events = session.events()[Symbol.asyncIterator]();
+    await session.startTurn({ message: { role: "user", text: "Complete the prepared task." } });
+    const firstTurnStart = first.calls.find((call) => call.method === "turn/start");
+    expect(firstTurnStart?.params.input).toEqual([
+      { type: "text", text: "$first-task\n\nComplete the prepared task.", text_elements: [] },
+      ...skillInputs,
+    ]);
+
+    first.push("turn/completed", {
+      threadId: "thread-1",
+      turn: { id: "turn-1", status: "completed", items: [] },
+    });
+    let next = await events.next();
+    while (!next.done && next.value.eventType !== "turn.completed") {
+      next = await events.next();
+    }
+
+    first.turnStartResponse = Promise.resolve({
+      turn: { id: "turn-2", status: "inProgress", items: [] },
+    });
+    await expect(session.startTurn({
+      message: { role: "user", text: "Report disposition only." },
+      dispositionOnlyRecovery: true,
+    })).resolves.toMatchObject({ turnId: "turn-2" });
+
+    const turnStarts = first.calls.filter((call) => call.method === "turn/start");
+    expect(turnStarts).toHaveLength(2);
+    expect(turnStarts[1]?.params.input).toEqual([
+      { type: "text", text: "Report disposition only.", text_elements: [] },
+    ]);
+    expect(await session.snapshot()).toMatchObject({
+      activeTurnId: "turn-2",
+      dispositionOnlyRecoveryConsumed: true,
+      dispositionOnlyRecoveryTurnId: "turn-2",
+    });
+
+    first.push("turn/completed", {
+      threadId: "thread-1",
+      turn: { id: "turn-2", status: "completed", items: [] },
+    });
+    next = await events.next();
+    while (!next.done && next.value.eventType !== "turn.completed") {
+      next = await events.next();
+    }
+    const checkpoint = await session.snapshot();
+    expect(checkpoint).toMatchObject({
+      activeTurnId: null,
+      semanticResult: null,
+      dispositionOnlyRecoveryConsumed: true,
+      dispositionOnlyRecoveryTurnId: "turn-2",
+    });
+    await session.close({ reason: "simulated controller restart" });
+
+    const recovery = await driver.recoverSession!(checkpoint);
+    expect(recovery.recovered).toBe(true);
+    expect(await recovery.session!.snapshot()).toMatchObject({
+      dispositionOnlyRecoveryConsumed: true,
+      dispositionOnlyRecoveryTurnId: "turn-2",
+    });
+    await expect(recovery.session!.startTurn({
+      message: { role: "user", text: "Must not start another disposition turn after restart." },
+      dispositionOnlyRecovery: true,
+    })).rejects.toThrow("session cannot start another turn");
+    await recovery.session!.close({ reason: "test complete" });
   });
 
   it("adopts a checkpointed disposition turn before its terminal is durable", async () => {

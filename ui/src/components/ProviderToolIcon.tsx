@@ -1,7 +1,7 @@
 import { createContext, useContext, useMemo, useState, type ComponentType, type ReactNode, type SVGProps } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { directAppDisplayName, pickMcpIcon, sanitizeMcpIconSrc, type McpIcon, type ProviderToolIconEntry } from "@paperclipai/shared";
-import { toolsApi } from "@/api/tools";
+import { providerToolIconsApi } from "@/api/provider-tool-icons";
 import { queryKeys } from "@/lib/queryKeys";
 import { useResolvedTheme } from "@/context/ThemeContext";
 import { useChatInitialLoadSettled } from "@/hooks/useChatInitialLoadSettled";
@@ -96,7 +96,7 @@ export function ProviderToolIconsProvider({ companyId, children }: { companyId: 
   const chatChromeReady = useChatInitialLoadSettled();
   const query = useQuery({
     queryKey: queryKeys.tools.providerIcons(companyId ?? ""),
-    queryFn: () => toolsApi.listProviderToolIcons(companyId!),
+    queryFn: () => providerToolIconsApi.list(companyId!),
     enabled: Boolean(companyId) && chatChromeReady,
     staleTime: 10 * 60_000,
     refetchOnWindowFocus: false,

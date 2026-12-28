@@ -837,6 +837,7 @@ export async function enrichIssueCommentsWithDb(
   rows: Array<typeof issueComments.$inferSelect>,
   options?: {
     knownGenuineUserIds?: ReadonlySet<string>;
+    knownFastResponseSourceByRequestKey?: ReadonlyMap<string, string | null>;
     instanceSettings?: Pick<ReturnType<typeof instanceSettingsService>, "getGeneral">;
   },
 ) {
@@ -845,6 +846,7 @@ export async function enrichIssueCommentsWithDb(
     (row) => Boolean(row.createdByRunId && row.body === LEGACY_WITHHELD_RUN_COMMENT),
   );
   const knownGenuineUserIds = options?.knownGenuineUserIds;
+  const knownFastResponseSourceByRequestKey = options?.knownFastResponseSourceByRequestKey;
   const hasAttributionCandidates = rows.some(
     (row) =>
       !row.authorAgentId &&
@@ -869,7 +871,21 @@ export async function enrichIssueCommentsWithDb(
     hasAttributionCandidates
       ? enrichCommentsWithDerivedAgentAttribution(db, rows, options?.knownGenuineUserIds)
       : rows,
-    hasFastResponseRefs ? enrichCommentsWithFastResponseSource(db, rows) : rows,
+    hasFastResponseRefs
+      ? knownFastResponseSourceByRequestKey
+        ? rows.map((comment) =>
+            comment.fastResponseRequestId
+              ? {
+                  ...comment,
+                  fastResponseSourceCommentId:
+                    knownFastResponseSourceByRequestKey.get(
+                      `${comment.companyId}:${comment.fastResponseRequestId}`,
+                    ) ?? null,
+                }
+              : comment,
+          )
+        : enrichCommentsWithFastResponseSource(db, rows)
+      : rows,
   ]);
   return rows.map((row, index) => {
     const projected = projectedComments[index] ?? row;

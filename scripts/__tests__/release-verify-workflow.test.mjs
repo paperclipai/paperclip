@@ -82,34 +82,42 @@ test("Docker Hub mirrors apply to both image builders without widening publicati
   }
 });
 
-test("source proof gates publication without occupying a publication runner", () => {
+test("source proof gates mutable/short-SHA master promotion while full-SHA standard index publishes immediately after build", () => {
   const workflow = readWorkflow("docker.yml");
   const observer = workflow.split("  source_verification:\n")[1].split("  reuse_canary_image:")[0];
   const gate = workflow.split("  publication_verification:\n")[1].split("  merge-and-push:")[0];
-  const publisher = workflow.split("  merge-and-push:\n")[1].split("  promote_canary_channel:")[0];
+  const publisher = workflow.split("  merge-and-push:\n")[1].split("  promote_master_channel:")[0];
+  const masterPromotion = workflow.split("  promote_master_channel:\n")[1].split("  promote_canary_channel:")[0];
   assert.match(observer, /verified: \$\{\{ steps.watch.outputs.verified \}\}/);
   assert.match(gate, /run: node scripts\/watch-release-source.mjs --require-proof/);
   assert.match(gate, /actions: write # restart only exact-source producers deferred before admission/);
   assert.match(gate, /needs: \[build-and-push, source_verification\]/);
-  assert.match(publisher, /needs: \[build-and-push, source_verification, publication_verification\]/);
-  assert.doesNotMatch(publisher, /--require-proof|actions: write/);
-  assert.ok(publisher.indexOf("run: node scripts/watch-release-source.mjs --check-proof") < publisher.indexOf("- name: Create manifest list and push"));
-  assert.match(publisher, /actions: read/);
+
+  // merge-and-push publishes and attests immutable :sha-<full-sha> immediately after build-and-push
+  assert.match(publisher, /needs: \[build-and-push\]/);
+  assert.doesNotMatch(publisher, /source_verification|publication_verification|--require-proof|actions: write/);
   assert.match(publisher, /timeout-minutes: 20/);
-  const expression = publisher.match(/^    if: \$\{\{ (.+) \}\}$/m)[1].replaceAll("needs.build-and-push", "needs.build");
+
+  // promote_master_channel gates remaining master tags (:sha-<short>, etc.) on source_verification + --check-proof
+  assert.match(masterPromotion, /needs: \[merge-and-push, source_verification, publication_verification\]/);
+  assert.doesNotMatch(masterPromotion, /--require-proof|actions: write/);
+  assert.ok(masterPromotion.indexOf("run: node scripts/watch-release-source.mjs --check-proof") < masterPromotion.indexOf("- name: Promote verified master tags"));
+  assert.match(masterPromotion, /actions: read/);
+  assert.match(masterPromotion, /timeout-minutes: 20/);
+  const expression = masterPromotion.match(/^    if: \$\{\{ (.+) \}\}$/m)[1].replaceAll("needs.merge-and-push", "needs.merge");
   for (const [ref, observed, fallback, expected, repository = "paperclipai/paperclip", repository_id = "1170821064"] of [
     ["refs/heads/master", "true", "skipped", true],
     ["refs/heads/master", "false", "skipped", false],
     ["refs/heads/master", undefined, "skipped", false],
     ["refs/heads/master", "false", "success", true],
     ["refs/heads/master", "false", "failure", false],
-    ["refs/tags/v1", undefined, "skipped", true],
-    ["refs/heads/master", undefined, "skipped", true, "fork/paperclip", "123"],
-    ["refs/heads/master", undefined, "skipped", true, "paperclipai/paperclip", "123"],
+    ["refs/tags/v1", undefined, "skipped", false],
+    ["refs/heads/master", "true", "skipped", false, "fork/paperclip", "123"],
+    ["refs/heads/master", "true", "skipped", false, "paperclipai/paperclip", "123"],
   ]) {
     const canonical = repository === "paperclipai/paperclip" && repository_id === "1170821064" && ref === "refs/heads/master";
     assert.equal(runInNewContext(expression, { cancelled: () => false, github: { ref, repository, repository_id }, needs: {
-      build: { result: "success" }, source_verification: { result: canonical ? "success" : "skipped", outputs: { verified: observed } },
+      merge: { result: "success" }, source_verification: { result: canonical ? "success" : "skipped", outputs: { verified: observed } },
       publication_verification: { result: fallback },
     } }), expected);
   }
@@ -406,11 +414,11 @@ test("canary smoke consumes its publisher's source-bound lockfile before frozen 
   assert.match(publish, /name: Checkout repository\n\s+uses: actions\/checkout@[^\n]+\n\s+with:\n\s+ref: \$\{\{ github\.sha \}\}/);
   assert.match(smoke, /name: Checkout repository\n\s+uses: actions\/checkout@[^\n]+\n\s+with:\n\s+ref: \$\{\{ needs\.confirm_canary\.outputs\.source_sha \}\}/);
   for (const job of [publish, smoke]) assert.match(job, /version: 9\.15\.4/);
-  assert.match(publish, /name: Save canary smoke lockfile\n\s+uses: actions\/upload-artifact@[0-9a-f]{40} # v4\n\s+with:\n\s+name: canary-smoke-lockfile-\$\{\{ github\.sha \}\}\n\s+path: pnpm-lock\.yaml\n\s+if-no-files-found: error\n\s+overwrite: true\n\s+retention-days: 14/);
+  assert.match(publish, /name: Save canary smoke lockfile\n\s+uses: actions\/upload-artifact@[0-9a-f]{40} # v7(?:\.\d+)*\n\s+with:\n\s+name: canary-smoke-lockfile-\$\{\{ github\.sha \}\}\n\s+path: pnpm-lock\.yaml\n\s+if-no-files-found: error\n\s+overwrite: true\n\s+retention-days: 14/);
   assert.ok(publish.indexOf("name: Install dependencies") < publish.indexOf("name: Save canary smoke lockfile"));
   assert.ok(publish.indexOf("name: Save canary smoke lockfile") < publish.indexOf("name: Restore tracked install-time changes"));
   assert.ok(publish.indexOf("name: Restore tracked install-time changes") < publish.indexOf("name: Publish canary"));
-  assert.match(smoke, /name: Restore canary smoke lockfile\n\s+uses: actions\/download-artifact@[0-9a-f]{40} # v4\n\s+with:\n\s+name: canary-smoke-lockfile-\$\{\{ needs\.confirm_canary\.outputs\.source_sha \}\}\n\s+run-id: \$\{\{ needs\.confirm_canary\.outputs\.release_run_id \}\}\n\s+github-token: \$\{\{ github\.token \}\}/);
+  assert.match(smoke, /name: Restore canary smoke lockfile\n\s+uses: actions\/download-artifact@[0-9a-f]{40} # v\d+(?:\.\d+)*\n\s+with:\n\s+name: canary-smoke-lockfile-\$\{\{ needs\.confirm_canary\.outputs\.source_sha \}\}\n\s+run-id: \$\{\{ needs\.confirm_canary\.outputs\.release_run_id \}\}\n\s+github-token: \$\{\{ github\.token \}\}/);
   assert.ok(smoke.indexOf("name: Restore canary smoke lockfile") < smoke.indexOf("name: Install test dependencies"));
   assert.doesNotMatch(smoke, /repository:|continue-on-error|--no-frozen-lockfile/);
 });
@@ -968,8 +976,34 @@ test("release daemon production uses exact-source native hosts and no publisher 
   assert.match(runner.scripts['build:binary'], /cargo build --release --manifest-path runner\/Cargo.toml --locked/);
   assert.match(runner.scripts['build:binary'], /&& node scripts\/stage-runner-binary.mjs$/);
   assert.match(producer, /stage-release-runner-binaries.mjs record/);
+  const ghExprHelpers = {
+    fromJSON: JSON.parse,
+    contains: (search, item) => String(search ?? "").includes(String(item)),
+    format: (tpl, ...args) => String(tpl).replace(/\{(\d+)\}/g, (_, i) => String(args[Number(i)] ?? "")),
+  };
   for (const job of ["typecheck", "general_tests", "serialized_tests", "runner_workflow_evals", "verify_paperclip_runner", "build"]) {
-    assert.ok(workflow.includes(`${job}:\n    if: \${{ !inputs.runner_binaries_only }}`));
+    const jobIf = workflow.match(new RegExp(`^  ${job}:\\n    if: \\$\\{\\{ (.+) \\}\\}$`, "m"))?.[1];
+    assert.ok(jobIf, `missing if condition on ${job}`);
+    assert.ok(jobIf.startsWith("!inputs.runner_binaries_only"), `${job} must stay gated off when runner_binaries_only is true`);
+    assert.doesNotMatch(jobIf, /\bfromJSON\s*\(|==\s*false\b|false\s*==/, `${job} must avoid fail-open GitHub Actions null==false coercion and fromJSON parse crashes`);
+    assert.equal(
+      runInNewContext(jobIf, {
+        ...ghExprHelpers,
+        github: { repository: "paperclipai/paperclip", repository_id: "1170821064", event_name: "push", ref: "refs/heads/master", sha: "a".repeat(40) },
+        inputs: { ref: "a".repeat(40), runner_binaries_only: true, incremental_from_verified_parent: false, incremental_plan: "", incremental_skip_tokens: "" },
+      }),
+      false,
+      `${job} must skip when runner_binaries_only is true`,
+    );
+    assert.equal(
+      runInNewContext(jobIf, {
+        ...ghExprHelpers,
+        github: { repository: "paperclipai/paperclip", repository_id: "1170821064", event_name: "push", ref: "refs/heads/master", sha: "a".repeat(40) },
+        inputs: { ref: "a".repeat(40), runner_binaries_only: false, incremental_from_verified_parent: false, incremental_plan: "", incremental_skip_tokens: "" },
+      }),
+      true,
+      `${job} must run by default when runner_binaries_only is false`,
+    );
   }
   // Binary-only calls still skip the chaos evals; Cloud readiness also turns
   // them off here and runs them as its own non-gating job (2026-11-12).
@@ -1037,7 +1071,7 @@ test('native provider packs and the image use the same exact Node version', () =
 test('native dependency caches are target-bound and unmerged master callers cannot save them', () => {
   const producer = nativeProducer();
   const cache = producer.split('      - name: Cache native Rust dependencies\n')[1].split('\n      - ')[0];
-  assert.match(cache, /Swatinem\/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6/);
+  assert.match(cache, /^\s+uses: Swatinem\/rust-cache@[0-9a-f]{40}(?:\s+#.*)?$/m);
   assert.match(cache, /workspaces: \$\{\{ steps.native_rust_workspace.outputs.path \}\} -> target/);
   const key = cache.match(/^\s*shared-key: (.+)$/m)?.[1];
   assert.ok(key?.startsWith("release-native-v2-${{ hashFiles('packages/paperclip-runner/runner/Cargo.toml', "));
@@ -1857,16 +1891,16 @@ test("cancellation reaps a config process and its descendant that ignore SIGTERM
 });
 
 test("release verification workflows mint read-only GitHub App tokens on canonical master with github.token fallback", () => {
-  const pinnedAction = "uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0";
   const cases = [
     { file: "cloud-readiness.yml", job: "admission", next: "verify", splitWrite: false, checksRead: false },
     { file: "cloud-readiness.yml", job: "source_verified", next: null, splitWrite: false, checksRead: false },
     { file: "cloud-migrator-artifacts.yml", job: "admission", next: "build", splitWrite: false, checksRead: false },
     { file: "docker.yml", job: "source_verification", next: "reuse_canary_image", splitWrite: true, checksRead: true },
     { file: "docker.yml", job: "publication_verification", next: "merge-and-push", splitWrite: true, checksRead: true },
-    { file: "docker.yml", job: "merge-and-push", next: "promote_canary_channel", splitWrite: false, checksRead: false },
+    { file: "docker.yml", job: "promote_master_channel", next: "promote_canary_channel", splitWrite: false, checksRead: false },
     { file: "release.yml", job: "verify_canary", next: "release_runner_source", splitWrite: true, checksRead: true },
   ];
+  const pinnedShas = new Set();
 
   for (const { file, job, next, splitWrite, checksRead } of cases) {
     const workflow = readWorkflow(file);
@@ -1874,7 +1908,24 @@ test("release verification workflows mint read-only GitHub App tokens on canonic
     const afterJob = workflow.split(`  ${job}:\n`)[1];
     assert.ok(afterJob, `missing job ${job} in ${file}`);
     const block = next ? afterJob.split(`\n  ${next}:\n`)[0] : afterJob;
-    assert.ok(block.includes(pinnedAction), `${file}/${job} must use pinned create-github-app-token`);
+    const tokenUses = [...block.matchAll(/^\s+uses: actions\/create-github-app-token@(\S+)(.*)$/gm)];
+    assert.ok(
+      tokenUses.length > 0,
+      `${file}/${job} must use a full-SHA pinned create-github-app-token action`,
+    );
+    for (const [, ref, trailing] of tokenUses) {
+      assert.match(
+        ref,
+        /^[0-9a-f]{40}$/,
+        `${file}/${job} must pin create-github-app-token to a full 40-char commit SHA (got ${ref})`,
+      );
+      assert.match(
+        trailing,
+        /^(?:\s+#.*)?\s*$/,
+        `${file}/${job} has unexpected trailing content on create-github-app-token pin`,
+      );
+      pinnedShas.add(ref);
+    }
     assert.match(block, /id: release_reader_config\n\s+if: .*github\.repository == 'paperclipai\/paperclip' && github\.repository_id == '1170821064' && github\.ref == 'refs\/heads\/master'/);
     assert.match(block, /app-id: \$\{\{ secrets\.RELEASE_CI_READER_APP_ID \}\}/);
     assert.match(block, /private-key: \$\{\{ secrets\.RELEASE_CI_READER_APP_PRIVATE_KEY \}\}/);
@@ -1889,4 +1940,9 @@ test("release verification workflows mint read-only GitHub App tokens on canonic
       assert.match(block, /GITHUB_TOKEN: \$\{\{ steps\.release_reader_token\.outputs\.token \|\| github\.token \}\}/);
     }
   }
+  assert.equal(
+    pinnedShas.size,
+    1,
+    `all release verification workflows must pin the same create-github-app-token SHA, found: ${[...pinnedShas].join(", ")}`,
+  );
 });

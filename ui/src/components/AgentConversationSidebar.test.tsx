@@ -21,6 +21,16 @@ vi.mock("@/context/CompanyContext", () => ({
 if (typeof PointerEvent === "undefined") {
   (globalThis as { PointerEvent?: typeof MouseEvent }).PointerEvent = MouseEvent;
 }
+if (typeof ResizeObserver === "undefined") {
+  (globalThis as unknown as { ResizeObserver?: typeof ResizeObserver }).ResizeObserver = class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  } as unknown as typeof ResizeObserver;
+}
+if (typeof HTMLElement !== "undefined" && !HTMLElement.prototype.scrollIntoView) {
+  HTMLElement.prototype.scrollIntoView = () => {};
+}
 
 const makeAgent = (overrides: Partial<Agent> & { id: string; name: string }): Agent =>
   ({
@@ -37,7 +47,7 @@ const makeAgent = (overrides: Partial<Agent> & { id: string; name: string }): Ag
 
 function LocationProbe() {
   const location = useLocation();
-  return <output data-testid="location">{location.pathname}</output>;
+  return <output data-testid="location">{`${location.pathname}${location.search}`}</output>;
 }
 
 describe("AgentConversationSidebar row kebab menu", () => {
@@ -63,7 +73,7 @@ describe("AgentConversationSidebar row kebab menu", () => {
   function renderSidebar(props: Partial<React.ComponentProps<typeof AgentConversationSidebar>> = {}) {
     const agents = props.agents ?? [
       makeAgent({ id: "agent-1", name: "Antigravity", urlKey: "antigravity" }),
-      makeAgent({ id: "agent-2", name: "Former Helper", urlKey: "former-helper", status: "terminated" }),
+      makeAgent({ id: "agent-2", name: "Second Helper", urlKey: "second-helper" }),
     ];
     root = createRoot(container);
     act(() => {
@@ -107,9 +117,9 @@ describe("AgentConversationSidebar row kebab menu", () => {
 
   it.each(["Escape", "button"])("clears the shared search with %s and keeps focus in the chat list", (action) => {
     vi.spyOn(refresh, "uiRefresh", "get").mockReturnValue(true);
-    renderSidebar({ initialSearch: "Former" });
+    renderSidebar({ initialSearch: "Second" });
     const input = container.querySelector<HTMLInputElement>('[data-toolbar-search] input[aria-label="Search chats"]')!;
-    expect(input.value).toBe("Former");
+    expect(input.value).toBe("Second");
     expect(container.querySelectorAll("nav a")).toHaveLength(1);
     act(() => {
       if (action === "button") {
@@ -141,10 +151,11 @@ describe("AgentConversationSidebar row kebab menu", () => {
     expect(live).not.toHaveBeenCalled();
   });
 
-  it("places the kebab menu to the left of the pin and shows only 'Configure <Agent name>'", () => {
+  it("places the kebab menu to the left of the pin and shows 'Configure <Agent name>' and 'View <Agent name>'s Tasks'", () => {
     const onSelect = vi.fn();
     const onConfigureAgent = vi.fn();
-    renderSidebar({ onSelect, onConfigureAgent });
+    const onViewAgentTasks = vi.fn();
+    renderSidebar({ onSelect, onConfigureAgent, onViewAgentTasks });
 
     const nav = container.querySelector('nav[aria-label="Agent conversations"]');
     expect(nav?.querySelectorAll("a")).toHaveLength(2);
@@ -160,9 +171,11 @@ describe("AgentConversationSidebar row kebab menu", () => {
     expect(actionLabels).toEqual(["More actions for Antigravity", "Pin Antigravity"]);
 
     const items = [...document.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')];
-    expect(items).toHaveLength(1);
+    expect(items).toHaveLength(2);
     expect(items[0]?.textContent).toBe("Configure Antigravity");
     expect(items[0]?.getAttribute("href")).toBe("/PAP/agents/antigravity/runtime");
+    expect(items[1]?.textContent).toBe("View Antigravity's Tasks");
+    expect(items[1]?.getAttribute("href")).toBe("/PAP/issues?participantAgentId=agent-1&view=all");
 
     act(() => {
       items[0]!.click();
@@ -170,6 +183,17 @@ describe("AgentConversationSidebar row kebab menu", () => {
     expect(onConfigureAgent).toHaveBeenCalledTimes(1);
     expect(onConfigureAgent.mock.calls[0]?.[0]?.id).toBe("agent-1");
     expect(container.querySelector('[data-testid="location"]')?.textContent).toBe("/PAP/agents/antigravity/runtime");
+
+    openMenu("Antigravity");
+    const reopenedItems = [...document.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')];
+    act(() => {
+      reopenedItems[1]!.click();
+    });
+    expect(onViewAgentTasks).toHaveBeenCalledTimes(1);
+    expect(onViewAgentTasks.mock.calls[0]?.[0]?.id).toBe("agent-1");
+    expect(container.querySelector('[data-testid="location"]')?.textContent).toBe(
+      "/PAP/issues?participantAgentId=agent-1&view=all",
+    );
   });
 
   it("orders kebab, pin, and drag handle in one action cluster on pinned rows", () => {
@@ -182,7 +206,7 @@ describe("AgentConversationSidebar row kebab menu", () => {
       .querySelector<HTMLButtonElement>('button[aria-label="More actions for Antigravity"]')
       ?.closest(".agent-contact-pin-row");
     const unpinnedRow = container
-      .querySelector<HTMLButtonElement>('button[aria-label="More actions for Former Helper"]')
+      .querySelector<HTMLButtonElement>('button[aria-label="More actions for Second Helper"]')
       ?.closest(".agent-contact-pin-row");
     expect(
       [...(pinnedRow?.querySelectorAll(".agent-contact-actions button") ?? [])].map((button) =>
@@ -193,7 +217,7 @@ describe("AgentConversationSidebar row kebab menu", () => {
       [...(unpinnedRow?.querySelectorAll(".agent-contact-actions button") ?? [])].map((button) =>
         button.getAttribute("aria-label"),
       ),
-    ).toEqual(["More actions for Former Helper", "Pin Former Helper"]);
+    ).toEqual(["More actions for Second Helper", "Pin Second Helper"]);
   });
 
   it("keeps kebab left of pin without overlap when pinnedAgentIds is passed without onReorderPins", () => {
@@ -211,14 +235,49 @@ describe("AgentConversationSidebar row kebab menu", () => {
     ).toEqual(["More actions for Antigravity", "Pin Antigravity"]);
   });
 
-  it("routes terminated agents to their configuration page by id", () => {
-    renderSidebar();
-    openMenu("Former Helper");
+  it("does not show terminated agents in the chat sidebar even when pinned or matched by search", () => {
+    renderSidebar({
+      agents: [
+        makeAgent({ id: "agent-1", name: "Antigravity", urlKey: "antigravity" }),
+        makeAgent({ id: "agent-2", name: "Dot 2", urlKey: "dot-2", status: "terminated" }),
+      ],
+      pinnedAgentIds: ["agent-2"],
+      onReorderPins: vi.fn(),
+    });
 
-    const items = [...document.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')];
-    expect(items).toHaveLength(1);
-    expect(items[0]?.textContent).toBe("Configure Former Helper");
-    expect(items[0]?.getAttribute("href")).toBe("/PAP/agents/agent-2/runtime");
+    const links = [...container.querySelectorAll<HTMLAnchorElement>('nav[aria-label="Agent conversations"] a')];
+    expect(links.map((link) => link.getAttribute("aria-label"))).toEqual(["Open chat with Antigravity"]);
+    expect(container.textContent).not.toContain("Dot 2");
+    expect(container.textContent).not.toContain("Terminated");
+  });
+
+  it("shows empty chat state when only terminated agents are provided", () => {
+    renderSidebar({
+      agents: [makeAgent({ id: "agent-2", name: "Dot 2", urlKey: "dot-2", status: "terminated" })],
+    });
+
+    expect(container.querySelector('nav[aria-label="Agent conversations"]')).toBeNull();
+    expect(container.textContent).toContain("No chats yet");
+    expect(container.textContent).not.toContain("Dot 2");
+  });
+
+  it("ignores terminated agents in mobileSwitcher unread counts", () => {
+    renderSidebar({
+      mobileSwitcher: true,
+      agents: [
+        makeAgent({ id: "agent-1", name: "Antigravity", urlKey: "antigravity" }),
+        makeAgent({ id: "agent-2", name: "Dot 2", urlKey: "dot-2", status: "terminated" }),
+      ],
+      activeId: "agent-1",
+      unreadMessageCounts: new Map([
+        ["agent-1", 1],
+        ["agent-2", 7],
+      ]),
+    });
+
+    const trigger = container.querySelector('[data-mobile-contextual-nav="agent-chat"]');
+    expect(trigger?.textContent).toContain("Antigravity");
+    expect(trigger?.textContent).not.toContain("7");
   });
 
   it("keeps pinned unread rows readable on touch pointers by anchoring the badge to the avatar", () => {
@@ -244,5 +303,219 @@ describe("AgentConversationSidebar row kebab menu", () => {
     const alert = container.querySelector('[role="alert"]');
     expect(alert?.textContent).toBe("Couldn't save pin preference.");
     expect(alert?.closest(".agent-contact-actions")).toBeNull();
+  });
+
+  it("renders the desktop topNavSwitcher with the 3D watching character, name only, unread badge, and picker", () => {
+    const characterSpy = vi.spyOn(character, "AgentCharacter").mockImplementation(({ agent }) => (
+      <span data-testid="top-nav-3d-character">{agent?.name}</span>
+    ));
+    const onSelect = vi.fn();
+
+    renderSidebar({
+      topNavSwitcher: true,
+      agents: [
+        makeAgent({ id: "agent-1", name: "Antigravity", title: "Staff Engineer", urlKey: "antigravity" }),
+        makeAgent({ id: "agent-2", name: "Second Helper", title: "Designer", urlKey: "second-helper" }),
+      ],
+      activeId: "agent-1",
+      unreadMessageCounts: new Map([
+        ["agent-1", 1],
+        ["agent-2", 4],
+      ]),
+      onSelect,
+    });
+
+    expect(container.querySelector('nav[aria-label="Agent conversations"]')).toBeNull();
+    const trigger = container.querySelector<HTMLButtonElement>('[data-desktop-contextual-nav="agent-chat"]');
+    expect(trigger).not.toBeNull();
+    expect(trigger?.getAttribute("aria-label")).toBe("Switch agent. Currently Antigravity");
+    expect(trigger?.textContent).toContain("Antigravity");
+    expect(trigger?.textContent).not.toContain("Staff Engineer");
+    expect(trigger?.textContent).toContain("4");
+    expect(container.querySelector('button[aria-label="Pin Antigravity"]')).toBeNull();
+    expect(container.querySelector('button[aria-label="More actions for Antigravity"]')).toBeNull();
+    expect(container.querySelector('[data-testid="top-nav-3d-character"]')?.textContent).toBe("Antigravity");
+    expect(characterSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        size: 40,
+        trackingScope: "page",
+        followCursor: true,
+      }),
+      undefined,
+    );
+
+    act(() => {
+      trigger!.click();
+    });
+
+    const secondOption = Array.from(document.body.querySelectorAll('[role="option"]')).find((el) =>
+      el.textContent?.includes("Second Helper"),
+    ) as HTMLElement | undefined;
+    expect(secondOption).toBeTruthy();
+    act(() => {
+      secondOption!.click();
+    });
+    expect(onSelect).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "agent-2", name: "Second Helper" }),
+      expect.any(AbortSignal),
+    );
+  });
+
+  it("omits pin controls in topNavSwitcher while ordering pinned agents first in the picker", () => {
+    vi.spyOn(character, "AgentCharacter").mockImplementation(({ agent }) => (
+      <span data-testid="top-nav-3d-character">{agent?.name}</span>
+    ));
+
+    renderSidebar({
+      topNavSwitcher: true,
+      agents: [
+        makeAgent({ id: "agent-1", name: "Antigravity", title: "Staff Engineer", urlKey: "antigravity" }),
+        makeAgent({ id: "agent-2", name: "Second Helper", title: "Designer", urlKey: "second-helper" }),
+      ],
+      activeId: "agent-1",
+      pinnedAgentIds: ["agent-2"],
+      pinError: "Couldn't save pin preference.",
+      renderAgentAction: (agent) => (
+        <button type="button" aria-label={`Pin ${agent.name}`}>
+          Pin
+        </button>
+      ),
+    });
+
+    expect(container.querySelector('button[aria-label="Pin Antigravity"]')).toBeNull();
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+
+    const trigger = container.querySelector<HTMLButtonElement>('[data-desktop-contextual-nav="agent-chat"]');
+    act(() => {
+      trigger!.click();
+    });
+
+    const options = Array.from(document.body.querySelectorAll('[role="option"]'));
+    expect(options[0]?.textContent).toContain("Second Helper");
+    expect(options[1]?.textContent).toContain("Antigravity");
+  });
+
+  it("sorts agents with unread badges ahead of read agents in the topNavSwitcher picker", () => {
+    vi.spyOn(character, "AgentCharacter").mockImplementation(({ agent }) => (
+      <span data-testid="top-nav-3d-character">{agent?.name}</span>
+    ));
+
+    renderSidebar({
+      topNavSwitcher: true,
+      agents: [
+        makeAgent({ id: "agent-1", name: "Mayer", title: "General", urlKey: "mayer" }),
+        makeAgent({ id: "agent-2", name: "Antigravity", title: "General", urlKey: "antigravity" }),
+        makeAgent({ id: "agent-3", name: "Codie", title: "General", urlKey: "codie" }),
+        makeAgent({ id: "agent-4", name: "Researcher", title: "General", urlKey: "researcher" }),
+      ],
+      activeId: "agent-1",
+      pinnedAgentIds: ["agent-2", "agent-4"],
+      unreadMessageCounts: new Map([
+        ["agent-3", 1],
+        ["agent-4", 2],
+      ]),
+    });
+
+    const trigger = container.querySelector<HTMLButtonElement>('[data-desktop-contextual-nav="agent-chat"]');
+    act(() => {
+      trigger!.click();
+    });
+
+    const optionNames = Array.from(document.body.querySelectorAll('[role="option"]')).map(
+      (option) => option.querySelector(".font-medium")?.textContent ?? "",
+    );
+    // Unread pinned first, then unread unpinned, then read pinned, then read unpinned.
+    expect(optionNames).toEqual(["Researcher", "Codie", "Antigravity", "Mayer"]);
+  });
+
+  it("renders only the three-dots actions menu in topNavActions", () => {
+    const onConfigureAgent = vi.fn();
+    const onViewAgentTasks = vi.fn();
+
+    renderSidebar({
+      topNavActions: true,
+      agents: [
+        makeAgent({ id: "agent-1", name: "Antigravity", title: "Staff Engineer", urlKey: "antigravity" }),
+      ],
+      activeId: "agent-1",
+      onConfigureAgent,
+      onViewAgentTasks,
+    });
+
+    expect(container.querySelector('[data-desktop-contextual-nav="agent-chat"]')).toBeNull();
+    expect(container.querySelector('button[aria-label="Pin Antigravity"]')).toBeNull();
+
+    openMenu("Antigravity");
+    const items = [...document.querySelectorAll<HTMLElement>('[role="menu"] [role="menuitem"]')];
+    expect(items).toHaveLength(2);
+    expect(items[0]?.textContent).toBe("Configure Antigravity");
+    expect(items[0]?.getAttribute("href")).toBe("/PAP/agents/antigravity/runtime");
+    expect(items[1]?.textContent).toBe("View Antigravity's Tasks");
+    expect(items[1]?.getAttribute("href")).toBe("/PAP/issues?participantAgentId=agent-1&view=all");
+  });
+
+  it("orders unread and pinned agents first in linear work for hundreds of agents in topNavSwitcher", () => {
+    vi.spyOn(character, "AgentCharacter").mockImplementation(({ agent }) => (
+      <span data-testid="top-nav-3d-character">{agent?.name}</span>
+    ));
+    const agentCount = 300;
+    const pinnedCount = 30;
+    let idReads = 0;
+    const maxLinearIdReads = agentCount * 14;
+    const agents = Array.from({ length: agentCount }, (_, index) => {
+      const id = `agent-${index}`;
+      const base = makeAgent({
+        id,
+        name: `Agent ${String(index).padStart(3, "0")}`,
+        title: "Engineer",
+        urlKey: `agent-${index}`,
+      });
+      return new Proxy(base, {
+        get(target, prop, receiver) {
+          if (prop === "id") {
+            idReads += 1;
+            if (idReads > maxLinearIdReads) {
+              throw new Error(`Exceeded linear work budget (${idReads} > ${maxLinearIdReads} id reads)`);
+            }
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+    });
+    const pinnedAgentIds = Array.from(
+      { length: pinnedCount },
+      (_, index) => `agent-${agentCount - 1 - index * 5}`,
+    );
+    const unreadMessageCounts = new Map<string, number>([
+      ["agent-294", 2], // pinned unread
+      ["agent-5", 1], // unpinned unread
+      ["agent-150", 3], // unpinned unread
+    ]);
+
+    renderSidebar({
+      topNavSwitcher: true,
+      agents,
+      activeId: "agent-0",
+      pinnedAgentIds,
+      unreadMessageCounts,
+    });
+
+    expect(idReads).toBeLessThanOrEqual(agentCount * 6);
+
+    const trigger = container.querySelector<HTMLButtonElement>('[data-desktop-contextual-nav="agent-chat"]');
+    act(() => {
+      trigger!.click();
+    });
+
+    expect(idReads).toBeLessThanOrEqual(maxLinearIdReads);
+
+    const options = Array.from(document.body.querySelectorAll('[role="option"]'));
+    expect(options.length).toBe(agentCount);
+    // Unread pinned first, then unread unpinned in relative order, then read pinned, then read unpinned.
+    expect(options[0]?.textContent).toContain("Agent 294");
+    expect(options[1]?.textContent).toContain("Agent 005");
+    expect(options[2]?.textContent).toContain("Agent 150");
+    expect(options[3]?.textContent).toContain("Agent 299");
+    expect(options[pinnedCount + 2]?.textContent).toContain("Agent 000");
   });
 });

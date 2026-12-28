@@ -49,7 +49,7 @@ export function measureConversationType(root: HTMLElement): ConversationTypeInve
       const computed = getComputedStyle(parent);
       if (computed.visibility !== "visible" || computed.opacity === "0") continue;
       let area = "Conversation support";
-      let source = "ui/src/components/design-sandbox/DesignSandboxTaskThread.tsx";
+      let source = "ui/storybook/support/design-sandbox/DesignSandboxTaskThread.tsx";
       const recipes: string[] = [];
       let opacity = 1;
       for (let ancestor: HTMLElement | null = parent; ancestor && ancestor !== example; ancestor = ancestor.parentElement) {

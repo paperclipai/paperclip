@@ -1,6 +1,7 @@
-import { is, Param, sql, type DriverValueEncoder } from "drizzle-orm";
-import { PgTransaction } from "drizzle-orm/pg-core";
-import type { Db } from "@paperclipai/db";
+import { types as utilTypes } from "node:util";
+import { is, Param, sql, type DriverValueEncoder, type SQL } from "drizzle-orm";
+import { PgDialect, PgTransaction } from "drizzle-orm/pg-core";
+import { databaseStatementCount, recordDatabaseStatement, type Db } from "@paperclipai/db";
 
 interface RebindablePreparedQuery {
   query?: { sql: string; params: unknown[] };
@@ -124,4 +125,83 @@ export function preparedStatement<Statement, Client extends object = Db>(prepare
 
 export function columnPlaceholder(name: string, column: DriverValueEncoder<unknown, unknown>): Param {
   return new Param(sql.placeholder(name), column);
+}
+
+export type UnsafeSqlClient = {
+  unsafe: <T extends unknown[]>(query: string, params?: unknown[]) => Promise<T>;
+  logQuery?: (query: string, params: unknown[]) => void;
+};
+
+export function getUnsafeSqlClient(db: unknown): UnsafeSqlClient | null {
+  if (!db || typeof db !== "object" || utilTypes.isProxy(db)) return null;
+  const candidate = db as {
+    $client?: { unsafe?: UnsafeSqlClient["unsafe"] };
+    session?: {
+      client?: { unsafe?: UnsafeSqlClient["unsafe"] };
+      logger?: { logQuery?: (query: string, params: unknown[]) => void };
+      prepareQuery?: unknown;
+    };
+  };
+  // Respect statement-limited or instrumented sessions (e.g. createStatementLimitedDb)
+  // that override `prepareQuery` on the session instance.
+  if (candidate.session && Object.prototype.hasOwnProperty.call(candidate.session, "prepareQuery")) {
+    return null;
+  }
+  const logger = candidate.session?.logger;
+  const logQuery = typeof logger?.logQuery === "function" ? (q: string, p: unknown[]) => logger.logQuery!(q, p) : undefined;
+  const sessionClient = candidate.session?.client;
+  if (sessionClient && typeof sessionClient.unsafe === "function") {
+    return { unsafe: sessionClient.unsafe.bind(sessionClient), logQuery };
+  }
+  const rootClient = candidate.$client;
+  if (rootClient && typeof rootClient.unsafe === "function") {
+    return { unsafe: rootClient.unsafe.bind(rootClient), logQuery };
+  }
+  return null;
+}
+
+const sharedPgDialect = new PgDialect();
+
+export type CompiledSqlTemplate<Ctx> = {
+  sql: string;
+  bind: (ctx: Ctx) => unknown[];
+};
+
+/**
+ * Compiles a Drizzle `SQL` AST once using sentinel values and produces a
+ * reusable `{ sql, bind }` template that executes directly via `client.unsafe`
+ * without re-running `buildQueryFromSourceParams` on every call.
+ */
+export function compileSqlTemplate<Ctx>(
+  query: SQL,
+  resolveSentinel: (param: unknown) => ((ctx: Ctx) => unknown) | null,
+): CompiledSqlTemplate<Ctx> {
+  const compiled = sharedPgDialect.sqlToQuery(query);
+  const getters = compiled.params.map((param) => {
+    const resolver = resolveSentinel(param);
+    return resolver ?? (() => param);
+  });
+  return {
+    sql: compiled.sql,
+    bind: (ctx: Ctx) => {
+      const bound = new Array<unknown>(getters.length);
+      for (let i = 0; i < getters.length; i += 1) {
+        bound[i] = getters[i]!(ctx);
+      }
+      return bound;
+    },
+  };
+}
+
+export async function executeUnsafeSql<T extends Record<string, unknown>>(
+  client: UnsafeSqlClient,
+  queryText: string,
+  params: unknown[],
+): Promise<T[]> {
+  const beforeCount = databaseStatementCount();
+  client.logQuery?.(queryText, params);
+  if (databaseStatementCount() === beforeCount) {
+    recordDatabaseStatement();
+  }
+  return client.unsafe<T[]>(queryText, params);
 }

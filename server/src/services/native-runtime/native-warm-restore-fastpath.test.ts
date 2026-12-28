@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import {
   resolveResumedIncompleteHarnessRecovery,
+  shouldFastPathBrandNewWarmControllerRestore,
   shouldFastPathWarmControllerRestore,
 } from "./native-session-executor.js";
 
@@ -139,6 +140,42 @@ describe("shouldFastPathWarmControllerRestore", () => {
       retainedRunId: "run-2",
       existingIdentity: makeIdentity({ runId: "run-2", normalizedSessionId: "session-other" }),
     })).toBe(false);
+  });
+});
+
+describe("shouldFastPathBrandNewWarmControllerRestore", () => {
+  it("returns true only for a freshly minted remote session with no prior local state or continuity break", () => {
+    expect(shouldFastPathBrandNewWarmControllerRestore({
+      brandNewNativeSession: true,
+      runnerExecutionTarget: makeSandboxTarget("created"),
+      retiredContinuityBreak: false,
+      retainedRunId: undefined,
+      unconnected: null,
+      existingIdentity: null,
+      existingBackupIdentity: null,
+      hasLocalCheckpoint: false,
+    })).toBe(true);
+  });
+
+  it("fails closed when brandNewNativeSession is false/unset or any prior state exists", () => {
+    const base = {
+      brandNewNativeSession: true,
+      runnerExecutionTarget: makeSandboxTarget("created"),
+      retiredContinuityBreak: false,
+      retainedRunId: undefined,
+      unconnected: null,
+      existingIdentity: null,
+      existingBackupIdentity: null,
+      hasLocalCheckpoint: false,
+    };
+    expect(shouldFastPathBrandNewWarmControllerRestore({ ...base, brandNewNativeSession: false })).toBe(false);
+    expect(shouldFastPathBrandNewWarmControllerRestore({ ...base, brandNewNativeSession: undefined })).toBe(false);
+    expect(shouldFastPathBrandNewWarmControllerRestore({ ...base, retiredContinuityBreak: true })).toBe(false);
+    expect(shouldFastPathBrandNewWarmControllerRestore({ ...base, retainedRunId: "run-0" })).toBe(false);
+    expect(shouldFastPathBrandNewWarmControllerRestore({ ...base, unconnected: { replacementBootstrap: true } })).toBe(false);
+    expect(shouldFastPathBrandNewWarmControllerRestore({ ...base, existingIdentity: makeIdentity() })).toBe(false);
+    expect(shouldFastPathBrandNewWarmControllerRestore({ ...base, existingBackupIdentity: makeIdentity() })).toBe(false);
+    expect(shouldFastPathBrandNewWarmControllerRestore({ ...base, hasLocalCheckpoint: true })).toBe(false);
   });
 });
 

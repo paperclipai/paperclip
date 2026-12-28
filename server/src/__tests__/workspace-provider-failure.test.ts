@@ -25,6 +25,7 @@ import {
 } from "../services/workspace-provider-failure.js";
 import {
   buildNoRunningExecutionNoticeSeed,
+  buildNonRetryableContinuationNoticeSeed,
   buildStrandedRecoveryEscalationNotice,
 } from "../services/recovery/stranded-notice.js";
 
@@ -247,7 +248,7 @@ describe("workspace provider call failures", () => {
     for (const reason of ["context_changed", "deadline_exceeded"] as const) {
       const failure = workspaceProviderCallFailure(await providerRejection(new PluginWorkspaceOperationError(reason, "private detail")));
       expect(failure.summary()).toEqual({ kind: "provider", reason, retryable: true });
-      expect(findRetryableWorkspaceStorageSetupCode(new Error("setup failed", { cause: failure }))).toBeNull();
+      expect(findRetryableWorkspaceStorageSetupCode(new Error("setup failed", { cause: failure }))).toBe("workspace_storage_incomplete");
     }
 
     const nonRetryable = workspaceProviderCallFailure(await providerRejection(new PluginWorkspaceOperationError("credential_unavailable", "private detail")));
@@ -299,5 +300,58 @@ describe("workspace provider call failures", () => {
     expect(JSON.stringify(notice.presentation)).toContain("Agent computer was not ready");
     expect(notice.body).toContain("no agent work started");
     expect(notice.body).not.toMatch(/retried automatically|tries again automatically/);
+  });
+
+  it("sets nextAction on no-running-execution notices from workspaceProviderFailure and explains project_access_denied", () => {
+    const saved = readWorkspaceProviderFailure({
+      workspaceProviderFailure: { kind: "provider", reason: "credential_unavailable", retryable: false },
+    });
+    const seed = buildNoRunningExecutionNoticeSeed({ status: "in_progress", workspaceProviderFailure: saved });
+    expect(seed.nextAction).toContain("Git credential");
+
+    const providerNotice = buildStrandedRecoveryEscalationNotice({
+      seed,
+      recoveryActionId: id(20),
+      recoveryOwner: null,
+      sourceRun: {
+        id: id(21),
+        status: "failed",
+        errorCode: "workspace_provider_failed",
+        errorSummary: workspaceProviderFailureMessage(saved),
+      },
+    });
+    expect(JSON.stringify(providerNotice.metadata.sections)).toContain("Git credential");
+    expect(JSON.stringify(providerNotice.metadata.sections)).not.toContain("This attempt could not be finished.");
+
+    const nonRetryableSeed = buildNonRetryableContinuationNoticeSeed(saved);
+    expect(nonRetryableSeed.title).toBe("Workspace preparation failed");
+    expect(nonRetryableSeed.body).toContain("Git credential");
+    expect(nonRetryableSeed.nextAction).toContain("Git credential");
+
+    const nonRetryableNotice = buildStrandedRecoveryEscalationNotice({
+      seed: nonRetryableSeed,
+      recoveryActionId: id(24),
+      recoveryOwner: null,
+      sourceRun: {
+        id: id(25),
+        status: "failed",
+        errorCode: "workspace_provider_failed",
+        errorSummary: workspaceProviderFailureMessage(saved),
+      },
+    });
+    expect(nonRetryableNotice.body).toContain("Git credential");
+    expect(JSON.stringify(nonRetryableNotice.metadata.sections)).toContain("Git credential");
+    expect(JSON.stringify(nonRetryableNotice.metadata.sections)).not.toContain("This attempt could not be finished.");
+    expect(nonRetryableNotice.metadata.recoveryResponsibility).toBe("user");
+
+    const accessNotice = buildStrandedRecoveryEscalationNotice({
+      recoveryActionId: id(22),
+      recoveryOwner: null,
+      sourceRun: { id: id(23), status: "failed", errorCode: "project_access_denied" },
+    });
+    expect(accessNotice.presentation).toMatchObject({ title: "Project access required" });
+    expect(accessNotice.body).toMatch(/access to this project/i);
+    expect(JSON.stringify(accessNotice.metadata.sections)).toMatch(/Grant this agent access to the project/i);
+    expect(accessNotice.metadata.recoveryResponsibility).toBe("user");
   });
 });

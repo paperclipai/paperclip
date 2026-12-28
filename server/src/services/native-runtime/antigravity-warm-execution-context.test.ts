@@ -80,6 +80,8 @@ describe("parseAcpxBootstrapTimingSpans", () => {
         totalMs: 500,
         spans: [
           { name: "acpx.verify_installation", startOffsetMs: 0, durationMs: 40 },
+          { name: "acpx.credential", startOffsetMs: 40, durationMs: 35 },
+          { name: "acpx.configuration", startOffsetMs: 75, durationMs: 25 },
           { name: "acpx.spawn", startOffsetMs: 100, durationMs: 120 },
           { name: "acpx.initialize", startOffsetMs: 220, durationMs: 130 },
           { name: "acpx.session_open", startOffsetMs: 350, durationMs: 150 },
@@ -96,6 +98,8 @@ describe("parseAcpxBootstrapTimingSpans", () => {
     const spans = parseAcpxBootstrapTimingSpans(payload, 1_100, 1_800);
     expect(spans.map(span => span.name)).toEqual([
       "acpx.verify_installation",
+      "acpx.credential",
+      "acpx.configuration",
       "acpx.spawn",
       "acpx.initialize",
       "acpx.session_open",
@@ -109,8 +113,8 @@ describe("parseAcpxBootstrapTimingSpans", () => {
       await trace.record(span);
     }
     const recorded = events.filter(event => event.eventType === NATIVE_RUN_SPAN_EVENT_TYPE);
-    expect(recorded).toHaveLength(8);
-    expect(recorded[1]?.payload).toMatchObject({
+    expect(recorded).toHaveLength(10);
+    expect(recorded[3]?.payload).toMatchObject({
       span: "acpx.spawn",
       startOffsetMs: 400,
       durationMs: 120,
@@ -268,6 +272,7 @@ describe("Antigravity warm sandbox NativeExecutionContext handoff consumer", () 
     await mkdir(join(root, "instructions"), { recursive: true });
     await writeFile(join(root, "instructions", "AGENTS.md"), "# instructions\n", "utf8");
     vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", join(root, "state"));
+    vi.stubEnv("PAPERCLIP_WARM_RUNNER_PARK_DELAY_MS", "0");
     vi.spyOn(antigravityRelease, "antigravityReleasePending").mockReturnValue(false);
     vi.spyOn(antigravityConnectionPolicy, "antigravityConnectionRefusal").mockReturnValue(null);
     vi.spyOn(controllerRecovery, "resolveNativeControllerRecovery").mockResolvedValue({ kind: "no_prior_execution" });

@@ -1,7 +1,7 @@
 import { uiStyle } from "@/lib/ui-refresh";
 import { errorCodes, isTransientError } from "@/api/errors";
 import { useQueryView } from "@/components/QueryView";
-import { useCoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
+import { ToolbarSearch } from "@/components/ToolbarSearch";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { bindAccount } from "@/lib/account-scope";
 import { useWarmTaskDetailCode } from "@/hooks/useWarmTaskDetailCode";
@@ -112,7 +112,6 @@ import {
 import { IssueFiltersPopover } from "../components/IssueFiltersPopover";
 import { InboxArchiveButton, IssueRow } from "../components/IssueRow";
 import { SwipeToArchive } from "../components/SwipeToArchive";
-import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import { useInboxTouchedIssues } from "../hooks/useInboxTouchedIssues";
 import { useInboxMineIssues } from "../hooks/useInboxMineIssues";
 import { TaskListPagination } from "../components/TaskListPagination";
@@ -120,7 +119,6 @@ import { TaskListPagination } from "../components/TaskListPagination";
 const BlockedInboxView = lazy(() =>
   import("../components/BlockedInboxView").then((module) => ({ default: module.BlockedInboxView })),
 );
-const LegacyInbox = lazy(() => import("./LegacyInbox").then((module) => ({ default: module.Inbox })));
 
 import { StatusIcon } from "../components/StatusIcon";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
@@ -859,15 +857,7 @@ export interface InboxSurfaceProps {
 }
 
 export function Inbox(props: InboxSurfaceProps = {}) {
-  const { enabled: streamlinedUiEnabled } = useStreamlinedUiEnabled();
-  const coordinator = useCoordinatorPresentation();
-  return streamlinedUiEnabled || coordinator ? (
-    <StreamlinedInbox {...props} />
-  ) : (
-    <Suspense fallback={<PageSkeleton variant="inbox" />}>
-      <LegacyInbox />
-    </Suspense>
-  );
+  return <StreamlinedInbox {...props} />;
 }
 
 function StreamlinedInbox({
@@ -966,7 +956,6 @@ function StreamlinedInbox({
     enabled: !!selectedCompanyId,
   });
   const isolatedWorkspacesEnabled = experimentalSettings?.enableIsolatedWorkspaces === true;
-  const externalObjectsEnabled = experimentalSettings?.enableExternalObjects === true;
 
   useEffect(() => {
     setBreadcrumbs([{ label: surfaceLabel }]);
@@ -1959,15 +1948,6 @@ function StreamlinedInbox({
       issueFilters: { ...previous.issueFilters, ...patch },
     }));
   }, [updateFilterPreferences]);
-  useEffect(() => {
-    if (!experimentalSettingsLoaded || externalObjectsEnabled || issueFilters.externalObjectStatuses.length === 0) return;
-    updateIssueFilters({ externalObjectStatuses: [] });
-  }, [
-    experimentalSettingsLoaded,
-    externalObjectsEnabled,
-    issueFilters.externalObjectStatuses.length,
-    updateIssueFilters,
-  ]);
   const updateAllCategoryFilter = useCallback((value: InboxCategoryFilter) => {
     updateFilterPreferences((previous) => ({ ...previous, allCategoryFilter: value }));
   }, [updateFilterPreferences]);
@@ -2813,38 +2793,17 @@ function StreamlinedInbox({
             />
           </Tabs>
         )}
-        search={(
-          <div className="relative ml-auto w-full sm:w-(--sz-220px)">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-            <Input
-              type="search"
-              placeholder={`Search ${surfaceLabel.toLowerCase()}…`}
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              onKeyDown={(e) => {
-                if (shouldBlurPageSearchOnEnter({
-                  key: e.key,
-                  isComposing: e.nativeEvent.isComposing,
-                })) {
-                  e.currentTarget.blur();
-                  return;
-                }
-
-                if (shouldBlurPageSearchOnEscape({
-                  key: e.key,
-                  isComposing: e.nativeEvent.isComposing,
-                  currentValue: e.currentTarget.value,
-                })) {
-                  e.currentTarget.blur();
-                }
-              }}
-              className="h-8 w-full pl-8 text-xs"
-              data-page-search-target="true"
-            />
-          </div>
-        )}
         controls={(
           <>
+          <ToolbarSearch
+            expandable
+            query={searchQuery}
+            onQueryChange={setSearchQuery}
+            label={`Search ${surfaceLabel.toLowerCase()}`}
+            placeholder={`Search ${surfaceLabel.toLowerCase()}…`}
+            inputType="search"
+            pageSearchTarget
+          />
           {tab === "blocked" ? (
             <>
               <IssueFiltersPopover
@@ -2856,7 +2815,7 @@ function StreamlinedInbox({
                 projects={projects?.map((project) => ({ id: project.id, name: project.name }))}
                 labels={labels}
                 currentUserId={currentUserId}
-                enableExternalObjectFilters={externalObjectsEnabled}
+                enableExternalObjectFilters={true}
                 enableAgentCreatedVisibilityFilter
                 buttonVariant="outline"
                 iconOnly
@@ -2961,7 +2920,7 @@ function StreamlinedInbox({
                 projects={projects?.map((project) => ({ id: project.id, name: project.name }))}
                 labels={labels}
                 currentUserId={currentUserId}
-                enableExternalObjectFilters={externalObjectsEnabled}
+                enableExternalObjectFilters={true}
                 enableAgentCreatedVisibilityFilter
                 buttonVariant="outline"
                 iconOnly

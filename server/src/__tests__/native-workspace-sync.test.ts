@@ -114,17 +114,18 @@ describe("native workspace sync durable metadata", () => {
     expect(select).not.toHaveBeenCalled();
   });
 
-  it("keeps the controller sandbox identity without staging or exporting a text-only Dot workspace", async () => {
-    const home = await mkdtemp(path.join(os.tmpdir(), "dot-controller-"));
+  it.each(["openai_dot", "grok_bot", "muse"] as const)("keeps the %s controller sandbox identity without transferring files", async (provider) => {
+    const home = await mkdtemp(path.join(os.tmpdir(), "external-controller-"));
     cleanupDirs.push(home);
     process.env.PAPERCLIP_HOME = home;
     const run = {
-      id: "dot-run", companyId: "company", agentId: "agent", issueId: "chat", nativeIssueId: "chat",
-      runtimeMode: "native", driverKind: "openai_dot_mcp",
+      id: "external-run", companyId: "company", agentId: "agent", issueId: "task", nativeIssueId: "task",
+      runtimeMode: "native", driverKind: provider === "grok_bot" ? "grok_bot_mcp" : provider === "muse" ? "muse_external" : "openai_dot_mcp",
       runnerProfileJson: { nativeExecutionInput: {
-        schema: "paperclip.native-execution-input.v6", provider: { kind: "openai_dot" },
+        schema: provider === "muse" ? "paperclip.native-execution-input.v8" : "paperclip.native-execution-input.v6",
+        provider: { kind: provider, ...(provider === "muse" ? { bridgeRevision: "muse-v1" } : {}) },
         workspace: { access: "none", cwd: null },
-        binding: { runId: "dot-run", companyId: "company", agentId: "agent", issueId: "chat" },
+        binding: { runId: "external-run", companyId: "company", agentId: "agent", issueId: "task" },
       } },
     };
     const write = vi.fn((update: { runnerProfileJson?: typeof run.runnerProfileJson }) => ({
@@ -137,25 +138,41 @@ describe("native workspace sync durable metadata", () => {
       select: rows, update: () => ({ set: write }), execute: vi.fn(),
     }) };
     const execute = vi.fn();
+    const lease = { id: "lease", companyId: run.companyId, issueId: run.issueId,
+      heartbeatRunId: run.id, providerLeaseId: "sandbox" };
     const input = {
       db: db as never, runId: run.id, companyId: run.companyId, workspaceId: run.id,
-      workspaceLocalDir: path.join(home, "workspace"), dotControllerOnly: true,
-      lease: { id: "lease", companyId: run.companyId, issueId: run.issueId,
-        heartbeatRunId: run.id, providerLeaseId: "sandbox" } as never,
+      workspaceLocalDir: path.join(home, "workspace"), controllerOnly: true,
+      lease: lease as never,
       target: { kind: "remote", transport: "sandbox", remoteCwd: "/workspace", leaseId: "lease",
         providerKey: "daytona", runner: { execute } } as never,
     };
     await expect(prepareNativeWorkspaceSync(input)).resolves.toBeNull();
-    const profile = run.runnerProfileJson as Record<string, unknown>;
-    expect(readNativeWorkspaceSyncReference(profile.nativeWorkspaceSync)).toMatchObject({
+    const readReference = () => readNativeWorkspaceSyncReference((run.runnerProfileJson as Record<string, unknown>).nativeWorkspaceSync);
+    const reference = readReference()!;
+    expect(reference).toMatchObject({
       controllerOnly: true, state: "prepared", leaseId: "lease", providerLeaseId: "sandbox", remoteCwd: "/workspace",
     });
-    await expect(prepareNativeWorkspaceSync({
-      ...input, dotControllerOnly: false,
-      restartRecovery: { kind: "reattach_remote_runner", runId: run.id, leaseOwner: "controller", controllerGeneration: 2,
-        providerAttempt: 1, restartKind: "graceful", recoveryRequestId: null,
-        remote: { providerLeaseId: "sandbox", remoteCwd: "/workspace" } },
-    })).resolves.toBeNull();
+    const recovery = { ...input, controllerOnly: false,
+      restartRecovery: { kind: "reattach_remote_runner" as const, runId: run.id, leaseOwner: "controller", controllerGeneration: 2,
+        providerAttempt: 1, restartKind: "graceful" as const, recoveryRequestId: null,
+        remote: { providerLeaseId: "sandbox", remoteCwd: "/workspace" } } };
+    await expect(prepareNativeWorkspaceSync(recovery)).resolves.toBeNull();
+    await expect(prepareNativeWorkspaceSync({ ...recovery, lease: { ...lease, id: "wrong-lease" } as never }))
+      .rejects.toThrow("native_remote_recovery_lease_mismatch: stage=workspace_sync field=lease");
+    expect(readReference()).toEqual(reference);
+    await expect(stat(input.workspaceLocalDir)).rejects.toMatchObject({ code: "ENOENT" });
+    const { descriptor } = await nativeWorkspaceSyncInternals.readDescriptor({ runId: run.id, reference });
+    expect(descriptor.seed).toBeNull();
+
+    const { controllerOnly: _controllerOnly, ...previousDescriptor } = descriptor;
+    const previousReference = await nativeWorkspaceSyncInternals.writeDescriptor({
+      ...previousDescriptor, seed: { workspaceArchiveSha256: digest, gitArchiveSha256: null },
+    });
+    (run.runnerProfileJson as Record<string, unknown>).nativeWorkspaceSync = previousReference;
+    await expect(prepareNativeWorkspaceSync(input)).rejects.toThrow("native_workspace_sync_unexpected_existing_descriptor");
+    await expect(prepareNativeWorkspaceSync({ ...recovery, controllerOnly: true })).resolves.toBeNull();
+    expect(readReference()).toEqual(previousReference);
     expect(execute).not.toHaveBeenCalled();
   });
 

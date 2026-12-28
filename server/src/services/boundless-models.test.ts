@@ -36,6 +36,58 @@ it("lists and caches public Boundless harness models without sending credentials
   expect(fetchMock).toHaveBeenCalledTimes(2);
 });
 
+it("preserves non-empty access gating metadata from the Boundless catalog", async () => {
+  const fetchMock = vi.fn().mockResolvedValue({
+    ok: true,
+    json: async () => ({
+      currency: "USD",
+      data: [
+        {
+          id: "boundless/deepseek-v4.1-flash-1214-abliterated",
+          name: "DeepSeek V4.1 Flash 1214 Abliterated",
+          serving: true,
+          supports: ["text", "reasoning", "tool-use"],
+          access: "apply",
+          contextTokens: 1048576,
+        },
+        {
+          id: "deepseek/deepseek-v4.1-flash-1017",
+          name: "DeepSeek V4.1 Flash 1017",
+          serving: true,
+          supports: ["text", "tool-use"],
+        },
+        {
+          id: "z-ai/glm-5.3-flash",
+          name: "GLM-5.3 Flash",
+          serving: true,
+          supports: ["text", "tool-use"],
+          access: "   ",
+        },
+      ],
+    }),
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  const { listBoundlessModels, getCachedBoundlessModelContextTokens } = await import("./boundless-models.js");
+  expect(await listBoundlessModels()).toEqual([
+    {
+      id: "boundless/deepseek-v4.1-flash-1214-abliterated",
+      label: "DeepSeek V4.1 Flash 1214 Abliterated",
+      access: "apply",
+    },
+    {
+      id: "deepseek/deepseek-v4.1-flash-1017",
+      label: "DeepSeek V4.1 Flash 1017",
+    },
+    {
+      id: "z-ai/glm-5.3-flash",
+      label: "GLM-5.3 Flash",
+    },
+  ]);
+  expect(getCachedBoundlessModelContextTokens("boundless/deepseek-v4.1-flash-1214-abliterated")).toBe(1048576);
+  expect(getCachedBoundlessModelContextTokens("paperclip/boundless/deepseek-v4.1-flash-1214-abliterated")).toBe(1048576);
+  expect(getCachedBoundlessModelContextTokens("deepseek/deepseek-v4.1-flash-1017")).toBeUndefined();
+});
+
 it("marks network, timeout, rate-limit, and server failures as unavailable catalog errors without reporting contract bugs as outages", async () => {
   const { HttpError } = await import("../errors.js");
   vi.stubGlobal(

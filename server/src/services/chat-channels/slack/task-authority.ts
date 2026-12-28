@@ -163,7 +163,15 @@ export function createSlackTaskAuthorityRegistration(db: Db, options: SlackTaskA
     const [credentials, revisionDigest] = await Promise.all([
       measureRunPhase("connectors.slack.credentials", () => resolveCredentials(resolved.endpoint, db, ["botToken"])),
       includeRevision
-        ? measureRunPhase("connectors.slack.revision", () => slackAuthorizationRevision(db, binding.companyId, resolved.endpoint.id, resolved.endpoint.connectionId, binding.agentId, run.responsibleUserId!))
+        ? measureRunPhase("connectors.slack.revision", () => slackAuthorizationRevision(
+            db,
+            binding.companyId,
+            resolved.endpoint.id,
+            resolved.endpoint.connectionId,
+            binding.agentId,
+            run.responsibleUserId!,
+            { issueId: binding.issueId, projectId: resolved.issue.projectId ?? null },
+          ))
         : Promise.resolve(undefined),
     ]);
     if (!credentials.botToken) throw forbidden("Slack bot credential is unavailable");

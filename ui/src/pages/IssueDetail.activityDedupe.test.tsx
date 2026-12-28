@@ -289,7 +289,6 @@ describe("IssueDetail activity deduplication and sub-issue caching", () => {
         return json({
           session: { id: "s1", userId: "user-1" },
           user: { id: "user-1", email: "user@example.test", name: "User", image: null },
-          sentryDsn: null,
         });
       }
       if (pathname === "/api/cli-auth/me") {
@@ -499,8 +498,10 @@ describe("IssueDetail activity deduplication and sub-issue caching", () => {
     });
     await flushUi(8);
     expect(activityTabButton!.getAttribute("data-state")).toBe("active");
-    expect(container.textContent).toContain("Run ledger");
-    expect(container.textContent).toContain("made You responsible for the task");
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Run ledger");
+      expect(container.textContent).toContain("made You responsible for the task");
+    });
 
     const fullActivityRequests = () =>
       requests.filter((r) => /^GET \/api\/issues\/[^/]+\/activity$/.test(r));

@@ -40,7 +40,8 @@ export type ChunkLoadRecoveryOutcome =
   | "reload_cancelled"
   | "retries_exhausted"
   | "storage_unavailable"
-  | "disabled_after_abandon";
+  | "disabled_after_abandon"
+  | "offline";
 
 function isPositiveTime(value: number): boolean {
   return Number.isFinite(value) && value > 0;
@@ -57,6 +58,7 @@ type ChunkLoadRecoveryOptions = {
   storage?: () => ReloadStorage | null;
   reload?: () => void;
   now?: () => number;
+  isOnline?: () => boolean;
   navigationEvents?: ReloadEventSource | null;
   unloadEvents?: ReloadEventSource | null;
 };
@@ -84,6 +86,7 @@ export function createChunkLoadRecovery(options: ChunkLoadRecoveryOptions = {}) 
   const readStorage = options.storage ?? browserSessionStorage;
   const reload = options.reload ?? (() => window.location.reload());
   const now = options.now ?? Date.now;
+  const isOnline = options.isOnline ?? (() => typeof navigator === "undefined" || navigator.onLine !== false);
   const navigationEvents = options.navigationEvents !== undefined ? options.navigationEvents : browserNavigation();
   const unloadEvents = options.unloadEvents !== undefined
     ? options.unloadEvents
@@ -187,6 +190,7 @@ export function createChunkLoadRecovery(options: ChunkLoadRecoveryOptions = {}) 
     // isChunkLoadError accepts Error instances only.
     const chunkError = error as Error;
     priorOutcomes.delete(chunkError);
+    if (!isOnline()) return giveUp(chunkError, "offline");
     if (reloading) return waitForReload(chunkError);
     const at = now();
     if (abandoned && at - abandoned.at < RELOAD_GUARD_MS) {
@@ -259,7 +263,13 @@ export function createChunkLoadRecovery(options: ChunkLoadRecoveryOptions = {}) 
 
   function startChunkLoadRecovery(target: Pick<Window, "addEventListener" | "removeEventListener"> = window) {
     const onPreloadError = (event: Event) => {
-      reloadForChunkLoadError((event as Event & { payload?: unknown }).payload);
+      const payload = (event as Event & { payload?: unknown }).payload;
+      if (!isOnline()) {
+        reloadForChunkLoadError(payload);
+        event.preventDefault();
+        return;
+      }
+      reloadForChunkLoadError(payload);
     };
     target.addEventListener("vite:preloadError", onPreloadError);
     return () => target.removeEventListener("vite:preloadError", onPreloadError);

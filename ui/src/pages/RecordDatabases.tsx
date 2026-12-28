@@ -2,12 +2,14 @@ import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
+  ArrowUpDown,
+  Check,
   Database,
+  Download,
   Globe,
   Lock,
   MoreHorizontal,
   Pencil,
-  Search,
   Trash2,
   Users,
 } from "lucide-react";
@@ -17,11 +19,13 @@ import {
   matchesRecordDatabasePrefix,
   type RecordDatabase,
   type RecordDatabaseAccessMode,
+  type RecordDatabaseFolderNode,
   type UpdateRecordDatabaseDto,
 } from "@paperclipai/shared";
 import { describeError } from "@/api/errors";
 import { recordsApi, useRecordDetailMutations } from "@/api/records";
 import { EmptyState } from "@/components/EmptyState";
+import { ToolbarSearch } from "@/components/ToolbarSearch";
 import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import { RecordDetailContent } from "@/components/records/RecordDetailContent";
 import { RecordsExperimentalGate } from "@/components/records/RecordsExperimentalGate";
@@ -52,6 +56,8 @@ import {
   OpenDatabaseConfirmDialog,
   permissionRowToGrantDto,
 } from "@/components/records/DatabaseShareDialog";
+import { NamespaceShareDialog } from "@/components/records/NamespaceShareDialog";
+import { ExportDatabaseDialog } from "@/components/records/ExportDatabaseDialog";
 import { EditDatabaseDialog, RenameFolderDialog } from "@/components/records/RecordDatabaseDialogs";
 import {
   RecordFolderTreeRail,
@@ -73,6 +79,17 @@ export interface RecordDatabasesProps {
   folderPrefix?: string | null;
 }
 
+type RecordDatabaseListSort = "name" | "updated" | "created";
+
+const RECORD_DATABASE_LIST_SORT_OPTIONS: readonly {
+  value: RecordDatabaseListSort;
+  label: string;
+}[] = [
+  { value: "name", label: "Name (A–Z)" },
+  { value: "updated", label: "Recently updated" },
+  { value: "created", label: "Recently created" },
+];
+
 export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
   const { selectedCompanyId } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
@@ -81,9 +98,16 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
   const queryClient = useQueryClient();
 
   const [search, setSearch] = useState("");
+  const [sortBy, setSortBy] = useState<RecordDatabaseListSort>("name");
   const [renamingFolder, setRenamingFolder] = useState<string | null>(null);
+  const [sharingFolder, setSharingFolder] = useState<{
+    prefix: string;
+    accessMode: RecordDatabaseAccessMode;
+  } | null>(null);
+  const [confirmOpenFolder, setConfirmOpenFolder] = useState<string | null>(null);
   const [editingDatabase, setEditingDatabase] = useState<RecordDatabase | null>(null);
   const [sharingDatabase, setSharingDatabase] = useState<RecordDatabase | null>(null);
+  const [exportingDatabase, setExportingDatabase] = useState<RecordDatabase | null>(null);
   const [confirmOpenDatabase, setConfirmOpenDatabase] = useState<RecordDatabase | null>(null);
   const [mutationError, setMutationError] = useState<string | null>(null);
 
@@ -123,6 +147,15 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
     [folderTree],
   );
 
+  const activeFolderNode = useMemo<RecordDatabaseFolderNode | null>(() => {
+    if (!normalizedFolder) return null;
+    return (
+      flatFolders.find(
+        (folder) => folder.path.toLowerCase() === normalizedFolder.toLowerCase(),
+      ) ?? null
+    );
+  }, [flatFolders, normalizedFolder]);
+
   const existingPaths = useMemo(
     () => allDatabases.map((db) => db.path),
     [allDatabases],
@@ -132,21 +165,37 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
     const query = search.trim().toLowerCase();
     const subtreeFilter = normalizedFolder ? `${normalizedFolder}/` : null;
 
-    return allDatabases
-      .filter((db) => {
-        if (subtreeFilter && !matchesRecordDatabasePrefix(db.path, subtreeFilter)) {
-          return false;
-        }
-        if (!query) return true;
-        return (
-          db.name.toLowerCase().includes(query) ||
-          db.path.toLowerCase().includes(query) ||
-          (db.description?.toLowerCase().includes(query) ?? false)
-        );
-      })
-      .slice()
-      .sort((a, b) => a.path.localeCompare(b.path));
-  }, [allDatabases, normalizedFolder, search]);
+    const matched = allDatabases.filter((db) => {
+      if (subtreeFilter && !matchesRecordDatabasePrefix(db.path, subtreeFilter)) {
+        return false;
+      }
+      if (!query) return true;
+      return (
+        db.name.toLowerCase().includes(query) ||
+        db.path.toLowerCase().includes(query) ||
+        (db.description?.toLowerCase().includes(query) ?? false)
+      );
+    });
+
+    if (sortBy === "updated" || sortBy === "created") {
+      const decorated = matched.map((db) => ({
+        db,
+        timestamp: Date.parse(sortBy === "updated" ? db.updatedAt : db.createdAt),
+      }));
+      decorated.sort((a, b) => {
+        const diff = b.timestamp - a.timestamp;
+        if (Number.isFinite(diff) && diff !== 0) return diff;
+        return a.db.path.localeCompare(b.db.path);
+      });
+      return decorated.map((entry) => entry.db);
+    }
+
+    return matched.slice().sort((a, b) => {
+      const nameDiff = a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+      if (nameDiff !== 0) return nameDiff;
+      return a.path.localeCompare(b.path);
+    });
+  }, [allDatabases, normalizedFolder, search, sortBy]);
 
   const invalidateAllRecords = async () => {
     if (!selectedCompanyId) return;
@@ -220,6 +269,38 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
     },
   });
 
+  const changeFolderAccessModeMutation = useMutation({
+    mutationFn: async ({
+      prefix,
+      accessMode,
+    }: {
+      prefix: string;
+      accessMode: RecordDatabaseAccessMode;
+    }) => {
+      const current = await recordsApi.getFolderPermissions(selectedCompanyId!, prefix);
+      return recordsApi.putFolderPermissions(selectedCompanyId!, {
+        prefix,
+        accessMode,
+        permissions: current.permissions.map(permissionRowToGrantDto),
+      });
+    },
+    onSuccess: async (_result, { prefix, accessMode }) => {
+      setMutationError(null);
+      setConfirmOpenFolder(null);
+      await invalidateAllRecords();
+      pushToast({
+        title:
+          accessMode === "restricted"
+            ? `${prefix} is now private`
+            : `${prefix} is now open to the company`,
+        tone: "success",
+      });
+    },
+    onError: (err) => {
+      setMutationError(describeError(err).body);
+    },
+  });
+
   if (databasesQuery.isLoading || queryView.kind === "reconnecting") {
     return (
       <div className="space-y-4">
@@ -246,10 +327,43 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
 
   return (
     <div className={cn("space-y-5 pb-16 md:pb-8", ANALYTICS_WORK_CONTENT_CLASS)}>
-      <div className="space-y-1">
-        <h1 className="text-xl font-semibold text-foreground">
-          {normalizedFolder ? normalizedFolder.split("/").pop() : "Databases"}
-        </h1>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <h1 className="truncate text-xl font-semibold text-foreground">
+            {normalizedFolder ? normalizedFolder.split("/").pop() : "Databases"}
+          </h1>
+          {normalizedFolder && activeFolderNode?.accessMode === "restricted" ? (
+            <span
+              role="img"
+              aria-label="Private namespace"
+              className="inline-flex shrink-0 items-center text-muted-foreground"
+            >
+              <Lock className="size-4" aria-hidden="true" />
+            </span>
+          ) : null}
+        </div>
+        {normalizedFolder && activeFolderNode ? (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              setMutationError(null);
+              setSharingFolder({
+                prefix: activeFolderNode.path,
+                accessMode: activeFolderNode.accessMode ?? "company_open",
+              });
+            }}
+            className="shrink-0 gap-1.5 text-xs"
+          >
+            {activeFolderNode.accessMode === "restricted" ? (
+              <Lock className="size-3.5 text-muted-foreground" aria-hidden="true" />
+            ) : (
+              <Users className="size-3.5 text-muted-foreground" aria-hidden="true" />
+            )}
+            <span>{activeFolderNode.canManageAccess !== false ? "Share" : "View access"}</span>
+          </Button>
+        ) : null}
       </div>
 
       {mutationError && !renamingFolder && !editingDatabase ? (
@@ -266,25 +380,69 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
             setMutationError(null);
             setRenamingFolder(prefix);
           }}
+          onShareFolder={(node) => {
+            setMutationError(null);
+            setSharingFolder({
+              prefix: node.path,
+              accessMode: node.accessMode ?? "company_open",
+            });
+          }}
+          onToggleFolderPrivacy={(node) => {
+            setMutationError(null);
+            if (node.accessMode === "restricted") {
+              setConfirmOpenFolder(node.path);
+            } else {
+              changeFolderAccessModeMutation.mutate({
+                prefix: node.path,
+                accessMode: "restricted",
+              });
+            }
+          }}
         />
 
         <div className="min-w-0 flex-1 space-y-3">
-          <div className="relative min-w-0 sm:max-w-sm">
-            <Search
-              className="pointer-events-none absolute top-2.5 left-2.5 size-4 text-muted-foreground"
-              aria-hidden="true"
-            />
-            <Input
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
+          <div data-canonical-toolbar="record-databases" role="toolbar" aria-label="Databases controls" className="flex flex-wrap items-center justify-end gap-2">
+            <ToolbarSearch
+              expandable
+              query={search}
+              onQueryChange={setSearch}
+              label="Search databases"
               placeholder={
                 normalizedFolder
                   ? `Search in ${normalizedFolder}…`
                   : "Search databases…"
               }
-              aria-label="Search databases"
-              className="pl-8"
             />
+
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  aria-label="Sort databases"
+                  title={`Sort: ${RECORD_DATABASE_LIST_SORT_OPTIONS.find((opt) => opt.value === sortBy)?.label ?? "Sort"}`}
+                  data-active={sortBy !== "name" || undefined}
+                  className="shrink-0"
+                >
+                  <ArrowUpDown className="size-3.5" aria-hidden="true" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className={ANALYTICS_WORK_CONTENT_CLASS}>
+                {RECORD_DATABASE_LIST_SORT_OPTIONS.map((opt) => (
+                  <DropdownMenuItem
+                    key={opt.value}
+                    onClick={() => setSortBy(opt.value)}
+                    className="justify-between gap-3"
+                  >
+                    <span>{opt.label}</span>
+                    {sortBy === opt.value ? (
+                      <Check className="size-3.5 text-foreground" aria-hidden="true" />
+                    ) : null}
+                  </DropdownMenuItem>
+                ))}
+              </DropdownMenuContent>
+            </DropdownMenu>
           </div>
 
           {allDatabases.length === 0 ? (
@@ -384,6 +542,15 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
                               </Button>
                             </DropdownMenuTrigger>
                             <DropdownMenuContent align="end" className={ANALYTICS_WORK_CONTENT_CLASS}>
+                              <DropdownMenuItem
+                                onClick={() => {
+                                  setMutationError(null);
+                                  setExportingDatabase(db);
+                                }}
+                              >
+                                <Download className="size-3.5" />
+                                Export…
+                              </DropdownMenuItem>
                               <DropdownMenuItem
                                 onClick={() => {
                                   setMutationError(null);
@@ -501,6 +668,43 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
         open={Boolean(sharingDatabase)}
         onOpenChange={(open) => {
           if (!open) setSharingDatabase(null);
+        }}
+      />
+
+      <NamespaceShareDialog
+        companyId={selectedCompanyId ?? ""}
+        folderPrefix={sharingFolder?.prefix ?? null}
+        initialAccessMode={sharingFolder?.accessMode ?? "company_open"}
+        open={Boolean(sharingFolder)}
+        onOpenChange={(open) => {
+          if (!open) setSharingFolder(null);
+        }}
+      />
+
+      <OpenDatabaseConfirmDialog
+        databaseName={confirmOpenFolder ?? "namespace"}
+        title={`Open ${confirmOpenFolder ?? "namespace"} to the company?`}
+        description={`Everyone in the company and its agents will be able to browse and edit databases in ${confirmOpenFolder ?? "this namespace"}.`}
+        open={Boolean(confirmOpenFolder)}
+        pending={changeFolderAccessModeMutation.isPending}
+        onOpenChange={(open) => {
+          if (!open) setConfirmOpenFolder(null);
+        }}
+        onConfirm={() => {
+          if (!confirmOpenFolder) return;
+          changeFolderAccessModeMutation.mutate({
+            prefix: confirmOpenFolder,
+            accessMode: "company_open",
+          });
+        }}
+      />
+
+      <ExportDatabaseDialog
+        companyId={selectedCompanyId ?? ""}
+        database={exportingDatabase}
+        open={Boolean(exportingDatabase)}
+        onOpenChange={(open) => {
+          if (!open) setExportingDatabase(null);
         }}
       />
 

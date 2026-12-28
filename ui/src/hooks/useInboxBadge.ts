@@ -17,7 +17,7 @@ import {
   loadReadInboxItems,
   saveReadInboxItems,
   READ_ITEMS_KEY,
-} from "../lib/inbox";
+} from "../lib/inbox-storage";
 
 export function useDismissedInboxAlerts() {
   const [dismissed, setDismissed] = useState<Set<string>>(loadDismissedInboxAlerts);
