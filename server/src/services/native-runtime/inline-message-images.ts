@@ -14,6 +14,8 @@ const INLINE_IMAGE_EMBED_RE =
   /!\[((?:\\.|[^\]\\])*)\]\((\.paperclip\/inline-images\/([a-f0-9]{32})\.(png|jpe?g|webp|gif))\)/gi;
 
 const MAX_INLINE_IMAGE_BYTES = 20 * 1024 * 1024;
+const MAX_INLINE_IMAGES_PER_RUN = 32;
+const MAX_INLINE_IMAGE_BYTES_PER_RUN = 64 * 1024 * 1024;
 
 const EXT_TO_MIME: Readonly<Record<string, string>> = {
   png: "image/png",
@@ -56,6 +58,7 @@ async function assertNoSymlinks(root: string, relPath: string): Promise<boolean>
 async function readConfinedLocalInlineImage(
   workspaceRoot: string,
   relPath: string,
+  maxBytes: number = MAX_INLINE_IMAGE_BYTES,
 ): Promise<Buffer | null> {
   try {
     const resolvedRoot = await realpath(workspaceRoot);
@@ -94,7 +97,7 @@ async function readConfinedLocalInlineImage(
       }
 
       const byteSize = Number(before.size);
-      if (!Number.isSafeInteger(byteSize) || byteSize <= 0 || byteSize > MAX_INLINE_IMAGE_BYTES) {
+      if (!Number.isSafeInteger(byteSize) || byteSize <= 0 || byteSize > maxBytes) {
         return null;
       }
 
@@ -161,6 +164,8 @@ export function createInlineMessageImageMaterializer(
   input: InlineMessageImageMaterializerInput,
 ): (text: string) => Promise<string> {
   const uploadedByPath = new Map<string, Promise<string | null>>();
+  let materializedCount = 0;
+  let materializedBytes = 0;
 
   const loadCurrentAttachmentsByKey = async (): Promise<Map<string, string>> => {
     const byKey = new Map<string, string>();
@@ -195,6 +200,16 @@ export function createInlineMessageImageMaterializer(
     const existing = uploadedByPath.get(relPath);
     if (existing) return existing;
 
+    if (materializedCount >= MAX_INLINE_IMAGES_PER_RUN) {
+      return Promise.resolve(null);
+    }
+    const remainingBytes = MAX_INLINE_IMAGE_BYTES_PER_RUN - materializedBytes;
+    if (remainingBytes <= 0) {
+      return Promise.resolve(null);
+    }
+    const readLimit = Math.min(MAX_INLINE_IMAGE_BYTES, remainingBytes);
+    materializedCount += 1;
+
     const task = (async (): Promise<string | null> => {
       if (!input.issueId) return null;
       const contentType = EXT_TO_MIME[ext.toLowerCase()];
@@ -202,13 +217,14 @@ export function createInlineMessageImageMaterializer(
 
       let bytes: Buffer | null = null;
       if (input.readWorkspaceFile) {
-        bytes = await input.readWorkspaceFile(relPath, MAX_INLINE_IMAGE_BYTES).catch(() => null);
+        bytes = await input.readWorkspaceFile(relPath, readLimit).catch(() => null);
       } else if (input.workspaceRoot) {
-        bytes = await readConfinedLocalInlineImage(input.workspaceRoot, relPath);
+        bytes = await readConfinedLocalInlineImage(input.workspaceRoot, relPath, readLimit);
       }
-      if (!bytes || bytes.length === 0 || bytes.length > MAX_INLINE_IMAGE_BYTES) {
+      if (!bytes || bytes.length === 0 || bytes.length > readLimit) {
         return null;
       }
+      materializedBytes += bytes.length;
 
       const computedSha = createHash("sha256").update(bytes).digest("hex");
       const currentAttachments = await existingByKey;
@@ -265,20 +281,21 @@ export function createInlineMessageImageMaterializer(
       }
     }
 
-    const needsLookup = Array.from(uniqueByRelPath.keys()).some(
-      (relPath) => !uploadedByPath.has(relPath),
-    );
+    const needsLookup =
+      materializedCount < MAX_INLINE_IMAGES_PER_RUN &&
+      materializedBytes < MAX_INLINE_IMAGE_BYTES_PER_RUN &&
+      Array.from(uniqueByRelPath.keys()).some((relPath) => !uploadedByPath.has(relPath));
     const existingByKey = needsLookup
       ? loadCurrentAttachmentsByKey()
       : Promise.resolve(new Map<string, string>());
 
+    // Process unique embeds sequentially so at most one bounded image buffer is
+    // held in memory at a time and cumulative per-run count/byte limits hold.
     const replacements = new Map<string, string>();
-    await Promise.all(
-      Array.from(uniqueByRelPath.entries()).map(async ([relPath, ext]) => {
-        const url = await uploadOnce(relPath, ext, existingByKey);
-        if (url) replacements.set(relPath, url);
-      }),
-    );
+    for (const [relPath, ext] of uniqueByRelPath.entries()) {
+      const url = await uploadOnce(relPath, ext, existingByKey);
+      if (url) replacements.set(relPath, url);
+    }
 
     if (replacements.size === 0) return text;
 

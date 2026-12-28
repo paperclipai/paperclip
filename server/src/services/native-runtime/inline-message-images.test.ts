@@ -254,4 +254,40 @@ describe("createInlineMessageImageMaterializer", () => {
     expect(putFile).toHaveBeenCalledTimes(1);
     expect(createAttachmentMock).toHaveBeenCalledTimes(1);
   });
+
+  it("enforces the per-run 32-image cap with bounded sequential reads", async () => {
+    const readWorkspaceFile = vi.fn(async () => RED_PNG);
+    const putFile = vi.fn(async (input: { body: Buffer; originalFilename: string; contentType: string }) => ({
+      provider: "local_disk" as const,
+      objectKey: `obj/${input.originalFilename}`,
+      contentType: input.contentType,
+      byteSize: input.body.length,
+      sha256: createHash("sha256").update(input.body).digest("hex"),
+      originalFilename: input.originalFilename,
+    }));
+    let seq = 0;
+    createAttachmentMock.mockImplementation(async () => ({ id: `att-cap-${++seq}` }));
+
+    const materialize = createInlineMessageImageMaterializer({
+      db: {} as Db,
+      companyId: "co-1",
+      issueId: "iss-1",
+      runId: "run-1",
+      agentId: "agent-1",
+      workspaceRoot: undefined,
+      readWorkspaceFile,
+      storage: { putFile } as never,
+    });
+
+    const embeds = Array.from({ length: 40 }, (_, index) => {
+      const hex = index.toString(16).padStart(32, "0");
+      return `![img-${index}](.paperclip/inline-images/${hex}.png)`;
+    }).join("\n");
+
+    const rewritten = await materialize(embeds);
+    expect(readWorkspaceFile).toHaveBeenCalledTimes(32);
+    expect(putFile).toHaveBeenCalledTimes(32);
+    expect(rewritten).toContain("/api/attachments/att-cap-32/content");
+    expect(rewritten).toContain(`.paperclip/inline-images/${(32).toString(16).padStart(32, "0")}.png`);
+  });
 });
