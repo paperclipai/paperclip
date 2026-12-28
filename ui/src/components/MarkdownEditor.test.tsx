@@ -2285,6 +2285,41 @@ describe("MarkdownEditor", () => {
     });
   });
 
+  it("renders a project's custom icon in the mention menu and falls back to folder when unset", async () => {
+    const handleChange = vi.fn();
+    const mentions: MentionOption[] = [
+      {
+        id: "project:project-flame",
+        kind: "project",
+        name: "Paperclip",
+        projectId: "project-flame",
+        projectColor: "#22c55e",
+        projectIcon: "flame",
+      },
+      {
+        id: "project:project-default",
+        kind: "project",
+        name: "Paperclip Cloud",
+        projectId: "project-default",
+        projectColor: "#ec4899",
+        projectIcon: null,
+      },
+    ];
+    const { menu, root } = await openMentionMenuFor(handleChange, mentions, "Paperclip");
+
+    const options = Array.from(menu.querySelectorAll<HTMLButtonElement>('button[type="button"]'));
+    const flameOption = options.find((btn) => btn.textContent?.includes("Paperclip") && !btn.textContent?.includes("Cloud"));
+    const defaultOption = options.find((btn) => btn.textContent?.includes("Paperclip Cloud"));
+
+    expect(flameOption?.querySelector("svg.lucide-flame")).not.toBeNull();
+    expect(flameOption?.querySelector("svg.lucide-folder")).toBeNull();
+    expect(defaultOption?.querySelector("svg.lucide-folder")).not.toBeNull();
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
   it("lets wheel and touch scrolling reach the autocomplete menu inside a modal", async () => {
     const root = createRoot(container);
     const mentions = Array.from({ length: 12 }, (_, index) => ({
