@@ -2049,7 +2049,7 @@ function buildDirectChatToast(
     // The link names the company the message arrived in, so it still opens
     // that conversation after the viewer switches company.
     action: { label: "Open chat", href: applyCompanyPrefix(href, extractCompanyPrefixFromPath(pathname)) },
-    dedupeKey: `direct-chat:${authorId}`,
+    dedupeKey: `direct-chat:${companyId}:${authorId}`,
   };
 }
 

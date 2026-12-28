@@ -214,6 +214,7 @@ describe("LiveUpdatesProvider issue invalidation", () => {
         __liveUpdatesTestUtils.buildDirectChatToast(client, "company-1", payload, { userId: viewer, agentId: null }, pathname);
       expect(build("user-1", "/PAP/inbox")).toMatchObject({
         title: "New message from Dana Sender", action: { label: "Open chat", href: "/PAP/chats/people/user-2" },
+        dedupeKey: "direct-chat:company-1:user-2",
       });
       expect(build("user-2", "/PAP/inbox")).toBeNull();
       expect(build("user-1", "/PAP/chats/people/user-2")).toBeNull();
