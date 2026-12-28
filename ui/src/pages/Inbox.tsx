@@ -1115,7 +1115,12 @@ function StreamlinedInbox({
   const directChats = chatSharingEnabled && !isDismissalsLoading ? directChatList ?? NO_DIRECT_CHATS : NO_DIRECT_CHATS;
   // Reading a conversation from its row reads it on the server, shares in it included.
   const markDirectChatReadMutation = useMutation({
-    mutationFn: (otherUserId: string) => directChatsApi.markRead(selectedCompanyId!, otherUserId),
+    // Read up to the newest message the row shows, so a later one keeps its row.
+    mutationFn: (otherUserId: string) => directChatsApi.markRead(
+      selectedCompanyId!,
+      otherUserId,
+      directChats.find((chat) => chat.userId === otherUserId)?.unreadText?.latestAt,
+    ),
     // A failure is shown as a toast; the unread dot comes back with the refetch.
     meta: { errorToast: true },
     onSettled: () => {

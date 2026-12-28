@@ -14,6 +14,9 @@ import { cn } from "@/lib/utils";
 import { directChatPath } from "@/lib/direct-chat-path";
 import { directChatListQueryOptions } from "@/lib/directChatsQuery";
 
+/** The name shown for a person who is no longer in the company directory. */
+export const FORMER_TEAMMATE = "Former teammate";
+
 function initials(name: string): string {
   const parts = name.trim().split(/\s+/);
   return ((parts[0]?.[0] ?? "") + (parts.length > 1 ? (parts.at(-1)?.[0] ?? "") : "")).toUpperCase();
@@ -28,7 +31,7 @@ export function useActiveDirectChatPersonName(companyId: string | null): string 
   const { data: directory } = useQuery(companyUserDirectoryQueryOptions(companyId, { enabled }));
   if (!enabled) return null;
   const entry = directory?.users.find((candidate) => candidate.principalId === activeUserId);
-  return entry?.user?.name?.trim() || entry?.user?.email?.trim() || "Teammate";
+  return entry?.user?.name?.trim() || entry?.user?.email?.trim() || (directory ? FORMER_TEAMMATE : "Teammate");
 }
 
 /**
@@ -64,14 +67,23 @@ export function DirectChatPeopleNav({
   const people = useMemo(() => {
     const chatByUser = new Map((chats ?? []).map((chat) => [chat.userId, chat]));
     const needle = search.trim().toLocaleLowerCase();
-    return (directory?.users ?? [])
+    const listed = (directory?.users ?? [])
       .filter((entry) => entry.principalId !== currentUserId && (entry.status === "active" || chatByUser.has(entry.principalId)))
       .map((entry) => ({
         id: entry.principalId,
         name: entry.user?.name?.trim() || entry.user?.email?.trim() || entry.principalId.slice(0, 5),
         image: entry.user?.image ?? null,
         chat: chatByUser.get(entry.principalId),
-      }))
+      }));
+    // The directory lists current members only. Someone who left keeps their
+    // conversation, so it stays in the list and its history stays reachable.
+    const listedIds = new Set(listed.map((person) => person.id));
+    const former = directory
+      ? (chats ?? [])
+          .filter((chat) => chat.userId !== currentUserId && !listedIds.has(chat.userId))
+          .map((chat) => ({ id: chat.userId, name: FORMER_TEAMMATE, image: null, chat }))
+      : [];
+    return [...listed, ...former]
       .filter((person) => !needle || person.name.toLocaleLowerCase().includes(needle))
       .sort((a, b) => (b.chat?.lastMessageAt ?? "").localeCompare(a.chat?.lastMessageAt ?? "") || a.name.localeCompare(b.name));
   }, [directory, chats, currentUserId, search]);

@@ -811,7 +811,7 @@
     "packages/shared/src/validators/cost.ts": "d5a5d6e29a7156cdb1be4140fc88bd4760a25fdb",
     "packages/shared/src/validators/decision-queue.ts": "604272a4d45ac9bbac84eaa111d0640a89574463",
     "packages/shared/src/validators/decision.ts": "02af23ad448183bc7fc023d80885067cfb4756f6",
-    "packages/shared/src/validators/direct-chats.ts": "f63be2d19b21e1442bdb1892e27765d73b47fa2a",
+    "packages/shared/src/validators/direct-chats.ts": "ff64c894127de30644995b94a37a015487bd361b",
     "packages/shared/src/validators/document-annotation.ts": "1b7088f56bcc37c7ab253378e5badd02b2e24caa",
     "packages/shared/src/validators/email.ts": "661624d121772acfc7376ad7d933d6d54c56f4eb",
     "packages/shared/src/validators/environment-custom-images.ts": "f79a98e19c5398a29c9932c89898379a5fd95c78",

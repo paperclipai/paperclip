@@ -384,6 +384,8 @@ export function userProfileRoutes(db: Db) {
             eq(activityLog.companyId, companyId),
             eq(activityLog.actorType, "user"),
             eq(activityLog.actorId, userId),
+            // A profile shows work, not who this person writes to in private.
+            sql`${activityLog.entityType} <> 'direct_chat'`,
           ),
         )
         .orderBy(desc(activityLog.createdAt))

@@ -13,3 +13,13 @@ export const listDirectChatMessagesQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(200).optional(),
 });
 export type ListDirectChatMessagesQuery = z.infer<typeof listDirectChatMessagesQuerySchema>;
+
+export const markDirectChatReadSchema = z.object({
+  /**
+   * The time of the newest message the reader has on screen. The conversation
+   * is read up to it, so a message that arrives while the request is on its
+   * way stays unread. Without it the conversation is read up to now.
+   */
+  through: z.string().datetime().optional(),
+});
+export type MarkDirectChatReadInput = z.infer<typeof markDirectChatReadSchema>;

@@ -88,11 +88,13 @@ function DirectChatConversation() {
   const { data: directory } = useQuery(companyUserDirectoryQueryOptions(selectedCompanyId, { enabled }));
   const users = useMemo(() => buildCompanyUserProfileMap(directory?.users), [directory]);
   const other = otherUserId ? users.get(otherUserId) : undefined;
-  const otherName = other?.label ?? "Teammate";
+  // Missing from a loaded directory means the person has left; their history stays readable.
+  const otherName = other?.label ?? (directory ? "Former teammate" : "Teammate");
 
   const thread = useInfiniteQuery({
     queryKey: queryKeys.directChats.thread(companyId, otherUserId ?? ""),
-    queryFn: ({ pageParam }) => directChatsApi.getThread(companyId, otherUserId!, pageParam),
+    // The signal stops the request when the viewer moves to another person.
+    queryFn: ({ pageParam, signal }) => directChatsApi.getThread(companyId, otherUserId!, pageParam, { signal }),
     initialPageParam: null as string | null,
     getNextPageParam: (last) => last.nextBefore,
     enabled,
@@ -120,25 +122,26 @@ function DirectChatConversation() {
   // Every visit reads once, whoever wrote last: an older share from the other
   // person can wait under the viewer's own newest message.
   const newestId = messages.at(-1)?.id ?? null;
+  const newestAt = messages.at(-1)?.createdAt ?? null;
   const newestFromOther = messages.at(-1)?.authorUserId !== currentUserId;
+  // Read up to the newest message on screen, so one that arrives while the
+  // request is on its way stays unread. A failure is shown with a retry.
+  const markRead = useMutation({
+    mutationFn: (through: string) => directChatsApi.markRead(companyId, otherUserId!, through),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: queryKeys.directChats.list(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.chatShares.received(companyId) });
+      void queryClient.invalidateQueries({ queryKey: queryKeys.sidebarBadges(companyId) });
+    },
+  });
+  const sendRead = markRead.mutate;
   const markedRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!enabled || !newestId || !currentUserId || markedRef.current === newestId) return;
+    if (!enabled || !newestId || !newestAt || !currentUserId || markedRef.current === newestId) return;
     if (!newestFromOther && markedRef.current !== null) return;
-    const previous = markedRef.current;
     markedRef.current = newestId;
-    void directChatsApi.markRead(companyId, otherUserId!).then(
-      () => {
-        void queryClient.invalidateQueries({ queryKey: queryKeys.directChats.list(companyId) });
-        void queryClient.invalidateQueries({ queryKey: queryKeys.chatShares.received(companyId) });
-        void queryClient.invalidateQueries({ queryKey: queryKeys.sidebarBadges(companyId) });
-      },
-      () => {
-        // Still unread on the server; the next visit tries again.
-        markedRef.current = previous;
-      },
-    );
-  }, [enabled, newestId, newestFromOther, currentUserId, companyId, otherUserId, queryClient]);
+    sendRead(newestAt);
+  }, [enabled, newestId, newestAt, newestFromOther, currentUserId, sendRead]);
 
   // Opens at the share the Inbox row pointed to, loading earlier messages
   // until it is on the page; otherwise stays at the newest message.
@@ -217,6 +220,16 @@ function DirectChatConversation() {
       <header className="flex shrink-0 items-center gap-2 border-b border-border py-3">
         <Identity name={otherName} avatarUrl={other?.image} />
       </header>
+      {markRead.error && newestAt ? (
+        <QueryErrorState
+          size="inline"
+          className="shrink-0 pt-2"
+          error={markRead.error}
+          action="mark this conversation as read"
+          onRetry={() => sendRead(newestAt)}
+          retrying={markRead.isPending}
+        />
+      ) : null}
       <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto py-4 scrollbar-auto-hide">
         {earlierError ? (
           <QueryErrorState
