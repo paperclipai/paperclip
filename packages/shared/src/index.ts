@@ -15,6 +15,7 @@ export type { InboxMineSnapshot, InboxSourceError } from "./types/inbox-mine.js"
 export * from "./slack-app-manifest.js";
 export * from "./microsoft-teams-app-manifest.js";
 export * from "./routine-suggestions.js";
+export * from "./model-upgrades.js";
 export * from "./responsibility-automation.js";
 export * from "./standing-checks.js";
 export * from "./responsibility-bars.js";
