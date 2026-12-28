@@ -19,7 +19,12 @@ import { logger } from "./logger.js";
  * Four independent dimensions, each a token bucket with a burst capacity and
  * a sustained refill in tokens per hour. A request is admitted only if every
  * applicable dimension has a token; the tripped dimension is named in the 429
- * details and no counts leak. Per-key mapping for other signing modes (HMAC,
+ * details and no counts leak. Admission is all-or-nothing: every bucket is
+ * checked first and tokens are only spent when all dimensions admit, so a
+ * rejected client's retries cannot drain the shared (global) allowance for
+ * everyone else. The 429 `Retry-After` is the longest per-bucket wait — the
+ * request needs a token in every dimension, so the longest wait is the honest
+ * one. Per-key mapping for other signing modes (HMAC,
  * GitHub, Fireflies, timestamped-HMAC) is per-trigger, so per-publicId covers
  * them; `signingMode: "none"` makes the publicId itself the credential. The
  * global dimension bounds the route as a whole — aggregate amplification
@@ -58,6 +63,8 @@ const IDLE_EVICTION_WINDOWS = 2;
 // Strict positive integer, mirroring the TRUST_PROXY parsing discipline:
 // no leading zeros, no whitespace, no sign, no decimals.
 const STRICT_POS_INT_RE = /^[1-9]\d*$/;
+/** Maximum applicable dimensions per request (publicId, ip, key, global). */
+const MAX_DIMENSIONS_PER_REQUEST = 4;
 
 export type FireRateLimitDimension = "publicId" | "ip" | "key" | "global";
 
@@ -112,11 +119,20 @@ export type FireRateLimiterMiddleware = RequestHandler & {
 function positiveInt(name: string, fallback: number, env: Record<string, string | undefined>): number {
   const raw = env[name];
   if (raw === undefined || raw === "") return fallback;
-  const value = raw.trim();
-  if (!STRICT_POS_INT_RE.test(value)) {
+  // Strict format on the raw value (TRUST_PROXY parsing discipline): no
+  // whitespace tolerance — trimming would accept " 20", which the stated
+  // format rejects.
+  if (!STRICT_POS_INT_RE.test(raw)) {
     throw new Error(`${name}: invalid value ${JSON.stringify(raw)} — expected a positive integer`);
   }
-  return Number(value);
+  const value = Number(raw);
+  // A very long digit string passes the regex but converts to Infinity: used
+  // as a cap it would remove the memory bound, used as a refill it yields NaN
+  // token counts. Reject anything outside the safe-integer range.
+  if (!Number.isSafeInteger(value)) {
+    throw new Error(`${name}: invalid value ${JSON.stringify(raw)} — exceeds the supported integer range`);
+  }
+  return value;
 }
 
 function disabledFlag(env: Record<string, string | undefined>): boolean {
@@ -153,6 +169,14 @@ export function loadFireRateLimitConfig(
     logSampleN: positiveInt("FIRE_RATE_LIMIT_429_LOG_SAMPLE_N", 50, env),
     disabled: false,
   };
+  // A cap below the maximum applicable dimension count evicts each request's
+  // own buckets mid-request: every request then recreates full-capacity
+  // buckets and no limit can ever trip (small caps disable the limiter).
+  if (config.maxBuckets < MAX_DIMENSIONS_PER_REQUEST) {
+    throw new Error(
+      `FIRE_RATE_LIMIT_MAX_BUCKETS: ${config.maxBuckets} is below the minimum of ${MAX_DIMENSIONS_PER_REQUEST} (one bucket per dimension) — smaller caps evict buckets mid-request and disable limiting`,
+    );
+  }
   config.disabled = disabledFlag(env);
   return config;
 }
@@ -170,9 +194,10 @@ function bearerKeyHash(authorizationHeader: string | undefined): string | null {
   return createHash("sha256").update(token).digest("hex").slice(0, 16);
 }
 
-function retryAfterSeconds(bucket: FireRateLimitBucket): number {
-  // Seconds until the empty bucket refills one token, rounded up, min 1.
-  return Math.max(1, Math.ceil(3600 / bucket.refillPerHour));
+/** Seconds until this bucket holds one token again, from its current deficit. */
+function waitSecondsForToken(bucket: FireRateLimitBucket): number {
+  const deficitTokens = Math.max(0, 1 - bucket.tokens);
+  return Math.max(1, Math.ceil((deficitTokens * 3600) / bucket.refillPerHour));
 }
 
 /**
@@ -259,6 +284,10 @@ export function fireRateLimiter(options: FireRateLimiterOptions = {}): FireRateL
         : []),
       { dimension: "global", key: `global:${route}`, capacity: config.globalBurst, refillPerHour: config.globalRefillPerHour },
     ];
+    // Phase 1 — evaluate every applicable bucket without spending: a request
+    // that fails one dimension must not drain tokens from the others, or a
+    // rejected client could empty the shared global bucket via its retries.
+    const admitted: Array<{ bucket: FireRateLimitBucket }> = [];
     let tripped: Tripped | null = null;
     for (const spec of dimensions) {
       const existing = store.get(spec.key);
@@ -266,15 +295,20 @@ export function fireRateLimiter(options: FireRateLimiterOptions = {}): FireRateL
       touch(spec.key, bucket, nowMs);
       refill(bucket, nowMs);
       if (bucket.tokens >= 1) {
-        bucket.tokens -= 1;
+        admitted.push({ bucket });
         continue;
       }
-      const retryAfter = retryAfterSeconds(bucket);
-      if (!tripped || retryAfter < tripped.retryAfter) {
+      // Several dimensions may be empty: the request needs a token in every
+      // one of them, so the honest Retry-After is the longest wait.
+      const retryAfter = waitSecondsForToken(bucket);
+      if (!tripped || retryAfter > tripped.retryAfter) {
         tripped = { dimension: spec.dimension, key: spec.key, bucket, retryAfter };
       }
     }
-    return tripped ? { ok: false, tripped } : { ok: true };
+    if (tripped) return { ok: false, tripped };
+    // Phase 2 — every dimension admitted: spend one token per bucket.
+    for (const { bucket } of admitted) bucket.tokens -= 1;
+    return { ok: true };
   }
 
   /** V3: first sampled WARN per bucket key per window, then every Nth trip. */

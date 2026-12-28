@@ -113,7 +113,7 @@ describe("loadFireRateLimitConfig (T5)", () => {
     ).toMatchObject({ globalBurst: 5, ipBurst: 7 });
   });
 
-  it.each(["abc", "0", "-1", "01", "1.5", "2 2", "+2"])("invalid value %j throws at startup", (raw) => {
+  it.each(["abc", "0", "-1", "01", "1.5", "2 2", "+2", " 20"])("invalid value %j throws at startup", (raw) => {
     expect(() => loadFireRateLimitConfig({ FIRE_RATE_LIMIT_PUBLICID_BURST: raw })).toThrow(
       /FIRE_RATE_LIMIT_PUBLICID_BURST: invalid value/,
     );
@@ -133,6 +133,27 @@ describe("loadFireRateLimitConfig (T5)", () => {
   it("invalid numeric vars still throw even when disabled (validation first)", () => {
     const env = { FIRE_RATE_LIMIT_DISABLED: "1", FIRE_RATE_LIMIT_IP_BURST: "abc" };
     expect(() => loadFireRateLimitConfig(env)).toThrow(/FIRE_RATE_LIMIT_IP_BURST/);
+  });
+
+  it("a digit string too long for the safe-integer range throws (no Infinity caps/rates)", () => {
+    expect(() => loadFireRateLimitConfig({ FIRE_RATE_LIMIT_MAX_BUCKETS: "9".repeat(400) })).toThrow(
+      /FIRE_RATE_LIMIT_MAX_BUCKETS: invalid value .* exceeds the supported integer range/,
+    );
+    expect(() => loadFireRateLimitConfig({ FIRE_RATE_LIMIT_GLOBAL_BURST: "9".repeat(400) })).toThrow(
+      /FIRE_RATE_LIMIT_GLOBAL_BURST: invalid value .* exceeds the supported integer range/,
+    );
+  });
+
+  it.each(["1", "3"])("FIRE_RATE_LIMIT_MAX_BUCKETS below the dimension floor (%j) throws at startup", (raw) => {
+    // A cap under the max applicable dimensions (pub, ip, key, global = 4)
+    // evicts buckets mid-request, so no limit could ever trip.
+    expect(() => loadFireRateLimitConfig({ FIRE_RATE_LIMIT_MAX_BUCKETS: raw })).toThrow(
+      new RegExp(`FIRE_RATE_LIMIT_MAX_BUCKETS: ${raw} is below the minimum of 4`),
+    );
+  });
+
+  it("FIRE_RATE_LIMIT_MAX_BUCKETS at the floor (4) is accepted", () => {
+    expect(loadFireRateLimitConfig({ FIRE_RATE_LIMIT_MAX_BUCKETS: "4" }).maxBuckets).toBe(4);
   });
 });
 
@@ -158,7 +179,7 @@ describe("token bucket (T1)", () => {
     await fire(app).expect(202);
     await fire(app).expect(202);
     const res = await fire(app).expect(429);
-    // Tightest tripped bucket: per-publicId refill 60/h -> ceil(3600/60) = 60s.
+    // Longest wait among empty dimensions: per-publicId refill 60/h -> ceil(3600/60) = 60s.
     expect(res.headers["retry-after"]).toBe("60");
     expect(res.body.details).toEqual({ reason: "rate_limited", dimension: "publicId" });
     expect(res.headers["retry-after"]).toMatch(/^\d+$/);
@@ -191,6 +212,27 @@ describe("token bucket (T1)", () => {
     await fire(app, { authorization: "Bearer token-a" }).expect(429);
     const res = await fire(app, { authorization: "Bearer token-b" }).expect(202);
     expect(res.body.ok).toBe(true);
+  });
+
+  it("Retry-After is the longest wait when several dimensions are empty", async () => {
+    // pub refills 1 token/60s, key 1/30s, ip 1/1s — the first request drains
+    // all three; the request needs a token in every dimension, so the honest
+    // Retry-After is the publicId wait (60s), not the shortest (1s).
+    limiter = fireRateLimiter({
+      env: limiterEnv({
+        FIRE_RATE_LIMIT_PUBLICID_BURST: "1",
+        FIRE_RATE_LIMIT_PUBLICID_REFILL_PER_HOUR: "60",
+        FIRE_RATE_LIMIT_KEY_BURST: "1",
+        FIRE_RATE_LIMIT_KEY_REFILL_PER_HOUR: "120",
+        FIRE_RATE_LIMIT_IP_REFILL_PER_HOUR: "3600",
+      }),
+      sweepIntervalMs: 0,
+    });
+    const app = buildApp(limiter);
+    await fire(app, { authorization: "Bearer tok" }).expect(202);
+    const res = await fire(app, { authorization: "Bearer tok" }).expect(429);
+    expect(res.headers["retry-after"]).toBe("60");
+    expect(res.body.details).toEqual({ reason: "rate_limited", dimension: "publicId" });
   });
 
   it("raw bearer tokens never appear in store keys — hash only", async () => {
@@ -276,6 +318,27 @@ describe("dimensions (T3)", () => {
     expect(keys.filter((k) => k.startsWith("global:"))).toEqual([`global:${FIRE_ROUTE_PATH}`]);
   });
 
+  it("a rejected client's retries do not drain the shared global bucket", async () => {
+    // All-or-nothing admission: a request that trips its publicId bucket must
+    // not spend tokens from any other dimension, or one loud client could
+    // 429 unrelated clients by emptying the global allowance via retries.
+    limiter = fireRateLimiter({
+      env: limiterEnv({ FIRE_RATE_LIMIT_PUBLICID_BURST: "1", FIRE_RATE_LIMIT_GLOBAL_BURST: "5" }),
+      now: () => 1_700_000_000_000, // fixed clock: no refill accrual during the test
+      sweepIntervalMs: 0,
+    });
+    const app = buildApp(limiter);
+    await fire(app, { publicId: "loud" }).expect(202); // spends pub + ip + global once
+    await fire(app, { publicId: "loud" }).expect(429); // publicId trips
+    for (let i = 0; i < 10; i++) {
+      await fire(app, { publicId: "loud" }).expect(429); // retries must spend nothing
+    }
+    expect(limiter.store.get(`global:${FIRE_ROUTE_PATH}`)?.tokens).toBe(4);
+    // An unrelated client still has its full global allowance available.
+    await fire(app, { publicId: "quiet" }).expect(202);
+    expect(limiter.store.get(`global:${FIRE_ROUTE_PATH}`)?.tokens).toBe(3);
+  });
+
   it("stays under MAX_BUCKETS with LRU eviction at cap", async () => {
     // 5 distinct pub buckets + 1 shared ip bucket = 6 entries at cap.
     limiter = fireRateLimiter(
@@ -293,6 +356,21 @@ describe("dimensions (T3)", () => {
     expect(limiter.store.has("pub:p2")).toBe(false);
     expect(limiter.store.has("pub:p1")).toBe(true);
     expect(limiter.store.has("pub:p6")).toBe(true);
+  });
+
+  it("at the smallest supported cap (4 = one bucket per dimension), limiting still applies", async () => {
+    // Caps below 4 are rejected at startup; at exactly 4 a no-bearer request
+    // (pub + ip + global buckets) must not thrash evictions — the limit trips.
+    limiter = fireRateLimiter({
+      env: limiterEnv({ FIRE_RATE_LIMIT_PUBLICID_BURST: "2", FIRE_RATE_LIMIT_MAX_BUCKETS: "4" }),
+      sweepIntervalMs: 0,
+    });
+    const app = buildApp(limiter);
+    await fire(app, { publicId: "capped" }).expect(202);
+    await fire(app, { publicId: "capped" }).expect(202);
+    await fire(app, { publicId: "capped" }).expect(429);
+    expect(limiter.store.size).toBeLessThanOrEqual(4);
+    expect(limiter.store.has("pub:capped")).toBe(true);
   });
 
   it("idle sweep evicts buckets idle for more than 2x window", () => {
