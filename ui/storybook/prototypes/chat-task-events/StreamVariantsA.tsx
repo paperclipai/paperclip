@@ -1,16 +1,15 @@
 import { ArrowUpRight, ChevronDown } from "lucide-react";
-import { CoordinatorChatDecisionReceipt } from "@/components/coordinator/CoordinatorChatDecisionReceipts";
 import { cn } from "@/lib/utils";
 import { ThreadItem } from "./ChatFrame";
 import { CHAT_TASKS, CHAT_TASK_EVENTS, eventsFor, taskFor, toDecisionReceipt } from "./fixtures";
-import { EventIcon, TaskId, TaskStatus, taskHref } from "./parts";
+import { EventIcon, ReceiptCardBaseline, TaskId, TaskStatus, taskHref } from "./parts";
 
 export function TodayEvents() {
   return (
     <>
       {CHAT_TASK_EVENTS.map((event) => (
         <ThreadItem key={event.id}>
-          <CoordinatorChatDecisionReceipt receipt={toDecisionReceipt(event)} />
+          <ReceiptCardBaseline receipt={toDecisionReceipt(event)} />
         </ThreadItem>
       ))}
     </>

@@ -1,12 +1,12 @@
 import type { DecisionHistoryItem } from "@paperclipai/shared";
 import { ArrowUpRight, ChevronRight, Copy, History, ThumbsDown, ThumbsUp } from "lucide-react";
 import { AgentAvatar } from "@/components/AgentAvatar";
-import { CoordinatorChatDecisionReceipt } from "@/components/coordinator/CoordinatorChatDecisionReceipts";
 import { CoordinatorCreatedTaskLink } from "@/components/coordinator/CoordinatorTaskCommitment";
 import { StatusIcon } from "@/components/StatusIcon";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { ThreadItem } from "../chat-task-events/ChatFrame";
+import { ReceiptCardBaseline } from "../chat-task-events/parts";
 import { MIX_ITEMS, MIX_TASKS, mixTask, type MixItem } from "./fixtures";
 import {
   AgentName,
@@ -144,9 +144,10 @@ export function TodaySuggestionCard({ item }: { item: MixItem }) {
 }
 
 /**
- * What the shipped chat shows for this thread. The receipt and created-task
- * rows are the production components; the question form and the suggestion are
- * approximations. Three of the eleven events have no card at all.
+ * What the chat showed for this thread before the quiet lines. The receipt is
+ * a frozen copy of the old card and the created-task row is the shipped card;
+ * the question form and the suggestion are approximations. Three of the eleven
+ * events have no card at all.
  */
 export function TodayMix() {
   return (
@@ -171,7 +172,7 @@ export function TodayMix() {
           case "request_closed":
             return (
               <ThreadItem key={item.id}>
-                <CoordinatorChatDecisionReceipt receipt={toReceipt(item)} />
+                <ReceiptCardBaseline receipt={toReceipt(item)} />
               </ThreadItem>
             );
           case "task_finished":

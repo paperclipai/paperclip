@@ -1,5 +1,8 @@
-import { Check, CheckCheck, ListChecks, MessageSquare, type LucideIcon } from "lucide-react";
+import type { DecisionHistoryItem } from "@paperclipai/shared";
+import { ArrowUpRight, Check, CheckCheck, ListChecks, MessageSquare, RotateCcw, X, type LucideIcon } from "lucide-react";
+import { CoordinatorRelativeTime } from "@/components/coordinator/CoordinatorRelativeTime";
 import { StatusIcon } from "@/components/StatusIcon";
+import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import type { ChatTask, ChatTaskEvent, TaskEventKind } from "./fixtures";
 
@@ -27,4 +30,24 @@ export function EventIcon({ event, className }: { event: ChatTaskEvent; classNam
 
 export function eventSentence(event: ChatTaskEvent) {
   return event.byViewer ? `You ${event.verb.toLowerCase()}` : event.verb;
+}
+
+/**
+ * The receipt card the chat showed before a closed request became a quiet
+ * line. The baseline frames use this frozen copy, so they keep the card look
+ * when the shipped component changes.
+ */
+export function ReceiptCardBaseline({ receipt }: { receipt: DecisionHistoryItem }) {
+  const Icon = receipt.outcome === "answered" ? MessageSquare : receipt.outcome === "changes_requested" ? RotateCcw : receipt.outcome === "rejected" ? X : Check;
+  return (
+    <Link to={receipt.href} className="coordinator-decision-receipt">
+      <Icon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+      <span className="min-w-0 flex-1">
+        <span className="block truncate text-sm font-medium">{receipt.label}</span>
+        <span className="block truncate text-xs text-muted-foreground"><span className="font-mono">{receipt.issueIdentifier ?? receipt.issueId}</span> · {receipt.title}</span>
+      </span>
+      <CoordinatorRelativeTime value={receipt.resolvedAt} className="shrink-0 text-xs text-muted-foreground" />
+      <ArrowUpRight className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+    </Link>
+  );
 }

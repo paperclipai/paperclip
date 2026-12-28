@@ -22,7 +22,7 @@ const meta = {
     docs: {
       description: {
         component:
-          "Design experiment: ten ways to show task decisions inside an agent chat, beside the shipped receipt cards. Every story uses the same reply, the same five decisions and the same three tasks.",
+          "Design experiment: ten ways to show task decisions inside an agent chat, beside the receipt cards the chat had before the quiet lines. Every story uses the same reply, the same five decisions and the same three tasks.",
       },
     },
     paperclip: {
@@ -31,9 +31,9 @@ const meta = {
       status: "proposed",
       implementation: "prototype",
       boundary: "fixtures",
-      exception: "Design experiment comparing ten presentations of task decisions in an agent chat. Not for merge.",
+      exception: "Design experiment comparing ten presentations of task decisions in an agent chat. Kept as a record of the exploration.",
       notes:
-        "Static chat frame built from the production class strings. Today mounts the shipped CoordinatorChatDecisionReceipt; the ten variants are prototypes on fixtures with no data fetching or navigation.",
+        "Static chat frame built from the production class strings. The baseline mounts a frozen copy of the receipt card from before the quiet lines; the ten variants are prototypes on fixtures with no data fetching or navigation.",
     },
   },
   globals: { theme: "dark" },
@@ -43,8 +43,8 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 
 export const Today: Story = {
-  name: "00 · Today (shipped)",
-  args: { label: "TODAY", title: "Shipped receipt cards", note: "One bordered card per decision, 24px apart. Five decisions outweigh the reply." },
+  name: "00 · Before (receipt cards)",
+  args: { label: "BEFORE", title: "Receipt cards", note: "One bordered card per decision, 24px apart. Five decisions outweigh the reply." },
   render: (args) => <ChatFrame {...args}><TodayEvents /></ChatFrame>,
 };
 

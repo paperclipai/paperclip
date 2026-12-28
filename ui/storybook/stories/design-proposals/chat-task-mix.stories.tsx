@@ -31,9 +31,9 @@ const meta = {
       status: "proposed",
       implementation: "prototype",
       boundary: "fixtures",
-      exception: "Design experiment comparing ten presentations of tasks and requests in an agent chat. Not for merge.",
+      exception: "Design experiment comparing ten presentations of tasks and requests in an agent chat. Kept as a record of the exploration.",
       notes:
-        "Static chat frame built from the production class strings. Today mounts the shipped receipt and created-task rows and approximates the question form and the suggestion; the ten variants are prototypes on fixtures with no data fetching or navigation.",
+        "Static chat frame built from the production class strings. The baseline mounts a frozen copy of the receipt card from before the quiet lines and the shipped created-task card, and approximates the question form and the suggestion; the ten variants are prototypes on fixtures with no data fetching or navigation.",
     },
   },
   globals: { theme: "dark" },
@@ -43,8 +43,8 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 
 export const Today: Story = {
-  name: "00 · Today with the full mix",
-  args: { label: "TODAY", title: "Shipped, same thread", note: "Three of the eleven events get no card: the move to review, the open approval and the finish (prose only)." },
+  name: "00 · Before, with the full mix",
+  args: { label: "BEFORE", title: "Cards, same thread", note: "Three of the eleven events get no card: the move to review, the open approval and the finish (prose only)." },
   render: (args) => <ChatFrame {...args}><TodayMix /></ChatFrame>,
 };
 
