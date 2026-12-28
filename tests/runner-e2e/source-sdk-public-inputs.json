@@ -715,7 +715,7 @@
     "packages/shared/src/types/company.ts": "75078bc651a83471a817635c4059ebae382aaf7d",
     "packages/shared/src/types/computer-file-upload.ts": "1c5108233eb65c33fc4fcb47d69de2917ab49bf9",
     "packages/shared/src/types/connection-intent.ts": "e9fc87aa3896cdb7bb796e94d90e504b29f19ff1",
-    "packages/shared/src/types/coordination.ts": "684615a727e7efe368565da4115753d365644cfa",
+    "packages/shared/src/types/coordination.ts": "14340f5d8bb0c7c6d4871eee69eba554ae160c9b",
     "packages/shared/src/types/cost.ts": "e8a0c6e9d598e1c352b7bd74b4a37339298ae756",
     "packages/shared/src/types/dashboard.ts": "cad6abf7e8dba803928b87ca351f9d43c2fe3469",
     "packages/shared/src/types/decision-queue.ts": "a9fe588113b64d33e235a6afd38f762227b5e628",
