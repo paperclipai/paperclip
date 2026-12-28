@@ -17258,6 +17258,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           issueId: attachment.issueId,
           issueCommentId: attachment.issueCommentId,
           originatingRunId: attachment.originatingRunId,
+          issueLevel: attachment.issueLevel,
           assetId: attachment.assetId,
           provider: asset.provider,
           objectKey: asset.objectKey,
@@ -17282,6 +17283,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           issueId: issueAttachments.issueId,
           issueCommentId: issueAttachments.issueCommentId,
           originatingRunId: issueAttachments.originatingRunId,
+          issueLevel: issueAttachments.issueLevel,
           assetId: issueAttachments.assetId,
           provider: assets.provider,
           objectKey: assets.objectKey,
@@ -17309,6 +17311,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         issueId: string;
         issueCommentId: string | null;
         originatingRunId: string | null;
+        issueLevel: boolean;
         assetId: string;
         provider: string;
         objectKey: string;
@@ -17329,6 +17332,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           issueId: issueAttachments.issueId,
           issueCommentId: issueAttachments.issueCommentId,
           originatingRunId: issueAttachments.originatingRunId,
+          issueLevel: issueAttachments.issueLevel,
           assetId: issueAttachments.assetId,
           provider: assets.provider,
           objectKey: assets.objectKey,
@@ -17362,6 +17366,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           issueId: issueAttachments.issueId,
           issueCommentId: issueAttachments.issueCommentId,
           originatingRunId: issueAttachments.originatingRunId,
+          issueLevel: issueAttachments.issueLevel,
           assetId: issueAttachments.assetId,
           provider: assets.provider,
           objectKey: assets.objectKey,

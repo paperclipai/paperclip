@@ -125,6 +125,64 @@ describe("issue list limit helpers", () => {
   });
 });
 
+describeEmbeddedPostgres("issueService attachment issueLevel", () => {
+  let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+
+  afterAll(async () => {
+    await tempDb?.cleanup();
+  });
+
+  it("reports whether each attachment was added to the task itself", async () => {
+    tempDb = await startEmbeddedPostgresTestDatabase("paperclip-attachment-issue-level-");
+    const db = createDb(tempDb.connectionString);
+    const companyId = randomUUID();
+    const issueId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: "LVL",
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Issue-level attachments",
+      status: "todo",
+      priority: "medium",
+    });
+    const svc = issueService(db);
+    const upload = (name: string, issueLevel: boolean) => svc.createAttachment({
+      issueId,
+      issueCommentId: null,
+      issueLevel,
+      provider: "local_disk",
+      objectKey: `issues/level/${name}`,
+      contentType: "image/png",
+      byteSize: 64,
+      sha256: "b".repeat(64),
+      originalFilename: name,
+      createdByUserId: "user-1",
+    });
+
+    const taskFile = await upload("task.png", true);
+    const draftFile = await upload("draft.png", false);
+    expect(taskFile.issueLevel).toBe(true);
+    expect(draftFile.issueLevel).toBe(false);
+
+    const listed = await svc.listAttachments(issueId, companyId);
+    expect(Object.fromEntries(listed.map((row) => [row.originalFilename, row.issueLevel]))).toEqual({
+      "task.png": true,
+      "draft.png": false,
+    });
+    const batched = (await svc.listAttachmentsForIssues(companyId, [issueId])).get(issueId) ?? [];
+    expect(Object.fromEntries(batched.map((row) => [row.originalFilename, row.issueLevel]))).toEqual({
+      "task.png": true,
+      "draft.png": false,
+    });
+    expect((await svc.getAttachmentById(taskFile.id))?.issueLevel).toBe(true);
+  }, 20_000);
+});
+
 describeEmbeddedPostgres("issueService run attachment artifacts", () => {
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
 

@@ -135,19 +135,21 @@ export function TaskChatDescriptionBubble({ brief }: TaskChatDescriptionBubblePr
     );
   }
 
+  const addDescriptionButton = (
+    <button
+      type="button"
+      className="flex w-full items-center gap-1.5 rounded-lg px-1 py-1.5 text-left text-sm text-muted-foreground/70 transition-colors hover:bg-accent/20 hover:text-muted-foreground"
+      onClick={() => setEditing(true)}
+      data-testid="task-chat-description-ghost"
+    >
+      <Pencil className="h-3.5 w-3.5 shrink-0" aria-hidden />
+      Add a description...
+    </button>
+  );
+
   if (!hasDescription && !hasFiles) {
     // Accepted default: no fabricated empty bubble — a muted ghost affordance.
-    return (
-      <button
-        type="button"
-        className="flex w-full items-center gap-1.5 rounded-lg px-1 py-1.5 text-left text-sm text-muted-foreground/70 transition-colors hover:bg-accent/20 hover:text-muted-foreground"
-        onClick={() => setEditing(true)}
-        data-testid="task-chat-description-ghost"
-      >
-        <Pencil className="h-3.5 w-3.5 shrink-0" aria-hidden />
-        Add a description...
-      </button>
-    );
+    return addDescriptionButton;
   }
 
   const timestamp = coordinator && brief.createdAt
@@ -168,13 +170,13 @@ export function TaskChatDescriptionBubble({ brief }: TaskChatDescriptionBubblePr
           <span className="text-sm font-semibold text-foreground">{brief.authorName}</span>
         </span>
       ) : null}
-      <div
+      {hasDescription ? <div
         className={cn(
           "flex w-full items-start gap-1.5",
           isHuman ? "flex-row-reverse" : "flex-row",
         )}
       >
-        {hasDescription ? <div
+        <div
           className={cn(
             "max-w-(--pct-85) break-words px-3.5 py-2 text-sm",
             isHuman
@@ -204,7 +206,7 @@ export function TaskChatDescriptionBubble({ brief }: TaskChatDescriptionBubblePr
               schemaBlocks={brief.schemaBlocks}
             />
           </FoldCurtain>
-        </div> : null}
+        </div>
         {!isHuman ? (
           <button
             type="button"
@@ -216,8 +218,9 @@ export function TaskChatDescriptionBubble({ brief }: TaskChatDescriptionBubblePr
             <Pencil className="h-3.5 w-3.5" aria-hidden />
           </button>
         ) : null}
-      </div>
+      </div> : null}
       {hasFiles && !artifactsV1 ? files("legacy") : null}
+      {!hasDescription ? addDescriptionButton : null}
       {isHuman ? (
         hasCopyableText || timestamp ? (
           <div className="flex items-center gap-1">

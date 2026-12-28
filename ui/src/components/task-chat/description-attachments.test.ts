@@ -11,6 +11,7 @@ function attachment(overrides: Partial<IssueAttachment> & { id: string }): Issue
     companyId: "company-1",
     issueId: "issue-1",
     issueCommentId: null,
+    issueLevel: true,
     originatingRunId: null,
     assetId: `asset-${id}`,
     provider: "local",
@@ -39,7 +40,11 @@ describe("descriptionAttachments", () => {
 
   it("leaves out comment files, run output, other people's uploads, and later uploads", () => {
     const rows = [
-      attachment({ id: "comment", issueCommentId: "comment-1" }),
+      attachment({ id: "comment", issueCommentId: "comment-1", issueLevel: false }),
+      // A reply draft's file: no comment yet, but not task-level either.
+      attachment({ id: "draft", issueLevel: false }),
+      // An older server that does not report issueLevel.
+      attachment({ id: "unknown", issueLevel: undefined }),
       attachment({ id: "run", originatingRunId: "run-1", createdByUserId: null, createdByAgentId: "agent-1" }),
       attachment({ id: "other-user", createdByUserId: "user-2" }),
       attachment({ id: "late", createdAt: new Date(createdMs + DESCRIPTION_ATTACHMENT_WINDOW_MS + 1) }),

@@ -204,8 +204,9 @@ describe("TaskChatDescriptionBubble", () => {
       },
     });
 
-    expect(container.querySelector('[data-testid="task-chat-description-ghost"]')).toBeNull();
     expect(container.querySelector('[data-testid="task-chat-bubble-media"] img')).not.toBeNull();
+    // The sender can still add text to a files-only first message.
+    expect(container.querySelector('[data-testid="task-chat-description-ghost"]')).not.toBeNull();
     expect(container.querySelector(".bg-\\(--liveness-blue\\)")).toBeNull();
   });
 });
@@ -216,6 +217,7 @@ function firstMessageAttachment(id: string, contentType: string, originalFilenam
     companyId: "company-1",
     issueId: "issue-1",
     issueCommentId: null,
+    issueLevel: true,
     assetId: `asset-${id}`,
     provider: "local",
     objectKey: `key-${id}`,

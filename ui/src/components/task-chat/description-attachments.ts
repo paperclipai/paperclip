@@ -24,8 +24,8 @@ function timeOf(value: string | Date | null | undefined): number | null {
 /**
  * The files that arrived with a task's first message (its description).
  *
- * They are stored as task-level attachments (no comment), so this picks the
- * task-level files its creator uploaded while creating it. Files an agent's run
+ * They are stored as task-level attachments (`issueLevel`, no comment), so
+ * this picks the task-level files its creator uploaded while creating it. Files an agent's run
  * produced, files added later from the Artifacts tab, and files the description
  * already shows inline stay out of the first bubble.
  */
@@ -44,7 +44,9 @@ export function descriptionAttachments(
     description.includes(`/api/attachments/${attachment.id}/`);
   return sortAttachmentsChronologically(
     attachments.filter((attachment) => {
-      if (attachment.issueCommentId) return false;
+      // Only files added to the task itself. A reply draft's file has no
+      // comment yet but is not task-level, so it stays out until it is sent.
+      if (attachment.issueLevel !== true || attachment.issueCommentId) return false;
       if (attachment.originatingRunId) return false;
       const sameCreator = byUser
         ? attachment.createdByUserId === byUser
