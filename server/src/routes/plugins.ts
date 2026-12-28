@@ -818,8 +818,9 @@ export function pluginRoutes(
    * `plugins:install` grant in its own company. No role or default grant set
    * includes it, so an operator must turn it on for each agent by name.
    * The grant counts only while the user who saved it is an instance admin,
-   * because invite defaults and plugins can also save it. Only a standard
-   * agent key can use it: skill_test and task_bridge keys cannot install.
+   * because plugins and the generic grant APIs can also save it. Invite
+   * defaults drop it. Only a standard agent key can use it: skill_test and
+   * task_bridge keys cannot install.
    * When the agent acts for a responsible user, that user must be an
    * instance admin too.
    */
