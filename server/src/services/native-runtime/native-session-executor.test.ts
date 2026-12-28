@@ -343,7 +343,7 @@ const state = vi.hoisted(() => ({
       cleanup: vi.fn(async () => undefined),
     }),
   ),
-  steeredCommentAttachmentIds: vi.fn(async (): Promise<Map<string, string[]>> => new Map()),
+  steeredCommentAttachments: vi.fn(async (): Promise<Map<string, { ids: string[]; byteSize: number }>> => new Map()),
   renderNativeRunnerStagedAttachmentPrompt: vi.fn(() => ""),
   resolveCurrentWakeCommentsBinding: vi.fn(
     async (): Promise<Record<string, unknown> | null> => null,
@@ -442,7 +442,7 @@ vi.mock("./assigned-mcp-tools.js", async (importOriginal) => ({
 
 vi.mock("./native-runner-file-handoff.js", () => ({
   stageNativeRunnerWakeAttachments: state.stageNativeRunnerWakeAttachments,
-  steeredCommentAttachmentIds: state.steeredCommentAttachmentIds,
+  steeredCommentAttachments: state.steeredCommentAttachments,
   renderNativeRunnerStagedAttachmentPrompt:
     state.renderNativeRunnerStagedAttachmentPrompt,
 }));
@@ -13230,7 +13230,7 @@ describe("native session same-turn steering", () => {
       process.env.PAPERCLIP_HOME = home;
       const { running } = await startActiveSession(true);
       state.stageNativeRunnerWakeAttachments.mockClear();
-      state.steeredCommentAttachmentIds.mockResolvedValue(new Map([[commentId, ["shot"]]]));
+      state.steeredCommentAttachments.mockResolvedValue(new Map([[commentId, { ids: ["shot"], byteSize: 1 }]]));
       state.renderNativeRunnerStagedAttachmentPrompt.mockReturnValue("staged files");
       cleanup.mockClear();
       try {
@@ -13242,7 +13242,7 @@ describe("native session same-turn steering", () => {
         if (previousPaperclipHome === undefined) delete process.env.PAPERCLIP_HOME;
         else process.env.PAPERCLIP_HOME = previousPaperclipHome;
         await rm(home, { recursive: true, force: true });
-        state.steeredCommentAttachmentIds.mockReset().mockResolvedValue(new Map());
+        state.steeredCommentAttachments.mockReset().mockResolvedValue(new Map());
         state.renderNativeRunnerStagedAttachmentPrompt.mockReset().mockReturnValue("");
       }
     }
@@ -13297,13 +13297,30 @@ describe("native session same-turn steering", () => {
         state.stageNativeRunnerWakeAttachments.mockReturnValueOnce(files);
         await expect(send(10)).rejects.toMatchObject({ code: "steering_temporarily_unavailable" });
         finishStaging(staged());
-        state.steeredCommentAttachmentIds.mockResolvedValue(new Map([[commentId, ["shot", "second"]]]));
+        state.steeredCommentAttachments.mockResolvedValue(new Map([[commentId, { ids: ["shot", "second"], byteSize: 2 }]]));
         state.stageNativeRunnerWakeAttachments.mockResolvedValueOnce(staged());
         await expect(send()).rejects.toMatchObject({ code: "steering_temporarily_unavailable" });
         expect(steer).not.toHaveBeenCalled();
         state.stageNativeRunnerWakeAttachments.mockResolvedValueOnce(staged(null, ["shot", "second"]));
         await expect(send()).resolves.toEqual({ turnId: "provider-turn-1" });
         expect(state.stageNativeRunnerWakeAttachments).toHaveBeenCalledTimes(3);
+      });
+    });
+
+    it.each([
+      ["files", { ids: Array.from({ length: 20 }, (_, index) => `file-${index}`), byteSize: 20 }, 5],
+      ["bytes", { ids: ["large"], byteSize: 1024 ** 3 }, 2],
+    ])("keeps messages queued after a run reaches its limit of steered %s", async (_label, files, messages) => {
+      await withRunnerd(async () => {
+        for (let index = 0; index <= messages; index += 1) {
+          const correlationId = `message-${index}`;
+          state.steeredCommentAttachments.mockResolvedValue(new Map([[correlationId, files]]));
+          if (index < messages) state.stageNativeRunnerWakeAttachments.mockResolvedValueOnce(staged(null, files.ids));
+          const sent = steerNativeSession({ runId: execution.binding.runId, message, correlationId });
+          if (index < messages) await expect(sent).resolves.toEqual({ turnId: "provider-turn-1" });
+          else await expect(sent).rejects.toMatchObject({ code: "steering_temporarily_unavailable" });
+        }
+        expect(state.stageNativeRunnerWakeAttachments).toHaveBeenCalledTimes(messages);
       });
     });
 

@@ -952,15 +952,15 @@ export async function stageNativeRunnerAttachmentBytes(input: {
   }
 }
 
-export async function steeredCommentAttachmentIds(
+export async function steeredCommentAttachments(
   db: Db,
   input: { companyId: string; issueId: string; commentIds: readonly string[] },
-): Promise<Map<string, string[]>> {
-  const idsByComment = new Map<string, string[]>();
+): Promise<Map<string, { ids: string[]; byteSize: number }>> {
+  const byComment = new Map<string, { ids: string[]; byteSize: number }>();
   const commentIds = input.commentIds.filter((id) => /^[0-9a-f-]{36}$/iu.test(id));
-  if (commentIds.length === 0) return idsByComment;
+  if (commentIds.length === 0) return byComment;
   const rows = await db
-    .select({ id: issueAttachments.id, commentId: issueComments.id })
+    .select({ id: issueAttachments.id, commentId: issueComments.id, byteSize: assets.byteSize })
     .from(issueAttachments)
     .innerJoin(
       issueComments,
@@ -969,6 +969,10 @@ export async function steeredCommentAttachmentIds(
         eq(issueComments.issueId, issueAttachments.issueId),
         eq(issueComments.companyId, issueAttachments.companyId),
       ),
+    )
+    .innerJoin(
+      assets,
+      and(eq(assets.id, issueAttachments.assetId), eq(assets.companyId, issueAttachments.companyId)),
     )
     .where(
       and(
@@ -982,11 +986,12 @@ export async function steeredCommentAttachmentIds(
     )
     .orderBy(asc(issueAttachments.createdAt), asc(issueAttachments.id));
   for (const row of rows) {
-    const ids = idsByComment.get(row.commentId);
-    if (ids) ids.push(row.id);
-    else idsByComment.set(row.commentId, [row.id]);
+    const comment = byComment.get(row.commentId) ?? { ids: [], byteSize: 0 };
+    comment.ids.push(row.id);
+    comment.byteSize += row.byteSize;
+    byComment.set(row.commentId, comment);
   }
-  return idsByComment;
+  return byComment;
 }
 
 export async function resolveNativeRunnerWakeAttachmentSelections(input: {
@@ -1054,7 +1059,7 @@ export async function resolveNativeRunnerWakeAttachmentSelections(input: {
   }
   const { steeredCommentId } = input;
   const selections: Array<{ readonly id: string; readonly commentId: string | null }> = steeredCommentId
-    ? ((await steeredCommentAttachmentIds(input.db, { ...input.binding, commentIds: [steeredCommentId] })).get(steeredCommentId) ?? [])
+    ? ((await steeredCommentAttachments(input.db, { ...input.binding, commentIds: [steeredCommentId] })).get(steeredCommentId)?.ids ?? [])
       .map((id) => ({ id, commentId: steeredCommentId }))
     : wakeAttachmentSelections(run.contextSnapshot);
   if (selections.length > MAX_NATIVE_STAGED_ATTACHMENTS) {

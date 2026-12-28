@@ -18,7 +18,7 @@ import { issueService } from "../issues.js";
 import {
   renderNativeRunnerStagedAttachmentPrompt,
   stageNativeRunnerWakeAttachments,
-  steeredCommentAttachmentIds,
+  steeredCommentAttachments,
   type NativeRunnerAttachmentSource,
 } from "./native-runner-file-handoff.js";
 import {
@@ -351,10 +351,10 @@ describe("native task-description attachment staging", () => {
       await local.cleanup();
     }
     expect((await stage({ steeredCommentId: agentComment.id })).attachments).toEqual([]);
-    const idsByComment = await steeredCommentAttachmentIds(db, {
+    const byComment = await steeredCommentAttachments(db, {
       companyId, issueId, commentIds: [steered.id, agentComment.id, "not-a-comment"],
     });
-    expect([...idsByComment]).toEqual([[steered.id, [file.id]]]);
+    expect([...byComment]).toEqual([[steered.id, { ids: [file.id], byteSize: body.length }]]);
 
     const stalled = new AbortController();
     const stalledStage = stage({

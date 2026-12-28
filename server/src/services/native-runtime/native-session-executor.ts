@@ -117,7 +117,7 @@ import { AgentDirectoryOperationBusyError } from "../agent-directory-working-cop
 import { agentDirectoryBusyRetryDelayMs } from "../heartbeat/agent-directory-busy.js";
 import { NativeExecutionContext } from "./native-execution-context.js";
 import { NativeStartupCleanupPendingError, clearNativeStartupContext } from "./native-startup-cleanup.js";
-import { readUnreadSteeredMessages } from "./unread-steered-messages.js";
+import { readUnreadSteeredMessages, STEERED_ATTACHMENT_LINK, withSteeredAttachments } from "./unread-steered-messages.js";
 import {
   coldAdmissionTimeoutMs,
   nativeRunAttachReservedBytes,
@@ -406,7 +406,7 @@ import { claimFirstTurnQueuedInput } from "./first-turn-queued-input.js";
 import {
   renderNativeRunnerStagedAttachmentPrompt,
   stageNativeRunnerWakeAttachments,
-  steeredCommentAttachmentIds,
+  steeredCommentAttachments,
 } from "./native-runner-file-handoff.js";
 import {
   NATIVE_PROVIDER_SIDE_EFFECT_PENDING,
@@ -13479,14 +13479,15 @@ function clearSteeringDeliveries(runId: string) {
     if (key.startsWith(`${runId}:`)) steeringDeliveries.delete(key);
 }
 
-const ATTACHMENT_LINK = /\/api\/(?:attachments|assets)\/[^\s/)]+\/content/;
+const MAX_STEERED_FILES_PER_RUN = 100;
+const MAX_STEERED_BYTES_PER_RUN = 2 * 1024 * 1024 * 1024;
 
 async function steeredAttachmentPrompt(
   input: { runId: string; correlationId: string; message: string },
   timeoutMs: number,
 ): Promise<string> {
   const prepare = steeredAttachmentPrompts.get(input.runId);
-  if (!prepare && !ATTACHMENT_LINK.test(input.message)) return "";
+  if (!prepare && !STEERED_ATTACHMENT_LINK.test(input.message)) return "";
   let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
     if (!prepare) throw new Error("paperclip_runner_attachment_staging_unsupported");
@@ -14569,17 +14570,27 @@ export async function executePaperclipNativeSession(input: {
       };
       const prepareAttachmentPrompt = () => stageAttachmentPrompt();
       const steeredPrompts = new Map<string, Promise<string>>();
+      let steeredFiles = 0;
+      let steeredBytes = 0;
       const prepareSteeredAttachmentPrompts = async (commentIds: string[]) => {
-        const idsByComment = await steeredCommentAttachmentIds(input.db, {
+        const byComment = await steeredCommentAttachments(input.db, {
           companyId: input.execution.binding.companyId,
           issueId: input.execution.binding.issueId,
           commentIds,
         });
-        return new Map([...idsByComment].map(([commentId, attachmentIds]) => {
+        return new Map([...byComment].map(([commentId, { ids: attachmentIds, byteSize }]) => {
           const key = [commentId, ...attachmentIds].join();
           let prompt = steeredPrompts.get(key);
           if (!prompt) {
-            prompt = stageAttachmentPrompt({ commentId, attachmentIds });
+            const withinLimit = steeredFiles + attachmentIds.length <= MAX_STEERED_FILES_PER_RUN
+              && steeredBytes + byteSize <= MAX_STEERED_BYTES_PER_RUN;
+            if (withinLimit) {
+              steeredFiles += attachmentIds.length;
+              steeredBytes += byteSize;
+            }
+            prompt = withinLimit
+              ? stageAttachmentPrompt({ commentId, attachmentIds })
+              : Promise.reject(new Error("paperclip_runner_attachment_staging_run_limit"));
             steeredPrompts.set(key, prompt);
             void prompt.catch(() => steeredPrompts.delete(key));
           }
@@ -18163,13 +18174,7 @@ async function executePaperclipNativeSessionAttempt(
                 runId: input.execution.binding.runId,
                 issueId: input.execution.binding.issueId,
               });
-              if (messages.length === 0) return messages;
-              const prompts = await input.prepareSteeredAttachmentPrompts?.(messages.map(({ id }) => id));
-              return Promise.all(messages.map(async (message) => {
-                const attachments = await prompts?.get(message.id)
-                  ?.catch(() => "The files attached to this message could not be opened after a restart. Say so instead of guessing their contents.");
-                return attachments ? { ...message, text: `${message.text}\n\n${attachments}` } : message;
-              }));
+              return withSteeredAttachments(messages, input.prepareSteeredAttachmentPrompts);
             },
             onSessionAdmission: async () => {
               if (existingWarmSession) runnerdBackend?.bindDiagnosticSession?.(existingWarmSession);
