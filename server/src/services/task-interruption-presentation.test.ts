@@ -565,37 +565,61 @@ describe("task project-access interruption", () => {
     for (const otherRun of [
       { ...run, errorCode: "setup_failed", error: "Disk full", resultJson: null },
       { ...run, agentId: "previous-agent" },
-      {
-        ...run,
-        error: "Project is private and the actor is not an access member.",
-        resultJson: { projectAccessDenied: { projectId: issue.projectId, reason: "private_project" } },
-      },
     ]) {
       expect(projectTaskInterruption(issue, { run: otherRun, agent, paused: false, approval: false }))
         .not.toHaveProperty("projectAccess");
     }
   });
 
-  it("explains private project access denial instead of falling back to the generic failure message", () => {
+  it("surfaces a human project-access approval card for private project access denials", () => {
     const privateDenial = {
       ...run,
       error: "Project is private and the actor is not an access member.",
       resultJson: { projectAccessDenied: { projectId: issue.projectId, reason: "private_project" } },
     };
-    const presentation = projectTaskInterruption(issue, { run: privateDenial, agent, paused: false, approval: false });
-    expect(presentation).toMatchObject({
-      state: "failed",
-      canRetry: true,
-      retryWait: {
-        reason: "private_project_access_denied",
-        message: expect.stringMatching(/private project/i),
+    const pending = projectTaskInterruption(issue, {
+      run: privateDenial,
+      agent,
+      paused: false,
+      approval: false,
+      projectAccessAllowed: false,
+      projectAccessProjectId: issue.projectId,
+    });
+    expect(pending).toMatchObject({
+      responsibility: "user",
+      state: "waiting_for_user",
+      userAction: "project_access",
+      canRetry: false,
+      projectAccess: {
+        agentId: issue.assigneeAgentId,
+        projectId: issue.projectId,
+        ready: false,
+        reason: "private_project",
       },
     });
-    expect(presentation).not.toHaveProperty("projectAccess");
+    // Once access is granted, the card marks access ready and enables Retry.
+    const ready = projectTaskInterruption(issue, {
+      run: privateDenial,
+      agent,
+      paused: false,
+      approval: false,
+      projectAccessAllowed: true,
+      projectAccessProjectId: issue.projectId,
+    });
+    expect(ready).toMatchObject({
+      state: "failed",
+      canRetry: true,
+      projectAccess: {
+        agentId: issue.assigneeAgentId,
+        projectId: issue.projectId,
+        ready: true,
+        reason: "private_project",
+      },
+    });
     // An old assignee's private project denial does not blame the new assignee.
     expect(projectTaskInterruption(issue, { run: { ...privateDenial, agentId: "previous-agent" }, agent, paused: false, approval: false }))
-      .not.toHaveProperty("retryWait");
-    // Active work and higher-priority user gates still win over the failed run message.
+      .not.toHaveProperty("projectAccess");
+    // Active work and higher-priority user gates still win over the failed run card.
     expect(projectTaskInterruption(issue, { run: privateDenial, agent, paused: false, approval: true }))
       .toMatchObject({ userAction: "approval" });
     expect(projectTaskInterruption(issue, { run: privateDenial, agent, paused: true, approval: false }))
