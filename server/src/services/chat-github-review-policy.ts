@@ -226,6 +226,7 @@ export function validateGitHubReviewAssessment(
   input: unknown,
   headSha: string,
   policy: GitHubReviewPolicy,
+  changedFiles?: number,
 ): GitHubReviewAssessment {
   const parsed = githubReviewAssessmentSchema.safeParse(input);
   if (!parsed.success) {
@@ -235,6 +236,16 @@ export function validateGitHubReviewAssessment(
     );
   }
   const assessment = parsed.data;
+  if (
+    assessment.complete &&
+    assessment.coverage.reviewedPaths.length === 0 &&
+    changedFiles !== 0
+  ) {
+    throw badRequest(
+      "Invalid review assessment: coverage: A complete assessment must identify reviewed files.",
+      { reasonCode: "github_review_assessment_invalid" },
+    );
+  }
   if (assessment.reviewedCommit !== headSha.toLowerCase())
     throw conflict("The assessment is for a different pull request head.", {
       reasonCode: "github_review_head_changed",

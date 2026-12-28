@@ -152,12 +152,6 @@ export const githubReviewAssessmentSchema = z
   })
   .strict()
   .superRefine((value, ctx) => {
-    if (value.complete && value.coverage.reviewedPaths.length === 0)
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ["coverage"],
-        message: "A complete assessment must identify reviewed files.",
-      });
     const keys = value.findings.map(
       (f) => `${f.key}:${f.path}:${f.side}:${f.line}`,
     );

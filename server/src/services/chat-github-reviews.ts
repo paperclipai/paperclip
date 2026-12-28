@@ -51,7 +51,7 @@ import {
   type GitHubReviewEventContext,
   type GitHubReviewPolicy,
 } from "@paperclipai/shared";
-import { HttpError, conflict, forbidden, notFound } from "../errors.js";
+import { HttpError, badRequest, conflict, forbidden, notFound } from "../errors.js";
 import {
   githubBotRepositoryClient,
   githubBotRequest,
@@ -104,6 +104,7 @@ type Pull = {
   body: string | null;
   state: string;
   draft: boolean;
+  changed_files?: number;
   head: { sha: string };
   base: { sha: string; ref: string };
   user: { id: number; login: string; type: string };
@@ -984,13 +985,18 @@ export function githubChatReviewService(
           policySnapshot: active.policySnapshot,
         };
       });
-      const assessment = validateGitHubReviewAssessment(input, pull.head.sha, {
-        ...policySnapshot,
-        ignoredPaths: [
-          ...policySnapshot.ignoredPaths,
-          ...source.policy.ignoredPaths,
-        ],
-      });
+      const assessment = validateGitHubReviewAssessment(
+        input,
+        pull.head.sha,
+        {
+          ...policySnapshot,
+          ignoredPaths: [
+            ...policySnapshot.ignoredPaths,
+            ...source.policy.ignoredPaths,
+          ],
+        },
+        pull.changed_files,
+      );
       const files: File[] = [];
       for (let page = 1; page <= 30; page++) {
         const batch = await tracePreflight("files", () => api.request<File[]>(
@@ -1004,6 +1010,15 @@ export function githubChatReviewService(
             { reasonCode: "github_review_files_truncated" },
           );
       }
+      if (
+        assessment.complete &&
+        assessment.coverage.reviewedPaths.length === 0 &&
+        files.length > 0
+      )
+        throw badRequest(
+          "Invalid review assessment: coverage: A complete assessment must identify reviewed files.",
+          { reasonCode: "github_review_assessment_invalid" },
+        );
       const permittedFiles = files.filter(
         (f) =>
           !githubReviewPathIsExcluded(f.filename, source.policy) &&
@@ -1429,7 +1444,7 @@ export function githubChatReviewService(
               "GitHub history is too large to safely resolve a publication retry",
             );
           };
-          const currentHead = async (expected: string) => {
+          const currentPullHead = async (expected: string) => {
             const currentSource = await scope(session, true);
             await assertPublicationAuthority(currentSource, action);
             if (action.payload.operation === "formal_review")
@@ -1455,8 +1470,10 @@ export function githubChatReviewService(
             const current = await api.request<Pull>(`/pulls/${source.number}`);
             if (current.head.sha !== expected)
               throw conflict("github_review_superseded");
-            return currentSource;
+            return { source: currentSource, pull: current };
           };
+          const currentHead = async (expected: string) =>
+            (await currentPullHead(expected)).source;
           const operation = action.payload.operation;
           let receipt: Record<string, unknown>;
           let emitProcessedActionMessage = false;
@@ -1556,7 +1573,7 @@ export function githubChatReviewService(
               .limit(1);
             if (!review?.assessment)
               throw conflict("Review assessment is unavailable");
-            await currentHead(review.headSha);
+            const { pull: currentPull } = await currentPullHead(review.headSha);
             const assessment = validateGitHubReviewAssessment(
               review.assessment,
               review.headSha,
@@ -1567,6 +1584,7 @@ export function githubChatReviewService(
                   ...source.policy.ignoredPaths,
                 ],
               },
+              currentPull.changed_files,
             );
             const findingIndexes = z.array(z.number().int().nonnegative().lt(assessment.findings.length));
             const savedSummaryIndexes = findingIndexes.safeParse(action.payload.summaryFindingIndexes ?? []);

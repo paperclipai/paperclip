@@ -355,7 +355,34 @@ describe("GitHub score validation", () => {
         context.headSha,
         policy,
       ),
-    ).toThrow();
+    ).toThrow(expect.objectContaining({
+      status: 400,
+      message: "Invalid review assessment: coverage: A complete assessment must identify reviewed files.",
+    }));
+  });
+  it("allows a complete assessment with no reviewed paths only when changedFiles is 0", () => {
+    const policy = defaultGitHubReviewPolicy();
+    const empty = {
+      ...assessment(),
+      coverage: { reviewedPaths: [], omittedPaths: [], limitations: [] },
+    };
+    expect(validateGitHubReviewAssessment(empty, context.headSha, policy, 0)).toMatchObject({
+      complete: true,
+      coverage: { reviewedPaths: [] },
+    });
+    expect(() => validateGitHubReviewAssessment(empty, context.headSha, policy, 1))
+      .toThrow(expect.objectContaining({
+        status: 400,
+        message: "Invalid review assessment: coverage: A complete assessment must identify reviewed files.",
+      }));
+    expect(() => validateGitHubReviewAssessment(empty, context.headSha, policy))
+      .toThrow(expect.objectContaining({
+        status: 400,
+        message: "Invalid review assessment: coverage: A complete assessment must identify reviewed files.",
+      }));
+    expect(
+      validateGitHubReviewAssessment({ ...empty, complete: false }, context.headSha, policy, 1),
+    ).toMatchObject({ complete: false });
   });
   it("matches simple branch/path globs literally and supports root and nested paths", () => {
     expect(matchesGitHubReviewPattern("a.ts", "**/*.ts")).toBe(true);
