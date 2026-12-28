@@ -41,14 +41,15 @@ export async function requireDeletionApproval(db: Db, actor: Request["actor"], t
     payload: {
       version: 1,
       prompt: `Delete the ${target.kind} "${target.name}" permanently?`.slice(0, 1000),
-      detailsMarkdown: target.details,
+      detailsMarkdown: `Nothing has been deleted yet. ${target.details}`,
       acceptLabel: "Delete",
       rejectLabel: "Keep it",
       target: { type: "custom", key, label: target.name.slice(0, 120) },
     },
-  }, { authorizationActor: actor, identityContextId: actor.identityContextId, agentId: actor.agentId });
+  }, { authorizationActor: actor, identityContextId: actor.identityContextId, agentId: actor.agentId },
+  { supersedePendingSiblingInteractions: false });
   throw refuse("awaiting_confirmation",
-    `A permanent delete needs a person's yes, and a card for the ${target.kind} "${target.name}" now asks for it. Do not say that it is deleted and do not post another card. Tell the person that the card is waiting, then end your turn. You wake when they answer; if they accept, send the same request again.`,
+    `A permanent delete needs a person's yes, and a card for the ${target.kind} "${target.name}" now asks for it. Do not say that it is deleted and do not post another card. End your turn. You wake when they answer; if they accept, send the same request again.`,
     card.id);
 }
 

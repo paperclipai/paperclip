@@ -10,6 +10,7 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
 import { projectRoutes } from "../routes/projects.js";
+import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -167,6 +168,21 @@ describeEmbeddedPostgres("project list archived route defaults", () => {
     expect(await remains(archivedProjectId)).toBe(true);
     expect((await request(next).delete(`/api/projects/${activeProjectId}`)).status).toBe(200);
     expect(await remains(activeProjectId)).toBe(false);
+  });
+
+  it("keeps the cards for several deletes open side by side", async () => {
+    const { activeProjectId, archivedProjectId, companyId } = await seed();
+    const agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
+    await db.insert(agents).values({ id: agentId, companyId, name: "Agent", role: "engineer", adapterType: "paperclip_runner", adapterConfig: {}, runtimeConfig: {} });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Clean up", status: "in_progress", workMode: "standard", assigneeAgentId: agentId });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "on_demand", status: "running", contextSnapshot: { issueId } });
+    const app = createApp(db, { type: "agent", agentId, companyId, runId, source: "agent_jwt" });
+    for (const id of [activeProjectId, archivedProjectId]) expect((await request(app).delete(`/api/projects/${id}`)).status).toBe(409);
+    await issueThreadInteractionService(db).create({ id: issueId, companyId }, {
+      kind: "request_confirmation", continuationPolicy: "wake_assignee", sourceRunId: runId, payload: { version: 1, prompt: "Something else?" },
+    }, { agentId });
+    const cards = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issueId));
+    expect(cards.map((card) => card.status)).toEqual(["pending", "pending", "pending"]);
   });
 });
 
