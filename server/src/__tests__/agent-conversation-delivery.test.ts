@@ -351,7 +351,6 @@ const support = await getEmbeddedPostgresTestSupport();
     it("saves news while the person is away and releases it when they return", async () => {
       const work = await handedOffWork({ askedMinutesAgo: 90, activeMinutesAgo: 60 });
       await work.finish(work.finished.id);
-      await db.update(chatCompletionDeliveries).set({ createdAt: minutesAgo(20) }).where(eq(chatCompletionDeliveries.companyId, work.companyId));
       await work.service.sweepPending();
       expect(work.wakeup).not.toHaveBeenCalled();
       expect(await work.rows()).toMatchObject([{ status: "pending", heldFor: "away" }]);

@@ -424,7 +424,7 @@ export function chatCompletionInstruction(context: Record<string, unknown>) {
     checkIn ? "Work that you handed off from this conversation has been running for a while without a word from you. None of the listed tasks needs the person, so write one short check-in that they can read and ignore."
       : "Work that you handed off from this conversation has news. The person did not write just now, so write one short message about it.",
     checkIn ? "Read each listed task first. For each one, say in one sentence what is done so far and what it is doing now, and link the task with the supplied link."
-      : "Read each listed task first. Lead with the outcome itself, in one or two sentences the person can use without opening the task, and link the task with the supplied link.",
+      : "Read each listed task first. Lead with the outcome itself, in one or two sentences the person can use without opening the task, and link the task with the supplied link. When the result is saved in a document or file, do not copy it or list its parts: the link opens it.",
     updates.length > 1 && !checkIn ? "Cover all listed tasks in this one message: what needs the person comes first, then what finished, then what still runs." : "",
     stillRunning.length ? `The person was away, so this is their catch-up on everything since. End with one line on each task that still runs, with its link: ${JSON.stringify(stillRunning)}.` : "",
     outcomes.has("still_running") ? "still_running: report only progress that the task shows. Do not guess when it will finish." : "",
@@ -482,7 +482,7 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
     if (!news.length) return null;
     const pace = await loadChatPace(db, row.source, news.map(audience => audience.task.id));
     const timing = chatUpdateTiming(news.map(audience => ({ outcome: audience.delivery.outcome, since: audience.delivery.createdAt,
-      askedIn: audience.handoff.sourceCommentId })), pace, new Date());
+      askedIn: audience.handoff.sourceCommentId, heldFor: audience.delivery.heldFor })), pace, new Date());
     return timing.speak ? null : { ...timing, ids: news.map(audience => audience.delivery.id) };
   }
 

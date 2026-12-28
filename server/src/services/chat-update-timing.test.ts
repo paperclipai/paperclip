@@ -4,7 +4,7 @@ import { chatUpdateTiming, nextCheckInAt, type ChatNews, type ChatPace } from ".
 const now = new Date("2026-01-05T12:00:00.000Z");
 const ago = (minutes: number) => new Date(now.getTime() - minutes * 60_000);
 const inMinutes = (minutes: number) => ago(-minutes);
-const news = (overrides: Partial<ChatNews> = {}): ChatNews => ({ outcome: "done", since: now, askedIn: "older", ...overrides });
+const news = (overrides: Partial<ChatNews> = {}): ChatNews => ({ outcome: "done", since: now, askedIn: "older", heldFor: null, ...overrides });
 const pace = (overrides: Partial<ChatPace> = {}): ChatPace => ({
   lastMessage: { id: "latest", at: ago(20), repliedAt: ago(19) }, lastActiveAt: ago(1), otherRunning: [], ...overrides,
 });
@@ -48,6 +48,13 @@ describe("chat update timing", () => {
     const away = pace({ lastActiveAt: ago(31), lastMessage: { id: "latest", at: ago(45), repliedAt: ago(44) }, otherRunning: running });
     expect(chatUpdateTiming([news({ since: ago(25) }), news({ outcome: "blocked" })], away, now)).toMatchObject({ speak: false, heldFor: "away" });
     expect(chatUpdateTiming([news({ since: ago(25) })], { ...away, otherRunning: [] }, now)).toEqual({ speak: true });
+  });
+
+  it("gives the catch-up when the person returns, but not in the middle of their conversation", () => {
+    const saved = [news({ since: ago(1), heldFor: "away" }), news()];
+    expect(chatUpdateTiming(saved, pace({ otherRunning: running }), now)).toEqual({ speak: true });
+    const wrote = pace({ lastMessage: { id: "latest", at: ago(0.5), repliedAt: null }, otherRunning: running });
+    expect(chatUpdateTiming(saved, wrote, now)).toEqual({ speak: false, heldFor: "away", until: inMinutes(0.5) });
   });
 
   it("counts a message as activity and never guesses that someone is away", () => {

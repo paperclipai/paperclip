@@ -25,6 +25,7 @@ export interface ChatNews {
   outcome: ChatTaskOutcome;
   since: Date;
   askedIn: string | null;
+  heldFor: string | null;
 }
 
 export type ChatUpdateTiming =
@@ -42,6 +43,7 @@ export function chatUpdateTiming(news: readonly ChatNews[], pace: ChatPace, now:
   if (isAway(pace.lastActiveAt, message?.at ?? null, now)) {
     return busy ? { speak: false, heldFor: "away", until: new Date(now.getTime() + CHAT_UPDATE_TIMING.combineMs) } : { speak: true };
   }
+  const returned = news.some(item => item.heldFor === "away");
   const deadline = Math.min(...news.map(item => item.since.getTime())) + CHAT_UPDATE_TIMING.combineMs;
   if (now.getTime() >= deadline) return { speak: true };
   const answersLastMessage = message !== null && news.some(item => item.askedIn === message.id)
@@ -49,9 +51,9 @@ export function chatUpdateTiming(news: readonly ChatNews[], pace: ChatPace, now:
   if (answersLastMessage) return { speak: true };
   if (message) {
     const quietAt = Math.max(message.at.getTime(), message.repliedAt?.getTime() ?? 0) + CHAT_UPDATE_TIMING.quietMs;
-    if (now.getTime() < quietAt) return { speak: false, heldFor: "conversation", until: new Date(Math.min(quietAt, deadline)) };
+    if (now.getTime() < quietAt) return { speak: false, heldFor: returned ? "away" : "conversation", until: new Date(Math.min(quietAt, deadline)) };
   }
-  if (!busy || news.some(item => NEEDS_PERSON.has(item.outcome))) return { speak: true };
+  if (!busy || returned || news.some(item => NEEDS_PERSON.has(item.outcome))) return { speak: true };
   return { speak: false, heldFor: "other_work", until: new Date(deadline) };
 }
 
