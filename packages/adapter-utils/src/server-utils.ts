@@ -2705,7 +2705,7 @@ function renderPaperclipWakePromptBody(
           : "Use this wake to continue the task, applying new user direction and preserving its approval gates.",
         "This heartbeat is scoped to the issue below. Do not switch to another issue until you have handled this wake.",
         ...(hasWakeCommentBatch
-          ? externalChatContract
+          ? externalChatContract || options.conversationMode === true
             ? [
                 externalChatReaderTurn
                   ? "Read the complete bound comment batch before answering it in order; do not omit any request or preface the answer with an acknowledgment or a description of your next action."

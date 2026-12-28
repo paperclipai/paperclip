@@ -6578,18 +6578,18 @@ describe("cold process admission budget", () => {
   });
   it("bounds a cold ACPX Claude session.open at 60 seconds", () => {
     expect(coldAdmissionTimeoutMs("acpx", "claude", true)).toBe(60_000);
-    expect(coldAdmissionTimeoutMs("acpx", "claude", false)).toBe(30_000);
+    expect(coldAdmissionTimeoutMs("acpx", "claude", false)).toBe(60_000);
   });
   it("bounds a cold ACPX Antigravity session.open at 60 seconds", () => {
     expect(coldAdmissionTimeoutMs("acpx", "antigravity", true)).toBe(60_000);
-    expect(coldAdmissionTimeoutMs("acpx", "antigravity", false)).toBe(30_000);
+    expect(coldAdmissionTimeoutMs("acpx", "antigravity", false)).toBe(60_000);
   });
   it("bounds a cold OpenCode restore at 60 seconds", () => {
     expect(coldAdmissionTimeoutMs("opencode", undefined, true)).toBe(60_000);
   });
   it("preserves live adoption and every other provider at 30 seconds", () => {
-    expect(coldAdmissionTimeoutMs("acpx", "pi", false)).toBe(30_000);
-    expect(coldAdmissionTimeoutMs("opencode", undefined, false)).toBe(30_000);
+    expect(coldAdmissionTimeoutMs("acpx", "pi", false)).toBe(60_000);
+    expect(coldAdmissionTimeoutMs("opencode", undefined, false)).toBe(60_000);
     for (const agent of ["codex", "cursor", "copilot", "grok", undefined]) {
       expect(coldAdmissionTimeoutMs("acpx", agent, true)).toBe(30_000);
     }

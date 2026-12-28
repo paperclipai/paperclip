@@ -8,9 +8,11 @@ import {
   evaluateProjectStorageEnvironment,
   evaluateRetainedPluginTaskWorkspaceOwnership,
   listProjectWorkspaceProviders,
+  readRetainedPluginTaskWorkspaceElsewhere,
 } from "../project-workspace-provider.js";
 import { PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE } from "../project-storage-environment-reason.js";
 import { REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE } from "../remote-workspace-environment-reason.js";
+import { RETAINED_WORKSPACE_ENVIRONMENT_INCOMPATIBLE } from "../retained-workspace-environment-reason.js";
 import { ConfigurationIncompleteFailure } from "./run-preparation.js";
 import { WorkspaceBusyDeferral } from "./retries.js";
 import { remoteWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
@@ -476,19 +478,22 @@ async function prepareHeartbeatWorkspaceLocked(
   }
   const taskWorkspaceOwner = pluginTaskWorkspace ? { agentId: agent.id, environmentId: selectedEnvironmentForConfig.id,
     pluginKey: pluginConfig.pluginKey ?? null, driverKey: pluginConfig.driverKey ?? null } : null;
-  const canReplaceTaskDirectory = issueRef && input.task.wasIssueAssignee && !issueRef.projectId && !issueRef.projectWorkspaceId
+  const canReplaceTaskDirectory = issueRef && !issueRef.projectId && !issueRef.projectWorkspaceId
     && !effectiveWorkspaceSelection && !input.task.freshWorkspace && !input.task.retryWorkspaceCandidate
     && !restartRecovery && !portablePreparationLeaseId && !remoteAuthority;
   let detachedWorkspaceId: string | null = null;
   for (const workspace of [existingExecutionWorkspace, reusableExistingExecutionWorkspace]) {
     if (!workspace) continue;
+    const workspaceOwnerAgentId = parseObject(workspace.metadata?.runnerTaskWorkspaceOwner).agentId;
     const ownerDecision = evaluateRetainedPluginTaskWorkspaceOwnership({
       workspace,
       agentId: agent.id,
       adapterType: agent.adapterType,
       environment: selectedEnvironmentForConfig,
       allowDetachOnReassignment: !nativeRecoveryExecutionWorkspaceId && !persistedNativeExecutionInput,
-      canReplaceTaskDirectory: Boolean(canReplaceTaskDirectory),
+      canReplaceTaskDirectory: Boolean(
+        canReplaceTaskDirectory && (input.task.wasIssueAssignee || workspaceOwnerAgentId !== agent.id),
+      ),
       issueId: issueRef?.id ?? null,
       issueExecutionWorkspaceId: issueRef?.executionWorkspaceId ?? null,
     });
@@ -497,6 +502,37 @@ async function prepareHeartbeatWorkspaceLocked(
       continue;
     }
     if (ownerDecision === "mismatch") {
+      // An ordinary run on the task's saved workspace, after the task moved to
+      // an agent or environment that cannot reach its files, is an owner
+      // repair: assign it to that environment or move the agent back. Explicit
+      // choices and recovery bound to this workspace keep the refusal below.
+      const savedElsewhere = selectedEnvironmentForConfig
+        && effectiveWorkspaceSelection?.selection.kind !== "existing"
+        && !nativeRecoveryExecutionWorkspaceId && !persistedNativeExecutionInput && !restartRecovery
+        && !portablePreparationLeaseId && !input.task.freshWorkspace && !input.task.retryWorkspaceCandidate
+        ? readRetainedPluginTaskWorkspaceElsewhere({ workspace, agentId: agent.id, environmentId: selectedEnvironmentForConfig.id })
+        : null;
+      if (savedElsewhere && selectedEnvironmentForConfig) {
+        throw new ConfigurationIncompleteFailure(
+          `This task's saved workspace is kept in another environment, which the environment "${selectedEnvironmentForConfig.name}" cannot use.`,
+          {
+            configurationIncomplete: {
+              reason: RETAINED_WORKSPACE_ENVIRONMENT_INCOMPATIBLE,
+              companyId: agent.companyId,
+              agentId: agent.id,
+              issueId: issueId ?? null,
+              executionWorkspaceId: workspace.id,
+              environmentId: selectedEnvironmentForConfig.id,
+              environmentDriver: selectedEnvironmentForConfig.driver,
+              adapterType: agent.adapterType,
+              retainedEnvironmentId: savedElsewhere.environmentId,
+              retainedByAnotherAgent: savedElsewhere.byAnotherAgent,
+              fingerprint: `retained_workspace_environment:${workspace.id}:${selectedEnvironmentForConfig.id}`,
+              actionUrl: `/agents/${agent.id}/runtime`,
+            },
+          },
+        );
+      }
       throw new WorkspaceValidationFailure("The retained workspace belongs to a different agent, environment, or storage provider.",
         { reason: "plugin_workspace_owner_mismatch" });
     }
