@@ -297,10 +297,12 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     ) {
       return true;
     }
+    const uuidPattern = "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$";
+    const uuidRegex = new RegExp(uuidPattern, "i");
     const prevId = typeof metadata.runnerTaskPreviousLeaseId === "string"
       ? metadata.runnerTaskPreviousLeaseId
       : null;
-    if (!prevId || prevId === lease.id) {
+    if (!prevId || prevId === lease.id || !uuidRegex.test(prevId) || !uuidRegex.test(lease.id)) {
       return false;
     }
     const leaseAgentId = typeof metadata.agentId === "string" ? metadata.agentId : null;
@@ -308,13 +310,17 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
       WITH RECURSIVE chain(id, previous_id, depth, visited, metadata) AS (
         SELECT
           el.id,
-          NULLIF(el.metadata->>'runnerTaskPreviousLeaseId', ''),
+          CASE
+            WHEN (el.metadata->>'runnerTaskPreviousLeaseId') ~* ${uuidPattern}
+              THEN (el.metadata->>'runnerTaskPreviousLeaseId')::uuid
+            ELSE NULL
+          END,
           1,
-          ARRAY[${lease.id}::text, el.id::text],
+          ARRAY[${lease.id}::uuid, el.id],
           el.metadata
         FROM environment_leases el
-        WHERE el.id::text = ${prevId}::text
-          AND el.id::text <> ${lease.id}::text
+        WHERE el.id = ${prevId}::uuid
+          AND el.id <> ${lease.id}::uuid
           AND el.company_id = ${input.companyId}::uuid
           AND el.provider IS NOT DISTINCT FROM ${lease.provider ?? null}::text
           AND el.provider_lease_id IS NOT DISTINCT FROM ${lease.providerLeaseId ?? null}::text
@@ -326,13 +332,17 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
         UNION ALL
         SELECT
           parent.id,
-          NULLIF(parent.metadata->>'runnerTaskPreviousLeaseId', ''),
+          CASE
+            WHEN (parent.metadata->>'runnerTaskPreviousLeaseId') ~* ${uuidPattern}
+              THEN (parent.metadata->>'runnerTaskPreviousLeaseId')::uuid
+            ELSE NULL
+          END,
           chain.depth + 1,
-          chain.visited || parent.id::text,
+          chain.visited || parent.id,
           parent.metadata
         FROM chain
         JOIN environment_leases parent
-          ON parent.id::text = chain.previous_id
+          ON parent.id = chain.previous_id
          AND parent.company_id = ${input.companyId}::uuid
          AND parent.provider IS NOT DISTINCT FROM ${lease.provider ?? null}::text
          AND parent.provider_lease_id IS NOT DISTINCT FROM ${lease.providerLeaseId ?? null}::text
