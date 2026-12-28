@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 
 import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
@@ -192,7 +193,8 @@ describe("IssueRow chat channel origin icon", () => {
   });
 
   it("indexes the shipped brand manifest once across many channel rows instead of scanning per row", async () => {
-    const manifestPath = resolve(process.cwd(), "public/brands/apps/manifest.json");
+    const uiRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+    const manifestPath = join(uiRoot, "public", "brands", "apps", "manifest.json");
     const shippedManifest = JSON.parse(readFileSync(manifestPath, "utf8")) as AppBrandManifest;
     expect(shippedManifest.providers.length).toBeGreaterThan(20);
 
