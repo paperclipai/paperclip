@@ -41,6 +41,16 @@ export function AgentChatPicker({ open, onOpenChange, trigger, ...props }: Agent
 
 function AgentChatPickerResults({ agents, onSelect, onComplete, loading, error, onRetry, existingChatAgentIds, unreadMessageCounts, renderAgentIcon, renderPeople }: Omit<AgentChatPickerProps, "open" | "onOpenChange"> & { onComplete: () => void }) {
   const existingIds = useMemo(() => new Set(existingChatAgentIds), [existingChatAgentIds]);
+  const orderedAgents = useMemo(() => {
+    if (!unreadMessageCounts || unreadMessageCounts.size === 0) return agents;
+    const unread: Agent[] = [];
+    const read: Agent[] = [];
+    for (const agent of agents) {
+      if ((unreadMessageCounts.get(agent.id) ?? 0) > 0) unread.push(agent);
+      else read.push(agent);
+    }
+    return unread.length > 0 ? [...unread, ...read] : agents;
+  }, [agents, unreadMessageCounts]);
   const mounted = useRef(false);
   const selection = useRef<AbortController | null>(null);
   useEffect(() => {
@@ -95,7 +105,7 @@ function AgentChatPickerResults({ agents, onSelect, onComplete, loading, error, 
             </div>
           </CommandEmpty>
           <CommandGroup>
-            {agents.map((agent) => {
+            {orderedAgents.map((agent) => {
               const unreadCount = unreadMessageCounts?.get(agent.id) ?? 0;
               return (
                 <CommandItem

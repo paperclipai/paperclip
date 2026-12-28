@@ -42,6 +42,9 @@ describe("run failure cause", () => {
       resultJson: { failureCause: "40001", nativePreDispatchFailure: record } };
     expect(isNativePreDispatchTransientFailure(run)).toBe(true);
     expect(isNativePreDispatchTransientFailure({ ...run, errorCode: "setup_failed", resultJson: { failureCause: "57P01", nativePreDispatchFailure: record } })).toBe(true);
+    for (const cause of ["08P01", "EPIPE", "ECONNRESET", "ETIMEDOUT", "ECONNREFUSED", "ENETUNREACH", "EHOSTUNREACH", "EAI_AGAIN"]) {
+      expect(isNativePreDispatchTransientFailure({ ...run, errorCode: "setup_failed", resultJson: { failureCause: cause, nativePreDispatchFailure: record } })).toBe(true);
+    }
     // A row saved by an older server has no record and keeps the native hold.
     expect(isNativePreDispatchTransientFailure({ ...run, resultJson: { failureCause: "40001" } })).toBe(false);
     expect(isNativePreDispatchTransientFailure({ ...run, resultJson: { failureCause: "40001",

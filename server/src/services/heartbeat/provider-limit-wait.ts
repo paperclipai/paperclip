@@ -190,6 +190,7 @@ async function agentProviderLimitCredential(
     const selection = await aiConnectionService(db).select({
       companyId: agent.companyId, agentId: agent.id, userId: responsibleUserId, adapterType: agent.adapterType,
       model: config.model, runnerProvider: config.provider, acpxAgent: config.acpxAgent, binding,
+      allowPersonalDefaultFallback: true,
     });
     return { kind: "grants", grantIds: [selection.grant.id] };
   } catch {

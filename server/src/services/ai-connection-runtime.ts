@@ -328,6 +328,7 @@ export async function prepareManagedAiRuntime(
       model: input.config.model,
       runnerProvider: input.config.provider,
       acpxAgent: input.config.acpxAgent,
+      allowPersonalDefaultFallback: !input.allowUninstalledPersonal && !input.allowUninstalledShared,
     }),
   ]);
   if (projectAuthResult.status === "rejected") throw projectAuthResult.reason;
@@ -348,7 +349,7 @@ export async function prepareManagedAiRuntime(
     const isPluginManaged = routing?.kind === "plugin";
     const noAuth = routing?.auth === "none";
     if (!noAuth && !isPluginManaged && !credentialRef) throw unprocessable("The selected AI credential is unavailable");
-    const checkResponsibleDefault = input.binding.mode === "responsible_user" && Boolean(input.responsibleUserId);
+    const checkResponsibleDefault = selection.attribution.mode === "responsible_user" && Boolean(input.responsibleUserId);
     const readFreshness = async () => {
       if (!credentialRef) return undefined;
       // The share lock waits behind a rotating writer, so the read after

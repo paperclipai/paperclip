@@ -182,6 +182,7 @@ describe("continuation-cause dedicated wait-retry classification", () => {
       },
       {
         label: "provider authentication failure",
+        error: "setup failed",
         resultJson: {
           executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
           providerFailure: {
@@ -195,13 +196,30 @@ describe("continuation-cause dedicated wait-retry classification", () => {
         },
         expectSystemOwned: false,
       },
+      {
+        label: "reviewed chat execution binding denial",
+        error: "reviewed_chat_execution_binding_not_authorized",
+        resultJson: {
+          reviewedChatBinding: { denialReason: "principal_denied" },
+        },
+        expectSystemOwned: false,
+      },
+      {
+        label: "reviewed chat execution binding denial with bootstrap marker",
+        error: "reviewed_chat_execution_binding_not_authorized",
+        resultJson: {
+          executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+          reviewedChatBinding: { denialReason: "question_response_missing" },
+        },
+        expectSystemOwned: false,
+      },
     ];
 
     for (const entry of nonRetryableRuns) {
       const firstRun = {
         status: "failed",
         errorCode: "setup_failed",
-        error: "setup failed",
+        error: "error" in entry && entry.error ? entry.error : "setup failed",
         retryOfRunId: null,
         scheduledRetryReason: null,
         contextSnapshot: { wakeReason: "issue_assigned" },

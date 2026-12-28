@@ -46,6 +46,7 @@ export async function retireResumedPluginRunnerTask(
   options?: {
     expectedTaskId?: string;
     requireRetainedSession?: boolean;
+    onStoppedState?: (state: Extract<PluginEnvironmentTaskResult, { kind: "status" }>) => void;
     shouldContinue?: () => boolean;
     signal?: AbortSignal;
     pollMs?: number;
@@ -89,6 +90,7 @@ export async function retireResumedPluginRunnerTask(
         : "Plugin Runner status unavailable; reconcile the saved task",
     );
   }
+  options?.onStoppedState?.(stoppedState);
   if (options?.requireRetainedSession && stoppedState.sessionStateAvailable === false) {
     throw new Error("Plugin Runner retained session state is unavailable after stop");
   }

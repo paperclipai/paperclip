@@ -99,6 +99,7 @@ function initialsForName(name: string) {
   return name.slice(0, 2).toUpperCase();
 }
 
+export const SteeringReceiptLabels = createContext<ReadonlyMap<string, string> | null>(null);
 export const TaskTranscriptAgents = createContext<ReadonlyMap<string, Agent> | null>(null);
 
 export function TaskChatAgentIdentity({
@@ -226,6 +227,7 @@ function TaskChatBubbleContent({
   const readRef = useAgentChatRead(item.id, item.createdAtIso, item.author === "agent" && !item.optimistic);
   const streamlined = useStreamlinedTaskChatPresentation();
   const coordinator = useCoordinatorPresentation();
+  const steeringReceipt = useContext(SteeringReceiptLabels)?.get(item.id);
   const recordedTimestamp = item.createdAtIso ?? (typeof item.atMs === "number" && Number.isFinite(item.atMs) ? new Date(item.atMs) : null);
   const timestamp = coordinator && recordedTimestamp && !item.optimistic
     ? <CoordinatorRelativeTime value={recordedTimestamp} /> : item.timestamp;
@@ -266,6 +268,7 @@ function TaskChatBubbleContent({
   const footerNotes = [
     isHuman && item.nativeCommand === "swarm" ? "Swarm" : null,
     sentFromIMessage ? "Sent from iMessage" : null,
+    isHuman && steeringReceipt ? steeringReceipt : null,
   ].filter((note): note is string => note !== null);
   const footerLine = (
     <>
