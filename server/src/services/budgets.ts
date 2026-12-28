@@ -630,16 +630,15 @@ export async function reconcileUnpricedUsageHolds(db: Db, companyId: string, pub
   const released = candidates.filter(agent => agent.held && !blocked.has(agent.id)).map(agent => agent.id);
   const added = candidates.filter(agent => !agent.held && blocked.has(agent.id)).map(agent => agent.id);
   if (released.length + added.length === 0) return;
-  await withoutWaitingForBudgetControl(() => db.select({ id: agents.id }).from(agents)
+  const locked = await withoutWaitingForBudgetControl(() => db.select().from(agents)
     .where(inUuidArray(agents.id, [...released, ...added])).orderBy(agents.id).for("no key update", { noWait: true }));
   if (released.length > 0) {
     await promoteDeferredWorkIntents(db, { companyId, trigger: "pause_lifted" });
     await notifyRunDispatch(db, { companyId, everyTask: true });
   } else await notifyRunDispatch(db, { companyId });
   await notifyDeferredExecutionEligibility(db, { companyId });
-  const { applyAgentUnpricedUsageHoldInTransaction } = await import("./agent-lifecycle.js");
-  for (const agentId of added) await applyAgentUnpricedUsageHoldInTransaction(db, companyId, agentId, true, publications);
-  for (const agentId of released) await applyAgentUnpricedUsageHoldInTransaction(db, companyId, agentId, false, publications);
+  const { applyUnpricedUsageHoldsInTransaction } = await import("./agent-lifecycle.js");
+  await applyUnpricedUsageHoldsInTransaction(db, companyId, locked, blocked, publications);
 }
 
 export async function describeAgentUnpricedUsage(db: Db, companyId: string, agentId: string): Promise<AgentUnpricedUsage> {

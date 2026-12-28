@@ -13,7 +13,7 @@ import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notific
 import { logger } from "../middleware/logger.js";
 import { agents, companies, type Db } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
-import { persistActivity, type ActivityPublication } from "./activity-log.js";
+import { logActivitiesBatch, persistActivity, type ActivityPublication, type LogActivityInput } from "./activity-log.js";
 import * as lifecycle from "../modules/agent-lifecycle/index.js";
 import { withAccountingTransaction } from "./accounting-transaction.js";
 import { budgetServiceInTransaction, policyBlocks, type BudgetServiceHooks } from "./budgets.js";
@@ -144,35 +144,44 @@ export function startAgentLifecycle(db: Db, driver: lifecycle.LifecycleDriver, c
 /** Budget evaluation owns the transaction and supplies the aggregate agent decision. */
 /** Pass the transaction's post-commit `publications` so the entry reaches live
  * subscribers after commit; without them it publishes nothing until reload. */
-export function applyAgentBudgetHoldInTransaction(tx: Db, companyId: string, agentId: string, blocked: boolean,
-  publications?: ActivityPublication[]) {
-  return applyBudgetOwnedHold(tx, companyId, agentId, "budget", blocked, publications);
-}
-
-export function applyAgentUnpricedUsageHoldInTransaction(tx: Db, companyId: string, agentId: string, blocked: boolean,
-  publications?: ActivityPublication[]) {
-  return applyBudgetOwnedHold(tx, companyId, agentId, "budget_unpriced", blocked, publications);
-}
-
-async function applyBudgetOwnedHold(tx: Db, companyId: string, agentId: string, hold: "budget" | "budget_unpriced", blocked: boolean,
+export async function applyAgentBudgetHoldInTransaction(tx: Db, companyId: string, agentId: string, blocked: boolean,
   publications?: ActivityPublication[]) {
   const [before] = await tx.select({ holds: agents.lifecycleHolds }).from(agents)
     .where(and(eq(agents.id, agentId), eq(agents.companyId, companyId)));
-  const updated = await applyAgentPolicyHoldsInTransaction(tx, createAgentLifecycleEffects(), companyId, agentId, hold === "budget" ? { budget: blocked } : { budgetUnpriced: blocked });
+  const updated = await applyAgentPolicyHoldsInTransaction(tx, createAgentLifecycleEffects(), companyId, agentId, { budget: blocked });
   // A budget pause is a governance stop: record it, and its release, with the
   // reason, in the transaction that applies it.
-  const had = before?.holds?.includes(hold) ?? false;
-  const has = updated?.lifecycleHolds?.includes(hold) ?? had;
-  if (updated && had !== has) {
-    const { publication } = await persistActivity(tx, { companyId, actorType: "system", actorId: "budget",
-      // Releasing the budget hold resumes the agent only when no other hold
-      // (a manual or company pause) still keeps it paused.
-      agentId, action: has ? "agent.paused" : updated.lifecycleHolds.length === 0 ? "agent.resumed" : "agent.budget_hold_released",
-      entityType: "agent", entityId: agentId,
-      details: { reason: hold, lifecycleState: updated.lifecycleState, holds: updated.lifecycleHolds } });
+  const activity = budgetHoldActivity(companyId, "budget", before?.holds ?? [], updated);
+  if (activity) {
+    const { publication } = await persistActivity(tx, activity);
     if (publication) publications?.push(publication);
   }
   return updated;
+}
+
+export async function applyUnpricedUsageHoldsInTransaction(tx: Db, companyId: string, lockedAgents: readonly (typeof agents.$inferSelect)[],
+  blockedAgentIds: ReadonlySet<string>, publications?: ActivityPublication[]) {
+  const effects = createAgentLifecycleEffects();
+  const activities: LogActivityInput[] = [];
+  for (const agent of lockedAgents) {
+    const updated = await applyAgentPolicyHoldsInTransaction(tx, effects, companyId, agent.id, { budgetUnpriced: blockedAgentIds.has(agent.id) }, agent);
+    const activity = budgetHoldActivity(companyId, "budget_unpriced", agent.lifecycleHolds, updated);
+    if (activity) activities.push(activity);
+  }
+  await logActivitiesBatch(tx, activities, publications);
+}
+
+function budgetHoldActivity(companyId: string, hold: "budget" | "budget_unpriced", before: readonly string[],
+  updated: Awaited<ReturnType<typeof applyAgentPolicyHoldsInTransaction>>): LogActivityInput | null {
+  if (!updated) return null;
+  const has = updated.lifecycleHolds.includes(hold);
+  if (before.includes(hold) === has) return null;
+  // Releasing the budget hold resumes the agent only when no other hold
+  // (a manual or company pause) still keeps it paused.
+  return { companyId, actorType: "system", actorId: "budget", agentId: updated.id,
+    action: has ? "agent.paused" : updated.lifecycleHolds.length === 0 ? "agent.resumed" : "agent.budget_hold_released",
+    entityType: "agent", entityId: updated.id,
+    details: { reason: hold, lifecycleState: updated.lifecycleState, holds: updated.lifecycleHolds } };
 }
 
 export function fenceActiveCompanyAgentStopsInTransaction(tx: Db, companyId: string, status: "paused" | "archived") {

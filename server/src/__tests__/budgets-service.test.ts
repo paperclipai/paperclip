@@ -32,9 +32,11 @@ import {
 } from "./helpers/embedded-postgres.js";
 
 const mockLogActivity = vi.hoisted(() => vi.fn());
+const mockLogActivitiesBatch = vi.hoisted(() => vi.fn());
 
 vi.mock("../services/activity-log.js", () => ({
   logActivity: mockLogActivity,
+  logActivitiesBatch: mockLogActivitiesBatch,
   persistActivity: vi.fn(async () => ({ activity: null, publication: null })),
 }));
 
@@ -70,6 +72,7 @@ describeEmbeddedPostgres("budgetService release gate enforcement", () => {
     await db.delete(agents);
     await db.delete(companies);
     mockLogActivity.mockClear();
+    mockLogActivitiesBatch.mockClear();
   });
 
   afterAll(async () => {
@@ -694,6 +697,10 @@ describeEmbeddedPostgres("budgetService release gate enforcement", () => {
     expect((await readAgent(agentMade)).lifecycleHolds).toEqual(["budget_unpriced"]);
     expect((await readAgent(unknown)).lifecycleHolds).toEqual(["budget_unpriced"]);
     expect((await readAgent(selfReported)).lifecycleHolds).toEqual(["budget_unpriced"]);
+    const pauses = mockLogActivitiesBatch.mock.calls.map(([, activities]) => activities as { agentId: string; action: string }[]);
+    expect(pauses).toHaveLength(1);
+    expect(pauses[0]!.map(pause => `${pause.action}:${pause.agentId}`).sort())
+      .toEqual([agentId, agentMade, unknown, selfReported].map(id => `agent.paused:${id}`).sort());
     expect(await describeAgentUnpricedUsage(db, companyId, agentMade)).toMatchObject({ cause: "new_agent", models: [], policies: [{ scopeType: "company" }] });
     for (const id of [approved, proven, personMade]) {
       expect(await service.getInvocationBlock(companyId, id)).toBeNull();
