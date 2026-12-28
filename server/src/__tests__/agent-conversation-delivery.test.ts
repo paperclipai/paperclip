@@ -4,7 +4,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, chatCompletionDeliveries, chatTaskHandoffs, companies, createDb, heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issues } from "@paperclipai/db";
 import { conflict } from "../errors.js";
 import { deliverConversationComments, heldConversationComments, undeliveredConversationComments } from "../services/agent-conversations.js";
-import { chatCompletionDeliveryService } from "../services/chat-completion-delivery.js";
+import { chatCompletionDeliveryService, prepareChatCompletionTurn } from "../services/chat-completion-delivery.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { issueService } from "../services/issues.js";
@@ -289,6 +289,27 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(wakeup).toHaveBeenCalledExactlyOnceWith(agentId, expect.objectContaining({
       payload: expect.objectContaining({ chatCompletionDeliveryIds: [ready.id] }) }));
   });
+  it("tells a turn the result it was woken for when many earlier tasks still run", async () => {
+    const { companyId, agentId, chat } = await fixture("idle");
+    const handedOff = async (rows: { title: string; status: string }[]) => {
+      const tasks = await db.insert(issues).values(rows.map(row => ({ companyId, statusVersion: 2, ...row }))).returning();
+      await db.insert(chatTaskHandoffs).values(tasks.map(task => ({ companyId, taskId: task.id, conversationId: chat.id, agentId, sessionGeneration: 0 })));
+      return tasks;
+    };
+    const busy = await handedOff(Array.from({ length: 25 }, (_, index) => ({ title: `Busy ${index}`, status: "blocked" })));
+    const done = await handedOff(Array.from({ length: 23 }, (_, index) => ({ title: `Done ${index}`, status: "done" })));
+    await db.insert(heartbeatRuns).values(busy.map(task => ({ companyId, agentId, status: "running", issueId: task.id, contextSnapshot: { issueId: task.id } })));
+    await db.insert(chatCompletionDeliveries).values(busy.map((task, index) => ({ companyId, taskId: task.id, statusVersion: 2, outcome: "blocked" as const, createdAt: new Date(1_000 + index) })));
+    const ready = await db.insert(chatCompletionDeliveries).values(done.map((task, index) => ({ companyId, taskId: task.id, statusVersion: 2, createdAt: new Date(2_000 + index) }))).returning();
+    const wokenFor = ready.at(-1)!;
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "queued", contextSnapshot: { issueId: chat.id, wakeReason: "chat_task_completed",
+      chatCompletionDeliveryIds: [wokenFor.id], conversationSessionGeneration: 0 } }).returning();
+    const prepared = await prepareChatCompletionTurn(db, run!);
+    expect(prepared.contextSnapshot?.chatCompletionDeliveryIds).toEqual([wokenFor.id, ...ready.slice(0, 19).map(row => row.id)]);
+    const left = await db.select().from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.companyId, companyId));
+    expect(left.filter(row => row.status === "pending")).toHaveLength(28);
+  });
+
   it("names a blocking task only to a person who can read it", async () => {
     const { companyId } = await fixture();
     const [task, blocker, child] = await db.insert(issues).values([
