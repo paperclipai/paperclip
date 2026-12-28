@@ -361,13 +361,18 @@ export function assertChatHandoff(
   }
 }
 export async function sendChatMessage(page: Page, message: string, remainingBudget?: () => number, beforeSubmit?: () => Promise<void>) {
-  const options = () => remainingBudget ? { timeout: remainingBudget() } : {};
+  const options = () => remainingBudget ? { timeout: remainingBudget() } : { timeout: 30_000 };
   const composer = page.getByTestId("task-chat-composer-input").last();
   await expect(composer).toBeVisible(options());
-  await composer
-    .locator('[contenteditable="true"], textarea')
-    .first()
-    .fill(message, options());
+  const editor = composer.locator('[contenteditable="true"], textarea').first();
+  // Focus starts the lazy editor upgrade. Wait for the fallback textarea to
+  // detach before filling so the upgrade cannot discard the typed message.
+  await editor.focus(options());
+  await composer.getByTestId("lazy-markdown-editor-fallback").waitFor({
+    state: "detached",
+    timeout: Math.min(20_000, options().timeout),
+  });
+  await editor.fill(message, options());
   await submitChatComposer(page, remainingBudget, beforeSubmit);
   remainingBudget?.();
 }
