@@ -3367,6 +3367,12 @@ export class SessionAuthorityEpoch {
     return this.#revoked;
   }
 
+  readRemoteWorkspaceFile(filePath: string, maxBytes: number): Promise<Buffer> | null {
+    if (this.#revoked) return null;
+    const reader = this.#authority.binding.readRemoteApiFile;
+    return reader ? reader(filePath, maxBytes) : null;
+  }
+
   revoke(): void {
     this.#revoked = true;
     this.#authority.close();
@@ -16303,13 +16309,23 @@ async function executePaperclipNativeSessionAttempt(
     }
   };
   let completedConversationReply: PrpEvent | null = null;
+  const inlineImageSessionScopeId = nativeSessionScopeKey(input.execution);
+  const isRemoteExecutionTarget = input.runnerExecutionTarget?.kind === "remote";
   const materializeInlineImages = createInlineMessageImageMaterializer({
     db: input.db,
     companyId: input.execution.binding.companyId,
     issueId: input.execution.binding.issueId,
     runId: input.execution.binding.runId,
     agentId: input.execution.binding.agentId,
-    workspaceRoot: input.execution.workspace.cwd ?? undefined,
+    workspaceRoot: isRemoteExecutionTarget ? undefined : (input.execution.workspace.cwd ?? undefined),
+    readWorkspaceFile: isRemoteExecutionTarget
+      ? async (relPath, maxBytes) => {
+          const readPromise = sessionToolAuthorityEpochs
+            .get(inlineImageSessionScopeId)
+            ?.readRemoteWorkspaceFile(relPath, maxBytes);
+          return readPromise ? await readPromise : null;
+        }
+      : undefined,
   });
   const createControlPlanePort = () => new PaperclipControlPlanePort(
     input.db,

@@ -612,4 +612,32 @@ describe("interrupted Claude accounting", () => {
       "Before image:\n\n![image](https://cdn.example.test/chart.png)\n\nAfter image.",
     );
   });
+
+  it("preserves inline image embeds when a successful text-only result event follows", () => {
+    const events = [
+      {
+        type: "assistant",
+        message: {
+          id: "m-img-result",
+          content: [
+            { type: "text", text: "Before image:" },
+            { type: "image", source: { type: "url", url: "https://cdn.example.test/chart.png" } },
+            { type: "text", text: "After image." },
+          ],
+        },
+      },
+      {
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        session_id: "sess-img-1",
+        result: "Before image:\n\nAfter image.",
+        usage: { input_tokens: 10, output_tokens: 20 },
+      },
+    ];
+    const parsed = parseClaudeStreamJson(events.map((event) => JSON.stringify(event)).join("\n"));
+    expect(parsed.summary).toBe(
+      "Before image:\n\n![image](https://cdn.example.test/chart.png)\n\nAfter image.",
+    );
+  });
 });

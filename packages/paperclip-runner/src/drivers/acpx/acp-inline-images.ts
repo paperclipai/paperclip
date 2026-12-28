@@ -13,6 +13,9 @@ export const MAX_INLINE_IMAGE_BYTES = 20 * 1024 * 1024;
 /** Maximum number of inline images materialized in a single turn. */
 export const MAX_INLINE_IMAGES_PER_TURN = 32;
 
+/** Maximum cumulative decoded inline image bytes materialized in a single turn (64 MiB). */
+export const MAX_INLINE_IMAGE_BYTES_PER_TURN = 64 * 1024 * 1024;
+
 const ALLOWED_IMAGE_MIME_TO_EXT: Readonly<Record<string, string>> = {
   "image/png": "png",
   "image/jpeg": "jpg",
@@ -200,19 +203,52 @@ export interface AcpxInlineImageTracker {
   drainRemaining(): Promise<AcpRuntimeEvent[]>;
 }
 
+export interface AcpInlineImageGuard {
+  accept(parsed: ParsedAcpInlineImage): boolean;
+}
+
+/**
+ * Per-turn guard enforcing the inline image count cap, cumulative decoded byte
+ * budget, and `messageId`-scoped deduplication across both foreground ACPX
+ * turns and provider-started Claude turns.
+ */
+export function createAcpInlineImageGuard(): AcpInlineImageGuard {
+  let turnImageCount = 0;
+  let turnImageBytes = 0;
+  const seenMessageImages = new Set<string>();
+
+  return {
+    accept(parsed: ParsedAcpInlineImage): boolean {
+      if (turnImageCount >= MAX_INLINE_IMAGES_PER_TURN) return false;
+      const bytes = parsed.kind === "base64" ? parsed.bytes.length : 0;
+      if (turnImageBytes + bytes > MAX_INLINE_IMAGE_BYTES_PER_TURN) return false;
+      // Claude's ACP adapter streams image blocks on `content_block_start` and
+      // replays non-text blocks from the consolidated `assistant` message with
+      // the same `messageId`. Deduplicate identical images within one messageId.
+      const msgId = parsed.origin.messageId;
+      if (msgId) {
+        const dedupeKey = `${msgId}:${parsed.kind === "base64" ? parsed.sha256 : parsed.uri}`;
+        if (seenMessageImages.has(dedupeKey)) return false;
+        seenMessageImages.add(dedupeKey);
+      }
+      turnImageCount += 1;
+      turnImageBytes += bytes;
+      return true;
+    },
+  };
+}
+
 export function createAcpxInlineImageTracker(cwd: string): AcpxInlineImageTracker {
   let activeSessionId: string | null = null;
   let observedTextChunkCount = 0;
-  let turnImageCount = 0;
-  let seenMessageImages = new Set<string>();
+  let guard = createAcpInlineImageGuard();
   let queue: QueuedInlineImage[] = [];
 
   return {
     begin(sessionId: string): void {
       activeSessionId = sessionId;
       observedTextChunkCount = 0;
-      turnImageCount = 0;
-      seenMessageImages = new Set<string>();
+      guard = createAcpInlineImageGuard();
       queue = [];
     },
     observe(direction: "inbound" | "outbound", message: unknown): void {
@@ -225,17 +261,7 @@ export function createAcpxInlineImageTracker(cwd: string): AcpxInlineImageTracke
 
       const parsedImage = parseAcpInlineImageUpdate(update);
       if (parsedImage) {
-        if (turnImageCount >= MAX_INLINE_IMAGES_PER_TURN) return;
-        // Claude's ACP adapter streams image blocks on `content_block_start` and
-        // replays non-text blocks from the consolidated `assistant` message with
-        // the same `messageId`. Deduplicate identical images within one messageId.
-        const msgId = parsedImage.origin.messageId;
-        if (msgId) {
-          const dedupeKey = `${msgId}:${parsedImage.kind === "base64" ? parsedImage.sha256 : parsedImage.uri}`;
-          if (seenMessageImages.has(dedupeKey)) return;
-          seenMessageImages.add(dedupeKey);
-        }
-        turnImageCount += 1;
+        if (!guard.accept(parsedImage)) return;
         queue.push({
           afterEventCount: observedTextChunkCount,
           promise: materializeAcpInlineImage(parsedImage, cwd),

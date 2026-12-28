@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -7,9 +7,11 @@ import type { Db } from "@paperclipai/db";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const createAttachmentMock = vi.fn();
+const listAttachmentsMock = vi.fn().mockResolvedValue([]);
 vi.mock("../issues.js", () => ({
   issueService: () => ({
     createAttachment: createAttachmentMock,
+    listAttachments: listAttachmentsMock,
   }),
 }));
 
@@ -35,6 +37,8 @@ async function makeWorkspace() {
 
 afterEach(async () => {
   createAttachmentMock.mockReset();
+  listAttachmentsMock.mockReset();
+  listAttachmentsMock.mockResolvedValue([]);
   while (tempDirs.length > 0) {
     await rm(tempDirs.pop()!, { recursive: true, force: true });
   }
@@ -114,5 +118,88 @@ describe("createInlineMessageImageMaterializer", () => {
     const input = `Look: ![x](.paperclip/inline-images/${hash}.png) and ![y](../secret.png)`;
     expect(await materialize(input)).toBe(input);
     expect(putFile).not.toHaveBeenCalled();
+  });
+
+  it("rejects hardlinked files (nlink > 1) in the local workspace", async () => {
+    const cwd = await makeWorkspace();
+    const secretFile = join(cwd, "secret.png");
+    await writeFile(secretFile, RED_PNG);
+    const hash = "b".repeat(32);
+    await link(secretFile, join(cwd, `.paperclip/inline-images/${hash}.png`));
+
+    const putFile = vi.fn();
+    const materialize = createInlineMessageImageMaterializer({
+      db: {} as Db,
+      companyId: "co-1",
+      issueId: "iss-1",
+      runId: "run-1",
+      agentId: "agent-1",
+      workspaceRoot: cwd,
+      storage: { putFile } as never,
+    });
+
+    const input = `Look: ![x](.paperclip/inline-images/${hash}.png)`;
+    expect(await materialize(input)).toBe(input);
+    expect(putFile).not.toHaveBeenCalled();
+  });
+
+  it("reads staged images through readWorkspaceFile for remote SSH/sandbox runs", async () => {
+    const hash = createHash("sha256").update(RED_PNG).digest("hex").slice(0, 32);
+    const readWorkspaceFile = vi.fn(async (relPath: string, maxBytes: number) => {
+      expect(relPath).toBe(`.paperclip/inline-images/${hash}.png`);
+      expect(maxBytes).toBe(20 * 1024 * 1024);
+      return RED_PNG;
+    });
+    const putFile = vi.fn(async (input: { body: Buffer; originalFilename: string; contentType: string }) => ({
+      provider: "local_disk" as const,
+      objectKey: `obj/${input.originalFilename}`,
+      contentType: input.contentType,
+      byteSize: input.body.length,
+      sha256: createHash("sha256").update(input.body).digest("hex"),
+      originalFilename: input.originalFilename,
+    }));
+    createAttachmentMock.mockResolvedValueOnce({ id: "att-remote-1" });
+
+    const materialize = createInlineMessageImageMaterializer({
+      db: {} as Db,
+      companyId: "co-1",
+      issueId: "iss-1",
+      runId: "run-1",
+      agentId: "agent-1",
+      workspaceRoot: undefined,
+      readWorkspaceFile,
+      storage: { putFile } as never,
+    });
+
+    const rewritten = await materialize(`Before\n\n![img](.paperclip/inline-images/${hash}.png)\n\nAfter`);
+    expect(rewritten).toBe("Before\n\n![img](/api/attachments/att-remote-1/content)\n\nAfter");
+    expect(readWorkspaceFile).toHaveBeenCalledTimes(1);
+    expect(putFile).toHaveBeenCalledTimes(1);
+  });
+
+  it("reuses existing issue attachments with matching sha256 across restarts without duplicating uploads", async () => {
+    const cwd = await makeWorkspace();
+    const fullSha = createHash("sha256").update(RED_PNG).digest("hex");
+    const hash = fullSha.slice(0, 32);
+    await writeFile(join(cwd, `.paperclip/inline-images/${hash}.png`), RED_PNG);
+    listAttachmentsMock.mockResolvedValueOnce([
+      { id: "att-existing-1", sha256: fullSha, contentType: "image/png" },
+    ]);
+
+    const putFile = vi.fn();
+    const materialize = createInlineMessageImageMaterializer({
+      db: {} as Db,
+      companyId: "co-1",
+      issueId: "iss-1",
+      runId: "run-1",
+      agentId: "agent-1",
+      workspaceRoot: cwd,
+      storage: { putFile } as never,
+    });
+
+    const rewritten = await materialize(`![img](.paperclip/inline-images/${hash}.png)`);
+    expect(rewritten).toBe("![img](/api/attachments/att-existing-1/content)");
+    expect(putFile).not.toHaveBeenCalled();
+    expect(createAttachmentMock).not.toHaveBeenCalled();
   });
 });

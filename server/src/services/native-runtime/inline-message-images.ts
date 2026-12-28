@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
-import { lstat, open as openFile, realpath } from "node:fs/promises";
+import { constants as fsConstants, type BigIntStats } from "node:fs";
+import { lstat, open as openFile, realpath, stat as statPath } from "node:fs/promises";
 import path from "node:path";
 
 import type { Db } from "@paperclipai/db";
@@ -33,36 +33,72 @@ function isWithinRoot(root: string, candidate: string): boolean {
   );
 }
 
+function sameFileIdentity(a: BigIntStats, b: BigIntStats): boolean {
+  return (
+    a.dev === b.dev &&
+    a.ino === b.ino &&
+    a.size === b.size &&
+    a.mtimeNs === b.mtimeNs &&
+    a.ctimeNs === b.ctimeNs
+  );
+}
+
+async function assertNoSymlinks(root: string, relPath: string): Promise<boolean> {
+  let current = root;
+  for (const segment of relPath.split("/")) {
+    current = path.join(current, segment);
+    const entry = await lstat(current);
+    if (entry.isSymbolicLink()) return false;
+  }
+  return true;
+}
+
 async function readConfinedLocalInlineImage(
   workspaceRoot: string,
   relPath: string,
 ): Promise<Buffer | null> {
   try {
     const resolvedRoot = await realpath(workspaceRoot);
+    if (!(await statPath(resolvedRoot)).isDirectory()) return null;
+
     const candidate = path.resolve(resolvedRoot, relPath);
     if (!isWithinRoot(resolvedRoot, candidate)) return null;
 
     // Walk segments to ensure no symlink is traversed.
-    let current = resolvedRoot;
-    for (const segment of relPath.split("/")) {
-      current = path.join(current, segment);
-      const stat = await lstat(current);
-      if (stat.isSymbolicLink()) return null;
-    }
+    if (!(await assertNoSymlinks(resolvedRoot, relPath))) return null;
 
     const canonical = await realpath(candidate);
     if (!isWithinRoot(resolvedRoot, canonical)) return null;
 
+    const pathBefore = await lstat(canonical, { bigint: true });
+    if (!pathBefore.isFile() || pathBefore.nlink !== 1n) return null;
+
     const handle = await openFile(
       canonical,
-      fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW,
+      fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
     );
     try {
-      const stat = await handle.stat();
-      if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_INLINE_IMAGE_BYTES) {
+      const before = await handle.stat({ bigint: true });
+      if (
+        !before.isFile() ||
+        before.nlink !== 1n ||
+        !sameFileIdentity(before, pathBefore)
+      ) {
         return null;
       }
-      const buffer = Buffer.allocUnsafe(stat.size);
+      if (process.platform === "linux") {
+        const descriptorPath = await realpath(`/proc/self/fd/${handle.fd}`);
+        if (!isWithinRoot(resolvedRoot, descriptorPath) || descriptorPath !== canonical) {
+          return null;
+        }
+      }
+
+      const byteSize = Number(before.size);
+      if (!Number.isSafeInteger(byteSize) || byteSize <= 0 || byteSize > MAX_INLINE_IMAGE_BYTES) {
+        return null;
+      }
+
+      const buffer = Buffer.allocUnsafe(byteSize);
       let offset = 0;
       while (offset < buffer.length) {
         const { bytesRead } = await handle.read(
@@ -74,7 +110,27 @@ async function readConfinedLocalInlineImage(
         if (bytesRead <= 0) break;
         offset += bytesRead;
       }
-      return offset === stat.size ? buffer : null;
+      const overflow = await handle.read(Buffer.allocUnsafe(1), 0, 1, byteSize);
+
+      const after = await handle.stat({ bigint: true });
+      const pathAfter = await lstat(canonical, { bigint: true });
+      const reopened = await realpath(candidate);
+      const rootAfter = await realpath(workspaceRoot);
+      const segmentsStillSafe = await assertNoSymlinks(resolvedRoot, relPath);
+      if (
+        !segmentsStillSafe ||
+        rootAfter !== resolvedRoot ||
+        reopened !== canonical ||
+        after.nlink !== 1n ||
+        pathAfter.isSymbolicLink() ||
+        !sameFileIdentity(before, after) ||
+        !sameFileIdentity(before, pathAfter) ||
+        offset !== byteSize ||
+        overflow.bytesRead > 0
+      ) {
+        return null;
+      }
+      return buffer;
     } finally {
       await handle.close();
     }
@@ -91,7 +147,7 @@ export interface InlineMessageImageMaterializerInput {
   agentId: string;
   workspaceRoot: string | null | undefined;
   storage?: StorageService;
-  readWorkspaceFile?: (relPath: string) => Promise<Buffer | null>;
+  readWorkspaceFile?: (relPath: string, maxBytes: number) => Promise<Buffer | null>;
 }
 
 /**
@@ -105,6 +161,32 @@ export function createInlineMessageImageMaterializer(
   input: InlineMessageImageMaterializerInput,
 ): (text: string) => Promise<string> {
   const uploadedByPath = new Map<string, Promise<string | null>>();
+  let existingByShaPromise: Promise<Map<string, string>> | null = null;
+
+  const getExistingAttachmentsBySha = (): Promise<Map<string, string>> => {
+    if (existingByShaPromise) return existingByShaPromise;
+    existingByShaPromise = (async () => {
+      const byKey = new Map<string, string>();
+      if (!input.issueId) return byKey;
+      const service = issueService(input.db);
+      if (typeof service.listAttachments !== "function") return byKey;
+      try {
+        const rows = (await service.listAttachments(input.issueId, input.companyId)) ?? [];
+        for (const row of rows) {
+          if (typeof row.sha256 === "string" && typeof row.contentType === "string" && typeof row.id === "string") {
+            const key = `${row.sha256.toLowerCase()}:${row.contentType.toLowerCase()}`;
+            if (!byKey.has(key)) {
+              byKey.set(key, `/api/attachments/${encodeURIComponent(row.id)}/content`);
+            }
+          }
+        }
+      } catch {
+        // Best-effort dedup lookup; fall back to uploading if listing fails.
+      }
+      return byKey;
+    })();
+    return existingByShaPromise;
+  };
 
   const uploadOnce = (relPath: string, ext: string): Promise<string | null> => {
     const existing = uploadedByPath.get(relPath);
@@ -117,12 +199,20 @@ export function createInlineMessageImageMaterializer(
 
       let bytes: Buffer | null = null;
       if (input.readWorkspaceFile) {
-        bytes = await input.readWorkspaceFile(relPath).catch(() => null);
+        bytes = await input.readWorkspaceFile(relPath, MAX_INLINE_IMAGE_BYTES).catch(() => null);
       } else if (input.workspaceRoot) {
         bytes = await readConfinedLocalInlineImage(input.workspaceRoot, relPath);
       }
       if (!bytes || bytes.length === 0 || bytes.length > MAX_INLINE_IMAGE_BYTES) {
         return null;
+      }
+
+      const computedSha = createHash("sha256").update(bytes).digest("hex");
+      const existingBySha = await getExistingAttachmentsBySha();
+      const existingKey = `${computedSha}:${contentType}`;
+      const existingUrl = existingBySha.get(existingKey);
+      if (existingUrl) {
+        return existingUrl;
       }
 
       const filename = path.posix.basename(relPath);
@@ -135,7 +225,6 @@ export function createInlineMessageImageMaterializer(
         body: bytes,
       });
 
-      const computedSha = createHash("sha256").update(bytes).digest("hex");
       if (stored.byteSize !== bytes.length || stored.sha256.toLowerCase() !== computedSha) {
         return null;
       }
@@ -152,7 +241,9 @@ export function createInlineMessageImageMaterializer(
         createdByRunId: input.runId,
       });
 
-      return `/api/attachments/${encodeURIComponent(attachment.id)}/content`;
+      const url = `/api/attachments/${encodeURIComponent(attachment.id)}/content`;
+      existingBySha.set(existingKey, url);
+      return url;
     })().catch(() => null);
 
     uploadedByPath.set(relPath, task);
