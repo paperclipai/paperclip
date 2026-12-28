@@ -1904,6 +1904,7 @@ class CodexAcpxSession implements HarnessSession {
     const fallbackItemId = `${turnId}:acp:${index}`;
     if (claudeUserInputRead(event)) {
       this.#userMessageRead = true;
+      this.#earlierAnswers.beforeNextMessage(this.#progressText);
       this.#emit("item.started", { kind: "userMessage" }, { turnId, itemId: `${fallbackItemId}:user-input` });
       return;
     }
@@ -1952,7 +1953,6 @@ class CodexAcpxSession implements HarnessSession {
       if (!isReasoning && !event.piMessageHistory && !event.assistantMessageHistory && (this.#agent !== "copilot" || messageId)) {
         if (output && this.#userMessageRead) {
           this.#userMessageRead = false;
-          this.#earlierAnswers.beforeNextMessage(this.#progressText);
           this.#flushProgress(turnId);
           this.#assistantText = "";
         }
