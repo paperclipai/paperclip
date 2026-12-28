@@ -110,6 +110,7 @@ const mockBudgetService = vi.hoisted(() => ({
   upsertPolicy: vi.fn(),
   resolveIncident: vi.fn(),
 }));
+const mockDescribeAgentUnpricedUsage = vi.hoisted(() => vi.fn());
 const mockAccessService = vi.hoisted(() => ({
   decide: vi.fn(),
 }));
@@ -125,6 +126,11 @@ function registerModuleMocks() {
     issueService: () => mockIssueService,
     heartbeatService: () => mockHeartbeatService,
     logActivity: mockLogActivity,
+  }));
+
+  vi.doMock("../services/budgets.js", async (importOriginal) => ({
+    ...await importOriginal<typeof import("../services/budgets.js")>(),
+    describeAgentUnpricedUsage: mockDescribeAgentUnpricedUsage,
   }));
 
   vi.doMock("../services/quota-windows.js", () => ({
@@ -312,6 +318,26 @@ describe("cost routes", () => {
 
     expect(res.status).toBe(403);
     expect(mockCompanyService.update).not.toHaveBeenCalled();
+  });
+
+  it("serves an agent's unpriced usage only to readers of its company", async () => {
+    const path = "/api/companies/company-1/budgets/agents/agent-1/unpriced-usage";
+    mockDescribeAgentUnpricedUsage.mockResolvedValue({ models: ["model-a"], policies: [] });
+
+    const allowed = await request(createApp()).get(path);
+    expect(allowed.status).toBe(200);
+    expect(allowed.body).toEqual({ models: ["model-a"], policies: [] });
+    expect(mockDescribeAgentUnpricedUsage).toHaveBeenCalledTimes(1);
+
+    const outsider = await request(createAppWithActor({
+      type: "board", userId: "board-user", source: "session", isInstanceAdmin: false, companyIds: ["company-2"],
+    })).get(path);
+    expect(outsider.status).toBe(403);
+
+    mockAgentService.getById.mockResolvedValue({ id: "agent-1", companyId: "company-2" });
+    const foreignAgent = await request(createApp()).get(path);
+    expect(foreignAgent.status).toBe(404);
+    expect(mockDescribeAgentUnpricedUsage).toHaveBeenCalledTimes(1);
   });
 
   it("rejects agent budget updates for board users outside the agent company", async () => {

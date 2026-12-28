@@ -6756,17 +6756,12 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
 .coordinator-decision-card :is(h2,h3) { font-size: var(--text-base); line-height: var(--text-base--line-height); font-weight: var(--font-weight-medium); }
 .coordinator-decision-card :is(p, label) { font-size: var(--text-sm); line-height: var(--text-sm--line-height); }
 .coordinator-decision-card [data-attention-context] :is(p, span, button, time) { font-size: var(--text-xs); line-height: var(--text-xs--line-height); }
-:where([data-ui-refresh]) [data-inbox-folders] nav {
-  border-bottom: var(--task-row-rule-width) solid var(--border);
-}
 :where([data-ui-refresh]) [data-inbox-folders] nav button {
   color: var(--muted-foreground);
 }
+:where([data-ui-refresh]) [data-inbox-folders] nav a[aria-current="page"],
 :where([data-ui-refresh]) [data-inbox-folders] nav button[aria-current="page"] {
-  background: transparent;
-  border-radius: 0;
   color: var(--foreground);
-  box-shadow: inset 0 calc(-1 * var(--focus-ring-stroke-width)) var(--foreground);
 }
 :where([data-ui-refresh]) .coordinator-decision-card [data-attention-requester] {
   color: var(--foreground);
@@ -6783,19 +6778,54 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
     min-height: calc(var(--spacing) * 11);
   }
 }
-/* The Needs You toolbar fits one row: the search expands beside the right-aligned controls. */
-[data-canonical-toolbar="inbox"] { justify-content: flex-end; }
+/* The Needs You toolbar fits one row: folder tabs on the left, search and controls on the right. */
+[data-canonical-toolbar="inbox"] { justify-content: space-between; align-items: center; gap: calc(var(--spacing) * 3); }
 [data-ui-refresh] [data-canonical-toolbar="inbox"] .design-toolbar-actions,
 [data-canonical-toolbar="inbox"] > .design-toolbar-actions { margin-inline-start: auto; flex-wrap: nowrap; }
 @media (width < 48rem) {
+  [data-canonical-toolbar="inbox"] { flex-wrap: wrap; }
   [data-ui-refresh] [data-canonical-toolbar="inbox"] .design-toolbar-actions,
   [data-canonical-toolbar="inbox"] > .design-toolbar-actions { flex-wrap: wrap; }
   [data-canonical-toolbar="inbox"] [data-toolbar-search]:not([data-toolbar-search-expandable="true"]),
   [data-canonical-toolbar="inbox"] [data-toolbar-search][data-toolbar-search-expandable="true"][data-expanded="true"] { width: 100%; }
 }
-.coordinator-needs-you [data-decision-columns] { --inbox-column-max-height: 65dvh; }
+.coordinator-needs-you[data-three-column="true"] {
+  height: calc(100% + var(--main-content-gutter));
+  margin-bottom: calc(var(--main-content-gutter) * -1);
+  margin-inline: calc(var(--main-content-gutter) * -1);
+  width: auto;
+}
+.coordinator-needs-you[data-three-column="true"] > [data-inbox-folders] {
+  padding-inline: var(--main-content-gutter);
+}
+[data-canonical-toolbar="inbox"] [aria-label="Inbox views"] a[data-slot="button"] {
+  border-color: transparent;
+  background-color: transparent;
+  color: var(--muted-foreground);
+  box-shadow: none;
+}
+[data-canonical-toolbar="inbox"] [aria-label="Inbox views"] a[data-slot="button"]:hover {
+  color: var(--foreground);
+  background-color: var(--muted-highlight);
+}
+[data-canonical-toolbar="inbox"] [aria-label="Inbox views"] a[data-slot="button"][aria-current="page"] {
+  color: var(--foreground);
+  background-color: var(--muted-highlight);
+  font-weight: var(--font-weight-medium);
+}
+.coordinator-needs-you [data-decision-columns] .coordinator-decision-motion,
+.coordinator-needs-you [data-decision-columns] .coordinator-decision-motion:has(.coordinator-decision-card[data-keyboard-selected="true"]),
+.coordinator-needs-you [data-decision-columns] .coordinator-decision-card,
+.coordinator-needs-you [data-decision-columns] .coordinator-decision-card[data-keyboard-selected="true"] {
+  border: 0;
+  border-color: transparent;
+  border-radius: 0;
+  padding: 0;
+  background: transparent;
+  box-shadow: none;
+}
 .coordinator-needs-you:not([data-coordinator-decision-history]) > :not([role="toolbar"], [data-inbox-folders], [data-decision-columns]) { max-width: var(--container-4xl); margin-inline: auto; }
-[data-coordinator-decision-history] > :not([data-decision-history]),
+[data-coordinator-decision-history]:not([data-three-column="true"]) > :not([data-decision-history]),
 [data-coordinator-decision-history] > [data-decision-history] > :not([role="toolbar"], [data-inbox-folders]) { max-width: var(--container-4xl); }
 .coordinator-needs-you [data-toolbar-search] input { flex: 1; width: auto; }
 .inbox-run-table {
@@ -6880,6 +6910,9 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
   --coordinator-task-radius: var(--radius-xl);
 }
 .coordinator-task-commitment-content { position: relative; min-width: 0; }
+/* A created task in the chat feed is a quiet line: the shell keeps its entry
+   light and draws no card. */
+.coordinator-task-commitment.coordinator-task-commitment-line { border: 0; border-radius: var(--radius-sm); background: transparent; }
 .coordinator-decision-motion { border-radius: var(--radius-lg); box-shadow: var(--coordinator-card-shadow); }
 :where([data-ui-refresh]) :is(.coordinator-decision-motion, .coordinator-decision-card, [data-attention-row]) {
   background-color: var(--decision-surface);

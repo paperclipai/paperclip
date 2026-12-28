@@ -459,8 +459,16 @@ test("required aggregates reject omitted, failed and cancelled selected work", (
       assert.notEqual(failedGate.status, 0, `${id}: an absent routing output must not pass`);
       assert.match(failedGate.stderr, /CI routing must succeed/);
     }
-    assert.match(block, /^ {4}runs-on: ubuntu-slim$/m,
-      `${id}: the always-run summary runs on ubuntu-slim without booting a PR VM`);
+    const placement = /^ {4}runs-on: \$\{\{ (.+) \}\}$/m.exec(block)?.[1];
+    assert.ok(placement, `${id}: placement must follow the routing gate`);
+    const placed = (runner) => vm.runInNewContext(placement, {
+      needs: { gate: { outputs: { runner } } },
+      startsWith: (value, prefix) => String(value ?? "").startsWith(prefix),
+    });
+    const fleet = "runs-on/fleet=paperclip-public-pr-x64/env=public-ci";
+    assert.equal(placed(fleet), fleet, `${id}: an AWS run must not wait in the GitHub-hosted queue`);
+    assert.equal(placed("ubuntu-latest"), "ubuntu-slim");
+    assert.equal(placed(undefined), "ubuntu-slim", `${id}: a failed gate still reports a result`);
   }
 });
 

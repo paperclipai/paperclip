@@ -349,6 +349,7 @@ import { resolveCoreTrustPreset } from "../services/trust-preset-resolver.js";
 import { readObject } from "../lib/objects.js";
 import { listInvalidOrgChainDescendantIds } from "../services/agent-invokability.js";
 import { logger } from "../middleware/logger.js";
+import { reconcileAgentsBudgetHolds } from "../services/budgets.js";
 import {
   AGENT_PROFILE_CHANGE_CONSENT_FIELDS,
   agentInstructionsChangeTargetKey,
@@ -677,6 +678,10 @@ export function agentRoutes(
   const access = accessService(db);
   const approvalsSvc = approvalService(db);
   const budgets = budgetService(db);
+  const holdNewAgentForUnpricedUsage = (companyId: string, agentId: string) =>
+    reconcileAgentsBudgetHolds(db, companyId, [agentId]).catch((err) => {
+      logger.warn({ err, companyId, agentId }, "Budget hold for a new agent remains pending");
+    });
   const environmentsSvc = environmentService(db);
   const { resolveAdapterTestEnvironmentId, resolveAdapterTestExecutionContext, assertAdapterTestEnvironmentForCompany, assertAdapterTestEnvironmentBinding, testManagedEnvironment } = agentEnvironmentTestService(db, options.pluginWorkerManager);
   const environmentRuntime = environmentRuntimeService(db, {
@@ -5678,6 +5683,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
           ...(managedHireConnection?.memberConnectionIds ? { aiConnectionPoolId: managedHireConnection.connectionId, aiConnectionMemberInstallIds: managedHireConnection.memberConnectionIds } : {}),
         },
       });
+      if (actor.actorType === "agent" && !requiresApproval) await holdNewAgentForUnpricedUsage(companyId, agent.id);
       const telemetryClient = getTelemetryClient();
       if (telemetryClient) {
         trackAgentCreated(telemetryClient, { agentRole: agent.role, agentId: agent.id });
@@ -5973,6 +5979,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         ...(managedConnection?.memberConnectionIds ? { aiConnectionPoolId: managedConnection.connectionId, aiConnectionMemberInstallIds: managedConnection.memberConnectionIds } : {}),
       },
     });
+    if (actor.actorType === "agent") await holdNewAgentForUnpricedUsage(companyId, agent.id);
     const telemetryClient = getTelemetryClient();
     if (telemetryClient) {
       trackAgentCreated(telemetryClient, { agentRole: agent.role, agentId: agent.id });
