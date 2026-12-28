@@ -18,7 +18,7 @@ function matchesMobileComposerMedia(): boolean {
   );
 }
 
-function useIsMobileComposer(mobile?: boolean): boolean {
+export function useIsMobileComposer(mobile?: boolean): boolean {
   const [mediaMobile, setMediaMobile] = useState(matchesMobileComposerMedia);
 
   useEffect(() => {
