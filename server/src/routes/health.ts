@@ -18,11 +18,13 @@ import {
 import { logger } from "../middleware/logger.js";
 import { getServerInfoSnapshot, type ServerInfoSnapshot } from "../server-info.js";
 import {
+  deriveLegacyCloudHostHealthContracts,
   getCloudStackContext,
   isCloudManagedInstance,
   type CloudInstanceEnv,
 } from "../services/cloud-instance.js";
 import { getCloudRuntimeIdentity } from "../services/cloud-runtime-identity.js";
+import { resolveHostHealthContracts } from "../services/host-health-config.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
 import { getAvailableHarnesses } from "../services/harness-availability.js";
 import { getNativeConnectorYieldOverrides } from "../services/connection-native-yield.js";
@@ -129,28 +131,6 @@ function redactedDatabaseBackupHealth(databaseBackup: DatabaseBackupHealthStatus
   };
 }
 
-function resolveSafeHttpUrl(base: string | null | undefined, path: string): string | null {
-  const trimmed = base?.trim();
-  if (!trimmed) return null;
-  try {
-    const url = new URL(path, trimmed);
-    if (url.protocol !== "https:" && url.protocol !== "http:") return null;
-    return url.toString();
-  } catch {
-    return null;
-  }
-}
-
-function resolveSafeSignOutUrl(value: string | undefined): string | null {
-  const trimmed = value?.trim();
-  if (!trimmed) return null;
-  if (trimmed.startsWith("/")) {
-    if (trimmed.startsWith("//") || /[\\\x00-\x20]/.test(trimmed)) return null;
-    return trimmed;
-  }
-  return resolveSafeHttpUrl(trimmed, trimmed);
-}
-
 function getHostHealthContracts(env: CloudInstanceEnv) {
   const context = getCloudStackContext(env);
   const rawRuntimeIdentity = env === process.env ? getCloudRuntimeIdentity() : null;
@@ -175,54 +155,9 @@ function getHostHealthContracts(env: CloudInstanceEnv) {
       }
     : undefined;
 
-  const configuredSignOutUrl = resolveSafeSignOutUrl(env.PAPERCLIP_EXTERNAL_SIGN_OUT_URL);
-  const auth = context
-    ? {
-        externalSignInUrl: context.stackSlug
-          ? resolveSafeHttpUrl(
-              context.cloudOrigin,
-              `/v1/stacks/${encodeURIComponent(context.stackSlug)}/entry-redirect`,
-            )
-          : null,
-        externalSignOutUrl: configuredSignOutUrl ?? "/cloud/logout",
-        providerLabel: "Paperclip Cloud",
-      }
-    : configuredSignOutUrl
-      ? { externalSignOutUrl: configuredSignOutUrl }
-      : undefined;
-
-  const createStackUrl = context ? resolveSafeHttpUrl(context.cloudOrigin, "/stacks/new") : null;
-  const organizationPortfolioUrl = context ? resolveSafeHttpUrl(context.cloudOrigin, "/orgs?manage=1") : null;
-  const hostFeatures = context
-    ? {
-        companyCreation: createStackUrl
-          ? { mode: "external" as const, externalUrl: createStackUrl }
-          : {
-              mode: "unavailable" as const,
-              externalUrl: null,
-              unavailableMessage:
-                "Organizations are created in Paperclip Cloud. This instance can't reach it right now — try again from your Cloud portfolio.",
-            },
-        organizationPortfolioUrl,
-        companyRenameRenumbersPrefix: true,
-        managedByLabel: "Paperclip Cloud",
-        managedRuntime: true,
-        managedOAuthBroker: true,
-        trialInferenceAvailable: true,
-      }
-    : undefined;
-
-  const connectorPolicy = context
-    ? {
-        yieldCustomerOAuthToAggregators: true,
-        ...(nativeConnectorYieldOverrides !== undefined ? { yieldOverrides: nativeConnectorYieldOverrides } : {}),
-      }
-    : nativeConnectorYieldOverrides !== undefined
-      ? {
-          yieldCustomerOAuthToAggregators: false,
-          yieldOverrides: nativeConnectorYieldOverrides,
-        }
-      : undefined;
+  const { auth, features: hostFeatures, connectorPolicy } = resolveHostHealthContracts(env, {
+    legacyFallback: context ? deriveLegacyCloudHostHealthContracts(context) : undefined,
+  });
 
   return {
     availableHarnesses,

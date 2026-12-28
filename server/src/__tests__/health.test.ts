@@ -184,6 +184,97 @@ describe("GET /health", () => {
     expect(res.body.features?.organizationPortfolioUrl).toBeNull();
   });
 
+  it("lets a non-Cloud host configure auth, features, and connectorPolicy via PAPERCLIP_HOST_HEALTH_CONFIG", async () => {
+    const app = createApp(undefined, testServerInfo, undefined, {
+      PAPERCLIP_HOST_HEALTH_CONFIG: JSON.stringify({
+        auth: {
+          externalSignInUrl: "https://auth.acme.example/sign-in",
+          externalSignOutUrl: "/acme/logout",
+          providerLabel: "Acme Workspace",
+        },
+        features: {
+          companyCreation: {
+            mode: "external",
+            externalUrl: "https://portal.acme.example/orgs/new",
+          },
+          organizationPortfolioUrl: "https://portal.acme.example/orgs",
+          companyRenameRenumbersPrefix: true,
+          managedByLabel: "Acme Workspace",
+          managedRuntime: true,
+          managedOAuthBroker: false,
+          trialInferenceAvailable: false,
+        },
+        connectorPolicy: {
+          yieldCustomerOAuthToAggregators: true,
+          yieldOverrides: { linear: "native" },
+        },
+      }),
+    });
+
+    const res = await request(app).get("/health");
+    expect(res.status).toBe(200);
+    expect(res.body.cloud).toBeUndefined();
+    expect(res.body.auth).toEqual({
+      externalSignInUrl: "https://auth.acme.example/sign-in",
+      externalSignOutUrl: "/acme/logout",
+      providerLabel: "Acme Workspace",
+    });
+    expect(res.body.features).toEqual({
+      companyCreation: {
+        mode: "external",
+        externalUrl: "https://portal.acme.example/orgs/new",
+      },
+      organizationPortfolioUrl: "https://portal.acme.example/orgs",
+      companyRenameRenumbersPrefix: true,
+      managedByLabel: "Acme Workspace",
+      managedRuntime: true,
+      managedOAuthBroker: false,
+      trialInferenceAvailable: false,
+    });
+    expect(res.body.connectorPolicy).toEqual({
+      yieldCustomerOAuthToAggregators: true,
+      yieldOverrides: { linear: "native" },
+    });
+  });
+
+  it("prefers explicit PAPERCLIP_HOST_HEALTH_CONFIG over legacy Cloud fallback values", async () => {
+    const app = createApp(undefined, testServerInfo, undefined, {
+      PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token",
+      PAPERCLIP_STACK_SLUG: "acme",
+      PAPERCLIP_CLOUD_API_ORIGIN: "https://app.paperclip.app",
+      PAPERCLIP_HOST_HEALTH_CONFIG: JSON.stringify({
+        auth: {
+          externalSignInUrl: "https://sso.acme.example/login",
+          externalSignOutUrl: "/sso/logout",
+          providerLabel: "Acme SSO",
+        },
+        features: {
+          companyCreation: { mode: "local" },
+          managedByLabel: "Acme IT",
+        },
+      }),
+    });
+
+    const res = await request(app).get("/health");
+    expect(res.status).toBe(200);
+    expect(res.body.auth).toEqual({
+      externalSignInUrl: "https://sso.acme.example/login",
+      externalSignOutUrl: "/sso/logout",
+      providerLabel: "Acme SSO",
+    });
+    expect(res.body.features).toMatchObject({
+      companyCreation: { mode: "local" },
+      managedByLabel: "Acme IT",
+      organizationPortfolioUrl: "https://app.paperclip.app/orgs?manage=1",
+    });
+    expect(res.body.cloud).toEqual({
+      managed: true,
+      managedBy: "paperclip-cloud",
+      stackSlug: "acme",
+      cloudBaseUrl: "https://app.paperclip.app",
+    });
+  });
+
   it("publishes deployment harness policy and reflects configuration updates", async () => {
     const env = {
       PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token",
