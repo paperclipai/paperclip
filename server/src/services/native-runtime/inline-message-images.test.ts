@@ -60,8 +60,9 @@ describe("createInlineMessageImageMaterializer", () => {
       sha256: createHash("sha256").update(input.body).digest("hex"),
       originalFilename: input.originalFilename,
     }));
-    let seq = 0;
-    createAttachmentMock.mockImplementation(async () => ({ id: `att-${++seq}` }));
+    createAttachmentMock.mockImplementation(async (input: { originalFilename?: string }) => ({
+      id: input.originalFilename?.startsWith(hash1) ? "att-1" : "att-2",
+    }));
 
     const materialize = createInlineMessageImageMaterializer({
       db: {} as Db,
@@ -90,11 +91,14 @@ describe("createInlineMessageImageMaterializer", () => {
     expect(rewritten).toContain("After screenshot:\n\n![inline-image.png](/api/attachments/att-2/content)\n\nAll checks passed.");
     expect(putFile).toHaveBeenCalledTimes(2);
     expect(createAttachmentMock).toHaveBeenCalledTimes(2);
+    // Batches attachment dedup lookup into a single query for the whole multi-image message.
+    expect(listAttachmentsMock).toHaveBeenCalledTimes(1);
 
-    // Second pass (e.g. item.completed after item.delta) hits cache with zero extra uploads.
+    // Second pass (e.g. item.completed after item.delta) hits cache with zero extra uploads or queries.
     const secondPass = await materialize(body);
     expect(secondPass).toBe(rewritten);
     expect(putFile).toHaveBeenCalledTimes(2);
+    expect(listAttachmentsMock).toHaveBeenCalledTimes(1);
   });
 
   it("rejects symlinks and non-matching workspace paths without modifying unrelated text", async () => {
