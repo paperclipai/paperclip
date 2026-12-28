@@ -340,6 +340,9 @@ describe("Codex ACPX harness driver", () => {
       return events.filter(event => event.eventType === "item.completed" && event.payload.channel === "final").map(event => event.payload.text);
     };
     expect(await final([read, tool("seen", "react_to_message", "completed"), say("36."), read, say("Canberra.")])).toEqual(["36.\n\nCanberra."]);
+    expect(await final([read, say("36."), tool("seen", "react_to_message", "completed"), read, say("Canberra.")])).toEqual(["36.\n\nCanberra."]);
+    expect(await final([read, say("36."), tool("seen", "use_tool", "in_progress"), tool("seen", "paperclip__react_to_message", "completed"), read, say("Canberra.")])).toEqual(["36.\n\nCanberra."]);
+    expect(await final([read, say("Looking."), tool("list", "list_documents", "completed"), read, say("Canberra.")])).toEqual(["Canberra."]);
     expect(await final([read, tool("list", "list_documents", "completed"), say(taglines), read, say("The email is ready.")])).toEqual([`${taglines}\n\nThe email is ready.`]);
     expect(await final([read, say("That is 36."), read, say("That is 36. The capital is Canberra.")])).toEqual(["That is 36. The capital is Canberra."]);
     expect(await final([read, tool("list", "list_documents", "completed"), say("It costs 1250 euros."), read, say("It costs 2500 euros.")])).toEqual(["It costs 1250 euros.\n\nIt costs 2500 euros."]);
