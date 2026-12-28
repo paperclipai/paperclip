@@ -718,7 +718,7 @@ describe("import selection catalog", () => {
 });
 
 describe("default adapter overrides", () => {
-  it("maps process-only imported agents to claude_local", () => {
+  it("defaults agents without an adapter and preserves an explicitly declared process adapter", () => {
     const preview: CompanyPortabilityPreviewResult = {
       include: {
         company: false,
@@ -730,7 +730,7 @@ describe("default adapter overrides", () => {
       targetCompanyId: null,
       targetCompanyName: null,
       collisionStrategy: "rename",
-      selectedAgentSlugs: ["legacy-agent", "explicit-agent"],
+      selectedAgentSlugs: ["legacy-agent", "process-agent", "explicit-agent"],
       plan: {
         companyAction: "none",
         agentPlans: [],
@@ -770,6 +770,12 @@ describe("default adapter overrides", () => {
             permissionGrants: [],
             budgetMonthlyCents: 0,
             metadata: null,
+          },
+          {
+            ...ceoManifest(),
+            slug: "process-agent",
+            adapterType: "process",
+            adapterTypeExplicit: true,
           },
           {
             slug: "explicit-agent",

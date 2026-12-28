@@ -226,6 +226,7 @@ export interface CompanyPortabilityAgentManifestEntry {
   reportsToExistingAgentId: string | null;
   reportsToExistingAgentSlug: string | null;
   adapterType: string;
+  adapterTypeExplicit?: boolean;
   adapterConfig: Record<string, unknown>;
   runtimeConfig: Record<string, unknown>;
   permissions: Record<string, unknown>;
