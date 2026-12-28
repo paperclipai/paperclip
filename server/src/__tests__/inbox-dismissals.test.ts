@@ -239,6 +239,14 @@ describeEmbeddedPostgres("inbox dismissals", () => {
     await request(app)
       .delete(`/api/companies/${companyId}/inbox-dismissals/${encodeURIComponent("share:share-1")}`)
       .expect(204);
+    // A conversation with unread text from a person is archived by its `dm:` key.
+    await request(app)
+      .post(`/api/companies/${companyId}/inbox-dismissals`)
+      .send({ itemKey: "dm:user-2" })
+      .expect(201);
+    await request(app)
+      .delete(`/api/companies/${companyId}/inbox-dismissals/${encodeURIComponent("dm:user-2")}`)
+      .expect(204);
     await request(app)
       .post(`/api/companies/${companyId}/inbox-dismissals`)
       .send({ itemKey: "issue:issue-1" })

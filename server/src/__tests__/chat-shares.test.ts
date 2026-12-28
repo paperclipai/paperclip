@@ -454,6 +454,13 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
     // The share is unread for its recipient, but it is not a text message: its own Inbox row announces it.
     expect((await ctx.as(ctx.recipient).get(chats)).body[0]).toMatchObject({ unreadCount: 1, unreadText: null });
 
+    // A long message arrives as a short preview, never whole.
+    await ctx.as(ctx.recipient).post(`${chats}/${ctx.sender}/messages`).send({ body: "x".repeat(5000) });
+    const [withLong] = (await ctx.as(ctx.sender).get(chats)).body;
+    expect(withLong.unreadText).toMatchObject({ count: 2 });
+    expect(withLong.unreadText.latestBody).toHaveLength(280);
+    expect(withLong.lastMessage.body).toHaveLength(280);
+
     expect((await ctx.as(third).get(chats)).body).toEqual([]);
     expect((await ctx.as(third).get(`${chats}/${ctx.sender}`)).body.messages).toEqual([]);
     expect((await ctx.as(ctx.sender).post(`${chats}/${ctx.sender}/messages`).send({ body: "me" })).status).toBe(404);
@@ -464,7 +471,7 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
     expect((await request(agentApp).get(chats)).status).toBe(403);
 
     const logged = await db.select().from(activityLog).where(eq(activityLog.action, "direct_chat.message_created"));
-    expect(logged).toHaveLength(2);
+    expect(logged).toHaveLength(3);
     expect(JSON.stringify(logged.map((row) => row.details))).not.toContain("Lunch");
   });
 

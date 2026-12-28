@@ -19,6 +19,7 @@ import { ChatShareInboxRow, receivedChatSharePath } from "../components/inbox/Ch
 import { DirectChatInboxRow } from "../components/inbox/DirectChatInboxRow";
 import { directChatsApi } from "../api/directChats";
 import { directChatPath } from "../lib/direct-chat-path";
+import { directChatListQueryOptions } from "../lib/directChatsQuery";
 import { useChatSharingEnabled } from "../hooks/useChatSharingEnabled";
 import { accessApi } from "../api/access";
 import { authApi } from "../api/auth";
@@ -1106,16 +1107,13 @@ function StreamlinedInbox({
     data: directChatList,
     error: directChatsError,
     refetch: refetchDirectChats,
-  } = useQuery({
-    queryKey: queryKeys.directChats.list(selectedCompanyId ?? "__disabled__"),
-    queryFn: () => directChatsApi.list(selectedCompanyId!),
-    enabled: !!selectedCompanyId && chatSharingEnabled,
-    staleTime: 30_000,
-  });
+  } = useQuery(directChatListQueryOptions(selectedCompanyId, { enabled: chatSharingEnabled }));
   const directChats = chatSharingEnabled && !isDismissalsLoading ? directChatList ?? NO_DIRECT_CHATS : NO_DIRECT_CHATS;
   // Reading a conversation from its row reads it on the server, shares in it included.
   const markDirectChatReadMutation = useMutation({
     mutationFn: (otherUserId: string) => directChatsApi.markRead(selectedCompanyId!, otherUserId),
+    // A failure is shown as a toast; the unread dot comes back with the refetch.
+    meta: { errorToast: true },
     onSettled: () => {
       if (!selectedCompanyId) return;
       void queryClient.invalidateQueries({ queryKey: queryKeys.directChats.all(selectedCompanyId) });

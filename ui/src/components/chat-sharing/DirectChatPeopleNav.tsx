@@ -1,7 +1,6 @@
 import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { authApi } from "@/api/auth";
-import { directChatsApi } from "@/api/directChats";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { QueryErrorState } from "@/components/QueryView";
 import { Badge } from "@/components/ui/badge";
@@ -13,6 +12,7 @@ import { queryKeys } from "@/lib/queryKeys";
 import { Link, useLocation } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import { directChatPath } from "@/lib/direct-chat-path";
+import { directChatListQueryOptions } from "@/lib/directChatsQuery";
 
 function initials(name: string): string {
   const parts = name.trim().split(/\s+/);
@@ -56,12 +56,7 @@ export function DirectChatPeopleNav({
   const { data: session } = useQuery({ queryKey: queryKeys.auth.session, queryFn: () => authApi.getSession(), enabled });
   const currentUserId = session?.user.id ?? session?.session.userId ?? null;
   const directoryQuery = useQuery(companyUserDirectoryQueryOptions(companyId, { enabled }));
-  const chatsQuery = useQuery({
-    queryKey: queryKeys.directChats.list(companyId ?? ""),
-    queryFn: () => directChatsApi.list(companyId!),
-    enabled,
-    staleTime: 30_000,
-  });
+  const chatsQuery = useQuery(directChatListQueryOptions(companyId, { enabled }));
   const directory = directoryQuery.data;
   const chats = chatsQuery.data;
   const [shown, setShown] = useState(batchSize);

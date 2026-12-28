@@ -10,6 +10,11 @@ import type {
 } from "@paperclipai/shared";
 import { DIRECT_CHAT_LIST_LIMIT, DIRECT_CHAT_PAGE_SIZE } from "@paperclipai/shared";
 import { notFound } from "../errors.js";
+
+/** Characters of a message shown in a list or an Inbox row. */
+const DIRECT_CHAT_PREVIEW_LENGTH = 280;
+/** Older conversations with unread text that are added to a full list, so the Inbox still shows them. */
+const DIRECT_CHAT_OLDER_UNREAD_LIMIT = 100;
 import type { AuthorizationActor } from "./authorization.js";
 import { chatShareService } from "./chat-shares.js";
 import { directChatPair, touchDirectChats } from "./direct-chat-writes.js";
@@ -79,13 +84,31 @@ export function directChatService(db: Db) {
         .orderBy(desc(directChats.lastMessageAt))
         .limit(DIRECT_CHAT_LIST_LIMIT);
       if (!chats.length) return [];
+      if (chats.length === DIRECT_CHAT_LIST_LIMIT) {
+        // The list is cut at its limit. A conversation below the cut that holds
+        // unread text still has an Inbox row and a badge count, so it is added.
+        const myLastReadAt = sql`coalesce(case when ${directChats.userLowId} = ${userId} then ${directChats.userLowLastReadAt} else ${directChats.userHighLastReadAt} end, '-infinity'::timestamptz)`;
+        chats.push(...await db
+          .select()
+          .from(directChats)
+          .where(
+            and(
+              eq(directChats.companyId, companyId),
+              or(eq(directChats.userLowId, userId), eq(directChats.userHighId, userId)),
+              notInArray(directChats.id, chats.map((chat) => chat.id)),
+              sql`exists (select 1 from ${directChatMessages} where ${directChatMessages.chatId} = ${directChats.id} and ${directChatMessages.authorUserId} <> ${userId} and ${directChatMessages.body} is not null and ${directChatMessages.createdAt} > ${myLastReadAt})`,
+            ),
+          )
+          .orderBy(desc(directChats.lastMessageAt))
+          .limit(DIRECT_CHAT_OLDER_UNREAD_LIMIT));
+      }
       const chatIds = chats.map((chat) => chat.id);
       const [lastRows, unreadRows] = await Promise.all([
         db
           .selectDistinctOn([directChatMessages.chatId], {
             chatId: directChatMessages.chatId,
             authorUserId: directChatMessages.authorUserId,
-            body: directChatMessages.body,
+            body: sql<string | null>`left(${directChatMessages.body}, ${DIRECT_CHAT_PREVIEW_LENGTH})`,
             shareId: directChatMessages.chatShareId,
             createdAt: directChatMessages.createdAt,
           })
@@ -97,8 +120,8 @@ export function directChatService(db: Db) {
             chatId: directChatMessages.chatId,
             count: sql<number>`count(*)::int`,
             textCount: sql<number>`count(${directChatMessages.body})::int`,
-            latestTextAt: sql<Date | string | null>`max(${directChatMessages.createdAt}) filter (where ${directChatMessages.body} is not null)`,
-            latestText: sql<string | null>`(array_agg(${directChatMessages.body} order by ${directChatMessages.createdAt} desc) filter (where ${directChatMessages.body} is not null))[1]`,
+            // The id of the newest unread text message; its text is read below, for that one row only.
+            latestTextId: sql<string | null>`(array_agg(${directChatMessages.id} order by ${directChatMessages.createdAt} desc, ${directChatMessages.id} desc) filter (where ${directChatMessages.body} is not null))[1]`,
           })
           .from(directChatMessages)
           .innerJoin(directChats, eq(directChats.id, directChatMessages.chatId))
@@ -111,11 +134,25 @@ export function directChatService(db: Db) {
           )
           .groupBy(directChatMessages.chatId),
       ]);
+      // One short preview per conversation: never the whole text of every unread message.
+      const latestTextIds = unreadRows.flatMap((row) => (row.latestTextId ? [row.latestTextId] : []));
+      const latestTextRows = latestTextIds.length
+        ? await db
+            .select({
+              id: directChatMessages.id,
+              preview: sql<string>`left(${directChatMessages.body}, ${DIRECT_CHAT_PREVIEW_LENGTH})`,
+              createdAt: directChatMessages.createdAt,
+            })
+            .from(directChatMessages)
+            .where(inArray(directChatMessages.id, latestTextIds))
+        : [];
+      const latestTextById = new Map(latestTextRows.map((row) => [row.id, row]));
       const lastByChat = new Map(lastRows.map((row) => [row.chatId, row]));
       const unreadByChat = new Map(unreadRows.map((row) => [row.chatId, row]));
       return chats.map((chat) => {
         const last = lastByChat.get(chat.id);
         const unread = unreadByChat.get(chat.id);
+        const latestText = unread?.latestTextId ? latestTextById.get(unread.latestTextId) : undefined;
         return {
           id: chat.id,
           companyId: chat.companyId,
@@ -125,8 +162,8 @@ export function directChatService(db: Db) {
             ? { authorUserId: last.authorUserId, body: last.body, shareId: last.shareId, createdAt: last.createdAt.toISOString() }
             : null,
           unreadCount: unread?.count ?? 0,
-          unreadText: unread?.textCount && unread.latestText != null && unread.latestTextAt
-            ? { count: unread.textCount, latestBody: unread.latestText, latestAt: new Date(unread.latestTextAt).toISOString() }
+          unreadText: unread?.textCount && latestText
+            ? { count: unread.textCount, latestBody: latestText.preview, latestAt: latestText.createdAt.toISOString() }
             : null,
         };
       });

@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Issue, ReceivedChatShareSummary } from "@paperclipai/shared";
+import * as inboxLib from "@/lib/inbox";
 import { queryKeys } from "@/lib/queryKeys";
 import { Inbox } from "./Inbox";
 
@@ -120,6 +121,9 @@ function receivedShare(overrides: Partial<ReceivedChatShareSummary> = {}): Recei
     ...overrides,
   };
 }
+
+/** Key lookups allowed for each Inbox row in the large-list test. */
+const WORK_PER_ROW = 20;
 
 describe("Inbox received chat shares", () => {
   let client: QueryClient;
@@ -255,6 +259,39 @@ describe("Inbox received chat shares", () => {
     await act(async () => row.querySelector<HTMLButtonElement>('button[aria-label="Mark as read"]')!.click());
     expect(api.markDirectChatRead).toHaveBeenCalledWith("company-1", "user-2");
     await vi.waitFor(() => expect(container.querySelector('[data-direct-chat-row="user-2"]')).toBeNull());
+  });
+
+  it("keeps the work for a full list of unread conversations linear", async () => {
+    api.experimentalSettings.mockResolvedValue({ enableChatSharing: true });
+    const count = 200;
+    api.directory.mockResolvedValue({
+      users: Array.from({ length: count }, (_unused, index) => ({
+        principalId: `person-${index}`, status: "active",
+        user: { id: `person-${index}`, name: `Person ${index}`, email: null, image: null },
+      })),
+    });
+    api.directChats.mockResolvedValue(Array.from({ length: count }, (_unused, index) => ({
+      id: `chat-${index}`, companyId: "company-1", userId: `person-${index}`,
+      lastMessageAt: new Date(1_800_000_000_000 - index * 60_000).toISOString(), lastMessage: null, unreadCount: 1,
+      unreadText: { count: 1, latestBody: `Message ${index}`, latestAt: new Date(1_800_000_000_000 - index * 60_000).toISOString() },
+    })));
+    // Every row asks for its key a fixed number of times. The counter throws
+    // if that grows with the square of the list, or on re-renders that change no data.
+    const WORK_LIMIT = count * WORK_PER_ROW;
+    let keyLookups = 0;
+    const realKey = inboxLib.getInboxWorkItemKey;
+    const keySpy = vi.spyOn(inboxLib, "getInboxWorkItemKey").mockImplementation((item) => {
+      if (++keyLookups > WORK_LIMIT) throw new Error(`Exceeded linear work limit (${WORK_LIMIT})`);
+      return realKey(item);
+    });
+    try {
+      await renderInbox();
+      await vi.waitFor(() => expect(container.querySelectorAll("[data-direct-chat-row]")).toHaveLength(count));
+      expect(container.querySelector('[data-direct-chat-row="person-0"]')?.textContent).toContain("Person 0 sent a message");
+      expect(keyLookups).toBeGreaterThan(0);
+    } finally {
+      keySpy.mockRestore();
+    }
   });
 
   it("requests and shows nothing while Chat sharing is off", async () => {
