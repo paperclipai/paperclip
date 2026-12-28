@@ -5,7 +5,7 @@ import { alias } from "drizzle-orm/pg-core";
 import { and, asc, desc, eq, exists, gte, inArray, isNotNull, isNull, lte, min, ne, notExists, notInArray, or, sql } from "drizzle-orm";
 import { agents, agentWakeupRequests, chatCompletionDeliveries as deliveries, chatTaskHandoffs as handoffs,
   chatUpdatePreferences, companies, heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issueRecoveryActions, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
-import { chatUpdateIsDue, DEFAULT_CHAT_UPDATE_LEVEL, extractIssueReferenceMatches, type ChatTaskOutcome, type TaskGroupFacts } from "@paperclipai/shared";
+import { chatUpdateIsDue, DEFAULT_CHAT_UPDATE_LEVEL, extractIssueReferenceMatches, isUuidLike, type ChatTaskOutcome, type TaskGroupFacts } from "@paperclipai/shared";
 import { appendHeartbeatRunEventBatch } from "./heartbeat-run-events.js";
 import { conflict, forbidden, notFound } from "../errors.js";
 import { handoffSourceMessage } from "./comment-replies.js";
@@ -637,11 +637,19 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
         .innerJoin(issues, eq(issues.id, asked.taskId))
         .where(and(eq(asked.taskId, settled.taskId), eq(asked.companyId, settled.companyId),
           notInArray(issues.status, ["todo", "in_progress"]))))))
-      .returning({ id: deliveries.id });
-    for (const { id } of released) await deliver(id);
+      .returning({ id: deliveries.id, createdAt: deliveries.createdAt });
+    const [head] = released.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id));
+    if (!head) return;
+    await deliver(head.id);
+    if (released.length > 1) await db.transaction(tx => notifyDeliveryWork(tx, DELIVERY_QUEUES.chatCompletion));
   }
   async function noteProgress(taskId: string) {
-    if (awaitingProgress.delete(taskId)) await db.transaction(tx => notifyDeliveryWork(tx, DELIVERY_QUEUES.chatCompletion));
+    if (!awaitingProgress.size || !isUuidLike(taskId)) return;
+    let waitingId: string | null | undefined = taskId;
+    if (!awaitingProgress.has(taskId)) {
+      waitingId = (await db.select({ parentId: issues.parentId }).from(issues).where(eq(issues.id, taskId)))[0]?.parentId;
+    }
+    if (waitingId && awaitingProgress.delete(waitingId)) await db.transaction(tx => notifyDeliveryWork(tx, DELIVERY_QUEUES.chatCompletion));
   }
   async function sweepPending(scope?: { companyId: string; taskId: string }) {
     if (!scope) {
@@ -649,7 +657,10 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
       const checkIns = await recordCheckIns(db);
       checkInAt = checkIns.nextAt;
       awaitingProgress = new Set(checkIns.unchangedTaskIds);
-    } else await releaseHeldNews(scope);
+    } else {
+      await noteProgress(scope.taskId);
+      await releaseHeldNews(scope);
+    }
     const rows = await db.select({ id: deliveries.id }).from(deliveries)
       .where(and(inArray(deliveries.status, [...pending]), lte(deliveries.nextAttemptAt, new Date()),
         ...(scope ? [eq(deliveries.companyId, scope.companyId), eq(deliveries.taskId, scope.taskId)] : [])))

@@ -6,6 +6,7 @@ import { conflict } from "../errors.js";
 import { saveChatSettings } from "../services/chat-settings.js";
 import { deliverConversationComments, heldConversationComments, undeliveredConversationComments } from "../services/agent-conversations.js";
 import { chatCompletionDeliveryService, prepareChatCompletionTurn } from "../services/chat-completion-delivery.js";
+import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { issueService } from "../services/issues.js";
@@ -321,6 +322,24 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(work.wakeup).toHaveBeenCalledOnce();
     });
 
+    it("starts one turn for all results that a settled task releases", async () => {
+      const work = await handedOffWork();
+      const [third] = await db.insert(issues).values({ companyId: work.companyId, title: "Third", status: "in_progress",
+        assigneeAgentId: work.agentId, createdByAgentId: work.agentId }).returning();
+      const [handoff] = await db.select().from(chatTaskHandoffs).where(eq(chatTaskHandoffs.taskId, work.finished.id));
+      await db.insert(chatTaskHandoffs).values({ ...handoff!, taskId: third!.id });
+      await work.finish(work.finished.id);
+      await work.finish(third!.id);
+      await work.service.sweepPending();
+      const held = await work.rows();
+      expect(held.map(row => row.heldFor)).toEqual(["other_work", "other_work"]);
+      const [first] = held.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() || a.id.localeCompare(b.id));
+      await issueService(db).update(work.running.id, { status: "cancelled", actorUserId: "local-board" });
+      await work.service.sweepPending({ companyId: work.companyId, taskId: work.running.id });
+      expect(work.wakeup).toHaveBeenCalledExactlyOnceWith(work.agentId, expect.objectContaining({
+        payload: { issueId: work.chat.id, chatCompletionDeliveryIds: [first!.id] } }));
+    });
+
     it("sends a failure at once although other work runs", async () => {
       const work = await handedOffWork();
       await issueService(db).update(work.finished.id, { status: "blocked" });
@@ -361,6 +380,22 @@ const support = await getEmbeddedPostgresTestSupport();
       await db.insert(issueComments).values({ companyId: work.companyId, issueId: work.running.id, authorAgentId: work.agentId, body: "Half done" });
       await work.service.sweepPending();
       expect(work.wakeup).toHaveBeenCalledTimes(2);
+    });
+
+    it("wakes the queue when unchanged work gets a subtask", async () => {
+      const work = await handedOffWork({ askedMinutesAgo: 40, activeMinutesAgo: 1 });
+      await work.service.sweepPending();
+      await db.update(chatCompletionDeliveries).set({ status: "delivered" }).where(eq(chatCompletionDeliveries.companyId, work.companyId));
+      await work.service.sweepPending();
+      const woken = vi.fn();
+      const stop = subscribeDeliveryWork(db, DELIVERY_QUEUES.chatCompletion, woken);
+      const [part] = await db.insert(issues).values({ companyId: work.companyId, title: "Part", status: "todo", parentId: work.running.id }).returning();
+      await work.service.noteProgress(work.finished.id);
+      expect(woken).not.toHaveBeenCalled();
+      await work.service.noteProgress(part!.id);
+      expect(woken).toHaveBeenCalledOnce();
+      stop();
+      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, work.run.id));
     });
 
     it("tries a check-in again when its turn ends without a reply", async () => {
