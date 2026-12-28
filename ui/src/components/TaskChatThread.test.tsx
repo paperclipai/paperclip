@@ -8106,7 +8106,11 @@ describe("fast-response causal ordering and queued-tray visibility", () => {
 
     render(<TaskChatThread {...props} comments={[prompt]} activeRun={run} />);
     const identityRowWithAgent = container.querySelector('[data-testid="task-chat-runner-identity-row"]');
-    expect(identityRowWithAgent?.querySelector('[data-testid="task-chat-agent-identity"]')?.className).toContain("px-1");
+    const agentIdentity = identityRowWithAgent?.querySelector('[data-testid="task-chat-agent-identity"]');
+    const agentAvatarSlot = identityRowWithAgent?.querySelector('[data-testid="task-chat-agent-avatar"]');
+    expect(agentIdentity?.className).not.toContain("px-1");
+    expect(agentAvatarSlot?.className).toContain("size-5");
+    expect(agentAvatarSlot?.className).toContain("justify-center");
     expect(identityRowWithAgent?.className).not.toContain("px-1");
   });
 
