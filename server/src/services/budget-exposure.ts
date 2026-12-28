@@ -253,7 +253,7 @@ function aliasSqlColumns(values: Record<string, SQL>) {
   return Object.fromEntries(Object.entries(values).map(([key, value]) => [key, value.as(key)]));
 }
 
-function teamScopeMatchSql(
+export function teamScopeMatchSql(
   companyId: string,
   teamId: string,
   agentIdExpr: SQL,
@@ -367,6 +367,30 @@ function buildLedgerSubquery(
   return sql`select * from ${sql.join(relations, sql` cross join `)}`;
 }
 
+export function browserExposureSql() {
+  // Hosted browser work is a separate paid operation from its parent run.
+  // Its durable hold survives unknown POST outcomes and monthly rollover.
+  const browserHold = sql`${browserUseRuns.result}->'paperclipBudgetHold'`;
+  const hasBrowserHold = sql`coalesce(jsonb_typeof(${browserHold}) = 'object'
+    and ${browserHold}->>'invocationId' = ${browserUseRuns.invocationId}::text, false)`;
+  // Earlier browser rows did not persist a cap/dispatch projection. Their
+  // unfinished work remains unknown until a terminal receipt is accounted.
+  const legacyBrowserPending = sql`not ${hasBrowserHold} and ${browserUseRuns.eventsDrained} = 0
+    and (${browserUseRuns.providerRunId} is not null or ${browserUseRuns.status} in ('creating', 'unknown', 'queued', 'dispatching', 'running'))`;
+  const browserIndexPredicate = sql`((coalesce(jsonb_typeof(${browserUseRuns.result}->'paperclipBudgetHold') = 'object', false) AND (${browserUseRuns.result}->'paperclipBudgetHold'->>'state') = 'held') OR (${browserUseRuns.eventsDrained} = 0 AND (${browserUseRuns.providerRunId} IS NOT NULL OR ${browserUseRuns.status} IN ('creating', 'unknown', 'queued', 'dispatching', 'running'))))`;
+  const browserProjectIdExpr = sql`case when ${hasBrowserHold} then ${browserHold}->>'projectId' else ${issues.projectId}::text end`;
+  // A successful uncapped POST still has no bounded monetary exposure until
+  // terminal accounting. Introducing a budget cannot treat that work as free.
+  // Older holds had no explicit flag: zero meant an uncapped dispatch. New
+  // capped zero holds are distinct, and unstarted reservations are not spend.
+  const uncapped = sql`case when ${browserHold}->>'uncapped' = 'false' then false
+    when ${browserHold}->>'uncapped' = 'true' then true
+    else coalesce(${normalizedNumericCents(sql`${browserHold}->>'amountCents'`)}, 0) = 0 end`;
+  const dispatched = sql`(${browserUseRuns.providerRunId} is not null or ${browserHold}->>'dispatchCommittedAt' is not null)`;
+  const unknown = sql`((${legacyBrowserPending}) or ${browserHold}->>'billingUnknown' = 'true' or (${uncapped} and ${dispatched}))`;
+  return { browserHold, hasBrowserHold, legacyBrowserPending, browserIndexPredicate, browserProjectIdExpr, unknown };
+}
+
 function buildNonLedgerSubqueries(
   db: Db,
   billable: ReadonlyArray<{ policy: SpendPolicy; index: number; window: { start: Date; end: Date } }>,
@@ -389,17 +413,7 @@ function buildNonLedgerSubqueries(
       policy.scopeType === "team"
         ? teamScopeMatchSql(policy.companyId, policy.scopeId, sql`${budgetReservations.agentId}`, sql`${budgetReservations.projectId}`, false)
         : undefined)!;
-    // Hosted browser work is a separate paid operation from its parent run.
-    // Its durable hold survives unknown POST outcomes and monthly rollover.
-    const browserHold = sql`${browserUseRuns.result}->'paperclipBudgetHold'`;
-    const hasBrowserHold = sql`coalesce(jsonb_typeof(${browserHold}) = 'object'
-      and ${browserHold}->>'invocationId' = ${browserUseRuns.invocationId}::text, false)`;
-    // Earlier browser rows did not persist a cap/dispatch projection. Their
-    // unfinished work remains unknown until a terminal receipt is accounted.
-    const legacyBrowserPending = sql`not ${hasBrowserHold} and ${browserUseRuns.eventsDrained} = 0
-      and (${browserUseRuns.providerRunId} is not null or ${browserUseRuns.status} in ('creating', 'unknown', 'queued', 'dispatching', 'running'))`;
-    const browserIndexPredicate = sql`((coalesce(jsonb_typeof(${browserUseRuns.result}->'paperclipBudgetHold') = 'object', false) AND (${browserUseRuns.result}->'paperclipBudgetHold'->>'state') = 'held') OR (${browserUseRuns.eventsDrained} = 0 AND (${browserUseRuns.providerRunId} IS NOT NULL OR ${browserUseRuns.status} IN ('creating', 'unknown', 'queued', 'dispatching', 'running'))))`;
-    const browserProjectIdExpr = sql`case when ${hasBrowserHold} then ${browserHold}->>'projectId' else ${issues.projectId}::text end`;
+    const { browserHold, hasBrowserHold, legacyBrowserPending, browserIndexPredicate, browserProjectIdExpr, unknown } = browserExposureSql();
     const browser = and(eq(browserUseRuns.companyId, policy.companyId), eq(browserUseSessions.companyId, policy.companyId),
       browserIndexPredicate,
       sql`((${hasBrowserHold} and ${browserHold}->>'state' = 'held') or (${legacyBrowserPending}))`,
@@ -412,16 +426,7 @@ function buildNonLedgerSubqueries(
       browserPredicates.push(browser);
     }
     browserColumns[`held${index}`] = sql`coalesce(sum(${normalizedNumericCents(sql`${browserHold}->>'amountCents'`)}) filter (where ${browser}), 0)::text`;
-    // A successful uncapped POST still has no bounded monetary exposure until
-    // terminal accounting. Introducing a budget cannot treat that work as free.
-    // Older holds had no explicit flag: zero meant an uncapped dispatch. New
-    // capped zero holds are distinct, and unstarted reservations are not spend.
-    const uncapped = sql`case when ${browserHold}->>'uncapped' = 'false' then false
-      when ${browserHold}->>'uncapped' = 'true' then true
-      else coalesce(${normalizedNumericCents(sql`${browserHold}->>'amountCents'`)}, 0) = 0 end`;
-    const dispatched = sql`(${browserUseRuns.providerRunId} is not null or ${browserHold}->>'dispatchCommittedAt' is not null)`;
-    browserColumns[`unknown${index}`] = sql`count(*) filter (where ${browser} and
-      ((${legacyBrowserPending}) or ${browserHold}->>'billingUnknown' = 'true' or (${uncapped} and ${dispatched})))::int`;
+    browserColumns[`unknown${index}`] = sql`count(*) filter (where ${browser} and ${unknown})::int`;
     const inWindow = policy.windowKind === "calendar_month_utc"
       ? sql`coalesce(${heartbeatRuns.finishedAt}, ${nowIso}::timestamptz) >= ${start.toISOString()}::timestamptz
         and coalesce(${heartbeatRuns.finishedAt}, ${nowIso}::timestamptz) < ${end.toISOString()}::timestamptz` : sql`true`;
