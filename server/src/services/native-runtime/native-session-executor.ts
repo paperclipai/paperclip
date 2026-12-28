@@ -184,6 +184,7 @@ import {
   admitUnclaimedNativeBootstrapRetry,
   admitUnconnectedContinuationRetry,
   hasScheduledRemoteBootstrapRetryProofInDb,
+  pluginBootstrapLeaseEndedSafely,
 } from "./native-bootstrap-retry.js";
 import { attemptLaunchesFreshBootstrap, RUNNERD_CONTROL_PLANE_STATE_SCHEMAS, runnerdStateIsIncompleteBootstrap,
   runnerdStateHasNoProviderTurn, runnerdStateHasNoTurnCommand, runnerdStateIsOpenedSessionBeforeTurn,
@@ -7220,7 +7221,10 @@ export async function recoverPluginRunnerCheckpoint(input: {
     NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "runner_durable_identity_too_large").toString("utf8");
   const control = record(JSON.parse(controlBytes));
   const pendingSuspend = pendingPluginRunnerSuspend(control, identity);
-  if (!isSettledPluginRunnerControlState(control, identity) && !pendingSuspend) return deny("journal_not_settled");
+  if (!isSettledPluginRunnerControlState(control, identity) && !pendingSuspend) {
+    if (!quarantined && target.sandboxLeaseAcquisition?.outcome === "resumed") return;
+    return deny("journal_not_settled");
+  }
   const journalUnchanged = () => {
     try {
       return readBoundedNativeFile(controlPath,
@@ -7243,7 +7247,13 @@ export async function recoverPluginRunnerCheckpoint(input: {
   let checkpoint: ReturnType<typeof environmentTaskResultSchema.parse>;
   try {
     await describePluginTaskBeforeRead(input, target.runnerTask);
-    checkpoint = environmentTaskResultSchema.parse(await target.runnerTask({ kind: "read_state", identity, resumeFrom }));
+    checkpoint = environmentTaskResultSchema.parse(
+      await target.runnerTask({
+        kind: "read_state",
+        identity,
+        ...(resumeFrom ? { resumeFrom } : {}),
+      }),
+    );
   } catch (error) {
     // When the provider explicitly attests that the prior task stopped and its
     // retained session state is no longer available, allow the caller to retire
@@ -8233,7 +8243,7 @@ async function readAndSavePluginRunnerCheckpoint(
   identity: RunnerdDurableIdentity,
   resumeFrom?: string,
 ): Promise<void> {
-  const operation = resumeFrom !== undefined
+  const operation = resumeFrom
     ? { kind: "read_state" as const, identity, resumeFrom }
     : { kind: "read_state" as const, identity };
   const result = environmentTaskResultSchema.parse(await runnerTask(operation));
@@ -8562,6 +8572,7 @@ async function migrateRunnerdStateRoot(input: {
           const priorMeta = record(priorAttemptBootstrapLease?.metadata);
           const preLaunchLeaseEligible = identity.environmentLeaseId === taskLeaseTarget.leaseId
             || (priorAttemptBootstrapLease !== undefined
+              && pluginBootstrapLeaseEndedSafely(priorAttemptBootstrapLease)
               && priorMeta.runnerTaskDispatched !== true
               && !priorMeta.runnerTaskIdentity
               && priorMeta.runnerTaskSessionRetained !== true);
@@ -17861,7 +17872,7 @@ async function executePaperclipNativeSessionAttempt(
                 await reuseRemoteTarget.runnerTask({
                   kind: "read_state",
                   identity: priorIdentity,
-                  resumeFrom: inspectResumeFrom,
+                  ...(inspectResumeFrom ? { resumeFrom: inspectResumeFrom } : {}),
                 }),
               );
             } catch (readError) {

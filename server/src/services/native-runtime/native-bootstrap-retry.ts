@@ -118,7 +118,7 @@ export async function admitUnclaimedNativeBootstrapRetry(input: NativeBootstrapA
   });
 }
 
-function pluginBootstrapLeaseEndedSafely(
+export function pluginBootstrapLeaseEndedSafely(
   lease: typeof environmentLeases.$inferSelect,
 ): boolean {
   if (lease.metadata?.runnerTaskSessionRetained === true) return false;
