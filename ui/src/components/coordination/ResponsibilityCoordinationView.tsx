@@ -21,6 +21,7 @@ import { PageSkeleton } from "@/components/PageSkeleton";
 import { QueryView, isQueryViewSettled, useQueryView } from "@/components/QueryView";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { MetricGlance } from "@/components/responsibilities/MetricGlance";
+import { EditBarDialog, RecordReading } from "@/components/responsibilities/ResponsibilityBarCard";
 import { ResponsibilityHealthBadge } from "@/components/responsibilities/ResponsibilityHealthBadge";
 import { IssueStatusBadge } from "@/components/StatusBadge";
 import {
@@ -91,11 +92,17 @@ export function ResponsibilityCoordinationView({
   const [reviewChangesNote, setReviewChangesNote] = useState("");
   const [accessDialogOpen, setAccessDialogOpen] = useState(false);
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [editBarOpen, setEditBarOpen] = useState(false);
 
   const overviewQuery = useQuery({
     queryKey: queryKeys.coordination.responsibilityOverview(responsibilityId),
     queryFn: () => coordinationApi.getResponsibilityOverview(responsibilityId),
     enabled: Boolean(responsibilityId && companyId),
+  });
+  const detailQuery = useQuery({
+    queryKey: [...queryKeys.responsibilities.detail(responsibilityId), companyId],
+    queryFn: () => responsibilitiesApi.get(responsibilityId),
+    enabled: Boolean(responsibilityId && companyId && editBarOpen),
   });
   const overviewView = useQueryView(overviewQuery);
   usePageContentReady(!responsibilityId || !companyId || isQueryViewSettled(overviewView.kind));
@@ -297,6 +304,12 @@ export function ResponsibilityCoordinationView({
                       </Button>
                     </DropdownMenuTrigger>
                     <DropdownMenuContent align="end">
+                      {canEdit ? (
+                        <DropdownMenuItem onClick={() => setEditBarOpen(true)}>
+                          <Gauge className="h-3.5 w-3.5" />
+                          <span>{responsibility.evaluation ? "Edit the bar…" : "Set the bar…"}</span>
+                        </DropdownMenuItem>
+                      ) : null}
                       <DropdownMenuItem onClick={() => setAccessDialogOpen(true)}>
                         {responsibility.accessMode === "restricted" ? (
                           <Lock className="h-3.5 w-3.5" />
@@ -656,7 +669,21 @@ export function ResponsibilityCoordinationView({
                       <Gauge className="h-4 w-4 text-muted-foreground" aria-hidden="true" />
                       <h2 className="text-sm font-semibold text-foreground">Evaluation</h2>
                     </div>
-                    <ResponsibilityHealthBadge health={responsibility.evaluation.health} />
+                    <div className="flex items-center gap-2">
+                      {canEdit ? (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="xs"
+                          className="text-muted-foreground"
+                          onClick={() => setEditBarOpen(true)}
+                        >
+                          <Pencil className="h-3 w-3" />
+                          Edit bar
+                        </Button>
+                      ) : null}
+                      <ResponsibilityHealthBadge health={responsibility.evaluation.health} />
+                    </div>
                   </div>
                   {responsibility.evaluation.metricSummary ? (
                     <MetricGlance
@@ -679,6 +706,18 @@ export function ResponsibilityCoordinationView({
                       </div>
                     </div>
                   )}
+                  {canEdit && responsibility.evaluation.metricSummary ? (
+                    <div className="border-t border-border/60 pt-2.5">
+                      <RecordReading
+                        responsibility={{
+                          id: responsibility.id,
+                          metricKind: responsibility.evaluation.metricSummary.kind,
+                          metricUnit: responsibility.evaluation.metricSummary.unit,
+                          metricCurrent: responsibility.evaluation.metricSummary.current,
+                        }}
+                      />
+                    </div>
+                  ) : null}
                 </section>
               ) : null}
 
@@ -887,6 +926,33 @@ export function ResponsibilityCoordinationView({
                 </DialogFooter>
               </DialogContent>
             </Dialog>
+
+            {/* Edit bar dialog */}
+            {canEdit && editBarOpen ? (
+              <EditBarDialog
+                key={detailQuery.data ? "loaded" : "fallback"}
+                responsibility={
+                  detailQuery.data ?? {
+                    id: responsibility.id,
+                    title: responsibility.title,
+                    standard: null,
+                    metricKind: responsibility.evaluation?.metricSummary?.kind ?? "volume",
+                    metricName:
+                      responsibility.evaluation?.metricSummary?.name ??
+                      responsibility.evaluation?.name ??
+                      null,
+                    metricUnit: responsibility.evaluation?.metricSummary?.unit ?? null,
+                    metricTarget: responsibility.evaluation?.metricSummary?.target ?? null,
+                    metricLow: responsibility.evaluation?.metricSummary?.low ?? null,
+                    metricHigh: responsibility.evaluation?.metricSummary?.high ?? null,
+                    metricDirection: responsibility.evaluation?.metricSummary?.direction ?? "at_least",
+                    metricCurrent: responsibility.evaluation?.metricSummary?.current ?? null,
+                  }
+                }
+                open={editBarOpen}
+                onOpenChange={setEditBarOpen}
+              />
+            ) : null}
 
             {/* Delete confirmation dialog */}
             <AlertDialog

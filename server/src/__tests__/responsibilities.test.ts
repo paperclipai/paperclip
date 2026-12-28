@@ -431,14 +431,14 @@ describeEmbeddedPostgres("responsibility routes", () => {
     expect((await actions(company.id)).some((entry) => entry.action === "responsibility.updated")).toBe(false);
   });
 
-  it("enforces coordination read/edit boundaries across board users", async () => {
+  it("keeps board users to their own responsibilities including company administrators", async () => {
     await enable();
     const company = await seedCompany();
     const ownerApp = createApp(db, localBoardActor());
     const area = await createResponsibility(ownerApp, company.id);
     const operatorApp = createApp(db, sessionBoardActor(company.id, "other-user"));
-    expect((await request(operatorApp).get(`/api/responsibilities/${area.id}`)).status).toBe(200);
-    expect((await request(operatorApp).patch(`/api/responsibilities/${area.id}`).send({ title: "Mine now" })).status).toBe(200);
+    expect((await request(operatorApp).get(`/api/responsibilities/${area.id}`)).status).toBe(404);
+    expect((await request(operatorApp).patch(`/api/responsibilities/${area.id}`).send({ title: "Mine now" })).status).toBe(404);
     expect((await request(operatorApp).post(`/api/companies/${company.id}/responsibilities`)
       .send({ title: "For someone else", ...METRIC, ownerUserId: OWNER })).status).toBe(404);
     const own = await createResponsibility(operatorApp, company.id, { title: "Ops" });
@@ -1014,8 +1014,8 @@ describeEmbeddedPostgres("responsibility routes", () => {
 
       // An operator may not manage the owner's responsibilities, so neither may an agent acting for one.
       const forOperator = await actingAgent(company.id, agent.id, "other-user", "operator");
-      expect((await request(forOperator).patch(`/api/responsibilities/${mine.id}`).send({ title: "x" })).status).toBe(403);
-      expect((await request(forOperator).post(`/api/responsibilities/${mine.id}/file`).send({ items: [{ kind: "routine", id: randomUUID() }], moveFrom: "all" })).status).toBe(403);
+      expect((await request(forOperator).patch(`/api/responsibilities/${mine.id}`).send({ title: "x" })).status).toBe(404);
+      expect((await request(forOperator).post(`/api/responsibilities/${mine.id}/file`).send({ items: [{ kind: "routine", id: randomUUID() }], moveFrom: "all" })).status).toBe(404);
 
       const alone = createApp(db, agentActor(company.id, agent.id));
       expect((await request(alone).patch(`/api/responsibility-areas/${randomUUID()}`).send({ title: "x" })).status).toBe(404);
@@ -1284,7 +1284,7 @@ describeEmbeddedPostgres("responsibility routes", () => {
       // An agent acting for an operator may not change the owner's active responsibility: no area is left behind.
       const refused = await request(await actingAgent(company.id, agent.id, "other-user", "operator"))
         .patch(`/api/responsibilities/${created.body.id}`).send({ areaTitle: "Elsewhere" });
-      expect(refused.status).toBe(403);
+      expect(refused.status).toBe(404);
       expect(await db.select().from(responsibilityAreas).where(eq(responsibilityAreas.title, "Elsewhere"))).toHaveLength(0);
       expect((await request(await actingAgent(company.id, agent.id)).patch(`/api/responsibilities/${created.body.id}`)
         .send({ areaTitle: "People", areaId: people!.id })).status).toBe(422);

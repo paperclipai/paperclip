@@ -433,6 +433,34 @@ describe("ResponsibilityDetail experimental enableRecords gate & Workflow Coordi
     expect(text).toContain("34%");
     expect(text).toContain("of 40%");
     expect(text).toContain("At risk");
+    expect(container.querySelector('form[aria-label="Record a new reading"]')).not.toBeNull();
+    const editBarButton = Array.from(container.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "Edit bar",
+    );
+    expect(editBarButton).toBeTruthy();
+
+    // Opening Edit bar loads full bar details and renders the EditBarDialog
+    mockResponsibilitiesApi.get.mockResolvedValue({
+      id: "resp-1",
+      title: "Feature Launches",
+      standard: "Maintain at least 40% AI answer share",
+      metricKind: "percentage",
+      metricName: "AI Answer Share",
+      metricUnit: "%",
+      metricTarget: 40,
+      metricLow: null,
+      metricHigh: null,
+      metricDirection: "at_least",
+      metricCurrent: 34,
+    });
+    await act(async () => {
+      editBarButton!.click();
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(mockResponsibilitiesApi.get).toHaveBeenCalledWith("resp-1");
+    expect(document.body.textContent ?? "").toContain("Edit the bar");
   });
 
   it("renders realistic multi-database and multi-requirement counts accurately", async () => {
