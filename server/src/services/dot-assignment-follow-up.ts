@@ -1,6 +1,5 @@
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { withExternalAdmissionGuard } from "../modules/external-agents/index.js";
-import type { ExternalAdmissionTransaction } from "../modules/external-agents/admission.js";
 import { and, eq, gt, gte, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
 import { dotAgentBindings, dotMailboxItems, dotRunnerAssignments, dotRunnerOperations, agentWakeupRequests, heartbeatRuns, issueAttachments, issueComments, issues, type Db } from "@paperclipai/db";
 import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromRunContext } from "../lib/queued-comment-context.js";
@@ -208,9 +207,10 @@ export async function publishActiveDotComment(db: Db, input: {
   return { assignmentId: assignment.id, consumed: item?.references.consumed === true };
 }
 
+type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type FollowUpAssignment = Pick<typeof dotRunnerAssignments.$inferSelect, "id" | "companyId" | "agentId" | "runId">;
 
-function lockDeferredDotWakes(tx: ExternalAdmissionTransaction, assignment: FollowUpAssignment) {
+function lockDeferredDotWakes(tx: DbTransaction, assignment: FollowUpAssignment) {
   return tx.select().from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, assignment.companyId), eq(agentWakeupRequests.agentId, assignment.agentId),
     isNull(agentWakeupRequests.runId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
@@ -218,7 +218,7 @@ function lockDeferredDotWakes(tx: ExternalAdmissionTransaction, assignment: Foll
     .orderBy(agentWakeupRequests.createdAt, agentWakeupRequests.id).for("update");
 }
 
-async function consumeDotFollowUpComments(tx: ExternalAdmissionTransaction, binding: GrokChatBinding,
+async function consumeDotFollowUpComments(tx: DbTransaction, binding: GrokChatBinding,
   assignment: FollowUpAssignment, wakes: ReadonlyArray<typeof agentWakeupRequests.$inferSelect>, ids: readonly string[]) {
   if (!ids.length) return;
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, `binding:${binding.id}`);
@@ -243,7 +243,7 @@ async function consumeDotFollowUpComments(tx: ExternalAdmissionTransaction, bind
   }
 }
 
-export async function acknowledgeGrokChatFeedback(tx: ExternalAdmissionTransaction, binding: GrokChatBinding,
+export async function acknowledgeGrokChatFeedback(tx: DbTransaction, binding: GrokChatBinding,
   assignment: FollowUpAssignment, ids: readonly string[]) {
   await consumeDotFollowUpComments(tx, binding, assignment, await lockDeferredDotWakes(tx, assignment), ids);
 }
