@@ -84,7 +84,8 @@ function DirectChatConversation() {
 
   const { data: session } = useAccountSessionQuery();
   const currentUserId = session?.user.id ?? session?.session.userId ?? null;
-  const { data: directory } = useQuery(companyUserDirectoryQueryOptions(selectedCompanyId, { enabled }));
+  const directoryQuery = useQuery(companyUserDirectoryQueryOptions(selectedCompanyId, { enabled }));
+  const directory = directoryQuery.data;
   const users = useMemo(() => buildCompanyUserProfileMap(directory?.users), [directory]);
   const other = otherUserId ? users.get(otherUserId) : undefined;
   // Missing from a loaded directory means the person has left; their history stays readable.
@@ -109,7 +110,13 @@ function DirectChatConversation() {
       .filter((message) => (seen.has(message.id) ? false : (seen.add(message.id), true)));
   }, [thread.data]);
   const needsAgents = messages.some((message) => message.share?.items.some((item) => item.snapshot.authorAgentId));
-  const { data: agents } = useQuery({ ...companyAgentsQuery(companyId), enabled: enabled && needsAgents });
+  const agentsQuery = useQuery({ ...companyAgentsQuery(companyId), enabled: enabled && needsAgents });
+  const agents = agentsQuery.data;
+  // Names fall back to placeholders when a lookup fails; each failure is shown with a retry.
+  const nameLookupFailures = [
+    directoryQuery.error && !directory ? { key: "people", action: "load people's names", query: directoryQuery } : null,
+    needsAgents && agentsQuery.error && !agents ? { key: "agents", action: "load agent names", query: agentsQuery } : null,
+  ].filter((failure) => failure !== null);
   // One lookup for the thread; the composer re-renders the page on each key press.
   const agentById = useMemo(() => new Map((agents ?? []).map((agent) => [agent.id, agent])), [agents]);
 
@@ -236,6 +243,17 @@ function DirectChatConversation() {
       <header className="flex shrink-0 items-center gap-2 border-b border-border py-3">
         <Identity name={otherName} avatarUrl={other?.image} />
       </header>
+      {nameLookupFailures.map((failure) => (
+        <QueryErrorState
+          key={failure.key}
+          size="inline"
+          className="shrink-0 pt-2"
+          error={failure.query.error}
+          action={failure.action}
+          onRetry={() => void failure.query.refetch()}
+          retrying={failure.query.isFetching}
+        />
+      ))}
       {refreshError ? (
         <QueryErrorState
           size="inline"
