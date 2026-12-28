@@ -1886,4 +1886,129 @@ const support = await getEmbeddedPostgresTestSupport();
       );
     expect(linkedRows).toHaveLength(0);
   });
+
+  it("uses the partial activity_log idempotency index and avoids redundant hydration on project creation", async () => {
+    // Seed enough activity_log rows for this company so Postgres picks an index
+    // scan when a matching index exists instead of scanning the whole table.
+    await db.execute(sql`
+      insert into activity_log (company_id, actor_type, actor_id, action, entity_type, entity_id, details)
+      select
+        ${companyId}::uuid,
+        'user',
+        ${userId},
+        'issue.updated',
+        'issue',
+        gen_random_uuid()::text,
+        jsonb_build_object('noise', g)
+      from generate_series(1, 2500) as g
+    `);
+    await db.execute(sql`analyze activity_log`);
+
+    const meteredDb = createDb(temp.connectionString);
+    const meter = meterDatabaseStatements(meteredDb, temp.connectionString);
+    const meteredApp = express();
+    meteredApp.use(express.json());
+    meteredApp.use((req, _res, next) => {
+      req.actor = {
+        type: "board",
+        userId,
+        companyIds: [companyId, otherCompanyId],
+        source: "session",
+        isInstanceAdmin: false,
+      };
+      next();
+    });
+    meteredApp.use("/api", projectRoutes(meteredDb, storage));
+    meteredApp.use(errorHandler);
+
+    const idempotencyKey = `fast-create-${Date.now()}`;
+    const receiptKey = `project:${companyId}:${userId}:board:${idempotencyKey}`;
+
+    let statementsUsed = 0;
+    try {
+      const before = meter.read();
+      const createdRes = await request(meteredApp)
+        .post(`/api/companies/${companyId}/projects`)
+        .send({
+          idempotencyKey,
+          name: "Founders Fast",
+          status: "planned",
+          repositoryIds: [],
+        })
+        .expect(201);
+      const after = meter.read();
+      statementsUsed = after.statements - before.statements;
+
+      expect(createdRes.body).toMatchObject({
+        name: "Founders Fast",
+        urlKey: "founders-fast",
+        goalIds: [],
+        goals: [],
+        workspaces: [],
+        primaryWorkspace: null,
+        managedByPlugin: null,
+      });
+      expect(createdRes.body.workspaceProvider).toBeDefined();
+      expect(createdRes.body.codebase).toBeDefined();
+
+      // Replaying the exact same idempotency key returns 200 with the same project.
+      const replayRes = await request(meteredApp)
+        .post(`/api/companies/${companyId}/projects`)
+        .send({
+          idempotencyKey,
+          name: "Founders Fast",
+          status: "planned",
+          repositoryIds: [],
+        })
+        .expect(200);
+      expect(replayRes.body.id).toBe(createdRes.body.id);
+    } finally {
+      await meteredDb.$client.end({ timeout: 5 });
+    }
+
+    type ExplainNode = {
+      "Node Type": string;
+      "Relation Name"?: string;
+      "Index Name"?: string;
+      Plans?: ExplainNode[];
+    };
+    const collectNodes = (node: ExplainNode): ExplainNode[] => [
+      node,
+      ...(node.Plans ?? []).flatMap(collectNodes),
+    ];
+
+    const planNodes = await db.transaction(async (tx) => {
+      await tx.execute(sql`set local plan_cache_mode = force_generic_plan`);
+      const explained = await tx.execute(sql`
+        explain (analyze, buffers, format json)
+        select id, entity_id, details
+        from activity_log
+        where company_id = ${companyId}::uuid
+          and action = ${"project.created"}
+          and details->>'idempotencyKey' = ${receiptKey}
+        limit 1
+      `);
+      const rows = (Array.isArray(explained) ? explained : (explained as { rows?: unknown[] }).rows ?? []) as Array<{
+        "QUERY PLAN": Array<{ Plan: ExplainNode }>;
+      }>;
+      const root = rows[0]?.["QUERY PLAN"]?.[0]?.Plan;
+      if (!root) throw new Error("Missing EXPLAIN plan");
+      return collectNodes(root);
+    });
+
+    const seqScans = planNodes.filter(
+      (node) => node["Node Type"] === "Seq Scan" && node["Relation Name"] === "activity_log",
+    );
+    const idempotencyIndexScans = planNodes.filter(
+      (node) =>
+        (node["Node Type"] === "Index Scan" || node["Node Type"] === "Bitmap Index Scan") &&
+        node["Index Name"] === "activity_log_company_action_idempotency_key_idx",
+    );
+    expect(seqScans).toHaveLength(0);
+    expect(idempotencyIndexScans.length).toBeGreaterThan(0);
+
+    // Creating a project with repositoryIds: [] should not repeat hydration or
+    // re-query workspace providers multiple times.
+    expect(statementsUsed).toBeLessThanOrEqual(22);
+  });
 });

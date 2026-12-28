@@ -647,7 +647,7 @@ export function projectRoutes(db: Db, storage?: StorageService) {
         const [prior] = await tx.select().from(activityLog).where(and(
           eq(activityLog.companyId, companyId), eq(activityLog.action, "project.created"),
           sql`${activityLog.details}->>'idempotencyKey' = ${receiptKey}`,
-        ));
+        )).limit(1);
         if (prior) {
           if (prior.details?.fingerprint !== fingerprint) throw conflict("Project idempotency key was used with different inputs");
           const project = await projectService(tx as unknown as Db).getById(prior.entityId);
@@ -665,7 +665,7 @@ export function projectRoutes(db: Db, storage?: StorageService) {
         agentId: req.actor.type === "agent" ? req.actor.agentId : null,
         actor: req.actor,
       };
-      const project = repositories
+      const project = repositories && repositories.length > 0
         ? await service.createWithRepositories(companyId, projectData, repositories, environment, { defaultRepositoryId, repositoryRefs })
         : await service.create(companyId, projectData, environment);
       if (project.visibility === "private" && !project.ownerTeamId) await addActorAsPrivateProjectPrincipal(req, project, tx as unknown as Db);
@@ -697,7 +697,10 @@ export function projectRoutes(db: Db, storage?: StorageService) {
             context,
           })
         : null;
-      const hydrated = await service.getById(project.id);
+      const hydrated =
+        registeredUrls.length > 0 || createdWorkspace !== null
+          ? await service.getById(project.id)
+          : project;
       const activity = await persistActivity(tx as unknown as Db, {
         companyId, actorType: actor.actorType, actorId: actor.actorId, agentId: actor.agentId,
         runId: actor.runId, issueId: runContext?.issue.id,
