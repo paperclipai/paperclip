@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { Issue, RoutineDetail as RoutineDetailType, RoutineTrigger } from "@paperclipai/shared";
+import type { Agent, Issue, RoutineDetail as RoutineDetailType, RoutineTrigger } from "@paperclipai/shared";
 import { AlertCircle, Repeat } from "lucide-react";
 import { ApiError } from "@/api/client";
 import { documentAnnotationsApi } from "@/api/document-annotations";
@@ -15,11 +15,11 @@ import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/
 import { RoutineHistoryTab } from "@/components/RoutineHistoryTab";
 import { RoutineRunVariablesDialog, type RoutineRunDialogSubmitData } from "@/components/RoutineRunVariablesDialog";
 import { RoutineEditDialog, type RoutineFormDraft } from "@/components/routine-page/RoutineEditDialog";
+import type { RoutineAgentRunSettingsChange } from "@/components/routine-page/RoutineAgentRunSettingsPicker";
 import {
   RoutinePage,
   RoutinePageActions,
   RoutineSubpage,
-  type RoutinePageAgent,
   type RoutinePageProject,
 } from "@/components/routine-page/RoutinePage";
 import { RoutineWebhookDialog } from "@/components/routine-page/RoutineWebhookDialog";
@@ -234,6 +234,20 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
     onError: (error) => toastError("Couldn’t change the routine", error, "change the routine"),
   });
 
+  const setAgentSettings = useMutation({
+    mutationFn: (change: RoutineAgentRunSettingsChange) =>
+      routinesApi.update(routineId, {
+        assigneeAgentId: change.assigneeAgentId,
+        assigneeAdapterOverrides: change.assigneeAdapterOverrides,
+      }),
+    onSuccess: async (saved) => {
+      const warnings = configurationWarningMessages(saved);
+      if (warnings) pushToast({ title: "Default agent updated", body: warnings, tone: "warn" });
+      await refreshRoutine();
+    },
+    onError: (error) => toastError("Couldn’t update the default agent", error, "update the default agent"),
+  });
+
   const privacy = useRoutinePrivacyAccess({
     companyId,
     routineId,
@@ -254,6 +268,7 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
       routinesApi.run(routineId, {
         ...(data?.variables && Object.keys(data.variables).length > 0 ? { variables: data.variables } : {}),
         ...(data?.assigneeAgentId !== undefined ? { assigneeAgentId: data.assigneeAgentId } : {}),
+        ...(data?.assigneeAdapterOverrides !== undefined ? { assigneeAdapterOverrides: data.assigneeAdapterOverrides } : {}),
         ...(data?.projectId !== undefined ? { projectId: data.projectId } : {}),
         ...(data?.executionWorkspaceId !== undefined ? { executionWorkspaceId: data.executionWorkspaceId } : {}),
         ...(data?.executionWorkspacePreference !== undefined ? { executionWorkspacePreference: data.executionWorkspacePreference } : {}),
@@ -538,7 +553,7 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
   const routineAgentId = routine?.assigneeAgentId ?? null;
   // Stable between refreshes, so the form's pickers do not rebuild their indexes on every poll.
   const agents = useMemo(
-    () => withCurrent<RoutinePageAgent>(options.agents, options.allAgents, routineAgentId),
+    () => withCurrent<Agent>(options.agents, options.allAgents, routineAgentId),
     [options.agents, options.allAgents, routineAgentId],
   );
   const projects = useMemo(
@@ -610,6 +625,9 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
       <RoutinePage
         routine={routine}
         agent={agent}
+        agents={agents}
+        agentSettingsPending={setAgentSettings.isPending}
+        onChangeAgentSettings={(change) => setAgentSettings.mutate(change)}
         project={project}
         responsibleUser={responsibleUser}
         responsibilities={pageResponsibilities}
@@ -732,6 +750,7 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
             setRemovedWebhooks([]);
           }}
           initial={editInitial}
+          companyId={companyId}
           agents={agents}
           projects={projects}
           people={options.people}
@@ -767,6 +786,7 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
         projects={options.allProjects}
         defaultProjectId={routine.projectId}
         defaultAssigneeAgentId={routine.assigneeAgentId}
+        defaultAssigneeAdapterOverrides={routine.assigneeAdapterOverrides}
         variables={routine.variables ?? []}
         isPending={runRoutine.isPending}
         onSubmit={(data) => runRoutine.mutate(data)}

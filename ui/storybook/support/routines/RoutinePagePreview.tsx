@@ -1,6 +1,7 @@
 import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import type { RoutineTrigger } from "@paperclipai/shared";
+import type { IssueAssigneeAdapterOverrides, RoutineTrigger } from "@paperclipai/shared";
+import type { AdapterModel } from "@/api/agents";
 import { DesignPageShell } from "../DesignPageShell";
 import { DesignSidebar } from "@/components/DesignSidebar";
 import { FlyoutAppearanceProvider } from "@/components/ui/flyout-appearance";
@@ -57,10 +58,23 @@ function useWebhookTest(update: (id: string, change: Partial<RoutineTrigger>) =>
 
 const COMPANY_ID = "company-storybook";
 
+export const STORYBOOK_ROUTINE_MODELS: readonly (AdapterModel & { detail?: string })[] = [
+  { id: "gpt-5.4", label: "GPT-5.4", detail: "Recommended" },
+  { id: "gpt-5.4-mini", label: "GPT-5.4 Mini" },
+  { id: "gpt-5.3-codex", label: "GPT-5.3 Codex" },
+  { id: "claude-opus-4-6", label: "Claude Opus 4.6" },
+  { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" },
+];
+
 export type RoutinePagePreviewProps = {
   scenario?: RoutineScenarioKey;
   /** Open a dialog on load so its state can be reviewed in place. */
   initialDialog?: "edit" | "webhook" | "edit-webhook" | "run" | "share" | "make-public" | null;
+  /** Initial saved model / thinking effort overrides on the routine fixture. */
+  initialOverrides?: IssueAssigneeAdapterOverrides | null;
+  /** Open the inline default agent / model / effort picker on load for review. */
+  initialAgentPickerOpen?: boolean;
+  initialAgentPickerView?: "settings" | "agents" | "models";
   /** Where the "…" menu leads. */
   initialView?: "routine" | "versions" | "audit";
   menuOpen?: boolean;
@@ -103,6 +117,9 @@ export function RoutinePagePreview(props: RoutinePagePreviewProps) {
 function RoutinePageContent({
   scenario = "scheduled",
   initialDialog = null,
+  initialOverrides,
+  initialAgentPickerOpen = false,
+  initialAgentPickerView = "settings",
   initialView = "routine",
   menuOpen = false,
   responsibility = "off",
@@ -110,7 +127,11 @@ function RoutinePageContent({
 }: RoutinePagePreviewProps) {
   const source: RoutineScenario = routineScenarios[scenario];
   const paged = scenario === "longHistory";
-  const [routine, setRoutine] = useState(source.routine);
+  const [routine, setRoutine] = useState(() =>
+    initialOverrides !== undefined
+      ? { ...source.routine, assigneeAdapterOverrides: initialOverrides }
+      : source.routine,
+  );
   const [history, setHistory] = useState(source.history);
   const [pagesLoaded, setPagesLoaded] = useState(1);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -315,6 +336,18 @@ function RoutinePageContent({
     <RoutinePage
       routine={routine}
       agent={agent}
+      agents={storybookAgents}
+      onChangeAgentSettings={({ assigneeAgentId, assigneeAdapterOverrides }) =>
+        setRoutine((current) => ({
+          ...current,
+          assigneeAgentId,
+          assigneeAdapterOverrides,
+          status: !assigneeAgentId && current.status === "active" ? "draft" : current.status,
+        }))
+      }
+      modelOptionsOverride={STORYBOOK_ROUTINE_MODELS}
+      initialAgentPickerOpen={initialAgentPickerOpen}
+      initialAgentPickerView={initialAgentPickerView}
       project={project}
       responsibleUser={responsibleUser}
       responsibilities={pageResponsibilities}
@@ -400,7 +433,9 @@ function RoutinePageContent({
           if (!open) setRemovedWebhooks([]);
         }}
         initial={draft}
+        companyId={routine.companyId}
         agents={storybookAgents}
+        modelOptionsOverride={STORYBOOK_ROUTINE_MODELS}
         projects={storybookProjects}
         people={routinePeople}
         secrets={storybookSecrets}
@@ -443,6 +478,7 @@ function RoutinePageContent({
               description: next.description,
               projectId: next.projectId || null,
               assigneeAgentId: next.assigneeAgentId || null,
+              assigneeAdapterOverrides: next.assigneeAgentId ? next.assigneeAdapterOverrides : null,
               responsibleUserId: next.responsibleUserId || null,
               variables: next.variables,
               env: next.env,
@@ -466,6 +502,7 @@ function RoutinePageContent({
         projects={storybookProjects}
         defaultProjectId={routine.projectId}
         defaultAssigneeAgentId={routine.assigneeAgentId}
+        defaultAssigneeAdapterOverrides={routine.assigneeAdapterOverrides}
         variables={routine.variables}
         isPending={false}
         onSubmit={() => {
