@@ -695,4 +695,51 @@ describe("useLiveRunTranscripts abort lifecycle", () => {
     container.remove();
     queryClient.clear();
   });
+
+  it("skips persisted /log fetches for terminal runs with logRef: null and no stored output", async () => {
+    const logSpy = vi.spyOn(heartbeatsApi, "log").mockResolvedValue({
+      runId: "run-failed-prestart",
+      store: "local_file",
+      logRef: "unexpected",
+      content: "",
+      nextOffset: 0,
+    });
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const container = document.body.appendChild(document.createElement("div"));
+    const root = createRoot(container);
+    const runs: RunTranscriptSource[] = [
+      {
+        id: "run-failed-prestart",
+        status: "failed",
+        adapterType: "paperclip_runner",
+        logRef: null,
+        hasStoredOutput: false,
+      },
+    ];
+
+    function Probe({ probeRuns }: { probeRuns: RunTranscriptSource[] }) {
+      useLiveRunTranscripts({ runs: probeRuns, companyId: "company-1" });
+      return null;
+    }
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <Probe probeRuns={runs} />
+        </QueryClientProvider>,
+      );
+    });
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(logSpy).not.toHaveBeenCalled();
+
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+    queryClient.clear();
+  });
 });
