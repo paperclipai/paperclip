@@ -270,6 +270,7 @@ export async function getResponsibilityCoordinationOverview(
         ? responsibility.metricUpdatedAt.toISOString()
         : null,
       metricSummary,
+      source: "bar",
     };
   } else if (primaryMetricRow) {
     const hasLatestReading =
@@ -309,6 +310,7 @@ export async function getResponsibilityCoordinationOverview(
       health,
       updatedAt: latestRecordedAt ? latestRecordedAt.toISOString() : null,
       metricSummary,
+      source: "metric",
     };
   }
 
@@ -784,20 +786,16 @@ export async function getResponsibilityCoordinationOverview(
     actor,
   );
 
-  // Personal company_open responsibilities enforce owner-only mutations on
-  // /api/responsibilities/:id, so keep advertised edit/manage permissions aligned.
+  // Personal company_open responsibilities keep coordination permissions (standards
+  // editing and sharing controls) separate from owner-only detail mutations on
+  // /api/responsibilities/:id (title, status, bar, readings, delete).
   const isPersonalCompanyOpen =
     !responsibility.ownerTeamId && (responsibility.accessMode ?? "company_open") !== "restricted";
   const isPersonalOwner =
     !actor || (actor.actorType === "user" && Boolean(actor.userId && actor.userId === responsibility.ownerUserId));
-  const effectivePermissions =
-    isPersonalCompanyOpen && !isPersonalOwner
-      ? {
-          read: effective.read,
-          edit: false,
-          manage: false,
-        }
-      : effective;
+  const detailPermissions = isPersonalCompanyOpen
+    ? { edit: isPersonalOwner, delete: isPersonalOwner }
+    : { edit: effective.edit, delete: effective.manage };
 
   return {
     responsibility: {
@@ -815,7 +813,7 @@ export async function getResponsibilityCoordinationOverview(
       standardsDocumentId: responsibility.standardsDocumentId ?? null,
       standardsRevisionNumber,
       evaluation,
-      ...(effectivePermissions.manage
+      ...(effective.manage
         ? {
             permissions: permRows.map((r) => ({
               id: r.id,
@@ -831,7 +829,8 @@ export async function getResponsibilityCoordinationOverview(
             })),
           }
         : {}),
-      effectivePermissions,
+      effectivePermissions: effective,
+      detailPermissions,
     },
     routines: routineSummaries,
     databases: databaseSummaries,

@@ -655,4 +655,58 @@ describe("ResponsibilityDetail experimental enableRecords gate & Workflow Coordi
     );
     expect(standardField).toBeDefined();
   });
+
+  it("hides RecordReading when evaluation comes from a legacy metric row and separates standards from owner-only detail controls", async () => {
+    mockInstanceSettingsApi.getExperimental.mockResolvedValue({
+      enableRecords: true,
+      enableResponsibilities: true,
+    });
+    mockCoordinationApi.getResponsibilityOverview.mockResolvedValue(
+      buildOverviewFixture({
+        effectivePermissions: { read: true, edit: true, manage: false },
+        detailPermissions: { edit: false, delete: false },
+        evaluation: {
+          name: "Legacy metric",
+          valueLabel: "10",
+          targetLabel: "≥ 20",
+          health: "at_risk",
+          updatedAt: "2026-12-28T00:00:00Z",
+          source: "metric",
+          metricSummary: {
+            kind: "volume",
+            name: "Legacy metric",
+            unit: "items",
+            target: 20,
+            low: null,
+            high: null,
+            direction: "at_least",
+            current: 10,
+            attainment: 0.5,
+            statusRule: "At least 20 items",
+            updatedAt: new Date("2026-12-28T00:00:00Z"),
+            stale: false,
+          },
+        },
+      }),
+    );
+
+    await renderResponsibilityPage();
+
+    // Non-owner with coordination edit can still edit Standards.
+    const editStandardsBtn = Array.from(container.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "Edit",
+    );
+    expect(editStandardsBtn).toBeDefined();
+
+    // Owner-only detail controls (Edit bar, Record reading, status toggle) are hidden/disabled.
+    const editBarBtn = Array.from(container.querySelectorAll("button")).find((btn) =>
+      btn.textContent?.includes("Edit bar"),
+    );
+    expect(editBarBtn).toBeUndefined();
+    expect(container.querySelector('input[aria-label="New reading (items)"]')).toBeNull();
+    const statusSwitch = container.querySelector(
+      'button[aria-label="Toggle responsibility active state"]',
+    ) as HTMLButtonElement | null;
+    expect(statusSwitch?.disabled).toBe(true);
+  });
 });

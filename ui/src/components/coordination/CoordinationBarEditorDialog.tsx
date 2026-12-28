@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { describeError } from "@/api/errors";
 import { responsibilitiesApi } from "@/api/responsibilities";
+import { useQueryView } from "@/components/QueryView";
 import { EditBarDialog } from "@/components/responsibilities/ResponsibilityBarCard";
 import { Button } from "@/components/ui/button";
 import {
@@ -36,6 +37,7 @@ export function CoordinationBarEditorDialog({
     queryFn: () => responsibilitiesApi.get(responsibilityId),
     enabled: Boolean(open && responsibilityId && companyId),
   });
+  const detailView = useQueryView(detailQuery);
 
   if (!open) return null;
 
@@ -49,6 +51,8 @@ export function CoordinationBarEditorDialog({
     );
   }
 
+  const loadError = detailView.kind === "error" ? detailView.error : null;
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-lg">
@@ -58,13 +62,13 @@ export function CoordinationBarEditorDialog({
             Change what {title} is held to. Updating the target or direction re-evaluates the current number.
           </DialogDescription>
         </DialogHeader>
-        {detailQuery.isError ? (
+        {loadError ? (
           <div className="space-y-3 py-2">
             <p
               role="alert"
               className="rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
             >
-              {describeError(detailQuery.error).body}
+              {describeError(loadError).body}
             </p>
           </div>
         ) : (
@@ -76,7 +80,7 @@ export function CoordinationBarEditorDialog({
           <Button type="button" variant="outline" size="sm" onClick={() => onOpenChange(false)}>
             Close
           </Button>
-          {detailQuery.isError ? (
+          {loadError ? (
             <Button
               type="button"
               size="sm"

@@ -226,6 +226,8 @@ export function ResponsibilityCoordinationView({
           data;
         const canEdit = responsibility.effectivePermissions.edit;
         const canManage = responsibility.effectivePermissions.manage;
+        const canEditDetails = responsibility.detailPermissions?.edit ?? canEdit;
+        const canDelete = responsibility.detailPermissions?.delete ?? canManage;
 
         const selectedRoutine =
           drawerTarget?.kind === "routine"
@@ -254,7 +256,7 @@ export function ResponsibilityCoordinationView({
                     ) : null}
 
                     <div className="-mx-1.5">
-                      {editingTitle && canEdit ? (
+                      {editingTitle && canEditDetails ? (
                         <Input
                           value={titleDraft}
                           autoFocus
@@ -275,9 +277,12 @@ export function ResponsibilityCoordinationView({
                         />
                       ) : (
                         <h1
-                          className="flex min-h-10 cursor-text items-center rounded-md border border-transparent px-1.5 py-0.5 text-2xl font-semibold tracking-tight text-foreground pointer-coarse:min-h-11"
+                          className={cn(
+                            "flex min-h-10 items-center rounded-md border border-transparent px-1.5 py-0.5 text-2xl font-semibold tracking-tight text-foreground pointer-coarse:min-h-11",
+                            canEditDetails && "cursor-text",
+                          )}
                           onClick={() => {
-                            if (!canEdit) return;
+                            if (!canEditDetails) return;
                             setTitleDraft(responsibility.title);
                             setEditingTitle(true);
                           }}
@@ -300,7 +305,7 @@ export function ResponsibilityCoordinationView({
                       </Button>
                     </DropdownMenuTrigger>
                     <DropdownMenuContent align="end">
-                      {canEdit ? (
+                      {canEditDetails ? (
                         <DropdownMenuItem onClick={() => setEditBarOpen(true)}>
                           <Gauge className="h-3.5 w-3.5" />
                           <span>{responsibility.evaluation ? "Edit the bar…" : "Set the bar…"}</span>
@@ -314,7 +319,7 @@ export function ResponsibilityCoordinationView({
                         )}
                         <span>Access &amp; permissions…</span>
                       </DropdownMenuItem>
-                      {canManage ? (
+                      {canDelete ? (
                         <>
                           <DropdownMenuSeparator />
                           <DropdownMenuItem
@@ -336,7 +341,7 @@ export function ResponsibilityCoordinationView({
                     <ToggleSwitch
                       aria-label="Toggle responsibility active state"
                       checked={responsibility.active}
-                      disabled={!canEdit || updateResponsibilityMutation.isPending}
+                      disabled={!canEditDetails || updateResponsibilityMutation.isPending}
                       onCheckedChange={(checked: boolean) =>
                         updateResponsibilityMutation.mutate({
                           status: checked ? "active" : "let_go",
@@ -666,7 +671,7 @@ export function ResponsibilityCoordinationView({
                       <h2 className="text-sm font-semibold text-foreground">Evaluation</h2>
                     </div>
                     <div className="flex items-center gap-2">
-                      {canEdit ? (
+                      {canEditDetails ? (
                         <Button
                           type="button"
                           variant="ghost"
@@ -702,7 +707,9 @@ export function ResponsibilityCoordinationView({
                       </div>
                     </div>
                   )}
-                  {canEdit && responsibility.evaluation.metricSummary ? (
+                  {canEditDetails &&
+                  responsibility.evaluation.metricSummary &&
+                  responsibility.evaluation.source !== "metric" ? (
                     <div className="border-t border-border/60 pt-2.5">
                       <RecordReading
                         responsibility={{
@@ -924,7 +931,7 @@ export function ResponsibilityCoordinationView({
             </Dialog>
 
             {/* Edit bar dialog */}
-            {canEdit ? (
+            {canEditDetails ? (
               <CoordinationBarEditorDialog
                 responsibilityId={responsibility.id}
                 companyId={companyId}

@@ -2988,12 +2988,16 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
     expect(
       memberOverview.body.requirements.find((r: { id: string }) => r.id === secretReqId),
     ).toBeUndefined();
-    // Personal company_open responsibilities enforce owner-only edits on /api/responsibilities/:id,
-    // so non-owners receive read-only effectivePermissions in the coordination overview.
+    // Personal company_open responsibilities keep coordination permissions (standards/sharing)
+    // separate from owner-only detail mutations on /api/responsibilities/:id.
     expect(memberOverview.body.responsibility.effectivePermissions).toEqual({
       read: true,
-      edit: false,
+      edit: true,
       manage: false,
+    });
+    expect(memberOverview.body.responsibility.detailPermissions).toEqual({
+      edit: false,
+      delete: false,
     });
     expect(memberOverview.body.responsibility.permissions).toBeUndefined();
 
