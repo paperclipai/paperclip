@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { and, asc, eq, gt, inArray, ne, sql } from "drizzle-orm";
 import { executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, workspaceOperations, type Db } from "@paperclipai/db";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
+import { COMPACT_SEED_DIRECTORY, isCompactSeedKey } from "./git-workspace-paths.js";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { assertCurrentWorkspaceSourceHeld, managedProjectSourceIdentity, withWorkspaceSourceLocks } from "./workspace-source-lock.js";
 import { readWorkspaceGitSourceRoots } from "./workspace-git-source-roots.js";
@@ -76,7 +77,7 @@ export async function requiresOnlineOrdinarySource(workspace: Workspace): Promis
       parts[0] === "projects" && parts.length === 4 && /^[a-f0-9-]{36}$/.test(parts[2])
       || parts[2] === workspace.sourceIssueId && (parts[0] === "isolated-workspaces" && parts.length === 3
         || parts[0] === "isolated-workspace-attempts" && parts.length === 4));
-    if (!managed) continue;
+    if (!managed && parts[0] !== COMPACT_SEED_DIRECTORY) continue;
     const entry = await fs.lstat(root).catch((error: NodeJS.ErrnoException) => {
       if (error.code === "ENOENT") return null; throw error;
     });
@@ -119,7 +120,8 @@ export async function explainOnlineOrdinarySource(db: ReadDb, workspace: Workspa
   const isolated = workspace.sourceIssueId && ["isolated_workspace", "shared_workspace"].includes(workspace.mode)
     && parts[1] === workspace.companyId && parts[2] === workspace.sourceIssueId
     && (parts[0] === "isolated-workspaces" && parts.length === 3
-      || parts[0] === "isolated-workspace-attempts" && parts.length === 4 && /^[a-zA-Z0-9_-]+$/.test(parts[3]));
+      || parts[0] === "isolated-workspace-attempts" && parts.length === 4 && /^[a-zA-Z0-9_-]+$/.test(parts[3])
+      || parts[0] === COMPACT_SEED_DIRECTORY && parts.length === 5 && isCompactSeedKey(parts[3]!) && parts[4] === "workspace");
   const projectId = await managedProjectSourceIdentity(workspace.companyId, root);
   if (root !== workspace.cwd || !(isolated || projectId && path.dirname(root) === path.join(
     instance, "projects", workspace.companyId, projectId))) return unproven("ordinary_root_unmanaged");

@@ -9,6 +9,7 @@ import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import { isTaskOwnedLocalWorkspace, readableOwnGitRoot, recoveryGenerationSettled, sourceNeedsWorkspaceRepair,
   workspaceHasOtherWriter } from "./fresh-workspace-continuation.js";
 import { materializeIsolatedTaskDirectory } from "./isolated-task-directory.js";
+import { workspaceGitOptions } from "./git-workspace-paths.js";
 import { workspaceGitOperationScheduler } from "./workspace-git-operation-scheduler.js";
 
 const execFile = promisify(execFileCallback);
@@ -91,7 +92,7 @@ export async function materializeFreshWorkspaceSeed(input: {
   beforeCopy?(sourceCwd: string, targetCwd: string): Promise<void>;
 }) {
   const root = await materializeIsolatedTaskDirectory({
-    companyId: input.companyId, issueId: input.issueId, attemptId: input.runId,
+    companyId: input.companyId, issueId: input.issueId, attemptId: input.runId, repositorySeed: true,
   });
   const destination = path.join(root, "workspace");
   const receiptPath = path.join(root, "seed.json");
@@ -109,10 +110,10 @@ export async function materializeFreshWorkspaceSeed(input: {
       throw new Error("Fresh workspace seed receipt changed");
     return destination;
   }
-  const staging = await mkdtemp(path.join(root, ".seed-"));
+  const staging = await mkdtemp(path.join(root, process.platform === "win32" ? ".s" : ".seed-"));
   try {
     await input.beforeCopy?.(input.sourceCwd, destination);
-    const probe = await execFile("git", ["-C", input.sourceCwd, "rev-parse", "--git-dir"],
+    const probe = await execFile("git", [...workspaceGitOptions(), "-C", input.sourceCwd, "rev-parse", "--git-dir"],
       { ...gitOptions, env: { ...process.env, LC_ALL: "C" } })
       .then(() => true, (error: { code?: number; stderr?: string }) => {
         if (error.code === 128 && error.stderr?.startsWith("fatal: not a git repository")) return false;
@@ -123,15 +124,15 @@ export async function materializeFreshWorkspaceSeed(input: {
     let commit: string | null = null;
     if (probe) {
       const ref = input.baseRef || "HEAD";
-      const resolved = await execFile("git", ["-C", input.sourceCwd, "rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`], gitOptions);
+      const resolved = await execFile("git", [...workspaceGitOptions(), "-C", input.sourceCwd, "rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`], gitOptions);
       commit = resolved.stdout.trim();
       if (!/^[a-f0-9]{40,64}$/.test(commit)) throw new Error("Invalid fresh workspace seed commit");
-      await execFile("git", ["clone", "--no-local", "--no-checkout", "--", input.sourceCwd, staging], gitOptions);
-      await execFile("git", ["-C", staging, "-c", "core.hooksPath=/dev/null", "fetch", "--no-tags", "origin", commit], gitOptions);
-      await execFile("git", ["-C", staging, "-c", "core.hooksPath=/dev/null", "checkout", "--detach", commit], gitOptions);
+      await execFile("git", [...workspaceGitOptions(), "clone", "--no-local", "--no-checkout", "--", input.sourceCwd, staging], gitOptions);
+      await execFile("git", [...workspaceGitOptions(), "-C", staging, "-c", "core.hooksPath=/dev/null", "fetch", "--no-tags", "origin", commit], gitOptions);
+      await execFile("git", [...workspaceGitOptions(), "-C", staging, "-c", "core.hooksPath=/dev/null", "checkout", "--detach", commit], gitOptions);
       // The old local directory is not a publication target for this attempt.
-      await execFile("git", ["-C", staging, "remote", "remove", "origin"], gitOptions);
-      if (input.repoUrl) await execFile("git", ["-C", staging, "remote", "add", "origin", input.repoUrl], gitOptions);
+      await execFile("git", [...workspaceGitOptions(), "-C", staging, "remote", "remove", "origin"], gitOptions);
+      if (input.repoUrl) await execFile("git", [...workspaceGitOptions(), "-C", staging, "remote", "add", "origin", input.repoUrl], gitOptions);
     }
     await writeFile(receiptPath, JSON.stringify({
       schema: "paperclip.fresh-workspace-seed.v1", companyId: input.companyId,

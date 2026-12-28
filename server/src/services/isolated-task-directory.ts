@@ -3,6 +3,7 @@ import path from "node:path";
 import type { ExecutionWorkspace } from "@paperclipai/shared";
 import { parseObject } from "../adapters/utils.js";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
+import { COMPACT_SEED_DIRECTORY, compactSeedAttempt } from "./git-workspace-paths.js";
 
 export function hasExplicitWorkspaceStrategy(workspaceStrategies: unknown[]): boolean {
   return workspaceStrategies.some((value) => Object.keys(parseObject(value)).length > 0);
@@ -41,6 +42,7 @@ export async function materializeIsolatedTaskDirectory(input: {
   companyId: string;
   issueId: string;
   attemptId?: string;
+  repositorySeed?: boolean;
   /** Validate retained files in place; never recreate a missing directory. */
   reuseCwd?: string;
 }): Promise<string> {
@@ -53,6 +55,13 @@ export async function materializeIsolatedTaskDirectory(input: {
   if (!input.reuseCwd) await mkdir(root, { recursive: true });
   let cwd = await realpath(root);
   let namespace = input.attemptId ? "isolated-workspace-attempts" : "isolated-workspaces";
+  if (input.repositorySeed && input.attemptId && !input.reuseCwd) {
+    const key = await compactSeedAttempt(cwd, input.companyId, input.issueId, input.attemptId);
+    if (key) {
+      namespace = COMPACT_SEED_DIRECTORY;
+      identities[2] = key;
+    }
+  }
   if (input.reuseCwd) {
     const segments = path.relative(cwd, input.reuseCwd).split(path.sep);
     if (input.attemptId || path.resolve(input.reuseCwd) !== input.reuseCwd ||

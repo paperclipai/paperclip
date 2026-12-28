@@ -3,6 +3,7 @@ import path from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { chatConversations, issues, executionWorkspaces, projectWorkspaces, type Db } from "@paperclipai/db";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
+import { COMPACT_SEED_DIRECTORY, compactSeedAttempt, compactSeedKey, isCompactSeedKey } from "../git-workspace-paths.js";
 
 export type NativeChatWorkspaceScope = {
   companyId: string;
@@ -81,6 +82,9 @@ export async function findNativeChatWorkspaceScope(
   );
   const projectId = issue.boundWorkspaceId ? issue.boundProjectId : issue.selection?.selection.kind === "task_directory"
     ? null : issue.configuredProjectId ?? (issue.hasConfiguredDefault ? issue.projectId : null);
+  const compact = input.freshAttemptId && projectId
+    ? await compactSeedAttempt(instanceRoot, segment(input.companyId), segment(issue.id), segment(input.freshAttemptId))
+    : null;
   return {
     companyId: input.companyId,
     agentId: input.agentId,
@@ -91,8 +95,8 @@ export async function findNativeChatWorkspaceScope(
     // This must be a sibling of agent homes, not a child readable by an old
     // provider thread whose immutable permission root is the entire agent home.
     taskRoot: input.freshAttemptId
-      ? path.join(instanceRoot, "isolated-workspace-attempts", segment(input.companyId), segment(issue.id),
-        segment(input.freshAttemptId), ...(projectId ? ["workspace"] : []))
+      ? path.join(instanceRoot, compact ? COMPACT_SEED_DIRECTORY : "isolated-workspace-attempts",
+        segment(input.companyId), segment(issue.id), compact ?? segment(input.freshAttemptId), ...(projectId ? ["workspace"] : []))
       : issue.boundSourceIssueId === issue.id && issue.boundCwd
       ? issue.boundCwd : input.admittedCwd ?? path.join(instanceRoot, "isolated-workspaces", segment(input.companyId), segment(issue.id)),
   };
@@ -112,14 +116,20 @@ export type NativeChatProjectWorkspace = {
 function isNativeChatTaskRoot(scope: NativeChatWorkspaceScope): boolean {
   const relative = path.relative(scope.instanceRoot, scope.taskRoot);
   const allowedTask = path.join("isolated-workspaces", segment(scope.companyId), segment(scope.issueId));
-  const legacyParts = relative.split(path.sep);
   const attempt = relative.split(path.sep);
+  if (attempt[0] === COMPACT_SEED_DIRECTORY) {
+    return Boolean(scope.projectId) && attempt.length === 5 && attempt[4] === "workspace" &&
+      attempt[1] === scope.companyId && attempt[2] === scope.issueId &&
+      isCompactSeedKey(attempt[3]!) &&
+      (!scope.freshAttemptId || compactSeedKey(scope.freshAttemptId) === attempt[3]) &&
+      path.join(scope.instanceRoot, relative) === scope.taskRoot;
+  }
   const isolatedAttempt = (attempt.length === 4 || (attempt.length === 5 && attempt[4] === "workspace")) &&
     attempt[0] === "isolated-workspace-attempts" && attempt[1] === scope.companyId &&
     attempt[2] === scope.issueId && /^[0-9a-f-]{36}$/i.test(attempt[3]!);
   return relative === allowedTask || isolatedAttempt || (
-    legacyParts.length === 4 && legacyParts[0] === "chat-workspaces" &&
-    legacyParts[1] === scope.companyId && /^[a-zA-Z0-9_-]+$/.test(legacyParts[2]!) && legacyParts[3] === scope.issueId
+    attempt.length === 4 && attempt[0] === "chat-workspaces" &&
+    attempt[1] === scope.companyId && /^[a-zA-Z0-9_-]+$/.test(attempt[2]!) && attempt[3] === scope.issueId
   );
 }
 
