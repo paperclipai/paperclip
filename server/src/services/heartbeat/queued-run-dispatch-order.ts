@@ -14,6 +14,7 @@ export const PERSON_WAKE_REASONS: ReadonlySet<string> = new Set([
 
 export const BACKGROUND_AUTOMATION_WAKE_REASONS: ReadonlySet<string> = new Set([
   "issue_monitor_due",
+  "issue_timer_due",
   "heartbeat_timer",
   "routine_triggered",
   "routine_scheduled",

@@ -42,7 +42,8 @@ import { taskInterruptionPresentation, taskInterruptionPresentations, taskRetryR
 import { readTaskClaudeCodeRetryBlock } from "../services/claude-code-version-failure.js";
 import { parseObject } from "../adapters/utils.js";
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
-import { ISSUE_SUMMARIES_MAX_IDS, extractIssueReferenceMatches, issueChatBootstrapQuerySchema, issueSummariesQuerySchema, type IssueCommentMetadata, type IssueSummary } from "@paperclipai/shared";
+import { ISSUE_SUMMARIES_MAX_IDS, createIssueTimerSchema, extractIssueReferenceMatches, issueChatBootstrapQuerySchema, issueSummariesQuerySchema, updateIssueTimerSchema, type IssueCommentMetadata, type IssueSummary } from "@paperclipai/shared";
+import { issueTimerService } from "../services/issue-timers.js";
 import {
   createChatBootstrapConcurrencyLimiter,
   readIssueChatBootstrapItems,
@@ -4294,6 +4295,7 @@ export function issueRoutes(
   const externalObjectsSvc = externalObjectService(db, {
     pluginWorkerManager: opts.pluginWorkerManager,
   });
+  const issueTimersSvc = issueTimerService(db);
   const queuedCommentQueue = createQueuedCommentQueue(db, {
     syncCommentReferences: (commentId, tx) => issueReferencesSvc.syncComment(commentId, tx),
     deleteCommentReferenceSource: (commentId, tx) => issueReferencesSvc.deleteCommentSource(commentId, tx),
@@ -11447,6 +11449,124 @@ export function issueRoutes(
       channelPath,
       createdFrom,
     });
+  });
+
+  async function assertIssueTimerAccess(
+    req: Request,
+    res: Response,
+    issue: NonNullable<Awaited<ReturnType<typeof getIssueReadAccessContext>>>,
+    mode: "read" | "write",
+  ): Promise<boolean> {
+    if (!(await assertIssueReadAllowed(req, res, issue))) return false;
+    if (issue.conversationAgentId) {
+      if (req.actor.type === "board") {
+        if (!req.actor.userId || req.actor.userId !== issue.conversationUserId) {
+          throw forbidden("Only the conversation owner can access or manage timers in this chat");
+        }
+      } else if (
+        req.actor.type === "agent" &&
+        req.actor.agentId !== issue.conversationAgentId &&
+        req.actor.agentId !== issue.assigneeAgentId
+      ) {
+        throw forbidden("Only the conversation agent can access or manage timers in this chat");
+      }
+    }
+    if (mode === "write") {
+      if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return false;
+      const decision = await decideIssueAccess(req, issue, "issue:mutate");
+      if (!decision.allowed) {
+        throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+      }
+    }
+    return true;
+  }
+
+  router.get("/issues/:id/timers", async (req, res) => {
+    const issue = await getAccessibleResource(req, res, getIssueReadAccessContext(req, req.params.id as string), "Issue not found");
+    if (!issue || !(await assertIssueTimerAccess(req, res, issue, "read"))) return;
+    const includeCompleted = req.query.includeCompleted !== "false";
+    res.json(await issueTimersSvc.listForIssue(issue.companyId, issue.id, { includeCompleted }));
+  });
+
+  router.post(
+    "/issues/:id/timers",
+    validate(createIssueTimerSchema),
+    async (req, res) => {
+      const issue = await getAccessibleResource(req, res, getIssueReadAccessContext(req, req.params.id as string), "Issue not found");
+      if (!issue || !(await assertIssueTimerAccess(req, res, issue, "write"))) return;
+      const actor = getActorInfo(req);
+      const result = await issueTimersSvc.schedule(issue.companyId, issue.id, req.body, {
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        agentId: actor.agentId,
+        userId: actor.actorType === "user" ? actor.actorId : null,
+        runId: actor.runId,
+      });
+      res.status(result.replayed ? 200 : 201).json(result.timer);
+    },
+  );
+
+  router.patch(
+    "/issues/:id/timers/:timerId",
+    validate(updateIssueTimerSchema),
+    async (req, res) => {
+      const issue = await getAccessibleResource(req, res, getIssueReadAccessContext(req, req.params.id as string), "Issue not found");
+      if (!issue || !(await assertIssueTimerAccess(req, res, issue, "write"))) return;
+      const actor = getActorInfo(req);
+      const updated = await issueTimersSvc.reschedule(
+        issue.companyId,
+        issue.id,
+        req.params.timerId as string,
+        req.body,
+        {
+          actorType: actor.actorType,
+          actorId: actor.actorId,
+          agentId: actor.agentId,
+          userId: actor.actorType === "user" ? actor.actorId : null,
+          runId: actor.runId,
+        },
+      );
+      res.json(updated);
+    },
+  );
+
+  router.post("/issues/:id/timers/:timerId/cancel", async (req, res) => {
+    const issue = await getAccessibleResource(req, res, getIssueReadAccessContext(req, req.params.id as string), "Issue not found");
+    if (!issue || !(await assertIssueTimerAccess(req, res, issue, "write"))) return;
+    const actor = getActorInfo(req);
+    const result = await issueTimersSvc.cancel(
+      issue.companyId,
+      issue.id,
+      req.params.timerId as string,
+      {
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        agentId: actor.agentId,
+        userId: actor.actorType === "user" ? actor.actorId : null,
+        runId: actor.runId,
+      },
+    );
+    res.json(result.timer);
+  });
+
+  router.post("/issues/:id/timers/:timerId/run-now", async (req, res) => {
+    const issue = await getAccessibleResource(req, res, getIssueReadAccessContext(req, req.params.id as string), "Issue not found");
+    if (!issue || !(await assertIssueTimerAccess(req, res, issue, "write"))) return;
+    const actor = getActorInfo(req);
+    const triggered = await issueTimersSvc.triggerNow(
+      issue.companyId,
+      issue.id,
+      req.params.timerId as string,
+      {
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        agentId: actor.agentId,
+        userId: actor.actorType === "user" ? actor.actorId : null,
+        runId: actor.runId,
+      },
+      (agentId, wakeupOpts) => heartbeat.wakeup(agentId, wakeupOpts),
+    );
+    res.json(triggered);
   });
 
   router.get("/issues/:id/watchdog", async (req, res) => {
