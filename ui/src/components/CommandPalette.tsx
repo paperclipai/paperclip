@@ -4,7 +4,7 @@ import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { useResponsibilitiesEnabled } from "@/hooks/useResponsibilitiesEnabled";
 import { useTeamsEnabled } from "@/hooks/useTeamsEnabled";
 import { INSTANCE_SETTINGS_PATH_PREFIX } from "@/lib/instance-settings";
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, type MouseEvent } from "react";
 import { Link, useLocation, useNavigate } from "@/lib/router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCompany } from "../context/CompanyContext";
@@ -71,7 +71,7 @@ import {
   Wallet,
   type LucideIcon,
 } from "lucide-react";
-import { agentUrl, cn, projectUrl } from "../lib/utils";
+import { agentChatUrl, cn, projectUrl } from "../lib/utils";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import {
   SEARCH_OPERATOR_QUICK_FILTERS,
@@ -94,6 +94,8 @@ function isOnIssueDetail(pathname: string): boolean {
   return ISSUE_DETAIL_PATH_RE.test(pathname);
 }
 
+/** Max promoted agent matches kept when typing in the palette. */
+const MAX_MATCHED_AGENTS = 8;
 /** Max promoted project matches kept when typing in the palette. */
 const MAX_MATCHED_PROJECTS = 5;
 /** Task cap when projects are also promoted, so Tasks can't crowd them out. */
@@ -111,6 +113,29 @@ function isSubsequence(needle: string, haystack: string): boolean {
     if (haystack[j] === needle[i]) i += 1;
   }
   return i === needle.length;
+}
+
+/**
+ * Score an agent against a lowercased query. Higher is a better match;
+ * `null` means no match. Prefers name/urlKey hits (exact > prefix > substring)
+ * over title/role hits, with fuzzy subsequence as a last resort.
+ */
+function scoreAgentMatch(
+  name: string,
+  urlKey: string,
+  title: string,
+  role: string,
+  q: string,
+): number | null {
+  if (name === q || (urlKey.length > 0 && urlKey === q)) return 1000;
+  if (name.startsWith(q)) return Math.max(700, 900 - name.length);
+  if (urlKey.length > 0 && urlKey.startsWith(q)) return Math.max(680, 880 - urlKey.length);
+  const nameIdx = name.indexOf(q);
+  if (nameIdx >= 0) return 680 - nameIdx;
+  if (title.length > 0 && title.includes(q)) return 400;
+  if (role.length > 0 && role.includes(q)) return 350;
+  if (isSubsequence(q, name)) return 200;
+  return null;
 }
 
 /**
@@ -290,6 +315,19 @@ export function CommandPalette({
     navigate(path);
   }
 
+  function handleLinkClick(event: MouseEvent<HTMLAnchorElement>) {
+    event.stopPropagation();
+    if (
+      event.button === 0 &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.shiftKey &&
+      !event.altKey
+    ) {
+      setOpen(false);
+    }
+  }
+
   function goFullSearch() {
     go(buildFullSearchPath(searchQuery, parserContext));
   }
@@ -303,6 +341,33 @@ export function CommandPalette({
     () => (quickSearchQuery.length > 0 ? (debouncedQuickSearchQuery === quickSearchQuery ? searchedIssues : []) : issues),
     [issues, searchedIssues, quickSearchQuery, debouncedQuickSearchQuery],
   );
+
+  const activeAgents = useMemo(
+    () => agents.filter((agent) => agent.status !== "terminated"),
+    [agents],
+  );
+
+  // Client-side typeahead ranking over all active agents so typing an agent's
+  // name (even beyond the first 10) promotes them and jumps straight to chat.
+  const matchedAgents = useMemo(() => {
+    if (quickSearchQuery.length === 0) return [];
+    const q = quickSearchQuery.toLowerCase();
+    return activeAgents
+      .map((agent) => ({
+        agent,
+        score: scoreAgentMatch(
+          agent.name.toLowerCase(),
+          (agent.urlKey ?? "").toLowerCase(),
+          (agent.title ?? "").toLowerCase(),
+          (agent.role ?? "").toLowerCase(),
+          q,
+        ),
+      }))
+      .filter((entry): entry is { agent: (typeof activeAgents)[number]; score: number } => entry.score !== null)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, MAX_MATCHED_AGENTS)
+      .map((entry) => entry.agent);
+  }, [activeAgents, quickSearchQuery]);
 
   // Client-side typeahead ranking over the already-loaded projects. cmdk ranks
   // items by their `value` (which defaults to the rendered name) and would bury
@@ -425,8 +490,40 @@ export function CommandPalette({
   }, [hiddenSettings, hiddenSettingsLoaded, teamsEnabled]);
 
   const showSearchAll = searchQuery.length > 0;
+  const showPromotedAgents = showSearchAll && matchedAgents.length > 0;
   const showPromotedProjects = showSearchAll && matchedProjects.length > 0;
-  const taskLimit = showPromotedProjects ? TASK_LIMIT_WITH_PROJECTS : TASK_LIMIT;
+  const taskLimit = showPromotedProjects || showPromotedAgents ? TASK_LIMIT_WITH_PROJECTS : TASK_LIMIT;
+
+  function renderAgentItem(agent: (typeof activeAgents)[number], options?: { promoted?: boolean }) {
+    const chatPath = agentChatUrl(agent);
+    const subtitle = agent.title || agent.role;
+    return (
+      <CommandItem
+        key={agent.id}
+        value={options?.promoted ? `${searchQuery} ${agent.name} ${agent.id}` : `${agent.name} ${agent.id}`}
+        keywords={options?.promoted ? undefined : [agent.urlKey ?? "", agent.title ?? "", agent.role ?? "", "chat"].filter(Boolean)}
+        onSelect={() => go(chatPath)}
+        className="p-0!"
+        data-testid={options?.promoted ? "command-agent-match" : undefined}
+      >
+        <Link
+          to={chatPath}
+          tabIndex={-1}
+          onClick={handleLinkClick}
+          className="flex flex-1 items-center px-2 py-3 text-inherit no-underline"
+        >
+          <Bot className="mr-2 h-4 w-4 shrink-0" />
+          <span className="min-w-0 truncate">{agent.name}</span>
+          {subtitle ? (
+            <span className="ml-2 hidden min-w-0 flex-1 truncate text-xs text-muted-foreground sm:inline">
+              {subtitle}
+            </span>
+          ) : null}
+          <span className="ml-auto shrink-0 pl-2 text-xs text-muted-foreground">Chat</span>
+        </Link>
+      </CommandItem>
+    );
+  }
 
   return (
     <CommandDialog open={open} onOpenChange={(v) => {
@@ -456,6 +553,15 @@ export function CommandPalette({
             "No results found."
           )}
         </CommandEmpty>
+
+        {showPromotedAgents && (
+          <>
+            <CommandGroup heading="Agents">
+              {matchedAgents.map((agent) => renderAgentItem(agent, { promoted: true }))}
+            </CommandGroup>
+            <CommandSeparator />
+          </>
+        )}
 
         {showSearchAll ? (
           <CommandGroup heading="Search">
@@ -571,18 +677,7 @@ export function CommandPalette({
               <Link
                 to={path}
                 tabIndex={-1}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  if (
-                    event.button === 0 &&
-                    !event.metaKey &&
-                    !event.ctrlKey &&
-                    !event.shiftKey &&
-                    !event.altKey
-                  ) {
-                    setOpen(false);
-                  }
-                }}
+                onClick={handleLinkClick}
                 className="flex flex-1 items-center px-2 py-3 text-inherit no-underline"
               >
                 <Icon className="mr-2 h-4 w-4 shrink-0" />
@@ -606,18 +701,7 @@ export function CommandPalette({
               <Link
                 to={path}
                 tabIndex={-1}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  if (
-                    event.button === 0 &&
-                    !event.metaKey &&
-                    !event.ctrlKey &&
-                    !event.shiftKey &&
-                    !event.altKey
-                  ) {
-                    setOpen(false);
-                  }
-                }}
+                onClick={handleLinkClick}
                 className="flex flex-1 items-center px-2 py-3 text-inherit no-underline"
               >
                 <Icon className="mr-2 h-4 w-4 shrink-0" />
@@ -656,17 +740,11 @@ export function CommandPalette({
           </>
         )}
 
-        {agents.length > 0 && (
+        {activeAgents.length > 0 && !showSearchAll && (
           <>
             <CommandSeparator />
             <CommandGroup heading="Agents">
-              {agents.slice(0, 10).map((agent) => (
-                <CommandItem key={agent.id} onSelect={() => go(agentUrl(agent))}>
-                  <Bot className="mr-2 h-4 w-4" />
-                  {agent.name}
-                  <span className="text-xs text-muted-foreground ml-2">{agent.role}</span>
-                </CommandItem>
-              ))}
+              {activeAgents.slice(0, 10).map((agent) => renderAgentItem(agent))}
             </CommandGroup>
           </>
         )}
