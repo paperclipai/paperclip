@@ -6,8 +6,10 @@ import type { TaskChatItem } from "../task-chat/task-chat-model";
 import { ChatShareMessageButton } from "./ChatShareMessageButton";
 import { ChatShareRow, ChatShareSelectionHeader } from "./ChatShareRows";
 import { TaskChatComposerDock } from "../task-chat/TaskChatComposerDock";
-import { ChatShareDock, ChatShareDockHost } from "./ChatShareThread";
-import { ChatShareSelectionProvider } from "./selection";
+import { ChatShareDock, ChatShareDockHost, ChatShareScope } from "./ChatShareThread";
+import { ChatShareSelectionProvider, useChatShareSelection } from "./selection";
+
+vi.mock("@/hooks/useChatSharingEnabled", () => ({ useChatSharingEnabled: () => true }));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -85,6 +87,32 @@ describe("chat share thread", () => {
     click([...view.querySelectorAll("button")].find((button) => button.textContent === "Cancel"));
     expect(docks()).toHaveLength(1);
     expect(docks()[0]!.classList.contains("hidden")).toBe(false);
+  });
+
+  it("selects only the rows the thread displays, not a message folded into the failure beside it", () => {
+    const recovery: TaskChatItem = {
+      id: id(8), kind: "message", author: "system", text: "Paperclip retried continuation, but it still has no live execution path.",
+      presentation: { kind: "system_notice", title: "No live execution path", tone: "danger", detailsDefaultOpen: false },
+    };
+    const failed: TaskChatItem = { id: "failure", kind: "marker", variant: "interrupted", label: "Run failed", runId: "run-1" };
+    let rows: string[] = [];
+    let picked: string[] = [];
+    let selectAll: () => void = () => {};
+    function Probe() {
+      const selection = useChatShareSelection()!;
+      rows = selection.rows.map((row) => row.id);
+      picked = selection.picked.map((row) => row.id);
+      selectAll = selection.selectAll;
+      return null;
+    }
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    // The thread shows the first message and the failure; the recovery message is folded away.
+    act(() => root!.render(<ChatShareScope items={[ITEMS[0]!, recovery, failed]}><Probe /></ChatShareScope>));
+    expect(rows).toEqual([ITEMS[0]!.id]);
+    act(() => selectAll());
+    expect(picked).toEqual([ITEMS[0]!.id]);
   });
 
   it("adds nothing to the thread without the selection provider", () => {
