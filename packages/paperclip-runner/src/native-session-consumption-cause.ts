@@ -1,3 +1,5 @@
+import { redactProviderDiagnostic } from "./drivers/diagnostic-redaction.js";
+
 export interface SessionConsumptionFailureCause {
   reason: string;
   causeMessage: string;
@@ -7,7 +9,7 @@ const sessionConsumptionFailures = new WeakMap<object, SessionConsumptionFailure
 
 function sanitizeConsumptionCause(error: unknown): string {
   const raw = error instanceof Error ? error.message : String(error);
-  return raw.replaceAll(/[\r\n]+/g, " ").trim().slice(0, 1_000);
+  return redactProviderDiagnostic(raw).replaceAll(/[\r\n]+/g, " ").trim().slice(0, 1_000);
 }
 
 /**

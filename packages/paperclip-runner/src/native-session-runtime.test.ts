@@ -12279,18 +12279,7 @@ describe("same-run reattachment to a Runner the failed attempt retained", () => 
         async capabilities() { return capabilities; },
         attachRun,
         startTurn: vi.fn(async () => ({ turnId: "turn-extended" })),
-        async result() {
-          return {
-            schema: "paperclip.run_result.v1",
-            reportedWorkDisposition: "done",
-            summary: "Completed",
-            completionClaim: { contractRevision: "1", objectiveSatisfied: true, criteria: [], remainingWork: [] },
-            evidence: [],
-            verification: [],
-            attentionRequests: [],
-            artifacts: [],
-          };
-        },
+        async result() { return null; },
         async snapshot() {
           return {
             backendKind: "mock",
@@ -12305,22 +12294,12 @@ describe("same-run reattachment to a Runner the failed attempt retained", () => 
         },
         async *events() {
           yield {
-            sourceSeq: 1,
-            sourceEventId: "evt-extended-start",
-            eventType: "turn.started",
+            ...runnerEvent(1, "turn.started", {}),
             runId: identity.runId,
-            normalizedSessionId: identity.sessionId,
             turnId: "turn-extended",
-            payload: {},
           };
           yield {
-            sourceSeq: 2,
-            sourceEventId: "evt-extended-result",
-            eventType: "run.result.proposed",
-            runId: identity.runId,
-            normalizedSessionId: identity.sessionId,
-            turnId: "turn-extended",
-            payload: {
+            ...runnerEvent(2, "run.result.proposed", {
               schema: "paperclip.run_result.v1",
               reportedWorkDisposition: "done",
               summary: "Completed",
@@ -12329,16 +12308,14 @@ describe("same-run reattachment to a Runner the failed attempt retained", () => 
               verification: [],
               attentionRequests: [],
               artifacts: [],
-            },
+            }),
+            runId: identity.runId,
+            turnId: "turn-extended",
           };
           yield {
-            sourceSeq: 3,
-            sourceEventId: "evt-extended",
-            eventType: "turn.completed",
+            ...runnerEvent(3, "turn.completed", {}),
             runId: identity.runId,
-            normalizedSessionId: identity.sessionId,
             turnId: "turn-extended",
-            payload: {},
           };
         },
         close: vi.fn(async () => undefined),
@@ -12459,6 +12436,7 @@ describe("same-run reattachment to a Runner the failed attempt retained", () => 
       pendingRuntimeRequests: [],
       lineage: [],
     };
+    const checkpointSession = vi.fn(async (_snapshot: PersistedNativeSession) => {});
     const session: NativeSession = {
       identity: () => scopeRun,
       async capabilities() { return capabilities; },
@@ -12469,9 +12447,16 @@ describe("same-run reattachment to a Runner the failed attempt retained", () => 
         return {
           ...checkpoint,
           activeTurnId: null,
+          terminal: {
+            schema: "paperclip.prp.terminal.v1",
+            turnTerminalState: "failed",
+            runTerminalState: "failed",
+            reportedWorkDisposition: "yielded",
+          },
           terminalTurns: [{
             turnId: "turn-consumption-1",
             status: "failed",
+            fingerprint: "fp-consumption-1",
             error: {
               code: "provider_turn_lost_on_restore",
               recoverable: true,
@@ -12484,13 +12469,7 @@ describe("same-run reattachment to a Runner the failed attempt retained", () => 
       },
       async *events() {
         yield {
-          sourceSeq: 2,
-          sourceEventId: "evt-consumption-stop",
-          eventType: "turn.failed",
-          runId: scopeRun.runId,
-          normalizedSessionId: scopeRun.sessionId,
-          turnId: "turn-consumption-1",
-          payload: {
+          ...runnerEvent(2, "turn.failed", {
             status: "failed",
             error: {
               code: "provider_turn_lost_on_restore",
@@ -12499,7 +12478,11 @@ describe("same-run reattachment to a Runner the failed attempt retained", () => 
               cause: "appendEvent deadlock detected",
               message: "Native session event consumption failed before runner suspension: appendEvent deadlock detected",
             },
-          },
+          }),
+          sourceEventId: "evt-consumption-stop",
+          runId: scopeRun.runId,
+          normalizedSessionId: scopeRun.sessionId,
+          turnId: "turn-consumption-1",
         };
       },
       close: vi.fn(async () => undefined),
@@ -12511,20 +12494,21 @@ describe("same-run reattachment to a Runner the failed attempt retained", () => 
     };
     const controlPlane: ControlPlanePort = {
       async openRun() {},
-      async checkpointSession() {},
-      async appendEvent(event) { return { cursor: event.sourceSeq, highestContiguousSourceSeq: event.sourceSeq, disposition: "committed" }; },
+      checkpointSession,
+      async appendEvent(event) {
+        const seq = "sourceSeq" in event ? event.sourceSeq : 0;
+        return { cursor: seq, highestContiguousSourceSeq: seq, disposition: "committed" };
+      },
       async replayEvents(request) {
-        const events = [{
-          sourceSeq: 1,
+        const allEvents: PrpEvent[] = [{
+          ...runnerEvent(1, "turn.started", {}),
           sourceEventId: "evt-1",
-          eventType: "turn.started",
           runId: scopeRun.runId,
           normalizedSessionId: scopeRun.sessionId,
           turnId: "turn-consumption-1",
-          payload: {},
-        }].filter((event) => event.sourceSeq > request.afterSourceSeq);
+        }];
         return {
-          events,
+          events: allEvents.filter((event) => event.sourceSeq > request.afterSourceSeq),
           highestContiguousSourceSeq: 1,
         };
       },
@@ -12544,5 +12528,7 @@ describe("same-run reattachment to a Runner the failed attempt retained", () => 
     expect(failure).toBeInstanceOf(Error);
     expect(failure).not.toBeInstanceOf(NativeProviderTerminalFailure);
     expect((failure as Error).message).toContain("appendEvent deadlock detected");
+    expect(checkpointSession).toHaveBeenCalled();
+    expect(checkpointSession.mock.calls.every(([saved]) => saved.terminal?.runTerminalState !== "failed")).toBe(true);
   });
 });

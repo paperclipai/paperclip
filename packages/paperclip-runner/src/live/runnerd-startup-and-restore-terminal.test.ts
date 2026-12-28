@@ -8,7 +8,10 @@ import { DurablePrpControlPlane } from "../control-plane/durable-prp-control-pla
 import { codexSemanticToolSpecs } from "../drivers/codex/codex-app-server-driver.js";
 import { CodexHarnessSession } from "../drivers/codex/codex-harness-session.js";
 import { createHarnessDriverBackend } from "../backends/harness-driver-backend.js";
-import { recordSessionConsumptionFailureCause } from "../native-session-consumption-cause.js";
+import {
+  readSessionConsumptionFailureCause,
+  recordSessionConsumptionFailureCause,
+} from "../native-session-consumption-cause.js";
 import { defaultCapabilityRunnerdBinary, fakeCodex, fakeCodexArgs } from "../../test/support/runnerd-transport.js";
 import {
   coldAdmissionTimeoutMs,
@@ -112,7 +115,6 @@ describe("runner startup, close settlement, and restore terminal preservation", 
       lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 },
       closeGraceMs: 2_000,
       controlPlaneRegistration: registration,
-      runnerHeartbeatTimeoutMs: 5_000,
     });
     try {
       await runner.transport.request("thread/start", { cwd: tmpdir(), dynamicTools: codexSemanticToolSpecs() });
@@ -280,10 +282,53 @@ describe("runner startup, close settlement, and restore terminal preservation", 
         cause: "appendEvent deadlock detected",
       },
     });
-    expect(outcome?.error?.message).toContain("appendEvent deadlock detected");
-    expect(outcome?.error?.message).not.toBe(
+    const stoppedMessage = (outcome?.error as unknown as { message?: string } | undefined)?.message;
+    expect(stoppedMessage).toContain("appendEvent deadlock detected");
+    expect(stoppedMessage).not.toBe(
       "The runner stopped this turn before suspension without a recorded terminal.",
     );
+  });
+
+  it("redacts credentials from saved consumption failure causes before persisting turn.stop payloads", () => {
+    const fakeSession = {};
+    recordSessionConsumptionFailureCause(
+      fakeSession,
+      "Native session event consumption failed.",
+      new Error(
+        "fetch https://ops:super-secret-pass@ingest.example.test/events?token=tok_leak_123 failed: Bearer eyJhbGciOiJIUzI1NiJ9.secret",
+      ),
+    );
+    const recorded = readSessionConsumptionFailureCause(fakeSession);
+    expect(recorded?.causeMessage).not.toContain("super-secret-pass");
+    expect(recorded?.causeMessage).not.toContain("tok_leak_123");
+    expect(recorded?.causeMessage).not.toContain("eyJhbGciOiJIUzI1NiJ9.secret");
+    expect(recorded?.causeMessage).toContain("[REDACTED]");
+
+    const outcome = runnerdRecoveryInternals.runnerdStoppedTurnTerminal(
+      [
+        {
+          type: "turn.start",
+          status: "completed",
+          result: { result: { providerTurnId: "provider-cred-1" } },
+        },
+        {
+          type: "turn.stop",
+          status: "completed",
+          payload: {
+            reason: recorded!.reason,
+            failureCause: recorded!.causeMessage,
+          },
+          result: { result: { status: "stopped", providerExitConfirmed: true, providerTurnId: "provider-cred-1" } },
+        },
+      ],
+      "provider-cred-1",
+      [],
+      "run-cred-1",
+    );
+    const outcomeMsg = (outcome?.error as unknown as { message?: string } | undefined)?.message;
+    expect(outcomeMsg).not.toContain("super-secret-pass");
+    expect(outcomeMsg).not.toContain("tok_leak_123");
+    expect(outcomeMsg).not.toContain("eyJhbGciOiJIUzI1NiJ9.secret");
   });
 
   it("forwards session consumption failure cause through HarnessNativeSession.close into RunnerdCodexTransport", async () => {
@@ -337,6 +382,7 @@ describe("runner startup, close settlement, and restore terminal preservation", 
       descriptor: async () => ({
         kind: "codex_app_server",
         name: "codex",
+        displayName: "Codex",
         version: "1",
         capabilities: {
           resume: true,
@@ -355,8 +401,6 @@ describe("runner startup, close settlement, and restore terminal preservation", 
         runId: "run-cause",
         issueId: "issue-cause",
         sessionId: "session-cause",
-        turnId: "turn-cause",
-        itemId: "item-cause",
       },
     });
     recordSessionConsumptionFailureCause(
@@ -366,7 +410,6 @@ describe("runner startup, close settlement, and restore terminal preservation", 
     );
     await nativeSession.close({ reason: "native session execution complete" });
     expect(closeTransport).toHaveBeenCalled();
-    const { readSessionConsumptionFailureCause } = await import("../native-session-consumption-cause.js");
     expect(readSessionConsumptionFailureCause(transport)).toEqual({
       reason: "Native session event consumption failed.",
       causeMessage: "appendEvent network timeout",

@@ -3641,16 +3641,36 @@ export async function executeNativeSession(
             settledCompletion === null &&
             terminalEvent.eventType === "turn.failed"
           ) {
-            await checkpoint(signal);
             const payload = terminalEvent.payload as Record<string, unknown>;
             const failure =
               payload.error && typeof payload.error === "object"
                 ? (payload.error as Record<string, unknown>)
                 : payload;
+            const code =
+              typeof failure.code === "string"
+                ? failure.code
+                : "provider_turn_failed";
             const message =
               typeof failure.message === "string"
                 ? failure.message.slice(0, 2_000)
                 : "Provider turn failed";
+            if (
+              code === NATIVE_RESTART_INTERRUPTION_CODE &&
+              failure.eventConsumptionFailure === true
+            ) {
+              // Keep the saved checkpoint resumable (`runTerminalState !== "failed"`)
+              // so recovery does not fall into ambiguous_state and fail permanently.
+              const snapshot = await session.snapshot({ signal });
+              signal.throwIfAborted();
+              await persistCheckpoint(
+                snapshot.terminal?.runTerminalState === "failed"
+                  ? { ...snapshot, terminal: null }
+                  : snapshot,
+                signal,
+              );
+              throw new Error(message);
+            }
+            await checkpoint(signal);
             const recoverable =
               failure.recoverable === true || payload.recoverable === true;
             // Retain the older consumer's permanent-model classification while
@@ -3665,16 +3685,6 @@ export async function executeNativeSession(
                 /issue with the selected model|model_not_found|invalid model|model[^\n]*(?:does not exist|not found|not supported)/i.test(
                   message,
                 ));
-            const code =
-              typeof failure.code === "string"
-                ? failure.code
-                : "provider_turn_failed";
-            if (
-              code === NATIVE_RESTART_INTERRUPTION_CODE &&
-              failure.eventConsumptionFailure === true
-            ) {
-              throw new Error(message);
-            }
             throw new NativeProviderTerminalFailure(
               code,
               recoverable,

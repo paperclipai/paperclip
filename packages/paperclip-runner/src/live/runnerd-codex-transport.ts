@@ -6281,13 +6281,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       return false;
     }
     const commandId = `command_close_stop_${randomUUID().replaceAll("-", "")}`;
+    const redactedCause = this.#consumptionFailure?.causeMessage
+      ? this.#redactExitDiagnostic(this.#consumptionFailure.causeMessage)
+      : "";
     core.queueCommand(
       "turn.stop",
       {
         reason: this.#consumptionFailure?.reason ?? "transport closing after durable run terminal",
-        ...(this.#consumptionFailure?.causeMessage
-          ? { failureCause: this.#consumptionFailure.causeMessage }
-          : {}),
+        ...(redactedCause ? { failureCause: redactedCause } : {}),
       },
       commandId,
       true,

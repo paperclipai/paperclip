@@ -16,7 +16,10 @@ import type {
   OpenNativeSessionInput,
   PersistedNativeSession,
 } from "../contracts/native-session-backend.js";
-import { NativeSessionProtocolIntegrityError } from "../contracts/native-session-backend.js";
+import {
+  NATIVE_RESTART_INTERRUPTION_CODE,
+  NativeSessionProtocolIntegrityError,
+} from "../contracts/native-session-backend.js";
 import { forwardSessionConsumptionFailureCause } from "../native-session-consumption-cause.js";
 import type { NativeRunRuntimeGrant } from "../contracts/runtime-context.js";
 import type {
@@ -667,24 +670,29 @@ class HarnessNativeSession implements NativeSession {
           const disposition =
             snapshot.semanticResult?.result.reportedWorkDisposition ??
             "yielded";
-          if (event.payload.awaitingProviderTurn !== true) this.#terminal = {
-            schema: "paperclip.prp.terminal.v1",
-            turnTerminalState:
-              event.eventType === "turn.completed"
-                ? "completed"
-                : event.eventType === "turn.failed"
-                  ? "failed"
-                  : event.eventType === "turn.interrupted"
-                    ? "interrupted"
+          if (
+            event.payload.awaitingProviderTurn !== true &&
+            !isEventConsumptionRestoreFailure(event)
+          ) {
+            this.#terminal = {
+              schema: "paperclip.prp.terminal.v1",
+              turnTerminalState:
+                event.eventType === "turn.completed"
+                  ? "completed"
+                  : event.eventType === "turn.failed"
+                    ? "failed"
+                    : event.eventType === "turn.interrupted"
+                      ? "interrupted"
+                      : "cancelled",
+              runTerminalState:
+                event.eventType === "turn.completed"
+                  ? "succeeded"
+                  : event.eventType === "turn.failed"
+                    ? "failed"
                     : "cancelled",
-            runTerminalState:
-              event.eventType === "turn.completed"
-                ? "succeeded"
-                : event.eventType === "turn.failed"
-                  ? "failed"
-                  : "cancelled",
-            reportedWorkDisposition: disposition,
-          };
+              reportedWorkDisposition: disposition,
+            };
+          }
         }
         yield structuredClone(event);
       }
@@ -1008,6 +1016,15 @@ function plainRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null;
+}
+
+function isEventConsumptionRestoreFailure(event: PrpEvent): boolean {
+  if (event.eventType !== "turn.failed") return false;
+  const err = plainRecord(event.payload.error);
+  return (
+    err?.code === NATIVE_RESTART_INTERRUPTION_CODE &&
+    err.eventConsumptionFailure === true
+  );
 }
 
 export function createHarnessDriverBackend(
