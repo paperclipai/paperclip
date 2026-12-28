@@ -63,6 +63,7 @@ const Issues = lazy(loadIssues);
 const IssueDetail = lazy(loadIssueDetail);
 const AgentChats = lazy(() => import("./pages/AgentChats").then((module) => ({ default: module.AgentChats })));
 const AgentChat = lazy(loadAgentChat);
+const DirectChat = lazy(() => import("./pages/DirectChat").then((module) => ({ default: module.DirectChat })));
 const IssueChatLongThreadPerf = import.meta.env.DEV
   ? lazy(() => import("./pages/IssueChatLongThreadPerf").then((module) => ({ default: module.IssueChatLongThreadPerf })))
   : null;
@@ -332,6 +333,7 @@ function boardRoutes(combinedInboxTasksEnabled: boolean) {
         </>
       )}
       <Route path="chats" element={<AgentChats />} />
+      <Route path="chats/people/:userId" element={<DirectChat />} />
       <Route path="chats/:agentRef" element={<AgentChat />} />
       <Route path="issues/:issueId" element={<IssueDetail />} />
       {import.meta.env.DEV && IssueChatLongThreadPerf ? (

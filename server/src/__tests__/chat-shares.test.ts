@@ -12,6 +12,7 @@ import {
   companies,
   companyMemberships,
   createDb,
+  directChats,
   instanceSettings,
   issueComments,
   issues,
@@ -21,6 +22,7 @@ import {
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { chatShareRoutes } from "../routes/chat-shares.js";
+import { directChatRoutes } from "../routes/direct-chats.js";
 import { chatShareService } from "../services/chat-shares.js";
 import type { AuthorizationActor } from "../services/authorization.js";
 import { authorizationReadScope } from "../services/authorization-read-scope.js";
@@ -52,6 +54,7 @@ function appFor(db: Db, actor: AuthorizationActor) {
   });
   app.use(authorizationReadScope);
   app.use("/api", chatShareRoutes(db));
+  app.use("/api", directChatRoutes(db));
   app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
     res.status(err.status ?? 500).json({ error: err.message ?? "Internal server error", ...(err.details ? { details: err.details } : {}) });
   });
@@ -70,6 +73,7 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
   afterEach(async () => {
     await db.delete(activityLog);
     await db.delete(chatShares);
+    await db.delete(directChats);
     await db.delete(issueComments);
     await db.delete(issues);
     await db.delete(projects);
@@ -119,6 +123,7 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
       companyId: company!.id,
       sender,
       recipient,
+      human,
       task,
       as: (userId: string) => request(appFor(db, boardActor(company!.id, userId))),
     };
@@ -311,8 +316,78 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
     }
   });
 
+  it("puts a share into the conversation between its sender and recipient, and reading the conversation reads the share", async () => {
+    const ctx = await seed();
+    const { issue, comment } = await ctx.task("open");
+    const chats = `/api/companies/${ctx.companyId}/direct-chats`;
+    const created = await ctx
+      .as(ctx.sender)
+      .post(`/api/companies/${ctx.companyId}/chat-shares`)
+      .send({ issueId: issue.id, items: [{ type: "comment", id: comment.id }], recipients: [{ type: "user", id: ctx.recipient }], note: "FYI" });
+    expect(created.status).toBe(201);
+
+    const listed = await ctx.as(ctx.recipient).get(chats);
+    expect(listed.status).toBe(200);
+    expect(listed.body).toEqual([
+      expect.objectContaining({ userId: ctx.sender, unreadCount: 1, lastMessage: expect.objectContaining({ authorUserId: ctx.sender, shareId: created.body.id, body: null }) }),
+    ]);
+    expect((await ctx.as(ctx.sender).get(chats)).body).toEqual([expect.objectContaining({ userId: ctx.recipient, unreadCount: 0 })]);
+
+    const thread = await ctx.as(ctx.recipient).get(`${chats}/${ctx.sender}`);
+    expect(thread.body.messages).toHaveLength(1);
+    expect(thread.body.messages[0]).toMatchObject({ authorUserId: ctx.sender, shareId: created.body.id, share: { id: created.body.id, note: "FYI" } });
+    expect(thread.body.messages[0].share.items[0].snapshot.body).toBe("Approved up to **$2,000**.");
+
+    const read = await ctx.as(ctx.recipient).post(`${chats}/${ctx.sender}/read`);
+    expect(read.body).toEqual({ changed: true });
+    expect((await ctx.as(ctx.recipient).get(`/api/companies/${ctx.companyId}/chat-shares/received`)).body.shares[0].readAt).not.toBeNull();
+    expect((await ctx.as(ctx.recipient).get(chats)).body[0].unreadCount).toBe(0);
+    expect((await ctx.as(ctx.recipient).post(`${chats}/${ctx.sender}/read`)).body).toEqual({ changed: false });
+    const reads = await db.select().from(activityLog).where(eq(activityLog.action, "direct_chat.read"));
+    expect(reads.map((row) => row.details)).toEqual([{ recipientUserIds: [ctx.recipient] }]);
+
+    // Losing the task hides the shared content, not the fact that something was shared.
+    await db.update(issues).set({ visibility: "private" }).where(eq(issues.id, issue.id));
+    const hidden = await ctx.as(ctx.recipient).get(`${chats}/${ctx.sender}`);
+    expect(hidden.body.messages[0]).toMatchObject({ shareId: created.body.id, share: null });
+  });
+
+  it("keeps a conversation to its two people and sends a repeated request once", async () => {
+    const ctx = await seed();
+    const third = await ctx.human();
+    const chats = `/api/companies/${ctx.companyId}/direct-chats`;
+
+    expect((await ctx.as(ctx.sender).get(`${chats}/${ctx.recipient}`)).body).toEqual({ chatId: null, userId: ctx.recipient, messages: [], nextBefore: null });
+    const first = await ctx.as(ctx.sender).post(`${chats}/${ctx.recipient}/messages`).send({ body: " Lunch? ", clientRequestId: "r1" });
+    expect(first.status).toBe(201);
+    expect(first.body).toMatchObject({ authorUserId: ctx.sender, body: "Lunch?", share: null });
+    const repeat = await ctx.as(ctx.sender).post(`${chats}/${ctx.recipient}/messages`).send({ body: "Lunch?", clientRequestId: "r1" });
+    expect(repeat.status).toBe(200);
+    expect(repeat.body.id).toBe(first.body.id);
+    await ctx.as(ctx.recipient).post(`${chats}/${ctx.sender}/messages`).send({ body: "Yes" });
+
+    const thread = await ctx.as(ctx.sender).get(`${chats}/${ctx.recipient}`);
+    expect(thread.body.messages.map((message: { body: string }) => message.body)).toEqual(["Lunch?", "Yes"]);
+    expect((await ctx.as(ctx.sender).get(chats)).body[0]).toMatchObject({ userId: ctx.recipient, unreadCount: 1 });
+    expect(await db.select().from(directChats)).toHaveLength(1);
+
+    expect((await ctx.as(third).get(chats)).body).toEqual([]);
+    expect((await ctx.as(third).get(`${chats}/${ctx.sender}`)).body.messages).toEqual([]);
+    expect((await ctx.as(ctx.sender).post(`${chats}/${ctx.sender}/messages`).send({ body: "me" })).status).toBe(404);
+    expect((await ctx.as(ctx.sender).post(`${chats}/user-nobody/messages`).send({ body: "hi" })).status).toBe(404);
+    expect((await ctx.as(ctx.sender).post(`${chats}/${ctx.recipient}/messages`).send({ body: "  " })).status).toBeGreaterThanOrEqual(400);
+
+    const agentApp = appFor(db, { type: "agent", agentId: randomUUID(), companyId: ctx.companyId, source: "agent_key" });
+    expect((await request(agentApp).get(chats)).status).toBe(403);
+
+    const logged = await db.select().from(activityLog).where(eq(activityLog.action, "direct_chat.message_created"));
+    expect(logged).toHaveLength(2);
+    expect(JSON.stringify(logged.map((row) => row.details))).not.toContain("Lunch");
+  });
+
   it("answers 404 while the experimental setting is off", async () => {
     const ctx = await seed({ enabled: false });
+    expect((await ctx.as(ctx.sender).get(`/api/companies/${ctx.companyId}/direct-chats`)).status).toBe(404);
     const res = await ctx.as(ctx.sender).get(`/api/companies/${ctx.companyId}/chat-shares/received`);
     expect(res.status).toBe(404);
   });

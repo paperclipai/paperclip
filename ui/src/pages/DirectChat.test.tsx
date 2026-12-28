@@ -1,0 +1,139 @@
+// @vitest-environment jsdom
+
+import { act, type ReactNode } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { DirectChatMessage, DirectChatThread } from "@paperclipai/shared";
+import { DirectChat } from "./DirectChat";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const api = vi.hoisted(() => ({
+  getThread: vi.fn(),
+  send: vi.fn(),
+  markRead: vi.fn(),
+  experimentalSettings: vi.fn(),
+}));
+
+vi.mock("@/api/directChats", () => ({ directChatsApi: { getThread: api.getThread, send: api.send, markRead: api.markRead } }));
+vi.mock("@/api/instanceSettings", () => ({ instanceSettingsApi: { getExperimental: api.experimentalSettings } }));
+vi.mock("@/api/access", () => ({
+  accessApi: {
+    listUserDirectory: async () => ({
+      users: [{ principalId: "user-2", status: "active", user: { id: "user-2", name: "Dana Sender", email: null, image: null } }],
+    }),
+  },
+}));
+vi.mock("@/api/agents", () => ({ agentsApi: { list: async () => [] } }));
+vi.mock("@/api/auth", () => ({ authApi: { getSession: async () => ({ user: { id: "user-1" }, session: { userId: "user-1" } }) } }));
+vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ selectedCompanyId: "company-1" }) }));
+vi.mock("@/context/BreadcrumbContext", () => ({ useBreadcrumbs: () => ({ setBreadcrumbs: vi.fn() }) }));
+vi.mock("@/hooks/usePageContentReady", () => ({ usePageContentReady: () => {} }));
+vi.mock("@/lib/router", () => ({
+  useParams: () => ({ userId: "user-2" }),
+  useSearchParams: () => [new URLSearchParams("share=share-1")],
+  Link: ({ children, to }: { children: ReactNode; to: string }) => <a href={to}>{children}</a>,
+}));
+vi.mock("@/components/MarkdownBody", () => ({
+  MarkdownBody: ({ children }: { children: string }) => <div data-markdown>{children}</div>,
+}));
+
+const snapshot = {
+  authorType: "user" as const, authorUserId: "user-2", authorAgentId: null, body: "Approved up to **$2,000**.",
+  title: null, detail: null, createdAt: "2026-12-01T10:00:00.000Z", attachments: [],
+};
+const shareMessage: DirectChatMessage = {
+  id: "m1", authorUserId: "user-2", body: null, shareId: "share-1", createdAt: "2026-12-01T12:00:00.000Z",
+  share: {
+    id: "share-1", companyId: "company-1", issueId: "issue-9", issueIdentifier: "PAP-42", issueTitle: "Quarterly budget",
+    note: "Worth a look", createdByUserId: "user-2", createdAt: "2026-12-01T12:00:00.000Z",
+    items: [{ id: "i1", type: "comment", sourceId: "comment-1", position: 0, snapshot }],
+    recipients: [{ type: "user", id: "user-1", readAt: null }],
+  },
+};
+const thread = (messages: DirectChatMessage[]): DirectChatThread => ({ chatId: "chat-1", userId: "user-2", messages, nextBefore: null });
+
+describe("DirectChat", () => {
+  let client: QueryClient;
+  let root: Root;
+  let container: HTMLDivElement;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    Element.prototype.scrollIntoView = vi.fn();
+    api.experimentalSettings.mockResolvedValue({ enableChatSharing: true });
+    api.markRead.mockResolvedValue({ changed: true });
+    client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+    client.clear();
+  });
+
+  async function render() {
+    await act(async () => {
+      root.render(<QueryClientProvider client={client}><DirectChat /></QueryClientProvider>);
+    });
+    // Settings, then the thread, then the read call each settle on their own turn.
+    for (let turn = 0; turn < 5; turn += 1) await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+  }
+
+  it("shows a received share in the conversation with its sender and reads the conversation once", async () => {
+    api.getThread.mockResolvedValue(thread([shareMessage]));
+    await render();
+
+    const card = container.querySelector('[data-testid="direct-chat-share"]')!;
+    expect(card.textContent).toContain("Shared 1 message");
+    expect(card.textContent).toContain("Worth a look");
+    expect(card.textContent).toContain("Approved up to **$2,000**.");
+    expect(card.querySelector("a")?.getAttribute("href")).toBe("/issues/PAP-42#comment-comment-1");
+    expect(container.querySelector("#direct-chat-share-share-1")).not.toBeNull();
+    expect(container.textContent).toContain("Dana Sender");
+    expect(api.markRead).toHaveBeenCalledTimes(1);
+    expect(api.markRead).toHaveBeenCalledWith("company-1", "user-2");
+  });
+
+  it("says so when a share can no longer be opened, and leaves my own newest message unread-neutral", async () => {
+    api.getThread.mockResolvedValue(thread([
+      { ...shareMessage, share: null },
+      { id: "m2", authorUserId: "user-1", body: "Thanks", shareId: null, share: null, createdAt: "2026-12-01T13:00:00.000Z" },
+    ]));
+    await render();
+
+    expect(container.querySelector('[data-testid="direct-chat-share-unavailable"]')).not.toBeNull();
+    expect(container.querySelector('[data-direct-chat-message="mine"]')?.textContent).toContain("Thanks");
+    expect(api.markRead).not.toHaveBeenCalled();
+  });
+
+  it("sends a message with one request id across a retry", async () => {
+    api.getThread.mockResolvedValue(thread([]));
+    api.send.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce({ id: "m9" });
+    await render();
+    expect(container.textContent).toContain("No messages yet");
+
+    const field = container.querySelector("textarea")!;
+    const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+    await act(async () => {
+      setValue.call(field, "Lunch?");
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const form = container.querySelector("form")!;
+    await act(async () => form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("Couldn't send the message.");
+    await act(async () => form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+    expect(api.send).toHaveBeenCalledTimes(2);
+    const [first, second] = api.send.mock.calls.map((call) => call[2]);
+    expect(first.body).toBe("Lunch?");
+    expect(second.clientRequestId).toBe(first.clientRequestId);
+    expect(field.value).toBe("");
+  });
+});

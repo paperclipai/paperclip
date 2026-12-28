@@ -34,6 +34,7 @@ import { notFound, unprocessable } from "../errors.js";
 import { authorizationService, canActorReadIssuePrivacy, type AuthorizationActor, type IssuePrivacyRow } from "./authorization.js";
 import { redactCurrentUserText } from "../log-redaction.js";
 import { instanceSettingsService } from "./instance-settings.js";
+import { postShareToDirectChats } from "./direct-chat-writes.js";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -396,6 +397,12 @@ export function chatShareService(db: Db) {
         await tx
           .insert(chatShareRecipients)
           .values(recipients.map((ref) => ({ companyId, shareId: row!.id, subjectType: ref.type, subjectId: ref.id })));
+        await postShareToDirectChats(tx, {
+          companyId,
+          senderUserId: userId,
+          recipientUserIds: recipients.map((ref) => ref.id),
+          shareId: row!.id,
+        });
         return row!;
       });
       return (await hydrate([share]))[0]!;
@@ -545,6 +552,20 @@ export function chatShareService(db: Db) {
             recipients: recipientsByShare.get(row.id) ?? [],
           })),
       };
+    },
+
+    /**
+     * The shares among `shareIds` whose source task the actor can still open,
+     * with their content, by id. The caller decides who may ask: this is for a
+     * conversation that already holds the shares.
+     */
+    async readableByIds(companyId: string, shareIds: string[], actor: AuthorizationActor): Promise<Map<string, ChatShare>> {
+      if (!shareIds.length) return new Map();
+      const rows = await db
+        .select()
+        .from(chatShares)
+        .where(and(eq(chatShares.companyId, companyId), inArray(chatShares.id, shareIds)));
+      return new Map((await hydrate(await keepReadable(rows, actor))).map((share) => [share.id, share]));
     },
 
     /** A share for its sender or one of its recipients; the same 404 for everyone else. */

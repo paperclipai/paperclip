@@ -183,7 +183,7 @@ describe("Inbox received chat shares", () => {
     expect(row.textContent).toContain("PAP-42");
     expect(row.textContent).toContain("Quarterly budget");
     expect(row.textContent).toContain("Worth a look before Friday");
-    expect(row.querySelector("a")?.getAttribute("href")).toBe("/shares/share-1");
+    expect(row.querySelector("a")?.getAttribute("href")).toBe("/chats/people/user-2?share=share-1");
 
     const dot = row.querySelector<HTMLButtonElement>('button[aria-label="Mark as read"]');
     expect(dot).not.toBeNull();

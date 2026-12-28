@@ -7,7 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReceivedChatShare } from "@paperclipai/shared";
 import { ApiError } from "@/api/client";
 import { queryKeys } from "@/lib/queryKeys";
-import { ChatShareDetail, chatShareSourceTaskPath } from "./ChatShareDetail";
+import { chatShareSourceTaskPath } from "@/components/chat-sharing/ChatShareItems";
+import { ChatShareDetail } from "./ChatShareDetail";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 

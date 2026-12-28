@@ -16,6 +16,7 @@ import { queryKeys } from "@/lib/queryKeys";
 import { resourceMembershipState, useResourceMemberships } from "@/hooks/useResourceMemberships";
 import { useDialogActions } from "@/context/DialogContext";
 import { AgentChatPin, agentChatPinKey, useAgentChatPins } from "./AgentChatPin";
+import { DirectChatPeopleNav } from "./chat-sharing/DirectChatPeopleNav";
 
 const EMPTY_AGENTS: Agent[] = [];
 const CONVERSATION_HOVER_PREFETCH_DWELL_MS = 120;
@@ -49,6 +50,10 @@ export function AgentConversationsSidebar({
   const unreadMessageCounts = useMemo(() => new Map((chats.data ?? [])
     .flatMap(chat => chat.conversationAgentId && chat.unreadMessageCount
       ? [[chat.conversationAgentId, chat.unreadMessageCount] as const] : [])), [chats.data]);
+  const renderPeople = useCallback(
+    (search: string) => <DirectChatPeopleNav companyId={companyId} search={search} />,
+    [companyId],
+  );
   const openChat = useOpenAgentChat(companyId, userId);
   const navigate = useNavigate();
   const { openNewAgent } = useDialogActions();
@@ -291,6 +296,7 @@ export function AgentConversationsSidebar({
         onConfigureAgent={handleConfigureAgent}
         onViewAgentTasks={handleConfigureAgent}
         renderAgentAction={renderAgentAction}
+        renderPeople={renderPeople}
         // Loaded chats stay listed through an outage (the banner covers it); an
         // outage before the first load is a skeleton, and only a real failure is an error.
         loading={sidebarLoading}
@@ -323,6 +329,7 @@ export function AgentConversationsSidebar({
       handleCreateAgent,
       handleConfigureAgent,
       renderAgentAction,
+      renderPeople,
       sidebarLoading,
       sidebarError,
       handleRetry,

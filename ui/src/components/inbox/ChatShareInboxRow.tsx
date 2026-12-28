@@ -2,6 +2,7 @@ import type { ReceivedChatShareSummary } from "@paperclipai/shared";
 import { MessageSquareShare } from "lucide-react";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { describeChatShareItems } from "@/lib/inbox";
+import { directChatPath } from "@/lib/direct-chat-path";
 import { Link } from "@/lib/router";
 import { timeAgo } from "@/lib/timeAgo";
 import { uiStyle } from "@/lib/ui-refresh";
@@ -15,7 +16,12 @@ export function chatShareDetailPath(shareId: string): string {
   return `/shares/${shareId}`;
 }
 
-/** A received share in the Inbox list. The whole row opens the share. */
+/** Where a received share is read: the conversation with the person who sent it, opened at the share. */
+export function receivedChatSharePath(share: Pick<ReceivedChatShareSummary, "id" | "createdByUserId">): string {
+  return directChatPath(share.createdByUserId, share.id);
+}
+
+/** A received share in the Inbox list. The whole row opens the conversation it arrived in. */
 export function ChatShareInboxRow({
   share,
   senderName,
@@ -66,7 +72,7 @@ export function ChatShareInboxRow({
           </span>
         ) : null}
         <Link
-          to={chatShareDetailPath(share.id)}
+          to={receivedChatSharePath(share)}
           className={cn(
             "flex min-w-0 flex-1 items-start gap-2 no-underline text-inherit transition-colors",
             selected ? "hover:bg-transparent" : "hover:bg-accent/50",

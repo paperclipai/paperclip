@@ -4103,6 +4103,13 @@
       "when": 1798403171344,
       "tag": "0587_giant_nemesis",
       "breakpoints": true
+    },
+    {
+      "idx": 588,
+      "version": "7",
+      "when": 1798419876779,
+      "tag": "0588_thin_mercury",
+      "breakpoints": true
     }
   ]
 }

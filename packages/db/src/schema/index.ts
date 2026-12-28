@@ -377,3 +377,4 @@ export {
   type NewTeamMemberRow,
 } from "./teams.js";
 export { chatShares, chatShareItems, chatShareRecipients } from "./chat_shares.js";
+export { directChats, directChatMessages } from "./direct_chats.js";

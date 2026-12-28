@@ -1,0 +1,86 @@
+import { Router, type Request } from "express";
+import type { Db } from "@paperclipai/db";
+import { listDirectChatMessagesQuerySchema, sendDirectChatMessageSchema } from "@paperclipai/shared";
+import { badRequest, forbidden } from "../errors.js";
+import { validate } from "../middleware/validate.js";
+import { directChatService, logActivity } from "../services/index.js";
+import { assertCompanyAccess, getActorInfo } from "./authz.js";
+
+/** Conversations between people; agents and unauthenticated callers are refused. */
+function requireBoardUser(req: Request): string {
+  if (req.actor.type !== "board" || !req.actor.userId) throw forbidden("User access required");
+  return req.actor.userId;
+}
+
+export function directChatRoutes(db: Db) {
+  const router = Router();
+  const svc = directChatService(db);
+
+  router.get("/companies/:companyId/direct-chats", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    const userId = requireBoardUser(req);
+    res.json(await svc.list(companyId, userId));
+  });
+
+  router.get("/companies/:companyId/direct-chats/:userId", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    const userId = requireBoardUser(req);
+    const query = listDirectChatMessagesQuerySchema.safeParse(req.query);
+    if (!query.success) throw badRequest("Invalid query parameters", query.error.issues);
+    res.json(await svc.getThread(companyId, req.actor, userId, req.params.userId as string, query.data));
+  });
+
+  router.post("/companies/:companyId/direct-chats/:userId/messages", validate(sendDirectChatMessageSchema), async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    const userId = requireBoardUser(req);
+    const otherUserId = req.params.userId as string;
+    const { message, chatId, created } = await svc.send(companyId, userId, otherUserId, req.body);
+    if (created) {
+      const actor = getActorInfo(req);
+      // Identifiers only, never the text. The live event reaches the two people and nobody else.
+      await logActivity(db, {
+        companyId,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        agentId: actor.agentId,
+        runId: actor.runId,
+        agentApiKeyId: actor.agentApiKeyId,
+        action: "direct_chat.message_created",
+        entityType: "direct_chat",
+        entityId: chatId,
+        details: { messageId: message.id, recipientUserIds: [otherUserId] },
+      });
+    }
+    res.status(created ? 201 : 200).json(message);
+  });
+
+  router.post("/companies/:companyId/direct-chats/:userId/read", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    const userId = requireBoardUser(req);
+    const otherUserId = req.params.userId as string;
+    const { changed } = await svc.markRead(companyId, userId, otherUserId);
+    if (changed) {
+      const actor = getActorInfo(req);
+      // Names only the reader, so the live event reaches their other tabs and nobody else.
+      await logActivity(db, {
+        companyId,
+        actorType: actor.actorType,
+        actorId: actor.actorId,
+        agentId: actor.agentId,
+        runId: actor.runId,
+        agentApiKeyId: actor.agentApiKeyId,
+        action: "direct_chat.read",
+        entityType: "direct_chat",
+        entityId: otherUserId,
+        details: { recipientUserIds: [userId] },
+      });
+    }
+    res.json({ changed });
+  });
+
+  return router;
+}

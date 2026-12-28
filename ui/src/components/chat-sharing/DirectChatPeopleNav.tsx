@@ -1,0 +1,99 @@
+import { useMemo } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { authApi } from "@/api/auth";
+import { directChatsApi } from "@/api/directChats";
+import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { Badge } from "@/components/ui/badge";
+import { useChatSharingEnabled } from "@/hooks/useChatSharingEnabled";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import { companyUserDirectoryQueryOptions } from "@/lib/companyUserDirectoryQuery";
+import { queryKeys } from "@/lib/queryKeys";
+import { Link, useLocation } from "@/lib/router";
+import { cn } from "@/lib/utils";
+import { directChatPath } from "@/lib/direct-chat-path";
+
+function initials(name: string): string {
+  const parts = name.trim().split(/\s+/);
+  return ((parts[0]?.[0] ?? "") + (parts.length > 1 ? (parts.at(-1)?.[0] ?? "") : "")).toUpperCase();
+}
+
+/**
+ * The people of the company in the chat list, above the agents: those the
+ * viewer already talks to first, most recent first, then everyone else by
+ * name. Renders nothing while Chat sharing is off or the viewer is alone.
+ */
+export function DirectChatPeopleNav({ companyId, search = "" }: { companyId: string | null; search?: string }) {
+  const sharing = useChatSharingEnabled();
+  const enabled = sharing && !!companyId;
+  const { pathname } = useLocation();
+  const activeUserId = decodeURIComponent(pathname.split("/chats/people/")[1]?.split("/")[0] ?? "");
+  const { data: session } = useQuery({ queryKey: queryKeys.auth.session, queryFn: () => authApi.getSession(), enabled });
+  const currentUserId = session?.user.id ?? session?.session.userId ?? null;
+  const { data: directory } = useQuery(companyUserDirectoryQueryOptions(companyId, { enabled }));
+  const { data: chats } = useQuery({
+    queryKey: queryKeys.directChats.list(companyId ?? ""),
+    queryFn: () => directChatsApi.list(companyId!),
+    enabled,
+    staleTime: 30_000,
+  });
+
+  const people = useMemo(() => {
+    const chatByUser = new Map((chats ?? []).map((chat) => [chat.userId, chat]));
+    const needle = search.trim().toLocaleLowerCase();
+    return (directory?.users ?? [])
+      .filter((entry) => entry.principalId !== currentUserId && (entry.status === "active" || chatByUser.has(entry.principalId)))
+      .map((entry) => ({
+        id: entry.principalId,
+        name: entry.user?.name?.trim() || entry.user?.email?.trim() || entry.principalId.slice(0, 5),
+        image: entry.user?.image ?? null,
+        chat: chatByUser.get(entry.principalId),
+      }))
+      .filter((person) => !needle || person.name.toLocaleLowerCase().includes(needle))
+      .sort((a, b) => (b.chat?.lastMessageAt ?? "").localeCompare(a.chat?.lastMessageAt ?? "") || a.name.localeCompare(b.name));
+  }, [directory, chats, currentUserId, search]);
+
+  if (!enabled || !currentUserId || people.length === 0) return null;
+  return (
+    <nav aria-label="People" className="flex flex-col gap-1 border-b border-border pb-2" data-testid="direct-chat-people">
+      <h3 className="px-2.5 pt-1 text-xs font-medium text-muted-foreground">People</h3>
+      {people.map((person) => {
+        const selected = person.id === activeUserId;
+        const last = person.chat?.lastMessage;
+        const preview = last
+          ? `${last.authorUserId === currentUserId ? "You: " : ""}${last.shareId ? "Shared messages" : (last.body ?? "")}`
+          : "Start a conversation";
+        const unread = person.chat?.unreadCount ?? 0;
+        return (
+          <Link
+            key={person.id}
+            to={directChatPath(person.id)}
+            aria-label={`Open chat with ${person.name}`}
+            aria-current={selected ? "page" : undefined}
+            className={cn(
+              "flex min-w-0 items-center gap-3 rounded-md px-2.5 py-3 text-left text-inherit no-underline transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+              selected ? "bg-accent/60 text-foreground" : "hover:bg-accent/60",
+            )}
+          >
+            <span className="flex size-10 shrink-0 items-center justify-center">
+              <Avatar>
+                {person.image ? <AvatarImage src={person.image} alt="" /> : null}
+                <AvatarFallback>{initials(person.name)}</AvatarFallback>
+              </Avatar>
+            </span>
+            <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+              <span className="truncate text-sm font-semibold">{person.name}</span>
+              <span className={cn("truncate text-xs", unread > 0 ? "text-foreground" : "text-muted-foreground", last ? ANALYTICS_WORK_CONTENT_CLASS : null)}>
+                {preview}
+              </span>
+            </span>
+            {unread > 0 ? (
+              <Badge variant="ghost" aria-label={`${unread} unread ${unread === 1 ? "message" : "messages"} from ${person.name}`} className="count-unread shrink-0">
+                {unread}
+              </Badge>
+            ) : null}
+          </Link>
+        );
+      })}
+    </nav>
+  );
+}

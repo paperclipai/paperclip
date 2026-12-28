@@ -15,7 +15,7 @@ import { deriveOriginatingActor, isHeartbeatRunVisibleInMine, runFailureSummaryL
 import { usePublishSharedQueryData, useSharedPollingQuery } from "@/hooks/useSharedPolling";
 import { approvalsApi } from "../api/approvals";
 import { chatSharesApi } from "../api/chatShares";
-import { ChatShareInboxRow, chatShareDetailPath } from "../components/inbox/ChatShareInboxRow";
+import { ChatShareInboxRow, receivedChatSharePath } from "../components/inbox/ChatShareInboxRow";
 import { useChatSharingEnabled } from "../hooks/useChatSharingEnabled";
 import { accessApi } from "../api/access";
 import { authApi } from "../api/auth";
@@ -2690,7 +2690,7 @@ function StreamlinedInbox({
             } else if (item.kind === "failed_run") {
               act.navigate(`/agents/${item.run.agentId}/runs/${item.run.id}`);
             } else if (item.kind === "chat_share") {
-              act.navigate(chatShareDetailPath(item.share.id));
+              act.navigate(receivedChatSharePath(item.share));
             }
           }
           break;

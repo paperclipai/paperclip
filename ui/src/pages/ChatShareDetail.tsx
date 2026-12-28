@@ -1,13 +1,12 @@
 import { useEffect, useMemo, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import type { ChatShareItem, ReceivedChatShare } from "@paperclipai/shared";
-import { MessageSquareShare, Paperclip } from "lucide-react";
+import type { ReceivedChatShare } from "@paperclipai/shared";
+import { MessageSquareShare } from "lucide-react";
 import { authApi } from "@/api/auth";
 import { chatSharesApi } from "@/api/chatShares";
 import { experimentalSettingsQueryOptions } from "@/api/companies-query";
-import { AgentIdentity } from "@/components/AgentIdentity";
+import { ChatShareItems, chatShareSourceTaskPath } from "@/components/chat-sharing/ChatShareItems";
 import { Identity } from "@/components/Identity";
-import { MarkdownBody } from "@/components/MarkdownBody";
 import { PageSkeleton } from "@/components/PageSkeleton";
 import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
@@ -15,72 +14,12 @@ import { useCompany } from "@/context/CompanyContext";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { companyAgentsQuery } from "@/lib/company-agents-query";
-import { buildCompanyUserProfileMap, type CompanyUserProfile } from "@/lib/company-members";
+import { buildCompanyUserProfileMap } from "@/lib/company-members";
 import { companyUserDirectoryQueryOptions } from "@/lib/companyUserDirectoryQuery";
 import { describeChatShareItems } from "@/lib/inbox";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link, useParams } from "@/lib/router";
 import { cn } from "@/lib/utils";
-
-type AgentRef = { id: string; name: string };
-
-/** The task the share came from; opens at the first shared message when there is one. */
-export function chatShareSourceTaskPath(share: Pick<ReceivedChatShare, "issueId" | "issueIdentifier" | "items">): string {
-  const first = share.items[0];
-  const anchor = first?.type === "comment" ? `#comment-${first.sourceId}` : "";
-  return `/issues/${share.issueIdentifier ?? share.issueId}${anchor}`;
-}
-
-function SharedComment({
-  item,
-  users,
-  agents,
-}: {
-  item: ChatShareItem;
-  users: ReadonlyMap<string, CompanyUserProfile>;
-  agents: ReadonlyArray<AgentRef>;
-}) {
-  const { snapshot } = item;
-  const agentId = snapshot.authorAgentId;
-  const user = snapshot.authorUserId ? users.get(snapshot.authorUserId) : undefined;
-  return (
-    <div className="border border-border/60 rounded-md p-3" data-chat-share-item={item.type}>
-      <div className="flex items-center justify-between gap-2 mb-1">
-        {agentId ? (
-          <AgentIdentity agent={agents.find((agent) => agent.id === agentId) ?? { id: agentId, name: "Agent" }} size="sm" />
-        ) : (
-          <Identity name={user?.label ?? "User"} avatarUrl={user?.image} size="sm" />
-        )}
-        {snapshot.createdAt ? (
-          <span className="shrink-0 text-xs text-muted-foreground">{new Date(snapshot.createdAt).toLocaleString()}</span>
-        ) : null}
-      </div>
-      <MarkdownBody className={cn("text-sm", ANALYTICS_WORK_CONTENT_CLASS)}>{snapshot.body ?? ""}</MarkdownBody>
-      {snapshot.attachments.length > 0 ? (
-        <ul className="mt-2 space-y-1" aria-label="Attachments">
-          {snapshot.attachments.map((attachment, index) => (
-            <li key={`${attachment.name}:${index}`} className="flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
-              <Paperclip className="h-3 w-3 shrink-0" aria-hidden="true" />
-              <span className={cn("truncate", ANALYTICS_WORK_CONTENT_CLASS)}>{attachment.name}</span>
-            </li>
-          ))}
-        </ul>
-      ) : null}
-    </div>
-  );
-}
-
-function SharedArtifact({ item }: { item: ChatShareItem }) {
-  return (
-    <div
-      className="flex min-w-0 items-center gap-2 border border-border/60 rounded-md px-3 py-2 text-sm"
-      data-chat-share-item={item.type}
-    >
-      <span className={cn("min-w-0 truncate", ANALYTICS_WORK_CONTENT_CLASS)}>{item.snapshot.title ?? "Untitled"}</span>
-      {item.snapshot.detail ? <span className="shrink-0 text-xs text-muted-foreground">{item.snapshot.detail}</span> : null}
-    </div>
-  );
-}
 
 export function ChatShareDetail() {
   const { shareId } = useParams<{ shareId: string }>();
@@ -214,15 +153,7 @@ export function ChatShareDetail() {
 
       <div className="border border-border rounded-lg p-4 space-y-3">
         <h3 className="text-sm font-medium">{describeChatShareItems({ messageCount: share.items.filter((item) => item.type === "comment").length, artifactCount: share.items.filter((item) => item.type !== "comment").length })}</h3>
-        <div className="space-y-2">
-          {share.items.map((item) =>
-            item.type === "comment" ? (
-              <SharedComment key={item.id} item={item} users={users} agents={agents ?? []} />
-            ) : (
-              <SharedArtifact key={item.id} item={item} />
-            ),
-          )}
-        </div>
+        <ChatShareItems items={share.items} users={users} agents={agents ?? []} />
       </div>
     </div>
   );

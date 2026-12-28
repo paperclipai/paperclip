@@ -2900,6 +2900,15 @@ function invalidateActivityQueries(
     // Inbox rows. The sidebar badges, which count unread shares, were
     // invalidated above with every activity event.
     queryClient.invalidateQueries({ queryKey: queryKeys.chatShares.received(companyId) });
+    // A share also lands in the conversation between its sender and recipient.
+    queryClient.invalidateQueries({ queryKey: queryKeys.directChats.all(companyId) });
+    return;
+  }
+
+  if (entityType === "direct_chat") {
+    // Sent only to the two people of the conversation.
+    queryClient.invalidateQueries({ queryKey: queryKeys.directChats.all(companyId) });
+    queryClient.invalidateQueries({ queryKey: queryKeys.chatShares.received(companyId) });
     return;
   }
 

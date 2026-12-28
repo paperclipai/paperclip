@@ -1,0 +1,265 @@
+import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import type { DirectChatMessage } from "@paperclipai/shared";
+import { DIRECT_CHAT_MAX_MESSAGE_LENGTH } from "@paperclipai/shared";
+import { MessageSquareShare, SendHorizontal } from "lucide-react";
+import { authApi } from "@/api/auth";
+import { describeError } from "@/api/errors";
+import { experimentalSettingsQueryOptions } from "@/api/companies-query";
+import { directChatsApi } from "@/api/directChats";
+import { ChatShareItems, chatShareSourceTaskPath } from "@/components/chat-sharing/ChatShareItems";
+import { Identity } from "@/components/Identity";
+import { QueryErrorState } from "@/components/QueryView";
+import { Button } from "@/components/ui/button";
+import { Textarea } from "@/components/ui/textarea";
+import { useBreadcrumbs } from "@/context/BreadcrumbContext";
+import { useCompany } from "@/context/CompanyContext";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
+import { buildCompanyUserProfileMap, type CompanyUserProfile } from "@/lib/company-members";
+import { companyUserDirectoryQueryOptions } from "@/lib/companyUserDirectoryQuery";
+import { describeChatShareItems } from "@/lib/inbox";
+import { queryKeys } from "@/lib/queryKeys";
+import { Link, useParams, useSearchParams } from "@/lib/router";
+import { cn } from "@/lib/utils";
+
+function SharedInChat({
+  message,
+  users,
+  agents,
+}: {
+  message: DirectChatMessage;
+  users: ReadonlyMap<string, CompanyUserProfile>;
+  agents: ReadonlyArray<{ id: string; name: string }>;
+}) {
+  const share = message.share;
+  if (!share) {
+    return (
+      <p className="rounded-lg border border-border px-3 py-2 text-sm text-muted-foreground" data-testid="direct-chat-share-unavailable">
+        Shared messages that you can no longer open.
+      </p>
+    );
+  }
+  const note = share.note?.trim();
+  return (
+    <div className="w-full space-y-3 rounded-lg border border-border p-3" data-testid="direct-chat-share">
+      <div className="flex min-w-0 items-center gap-2 text-sm">
+        <MessageSquareShare className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+        <span className="shrink-0 font-medium">
+          Shared {describeChatShareItems({
+            messageCount: share.items.filter((item) => item.type === "comment").length,
+            artifactCount: share.items.filter((item) => item.type !== "comment").length,
+          })}
+        </span>
+        <Link to={chatShareSourceTaskPath(share)} className="min-w-0 truncate text-xs text-muted-foreground hover:text-foreground">
+          <span className="mr-1.5 font-mono">{share.issueIdentifier ?? share.issueId.slice(0, 8)}</span>
+          <span className={ANALYTICS_WORK_CONTENT_CLASS}>{share.issueTitle}</span>
+        </Link>
+      </div>
+      {note ? <p className={cn("whitespace-pre-wrap break-words text-sm", ANALYTICS_WORK_CONTENT_CLASS)}>{note}</p> : null}
+      <ChatShareItems items={share.items} users={users} agents={agents} />
+    </div>
+  );
+}
+
+export function DirectChat() {
+  const { userId: otherUserId } = useParams<{ userId: string }>();
+  const [searchParams] = useSearchParams();
+  const focusShareId = searchParams.get("share");
+  const { selectedCompanyId } = useCompany();
+  const { setBreadcrumbs } = useBreadcrumbs();
+  const queryClient = useQueryClient();
+  const companyId = selectedCompanyId ?? "";
+
+  const settingsQuery = useQuery(experimentalSettingsQueryOptions);
+  const settingsSettled = settingsQuery.data !== undefined || settingsQuery.isError;
+  const enabled = settingsQuery.data?.enableChatSharing === true && !!selectedCompanyId && !!otherUserId;
+
+  const { data: session } = useQuery({ queryKey: queryKeys.auth.session, queryFn: () => authApi.getSession() });
+  const currentUserId = session?.user.id ?? session?.session.userId ?? null;
+  const { data: directory } = useQuery(companyUserDirectoryQueryOptions(selectedCompanyId, { enabled }));
+  const users = useMemo(() => buildCompanyUserProfileMap(directory?.users), [directory]);
+  const other = otherUserId ? users.get(otherUserId) : undefined;
+  const otherName = other?.label ?? "Teammate";
+
+  const thread = useInfiniteQuery({
+    queryKey: queryKeys.directChats.thread(companyId, otherUserId ?? ""),
+    queryFn: ({ pageParam }) => directChatsApi.getThread(companyId, otherUserId!, pageParam),
+    initialPageParam: null as string | null,
+    getNextPageParam: (last) => last.nextBefore,
+    enabled,
+    staleTime: 15_000,
+    refetchOnWindowFocus: false,
+  });
+  // Pages arrive newest first; each page is oldest first. An id can repeat at a page edge.
+  const messages = useMemo(() => {
+    const seen = new Set<string>();
+    return [...(thread.data?.pages ?? [])]
+      .reverse()
+      .flatMap((page) => page.messages)
+      .filter((message) => (seen.has(message.id) ? false : (seen.add(message.id), true)));
+  }, [thread.data]);
+  const needsAgents = messages.some((message) => message.share?.items.some((item) => item.snapshot.authorAgentId));
+  const { data: agents } = useQuery({ ...companyAgentsQuery(companyId), enabled: enabled && needsAgents });
+
+  useEffect(() => {
+    setBreadcrumbs([{ label: "Chat", href: "/chats" }, { label: otherName }]);
+  }, [setBreadcrumbs, otherName]);
+  usePageContentReady(!otherUserId || (settingsSettled && (!enabled || thread.data !== undefined || !!thread.error)));
+
+  // Reading the conversation reads it on the server, which also reads the
+  // shares in it, so the Inbox row and the sidebar count follow from a refetch.
+  const newestId = messages.at(-1)?.id ?? null;
+  const newestFromOther = messages.at(-1)?.authorUserId !== currentUserId;
+  const markedRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!enabled || !newestId || !currentUserId || !newestFromOther || markedRef.current === newestId) return;
+    markedRef.current = newestId;
+    void directChatsApi.markRead(companyId, otherUserId!).then(
+      () => {
+        void queryClient.invalidateQueries({ queryKey: queryKeys.directChats.list(companyId) });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.chatShares.received(companyId) });
+        void queryClient.invalidateQueries({ queryKey: queryKeys.sidebarBadges(companyId) });
+      },
+      () => {
+        // Still unread on the server; the next visit tries again.
+        markedRef.current = null;
+      },
+    );
+  }, [enabled, newestId, newestFromOther, currentUserId, companyId, otherUserId, queryClient]);
+
+  // Opens at the share the Inbox row pointed to; otherwise stays at the newest message.
+  const endRef = useRef<HTMLDivElement | null>(null);
+  const focusedRef = useRef(false);
+  useEffect(() => {
+    if (!newestId) return;
+    const target = !focusedRef.current && focusShareId ? document.getElementById(`direct-chat-share-${focusShareId}`) : null;
+    focusedRef.current = true;
+    (target ?? endRef.current)?.scrollIntoView({ block: target ? "start" : "end" });
+  }, [newestId, focusShareId]);
+
+  const [draft, setDraft] = useState("");
+  // One id per draft, so a retry after a lost response does not send the message twice.
+  const requestIdRef = useRef<string | null>(null);
+  const send = useMutation({
+    mutationFn: (body: string) => {
+      requestIdRef.current ??= crypto.randomUUID();
+      return directChatsApi.send(companyId, otherUserId!, { body, clientRequestId: requestIdRef.current });
+    },
+    onSuccess: () => {
+      requestIdRef.current = null;
+      setDraft("");
+      void queryClient.invalidateQueries({ queryKey: queryKeys.directChats.all(companyId) });
+    },
+  });
+  const text = draft.trim();
+  const canSend = enabled && text.length > 0 && text.length <= DIRECT_CHAT_MAX_MESSAGE_LENGTH && !send.isPending;
+  const submit = (event?: FormEvent) => {
+    event?.preventDefault();
+    if (canSend) send.mutate(text);
+  };
+  const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) submit(event);
+  };
+
+  const notFound = <p className="text-sm text-muted-foreground">Conversation not found.</p>;
+  if (!otherUserId) return notFound;
+  if (!settingsSettled) return <p role="status" className="text-sm text-muted-foreground">Loading conversation…</p>;
+  if (!enabled) return notFound;
+  if (thread.error && !thread.data) {
+    return (
+      <QueryErrorState
+        size="page"
+        error={thread.error}
+        action="load this conversation"
+        onRetry={() => void thread.refetch()}
+        retrying={thread.isFetching}
+      />
+    );
+  }
+  if (!thread.data) return <p role="status" className="text-sm text-muted-foreground">Loading conversation…</p>;
+
+  return (
+    <div className="mx-auto flex h-full min-h-0 w-full max-w-3xl flex-col" data-testid="direct-chat">
+      <header className="flex shrink-0 items-center gap-2 border-b border-border py-3">
+        <Identity name={otherName} avatarUrl={other?.image} />
+      </header>
+      <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto py-4 scrollbar-auto-hide">
+        {thread.hasNextPage ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="self-center"
+            disabled={thread.isFetchingNextPage}
+            onClick={() => void thread.fetchNextPage()}
+          >
+            {thread.isFetchingNextPage ? "Loading…" : "Show earlier messages"}
+          </Button>
+        ) : null}
+        {messages.length === 0 ? (
+          <p className="m-auto max-w-sm text-center text-sm text-muted-foreground">
+            No messages yet. Write to {otherName}, or share messages from a chat and they will appear here.
+          </p>
+        ) : null}
+        {messages.map((message) => {
+          const mine = message.authorUserId === currentUserId;
+          const body = message.body?.trim();
+          return (
+            <div
+              key={message.id}
+              id={message.shareId ? `direct-chat-share-${message.shareId}` : undefined}
+              data-direct-chat-message={mine ? "mine" : "theirs"}
+              className={cn("flex flex-col gap-1", mine ? "items-end" : "items-start")}
+            >
+              <span className="flex items-baseline gap-2 text-xs text-muted-foreground">
+                {mine ? null : <span className="font-medium text-foreground">{otherName}</span>}
+                <time dateTime={message.createdAt}>{new Date(message.createdAt).toLocaleString()}</time>
+              </span>
+              {message.shareId ? (
+                <div className="w-full max-w-(--pct-85)">
+                  <SharedInChat message={message} users={users} agents={agents ?? []} />
+                </div>
+              ) : null}
+              {body ? (
+                <p
+                  className={cn(
+                    "max-w-(--pct-85) whitespace-pre-wrap break-words text-sm",
+                    ANALYTICS_WORK_CONTENT_CLASS,
+                    mine ? "rounded-2xl bg-(--liveness-blue) px-3.5 py-2 text-white" : "text-foreground",
+                  )}
+                >
+                  {body}
+                </p>
+              ) : null}
+            </div>
+          );
+        })}
+        <div ref={endRef} aria-hidden="true" />
+      </div>
+      <form onSubmit={submit} className="flex shrink-0 flex-col gap-2 border-t border-border py-3">
+        {send.error ? (
+          <p role="alert" className="text-sm text-destructive">
+            Couldn&apos;t send the message. {describeError(send.error).body}
+          </p>
+        ) : null}
+        <div className="flex items-end gap-2">
+          <Textarea
+            aria-label={`Message ${otherName}`}
+            placeholder={`Message ${otherName}`}
+            value={draft}
+            rows={1}
+            maxLength={DIRECT_CHAT_MAX_MESSAGE_LENGTH}
+            onChange={(event) => setDraft(event.target.value)}
+            onKeyDown={onKeyDown}
+            className="max-h-40 min-h-9 flex-1 resize-none"
+          />
+          <Button type="submit" size="icon" aria-label="Send message" disabled={!canSend}>
+            <SendHorizontal className="size-4" aria-hidden="true" />
+          </Button>
+        </div>
+      </form>
+    </div>
+  );
+}

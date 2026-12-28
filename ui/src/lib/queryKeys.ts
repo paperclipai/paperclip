@@ -775,6 +775,11 @@ export const queryKeys = {
     sent: (companyId: string) => ["chat-shares", companyId, "sent"] as const,
     detail: (companyId: string, shareId: string) => ["chat-shares", companyId, "detail", shareId] as const,
   },
+  directChats: {
+    all: (companyId: string) => ["direct-chats", companyId] as const,
+    list: (companyId: string) => ["direct-chats", companyId, "list"] as const,
+    thread: (companyId: string, userId: string) => ["direct-chats", companyId, "thread", userId] as const,
+  },
   activity: (companyId: string) => ["activity", companyId] as const,
   costs: (companyId: string, from?: string, to?: string) =>
     ["costs", companyId, from, to] as const,

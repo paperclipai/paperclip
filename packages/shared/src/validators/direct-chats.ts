@@ -1,0 +1,15 @@
+import { z } from "zod";
+import { DIRECT_CHAT_MAX_MESSAGE_LENGTH } from "../types/direct-chats.js";
+
+export const sendDirectChatMessageSchema = z.object({
+  body: z.string().trim().min(1).max(DIRECT_CHAT_MAX_MESSAGE_LENGTH),
+  /** Repeating a request with the same id returns the message it already made. */
+  clientRequestId: z.string().trim().min(1).max(200).optional(),
+});
+export type SendDirectChatMessageInput = z.infer<typeof sendDirectChatMessageSchema>;
+
+export const listDirectChatMessagesQuerySchema = z.object({
+  before: z.string().datetime().optional(),
+  limit: z.coerce.number().int().min(1).max(200).optional(),
+});
+export type ListDirectChatMessagesQuery = z.infer<typeof listDirectChatMessagesQuerySchema>;
