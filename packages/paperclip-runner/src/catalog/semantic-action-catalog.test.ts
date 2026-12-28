@@ -124,7 +124,7 @@ describe("semantic action catalog", () => {
       (action) => action.operationId,
     );
 
-    expect(operationIds).toHaveLength(69);
+    expect(operationIds).toHaveLength(72);
     expect(operationIds).toContain("search_routine_templates");
     expect(operationIds).toContain("get_routine_template");
     expect(operationIds).toContain("recommend_routine_template");

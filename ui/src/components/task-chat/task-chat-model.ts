@@ -19,6 +19,7 @@ import type { TaskChatRoutineEditItem } from "./routine-edit-items";
 export type { TaskChatRoutineEditItem };
 import type {
   Issue,
+  IssueTimer,
   TaskBrowser,
   IssueAttachment,
   IssueCommentMetadata,
@@ -732,11 +733,19 @@ export interface TaskChatBrowserItem {
   timestamp: string;
 }
 
+export interface TaskChatTimerItem {
+  id: string;
+  kind: "timer";
+  timer: IssueTimer;
+  timestamp: string;
+}
+
 export type TaskChatItem =
   | { id: string; kind: "pending_question"; question: AttentionItem }
   | { id: string; kind: "decision_receipt"; receipt: DecisionHistoryItem }
   | { id: string; kind: "task_handoff"; handoff: ConversationTaskHandoff; animateEntry?: boolean }
   | TaskChatBrowserItem
+  | TaskChatTimerItem
   | TaskChatTaskCreatedItem
   | TaskChatProjectCreatedItem
   | TaskChatSkillCreatedItem

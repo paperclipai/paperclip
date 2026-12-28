@@ -594,6 +594,12 @@ interface IssueChatThreadProps {
   /** Browser sessions are placed chronologically by the default task thread. */
   browsers?: import("@paperclipai/shared").TaskBrowser[];
   onOpenBrowser?: (browserId: string) => void;
+  /** Scheduled/completed task & chat timers interleaved chronologically in the thread. */
+  issueTimers?: import("@paperclipai/shared").IssueTimer[];
+  issueTimersBusy?: boolean;
+  issueTimerErrors?: Record<string, string>;
+  onCancelTimer?: (timerId: string) => void | Promise<unknown>;
+  onRescheduleTimer?: (timerId: string, fireAt: string) => void | Promise<unknown>;
   hasOlderComments?: boolean;
   comments: IssueChatComment[];
   interactions?: IssueThreadInteraction[];
