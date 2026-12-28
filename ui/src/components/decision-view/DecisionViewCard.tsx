@@ -189,7 +189,12 @@ export function DecisionViewCard({
         flushInTakeover && "-mx-(--sz-18px) -mb-(--sz-18px)",
       )}
     >
-      <div className="min-w-0 flex-1">
+      <div
+        className={cn(
+          "min-w-0 flex-1",
+          flushInTakeover && "max-h-20 overflow-y-auto overscroll-y-contain",
+        )}
+      >
         {draft?.summary ? (
           <p
             data-testid="decision-view-summary"
@@ -403,7 +408,7 @@ export function DecisionViewCard({
             </TaskChatComposerTakeoverControls>
           ) : null}
           {showPromptSubtitle ? (
-            <p className="shrink-0 pb-3 text-xs leading-relaxed text-muted-foreground">
+            <p className="max-h-20 shrink-0 overflow-y-auto overscroll-y-contain pb-3 text-xs leading-relaxed text-muted-foreground">
               {prompt}
             </p>
           ) : null}
@@ -481,7 +486,7 @@ export function DecisionViewCard({
           data-testid="decision-view-error"
           className={cn(
             "shrink-0 border-t border-destructive/40 bg-destructive/10 px-5 py-2.5 text-xs text-destructive",
-            isTakeover && "-mx-(--sz-18px)",
+            isTakeover && "-mx-(--sz-18px) max-h-20 overflow-y-auto overscroll-y-contain",
           )}
         >
           {effectiveError}

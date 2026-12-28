@@ -530,9 +530,15 @@ describe("DecisionViewCard trusted host commit boundary", () => {
       });
       expect(iframe.style.height).toBe("920px");
 
-      // Trusted footer stays shrink-0 pinned at the bottom
+      // Trusted footer stays shrink-0 pinned at the bottom, and bounds long summary/prompt text
       const footer = container.querySelector('[data-testid="decision-view-footer"]') as HTMLElement;
       expect(footer.className).toContain("shrink-0");
+      const summaryContainer = footer.firstElementChild as HTMLElement;
+      expect(summaryContainer.className).toContain("max-h-20");
+      expect(summaryContainer.className).toContain("overflow-y-auto");
+      const promptEl = card.querySelector("p") as HTMLElement;
+      expect(promptEl.className).toContain("max-h-20");
+      expect(promptEl.className).toContain("overflow-y-auto");
     } finally {
       controlsSlot.remove();
     }
