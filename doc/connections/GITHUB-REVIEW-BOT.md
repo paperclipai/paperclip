@@ -270,6 +270,30 @@ where supported. Paperclip does not change repository rules. GitHub account and
 repository plan restrictions may limit required-check enforcement. If automatic
 execution is disallowed, a gated head requests an authorized manual review.
 
+## Review extensions
+
+A plugin with the `github.reviews.extend` capability can add structured data to
+a review and one link to its summary. It creates no extra task, comment or merge
+check. The [plugin SDK](../../packages/plugins/sdk/README.md#github-review-extensions)
+describes the contract.
+
+- An extension is active only for companies with a saved configuration for the
+  plugin. Installing it does not share other companies' diffs.
+- Save an existing bot's configuration once after an upgrade that adds
+  `extensions` to `submit_review`. Tool discovery keeps the last reviewed input
+  schema, and extensions stay off until it accepts them.
+- When `begin_review` returns `extensionInstructions`, a complete review with
+  reviewed files must include each named extension. A rejected extension fails
+  `submit_review` with the correction to make. Resubmit the same review.
+- If a plugin fails or times out, the review publishes without its data or link.
+- Inline replies and disabled summaries never call a plugin. An incomplete
+  review is never sent to one.
+- The first accepted extension is final for that review. A resubmission of the
+  same review keeps it.
+- The plugin receives the reviewed paths, their patches, and the location and
+  severity of findings allowed as inline comments. It never receives the text of
+  findings or the bot's GitHub credentials.
+
 ## Publication recovery
 
 GitHub bot tools have a sixty-second default deadline. A caller can request a

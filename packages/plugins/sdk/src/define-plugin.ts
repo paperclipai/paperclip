@@ -52,6 +52,7 @@ import type {
   InspectionFormatResponseParams,
   InspectionFormatResponseResult,
 } from "./inspection-authority.js";
+import type { GitHubReviewExtensionRequest, GitHubReviewExtensionResult } from "@paperclipai/shared";
 /**
  * `definePlugin` — the top-level helper for authoring a Paperclip plugin.
  *
@@ -527,6 +528,8 @@ export interface PluginDefinition {
   onPluginAvailabilityNotice?(
     notice: PluginAvailabilityNotice,
   ): Promise<PluginAvailabilityNotifyResult>;
+
+  onExtendGitHubReview?(params: GitHubReviewExtensionRequest): Promise<GitHubReviewExtensionResult>;
 
   /**
    * Called when Paperclip needs the current normalized status for one external

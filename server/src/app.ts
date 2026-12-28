@@ -725,6 +725,7 @@ export async function createApp(
     pluginWorkerManager: workerManager,
   });
   const chatChannels = chatChannelService(db, {
+    pluginWorkerManager: workerManager,
     allowLocalVoiceBoard: opts.deploymentMode === "local_trusted",
     deferWebhookProcessing: true,
     heartbeat: connectionIntentHeartbeat,
@@ -1109,6 +1110,7 @@ export async function createApp(
       { errorCode: "github_review_superseded", expectedStatus: "running", suppressImmediateRecovery: true },
     ),
     pluginToolDispatcher: toolDispatcher,
+    githubReviewExtensionWorkers: workerManager,
     deploymentMode: opts.deploymentMode,
     deploymentExposure: opts.deploymentExposure,
     trustedLocalStdioRuntimeHost,

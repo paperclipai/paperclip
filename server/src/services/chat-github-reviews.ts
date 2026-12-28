@@ -22,6 +22,11 @@ import {
   readGitHubPullRequestArtifacts,
   resolveGitHubArtifactBodyFromAttachment,
 } from "./chat-channels/github/pr-artifacts.js";
+import {
+  githubReviewExtensionService,
+  type GitHubReviewExtensionLinks,
+  type GitHubReviewExtensionWorkers,
+} from "./chat-channels/github/review-extensions.js";
 import { githubPublicationRetry, GITHUB_INLINE_RETRY_WINDOW_MS, GITHUB_INLINE_MAX_ATTEMPTS } from "./chat-channels/github/retry.js";
 import { createHash } from "node:crypto";
 import { githubResponseCommentService, writeGitHubResponseComment } from "./chat-github-response-comments.js";
@@ -158,13 +163,21 @@ const formalSchema = commentSchema
   })
   .strict();
 
+function publicationParameters(toolName: string, input: unknown) {
+  if (toolName !== "submit_review" || !input || typeof input !== "object" || !("extensions" in input)) return input;
+  const { extensions: _extensions, ...parameters } = input;
+  return parameters;
+}
+
 export type StopSupersededGitHubReviewRun = (runId: string) => Promise<{ status: string } | null>;
 
 export function githubChatReviewService(
   db: Db,
   fetchImpl = fetch,
   stopSupersededRun?: StopSupersededGitHubReviewRun,
+  pluginWorkers?: GitHubReviewExtensionWorkers,
 ) {
+  const reviewExtensions = githubReviewExtensionService(db, pluginWorkers);
   async function scope(session: Session, publishing = false) {
     if (!session.agentId || !session.issueId || !session.runId)
       throw forbidden(
@@ -649,7 +662,7 @@ export function githubChatReviewService(
         operation,
         invocationId,
         toolName,
-        parameters,
+        parameters: publicationParameters(toolName, parameters),
         runtimeGeneration:
           (source.endpoint.setup as { runtimeGeneration?: number })
             .runtimeGeneration ?? 0,
@@ -730,7 +743,7 @@ export function githubChatReviewService(
     if (!action) return null;
     const binding = action.payload.session as Session;
     if (binding.companyId !== session.companyId || binding.agentId !== session.agentId || binding.runId !== session.runId ||
-      binding.issueId !== session.issueId || hash(action.payload.parameters) !== hash(input))
+      binding.issueId !== session.issueId || hash(action.payload.parameters) !== hash(publicationParameters(name, input)))
       throw conflict("This GitHub invocation is bound to a different publication");
     await assertPublicationAuthority(source, action);
     const result = await receipt(action.id);
@@ -765,7 +778,8 @@ export function githubChatReviewService(
       if (existing) {
         const binding = existing.payload.session as Session;
         if (binding.companyId !== session.companyId || binding.agentId !== session.agentId ||
-          binding.runId !== session.runId || binding.issueId !== session.issueId || hash(existing.payload.parameters) !== hash(input))
+          binding.runId !== session.runId || binding.issueId !== session.issueId ||
+          hash(existing.payload.parameters) !== hash(publicationParameters(name, input)))
           throw conflict("This GitHub invocation is bound to a different publication");
         const result = await publishAndWait(existing.id, deadline);
         if (name !== "submit_review") return result;
@@ -816,6 +830,7 @@ export function githubChatReviewService(
           source.repositoryId,
           source.number,
         );
+        if (previous?.assessment) delete previous.assessment.extensions;
         return {
           untrusted: true,
           pull,
@@ -823,6 +838,8 @@ export function githubChatReviewService(
           configurationRevision:
             configuration?.revision ?? source.config.revision,
           canCorrectPublishedAssessment: Boolean(publishedForHead),
+          ...(publishedForHead && (configuration?.policy ?? source.policy).publishSummary
+            && await reviewExtensions.instructions(source, pull.head.sha)),
           previousAssessment: previous
             ? {
                 reviewedCommit: previous.headSha,
@@ -955,6 +972,7 @@ export function githubChatReviewService(
           reviewedCommit: existing?.headSha ?? published.headSha,
           state: existing?.state ?? published.state,
           findingCategories: policySnapshot.findingCategories,
+          ...(policySnapshot.publishSummary && await reviewExtensions.instructions(source, pull.head.sha)),
         };
       }
       const review = await reviewForHead(source, pull);
@@ -963,6 +981,7 @@ export function githubChatReviewService(
         reviewedCommit: review.headSha,
         state: review.state,
         findingCategories: review.policySnapshot.findingCategories,
+        ...(review.policySnapshot.publishSummary && await reviewExtensions.instructions(source, pull.head.sha)),
       };
     }
     if (name === "submit_review") {
@@ -1050,6 +1069,11 @@ export function githubChatReviewService(
         ...(unanchoredFindingIndexes.length ? { unanchoredFindingIndexes } : {}),
         ...(summaryFindingIndexes.length ? { summaryFindingIndexes } : {}),
       };
+      assessment.extensions = review?.assessment
+        ? review.assessment.extensions
+        : policySnapshot.publishSummary
+          ? await reviewExtensions.prepare(source, assessment, byPath)
+          : undefined;
       // Commit the immutable assessment and its publication together. A restart
       // must never leave a stored result with no durable publication intent.
       const conclusion = githubReviewConclusion(
@@ -1113,6 +1137,7 @@ export function githubChatReviewService(
               .where(eq(chatGitHubReviews.id, targetId))
               .for("update")
           : [];
+        if (current?.assessment) assessment.extensions = current.assessment.extensions;
         if (
           !current ||
           (current.assessment && hash(current.assessment) !== hash(assessment))
@@ -1556,7 +1581,7 @@ export function githubChatReviewService(
               .limit(1);
             if (!review?.assessment)
               throw conflict("Review assessment is unavailable");
-            await currentHead(review.headSha);
+            const authorized = await currentHead(review.headSha);
             const assessment = validateGitHubReviewAssessment(
               review.assessment,
               review.headSha,
@@ -1610,6 +1635,18 @@ export function githubChatReviewService(
             const historyLink = board
               ? ` · [Review history](${board}/apps/chat/${source.endpoint.id}/reviews)`
               : "";
+            const savedLinks = (fresh.result?.extensionLinks ?? {}) as GitHubReviewExtensionLinks;
+            const { links: extensionLinks, retry: extensionRetry } = source.policy.publishSummary && review.policySnapshot.publishSummary
+              ? await reviewExtensions.publish(authorized, assessment, savedLinks, Number(fresh.result?.attempts ?? 0))
+              : { links: {}, retry: undefined };
+            if (Object.keys(extensionLinks).some(key => !savedLinks[key]))
+              await lease.commit(async tx => {
+                await tx.update(chatActions).set({
+                  result: sql`coalesce(${chatActions.result}, '{}'::jsonb) || ${JSON.stringify({ extensionLinks })}::jsonb`,
+                  updatedAt: new Date(),
+                }).where(eq(chatActions.id, action.id));
+              });
+            if (extensionRetry) throw extensionRetry;
             const summary = projectSafeChatPublicationText(
               `${githubReviewSummary({
                 botDisplayName: source.endpoint.botDisplayName,
@@ -1618,7 +1655,7 @@ export function githubChatReviewService(
                 score: assessment.complete ? assessment.score : null,
                 summary: githubReviewSummaryWithFindings(assessment.summary, summaryFindings),
                 rationale: assessment.rationale,
-              })}\n\nReviewed commit: \`${review.headSha}\`\n\nCoverage: ${assessment.coverage.reviewedPaths.length} files.\n${assessment.coverage.limitations.join("\n")}\n\nTask: ${taskLink} · ${runLink}${historyLink}`,
+              })}${Object.values(extensionLinks).map(({ label, url }) => `\n\n[${label}](${url})`).join("")}\n\nReviewed commit: \`${review.headSha}\`\n\nCoverage: ${assessment.coverage.reviewedPaths.length} files.\n${assessment.coverage.limitations.join("\n")}\n\nTask: ${taskLink} · ${runLink}${historyLink}`,
             );
             const summaryMarker = marker(
               "review",

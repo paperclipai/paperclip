@@ -5,7 +5,7 @@ import { githubBotCredentials } from "./chat-github-client.js";
 import { toolAccessPolicyService } from "./tool-access-policy.js";
 import { agents, toolCatalogEntries } from "@paperclipai/db";
 import { GITHUB_BOT_TOOLS, syncGitHubBotTools } from "./chat-github-tools.js";
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, getTableColumns, sql } from "drizzle-orm";
 import {
   chatEndpoints,
   chatEndpointResources,
@@ -24,6 +24,7 @@ import {
   safeGitHubInstallationManagementUrl,
   updateGitHubChatConfigurationSchema,
   type GitHubChatConfiguration,
+  type GitHubReviewAssessment,
   type GitHubVerificationCheck,
 } from "@paperclipai/shared";
 import { HttpError, badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
@@ -42,6 +43,11 @@ function isGitHubNotFoundError(error: unknown): boolean {
   if (!error.details || typeof error.details !== "object") return false;
   return (error.details as { providerStatus?: unknown }).providerStatus === 404;
 }
+
+const reviewWithoutExtensions = {
+  ...getTableColumns(chatGitHubReviews),
+  assessment: sql<GitHubReviewAssessment | null>`${chatGitHubReviews.assessment} - 'extensions'`,
+};
 
 export function githubChatManagementService(db: Db, fetchImpl = fetch) {
   async function endpoint(id: string) {
@@ -818,7 +824,7 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
     },
     review: async (endpointId: string, reviewId: string) => {
       const bot = await endpoint(endpointId);
-      const [review] = await db.select().from(chatGitHubReviews).where(and(
+      const [review] = await db.select(reviewWithoutExtensions).from(chatGitHubReviews).where(and(
         eq(chatGitHubReviews.companyId, bot.companyId),
         eq(chatGitHubReviews.endpointId, endpointId),
         eq(chatGitHubReviews.id, reviewId),
@@ -829,7 +835,7 @@ export function githubChatManagementService(db: Db, fetchImpl = fetch) {
     reviews: async (endpointId: string) => {
       const bot = await endpoint(endpointId);
       return db
-        .select()
+        .select(reviewWithoutExtensions)
         .from(chatGitHubReviews)
         .where(
           and(

@@ -575,6 +575,7 @@ export type {
   AiProviderRuntimeRequest,
   AiProviderRuntimeResult,
 } from "@paperclipai/shared";
+export type { GitHubReviewExtensionLink, GitHubReviewExtensionRequest, GitHubReviewExtensionResult } from "@paperclipai/shared";
 
 export { MAX_ENVIRONMENT_TASK_FILE_BYTES, ENVIRONMENT_TASK_AUTH_FILE_PROVIDERS, ENVIRONMENT_TASK_PROVIDER_CREDENTIAL_KEY_SETS, environmentRunnerLaunchRequirementsSchema, environmentTaskOperationSchema, environmentTaskResultSchema, environmentTaskCredentialSchema, environmentTaskConfiguredEnvironmentSchema, MAX_CONFIGURED_ENVIRONMENT_KEYS, MAX_CONFIGURED_ENVIRONMENT_ENTRY_BYTES, MAX_CONFIGURED_ENVIRONMENT_BYTES, parseEnvironmentTaskResult } from "./environment-tasks.js";
 export type { PluginEnvironmentTaskOperation, PluginEnvironmentTaskParams, PluginEnvironmentTaskResult, PluginEnvironmentTaskCredential, PluginEnvironmentTaskAuthFileProvider, PluginEnvironmentTaskCredentialProvider, PluginEnvironmentTaskConfiguredEnvironment, PluginEnvironmentTaskExecutionContext } from "./environment-tasks.js";

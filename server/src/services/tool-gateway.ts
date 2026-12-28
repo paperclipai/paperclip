@@ -97,6 +97,7 @@ import {
   githubBotToolsForSession,
 } from "./chat-github-tools.js";
 import { githubChatReviewService, type StopSupersededGitHubReviewRun } from "./chat-github-reviews.js";
+import type { GitHubReviewExtensionWorkers } from "./chat-channels/github/review-extensions.js";
 import { runIdentityContexts } from "@paperclipai/db";
 import { executeSpekoVoiceTool, spekoToolsForSession } from "./voice/speko-agent-tools.js";
 import { captureRunIdentityWithRetry } from "./run-identity.js";
@@ -1708,6 +1709,7 @@ export function createToolGatewayService(
     toolActionSigningSecret?: string;
     onToolActionSettled?: (actionRequestId: string) => Promise<unknown>;
     stopSupersededGitHubReviewRun?: StopSupersededGitHubReviewRun;
+    githubReviewExtensionWorkers?: GitHubReviewExtensionWorkers;
     /** Test seam for deterministic remote MCP protocol fixtures. */
     remoteHttpRequest?: (url: string, init: RequestInit) => Promise<Response>;
     /** Test seam for refreshing personal Gmail grants. */
@@ -5327,7 +5329,7 @@ export function createToolGatewayService(
     }
     if (tool.providerType === "paperclip_github_chat") {
       try {
-        const data = await githubChatReviewService(db, fetch, options.stopSupersededGitHubReviewRun)
+        const data = await githubChatReviewService(db, fetch, options.stopSupersededGitHubReviewRun, options.githubReviewExtensionWorkers)
           .execute(session, tool.upstreamToolName ?? "", parameters, invocationId);
         return { content: JSON.stringify(data), data };
       } catch (error) {

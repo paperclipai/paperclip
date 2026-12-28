@@ -9,6 +9,7 @@ import type {
   AiProviderFastResponseRequest,
   AiProviderRevokeRequest,
   AiProviderRuntimeRequest,
+  GitHubReviewExtensionRequest,
 } from "@paperclipai/shared";
 import { environmentCreationCleanupErrorData } from "./environment-creation-cleanup.js";
 import { environmentSyncErrorData, withEnvironmentSyncErrorCapture } from "./environment-sync-error.js";
@@ -1958,6 +1959,9 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
         if (!plugin.definition.onTelemetryEvent) throw methodNotImplemented("emitTelemetryEvent");
         await plugin.definition.onTelemetryEvent(params as TelemetryPluginEvent);
         return null;
+      case "extendGitHubReview":
+        if (!plugin.definition.onExtendGitHubReview) throw methodNotImplemented("extendGitHubReview");
+        return plugin.definition.onExtendGitHubReview(params as GitHubReviewExtensionRequest);
       case "resolveExternalObject":
         return handleResolveExternalObject(params as ResolveExternalObjectParams);
       case "refreshExternalObjects":
@@ -2192,6 +2196,7 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
     if (plugin.definition.onResolveFastResponseRuntime) supportedMethods.push("resolveFastResponseRuntime");
     if (plugin.definition.onPluginAvailabilityNotice) supportedMethods.push("notifyPluginAvailability");
     if (plugin.definition.onTelemetryEvent) supportedMethods.push("emitTelemetryEvent");
+    if (plugin.definition.onExtendGitHubReview) supportedMethods.push("extendGitHubReview");
     if (plugin.definition.onResolveExternalObject) supportedMethods.push("resolveExternalObject");
     if (plugin.definition.onRefreshExternalObjects) supportedMethods.push("refreshExternalObjects");
     if (plugin.definition.onEnvironmentValidateConfig) supportedMethods.push("environmentValidateConfig");
