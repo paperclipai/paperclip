@@ -63,7 +63,14 @@ function SharedInChat({
   );
 }
 
+/** One conversation per mount: a draft, its retry id and the read state never follow the viewer to another person. */
 export function DirectChat() {
+  const { userId } = useParams<{ userId: string }>();
+  const { selectedCompanyId } = useCompany();
+  return <DirectChatConversation key={`${selectedCompanyId ?? ""}:${userId ?? ""}`} />;
+}
+
+function DirectChatConversation() {
   const { userId: otherUserId } = useParams<{ userId: string }>();
   const [searchParams] = useSearchParams();
   const focusShareId = searchParams.get("share");
@@ -110,11 +117,15 @@ export function DirectChat() {
 
   // Reading the conversation reads it on the server, which also reads the
   // shares in it, so the Inbox row and the sidebar count follow from a refetch.
+  // Every visit reads once, whoever wrote last: an older share from the other
+  // person can wait under the viewer's own newest message.
   const newestId = messages.at(-1)?.id ?? null;
   const newestFromOther = messages.at(-1)?.authorUserId !== currentUserId;
   const markedRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!enabled || !newestId || !currentUserId || !newestFromOther || markedRef.current === newestId) return;
+    if (!enabled || !newestId || !currentUserId || markedRef.current === newestId) return;
+    if (!newestFromOther && markedRef.current !== null) return;
+    const previous = markedRef.current;
     markedRef.current = newestId;
     void directChatsApi.markRead(companyId, otherUserId!).then(
       () => {
@@ -124,32 +135,51 @@ export function DirectChat() {
       },
       () => {
         // Still unread on the server; the next visit tries again.
-        markedRef.current = null;
+        markedRef.current = previous;
       },
     );
   }, [enabled, newestId, newestFromOther, currentUserId, companyId, otherUserId, queryClient]);
 
-  // Opens at the share the Inbox row pointed to; otherwise stays at the newest message.
+  // Opens at the share the Inbox row pointed to, loading earlier messages
+  // until it is on the page; otherwise stays at the newest message.
   const endRef = useRef<HTMLDivElement | null>(null);
-  const focusedRef = useRef(false);
+  const jumpedShareRef = useRef<string | null>(null);
+  const { hasNextPage, isFetchingNextPage, fetchNextPage } = thread;
+  const oldestId = messages[0]?.id ?? null;
+  const seeking = !!focusShareId && jumpedShareRef.current !== focusShareId;
   useEffect(() => {
-    if (!newestId) return;
-    const target = !focusedRef.current && focusShareId ? document.getElementById(`direct-chat-share-${focusShareId}`) : null;
-    focusedRef.current = true;
-    (target ?? endRef.current)?.scrollIntoView({ block: target ? "start" : "end" });
-  }, [newestId, focusShareId]);
+    if (!newestId || !focusShareId || jumpedShareRef.current === focusShareId) return;
+    const target = document.getElementById(`direct-chat-share-${focusShareId}`);
+    if (target) {
+      jumpedShareRef.current = focusShareId;
+      target.scrollIntoView({ block: "start" });
+    } else if (hasNextPage) {
+      if (!isFetchingNextPage) void fetchNextPage();
+    } else {
+      // Not in this conversation, or no longer readable: stay at the newest message.
+      jumpedShareRef.current = focusShareId;
+      endRef.current?.scrollIntoView({ block: "end" });
+    }
+  }, [newestId, oldestId, focusShareId, hasNextPage, isFetchingNextPage, fetchNextPage]);
+  useEffect(() => {
+    if (newestId && !seeking) endRef.current?.scrollIntoView({ block: "end" });
+    // A new newest message scrolls to it; finishing a jump does not.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [newestId]);
 
   const [draft, setDraft] = useState("");
-  // One id per draft, so a retry after a lost response does not send the message twice.
-  const requestIdRef = useRef<string | null>(null);
+  // One id per submitted text, so a retry after a lost response does not send
+  // the message twice, and an edited retry is a new message.
+  const submittedRef = useRef<{ body: string; id: string } | null>(null);
   const send = useMutation({
     mutationFn: (body: string) => {
-      requestIdRef.current ??= crypto.randomUUID();
-      return directChatsApi.send(companyId, otherUserId!, { body, clientRequestId: requestIdRef.current });
+      if (submittedRef.current?.body !== body) submittedRef.current = { body, id: crypto.randomUUID() };
+      return directChatsApi.send(companyId, otherUserId!, { body, clientRequestId: submittedRef.current.id });
     },
-    onSuccess: () => {
-      requestIdRef.current = null;
-      setDraft("");
+    onSuccess: (_message, body) => {
+      if (submittedRef.current?.body === body) submittedRef.current = null;
+      // Text typed while the message was on its way stays in the composer.
+      setDraft((current) => (current.trim() === body ? "" : current));
       void queryClient.invalidateQueries({ queryKey: queryKeys.directChats.all(companyId) });
     },
   });

@@ -18,6 +18,8 @@ export interface AgentChatPickerProps {
   existingChatAgentIds?: readonly string[];
   unreadMessageCounts?: ReadonlyMap<string, number>;
   renderAgentIcon?: (agent: Agent) => ReactNode;
+  /** People the viewer can also talk to, shown above the agents. `close` closes the picker. */
+  renderPeople?: (search: string, close: () => void) => ReactNode;
   trigger?: ReactNode;
 }
 
@@ -37,7 +39,7 @@ export function AgentChatPicker({ open, onOpenChange, trigger, ...props }: Agent
   );
 }
 
-function AgentChatPickerResults({ agents, onSelect, onComplete, loading, error, onRetry, existingChatAgentIds, unreadMessageCounts, renderAgentIcon }: Omit<AgentChatPickerProps, "open" | "onOpenChange"> & { onComplete: () => void }) {
+function AgentChatPickerResults({ agents, onSelect, onComplete, loading, error, onRetry, existingChatAgentIds, unreadMessageCounts, renderAgentIcon, renderPeople }: Omit<AgentChatPickerProps, "open" | "onOpenChange"> & { onComplete: () => void }) {
   const existingIds = useMemo(() => new Set(existingChatAgentIds), [existingChatAgentIds]);
   const mounted = useRef(false);
   const selection = useRef<AbortController | null>(null);
@@ -73,6 +75,7 @@ function AgentChatPickerResults({ agents, onSelect, onComplete, loading, error, 
       />
       {selectionError && <p role="alert" className="px-4 py-3 text-sm text-destructive">{selectionError}</p>}
       {openingId && <p role="status" className="sr-only">Opening conversation…</p>}
+      {renderPeople ? <div className="max-h-48 shrink-0 overflow-y-auto px-1 pt-1 scrollbar-auto-hide empty:hidden">{renderPeople(search, onComplete)}</div> : null}
       {error ? (
         <div role="alert" className="flex flex-col items-start gap-2 p-4 text-sm">
           <p>Couldn’t load agents. Try again.</p>

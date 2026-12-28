@@ -1,9 +1,11 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { authApi } from "@/api/auth";
 import { directChatsApi } from "@/api/directChats";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { QueryErrorState } from "@/components/QueryView";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { useChatSharingEnabled } from "@/hooks/useChatSharingEnabled";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { companyUserDirectoryQueryOptions } from "@/lib/companyUserDirectoryQuery";
@@ -22,20 +24,35 @@ function initials(name: string): string {
  * viewer already talks to first, most recent first, then everyone else by
  * name. Renders nothing while Chat sharing is off or the viewer is alone.
  */
-export function DirectChatPeopleNav({ companyId, search = "" }: { companyId: string | null; search?: string }) {
+export function DirectChatPeopleNav({
+  companyId,
+  search = "",
+  batchSize = 8,
+  onNavigate,
+}: {
+  companyId: string | null;
+  search?: string;
+  /** Rows mounted at first, and added by each "Show more". */
+  batchSize?: number;
+  /** Called when a person is opened, so a picker can close. */
+  onNavigate?: () => void;
+}) {
   const sharing = useChatSharingEnabled();
   const enabled = sharing && !!companyId;
   const { pathname } = useLocation();
   const activeUserId = decodeURIComponent(pathname.split("/chats/people/")[1]?.split("/")[0] ?? "");
   const { data: session } = useQuery({ queryKey: queryKeys.auth.session, queryFn: () => authApi.getSession(), enabled });
   const currentUserId = session?.user.id ?? session?.session.userId ?? null;
-  const { data: directory } = useQuery(companyUserDirectoryQueryOptions(companyId, { enabled }));
-  const { data: chats } = useQuery({
+  const directoryQuery = useQuery(companyUserDirectoryQueryOptions(companyId, { enabled }));
+  const chatsQuery = useQuery({
     queryKey: queryKeys.directChats.list(companyId ?? ""),
     queryFn: () => directChatsApi.list(companyId!),
     enabled,
     staleTime: 30_000,
   });
+  const directory = directoryQuery.data;
+  const chats = chatsQuery.data;
+  const [shown, setShown] = useState(batchSize);
 
   const people = useMemo(() => {
     const chatByUser = new Map((chats ?? []).map((chat) => [chat.userId, chat]));
@@ -52,11 +69,29 @@ export function DirectChatPeopleNav({ companyId, search = "" }: { companyId: str
       .sort((a, b) => (b.chat?.lastMessageAt ?? "").localeCompare(a.chat?.lastMessageAt ?? "") || a.name.localeCompare(b.name));
   }, [directory, chats, currentUserId, search]);
 
-  if (!enabled || !currentUserId || people.length === 0) return null;
+  // A failed read is shown here with the rows that did load, not as an empty list.
+  const failure = directoryQuery.error
+    ? { error: directoryQuery.error, action: "load people", query: directoryQuery }
+    : chatsQuery.error
+      ? { error: chatsQuery.error, action: "load your conversations with people", query: chatsQuery }
+      : null;
+  if (!enabled || !currentUserId || (people.length === 0 && !failure)) return null;
+  const visible = people.slice(0, shown);
+  const hidden = people.length - visible.length;
   return (
     <nav aria-label="People" className="flex flex-col gap-1 border-b border-border pb-2" data-testid="direct-chat-people">
       <h3 className="px-2.5 pt-1 text-xs font-medium text-muted-foreground">People</h3>
-      {people.map((person) => {
+      {failure ? (
+        <QueryErrorState
+          size="inline"
+          className="px-2.5"
+          error={failure.error}
+          action={failure.action}
+          onRetry={() => void failure.query.refetch()}
+          retrying={failure.query.isFetching}
+        />
+      ) : null}
+      {visible.map((person) => {
         const selected = person.id === activeUserId;
         const last = person.chat?.lastMessage;
         const preview = last
@@ -67,6 +102,7 @@ export function DirectChatPeopleNav({ companyId, search = "" }: { companyId: str
           <Link
             key={person.id}
             to={directChatPath(person.id)}
+            onClick={onNavigate}
             aria-label={`Open chat with ${person.name}`}
             aria-current={selected ? "page" : undefined}
             className={cn(
@@ -94,6 +130,17 @@ export function DirectChatPeopleNav({ companyId, search = "" }: { companyId: str
           </Link>
         );
       })}
+      {hidden > 0 ? (
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="justify-start px-2.5 text-muted-foreground"
+          onClick={() => setShown((count) => count + batchSize)}
+        >
+          Show {Math.min(hidden, batchSize)} more
+        </Button>
+      ) : null}
     </nav>
   );
 }

@@ -51,7 +51,10 @@ export function AgentConversationsSidebar({
     .flatMap(chat => chat.conversationAgentId && chat.unreadMessageCount
       ? [[chat.conversationAgentId, chat.unreadMessageCount] as const] : [])), [chats.data]);
   const renderPeople = useCallback(
-    (search: string) => <DirectChatPeopleNav companyId={companyId} search={search} />,
+    (search: string, closePicker?: () => void) =>
+      closePicker
+        ? <DirectChatPeopleNav companyId={companyId} search={search} batchSize={4} onNavigate={closePicker} />
+        : <DirectChatPeopleNav companyId={companyId} search={search} />,
     [companyId],
   );
   const openChat = useOpenAgentChat(companyId, userId);

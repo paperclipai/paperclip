@@ -10,16 +10,19 @@ export function directChatPair(a: string, b: string): { userLowId: string; userH
 }
 
 /**
- * Finds or starts the author's conversation with each of `peerUserIds`, and
- * marks it as active now and read by the author, who is writing in it.
+ * Finds or starts the author's conversation with each of `peerUserIds` and
+ * marks it as active now. `authorIsReading` also marks it read by the author:
+ * true for a message written in the conversation, false for a share sent
+ * from a task, whose sender may not have seen what waits for them there.
  * One statement however many people are named. Returns chat id by peer.
  */
 export async function touchDirectChats(
   tx: Db | DbTransaction,
-  input: { companyId: string; authorUserId: string; peerUserIds: string[] },
+  input: { companyId: string; authorUserId: string; peerUserIds: string[]; authorIsReading: boolean },
 ): Promise<Map<string, string>> {
   const peers = [...new Set(input.peerUserIds)].filter((id) => id !== input.authorUserId);
   if (!peers.length) return new Map();
+  const readNow = input.authorIsReading;
   const rows = await tx
     .insert(directChats)
     .values(
@@ -28,8 +31,8 @@ export async function touchDirectChats(
         return {
           companyId: input.companyId,
           ...pair,
-          userLowLastReadAt: pair.userLowId === input.authorUserId ? sql`now()` : null,
-          userHighLastReadAt: pair.userHighId === input.authorUserId ? sql`now()` : null,
+          userLowLastReadAt: readNow && pair.userLowId === input.authorUserId ? sql`now()` : null,
+          userHighLastReadAt: readNow && pair.userHighId === input.authorUserId ? sql`now()` : null,
         };
       }),
     )
@@ -37,8 +40,10 @@ export async function touchDirectChats(
       target: [directChats.companyId, directChats.userLowId, directChats.userHighId],
       set: {
         lastMessageAt: sql`now()`,
-        userLowLastReadAt: sql`case when ${directChats.userLowId} = ${input.authorUserId} then now() else ${directChats.userLowLastReadAt} end`,
-        userHighLastReadAt: sql`case when ${directChats.userHighId} = ${input.authorUserId} then now() else ${directChats.userHighLastReadAt} end`,
+        ...(readNow ? {
+          userLowLastReadAt: sql`case when ${directChats.userLowId} = ${input.authorUserId} then now() else ${directChats.userLowLastReadAt} end`,
+          userHighLastReadAt: sql`case when ${directChats.userHighId} = ${input.authorUserId} then now() else ${directChats.userHighLastReadAt} end`,
+        } : {}),
       },
     })
     .returning({ id: directChats.id, userLowId: directChats.userLowId, userHighId: directChats.userHighId });
@@ -58,6 +63,7 @@ export async function postShareToDirectChats(
     companyId: input.companyId,
     authorUserId: input.senderUserId,
     peerUserIds: input.recipientUserIds,
+    authorIsReading: false,
   });
   if (!chatByPeer.size) return;
   await tx.insert(directChatMessages).values(

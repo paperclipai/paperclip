@@ -52,7 +52,7 @@ export interface AgentConversationSidebarProps {
   pinError?: string | null;
   onReorderPins?: (ids: string[]) => void;
   /** Rows for people, drawn above the agents; given the current search text. */
-  renderPeople?: (search: string) => ReactNode;
+  renderPeople?: (search: string, closePicker?: () => void) => ReactNode;
 }
 
 const NO_PINNED_AGENTS: readonly string[] = [];
@@ -188,6 +188,7 @@ export function AgentConversationSidebar({ agents, renderPeople, compact = false
   const picker = <AgentChatPicker agents={pickerAgents} open={pickerOpen} onOpenChange={setPickerOpen}
     trigger={pickerTrigger}
     unreadMessageCounts={unreadMessageCounts}
+    renderPeople={renderPeople ? (query, close) => renderPeople(query, close) : undefined}
     existingChatAgentIds={existingChatAgentIds ?? activeAgents.map(agent => agent.id)} loading={loading} error={error} onRetry={onRetry}
     renderAgentIcon={agent => <AgentAvatar agent={agent} size={32} />}
     onSelect={async (agent, signal) => {

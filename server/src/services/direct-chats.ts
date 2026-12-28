@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNull, lt, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, lt, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { chatShareRecipients, companyMemberships, directChatMessages, directChats } from "@paperclipai/db";
 import type {
@@ -147,16 +147,35 @@ export function directChatService(db: Db) {
         .where(
           and(
             eq(directChatMessages.chatId, chat.id),
-            query.before ? lt(directChatMessages.createdAt, new Date(new Date(query.before).getTime() + 1)) : undefined,
+            query.before ? lt(directChatMessages.createdAt, new Date(query.before)) : undefined,
           ),
         )
-        .orderBy(desc(directChatMessages.createdAt))
+        .orderBy(desc(directChatMessages.createdAt), desc(directChatMessages.id))
         .limit(limit);
+      const full = rows.length === limit;
+      if (full) {
+        // The cursor is a millisecond and the column is finer. Messages in the
+        // last row's millisecond join this page, so the next page starts
+        // strictly before it and never repeats or skips a message.
+        const last = rows.at(-1)!.createdAt.getTime();
+        rows.push(...await db
+          .select()
+          .from(directChatMessages)
+          .where(
+            and(
+              eq(directChatMessages.chatId, chat.id),
+              gte(directChatMessages.createdAt, new Date(last)),
+              lt(directChatMessages.createdAt, new Date(last + 1)),
+              notInArray(directChatMessages.id, rows.map((row) => row.id)),
+            ),
+          )
+          .orderBy(desc(directChatMessages.createdAt), desc(directChatMessages.id)));
+      }
       return {
         chatId: chat.id,
         userId: otherUserId,
         messages: await toMessages(companyId, actor, [...rows].reverse()),
-        nextBefore: rows.length === limit ? rows.at(-1)!.createdAt.toISOString() : null,
+        nextBefore: full ? rows.at(-1)!.createdAt.toISOString() : null,
       };
     },
 
@@ -171,7 +190,7 @@ export function directChatService(db: Db) {
       await assertPeer(companyId, userId, otherUserId);
       const clientRequestId = input.clientRequestId ?? null;
       return db.transaction(async (tx) => {
-        const chatId = (await touchDirectChats(tx, { companyId, authorUserId: userId, peerUserIds: [otherUserId] })).get(otherUserId)!;
+        const chatId = (await touchDirectChats(tx, { companyId, authorUserId: userId, peerUserIds: [otherUserId], authorIsReading: true })).get(otherUserId)!;
         const [inserted] = await tx
           .insert(directChatMessages)
           .values({ companyId, chatId, authorUserId: userId, body: input.body, clientRequestId })

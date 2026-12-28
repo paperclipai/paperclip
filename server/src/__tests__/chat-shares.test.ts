@@ -426,6 +426,26 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
     expect((await ctx.as(ctx.sender).get(chats)).body[0]).toMatchObject({ userId: ctx.recipient, unreadCount: 1 });
     expect(await db.select().from(directChats)).toHaveLength(1);
 
+    // One message at a time reaches the oldest and repeats none.
+    const paged: string[] = [];
+    let before: string | null = null;
+    let pages = 0;
+    do {
+      const page = await ctx.as(ctx.sender).get(`${chats}/${ctx.recipient}`).query({ limit: 1, ...(before ? { before } : {}) });
+      paged.push(...page.body.messages.map((message: { body: string }) => message.body));
+      before = page.body.nextBefore;
+      pages += 1;
+    } while (before && pages < 10);
+    expect(paged).toEqual(["Yes", "Lunch?"]);
+
+    // A share sent from a task does not read what waits in the conversation.
+    const { issue, comment } = await ctx.task("open");
+    await ctx
+      .as(ctx.sender)
+      .post(`/api/companies/${ctx.companyId}/chat-shares`)
+      .send({ issueId: issue.id, items: [{ type: "comment", id: comment.id }], recipients: [{ type: "user", id: ctx.recipient }] });
+    expect((await ctx.as(ctx.sender).get(chats)).body[0]).toMatchObject({ userId: ctx.recipient, unreadCount: 1 });
+
     expect((await ctx.as(third).get(chats)).body).toEqual([]);
     expect((await ctx.as(third).get(`${chats}/${ctx.sender}`)).body.messages).toEqual([]);
     expect((await ctx.as(ctx.sender).post(`${chats}/${ctx.sender}/messages`).send({ body: "me" })).status).toBe(404);

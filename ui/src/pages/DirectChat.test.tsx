@@ -99,7 +99,7 @@ describe("DirectChat", () => {
     expect(api.markRead).toHaveBeenCalledWith("company-1", "user-2");
   });
 
-  it("says so when a share can no longer be opened, and leaves my own newest message unread-neutral", async () => {
+  it("says so when a share can no longer be opened, and reads the visit under my own newest message", async () => {
     api.getThread.mockResolvedValue(thread([
       { ...shareMessage, share: null },
       { id: "m2", authorUserId: "user-1", body: "Thanks", shareId: null, share: null, createdAt: "2026-12-01T13:00:00.000Z" },
@@ -108,7 +108,20 @@ describe("DirectChat", () => {
 
     expect(container.querySelector('[data-testid="direct-chat-share-unavailable"]')).not.toBeNull();
     expect(container.querySelector('[data-direct-chat-message="mine"]')?.textContent).toContain("Thanks");
-    expect(api.markRead).not.toHaveBeenCalled();
+    expect(api.markRead).toHaveBeenCalledTimes(1);
+  });
+
+  it("loads earlier messages until the share the Inbox pointed to is on the page", async () => {
+    const newer: DirectChatMessage = { id: "m5", authorUserId: "user-2", body: "Later", shareId: null, share: null, createdAt: "2026-12-02T12:00:00.000Z" };
+    api.getThread.mockImplementation(async (_company: string, _user: string, before?: string | null) =>
+      before ? thread([shareMessage]) : { ...thread([newer]), nextBefore: newer.createdAt });
+    await render();
+
+    expect(api.getThread).toHaveBeenCalledTimes(2);
+    expect(api.getThread).toHaveBeenLastCalledWith("company-1", "user-2", newer.createdAt);
+    const card = container.querySelector("#direct-chat-share-share-1")!;
+    expect(card).not.toBeNull();
+    expect(vi.mocked(Element.prototype.scrollIntoView).mock.contexts).toContain(card);
   });
 
   it("sends a message with one request id across a retry", async () => {
@@ -135,5 +148,37 @@ describe("DirectChat", () => {
     expect(first.body).toBe("Lunch?");
     expect(second.clientRequestId).toBe(first.clientRequestId);
     expect(field.value).toBe("");
+  });
+
+  it("sends an edited retry as a new message and keeps text typed while a send is on its way", async () => {
+    api.getThread.mockResolvedValue(thread([]));
+    let finish: (value: { id: string }) => void = () => {};
+    api.send
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    await render();
+
+    const field = container.querySelector("textarea")!;
+    const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+    const type = (value: string) => act(async () => {
+      setValue.call(field, value);
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const form = container.querySelector("form")!;
+    const submit = async () => {
+      await act(async () => form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    };
+    await type("Lunch?");
+    await submit();
+    await type("Lunch at noon?");
+    await submit();
+    const [first, second] = api.send.mock.calls.map((call) => call[2]);
+    expect(second.body).toBe("Lunch at noon?");
+    expect(second.clientRequestId).not.toBe(first.clientRequestId);
+
+    await type("Lunch at noon? Or one?");
+    await act(async () => { finish({ id: "m9" }); await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(field.value).toBe("Lunch at noon? Or one?");
   });
 });
