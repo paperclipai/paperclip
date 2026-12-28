@@ -160,6 +160,22 @@ Measure it with
 `pnpm --filter @paperclipai/db exec tsx scripts/benchmark-postgres-queue.ts`
 (`SIMULATED_QUERIES` and `QUERIES` are optional).
 
+The patch also remembers the parameter types of each SQL text for the lifetime
+of a client. To encode the values, the driver must know the types that
+PostgreSQL gives to the parameters. Without this fix, it asks for them and waits
+for the answer before it sends the values, so each query with parameters costs
+two round trips. A named prepared statement avoids that only on a connection
+that has already prepared it. With the types known, the driver sends the
+statement, the values, and the execution together, on any connection and with
+any `DATABASE_PREPARED_STATEMENTS` setting. It declares no additional types to
+PostgreSQL. A client keeps at most 2,000 texts and no text longer than 16 KB.
+Each answer from PostgreSQL refreshes the types, and a failed query removes
+them, so the next execution asks again. The connection accepts no other query
+until the first execution on it ends, as before. Queries that only describe a
+statement, and cursors, still ask first.
+`packages/db/src/postgres-parameter-types.test.ts` checks the messages that the
+driver sends and the values that PostgreSQL stores.
+
 ## Relational queries inside transactions
 
 Drizzle builds one relational query builder for every schema table when it
