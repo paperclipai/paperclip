@@ -1,9 +1,11 @@
-const words = (text: string) => text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+const sentences = (text: string) => text.split("\n")
+  .flatMap((line) => line.replace(/^\s*(?:[-*•]|\d+[.)])\s+/u, "").split(/(?<=[.!?:])\s+/u))
+  .map((sentence) => sentence.toLowerCase().replace(/[*_`#]/gu, "").replace(/\s+/gu, " ").trim().replace(/[.!:]+$/u, ""))
+  .filter(Boolean);
 
 function restates(later: string, earlier: string): boolean {
-  const said = new Set(words(later)), wanted = [...new Set(words(earlier))];
-  if (wanted.length < 4) return ` ${words(later).join(" ")} `.includes(` ${words(earlier).join(" ")} `);
-  return wanted.filter((word) => said.has(word)).length >= wanted.length * 0.8;
+  const said = sentences(later), wanted = sentences(earlier);
+  return said.some((_, start) => wanted.every((sentence, index) => said[start + index] === sentence));
 }
 
 function notRepeated(answer: string, laterTexts: readonly string[]): string {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { measure, outcomes, universalChecks } from "./metrics.js";
-import { transcript } from "./judge.js";
+import { firstSign, measure, outcomes, universalChecks } from "./metrics.js";
+import { expectationChecks, transcript } from "./judge.js";
 import type { Trace } from "./types.js";
 
 const base = (): Trace => ({
@@ -42,6 +42,24 @@ describe("coordinator metrics", () => {
     const trace = base();
     trace.messages[0]!.reactions.push({ emoji: "👀", actor: "agent", at: 1_500 });
     expect(measure(trace, true).firstSignMedianMs).toBe(1_500);
+  });
+  it("credits a sign only to the message it belongs to", () => {
+    const trace = base();
+    const ask = (id: string, at: number) => ({ id, at, actor: "person" as const, body: id, step: id, runId: null, replyTo: [], reactions: [] });
+    trace.messages.push(ask("p2", 7_000), ask("p3", 20_000), ask("p4", 40_000));
+    const signs = () => trace.messages.filter(message => message.actor === "person").map(message => firstSign(trace, message));
+    expect(signs()).toEqual([6_000, null, null, null]);
+    trace.cards.push({ id: "c", issueId: "chat", kind: "ask_user_questions", status: "pending", at: 45_000, prompt: "", sourceMessageIds: ["p2"], inChat: true });
+    trace.messages[3]!.steeredIntoRunId = "r2";
+    trace.messages.push({ id: "a2", at: 50_000, actor: "agent", body: "Both done.", step: null, runId: "r2", replyTo: ["p2"], reactions: [] });
+    expect(signs()).toEqual([6_000, 38_000, 30_000, null]);
+    trace.messages.push({ id: "a3", at: 55_000, actor: "agent", body: "Sure.", step: null, runId: "r3", replyTo: [], reactions: [] });
+    expect(signs()).toEqual([6_000, 38_000, 30_000, 15_000]);
+  });
+  it("fails an expectation that the judge did not confirm", () => {
+    const scenario = { expects: { right: "It says 36.", quiet: "It says nothing else." } } as never;
+    const verdict = { scores: {} as never, worst_moment: "", summary: "", expectations: { right: { met: true, evidence: "36" } } };
+    expect(expectationChecks(scenario, verdict).map(check => [check.id, check.passed])).toEqual([["right", true], ["quiet", false]]);
   });
   it("flags a permission card only where the request already allowed the work", () => {
     const trace = base();

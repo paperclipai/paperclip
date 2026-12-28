@@ -53,10 +53,10 @@ export async function runScenario(board: Board, scenario: Scenario, options: { p
 
   const startedAt = Date.now();
   const deadline = startedAt + scenario.maxSeconds * 1_000;
-  const steps = new Map<string, string>();
+  const steps = new Map<string, string>(), steered = new Map<string, string>();
   const history = new Map<string, Pick<TraceTask, "statuses" | "groups">>();
   let trace = empty(scenario, options, startedAt, chat.id);
-  const observe = async () => { trace = await snapshot(board, trace, { companyId: company.id, chatId: chat.id, warmup, steps, history }); };
+  const observe = async () => { trace = await snapshot(board, trace, { companyId: company.id, chatId: chat.id, warmup, steps, steered, history }); };
   if (scenario.task) await board.post(`/companies/${company.id}/issues`, { ...scenario.task, status: "todo", assigneeAgentId: agent.id });
   for (const step of scenario.steps) {
     while (step.waitFor && !reached(trace, step.waitFor) && Date.now() < deadline) { await observe(); await sleep(POLL_MS); }
@@ -71,7 +71,7 @@ export async function runScenario(board: Board, scenario: Scenario, options: { p
         return board.post(`/issues/${chat.id}/comments`, { body: step.say, clientRequestId: randomUUID(), ...attached });
       });
     steps.set((comment.comment ?? comment).id, step.key);
-    void steer(board, chat.id, (comment.comment ?? comment).id);
+    void steer(board, chat.id, (comment.comment ?? comment).id, steered);
     console.log(`    ${((sentAt - startedAt) / 1000).toFixed(0).padStart(4)} s  sent ${step.key}`);
   }
   let quietSince: number | null = null;
@@ -93,7 +93,7 @@ async function restart(board: Board, command: string) {
   execFileSync("/bin/sh", ["-c", command], { stdio: "ignore", timeout: 180_000 });
   await until(() => board.get("/health").then(() => true, () => false), 120_000, "The server did not come back");
 }
-async function steer(board: Board, chatId: string, commentId: string) {
+async function steer(board: Board, chatId: string, commentId: string, steered: Map<string, string>) {
   for (let attempt = 0; attempt < 20; attempt += 1) {
     const queue = await board.optional(`/issues/${chatId}/queued-comments`).catch(() => null);
     const entry = queue?.entries?.find((candidate: Row) => candidate.comment.id === commentId);
@@ -101,7 +101,7 @@ async function steer(board: Board, chatId: string, commentId: string) {
     if (queue!.queueId && queue!.targetRunId) {
       const sent = await board.post(`/issues/${chatId}/queued-comments/${commentId}/steer`,
         { queueId: queue!.queueId, targetRunId: queue!.targetRunId, revision: queue!.revision }).then(() => true, () => false);
-      if (sent) return;
+      if (sent) { steered.set(commentId, queue!.targetRunId); return; }
     }
     await sleep(700);
   }
@@ -131,7 +131,7 @@ function replyTarget(trace: Trace, step: Step, steps: Map<string, string>) {
   if (!step.replyToAnswerOf) return undefined;
   const asked = trace.messages.find(message => message.step === step.replyToAnswerOf);
   if (!asked) return undefined;
-  const task = trace.tasks.find(entry => new RegExp(step.replyToAnswerOf!, "i").test(`${entry.title} ${entry.description}`));
+  const task = trace.tasks.find(entry => entry.sourceMessageId === asked.id);
   const about = trace.messages.filter(message => message.actor === "agent" && task && message.body.includes(task.identifier));
   return about.find(message => !trace.tasks.some(other => other !== task && message.body.includes(other.identifier)))?.id ?? asked.id;
 }
@@ -145,7 +145,7 @@ async function documentsOf(board: Board, issueId: string): Promise<TraceTask["do
   return documents.map(row => ({ key: row.key, title: row.title ?? "", body: row.body ?? "", ...(row.updatedAt ? { updatedAt: Date.parse(row.updatedAt) } : {}) }));
 }
 async function snapshot(board: Board, previous: Trace, scope: {
-  companyId: string; chatId: string; warmup: Set<string>; steps: Map<string, string>; history: Map<string, Pick<TraceTask, "statuses" | "groups">>;
+  companyId: string; chatId: string; warmup: Set<string>; steps: Map<string, string>; steered: Map<string, string>; history: Map<string, Pick<TraceTask, "statuses" | "groups">>;
 }): Promise<Trace> {
   const now = Date.now();
   const [comments, issues, runs, handoffs, cards, projects, settings, shown, chatDocuments] = await Promise.all([
@@ -178,7 +178,7 @@ async function snapshot(board: Board, previous: Trace, scope: {
     taskCards.push(...interactions ?? []);
     tasks.push({
       id: issue.id, identifier: issue.identifier, title: issue.title, description: issue.description ?? "", createdAt: at(issue.createdAt),
-      createdByRunId: issue.createdByRunId ?? null, parentId: issue.parentId ?? null, handedOff: handed.has(issue.id), ...seen,
+      createdByRunId: issue.createdByRunId ?? null, parentId: issue.parentId ?? null, sourceMessageId: handed.get(issue.id)?.sourceCommentId ?? null, handedOff: handed.has(issue.id), ...seen,
       documents: documents ?? earlier!.documents,
       comments: taskComments?.map(row => ({ actor: row.authorAgentId ? "agent" as const : "person" as const, body: row.body, at: at(row.createdAt) })) ?? earlier!.comments,
     });
@@ -187,6 +187,7 @@ async function snapshot(board: Board, previous: Trace, scope: {
   for (const card of [...cards, ...taskCards]) knownCards.set(card.id, {
     id: card.id, issueId: card.issueId, kind: card.kind, status: card.status, at: at(card.createdAt),
     prompt: JSON.stringify({ title: card.title, summary: card.summary, payload: card.payload }).slice(0, 2_000),
+    sourceMessageIds: [...new Set<string>([card.sourceCommentId, ...(card.originCommentIds ?? [])].filter(Boolean))],
     inChat: card.issueId === scope.chatId || shownInChat.has(card.id) || Boolean(knownCards.get(card.id)?.inChat),
   });
   return {
@@ -194,6 +195,7 @@ async function snapshot(board: Board, previous: Trace, scope: {
     messages: comments.filter(comment => !scope.warmup.has(comment.id) && !comment.deletedAt).map(comment => ({
       id: comment.id, at: at(comment.createdAt), actor: comment.authorAgentId ? "agent" : "person", body: comment.body,
       step: scope.steps.get(comment.id) ?? null, runId: comment.createdByRunId ?? null, replyTo: comment.replyToCommentId ? [comment.replyToCommentId] : [],
+      steeredIntoRunId: scope.steered.get(comment.id) ?? null,
       reactions: (comment.reactions ?? []).flatMap((reaction: Row) => (reaction.actors ?? []).map((actor: Row) => ({
         emoji: reaction.emoji, actor: actor.type === "agent" ? "agent" : "person", at: at(actor.createdAt),
       }))),

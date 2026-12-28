@@ -16,7 +16,7 @@ export const COMPLETED_HANDOFF_READ_EVENT = "chat_handoff.completed_read";
 const MAX_ATTEMPTS = 5;
 const LEASE_MS = 60_000;
 const SETTLE_MS = 4_000;
-const STOPPED_LOOKBACK_MS = 24 * 60 * 60_000;
+const STOPPED_PAGE_SIZE = 50;
 type Issue = typeof issues.$inferSelect;
 type Run = typeof heartbeatRuns.$inferSelect;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -108,23 +108,23 @@ async function isConversationRun(tx: Connection, handoff: typeof handoffs.$infer
 }
 
 async function recordStoppedTasks(db: Db) {
-  const since = new Date(Date.now() - STOPPED_LOOKBACK_MS);
-  const rows = await db.select({ actionId: issueRecoveryActions.id, companyId: issues.companyId, taskId: issues.id, statusVersion: issues.statusVersion })
+  const rows = await db.select({ companyId: issues.companyId, taskId: issues.id, statusVersion: issues.statusVersion, eventKey: sql<string>`${issueRecoveryActions.id}::text` })
     .from(handoffs)
     .innerJoin(issues, and(eq(issues.id, handoffs.taskId), eq(issues.companyId, handoffs.companyId)))
     .innerJoin(issueRecoveryActions, and(eq(issueRecoveryActions.companyId, handoffs.companyId), eq(issueRecoveryActions.sourceIssueId, handoffs.taskId)))
     .where(and(inArray(issueRecoveryActions.status, ["active", "escalated"]), eq(issueRecoveryActions.ownerType, "board"),
-      gte(issueRecoveryActions.updatedAt, since), notInArray(issues.status, ["done", "cancelled"]), isNull(issues.hiddenAt),
+      notInArray(issues.status, ["done", "cancelled"]), isNull(issues.hiddenAt),
       notExists(db.select({ id: deliveries.id }).from(deliveries).where(and(eq(deliveries.companyId, handoffs.companyId),
         eq(deliveries.taskId, handoffs.taskId), sql`(${deliveries.eventKey} = ${issueRecoveryActions.id}::text
           or (${deliveries.outcome} = 'blocked' and ${deliveries.statusVersion} = ${issues.statusVersion} and ${deliveries.status} <> 'superseded'))`)))))
-    .limit(50);
-  for (const row of rows) {
-    const report = { outcome: "stopped" as const, eventKey: row.actionId, status: "pending" as const, attempts: 0,
-      nextAttemptAt: new Date(Date.now() + SETTLE_MS), targetRunId: null, responseCommentId: null, error: null };
-    await db.insert(deliveries).values({ companyId: row.companyId, taskId: row.taskId, statusVersion: row.statusVersion, ...report })
-      .onConflictDoUpdate({ target: [deliveries.taskId, deliveries.statusVersion], set: report, setWhere: ne(deliveries.eventKey, row.actionId) });
-  }
+    .orderBy(asc(issueRecoveryActions.updatedAt), asc(issueRecoveryActions.id))
+    .limit(STOPPED_PAGE_SIZE);
+  if (!rows.length) return;
+  const report = { outcome: "stopped" as const, status: "pending" as const, attempts: 0,
+    nextAttemptAt: new Date(Date.now() + SETTLE_MS), targetRunId: null, responseCommentId: null, error: null };
+  await db.insert(deliveries).values(rows.map(row => ({ ...row, ...report })))
+    .onConflictDoUpdate({ target: [deliveries.taskId, deliveries.statusVersion], set: { ...report, eventKey: sql`excluded.event_key` },
+      setWhere: sql`${deliveries.eventKey} <> excluded.event_key` });
 }
 
 async function loadAudience(tx: Connection, deliveryId: string) {

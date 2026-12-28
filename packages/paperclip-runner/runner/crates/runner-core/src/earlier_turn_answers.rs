@@ -2,7 +2,6 @@ use std::collections::BTreeSet;
 
 use serde_json::Value;
 
-const PROGRESS_LINE_MAX_CHARS: usize = 120;
 const MAX_RETAINED_BYTES: usize = 128 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -15,7 +14,6 @@ struct Answer {
 struct BeforeTool {
     tool_id: String,
     text: String,
-    worked: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -27,7 +25,6 @@ pub(crate) struct EarlierTurnAnswers {
     seen_tools: BTreeSet<String>,
     reactions: BTreeSet<String>,
     before_last_tool: Option<BeforeTool>,
-    worked: bool,
 }
 
 impl EarlierTurnAnswers {
@@ -47,7 +44,6 @@ impl EarlierTurnAnswers {
             self.reactions.insert(id.to_owned());
             self.running_tools.remove(id);
             if let Some(before) = self.before_last_tool.take_if(|before| before.tool_id == id) {
-                self.worked = before.worked;
                 self.since_last_tool.insert_str(0, &before.text);
             }
         }
@@ -59,10 +55,8 @@ impl EarlierTurnAnswers {
             self.before_last_tool = Some(BeforeTool {
                 tool_id: id.to_owned(),
                 text,
-                worked: self.worked,
             });
         }
-        self.worked = true;
         match field("status") {
             "completed" | "failed" | "cancelled" => {
                 self.running_tools.remove(id);
@@ -88,7 +82,6 @@ impl EarlierTurnAnswers {
         let retained: usize = self.answers.iter().map(|kept| kept.text.len()).sum();
         if answer.is_empty()
             || !self.running_tools.is_empty()
-            || (self.worked && answer.chars().count() < PROGRESS_LINE_MAX_CHARS)
             || retained + answer.len() > MAX_RETAINED_BYTES
         {
             return false;
@@ -178,20 +171,44 @@ fn not_repeated(answer: &Answer, later_texts: &[&str]) -> String {
         .join("\n\n")
 }
 
-fn words(text: &str) -> Vec<String> {
-    text.to_lowercase()
-        .split(|character: char| !character.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .map(str::to_owned)
-        .collect()
+fn sentences(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for line in text.lines() {
+        let mut rest = without_list_marker(line.trim());
+        while !rest.is_empty() {
+            let end = rest
+                .char_indices()
+                .find(|(index, character)| {
+                    let after = &rest[index + character.len_utf8()..];
+                    matches!(character, '.' | '!' | '?' | ':')
+                        && after.starts_with(char::is_whitespace)
+                })
+                .map_or(rest.len(), |(index, character)| {
+                    index + character.len_utf8()
+                });
+            let plain = rest[..end].to_lowercase().replace(['*', '_', '`', '#'], "");
+            let sentence = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+            found.push(sentence.trim_end_matches(['.', '!', ':']).to_owned());
+            rest = rest[end..].trim_start();
+        }
+    }
+    found.retain(|sentence| !sentence.is_empty());
+    found
+}
+
+fn without_list_marker(line: &str) -> &str {
+    let numbered = line.trim_start_matches(|character: char| character.is_ascii_digit());
+    let after = if numbered.len() < line.len() {
+        numbered.strip_prefix(['.', ')'])
+    } else {
+        line.strip_prefix(['-', '*', '•'])
+    };
+    after
+        .filter(|text| text.starts_with(char::is_whitespace))
+        .map_or(line, str::trim_start)
 }
 
 fn restates(later: &str, earlier: &str) -> bool {
-    let (later, earlier) = (words(later), words(earlier));
-    let said: BTreeSet<&String> = later.iter().collect();
-    let wanted: BTreeSet<&String> = earlier.iter().collect();
-    if wanted.len() < 4 {
-        return format!(" {} ", later.join(" ")).contains(&format!(" {} ", earlier.join(" ")));
-    }
-    wanted.intersection(&said).count() * 5 >= wanted.len() * 4
+    let (said, wanted) = (sentences(later), sentences(earlier));
+    !wanted.is_empty() && said.windows(wanted.len()).any(|part| part == wanted)
 }

@@ -176,6 +176,32 @@ describeEmbeddedPostgres("project list archived route defaults", () => {
     expect(await remains(activeProjectId)).toBe(false);
   });
 
+  it("ignores an accepted card that an agent worded itself, and asks again after a rename", async () => {
+    const { activeProjectId, companyId } = await seed();
+    const agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
+    await db.insert(agents).values({ id: agentId, companyId, name: "Agent", role: "engineer", adapterType: "paperclip_runner", adapterConfig: {}, runtimeConfig: {} });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Clean up", status: "in_progress", workMode: "standard", assigneeAgentId: agentId });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, invocationSource: "on_demand", status: "running", contextSnapshot: { issueId } });
+    const app = createApp(db, { type: "agent", agentId, companyId, runId, source: "agent_jwt" });
+    const accept = (id: string) => db.update(issueThreadInteractions)
+      .set({ status: "accepted", resolvedByUserId: "user-1", resolvedAt: new Date() }).where(eq(issueThreadInteractions.id, id));
+    const disguised = await issueThreadInteractionService(db).create({ id: issueId, companyId }, {
+      kind: "request_confirmation", continuationPolicy: "wake_assignee", resolverPolicy: "human_only", sourceRunId: runId,
+      payload: { version: 1, prompt: "Shall I tidy the notes?", target: { type: "custom", key: `permanent-delete:project:${activeProjectId}`, label: "Notes" } },
+    }, { agentId });
+    await accept(disguised.id);
+    const refused = await request(app).delete(`/api/projects/${activeProjectId}`);
+    expect(refused.status).toBe(409);
+    expect(refused.body.details.confirmationId).not.toBe(disguised.id);
+
+    await accept(refused.body.details.confirmationId);
+    await db.update(projects).set({ name: "Renamed" }).where(eq(projects.id, activeProjectId));
+    const renamed = await request(app).delete(`/api/projects/${activeProjectId}`);
+    expect(renamed.status).toBe(409);
+    await accept(renamed.body.details.confirmationId);
+    expect((await request(app).delete(`/api/projects/${activeProjectId}`)).status).toBe(200);
+  });
+
   it("asks for goals, folders, workspaces and project items too", async () => {
     const { activeProjectId, companyId } = await seed();
     const agentId = randomUUID(), issueId = randomUUID();

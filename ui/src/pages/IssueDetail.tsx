@@ -6423,6 +6423,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       attachmentIds,
       clientRequestId,
       runSettings,
+      replyToCommentId,
     }: {
       body: string;
       reopen?: boolean;
@@ -6431,6 +6432,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       attachmentIds?: string[];
       clientRequestId?: string;
       runSettings?: ComposerRunSettings;
+      replyToCommentId?: string;
     }, { assertCurrentAccount }) => {
       const freshIssue = runSettings && !reassignment
         ? await issuesApi.getCore(issueId!, { cache: "no-store", fresh: true })
@@ -6439,6 +6441,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       return issuesApi.update(issueId!, {
         comment: body,
         commentClientRequestId: clientRequestId,
+        ...(replyToCommentId ? { replyToCommentId } : {}),
         ...(attachmentIds?.length ? { attachmentIds } : {}),
         ...(reassignment ? {
           assigneeAgentId: reassignment.assigneeAgentId,
@@ -6458,7 +6461,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
         ...(interrupt ? { interrupt } : {}),
       });
     },
-    onMutate: async ({ body, reopen, reassignment, interrupt }) => {
+    onMutate: async ({ body, reopen, reassignment, interrupt, replyToCommentId }) => {
       // Cache cancellation can wait on an active request for several seconds.
       // Start it now, but paint the optimistic echo before awaiting it so a
       // reassignment never clears the composer into an empty thread.
@@ -6484,6 +6487,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
             authorUserId: currentUserId,
             clientStatus: queuedComment ? "queued" : "pending",
             queueTargetRunId: queuedComment?.id ?? null,
+            replyToCommentId,
           })
         : null;
 
@@ -8124,6 +8128,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
               attachmentIds,
               clientRequestId,
               runSettings,
+              replyToCommentId,
             })
           : addComment.mutateAsync({ body, reopen, attachmentIds, clientRequestId, runSettings, replyToCommentId });
       pendingCommentSubmissionRef.current = submission;

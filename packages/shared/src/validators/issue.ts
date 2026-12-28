@@ -1145,6 +1145,7 @@ export const updateIssueSchema = objectWithoutDefaults(
     summary: multilineTextSchema.pipe(z.string().min(1)).optional(),
     output: z.record(z.string(), z.unknown()).optional(),
     commentClientRequestId: z.string().uuid().optional(),
+    replyToCommentId: z.string().uuid().nullable().optional(),
     commentKvLabels: issueKvLabelsSchema.optional(),
     commentSchemaBlocks: issueSchemaBlocksSchema.optional(),
     /** Only valid with a comment; the route binds these in the update transaction. */

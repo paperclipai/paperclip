@@ -1,6 +1,6 @@
 import { and, desc, eq, sql } from "drizzle-orm";
 import { heartbeatRunEvents, type Db } from "@paperclipai/db";
-import { withEarlierAnswers } from "@paperclipai/paperclip-runner";
+import { withEarlierAnswers } from "./earlier-answers.js";
 import type {
   RunPresentationDecision,
   RunPresentationSource,

@@ -1011,13 +1011,6 @@ fn leaves_progress_out_of_the_final_text() {
         tool("shell", "Terminal", "completed"),
         said("two", "Done."),
     ];
-    let short_line_after_work = [
-        tool("shell", "Terminal", "in_progress"),
-        tool("shell", "Terminal", "completed"),
-        said("one", "Got it."),
-        message_read(),
-        said("two", "Done."),
-    ];
     let before_a_tool = [
         said("one", "I'll look that up first."),
         tool("shell", "Terminal", "in_progress"),
@@ -1025,8 +1018,43 @@ fn leaves_progress_out_of_the_final_text() {
         message_read(),
         said("two", "Done."),
     ];
-    for updates in [&running[..], &short_line_after_work[..], &before_a_tool[..]] {
+    for updates in [&running[..], &before_a_tool[..]] {
         assert_eq!(final_text_after(updates), "Done.");
+    }
+}
+
+#[test]
+fn keeps_a_short_answer_after_a_finished_tool() {
+    assert_eq!(
+        final_text_after(&[
+            tool("lookup", "Search", "in_progress"),
+            tool("lookup", "Search", "completed"),
+            said("one", "Canberra."),
+            message_read(),
+            said("two", "36."),
+        ]),
+        "Canberra.\n\n36."
+    );
+}
+
+#[test]
+fn keeps_an_earlier_answer_whose_facts_differ_from_the_final_text() {
+    for (earlier, last) in [
+        (
+            "The launch plan for the studio costs 1250 euros.",
+            "The launch plan for the studio costs 2500 euros.",
+        ),
+        (
+            "Friday works for me, not Monday.",
+            "Monday works for me, not Friday.",
+        ),
+        ("Yes.", "Yes, Friday works."),
+        ("Does Friday work?", "Does Friday work."),
+    ] {
+        assert_eq!(
+            final_text_after(&[said("one", earlier), message_read(), said("two", last)]),
+            format!("{earlier}\n\n{last}")
+        );
     }
 }
 

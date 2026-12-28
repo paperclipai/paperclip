@@ -214,8 +214,8 @@ describe("OpenCode corrections that arrive as the turn ends", () => {
     fixture.send("message.part.updated", { part: { id: "read", messageID: "note", type: "tool", tool: "read", callID: "call-1", state: { status: "completed", input: {}, output: "ok" } } });
     await fixture.respond("answer-2", "user-2", "Two");
     await fixture.steer("Third");
-    await fixture.respond("answer-3", "user-3", "One, two and three.");
+    await fixture.respond("answer-3", "user-3", "One. Two. Three.");
     await fixture.idle();
-    expect(finalText(fixture.events)).toEqual(["One, two and three."]);
+    expect(finalText(fixture.events)).toEqual(["One. Two. Three."]);
   });
 });

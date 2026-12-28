@@ -1,13 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, agentWakeupRequests, chatCompletionDeliveries, chatTaskHandoffs, companies, createDb, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { agents, agentWakeupRequests, chatCompletionDeliveries, chatTaskHandoffs, companies, createDb, heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issues } from "@paperclipai/db";
 import { conflict } from "../errors.js";
 import { deliverConversationComments, heldConversationComments, undeliveredConversationComments } from "../services/agent-conversations.js";
 import { chatCompletionDeliveryService } from "../services/chat-completion-delivery.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { issueService } from "../services/issues.js";
+import { loadTaskGroups } from "../services/task-groups.js";
 import { recoveryService } from "../services/recovery/service.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -247,6 +248,44 @@ const support = await getEmbeddedPostgresTestSupport();
       .toMatchObject([{ status: "superseded" }]);
   });
 
+  it("records every stopped task once, however long ago it stopped", async () => {
+    const { companyId, agentId, chat } = await fixture("idle");
+    const tasks = await db.insert(issues).values(Array.from({ length: 60 }, (_, index) => ({ companyId, title: `Task ${index}`, status: "in_progress", assigneeAgentId: agentId }))).returning();
+    await db.insert(chatTaskHandoffs).values(tasks.map(task => ({ companyId, taskId: task.id, conversationId: chat.id, agentId, sessionGeneration: 0 })));
+    const stoppedAt = new Date("2025-01-01T00:00:00.000Z");
+    const actions = await db.insert(issueRecoveryActions).values(tasks.map(task => ({ companyId, sourceIssueId: task.id, kind: "stranded_assigned_issue", status: "active",
+      ownerType: "board", cause: "stranded_assigned_issue", fingerprint: task.id, evidence: {}, nextAction: "Look at it", createdAt: stoppedAt, updatedAt: stoppedAt }))).returning();
+    const service = chatCompletionDeliveryService(db, { wakeup: vi.fn(async () => null) });
+    const recorded = () => db.select().from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.companyId, companyId));
+    await service.sweepPending();
+    expect(await recorded()).toHaveLength(50);
+    for (let sweep = 0; sweep < 2; sweep += 1) await service.sweepPending();
+    const rows = await recorded();
+    expect(rows.map(row => row.eventKey).sort()).toEqual(actions.map(action => action.id).sort());
+    expect(new Set(rows.map(row => row.outcome))).toEqual(new Set(["stopped"]));
+    await db.update(chatCompletionDeliveries).set({ status: "delivered" }).where(eq(chatCompletionDeliveries.companyId, companyId));
+    const [again] = await db.update(issueRecoveryActions).set({ status: "resolved" }).where(eq(issueRecoveryActions.id, actions[0]!.id)).returning();
+    const [next] = await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: again.sourceIssueId, kind: again.kind, status: "active",
+      ownerType: "board", cause: again.cause, fingerprint: again.fingerprint, evidence: {}, nextAction: "Look again" }).returning();
+    await service.sweepPending();
+    expect((await recorded()).filter(row => row.status === "pending")).toMatchObject([{ taskId: again.sourceIssueId, eventKey: next.id }]);
+  });
+  it("names a blocking task only to a person who can read it", async () => {
+    const { companyId } = await fixture();
+    const [task, blocker, child] = await db.insert(issues).values([
+      { companyId, title: "Launch", identifier: "GRP-1", status: "todo" },
+      { companyId, title: "Private review", identifier: "GRP-2", status: "todo" },
+      { companyId, title: "Private part", identifier: "GRP-3", status: "in_review" },
+    ]).returning();
+    await db.insert(issueRelations).values({ companyId, issueId: blocker.id, relatedIssueId: task.id, type: "blocks" });
+    const group = async (readable: ReturnType<typeof sql>) =>
+      (await loadTaskGroups(db, { companyId, taskIds: [task.id], viewerUserId: "viewer", readable })).get(task.id);
+    expect(await group(sql`true`)).toEqual({ group: "working", reason: "Waits for GRP-2" });
+    expect(await group(sql`${issues.id} <> ${blocker.id}`)).toEqual({ group: "working", reason: "Waits for another task" });
+    await db.update(issues).set({ parentId: task.id }).where(eq(issues.id, child.id));
+    expect(await group(sql`true`)).toEqual({ group: "waiting_on_you", reason: "A subtask needs you" });
+    expect(await group(sql`${issues.id} <> ${child.id}`)).toEqual({ group: "working", reason: "Waits for GRP-2" });
+  });
   it("keeps unrelated admission errors visible and comments pending", async () => {
     const f = await fixture("idle");
     await expect(deliverConversationComments(db, f.chat, async () => {

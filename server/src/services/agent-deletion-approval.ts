@@ -1,6 +1,8 @@
+import { isDeepStrictEqual } from "node:util";
 import type { Request } from "express";
 import { and, desc, eq, sql } from "drizzle-orm";
 import { issueComments, issueThreadInteractions, type Db } from "@paperclipai/db";
+import { requestConfirmationPayloadSchema } from "@paperclipai/shared";
 import { conflict, forbidden } from "../errors.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { projectToolContext } from "./project-tool-context.js";
@@ -19,13 +21,24 @@ export async function requireDeletionApproval(
   }
   const { issue, run } = await projectToolContext(db, actor, false, "Permanent delete");
   const key = `permanent-delete:${target.kind.replaceAll(" ", "-")}:${target.id}`;
+  const title = `Delete the ${target.kind} "${target.name}"`.slice(0, 240);
+  const payload = requestConfirmationPayloadSchema.parse({
+    version: 1,
+    prompt: `Delete the ${target.kind} "${target.name}" permanently?`.slice(0, 1000),
+    detailsMarkdown: `Nothing has been deleted yet. ${target.details ?? "You cannot undo a delete."}`,
+    acceptLabel: "Delete",
+    rejectLabel: "Keep it",
+    target: { type: "custom", key, label: target.name.slice(0, 120) },
+    supersedeOnUserComment: false,
+  });
   const cards = await db.select().from(issueThreadInteractions).where(and(
     eq(issueThreadInteractions.companyId, target.companyId),
     eq(issueThreadInteractions.createdByAgentId, actor.agentId!),
     eq(issueThreadInteractions.kind, "request_confirmation"),
     sql`${issueThreadInteractions.payload}->'target'->>'key' = ${key}`,
   )).orderBy(desc(issueThreadInteractions.createdAt), desc(issueThreadInteractions.id));
-  const latest = cards[0];
+  const latest = cards.find(card => card.title === title && card.summary === null
+    && card.effectiveResolverPolicy === "human_only" && isDeepStrictEqual(card.payload, payload));
   if (latest?.status === "accepted" && await answeredByPerson(db, latest)) return latest.id;
   const refuse = (state: "awaiting_confirmation" | "declined", next: string, confirmationId: string) =>
     conflict(`Nothing was deleted. ${next}`, { code: "delete_confirmation_required", status: state, confirmationId });
@@ -35,18 +48,11 @@ export async function requireDeletionApproval(
   const card = latest?.status === "pending" ? latest : await issueThreadInteractionService(db).create(issue, {
     kind: "request_confirmation",
     idempotencyKey: `${key}:${cards.length + 1}`,
-    title: `Delete the ${target.kind} "${target.name}"`.slice(0, 240),
+    title,
     resolverPolicy: "human_only",
     continuationPolicy: "wake_assignee",
     sourceRunId: run.id,
-    payload: {
-      version: 1,
-      prompt: `Delete the ${target.kind} "${target.name}" permanently?`.slice(0, 1000),
-      detailsMarkdown: `Nothing has been deleted yet. ${target.details ?? "You cannot undo a delete."}`,
-      acceptLabel: "Delete",
-      rejectLabel: "Keep it",
-      target: { type: "custom", key, label: target.name.slice(0, 120) },
-    },
+    payload,
   }, { authorizationActor: actor, identityContextId: actor.identityContextId, agentId: actor.agentId },
   { supersedePendingSiblingInteractions: false });
   throw refuse("awaiting_confirmation",

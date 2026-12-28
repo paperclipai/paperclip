@@ -19,12 +19,21 @@ export const agentMessages = (trace: Trace) => trace.messages.filter(message => 
 export const personMessages = (trace: Trace) => trace.messages.filter(message => message.actor === "person");
 export const chatRuns = (trace: Trace) => trace.runs.filter(run => run.issueId === trace.chatId && run.startedAt !== null);
 
+function answers(trace: Trace, asked: TraceMessage, sign: { at: number; sources?: readonly (string | null | undefined)[]; runId?: string | null }) {
+  if (sign.at <= asked.at) return false;
+  const sources = sign.sources?.filter(Boolean) ?? [];
+  if (sources.includes(asked.id) || (asked.steeredIntoRunId && asked.steeredIntoRunId === sign.runId)) return true;
+  return !sources.length && personMessages(trace).filter(message => message.at < sign.at).at(-1)?.id === asked.id;
+}
+export const repliesTo = (trace: Trace, asked: TraceMessage) =>
+  agentMessages(trace).filter(reply => answers(trace, asked, { at: reply.at, sources: reply.replyTo, runId: reply.runId }));
+
 export function firstSign(trace: Trace, message: TraceMessage): number | null {
   const times = [
     ...message.reactions.filter(reaction => reaction.actor === "agent").map(reaction => reaction.at),
-    ...agentMessages(trace).filter(reply => reply.at > message.at).map(reply => reply.at),
-    ...trace.cards.filter(card => card.issueId === trace.chatId && card.at > message.at).map(card => card.at),
-    ...trace.tasks.filter(task => task.handedOff && task.createdAt > message.at).map(task => task.createdAt),
+    ...repliesTo(trace, message).map(reply => reply.at),
+    ...trace.cards.filter(card => card.issueId === trace.chatId && answers(trace, message, { at: card.at, sources: card.sourceMessageIds })).map(card => card.at),
+    ...trace.tasks.filter(task => task.handedOff && answers(trace, message, { at: task.createdAt, sources: [task.sourceMessageId], runId: task.createdByRunId })).map(task => task.createdAt),
   ];
   return times.length ? Math.min(...times) - message.at : null;
 }

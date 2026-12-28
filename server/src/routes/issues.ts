@@ -16614,7 +16614,7 @@ export function issueRoutes(
         return;
       }
       const commentOnlyUpdate = Boolean(req.body.comment || req.body.summary) && Object.keys(req.body).every(key =>
-        ["comment", "summary", "commentClientRequestId", "commentKvLabels", "commentSchemaBlocks", "attachmentIds", "onBehalfOfUserId"].includes(key));
+        ["comment", "summary", "commentClientRequestId", "replyToCommentId", "commentKvLabels", "commentSchemaBlocks", "attachmentIds", "onBehalfOfUserId"].includes(key));
       const issueMutationAccess = commentOnlyUpdate ? await assertAgentIssueCommentAllowed(req, res, existing) : await assertAgentIssueMutationAllowed(
         req,
         res,
@@ -16647,6 +16647,7 @@ export function issueRoutes(
         summary: rawSummaryBody,
         output: rawOutputBody,
         commentClientRequestId,
+        replyToCommentId: commentReplyToId,
         commentKvLabels: rawCommentKvLabels,
         commentSchemaBlocks: rawCommentSchemaBlocks,
         attachmentIds: commentAttachmentIds,
@@ -16885,6 +16886,10 @@ export function issueRoutes(
       }
       if (commentAttachmentIds !== undefined && !commentBody) {
         res.status(400).json({ error: "Attachment ids require a comment" });
+        return;
+      }
+      if (commentReplyToId && !commentBody) {
+        res.status(400).json({ error: "A reply target requires a comment" });
         return;
       }
       const reviewPolicyChangeRequested =
@@ -18164,7 +18169,7 @@ export function issueRoutes(
         (existing.visibility === "private" || existing.privacyRootIssueId !== null) &&
         updateFields.visibility === "open";
       const shouldUseTransactionalIssueUpdate =
-        Boolean(commentAttachmentIds?.length) ||
+        Boolean(commentAttachmentIds?.length || commentReplyToId) ||
         agentCommentUpdate ||
         commentWithAdapterOverrides ||
         commentWithStructuredPayload ||
@@ -18300,7 +18305,7 @@ export function issueRoutes(
                 updated.statusVersion = (updated.statusVersion ?? 0) + 1;
               }
             }
-            if (commentAttachmentIds?.length || commentWithAdapterOverrides || commentWithStructuredPayload || agentCommentUpdate) {
+            if (commentAttachmentIds?.length || commentReplyToId || commentWithAdapterOverrides || commentWithStructuredPayload || agentCommentUpdate) {
               // Adapter settings, reassignment, comment and upload binding commit together.
               // A failed comment or invalid receipt rolls back the issue update.
               const commentSchemaBlocksForCommit = resolveCommentSchemaBlocksForCommit();
@@ -18316,6 +18321,7 @@ export function issueRoutes(
                 },
                 {
                   attachmentIds: commentAttachmentIds,
+                  replyToCommentId: commentReplyToId,
                   ...(validatedPatchCommentKvLabels !== undefined
                     ? { kvLabels: validatedPatchCommentKvLabels }
                     : {}),

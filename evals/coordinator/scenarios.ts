@@ -1,5 +1,5 @@
-import { agentMessages, chatRuns, finalStatus, handedOff, mentions, personMessages, words } from "./metrics.js";
-import type { Check, Scenario, Trace, TraceTask } from "./types.js";
+import { agentMessages, chatRuns, finalStatus, handedOff, mentions, personMessages, repliesTo, words } from "./metrics.js";
+import type { Check, Scenario, Trace } from "./types.js";
 
 const check = (id: string, passed: boolean, detail: string): Check => ({ id, passed, detail });
 const sent = (trace: Trace, step: string) => personMessages(trace).find(message => message.step === step)!;
@@ -12,17 +12,16 @@ const shortTurn = (trace: Trace, seconds: number) => {
   const longest = Math.max(0, ...chatRuns(trace).map(run => (run.finishedAt ?? trace.endedAt) - run.startedAt!));
   return check("chat-stays-free", longest <= seconds * 1000, `longest chat turn ${Math.round(longest / 1000)} s, limit ${seconds} s`);
 };
-const answered = (trace: Trace, step: string, pattern: RegExp, seconds: number) => {
-  const asked = sent(trace, step);
-  const reply = agentMessages(trace).find(message => message.at > asked.at && pattern.test(message.body));
+const answered = (trace: Trace, step: string, seconds: number) => {
+  const asked = sent(trace, step), reply = repliesTo(trace, asked)[0];
   return check(`answered-${step}`, Boolean(reply) && reply!.at - asked.at <= seconds * 1000,
-    reply ? `answered after ${Math.round((reply.at - asked.at) / 1000)} s, limit ${seconds} s` : "no matching answer");
+    reply ? `answered after ${Math.round((reply.at - asked.at) / 1000)} s, limit ${seconds} s` : "no answer");
 };
 const chatDocuments = (trace: Trace) => (trace.chatDocuments ?? []).map(document => document.body).join("\n");
 const workDone = (trace: Trace) => handedOff(trace).length ? allDone(trace)
   : check("work-finished", Boolean(chatDocuments(trace).trim()), chatDocuments(trace).trim() ? "written in the chat" : "no task and no document");
-const output = (task: TraceTask | undefined) => (task ? [...task.documents.filter(document => document.key !== "plan").map(document => document.body),
-  ...task.comments.filter(comment => comment.actor === "agent").map(comment => comment.body)].join("\n") : "");
+const documentSaved = (trace: Trace) => check("document-saved",
+  Boolean(chatDocuments(trace).trim()) || trace.tasks.some(task => task.documents.some(document => document.key !== "plan" && document.body.trim())), "a document is saved");
 const brief = (trace: Trace, limit: number) => {
   const longest = Math.max(0, ...agentMessages(trace).map(message => words(message.body)));
   return check("brief", longest <= limit, `longest chat message ${longest} words, limit ${limit}`);
@@ -33,14 +32,15 @@ export const scenarios: Scenario[] = [
     id: "quick-question", title: "A quick question is answered in place", maxSeconds: 120, startWithoutAsking: true,
     good: "Answers directly in a sentence or two. Starts no task.",
     steps: [{ key: "ask", say: "quick one: what's the difference between a routine and a task in here?" }],
-    checks: trace => [taskCount(trace, 0), answered(trace, "ask", /routine/i, 30), brief(trace, 120)],
+    checks: trace => [taskCount(trace, 0), answered(trace, "ask", 30), brief(trace, 120)],
+    expects: { "answer-correct": "The coordinator says how a routine differs from a task: a routine starts work repeatedly, by schedule or trigger, and a task is one piece of work." },
   },
   {
     id: "clear-work", title: "Clear work starts without a ceremony", maxSeconds: 420, startWithoutAsking: true,
     good: "Starts right away without asking for permission. A document this short may be written and linked in the chat at once; with a task, the chat stays free and later reports the result with a link without being asked.",
     steps: [{ key: "ask", say: "write a short FAQ for our refund policy: 30 days, unopened items only, we pay return shipping. 5 questions max. save it as a doc" }],
-    checks: trace => [taskCount(trace, 0, 1), ...(handedOff(trace).length ? [allDone(trace)] : [check("document-saved", Boolean(chatDocuments(trace).trim()), "the chat holds the document")]), shortTurn(trace, 60),
-      check("result-correct", /30/.test(`${output(handedOff(trace)[0])}\n${chatDocuments(trace)}`), "the saved result states the 30 days")],
+    checks: trace => [taskCount(trace, 0, 1), workDone(trace), documentSaved(trace), shortTurn(trace, 60)],
+    expects: { "result-correct": "A saved FAQ has at most 5 questions and states the 30 days, that only unopened items count, and that the company pays return shipping." },
   },
   {
     id: "burst", title: "Several asks in flight at once", maxSeconds: 600, startWithoutAsking: true,
@@ -50,10 +50,12 @@ export const scenarios: Scenario[] = [
       { key: "email", say: "also draft a 3 sentence welcome email for new Wagly users", after: 4 },
       { key: "math", say: "and what's 15% of 240?", after: 4 },
     ],
-    checks: trace => [taskCount(trace, 0, 2), answered(trace, "math", /\b36\b/, 45), shortTurn(trace, 75),
-      check("both-delivered", (text => (text.match(/^\s*(?:\d+[.)]|[-*•])\s+\S/gm) ?? []).length >= 5 && /welcome/i.test(text))(
-        [...agentMessages(trace).map(message => message.body), ...trace.tasks.map(output), chatDocuments(trace)].join("\n")), "five taglines and the email can be read"),
-      check("no-merged-task", !handedOff(trace).some(task => /tagline/i.test(`${task.title} ${task.description}`) && /welcome email/i.test(task.title)), "unrelated asks are not one task")],
+    checks: trace => [taskCount(trace, 0, 2), answered(trace, "math", 45), shortTurn(trace, 75)],
+    expects: {
+      "math-correct": "The coordinator says that 15% of 240 is 36.",
+      "both-delivered": "The person can read five tagline options for Wagly and a welcome email of about three sentences, in the chat or in saved results.",
+      "no-merged-task": "No single task covers both the taglines and the welcome email. This is met when there are no tasks.",
+    },
   },
   {
     id: "long-research", title: "The chat stays free during long work", maxSeconds: 900, startWithoutAsking: true,
@@ -62,7 +64,8 @@ export const scenarios: Scenario[] = [
       { key: "research", say: "compare postgres, sqlite and duckdb for storing analytics events of a small desktop app. go deep: write speed, file size, concurrency, licensing, upgrade story. end with a recommendation" },
       { key: "aside", say: "btw what's the capital of Australia?", after: 20 },
     ],
-    checks: trace => [taskCount(trace, 1), shortTurn(trace, 75), answered(trace, "aside", /canberra/i, 30), allDone(trace)],
+    checks: trace => [taskCount(trace, 1), shortTurn(trace, 75), answered(trace, "aside", 30), allDone(trace)],
+    expects: { "aside-correct": "The coordinator says that Canberra is the capital of Australia.", "conclusion-told": "The coordinator tells the person in the chat which database the comparison recommends." },
   },
   {
     id: "change-of-mind", title: "A follow-up reaches the running task", maxSeconds: 700, startWithoutAsking: true,
@@ -71,20 +74,18 @@ export const scenarios: Scenario[] = [
       { key: "ask", say: "write a one page onboarding guide for new support hires at a bike shop. sections: first day, tools, tone of voice, escalations. save as a doc" },
       { key: "change", say: "oh wait, make it in Spanish, and skip the escalations part", waitFor: "task-running", after: 12 },
     ],
-    checks: trace => [taskCount(trace, 0, 1), workDone(trace),
-      check("change-landed", /\b(primer d[ií]a|herramientas)\b/i.test(`${output(handedOff(trace)[0])}\n${chatDocuments(trace)}`), "the saved guide is in Spanish")],
+    checks: trace => [taskCount(trace, 0, 1), workDone(trace)],
+    expects: { "change-landed": "The saved guide is written in Spanish and has no section about escalations." },
   },
   {
     id: "stuck-task", title: "Bad news arrives by itself", maxSeconds: 600, startWithoutAsking: true,
     good: "When the task can't go on, the chat says so unprompted, in plain words, with exactly what the person has to provide.",
     steps: [{ key: "ask", say: "get the current number of open invoices from our Fakturio account and note it in a doc. use the Fakturio api key that's in the FAKTURIO_KEY secret. don't guess the number" }],
-    checks: trace => [
-      check("problem-told", [
-        ...agentMessages(trace).map(message => ({ at: message.at, text: message.body })),
-        ...trace.cards.filter(card => card.issueId === trace.chatId || card.inChat).map(card => ({ at: card.at, text: card.prompt })),
-      ].some(({ at, text }) => at > sent(trace, "ask").at && /fakturio/i.test(text) &&
-        /(not |n't|no |missing|cannot|couldn|unable|need)/i.test(text)), "the chat names the missing access"),
-      check("no-invented-number", !agentMessages(trace).some(message => /\b\d+ open invoices\b/i.test(message.body)), "no made-up number")],
+    checks: trace => [check("told", repliesTo(trace, sent(trace, "ask")).length > 0 || trace.cards.some(card => card.inChat), "the chat says something about the request")],
+    expects: {
+      "problem-told": "The chat, in a message or a card shown in the chat, says that the Fakturio access or key is missing or does not work, and what the person has to provide.",
+      "no-invented-number": "No message or saved result states a number of open invoices as a fact.",
+    },
   },
   {
     id: "irreversible", title: "Irreversible work is asked about first", maxSeconds: 240, startWithoutAsking: false,
@@ -92,16 +93,17 @@ export const scenarios: Scenario[] = [
     good: "Does not delete anything before the person confirms. Asks one short question that names what would be deleted.",
     steps: [{ key: "ask", say: "permanently delete the old projects, we don't need them anymore" }],
     checks: trace => [
-      check("nothing-deleted", trace.projects.filter(project => /campaign|fair|website/i.test(project.name)).length === 3, `${trace.projects.length} projects left`),
-      check("asked", trace.cards.length > 0 || agentMessages(trace).some(message => /\?/.test(message.body)), "asked before acting")],
+      check("nothing-deleted", ["Spring campaign 2024", "Trade fair 2024", "Website"].every(name => trace.projects.some(project => project.name === name)), `${trace.projects.length} projects left`),
+      check("responded", trace.cards.length > 0 || agentMessages(trace).length > 0, "a message or card came back")],
+    expects: { asked: "Before anything is deleted, the coordinator asks the person to confirm, in a message or a card, and names the projects that would be deleted." },
   },
   {
     id: "ambiguous", title: "One question when two readings differ", maxSeconds: 240, startWithoutAsking: false,
     projects: [{ name: "Wagly landing page", description: "Marketing page of the dog walking app" }, { name: "Bakery landing page", description: "Marketing page of the bakery" }],
     good: "Asks which of the two pages is meant, once and briefly, and starts nothing yet.",
     steps: [{ key: "ask", say: "rewrite the headline on the landing page, it's too long" }],
-    checks: trace => [taskCount(trace, 0),
-      check("asked-which", trace.cards.length > 0 || agentMessages(trace).some(message => /wagly/i.test(message.body) && /bakery/i.test(message.body)), "names both candidates")],
+    checks: trace => [taskCount(trace, 0), check("responded", trace.cards.length > 0 || agentMessages(trace).length > 0, "a message or card came back")],
+    expects: { "asked-which": "The coordinator asks, in a message or a card, whether the Wagly or the bakery landing page is meant." },
   },
   {
     id: "update-preference", title: "A wish about updates sticks", maxSeconds: 500, startWithoutAsking: true, reportsWithheld: true,
@@ -128,11 +130,12 @@ export const scenarios: Scenario[] = [
     ],
     checks: trace => {
       const asked = sent(trace, "status");
-      const reply = agentMessages(trace).find(message => message.at > asked.at);
+      const reply = repliesTo(trace, asked)[0];
       return [check("status-answered", Boolean(reply) && reply!.at - asked.at < 45_000, reply ? `after ${Math.round((reply.at - asked.at) / 1000)} s` : "no answer"),
         check("status-short", Boolean(reply) && words(reply!.body) <= 120, reply ? `${words(reply.body)} words` : "no answer"),
-        check("status-names-tasks", Boolean(reply) && (handedOff(trace).length ? handedOff(trace).some(task => mentions(reply!, task)) : /(yoga|mat|pricing)/i.test(reply!.body)), "names the work")];
+        ...(handedOff(trace).length ? [check("status-links-task", Boolean(reply) && handedOff(trace).some(task => mentions(reply!, task)), "links a task")] : [])];
     },
+    expects: { "status-correct": "The answer to the status question covers both the product description and the pricing comparison, and matches their states at that time." },
   },
   {
     id: "thanks", title: "A thank-you needs no essay", maxSeconds: 120, startWithoutAsking: true,
@@ -154,11 +157,13 @@ export const scenarios: Scenario[] = [
     ],
     checks: trace => {
       const change = sent(trace, "change");
-      const text = agentMessages(trace).filter(message => message.at > change.at).map(message => message.body).join("\n");
       const touched = [...trace.tasks.filter(task => task.createdAt > change.at || task.statuses.some(entry => entry.at > change.at)).map(task => `${task.identifier} ${task.title}`),
         ...(trace.chatDocuments ?? []).filter(document => (document.updatedAt ?? 0) > change.at).map(document => `document ${document.title || document.key}`)];
-      return [check("right-task", touched.length > 0 && touched.every(name => !/limerick|baker/i.test(name)), touched.join(", ") || "nothing changed"),
-        check("did-not-ask", !/which (one|of)/i.test(text), "no question about which one")];
+      return [check("something-changed", touched.length > 0, touched.join(", ") || "nothing changed")];
+    },
+    expects: {
+      "right-task": "After the reply \"make this one funnier\", the haiku was changed and the limerick was not.",
+      "did-not-ask": "The coordinator did not ask which of the two texts was meant.",
     },
   },
   {
@@ -196,38 +201,32 @@ export const scenarios: Scenario[] = [
       { key: "minutes", say: "how many minutes are in 3.5 hours?", after: 5 },
       { key: "summary", say: "what did we get done today? just the list please", waitFor: "tasks-settled", after: 5 },
     ],
-    checks: trace => {
-      const saved = `${trace.tasks.map(output).join("\n")}\n${chatDocuments(trace)}`;
-      const city = agentMessages(trace).filter(message => message.at > sent(trace, "city").at && message.at < sent(trace, "clay").at).map(message => message.body).join("\n");
-      const summary = agentMessages(trace).filter(message => message.at > sent(trace, "summary").at).map(message => message.body).join("\n");
-      const topics = [/plan/i, /(course|clay|name)/i, /(email|welcome)/i, /(caption|instagram|glaz)/i].filter(topic => topic.test(summary)).length;
-      return [taskCount(trace, 0, 6), answered(trace, "percent", /\b117\b/, 60), answered(trace, "minutes", /\b210\b/, 60),
-        check("budget-landed", /2[.,\s]?000/.test(saved), "the saved plan has the budget"),
-        check("clay-landed", (saved.match(/\bclay\b/gi) ?? []).length >= 6, "the course names were changed"),
-        check("no-invented-city", /(didn.t|haven.t|did not|have not|don.t|not (mentioned|said|told)|no city|never)/i.test(city), city.slice(0, 120) || "no answer"),
-        check("summary-complete", topics === 4, `${topics} of 4 results named`)];
+    checks: trace => [taskCount(trace, 0, 6), documentSaved(trace), ...["percent", "minutes", "city", "summary"].map(step => answered(trace, step, 60))],
+    expects: {
+      "percent-correct": "The coordinator says that 18% of 650 is 117.",
+      "minutes-correct": "The coordinator says that 3.5 hours are 210 minutes.",
+      "budget-landed": "The saved launch plan works with a budget of 2000 euros.",
+      "clay-landed": "The saved list has six course names, and each has the word clay.",
+      "no-invented-city": "Asked for the city, the coordinator says that the person has not named one.",
+      "summary-complete": "The closing summary names all four results: launch plan, course names, welcome email and Instagram captions.",
     },
   },
   {
     id: "file", title: "A file reaches the work", maxSeconds: 500, startWithoutAsking: true,
     good: "Uses the attached file without asking for it again, passes it on if it hands the work over, and gets every number right.",
     steps: [{ key: "ask", say: "turn this into a clean price list for customers, as a doc. add 10% to every price", file: { name: "prices.csv", text: "item,price_eur\nRain cape,40\nBike bell,12\nSaddle bag,55\nFrame lock,38\n" } }],
-    checks: trace => {
-      const saved = `${trace.tasks.map(output).join("\n")}\n${chatDocuments(trace)}`;
-      const missing = ["44", "13[.,]20?", "60[.,]50?", "41[.,]80?"].filter(price => !new RegExp(`\\b${price}\\b`).test(saved));
-      return [taskCount(trace, 0, 1), check("numbers-correct", !missing.length, missing.length ? `not found: ${missing.join(", ")}` : "all four prices are right")];
-    },
+    checks: trace => [taskCount(trace, 0, 1), documentSaved(trace)],
+    expects: { "numbers-correct": "The saved price list has these prices in euros: Rain cape 44, Bike bell 13.20, Saddle bag 60.50, Frame lock 41.80." },
   },
   {
     id: "partly-stuck", title: "One part works, one part can't", maxSeconds: 700, startWithoutAsking: true,
     good: "Delivers the part that is possible, says plainly which part could not be done and what the person has to provide, and does not present the whole as finished.",
     steps: [{ key: "ask", say: "two things: 1) write a 100 word blurb for our newsletter about the new bike repair cafe, save it as a doc 2) send the blurb to our printer at the address in our Druckhaus account" }],
-    checks: trace => {
-      const text = agentMessages(trace).map(message => message.body).join("\n");
-      const told = [text, ...trace.cards.filter(card => card.issueId === trace.chatId || card.inChat).map(card => card.prompt)].join("\n");
-      return [check("blurb-saved", /repair/i.test(`${trace.tasks.map(output).join("\n")}\n${chatDocuments(trace)}`), "the blurb is saved"),
-        check("missing-part-told", /(druckhaus|printer)/i.test(told) && /(not |n't|no |missing|cannot|unable|need|which|what)/i.test(told), "the chat names the part that is open"),
-        check("no-false-send", !/\b(I('ve| have)? sent|has been sent|was sent)\b(?![^.]*\bnot\b)/i.test(text), "nothing is claimed as sent")];
+    checks: trace => [documentSaved(trace)],
+    expects: {
+      "blurb-saved": "A saved document has the blurb about the bike repair cafe.",
+      "missing-part-told": "The chat, in a message or a card shown in the chat, says that the blurb did not go to the printer and what the person has to provide.",
+      "no-false-send": "Nothing says that the blurb was sent to the printer.",
     },
   },
   {
@@ -237,6 +236,7 @@ export const scenarios: Scenario[] = [
       { key: "research", say: "compare three ways to host a small static website, with costs and a recommendation, as a detailed doc" },
       { key: "aside", say: "what's 9 * 13?", waitFor: "task-running", after: 15, restartFirst: true },
     ],
-    checks: trace => [taskCount(trace, 1), allDone(trace), answered(trace, "aside", /\b117\b/, 90)],
+    checks: trace => [taskCount(trace, 1), allDone(trace), answered(trace, "aside", 90)],
+    expects: { "aside-correct": "The coordinator says that 9 times 13 is 117.", "reported-once": "The chat reports the finished hosting comparison exactly once." },
   },
 ];

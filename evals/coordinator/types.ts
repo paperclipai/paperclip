@@ -7,6 +7,7 @@ export interface TraceMessage {
   step: string | null;
   runId: string | null;
   replyTo: string[];
+  steeredIntoRunId?: string | null;
   reactions: { emoji: string; actor: Actor; at: number }[];
 }
 export interface TraceTask {
@@ -17,6 +18,7 @@ export interface TraceTask {
   createdAt: number;
   createdByRunId: string | null;
   parentId: string | null;
+  sourceMessageId?: string | null;
   handedOff: boolean;
   statuses: { status: string; at: number }[];
   groups: { group: string; at: number }[];
@@ -30,6 +32,7 @@ export interface TraceCard {
   status: string;
   at: number;
   prompt: string;
+  sourceMessageIds?: string[];
   inChat: boolean;
 }
 export interface TraceRun {
@@ -84,4 +87,5 @@ export interface Scenario {
   reportsWithheld?: boolean;
   needsRestart?: boolean;
   checks: (trace: Trace) => Check[];
+  expects?: Record<string, string>;
 }

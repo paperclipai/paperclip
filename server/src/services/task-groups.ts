@@ -1,5 +1,5 @@
-import { sql } from "drizzle-orm";
-import { issueThreadInteractions, type Db } from "@paperclipai/db";
+import { sql, type SQL } from "drizzle-orm";
+import { issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { deriveTaskGroup, type TaskGroupFacts, type TaskGroupState } from "@paperclipai/shared";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { uuidArrayParam } from "../database-id-filter.js";
@@ -19,7 +19,7 @@ type FactRow = {
   blockers: Array<{ identifier: string | null }> | null; assignee: TaskGroupFacts["assignee"]; ever_ran: boolean;
 };
 
-async function loadFacts(db: Connection, companyId: string, taskIds: readonly string[], viewerUserId: string | null, withSubtasks: boolean) {
+async function loadFacts(db: Connection, companyId: string, taskIds: readonly string[], viewerUserId: string | null, readable: SQL, withSubtasks: boolean) {
   if (!taskIds.length) return [];
   const rows = await db.execute(sql`
     select task.id, task.parent_id, task.status,
@@ -47,10 +47,10 @@ async function loadFacts(db: Connection, companyId: string, taskIds: readonly st
         then task.monitor_next_check_at end as next_check_at,
       (task.execution_state->>'status' = 'pending'
         and task.execution_state#>>'{currentParticipant,type}' = 'agent') is true as agent_review,
-      (select json_agg(json_build_object('identifier', blocker.identifier) order by blocker.created_at)
-        from issue_relations relation join issues blocker on blocker.id = relation.issue_id
+      (select json_agg(json_build_object('identifier', case when ${readable} then ${issues.identifier} end) order by ${issues.createdAt})
+        from issue_relations relation join issues on ${issues.id} = relation.issue_id
         where relation.company_id = ${companyId} and relation.related_issue_id = task.id and relation.type = 'blocks'
-          and blocker.status not in ('done', 'cancelled')) as blockers,
+          and ${issues.status} not in ('done', 'cancelled')) as blockers,
       case when task.assignee_user_id is not null then
           case when task.assignee_user_id = ${viewerUserId}::text then 'viewer' else 'other_person' end
         when task.assignee_agent_id is not null then 'agent' end as assignee,
@@ -58,7 +58,8 @@ async function loadFacts(db: Connection, companyId: string, taskIds: readonly st
         where run.company_id = ${companyId} and run.issue_id = task.id) as ever_ran
     from issues task
     where task.company_id = ${companyId} and task.hidden_at is null
-      and ${withSubtasks ? sql`(task.id = any(${uuidArrayParam(taskIds)}) or task.parent_id = any(${uuidArrayParam(taskIds)}))`
+      and ${withSubtasks ? sql`(task.id = any(${uuidArrayParam(taskIds)}) or (task.parent_id = any(${uuidArrayParam(taskIds)})
+          and exists (select 1 from issues where ${issues.id} = task.id and ${readable})))`
         : sql`task.id = any(${uuidArrayParam(taskIds)})`}
   `);
   return Array.from(rows as unknown as Iterable<FactRow>);
@@ -76,12 +77,12 @@ function factsFrom(row: FactRow): TaskGroupFacts {
 }
 
 export async function loadTaskGroupFacts(db: Connection, input: { companyId: string; taskId: string; viewerUserId?: string | null }) {
-  const [row] = await loadFacts(db, input.companyId, [input.taskId], input.viewerUserId ?? null, false);
+  const [row] = await loadFacts(db, input.companyId, [input.taskId], input.viewerUserId ?? null, sql`false`, false);
   return row ? factsFrom(row) : null;
 }
 
-export async function loadTaskGroups(db: Connection, input: { companyId: string; taskIds: readonly string[]; viewerUserId: string }) {
-  const rows = await loadFacts(db, input.companyId, input.taskIds, input.viewerUserId, true);
+export async function loadTaskGroups(db: Connection, input: { companyId: string; taskIds: readonly string[]; viewerUserId: string; readable: SQL }) {
+  const rows = await loadFacts(db, input.companyId, input.taskIds, input.viewerUserId, input.readable, true);
   const subtasks = new Map<string, TaskGroupState[]>();
   for (const row of rows) {
     if (row.parent_id) subtasks.set(row.parent_id, [...subtasks.get(row.parent_id) ?? [], deriveTaskGroup(factsFrom(row))]);

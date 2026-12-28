@@ -331,7 +331,7 @@ export function conversationDecisionReceiptsService(db: Db) {
         .orderBy(desc(chatTaskHandoffs.createdAt), desc(issues.id)).limit(limit + 1);
       const page = rows.slice(0, limit);
       const last = page.at(-1);
-      const groups = await loadTaskGroups(db, { companyId, taskIds: page.map(row => row.issueId), viewerUserId: options.userId });
+      const groups = await loadTaskGroups(db, { companyId, taskIds: page.map(row => row.issueId), viewerUserId: options.userId, readable });
       return {
         items: page.map(({ createdAtCursor: _cursor, ...row }) => ({ ...row,
           group: groups.get(row.issueId)?.group, groupReason: groups.get(row.issueId)?.reason, id: `chat_handoff:${row.issueId}`, status: row.status as ConversationTaskHandoff["status"], createdAt: row.createdAt.toISOString() })),

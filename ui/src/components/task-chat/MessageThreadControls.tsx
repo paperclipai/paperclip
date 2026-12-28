@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type { CommentReaction } from "@paperclipai/shared";
 import { CornerUpLeft, SmilePlus, X } from "lucide-react";
@@ -45,6 +45,7 @@ export function createReplyDraft() {
 
 interface MessageThreadControl {
   draft: ReturnType<typeof createReplyDraft>;
+  composerRef: RefObject<HTMLDivElement | null>;
   currentUserId: string | null;
   react: (messageId: string, reactions: CommentReaction[], emoji: string) => void;
   nameOf: (actor: CommentReaction["actors"][number]) => string;
@@ -61,6 +62,7 @@ export function useMessageThreadControl({ issueRefs, currentUserId, agentMap, us
 }): MessageThreadControl {
   const queryClient = useQueryClient();
   const { pushToast } = useToastActions();
+  const composerRef = useRef<HTMLDivElement>(null);
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const draft = useMemo(createReplyDraft, [scope]);
   const react = useCallback((messageId: string, reactions: CommentReaction[], emoji: string) => {
@@ -84,16 +86,19 @@ export function useMessageThreadControl({ issueRefs, currentUserId, agentMap, us
     if (actor.type === "agent") return agentMap?.get(actor.id)?.name ?? "Agent";
     return actor.id === currentUserId ? "You" : userLabelMap?.get(actor.id) ?? "Someone";
   }, [agentMap, currentUserId, userLabelMap]);
-  return useMemo(() => ({ draft, currentUserId, react, nameOf }), [draft, currentUserId, react, nameOf]);
+  return useMemo(() => ({ draft, composerRef, currentUserId, react, nameOf }), [draft, currentUserId, react, nameOf]);
 }
 
 export function MessageThreadProvider({ control, children }: { control: MessageThreadControl; children: ReactNode }) {
   return <MessageThreadContext.Provider value={control}>{children}</MessageThreadContext.Provider>;
 }
 
-function focusComposer() {
-  requestAnimationFrame(() => document.querySelector<HTMLElement>(
-    '[data-testid="task-chat-composer-stack"] :is([contenteditable="true"], textarea)')?.focus());
+export function useThreadComposerRef() {
+  return useContext(MessageThreadContext)?.composerRef;
+}
+
+function focusComposer(composer: MessageThreadControl["composerRef"]) {
+  requestAnimationFrame(() => composer.current?.querySelector<HTMLElement>(':is([contenteditable="true"], textarea)')?.focus());
 }
 
 export function MessageReplyButton({ target }: { target: TaskChatReplyTarget }) {
@@ -101,7 +106,7 @@ export function MessageReplyButton({ target }: { target: TaskChatReplyTarget }) 
   if (!control) return null;
   return (
     <button type="button" className={ACTION_BUTTON} title="Reply" aria-label="Reply" data-testid="task-chat-reply"
-      onClick={() => { control.draft.set(target); focusComposer(); }}>
+      onClick={() => { control.draft.set(target); focusComposer(control.composerRef); }}>
       <CornerUpLeft className="h-3.5 w-3.5" />
     </button>
   );

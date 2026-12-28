@@ -29,5 +29,5 @@ it("prefers the written answer over the report", () => {
 it("leaves out a report that belongs to the last answer or repeats it", () => {
   const capital = part("capital", "Canberra is the capital.");
   expect(turn().withEarlier([capital], capital, capital.text, part("capital", "Answered the question."))).toBe(capital.text);
-  expect(turn().withEarlier([capital], capital, capital.text, part("comparison", "The capital is Canberra."))).toBe(capital.text);
+  expect(turn().withEarlier([capital], capital, capital.text, part("comparison", "Canberra is the capital."))).toBe(capital.text);
 });

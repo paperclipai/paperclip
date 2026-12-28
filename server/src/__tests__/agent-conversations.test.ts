@@ -354,6 +354,14 @@ import {
       expect(reply.replyToCommentId).toBe(answered.id);
       expect((await withReplyContext(db, { companyId }, [{ id: reply.id, body: reply.body }]))[0].body).toContain('your message: "Friday works."');
       await expect(issueService(db).addComment(chat.id, "Wrong chat", { userId: user }, { replyToCommentId: foreign.id })).rejects.toMatchObject({ status: 422 });
+
+      const [task] = await db.insert(issues).values({ companyId, title: "Book the hall", status: "backlog", createdByUserId: user }).returning();
+      const [question] = await db.insert(issueComments).values({ companyId, issueId: task.id, authorType: "agent", authorAgentId: agentId, body: "Which hall?" }).returning();
+      const update = (body: Record<string, unknown>) => request(owner).patch(`/api/issues/${task.id}`).send(body);
+      expect((await update({ comment: "The big one.", assigneeUserId: user, replyToCommentId: question.id })).body.comment).toMatchObject({ replyToCommentId: question.id });
+      expect((await update({ comment: "Lost.", title: "Changed", replyToCommentId: foreign.id })).status).toBe(422);
+      expect((await issueService(db).getById(task.id))?.title).toBe("Book the hall");
+      expect((await update({ title: "Changed", replyToCommentId: question.id })).status).toBe(400);
     });
 
     it("deduplicates concurrent message retries and preserves recoverable delivery", async () => {

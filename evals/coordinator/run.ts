@@ -4,7 +4,7 @@ import path from "node:path";
 import { parseArgs } from "node:util";
 import { Board } from "./client.js";
 import { PROVIDERS, runScenario, type Provider } from "./driver.js";
-import { compare, judge, transcript } from "./judge.js";
+import { compare, expectationChecks, judge, transcript } from "./judge.js";
 import { measure, universalChecks } from "./metrics.js";
 import { render, type Comparison, type ResultFile } from "./report.js";
 import { scenarios } from "./scenarios.js";
@@ -29,8 +29,14 @@ async function assess(trace: Trace) {
     checks: [...universalChecks(trace, scenario.startWithoutAsking, scenario.reportsWithheld), ...scenario.checks(trace)],
   };
   if (values["no-judge"]) return { ...assessed, verdict: null };
-  try { return { ...assessed, verdict: await judge(scenario, trace) }; }
-  catch (error) { return { ...assessed, verdict: null, error: (error as Error).message }; }
+  try {
+    const verdict = await judge(scenario, trace);
+    return { ...assessed, checks: [...assessed.checks, ...expectationChecks(scenario, verdict)], verdict };
+  }
+  catch (error) {
+    const problem = (error as Error).message;
+    return { ...assessed, checks: [...assessed.checks, { id: "judged", passed: false, detail: problem }], verdict: null, error: problem };
+  }
 }
 function save(name: string, file: ResultFile) {
   mkdirSync(values.out, { recursive: true });

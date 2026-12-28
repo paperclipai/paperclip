@@ -161,7 +161,7 @@ import {
 } from "@/lib/issue-thread-interactions";
 import { isOnboardingWelcomeChoice, isOverviewVerificationPlaceholder } from "@/lib/onboarding-chat";
 import { markdownToPlainText } from "@/lib/markdown-plain-text";
-import { ComposerReplyTarget } from "@/components/task-chat/MessageThreadControls";
+import { ComposerReplyTarget, useThreadComposerRef } from "@/components/task-chat/MessageThreadControls";
 import { TaskChatBubbleActions } from "@/components/task-chat/TaskChatBubbleActions";
 import type {
   FeedbackVoteValue,
@@ -737,6 +737,7 @@ function buildPendingQueueItems(
  * folded row. flag-OFF remains byte-for-byte IssueChatThread.
  */
 export function TaskChatThread(props: TaskChatThreadProps) {
+  const threadComposerRef = useThreadComposerRef();
   const coordinatorEnabled = useCoordinatorPresentation();
   const { status: connectionStatus } = useConnectivity();
   const { enabled: streamlinedPreference } = useStreamlinedUiEnabled();
@@ -4395,6 +4396,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                     ) : null}
                     <RunnerGoalWidget control={runnerGoal} />
                     <div
+                      ref={threadComposerRef}
                       className="relative isolate flex flex-col"
                       data-testid="task-chat-composer-stack"
                     >

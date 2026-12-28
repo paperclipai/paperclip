@@ -341,7 +341,8 @@ describe("Codex ACPX harness driver", () => {
     };
     expect(await final([read, tool("seen", "react_to_message", "completed"), say("36."), read, say("Canberra.")])).toEqual(["36.\n\nCanberra."]);
     expect(await final([read, tool("list", "list_documents", "completed"), say(taglines), read, say("The email is ready.")])).toEqual([`${taglines}\n\nThe email is ready.`]);
-    expect(await final([read, say("36."), read, say("It is 36, and the capital is Canberra.")])).toEqual(["It is 36, and the capital is Canberra."]);
+    expect(await final([read, say("That is 36."), read, say("That is 36. The capital is Canberra.")])).toEqual(["That is 36. The capital is Canberra."]);
+    expect(await final([read, tool("list", "list_documents", "completed"), say("It costs 1250 euros."), read, say("It costs 2500 euros.")])).toEqual(["It costs 1250 euros.\n\nIt costs 2500 euros."]);
     expect(await final([read, say("Let me look."), tool("list", "list_documents", "completed"), read, say("Found it.")])).toEqual(["Found it."]);
   });
 
