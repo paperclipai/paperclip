@@ -81,9 +81,9 @@ const UNREAD_DIRECT_CHAT_LIMIT = 100;
  * has not read, with the time of the newest one, newest first. Shares in a
  * conversation are not counted here: each has its own Inbox row.
  *
- * A conversation archived since its newest unread message is left out in the
- * statement, before the limit, so archived rows never push a live one out of
- * the count.
+ * A conversation archived since its newest unread message, or snoozed until a
+ * time still ahead, is left out in the statement, before the limit, so hidden
+ * rows never push a live one out of the count.
  */
 export function loadUnreadSidebarDirectChats(
   db: Db,
@@ -113,8 +113,12 @@ export function loadUnreadSidebarDirectChats(
         sql`${directChatMessages.createdAt} > coalesce(case when ${directChats.userLowId} = ${userId} then ${directChats.userLowLastReadAt} else ${directChats.userHighLastReadAt} end, '-infinity'::timestamptz)`,
       ),
     )
-    .groupBy(directChats.id, inboxDismissals.dismissedAt)
-    .having(sql`${inboxDismissals.dismissedAt} is null or ${latestAt} > ${inboxDismissals.dismissedAt}`)
+    .groupBy(directChats.id, inboxDismissals.kind, inboxDismissals.dismissedAt, inboxDismissals.snoozedUntil)
+    // The same rule the route applies to the other kinds: an archive hides the
+    // row until a newer message, a snooze hides it only until it ends.
+    .having(sql`${inboxDismissals.dismissedAt} is null or case when ${inboxDismissals.kind} = 'snooze'
+      then ${inboxDismissals.snoozedUntil} is null or ${inboxDismissals.snoozedUntil} <= now()
+      else ${latestAt} > ${inboxDismissals.dismissedAt} end`)
     .orderBy(desc(latestAt))
     .limit(UNREAD_DIRECT_CHAT_LIMIT);
 }
