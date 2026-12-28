@@ -26,7 +26,7 @@ import type { heartbeatService } from "./heartbeat.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
-import { QUEUED_MESSAGE_DISCARD_REASON } from "../modules/wake-queue/index.js";
+import { QUEUED_MESSAGE_DISCARD_REASON } from "../modules/wake-queue/domain/values.js";
 
 const DELIVERY_CLAIM_STALE_MS = 30_000;
 const DELIVERY_CLAIM_REFRESH_MS = 10_000;

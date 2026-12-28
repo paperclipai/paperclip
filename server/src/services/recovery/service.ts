@@ -137,7 +137,7 @@ import { parseObject, asBoolean, asNumber } from "../../adapters/utils.js";
 import { canContinueRecoveryRunAutomatically } from "../continuation-cause.js";
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, strandedRunCauseIsTemporary, type StrandedHoldRun } from "./stranded-hold-continuation.js";
 import { runningProcesses } from "../../adapters/index.js";
-import { QUEUED_MESSAGE_DISCARD_REASON } from "../../modules/wake-queue/index.js";
+import { QUEUED_MESSAGE_DISCARD_REASON } from "../../modules/wake-queue/domain/values.js";
 import {
   isNativeRunnerOwnershipHeld,
   nativeManualAdmissionHoldsExecution,
