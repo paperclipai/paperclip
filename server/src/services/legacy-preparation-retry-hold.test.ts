@@ -109,6 +109,10 @@ describe("Retry of a legacy preparation that automatic recovery stopped", () => 
     const receipt = await requestTaskRetry({ db, companyId: f.companyId, issueId: f.issueId, actorId: f.actorId,
       observedRunId: f.source.id, idempotencyKey: randomUUID(), actorSource: "local_implicit" });
     expect(receipt.accepted).toBe(true);
+    const [saved] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, receipt.requestId!));
+    await db.update(agentWakeupRequests).set({ updatedAt: new Date(Date.now() - 60_000),
+      payload: { ...saved.payload, executionWait: { reason: "execution_recovery" } } })
+      .where(eq(agentWakeupRequests.id, saved.id));
     const blockerId = randomUUID();
     await db.insert(issues).values({ id: blockerId, companyId: f.companyId, title: "Check first", status: "todo" });
     await db.insert(issueRelations).values({ companyId: f.companyId, issueId: blockerId, relatedIssueId: f.issueId, type: "blocks" });
