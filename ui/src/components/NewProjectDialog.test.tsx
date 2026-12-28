@@ -221,11 +221,31 @@ it("submits description, uploaded file, and configured repo options in project c
       desc.dispatchEvent(new Event("input", { bubbles: true }));
     });
 
-    // Add both suggested repos
-    for (const fullName of ["org/app", "org/sdk"]) {
-      const btn = [...document.querySelectorAll("button")].find((b) => b.textContent?.includes(fullName))!;
-      await act(async () => btn.click());
-    }
+    // Add first repo from Suggested, then add second repo via "+" -> "Add repository"
+    const firstSuggestedBtn = [...document.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("org/app"),
+    )!;
+    await act(async () => firstSuggestedBtn.click());
+    expect(document.body.textContent).not.toContain("Suggested");
+
+    const addContextBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Add context"]')!;
+    await act(async () => {
+      addContextBtn.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+      addContextBtn.click();
+    });
+    const addRepoItem = [...document.querySelectorAll('[role="menuitem"]')].find((el) =>
+      el.textContent?.includes("Add repository"),
+    ) as HTMLElement;
+    await act(async () => {
+      addRepoItem.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const sdkOption = [...document.querySelectorAll('[role="option"]')].find((el) =>
+      el.textContent?.includes("org/sdk"),
+    ) as HTMLElement;
+    await act(async () => sdkOption.click());
+    // Selecting a repo closes the repository search popover immediately
+    expect(document.querySelector('input[aria-label="Search all repositories"]')).toBeNull();
 
     // Upload a file via the hidden file input
     const fileInput = document.querySelector<HTMLInputElement>('input[aria-label="Upload files"]')!;
@@ -1012,6 +1032,100 @@ it("bounds concurrent single-file draft uploads and retries transient 429 rate-l
     expect(maxInFlight).toBeLessThanOrEqual(4);
     expect(rateLimitedOnce).toBe(true);
     expect(projectsApi.uploadDraftContextFile).toHaveBeenCalledTimes(21);
+  } finally {
+    await harness.unmount();
+  }
+});
+
+it("closes the repository search popover on selection and hides Suggested repos once a repo is added", async () => {
+  vi.mocked(projectsApi.environmentOptions).mockResolvedValue({
+    groups: [
+      {
+        storageProviderPluginId: "storage",
+        requiresGitAuthorization: true,
+        environments: [{ id: "env-1", name: "Paperclip Compute" }],
+      },
+    ],
+    defaultEnvironmentId: "env-1",
+    error: null,
+  } as never);
+  vi.mocked(projectsApi.repositoryOptions).mockResolvedValue({
+    repositories: [
+      {
+        id: "1",
+        fullName: "paperclipai/paperclip-content",
+        url: "https://github.com/paperclipai/paperclip-content",
+        private: true,
+        connections: ["Dotta's Github"],
+      },
+      {
+        id: "2",
+        fullName: "paperclipai/paperclip-docs",
+        url: "https://github.com/paperclipai/paperclip-docs",
+        private: false,
+        connections: ["Dotta's Github"],
+      },
+    ],
+    connectionCount: 1,
+    failedConnectionCount: 0,
+  });
+  vi.mocked(projectsApi.gitAuthorizationOptions).mockResolvedValue([
+    {
+      grantId: "grant-1",
+      login: "cryppadotta",
+      connectionName: "Dotta's Github",
+      repositoryIds: ["1"],
+    },
+  ]);
+
+  const harness = renderForm();
+  try {
+    await harness.mount();
+
+    // Suggested repos are shown initially when no repos are added
+    expect(document.body.textContent).toContain("Suggested");
+    expect(document.body.textContent).toContain("paperclipai/paperclip-docs");
+
+    // Open "+" -> "Add repository"
+    const addContextBtn = document.querySelector<HTMLButtonElement>('button[aria-label="Add context"]')!;
+    await act(async () => {
+      addContextBtn.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }));
+      addContextBtn.click();
+    });
+    const addRepoItem = [...document.querySelectorAll('[role="menuitem"]')].find((el) =>
+      el.textContent?.includes("Add repository"),
+    ) as HTMLElement;
+    await act(async () => {
+      addRepoItem.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    // Single-pick popover omits the "Done" button and sets aria-multiselectable="false"
+    const listbox = document.querySelector('[role="listbox"]');
+    expect(listbox?.getAttribute("aria-multiselectable")).toBe("false");
+    expect([...document.querySelectorAll("button")].some((b) => b.textContent?.startsWith("Done"))).toBe(false);
+
+    // Selecting a repo immediately closes the popover and hides Suggested
+    const contentOption = [...document.querySelectorAll('[role="option"]')].find((el) =>
+      el.textContent?.includes("paperclipai/paperclip-content"),
+    ) as HTMLElement;
+    await act(async () => {
+      contentOption.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    expect(document.querySelector('input[aria-label="Search all repositories"]')).toBeNull();
+    expect(document.body.textContent).toContain("paperclipai/paperclip-content");
+    expect(document.body.textContent).not.toContain("Suggested");
+    expect(document.body.textContent).not.toContain("paperclipai/paperclip-docs");
+
+    // Removing the repo restores Suggested
+    const removeBtn = document.querySelector<HTMLButtonElement>(
+      'button[aria-label="Remove paperclipai/paperclip-content"]',
+    )!;
+    await act(async () => removeBtn.click());
+    expect(document.body.textContent).toContain("Suggested");
+    expect(document.body.textContent).toContain("paperclipai/paperclip-docs");
   } finally {
     await harness.unmount();
   }

@@ -290,7 +290,7 @@ export function NewProjectForm({
 
   const selectedRepoIds = useMemo(() => new Set(repos.map((repo) => repo.id)), [repos]);
   const suggestedRepos = useMemo(() => {
-    if (repoState !== "ready" || availableRepos.length === 0) return [];
+    if (repoState !== "ready" || availableRepos.length === 0 || repos.length > 0) return [];
     const recentOrder: ProjectRepository[] = [];
     const seen = new Set<string>();
 
@@ -310,7 +310,7 @@ export function NewProjectForm({
       recentOrder.push(repo);
     }
     return recentOrder;
-  }, [availableRepos, availableReposById, recentProjectRepoIds, repoState, selectedRepoIds]);
+  }, [availableRepos, availableReposById, recentProjectRepoIds, repoState, repos.length, selectedRepoIds]);
 
   const effectiveDefaultRepoId = useMemo(() => {
     if (repos.length < 2) return null;
@@ -1054,6 +1054,7 @@ export function NewProjectForm({
                           void repoView.retry();
                         }}
                         onDone={() => setRepoPopoverOpen(false)}
+                        closeOnSelect
                       />
                     </PopoverContent>
                   </Popover>
@@ -1061,88 +1062,94 @@ export function NewProjectForm({
                   {/* Added Context items (crisp single-line rows, no badges or subtext) */}
                   {hasContextItems && (
                     <div className="divide-y divide-border/70 border-t border-border/70">
-                      {/* Repositories */}
-                      {repos.map((repo) => {
-                        const isDefault = effectiveDefaultRepoId === repo.id;
-                        return (
-                          <div
-                            key={repo.id}
-                            className="flex items-center gap-2.5 px-3.5 py-2.5"
-                          >
-                            <GitBranch
-                              className="size-4 shrink-0 text-muted-foreground"
-                              aria-hidden="true"
-                            />
-                            <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                              <span
-                                className="truncate text-sm font-medium text-foreground"
-                                title={repo.fullName}
-                              >
-                                {repo.fullName}
-                              </span>
-                              {repo.private && (
-                                <LockKeyhole
-                                  className="size-3 shrink-0 text-muted-foreground"
-                                  aria-label="Private repository"
-                                />
-                              )}
-                            </div>
-
-                            <Popover
-                              open={openRepoConfigId === repo.id}
-                              onOpenChange={(next) => setOpenRepoConfigId(next ? repo.id : null)}
-                            >
-                              <PopoverTrigger asChild>
-                                <Button
-                                  type="button"
-                                  variant="ghost"
-                                  size="icon-xs"
-                                  disabled={formLocked}
-                                  aria-label={`Configure ${repo.fullName}`}
-                                  title="Configure repository"
+                      {/* Repositories + subordinate private-repo GitHub access note */}
+                      {repos.length > 0 && (
+                        <div>
+                          <div className="divide-y divide-border/70">
+                            {repos.map((repo) => {
+                              const isDefault = effectiveDefaultRepoId === repo.id;
+                              return (
+                                <div
+                                  key={repo.id}
+                                  className="flex items-center gap-2.5 px-3.5 py-2.5"
                                 >
-                                  <Settings2 className="size-3.5" />
-                                </Button>
-                              </PopoverTrigger>
-                              <PopoverContent align="end" className="w-72 p-3.5">
-                                <ProjectRepoConfigFields
-                                  repo={repo}
-                                  baseRef={repoRefs[repo.id] ?? ""}
-                                  isDefault={isDefault}
-                                  canSetDefault={repos.length > 1}
-                                  onChangeBaseRef={(branch) =>
-                                    setRepoRefs((prev) => ({ ...prev, [repo.id]: branch }))
-                                  }
-                                  onSetDefault={() => setDefaultRepoId(repo.id)}
-                                />
-                              </PopoverContent>
-                            </Popover>
+                                  <GitBranch
+                                    className="size-4 shrink-0 text-muted-foreground"
+                                    aria-hidden="true"
+                                  />
+                                  <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                                    <span
+                                      className="truncate text-sm font-medium text-foreground"
+                                      title={repo.fullName}
+                                    >
+                                      {repo.fullName}
+                                    </span>
+                                    {repo.private && (
+                                      <LockKeyhole
+                                        className="size-3 shrink-0 text-muted-foreground"
+                                        aria-label="Private repository"
+                                      />
+                                    )}
+                                  </div>
 
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="icon-xs"
-                              disabled={formLocked}
-                              aria-label={`Remove ${repo.fullName}`}
-                              onClick={() => removeRepository(repo.id)}
-                            >
-                              <X className="size-3.5" />
-                            </Button>
+                                  <Popover
+                                    open={openRepoConfigId === repo.id}
+                                    onOpenChange={(next) => setOpenRepoConfigId(next ? repo.id : null)}
+                                  >
+                                    <PopoverTrigger asChild>
+                                      <Button
+                                        type="button"
+                                        variant="ghost"
+                                        size="icon-xs"
+                                        disabled={formLocked}
+                                        aria-label={`Configure ${repo.fullName}`}
+                                        title="Configure repository"
+                                      >
+                                        <Settings2 className="size-3.5" />
+                                      </Button>
+                                    </PopoverTrigger>
+                                    <PopoverContent align="end" className="w-72 p-3.5">
+                                      <ProjectRepoConfigFields
+                                        repo={repo}
+                                        baseRef={repoRefs[repo.id] ?? ""}
+                                        isDefault={isDefault}
+                                        canSetDefault={repos.length > 1}
+                                        onChangeBaseRef={(branch) =>
+                                          setRepoRefs((prev) => ({ ...prev, [repo.id]: branch }))
+                                        }
+                                        onSetDefault={() => setDefaultRepoId(repo.id)}
+                                      />
+                                    </PopoverContent>
+                                  </Popover>
+
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="icon-xs"
+                                    disabled={formLocked}
+                                    aria-label={`Remove ${repo.fullName}`}
+                                    onClick={() => removeRepository(repo.id)}
+                                  >
+                                    <X className="size-3.5" />
+                                  </Button>
+                                </div>
+                              );
+                            })}
                           </div>
-                        );
-                      })}
 
-                      {/* Private repo GitHub consent row */}
-                      {needsGitConsent && (
-                        <div className="px-3.5 py-3">
-                          <ProjectGitConnectionChoice
-                            companyId={companyId}
-                            value={gitGrantId}
-                            onChange={setGitGrantId}
-                            onConnect={() => setConnecting(true)}
-                            repositoryIds={privateRepoIds}
-                            disabled={formLocked}
-                          />
+                          {/* Private repo GitHub consent note nested under repositories */}
+                          {needsGitConsent && (
+                            <div className="pb-3 pl-10 pr-3.5 pt-0.5">
+                              <ProjectGitConnectionChoice
+                                companyId={companyId}
+                                value={gitGrantId}
+                                onChange={setGitGrantId}
+                                onConnect={() => setConnecting(true)}
+                                repositoryIds={privateRepoIds}
+                                disabled={formLocked}
+                              />
+                            </div>
+                          )}
                         </div>
                       )}
 
