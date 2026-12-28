@@ -29,6 +29,13 @@ function detectEmbeddedPostgresHint(recentLogs: string[]): string | null {
       "Check for stale PostgreSQL IPC resources and unfinished test servers. " +
       "This is not disk exhaustion or a SQL lock limit; integration tests must not be skipped.";
   }
+  if (/pre-existing shared memory block.*is still in use/.test(haystack)) {
+    return "Another PostgreSQL process still holds this data directory. A different port does not fix this. " +
+      "Make sure that no other Paperclip server uses this data directory. " +
+      "Then stop the leftover PostgreSQL process and retry. " +
+      "On Windows, look for postgres.exe processes with \"embedded-postgres\" in their path. " +
+      "Do not delete the data directory.";
+  }
   if (!haystack.includes("could not create shared memory segment")) {
     return null;
   }

@@ -26,6 +26,23 @@ describe("formatEmbeddedPostgresError", () => {
     expect(error.message).toContain("could not create shared memory segment");
   });
 
+  it.each([
+    "FATAL:  pre-existing shared memory block is still in use",
+    "FATAL:  pre-existing shared memory block (key 5432001, ID 98304) is still in use",
+  ])("explains how to release a data directory held by a leftover process: %s", (fatalLine) => {
+    const error = formatEmbeddedPostgresError(new Error(), {
+      fallbackMessage: "Failed to start embedded PostgreSQL on port 54330",
+      recentLogs: [fatalLine, "LOG:  database system is shut down"],
+    });
+
+    expect(error.message).toContain("Another PostgreSQL process still holds this data directory");
+    expect(error.message).toContain("no other Paperclip server uses this data directory");
+    expect(error.message).toContain("postgres.exe");
+    expect(error.message).toContain("Do not delete the data directory");
+    expect(error.message).not.toContain("kern.sysv.shm");
+    expect(error.message).toContain(fatalLine);
+  });
+
   it("keeps only recent non-empty log lines in the collector", () => {
     const buffer = createEmbeddedPostgresLogBuffer(2);
     buffer.append("line one\n\n");
