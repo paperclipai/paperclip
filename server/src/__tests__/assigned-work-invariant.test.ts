@@ -4,7 +4,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { enableReattachPhase, joinReattachPhase, resetReattachPhaseForTests, settleReattachRun } from "../services/heartbeat/run-admission.js";
 import {
   activityLog, agents, agentTaskSessions, agentWakeupRequests, approvals, companies, createDb, heartbeatRuns, issueApprovals,
-  issueRecoveryActions, issueRelations, issues, issueThreadInteractions, nativeRunFinalizations,
+  issueComments, issueRecoveryActions, issueRelations, issues, issueThreadInteractions, nativeRunFinalizations,
 } from "@paperclipai/db";
 import { recoveryService } from "../services/recovery/service.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -76,6 +76,53 @@ describePostgres("assigned-work invariant sweep", () => {
     }
     return { companyId, agentId, issue, run };
   }
+
+  it.each(["agent", "user", "checkout", "execution", "done"] as const)(
+    "skips a stale orphan blocker after a concurrent %s change",
+    async (change) => {
+      const { companyId, agentId, issue, run } = await seedCompany();
+      const blocked = await issue({ status: "blocked" });
+      const blockers: string[] = [];
+      for (const status of ["todo", "blocked"]) {
+        const id = await issue({ status, assigneeAgentId: null, createdByAgentId: agentId });
+        blockers.push(id);
+        await db.insert(issueRelations).values({ companyId, issueId: id, relatedIssueId: blocked, type: "blocks" });
+      }
+      const queue = wakeQueue();
+      let staleId = "";
+      let patch: Partial<typeof issues.$inferInsert> = {};
+      const recovery = recoveryService(db, {
+        enqueueWakeup: async (target, opts) => {
+          const wake = await queue.enqueueWakeup(target, opts);
+          // Both rows were selected. Change the remaining row before the sweep visits it.
+          if (queue.calls.length === 1) {
+            staleId = blockers.find((id) => id !== queue.calls[0].issueId)!;
+            if (change === "agent") {
+              const [other] = await db.insert(agents).values({ companyId, name: "Other", adapterType: "codex_local" }).returning();
+              patch = { assigneeAgentId: other.id };
+            } else if (change === "user") {
+              patch = { assigneeUserId: "board-user" };
+            } else if (change === "done") {
+              patch = { status: "done" };
+            } else {
+              const live = await run(staleId, { status: "running", finishedAt: null, errorCode: null });
+              patch = change === "execution" ? { executionRunId: live.id } : { checkoutRunId: live.id };
+            }
+            await db.update(issues).set(patch).where(eq(issues.id, staleId));
+          }
+          return wake;
+        },
+      });
+
+      const result = await recovery.reconcileUnassignedBlockingIssues({ companyId });
+      expect(result).toEqual({ assigned: 1, skipped: 1, issueIds: [queue.calls[0]?.issueId] });
+      expect(queue.calls).toHaveLength(1);
+      const [row] = await db.select().from(issues).where(eq(issues.id, staleId));
+      expect(row).toMatchObject({ assigneeAgentId: null, ...patch });
+      expect(await db.select().from(issueComments).where(eq(issueComments.issueId, staleId))).toHaveLength(0);
+      expect(await db.select().from(activityLog).where(eq(activityLog.entityId, staleId))).toHaveLength(0);
+    },
+  );
 
   it("a deploy-interrupted in_progress task with nothing pending gets exactly one continuation; the stranded sweep leaves it", async () => {
     const f = await seedCompany();
