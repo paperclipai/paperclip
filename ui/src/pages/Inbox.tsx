@@ -2828,11 +2828,12 @@ function StreamlinedInbox({
   // User names only fill row text, except when they name and order assignee groups.
   const userLabelsAffectRows = groupBy === "assignee";
   const isMembersFirstAttemptPending = isMembersLoading && membersFailureCount === 0;
-  // A conversation with unread messages is a row like the others. Wait for its
-  // first attempt only, so the Inbox does not say it is empty while messages
-  // are still on their way; a failure reveals the rows and shows its own notice.
+  // A conversation with unread messages is a row like the others, but its
+  // read has no deadline, so the loaded rows never wait for it. Only the
+  // empty state waits for its first attempt: the Inbox does not say it is
+  // empty while messages may still be on their way.
   const directChatsAffectRows = chatSharingEnabled && tab !== "blocked" && (tab !== "all" || showSharedMessagesCategory);
-  const isDirectChatsFirstAttemptPending = isDirectChatsLoading && directChatsFailureCount === 0;
+  const awaitingDirectChats = directChatsAffectRows && isDirectChatsLoading && directChatsFailureCount === 0;
   const initialSourcesSettled =
     ![sourceSearchView, mineIssuesView, touchedIssuesView].some(view => view.kind === "reconnecting") &&
     !isSourceSearchLoading && !isSessionLoading &&
@@ -2845,7 +2846,6 @@ function StreamlinedInbox({
     !(workspaceDataAffectsRows && workspaceLookupEnabled && (isWorkspacesLoading || isWorkspacesPlaceholder)) &&
     !(joinRequestsAffectRows && isJoinRequestsFirstAttemptPending) &&
     !(approvalsAffectRows && isApprovalsFirstAttemptPending) &&
-    !(directChatsAffectRows && isDirectChatsFirstAttemptPending) &&
     !isDashboardLoading &&
     !isContextIssuesLoading &&
     !isContextIssuesPlaceholder &&
@@ -3266,7 +3266,11 @@ function StreamlinedInbox({
         <PageSkeleton variant="inbox" collectionHeading={groupBy !== "none" ? "group" : filterPreferences.showDateGroupSeparators ? "date" : null} />
       )}
 
-      {tab !== "blocked" && allLoaded && !listError && !optionalSourceError && visibleSections.length === 0 && (
+      {tab !== "blocked" && allLoaded && !listError && !optionalSourceError && visibleSections.length === 0 && awaitingDirectChats && (
+        <p role="status" className="py-8 text-center text-sm text-muted-foreground">Loading messages…</p>
+      )}
+
+      {tab !== "blocked" && allLoaded && !listError && !optionalSourceError && visibleSections.length === 0 && !awaitingDirectChats && (
         <EmptyState placement={surfaceLabel === "Inbox" ? "upper" : "center"}
           icon={searchQuery.trim() ? Search : InboxIcon}
           message={
