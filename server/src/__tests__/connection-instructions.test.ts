@@ -7,7 +7,9 @@ import { randomUUID } from "node:crypto";
 import { access, mkdtemp, writeFile, rm, readFile } from "node:fs/promises";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns, issues, toolApplications, toolCatalogEntries, toolConnections, toolPolicies, toolProfileBindings, toolActionRequests } from "@paperclipai/db";
+import { agents, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns, issues, plugins, toolApplications, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolPolicies, toolProfileBindings, toolProfileEntries, toolProfiles, toolActionRequests } from "@paperclipai/db";
+import { pluginAppSlug, pluginManifestV1Schema, setPluginAppDefinitions, type PaperclipPluginManifestV1 } from "@paperclipai/shared";
+import type { PluginToolDispatcher } from "../services/plugin-tool-dispatcher.js";
 import { createToolGatewayService } from "../services/tool-gateway.js";
 import { toolDiscoveryScheduler } from "../services/tool-discovery-scheduler.js";
 import { toolAccessService, projectedConnectionToolArguments, projectedConnectionToolInputSchema } from "../services/tool-access.js";
@@ -288,6 +290,154 @@ async function createRemoteMcpToolFixture(db: ReturnType<typeof createDb>, compa
     expect(await f.resolve()).not.toBeNull();
     await db.update(companyMemberships).set({ status: "inactive" }).where(eq(companyMemberships.companyId, f.company.id));
     expect(await f.resolve()).toBeNull();
+  });
+
+  it("delivers agent instructions for an authorized legacy plugin tool connection and suppresses them when uninstalled, blocked, or disabled", async () => {
+    const run = await createRunFixture(db);
+    const pluginKey = `example.legacy-${randomUUID().slice(0, 8)}`;
+    const slug = pluginAppSlug(pluginKey, "default");
+    const guidanceText = "Call mailbox_list first because this plugin connection is already configured.";
+    const manifest = pluginManifestV1Schema.parse({
+      id: pluginKey,
+      apiVersion: 1,
+      version: "1.0.0",
+      displayName: "Legacy Mailbox",
+      description: "Read mailboxes via plugin",
+      author: "Tests",
+      categories: ["connector"],
+      capabilities: ["agent.tools.register"],
+      entrypoints: { worker: "worker.js" },
+      tools: [{ name: "mailbox_list", displayName: "List Mailboxes", description: "List mailboxes", parametersSchema: { type: "object" } }],
+    }) as PaperclipPluginManifestV1;
+    const [plugin] = await db.insert(plugins).values({
+      pluginKey,
+      packageName: `@test/${pluginKey}`,
+      version: "1.0.0",
+      manifestJson: manifest,
+      status: "ready",
+    }).returning();
+    const [application] = await db.insert(toolApplications).values({
+      companyId: run.company.id,
+      applicationKey: `app-gallery:${slug}:${randomUUID()}`,
+      name: "Legacy Mailbox",
+      type: "paperclip_plugin",
+      status: "active",
+      metadata: { galleryKey: slug, sourceTemplateKey: slug },
+    }).returning();
+    const [connection] = await db.insert(toolConnections).values({
+      companyId: run.company.id,
+      applicationId: application!.id,
+      name: "Legacy Mailbox",
+      uid: `plugin/${randomUUID()}`,
+      transport: "plugin",
+      status: "active",
+      enabled: true,
+      healthStatus: "ok",
+      config: { sourceTemplateKey: slug, connectionMethodKey: "default", legacyPluginTools: true },
+      agentInstructions: { enabled: true, text: guidanceText },
+    }).returning();
+    await db.insert(connectionGrants).values({
+      companyId: run.company.id,
+      connectionId: connection!.id,
+      kind: "organization",
+      credentialSecretRefs: [],
+      status: "active",
+      isDefault: true,
+    });
+    const [install] = await db.insert(toolConnectionInstalls).values({
+      companyId: run.company.id,
+      connectionId: connection!.id,
+      targetType: "agent",
+      targetId: run.agent.id,
+    }).returning();
+    const [catalogEntry] = await db.insert(toolCatalogEntries).values({
+      companyId: run.company.id,
+      applicationId: application!.id,
+      connectionId: connection!.id,
+      entryKind: "tool",
+      name: "List Mailboxes",
+      toolName: "mailbox_list",
+      title: "List Mailboxes",
+      riskLevel: "read",
+      isReadOnly: true,
+      status: "active",
+      versionHash: randomUUID(),
+      schemaHash: randomUUID(),
+    }).returning();
+    const [profile] = await db.insert(toolProfiles).values({
+      companyId: run.company.id,
+      profileKey: `legacy-${randomUUID()}`,
+      name: "Legacy Mailbox",
+      defaultAction: "deny",
+    }).returning();
+    await db.insert(toolProfileBindings).values({
+      companyId: run.company.id,
+      profileId: profile!.id,
+      targetType: "agent",
+      targetId: run.agent.id,
+    });
+    await db.insert(toolProfileEntries).values([
+      {
+        companyId: run.company.id,
+        profileId: profile!.id,
+        selectorType: "tool_name",
+        effect: "include",
+        toolName: `${pluginKey}:mailbox_list`,
+      },
+      {
+        companyId: run.company.id,
+        profileId: profile!.id,
+        selectorType: "catalog_entry",
+        effect: "include",
+        applicationId: application!.id,
+        connectionId: connection!.id,
+        catalogEntryId: catalogEntry!.id,
+      },
+    ]);
+
+    const dispatcher: PluginToolDispatcher = {
+      initialize: async () => {},
+      teardown: () => {},
+      listToolsForAgent: () => [{
+        name: `${pluginKey}:mailbox_list`,
+        displayName: "List Mailboxes",
+        description: "List mailboxes",
+        parametersSchema: { type: "object" },
+        pluginId: plugin!.id,
+      }],
+      getTool: () => null,
+      executeTool: async () => ({ pluginId: pluginKey, toolName: "mailbox_list", result: { content: "ok" } }),
+      registerPluginTools: () => {},
+      unregisterPluginTools: () => {},
+      toolCount: () => 1,
+      getRegistry: () => { throw new Error("unused"); },
+    };
+    const gateway = createToolGatewayService(db, { pluginToolDispatcher: dispatcher });
+    const binding = { companyId: run.company.id, agentId: run.agent.id, runId: run.run.id };
+    try {
+      const guidance = await gateway.resolveConnectionInstructionsForRun(binding);
+      expect(guidance?.text).toContain(guidanceText);
+
+      const [block] = await db.insert(toolPolicies).values({
+        companyId: run.company.id,
+        name: "Block legacy plugin",
+        policyType: "block",
+        priority: 1000,
+        selectors: { connectionId: connection!.id },
+      }).returning();
+      expect(await gateway.resolveConnectionInstructionsForRun(binding)).toBeNull();
+      await db.delete(toolPolicies).where(eq(toolPolicies.id, block!.id));
+
+      await db.update(plugins).set({ status: "disabled" }).where(eq(plugins.id, plugin!.id));
+      expect(await gateway.resolveConnectionInstructionsForRun(binding)).toBeNull();
+      await db.update(plugins).set({ status: "ready" }).where(eq(plugins.id, plugin!.id));
+
+      await db.delete(toolConnectionInstalls).where(eq(toolConnectionInstalls.id, install!.id));
+      expect(await gateway.resolveConnectionInstructionsForRun(binding)).toBeNull();
+    } finally {
+      setPluginAppDefinitions([]);
+      await db.delete(plugins).where(eq(plugins.id, plugin!.id));
+    }
   });
 });
 

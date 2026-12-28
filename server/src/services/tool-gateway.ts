@@ -8572,9 +8572,35 @@ export function createToolGatewayService(
 
   /** Connections whose tools this agent may use now (allowed or ask first) and whose grant resolves. */
   async function usableConnectionsForAgent(session: ToolGatewaySession, candidates: Array<typeof toolConnections.$inferSelect>) {
-    const candidateIds = new Set(candidates.map((connection) => connection.id));
-    const tools = (await connectionToolsForContext(session, candidateIds, candidates))
-      .filter((tool) => tool.connectionId && candidateIds.has(tool.connectionId));
+    const legacyCandidates = candidates.filter((connection) => pluginConnectionIdentity(connection)?.legacyTools);
+    const regularCandidates = legacyCandidates.length
+      ? candidates.filter((connection) => !pluginConnectionIdentity(connection)?.legacyTools)
+      : candidates;
+    const regularIds = new Set(regularCandidates.map((connection) => connection.id));
+    const tools = regularCandidates.length
+      ? (await connectionToolsForContext(session, regularIds, regularCandidates))
+          .filter((tool) => tool.connectionId && regularIds.has(tool.connectionId))
+      : [];
+    const legacyToolConnections = new Map<ToolGatewayDescriptor, string>();
+    if (legacyCandidates.length > 0) {
+      const [allowedPluginKeys, pluginCatalog] = await Promise.all([
+        legacyPluginToolKeys(session.companyId, session.agentId),
+        pluginAppCatalogFor(db, legacyCandidates),
+      ]);
+      const availableLegacy = pluginTools();
+      for (const connection of legacyCandidates) {
+        const identity = pluginConnectionIdentity(connection);
+        if (!identity?.legacyTools || !allowedPluginKeys.has(identity.pluginKey)) continue;
+        if (!pluginCatalog.isAvailable(connectionSourceSlug(connection))) continue;
+        for (const tool of availableLegacy) {
+          if (legacyToolPluginKey(tool) === identity.pluginKey) {
+            const descriptor = { ...tool };
+            legacyToolConnections.set(descriptor, connection.id);
+            tools.push(descriptor);
+          }
+        }
+      }
+    }
     const decisions = await withScopedDecisionCache(matchingToolDiscoveryScope(db, session), (decisionCache) =>
       decideToolsForListing(
         tools,
@@ -8582,9 +8608,10 @@ export function createToolGatewayService(
         decisionCache,
       ),
     );
-    const visible = new Set(decisions.flatMap(({ tool, decision }) =>
-      (decision.allowed || decision.decision === "require_approval") && tool.connectionId ? [tool.connectionId] : [],
-    ));
+    const visible = new Set(decisions.flatMap(({ tool, decision }) => {
+      const connectionId = tool.connectionId ?? legacyToolConnections.get(tool);
+      return (decision.allowed || decision.decision === "require_approval") && connectionId ? [connectionId] : [];
+    }));
     const resolved = await Promise.all(
       candidates
         .filter((connection) => visible.has(connection.id))
