@@ -873,7 +873,6 @@ describeEmbeddedPostgres("teams foundation (Phase 1)", { concurrent: false }, ()
     const stdAgent = await seedAgent(company.id, { trustPreset: "standard" });
     const lowAgent = await seedAgent(company.id, { trustPreset: "low_trust_review" });
 
-    // Standard-trust agent directed by owner (who is in Founders) discovers Founders + openTeam, not otherPrivateTeam
     const stdApp = createApp(db, {
       type: "agent",
       agentId: stdAgent.id,
@@ -889,7 +888,6 @@ describeEmbeddedPostgres("teams foundation (Phase 1)", { concurrent: false }, ()
     expect(stdTeamIds).toContain(openTeam.id);
     expect(stdTeamIds).not.toContain(otherPrivateTeam.id);
 
-    // Low-trust agent directed by owner still does NOT discover private teams it is not a member of
     const lowApp = createApp(db, {
       type: "agent",
       agentId: lowAgent.id,

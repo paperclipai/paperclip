@@ -993,7 +993,6 @@ describeEmbeddedPostgres("teams Phase 2 — core work & low-trust pods", { concu
     expect(createRes.status).toBe(201);
     const projectId = createRes.body.id as string;
 
-    // Even if the agent is removed from the owner team, it retains explicit project_access_members access
     const members = await teamsSvc.listTeamMembers(company.id, foundersTeam.id, ownerActor);
     const agentMembership = members.find((m) => m.subjectType === "agent" && m.subjectId === creatorAgent.id);
     if (agentMembership) {
