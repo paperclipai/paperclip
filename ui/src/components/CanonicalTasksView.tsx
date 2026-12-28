@@ -1,7 +1,7 @@
 import { PERSONAL_ARCHIVE_QUERY_KEY } from "@/lib/inboxArchiveCache";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { readTaskListSortParams, taskListOrderToIssueSort, type TaskListSort } from "@/lib/task-list";
-import { useDeferredValue, useEffect, useRef, useState, type ReactNode } from "react";
+import { useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useWarmTaskDetailCode } from "@/hooks/useWarmTaskDetailCode";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { useInfiniteQuery, useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -17,7 +17,7 @@ import { AgentAvatar } from "@/components/AgentAvatar";
 import { EmptyState } from "@/components/EmptyState";
 import { KanbanBoard } from "@/components/KanbanBoard";
 import { TaskListPagination } from "@/components/TaskListPagination";
-import { TaskList, type TaskListItem } from "@/components/TaskList";
+import { includeTaskListAncestors, TaskList, type TaskListItem } from "@/components/TaskList";
 import { buildTaskListItems } from "@/components/TaskCollection";
 import { TaskListToolbar } from "@/components/TaskListToolbar";
 import { TruncatedTextMarqueeProvider } from "@/components/TruncatedText";
@@ -230,22 +230,43 @@ function loadTaskLayout(
   return "list";
 }
 
-function includeVisibleSubtasks(
+/**
+ * In O(N) time, keeps agent-created descendants nested beneath matching parent
+ * tasks (starting from `matchingItems`, never ancestor-only parents) and then
+ * preserves required ancestors via `includeTaskListAncestors`.
+ */
+export function includeVisibleAgentSubtasks(
   allItems: readonly TaskListItem[],
-  visibleItems: readonly TaskListItem[],
+  matchingItems: readonly TaskListItem[],
 ): TaskListItem[] {
-  const included = new Set(visibleItems.map((item) => item.issue.id));
-  let added = true;
-  while (added) {
-    added = false;
-    for (const item of allItems) {
-      if (item.issue.parentId && included.has(item.issue.parentId) && !included.has(item.issue.id)) {
-        included.add(item.issue.id);
-        added = true;
+  const childrenByParentId = new Map<string, TaskListItem[]>();
+  for (const item of allItems) {
+    const parentId = item.issue.parentId;
+    if (!parentId) continue;
+    const bucket = childrenByParentId.get(parentId);
+    if (bucket) bucket.push(item);
+    else childrenByParentId.set(parentId, [item]);
+  }
+  const includedIds = new Set<string>();
+  const queue: TaskListItem[] = [];
+  for (const item of matchingItems) {
+    if (!includedIds.has(item.issue.id)) {
+      includedIds.add(item.issue.id);
+      queue.push(item);
+    }
+  }
+  for (let i = 0; i < queue.length; i += 1) {
+    const children = childrenByParentId.get(queue[i]!.issue.id);
+    if (!children) continue;
+    for (const child of children) {
+      if (child.issue.createdByAgentId && !child.issue.createdByUserId && !includedIds.has(child.issue.id)) {
+        includedIds.add(child.issue.id);
+        queue.push(child);
       }
     }
   }
-  return allItems.filter((item) => included.has(item.issue.id));
+  const expandedMatches = allItems.filter((item) => includedIds.has(item.issue.id));
+  return includeTaskListAncestors(allItems, expandedMatches);
 }
 
 export interface CanonicalTasksViewProps {
@@ -741,11 +762,24 @@ export function CanonicalTasksView({
     { enabled: managePageContentReady },
   );
   useWarmTaskDetailCode(!pending && !error && items.length > 0);
-  const listItems = needsAttention
-    ? collection.matchingItems
-    : isProjectScoped && !collection.filters.showAgentCreatedTasks && !collection.filters.routineTasksOnly
-      ? includeVisibleSubtasks(collection.companyItems, collection.visibleItems)
-      : collection.visibleItems;
+  const listItems = useMemo(
+    () => (
+      needsAttention
+        ? collection.matchingItems
+        : isProjectScoped && !collection.filters.showAgentCreatedTasks && !collection.filters.routineTasksOnly
+          ? includeVisibleAgentSubtasks(collection.companyItems, collection.matchingItems)
+          : collection.visibleItems
+    ),
+    [
+      needsAttention,
+      isProjectScoped,
+      collection.filters.showAgentCreatedTasks,
+      collection.filters.routineTasksOnly,
+      collection.companyItems,
+      collection.matchingItems,
+      collection.visibleItems,
+    ],
+  );
   const { enrichIssueRow, error: rowDetailsError, retry: retryRowDetails } = useIssueRowDetails(
     companyId,
     listRef,

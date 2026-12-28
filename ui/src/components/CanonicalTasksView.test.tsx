@@ -6,7 +6,9 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { CanonicalTasksView, type CanonicalTasksViewProps } from "./CanonicalTasksView";
+import { CanonicalTasksView, includeVisibleAgentSubtasks, type CanonicalTasksViewProps } from "./CanonicalTasksView";
+import type { TaskListItem } from "@/components/TaskList";
+import type { Issue } from "@paperclipai/shared";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -352,5 +354,40 @@ describe("CanonicalTasksView", () => {
     expect(container.textContent).toContain("Agent child subtask");
     expect(container.textContent).not.toContain("Standalone agent task");
     expect(container.querySelector('button[aria-label="Collapse Human parent task"]')).toBeTruthy();
+  });
+
+  it("does not re-include filtered-out siblings under an ancestor-only parent and runs in O(N) on a deep reverse-ordered chain", () => {
+    // 1. Ancestor-only parent whose matching child passes a status filter must NOT pull in filtered-out siblings.
+    const parent = { issue: makeIssue({ id: "p1", status: "todo", createdByUserId: USER_ID }) as unknown as Issue };
+    const matchingChild = { issue: makeIssue({ id: "c1", parentId: "p1", status: "blocked", createdByUserId: USER_ID }) as unknown as Issue };
+    const filteredOutSibling = { issue: makeIssue({ id: "c2", parentId: "p1", status: "done", createdByAgentId: "agent-1", createdByUserId: null }) as unknown as Issue };
+    const result = includeVisibleAgentSubtasks([parent, matchingChild, filteredOutSibling], [matchingChild]);
+    expect(result.map((item) => item.issue.id)).toEqual(["p1", "c1"]);
+
+    // 2. Realistic-size reverse-ordered 300-node chain must complete in O(N) parentId reads (no quadratic rescans).
+    const COUNT = 300;
+    let parentIdReads = 0;
+    const chain: TaskListItem[] = Array.from({ length: COUNT }, (_, index) => {
+      // Reverse order: deepest child first, root last.
+      const depth = COUNT - 1 - index;
+      const base = makeIssue({
+        id: `node-${depth}`,
+        parentId: depth === 0 ? null : `node-${depth - 1}`,
+        createdByUserId: depth === 0 ? USER_ID : null,
+        createdByAgentId: depth === 0 ? null : "agent-1",
+      }) as unknown as Issue;
+      const tracked = new Proxy(base, {
+        get(target, prop, receiver) {
+          if (prop === "parentId") parentIdReads += 1;
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+      return { issue: tracked };
+    });
+    const rootItem = chain[COUNT - 1]!;
+    const expanded = includeVisibleAgentSubtasks(chain, [rootItem]);
+    expect(expanded).toHaveLength(COUNT);
+    // Strictly linear: <= 3 reads per node (1 to index children + at most 2 in ancestor pass), never O(N^2) = 90,000.
+    expect(parentIdReads).toBeLessThanOrEqual(COUNT * 4);
   });
 });

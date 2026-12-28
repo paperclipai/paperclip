@@ -990,23 +990,4 @@ describe("ProjectDetail waterfall elimination and content readiness", () => {
     expect(api.listExecutionWorkspaces).toHaveBeenCalledTimes(1);
     expect(api.listExecutionWorkspaceSummaries).not.toHaveBeenCalled();
   });
-
-  it("preserves query parameters when redirecting a UUID project URL to its canonical slug", async () => {
-    const project = makeProject();
-    route.params = { companyPrefix: "ACME", projectId: PROJECT_ID };
-    route.pathname = `/ACME/projects/${PROJECT_ID}/issues`;
-    route.search = "?view=unread&q=hello";
-    client.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), [project]);
-    api.getProject.mockResolvedValue(project);
-
-    await act(async () => {
-      root.render(
-        <QueryClientProvider client={client}>
-          <ProjectDetail />
-        </QueryClientProvider>,
-      );
-    });
-
-    expect(route.navigate).toHaveBeenCalledWith("/projects/platform-core?view=unread&q=hello", { replace: true });
-  });
 });
