@@ -194,6 +194,10 @@ describe("DirectChat", () => {
       await refresh([older, arriving("m2", "2026-12-01T12:05:00.000Z"), arriving("m3", "2026-12-01T12:06:00.000Z")]);
       expect(container.textContent).toContain("New m3");
       expect(scrolls()).toBe(scrolledUp);
+      // The message they have not reached stays unread; scrolling down to it reads it.
+      expect(api.markRead).toHaveBeenLastCalledWith("company-1", "user-2", "2026-12-01T12:05:00.000Z");
+      await act(async () => { report([{ isIntersecting: true }]); });
+      expect(api.markRead).toHaveBeenLastCalledWith("company-1", "user-2", "2026-12-01T12:06:00.000Z");
     } finally {
       vi.unstubAllGlobals();
     }
