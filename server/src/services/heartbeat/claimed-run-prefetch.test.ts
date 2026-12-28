@@ -3,6 +3,7 @@ import { CHAT_COMPLETION_WAKE_REASON } from "../chat-completion-delivery.js";
 import {
   createClaimedRunPrefetchCache,
   executePostCheckoutPreparationWave,
+  loadInitialRunAttempt,
   needsChatCompletionPreparation,
   settleWorkspaceAndContextWave,
   type ClaimedAgentRow,
@@ -277,5 +278,71 @@ describe("claimed-run-prefetch", () => {
     await observed;
     expect(identitySettled).toBe(true);
     await expect(wavePromise).rejects.toThrow("workspace_boom");
+  });
+
+  it("replays transient EPIPE and CONNECTION_CLOSED reads in loadInitialRunAttempt during restart recovery", async () => {
+    const cache = createClaimedRunPrefetchCache();
+    let runCalls = 0;
+    let suppressionCalls = 0;
+    const epipe = new Error("Failed query: select 1", {
+      cause: Object.assign(new Error("write EPIPE"), { code: "EPIPE" }),
+    });
+    const closed = new Error("Failed query: select 2", {
+      cause: Object.assign(new Error("CONNECTION_CLOSED"), { code: "CONNECTION_CLOSED" }),
+    });
+
+    const result = await loadInitialRunAttempt({
+      db: {} as never,
+      runId: "run-1",
+      attemptStartedAtMs: Date.now(),
+      nativeRestartRecovery: true,
+      prefetchCache: cache,
+      getSchedulingSuppression: async () => {
+        suppressionCalls += 1;
+        if (suppressionCalls === 1) throw closed;
+        return { suppressed: false };
+      },
+      releaseSuppressedRun: async () => undefined,
+      getRun: async () => {
+        runCalls += 1;
+        if (runCalls === 1) throw epipe;
+        return makeRun({ id: "run-1" });
+      },
+      timeInitialWave: (work) => work(),
+    });
+
+    expect(result).toMatchObject({ status: "ready", run: { id: "run-1" } });
+    expect(runCalls).toBe(2);
+    expect(suppressionCalls).toBe(2);
+  });
+
+  it("replays transient EPIPE read failures in settleWorkspaceAndContextWave without re-running workspace_selection", async () => {
+    let workspaceCalls = 0;
+    let issueCalls = 0;
+    const epipe = new Error("Failed query: select issue", {
+      cause: Object.assign(new Error("write EPIPE"), { code: "EPIPE" }),
+    });
+
+    const result = await settleWorkspaceAndContextWave({
+      loadWorkspaceSelection: async () => {
+        workspaceCalls += 1;
+        return "workspace-ready";
+      },
+      loadIssueContext: async () => {
+        issueCalls += 1;
+        if (issueCalls === 1) throw epipe;
+        return "issue-ready";
+      },
+      loadDependencyReadiness: async () => null,
+      loadExperimentalSettings: async () => ({}),
+      shouldRefetchIssueContext: () => false,
+    });
+
+    expect(result).toMatchObject({
+      freshWorkspace: "workspace-ready",
+      issueContext: "issue-ready",
+    });
+    expect(workspaceCalls).toBe(1);
+    expect(issueCalls).toBe(2);
   });
 });

@@ -2,6 +2,7 @@ import { and, eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agents, chatActions, heartbeatRuns, issues, projectWorkspaces } from "@paperclipai/db";
 import { CHAT_COMPLETION_WAKE_REASON } from "../chat-completion-delivery.js";
+import { retryIdempotentDatabaseOperation, retryIdempotentDatabaseWave } from "../../database-retry.js";
 import { parseObject } from "../../adapters/utils.js";
 
 function readNonEmptyString(value: unknown): string | null {
@@ -85,14 +86,16 @@ export async function readIssueConversationIdentity(
   companyId: string,
   issueId: string,
 ): Promise<ConversationIdentityRow | null> {
-  return db
-    .select({
-      conversationAgentId: issues.conversationAgentId,
-      conversationUserId: issues.conversationUserId,
-    })
-    .from(issues)
-    .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))
-    .then((rows) => rows[0] ?? null);
+  return retryIdempotentDatabaseOperation(() =>
+    db
+      .select({
+        conversationAgentId: issues.conversationAgentId,
+        conversationUserId: issues.conversationUserId,
+      })
+      .from(issues)
+      .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))
+      .then((rows) => rows[0] ?? null),
+  );
 }
 
 export async function readWakeupActionIsFailedRunRetry(
@@ -100,12 +103,14 @@ export async function readWakeupActionIsFailedRunRetry(
   wakeupRequestId: string | null,
 ): Promise<boolean> {
   if (!wakeupRequestId) return false;
-  return db
-    .select({ kind: chatActions.kind })
-    .from(chatActions)
-    .where(eq(chatActions.id, wakeupRequestId))
-    .limit(1)
-    .then((rows) => rows[0]?.kind === "failed_run_retry");
+  return retryIdempotentDatabaseOperation(() =>
+    db
+      .select({ kind: chatActions.kind })
+      .from(chatActions)
+      .where(eq(chatActions.id, wakeupRequestId))
+      .limit(1)
+      .then((rows) => rows[0]?.kind === "failed_run_retry"),
+  );
 }
 
 export type InitialRunAttemptResult =
@@ -142,15 +147,17 @@ export async function loadInitialRunAttempt(params: {
     const hintedIssueId = readNonEmptyString(hintedContext.issueId);
     const hintedHasChatFailedRunRetryKey = Object.hasOwn(hintedContext, "chatFailedRunRetry");
     const [suppressionRes, runRes, conversationIdentityRes, failedRetryRes] = await params.timeInitialWave(() =>
-      Promise.allSettled([
-        params.getSchedulingSuppression(),
-        params.getRun(params.runId),
-        hintedIssueId
-          ? readIssueConversationIdentity(params.db, prefetched.run.companyId, hintedIssueId)
-          : Promise.resolve(null),
-        !hintedHasChatFailedRunRetryKey
-          ? readWakeupActionIsFailedRunRetry(params.db, prefetched.run.wakeupRequestId)
-          : Promise.resolve(false),
+      retryIdempotentDatabaseWave([
+        () => params.getSchedulingSuppression(),
+        () => params.getRun(params.runId),
+        () =>
+          hintedIssueId
+            ? readIssueConversationIdentity(params.db, prefetched.run.companyId, hintedIssueId)
+            : Promise.resolve(null),
+        () =>
+          !hintedHasChatFailedRunRetryKey
+            ? readWakeupActionIsFailedRunRetry(params.db, prefetched.run.wakeupRequestId)
+            : Promise.resolve(false),
       ]),
     );
     if (suppressionRes.status === "rejected") throw suppressionRes.reason;
@@ -181,7 +188,7 @@ export async function loadInitialRunAttempt(params: {
   }
 
   const [suppressionRes, runRes] = await params.timeInitialWave(() =>
-    Promise.allSettled([params.getSchedulingSuppression(), params.getRun(params.runId)]),
+    retryIdempotentDatabaseWave([() => params.getSchedulingSuppression(), () => params.getRun(params.runId)]),
   );
   if (suppressionRes.status === "rejected") throw suppressionRes.reason;
   if (suppressionRes.value.suppressed) {
@@ -213,13 +220,17 @@ export async function settleWorkspaceAndContextWave<TWorkspace, TIssue, TDeps, T
   experimentalInstanceSettings: TSettings;
   taskSession: TTaskSession;
 }> {
-  const [workspaceRes, issueContextRes, dependencyRes, settingsRes, taskSessionRes] = await Promise.allSettled([
-    params.loadWorkspaceSelection(),
-    params.loadIssueContext(),
-    params.loadDependencyReadiness(),
-    params.loadExperimentalSettings(),
-    params.loadTaskSession ? params.loadTaskSession() : Promise.resolve(null as TTaskSession),
-  ]);
+  const [workspaceRes, issueContextRes, dependencyRes, settingsRes, taskSessionRes] =
+    await retryIdempotentDatabaseWave(
+      [
+        params.loadWorkspaceSelection,
+        params.loadIssueContext,
+        params.loadDependencyReadiness,
+        params.loadExperimentalSettings,
+        params.loadTaskSession ? params.loadTaskSession : () => Promise.resolve(null as TTaskSession),
+      ],
+      { nonRetriedIndices: [0] },
+    );
   if (workspaceRes.status === "rejected") throw workspaceRes.reason;
   if (issueContextRes.status === "rejected") throw issueContextRes.reason;
   if (dependencyRes.status === "rejected") throw dependencyRes.reason;
@@ -228,7 +239,7 @@ export async function settleWorkspaceAndContextWave<TWorkspace, TIssue, TDeps, T
 
   let issueContext = issueContextRes.value;
   if (params.shouldRefetchIssueContext()) {
-    issueContext = await params.loadIssueContext();
+    issueContext = await retryIdempotentDatabaseOperation(() => params.loadIssueContext());
   }
   return {
     freshWorkspace: workspaceRes.value,

@@ -2072,6 +2072,34 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
         { retryReason: "interrupted_preparation" });
     });
 
+    it.each([
+      ["08P01", "server login has been failing, cached error: server conn crashed? (server_login_retry)"],
+      ["EPIPE", "write EPIPE"],
+    ] as const)("re-queues a setup failure on wrapped Database query failed (%s) before dispatch", async (causeCode, detail) => {
+      const f = await nativeFixture();
+      const driver = Object.assign(new Error(detail), { code: causeCode });
+      const queryErr = new Error('Failed query: select "id" from "heartbeat_runs" where "id" = $1\nparams: run-1', { cause: driver });
+      await f.completion.failRunSetup({ ...f.setup(queryErr), nativeDispatchMayHaveStarted: false });
+      expect(await read(f.run.id)).toMatchObject({
+        status: "failed",
+        errorCode: "setup_failed",
+        error: `Database query failed (${causeCode})`,
+        resultJson: {
+          failureCause: causeCode,
+          nativePreDispatchFailure: { version: 1, providerWorkStarted: false },
+        },
+      });
+      expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(
+        expect.objectContaining({ id: f.run.id }),
+        f.agent,
+        { retryReason: "interrupted_preparation" },
+      );
+      expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(
+        expect.objectContaining({ id: f.run.id }),
+        expect.objectContaining({ suppressImmediateRecovery: true }),
+      );
+    });
+
     it("keeps the hold once the run's history shows a native process start", async () => {
       const f = await nativeFixture();
       await appendHeartbeatRunEvent(db, { companyId: f.run.companyId, runId: f.run.id, agentId: f.run.agentId,
