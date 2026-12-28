@@ -214,12 +214,19 @@ function DirectChatConversation() {
   });
   const sendRead = markRead.mutate;
   const markedRef = useRef<string | null>(null);
+  // Whether the end of the conversation is on screen, or close to it. A
+  // reader who has scrolled up to older messages keeps their place when a
+  // new message arrives, and that message stays unread until they reach it.
+  const atEndRef = useRef(true);
+  const [atEnd, setAtEnd] = useState(true);
   useEffect(() => {
     if (!enabled || !newestId || !newestAt || !currentUserId || markedRef.current === newestId) return;
     if (!newestFromOther && markedRef.current !== null) return;
+    // After the visit's first read, a message is read once the reader is at the end.
+    if (markedRef.current !== null && !atEnd) return;
     markedRef.current = newestId;
     sendRead(newestAt);
-  }, [enabled, newestId, newestAt, newestFromOther, currentUserId, sendRead]);
+  }, [enabled, newestId, newestAt, newestFromOther, currentUserId, sendRead, atEnd]);
 
   // Opens at the share the Inbox row pointed to, loading earlier messages
   // until it is on the page; otherwise stays at the newest message.
@@ -247,16 +254,16 @@ function DirectChatConversation() {
       endRef.current?.scrollIntoView({ block: "end" });
     }
   }, [newestId, oldestId, focusShareId, hasNextPage, isFetchingNextPage, fetchNextPage, earlierError]);
-  // Whether the end of the conversation is on screen, or close to it. A
-  // reader who has scrolled up to older messages keeps their place when a
-  // new message arrives.
-  const atEndRef = useRef(true);
   const hasThread = thread.data !== undefined;
   useEffect(() => {
     const end = endRef.current;
     if (!hasThread || !end || typeof IntersectionObserver === "undefined") return;
     const observer = new IntersectionObserver(
-      ([entry]) => { if (entry) atEndRef.current = entry.isIntersecting; },
+      ([entry]) => {
+        if (!entry) return;
+        atEndRef.current = entry.isIntersecting;
+        setAtEnd(entry.isIntersecting);
+      },
       { rootMargin: "0px 0px 160px 0px" },
     );
     observer.observe(end);
