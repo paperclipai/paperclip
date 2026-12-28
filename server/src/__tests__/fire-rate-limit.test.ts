@@ -403,6 +403,24 @@ describe("dimensions (T3)", () => {
     await fire(app, { publicId: "victim" }).expect(429);
   });
 
+  it("sweep timer parks while the store is empty and re-arms on traffic", async () => {
+    let nowMs = 1_700_000_000_000;
+    limiter = fireRateLimiter({ env: limiterEnv(), now: () => nowMs, sweepIntervalMs: 20 });
+    const app = buildApp(limiter);
+    // Parked before any traffic: an empty store has nothing to evict, so no
+    // timer is armed (no indefinite scan of an empty store).
+    expect(limiter.sweepPending()).toBe(false);
+    await fire(app).expect(202);
+    // Armed once buckets exist; the chain sweeps every interval until the
+    // store empties again.
+    expect(limiter.sweepPending()).toBe(true);
+    nowMs += 2 * 3_600_000 + 1; // past the 2x-window idle threshold
+    await new Promise((resolve) => setTimeout(resolve, 80)); // real time: chain runs
+    expect(limiter.store.size).toBe(0);
+    // Parked again — scheduled work was cancelled once the store emptied.
+    expect(limiter.sweepPending()).toBe(false);
+  });
+
   it("idle sweep evicts buckets idle for more than 2x window", () => {
     let nowMs = 1_700_000_000_000;
     limiter = fireRateLimiter({ env: limiterEnv(), now: () => nowMs, sweepIntervalMs: 0 });

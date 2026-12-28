@@ -32,7 +32,10 @@ import { logger } from "./logger.js";
  * them; `signingMode: "none"` makes the publicId itself the credential. The
  * global dimension bounds the route as a whole — aggregate amplification
  * linear in leaked credentials stays under every per-credential limit
- * individually.
+ * individually. Bounded memory: an idle sweep every 5 minutes evicts buckets
+ * idle for more than 2× the sustained-refill window; the sweep timer parks
+ * itself while the store is empty (nothing to evict) and re-arms on the next
+ * admitted request, with LRU eviction at `FIRE_RATE_LIMIT_MAX_BUCKETS`.
  *
  * Security notes:
  * - V1 (header-trust discipline): the per-IP dimension keys on `req.ip`, the
@@ -115,6 +118,8 @@ export type FireRateLimiterMiddleware = RequestHandler & {
   store: Map<string, FireRateLimitBucket>;
   /** Run the idle sweep immediately; returns evicted bucket count. */
   sweepNow: () => number;
+  /** Whether a sweep timer is currently armed (false = parked: store empty or stopped). */
+  sweepPending: () => boolean;
   /** Stop the periodic idle sweep. */
   stop: () => void;
 };
@@ -218,6 +223,7 @@ export function fireRateLimiter(options: FireRateLimiterOptions = {}): FireRateL
     passthrough.config = config;
     passthrough.store = new Map();
     passthrough.sweepNow = () => 0;
+    passthrough.sweepPending = () => false;
     passthrough.stop = () => {};
     return passthrough;
   }
@@ -268,11 +274,21 @@ export function fireRateLimiter(options: FireRateLimiterOptions = {}): FireRateL
     return evicted;
   }
 
-  const sweepTimer =
-    options.sweepIntervalMs === 0
-      ? null
-      : setInterval(sweepNow, options.sweepIntervalMs ?? IDLE_SWEEP_INTERVAL_MS);
-  sweepTimer?.unref?.();
+  // Self-chaining sweep timer: armed only while buckets exist. An empty store
+  // has nothing to evict, so the chain parks itself (no indefinite scan) and
+  // is restarted by the next admitted request that materializes a bucket.
+  let sweepTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function scheduleSweep(): void {
+    if (options.sweepIntervalMs === 0) return; // 0 disables the timer (tests use sweepNow)
+    if (sweepTimer || store.size === 0) return;
+    sweepTimer = setTimeout(() => {
+      sweepTimer = null;
+      sweepNow();
+      scheduleSweep();
+    }, options.sweepIntervalMs ?? IDLE_SWEEP_INTERVAL_MS);
+    sweepTimer.unref?.();
+  }
 
   type Tripped = { dimension: FireRateLimitDimension; key: string; bucket: FireRateLimitBucket; retryAfter: number };
   type Outcome = { ok: true } | { ok: false; tripped: Tripped };
@@ -324,6 +340,7 @@ export function fireRateLimiter(options: FireRateLimiterOptions = {}): FireRateL
       const bucket = admittedDim.bucket ?? createOrEvict(admittedDim.key, admittedDim.capacity, admittedDim.refillPerHour, nowMs);
       bucket.tokens -= 1;
     }
+    scheduleSweep();
     return { ok: true };
   }
 
@@ -382,8 +399,12 @@ export function fireRateLimiter(options: FireRateLimiterOptions = {}): FireRateL
   middleware.config = config;
   middleware.store = store;
   middleware.sweepNow = sweepNow;
+  middleware.sweepPending = () => sweepTimer !== null;
   middleware.stop = () => {
-    if (sweepTimer) clearInterval(sweepTimer);
+    if (sweepTimer) {
+      clearTimeout(sweepTimer);
+      sweepTimer = null;
+    }
   };
   return middleware;
 }
