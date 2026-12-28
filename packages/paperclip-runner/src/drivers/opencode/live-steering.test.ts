@@ -94,8 +94,8 @@ describe("OpenCode corrections that arrive as the turn ends", () => {
     const events: PrpEvent[] = [];
     void (async () => { for await (const event of session.events()) events.push(event); })();
     const flush = () => vi.advanceTimersByTimeAsync(0);
-    const respond = async (id: string, parentID: string, text: string) => {
-      send("message.updated", { info: { id, sessionID, role: "assistant", parentID, finish: "stop", time: { completed: 2 } } });
+    const respond = async (id: string, parentID: string, text: string, finish = "stop") => {
+      send("message.updated", { info: { id, sessionID, role: "assistant", parentID, finish, time: { completed: 2 } } });
       send("message.part.updated", { part: { id: `${id}-text`, messageID: id, sessionID, type: "text", text, time: { start: 1, end: 2 } } });
       await flush();
     };
@@ -183,5 +183,29 @@ describe("OpenCode corrections that arrive as the turn ends", () => {
     await expect(fixture.steer("Second")).rejects.toThrow();
     await fixture.idle();
     expect(fixture.terminal()).toEqual(["turn.completed"]);
+  });
+
+  const finalText = (events: PrpEvent[]) => events.filter((event) => event.eventType === "item.completed" &&
+    (event.payload as { channel?: string }).channel === "final").map((event) => (event.payload as { text: string }).text);
+
+  it("keeps the answer to each message in the final text", async () => {
+    const fixture = await controlled();
+    await fixture.steer("Second");
+    await fixture.respond("answer-2", "user-2", "Two");
+    await fixture.steer("Third");
+    await fixture.respond("answer-3", "user-3", "Three");
+    await fixture.idle();
+    expect(finalText(fixture.events)).toEqual(["One\n\nTwo\n\nThree"]);
+  });
+
+  it("leaves out a note before a tool call and an answer that the last one repeats", async () => {
+    const fixture = await controlled();
+    await fixture.steer("Second");
+    await fixture.respond("note", "user-2", "Let me look that up", "tool-calls");
+    await fixture.respond("answer-2", "user-2", "Two");
+    await fixture.steer("Third");
+    await fixture.respond("answer-3", "user-3", "One, two and three.");
+    await fixture.idle();
+    expect(finalText(fixture.events)).toEqual(["One, two and three."]);
   });
 });
