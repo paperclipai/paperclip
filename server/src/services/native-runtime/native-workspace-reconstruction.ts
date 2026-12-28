@@ -8,6 +8,7 @@ import { reconstructWorkspaceSchema, type ExecutionReconciliation } from "@paper
 import type { z } from "zod";
 import { conflict } from "../../errors.js";
 import { persistActivity, publishActivity } from "../activity-log.js";
+import { canonicalExecutionUuid } from "../execution-identity.js";
 import { markExecutionReconciliation } from "../execution-recovery-resolution.js";
 import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execution-recovery.js";
@@ -46,7 +47,7 @@ export function unreconciledNativeExportPredicate() {
           and exists (select 1 from ${executionWorkspaces} ew
             where ew.company_id = ${heartbeatRuns.companyId}
               and ew.provider_type = 'plugin'
-              and (ew.id::text = ${heartbeatRuns.runnerProfileJson}->'nativeExecutionInput'->'binding'->>'executionWorkspaceId'
+              and (ew.id = ${canonicalExecutionUuid(sql`${heartbeatRuns.runnerProfileJson}->'nativeExecutionInput'->'binding'->>'executionWorkspaceId'`)}
                 or exists (select 1 from ${workspaceOperations} op
                   where op.company_id = ${heartbeatRuns.companyId}
                     and op.heartbeat_run_id = ${heartbeatRuns.id}
