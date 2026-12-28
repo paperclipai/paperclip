@@ -1,11 +1,11 @@
 import { useMemo } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import type { Agent, Issue } from "@paperclipai/shared";
-import { agentsApi } from "@/api/agents";
+import type { Issue } from "@paperclipai/shared";
 import { agentChatsApi } from "@/api/agentChats";
 import { accountSessionQueryOptions } from "@/api/companies-query";
 import { countVisibleUnreadChats } from "@/hooks/useAgentChatNavigation";
 import { hasUnverifiedSession } from "@/lib/cached-session";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { queryKeys } from "@/lib/queryKeys";
 
 const countUnreadChats = (chats: readonly Issue[]) => {
@@ -27,12 +27,9 @@ export function useCachedUnreadChatCount(companyId: string | null) {
     Boolean(queryClient.getQueryState(queryKeys.auth.session)?.isInvalidated);
   const sessionCurrent = session.isSuccess && !invalidated && !hasUnverifiedSession(queryClient);
   const userId = session.data?.user?.id ?? session.data?.session?.userId ?? null;
-  const agents = useQuery<Agent[]>({
-    queryKey: queryKeys.agents.list(companyId!),
-    queryFn: ({ signal }) => agentsApi.list(companyId!, { signal }),
+  const agents = useQuery({
+    ...companyAgentsQuery(companyId ?? ""),
     enabled: false,
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
   });
   const chats = useQuery<Issue[]>({
     queryKey: queryKeys.agentChats.list(companyId, userId),

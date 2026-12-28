@@ -454,14 +454,14 @@ describe("AgentConversationSidebar row kebab menu", () => {
     expect(items[1]?.getAttribute("href")).toBe("/PAP/issues?participantAgentId=agent-1&view=all");
   });
 
-  it("orders pinned agents first in linear work for hundreds of agents in topNavSwitcher", () => {
+  it("orders unread and pinned agents first in linear work for hundreds of agents in topNavSwitcher", () => {
     vi.spyOn(character, "AgentCharacter").mockImplementation(({ agent }) => (
       <span data-testid="top-nav-3d-character">{agent?.name}</span>
     ));
     const agentCount = 300;
     const pinnedCount = 30;
     let idReads = 0;
-    const maxLinearIdReads = agentCount * 12;
+    const maxLinearIdReads = agentCount * 14;
     const agents = Array.from({ length: agentCount }, (_, index) => {
       const id = `agent-${index}`;
       const base = makeAgent({
@@ -486,12 +486,18 @@ describe("AgentConversationSidebar row kebab menu", () => {
       { length: pinnedCount },
       (_, index) => `agent-${agentCount - 1 - index * 5}`,
     );
+    const unreadMessageCounts = new Map<string, number>([
+      ["agent-294", 2], // pinned unread
+      ["agent-5", 1], // unpinned unread
+      ["agent-150", 3], // unpinned unread
+    ]);
 
     renderSidebar({
       topNavSwitcher: true,
       agents,
       activeId: "agent-0",
       pinnedAgentIds,
+      unreadMessageCounts,
     });
 
     expect(idReads).toBeLessThanOrEqual(agentCount * 6);
@@ -505,9 +511,11 @@ describe("AgentConversationSidebar row kebab menu", () => {
 
     const options = Array.from(document.body.querySelectorAll('[role="option"]'));
     expect(options.length).toBe(agentCount);
-    expect(options[0]?.textContent).toContain("Agent 299");
-    expect(options[1]?.textContent).toContain("Agent 294");
-    expect(options[pinnedCount - 1]?.textContent).toContain(`Agent ${agentCount - 1 - (pinnedCount - 1) * 5}`);
-    expect(options[pinnedCount]?.textContent).toContain("Agent 000");
+    // Unread pinned first, then unread unpinned in relative order, then read pinned, then read unpinned.
+    expect(options[0]?.textContent).toContain("Agent 294");
+    expect(options[1]?.textContent).toContain("Agent 005");
+    expect(options[2]?.textContent).toContain("Agent 150");
+    expect(options[3]?.textContent).toContain("Agent 299");
+    expect(options[pinnedCount + 2]?.textContent).toContain("Agent 000");
   });
 });
