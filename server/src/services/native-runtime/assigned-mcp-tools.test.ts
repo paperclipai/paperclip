@@ -836,6 +836,44 @@ describe("assigned MCP runner tools", () => {
     expect(toolResultErrorDetails({ isError: true, code: "rate_limited" })).toEqual({ toolCode: "rate_limited" });
   });
 
+  it("retries busy initial discovery while assigned-tool search still fails fast", async () => {
+    vi.useFakeTimers();
+    try {
+      const f = fixture([]), busy = new ToolGatewayHttpError(503, "busy", "tool_discovery_busy");
+      f.listToolsForNamedGateway.mockRejectedValueOnce(busy);
+      const pending = createAssignedMcpTools(f);
+      await vi.advanceTimersByTimeAsync(1000);
+      const assigned = await pending;
+      expect(f.listToolsForNamedGateway).toHaveBeenCalledTimes(2);
+      f.listToolsForNamedGateway.mockRejectedValue(busy);
+      const search = expect(assigned.execute({ tool: searchName, arguments: { query: "" } })).rejects.toBe(busy);
+      await vi.advanceTimersByTimeAsync(0);
+      await search;
+      assigned.close();
+    } finally { vi.useRealTimers(); }
+  });
+  it.each([[401, "unauthorized"], [503, "tool_error"]])("does not retry discovery status %s reason %s", async (status, reasonCode) => {
+    const f = fixture([]), error = new ToolGatewayHttpError(status, "denied", reasonCode);
+    f.listToolsForNamedGateway.mockRejectedValue(error);
+    await expect(createAssignedMcpTools(f)).rejects.toBe(error);
+    expect(f.listToolsForNamedGateway).toHaveBeenCalledTimes(1);
+  });
+  it("cancels and bounds busy initial discovery retries", async () => {
+    vi.useFakeTimers();
+    try {
+      const f = fixture([]), busy = new ToolGatewayHttpError(503, "busy", "tool_discovery_busy"), controller = new AbortController(), reason = new Error("stop");
+      f.listToolsForNamedGateway.mockRejectedValue(busy);
+      const cancelled = createAssignedMcpTools({ ...f, signal: controller.signal });
+      const cancelledResult = expect(cancelled).rejects.toBe(reason);
+      await vi.advanceTimersByTimeAsync(0);
+      controller.abort(reason);
+      await cancelledResult;
+      const pending = createAssignedMcpTools(f), rejection = expect(pending).rejects.toBe(busy);
+      await vi.advanceTimersByTimeAsync(600_000);
+      await rejection;
+      expect(f.listToolsForNamedGateway.mock.calls.length).toBeGreaterThan(1);
+    } finally { vi.useRealTimers(); }
+  });
   it("propagates discovery denial", async () => {
     const f = fixture([]);
     const error = new Error("gateway_token_revoked");

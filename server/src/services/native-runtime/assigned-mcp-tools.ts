@@ -463,6 +463,53 @@ async function buildAssignedCatalog(identity: string, listing: readonly Assigned
   });
 }
 
+const ASSIGNED_CATALOG_BUSY_BUDGET_MS = 10 * 60 * 1000;
+const ASSIGNED_CATALOG_BUSY_MAX_BACKOFF_MS = 15 * 1000;
+
+async function waitForAssignedCatalogRetry(delayMs: number, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, delayMs);
+    const onAbort = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      reject(signal?.reason);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function listInitialAssignedCatalog(input: {
+  gateway: ToolGatewayService;
+  gatewayPublicId: string;
+  bearerToken: string;
+  signal?: AbortSignal;
+}) {
+  const deadline = Date.now() + ASSIGNED_CATALOG_BUSY_BUDGET_MS;
+  let backoffMs = 1000;
+  for (;;) {
+    try {
+      input.signal?.throwIfAborted();
+      return await input.gateway.listToolsForNamedGateway({
+        gatewayPublicId: input.gatewayPublicId,
+        bearerToken: input.bearerToken,
+        signal: input.signal,
+      });
+    } catch (error) {
+      if (!(error instanceof ToolGatewayHttpError) || error.status !== 503 || error.reasonCode !== "tool_discovery_busy") throw error;
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) throw error;
+      const delayMs = Math.min(remainingMs, Math.floor(backoffMs / 2 + Math.random() * (backoffMs / 2 + 1)));
+      await waitForAssignedCatalogRetry(delayMs, input.signal);
+      if (Date.now() >= deadline) throw error;
+      backoffMs = Math.min(backoffMs * 2, ASSIGNED_CATALOG_BUSY_MAX_BACKOFF_MS);
+    }
+  }
+}
+
 async function loadAssignedCatalog(input: {
   gateway: ToolGatewayService;
   gatewayPublicId: string;
@@ -472,6 +519,7 @@ async function loadAssignedCatalog(input: {
   issueId?: string;
   expectedAssignmentDigest?: string;
   refreshTools?: boolean;
+  signal?: AbortSignal;
 }) {
   const startGeneration = input.companyId ? currentAssignedCatalogGeneration(input.companyId) : 0;
   // Synchronous pre-check so misses invoke listToolsForNamedGateway without an extra microtask yield.
@@ -494,6 +542,7 @@ async function loadAssignedCatalog(input: {
       gatewayPublicId: input.gatewayPublicId,
       bearerToken: input.bearerToken,
       expectedAssignmentDigest: candidate.expectedDigest,
+      signal: input.signal,
     });
     if (!valid) {
       evictDigestCatalogKey(candidate.digestKey);
@@ -515,10 +564,7 @@ async function loadAssignedCatalog(input: {
         : "catalog_evicted_after_validate";
     }
   }
-  const listed = await measureRunPhase("assigned_mcp.list_tools", () => input.gateway.listToolsForNamedGateway({
-    gatewayPublicId: input.gatewayPublicId,
-    bearerToken: input.bearerToken,
-  }));
+  const listed = await measureRunPhase("assigned_mcp.list_tools", () => listInitialAssignedCatalog(input));
   const { listing, reviewPublicationTools } = await measureRunPhase("assigned_mcp.prepare_listing", async () => {
     const entries: AssignedListingEntry[] = [];
     const listedNames = new Map<string, string>();
@@ -655,6 +701,7 @@ export async function createAssignedMcpTools(input: {
   issueId?: string;
   expectedAssignmentDigest?: string;
   refreshTools?: boolean;
+  signal?: AbortSignal;
   workMode?: WorkMode;
   /** Bound provider grammar complexity independently of protocol byte capacity. */
   delivery?: "on_demand";

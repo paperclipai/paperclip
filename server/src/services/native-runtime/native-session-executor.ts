@@ -22647,6 +22647,7 @@ async function createRunnerdBackendWithinSessionClaim(
           issueId: input.execution.binding.issueId,
           expectedAssignmentDigest: "runtimeContext" in input.execution ? input.execution.runtimeContext.mcp.digest : undefined,
           refreshTools: input.refreshTools === true,
+          signal: input.executionContext?.signal,
           workMode: input.execution.task.workMode,
           ...(input.execution.provider.kind === "opencode" ? { delivery: "on_demand" as const } : {}),
         }),
