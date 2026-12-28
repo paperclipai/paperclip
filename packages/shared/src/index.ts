@@ -1470,6 +1470,7 @@ export type {
   CostByAgentModel,
   CostWindowSpendRow,
   CostByProject,
+  RunEfficiencyGroup,
   FinanceEvent,
   FinanceSummary,
   FinanceByBiller,

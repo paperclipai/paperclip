@@ -10,6 +10,10 @@ import {
 import { canManageAiConnections } from "./ai-connections.js";
 import { importProviderCostsSchema } from "@paperclipai/shared";
 import { accountingIntegrityService } from "../services/accounting-integrity.js";
+import { runEfficiencyReport } from "../services/run-efficiency.js";
+import { issueReadSqlCondition } from "../services/authorization.js";
+import { canUseBoardSqlPushdownForActor } from "../services/heartbeat-run-privacy.js";
+import { isCloudSupportSession } from "../services/cloud-support-session.js";
 import { costDataQualityReport } from "../services/cost-data-quality.js";
 import { billingReconciliationService } from "../services/billing-reconciliation.js";
 import { adjustCostSchema, importBillingInvoiceSchema, repairAccountingSchema, retryAccountingSchema } from "@paperclipai/shared";
@@ -140,6 +144,18 @@ export function costRoutes(
   async function subscriptionActor(req: Parameters<typeof assertCompanyAccess>[0], companyId: string) {
     return { ...costReaderActor(req, companyId), canManage: await canManageAiConnections(db, req, companyId) };
   }
+
+  router.get("/companies/:companyId/costs/efficiency", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    costReaderActor(req, companyId);
+    if (!(await assertCompanyCostReadAllowed(req, res, companyId))) return;
+    if (!canUseBoardSqlPushdownForActor(req.actor, companyId) || isCloudSupportSession(req.actor)) {
+      throw forbidden("Run efficiency requires a direct board session");
+    }
+    const range = parseCostDateRange(req.query);
+    const readCondition = await issueReadSqlCondition(db, req.actor);
+    res.json(await runEfficiencyReport(db, companyId, readCondition, range));
+  });
 
   router.get("/companies/:companyId/costs/data-quality", async (req, res) => {
     const companyId = req.params.companyId as string;

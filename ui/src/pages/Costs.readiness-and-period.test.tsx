@@ -17,6 +17,7 @@ const mockState = vi.hoisted(() => ({
 const mockSubscriptionsReport = vi.hoisted(() => vi.fn());
 const mockSubscriptionsRefresh = vi.hoisted(() => vi.fn());
 const mockBudgetsOverview = vi.hoisted(() => vi.fn());
+const mockEfficiency = vi.hoisted(() => vi.fn());
 const mockCostsSummary = vi.hoisted(() => vi.fn());
 const mockCostsByAgent = vi.hoisted(() => vi.fn());
 const mockCostsByProject = vi.hoisted(() => vi.fn());
@@ -85,6 +86,7 @@ vi.mock("../api/budgets", () => ({
 
 vi.mock("../api/costs", () => ({
   costsApi: {
+    efficiency: (...args: unknown[]) => mockEfficiency(...args),
     summary: (...args: unknown[]) => mockCostsSummary(...args),
     byAgent: (...args: unknown[]) => mockCostsByAgent(...args),
     byProject: (...args: unknown[]) => mockCostsByProject(...args),
@@ -228,6 +230,67 @@ describe("Costs readiness, period switches, and skipped subscription refresh", (
     container.remove();
   });
 
+  it("loads efficiency on demand and links repeat costs to individual runs", async () => {
+    mockState.searchParams = new URLSearchParams("tab=efficiency");
+    mockEfficiency.mockResolvedValue([{
+      reason: "retry", runCount: 3, repeatedRuns: 1, repeatedMeteredCents: 80,
+      inputTokens: 300, cachedInputTokens: 90, outputTokens: 10, costCents: 112,
+      priorSessionRuns: 1, sessionKnownRuns: 2, unpricedEventCount: 1, estimatedEventCount: 1,
+      runs: [{ agentName: "Builder", agentId: "a1", runId: "r1", tokens: 50, status: "failed",
+        createdAt: "2026-04-01T00:00:00Z", repeated: true, costCents: 0, unpricedEventCount: 1 }],
+    }]);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(<QueryClientProvider client={client}><CostsModule.Costs /></QueryClientProvider>);
+      });
+      await vi.waitFor(() => expect(container.textContent).toContain("400 tokens"));
+      expect(mockEfficiency).toHaveBeenCalledTimes(1);
+      expect(mockEfficiency.mock.calls[0][0]).toBe("company-1");
+      expect(mockEfficiency.mock.calls[0][3].signal).toBeDefined();
+      expect(mockCostsByAgent).not.toHaveBeenCalled();
+      expect(container.textContent).toContain("$1.12 + unpriced");
+      expect(container.textContent).toContain("1 of 2 with session data");
+      expect(container.textContent).toContain("1 potential repeat");
+      const summary = container.querySelector<HTMLElement>("details summary")!;
+      await act(async () => summary.click());
+      expect(summary.closest("details")?.open).toBe(true);
+      expect(container.querySelector('a[href="/agents/a1/runs/r1"]')?.textContent).toContain("Builder");
+      expect(container.textContent).toContain("50 tokens · Unpriced");
+      expect(container.textContent).toContain("$0.20 potential savings");
+      const slider = container.querySelector<HTMLInputElement>('input[type="range"]')!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(slider, "50");
+        slider.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      expect(container.textContent).toContain("$0.40 potential savings");
+      expect(mockEfficiency).toHaveBeenCalledTimes(1);
+    } finally {
+      await act(async () => root.unmount());
+      client.clear();
+    }
+  });
+
+  it("retries an efficiency error and distinguishes an empty period from zero spending", async () => {
+    mockState.searchParams = new URLSearchParams("tab=efficiency");
+    mockEfficiency.mockRejectedValueOnce(new Error("unavailable")).mockResolvedValue([]);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(<QueryClientProvider client={client}><CostsModule.Costs /></QueryClientProvider>);
+      });
+      await vi.waitFor(() => expect(container.textContent).toContain("Could not load run efficiency"));
+      await act(async () => container.querySelector<HTMLButtonElement>('[role="alert"] button')!.click());
+      await vi.waitFor(() => expect(container.textContent).toContain("No visible agent runs"));
+      expect(container.querySelector('input[type="range"]')).toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+      client.clear();
+    }
+  });
+
   it("marks page content ready once primary cost summary and overview settle even while secondary queries remain pending", async () => {
     const never = new Promise<never>(() => {});
     mockSubscriptionsReport.mockReturnValue(never);
@@ -249,6 +312,7 @@ describe("Costs readiness, period switches, and skipped subscription refresh", (
     });
 
     await vi.waitFor(() => {
+      expect(mockEfficiency).not.toHaveBeenCalled();
       expect(mockCostsSummary).toHaveBeenCalledTimes(1);
       expect(mockCostsByAgent).toHaveBeenCalledTimes(1);
       expect(mockCostsByProject).toHaveBeenCalledTimes(1);

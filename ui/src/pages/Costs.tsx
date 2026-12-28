@@ -4,6 +4,7 @@ import { SubscriptionCostCard, SubscriptionTokenUsage } from "../components/Subs
 import { subscriptionsApi } from "../api/subscriptions";
 import { useSearchParams } from "@/lib/router";
 import { CostEstimateLabel } from "../components/CostEstimateLabel";
+import { RunEfficiency } from "../components/RunEfficiency";
 import { CostAmount } from "../components/CostAmount";
 import { CostByUserTable } from "../components/CostByUserTable";
 import { CostDataQualityNotice } from "../components/CostDataQualityNotice";
@@ -42,7 +43,7 @@ import { useCompany } from "../context/CompanyContext";
 import { useDateRange, PRESET_KEYS, PRESET_LABELS } from "../hooks/useDateRange";
 import { useHiddenSettings } from "../hooks/useHiddenSettings";
 import { usePageContentReady } from "../hooks/usePageContentReady";
-import { costsByAgentModelQueryOptions, costsByAgentQueryOptions } from "../lib/costs-queries";
+import { costsByAgentModelQueryOptions, costsByAgentQueryOptions, runEfficiencyQueryOptions } from "../lib/costs-queries";
 import { retainQuotaWindows } from "../lib/quota-refresh";
 import { costReportQueryCompanyId, queryKeys } from "../lib/queryKeys";
 import { billingTypeDisplayName, cn, formatCents, formatTokens, providerDisplayName } from "../lib/utils";
@@ -69,7 +70,7 @@ function keepPreviousPeriodData(companyId: string) {
       : undefined;
 }
 
-export type CostsMainTab = "overview" | "budgets" | "providers" | "billers" | "finance" | "decisions" | "fast-responses";
+export type CostsMainTab = "overview" | "efficiency" | "budgets" | "providers" | "billers" | "finance" | "decisions" | "fast-responses";
 
 export function resolveCostsMainTab(input: {
   tab: string | null;
@@ -78,8 +79,8 @@ export function resolveCostsMainTab(input: {
   hideFastResponsesTab: boolean;
 }): CostsMainTab {
   const allowedTabs: CostsMainTab[] = input.hideFastResponsesTab
-    ? ["overview", "providers", "billers", "finance", "budgets", "decisions"]
-    : ["overview", "providers", "billers", "finance", "budgets", "decisions", "fast-responses"];
+    ? ["overview", "efficiency", "providers", "billers", "finance", "budgets", "decisions"]
+    : ["overview", "efficiency", "providers", "billers", "finance", "budgets", "decisions", "fast-responses"];
   const fallbackTab: CostsMainTab =
     input.hideFastResponsesTab && input.initialTab === "fast-responses"
       ? "overview"
@@ -410,6 +411,11 @@ export function Costs({
     placeholderData: keepPreviousPeriodData(companyId),
     refetchInterval: 30_000,
     staleTime: 10_000,
+  });
+
+  const efficiency = useQuery({
+    ...runEfficiencyQueryOptions(companyId, reportQueryFrom, reportQueryTo, from || undefined, to || undefined),
+    enabled: !!selectedCompanyId && customReady && activeMainTab === "efficiency",
   });
 
   const overviewEnabled = !!selectedCompanyId && customReady && showSummaryChrome && activeMainTab === "overview";
@@ -807,6 +813,8 @@ export function Costs({
       ? !budgetLoading
       : activeMainTab === "overview"
         ? showCustomPrompt || (!costSummaryLoading && !costOverviewLoading)
+        : activeMainTab === "efficiency"
+          ? showCustomPrompt || !efficiency.isLoading
         : activeMainTab === "finance"
           ? showCustomPrompt || (!financeSummaryLoading && !financeBreakdownLoading)
           : activeMainTab === "providers"
@@ -992,6 +1000,7 @@ export function Costs({
           <div className="max-w-full overflow-x-auto pb-2">
             <TabsList variant="line" className="justify-start">
               <TabsTrigger value="overview">Overview</TabsTrigger>
+              <TabsTrigger value="efficiency">Efficiency</TabsTrigger>
               {!hideBudgetsTab ? <TabsTrigger value="budgets">Budgets</TabsTrigger> : null}
               <TabsTrigger value="providers">Providers</TabsTrigger>
               <TabsTrigger value="billers">Billers</TabsTrigger>
@@ -1004,6 +1013,20 @@ export function Costs({
 
         {!hideFastResponsesTab ? <TabsContent value="fast-responses" className="mt-4 min-w-0 max-w-full">{showCustomPrompt ? <p className="text-sm text-muted-foreground">Select a start and end date to load data.</p> : <FastResponseHistory companyId={companyId} from={from} to={to} />}</TabsContent> : null}
         <TabsContent value="decisions" className="mt-4 min-w-0 max-w-full">{showCustomPrompt ? <p className="text-sm text-muted-foreground">Select a start and end date to load data.</p> : <DecisionHistory companyId={companyId} from={from} to={to} />}</TabsContent>
+        <TabsContent value="efficiency" className="mt-4 min-w-0 max-w-full">
+          {showCustomPrompt ? (
+            <p className="text-sm text-muted-foreground">Select a start and end date to load data.</p>
+          ) : efficiency.isLoading ? (
+            <PageSkeleton variant="costs" />
+          ) : efficiency.isError ? (
+            <p role="alert" className="text-sm text-destructive">
+              Could not load run efficiency. <button className="underline" onClick={() => void efficiency.refetch()}>Try again</button>
+            </p>
+          ) : (
+            <RunEfficiency key={JSON.stringify([companyId, reportQueryFrom, reportQueryTo])}
+              groups={efficiency.data ?? []} />
+          )}
+        </TabsContent>
         <TabsContent value="overview" className="mt-4 min-w-0 max-w-full space-y-4">
           {showCustomPrompt ? (
             <p className="text-sm text-muted-foreground">Select a start and end date to load data.</p>

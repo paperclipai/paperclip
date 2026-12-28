@@ -34,3 +34,17 @@ export function costsByAgentModelQueryOptions(
     refetchInterval: COSTS_QUERY_STALE_TIME_MS,
   };
 }
+
+export function runEfficiencyQueryOptions(
+  companyId: string,
+  reportFrom: string | undefined,
+  reportTo: string | undefined,
+  from: string | undefined,
+  to: string | undefined,
+) {
+  return {
+    queryKey: [...queryKeys.costs(companyId, reportFrom, reportTo), "efficiency"] as const,
+    queryFn: ({ signal }: { signal?: AbortSignal }) => costsApi.efficiency(companyId, from, to, { signal }),
+    staleTime: COSTS_QUERY_STALE_TIME_MS,
+  };
+}

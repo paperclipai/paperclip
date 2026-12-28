@@ -1515,6 +1515,7 @@ const mcpSkillsBoardOperations = [
 ] as const;
 
 const BOARD_ONLY_OPERATIONS = new Set([
+  "GET /api/companies/{companyId}/costs/efficiency",
   // Workload identity status and key rotation are board-only (assertBoard in routes/workload-identity.ts).
   "GET /api/companies/{companyId}/workload-identity",
   "POST /api/companies/{companyId}/workload-identity/rotation",
@@ -6693,6 +6694,16 @@ const costReportQuerySchema = z.object({
   period: z.enum(["month", "all"]).optional().describe("Defaults to the current UTC month. All-time cannot be combined with date bounds."),
   from: z.union([z.iso.datetime({ offset: true }), z.iso.date()]).optional().describe("Inclusive start bound."),
   to: z.union([z.iso.datetime({ offset: true }), z.iso.date()]).optional().describe("Inclusive end bound; must not precede from."),
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/costs/efficiency",
+  tags: ["costs"],
+  summary: "Review agent costs by wake reason",
+  description: "Direct board sessions only. Groups visible agent runs by trigger and returns up to five examples per group. Repeats are review signals. A positive unpricedEventCount means spend is incomplete.",
+  request: { params: z.object({ companyId: z.string() }), query: costReportQuerySchema },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
 });
 
 const costSummaryPaths = [
