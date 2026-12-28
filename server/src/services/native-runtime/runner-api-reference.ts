@@ -1039,6 +1039,14 @@ export const runnerApiReference: Record<string, { section: string; description?:
     "section": "Record Databases",
     "description": "Atomically move/rename all databases under `{ fromPrefix, toPrefix }` without changing database UUIDs"
   },
+  "GET /api/companies/{}/record-databases/folders/permissions": {
+    "section": "Record Databases",
+    "description": "Read namespace `accessMode` (`company_open` vs `restricted`), grants, and managed/custom database counts for `?prefix=<folder>`"
+  },
+  "PUT /api/companies/{}/record-databases/folders/permissions": {
+    "section": "Record Databases",
+    "description": "Upsert namespace `accessMode` and grants for `{ prefix, accessMode?, permissions }` and atomically sync them to managed databases in that folder"
+  },
   "GET /api/companies/{}/record-databases/{}": {
     "section": "Record Databases",
     "description": "Inspect a record database's columns, views, permissions summary, and `derivedJsonSchema`"
