@@ -1302,6 +1302,64 @@ describe("Codex app-server Codex driver", () => {
     await repeatedRecovery!.session!.close({ reason: "test complete" });
   });
 
+  it("allows one in-session disposition-only recovery turn after a resultless clean turn.completed and refuses a third", async () => {
+    const transport = new FakeCodexTransport();
+    const driver = makeDriver([transport]);
+    const session = await driver.openSession({
+      runId: "run-in-session-disposition",
+      normalizedSessionId: "normalized-in-session-disposition",
+      workingDirectory: WORKSPACE,
+    });
+    const events = session.events()[Symbol.asyncIterator]();
+    await session.startTurn({ message: { role: "user", text: "Complete the task." } });
+    transport.push("turn/completed", {
+      threadId: "thread-1",
+      turn: { id: "turn-1", status: "completed", items: [] },
+    });
+    let next = await events.next();
+    while (!next.done && next.value.eventType !== "turn.completed") {
+      next = await events.next();
+    }
+    expect(await session.snapshot()).toMatchObject({
+      activeTurnId: null,
+      semanticResult: null,
+      dispositionOnlyRecoveryConsumed: false,
+      terminalTurns: [{ turnId: "turn-1" }],
+    });
+
+    // Ordinary startTurn without dispositionOnlyRecovery must remain rejected.
+    await expect(session.startTurn({
+      message: { role: "user", text: "Must not start ordinary turn." },
+    })).rejects.toThrow("session cannot start another turn");
+
+    transport.turnStartResponse = Promise.resolve({
+      turn: { id: "turn-2", status: "inProgress", items: [] },
+    });
+    await expect(session.startTurn({
+      message: { role: "user", text: "Report disposition only." },
+      dispositionOnlyRecovery: true,
+    })).resolves.toMatchObject({ turnId: "turn-2" });
+    expect(await session.snapshot()).toMatchObject({
+      activeTurnId: "turn-2",
+      dispositionOnlyRecoveryConsumed: true,
+      dispositionOnlyRecoveryTurnId: "turn-2",
+    });
+
+    transport.push("turn/completed", {
+      threadId: "thread-1",
+      turn: { id: "turn-2", status: "completed", items: [] },
+    });
+    next = await events.next();
+    while (!next.done && next.value.eventType !== "turn.completed") {
+      next = await events.next();
+    }
+    await expect(session.startTurn({
+      message: { role: "user", text: "Must not start a third turn." },
+      dispositionOnlyRecovery: true,
+    })).rejects.toThrow("session cannot start another turn");
+    await session.close({ reason: "test complete" });
+  });
+
   it("adopts a checkpointed disposition turn before its terminal is durable", async () => {
     const first = new FakeCodexTransport();
     const second = new FakeCodexTransport();

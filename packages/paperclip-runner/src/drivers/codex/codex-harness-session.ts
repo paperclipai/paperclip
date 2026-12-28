@@ -202,6 +202,8 @@ export class CodexHarnessSession
     message: NativeUserMessage;
     /** Set by orchestration only after successful provider-session recovery. */
     continuation?: true;
+    /** Set by orchestration only for the one-shot in-session disposition-only recovery turn. */
+    dispositionOnlyRecovery?: true;
     requestedCollaborationMode?: "default" | "plan";
     /** OpenCode/OpenRouter only. Applies to this turn, never subsequent turns. */
     reasoningMode?: "default" | "disabled";
@@ -228,8 +230,16 @@ export class CodexHarnessSession
     if (this.protocolFailed && this.protocolFailureCode) {
       throw new NativeProviderTerminalFailure(this.protocolFailureCode, false, this.protocolFailureMessage ?? undefined);
     }
+    const inSessionDispositionRecovery =
+      input.dispositionOnlyRecovery === true &&
+      this.terminal &&
+      !this.dispositionOnlyRecoveryConsumed &&
+      this.result === null &&
+      this.conversationMode === "task" &&
+      this.currentGoal?.status !== "active" &&
+      !this.awaitingProviderTurn;
     if (
-      this.terminal ||
+      (this.terminal && !inSessionDispositionRecovery) ||
       this.protocolFailed ||
       this.activeTurnId !== null ||
       this.turnStartPending
@@ -241,7 +251,11 @@ export class CodexHarnessSession
           : `session failed protocol validation: ${this.protocolFailureCode} (${this.protocolFailureMessage ?? "no detail"})`,
       );
     }
-    const dispositionOnlyRecovery = this.dispositionOnlyRecoveryAvailable;
+    const dispositionOnlyRecovery =
+      this.dispositionOnlyRecoveryAvailable || inSessionDispositionRecovery;
+    if (inSessionDispositionRecovery) {
+      this.terminal = false;
+    }
     // A native continuation already carries just new events and the current
     // completion IDs. Do not wrap it in the prior task objective/constraints
     // or re-invoke a skill whose instructions are already in this session.
@@ -339,9 +353,10 @@ export class CodexHarnessSession
         if (error instanceof CodexRpcError) {
           // A JSON-RPC error is a definite provider rejection: no turn was
           // accepted, so the one-shot recovery allowance remains available.
-          this.dispositionOnlyRecoveryAvailable = true;
+          this.dispositionOnlyRecoveryAvailable = !inSessionDispositionRecovery;
           this.dispositionOnlyRecoveryConsumed = false;
           this.dispositionOnlyRecoveryTurnId = null;
+          if (inSessionDispositionRecovery) this.terminal = true;
         } else {
           // A transport failure is ambiguous. Recovery must inspect the
           // provider thread before deciding whether this submission landed.
