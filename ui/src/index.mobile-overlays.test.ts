@@ -120,7 +120,7 @@ describe("index.css mobile toolbar wrapping and bottom-nav clearance", () => {
   });
 
   it("keeps the answer buttons of a pending card pinned while its body scrolls", () => {
-    expect(css).toMatch(/\[data-testid="task-chat-composer-takeover-body"\] :is\(\[data-takeover-actions\], \[data-decision-footer\]\) \{[^}]*position:\s*sticky;/s);
+    expect(css).toMatch(/\[data-testid="task-chat-composer-takeover-body"\] :is\(\[data-takeover-actions\], \[data-decision-footer\]\) \{[^}]*position:\s*sticky;[^}]*bottom:\s*calc\(-1 \* var\(--tc-takeover-scroll-inset\)\);/s);
     expect(css).toMatch(/\[data-testid="task-chat-composer-takeover-body"\] article \{[^}]*overflow:\s*visible;/s);
   });
 });
