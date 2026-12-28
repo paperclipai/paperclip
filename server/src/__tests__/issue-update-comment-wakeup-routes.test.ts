@@ -329,6 +329,84 @@ describe("issue update comment wakeups", () => {
     expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
   });
 
+  it.each(["in_review", "todo", "backlog"])(
+    "stops an active native run before a board moves an in_progress task to %s",
+    async (status) => {
+      const existing = makeIssue({
+        status: "in_progress",
+        assigneeAgentId: ASSIGNEE_AGENT_ID,
+        assigneeUserId: null,
+        executionRunId: SOURCE_RUN_ID,
+      });
+      mockIssueService.getById.mockResolvedValue(existing);
+      mockHeartbeatService.getRun.mockResolvedValue({
+        id: SOURCE_RUN_ID,
+        companyId: existing.companyId,
+        agentId: ASSIGNEE_AGENT_ID,
+        runtimeMode: "native",
+        status: "running",
+        nativeIssueId: existing.id,
+        contextSnapshot: { issueId: existing.id },
+      });
+      const effects: string[] = [];
+      mockHeartbeatService.cancelRun.mockImplementation(async () => {
+        effects.push("stop");
+        return { id: SOURCE_RUN_ID, companyId: existing.companyId, status: "cancelled" };
+      });
+      mockIssueService.update.mockImplementation(async () => {
+        effects.push("update");
+        return { ...existing, status, executionRunId: null };
+      });
+
+      const res = await request(await createApp()).patch(`/api/issues/${existing.id}`).send({ status });
+
+      expect(res.status).toBe(200);
+      expect(effects).toEqual(["stop", "update"]);
+      expect(mockHeartbeatService.cancelRun).toHaveBeenCalledOnce();
+      expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith(
+        SOURCE_RUN_ID,
+        "Cancelled before issue status change",
+        expect.objectContaining({
+          errorCode: "operator_cancelled",
+          resultJson: expect.objectContaining({
+            statusChangeStopConfirmed: true,
+            cancelledByActorType: "user",
+            cancelledByUserId: "local-board",
+          }),
+          eventPayload: { issueId: existing.id, status },
+        }),
+      );
+      expect(res.body).toMatchObject({ status, executionRunId: null });
+    },
+  );
+
+  it("keeps the task open when a board move to in_review cannot confirm the native run stop", async () => {
+    const existing = makeIssue({
+      status: "in_progress",
+      assigneeAgentId: ASSIGNEE_AGENT_ID,
+      assigneeUserId: null,
+      executionRunId: SOURCE_RUN_ID,
+    });
+    mockIssueService.getById.mockResolvedValue(existing);
+    mockHeartbeatService.getRun.mockResolvedValue({
+      id: SOURCE_RUN_ID,
+      companyId: existing.companyId,
+      agentId: ASSIGNEE_AGENT_ID,
+      runtimeMode: "native",
+      status: "running",
+      nativeIssueId: existing.id,
+      contextSnapshot: { issueId: existing.id },
+    });
+    mockHeartbeatService.cancelRun.mockResolvedValue(null);
+    mockIssueService.update.mockResolvedValue({ ...existing, status: "in_review", executionRunId: null });
+
+    const res = await request(await createApp()).patch(`/api/issues/${existing.id}`).send({ status: "in_review" });
+
+    expect(res.status).toBe(409);
+    expect(mockIssueService.update).not.toHaveBeenCalled();
+    expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
+  });
+
   it("keeps the task open when a goal-less native run cannot confirm its stop", async () => {
     const existing = makeIssue({ status: "in_progress", assigneeAgentId: ASSIGNEE_AGENT_ID,
       assigneeUserId: null, executionRunId: SOURCE_RUN_ID });
