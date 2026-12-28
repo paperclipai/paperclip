@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { firstSign, measure, outcomes, universalChecks } from "./metrics.js";
+import { answerTo, firstSign, measure, outcomes, universalChecks } from "./metrics.js";
 import { expectationChecks, transcript } from "./judge.js";
 import type { Trace } from "./types.js";
 
@@ -26,6 +26,19 @@ describe("coordinator metrics", () => {
     expect(outcomes(trace)[0]!.lagMs).toBe(10_000);
     trace.messages.push({ id: "a3", at: 90_000, actor: "agent", body: "Again: EV-2 is done.", step: null, runId: "r3", replyTo: [], reactions: [] });
     expect(failed(trace)).toEqual(["no-repeated-report"]);
+  });
+  it("points a reply at the answer, also when the answer is only in the chat", () => {
+    const trace = base();
+    trace.tasks = [];
+    trace.messages.push(
+      { id: "p2", at: 10_000, actor: "person", body: "Write a limerick", step: "limerick", runId: null, replyTo: [], reactions: [] },
+      { id: "a2", at: 20_000, actor: "agent", body: "Both are saved.", step: null, runId: "r2", replyTo: ["p1", "p2"], reactions: [] },
+      { id: "a3", at: 21_000, actor: "agent", body: "Here is the limerick.", step: null, runId: "r2", replyTo: ["p2"], reactions: [] },
+    );
+    expect(answerTo(trace, "ask")).toBe("a1");
+    expect(answerTo(trace, "limerick")).toBe("a3");
+    trace.messages = trace.messages.filter(message => message.actor === "person");
+    expect(() => answerTo(trace, "limerick")).toThrow("No answer");
   });
   it("does not count a kickoff that arrives after a quick task finished", () => {
     const trace = base();
