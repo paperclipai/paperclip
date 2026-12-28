@@ -3718,6 +3718,42 @@ describe("TaskChatThread runtime transcript selection", () => {
     );
   });
 
+  it("keeps an answer to a steered message visible when the run ends, and folds only the work", async () => {
+    const runId = "native-steered-answer";
+    const command = (ts: string, toolUseId: string) => [
+      { kind: "tool_call", ts, name: "command_execution", toolUseId, input: { command: `sleep-${toolUseId}` } },
+      { kind: "tool_result", ts, toolUseId, content: "", isError: false },
+    ];
+    nativeTranscriptState.transcriptByRun.set(runId, [
+      assistantEntry("2026-08-25T18:00:01.000Z", "Starting.", "progress"),
+      ...command("2026-08-25T18:00:03.000Z", "one"),
+      assistantEntry("2026-08-25T18:00:04.000Z", "17 times 3 is 51.", "progress"),
+      ...command("2026-08-25T18:00:05.000Z", "two"),
+      assistantEntry("2026-08-25T18:00:06.000Z", "All done.", "final"),
+    ]);
+    const comment = { companyId: "company-1", issueId: "issue-1", presentation: null, metadata: null };
+    renderThread({
+      comments: [
+        { ...comment, id: "steered-question", authorType: "user", authorAgentId: null, authorUserId: "user-1", body: "What is 17 times 3?",
+          runId: null, consumedByRunId: runId, steeredIntoRunId: runId, conversationAnchorAt: new Date("2026-08-25T18:00:02.000Z"),
+          createdAt: new Date("2026-08-25T18:00:02.000Z"), updatedAt: new Date("2026-08-25T18:00:02.000Z") },
+        { ...comment, id: "steered-final", authorType: "agent", authorAgentId: "agent-1", authorUserId: null, body: "All done.",
+          runId, createdAt: new Date("2026-08-25T18:00:07.000Z"), updatedAt: new Date("2026-08-25T18:00:07.000Z") },
+      ],
+      onAdd: async () => {},
+      linkedRuns: [{ runId, runtimeMode: "native", status: "succeeded", agentId: "agent-1", agentName: "Runner", adapterType: "paperclip_runner",
+        createdAt: "2026-08-25T18:00:00.000Z", startedAt: "2026-08-25T18:00:00.000Z", finishedAt: "2026-08-25T18:00:07.000Z",
+        resultJson: { presentationDecision: { schema: "paperclip.run_presentation_decision.v1", chosenSource: "final_agent_message", commentId: "steered-final" } } }],
+    });
+    const fold = [...container.querySelectorAll<HTMLButtonElement>("button[aria-expanded]")].find(button => button.textContent?.includes("Ran"))!;
+    expect(fold.getAttribute("aria-expanded")).toBe("false");
+    expect(container.textContent).toContain("17 times 3 is 51.");
+    expect(container.querySelector('[aria-label="Activity history"]')).toBeNull();
+    await act(async () => fold.click());
+    expect(container.querySelectorAll('[aria-label="Activity history"]')).toHaveLength(2);
+    expect(container.textContent!.split("17 times 3 is 51.")).toHaveLength(2);
+  });
+
   it("keeps a pending native permission answerable after same-turn steering", async () => {
     const runId = "native-pending-steered";
     nativeTranscriptState.transcriptByRun.set(runId, [
@@ -3860,6 +3896,61 @@ describe("TaskChatThread runtime transcript selection", () => {
     expectStoryAbove();
   });
 
+  it.each(["outdated live run", "outdated run history"])("keeps the work before a steered message on screen with an %s", (outdated) => {
+    const runId = "steered-outdated", nextRunId = "steered-next";
+    nativeTranscriptState.transcriptByRun.set(runId, [
+      { ...assistantEntry("2026-08-25T18:00:01.000Z", "The keeper lit the lamp.", "progress"), itemId: "story" },
+      { ...assistantEntry("2026-08-25T18:00:04.000Z", "Marisol it is.", "progress"), itemId: "reply" },
+      ...(outdated === "outdated run history" ? [{ kind: "run_terminal" as const, ts: "2026-08-25T18:00:05.000Z",
+        turnState: "completed" as const, runState: "succeeded" as const, disposition: "done" as const }] : []),
+    ]);
+    const run = { runtimeMode: "native" as const, invocationSource: "issue", triggerDetail: null, startedAt: "2026-08-25T18:00:00.000Z",
+      createdAt: "2026-08-25T18:00:00.000Z", agentId: "agent-1", agentName: "Runner", adapterType: "paperclip_runner" };
+    const listed = { ...run, runId, status: "running", finishedAt: null };
+    renderThread({
+      issueId: "steered-outdated", onAdd: async () => {}, issueStatus: "in_progress", linkedRuns: [listed],
+      comments: [{ ...createLongThreadComments()[0], id: "joined", body: "Name her Marisol.", consumedByRunId: runId,
+        steeredIntoRunId: runId, conversationAnchorAt: new Date("2026-08-25T18:00:02.000Z") }],
+      activeRun: outdated === "outdated live run"
+        ? { ...run, id: runId, runtimeMode: "legacy", status: "running", finishedAt: null }
+        : { ...run, id: nextRunId, status: "running", finishedAt: null, createdAt: "2026-08-25T18:01:00.000Z", startedAt: "2026-08-25T18:01:00.000Z" },
+    });
+    const text = container.textContent ?? "";
+    expect(text.split("The keeper lit the lamp.")).toHaveLength(2);
+    expect(text.split("Marisol it is.")).toHaveLength(2);
+    expect(text.indexOf("The keeper lit the lamp.")).toBeLessThan(text.indexOf("Name her Marisol."));
+    expect(text.indexOf("Marisol it is.")).toBeGreaterThan(text.indexOf("Name her Marisol."));
+  });
+
+  it("keeps an earlier answer on screen while the run history still lists its run as running", () => {
+    const issueId = "steered-stale-history", runId = "stale-first", nextRunId = "stale-next";
+    nativeTranscriptState.transcriptByRun.set(runId, [
+      { ...assistantEntry("2026-08-25T18:00:01.000Z", "The keeper lit the lamp.", "progress"), itemId: "story" },
+      { ...assistantEntry("2026-08-25T18:00:04.000Z", "Marisol it is.", "progress"), itemId: "reply" },
+      { kind: "run_terminal", ts: "2026-08-25T18:00:05.000Z", turnState: "completed", runState: "succeeded", disposition: "done" },
+    ]);
+    const run = { runtimeMode: "native" as const, invocationSource: "issue", triggerDetail: null, startedAt: "2026-08-25T18:00:00.000Z",
+      createdAt: "2026-08-25T18:00:00.000Z", agentId: "agent-1", agentName: "Runner", adapterType: "paperclip_runner" };
+    const next = { ...run, createdAt: "2026-08-25T18:01:00.000Z", startedAt: "2026-08-25T18:01:00.000Z", status: "running", finishedAt: null };
+    const props = {
+      issueId, onAdd: async () => {}, issueStatus: "in_progress",
+      linkedRuns: [{ ...run, runId, status: "running", finishedAt: null }],
+      comments: [{ ...createLongThreadComments()[0], id: "joined", body: "Name her Marisol.", consumedByRunId: runId,
+        steeredIntoRunId: runId, conversationAnchorAt: new Date("2026-08-25T18:00:02.000Z") }],
+    };
+    const expectAnswer = () => {
+      const text = container.textContent ?? "";
+      expect(text.split("The keeper lit the lamp.")).toHaveLength(2);
+      expect(text.split("Marisol it is.")).toHaveLength(2);
+    };
+    renderThread({ ...props, activeRun: { ...next, id: nextRunId } });
+    expectAnswer();
+    renderThread({ ...props, activeRun: null, liveRuns: [] });
+    expectAnswer();
+    renderThread({ ...props, activeRun: null, liveRuns: [], linkedRuns: [...props.linkedRuns, { ...next, runId: nextRunId, status: "succeeded", finishedAt: "2026-08-25T18:01:05.000Z" }] });
+    expectAnswer();
+  });
+
   it("keeps an unfinished tool on screen when a steered run ends", () => {
     const runId = "steered-unfinished-tool";
     nativeTranscriptState.transcriptByRun.set(runId, [
@@ -3916,6 +4007,85 @@ describe("TaskChatThread runtime transcript selection", () => {
     show([completed, accepted], "live");
     show([completed, accepted], "settling");
     show([completed, accepted], "saved");
+  });
+
+  it.each([[true, "final"], [false, "final"], [false, "unknown"]] as const)("keeps a streamed answer on screen until its late saved copy arrives (task finished=%s, channel=%s)", async (finished, channel) => {
+    vi.useFakeTimers({ now: new Date("2026-08-25T18:00:00.000Z") });
+    try {
+      const runId = "native-late-answer", reply = "VEGA";
+      const at = (second: number) => `2026-08-25T18:00:0${second}.000Z`;
+      nativeTranscriptState.transcriptByRun.set(runId, [assistantEntry(at(2), reply, channel)]);
+      const run = { runtimeMode: "native" as const, agentId: "agent-1", agentName: "Runner", adapterType: "paperclip_runner",
+        createdAt: at(0), startedAt: at(0) };
+      const onRefreshLatestComments = vi.fn(async () => {});
+      const show = (phase: "live" | "ended" | "saved") => renderThread({
+        comments: phase === "saved" ? [{ id: "saved", companyId: "company", issueId: "issue", authorType: "agent" as const, authorAgentId: "agent-1",
+          authorUserId: null, body: reply, runId, presentation: null, metadata: null, createdAt: new Date(at(5)), updatedAt: new Date(at(5)) }] : [],
+        onAdd: async () => {}, onRefreshLatestComments,
+        issueStatus: phase !== "live" && finished ? "done" : "in_progress",
+        activeRun: phase === "live" ? { ...run, id: runId, status: "running", invocationSource: "issue", triggerDetail: null, finishedAt: null } : null,
+        linkedRuns: phase === "saved" ? [{ ...run, runId, status: "succeeded", finishedAt: at(3), resultJson: {} }] : [],
+      });
+      const answers = () => container.textContent!.split(reply).length - 1;
+      show("live");
+      show("ended");
+      await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
+      expect(onRefreshLatestComments).toHaveBeenCalled();
+      await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
+      expect(answers()).toBe(1);
+      const reads = onRefreshLatestComments.mock.calls.length;
+      show("saved");
+      expect(answers()).toBe(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
+      expect(onRefreshLatestComments).toHaveBeenCalledTimes(reads);
+      expect(answers()).toBe(1);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(["progress", "final"] as const)("shows a failed run's text once when it saved no reply (channel=%s)", async (channel) => {
+    vi.useFakeTimers({ now: new Date("2026-08-25T18:00:00.000Z") });
+    try {
+      const runId = "native-failed", text = "Checking the build logs";
+      const at = (second: number) => `2026-08-25T18:00:0${second}.000Z`;
+      nativeTranscriptState.transcriptByRun.set(runId, [assistantEntry(at(2), text, channel)]);
+      const run = { runtimeMode: "native" as const, agentId: "agent-1", agentName: "Runner", adapterType: "paperclip_runner",
+        createdAt: at(0), startedAt: at(0) };
+      const show = (live: boolean) => renderThread({
+        comments: [], onAdd: async () => {}, issueStatus: "in_progress",
+        activeRun: live ? { ...run, id: runId, status: "running", invocationSource: "issue", triggerDetail: null, finishedAt: null } : null,
+        linkedRuns: live ? [] : [{ ...run, runId, status: "failed", finishedAt: at(3), resultJson: {} }],
+      });
+      show(true);
+      show(false);
+      expect(container.textContent!.split(text).length - 1).toBe(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(120_000); });
+      expect(container.textContent!.split(text).length - 1).toBe(1);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("shows a finished answer once when the last live copy of its run still said legacy", async () => {
+    vi.useFakeTimers({ now: new Date("2026-08-25T18:00:00.000Z") });
+    try {
+      const runId = "late-native", reply = "VEGA";
+      const at = (second: number) => `2026-08-25T18:00:0${second}.000Z`;
+      nativeTranscriptState.transcriptByRun.set(runId, [assistantEntry(at(2), reply, "final")]);
+      transcriptState.transcriptByRun.set(runId, [assistantEntry(at(2), reply, "final")]);
+      const run = { agentId: "agent-1", agentName: "Runner", adapterType: "paperclip_runner", createdAt: at(0), startedAt: at(0) };
+      const saved = { id: "saved", companyId: "company", issueId: "issue", authorType: "agent" as const, authorAgentId: "agent-1",
+        authorUserId: null, body: reply, runId, presentation: null, metadata: null, createdAt: new Date(at(5)), updatedAt: new Date(at(5)) };
+      const show = (live: boolean) => renderThread({
+        comments: live ? [] : [saved], onAdd: async () => {}, issueStatus: "in_progress",
+        activeRun: live ? { ...run, id: runId, runtimeMode: "legacy", status: "running", invocationSource: "issue", triggerDetail: null, finishedAt: null } : null,
+        linkedRuns: live ? [] : [{ ...run, runId, runtimeMode: "native", status: "running", finishedAt: null, resultJson: null }],
+      });
+      const answers = () => container.textContent!.split(reply).length - 1;
+      show(true);
+      expect(answers()).toBe(1);
+      show(false);
+      expect(answers()).toBe(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(20_000); });
+      expect(answers()).toBe(1);
+    } finally { vi.useRealTimers(); }
   });
 
   it("labels the live tail as a continuation after the steering bubble", () => {
@@ -7936,7 +8106,11 @@ describe("fast-response causal ordering and queued-tray visibility", () => {
 
     render(<TaskChatThread {...props} comments={[prompt]} activeRun={run} />);
     const identityRowWithAgent = container.querySelector('[data-testid="task-chat-runner-identity-row"]');
-    expect(identityRowWithAgent?.querySelector('[data-testid="task-chat-agent-identity"]')?.className).toContain("px-1");
+    const agentIdentity = identityRowWithAgent?.querySelector('[data-testid="task-chat-agent-identity"]');
+    const agentAvatarSlot = identityRowWithAgent?.querySelector('[data-testid="task-chat-agent-avatar"]');
+    expect(agentIdentity?.className).not.toContain("px-1");
+    expect(agentAvatarSlot?.className).toContain("size-5");
+    expect(agentAvatarSlot?.className).toContain("justify-center");
     expect(identityRowWithAgent?.className).not.toContain("px-1");
   });
 

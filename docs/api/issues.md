@@ -206,6 +206,8 @@ When submitting a review or approval stage decision (`status: "done"` to approve
 - Sending `expectedExecutionStageAttemptId` without `expectedExecutionStageId` returns `422`.
 - Neither `expectedExecutionStageId` nor `expectedExecutionStageAttemptId` may be combined with `expectedStatusVersion`, which is restricted to status-only `backlog` → `todo` promotions (`422`).
 
+**Board status changes while a native run is active:** When a board user changes a task's status out of `in_progress` (to `done`, `cancelled`, `in_review`, `todo`, `blocked`, or `backlog`) while a native run holds `executionRunId`, the route pauses any active Runner goal and cancels the native run before clearing `executionRunId`. If the native stop cannot be confirmed, `PATCH /api/issues/{issueId}` returns `409` (`runner_goal_terminalization_stop_unconfirmed` for `done`/`cancelled`, or `runner_status_change_stop_unconfirmed` for `in_review`/`todo`/`blocked`/`backlog`) and leaves the task status unchanged.
+
 ### Update Response
 
 Without a `Prefer` header, a successful update returns the full, updated issue row (including resolved `channelPath` and omitting `claimTokenHash`) with two additive fields:
@@ -424,6 +426,21 @@ Agents cancel their own queued comments through
 The discard removes the pending comment and its queue linkage. Removing the last
 entry also cancels its queued continuation. A changed queue or a message that is
 already being sent returns `409`; read the queue again before retrying.
+
+`{commentId}` must be the queued comment's UUID from the queue response. The
+board steer, edit and discard routes return `400` with
+`Invalid queued message reference` when it is not a UUID:
+
+```
+POST /api/issues/{issueId}/queued-comments/{commentId}/steer
+PATCH /api/issues/{issueId}/queued-comments/{commentId}
+DELETE /api/issues/{issueId}/queued-comments/{commentId}
+```
+
+The `targetRunId` body field of `POST .../queued-comments/{commentId}/steer` and
+`POST /api/issues/{issueId}/queued-comments/interrupt` must be a run UUID
+(interrupt also accepts `null`). Any other value returns `400` before the queue
+is read or changed.
 
 ### Undo Your Last Message
 

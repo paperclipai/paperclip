@@ -523,3 +523,59 @@ describe("an accepted finish followed by a provider refusal", () => {
     expect(outlives({ category: "overloaded", retryability: "transient" }, { ...done, runTerminalState: "cancelled", turnTerminalState: "cancelled" })).toBe(false);
   });
 });
+
+describe("acpx stalled tool terminal classification", () => {
+  it("classifies acpx_stalled_tool failures for acpx without passing arbitrary text", () => {
+    const observed = createNativeProviderFailureObservation({ kind: "acpx", agent: "grok", model: "grok-4.7" });
+    observed.observe({
+      ...event,
+      payload: {
+        status: "failed",
+        error: {
+          code: "acpx_stalled_tool",
+          message: "A pending tool call (kind other) had no update and the turn remained silent for 1800s; Paperclip ended the hung turn.",
+          retryable: false,
+        },
+      },
+    });
+    const result = observed.forTerminal("turn", terminal);
+    expect(result).toEqual({
+      errorCode: "acpx_stalled_tool",
+      errorMessage: "A pending tool call (kind other) had no update and the turn remained silent for 1800s; Paperclip ended the hung turn.",
+      diagnostic: {
+        provider: "acpx",
+        category: "stalled_tool",
+        agent: "grok",
+        toolKind: "other",
+        silentSeconds: 1800,
+      },
+    });
+    expect(observed.unclassifiedTurnFailure("turn", terminal)).toBeNull();
+    expect(observed.forTerminal("other-turn", terminal)).toBeNull();
+    expect(observed.forTerminal("turn", { ...terminal, runTerminalState: "succeeded" })).toBeNull();
+
+    const unsafe = createNativeProviderFailureObservation({ kind: "acpx", agent: "grok", model: "grok-4.7" });
+    unsafe.observe({
+      ...event,
+      payload: {
+        status: "failed",
+        error: {
+          code: "acpx_stalled_tool",
+          message: "Sensitive internal path /tmp/secret-detail leaked",
+          retryable: false,
+        },
+      },
+    });
+    const fallback = unsafe.forTerminal("turn", terminal);
+    expect(fallback).toEqual({
+      errorCode: "acpx_stalled_tool",
+      errorMessage: "A pending tool call had no update and Paperclip ended the hung turn.",
+      diagnostic: {
+        provider: "acpx",
+        category: "stalled_tool",
+        agent: "grok",
+      },
+    });
+    expect(JSON.stringify(fallback)).not.toContain("secret-detail");
+  });
+});

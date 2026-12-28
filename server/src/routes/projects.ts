@@ -396,8 +396,16 @@ export function projectRoutes(db: Db, storage?: StorageService) {
   router.get("/companies/:companyId/project-repositories", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
+    const refresh = req.query.refresh === "true" || req.query.refresh === "1";
+    if (refresh) {
+      assertBoard(req);
+    }
     const viewer = await repositoryViewer(req);
-    res.json(await toolAccessService(db).listProjectRepositories(companyId, viewer.userId, viewer.localTrusted));
+    res.json(
+      refresh
+        ? await toolAccessService(db).listProjectRepositories(companyId, viewer.userId, viewer.localTrusted, { refresh: true })
+        : await toolAccessService(db).listProjectRepositories(companyId, viewer.userId, viewer.localTrusted),
+    );
   });
 
   router.get("/companies/:companyId/project-git-authorizations", async (req, res) => {
@@ -647,7 +655,7 @@ export function projectRoutes(db: Db, storage?: StorageService) {
         const [prior] = await tx.select().from(activityLog).where(and(
           eq(activityLog.companyId, companyId), eq(activityLog.action, "project.created"),
           sql`${activityLog.details}->>'idempotencyKey' = ${receiptKey}`,
-        ));
+        )).limit(1);
         if (prior) {
           if (prior.details?.fingerprint !== fingerprint) throw conflict("Project idempotency key was used with different inputs");
           const project = await projectService(tx as unknown as Db).getById(prior.entityId);
@@ -665,10 +673,12 @@ export function projectRoutes(db: Db, storage?: StorageService) {
         agentId: req.actor.type === "agent" ? req.actor.agentId : null,
         actor: req.actor,
       };
-      const project = repositories
+      const project = repositories && repositories.length > 0
         ? await service.createWithRepositories(companyId, projectData, repositories, environment, { defaultRepositoryId, repositoryRefs })
         : await service.create(companyId, projectData, environment);
-      if (project.visibility === "private" && !project.ownerTeamId) await addActorAsPrivateProjectPrincipal(req, project, tx as unknown as Db);
+      if (project.visibility === "private" && (!project.ownerTeamId || req.actor.type === "agent")) {
+        await addActorAsPrivateProjectPrincipal(req, project, tx as unknown as Db);
+      }
       const attachedUrls = new Set((repositories ?? []).map(repo => repo.url.toLowerCase()));
       const registeredUrls: typeof urlRepositories = [];
       for (const repo of urlRepositories) {
@@ -697,7 +707,10 @@ export function projectRoutes(db: Db, storage?: StorageService) {
             context,
           })
         : null;
-      const hydrated = await service.getById(project.id);
+      const hydrated =
+        registeredUrls.length > 0 || createdWorkspace !== null || Boolean(gitAuthorizationGrantId)
+          ? await service.getById(project.id)
+          : project;
       const activity = await persistActivity(tx as unknown as Db, {
         companyId, actorType: actor.actorType, actorId: actor.actorId, agentId: actor.agentId,
         runId: actor.runId, issueId: runContext?.issue.id,

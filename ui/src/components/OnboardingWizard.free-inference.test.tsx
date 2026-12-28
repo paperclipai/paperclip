@@ -13,6 +13,7 @@ const mockCloudInferenceTrackTelemetry = vi.fn().mockResolvedValue(undefined);
 const mockAgentsList = vi.fn();
 const mockAgentsCreate = vi.fn();
 const mockGetExperimental = vi.fn();
+const mockAiConnectionsList = vi.fn();
 
 vi.mock("@/api/auth", () => ({
   authApi: {
@@ -25,6 +26,10 @@ vi.mock("@/api/cloud-inference", () => ({
     getStatus: (...args: unknown[]) => mockCloudInferenceGetStatus(...args),
     trackTelemetry: (...args: unknown[]) => mockCloudInferenceTrackTelemetry(...args),
   },
+}));
+
+vi.mock("@/api/ai-connections", () => ({
+  aiConnectionsApi: { list: () => mockAiConnectionsList() },
 }));
 
 vi.mock("../api/agents", () => ({
@@ -122,6 +127,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   window.localStorage.clear();
   mockAgentsList.mockResolvedValue([]);
+  mockAiConnectionsList.mockResolvedValue({ currentUserId: "u1", connections: [], pools: [], pluginProviders: [] });
   mockAgentsCreate.mockResolvedValue({
     id: "draft-1",
     companyId: "company-1",
@@ -199,6 +205,34 @@ describe("OnboardingWizard Step 3 early setup draft gating", () => {
 
     expect(mockAgentsCreate).not.toHaveBeenCalled();
     expect(document.body.textContent).toContain("Start chatting");
+  });
+
+  it.each([
+    { status: "revoked", offered: true },
+    { status: "needs_attention", offered: false },
+  ])("offers the starter trial: $offered, when the only connection is $status", async ({ status, offered }) => {
+    mockAuthGetSession.mockResolvedValue({
+      session: { id: "s1", userId: "u1" },
+      user: { id: "u1", email: "founder@example.com", name: "Founder" },
+      onboardingVariant: "free_inference_1",
+    });
+    mockCloudInferenceGetStatus.mockResolvedValue({
+      enabled: true,
+      onboardingVariant: "free_inference_1",
+      status: "active",
+      defaultModel: "openrouter/openai/gpt-6-luna",
+    });
+    mockAiConnectionsList.mockResolvedValue({
+      currentUserId: "u1",
+      connections: [{ id: "c1", grantId: "g1", provider: "anthropic", method: "api_key", status }],
+      pools: [],
+      pluginProviders: [],
+    });
+
+    mountWizard();
+    await flushQueries(10);
+
+    expect(document.body.textContent?.includes("Start chatting")).toBe(offered);
   });
 
   it("creates the Step 3 setup draft once baseline resolves", async () => {

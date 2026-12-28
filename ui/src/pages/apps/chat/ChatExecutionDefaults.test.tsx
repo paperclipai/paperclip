@@ -31,6 +31,7 @@ const sampleProjects = [
     name: "Paperclip",
     description: "Control plane core",
     color: "var(--project-seed)",
+    icon: "flame",
     visibility: "company",
     archivedAt: null,
     workspaces: [],
@@ -40,6 +41,7 @@ const sampleProjects = [
     name: "Security Ops",
     description: "Internal audit tooling",
     color: null,
+    icon: null,
     visibility: "private",
     archivedAt: null,
     workspaces: [],
@@ -149,8 +151,16 @@ describe("ChatExecutionDefaults", () => {
     expect(mocks.workspaces).not.toHaveBeenCalled();
 
     expect(projectTrigger()!.textContent).toContain("Paperclip");
+    expect(projectTrigger()!.querySelector("svg.lucide-flame")).not.toBeNull();
+    expect(projectTrigger()!.querySelector("svg.lucide-folder")).toBeNull();
 
     await openProjectPicker();
+    const paperclipOption = [...document.body.querySelectorAll('[data-mobile-entity-picker-list] button')].find(
+      (btn) => btn.textContent?.trim() === "Paperclip",
+    );
+    expect(paperclipOption).toBeDefined();
+    expect(paperclipOption!.querySelector("svg.lucide-flame")).not.toBeNull();
+    expect(paperclipOption!.querySelector("svg.lucide-folder")).toBeNull();
     await typeSearch("audit");
     const visibleOptions = [...document.body.querySelectorAll('[data-mobile-entity-picker-list] button')].map(
       (btn) => btn.textContent?.trim(),

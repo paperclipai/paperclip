@@ -139,6 +139,8 @@ export interface TaskChatComposerTakeover {
   hideLabel?: boolean;
   /** Some decision surfaces already provide a non-accept path of their own. */
   hideSkip?: boolean;
+  /** Content manages its own internal scroll region so the outer takeover pins chrome without double-scrolling. */
+  selfScrolling?: boolean;
 }
 
 interface TaskChatComposerProps {
@@ -1118,6 +1120,37 @@ export function TaskChatComposer({
   const handleOverlayOpenChange = (open: boolean) => {
     openOverlayCountRef.current = Math.max(0, openOverlayCountRef.current + (open ? 1 : -1));
   };
+  const pointerInsideSurfaceRef = useRef(false);
+  const clearPointerInsideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const markPointerInsideSurface = () => {
+    if (clearPointerInsideTimerRef.current) {
+      clearTimeout(clearPointerInsideTimerRef.current);
+      clearPointerInsideTimerRef.current = null;
+    }
+    pointerInsideSurfaceRef.current = true;
+  };
+  useEffect(() => {
+    const scheduleClearPointerInside = () => {
+      if (!pointerInsideSurfaceRef.current) return;
+      if (clearPointerInsideTimerRef.current) clearTimeout(clearPointerInsideTimerRef.current);
+      clearPointerInsideTimerRef.current = setTimeout(() => {
+        clearPointerInsideTimerRef.current = null;
+        pointerInsideSurfaceRef.current = false;
+      }, 0);
+    };
+    window.addEventListener("pointerup", scheduleClearPointerInside, true);
+    window.addEventListener("pointercancel", scheduleClearPointerInside, true);
+    window.addEventListener("mouseup", scheduleClearPointerInside, true);
+    return () => {
+      if (clearPointerInsideTimerRef.current) {
+        clearTimeout(clearPointerInsideTimerRef.current);
+        clearPointerInsideTimerRef.current = null;
+      }
+      window.removeEventListener("pointerup", scheduleClearPointerInside, true);
+      window.removeEventListener("pointercancel", scheduleClearPointerInside, true);
+      window.removeEventListener("mouseup", scheduleClearPointerInside, true);
+    };
+  }, []);
   useEffect(() => {
     setCompactExpanded(false);
   }, [draftKey]);
@@ -1161,6 +1194,20 @@ export function TaskChatComposer({
     captureCompactFlip();
     setCompactExpanded(false);
   }
+  useEffect(() => {
+    if (!compactExpanded || !canBeCompact) return;
+    const handleOutsidePointerDown = (event: PointerEvent | MouseEvent) => {
+      const target = event.target as Node | null;
+      if (target && surfaceRef.current?.contains(target)) return;
+      collapseCompactComposer();
+    };
+    document.addEventListener("pointerdown", handleOutsidePointerDown, true);
+    document.addEventListener("mousedown", handleOutsidePointerDown, true);
+    return () => {
+      document.removeEventListener("pointerdown", handleOutsidePointerDown, true);
+      document.removeEventListener("mousedown", handleOutsidePointerDown, true);
+    };
+  }, [compactExpanded, canBeCompact]);
 
   function canHoldMessage() {
     return submitting && !creation && !queuedEdit && !uncertainSubmission && Boolean(onAdd) &&
@@ -1665,7 +1712,7 @@ export function TaskChatComposer({
             mobileSummary ? "px-3 py-2" : "p-(--sz-18px)",
             scrubbedCompact && "cursor-pointer hover:border-foreground/25",
             onWelcomeChoicesRevealed && (revealChoices ? "tc-onboarding-choices" : "invisible"),
-            mobile ? "flex flex-col overflow-hidden" : "overflow-y-auto scrollbar-auto-hide",
+            mobile || takeover.selfScrolling ? "flex flex-col overflow-hidden" : "overflow-y-auto scrollbar-auto-hide",
             mobile ? "max-h-(--tc-mobile-interaction-card-max-h) overscroll-y-contain" : "max-h-(--tc-interaction-card-max-h) overscroll-y-contain",
           )}
           ref={takeoverElement}
@@ -1818,8 +1865,10 @@ export function TaskChatComposer({
             </div>
           ) : null}
           <div ref={takeoverBodyRef} id={takeoverBodyId} className={cn(
-            !mobile && takeover.hideLabel && takeover.pendingCount === 1 ? "pr-8" : "pr-1",
-            mobile && "min-h-0 overflow-y-auto overscroll-y-contain pb-1",
+            takeover.selfScrolling
+              ? "flex min-h-0 flex-initial flex-col"
+              : !mobile && takeover.hideLabel && takeover.pendingCount === 1 ? "pr-8" : "pr-1",
+            mobile && !takeover.selfScrolling && "min-h-0 overflow-y-auto overscroll-y-contain pb-1",
             takeoverCollapsed && "hidden",
           )}
             data-testid="task-chat-composer-takeover-body">
@@ -1866,7 +1915,10 @@ export function TaskChatComposer({
         data-editor-autocomplete-anchor=""
         data-composer-compact={isCompact ? "true" : undefined}
         className={taskChatComposerSurfaceClasses(mobile, streamlined, isCompact)}
+        onPointerDownCapture={markPointerInsideSurface}
+        onMouseDownCapture={markPointerInsideSurface}
         onBlurCapture={(e) => {
+          if (pointerInsideSurfaceRef.current) return;
           const nextTarget = e.relatedTarget as Node | null;
           if (nextTarget && surfaceRef.current?.contains(nextTarget)) return;
           collapseCompactComposer();
@@ -2155,16 +2207,18 @@ export function TaskChatComposer({
                 allowAssigneeChange={showAssignee && !conversationMode}
                 compactAvatarOnly={isCompact}
                 onOpenChange={handleOverlayOpenChange}
-                renderAssigneeIdentity={(value, label, placement) => (
-                  <AssigneeIdentityAvatar
-                    assigneeValue={value}
-                    label={label}
-                    agentMap={agentMap}
-                    userProfileMap={userProfileMap}
-                    placement={placement}
-                    size={isCompact && placement === "trigger" ? 24 : 16}
-                  />
-                )}
+                renderAssigneeIdentity={(value, label, placement) =>
+                  value ? (
+                    <AssigneeIdentityAvatar
+                      assigneeValue={value}
+                      label={label}
+                      agentMap={agentMap}
+                      userProfileMap={userProfileMap}
+                      placement={placement}
+                      size={isCompact && placement === "trigger" ? 24 : 16}
+                    />
+                  ) : null
+                }
                 disabled={disabled}
                 mobile={mobile}
               />
@@ -2177,6 +2231,7 @@ export function TaskChatComposer({
                 noneLabel="No assignee"
                 searchPlaceholder="Search assignees…"
                 emptyMessage="No matches."
+                onOpenChange={handleOverlayOpenChange}
                 onChange={(value) => {
                   if (value && companyId) trackRecentAssigneeSelection(value, companyId);
                   updatePendingAssignee(value);

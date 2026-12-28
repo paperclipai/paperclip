@@ -42,10 +42,7 @@ import { unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { ADAPTER_LOGIN_CREDENTIAL_SOURCE, adapterLoginCommandKey } from "@paperclipai/shared";
 import {
-  collectSecretRefPaths,
-  parseSecretRefBindingObject,
-  readConfigValueAtPath,
-  writeConfigValueAtPath,
+  canonicalizeSchemaSecretRefBindings,
 } from "./json-schema-secret-refs.js";
 import { pluginManifestRevision } from "./plugin-manifest-revision.js";
 import { pluginRegistryService } from "./plugin-registry.js";
@@ -597,17 +594,7 @@ export async function validatePluginSandboxProviderConfig(input: {
     resolved.driver.configSchema && typeof resolved.driver.configSchema === "object" && !Array.isArray(resolved.driver.configSchema)
       ? resolved.driver.configSchema as Record<string, unknown>
       : null;
-  let config = input.config;
-  for (const path of collectSecretRefPaths(configSchema)) {
-    const binding = parseSecretRefBindingObject(readConfigValueAtPath(config, path));
-    if (!binding) continue;
-    if (binding.version !== "latest") {
-      throw unprocessable(
-        `Secret binding at ${path} pins version ${binding.version}; sandbox provider secret references always resolve the latest version.`,
-      );
-    }
-    config = writeConfigValueAtPath(config, path, binding.secretId);
-  }
+  const config = canonicalizeSchemaSecretRefBindings(input.config, configSchema);
 
   const result = await input.workerManager.call(resolved.plugin.id, "environmentValidateConfig", {
     driverKey: input.provider,
@@ -637,10 +624,16 @@ export async function validatePluginEnvironmentDriverConfig(input: {
   workerManager: PluginWorkerManager;
   config: PluginEnvironmentConfig;
 }): Promise<PluginEnvironmentConfig> {
-  const { plugin } = await resolvePluginEnvironmentDriver(input);
+  const { plugin, driver } = await resolvePluginEnvironmentDriver(input);
+  const configSchema =
+    driver.configSchema && typeof driver.configSchema === "object" && !Array.isArray(driver.configSchema)
+      ? driver.configSchema as Record<string, unknown>
+      : null;
+  const { resolvedConnection: _clientResolvedConnection, ...rawDriverConfig } = input.config.driverConfig;
+  const driverConfig = canonicalizeSchemaSecretRefBindings(rawDriverConfig, configSchema);
   const result = await input.workerManager.call(plugin.id, "environmentValidateConfig", {
     driverKey: input.config.driverKey,
-    config: input.config.driverConfig,
+    config: driverConfig,
   });
 
   if (!result.ok) {
@@ -655,7 +648,7 @@ export async function validatePluginEnvironmentDriverConfig(input: {
 
   return {
     ...input.config,
-    driverConfig: result.normalizedConfig ?? input.config.driverConfig,
+    driverConfig: result.normalizedConfig ?? driverConfig,
   };
 }
 

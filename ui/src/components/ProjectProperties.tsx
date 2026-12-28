@@ -296,7 +296,10 @@ export function ProjectProperties({
     privacyAccess,
   );
   const queryClient = useQueryClient();
-  const [openProjectConfirmation, setOpenProjectConfirmation] = useState(false);
+  const [openProjectConfirmationProjectId, setOpenProjectConfirmationProjectId] = useState<string | null>(null);
+  const [privateProjectConfirmationProjectId, setPrivateProjectConfirmationProjectId] = useState<string | null>(null);
+  const openProjectConfirmation = openProjectConfirmationProjectId === project.id;
+  const privateProjectConfirmation = privateProjectConfirmationProjectId === project.id;
   const [executionWorkspaceAdvancedOpen, setExecutionWorkspaceAdvancedOpen] = useState(false);
   const [workspaceMode, setWorkspaceMode] = useState<"local" | null>(null);
   const [workspaceCwd, setWorkspaceCwd] = useState("");
@@ -509,24 +512,63 @@ export function ProjectProperties({
   return (
     <div className="space-y-8">
       {showGeneral && (
-        <AlertDialog open={openProjectConfirmation} onOpenChange={setOpenProjectConfirmation}>
-          <AlertDialogContent>
-            <AlertDialogHeader>
-              <AlertDialogTitle>Open this project to the company?</AlertDialogTitle>
-              <AlertDialogDescription>
-                Everyone in the company will be able to discover this project. Its private tasks stay private.
-                Members who only have access through this project will lose access to those tasks.
-                Share tasks directly first if you want them to keep access.
-              </AlertDialogDescription>
-            </AlertDialogHeader>
-            <AlertDialogFooter>
-              <AlertDialogCancel>Keep private</AlertDialogCancel>
-              <AlertDialogAction onClick={() => commitField("visibility", { visibility: "open" })}>
-                Open to company
-              </AlertDialogAction>
-            </AlertDialogFooter>
-          </AlertDialogContent>
-        </AlertDialog>
+        <>
+          <AlertDialog
+            open={openProjectConfirmation}
+            onOpenChange={(open) => setOpenProjectConfirmationProjectId(open ? project.id : null)}
+          >
+            <AlertDialogContent>
+              <AlertDialogHeader>
+                <AlertDialogTitle>Open this project to the company?</AlertDialogTitle>
+                <AlertDialogDescription>
+                  Everyone in the company will be able to discover this project. Its private tasks stay private.
+                  Members who only have access through this project will lose access to those tasks.
+                  Share tasks directly first if you want them to keep access.
+                </AlertDialogDescription>
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogCancel>Keep private</AlertDialogCancel>
+                <AlertDialogAction
+                  onClick={() => {
+                    if (openProjectConfirmationProjectId !== project.id) return;
+                    setOpenProjectConfirmationProjectId(null);
+                    commitField("visibility", { visibility: "open" });
+                  }}
+                >
+                  Open to company
+                </AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
+
+          <AlertDialog
+            open={privateProjectConfirmation}
+            onOpenChange={(open) => setPrivateProjectConfirmationProjectId(open ? project.id : null)}
+          >
+            <AlertDialogContent>
+              <AlertDialogHeader>
+                <AlertDialogTitle>Make this project private?</AlertDialogTitle>
+                <AlertDialogDescription>
+                  Only project members will be able to access this project. All existing tasks in this project
+                  (and their subtasks) will become individually private and will stay private even if you reopen
+                  the project later.
+                </AlertDialogDescription>
+              </AlertDialogHeader>
+              <AlertDialogFooter>
+                <AlertDialogCancel>Keep open</AlertDialogCancel>
+                <AlertDialogAction
+                  onClick={() => {
+                    if (privateProjectConfirmationProjectId !== project.id) return;
+                    setPrivateProjectConfirmationProjectId(null);
+                    commitField("visibility", { visibility: "private" });
+                  }}
+                >
+                  Make private
+                </AlertDialogAction>
+              </AlertDialogFooter>
+            </AlertDialogContent>
+          </AlertDialog>
+        </>
       )}
 
       {showGeneral && (
@@ -593,10 +635,10 @@ export function ProjectProperties({
                       disabled={!canManagePrivacy || !canEdit}
                       onClick={() => {
                         if (project.visibility === "private") {
-                          setOpenProjectConfirmation(true);
+                          setOpenProjectConfirmationProjectId(project.id);
                           return;
                         }
-                        commitField("visibility", { visibility: "private" });
+                        setPrivateProjectConfirmationProjectId(project.id);
                       }}
                     >
                       {project.visibility === "private" ? (

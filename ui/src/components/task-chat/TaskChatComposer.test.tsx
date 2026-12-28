@@ -3351,7 +3351,6 @@ beforeEach(() => {
       await flushAsync();
       expect(container.querySelector('[aria-label="Select assignee"]')).toBeNull();
       await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Select model and effort"]')!.click());
-      await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Choose exact model"]')!.click());
       const option = [...document.querySelectorAll<HTMLButtonElement>('button[role="option"]')].find(item => item.textContent?.startsWith("GPT-6 Astra"))!;
       await act(async () => option.click());
       const range = document.querySelector<HTMLInputElement>('input[aria-label="Effort"]')!;
@@ -3408,7 +3407,6 @@ beforeEach(() => {
       act(async () => document.querySelector<HTMLButtonElement>(selector)!.click());
     const chooseModel = async (label: string) => {
       await click('[aria-label="Select model and effort"]');
-      await click('[aria-label="Choose exact model"]');
       const option = [...document.querySelectorAll<HTMLButtonElement>('button[role="option"]')]
         .find((item) => item.textContent?.startsWith(label))!;
       await act(async () => option.click());
@@ -3502,6 +3500,7 @@ beforeEach(() => {
 
       paint("reset");
       await click('[aria-label="Select model and effort"]');
+      await click('[aria-label="Back to selection"]');
       await click('[aria-label="Reset to agent default"]');
       expect(getLastComposerEffort("task-company")).toBeNull();
       paint("after-reset");
@@ -4636,6 +4635,37 @@ beforeEach(() => {
 
       expect(onDismiss).toHaveBeenCalledTimes(1);
       expect(onSkip).not.toHaveBeenCalled();
+    });
+
+    it("uses flex overflow-hidden on desktop takeover when selfScrolling is true so outer card does not double-scroll", () => {
+      renderComposer({
+        onAdd: vi.fn(),
+        workMode: "standard",
+        takeover: {
+          id: "decision-view-1",
+          label: "Review 5 ready social posts",
+          pendingCount: 1,
+          content: <div data-testid="self-scrolling-child">Dynamic view</div>,
+          onDismiss: vi.fn(),
+          onSkip: vi.fn(),
+          hideSkip: true,
+          selfScrolling: true,
+        },
+      });
+
+      const section = container.querySelector<HTMLElement>(
+        '[data-testid="task-chat-composer-takeover"]',
+      );
+      const body = container.querySelector<HTMLElement>(
+        '[data-testid="task-chat-composer-takeover-body"]',
+      );
+      expect(section?.className).toContain("flex");
+      expect(section?.className).toContain("flex-col");
+      expect(section?.className).toContain("overflow-hidden");
+      expect(section?.className).not.toContain("overflow-y-auto");
+      expect(body?.className).toContain("min-h-0");
+      expect(body?.className).toContain("flex-col");
+      expect(body?.className).not.toContain("overflow-y-auto");
     });
   });
 });

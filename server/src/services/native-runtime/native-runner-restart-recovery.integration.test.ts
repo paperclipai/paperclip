@@ -1,8 +1,12 @@
 import { currentControllerProcess, currentProcessSpaceHash } from "../controller-process-identity.js";
 import { renewNativeSessionExecutionLease, startNativeSessionExecutionLeaseRenewal, type NativeExecutionLeaseRenewal } from "./native-execution-lease.js";
 import { enableRunFailureReporting } from "../../__tests__/helpers/run-failure-reporting.js";
-import { NativeControllerRecoveryWaitingError } from "./native-controller-recovery.js";
+import { NATIVE_REVIEWED_CHAT_BINDING_WAIT, NativeControllerRecoveryWaitingError } from "./native-controller-recovery.js";
 import { deferRunForBusyAgentDirectory, prepareWithAgentDirectoryDeferral } from "../heartbeat/agent-directory-busy.js";
+import {
+  deferResumedRunForReviewedChatBinding, REVIEWED_CHAT_RESUME_MAX_DEFERRALS, REVIEWED_CHAT_RESUME_RETRY_MS,
+} from "../heartbeat/reviewed-chat-binding-wait.js";
+import { ReviewedChatBindingNotReadyError } from "../reviewed-chat-binding-diagnostics.js";
 import { AgentDirectoryOperationBusyError } from "../agent-directory-working-copies.js";
 import { claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
 import { hasNativeLocalProcessStop } from "../native-local-process-stop.js";
@@ -3952,6 +3956,55 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
     expect(run).toMatchObject({ status: "running", errorCode: null });
   });
 
+  // PAPERCLIP-BACKEND-7M (staging events eff1be4f and b7e4ef0e): the server
+  // restarted while a chat run was still preparing, restart recovery restarted
+  // its bootstrap on the same run, and the re-run reviewed chat attestation ran
+  // out of its short wait. The same run waits and restarts its bootstrap again,
+  // within the bound, instead of ending as setup_failed.
+  it("restarts a remote bootstrap again after its reviewed chat binding was not ready, within the bound", async () => {
+    const fixture = await seedUnlaunchedRemoteClaim("REVIEWED-CHAT-BOOTSTRAP",
+      { event: { eventType: "native.process_start_requested" } });
+    let [claim] = await claimNativeRestartRecoveries({ db: fixture.db, controller: successor,
+      restartKind: "hard", runIds: [fixture.runId] });
+    expect(claim).toMatchObject({ kind: "bootstrap_incomplete", runId: fixture.runId, controllerGeneration: 2 });
+    for (let cycle = 1; cycle <= REVIEWED_CHAT_RESUME_MAX_DEFERRALS; cycle++) {
+      if (claim?.kind !== "bootstrap_incomplete") throw new Error("restart recovery did not restart the bootstrap");
+      const schedule = vi.fn();
+      const record = vi.fn(async () => undefined);
+      const started = Date.now();
+      expect(await deferResumedRunForReviewedChatBinding(fixture.db, { run: { id: fixture.runId, companyId },
+        error: new ReviewedChatBindingNotReadyError(), restartRecovery: claim, schedule, record })).toBe("deferred");
+      const [, retryAt, mode] = schedule.mock.calls[0]! as [string, Date, string | undefined];
+      expect(mode).toBe("restart");
+      expect(retryAt.getTime() - started).toBeGreaterThanOrEqual(REVIEWED_CHAT_RESUME_RETRY_MS);
+      expect(record).toHaveBeenCalledWith(retryAt);
+      const [waiting] = await fixture.db.select().from(nativeRunFinalizations)
+        .where(eq(nativeRunFinalizations.runId, fixture.runId));
+      expect(waiting).toMatchObject({ phase: "retryable_failure", leaseOwner: null, failureCode: NATIVE_REVIEWED_CHAT_BINDING_WAIT,
+        failureDetail: expect.objectContaining({ recoveryMode: "bootstrap_retry", providerSessionEstablished: false,
+          providerEventsExist: false }) });
+      // Not due yet: restart recovery leaves the waiting run alone.
+      expect(await claimNativeRestartRecoveries({ db: fixture.db, controller: successor, restartKind: "hard",
+        runIds: [fixture.runId], now: new Date(retryAt.getTime() - 1_000) })).toEqual([]);
+      [claim] = await claimNativeRestartRecoveries({ db: fixture.db, controller: successor,
+        restartKind: "hard", runIds: [fixture.runId], now: retryAt });
+      expect(claim).toMatchObject({ kind: "bootstrap_incomplete", runId: fixture.runId, controllerGeneration: 2 + cycle });
+      const [coordinator] = await fixture.db.select().from(nativeRunFinalizations)
+        .where(eq(nativeRunFinalizations.runId, fixture.runId));
+      expect(coordinator.recoveryHistory.at(-1)).toMatchObject({ reason: "remote_bootstrap_restart_deferred_before_launch" });
+      const [run] = await fixture.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+      expect(run).toMatchObject({ status: "running", errorCode: null,
+        contextSnapshot: expect.objectContaining({ reviewedChatBindingDeferrals: cycle }) });
+    }
+    // After the bound, the wait is refused, so the run fails and stays reportable.
+    if (claim?.kind !== "bootstrap_incomplete") throw new Error("restart recovery did not restart the bootstrap");
+    const schedule = vi.fn();
+    expect(await deferResumedRunForReviewedChatBinding(fixture.db, { run: { id: fixture.runId, companyId },
+      error: new ReviewedChatBindingNotReadyError(), restartRecovery: claim, schedule,
+      record: async () => undefined })).toBe("refused");
+    expect(schedule).not.toHaveBeenCalled();
+  });
+
   // Daytona waves s9202 t02 (B1) and s9205 t04 (B2): a follow-up run on a
   // continued session was killed after native.process_start_requested but
   // before its remote runner launched. Admission rebinds the previous turn's
@@ -4110,6 +4163,35 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
     const [coordinator] = await fixture.db.select().from(nativeRunFinalizations)
       .where(eq(nativeRunFinalizations.runId, fixture.runId));
     expect(coordinator.recoveryHistory.at(-1)).toMatchObject({ reason: "remote_runner_never_received_commands" });
+  });
+
+  // A restarted follow-up carries its previous turn's rebound checkpoint but
+  // never started its own runner. Its reviewed chat wait must keep the
+  // bootstrap claim's intent, so the next restart check restarts the bootstrap
+  // instead of trying to reattach a runner this run never had.
+  it("restarts a follow-up bootstrap again after its reviewed chat binding was not ready, with an inherited checkpoint", async () => {
+    const fixture = await seedUnlaunchedRemoteClaim("REVIEWED-CHAT-FOLLOW-UP",
+      { event: { eventType: "native.process_start_requested" } });
+    await reboundFollowUpCheckpoint(fixture);
+    const [claim] = await claimNativeRestartRecoveries({ db: fixture.db, controller: successor,
+      restartKind: "hard", runIds: [fixture.runId] });
+    expect(claim).toMatchObject({ kind: "bootstrap_incomplete", runId: fixture.runId, controllerGeneration: 2 });
+    if (claim?.kind !== "bootstrap_incomplete") throw new Error("restart recovery did not restart the bootstrap");
+    const schedule = vi.fn();
+    expect(await deferResumedRunForReviewedChatBinding(fixture.db, { run: { id: fixture.runId, companyId },
+      error: new ReviewedChatBindingNotReadyError(), restartRecovery: claim, schedule,
+      record: async () => undefined })).toBe("deferred");
+    const [, retryAt] = schedule.mock.calls[0]! as [string, Date];
+    const [waiting] = await fixture.db.select().from(nativeRunFinalizations)
+      .where(eq(nativeRunFinalizations.runId, fixture.runId));
+    expect(waiting).toMatchObject({ failureCode: NATIVE_REVIEWED_CHAT_BINDING_WAIT,
+      failureDetail: expect.objectContaining({ recoveryMode: "bootstrap_retry" }) });
+    const [again] = await claimNativeRestartRecoveries({ db: fixture.db, controller: successor,
+      restartKind: "hard", runIds: [fixture.runId], now: retryAt });
+    expect(again).toMatchObject({ kind: "bootstrap_incomplete", runId: fixture.runId, controllerGeneration: 3 });
+    const [coordinator] = await fixture.db.select().from(nativeRunFinalizations)
+      .where(eq(nativeRunFinalizations.runId, fixture.runId));
+    expect(coordinator.recoveryHistory.at(-1)).toMatchObject({ reason: "remote_bootstrap_restart_deferred_before_launch" });
   });
 
   it.each([
@@ -6335,6 +6417,278 @@ process.on("SIGTERM", () => child.kill("SIGTERM"));
           } as never,
           bootstrapRetryLeaseOwner: claim!.leaseOwner,
         })).rejects.toThrow("runner_state_identity_mismatch: authority_indeterminate");
+      } finally {
+        await rm(scoped, { recursive: true, force: true });
+      }
+    });
+
+    it.each([
+      { label: "prepare_failed_before_submit_released", mode: "prepare_failed_released" as const },
+      { label: "prepare_failed_before_submit_active_refused", mode: "prepare_failed_active" as const },
+      { label: "session_open_killed_before_turn_stopped", mode: "session_open_stopped" as const },
+      { label: "session_open_killed_with_turn_command_refused", mode: "session_open_has_turn" as const },
+      { label: "session_open_killed_unstopped_lease_refused", mode: "session_open_active_lease" as const },
+    ])("handles same-run plugin-task remote bootstrap_retry ($label)", async ({ mode }) => {
+      const { remoteTerminationReceipt } = await import("../remote-execution-termination.js");
+      const { createUnconfirmedPluginCheckpointError } = await import("../environment-task-runtime.js");
+      const fixture = await environment.seedRun(`PLUGIN-BOOTSTRAP-RETRY-${mode.toUpperCase()}`);
+      const execution = buildNativeExecutionInput({
+        companyId,
+        agentId,
+        runId: fixture.runId,
+        issue: { id: fixture.issueId, identifier: null, title: "Plugin bootstrap retry", description: null, workMode: "standard" },
+        taskPrompt: "Plugin bootstrap retry",
+        provider: "opencode",
+        model: "openrouter/deepseek/deepseek-v4.1-flash-1017",
+        workspace: { id: fixture.runId, cwd: runtimeRoot, repoUrl: null, repoRef: null, branchName: null },
+        normalizedSessionId: fixture.native.normalizedSessionId,
+        runtimeContext: nativeRuntimeContextFixture(),
+        completionContract: {
+          id: randomUUID(),
+          sha256: `sha256:${"a".repeat(64)}`,
+          schemaVersion: "paperclip.run-result.v1",
+          contract: { revision: "1", objective: "Plugin bootstrap retry", criteria: [{ id: "result", requirement: "Complete work" }] },
+        },
+      });
+      const scoped = scopedRunnerdStateRoot(execution);
+      await rm(scoped, { recursive: true, force: true });
+
+      const envId = randomUUID();
+      const oldLeaseId = randomUUID();
+      const newLeaseId = randomUUID();
+      const providerKey = `plugin:fixture-${fixture.runId.slice(0, 8)}:tasks`;
+      await fixture.db.insert(environments).values({
+        id: envId,
+        name: `Plugin Bootstrap Env ${envId}`,
+        driver: "plugin",
+        status: "active",
+        config: { pluginKey: `fixture-${fixture.runId.slice(0, 8)}`, driverKey: "tasks", driverConfig: {} },
+      });
+
+      const isPrepareMode = mode === "prepare_failed_released" || mode === "prepare_failed_active";
+      const oldIdentity = {
+        runnerInstanceId: fixture.native.runnerInstanceId,
+        environmentLeaseId: oldLeaseId,
+        runId: fixture.runId,
+        normalizedSessionId: fixture.native.normalizedSessionId,
+        turnId: `turn-${fixture.runId}`,
+        itemId: `item-${fixture.runId}`,
+      };
+      const oldReceiptBase = {
+        id: oldLeaseId,
+        companyId,
+        environmentId: envId,
+        issueId: fixture.issueId,
+        heartbeatRunId: fixture.runId,
+        leasePolicy: "ephemeral" as const,
+        provider: providerKey,
+        providerLeaseId: "task-attempt-1",
+      };
+      const oldStopped = mode !== "prepare_failed_active" && mode !== "session_open_active_lease";
+      await fixture.db.insert(environmentLeases).values({
+        ...oldReceiptBase,
+        status: oldStopped ? "released" : "active",
+        releasedAt: oldStopped ? new Date() : null,
+        cleanupStatus: oldStopped ? "success" : null,
+        metadata: {
+          driver: "plugin",
+          runnerTaskLease: true,
+          ...(isPrepareMode
+            ? {
+                runnerTaskDispatched: false,
+              }
+            : {
+                runnerTaskDispatched: true,
+                runnerTaskExecutionStopped: oldStopped,
+                runnerTaskSessionRetained: false,
+                runnerTaskIdentity: {
+                  runnerId: oldIdentity.runnerInstanceId,
+                  leaseId: oldLeaseId,
+                  runId: fixture.runId,
+                  sessionId: fixture.native.normalizedSessionId,
+                  turnId: oldIdentity.turnId,
+                  itemId: oldIdentity.itemId,
+                },
+                ...(oldStopped
+                  ? { remoteExecutionTermination: remoteTerminationReceipt(oldReceiptBase, { providerLeaseId: "task-attempt-1", state: "stopped" }) }
+                  : {}),
+              }),
+        },
+      });
+      await fixture.db.insert(environmentLeases).values({
+        id: newLeaseId,
+        companyId,
+        environmentId: envId,
+        issueId: fixture.issueId,
+        heartbeatRunId: fixture.runId,
+        leasePolicy: "ephemeral",
+        provider: providerKey,
+        providerLeaseId: "task-attempt-2",
+        status: "active",
+        metadata: { driver: "plugin", runnerTaskLease: true },
+      });
+
+      const bootId = randomUUID();
+      const attempt1LeaseOwner = `${bootId}:1:${randomUUID()}`;
+      await fixture.db.update(nativeRunFinalizations).set({
+        attempt: 1,
+        controllerGeneration: 1,
+        controllerBootId: bootId,
+        controllerHostHash: await knownFixtureControllerHostHash(),
+        controllerPid: 2_000_000_001,
+        controllerProcessStartedAt: new Date(Date.now() - 60_000),
+        leaseOwner: attempt1LeaseOwner,
+        leaseExpiresAt: new Date(Date.now() + 60_000),
+      }).where(eq(nativeRunFinalizations.runId, fixture.runId));
+      await fixture.db.update(heartbeatRuns).set({
+        runnerProfileJson: { nativeExecutionInput: execution },
+        runnerInstanceId: fixture.native.runnerInstanceId,
+        processPid: null,
+        processStartedAt: null,
+      }).where(eq(heartbeatRuns.id, fixture.runId));
+
+      const core = new DurablePrpControlPlane({
+        stateDirectory: resolve(scoped, "control-plane"),
+        identity: oldIdentity,
+        expectedRunnerVersion: "0.3.0",
+        expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
+      });
+      if (!isPrepareMode) {
+        core.setCheckpointPersistence(nativeRunnerCheckpointWriter(fixture.db, {
+          companyId,
+          issueId: fixture.issueId,
+          runId: fixture.runId,
+          authorityRunId: fixture.runId,
+          bootId,
+          leaseOwner: attempt1LeaseOwner,
+          generation: 1,
+        }));
+      }
+      try {
+        if (!isPrepareMode) {
+          const template = { provider: { provider: "opencode", command: "fixture" }, authorizedTools: {} };
+          core.persistRunAttachTemplate(template);
+          core.queueCommand("run.prepare", template);
+          core.queueCommand("session.open", { reuse: "same_session" });
+          core.issueBootstrapTicket();
+          core.store.state.connectionCount = 1;
+          core.store.state.committedEvents.push(
+            {
+              sourceSeq: 1,
+              sourceEventId: `evt-${randomUUID()}`,
+              eventType: "runner.connected",
+              priority: 1,
+              envelope: { eventType: "runner.connected", runId: fixture.runId, normalizedSessionId: fixture.native.normalizedSessionId },
+              deliveryCount: 1,
+              logicalEffectCount: 1,
+            },
+            {
+              sourceSeq: 2,
+              sourceEventId: `evt-${randomUUID()}`,
+              eventType: "harness.starting",
+              priority: 1,
+              envelope: { eventType: "harness.starting", runId: fixture.runId, normalizedSessionId: fixture.native.normalizedSessionId },
+              deliveryCount: 1,
+              logicalEffectCount: 1,
+            },
+          );
+          core.store.state.ackedSourceSeq = 2;
+          const openCmd = core.store.state.commands.find(c => c.type === "session.open");
+          if (openCmd) openCmd.status = "failed";
+          if (mode === "session_open_has_turn") {
+            core.queueCommand("turn.start", { prompt: "Prior turn work must remain protected." });
+          }
+          await core.flushCheckpoint();
+        }
+      } finally {
+        await core.stop();
+      }
+
+      await fixture.db.update(nativeRunFinalizations).set({
+        attempt: 1,
+        phase: "retryable_failure",
+        leaseOwner: null,
+        leaseExpiresAt: null,
+        nextAttemptAt: new Date(Date.now() - 1_000),
+        failureCode: isPrepareMode ? "plugin_task_prepare_failed" : "agent_startup_no_stderr",
+        failureDetail: {
+          message: isPrepareMode ? "prepare failed before submit" : "session.open SIGKILL before provider turn",
+          recoverable: true,
+          recoveryMode: "bootstrap_retry",
+          runnerExitConfirmed: true,
+          providerSessionEstablished: false,
+          providerEventsExist: false,
+          checkpointExists: false,
+          originalFailureCode: isPrepareMode ? "plugin_task_prepare_failed" : "agent_startup_no_stderr",
+        },
+      }).where(eq(nativeRunFinalizations.runId, fixture.runId));
+      await fixture.db.update(heartbeatRuns).set({
+        status: "failed",
+        finishedAt: new Date(),
+        errorCode: isPrepareMode ? "plugin_task_prepare_failed" : "agent_startup_no_stderr",
+      }).where(eq(heartbeatRuns.id, fixture.runId));
+
+      const claims = await claimNativeSessionResumptions({
+        db: fixture.db,
+        runnerInstanceId: randomUUID(),
+        runIds: [fixture.runId],
+      });
+      const claim = claims[0] ?? null;
+      expect(claim).not.toBeNull();
+
+      const runnerTask = vi.fn(async (op: { kind: string }) => {
+        if (op.kind === "describe") {
+          return {
+            kind: "description",
+            taskId: "task-attempt-2",
+            launchPreparationVersion: 1,
+            projectAuthCheckVersion: 1,
+            warmTaskVersion: 1,
+            releaseResumeVersion: 1,
+            resumeIdentityVersion: 1,
+            configuredEnvironmentVersion: 1,
+            runner: { version: "0.3.0", digest: `sha256:${"a".repeat(64)}` },
+          };
+        }
+        if (op.kind === "read_state") {
+          throw createUnconfirmedPluginCheckpointError({
+            executionStopped: oldStopped,
+            sessionStateAvailable: false,
+          });
+        }
+        return { kind: "accepted", taskId: "task-attempt-2" };
+      });
+
+      const target2: AdapterExecutionTarget = {
+        kind: "remote",
+        transport: "sandbox",
+        remoteCwd: "/workspace",
+        environmentId: envId,
+        leaseId: newLeaseId,
+        providerKey,
+        sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "task-attempt-2" },
+        runnerTask,
+        runner: {
+          execute: vi.fn(async () => ({ exitCode: 45, timedOut: false, stderr: "", stdout: "" })),
+          syncIn: vi.fn(async () => undefined),
+        },
+      } as never;
+
+      try {
+        const promise = migrateRunnerdStateRootForExecution({
+          db: fixture.db,
+          execution,
+          allowVerifiedBackup: true,
+          allowLocalRecovery: false,
+          runnerExecutionTarget: target2,
+          bootstrapRetryLeaseOwner: claim!.leaseOwner,
+        });
+        if (mode === "prepare_failed_released" || mode === "session_open_stopped") {
+          await expect(promise).resolves.toBeDefined();
+          expect(existsSync(resolve(scoped, "control-plane"))).toBe(false);
+        } else {
+          await expect(promise).rejects.toThrow();
+        }
       } finally {
         await rm(scoped, { recursive: true, force: true });
       }

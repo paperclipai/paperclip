@@ -90,6 +90,7 @@ export {
 } from "./chat_channels.js";
 export { issueRelations } from "./issue_relations.js";
 export { routines, routineRevisions, routineTriggers, routineWebhookTestReceipts, routineRuns } from "./routines.js";
+export { routineAccessMembers } from "./routine_access_members.js";
 export { companyRoutineTemplates } from "./company_routine_templates.js";
 export {
   cases,
@@ -307,6 +308,8 @@ export { boardEvents, scheduledBoardPosts, issueBatchIdempotencyKeys } from "./h
 export { pluginAvailabilityNotifications } from "./plugin_availability_notifications.js";
 export {
   recordDatabases,
+  recordDatabaseNamespaces,
+  recordDatabaseNamespacePermissions,
   recordColumns,
   records,
   recordRelations,
@@ -317,6 +320,10 @@ export {
   recordChanges,
   type RecordDatabaseRow,
   type NewRecordDatabaseRow,
+  type RecordDatabaseNamespaceRow,
+  type NewRecordDatabaseNamespaceRow,
+  type RecordDatabaseNamespacePermissionRow,
+  type NewRecordDatabaseNamespacePermissionRow,
   type RecordColumnRow,
   type NewRecordColumnRow,
   type CompanyRecordRow,

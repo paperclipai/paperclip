@@ -1,6 +1,11 @@
-import { experimentalSettingKey, INSTANCE_FEATURE_KEYS, parseHiddenSettingsList } from "@paperclipai/shared";
+import type { Request } from "express";
+import { type InstanceFeatureKey, experimentalSettingKey, INSTANCE_FEATURE_KEYS, parseHiddenSettingsList } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
-import { getManagedInstanceConfig, MANAGED_CONFIG_ENV_KEY } from "./managed-config.js";
+import {
+  getLiveManagedConfigGeneration,
+  getManagedInstanceConfig,
+  MANAGED_CONFIG_ENV_KEY,
+} from "./managed-config.js";
 
 /**
  * Operator-hidden settings, from the `PAPERCLIP_HIDDEN_SETTINGS` env var
@@ -19,6 +24,24 @@ export const HIDDEN_SETTINGS_ENV_KEY = "PAPERCLIP_HIDDEN_SETTINGS";
 export const VISIBLE_EXPERIMENTAL_SETTINGS_ENV_KEY = "PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS";
 
 export type HiddenSettingsEnv = Record<string, string | undefined>;
+
+export function hasExperimentalFeatureGrant(
+  actor: Request["actor"],
+  key: InstanceFeatureKey,
+  env: HiddenSettingsEnv = process.env,
+): boolean {
+  if (actor.type !== "board" || !actor.userId || actor.supportSession) return false;
+  if (actor.source !== "session" && actor.source !== "cloud_tenant") return false;
+  if (actor.source === "cloud_tenant" && actor.experimentalFeatureGrants?.includes(key)) return true;
+  const raw = env.PAPERCLIP_EXPERIMENTAL_FEATURE_GRANTS;
+  if (!raw) return false;
+  try {
+    const ids: unknown = JSON.parse(raw)?.[key];
+    return Array.isArray(ids) && ids.every(id => typeof id === "string") && ids.includes(actor.userId);
+  } catch {
+    return false;
+  }
+}
 
 export type ResolvedVisibleExperimentalSettings =
   | { configured: true; keys: ReadonlySet<string> }
@@ -42,7 +65,8 @@ export function resolveVisibleExperimentalSettings(
   env: HiddenSettingsEnv = process.env,
 ): ResolvedVisibleExperimentalSettings {
   const rawManaged = env[MANAGED_CONFIG_ENV_KEY];
-  if (rawManaged !== undefined && rawManaged.trim().length > 0) {
+  const hasLiveOverlay = env === process.env && getLiveManagedConfigGeneration() > 0;
+  if ((rawManaged !== undefined && rawManaged.trim().length > 0) || hasLiveOverlay) {
     try {
       const managedConfig = getManagedInstanceConfig(env);
       if (managedConfig?.visibleExperimentalSettings !== undefined) {
@@ -71,6 +95,7 @@ let cache: {
   raw: string | undefined;
   rawManaged: string | undefined;
   rawVisible: string | undefined;
+  liveGeneration: number;
   hidden: ReadonlySet<string>;
 } | null = null;
 
@@ -80,11 +105,13 @@ export function getHiddenSettings(
   const raw = env[HIDDEN_SETTINGS_ENV_KEY];
   const rawManaged = env[MANAGED_CONFIG_ENV_KEY];
   const rawVisible = env[VISIBLE_EXPERIMENTAL_SETTINGS_ENV_KEY];
+  const liveGeneration = env === process.env ? getLiveManagedConfigGeneration() : 0;
   if (
     cache
     && cache.raw === raw
     && cache.rawManaged === rawManaged
     && cache.rawVisible === rawVisible
+    && cache.liveGeneration === liveGeneration
   ) {
     return cache.hidden;
   }
@@ -115,7 +142,7 @@ export function getHiddenSettings(
       );
     }
     if (knownVisible.size === 0) {
-      cache = { raw, rawManaged, rawVisible, hidden: new Set(hidden) };
+      cache = { raw, rawManaged, rawVisible, liveGeneration, hidden: new Set(hidden) };
       return cache.hidden;
     }
     const isVisibleExperimental = (key: string) =>
@@ -128,6 +155,7 @@ export function getHiddenSettings(
       raw,
       rawManaged,
       rawVisible,
+      liveGeneration,
       hidden: new Set(expanded.filter((key) => !isVisibleExperimental(key))),
     };
     return cache.hidden;
@@ -137,6 +165,7 @@ export function getHiddenSettings(
     raw,
     rawManaged,
     rawVisible,
+    liveGeneration,
     hidden: new Set(hidden),
   };
   return cache.hidden;

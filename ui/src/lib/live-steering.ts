@@ -14,13 +14,13 @@ export function agentUsuallySteers(agent: Pick<Agent, "adapterType" | "adapterCo
   if (agent?.adapterType !== "paperclip_runner") return false;
   const config = agent.adapterConfig ?? {};
   const provider = config.provider ?? "codex";
-  return provider === "codex" ||
-    (provider === "acpx" && ["claude", "pi"].includes(String(config.acpxAgent ?? "claude")));
+  return provider === "codex" || provider === "opencode" ||
+    (provider === "acpx" && ["antigravity", "claude", "grok", "pi"].includes(String(config.acpxAgent ?? "claude")));
 }
 
 export function messageCanJoinLiveTurn(body: string): boolean {
   const text = body.trim();
-  return text !== "/new" && !/^\/swarm(?:\s|$)/.test(text) && !/\/api\/(?:attachments|assets)\/[^\s/)]+\/content/.test(text);
+  return text !== "/new" && !/^\/swarm(?:\s|$)/.test(text);
 }
 
 export type LivePlacement = { targetRunId: string; anchorAt: string; sequence: number; comment?: IssueComment };
@@ -93,8 +93,7 @@ export function liveSteeringPlacements(input: {
   const placements = new Map<string, LivePlacement>();
   const listed = queue?.queueId && queue.entries.length > 0 ? queue : null;
   const joins = (runId: string) => {
-    if (!input.liveRunIds.has(runId)) return false;
-    if (!listed || listed.targetRunId !== runId) return input.expectsSteering(runId);
+    if (!listed || listed.targetRunId !== runId) return input.liveRunIds.has(runId) && input.expectsSteering(runId);
     return listed.protocol === "paperclip_runner_v1" && (listed.steeringDisposition === "available" ||
       (listed.steeringDisposition === "temporarily_unavailable" && !input.graceExpired && input.expectsSteering(runId)));
   };

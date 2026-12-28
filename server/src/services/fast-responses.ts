@@ -1,4 +1,5 @@
 import { notifyChatResponseAvailability } from "./chat-response-availability.js";
+import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { insertIssueComment } from "./issue-comment-writes.js";
 import { randomUUID } from "node:crypto";
 import {
@@ -2049,4 +2050,16 @@ export function fastResponseService(
     hasPending,
     authorize: (tx: Db, request: Request) => resolve(tx, request),
   };
+}
+
+export function registerFastResponseWork(
+  coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
+  fastResponses: Pick<ReturnType<typeof fastResponseService>, "sweepPending" | "hasPending">,
+) {
+  return coordinator.register(DELIVERY_QUEUES.fastResponse, {
+    retryMs: 100,
+    bypassConcurrencyLimit: true,
+    run: (signal) => fastResponses.sweepPending(signal),
+    hasPending: () => fastResponses.hasPending(),
+  });
 }

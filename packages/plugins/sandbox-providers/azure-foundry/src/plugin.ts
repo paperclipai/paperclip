@@ -22,7 +22,9 @@ import type {
   PluginLogger,
 } from "@paperclipai/plugin-sdk";
 import {
+  canonicalizeAzureFoundrySecretRefBindings,
   describeComputeTopology,
+  isHostVerifiedConnectionCredentialHint,
   parseAzureFoundryDriverConfig,
   validateAzureFoundryDriverConfig,
   type AzureFoundryDriverConfig,
@@ -235,14 +237,23 @@ const plugin = definePlugin({
   async onEnvironmentValidateConfig(
     params: PluginEnvironmentValidateConfigParams,
   ): Promise<PluginEnvironmentValidationResult> {
-    const config = parseAzureFoundryDriverConfig(params.config);
-    const errors = validateAzureFoundryDriverConfig(config);
+    const canonicalized = canonicalizeAzureFoundrySecretRefBindings(params.config);
+    if (canonicalized.errors.length > 0) {
+      return { ok: false, errors: canonicalized.errors };
+    }
+    const config = parseAzureFoundryDriverConfig(canonicalized.config);
+    const errors = validateAzureFoundryDriverConfig(config, {
+      allowConnectionBoundCredentials: isHostVerifiedConnectionCredentialHint(params.config),
+    });
     if (errors.length > 0) {
       return { ok: false, errors };
     }
+    const normalizedConfig = Object.fromEntries(
+      Object.entries(config).filter(([, value]) => value !== undefined),
+    );
     return {
       ok: true,
-      normalizedConfig: { ...config },
+      normalizedConfig,
     };
   },
 
