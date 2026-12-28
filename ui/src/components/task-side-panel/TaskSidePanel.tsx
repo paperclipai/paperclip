@@ -1118,6 +1118,7 @@ function TaskSidePanelForScope({
   } else if (activeTab.payload.kind === "issue-document") {
     const { documentKey, revisionId, revisionNumber, documentIssueId } = activeTab.payload;
     const sourceTask = documentIssueId ?? issue.identifier ?? issue.id;
+    const fromThisChat = Boolean(issue.conversationAgentId) && (!documentIssueId || documentIssueId === issue.id);
     const documentBody = documentKey === "plan" && !revisionId && revisionNumber == null && !documentIssueId ? (
       <IssuePropertiesPlansTab
         issue={issue}
@@ -1140,7 +1141,7 @@ function TaskSidePanelForScope({
         userProfileMap={documentEditor?.userProfileMap}
       />
     );
-    content = showDocumentSourceTask ? (
+    content = showDocumentSourceTask && !fromThisChat ? (
       <div className="flex flex-col gap-4">
         <TaskDocumentSourceLink taskRef={sourceTask} />
         {documentBody}
