@@ -82,12 +82,14 @@ jobs:
             out_file="$(mktemp)"
             err_file="$(mktemp)"
             while true; do
+              status=0
               if gh api "$@" >"$out_file" 2>"$err_file"; then
                 cat "$out_file"
                 rm -f "$out_file" "$err_file"
                 return 0
+              else
+                status=$?
               fi
-              status=$?
               err_text="$(cat "$err_file" 2>/dev/null || true)"
               if (( attempt < max_attempts )) && grep -Eiq \
                 'HTTP 50[0234]|HTTP 52[0-4]|Bad Gateway|Service Unavailable|Gateway Timeout|Internal Server Error|connection reset|TLS handshake|unexpected EOF|timed out|temporary failure' \
@@ -99,7 +101,7 @@ jobs:
                 continue
               fi
               rm -f "$out_file" "$err_file"
-              return "$status"
+              return "${status:-1}"
             done
           }
 

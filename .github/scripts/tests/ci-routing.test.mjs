@@ -662,6 +662,21 @@ test("routing retries transient GitHub 5xx errors and fails closed on persistent
       .split("\n")
       .filter((line) => line.includes("/git/ref/heads/master"));
     assert.equal(masterCalls.length, 1, `expected no retries on HTTP 403, saw ${masterCalls.length}`);
+
+    // Failed gh_api_retry must return non-zero so fail_closed fires immediately
+    // without issuing any downstream GitHub API calls.
+    const mgCalls = path.join(directory, "calls-mg-fail");
+    assert.equal(
+      executeStep("Validate PR identity and select runner", {
+        ...mergeGroupEnv,
+        CI_ROUTING_RETRY_DELAY_SECONDS: "0",
+        TEST_QUEUE_REF_FAIL: "1",
+        TEST_GH_CALLS: mgCalls,
+      }).runner,
+      "ubuntu-latest",
+    );
+    const mgCallLines = readFileSync(mgCalls, "utf8").trim().split("\n").filter(Boolean);
+    assert.equal(mgCallLines.length, 1, `expected fail_closed after first failed call, saw ${mgCallLines.length}`);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
