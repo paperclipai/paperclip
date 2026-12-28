@@ -1,0 +1,226 @@
+import {
+  ANTIGRAVITY_GENERATED_MODEL_CATALOG,
+  agentHarnessType,
+  formatAntigravityModelId,
+  parseAntigravityModelId,
+  resolveFrontierModel,
+  selectSupportedReasoningEffort,
+  type AntigravityModelLevel,
+  type IssueAssigneeAdapterOverrides,
+  type ModelCatalogEntry,
+  type TaskModelOverrideInput,
+  type TaskReasoningEffort,
+} from "@paperclipai/shared";
+import { codexLocalReasoningEffortsForModel } from "@paperclipai/adapter-codex-local";
+import { claudeLocalReasoningEffortsForModel } from "@paperclipai/adapter-claude-local";
+import { grokLocalReasoningEffortsForModel } from "@paperclipai/adapter-grok-local";
+import { listAdapterModels } from "../adapters/registry.js";
+
+export interface AgentModelRuntimeTarget {
+  adapterType: string;
+  adapterConfig?: Record<string, unknown> | null;
+}
+
+export interface AgentModelRuntimeSummary {
+  harness: string;
+  model: string | null;
+  reasoningEffort: string | null;
+}
+
+export interface ResolvedTaskModelOverride {
+  assigneeAdapterOverrides: IssueAssigneeAdapterOverrides;
+  applied: {
+    model: string | null;
+    modelTier: "default" | "frontier" | null;
+    reasoningEffort: string | null;
+  };
+}
+
+function readTrimmedString(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function asConfigRecord(config: Record<string, unknown> | null | undefined): Record<string, unknown> {
+  return config && typeof config === "object" && !Array.isArray(config) ? config : {};
+}
+
+/**
+ * Extract non-sensitive model/harness metadata for `list_agents` and `get_agent`
+ * so coordinator agents can inspect teammates' current models before delegating.
+ */
+export function summarizeAgentModelRuntime(agent: AgentModelRuntimeTarget): AgentModelRuntimeSummary {
+  const config = asConfigRecord(agent.adapterConfig);
+  const harness = agentHarnessType(agent.adapterType, config);
+  const model = readTrimmedString(config.model);
+  const reasoningEffort =
+    readTrimmedString(config.modelReasoningEffort) ??
+    readTrimmedString(config.reasoningEffort) ??
+    readTrimmedString(config.effort) ??
+    readTrimmedString(config.variant) ??
+    null;
+  return { harness, model, reasoningEffort };
+}
+
+function resolveCatalogAdapterType(adapterType: string, config: Record<string, unknown>): string {
+  if (adapterType !== "paperclip_runner") return adapterType;
+  const provider = readTrimmedString(config.provider);
+  const acpxAgent = readTrimmedString(config.acpxAgent);
+  if (provider === "acpx") {
+    if (acpxAgent === "grok") return "grok_local";
+    if (acpxAgent === "kimi") return "kimi_local";
+    if (acpxAgent === "antigravity") return "antigravity";
+    if (acpxAgent === "cursor") return "cursor";
+    if (acpxAgent === "pi") return "pi_local";
+    return "claude_local";
+  }
+  if (provider === "claude_managed") return "claude_local";
+  if (provider === "opencode") return "opencode_local";
+  return "codex_local";
+}
+
+function resolveEffortConfigKey(adapterType: string, config: Record<string, unknown>): string | null {
+  if (adapterType === "paperclip_runner") {
+    const provider = readTrimmedString(config.provider);
+    const acpxAgent = readTrimmedString(config.acpxAgent);
+    if (provider === "codex" || !provider) return "modelReasoningEffort";
+    if (provider === "acpx" && acpxAgent === "claude") return "modelReasoningEffort";
+    if (provider === "acpx" && acpxAgent === "grok") return "reasoningEffort";
+    if (provider === "acpx" && acpxAgent === "antigravity") return null; // encoded in Gemini model ID
+    if (provider === "acpx" && acpxAgent === "kimi") return "effort";
+    if (provider === "claude_managed") return "effort";
+    if (provider === "opencode") return "variant";
+    return "modelReasoningEffort";
+  }
+  if (adapterType === "codex_local") return "modelReasoningEffort";
+  if (adapterType === "claude_local" || adapterType === "kimi_local") return "effort";
+  if (adapterType === "grok_local") return "reasoningEffort";
+  if (adapterType === "opencode_local") return "variant";
+  return "reasoningEffort";
+}
+
+function supportedEffortsForCatalogAdapter(catalogAdapter: string, model: string | null): readonly string[] {
+  if (!model) return [];
+  if (catalogAdapter === "codex_local") return codexLocalReasoningEffortsForModel(model);
+  if (catalogAdapter === "claude_local") return claudeLocalReasoningEffortsForModel(model);
+  if (catalogAdapter === "grok_local") return grokLocalReasoningEffortsForModel(model);
+  return [];
+}
+
+async function listCatalogModelsForAgent(
+  catalogAdapter: string,
+  listModels: (type: string) => Promise<ModelCatalogEntry[]>,
+): Promise<readonly ModelCatalogEntry[]> {
+  if (catalogAdapter === "antigravity") {
+    return ANTIGRAVITY_GENERATED_MODEL_CATALOG.map((entry) => ({
+      id: entry.id,
+      label: entry.label,
+    }));
+  }
+  try {
+    const models = await listModels(catalogAdapter);
+    if (catalogAdapter === "grok_local") {
+      return models.filter((model) => model.id !== "grok-build");
+    }
+    return models;
+  } catch {
+    return [];
+  }
+}
+
+function toAntigravityModelLevel(
+  effort: TaskReasoningEffort,
+  spelling: "server" | "account" | "legacy",
+): AntigravityModelLevel {
+  if (effort === "xhigh") return "extra_high";
+  if (effort === "max" || effort === "ultra") {
+    return spelling === "account" ? "max" : "extra_high";
+  }
+  return effort;
+}
+
+/**
+ * Resolve a safe per-task model / tier / reasoning-effort override into
+ * `IssueAssigneeAdapterOverrides` for the target assignee agent.
+ *
+ * Security invariant: only writes `model` and the harness-specific reasoning
+ * effort key into `adapterConfig` — never `homeMode`, `env`, `provider`, `cwd`,
+ * or arbitrary adapter fields.
+ */
+export async function resolveTaskAssigneeAdapterOverrides(
+  agent: AgentModelRuntimeTarget | null | undefined,
+  override: TaskModelOverrideInput | null | undefined,
+  deps?: { listModels?: (type: string) => Promise<ModelCatalogEntry[]> },
+): Promise<ResolvedTaskModelOverride | null> {
+  if (!override) return null;
+  const explicitModel = readTrimmedString(override.model);
+  const requestedTier = override.modelTier ?? null;
+  const requestedEffort = override.reasoningEffort ?? null;
+
+  if (!explicitModel && requestedTier !== "frontier" && !requestedEffort) {
+    return null;
+  }
+
+  const config = asConfigRecord(agent?.adapterConfig);
+  const adapterType = agent?.adapterType ?? "paperclip_runner";
+  const catalogAdapter = resolveCatalogAdapterType(adapterType, config);
+  const currentModel = readTrimmedString(config.model);
+
+  let resolvedModel: string | null = explicitModel;
+  if (!resolvedModel && requestedTier === "frontier") {
+    const availableModels = await listCatalogModelsForAgent(
+      catalogAdapter,
+      deps?.listModels ?? listAdapterModels,
+    );
+    const frontier = resolveFrontierModel(currentModel, availableModels);
+    if (frontier) {
+      resolvedModel = frontier.model;
+    }
+  }
+
+  // Antigravity encodes thinking level directly in Gemini model IDs.
+  if (catalogAdapter === "antigravity" && requestedEffort) {
+    const baseModel = resolvedModel ?? currentModel;
+    if (baseModel) {
+      const parsedAg = parseAntigravityModelId(baseModel);
+      if (parsedAg) {
+        const level = toAntigravityModelLevel(requestedEffort, parsedAg.spelling);
+        try {
+          resolvedModel = formatAntigravityModelId({ ...parsedAg, level });
+        } catch {
+          // Legacy IDs without a matching target level keep baseModel unchanged.
+        }
+      }
+    }
+  }
+
+  const effectiveModel = resolvedModel ?? currentModel;
+  const effortKey = resolveEffortConfigKey(adapterType, config);
+  let resolvedEffort: string | null = null;
+  if (effortKey && (requestedEffort || requestedTier === "frontier")) {
+    const supportedEfforts = supportedEffortsForCatalogAdapter(catalogAdapter, effectiveModel);
+    if (supportedEfforts.length > 0) {
+      resolvedEffort = selectSupportedReasoningEffort(supportedEfforts, requestedEffort);
+    } else if (requestedEffort) {
+      resolvedEffort = requestedEffort;
+    } else if (requestedTier === "frontier") {
+      resolvedEffort = "high";
+    }
+  }
+
+  const adapterConfig: Record<string, unknown> = {};
+  if (resolvedModel) adapterConfig.model = resolvedModel;
+  if (effortKey && resolvedEffort) adapterConfig[effortKey] = resolvedEffort;
+
+  if (Object.keys(adapterConfig).length === 0) return null;
+
+  return {
+    assigneeAdapterOverrides: { adapterConfig },
+    applied: {
+      model: resolvedModel,
+      modelTier: requestedTier,
+      reasoningEffort: resolvedEffort ?? (catalogAdapter === "antigravity" ? requestedEffort : null),
+    },
+  };
+}

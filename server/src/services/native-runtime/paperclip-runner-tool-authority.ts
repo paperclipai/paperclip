@@ -105,7 +105,8 @@ import { isConnectorTool, isReadOnlyConnectorTool, executeConnectorTool, type Co
 import { rehydratePinnedSkillAssets, resolveNativeRuntimeMcpSnapshot } from "./runtime-context.js";
 import { connectionIntentService } from "../connection-intents.js";
 import { RUNTIME_CONNECTION_TOOL_DEFINITIONS } from "../connection-tool-definitions.js";
-import { connectionsSearchInputSchema, connectionRequestInputSchema, CONNECTION_INTENT_AGENT_GUIDANCE } from "@paperclipai/shared";
+import { connectionsSearchInputSchema, connectionRequestInputSchema, CONNECTION_INTENT_AGENT_GUIDANCE, taskModelOverrideSchema } from "@paperclipai/shared";
+import { resolveTaskAssigneeAdapterOverrides, summarizeAgentModelRuntime } from "../task-model-override.js";
 import { createHash, randomUUID } from "node:crypto";
 import { paperclipChatFilePreparationDelivery } from "@paperclipai/adapter-utils/chat-file-delivery";
 import {
@@ -3470,10 +3471,26 @@ export class PaperclipRunnerToolAuthority {
     const assigneeUserId = input.assigneeUserId == null ? null : requiredString(input.assigneeUserId);
     if (assigneeUserId && input.assigneeActorId != null) throw badRequest("Choose one agent or person assignee");
     const assigneeAgentId = assigneeUserId ? null : input.assigneeActorId == null ? this.binding.agentId : requiredString(input.assigneeActorId);
+    let assigneeAgent: Awaited<ReturnType<ReturnType<typeof agentService>["getById"]>> = null;
     if (assigneeAgentId) {
-      const assignee = await agentService(this.db).getById(assigneeAgentId);
-      if (!assignee || assignee.companyId !== this.binding.companyId) throw await this.#agentNotFound(assigneeAgentId);
+      assigneeAgent = await agentService(this.db).getById(assigneeAgentId);
+      if (!assigneeAgent || assigneeAgent.companyId !== this.binding.companyId) throw await this.#agentNotFound(assigneeAgentId);
     }
+    const rawModelOverride =
+      input.model !== undefined || input.modelTier !== undefined || input.reasoningEffort !== undefined
+        ? taskModelOverrideSchema.safeParse({
+            ...(input.model !== undefined ? { model: input.model } : {}),
+            ...(input.modelTier !== undefined ? { modelTier: input.modelTier } : {}),
+            ...(input.reasoningEffort !== undefined ? { reasoningEffort: input.reasoningEffort } : {}),
+          })
+        : null;
+    if (rawModelOverride && !rawModelOverride.success) {
+      throw badRequest(rawModelOverride.error.issues[0]?.message ?? "Invalid task model override");
+    }
+    const resolvedModelOverride =
+      rawModelOverride?.success && assigneeAgent
+        ? await resolveTaskAssigneeAdapterOverrides(assigneeAgent, rawModelOverride.data)
+        : null;
     const priority = input.priority === "critical" || input.priority === "high"
       || input.priority === "medium" || input.priority === "low"
       ? input.priority
@@ -3720,6 +3737,7 @@ export class PaperclipRunnerToolAuthority {
         priority,
         assigneeAgentId,
         assigneeUserId,
+        ...(resolvedModelOverride ? { assigneeAdapterOverrides: resolvedModelOverride.assigneeAdapterOverrides } : {}),
         blockedByIssueIds,
         blockParentUntilDone: false,
         // Placement was authorized above; reject the write if the tree changed since.
@@ -3826,6 +3844,7 @@ export class PaperclipRunnerToolAuthority {
           status: childStatus,
           assigneeActorId: child.assigneeAgentId,
           assigneeUserId: child.assigneeUserId,
+          ...(resolvedModelOverride ? { modelOverride: resolvedModelOverride.applied } : {}),
         },
       };
     }, { receiptOnly, beforeReceiptReplay: async (tx, context) => { await authorizeCreate(tx, context); } }) as Record<string, unknown> | undefined;
@@ -5633,7 +5652,12 @@ function redactedActor(actor: {
   status: string;
   reportsTo?: string | null;
   capabilities?: string | null;
+  adapterType?: string | null;
+  adapterConfig?: Record<string, unknown> | null;
 }) {
+  const runtime = actor.adapterType
+    ? summarizeAgentModelRuntime({ adapterType: actor.adapterType, adapterConfig: actor.adapterConfig })
+    : null;
   return {
     id: actor.id,
     companyId: actor.companyId,
@@ -5643,6 +5667,7 @@ function redactedActor(actor: {
     status: actor.status,
     reportsTo: actor.reportsTo ?? null,
     capabilities: actor.capabilities ?? null,
+    ...(runtime ? { harness: runtime.harness, model: runtime.model, reasoningEffort: runtime.reasoningEffort } : {}),
   };
 }
 
