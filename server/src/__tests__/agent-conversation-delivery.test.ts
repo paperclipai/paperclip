@@ -276,7 +276,7 @@ const support = await getEmbeddedPostgresTestSupport();
   describe("when the chat speaks", () => {
     const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000);
 
-    async function handedOffWork(options: { askedMinutesAgo?: number; activeMinutesAgo?: number } = {}) {
+    async function handedOffWork(options: { askedMinutesAgo?: number; startedMinutesAgo?: number; activeMinutesAgo?: number } = {}) {
       const { companyId, agentId, chat, comment } = await fixture("idle");
       await db.update(issueComments).set({ createdAt: minutesAgo(options.askedMinutesAgo ?? 5) }).where(eq(issueComments.id, comment.id));
       if (options.activeMinutesAgo !== undefined) {
@@ -287,7 +287,7 @@ const support = await getEmbeddedPostgresTestSupport();
       await db.insert(chatTaskHandoffs).values([finished, running].map(task => ({ companyId, taskId: task.id, conversationId: chat.id, agentId,
         sessionGeneration: 0, sourceCommentId: comment.id, createdAt: minutesAgo(options.askedMinutesAgo ?? 5) })));
       const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", issueId: running.id,
-        contextSnapshot: { issueId: running.id } }).returning();
+        contextSnapshot: { issueId: running.id }, createdAt: minutesAgo(options.startedMinutesAgo ?? options.askedMinutesAgo ?? 5) }).returning();
       const wakeup = vi.fn(async (_agentId: string, _options: unknown): Promise<{ id: string } | null> => null);
       const service = chatCompletionDeliveryService(db, { wakeup });
       const rows = () => db.select().from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.companyId, companyId));
@@ -303,7 +303,8 @@ const support = await getEmbeddedPostgresTestSupport();
       const [held] = await work.rows();
       expect(held).toMatchObject({ status: "pending", heldFor: "other_work" });
       expect(held!.nextAttemptAt.getTime()).toBe(held!.createdAt.getTime() + 10 * 60_000);
-      expect(await work.service.hasPending()).toBe(true);
+      await work.service.hasPending();
+      expect(work.service.nextRunAt()).toBeLessThanOrEqual(held!.nextAttemptAt.getTime());
 
       await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, work.run.id));
       await work.finish(work.running.id);
@@ -420,6 +421,22 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(await long.rows()).toMatchObject([{ taskId: long.running.id, outcome: "still_running" }]);
       expect(long.wakeup).toHaveBeenCalledOnce();
       await db.update(heartbeatRuns).set({ status: "succeeded" }).where(inArray(heartbeatRuns.id, [firstRun, secondRun, turn!.id]));
+    });
+
+    it("plans a check-in when work starts long after the hand-off", async () => {
+      const work = await handedOffWork({ askedMinutesAgo: 90, startedMinutesAgo: 1, activeMinutesAgo: 1 });
+      const woken = vi.fn();
+      const stop = subscribeDeliveryWork(db, DELIVERY_QUEUES.chatCompletion, woken);
+      await work.service.noteRunStarted(randomUUID());
+      expect(woken).not.toHaveBeenCalled();
+      await work.service.noteRunStarted(work.run.id);
+      expect(woken).toHaveBeenCalledOnce();
+      stop();
+      await work.service.sweepPending();
+      expect(await work.rows()).toEqual([]);
+      await work.service.hasPending();
+      expect(work.service.nextRunAt()).toBeLessThanOrEqual(Date.now() + 29 * 60_000);
+      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, work.run.id));
     });
 
     it("wakes the queue when the person asks for more updates", async () => {

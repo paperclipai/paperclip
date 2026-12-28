@@ -604,7 +604,7 @@ vi.mock("../services/index.js", () => ({
 
 vi.mock("../services/chat-completion-delivery.js", () => ({
   CHAT_COMPLETION_WAKE_REASON: "chat_task_completed",
-  chatCompletionDeliveryService: () => ({ hasPending: vi.fn(async () => false), sweepPending: completionSweepMock, noteProgress: vi.fn(async () => undefined) }),
+  chatCompletionDeliveryService: () => ({ hasPending: vi.fn(async () => false), sweepPending: completionSweepMock, noteProgress: vi.fn(async () => undefined), noteRunStarted: vi.fn(async () => undefined) }),
 }));
 
 vi.mock("../services/connection-intent-delivery.js", () => ({

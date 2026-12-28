@@ -11,7 +11,7 @@ import { inUuidArray } from "../database-id-filter.js";
 import { conflict, forbidden, notFound } from "../errors.js";
 import { handoffSourceMessage } from "./comment-replies.js";
 import { loadTaskGroupFacts } from "./task-groups.js";
-import { chatUpdateTiming, findCheckIns, loadChatPace, loadRunningTaskIds, workRunsCondition } from "./chat-update-timing.js";
+import { chatUpdateTiming, findCheckIns, isHandedOffRun, loadChatPace, loadRunningTaskIds, workRunsCondition } from "./chat-update-timing.js";
 
 export const CHAT_COMPLETION_WAKE_REASON = "chat_task_completed";
 /** Run event: the conversation agent read its handed-off task after it was done. */
@@ -654,6 +654,9 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
     }
     if (waitingId && awaitingProgress.delete(waitingId)) await db.transaction(tx => notifyDeliveryWork(tx, DELIVERY_QUEUES.chatCompletion));
   }
+  async function noteRunStarted(runId: string) {
+    if (await isHandedOffRun(db, runId)) await db.transaction(tx => notifyDeliveryWork(tx, DELIVERY_QUEUES.chatCompletion));
+  }
   async function sweepPending(scope?: { companyId: string; taskId: string }) {
     if (!scope) {
       await recordStoppedTasks(db);
@@ -679,5 +682,5 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
     return next?.active ?? false;
   }
   const nextRunAt = () => nextDueAt !== null && nextDueAt > Date.now() ? nextDueAt : null;
-  return { deliver, sweepPending, noteProgress, hasPending, nextRunAt };
+  return { deliver, sweepPending, noteProgress, noteRunStarted, hasPending, nextRunAt };
 }

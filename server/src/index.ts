@@ -1649,8 +1649,14 @@ async function startServerWithDatabaseTeardown(
   // Preserve the existing task-scoped activity fast path. Claims in the
   // delivery service arbitrate with the coordinator's startup/recovery sweep.
   const unsubscribeChatCompletions = subscribeAllCompanyLiveEvents(event => {
-    if (isIdleTaskDrainActive() || isWarmStandby() || heartbeatSchedulerStopped || event.type !== "activity.logged" ||
-      typeof event.payload.entityId !== "string") return;
+    if (isIdleTaskDrainActive() || isWarmStandby() || heartbeatSchedulerStopped) return;
+    const runStarted = event.type === "heartbeat.run.queued" || (event.type === "heartbeat.run.status" && event.payload.status === "running");
+    if (runStarted && typeof event.payload.runId === "string") {
+      trackHeartbeatSchedulerWork(chatCompletionDeliveries.noteRunStarted(event.payload.runId)
+        .catch(err => logger.error({ err }, "chat check-in scheduling failed")));
+      return;
+    }
+    if (event.type !== "activity.logged" || typeof event.payload.entityId !== "string") return;
     trackHeartbeatSchedulerWork((event.payload.action === "issue.updated"
       ? chatCompletionDeliveries.sweepPending({ companyId: event.companyId, taskId: event.payload.entityId })
       : chatCompletionDeliveries.noteProgress(event.payload.entityId))

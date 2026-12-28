@@ -76,6 +76,16 @@ export async function loadRunningTaskIds(db: Connection, companyId: string, task
   return new Set(rows.map(row => row.id));
 }
 
+export async function isHandedOffRun(db: Connection, runId: string) {
+  const [row] = Array.from(await db.execute(sql`
+    select exists (select 1 from heartbeat_runs run
+      join issues task on task.id = run.issue_id and task.company_id = run.company_id
+      join chat_task_handoffs handoff on handoff.task_id = any(array[task.id, task.parent_id]) and handoff.company_id = run.company_id
+      where run.id = ${runId}) as handed_off
+  `) as unknown as Iterable<{ handed_off: boolean }>);
+  return row?.handed_off ?? false;
+}
+
 const dateOrNull = (value: string | Date | null) => value === null ? null : new Date(value);
 
 export async function loadChatPace(db: Connection, chat: { id: string; companyId: string; conversationUserId: string | null },
@@ -110,16 +120,19 @@ export async function loadChatPace(db: Connection, chat: { id: string; companyId
 export async function findCheckIns(db: Connection, now: Date) {
   const fresh = new Date(now.getTime() - CHAT_UPDATE_TIMING.checkInMs).toISOString();
   const chats = Array.from(await db.execute(sql`
-    select chat.id, last_word.at as last_word_at, message.at as message_at, presence.last_active_at,
+    select chat.id, live.started_at, last_word.at as last_word_at, message.at as message_at, presence.last_active_at,
       exists (select 1 from chat_task_handoffs handoff join chat_completion_deliveries delivery on delivery.task_id = handoff.task_id
         where handoff.company_id = chat.company_id and handoff.conversation_id = chat.id
           and delivery.status in ('pending', 'queued')) as has_news
-    from (select handoff.company_id, handoff.conversation_id from heartbeat_runs run
+    from (select work.company_id, work.conversation_id, min(work.started_at) as started_at from (
+      select handoff.company_id, handoff.conversation_id, (select min(first.created_at) from heartbeat_runs first
+          where first.company_id = run.company_id and first.issue_id in (handoff.task_id, run.issue_id)) as started_at
+        from heartbeat_runs run
         join issues task on task.id = run.issue_id and task.company_id = run.company_id
         join chat_task_handoffs handoff on handoff.task_id = any(array[task.id, task.parent_id]) and handoff.company_id = run.company_id
         where run.status in ('queued', 'running')
-      union select handoff.company_id, handoff.conversation_id from chat_task_handoffs handoff
-        where handoff.created_at > ${fresh}::timestamptz) live
+      union all select handoff.company_id, handoff.conversation_id, null from chat_task_handoffs handoff
+        where handoff.created_at > ${fresh}::timestamptz) work group by work.company_id, work.conversation_id) live
     join issues chat on chat.id = live.conversation_id and chat.company_id = live.company_id and chat.conversation_user_id is not null
     left join chat_update_preferences preference on preference.conversation_id = chat.id
     left join user_presence presence on presence.company_id = chat.company_id and presence.user_id = chat.conversation_user_id
@@ -132,14 +145,16 @@ export async function findCheckIns(db: Connection, now: Date) {
       (select max(handoff.created_at) from chat_task_handoffs handoff where handoff.company_id = chat.company_id
         and handoff.conversation_id = chat.id)) as at) last_word
     where coalesce(preference.level, 'results') <> 'needs_me'
-  `) as unknown as Iterable<{ id: string; last_word_at: string | Date; message_at: string | Date | null;
+  `) as unknown as Iterable<{ id: string; started_at: string | Date | null; last_word_at: string | Date; message_at: string | Date | null;
     last_active_at: string | Date | null; has_news: boolean }>);
   const due: string[] = [];
   let nextAt: number | null = null;
   for (const chat of chats) {
     const messageAt = dateOrNull(chat.message_at);
     if (chat.has_news || isAway(dateOrNull(chat.last_active_at), messageAt, now)) continue;
-    const at = nextCheckInAt(new Date(chat.last_word_at), messageAt).getTime();
+    const startedAt = dateOrNull(chat.started_at);
+    const at = Math.max(nextCheckInAt(new Date(chat.last_word_at), messageAt).getTime(),
+      startedAt ? startedAt.getTime() + CHAT_UPDATE_TIMING.checkInMs : 0);
     if (at <= now.getTime()) due.push(chat.id);
     else nextAt = Math.min(nextAt ?? at, at);
   }
