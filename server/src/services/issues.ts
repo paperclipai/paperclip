@@ -3252,6 +3252,7 @@ async function getWorkspaceInheritanceIssue(
       projectWorkspaceId: issues.projectWorkspaceId,
       executionWorkspaceId: issues.executionWorkspaceId,
       executionWorkspaceSettings: issues.executionWorkspaceSettings,
+      workspaceSelection: issues.workspaceSelection,
       projectWorkspaceProjectId: projectWorkspaces.projectId,
     })
     .from(issues)
@@ -3268,6 +3269,19 @@ async function getWorkspaceInheritanceIssue(
     throw notFound("Workspace inheritance issue not found");
   }
   return issue;
+}
+
+/** An explicit configured-source selection may name a workspace in another project. */
+function explicitlySelectsProjectWorkspace(
+  workspaceSelection: TaskWorkspaceIntent | null | undefined,
+  projectWorkspaceId: string | null | undefined,
+) {
+  return (
+    projectWorkspaceId != null &&
+    workspaceSelection?.source === "explicit" &&
+    workspaceSelection.selection.kind === "configured_source" &&
+    workspaceSelection.selection.projectWorkspaceId === projectWorkspaceId
+  );
 }
 
 function participatedByAgentCondition(companyId: string, agentId: string) {
@@ -11889,6 +11903,8 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       // A child may target another project. Parent workspace identity is only
       // valid inside the parent's project, so do not forward it across that
       // boundary; create() then resolves the target project's own workspaces.
+      // An explicit configured-source selection is the exception: the workspace
+      // service lets it name a workspace in another project.
       const childProjectId = issueData.projectId ?? parent.projectId;
       const parentProjectWorkspaceProjectId =
         childProjectId === parent.projectId && parent.projectWorkspaceId
@@ -11905,7 +11921,9 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           : null;
       const childInheritsParentProject =
         childProjectId === parent.projectId &&
-        (parent.projectWorkspaceId == null || parentProjectWorkspaceProjectId === childProjectId);
+        (parent.projectWorkspaceId == null ||
+          parentProjectWorkspaceProjectId === childProjectId ||
+          explicitlySelectsProjectWorkspace(parent.workspaceSelection, parent.projectWorkspaceId));
       const isolatedWorkspacesEnabled = (
         await instanceSettings.getExperimental()
       ).enableIsolatedWorkspaces;
@@ -12711,12 +12729,17 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           // a Paperclip App parent) must fall through to its own project's
           // default workspaces, otherwise the inherited ids fail the
           // project-match assertions below and the create is impossible without
-          // the caller naming the target workspaces explicitly.
+          // the caller naming the target workspaces explicitly. An explicit
+          // configured-source selection may name a workspace in another project.
           const inheritsSourceProject =
             (issueData.projectId == null ||
               issueData.projectId === workspaceSource.projectId) &&
             (workspaceSource.projectWorkspaceId == null ||
-              workspaceSource.projectWorkspaceProjectId === issueData.projectId);
+              workspaceSource.projectWorkspaceProjectId === issueData.projectId ||
+              explicitlySelectsProjectWorkspace(
+                workspaceSource.workspaceSelection,
+                workspaceSource.projectWorkspaceId,
+              ));
           if (
             inheritsSourceProject &&
             issueData.projectWorkspaceId === undefined &&
