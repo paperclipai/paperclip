@@ -311,6 +311,16 @@ const support = await getEmbeddedPostgresTestSupport();
         payload: { issueId: work.chat.id, chatCompletionDeliveryIds: [held!.id] } }));
     });
 
+    it("releases a held result when the person cancels the last running task", async () => {
+      const work = await handedOffWork();
+      await work.finish(work.finished.id);
+      await work.service.sweepPending();
+      expect(await work.rows()).toMatchObject([{ heldFor: "other_work" }]);
+      await issueService(db).update(work.running.id, { status: "cancelled", actorUserId: "local-board" });
+      await work.service.sweepPending({ companyId: work.companyId, taskId: work.running.id });
+      expect(work.wakeup).toHaveBeenCalledOnce();
+    });
+
     it("sends a failure at once although other work runs", async () => {
       const work = await handedOffWork();
       await issueService(db).update(work.finished.id, { status: "blocked" });
@@ -351,6 +361,30 @@ const support = await getEmbeddedPostgresTestSupport();
       await db.insert(issueComments).values({ companyId: work.companyId, issueId: work.running.id, authorAgentId: work.agentId, body: "Half done" });
       await work.service.sweepPending();
       expect(work.wakeup).toHaveBeenCalledTimes(2);
+    });
+
+    it("tries a check-in again when its turn ends without a reply", async () => {
+      const work = await handedOffWork({ askedMinutesAgo: 40, activeMinutesAgo: 1 });
+      const [failed] = await db.insert(heartbeatRuns).values({ companyId: work.companyId, agentId: work.agentId, status: "failed",
+        contextSnapshot: { issueId: work.chat.id } }).returning();
+      work.wakeup.mockResolvedValueOnce({ id: failed.id });
+      await work.service.sweepPending();
+      expect(await work.rows()).toMatchObject([{ outcome: "still_running", status: "queued", targetRunId: failed.id }]);
+      await db.update(chatCompletionDeliveries).set({ nextAttemptAt: minutesAgo(1) }).where(eq(chatCompletionDeliveries.companyId, work.companyId));
+      await work.service.sweepPending();
+      expect(work.wakeup).toHaveBeenCalledTimes(2);
+      expect(await work.rows()).toMatchObject([{ status: "pending", targetRunId: null }]);
+    });
+
+    it("leaves progress out of a catch-up when the person only wants what needs them", async () => {
+      const work = await handedOffWork({ askedMinutesAgo: 90, activeMinutesAgo: 60 });
+      await saveChatSettings(db, work.chat, { updateLevel: "needs_me" }, "user");
+      await issueService(db).update(work.finished.id, { status: "blocked" });
+      await db.update(chatCompletionDeliveries).set({ heldFor: "away" }).where(eq(chatCompletionDeliveries.companyId, work.companyId));
+      const [turn] = await db.insert(heartbeatRuns).values({ companyId: work.companyId, agentId: work.agentId, status: "running",
+        contextSnapshot: { issueId: work.chat.id, wakeReason: "chat_task_completed", conversationSessionGeneration: 0 } }).returning();
+      const prepared = await prepareChatCompletionTurn(db, turn!);
+      expect(prepared.contextSnapshot).toMatchObject({ chatCompletionUpdates: [{ outcome: "blocked" }], chatStillRunning: [] });
     });
 
     it("does not check in early, while the person is away, or when they only want what needs them", async () => {

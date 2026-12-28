@@ -123,16 +123,16 @@ export async function findCheckIns(db: Connection, now: Date) {
   for (const chat of chats) {
     const messageAt = dateOrNull(chat.message_at);
     if (chat.has_news || isAway(dateOrNull(chat.last_active_at), messageAt, now)) continue;
-    let at = nextCheckInAt(new Date(chat.last_word_at), messageAt).getTime();
-    if (at <= now.getTime()) {
-      due.push(chat.id);
-      at = now.getTime() + CHAT_UPDATE_TIMING.checkInMs;
-    }
-    nextAt = Math.min(nextAt ?? at, at);
+    const at = nextCheckInAt(new Date(chat.last_word_at), messageAt).getTime();
+    if (at <= now.getTime()) due.push(chat.id);
+    else nextAt = Math.min(nextAt ?? at, at);
   }
-  if (!due.length) return { tasks: [], nextAt };
+  if (!due.length) return { tasks: [], unchangedTaskIds: [], nextAt };
   const tasks = Array.from(await db.execute(sql`
-    select progress.* from (
+    select progress.*, not exists (select 1 from chat_completion_deliveries delivery where delivery.task_id = progress.task_id
+        and delivery.status_version = progress.status_version
+        and (delivery.outcome <> 'still_running' or delivery.event_key = progress.event_key)) as changed
+    from (
       select task.company_id, task.id as task_id, task.status_version, 'progress:' || coalesce(extract(epoch from greatest(
         (select max(comment.created_at) from issue_comments comment where comment.company_id = task.company_id and comment.issue_id = task.id),
         (select max(document.updated_at) from issue_documents document where document.company_id = task.company_id and document.issue_id = task.id),
@@ -142,10 +142,7 @@ export async function findCheckIns(db: Connection, now: Date) {
       where handoff.conversation_id = any(${uuidArrayParam(due)}) and task.status not in ('done', 'cancelled') and task.hidden_at is null
         and exists (select 1 from heartbeat_runs run where run.company_id = task.company_id and run.issue_id = task.id
           and run.status in ('queued', 'running'))) progress
-    where not exists (select 1 from chat_completion_deliveries delivery where delivery.task_id = progress.task_id
-      and delivery.status_version = progress.status_version
-      and (delivery.outcome <> 'still_running' or delivery.event_key = progress.event_key))
-  `) as unknown as Iterable<{ company_id: string; task_id: string; status_version: number; event_key: string }>);
-  return { tasks: tasks.map(task => ({ companyId: task.company_id, taskId: task.task_id, statusVersion: Number(task.status_version),
-    eventKey: task.event_key })), nextAt };
+  `) as unknown as Iterable<{ company_id: string; task_id: string; status_version: number; event_key: string; changed: boolean }>);
+  return { tasks: tasks.filter(task => task.changed).map(task => ({ companyId: task.company_id, taskId: task.task_id, statusVersion: Number(task.status_version),
+    eventKey: task.event_key })), unchangedTaskIds: tasks.filter(task => !task.changed).map(task => task.task_id), nextAt };
 }

@@ -2,7 +2,7 @@
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { PRESENCE_INTERVAL_MS, useReportPresence } from "./useReportPresence";
+import { PRESENCE_INTERVAL_MS, PRESENCE_RETRY_MS, useReportPresence } from "./useReportPresence";
 
 const report = vi.hoisted(() => vi.fn(async () => undefined));
 vi.mock("@/api/userPresence", () => ({ userPresenceApi: { report } }));
@@ -32,6 +32,20 @@ it("reports use of the page at most once per interval, and never from a page in 
   move();
   expect(report).toHaveBeenCalledOnce();
   focus.mockReturnValue(true);
+  move();
+  expect(report).toHaveBeenCalledTimes(2);
+});
+
+it("tries again soon after a failed report", async () => {
+  vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  report.mockRejectedValueOnce(new Error("offline"));
+  flushSync(() => root.render(<Probe userId="person" />));
+  await vi.advanceTimersByTimeAsync(PRESENCE_RETRY_MS - 1);
+  move();
+  expect(report).toHaveBeenCalledOnce();
+  expect(warn).toHaveBeenCalledOnce();
+  await vi.advanceTimersByTimeAsync(1);
   move();
   expect(report).toHaveBeenCalledTimes(2);
 });
