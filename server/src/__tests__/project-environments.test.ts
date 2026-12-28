@@ -86,20 +86,32 @@ describe.skipIf(!support.supported)("project environment compatibility", () => {
     expect(projectStorageForEnvironment({ driver: "sandbox", config: { provider: "fake" } }, [f.plugin])).toBeNull();
   });
 
-  it("uses the creating agent, the user's primary agent, then the instance default", async () => {
+  it("uses the instance default regardless of creating agent or primary agent, and pins the default first", async () => {
     const f = await fixture();
     await db.update(agents).set({ defaultEnvironmentId: f.computer.id }).where(eq(agents.id, f.input.agentId));
     await db.insert(userCompanyPreferences).values({ companyId: f.companyId, userId: "person", primaryAgentId: f.input.agentId });
-    expect((await projectEnvironmentOptions(db, f.companyId)).defaultEnvironmentId).toBe(f.sandbox.id);
-    expect((await projectEnvironmentOptions(db, f.companyId, { userId: "person" })).defaultEnvironmentId).toBe(f.computer.id);
-    expect((await projectEnvironmentOptions(db, f.companyId, { agentId: f.input.agentId })).defaultEnvironmentId).toBe(f.computer.id);
-    expect(await withDefaultProjectStorage(db, f.companyId, null)).toBeNull();
-    expect(await withDefaultProjectStorage(db, f.companyId, null, { userId: "person" })).toMatchObject({ storageProviderPluginId: f.pluginId });
-    await db.update(agents).set({ defaultEnvironmentId: null }).where(eq(agents.id, f.input.agentId));
+    const defaultOptions = await projectEnvironmentOptions(db, f.companyId);
+    expect(defaultOptions.defaultEnvironmentId).toBe(f.sandbox.id);
+    expect(defaultOptions.groups[0]?.storageProviderPluginId).toBeNull();
+    expect(defaultOptions.groups[0]?.environments.map(value => value.name)).toEqual(["Sandbox", "Build host", "Local"]);
     expect((await projectEnvironmentOptions(db, f.companyId, { userId: "person" })).defaultEnvironmentId).toBe(f.sandbox.id);
+    expect((await projectEnvironmentOptions(db, f.companyId, { agentId: f.input.agentId })).defaultEnvironmentId).toBe(f.sandbox.id);
+    expect(await withDefaultProjectStorage(db, f.companyId, null)).toBeNull();
+    expect(await withDefaultProjectStorage(db, f.companyId, null, { userId: "person" })).toBeNull();
+    expect(await withDefaultProjectStorage(db, f.companyId, null, { agentId: f.input.agentId })).toBeNull();
+    // Pinning the instance default to the top must override alphabetical ordering ("Build host" < "Computers").
+    await db.update(instanceSettings).set({ defaultEnvironmentId: f.computer.id });
+    invalidateInstanceSettingsCache();
+    const computerDefault = await projectEnvironmentOptions(db, f.companyId, { userId: "person" });
+    expect(computerDefault.defaultEnvironmentId).toBe(f.computer.id);
+    expect(computerDefault.groups.map(group => group.storageProviderPluginId)).toEqual([f.pluginId, null]);
+    expect(computerDefault.groups[0]?.environments[0]?.id).toBe(f.computer.id);
+    // Falling back to local when instance default is unset still pins Local first.
     await db.update(instanceSettings).set({ defaultEnvironmentId: null });
     invalidateInstanceSettingsCache();
-    expect((await projectEnvironmentOptions(db, f.companyId)).defaultEnvironmentId).toBe(f.local.id);
+    const localFallback = await projectEnvironmentOptions(db, f.companyId);
+    expect(localFallback.defaultEnvironmentId).toBe(f.local.id);
+    expect(localFallback.groups[0]?.environments[0]?.id).toBe(f.local.id);
   });
 
   it("pins the selected storage, preserves explicit API choices, and rejects conflicting choices", async () => {
