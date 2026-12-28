@@ -7,6 +7,15 @@ import { inboxDismissalService, logActivity } from "../services/index.js";
 
 const ITEM_KEY_RE = /^(approval|join|run|attention|share|dm):.+$/;
 
+/**
+ * The item key as the activity log records it. A `dm:` key ends in the id of
+ * the person the user talks to in private, and the entry is readable by the
+ * company, so only the kind is recorded for it.
+ */
+function activityItemKey(itemKey: string): string {
+  return itemKey.startsWith("dm:") ? "dm" : itemKey;
+}
+
 const inboxDismissalSchema = z.object({
   itemKey: z.string().trim().min(1).regex(ITEM_KEY_RE, "Unsupported inbox item key"),
   kind: z.enum(["dismiss", "snooze"]).default("dismiss"),
@@ -91,7 +100,7 @@ export function inboxDismissalRoutes(db: Db) {
         entityId: companyId,
         details: {
           userId,
-          itemKey: dismissal.itemKey,
+          itemKey: activityItemKey(dismissal.itemKey),
           kind: dismissal.kind,
           dismissedAt: dismissal.dismissedAt,
           snoozedUntil: dismissal.snoozedUntil,
@@ -130,7 +139,7 @@ export function inboxDismissalRoutes(db: Db) {
         entityId: companyId,
         details: {
           userId,
-          itemKey: restored.itemKey,
+          itemKey: activityItemKey(restored.itemKey),
           kind: restored.kind,
           dismissedAt: restored.dismissedAt,
           snoozedUntil: restored.snoozedUntil,

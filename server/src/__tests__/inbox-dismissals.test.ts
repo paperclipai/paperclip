@@ -247,6 +247,12 @@ describeEmbeddedPostgres("inbox dismissals", () => {
     await request(app)
       .delete(`/api/companies/${companyId}/inbox-dismissals/${encodeURIComponent("dm:user-2")}`)
       .expect(204);
+    // The company can read these entries, so they never name the other person.
+    const dmEntries = (await db.select().from(activityLog).where(eq(activityLog.companyId, companyId)))
+      .filter((row) => JSON.stringify(row.details ?? {}).includes('"dm'));
+    expect(dmEntries.length).toBeGreaterThan(0);
+    expect(dmEntries.map((row) => (row.details as { itemKey?: string }).itemKey)).toEqual(dmEntries.map(() => "dm"));
+    expect(JSON.stringify(dmEntries)).not.toContain("user-2");
     await request(app)
       .post(`/api/companies/${companyId}/inbox-dismissals`)
       .send({ itemKey: "issue:issue-1" })
