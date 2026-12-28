@@ -514,7 +514,7 @@ describe("Needs You keeps its toolbar between visits", () => {
     expect(waitingTab.getAttribute("href")).toBe("/decisions?folder=waiting");
     await act(async () => waitingTab.click()); await flush();
     await vi.waitFor(() => expect(cards()).toEqual(["waiting-1"]));
-    expect(folderDescription()).toContain("snoozed");
+    expect(folderDescription()).toBeNull();
 
     const needsTab = [...container.querySelectorAll<HTMLAnchorElement>('[aria-label="Inbox views"] a')].find((link) => link.textContent === "Needs attention")!;
     expect(needsTab.getAttribute("href")).toBe("/decisions");
@@ -674,5 +674,55 @@ describe("Needs You keeps its toolbar between visits", () => {
     expect(optionLabels("projects").map((label) => label.textContent?.trim())).toEqual(["Project 123"]);
 
     expect(lowerCalls).toBeLessThanOrEqual(MAX_LOWER_CALLS);
+  });
+
+  it("uses no grouping by default, unified folder dropdown, foldable group headers, and no View menu in experimental three-column mode", async () => {
+    window.localStorage.removeItem("paperclip:decision-inbox:group-by:v1");
+    window.localStorage.removeItem("paperclip:decision-inbox:list-width:v1");
+    const first = { ...card("one", 1, { agentId: "agent-cos" }), originAgentName: "Chief of Staff" };
+    const second = { ...card("two", 2, { agentId: "agent-qa" }), originAgentName: "QA Runner" };
+    const staleCard = { ...card("stale-1", 3), stale: { reason: "aged" as const } };
+    fixture.byView = { mine: [first, second, staleCard], archived: [first] };
+
+    await visit("/decisions", true);
+    const rows = () => Array.from(container.querySelectorAll<HTMLButtonElement>("[data-decision-row]"));
+    await vi.waitFor(() => expect(rows()).toHaveLength(2));
+
+    // Default grouping is "none" with no group headers and no false active filter badge.
+    expect(container.querySelectorAll("[data-decision-group-header]")).toHaveLength(0);
+    expect(filterTrigger().querySelector("[data-decisions-filter-count]")).toBeNull();
+    // Unified folder dropdown replaces the horizontal folder tabs and View dropdown.
+    expect(container.querySelector("[data-inbox-folder-dropdown]")).not.toBeNull();
+    expect(container.querySelector("[data-attention-view-menu]")).toBeNull();
+    expect(container.querySelector("[data-needs-you-summary]")).toBeNull();
+    expect(container.querySelector("[data-decision-paginator]")?.textContent).toContain("1 of 2");
+    expect(container.querySelector("[data-decision-columns-resizer]")).not.toBeNull();
+    // Stale group is omitted in 3-column mode.
+    expect(container.textContent).not.toContain("Withdraw all stale");
+
+    // Switching grouping via the dedicated Group popover renders foldable headers.
+    const groupTrigger = container.querySelector<HTMLButtonElement>("[data-decisions-group-trigger]")!;
+    expect(groupTrigger).not.toBeNull();
+    await act(async () => groupTrigger.click());
+    await flush();
+    const byAgent = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-group-options="three-column"] button'))
+      .find((button) => button.textContent?.includes("By agent"));
+    expect(byAgent).toBeDefined();
+    await act(async () => byAgent!.click());
+    await flush();
+
+    const headers = Array.from(container.querySelectorAll<HTMLButtonElement>("[data-decision-group-header]"));
+    expect(headers.map((el) => el.dataset.decisionGroupHeader)).toEqual(["Chief of Staff", "QA Runner"]);
+    expect(window.localStorage.getItem("paperclip:decision-inbox:group-by:v1")).toBe("agent");
+
+    // Clicking a group header folds its rows.
+    await act(async () => headers[0].click());
+    expect(headers[0].getAttribute("aria-expanded")).toBe("false");
+    expect(rows()).toHaveLength(1);
+
+    // Archived view keeps the same 3-column layout without a giant Archived heading.
+    await visit("/decisions?view=archived", true);
+    await vi.waitFor(() => expect(container.querySelector("[data-inbox-folder-dropdown]")?.textContent).toContain("Archived"));
+    expect(container.querySelector("h1")).toBeNull();
   });
 });
