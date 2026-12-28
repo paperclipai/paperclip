@@ -3036,6 +3036,22 @@ describe("agent permission routes", () => {
       expect(read.body.adapterConfig.extraArgs).toEqual(["--max-turns", "40"]);
     }, 15_000);
 
+    it("lets an agent with only the host-command grant rename a peer with a profile-only PATCH", async () => {
+      mockAccessService.decide.mockImplementation(decideWithoutConfigureGrant);
+      mockAccessService.listPrincipalGrants.mockResolvedValue([hostCommandGrant("admin-1")]);
+      const app = createApp(granteeActor());
+
+      const res = await requestApp(app, (baseUrl) => request(baseUrl)
+        .patch(`/api/agents/${agentId}`)
+        .send({ name: "Renamed peer" }));
+
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({
+        action: "agent_config:update", scope: { requiresChangeGrant: true, agentPatchHostCommandGrant: true },
+      }));
+      expect(mockAgentService.update).toHaveBeenCalledWith(agentId, expect.objectContaining({ name: "Renamed peer" }), expect.anything());
+    });
+
     it("refuses a peer update from an agent with neither grant", async () => {
       mockAccessService.decide.mockImplementation(async (input: { action?: string }) => ({
         allowed: input.action !== "agent_config:update",
@@ -3188,7 +3204,7 @@ describe("agent permission routes", () => {
       expect(mockAgentService.update).not.toHaveBeenCalled();
     });
 
-    it("lets an instance admin grant and remove the host-command grant", async () => {
+    it("lets an instance admin grant, unscoped, and remove the host-command grant", async () => {
       mockAgentService.updatePermissions.mockResolvedValue(baseAgent);
       const app = createApp({ type: "board", userId: "admin-1", source: "session", isInstanceAdmin: true, companyIds: [companyId] });
 
@@ -3201,7 +3217,7 @@ describe("agent permission routes", () => {
 
         expect(res.status, JSON.stringify(res.body)).toBe(200);
         expect(mockAccessService.setPrincipalPermission).toHaveBeenCalledWith(
-          companyId, "agent", agentId, "agents:configure_host_commands", enabled, "admin-1",
+          companyId, "agent", agentId, "agents:configure_host_commands", enabled, "admin-1", null,
         );
         expect(mockAgentService.updatePermissions).toHaveBeenCalledWith(agentId, {
           canCreateAgents: false,
@@ -3243,7 +3259,7 @@ describe("agent permission routes", () => {
     const adminApp = () => createApp({ type: "board", userId: "admin-1", source: "session", isInstanceAdmin: true, companyIds: [companyId] });
     const retryCalls = () => mockAccessService.setPrincipalPermission.mock.calls.filter((call) => call[3] === "tasks:retry");
 
-    it("lets an instance admin save and remove an unscoped tasks:retry grant as the grantor", async () => {
+    it("lets an instance admin save, clearing any saved scope, and remove a tasks:retry grant as the grantor", async () => {
       const app = adminApp();
       for (const enabled of [true, false]) {
         mockAccessService.setPrincipalPermission.mockClear();
@@ -3253,7 +3269,7 @@ describe("agent permission routes", () => {
           .send({ canCreateAgents: false, canAssignTasks: true, canRetryTasks: enabled }));
 
         expect(res.status, JSON.stringify(res.body)).toBe(200);
-        expect(retryCalls()).toEqual([[companyId, "agent", agentId, "tasks:retry", enabled, "admin-1"]]);
+        expect(retryCalls()).toEqual([[companyId, "agent", agentId, "tasks:retry", enabled, "admin-1", null]]);
         expect(mockAgentService.updatePermissions).toHaveBeenCalledWith(agentId, {
           canCreateAgents: false,
           canAssignTasks: true,

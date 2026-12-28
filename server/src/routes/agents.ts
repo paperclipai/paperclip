@@ -1542,7 +1542,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
     ]);
     const grants = membership ? rawGrants : [];
     const hasExplicitTaskAssignGrant = grants.some((grant) => grant.permissionKey === "tasks:assign");
-    const hostCommandGrant = grants.find((grant) => grant.permissionKey === AGENT_HOST_COMMAND_GRANT_KEY);
+    const hostCommandGrant = grants.find((grant) => grant.permissionKey === AGENT_HOST_COMMAND_GRANT_KEY
+      && (!grant.scope || Object.keys(grant.scope).length === 0));
     const canConfigureAgentHostCommands = hostCommandGrant
       ? await access.isInstanceAdmin(hostCommandGrant.grantedByUserId)
       : false;
@@ -3110,12 +3111,16 @@ function inlineAgentFileMimeType(filename: string): string | null {
     req: Request,
     targetAgent: { id: string; companyId: string },
     targetKeys: string[],
+    agentPatch = false,
   ) {
     if (!hasCompanyAccess(req, targetAgent.companyId)) {
       throw notFound("Agent not found");
     }
     assertCompanyAccess(req, targetAgent.companyId);
-    const changeScope = { requiresChangeGrant: true };
+    const changeScope = {
+      requiresChangeGrant: true,
+      ...(agentPatch && req.actor.type === "agent" ? { [AGENT_HOST_COMMAND_GRANT_SCOPE_FLAG]: true } : {}),
+    };
     const decision = await access.decide({
       actor: req.actor,
       action: "agent_config:update",
@@ -3167,11 +3172,13 @@ function inlineAgentFileMimeType(filename: string): string | null {
   async function assertCanApplyAgentProfileChange(
     req: Request,
     targetAgent: { id: string; companyId: string },
+    agentPatch = false,
   ) {
     await assertCanApplyProtectedAgentChange(
       req,
       targetAgent,
       [agentProfileChangeTargetKey(targetAgent.id)],
+      agentPatch,
     );
   }
 
@@ -6241,6 +6248,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         AGENT_HOST_COMMAND_GRANT_KEY,
         canConfigureAgentHostCommands,
         grantedByUserId,
+        null,
       );
     }
 
@@ -6252,6 +6260,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         "tasks:retry",
         canRetryTasks,
         grantedByUserId,
+        null,
       );
     }
 
@@ -7165,7 +7174,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
       key === "visibility" || key === "privacyOwnerUserId",
     );
     if (touchesProfileFields) {
-      await assertCanApplyAgentProfileChange(req, existing);
+      await assertCanApplyAgentProfileChange(req, existing, true);
     }
     if (!profileOnlyChange && !privacyOnlyChange) {
       await assertCanConfigureAgentSetup(req, existing, false, true);

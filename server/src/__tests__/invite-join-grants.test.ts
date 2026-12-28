@@ -36,6 +36,19 @@ describe("agentJoinGrantsFromDefaults", () => {
     ).toEqual([{ permissionKey: "agents:create", scope: null }, ...defaultAgentGrants]);
   });
 
+  it("drops the instance-admin-only host-command key from invite defaults", () => {
+    expect(
+      agentJoinGrantsFromDefaults({
+        agent: {
+          grants: [
+            { permissionKey: "agents:configure_host_commands", scope: null },
+            { permissionKey: "agents:create", scope: null },
+          ],
+        },
+      }, invitedAgentId),
+    ).toEqual([{ permissionKey: "agents:create", scope: null }, ...defaultAgentGrants]);
+  });
+
   it("does not duplicate tasks:assign when invite defaults already include it", () => {
     expect(
       agentJoinGrantsFromDefaults({

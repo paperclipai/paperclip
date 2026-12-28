@@ -468,6 +468,15 @@ describeEmbeddedPostgres("authorization service", () => {
         .resolves.toMatchObject({ allowed: false, reason: "deny_no_grant" });
     });
 
+    it("refuses a scoped grant, even for the agent named in its scope", async () => {
+      const { actor, resource, holder, target } = await setup("HostGrantScoped");
+      await db.update(principalPermissionGrants)
+        .set({ scope: { agentIds: [target.id] } })
+        .where(eq(principalPermissionGrants.principalId, holder.id));
+      await expect(authorizationService(db).decide({ actor, action: "agent_config:update", resource, scope: patchScope }))
+        .resolves.toMatchObject({ allowed: false, reason: "deny_no_grant" });
+    });
+
     it("refuses the grant for a skill_test key and for a responsible user who is not an instance admin", async () => {
       const { actor, resource, memberId } = await setup("HostGrantConditions");
       const authz = authorizationService(db);

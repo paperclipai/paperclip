@@ -12,12 +12,14 @@ export type AgentHostCommandGrantActor = {
 
 export async function agentHostCommandGrantApplies(input: {
   actor: AgentHostCommandGrantActor;
-  grant: { grantedByUserId: string | null } | null | undefined;
+  grant: { grantedByUserId?: string | null; scope?: Record<string, unknown> | null } | null | undefined;
   isInstanceAdmin: (userId: string) => Promise<boolean>;
 }): Promise<boolean> {
   const { actor, grant } = input;
   if (actor.type !== "agent" || !actor.agentId || !grant) return false;
   if (actor.keyScope && actor.keyScope.kind !== "standard") return false;
+  // The grant covers every agent in the company, so a scoped copy never applies.
+  if (grant.scope && Object.keys(grant.scope).length > 0) return false;
   if (!grant.grantedByUserId || !(await input.isInstanceAdmin(grant.grantedByUserId))) return false;
   const responsibleUserId = actor.onBehalfOfUserId?.trim();
   if (responsibleUserId && !(await input.isInstanceAdmin(responsibleUserId))) return false;
