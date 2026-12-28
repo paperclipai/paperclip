@@ -58,7 +58,7 @@ describe("chat share thread", () => {
     root = createRoot(container);
     act(() => root!.render(
       <ChatShareSelectionProvider items={ITEMS}>
-        <div data-testid="task-chat-thread">
+        <div data-testid="task-chat-thread" data-takeover-scroll-scrub="true" className="coordinator-workspace">
           <ChatShareSelectionHeader />
           <ChatShareRow item={ITEMS[0]!}><ChatShareMessageButton itemId={ITEMS[0]!.id} /></ChatShareRow>
           <ChatShareDockHost companyId="c1" issueId="i1" currentUserId="u1" mobile={false} streamlined attachments={[]}>
@@ -80,6 +80,8 @@ describe("chat share thread", () => {
     expect(docks()).toHaveLength(2);
     expect(docks()[0]!.classList.contains("hidden")).toBe(true);
     expect(docks()[1]!.querySelector("[role=toolbar]")).not.toBeNull();
+    // The share dock reports its height even while an open question holds the thread's sizing flag.
+    expect(view.querySelector<HTMLElement>('[data-testid="task-chat-thread"]')!.style.getPropertyValue("--task-composer-dock-height")).not.toBe("");
     // The composer was not remounted: the same element still holds the draft.
     expect(view.querySelector("textarea")).toBe(draft);
     expect(draft.value).toBe("half a thought");
