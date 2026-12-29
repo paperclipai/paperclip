@@ -5133,6 +5133,14 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       });
     }
   }, [issueCacheRefs, queryClient]);
+  // A response given while a turn runs waits in the message queue. An empty queue is not polled while live updates
+  // are connected, so read it again once the server has saved the response; otherwise its Interrupt never appears.
+  const refreshAfterInteractionResponse = useCallback(() => {
+    invalidateIssueDetail();
+    for (const ref of issueCacheRefs) {
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.queuedComments(ref) });
+    }
+  }, [invalidateIssueDetail, issueCacheRefs, queryClient]);
   const invalidateIssueThreadLazily = useCallback(() => {
     for (const ref of issueCacheRefs) {
       queryClient.invalidateQueries({
@@ -6193,7 +6201,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
           queryKey: queryKeys.issues.listByParent(resolvedCompanyId, issue.id),
         });
       }
-      invalidateIssueDetail();
+      refreshAfterInteractionResponse();
       invalidateIssueCollections();
       const createdCount =
         interaction.kind === "suggest_tasks"
@@ -6239,7 +6247,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       recordLocalTaskActivity(
         resolveMutationActivityTarget(interaction.issueId, context?.targetIssue),
       );
-      invalidateIssueDetail();
+      refreshAfterInteractionResponse();
       invalidateIssueCollections();
       pushToast({
         title:
@@ -6280,7 +6288,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       recordLocalTaskActivity(
         resolveMutationActivityTarget(interaction.issueId, context?.targetIssue),
       );
-      invalidateIssueDetail();
+      refreshAfterInteractionResponse();
       invalidateIssueCollections();
       pushToast({
         title: "Answers submitted",
@@ -6315,7 +6323,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       recordLocalTaskActivity(
         resolveMutationActivityTarget(interaction.issueId, context?.targetIssue),
       );
-      invalidateIssueDetail();
+      refreshAfterInteractionResponse();
       invalidateIssueCollections();
       const applied = variables.verdicts.length;
       const complete =
@@ -6353,7 +6361,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       recordLocalTaskActivity(
         resolveMutationActivityTarget(interaction.issueId, context?.targetIssue),
       );
-      invalidateIssueDetail();
+      refreshAfterInteractionResponse();
       invalidateIssueCollections();
     },
     onError: (err) => {
@@ -6462,7 +6470,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       issuesApi.skipInteraction(issueId!, interaction.id),
     onSuccess: (interaction) => {
       upsertInteractionInCache(interaction);
-      invalidateIssueDetail();
+      refreshAfterInteractionResponse();
       invalidateIssueCollections();
     },
     onError: (err) => {
