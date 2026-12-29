@@ -258,7 +258,7 @@ describe("heartbeat run output log recovery", () => {
     const { onLog } = await beginAttempt(store, row);
     await onLog("stdout", "hello\n");
     expect(calls).toEqual({ head: 0, get: 0 });
-    expect(row.logRef).toBe(path.join("company-1", "agent-1", "run-1.ndjson"));
+    expect(row.logRef).toBe("company-1/agent-1/run-1.ndjson");
   });
 
   it("restores an existing attempt's durable log after local state is lost", async () => {
