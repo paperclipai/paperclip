@@ -7367,13 +7367,30 @@ export async function recoverPluginRunnerCheckpoint(input: {
   if (allowSameProviderTask) {
     await describePluginTaskBeforeRead(input, target.runnerTask);
   }
-  const resumeFrom = await resolvePluginTaskResume(input.db, {
-    companyId: input.execution.binding.companyId,
-    leaseId: target.leaseId,
-    priorIdentity: identity,
-    inspectCheckpoint: true,
-    ...(allowSameProviderTask ? { allowSameProviderTask: true } : {}),
-  });
+  let resumeFrom: string | undefined;
+  try {
+    resumeFrom = await resolvePluginTaskResume(input.db, {
+      companyId: input.execution.binding.companyId,
+      leaseId: target.leaseId,
+      priorIdentity: identity,
+      inspectCheckpoint: true,
+      ...(allowSameProviderTask ? { allowSameProviderTask: true } : {}),
+    });
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      error.message.includes("predecessor_candidate_missing")
+    ) {
+      if (!journalUnchanged()) return deny("journal_changed");
+      if (quarantined) {
+        const retired = resolve(dirname(root), `${basename(scoped)}.retired_unavailable.${Date.now()}.${process.pid}.${randomUUID()}`);
+        renameSync(root, retired);
+        return { checkpointUnavailable: true, quarantinedOwnerRetired: true };
+      }
+      return { checkpointUnavailable: true };
+    }
+    throw error;
+  }
   let checkpoint: ReturnType<typeof environmentTaskResultSchema.parse>;
   try {
     await describePluginTaskBeforeRead(input, target.runnerTask);
@@ -18253,29 +18270,47 @@ async function executePaperclipNativeSessionAttempt(
           } catch (resumeError) {
             if (
               !(resumeError instanceof Error) ||
-              !resumeError.message.includes("(reason: predecessor_candidate_missing_session_not_retained)")
+              !resumeError.message.includes("predecessor_candidate_missing")
             ) {
               throw resumeError;
             }
-            const inspectResumeFrom = await resolvePluginTaskResume(input.db, {
-              companyId: input.execution.binding.companyId,
-              leaseId: reuseRemoteTarget.leaseId,
-              priorIdentity,
-              inspectCheckpoint: true,
-              ...(allowSameProviderTask ? { allowSameProviderTask: true } : {}),
-            });
-            let readStateUnavailable = false;
-            try {
-              environmentTaskResultSchema.parse(
-                await reuseRemoteTarget.runnerTask({
-                  kind: "read_state",
-                  identity: priorIdentity,
-                  ...(inspectResumeFrom ? { resumeFrom: inspectResumeFrom } : {}),
-                }),
-              );
-            } catch (readError) {
-              if (!isConfirmedStoppedUnavailablePluginCheckpoint(readError)) throw readError;
-              readStateUnavailable = true;
+            let inspectResumeFrom: string | undefined;
+            let readStateUnavailable = !resumeError.message.includes(
+              "(reason: predecessor_candidate_missing_session_not_retained)",
+            );
+            if (!readStateUnavailable) {
+              try {
+                inspectResumeFrom = await resolvePluginTaskResume(input.db, {
+                  companyId: input.execution.binding.companyId,
+                  leaseId: reuseRemoteTarget.leaseId,
+                  priorIdentity,
+                  inspectCheckpoint: true,
+                  ...(allowSameProviderTask ? { allowSameProviderTask: true } : {}),
+                });
+              } catch (inspectError) {
+                if (
+                  inspectError instanceof Error &&
+                  inspectError.message.includes("predecessor_candidate_missing")
+                ) {
+                  readStateUnavailable = true;
+                } else {
+                  throw inspectError;
+                }
+              }
+              if (!readStateUnavailable && inspectResumeFrom !== undefined) {
+                try {
+                  environmentTaskResultSchema.parse(
+                    await reuseRemoteTarget.runnerTask({
+                      kind: "read_state",
+                      identity: priorIdentity,
+                      ...(inspectResumeFrom ? { resumeFrom: inspectResumeFrom } : {}),
+                    }),
+                  );
+                } catch (readError) {
+                  if (!isConfirmedStoppedUnavailablePluginCheckpoint(readError)) throw readError;
+                  readStateUnavailable = true;
+                }
+              }
             }
             if (readStateUnavailable) {
               const retirement = await retireFinishedPerTurnRunnerdOwner({
@@ -23938,7 +23973,7 @@ async function createRunnerdBackendWithinSessionClaim(
           durableBinding &&
           durableIdentityMatchesSession(durableIdentity, input.execution) &&
           error instanceof Error &&
-          error.message.includes("predecessor_candidate_missing_session_not_retained")
+          error.message.includes("predecessor_candidate_missing")
         ) {
           const retirement = await retireFinishedPerTurnRunnerdOwner({
             db: input.db,
