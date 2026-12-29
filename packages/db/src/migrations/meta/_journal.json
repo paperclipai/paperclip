@@ -4170,15 +4170,22 @@
     {
       "idx": 597,
       "version": "7",
-      "when": 1798518516050,
-      "tag": "0597_high_the_hunter",
+      "when": 1798518818234,
+      "tag": "0597_sudden_wraith",
       "breakpoints": true
     },
     {
       "idx": 598,
       "version": "7",
-      "when": 1798518631170,
-      "tag": "0598_futuristic_aaron_stack",
+      "when": 1798520303267,
+      "tag": "0598_strange_tinkerer",
+      "breakpoints": true
+    },
+    {
+      "idx": 599,
+      "version": "7",
+      "when": 1798520347397,
+      "tag": "0599_unusual_malice",
       "breakpoints": true
     }
   ]
