@@ -139,6 +139,13 @@ const adapterDisplayMap: Record<string, AdapterDisplayInfo> = {
     icon: Cloud,
   },
   grok_bot: { label: "Grok Bot", icon: Bot, description: "An existing external Bot in Grok" },
+  claude_duet: {
+    label: "Claude Duet",
+    icon: Sparkles,
+    description: "Your personal agent in Claude Duet",
+    experimental: true,
+    hideFromVisualSelection: true,
+  },
   openai_dot: {
     label: "OpenAI Dot",
     description: "Your Dot in ChatGPT",
@@ -232,6 +239,7 @@ export function agentDisplayAdapterType(agent: { adapterType: string; adapterCon
   if (
     config.provider === "openai_dot" ||
     config.provider === "grok_bot" ||
+    config.provider === "claude_duet" ||
     config.provider === "muse" ||
     config.provider === "azure_foundry"
   ) {

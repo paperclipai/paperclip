@@ -124,6 +124,8 @@ export interface TaskChatComposerTakeover {
   /** The composer owns the deep link while the mobile timeline omits its duplicate. */
   anchoredInteractionId?: string;
   id: string;
+  /** Changes each time the person asks to open this request, so a folded card unfolds even when it is already current. */
+  openRequest?: number;
   label: string;
   pendingCount: number;
   /** 0-based index of the active item in the pending batch, when applicable. */
@@ -1140,6 +1142,14 @@ export function TaskChatComposer({
     headerRef: takeoverHeaderRef,
     bodyRef: takeoverBodyRef,
   });
+  const previousOpenRequestRef = useRef(takeover?.openRequest);
+  useLayoutEffect(() => {
+    if (previousOpenRequestRef.current === takeover?.openRequest) return;
+    previousOpenRequestRef.current = takeover?.openRequest;
+    if (takeover?.openRequest === undefined) return;
+    setTakeoverCollapsed(false);
+    expandFromScrub();
+  }, [takeover?.openRequest, expandFromScrub]);
   useLayoutEffect(() => {
     if (revealChoices && reducedMotion) onWelcomeChoicesRevealed?.();
   }, [revealChoices, reducedMotion, onWelcomeChoicesRevealed]);

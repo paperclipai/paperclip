@@ -18,7 +18,7 @@ type Connection = typeof dotAgentBindings.$inferSelect;
 
 export type DirectTaskPolicy = {
   provider: Connection["providerKind"];
-  prefix: "paperclip_grok" | "paperclip_dot";
+  prefix: "paperclip_grok" | "paperclip_dot" | "paperclip_duet";
   label: string;
   createKey: string;
   ready: (binding: Connection, grantId: string) => SQL;

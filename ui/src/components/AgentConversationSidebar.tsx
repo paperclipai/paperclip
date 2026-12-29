@@ -141,6 +141,7 @@ export function AgentConversationSidebar({ agents, renderPeople, pickerPeople, p
         </span>
       </span>
       <span className="flex shrink-0 items-center gap-1.5 text-muted-foreground">
+        <ChevronsUpDown className="size-3.5 shrink-0" aria-hidden="true" />
         {otherUnreadCount > 0 ? (
           <Badge
             variant="ghost"
@@ -150,7 +151,6 @@ export function AgentConversationSidebar({ agents, renderPeople, pickerPeople, p
             {otherUnreadCount > 99 ? "99+" : otherUnreadCount}
           </Badge>
         ) : null}
-        <ChevronsUpDown className="size-3.5 shrink-0" aria-hidden="true" />
       </span>
     </Button>
   ) : mobileSwitcher ? (
@@ -170,15 +170,16 @@ export function AgentConversationSidebar({ agents, renderPeople, pickerPeople, p
         <span className="truncate">{activeAgent ? activeAgent.name : (activePersonName ?? "Choose an agent")}</span>
       </span>
       <span className="flex shrink-0 items-center gap-1.5 text-muted-foreground">
+        <ChevronsUpDown className="size-3.5 shrink-0" aria-hidden="true" />
         {otherUnreadCount > 0 ? (
           <Badge
             variant="ghost"
+            aria-label={`${otherUnreadCount} unread ${otherUnreadCount === 1 ? "message" : "messages"} in other chats`}
             className={uiStyle("bg-primary px-1.5 py-0 text-(length:--text-nano) leading-tight font-mono tabular-nums text-primary-foreground", "count-unread")}
           >
             {otherUnreadCount > 99 ? "99+" : otherUnreadCount}
           </Badge>
         ) : null}
-        <ChevronsUpDown className="size-3.5 shrink-0" aria-hidden="true" />
       </span>
     </Button>
   ) : undefined;

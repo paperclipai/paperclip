@@ -1,5 +1,5 @@
 import { issueComments, type Db, type heartbeatRuns, type issues } from "@paperclipai/db";
-import { and, eq } from "drizzle-orm";
+import { and, inArray } from "drizzle-orm";
 import { z } from "zod";
 import { directChatCommentCondition } from "../../services/dot-assignment-follow-up.js";
 import { deriveCommentId, extractWakeCommentIds } from "../run-dispatch/index.js";
@@ -16,16 +16,27 @@ export async function isDirectOperatorChatMessage(
   issue: typeof issues.$inferSelect | null | undefined,
   run: Pick<typeof heartbeatRuns.$inferSelect, "invocationSource" | "contextSnapshot"> | null | undefined,
 ) {
+  if (extractWakeCommentIds(run?.contextSnapshot).length > 1) return false;
+  return isOperatorChatTurn(db, binding, issue, run);
+}
+
+export async function isOperatorChatTurn(
+  db: Db,
+  binding: { companyId: string; agentId: string; operatorId: string },
+  issue: typeof issues.$inferSelect | null | undefined,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "invocationSource" | "contextSnapshot"> | null | undefined,
+) {
   const context = run?.contextSnapshot;
   if (!issue || run?.invocationSource !== "on_demand" || context?.conversationMode !== true
     || issue.conversationAgentId !== binding.agentId || issue.conversationUserId !== binding.operatorId
-    || context.conversationSessionGeneration !== issue.conversationSessionGeneration
-    || extractWakeCommentIds(context).length > 1) return false;
-  const commentId = z.uuid().safeParse(deriveCommentId(context));
-  if (!commentId.success) return false;
-  const [message] = await db.select({ id: issueComments.id }).from(issueComments).where(and(
-    eq(issueComments.id, commentId.data),
+    || context.conversationSessionGeneration !== issue.conversationSessionGeneration) return false;
+  const ids = extractWakeCommentIds(context);
+  const latest = deriveCommentId(context);
+  if (!ids.length && latest) ids.push(latest);
+  if (!ids.length || !ids.every(id => z.uuid().safeParse(id).success)) return false;
+  const messages = await db.select({ id: issueComments.id }).from(issueComments).where(and(
+    inArray(issueComments.id, ids),
     directChatCommentCondition(binding, issue.id, issue.conversationSessionGeneration),
   ));
-  return Boolean(message);
+  return messages.length === ids.length;
 }

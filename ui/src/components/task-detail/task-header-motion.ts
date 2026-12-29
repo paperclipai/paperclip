@@ -3,8 +3,8 @@ function connect(source: HTMLElement, destination: HTMLElement) {
   const title = source.querySelector<HTMLElement>('[data-slot="task-detail-title"]');
   const identity = source.querySelector<HTMLElement>('[data-slot="task-detail-identity"]');
   const compact = destination.querySelector<HTMLElement>('[data-slot="task-compact-heading"]');
-  const meta = destination.querySelector<HTMLElement>('[data-slot="task-compact-meta"]');
-  if (!viewport || !title || !identity || !compact || !meta) return;
+  const meta = [...destination.querySelectorAll<HTMLElement>('[data-slot="task-compact-meta"]')];
+  if (!viewport || !title || !identity || !compact || !meta.length) return;
 
   const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)");
   let paint: () => void;
@@ -37,7 +37,7 @@ function connect(source: HTMLElement, destination: HTMLElement) {
 
       const showMeta = scroll >= identityTop;
       identity.style.visibility = showMeta ? "hidden" : "";
-      meta.style.visibility = showMeta ? "visible" : "";
+      for (const node of meta) node.style.visibility = showMeta ? "visible" : "";
     };
     paint();
   };
@@ -55,7 +55,8 @@ function connect(source: HTMLElement, destination: HTMLElement) {
     title.classList.remove("invisible");
     compact.inert = false;
     compact.style.opacity = compact.style.transform = "";
-    compact.style.visibility = identity.style.visibility = meta.style.visibility = "";
+    compact.style.visibility = identity.style.visibility = "";
+    for (const node of meta) node.style.visibility = "";
   };
 }
 

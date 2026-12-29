@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildTrace, normalizeChecks, pendingChecks, traceUrl } from "../../../scripts/ci-profile/trace.mjs";
-import { createEtagPaginatedClient, ghWithRetry, resolveHoneycombConfig, sendEvents, settledChecks } from "../../../scripts/ci-profile/export.mjs";
+import { createEtagPaginatedClient, fetchAttemptJobs, ghWithRetry, resolveHoneycombConfig, runJobsPageSize, sendEvents, settledChecks } from "../../../scripts/ci-profile/export.mjs";
 import { buildProfileStepSummary } from "../../../scripts/ci-profile/initialize.mjs";
 import { associatedOwnerPr, associatedProfilePr, ciOwners, exportMode, sampleRate, trustedOwnerIds } from "../../../scripts/ci-profile/authorize.mjs";
 
@@ -649,10 +649,26 @@ test("createEtagPaginatedClient uses minute-based backoff for headerless 429 and
   );
 });
 
-test("ghWithRetry retries transient 5xx gh api failures and export paginates jobs at per_page=50", () => {
+test("ghWithRetry retries transient 5xx gh api failures and fetchAttemptJobs paginates in 30-job pages", () => {
+  assert.equal(runJobsPageSize, 30);
+  const allJobs = Array.from({ length: 85 }, (_, index) => ({ id: index + 1 }));
+  const seenEndpoints = [];
+  const fetched = fetchAttemptJobs(52422321427, 2, (endpoint) => {
+    seenEndpoints.push(endpoint);
+    assert.doesNotMatch(endpoint, /per_page=(?:50|100)\b/);
+    const page = Number(new URL(`https://api.github.com${endpoint}`).searchParams.get("page"));
+    return { jobs: allJobs.slice((page - 1) * 30, page * 30) };
+  });
+  assert.equal(fetched.length, 85);
+  assert.deepEqual(seenEndpoints, [
+    "/repos/paperclipai/paperclip/actions/runs/52422321427/attempts/2/jobs?per_page=30&page=1",
+    "/repos/paperclipai/paperclip/actions/runs/52422321427/attempts/2/jobs?per_page=30&page=2",
+    "/repos/paperclipai/paperclip/actions/runs/52422321427/attempts/2/jobs?per_page=30&page=3",
+  ]);
+
   const sleeps = [];
   let attempts = 0;
-  const recovered = ghWithRetry(["/repos/paperclipai/paperclip/actions/runs/1/attempts/1/jobs?per_page=50"], {
+  const recovered = ghWithRetry(["/repos/paperclipai/paperclip/actions/runs/1/attempts/1/jobs?per_page=30&page=1"], {
     run: () => {
       attempts += 1;
       if (attempts < 3) {
@@ -670,20 +686,18 @@ test("ghWithRetry retries transient 5xx gh api failures and export paginates job
   assert.equal(attempts, 3);
   assert.deepEqual(sleeps, [50, 100]);
 
-  let nonTransientAttempts = 0;
-  assert.throws(() => ghWithRetry(["/repos/paperclipai/paperclip/actions/runs/999"], {
-    run: () => {
-      nonTransientAttempts += 1;
-      throw Object.assign(new Error("Command failed: gh api"), {
-        status: 1,
-        stderr: Buffer.from("gh: Not Found (HTTP 404)\n"),
-      });
-    },
-    sleep: () => { throw new Error("must not sleep on 404"); },
-  }), /Command failed/);
-  assert.equal(nonTransientAttempts, 1);
+  for (const permanent of [
+    Object.assign(new Error("Command failed: gh api"), { status: 1, stderr: Buffer.from("gh: Not Found (HTTP 404)\n") }),
+    Object.assign(new Error("timed out"), { code: "ETIMEDOUT", signal: "SIGTERM", killed: true, stderr: "" }),
+  ]) {
+    let count = 0;
+    assert.throws(() => ghWithRetry(["/repos/paperclipai/paperclip/actions/runs/999"], {
+      run: () => { count += 1; throw permanent; },
+      sleep: () => { throw new Error("must not sleep on permanent or killed error"); },
+    }));
+    assert.equal(count, 1);
+  }
 
   const exportSource = readFileSync(new URL("../../../scripts/ci-profile/export.mjs", import.meta.url), "utf8");
-  assert.match(exportSource, /\/jobs\?per_page=50\b/);
-  assert.doesNotMatch(exportSource, /\/jobs\?per_page=100\b/);
+  assert.doesNotMatch(exportSource, /\/jobs\?per_page=(?:50|100)\b/);
 });

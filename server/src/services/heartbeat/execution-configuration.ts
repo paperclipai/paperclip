@@ -294,6 +294,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
     warmEligible,
     wakeCommentIds,
     warmInputDigest,
+    omitStandingConnectionInstructions,
     agentSnapshotKey,
   } = resolveWarmPrepareInputState({
     run,
@@ -884,7 +885,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
           aiRuntimePreparation,
           skillsPreparation,
           assignmentsPreparation,
-          assignmentsPreparation.then(() => time("configuration_connection_instructions", () => resolveAssignedConnectionInstructionsForRun(db, {
+          omitStandingConnectionInstructions ? Promise.resolve(null) : assignmentsPreparation.then(() => time("configuration_connection_instructions", () => resolveAssignedConnectionInstructionsForRun(db, {
             companyId: agent.companyId,
             agentId: agent.id,
             runId: run.id,
