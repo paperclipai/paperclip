@@ -30,6 +30,7 @@ import { describeAgentUnpricedUsage } from "../services/budgets.js";
 import { tryEmptyBudgetOverviewFastPath } from "../services/budget-overview-fast-path.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
 import { fetchCompanyQuotaWindows } from "../services/quota-windows.js";
+import { createIssueCostSummaryReadTiming } from "../services/issue-cost-summary-timing.js";
 import { attentionHandledDetails, attentionHandledFor } from "../services/attention-receipts.js";
 import { badRequest, forbidden } from "../errors.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
@@ -305,12 +306,25 @@ export function costRoutes(
 
   router.get("/issues/:id/cost-summary", async (req, res) => {
     const rawId = req.params.id as string;
-    const issue = await getAccessibleResource(req, res, resolveIssueByRef(rawId), "Issue not found");
-    if (!issue) return;
-    if (!(await assertIssueCostReadAllowed(req, res, issue))) return;
     const excludeRoot = req.query.excludeRoot === "true" || req.query.excludeRoot === "1";
-    const summary = await costs.issueTreeSummary(issue.companyId, issue.id, { excludeRoot });
-    res.json(summary);
+    const timing = createIssueCostSummaryReadTiming({
+      "cost_summary.exclude_root": excludeRoot,
+    });
+    await timing.run(async () => {
+      const issue = await timing.time("lookup", () =>
+        getAccessibleResource(req, res, resolveIssueByRef(rawId), "Issue not found"),
+      );
+      if (!issue) return;
+      const allowed = await timing.time("access", () => assertIssueCostReadAllowed(req, res, issue));
+      if (!allowed) return;
+      const summary = await costs.issueTreeSummary(issue.companyId, issue.id, { excludeRoot });
+      timing.setAttributes({
+        "cost_summary.issue_count": summary.issueCount,
+        "cost_summary.run_count": summary.runCount,
+      });
+      res.append("Server-Timing", timing.header());
+      res.json(summary);
+    });
   });
 
   router.get("/companies/:companyId/costs/by-user", async (req, res) => {

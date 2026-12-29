@@ -4163,8 +4163,22 @@
     {
       "idx": 596,
       "version": "7",
-      "when": 1798509601493,
-      "tag": "0596_powerful_captain_marvel",
+      "when": 1798516202612,
+      "tag": "0596_amusing_randall",
+      "breakpoints": true
+    },
+    {
+      "idx": 597,
+      "version": "7",
+      "when": 1798518818234,
+      "tag": "0597_sudden_wraith",
+      "breakpoints": true
+    },
+    {
+      "idx": 598,
+      "version": "7",
+      "when": 1798521155704,
+      "tag": "0598_mixed_jean_grey",
       "breakpoints": true
     }
   ]

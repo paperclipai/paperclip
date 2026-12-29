@@ -776,6 +776,13 @@ export interface EnvironmentRuntimeDriver {
    */
   resolveCapabilities(input: EnvironmentDriverLeaseInput): Promise<EffectiveExecutionCapabilities>;
   /**
+   * Report whether the lease's provider manifest declares WebSocket ingress mode
+   * (`sandboxCapabilities.runnerWebSocketIngress === true`), so transport routing
+   * fails closed instead of falling back to direct outbound WSS if ingress is
+   * unavailable at runtime.
+   */
+  requiresRunnerWebSocketIngress?(input: EnvironmentDriverLeaseInput): Promise<boolean>;
+  /**
    * Retry the provider teardown for an orphan sandbox that an earlier acquire
    * provisioned but could not tear down. The pending-cleanup lease row carries
    * the provider, the provider lease id, and the immutable config metadata, so
@@ -3326,6 +3333,10 @@ function createSandboxEnvironmentDriver(
       return await resolveSandboxCapabilitiesForLease(input);
     },
 
+    async requiresRunnerWebSocketIngress(input) {
+      return await sandboxLeaseRequiresRunnerWebSocketIngress(input);
+    },
+
     async getRunnerIngressEndpoint(input) {
       if (!input.lease.metadata?.sandboxProviderPlugin || !pluginWorkerManager) {
         throw new Error("Sandbox driver does not support runner ingress for this lease.");
@@ -3520,6 +3531,30 @@ function createSandboxEnvironmentDriver(
       narrowing,
       supportedCapabilities: ENVIRONMENT_DRIVER_CAPABILITY_SUPPORT.sandbox.supportedCapabilities,
     });
+  }
+
+  async function sandboxLeaseRequiresRunnerWebSocketIngress(
+    input: EnvironmentDriverLeaseInput,
+  ): Promise<boolean> {
+    const metadata = input.lease.metadata ?? {};
+    if (!metadata.sandboxProviderPlugin) return false;
+    const providerKey =
+      readString(metadata.provider) ??
+      (input.environment.driver === "sandbox"
+        ? readString((parseEnvironmentDriverConfig(input.environment).config as SandboxEnvironmentConfig).provider)
+        : null);
+    const pluginId = readString(metadata.pluginId);
+    // Fail closed for plugin-backed sandbox leases whose exact plugin identity
+    // cannot be verified: never silently permit direct outbound WSS when we
+    // cannot confirm the provider's declared ingress policy.
+    if (!providerKey || !pluginId) return true;
+    const resolvedDriver = await resolvePluginSandboxProviderDriverById({
+      db,
+      pluginId,
+      driverKey: providerKey,
+    });
+    if (!resolvedDriver) return true;
+    return resolveDeclaredSandboxCapabilities(resolvedDriver.driver)?.runnerWebSocketIngress === true;
   }
 
   /**
@@ -5616,6 +5651,14 @@ export function environmentRuntimeService(
       const driver = getDriver(getLeaseDriverKey(input.lease, input.environment));
       if (!driver) return null;
       return await driver.resolveCapabilities(input);
+    },
+
+    async requiresRunnerWebSocketIngress(
+      input: EnvironmentDriverLeaseInput,
+    ): Promise<boolean> {
+      const driver = getDriver(getLeaseDriverKey(input.lease, input.environment));
+      if (!driver?.requiresRunnerWebSocketIngress) return false;
+      return await driver.requiresRunnerWebSocketIngress(input);
     },
 
     async syncIn(input: EnvironmentDriverSyncInput): Promise<PluginEnvironmentSyncResult> {

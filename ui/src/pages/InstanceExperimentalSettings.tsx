@@ -507,6 +507,18 @@ export function InstanceExperimentalSettings() {
         />
 
         <ExperimentalToggleCard
+          title="Company BYO Object Storage"
+          description="Route company attachments, artifacts, skill packages, runner checkpoints, workspace snapshots, and run logs to a company-configured AWS S3 / S3-compatible bucket or Azure Blob container."
+          footnote="Off by default. Turning this off returns object reads and writes to the instance's default storage backend."
+          checked={experimentalQuery.data?.enableByocStorage === true}
+          onCheckedChange={(checked) => toggleMutation.mutate({ enableByocStorage: checked })}
+          disabled={toggleMutation.isPending}
+          settingKey="enableByocStorage"
+          managed={managedKeys.enableByocStorage}
+          ariaLabel="Toggle Company BYO Object Storage experimental setting"
+        />
+
+        <ExperimentalToggleCard
           title="Google Workspace connector (Paperclip)"
           description="Show the built-in Google Workspace connector for Gmail, Drive, and Calendar while Google verification is pending."
           footnote="Off by default. While off, Google apps are offered through Composio and Arcade instead, and the built-in connector cannot be set up or run."
