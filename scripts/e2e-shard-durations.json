@@ -30,6 +30,7 @@
     "tests/e2e/agent-chat-projects.spec.ts": 61808,
     "tests/e2e/agent-chat-sessions-navigation.spec.ts": 41400,
     "tests/e2e/agent-chat-sessions.spec.ts": 38500,
+    "tests/e2e/agent-chat-task-questions.spec.ts": 25000,
     "tests/e2e/agent-configuration-revisions.spec.ts": 46100,
     "tests/e2e/agent-configuration.spec.ts": 45300,
     "tests/e2e/agentmail.spec.ts": 24250,

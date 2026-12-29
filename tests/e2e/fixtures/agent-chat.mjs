@@ -23,6 +23,27 @@ const ctx = run.contextSnapshot;
 const task = await api(`/issues/${ctx.issueId}`);
 const comment = async (body) =>
   api(`/issues/${task.id}/comments`, "POST", { body });
+const askAudience = async (idempotencyKey) =>
+  api(`/issues/${task.id}/interactions`, "POST", {
+    kind: "ask_user_questions",
+    idempotencyKey,
+    continuationPolicy: "wake_assignee",
+    payload: {
+      version: 1,
+      questions: [
+        {
+          id: "audience",
+          prompt: "Who is the welcome note for?",
+          selectionMode: "single",
+          required: true,
+          options: [
+            { id: "garden", label: "Garden club" },
+            { id: "book", label: "Book club" },
+          ],
+        },
+      ],
+    },
+  });
 if (ctx.wakeReason === "onboarding_chat_greeting") {
   await comment("Welcome to Paperclip! I'm your first agent teammate. Tell me what you'd like to achieve, or ask me to interview you so we can work it out together.");
   process.exit(0);
@@ -36,7 +57,27 @@ if (!task.conversationAgentId) {
     await api(`/issues/${task.id}`, "PATCH", { status: "done", comment: "Digest delivered." });
     process.exit(0);
   }
-  const plan = await api(`/issues/${task.id}/documents/plan`);
+  const answered = (await api(`/issues/${task.id}/interactions`)).find((item) => item.kind === "ask_user_questions" && item.status === "answered");
+  if (answered) {
+    const chosen = answered.result.answers[0].optionIds[0];
+    await api(`/issues/${task.id}`, "PATCH", { status: "done", comment: `Written for: ${chosen}` });
+    process.exit(0);
+  }
+  const asks = task.description?.includes("task-question-fixture");
+  const plan = asks ? null : await api(`/issues/${task.id}/documents/plan`);
+  if (asks || plan.body.includes("task-question-fixture")) {
+    await askAudience("audience");
+    await api(`/issues/${task.id}`, "PATCH", { status: "in_review" });
+    process.exit(0);
+  }
+  if (plan.body.includes("subtask-question") && !(await api(`/companies/${task.companyId}/issues?parentId=${task.id}`)).length) {
+    const subtask = await api(`/companies/${task.companyId}/issues`, "POST", {
+      title: "Choose the audience", description: "task-question-fixture", parentId: task.id,
+      assigneeAgentId: task.assigneeAgentId, status: "todo",
+    });
+    await api(`/issues/${task.id}`, "PATCH", { status: "blocked", blockedByIssueIds: [subtask.id] });
+    process.exit(0);
+  }
   await api(`/issues/${task.id}/documents/output`, "PUT", {
     title: "Output",
     format: "markdown",
@@ -173,26 +214,7 @@ if (command.action === "hold") {
     });
   await comment("The draft plan is ready for discussion.");
 } else if (command.action === "question") {
-  await api(`/issues/${task.id}/interactions`, "POST", {
-    kind: "ask_user_questions",
-    idempotencyKey: current.id,
-    continuationPolicy: "wake_assignee",
-    payload: {
-      version: 1,
-      questions: [
-        {
-          id: "audience",
-          prompt: "Who is the welcome note for?",
-          selectionMode: "single",
-          required: true,
-          options: [
-            { id: "garden", label: "Garden club" },
-            { id: "book", label: "Book club" },
-          ],
-        },
-      ],
-    },
-  });
+  await askAudience(current.id);
   await comment("Please choose an audience.");
 } else if (command.action === "digest-followup") {
   const digest = comments.find(c => c.metadata?.chatMessage && c.body.includes("Morning PR digest"));
