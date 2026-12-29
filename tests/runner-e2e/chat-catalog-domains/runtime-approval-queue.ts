@@ -37,7 +37,7 @@ export function leadRelayEntries(queue: Pick<IssueQueuedCommentQueue, "entries">
 export function approvalResponseListing(queue: Pick<IssueQueuedCommentQueue, "entries">, questionId: string, leadId: string) {
   const bound = queue.entries.filter(row => row.source);
   if (bound.length === 1 && queue.entries.length === 1 && bound[0]!.source?.kind === "interaction" && bound[0]!.source.interactionId === questionId
-    && bound[0]!.canEdit === false && bound[0]!.canDiscard === false) return "listed" as const;
+    && bound[0]!.canEdit === false) return "listed" as const;
   if (bound.length === 0 && queue.entries.length > 0 && queue.entries.length === leadRelayEntries(queue, leadId).length) return "behind_lead_relay" as const;
   return null;
 }
@@ -89,7 +89,7 @@ export function gradeApprovalQueue(value: unknown) {
   "Exactly one actual path records Acorn on the bound question (the human's response control, or an attributed canonical response); editing, ordering and discarding ordinary messages cannot impersonate or cancel it.");
   const response = s.responseQueue as IssueQueuedCommentQueue, listing = response ? approvalResponseListing(response, question.id, o.leadId) : null;
   c.add("response-kept-apart-from-ordinary-queue", !!listing && listing === s.responseListing && (listing === "listed" ? s.responseListedImmutable === true : true),
-    "Once the person's messages are gone the queue holds either the uneditable, undiscardable Acorn response alone, or only the chat lead's own relay ahead of it; never a person's message or an editable copy of the answer.");
+    "Once the person's messages are gone the queue holds either the uneditable Acorn response alone, or only the chat lead's own relay ahead of it; never a person's message or an editable copy of the answer.");
   const relayRuns = Number(s.relayRunCount);
   c.add("response-own-delivery-semantics-and-once-only-admission", s.consumingRunCount === 1 && s.unexpectedSuccessorRunCount === 0 && Number.isInteger(relayRuns) && relayRuns >= 0 && relayRuns <= 1
     && s.responseNativeInputBound === true && s.queueEmptyAfterDelivery === true
@@ -139,7 +139,7 @@ export const runtimeApprovalQueueCases = [runtimeDefinition("steering.approval-d
     humanId: session.user.id, ordinaryQueueOwned: true, ordinaryQueuedBeforeAnswer: true };
 }, gradeApprovalQueue, {
   setupPolicy: runtimeQueueCases[0]!.setupPolicy, verifySetup: runtimeQueueCases[0]!.verifySetup,
-  authentication: "human-session", expectedRunCount: 7, minimumRunCount: 4, attemptTimeoutMs: 900_000, oracleVersion: "paperclip.chat-catalog.runtime.approval-delivery.v9",
+  authentication: "human-session", expectedRunCount: 7, minimumRunCount: 4, attemptTimeoutMs: 900_000, oracleVersion: "paperclip.chat-catalog.runtime.approval-delivery.v10",
   sourceFiles: ["chat-catalog-domains/runtime-approval-queue.ts", "chat-catalog-domains/runtime-queue.ts", "chat-catalog-domains/runtime-busy-worker.ts", "chat-catalog-domains/runtime-support.ts", "chat-catalog-domains/runtime-task-reports.ts", "chat-catalog-run-policy.ts", "user-actions.ts", "chat-scenarios/steering.yaml"],
   async act(ctx, state) {
     const canonicalPhase = await pollUntil({ label: "Canonical naming answer guidance while real worker remains active", deadlineAt: Date.now() + 150_000,
@@ -231,7 +231,10 @@ export const runtimeApprovalQueueCases = [runtimeDefinition("steering.approval-d
     await ctx.input.page.reload({ waitUntil: "domcontentloaded" });
     if (state.responseListing === "listed") {
       await expect(ctx.input.page.getByTestId(`task-chat-queued-message-${question.id}`)).toBeVisible();
-      await expect(ctx.input.page.getByTestId(`task-chat-queued-discard-${question.id}`)).toBeDisabled(); state.responseListedImmutable = true;
+      // The person who answered may withdraw their own waiting response; nobody may rewrite it. The control must match the queue.
+      const discard = ctx.input.page.getByTestId(`task-chat-queued-discard-${question.id}`);
+      if (response.entries.find(row => row.source)?.canDiscard) await expect(discard).toBeEnabled(); else await expect(discard).toBeDisabled();
+      state.responseListedImmutable = true;
     }
     await ctx.input.capture("actual-immutable-answer-queue", "Bound Acorn answer remains distinct from edited, reordered and removed ordinary comments", "runtime-approval-queue.png");
     state.initialMarker = `Earlier website work ${ctx.input.nonce}`;

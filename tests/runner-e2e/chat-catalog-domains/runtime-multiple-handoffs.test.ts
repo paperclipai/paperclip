@@ -117,3 +117,18 @@ it("reads steering deliveries only from the runner's acknowledgement of a named 
   expect(steeredCommentIds([event("turn-1:steer:headline", "steering_acknowledgement"), event("turn-1:steer:other", "agentMessage"), event("turn-1", "steering_acknowledgement"),
     event("turn-1:steer:early", "steering_acknowledgement", "item.started"), { eventType: "item.completed", payload: null }])).toEqual(["headline"]);
 });
+
+// Shaped like run 52603416345: the Website task finished and the product woke the chat once to report it.
+const report = (id = "report", delivery = "delivery") => ({ id, agentId: "ceo", status: "succeeded", createdAt: "2026-12-29T20:15:42Z",
+  contextSnapshot: { issueId: "chat", wakeReason: "chat_task_completed", chatCompletionDeliveryIds: [delivery], chatCompletionUpdates: [{ id: "8ba8b5a2-066a-4bb2-b591-e396942ecdf5" }] } });
+function reported(...extra: unknown[]) {
+  const o = valid(); Object.assign(o.state, { sourceId: "chat" });
+  o.runs = o.runs.map(run => ({ ...run, contextSnapshot: { issueId: run.agentId === "ceo" ? "chat" : run.agentId === "riley" ? "logo" : "8ba8b5a2-066a-4bb2-b591-e396942ecdf5" } }));
+  o.runs.push(...extra as typeof o.runs); return o;
+}
+it("sets aside the product's own report of the finished Website task", () => expect(gradeMultipleHandoffs(reported(report())).passed).toBe(true));
+it("rejects any other extra chat turn, and more reports than completions", () => {
+  const other = report(); other.contextSnapshot.wakeReason = "issue_commented"; expect(gradeMultipleHandoffs(reported(other)).passed).toBe(false);
+  const wrongTask = report(); wrongTask.contextSnapshot.chatCompletionUpdates = [{ id: "logo" }]; expect(gradeMultipleHandoffs(reported(wrongTask)).passed).toBe(false);
+  expect(gradeMultipleHandoffs(reported(report(), report("report-2", "delivery-2"), report("report-3", "delivery-3"))).passed).toBe(false);
+});

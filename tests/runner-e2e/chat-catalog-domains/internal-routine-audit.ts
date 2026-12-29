@@ -1,3 +1,4 @@
+import { conversationComposer } from "../chat-task-navigation.js";
 import { createHash } from "node:crypto";
 import { expect } from "@playwright/test";
 import type { ChatCatalogCase } from "../chat-catalog-contract.js";
@@ -198,7 +199,7 @@ function routineAudit(): ChatCatalogCase {
         await internalResultLink(ctx, o, href).first().click();
         await ctx.input.page.waitForURL(url => url.pathname.split("/").includes(routine.id));
         await expect(ctx.input.page.getByRole("heading", { name: routine.title!, exact: true }).first()).toBeVisible();
-        await ctx.input.page.goto(source); await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible();
+        await ctx.input.page.goto(source); await expect(conversationComposer(ctx.input.page)).toBeVisible();
       }
       if (o.executionTask && hasLink(o, "issues", o.executionTask)) await verifyInternalResult(ctx, state, { ...o, tasks: o.tasks.filter(row => row.id === o.executionTask!.id) });
       else if (!routineLinks(o, routine.id).length) throw new Error("Missing actual routine or execution task result link");

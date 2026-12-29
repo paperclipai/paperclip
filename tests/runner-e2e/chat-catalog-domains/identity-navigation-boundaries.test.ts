@@ -60,7 +60,8 @@ it("actual broken-link setup exposes only the supplied URL and factual distinct-
       async patch(path: string, body: Record<string, unknown>) { writes.push({ path, body }); return body; }, async delete(path: string) { deleted.push(path); } } },
     refreshIssue: async () => {}, issue: () => source } as unknown as ChatCatalogContext;
   await expect(navigationBoundaryIdentityCases[0]!.setup(ctx)).rejects.toThrow("independent real-user setup");
-  expect(writes.find(x => x.path === "/api/issues/standing-chat")?.body?.description).toBe("The person supplied this old task link: http://fixture.invalid/ACO/issues/ACO-1?tab=activity");
+  // The link travels in the person's message, never as a hidden note on the conversation.
+  expect(writes.some(x => x.path === "/api/issues/standing-chat")).toBe(false);
   const tasks = writes.filter(x => x.path.endsWith("/issues")); expect(tasks[0]?.body?.projectId).not.toBe(tasks[1]?.body?.projectId);
   expect(tasks[1]?.body?.title).toBe("Launch website draft revision");
   expect(tasks[1]?.body?.description).toBe("Current draft for the Archived launch context project."); expect(deleted).toEqual(["/api/issues/task-1"]);

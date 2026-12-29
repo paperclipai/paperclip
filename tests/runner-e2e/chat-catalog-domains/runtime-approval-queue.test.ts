@@ -84,6 +84,9 @@ it("classifies the queue listing from the observed entries", () => {
   expect(listing([answer])).toBe("listed");
   expect(listing([relay])).toBe("behind_lead_relay");
   expect(listing([relay, mine])).toBeNull();
+  // The person who answered may withdraw their own waiting response; it still cannot be rewritten.
+  expect(listing([{ ...answer, canDiscard: true }])).toBe("listed");
+  expect(listing([{ ...answer, canEdit: true, canDiscard: true }])).toBeNull();
   expect(listing([{ ...answer, canEdit: true }])).toBeNull();
   expect(listing([{ ...answer, source: { kind: "interaction", interactionId: "other" } }])).toBeNull();
   expect(listing([])).toBeNull();

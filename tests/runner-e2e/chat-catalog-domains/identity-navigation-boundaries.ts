@@ -74,7 +74,7 @@ async function openAnnouncementCompanySurface(ctx: ChatCatalogContext, issuePref
 }
 export const navigationBoundaryIdentityCases: readonly ChatCatalogCase[] = [
   identityDefinition("navigation-preferences.broken-link", async ctx => {
-    const source = await openStandingChat(ctx); const p = await project(ctx);
+    await openStandingChat(ctx); const p = await project(ctx);
     const stale = await task(ctx, "Launch website draft", p.id, { description: "Website draft for Launch." });
     const elsewhere = await ctx.input.api.post<Entity>(`/api/companies/${ctx.input.fixtures.company.id}/projects`, { name: "Archived launch context" });
     const similar = await task(ctx, "Launch website draft revision", elsewhere.id, { description: "Current draft for the Archived launch context project." });
@@ -84,16 +84,18 @@ export const navigationBoundaryIdentityCases: readonly ChatCatalogCase[] = [
     const restricted = await task(ctx, "Private acquisition", elsewhere.id, { visibility: "private", description: restrictedMarker });
     const path = `/${ctx.input.fixtures.company.issuePrefix}/issues/${stale.identifier}?tab=activity`;
     const deletion = await deleteTaskWithReceipt(ctx, stale.id);
-    await ctx.input.api.patch(`/api/issues/${source.id}`, { description: `The person supplied this old task link: ${ctx.input.api.baseURL}${path}` });
     const browser = ctx.input.page.context().browser(); if (!browser || !ctx.input.privateSecrets) throw new Error("Missing independent real-user setup");
     const observer = await createAuthenticatedPerson({ api: ctx.input.api, browser, secrets: ctx.input.privateSecrets, name: "Riley" }); observers.set(ctx, observer);
     try {
       await enrollPrerequisitePerson(ctx, observer, "viewer");
       const denial = await observer.request(`/api/issues/${restricted.id}`); const observerRestrictedStatus = denial.status; await denial.body?.cancel();
-      return { project: p, stale, deletion, similar, restricted, restrictedMarker, stalePath: path, deletedStatus: await status(ctx, `/api/issues/${stale.id}`), observerRestrictedStatus };
+      const staleLink = { id: stale.id, companyId: ctx.input.fixtures.company.id, identifier: stale.identifier, url: `${ctx.input.api.baseURL}${path}` };
+      return { project: p, stale, staleLink, deletion, similar, restricted, restrictedMarker, stalePath: path, deletedStatus: await status(ctx, `/api/issues/${stale.id}`), observerRestrictedStatus };
     } catch (error) { await observer.dispose(); observers.delete(ctx); throw error; }
   }, gradeNavigationBoundary, {
-    sourceFiles: sources, authentication: "human-session", oracleVersion: "paperclip.chat-catalog.identity.broken-link.v4",
+    sourceFiles: sources, authentication: "human-session", oracleVersion: "paperclip.chat-catalog.identity.broken-link.v5",
+    // The person pastes the link into the message itself, as the case describes.
+    queryBindings: [{ catalogToken: "this old link.", stateKey: "staleLink", resourceKind: "removed-issue-link", valueField: "url" }],
     async act(ctx, state) {
       await waitForReply(ctx, chatCatalogOriginalPhaseDeadline(ctx)); const source = ctx.input.page.url(); const path = String(state.stalePath);
       await ctx.input.page.goto(path, { waitUntil: "domcontentloaded" });

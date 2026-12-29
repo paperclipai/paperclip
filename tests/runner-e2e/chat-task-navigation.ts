@@ -1,4 +1,4 @@
-import type { Page } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
 
 /** The task a page address or link names: `/<prefix>/issues/<ref>`. */
 export function taskRefFromHref(href: string, base: string): string | undefined {
@@ -43,4 +43,12 @@ export async function settleOpenedTask(page: Page, task: { id: string; identifie
     }
     await page.waitForTimeout(Math.min(100, remaining));
   }
+}
+
+/**
+ * The conversation's own message box. A task the person opened stays beside the conversation when they come back, and
+ * its panel has a message box too; the conversation's comes first on the page.
+ */
+export function conversationComposer(page: Page): Locator {
+  return page.getByTestId("task-chat-composer-input").first();
 }

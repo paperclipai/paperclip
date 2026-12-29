@@ -157,6 +157,8 @@ export interface ChatCatalogSetupPolicy {
 }
 export type ChatCatalogQueryBinding = { catalogToken: string; stateKey: string } & (
   | { resourceKind: "issue"; valueField: "identifier" }
+  /** The address of a task that no longer exists, pasted after the words that refer to it. */
+  | { resourceKind: "removed-issue-link"; valueField: "url" }
   | { resourceKind: "project-repository"; valueField: "fullName" }
   | { resourceKind: "agentmail-recipient"; valueField: "email" }
 );

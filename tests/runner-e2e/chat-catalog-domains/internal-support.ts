@@ -1,7 +1,7 @@
 import { collectConversationLinksWithDiagnostics, conversationLinkLocator, markdownLinkTargets, type ConversationLinkDiagnostics, type RenderedConversationLink } from "../chat-rendered-links.js";
 import { expect } from "@playwright/test";
 import type { ChatCatalogContext } from "../chat-catalog-contract.js";
-import { settleOpenedTask } from "../chat-task-navigation.js";
+import { conversationComposer, settleOpenedTask } from "../chat-task-navigation.js";
 import type { ChatRun } from "../chat-flow.js";
 
 export interface Entity {
@@ -148,7 +148,7 @@ export async function verifyInternalResult(ctx: ChatCatalogContext, _state: Reco
     await expect(ctx.input.page.getByRole("heading", { name: row.title ?? row.name!, exact: true }).first()).toBeVisible(options());
     await ctx.input.evidence(`chat-catalog-opened-${kind}-${row.id}.json`, { id: row.id, kind, url: ctx.input.page.url(), title: row.title ?? row.name });
     await ctx.input.page.goto(sourceUrl, { waitUntil: "domcontentloaded", ...options() });
-    await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible(options());
+    await expect(conversationComposer(ctx.input.page)).toBeVisible(options());
     remainingBudget?.();
   }
 }

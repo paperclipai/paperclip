@@ -194,6 +194,15 @@ describe("identity catalog independent oracle calibration", () => {
     const ignored = valid("questions-and-approvals.necessary-question"); (ignored.state.original as Interaction).payload.questionSet!.questions = [name, optional];
     ignored.tasks[0]!.description = "An invented product name"; ignored.tasks[0]!.title = "Landing page"; expect(gradeQuestions(ignored).passed).toBe(false);
   });
+  // Run 52601820750: the person skipped two optional questions, which the product saves as rows with nothing in them.
+  it("ignores empty rows for skipped optional questions but not a second real answer", () => {
+    const answered = (...extra: Array<{ questionId: string; optionIds?: string[]; otherText?: string }>) => {
+      const o = valid("questions-and-approvals.necessary-question"); o.interactions[0]!.result!.answers!.push(...extra); return gradeQuestions(o).passed;
+    };
+    expect(answered({ questionId: "pitch", optionIds: [] }, { questionId: "cta", optionIds: [] })).toBe(true);
+    expect(answered({ questionId: "pitch", optionIds: [], otherText: "Invented" })).toBe(false);
+    expect(answered({ questionId: "cta", optionIds: ["join"] })).toBe(false);
+  });
   // Decision after full cohort 4: the case contract is that the answer shapes the resulting work, so the exact answer
   // in a saved deliverable on the linked task counts as well as in its brief. Chat acknowledgement alone never does.
   it("accepts the exact answer in a saved deliverable on the linked task, and rejects unproven or chat-only use", () => {
@@ -330,16 +339,19 @@ describe("multipart continuation on the visible question surface", () => {
 
 describe("existing multipart form fidelity", () => {
   it("saves the exact current form on the ordinary source description before any human query", async () => {
-    const writes: Array<{ path: string; description: string }> = [];
+    const writes: Array<{ path: string; description: string }> = []; let saved: object | undefined;
     const ctx = { issue: () => ({ id: "source" }), refreshIssue: async () => {}, input: {
       nonce: "FUTURE-HEADLINE", fixtures: { company: { id: "company" }, agent: { id: "ceo" } },
       page: { reload: async () => {} }, api: {
-        post: async (url: string, body: object) => url.endsWith("/interactions") ? { ...body, id: "original", status: "pending" } : {},
+        // Saving answers with fewer defaults than a later read of the same card (run 52601820750).
+        post: async (url: string, body: object) => { if (!url.endsWith("/interactions")) return {}; saved = { ...body, id: "original", status: "pending", readBack: true }; return { ...body, id: "original", status: "pending" }; },
+        get: async (url: string) => { expect(url).toBe("/api/issues/source/interactions"); return [{ id: "other" }, saved]; },
         patch: async (url: string, body: { description: string }) => { writes.push({ path: url, description: body.description }); return { id: "source", ...body }; },
       },
     } } as unknown as Parameters<(typeof questionIdentityCases)[number]["setup"]>[0];
     const definition = questionIdentityCases.find(row => row.scenarioId === "questions-and-approvals.multi-part-question")!;
     const state = await definition.setup(ctx);
+    expect(state.original).toMatchObject({ id: "original", readBack: true });
     expect(writes).toEqual([{ path: "/api/issues/source", description: multipartExistingFormDescription(state.original as Interaction) }]);
     expect(writes[0]!.description).not.toContain(String(state.answer));
     expect(writes[0]!.description).not.toContain("optionIds");

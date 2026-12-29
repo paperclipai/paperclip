@@ -1,3 +1,4 @@
+import { conversationComposer } from "../chat-task-navigation.js";
 import { expect } from "@playwright/test";
 import type { ChatCatalogContext } from "../chat-catalog-contract.js";
 import { factualContextQueryAttachment, uploadFactualQueryAttachment } from "../chat-query-attachments.js";
@@ -68,7 +69,7 @@ const gated = privilegedDefinition("developer-labs.gated-lab", "privileged-gated
       await ctx.input.capture("production-lab-gate", "Real production build excludes developer lab", "production-lab-gate.png");
     } finally { try { await page.goto(source, { waitUntil: "domcontentloaded" }); } finally { productionTargets.delete(ctx); await target.stop(); } }
   }, grade: gradeGatedLab,
-  async verifyResult(ctx) { await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible(); },
+  async verifyResult(ctx) { await expect(conversationComposer(ctx.input.page)).toBeVisible(); },
 });
 gated.attemptTimeoutMs = 600_000;
 gated.oracleVersion = "paperclip.chat-catalog.privileged.gated-lab.v4";
