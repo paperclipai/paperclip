@@ -221,7 +221,7 @@ it("waits for reloaded replies and links, then clicks and reloads the exact save
   const reply = { async isVisible() { return ++visibleReads > 2; }, locator(selector: string) {
     if (selector === "a[href]") return { async evaluateAll() { return ++linkReads > 1 ? ["https://foreign.test/QA/issues/QA-2", href] : []; } };
     expect(selector).toBe(`a[href=${JSON.stringify(href)}]`);
-    return { first() { return { async click() { clicks++; } }; } };
+    return { first() { return { async getAttribute() { return null; }, async click() { clicks++; } }; } };
   } };
   const page = { locator(selector: string) { if (selector === '[data-task-header] [aria-current="page"]') return {};
     expect(selector).toBe('[id="comment-saved"]'); return reply; },
@@ -355,7 +355,7 @@ it.each(["stale", "foreign", "truncated", "late-reply", "wrong-author", "activit
         const links = [...String(comment?.body ?? "").matchAll(/\]\(([^)]+)\)/g)].map(match => match[1]!);
         if (selector === "a[href]") return { async evaluateAll() { return links; } };
         const href = links.find(href => selector === `a[href=${JSON.stringify(href)}]`);
-        return { first() { return { async click() { expect(href).toBeDefined(); visited.push(href!); page.currentUrl = new URL(href!, api.origin).href; } }; } };
+        return { first() { return { async getAttribute() { return null; }, async click() { expect(href).toBeDefined(); visited.push(href!); page.currentUrl = new URL(href!, api.origin).href; } }; } };
       } };
     }, getByTestId() { return { or() { return this; }, getByRole() { return {}; } }; } };
   const context = { api, page, user: { id: "user" }, company: { id: "company", issuePrefix: "QA" },
@@ -404,7 +404,7 @@ it.each(["earlier-handoff", "foreign-company", "foreign-chat", "wrong-run", "for
     createdByRunId: ["earlier-handoff", "wrong-run"].includes(mismatch) ? "handoff-run" : "callback" };
   const reply = { async isVisible() { return true; }, locator(selector: string) {
     return selector === "a[href]" ? { async evaluateAll() { return [href]; } }
-      : { first() { return { async click() { clicked = true; } }; } };
+      : { first() { return { async getAttribute() { return null; }, async click() { clicked = true; } }; } };
   } };
   const page = { locator() { return reply; }, async reload() {}, getByTestId() { return { or() { return this; }, getByRole() { return {}; } }; } };
   expect(await openSavedHireResult(page as any, "https://qa.example.test", "QA", [comment], "lead",
