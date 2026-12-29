@@ -5,7 +5,9 @@ import { sampleDefinition, animationDuration, faceLayers, mixFaceLayers, mixPose
 import { centeredGaze, easeGaze, pointerGaze } from './gaze.js'
 export interface CharacterOptions {
   animation?: string; followCursor?: boolean; followRotation?: boolean;
-  trackingRegion?: HTMLElement; trackingScope?: 'region' | 'page'; displaySize?: number; onComplete?: () => void; onError?: () => void;
+  trackingRegion?: HTMLElement; trackingScope?: 'region' | 'page'; displaySize?: number;
+  sampleModifier?: (sample: Sample, elapsed: number) => Sample;
+  onComplete?: () => void; onError?: () => void;
 }
 
 /** One renderer; no frame callbacks or pointer listeners while hidden. */
@@ -23,24 +25,29 @@ export function createCharacter(target: HTMLElement, definition: Definition, opt
   const coarse = window.matchMedia('(pointer: coarse)')
   const canRun = () => !destroyed && visible && !document.hidden && !reduced.matches
   let transition: { from: Sample; seconds: number } | undefined
+  let sampleModifier = options.sampleModifier
   function currentSample(): Sample {
     const next = sampleDefinition(definition, animation, elapsed)
-    if (!transition) return next
-    if (elapsed >= transition.seconds || reduced.matches) {
+    let resolved: Sample
+    if (!transition) {
+      resolved = next
+    } else if (elapsed >= transition.seconds || reduced.matches) {
       transition = undefined
-      return next
+      resolved = next
+    } else {
+      const { from, seconds } = transition
+      const progress = elapsed / seconds
+      const t = progress * progress * (3 - 2 * progress)
+      resolved = {
+        ...next,
+        pose: mixPose(from.pose, next.pose, t),
+        faceLayers: mixFaceLayers(from.faceLayers ?? faceLayers(from.pose), next.faceLayers ?? faceLayers(next.pose), t),
+        blink: from.blink + (next.blink - from.blink) * t,
+        bob: from.bob + (next.bob - from.bob) * t,
+        breathe: from.breathe + (next.breathe - from.breathe) * t,
+      }
     }
-    const { from, seconds } = transition
-    const progress = elapsed / seconds
-    const t = progress * progress * (3 - 2 * progress)
-    return {
-      ...next,
-      pose: mixPose(from.pose, next.pose, t),
-      faceLayers: mixFaceLayers(from.faceLayers ?? faceLayers(from.pose), next.faceLayers ?? faceLayers(next.pose), t),
-      blink: from.blink + (next.blink - from.blink) * t,
-      bob: from.bob + (next.bob - from.bob) * t,
-      breathe: from.breathe + (next.breathe - from.breathe) * t,
-    }
+    return sampleModifier && !reduced.matches ? sampleModifier(resolved, elapsed) : resolved
   }
   const render = () => renderer.render({ ...definition.character, followCursor: options.followCursor !== false, followRotation: options.followRotation !== false }, currentSample(), { cursor: gaze, reducedMotion: reduced.matches }, gaze)
   const pointer = (event: PointerEvent) => { if (event.pointerType !== 'touch') goal = pointerGaze(event, target.getBoundingClientRect()) }
@@ -103,6 +110,7 @@ export function createCharacter(target: HTMLElement, definition: Definition, opt
       animation = id; elapsed = 0; renderSafely()
     },
     setDefinition(value: Definition) { definition = value; renderSafely() },
+    setSampleModifier(modifier?: (sample: Sample, elapsed: number) => Sample) { sampleModifier = modifier; renderSafely() },
     seek(seconds: number) { elapsed = Math.max(0, seconds); renderSafely() },
     pause() { playing = false; sync() },
     play() { playing = true; sync() },

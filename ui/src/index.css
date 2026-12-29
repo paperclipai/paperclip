@@ -8424,3 +8424,21 @@ html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
 .unified-label-dot {
   background-color: var(--ul-dot);
 }
+
+@keyframes pinned-agent-tile-settle {
+  0% { transform: scale(1); }
+  28% { transform: scale(1.07, 0.92); }
+  62% { transform: scale(0.97, 1.04); }
+  84% { transform: scale(1.02, 0.99); }
+  100% { transform: scale(1); }
+}
+
+.pinned-agent-tile-settle {
+  animation: pinned-agent-tile-settle 340ms cubic-bezier(0.22, 1, 0.36, 1) 120ms both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pinned-agent-tile-settle {
+    animation: none;
+  }
+}
