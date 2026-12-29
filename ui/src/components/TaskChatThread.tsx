@@ -156,7 +156,7 @@ import {
 } from "@/components/task-chat/interaction-thread-order";
 import { linkTasksToMessages, reportedTasksByComment } from "@/components/task-chat/link-tasks-to-messages";
 import { KnownTasksProvider } from "@/context/KnownTasksContext";
-import { FromTaskLines, StartedTaskRows } from "@/components/task-chat/TaskLinkRows";
+import { StartedTaskRows } from "@/components/task-chat/TaskLinkRows";
 import { useChatTaskSummaries } from "@/components/task-chat/useChatTaskSummaries";
 import { orderTaskCreationItems, taskCreationSourceRunId } from "@/components/task-chat/task-creation-order";
 import {
@@ -4318,13 +4318,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                             <>
                               {tailRunId || optimisticRunnerStartup ? (
                                 <div className="group/runner" data-testid="task-chat-live-transcript">
-                                  <FromTaskLines tasks={reportingTasks} />
                                   <TaskChatShimmerScope items={tailItems}>
                                   {!(tailOpening && renderRunnerTurn) && <TaskChatRunnerHeader
                                     runId={tailRunId}
                                     agentName={tailOpening ? null : visibleTailAgentName}
                                     agentIcon={visibleTailAgentIcon}
                                     agent={tailAgent ?? (tailAgentId ? { id: tailAgentId } : undefined)}
+                                    fromTasks={reportingTasks}
                                     status={optimisticRunnerStartup ? "queued" : tailStatus}
                                     execution={liveRun?.id === tailRunId ? liveRun.execution : null}
                                     preparationLabel={optimisticRunnerStartup && submissionTakingLonger ? "Taking longer than usual…" : undefined}
