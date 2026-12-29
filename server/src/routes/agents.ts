@@ -27,7 +27,7 @@ import { cancellationRequestId } from "../services/native-runtime/native-cancell
 import { NATIVE_CLEANUP_SETTLING_MESSAGE } from "../services/native-runtime/completed-turn-cleanup.js";
 import { agentHarnessType, isEnvironmentDriverSupportedForAdapter, isProviderApiPlacementAgent, normalizeClaudeRunnerOptions, type AgentConfigurationWarning, type AgentRunnerChoice } from "@paperclipai/shared";
 import { assertRunnerTaskEnvironmentSupportsHarness, resolveNewAgentRunnerForCompany } from "../services/agent-runner-selection.js";
-import { PLUGIN_RUNNER_AI_CONNECTION_REQUIRED, pluginEnvironmentRunnerTaskDriver, pluginRunnerAiConnectionRequiredMessage, pluginRunnerAiConnectionRequiredTestResult } from "../services/plugin-runner-ai-connection.js";
+import { hasEnvBoundPluginRunnerCredential, PLUGIN_RUNNER_AI_CONNECTION_REQUIRED, pluginEnvironmentRunnerTaskDriver, pluginRunnerAiConnectionRequiredMessage, pluginRunnerAiConnectionRequiredTestResult } from "../services/plugin-runner-ai-connection.js";
 import { agentEnvironmentTestService } from "../services/agent-environment-test.js";
 import {
   PREWARM_MAX_MENTIONED_SKILL_KEYS,
@@ -3995,8 +3995,18 @@ function inlineAgentFileMimeType(filename: string): string | null {
       // A plugin Runner-task environment runs only managed AI connections in an isolated
       // home. Refuse before secret resolution or a computer allocation it cannot use.
       const preconfiguredTestHome = type === "paperclip_runner" && adapterConfigForTest.homeMode === "preconfigured";
-      if (type === "paperclip_runner" && requestedEnvironment && (preconfiguredTestHome || !aiBinding)
-        && await pluginEnvironmentRunnerTaskDriver(db, requestedEnvironment)) {
+      if (
+        type === "paperclip_runner" &&
+        requestedEnvironment &&
+        (preconfiguredTestHome ||
+          (!aiBinding &&
+            !hasEnvBoundPluginRunnerCredential({
+              adapterConfig: adapterConfigForTest,
+              environmentEnvVars: requestedEnvironment.envVars,
+              testCredentials: req.body.testCredentials,
+            }))) &&
+        await pluginEnvironmentRunnerTaskDriver(db, requestedEnvironment)
+      ) {
         res.json(pluginRunnerAiConnectionRequiredTestResult(type, preconfiguredTestHome));
         return;
       }

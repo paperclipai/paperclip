@@ -621,7 +621,11 @@ export {
   SECRET_PROJECTION_CLASSES,
   CLASS3_STATIC_LEASE_ALLOWLIST,
   SECRET_SCOPES,
+  INSTANCE_STORAGE_PROVIDERS,
+  COMPANY_STORAGE_PROVIDERS,
   STORAGE_PROVIDERS,
+  COMPANY_STORAGE_BACKEND_STATUSES,
+  COMPANY_STORAGE_AZURE_AUTH_MODES,
   BILLING_TYPES,
   FINANCE_EVENT_KINDS,
   FINANCE_DIRECTIONS,
@@ -836,7 +840,11 @@ export {
   type SecretProjectionClass,
   type Class3StaticLeaseAllowlistKey,
   type SecretScope,
+  type InstanceStorageProvider,
+  type CompanyStorageProvider,
   type StorageProvider,
+  type CompanyStorageBackendStatus,
+  type CompanyStorageAzureAuthMode,
   type BillingType,
   type CostStatus,
   type FinanceEventKind,
@@ -3349,6 +3357,7 @@ export * from "./types/coordination.js";
 export * from "./validators/coordination.js";
 export * from "./coordination-cel.js";
 export * from "./microsoft-foundry.js";
+export * from "./storage-backends.js";
 export * from "./types/teams.js";
 export * from "./validators/teams.js";
 export {
