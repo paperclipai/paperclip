@@ -309,6 +309,37 @@ describe("chat share composer", () => {
     expect(container.querySelector<HTMLButtonElement>('button[aria-label="Send"]')!.disabled).toBe(true);
   });
 
+  it("keeps what was delivered when Back unmounts the form before a retry", async () => {
+    api.issue.mockResolvedValue({ id: "i1", identifier: "ACM-3", title: "Brand deck", visibility: "open" });
+    api.addComment.mockRejectedValueOnce(new Error("agent paused"));
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ChatShareSelectionProvider items={ITEMS}>
+            <Staged />
+          </ChatShareSelectionProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await click(container.querySelector('[data-testid="to-share"]'));
+    await add("may", "Maya Okafor");
+    await add("print", "Print Buyer");
+    await click(container.querySelector('button[aria-label="Send"]'));
+    expect(container.querySelector("[role=alert]")?.textContent).toContain("agent paused");
+    await click([...container.querySelectorAll("button")].find((button) => button.textContent === "Back"));
+    await click(container.querySelector('[data-testid="to-share"]'));
+    await click(container.querySelector('button[aria-label="Send"]'));
+
+    expect(api.create).toHaveBeenCalledTimes(1);
+    expect(api.addComment).toHaveBeenCalledTimes(2);
+    expect(api.addComment.mock.calls[1]![5]).toBe(api.addComment.mock.calls[0]![5]);
+    expect(api.pushToast).toHaveBeenCalledTimes(1);
+  });
+
   it("sends only what is still owed when a retry follows a partial failure", async () => {
     api.addComment.mockRejectedValueOnce(new Error("agent paused"));
     await mount("open");

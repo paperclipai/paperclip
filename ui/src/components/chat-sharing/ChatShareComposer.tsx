@@ -172,20 +172,6 @@ export function ChatShareComposer({
   const tooManyItems = refs.length > CHAT_SHARE_MAX_ITEMS;
   const recipientsFull = recipients.length >= CHAT_SHARE_MAX_RECIPIENTS;
 
-  // What this composer has already delivered, so a retry after a partial
-  // failure sends only what is still owed. Each agent keeps one request id,
-  // which the chat route uses to drop a repeat of the same message.
-  // `recorded` holds everyone already named on a share record, people and agents.
-  // `messages` holds, for each recorded agent, the message as it was when the
-  // record was saved: a retry sends that text, so the agent reads the note the
-  // record shows, whatever the sender has typed since.
-  const delivered = useRef({
-    recorded: new Set<string>(),
-    agents: new Set<string>(),
-    requestIds: new Map<string, string>(),
-    messages: new Map<string, string>(),
-  });
-
   const { companies } = useCompany();
   const sentSharesHref = applyCompanyPrefix("/shares", companies.find((company) => company.id === companyId)?.issuePrefix);
 
@@ -201,7 +187,8 @@ export function ChatShareComposer({
         await access.refetch();
         throw new Error("Some recipients can no longer be sent this. Check the list and try again.");
       }
-      const done = delivered.current;
+      // Read once: Cancel during this send starts a new delivery record.
+      const done = selection.delivery();
       // One record names every recipient. It delivers to people; an agent
       // reads the share as the message posted to its chat below.
       const toRecord = reachable.filter((person) => !done.recorded.has(person.id));
