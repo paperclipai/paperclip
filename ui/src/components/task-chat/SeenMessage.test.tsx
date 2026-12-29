@@ -12,7 +12,7 @@ const person = (id: string, extra: Partial<TaskChatMessageItem> = {}): TaskChatM
 const agent = (id: string, extra: Partial<TaskChatMessageItem> = {}): TaskChatMessageItem => ({ id, kind: "message", author: "agent", text: "Done.", ...extra });
 const turn = (extra: object) => ({ id: "turn", kind: "turn", items: [], settled: true, summary: { toolCount: 0, added: 0, removed: 0 }, ...extra }) as TaskChatItem;
 const thinking = { id: "think", kind: "thinking", text: "Let me look" } as unknown as TaskChatItem;
-const protocol = (surface: string) => ({ id: surface, kind: "protocol", surface }) as unknown as TaskChatItem;
+const protocol = (surface: string, carried?: boolean) => ({ id: surface, kind: "protocol", surface, carried }) as unknown as TaskChatItem;
 const task = (createdAt: string) => ({ id: "task", kind: "task_handoff", handoff: { createdAt } }) as TaskChatItem;
 const reaction = (type: "agent" | "user") => ({ reactions: [{ emoji: "👍", actors: [{ type, id: type, createdAt: "" }] }] });
 const replyTo = (id: string) => ({ replyTo: { id, authorName: "You", excerpt: "Hi" } });
@@ -25,6 +25,7 @@ it.each<[string, TaskChatItem[], TaskChatItem[], string | null]>([
   ["a message whose reply is streaming", [person("a")], [agent("r")], null],
   ["an empty reply that has just started", [person("a")], [agent("r", { text: " " })], "a"],
   ["a message whose turn asks the person something", [person("a")], [protocol("runtime_request")], null],
+  ["a message sent while an earlier question waits", [person("a")], [protocol("runtime_request", true)], "a"],
   ["a message whose turn only reports activity", [person("a")], [protocol("provider_activity")], "a"],
   ["a message the agent reacted to", [person("a", reaction("agent"))], [], null],
   ["a message only the person reacted to", [person("a", reaction("user"))], [], "a"],

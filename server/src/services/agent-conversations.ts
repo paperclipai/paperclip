@@ -308,7 +308,10 @@ export async function prepareConversationTurn(
                 and reply.origin = 'comment' and reply.author_agent_id = ${issue.conversationAgentId}::uuid and reply.deleted_at is null)
                 or exists (select 1 from issue_thread_interactions question where question.company_id = ${run.companyId}::uuid
                   and question.issue_id = ${issueId}::uuid and question.source_run_id = completed.id
-                  and question.created_by_agent_id = ${issue.conversationAgentId}::uuid)))`,
+                  and question.created_by_agent_id = ${issue.conversationAgentId}::uuid)
+                or exists (select 1 from issue_comment_reactions reaction where reaction.company_id = ${run.companyId}::uuid
+                  and reaction.issue_id = ${issueId}::uuid and reaction.created_by_run_id = completed.id
+                  and reaction.agent_id = ${issue.conversationAgentId}::uuid and reaction.emoji <> '👀')))`,
         }).from(issueComments).where(and(
           eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issueId),
           isNull(issueComments.deletedAt), isNull(issueComments.createdByRunId), isNull(issueComments.authorAgentId),

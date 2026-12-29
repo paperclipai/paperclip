@@ -20,7 +20,7 @@ function isSign(item: TaskChatItem, messageId: string): boolean {
     return item.settled || item.items.some((child) => isSign(child as TaskChatItem, messageId));
   }
   if (item.kind === "message") return item.author !== "human" && !item.chatMessage && item.text.trim().length > 0 && answers(item, messageId);
-  if (item.kind === "protocol" && item.surface === "runtime_request") return true;
+  if (item.kind === "protocol" && item.surface === "runtime_request") return !item.carried;
   return !QUIET_KINDS.has(item.kind);
 }
 
