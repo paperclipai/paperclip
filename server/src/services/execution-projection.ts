@@ -502,7 +502,7 @@ export async function executionProjectionsForRuns(
   for (const assignment of dotJournalAssignments) {
     const { runId, provider, offeredAt, offered, matchingGrokSession, controllerGeneration, phase } = assignment;
     if (dotJournalProviderByRun.get(runId) !== provider) continue;
-    if (offered) waitingByRun.set(runId, provider === "grok_bot" ? { provider, offeredAt } : { provider });
+    if (offered) waitingByRun.set(runId, { provider, offeredAt });
     const coordinator = coordinatorByRun.get(runId);
     if (provider === "grok_bot" && matchingGrokSession && controllerGeneration !== null && phase && coordinator &&
         !coordinator.resultId && !coordinator.failureCode &&
