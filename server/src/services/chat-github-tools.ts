@@ -513,7 +513,7 @@ export async function githubBotConnectionIdsForRun(
 /** Admission records whether this run was sponsored. Linking later cannot lend
  * a previously admitted guest the sponsor's personal connections. */
 export async function githubGuestBotConnectionForSession(
-  db: Db,
+  db: Pick<Db, "select" | "execute">,
   session: Pick<
     ToolGatewaySession,
     "companyId" | "agentId" | "runId" | "issueId"

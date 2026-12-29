@@ -128,7 +128,6 @@ import { getAppDefinitionForApplicationKey, isConnectorFeatureEnabled } from "@p
 import { connectionSourceSlug, pluginAppSlug } from "@paperclipai/shared";
 import { pluginAppCatalogFor } from "./plugin-app-catalog.js";
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
-import { inferToolRisk } from "./tool-risk-inference.js";
 import { executePluginConnectionTool as executePluginConnectionWorkerTool, pluginCatalogEntryCurrent, pluginConnectionIdentity, pluginConnectionToolTimeoutMs, PLUGIN_CONNECTOR_UNAVAILABLE_CODE } from "./plugin-connector-runtime.js";
 import { requestConfirmationPayloadSchema } from "@paperclipai/shared";
 import { instanceSettingsService } from "./instance-settings.js";
@@ -612,9 +611,9 @@ export class ToolGatewayHttpError extends Error {
 
 // Keep the authenticated identity and failure stage out of public error details.
 class RunToolUnavailable extends ToolGatewayHttpError {
-  readonly #audit: { referencedCatalogEntryId: string; denialCause: string };
+  readonly #audit: { referencedCatalogEntryId: string | null; denialCause: string };
 
-  constructor(referencedCatalogEntryId: string, denialCause:
+  constructor(referencedCatalogEntryId: string | null, denialCause:
     "candidate_unavailable" | "policy_denied_after_change" | "name_mismatch" | "binding_mismatch") {
     super(403, "Action unavailable for this run. Use paperclip_search_assigned_tools to find permitted actions. Only retry with the exact name and ref from the same fresh result.", "run_tool_unavailable");
     this.#audit = { referencedCatalogEntryId, denialCause };
@@ -2141,7 +2140,7 @@ export function createToolGatewayService(
     return (pluginToolDispatcher?.listToolsForAgent() ?? []).map((tool) => ({
       ...tool,
       providerType: "paperclip_plugin" as const,
-      risk: inferToolRisk(tool.name),
+      risk: tool.risk ?? "destructive",
     }));
   }
 
@@ -4267,7 +4266,8 @@ export function createToolGatewayService(
       );
     }
     const guestBotConnection = await githubGuestBotConnectionForSession(db, session);
-    if (guestBotConnection && tool.connectionId && (tool.connectionId !== guestBotConnection || tool.providerType !== "paperclip_github_chat"))
+    if (guestBotConnection && (tool.providerType === "paperclip_plugin" ||
+      (tool.connectionId && (tool.connectionId !== guestBotConnection || tool.providerType !== "paperclip_github_chat"))))
       throw new ToolGatewayHttpError(403, "Sponsored GitHub runs can only use their bot's governed connection; sponsorship does not grant personal credentials", "guest_connection_denied");
     if (session.identityContextId && session.agentId && tool.connectionId) {
       const [connection] = await db
@@ -5171,25 +5171,40 @@ export function createToolGatewayService(
     return discoveryCodec(options.toolActionSigningSecret?.trim() || resolveToolActionSigningSecret(), session, "operation");
   }
 
+  async function runPluginTools(
+    session: ToolGatewaySession, verified: VerifiedRunToolBinding, signal?: AbortSignal, invocationName?: string,
+  ): Promise<ToolGatewayDescriptor[]> {
+    if (verified.mode !== "standard" || !pluginToolDispatcher) return [];
+    const candidates = pluginTools().filter(tool => invocationName === undefined || tool.name === invocationName);
+    if (!candidates.length || await githubGuestBotConnectionForSession(db, session)) return [];
+    const allowed = await legacyPluginToolKeys(session.companyId, session.agentId);
+    const granted = candidates.filter(tool => allowed.has(legacyToolPluginKey(tool) ?? ""));
+    if (invocationName !== undefined || !granted.length) return granted;
+    return buildToolsForContext(session, signal, new Set(granted.map(tool => tool.name)), granted, true, true, verified.verifiedRows);
+  }
+
   async function verifyRunTool(
     session: ToolGatewaySession, target: RunToolBinding & { ref: string }, signal?: AbortSignal, call?: { parameters?: unknown },
   ) {
     const verified = await verifyRunToolBinding(session, target);
     const reference = readRunToolReference(referenceCodec(session), target.ref);
     if (!reference) throw new ToolGatewayHttpError(400, "Search again for this action", "run_tool_reference_invalid");
-    const [tool] = await resolveRunCandidates(session, target, [reference.catalogEntryId], call ? "invocation" : "discovery", signal, verified);
-    if (!tool) throw new RunToolUnavailable(reference.catalogEntryId, "candidate_unavailable");
+    const tool = reference.pluginName !== undefined
+      ? (await runPluginTools(session, verified, signal, call ? reference.pluginName : undefined)).find(t => t.name === reference.pluginName)
+      : (await resolveRunCandidates(session, target, [reference.catalogEntryId], call ? "invocation" : "discovery", signal, verified))[0];
+    const referencedCatalogEntryId = reference.catalogEntryId ?? null;
+    if (!tool) throw new RunToolUnavailable(referencedCatalogEntryId, "candidate_unavailable");
     if (operationDigest(tool) !== reference.digest) {
       if (call) {
         const parameters = await governedToolArguments(session, tool, call.parameters ?? {});
         const decision = await policyService.decide(policyInputForTool({ session, tool, parameters, consumeRateLimit: false }));
         if (!decision.allowed && decision.decision !== "require_approval") {
-          throw new RunToolUnavailable(reference.catalogEntryId, "policy_denied_after_change");
+          throw new RunToolUnavailable(referencedCatalogEntryId, "policy_denied_after_change");
         }
       }
       throw new ToolGatewayHttpError(409, "Action changed. Search again before calling it.", "tool_definition_changed");
     }
-    return { tool, digest: reference.digest, referencedCatalogEntryId: reference.catalogEntryId };
+    return { tool, digest: reference.digest, referencedCatalogEntryId };
   }
 
   async function buildToolsForContext(
@@ -12925,10 +12940,17 @@ export function createToolGatewayService(
     const digest = invocation.policyExplanation?.runOperationDigest;
     if (digest === undefined) return findToolForSession(session, invocation.toolName);
     const { companyId, agentId, runId, issueId, catalogEntryId } = invocation;
-    if (!agentId || !runId || !catalogEntryId) {
+    if (!agentId || !runId) {
       throw new ToolGatewayHttpError(403, "Action unavailable for this run", "run_tool_unavailable");
     }
-    const [candidate] = await resolveRunCandidates(session, { companyId, agentId, runId, issueId }, [catalogEntryId], "invocation");
+    const binding = { companyId, agentId, runId, issueId };
+    let candidate: ToolGatewayDescriptor | undefined;
+    if (invocation.providerType === "paperclip_plugin") {
+      const verified = await verifyRunToolBinding(session, binding);
+      [candidate] = await runPluginTools(session, verified, undefined, invocation.toolName);
+    } else if (catalogEntryId) {
+      [candidate] = await resolveRunCandidates(session, binding, [catalogEntryId], "invocation");
+    }
     if (!candidate) throw new ToolGatewayHttpError(403, "Action unavailable for this run", "run_tool_unavailable");
     const tool = await findToolForSession(session, invocation.toolName, candidate);
     if (candidate.requiredInstructions && hashToolValue(candidate.requiredInstructions) !== invocation.policyExplanation?.runGuidanceDigest) {
@@ -13179,6 +13201,18 @@ export function createToolGatewayService(
     }
     const { session, tool, parameters, argumentsSummary } = prepared;
 
+    async function dispatchApprovedPlugin(timeout: number) {
+      if (!session.runId || !session.agentId || !pluginToolDispatcher ||
+          invocation.providerType !== "paperclip_plugin" || invocation.policyExplanation?.runOperationDigest !== operationDigest(tool)) {
+        throw new ToolGatewayHttpError(409, "Plugin actions require their originating run", "approved_execution_unsupported");
+      }
+      const { companyId, agentId, runId, issueId, projectId } = session;
+      await resolveRunContext({ companyId, agentId, runId, issueId, projectId });
+      return runWithTimeout(pluginToolDispatcher.executeTool(tool.name, parameters, {
+        companyId, agentId, runId, projectId: projectId ?? "",
+      }), timeout);
+    }
+
     const startedAt = Date.now();
     // Keep dispatch and outcome persistence outside the preparation retry
     // boundary. Only the still-current claim may record the provider start.
@@ -13221,13 +13255,7 @@ export function createToolGatewayService(
               executeBuiltinTool(session, tool, parameters, invocation.id),
               executionTimeoutMs,
             )
-          : (() => {
-              throw new ToolGatewayHttpError(
-                409,
-                "Plugin actions cannot execute outside their originating run",
-                "approved_execution_unsupported",
-              );
-            })();
+          : await dispatchApprovedPlugin(executionTimeoutMs);
       const resultValidation = await validateToolContent({
         value: result,
         direction: "result",
@@ -14295,8 +14323,17 @@ export function createToolGatewayService(
       const verified = await verifyRunToolBinding(session, input);
       const secret = options.toolActionSigningSecret?.trim() || resolveToolActionSigningSecret();
       if (verified.mode === "skill_test") return { tools: [], nextCursor: null };
-      const result = await searchRunPage(db, session, secret, input, exactRunToolFilter, ids =>
-        resolveRunCandidates(session, input, ids, "discovery", input.signal, verified));
+      const result = await searchRunPage(db, session, secret, input, exactRunToolFilter,
+        ids => resolveRunCandidates(session, input, ids, "discovery", input.signal, verified),
+        async () => {
+          try {
+            return await runPluginTools(session, verified, input.signal);
+          } catch (err) {
+            input.signal?.throwIfAborted();
+            logger.warn({ err, runId: input.runId }, "Could not discover plugin tools for live app search");
+            return [];
+          }
+        });
       if (result.error) {
         throw new ToolGatewayHttpError(400, "Restart the search with a valid query and no cursor.", result.error);
       }
@@ -14657,6 +14694,7 @@ export function createToolGatewayService(
     async listPluginToolsForAgent(input: {
       companyId: string;
       agentId: string;
+      runId?: string | null;
     }): Promise<AgentToolDescriptor[]> {
       await assertAgentInCompany(input.companyId, input.agentId);
       const allowed = await legacyPluginToolKeys(input.companyId, input.agentId);
@@ -14665,6 +14703,7 @@ export function createToolGatewayService(
           companyId: input.companyId,
           agentId: input.agentId,
           tool,
+          heartbeatRunId: input.runId,
         }),
       );
       const visibleTools = decisions
@@ -16602,7 +16641,23 @@ export function createToolGatewayService(
             toolName: storedInvocation.toolName,
           });
         }
-        if (input.runTarget) await assertReviewedToolAccess(session, tool, storedParameters, { admittedInvocationId: storedInvocation.id });
+        const pluginDecisionInput = tool.providerType === "paperclip_plugin"
+          ? policyInputForTool({ session, tool, parameters: storedParameters })
+          : null;
+        const rejectPluginDenial = async (decisionInput: ToolAccessDecisionInput, accessDecision: ToolAccessDecision) => {
+          if (accessDecision.allowed || accessDecision.decision === "require_approval") return;
+          await policyService.writeAudit(decisionInput, accessDecision);
+          throw new ToolGatewayHttpError(
+            policyErrorStatus(accessDecision), accessDecision.explanation, accessDecision.reasonCode,
+            { invocationId: storedInvocation.id, actionRequestId: actionRequest.id, tool: tool.name },
+          );
+        };
+        if (pluginDecisionInput) {
+          await rejectPluginDenial(
+            pluginDecisionInput,
+            await policyService.decide(pluginDecisionInput, { admittedInvocationId: storedInvocation.id }),
+          );
+        } else if (input.runTarget) await assertReviewedToolAccess(session, tool, storedParameters, { admittedInvocationId: storedInvocation.id });
         const claimedAt = new Date();
         const [claimed] = await writeToolReviewChange(db, actionRequest.companyId, tx => tx
           .update(toolActionRequests)
@@ -16624,6 +16679,21 @@ export function createToolGatewayService(
             "Tool action request was already consumed",
             "action_already_consumed",
           );
+        }
+        if (pluginDecisionInput) {
+          const claim: ToolApprovalClaim = {
+            actionRequestId: claimed.id, invocationId: storedInvocation.id, claimedAt: claimed.updatedAt,
+          };
+          try {
+            if (tool.risk !== "read") await bindVerifiedApprovalArguments(storedInvocation, claim, storedParameters);
+            await rejectPluginDenial(
+              pluginDecisionInput,
+              await policyService.admitInvocation(pluginDecisionInput, storedInvocation.id, claim),
+            );
+          } catch (error) {
+            await releaseToolApproval(db, claim);
+            throw error;
+          }
         }
         await reflectToolActionInteractionLifecycle({
           actionRequestId: claimed.id,

@@ -32,6 +32,7 @@ import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { isBrowserUseConnection } from "../browser-use-client.js";
 import { restConnectorFor } from "../connectors/rest-registry.js";
 import { createHash } from "node:crypto";
+import { listRegisteredPluginToolNames } from "../tool-gateway-registry.js";
 import { constants as fsConstants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -868,7 +869,8 @@ export async function materializeSelectedSkills(runtimeConfig: Record<string, un
 }
 
 export async function resolveNativeRuntimeMcpSnapshot(input: { db: Db; agent: Pick<RuntimeAgent, "id" | "companyId">; runId: string }) {
-  const [effective, githubBotConnectionIds] = await Promise.all([
+  const [pluginToolNames, effective, githubBotConnectionIds] = await Promise.all([
+    listRegisteredPluginToolNames(input.db, { companyId: input.agent.companyId, agentId: input.agent.id, runId: input.runId }),
     toolAccessService(input.db).getEffectiveToolAssignmentsForAgent(input.agent.companyId, input.agent.id),
     // App access is optional runtime context. Keep usable assignments pinned, but
     // do not stop unrelated work because an assigned app needs attention.
@@ -931,9 +933,10 @@ export async function resolveNativeRuntimeMcpSnapshot(input: { db: Db; agent: Pi
       .filter((tool) => availableConnectionIds.has(tool.connectionId))
       .map((tool) => tool.id)
       .sort(),
+    ...(pluginToolNames.length ? { pluginTools: pluginToolNames } : {}),
   };
   const assignmentDigest = sha256(JSON.stringify(assignment));
-  return { assignmentSetId: `sha256:${assignmentDigest}`, digest: assignmentDigest, bindingId: assignment.connections.length ? `native-mcp:${input.runId}` : null };
+  return { assignmentSetId: `sha256:${assignmentDigest}`, digest: assignmentDigest, bindingId: assignment.connections.length || pluginToolNames.length ? `native-mcp:${input.runId}` : null };
 }
 
 export async function buildNativeRuntimeContext(input: { appTools?: "live" | "disabled"; db: Db; agent: RuntimeAgent; runId: string; runtimeConfig: Record<string, unknown>; runtimeSkillEntries: PaperclipSkillEntry[]; instructionWorkingCopy?: { rootPath: string; entryPath: string; kind?: "agent_files" } }): Promise<NativeRuntimeContextSnapshot> {

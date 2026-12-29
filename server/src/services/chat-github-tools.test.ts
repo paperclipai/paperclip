@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents,
   chatConversations,
@@ -15,8 +15,15 @@ import {
   runIdentityContexts,
   toolApplications,
   toolConnections,
+  toolPolicies,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
+import { grantLegacyPluginTools } from "../__tests__/helpers/legacy-plugin-tools.js";
+import { buildPaperclipRuntimeMcpServers } from "./heartbeat/run-preparation.js";
+import { resolveNativeRuntimeMcpSnapshot } from "./native-runtime/runtime-context.js";
+import type { PluginToolDispatcher } from "./plugin-tool-dispatcher.js";
+import { createToolGatewayService } from "./tool-gateway.js";
+import { registerToolGateway } from "./tool-gateway-registry.js";
 import { GITHUB_BOT_TOOLS, githubGuestBotConnectionForSession } from "./chat-github-tools.js";
 
 describe("GitHub review tool contract", () => {
@@ -109,6 +116,56 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.update(heartbeatRuns).set({ activeIdentityContextId: context.id }).where(eq(heartbeatRuns.id, run.id));
     return { companyId: f.company.id, agentId: f.second.id, runId: run.id, issueId: f.issue.id };
   }
+
+  it("excludes company plugins from guest assignments, existing gateways and live search", async () => {
+    const f = await fixture();
+    const source = await guestSource(f, false);
+    const binding = await sponsoredRun(f, source.commentId);
+    await grantLegacyPluginTools(db, binding.companyId, "fixture");
+    const name = "fixture:read_status";
+    await db.insert(toolPolicies).values({
+      companyId: binding.companyId, name: "Allow plugin", policyType: "allow", selectors: { toolNames: [name] },
+    });
+    const executeTool = vi.fn(async () => ({ pluginId: "fixture", toolName: "read_status", result: { content: "ready" } }));
+    const gateway = createToolGatewayService(db, {
+      toolActionSigningSecret: "guest-plugin-test",
+      pluginToolDispatcher: {
+        listToolsForAgent: () => [{
+          name, displayName: "Status", description: "Read a status.", risk: "read", pluginId: "fixture",
+          parametersSchema: { type: "object" },
+        }],
+        executeTool,
+      } as unknown as PluginToolDispatcher,
+    });
+    registerToolGateway(db, gateway);
+    vi.stubEnv("PAPERCLIP_API_URL", "https://paperclip.example.test");
+    try {
+      const input = { db, agent: f.second, runId: binding.runId };
+      const [server] = await buildPaperclipRuntimeMcpServers(input);
+      const gatewayPublicId = new URL(server!.url).pathname.split("/").at(-1)!;
+      const list = async () => (await gateway.listToolsForNamedGateway({ gatewayPublicId, bearerToken: server!.token })).map(t => t.name);
+      const session = await gateway.createSession(binding);
+      const search = () => gateway.searchRunTools({ ...binding, sessionToken: session.token, query: name });
+      expect(await list()).toContain(name);
+      const [entry] = (await search()).tools;
+      expect(entry?.name).toBe(name);
+      const original = await resolveNativeRuntimeMcpSnapshot(input);
+      await db.update(chatDeliveries).set({ normalizedEvent: { githubAuthority: { guest: true } } })
+        .where(eq(chatDeliveries.companyId, binding.companyId));
+      expect(await githubGuestBotConnectionForSession(db, binding)).toBe(source.connectionId);
+      expect(await gateway.listPluginToolsForAgent(binding)).toEqual([]);
+      expect((await resolveNativeRuntimeMcpSnapshot(input)).digest).not.toBe(original.digest);
+      expect(await list()).not.toContain(name);
+      expect((await search()).tools).toEqual([]);
+      await expect(gateway.executeTool({ gatewayPublicId, sessionToken: server!.token, tool: name }))
+        .rejects.toMatchObject({ status: 403, reasonCode: "guest_connection_denied" });
+      await expect(gateway.executeTool({ sessionToken: session.token, runTarget: { ...binding, ref: entry!.ref }, parameters: {} }))
+        .rejects.toMatchObject({ status: 403, reasonCode: "run_tool_unavailable" });
+      expect(executeTool).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 
   it.each(["agent", "task"])("finds no guest sponsor when the run chain continues another %s", async (fault) => {
     const f = await fixture();

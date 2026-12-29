@@ -21,6 +21,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import { EventEmitter } from "node:events";
+import { legacyToolsAppDefinition } from "../services/plugin-app-catalog.js";
 import { createPluginToolDispatcher } from "../services/plugin-tool-dispatcher.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 
@@ -308,5 +309,24 @@ describe("dispatcher — worker re-spawn after container restart", () => {
 
     // All liveness checks went through the UUID, never the pluginKey.
     expect(isRunning).not.toHaveBeenCalledWith(PLUGIN_KEY);
+  });
+});
+
+
+describe("declared legacy plugin risk", () => {
+  it.each([undefined, "read", "write", "destructive"] as const)("carries %s through registration and discovery", (risk) => {
+    const dispatcher = createPluginToolDispatcher({ workerManager: createUuidKeyedWorkerManager() });
+    const tool = { ...MANIFEST.tools![0]!, ...(risk === undefined ? {} : { risk }) };
+    dispatcher.registerPluginTools(PLUGIN_KEY, { ...MANIFEST, tools: [tool] }, PLUGIN_DB_ID);
+    expect(dispatcher.getTool(`${PLUGIN_KEY}:ping`)?.risk).toBe(risk);
+    expect(dispatcher.listToolsForAgent()[0]?.risk).toBe(risk);
+  });
+
+  it.each([
+    [undefined, "destructive"], ["read", "read"], ["write", "write"], ["destructive", "destructive"],
+  ] as const)("uses declared %s risk and a conservative catalog default", (risk, expected) => {
+    const tool = { ...MANIFEST.tools![0]!, name: "sync", ...(risk === undefined ? {} : { risk }) };
+    expect(legacyToolsAppDefinition({ pluginKey: PLUGIN_KEY, manifestJson: { ...MANIFEST, capabilities: ["agent.tools.register"], tools: [tool] } }))
+      .toMatchObject({ methods: [{ tools: { kind: "static", list: [{ name: "sync", risk: expected }] } }] });
   });
 });

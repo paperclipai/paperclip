@@ -60,6 +60,7 @@ export interface AgentToolDescriptor {
   description: string;
   /** JSON Schema describing the tool's input parameters. */
   parametersSchema: Record<string, unknown>;
+  risk?: "read" | "write" | "destructive";
   /** The plugin that provides this tool. */
   pluginId: string;
 }
@@ -284,6 +285,7 @@ export function createPluginToolDispatcher(
       displayName: tool.displayName,
       description: tool.description,
       parametersSchema: tool.parametersSchema,
+      ...(tool.risk === undefined ? {} : { risk: tool.risk }),
       pluginId: tool.pluginDbId,
     };
   }
