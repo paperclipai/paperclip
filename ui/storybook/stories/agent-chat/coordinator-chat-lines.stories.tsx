@@ -169,7 +169,7 @@ const replyReferenceItems: TaskChatItem[] = [
     authorName: "Mayer",
     agent: mayer,
     timestamp: "9m ago",
-    replyTo: { id: "ref-user-msg", authorName: "You", excerpt: "in the tasks tab is there a way to filter by routine?" },
+    replyTo: { id: "ref-user-msg", authorName: "You", isCurrentUser: true, excerpt: "in the tasks tab is there a way to filter by routine?" },
     text: "Yes — open the Filter menu in Tasks and choose Routine.",
   },
   {
