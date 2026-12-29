@@ -850,20 +850,22 @@ describe("durable Dot Runner integration", () => {
       }
       expect(Object.hasOwn(workTool?.inputSchema.properties ?? {}, "receiptOnly")).toBe(provider === "grok_bot");
       const finishTool = definitions.find(tool => tool.name === `${toolPrefix}_finish`);
+      expect(finishTool?.inputSchema.properties).toMatchObject({
+        reportRequestId: expect.any(Object), report: expect.any(Object), result: expect.any(Object),
+      });
       const capabilities = await f.broker.capabilities(f.principal);
       if (provider === "grok_bot") {
         expect(requestTool?.description).toContain(prompt);
         expect(requestTool?.description).toContain("new task's description");
         expect(capabilities.idle.instruction).toContain("when an existing routine asks you to pass the full request");
         expect(finishTool?.description).toContain("accepted blocked report");
-        expect(finishTool?.inputSchema.properties).toHaveProperty("reportRequestId");
         expect(explicitlyRequestsFileOutput(prompt)).toBe(false);
         expect(explicitlyRequestsFileOutput(`${prompt}\n${childInstructions}`)).toBe(true);
       } else {
         expect(requestTool?.description).not.toContain("new task's description");
         expect(capabilities.idle.instruction).not.toContain("new task's description");
         expect(finishTool?.description).not.toContain("accepted blocked report");
-        expect(finishTool?.inputSchema.properties).not.toHaveProperty("reportRequestId");
+        expect(finishTool?.description).toContain("after explicit acceptance");
       }
       const requests = await Promise.all([1, 2, 3].map(async () => (
         await tools.callTool(f.principal, `${toolPrefix}_request_turn`, { prompt, requestId })
