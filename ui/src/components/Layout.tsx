@@ -248,9 +248,10 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     return () => observer?.disconnect();
   }, [measureChatSpace]);
 
-  // Chat keeps its header beside the agent sidebar, including before an agent is selected.
+  // Desktop task detail and agent chat both keep their header inside the left
+  // column so the right-pane tab strip aligns at the very top of the viewport.
   const useStreamlinedTaskDetailShell = streamlinedUiEnabled && (isTaskDetailRoute || isAgentChatRoute);
-  const useInsetTaskDetailHeader = useStreamlinedTaskDetailShell && !isAgentChatRoute;
+  const useInsetTaskDetailHeader = !isMobile && useStreamlinedTaskDetailShell;
   const isToolsRoute = companyPathSegments[0]?.toLowerCase() === "tools";
   const isAppsRoute = companyPathSegments[0]?.toLowerCase() === "apps";
   const showAppsDeveloperTabs = hasAppsDeveloperTabs();
@@ -742,27 +743,28 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
         ) : null}
 
         <div className={cn("app-content-column flex min-w-0 flex-col", isMobile ? "w-full" : "h-full flex-1")}>
-          <div
-            className={cn(
-              "app-breadcrumb",
-              !isMobile && useInsetTaskDetailHeader && "hidden",
-              isMobile && "sticky top-0 z-20 bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/85",
-            )}
-          >
-            <StandaloneBrowserControls mobile={isMobile} />
-            <BreadcrumbBar
-              showPropertiesToggle={isAgentChatRoute}
-              titleAddon={useDecChatTopNav ? <AgentConversationsSidebar topNavSwitcher /> : undefined}
-              toolbarAction={
-                useDecChatTopNav ? (
-                  <AgentConversationsSidebar topNavActions />
-                ) : chatListCollapsed ? (
-                  <AgentConversationsSidebar compact />
-                ) : undefined
-              }
-            />
-            {mobileContextualNav}
-          </div>
+          {useInsetTaskDetailHeader ? null : (
+            <div
+              className={cn(
+                "app-breadcrumb",
+                isMobile && "sticky top-0 z-20 bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/85",
+              )}
+            >
+              <StandaloneBrowserControls mobile={isMobile} />
+              <BreadcrumbBar
+                showPropertiesToggle={isAgentChatRoute}
+                titleAddon={useDecChatTopNav ? <AgentConversationsSidebar topNavSwitcher /> : undefined}
+                toolbarAction={
+                  useDecChatTopNav ? (
+                    <AgentConversationsSidebar topNavActions />
+                  ) : chatListCollapsed ? (
+                    <AgentConversationsSidebar compact />
+                  ) : undefined
+                }
+              />
+              {mobileContextualNav}
+            </div>
+          )}
           <div className={cn(
             "app-content-row",
             isMobile ? "block" : "flex flex-1 min-h-0",
@@ -774,21 +776,41 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
               </SecondarySidebar>
             ) : null}
             <div
-              ref={desktopAgentChat ? chatAreaRef : undefined}
-              className={cn(desktopAgentChat ? "flex min-w-0 flex-1" : !isMobile && useStreamlinedTaskDetailShell ? "flex min-w-0 flex-1 flex-col" : "contents")}
+              className={cn(
+                useInsetTaskDetailHeader
+                  ? "flex min-w-0 flex-1 flex-col"
+                  : desktopAgentChat
+                    ? "flex min-w-0 flex-1"
+                    : "contents",
+              )}
             >
-              {showDesktopAgentChatSidebar ? (
-                <SecondarySidebar className={cn("w-(--sz-280px) shrink-0 bg-background", chatListCollapsed && "hidden")}>
-                  {secondarySidebar}
-                </SecondarySidebar>
-              ) : null}
-              {!isMobile && useInsetTaskDetailHeader ? (
-                <>
+              {useInsetTaskDetailHeader ? (
+                <div className="app-breadcrumb shrink-0">
                   <StandaloneBrowserControls mobile={false} />
-                  <BreadcrumbBar taskDetailLayout />
-                </>
+                  <BreadcrumbBar
+                    taskDetailLayout={isTaskDetailRoute && !isAgentChatRoute}
+                    showPropertiesToggle
+                    titleAddon={useDecChatTopNav ? <AgentConversationsSidebar topNavSwitcher /> : undefined}
+                    toolbarAction={
+                      useDecChatTopNav ? (
+                        <AgentConversationsSidebar topNavActions />
+                      ) : chatListCollapsed ? (
+                        <AgentConversationsSidebar compact />
+                      ) : undefined
+                    }
+                  />
+                </div>
               ) : null}
-              <main
+              <div
+                ref={desktopAgentChat ? chatAreaRef : undefined}
+                className={cn(desktopAgentChat ? "flex min-h-0 min-w-0 flex-1" : "contents")}
+              >
+                {showDesktopAgentChatSidebar ? (
+                  <SecondarySidebar className={cn("w-(--sz-280px) shrink-0 bg-background", chatListCollapsed && "hidden")}>
+                    {secondarySidebar}
+                  </SecondarySidebar>
+                ) : null}
+                <main
               id="main-content"
               ref={mainContentRef}
               data-mobile-nav={isMobile ? (mobileNavVisible ? "visible" : "hidden") : undefined}
@@ -840,7 +862,8 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
                   <Outlet />
                 </RouteErrorBoundary>
               )}
-              </main>
+                </main>
+              </div>
             </div>
             <PropertiesPanel taskDetailLayout={!isMobile && (useStreamlinedTaskDetailShell || (coordinatorWorkspaceEnabled && companyPathSegments[0]?.toLowerCase() === "decisions"))} />
           </div>
