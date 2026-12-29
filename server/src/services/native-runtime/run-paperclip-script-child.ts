@@ -839,7 +839,7 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
             const message = _JSONParse(page.data)?.error;
             if (typeof message === "string") detail = message.slice(0, 512);
           } catch {
-            // Keep the HTTP status if the error body is malformed.
+            detail = undefined;
           }
         }
         throw new _TypeError("API GET failed (" + page.status + ")" + (detail ? ": " + detail : ""));

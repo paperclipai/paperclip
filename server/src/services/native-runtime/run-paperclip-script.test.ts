@@ -91,6 +91,32 @@ describe("run_paperclip_script sandbox runtime", () => {
     expect(dispatchToolCall).toHaveBeenCalledTimes(2);
   }, SANDBOX_TEST_TIMEOUT_MS);
 
+  it.each([
+    ["malformed JSON", "{", null, undefined, ""],
+    ["non-string error", '{"error":42}', null, undefined, ""],
+    ["incomplete window", '{"error":"prefix"}', 18, undefined, ""],
+    ["existing error", '{"error":"body"}', null, "original", ": original"],
+    ["long message", JSON.stringify({ error: "x".repeat(513) }), null, undefined, ": " + "x".repeat(512)],
+  ] as const)("handles a 400 response with %s", async (_, data, nextOffsetBytes, error, suffix) => {
+    const envelope = await executePaperclipScript({
+      tools: [{ name: "call_api", description: "API", readOnly: true }],
+      input: {
+        readOnly: true,
+        args: {},
+        timeoutMs: 10000,
+        code: `
+          try { await paperclip.getApiJson({ operationId: "GET /api/issues" }); }
+          catch (error) { return error.message; }
+        `,
+      },
+      dispatchToolCall: async () => ({
+        ok: false, status: 400, contentType: "application/json", data, error,
+        responseText: { offsetBytes: 0, nextOffsetBytes, totalBytes: data.length + (nextOffsetBytes ? 1 : 0) },
+      }),
+    });
+    expect(envelope.result).toBe("API GET failed (400)" + suffix);
+  }, SANDBOX_TEST_TIMEOUT_MS);
+
   it("reports task sort validation and accepts the documented creation sort", async () => {
     const message = "sortField must be 'updated', 'created', or 'id' when provided";
     const server = createServer((req, res) => {
