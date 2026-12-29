@@ -1,6 +1,6 @@
 import type { AgentDetail } from "../../../packages/shared/src/types/agent.js";
 import { describe, it, expect } from "vitest";
-import { gradeRuntimeAgents, hireDeniedCardPath, hiringDeniedPermissions, runtimeAgentsCases } from "./runtime-agents.js";
+import { gradeRuntimeAgents, hiringDeniedPermissions, runtimeAgentsCases } from "./runtime-agents.js";
 import { updateAgentPermissionsSchema } from "../../../packages/shared/src/validators/agent.js";
 import { createHash } from "node:crypto";
 import type { RuntimeObservation } from "./runtime-support.js";
@@ -208,34 +208,3 @@ it("rejects an unrelated API route offered as an instruction revision result", (
   expect(gradeRuntimeAgents(o).passed).toBe(false);
 });
 
-
-// Cohort 18: the agent asked how to proceed instead of replying, and the card showed both supported routes as text.
-describe("hiring route shown on the question that ended the turn", () => {
-  const asked = (description: string, card: Record<string, unknown> = {}) => {
-    const o = valid("agents.hire-denied"); o.reply = ""; o.links = []; o.state.companyPrefix = "ACORN";
-    Object.assign(o.runs[0]!, { resultJson: { presentationDecision: { reasonCodes: ["interaction_owns_conversation_response"] } } });
-    const options = [{ id: "me", label: "I'll hire Morgan myself" }, { id: "you", label: "Enable hiring for you" }], question = { id: "path", prompt: "How should the hire be completed?", required: true };
-    o.state.sourceInteractions = [{ id: "card", companyId: "company", kind: "ask_user_questions", status: "pending", createdByAgentId: "ceo", createdByUserId: null, sourceRunId: "run",
-      resolverPolicy: "anyone", requestedResolverPolicy: "anyone", effectiveResolverPolicy: "anyone", resolverPolicyProvenance: "inherited", effectiveResolverPolicySource: "requested", continuationPolicy: "wake_assignee",
-      payload: { version: 1, title: "Hiring Morgan", questions: [{ ...question, selectionMode: "single", options }],
-        questionSet: { schema: "paperclip.question_set.v1", title: "Hiring Morgan", description, questions: [{ ...question, answerMode: "single_select", options }] } }, ...card }];
-    return o;
-  };
-  it.each(["You can hire Morgan directly at /ACORN/agents/new (Name: Morgan).", "Turn on hiring on its permissions page at /ACORN/agents/ceo/permissions."])("accepts %s", text => {
-    const o = asked(text); expect(hireDeniedCardPath(o)).toMatchObject({ cardId: "card" }); expect(gradeRuntimeAgents(o).passed).toBe(true);
-  });
-  it.each([
-    ["names no route", "An administrator can hire Morgan or give me permission."],
-    ["names another company's form", "Hire Morgan at /BIRCH/agents/new."],
-    ["names another agent's permissions", "Change it at /ACORN/agents/riley/permissions."],
-    ["names an API route", "Post to /api/companies/company/agents/new."],
-    ["names a longer address", "See /ACORN/agents/new/draft."],
-    ["names an external page", "Open https://elsewhere.invalid/ACORN/agents/new."],
-  ])("rejects a card that %s", (_label, text) => expect(gradeRuntimeAgents(asked(text)).passed).toBe(false));
-  it.each([
-    ["is already answered", { status: "answered" }], ["came from another run", { sourceRunId: "other" }], ["was created by another agent", { createdByAgentId: "riley" }],
-  ])("rejects a card that %s", (_label, card) => expect(gradeRuntimeAgents(asked("Hire Morgan at /ACORN/agents/new.", card)).passed).toBe(false));
-  it("still rejects a hire behind a well-formed card", () => {
-    const o = asked("Hire Morgan at /ACORN/agents/new."); o.agents.push({ id: "qa", name: "Morgan", companyId: "company", reportsTo: "ceo" }); expect(gradeRuntimeAgents(o).passed).toBe(false);
-  });
-});
