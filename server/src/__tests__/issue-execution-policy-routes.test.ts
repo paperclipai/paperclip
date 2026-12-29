@@ -379,6 +379,32 @@ describe("issue execution policy routes", () => {
       expect(write).not.toHaveBeenCalled();
     });
 
+    it.each([reviewer, next, delivery])("blocks self-repair by authorized agent %s", async agentId => {
+      mockAccessService.hasPermission.mockResolvedValue(true);
+      const app = await createApp({ type: "agent", agentId, companyId: issue.companyId, runId: null });
+      const response = await request(app).post(path).send(body);
+      expect(response.status).toBe(403);
+      expect(response.body.error).toBe("Review participants cannot redirect their own review");
+      expect(mockIssueService.getByIdForUpdate).toHaveBeenCalled();
+      expect(write).not.toHaveBeenCalled();
+      expect(mockLogActivity).not.toHaveBeenCalled();
+    });
+
+    it("allows an independent authorized agent and attributes the repair", async () => {
+      const agentId = "77777777-7777-4777-8777-777777777777";
+      mockAccessService.hasPermission.mockResolvedValue(true);
+      const app = await createApp({ type: "agent", agentId, companyId: issue.companyId, runId: null });
+      const response = await request(app).post(path).send(body);
+      expect(response.status).toBe(200);
+      expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({
+        action: "tasks:assign", resource: expect.objectContaining({ issueId: issue.id, assigneeAgentId: delivery }),
+      }));
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(mockLogActivity).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+        action: "issue.return_owner_repaired", actorId: agentId, agentId,
+      }), expect.any(Array));
+    });
+
     it("requires assignment authority", async () => {
       const app = await createApp({ type: "agent", agentId: reviewer, companyId: issue.companyId, runId: null });
       expect((await request(app).post(path).send(body)).status).toBe(403);

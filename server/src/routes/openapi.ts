@@ -12817,6 +12817,25 @@ registerCurrentRoute({
 
 registerCurrentRoute({
   method: "post",
+  path: "/api/issues/{id}/recovery-actions/repair-return-owner",
+  tags: ["issues"],
+  summary: "Correct a conflicting return owner without resetting the pending review",
+  body: z.object({
+    expectedStageId: z.string().guid(),
+    expectedAttemptId: z.string().guid(),
+    expectedReturnAgentId: z.string().guid(),
+    expectedPolicy: z.record(z.string(), z.unknown()),
+    returnAgentId: z.string().guid(),
+    reason: z.string().trim().min(1).max(1000),
+  }).strict(),
+  responses: {
+    200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden,
+    404: r.notFound, 409: r.conflict, 422: r.unprocessable,
+  },
+});
+
+registerCurrentRoute({
+  method: "post",
   path: "/api/issues/{id}/recovery-actions/resolve",
   tags: ["issues"],
   summary: "Resolve an issue recovery action",
