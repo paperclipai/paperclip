@@ -9,7 +9,7 @@ const compress = promisify(brotliCompress);
 const COMPRESSIBLE_EXTENSIONS = new Set([".js", ".css", ".svg", ".json"]);
 const MIN_BYTES = 1024;
 
-type CompressedAsset = { body: Buffer; etag: string };
+type CompressedAsset = { body: Buffer; etag: string; lastModified: string };
 
 async function readWhole(filename: string): Promise<{ source: Buffer; mtimeMs: number } | null> {
   const file = await open(filename, "r");
@@ -43,6 +43,7 @@ async function load(filename: string): Promise<CompressedAsset | null> {
   return {
     body: Buffer.from(compressed),
     etag: `"${size.toString(16)}-${Math.floor(file.mtimeMs).toString(16)}-br"`,
+    lastModified: new Date(file.mtimeMs).toUTCString(),
   };
 }
 
@@ -85,6 +86,7 @@ export function compressedUiAssets(root: string): RequestHandler {
     res.vary("Accept-Encoding");
     res.set("Cache-Control", "public, max-age=31536000, immutable");
     res.set("ETag", asset.etag);
+    res.set("Last-Modified", asset.lastModified);
     if (req.fresh) {
       res.status(304).end();
       return;

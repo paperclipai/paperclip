@@ -50,14 +50,18 @@ export async function listenWithParallelAccept(
   }
   const boundPort = (server.address() as AddressInfo).port;
   const extras: NetServer[] = [];
+  let extrasClosed: Promise<unknown> | null = null;
   const closeServer = server.close.bind(server);
+  const emit = server.emit.bind(server) as (event: string | symbol, ...args: unknown[]) => boolean;
   server.close = (callback?: (error?: Error) => void) => {
-    const extrasClosed = Promise.all(extras.splice(0).map(closed));
-    closeServer((error?: Error) => {
-      void extrasClosed.then(() => callback?.(error));
-    });
-    return server;
+    extrasClosed ??= Promise.all(extras.splice(0).map(closed));
+    return closeServer(callback);
   };
+  server.emit = ((event: string | symbol, ...args: unknown[]) => {
+    if (event !== "close" || !extrasClosed) return emit(event, ...args);
+    void extrasClosed.then(() => emit(event, ...args));
+    return true;
+  }) as typeof server.emit;
   try {
     for (let index = 1; index < listeners; index += 1) {
       const extra = createServer({ allowHalfOpen: true, noDelay: true }, (socket) => {

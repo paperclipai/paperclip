@@ -68,6 +68,10 @@ describe("built UI compression", () => {
     const fresh = await get("/assets/app.js", { "Accept-Encoding": "br", "If-None-Match": first.headers.etag! });
     expect(fresh.status).toBe(304);
     expect(fresh.body.length).toBe(0);
+    const unchanged = await get("/assets/app.js", { "Accept-Encoding": "br", "If-Modified-Since": first.headers["last-modified"]! });
+    expect(unchanged.status).toBe(304);
+    const changed = await get("/assets/app.js", { "Accept-Encoding": "br", "If-Modified-Since": new Date(0).toUTCString() });
+    expect(changed.status).toBe(200);
   });
   it.each(["/assets/missing.js", "/assets/%2e%2e/secret.js", "/assets/..%2fsecret.js", "/assets/%00.js", "/assets/%zz.js"])(
     "does not serve %s", async url => {

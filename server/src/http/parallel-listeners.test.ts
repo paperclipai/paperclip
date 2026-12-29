@@ -61,21 +61,33 @@ describe.runIf(process.platform === "linux")("listenWithParallelAccept", () => {
     expect(Math.max(...accepted.values())).toBeGreaterThan(1);
   });
 
-  it("closes every socket and waits for open requests", async () => {
-    const pending: Array<() => void> = [];
-    const server = start((_req, res) => { pending.push(() => res.end("late")); });
+  it("closes every socket and emits close only after requests on all listeners end", async () => {
+    const primary: Array<() => void> = [];
+    const extra: Array<() => void> = [];
+    const server = start((req, res) => {
+      const owner = (req.socket as unknown as { _server: unknown })._server;
+      (owner === server ? primary : extra).push(() => res.end("late"));
+    });
     await listenWithParallelAccept(server, { port: 0, host: "127.0.0.1", listeners: 8 });
     const { port } = server.address() as AddressInfo;
     const responses = Array.from({ length: 16 }, () => request(port));
-    await vi.waitFor(() => expect(pending).toHaveLength(16));
-    let closed = false;
-    const closing = new Promise<void>((resolve) => server.close(() => { closed = true; resolve(); }));
+    await vi.waitFor(() => expect(primary.length + extra.length).toBe(16));
+    expect(extra.length).toBeGreaterThan(0);
+    const onClose = vi.fn();
+    server.on("close", onClose);
+    const closing = new Promise<void>((resolve) => server.close(() => resolve()));
     await expect(request(port)).rejects.toMatchObject({ code: "ECONNREFUSED" });
-    expect(closed).toBe(false);
-    pending.forEach((finish) => finish());
+    primary.forEach((finish) => finish());
+    await vi.waitFor(async () => {
+      expect(await new Promise((resolve) => server.getConnections((_error, count) => resolve(count)))).toBe(0);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(onClose).not.toHaveBeenCalled();
+    extra.forEach((finish) => finish());
     expect(await Promise.all(responses)).toEqual(Array.from({ length: 16 }, () => "late"));
     server.closeIdleConnections();
     await closing;
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 
   it("refuses a port that a plain listener uses", async () => {
