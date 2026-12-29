@@ -1,8 +1,6 @@
 import { uiRefresh } from "@/lib/ui-refresh";
-import {
-  CoordinatorConversationTasksPanel,
-  CoordinatorProjectTasksPanel,
-} from "@/components/coordinator/CoordinatorConversationTasksPanel";
+import { CoordinatorConversationTasksPanel } from "@/components/coordinator/CoordinatorConversationTasksPanel";
+import { CoordinatorProjectTasksPanel } from "@/components/coordinator/CoordinatorProjectTasksPanel";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { TextAttachmentContext } from "@/context/TextAttachmentContext";
 import { TaskAttachmentPanel } from "./TaskAttachmentPanel";
@@ -1060,7 +1058,10 @@ function TaskSidePanelForScope({
     content = conversationAgentId ? (
       coordinatorWorkspaceEnabled
         ? <>
-            <div hidden={activeChatTask !== null}>
+            <div
+              hidden={activeChatTask !== null}
+              className={chatTaskOpens > 0 && !activeChatTask ? "chat-tasks-list-return" : undefined}
+            >
               {projectId ? (
                 <CoordinatorProjectTasksPanel
                   companyId={issue.companyId}
@@ -1075,19 +1076,23 @@ function TaskSidePanelForScope({
               )}
             </div>
             {activeChatTask ? (
-              <RightTaskPanel
+              <div
                 key={`${activeChatTask.taskRef}:${chatTaskOpens}`}
-                taskRef={activeChatTask.taskRef}
-                initialTitle={activeChatTask.title}
-                initialStack={chatTaskStackRef.current}
-                onStackChange={(nextStack) => {
-                  chatTaskStackRef.current = nextStack;
-                }}
-                centerTaskRefs={[issue.id, ...(issue.identifier ? [issue.identifier] : [])]}
-                parentCrumb={{ label: "Tasks", onSelect: showChatTaskList }}
-                opensTasksOnClick
-                onClose={showChatTaskList}
-              />
+                className="chat-tasks-detail-enter h-full min-h-0"
+              >
+                <RightTaskPanel
+                  taskRef={activeChatTask.taskRef}
+                  initialTitle={activeChatTask.title}
+                  initialStack={chatTaskStackRef.current}
+                  onStackChange={(nextStack) => {
+                    chatTaskStackRef.current = nextStack;
+                  }}
+                  centerTaskRefs={[issue.id, ...(issue.identifier ? [issue.identifier] : [])]}
+                  parentCrumb={{ label: "Tasks", onSelect: showChatTaskList }}
+                  opensTasksOnClick
+                  onClose={showChatTaskList}
+                />
+              </div>
             ) : null}
           </>
         : (

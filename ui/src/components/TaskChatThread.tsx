@@ -7,6 +7,7 @@ import {
   useProjectChatTimeline,
 } from "@/components/project-chat/project-chat-room";
 import { isReplyResult } from "@/lib/reply-result";
+import { DuetRunPickup } from "./DuetRunPickup";
 import { compactWorkLabel } from "./task-chat/TaskChatRunnerTimeline";
 import {
   hasIndexedVisibleRunAnswer,
@@ -3628,12 +3629,14 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     [composerPause, interruptingQueuedRunId, onInterruptQueued],
   );
 
+  const [takeoverOpenRequest, setTakeoverOpenRequest] = useState(0);
   const reopenToolReview = useCallback((interactionId: string) => {
     inputSelectionVersionRef.current += 1;
     const key = pendingComposerInputs.find(input => input.kind === "durable" && input.interaction.id === interactionId)?.key ?? `interaction:${interactionId}`;
     explicitlyOpenedInputRef.current = key;
     setSelectedPendingKey(key);
     setTakeoverMode("open");
+    setTakeoverOpenRequest(count => count + 1);
   }, [pendingComposerInputs]);
 
   const { isMobile } = useSidebar();
@@ -3796,6 +3799,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     takeoverMode === "open" && selectedPendingInput && takeoverContent
       ? {
           id: selectedPendingInput.key,
+          openRequest: takeoverOpenRequest,
           anchoredInteractionId: mobileComposerInteractionId ?? undefined,
           label: selectedPendingInput.label,
           hideLabel:
@@ -4452,6 +4456,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                                   </TaskChatShimmerScope>
                                 </div>
                               ) : null}
+                              {liveRun && <DuetRunPickup activeRun={liveRun} liveRuns={liveRuns} agentMap={agentMap} />}
                               {tailStartedTasks.length || tailMessagedTasks.length
                                 ? <StartedTaskRows tasks={tailStartedTasks} messaged={tailMessagedTasks} /> : null}
                               {tailTaskCreationItems.map(item => item.kind === "interaction" ? (

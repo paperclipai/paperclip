@@ -2,7 +2,7 @@ import { expect, within } from "storybook/test";
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { appearanceForPalette } from "@paperclipai/shared";
 import { ExperimentalProjectBasedChatsSetting } from "@/components/ExperimentalProjectBasedChatsSetting";
-import { CoordinatorProjectTasksPanel } from "@/components/coordinator/CoordinatorConversationTasksPanel";
+import { CoordinatorProjectTasksPanel } from "@/components/coordinator/CoordinatorProjectTasksPanel";
 import { CoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
 import { TaskPanelPeekContext } from "@/context/TaskPanelPeekContext";
 import { prepareFixtureApi } from "../../support/capability-gaps/api";

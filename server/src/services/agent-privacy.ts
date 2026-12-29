@@ -1,6 +1,7 @@
 import type { Request } from "express";
-import { and, eq, isNull, ne } from "drizzle-orm";
-import { inTextArray, inUuidArray } from "../database-id-filter.js";
+import { and, eq, isNull, ne, sql } from "drizzle-orm";
+import type { AnyPgColumn } from "drizzle-orm/pg-core";
+import { inTextArray, inUuidArray, textAsUuid } from "../database-id-filter.js";
 import {
   agentAccessMembers,
   agents,
@@ -14,7 +15,7 @@ import {
 import { isUuidLike, type AgentAccessMember, type AgentAccessSubjectType, type AgentVisibility } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
 import type { AuthorizationActor } from "./authorization.js";
-import { getActorTeamIds, resolveActorResponsibleUserIds } from "./authorization-read-scope.js";
+import { actorHasTeamMembershipSql, getActorTeamIds, resolveActorResponsibleUserIds } from "./authorization-read-scope.js";
 import { isStandardTrustRequest } from "../routes/agent-person-authz.js";
 import { teamService } from "./teams.js";
 
@@ -345,6 +346,24 @@ export async function enrichAgentAccessMembers(
           ? teamLabels.get(row.subjectId) ?? row.subjectId
           : agentLabels.get(row.subjectId) ?? row.subjectId,
   }));
+}
+
+/** Non-privileged user branch of filterReadableAgentsForPrivacy for statements
+ * which must authorize each row's original operator, including write fences.
+ * The enclosing query joins agents and checks active company membership. */
+export function agentVisibleToUserSql(userId: string | AnyPgColumn) {
+  const memberOf = (teamIdColumn: Parameters<typeof actorHasTeamMembershipSql>[0]["teamIdColumn"]) =>
+    actorHasTeamMembershipSql({ companyIdColumn: agents.companyId, teamIdColumn, subjectType: "user", subjectId: userId });
+  return sql<boolean>`(
+    ${agents.visibility} <> 'private' or ${agents.privacyOwnerUserId} = ${userId}
+    or (${agents.ownerTeamId} is not null and ${memberOf(agents.ownerTeamId)})
+    or exists (
+      select 1 from ${agentAccessMembers}
+      where ${agentAccessMembers.companyId} = ${agents.companyId} and ${agentAccessMembers.agentId} = ${agents.id}
+        and ((${agentAccessMembers.subjectType} = 'user' and ${agentAccessMembers.subjectId} = ${userId})
+          or (${agentAccessMembers.subjectType} = 'team' and ${memberOf(textAsUuid(agentAccessMembers.subjectId))}))
+    )
+  )`;
 }
 
 /**

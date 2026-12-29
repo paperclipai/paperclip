@@ -4,7 +4,7 @@ import { CircleCheck, MoreVertical, Settings, Settings2 } from "lucide-react";
 import type { Agent, Issue, MinichatPageContextPayload, Project, ProjectChatLane } from "@paperclipai/shared";
 import { accountSessionQueryOptions, useAccountIdentity } from "@/api/companies-query";
 import { projectsApi } from "@/api/projects";
-import { CoordinatorProjectTasksPanel } from "@/components/coordinator/CoordinatorConversationTasksPanel";
+import { CoordinatorProjectTasksPanel } from "@/components/coordinator/CoordinatorProjectTasksPanel";
 import { usePrimaryAgentPresentation } from "@/components/primary-agent/PrimaryAgentPresentation";
 import {
   PROJECT_CHAT_PEOPLE,

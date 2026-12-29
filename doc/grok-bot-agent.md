@@ -148,8 +148,12 @@ If the connection needs recovery, restore it before using direct tools.
 The originating conversation checks the same request while admission is queued.
 A recently started Runner can return its offer in that call. Paperclip gives
 startup up to 15 seconds within the admission request before returning a pending
-receipt. Bot-initiated admission delivers its offer to the originating
-conversation. Keep the request ID and arguments stable. On clients without
+receipt. A pending receipt includes `pickupCall` and the Paperclip task link.
+In the originating conversation, wait `retryAfterMs` and use that call as
+returned. It checks the same request with `paperclip_grok_request_work`,
+`receiptOnly: true`, and the original task and request IDs. The call needs no
+prompt and cannot admit work. The original request does not start another Grok
+routine. On clients without
 an `includeAssignment` option, `paperclip_grok_request_turn` can return the
 current `offer` with schemas for task lookup, creation and completion. Use
 that offer directly. After acceptance, load the full catalog once with
@@ -165,11 +169,14 @@ requests through `paperclip_grok_request_work`. If only an assignment ID is avai
 read it with `paperclip_grok_read`. Accept offered work separately with
 `paperclip_grok_accept`. Never accept the same work twice.
 
-If `offerAvailable` is false, stop and check the original run. Otherwise retry
-the same request while its status is `requested` and the assignment is absent. A terminal
-`admission_completed` or `admission_failed` receipt ends the wait. Human-assigned
-work and continuations after an answered question use their normal assignment
-wakes.
+If the cached tool schema does not support `receiptOnly`, use
+`paperclip_grok_inbox` and look for an assignment with the exact receipt
+`runId`, when available. Keep `receiptOnly` on the advertised call. If
+`offerAvailable` is false, stop and check the original run. An offer or a
+terminal `admission_completed` or `admission_failed` receipt ends pickup. If five
+checks return neither, or the user forbids status checks, share the task link
+and explain that pickup will not continue automatically. Human-assigned work
+and continuations after an answered question use their normal assignment wakes.
 
 ## Files and completion
 
