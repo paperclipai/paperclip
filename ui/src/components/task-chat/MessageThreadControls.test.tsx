@@ -5,11 +5,19 @@ import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { ComposerReplyTarget, createReplyDraft, MessageReplyButton, MessageReplyLine, MessageThreadProvider, useMessageThreadControl, useThreadComposerRef } from "./MessageThreadControls";
+import { saveDraft } from "@/lib/composer-draft";
+import { ComposerReplyTarget, createReplyDraft, MessageReactions, MessageReplyButton, MessageReplyLine, MessageThreadProvider, useMessageThreadControl, useThreadComposerRef } from "./MessageThreadControls";
+import { TaskChatBubble } from "./TaskChatBubble";
 import { TaskChatBubbleActions } from "./TaskChatBubbleActions";
 
+const mockState = vi.hoisted(() => ({ artifactsV1: false }));
+
 vi.mock("@/context/ToastContext", () => ({ useToastActions: () => ({ pushToast: vi.fn() }) }));
-vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ companies: [], selectedCompany: null }) }));
+vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ companies: [], selectedCompany: null }), useOptionalCompany: () => null }));
+vi.mock("@/context/ThemeContext", () => ({ useTheme: () => ({ theme: "dark", resolvedTheme: "dark", setTheme: vi.fn() }) }));
+vi.mock("@/hooks/useArtifactsV1Enabled", () => ({
+  useArtifactsV1Enabled: () => ({ enabled: mockState.artifactsV1, loaded: true }),
+}));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -40,6 +48,7 @@ let container: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;
 
 beforeEach(() => {
+  mockState.artifactsV1 = false;
   vi.stubGlobal("requestAnimationFrame", (callback: () => void) => { callback(); return 0; });
   container = document.body.appendChild(document.createElement("div"));
   root = createRoot(container);
@@ -89,4 +98,98 @@ it.each([[undefined, "#comment-old"], ["/issues/PAP-2", "/issues/PAP-2#comment-o
     </MessageThreadProvider></QueryClientProvider></MemoryRouter>,
   ));
   expect(container.querySelector('[data-testid="task-chat-reply-line"]')?.getAttribute("href")).toBe(expected);
+});
+
+it("brings the reply target of an unsent draft back after a reload, and not without a draft or after sending", () => {
+  const key = "paperclip:agent-chat-draft:reload", target = { id: "m", authorName: "Mayer", excerpt: "Friday works." };
+  createReplyDraft(key).set(target);
+  expect(createReplyDraft(key).get()).toBeNull();
+  saveDraft(key, "Make it shorter");
+  expect(createReplyDraft(key).get()).toBeNull();
+  createReplyDraft(key).set(target);
+  expect(createReplyDraft(key).get()).toEqual(target);
+  createReplyDraft(key).begin("attempt");
+  expect(createReplyDraft(key).get()).toBeNull();
+});
+
+it("overlaps enlarged reaction pills with the viewer's blue bubble and enlarges agent reactions without overlap", async () => {
+  const control = { ...createThreadControl(), nameOf: (actor: { type: string; id: string }) => (actor.id === "me" ? "You" : "Mayer") };
+  const createdAt = "2026-12-29T04:00:00.000Z";
+  const userReactions = [{ emoji: "👀", actors: [{ type: "agent" as const, id: "agent-1", createdAt }] }];
+  const agentReactions = [
+    { emoji: "👍", actors: [{ type: "user" as const, id: "me", createdAt }, { type: "agent" as const, id: "agent-1", createdAt }] },
+  ];
+  await act(async () => root.render(
+    <MemoryRouter><QueryClientProvider client={new QueryClient()}><MessageThreadProvider control={control}>
+      <TaskChatBubble item={{
+        id: "msg-user", kind: "message", author: "human", isCurrentUser: true, text: "Check this out", timestamp: "1m ago", reactions: userReactions,
+      }} />
+      <TaskChatBubble item={{
+        id: "msg-agent", kind: "message", author: "agent", authorName: "Mayer", text: "On it.", timestamp: "Just now", reactions: agentReactions,
+      }} />
+    </MessageThreadProvider></QueryClientProvider></MemoryRouter>,
+  ));
+
+  const reactionBars = [...container.querySelectorAll<HTMLElement>('[data-testid="task-chat-reactions"]')];
+  expect(reactionBars).toHaveLength(2);
+
+  const [userBar, agentBar] = reactionBars;
+  expect(userBar.getAttribute("data-overlap-bubble")).toBe("true");
+  expect(userBar.className).toContain("-mt-3.5");
+  const userPill = userBar.querySelector<HTMLButtonElement>("button")!;
+  expect(userPill.className).toContain("h-7");
+  expect(userPill.className).toContain("bg-background");
+  expect(userPill.className).toContain("ring-2");
+  expect(userPill.querySelector("span")?.className).toContain("text-base");
+
+  expect(agentBar.getAttribute("data-overlap-bubble")).toBeNull();
+  expect(agentBar.className).not.toContain("-mt-3.5");
+  const agentPill = agentBar.querySelector<HTMLButtonElement>("button")!;
+  expect(agentPill.className).toContain("h-7");
+  expect(agentPill.textContent).toBe("👍2");
+  expect(agentPill.querySelector("span")?.className).toContain("text-base");
+
+  act(() => userPill.click());
+  expect(control.react).toHaveBeenCalledWith("msg-user", userReactions, "👀");
+});
+
+it("does not overlap reactions when MessageReactions is rendered standalone without overlapBubble", async () => {
+  const control = createThreadControl();
+  await act(async () => root.render(
+    <MessageThreadProvider control={control}>
+      <MessageReactions messageId="m1" reactions={[{ emoji: "🎉", actors: [{ type: "user", id: "me", createdAt: "2026-12-29T04:00:00.000Z" }] }]} />
+    </MessageThreadProvider>,
+  ));
+  const bar = container.querySelector<HTMLElement>('[data-testid="task-chat-reactions"]')!;
+  expect(bar.getAttribute("data-overlap-bubble")).toBeNull();
+  expect(bar.querySelector("button")?.className).toContain("h-7");
+});
+
+it.each([
+  { label: "text + image with artifactsV1 off", artifactsV1: false, text: "Look at this\n\n![shot](/api/attachments/a1/content)", expectedOverlap: false },
+  { label: "text + file with artifactsV1 off", artifactsV1: false, text: "See attached\n\n[notes.pdf](/api/attachments/a2/content)", expectedOverlap: false },
+  { label: "text + image with artifactsV1 on", artifactsV1: true, text: "Look at this\n\n![shot](/api/attachments/a1/content)", expectedOverlap: true },
+  { label: "text + file with artifactsV1 on", artifactsV1: true, text: "See attached\n\n[notes.pdf](/api/attachments/a2/content)", expectedOverlap: true },
+  { label: "image-only with artifactsV1 off", artifactsV1: false, text: "![shot](/api/attachments/a1/content)", expectedOverlap: false },
+  { label: "image-only with artifactsV1 on", artifactsV1: true, text: "![shot](/api/attachments/a1/content)", expectedOverlap: false },
+])("sets reaction bubble overlap appropriately for own message ($label)", async ({ artifactsV1, text, expectedOverlap }) => {
+  mockState.artifactsV1 = artifactsV1;
+  const control = createThreadControl();
+  const reactions = [{ emoji: "👀", actors: [{ type: "agent" as const, id: "agent-1", createdAt: "2026-12-29T04:00:00.000Z" }] }];
+  await act(async () => root.render(
+    <MemoryRouter><QueryClientProvider client={new QueryClient()}><MessageThreadProvider control={control}>
+      <TaskChatBubble item={{
+        id: "msg-media", kind: "message", author: "human", isCurrentUser: true, text, timestamp: "1m ago", reactions,
+      }} />
+    </MessageThreadProvider></QueryClientProvider></MemoryRouter>,
+  ));
+
+  const bar = container.querySelector<HTMLElement>('[data-testid="task-chat-reactions"]')!;
+  if (expectedOverlap) {
+    expect(bar.getAttribute("data-overlap-bubble")).toBe("true");
+    expect(bar.className).toContain("-mt-3.5");
+  } else {
+    expect(bar.getAttribute("data-overlap-bubble")).toBeNull();
+    expect(bar.className).not.toContain("-mt-3.5");
+  }
 });

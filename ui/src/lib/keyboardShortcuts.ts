@@ -91,6 +91,10 @@ export function hasBlockingShortcutDialog(root: ParentNode = document): boolean 
   return !!root.querySelector("[role='dialog'][aria-modal='true']");
 }
 
+export function isShortcutBlockedByDialog(target: EventTarget | null): boolean {
+  return !isKeyboardShortcutTextInputTarget(target) && hasBlockingShortcutDialog();
+}
+
 function isVisibleShortcutTarget(element: HTMLElement): boolean {
   if (!element.isConnected) return false;
   if ("disabled" in element && typeof element.disabled === "boolean" && element.disabled) return false;

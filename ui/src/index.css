@@ -1832,7 +1832,7 @@ html[data-fixed-task-viewport] #root {
 /* The task-chat shell owns its desktop scroll viewport. Release Layout's
    otherwise-useful reserved main scrollbar gutter so that viewport can meet
    the properties-pane border instead of stopping one scrollbar-width early. */
-#main-content:has([data-task-chat-shell]) {
+.paperclip-app-shell[data-layout-chat] #main-content {
   scrollbar-gutter: auto;
 }
 
@@ -4611,6 +4611,8 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   overflow-anchor: none;
   scrollbar-gutter: stable;
 }
+.task-chat-scroll-viewport [data-thread-anchor] { contain-intrinsic-block-size: auto none; }
+.task-chat-scroll-viewport [data-offscreen-row] { content-visibility: auto; }
 
 .task-chat-loading-shell .animate-pulse {
   animation: none;
@@ -6993,7 +6995,9 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
 .coordinator-task-light::before { content: ""; position: absolute; inset: 0; background: linear-gradient(110deg, transparent 15%, color-mix(in oklab, var(--coordinator-task-light-cool) 18%, transparent) 37%, color-mix(in oklab, var(--foreground) 20%, transparent) 50%, color-mix(in oklab, var(--coordinator-task-light-warm) 18%, transparent) 63%, transparent 85%); animation: coordinator-task-light-pass var(--coordinator-task-light-duration) var(--coordinator-task-ease) both; }
 :where([data-ui-refresh]) .coordinator-task-light::before { background: linear-gradient(110deg, transparent 15%, color-mix(in oklab, var(--interactive) 18%, transparent) 37%, color-mix(in oklab, var(--foreground) 20%, transparent) 50%, color-mix(in oklab, var(--interactive) 18%, transparent) 63%, transparent 85%); }
 .coordinator-created-task, .coordinator-decision-receipt { display: flex; align-items: center; gap: calc(var(--spacing) * 3); padding: calc(var(--spacing) * 4); color: var(--foreground); transition: background-color var(--motion-fast, 120ms); }
+.coordinator-created-task-list { gap: calc(var(--spacing) * 2); padding: calc(var(--spacing) * 1.5) calc(var(--spacing) * 2); border-radius: var(--radius-md); }
 .coordinator-created-task:hover, .coordinator-decision-receipt:hover { background: var(--accent); }
+.coordinator-created-task-list:active { background: var(--selected, var(--accent)); }
 .coordinator-created-task:focus-visible, .coordinator-decision-receipt:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
 .coordinator-decision-receipt { border: 1px solid var(--border); border-radius: 14px; background: var(--card); padding-block: calc(var(--spacing) * 3); }
 @keyframes coordinator-task-arrive { from { opacity: 0; transform: translateY(var(--coordinator-task-arrive-distance)); } to { opacity: 1; transform: none; } }
@@ -7830,8 +7834,7 @@ html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
   --org-mask-open: white;
   --org-mask-card: black;
 }
-#main-content:has(.agents-surface) { scrollbar-gutter: stable; }
-#main-content:has(.agents-org-surface) { padding: 0; overflow: hidden; }
+.paperclip-app-shell[data-layout-org] #main-content { padding: 0; overflow: hidden; }
 /* Reserve camera-control space in both views so only opacity changes. */
 .agents-org-controls-reveal { opacity: 0; visibility: hidden; pointer-events: none; transition: opacity var(--motion-duration-exit) var(--motion-ease-in), visibility 0s var(--motion-duration-exit); }
 .agents-org-controls-reveal[data-visible="true"] { opacity: 1; visibility: visible; pointer-events: auto; transition: opacity var(--motion-duration-enter) var(--motion-ease-out), visibility 0s; }
@@ -7859,7 +7862,7 @@ html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
   .paperclip-app-shell[data-layout-org] :is(.app-main-row, .app-content-row) { display: flex; flex: 1; min-height: 0; overflow: hidden; }
   .paperclip-app-shell[data-layout-org] .app-content-column { flex: 1; min-height: 0; }
   .paperclip-app-shell[data-layout-org] .app-breadcrumb { flex-shrink: 0; }
-  #main-content:has(.agents-org-surface) { min-height: 0; padding-bottom: var(--tc-composer-visible-nav-offset); }
+  .paperclip-app-shell[data-layout-org] #main-content { min-height: 0; padding-bottom: var(--tc-composer-visible-nav-offset); }
   .agents-org-toolbar [data-toolbar-search] { flex: 1; min-width: 0; }
   .agents-org-toolbar .design-toolbar-actions { width: 100%; justify-content: flex-end; gap: var(--spacing); }
   .agents-org-toolbar .org-chart-controls { gap: var(--spacing); }
