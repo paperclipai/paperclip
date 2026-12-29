@@ -90,6 +90,8 @@ describe("update command", () => {
     expect(compareVersions("1.0.0-canary.10", "1.0.0-canary.2")).toBeGreaterThan(0);
     expect(compareVersions("1.0.0-1", "1.0.0-alpha")).toBeLessThan(0);
     expect(compareVersions("1.0.0-alpha", "1.0.0-alpha.1")).toBeLessThan(0);
+    expect(compareVersions("1.0.0-alpha-1", "1.0.0-alpha-2")).toBeLessThan(0);
+    expect(compareVersions("1.0.0-alpha-1", "1.0.0-alpha")).toBeGreaterThan(0);
   });
 
   it("detects managed, global npm, npx, and source modes", () => {
