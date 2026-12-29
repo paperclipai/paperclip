@@ -1649,7 +1649,7 @@ async function startServerWithDatabaseTeardown(
   // Preserve the existing task-scoped activity fast path. Claims in the
   // delivery service arbitrate with the coordinator's startup/recovery sweep.
   const unsubscribeChatCompletions = subscribeAllCompanyLiveEvents(event => {
-    if (isIdleTaskDrainActive() || isWarmStandby() || heartbeatSchedulerStopped) return;
+    if (isWarmStandby() || heartbeatSchedulerStopped) return;
     const runStarted = event.type === "heartbeat.run.queued" || (event.type === "heartbeat.run.status" && event.payload.status === "running");
     if (runStarted && typeof event.payload.runId === "string") {
       trackHeartbeatSchedulerWork(chatCompletionDeliveries.noteRunStarted(event.payload.runId)
@@ -1657,9 +1657,11 @@ async function startServerWithDatabaseTeardown(
       return;
     }
     if (event.type !== "activity.logged" || typeof event.payload.entityId !== "string") return;
-    trackHeartbeatSchedulerWork((event.payload.action === "issue.updated"
+    trackHeartbeatSchedulerWork((event.payload.action === "issue.updated" && !isIdleTaskDrainActive()
       ? chatCompletionDeliveries.sweepPending({ companyId: event.companyId, taskId: event.payload.entityId })
-      : chatCompletionDeliveries.noteProgress(event.payload.entityId))
+      : event.payload.action === "issue.comment_added" && event.payload.actorType === "user"
+        ? chatCompletionDeliveries.notePersonWrote({ companyId: event.companyId, taskId: event.payload.entityId })
+        : chatCompletionDeliveries.noteProgress(event.payload.entityId))
       .catch(err => logger.error({ err }, "post-commit chat completion delivery failed")));
   });
   server.on("close", unsubscribeChatCompletions);

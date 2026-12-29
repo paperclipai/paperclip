@@ -367,6 +367,25 @@ const support = await getEmbeddedPostgresTestSupport();
         chatStillRunning: [{ id: work.running.id, outcome: "still_running" }] });
     });
 
+    it("releases saved news a quiet minute after the person writes", async () => {
+      const work = await handedOffWork({ askedMinutesAgo: 90, activeMinutesAgo: 60 });
+      await work.finish(work.finished.id);
+      await work.service.sweepPending();
+      const chat = { companyId: work.companyId, taskId: work.chat.id };
+      const [comment] = await db.insert(issueComments).values({ companyId: work.companyId, issueId: work.chat.id, authorUserId: "local-board",
+        body: "I am back" }).returning();
+      await work.service.notePersonWrote(chat);
+      await work.service.sweepPending();
+      expect(work.wakeup).not.toHaveBeenCalled();
+      const [saved] = await work.rows();
+      expect(saved).toMatchObject({ heldFor: "away" });
+      expect(saved!.nextAttemptAt.getTime()).toBeLessThanOrEqual(comment!.createdAt.getTime() + 60_000);
+      await db.update(issueComments).set({ createdAt: minutesAgo(2) }).where(eq(issueComments.id, comment!.id));
+      await work.service.notePersonWrote(chat);
+      await work.service.sweepPending();
+      expect(work.wakeup).toHaveBeenCalledOnce();
+    });
+
     it("checks in once on long work, and again only when the work has moved on", async () => {
       const work = await handedOffWork({ askedMinutesAgo: 40, activeMinutesAgo: 1 });
       await work.service.sweepPending();
