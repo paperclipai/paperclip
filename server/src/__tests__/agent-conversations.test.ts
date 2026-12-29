@@ -38,7 +38,6 @@ import {
   startRecoveryPostgres,
 } from "./helpers/recovery-postgres.js";
 import { issueService } from "../services/issues.js";
-import { markChatMessageSeen } from "../services/comment-reactions.js";
 import { withReplyContext } from "../services/comment-replies.js";
 import { activityService } from "../services/activity.js";
 import { taskSessionContainsUndoneTurn } from "../services/message-undo.js";
@@ -149,25 +148,6 @@ import {
           .returning()
       )[0]!;
     }
-    it.each([
-      ["an ordinary message", "Hello", {}, ["👀"]],
-      ["a slash command", "/new", {}, []],
-      ["a paused agent", "Hello", { status: "paused" }, []],
-      ["a terminated agent", "Hello", { status: "terminated" }, []],
-      ["Dot", "Hello", { adapterType: "paperclip_runner", adapterConfig: { provider: "openai_dot" } }, []],
-      ["Grok Bot", "Hello", { adapterType: "paperclip_runner", adapterConfig: { provider: "grok_bot" } }, []],
-      ["Muse", "Hello", { adapterType: "paperclip_runner", adapterConfig: { provider: "muse" } }, []],
-    ] as const)("marks a chat message as seen only when the agent will take it: %s", async (_name, body, agentValues, expected) => {
-      const [agent] = await db.insert(agents).values({ companyId, name: "Seen", adapterType: "process", ...agentValues }).returning();
-      const [chat] = await db.insert(issues).values({ companyId, title: "Seen" }).returning();
-      const [comment] = await db.insert(issueComments).values({ companyId, issueId: chat!.id, authorUserId: "person", body }).returning();
-      const message = { companyId, issueId: chat!.id, commentId: comment!.id, agentId: agent!.id, body };
-      await markChatMessageSeen(db, message);
-      await markChatMessageSeen(db, message);
-      const reactions = await db.select().from(issueCommentReactions).where(eq(issueCommentReactions.commentId, comment!.id));
-      expect(reactions.map((reaction) => reaction.emoji)).toEqual(expected);
-      expect(reactions.every((reaction) => reaction.agentId === agent!.id && reaction.userId === null)).toBe(true);
-    });
     it("atomically resolves one task per person and agent and excludes it from ordinary lists", async () => {
       const user = randomUUID();
       expect(
@@ -316,16 +296,8 @@ import {
       expect(addedEvents).toHaveLength(1);
 
       expect((await db.select().from(issueTreeHolds).where(eq(issueTreeHolds.id, pause.id)))[0].status).toBe("released");
-      expect(reset.body.reactions).toBeUndefined();
-      const message = { body: "Hello", clientRequestId: randomUUID() };
-      const seen = [{ emoji: "👀", actors: [{ type: "agent", id: agentId }] }];
-      for (const attempt of ["first send", "retry"]) {
-        const sent = await request(app).post(`/api/issues/${chatId}/comments`).send(message);
-        expect(sent.status, attempt).toBe(201);
-        expect(sent.body.reactions, attempt).toMatchObject(seen);
-      }
-      const messages = (await request(app).get(`/api/issues/${chatId}/comments`)).body as { body: string; reactions?: unknown }[];
-      expect(messages.find((entry) => entry.body === "Hello")?.reactions).toMatchObject(seen);
+      const sent = await request(app).post(`/api/issues/${chatId}/comments`).send({ body: "Hello", clientRequestId: randomUUID() });
+      expect(sent.status).toBe(201);
       expect(await db.select().from(fastResponseRequests).where(eq(fastResponseRequests.issueId, chatId))).toHaveLength(0);
       const local = await request(appFor()).post(path);
       expect(local.body.conversationUserId).toBe("local-board");

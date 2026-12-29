@@ -81,9 +81,9 @@ describe("coordinator metrics", () => {
     trace.messages.push({ id: "a2", at: 70_000, actor: "agent", body: "EV-20 is done.", step: null, runId: "r2", replyTo: [], reactions: [] });
     expect(failed(trace)).toEqual(["every-outcome-reported"]);
   });
-  it("counts the agent's own reaction as its first sign, but not the 👀 that Paperclip adds", () => {
+  it("counts a reaction as the first sign", () => {
     const trace = base();
-    trace.messages[0]!.reactions.push({ emoji: "👀", actor: "agent", at: 10 }, { emoji: "👍", actor: "agent", at: 1_500 });
+    trace.messages[0]!.reactions.push({ emoji: "👍", actor: "agent", at: 1_500 });
     expect(measure(trace, true).firstSignMedianMs).toBe(1_500);
   });
   it("credits a sign only to the message it belongs to", () => {
