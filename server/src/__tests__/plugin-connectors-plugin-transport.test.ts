@@ -19,7 +19,7 @@ import { join } from "node:path";
 import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  agents, approvals, companies, companyMemberships, createDb, heartbeatRuns, issues, pluginConnectorLegacyAccess, principalPermissionGrants, toolActionRequests,
+  agents, approvals, companies, companyMemberships, createDb, heartbeatRuns, issues, pluginConnectorLegacyAccess, principalPermissionGrants, toolActionRequests, toolInvocations,
   plugins, toolConnectionInstalls, toolConnections, toolProfileBindings, toolProfileEntries, toolProfiles,
 } from "@paperclipai/db";
 import { pluginAppSlug, pluginManifestV1Schema, type PaperclipPluginManifestV1 } from "@paperclipai/shared";
@@ -393,8 +393,8 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(found.tools.map(tool => tool.name)).toEqual([toolName]);
     expect((await search(b)).tools).toEqual([]);
 
-    const call = (binding: typeof a, idempotencyKey: string = randomUUID()) => f.gateway.executeTool({
-      sessionToken: binding.sessionToken, tool: toolName, parameters: {}, idempotencyKey,
+    const call = (binding: typeof a, idempotencyKey: string = randomUUID(), parameters: Record<string, unknown> = {}) => f.gateway.executeTool({
+      sessionToken: binding.sessionToken, tool: toolName, parameters, idempotencyKey,
       runTarget: { ...binding, ref: found.tools[0]!.ref },
     });
     const retryKey = randomUUID();
@@ -413,10 +413,19 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(executeTool).toHaveBeenLastCalledWith(toolName, {}, expect.objectContaining({ agentId: f.agentA.id, runId: a.runId, companyId: f.company.id }));
     const [executed] = await db.select().from(toolActionRequests).where(eq(toolActionRequests.id, request!.id));
     expect(executed!.status).toBe("executed");
+    await expect(call(a)).resolves.toMatchObject({ status: "replayed" });
+
+    await expect(call(a, randomUUID(), { page: "about" })).rejects.toMatchObject({ reasonCode: "approval_required" });
+    const [failing] = await db.select().from(toolActionRequests).where(and(eq(toolActionRequests.companyId, f.company.id), eq(toolActionRequests.status, "pending")));
+    executeTool.mockResolvedValueOnce({ pluginId: "plugin", toolName: "preview", result: { error: "The website file is missing." } } as never);
+    await f.gateway.approveActionRequest({ companyId: f.company.id, actionRequestId: failing!.id, actor: { userId: actor.actorId } });
+    const [failed] = await db.select().from(toolActionRequests).where(eq(toolActionRequests.id, failing!.id));
+    const [invocation] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, failed!.invocationId!));
+    expect([failed!.status, invocation!.status, invocation!.errorMessage]).toEqual(["failed", "failed", "The website file is missing."]);
     await finish([]);
     expect(await listed()).toEqual([]);
     expect((await search(a)).tools).toEqual([]);
     await expect(call(a)).rejects.toThrow();
-    expect(executeTool).toHaveBeenCalledTimes(2);
+    expect(executeTool).toHaveBeenCalledTimes(3);
   });
 });

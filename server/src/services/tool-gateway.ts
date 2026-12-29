@@ -13268,7 +13268,8 @@ export function createToolGatewayService(
         promptInjectionMode: "block", classifier: resultClassifier(session, tool, invocation.id, { approvedAction: true }),
         preserveNotionUploadGrant: isNotionFileUploadTool(tool, connectedMcpExecution?.sourceTemplateKey),
       });
-      const resultRecord = asRecord(resultValidation.value);
+      const outerRecord = asRecord(resultValidation.value);
+      const resultRecord = tool.providerType === "paperclip_plugin" ? asRecord(outerRecord?.result) : outerRecord;
       if (resultRecord?.error) {
         const githubCode = isGitHubAccessErrorCode(resultRecord.errorCode) ? resultRecord.errorCode : null;
         throw new ToolGatewayHttpError(
