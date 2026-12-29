@@ -5,6 +5,8 @@
   --motion-ease-standard: cubic-bezier(0.4, 0, 0.2, 1);
   --motion-duration-instant: 80ms;
   --motion-duration-fast: 160ms;
+  --motion-duration-base: 240ms;
+  --motion-duration-slow: 360ms;
   --decision-card-motion-travel: -6;
   --decision-card-motion-enter-scale: 0.99;
   --decision-card-motion-exit-scale: 0.98;
