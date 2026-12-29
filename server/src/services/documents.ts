@@ -6,7 +6,6 @@ import type { Db } from "@paperclipai/db";
 import { documentRevisions, documents, heartbeatRuns, issueDocuments, issues, teams } from "@paperclipai/db";
 import type { AuthorizationActor } from "./authorization.js";
 import { getActorTeamIds } from "./authorization-read-scope.js";
-import { authorizeAndAuditTeamBreakGlass } from "./team-break-glass.js";
 import { ISSUE_DOCUMENT_BATCH_MAX_IDS, isSystemIssueDocumentKey, isUuidLike, issueDocumentKeySchema } from "@paperclipai/shared";
 import { conflict, notFound, payloadTooLarge, unprocessable } from "../errors.js";
 import { isUniqueViolation } from "../db-errors.js";
@@ -1114,7 +1113,6 @@ export function documentService(db: Db) {
       companyId: string,
       doc: Pick<typeof documents.$inferSelect, "id" | "visibility" | "ownerTeamId">,
       actor?: AuthorizationActor,
-      opts?: { breakGlass?: boolean },
     ): Promise<boolean> => {
       if (!actor || doc.visibility !== "private") return true;
       if (
@@ -1147,16 +1145,6 @@ export function documentService(db: Db) {
           const userTeams = await getActorTeamIds(db, companyId, "user", actor.userId);
           if (userTeams.includes(doc.ownerTeamId)) return true;
         }
-      }
-      if (opts?.breakGlass === true) {
-        await authorizeAndAuditTeamBreakGlass(db, {
-          companyId,
-          teamId: doc.ownerTeamId ?? null,
-          actor,
-          resourceType: "document",
-          resourceId: doc.id,
-        });
-        return true;
       }
       return false;
     },
@@ -1216,7 +1204,6 @@ export function documentService(db: Db) {
       companyId: string,
       documentId: string,
       actor?: AuthorizationActor,
-      opts?: { breakGlass?: boolean },
     ) => {
       const [doc] = await db
         .select()
@@ -1225,7 +1212,7 @@ export function documentService(db: Db) {
         .limit(1);
       if (!doc) return null;
       const svc = documentService(db);
-      if (!(await svc.canActorReadStandaloneDocument(companyId, doc, actor, opts))) {
+      if (!(await svc.canActorReadStandaloneDocument(companyId, doc, actor))) {
         return null;
       }
       return doc;
@@ -1234,7 +1221,6 @@ export function documentService(db: Db) {
     listStandaloneDocuments: async (
       companyId: string,
       actor?: AuthorizationActor,
-      opts?: { breakGlass?: boolean },
     ) => {
       const rows = await db
         .select()
@@ -1250,7 +1236,7 @@ export function documentService(db: Db) {
       const svc = documentService(db);
       const visible: Array<typeof documents.$inferSelect> = [];
       for (const row of rows) {
-        if (await svc.canActorReadStandaloneDocument(companyId, row, actor, opts)) {
+        if (await svc.canActorReadStandaloneDocument(companyId, row, actor)) {
           visible.push(row);
         }
       }

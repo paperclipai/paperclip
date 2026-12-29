@@ -682,32 +682,30 @@ describeEmbeddedPostgres("teams Phase 2 — core work & low-trust pods", { concu
       expect(visibleIssueIds, `${label} issueReadSqlCondition`).not.toContain(teamIssue!.id);
     }
 
-    // --- Audited ?breakGlass=true ---
-    // Non-admin gets 403
+    // --- ?breakGlass=true does NOT bypass privacy for outsiders or company admins ---
     const outsiderApp = createPhase2App(db, outsiderActor);
-    expect((await request(outsiderApp).get(`/api/projects/${teamProj.id}?breakGlass=true`)).status).toBe(403);
+    expect((await request(outsiderApp).get(`/api/projects/${teamProj.id}?breakGlass=true`)).status).toBe(404);
     expect(
       (await request(outsiderApp).get(`/api/companies/${company.id}/folders/${teamFolder.id}?breakGlass=true`)).status,
-    ).toBe(403);
+    ).toBe(404);
 
-    // Company admin gets 200 AND audited activity log entry
     const adminApp = createPhase2App(db, adminActor);
-    expect((await request(adminApp).get(`/api/projects/${teamProj.id}?breakGlass=true`)).status).toBe(200);
+    expect((await request(adminApp).get(`/api/projects/${teamProj.id}?breakGlass=true`)).status).toBe(404);
     expect(
       (await request(adminApp).get(`/api/companies/${company.id}/record-databases/${teamDb.id}?breakGlass=true`)).status,
-    ).toBe(200);
+    ).toBe(404);
     expect(
       (await request(adminApp).get(`/api/companies/${company.id}/folders/${teamFolder.id}?breakGlass=true`)).status,
-    ).toBe(200);
+    ).toBe(404);
     expect(
-      await docsSvc.getStandaloneDocumentById(company.id, teamDoc.id, adminActor, { breakGlass: true }),
-    ).not.toBeNull();
+      await docsSvc.getStandaloneDocumentById(company.id, teamDoc.id, adminActor),
+    ).toBeNull();
 
     const breakGlassLogs = await db
       .select()
       .from(activityLog)
       .where(and(eq(activityLog.companyId, company.id), eq(activityLog.action, "team.break_glass_read")));
-    expect(breakGlassLogs.length).toBeGreaterThanOrEqual(4);
+    expect(breakGlassLogs).toHaveLength(0);
 
     // --- Team Grants on Channels (policy hook enforced) ---
     const peerTeam = await teamsSvc.createTeam(
