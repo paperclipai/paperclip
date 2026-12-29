@@ -18,6 +18,7 @@ import {
   projects,
 } from "@paperclipai/db";
 import { costService, createCostEventInTransaction } from "../services/costs.ts";
+import { createIssueCostSummaryReadTiming } from "../services/issue-cost-summary-timing.js";
 import { financeService } from "../services/finance.ts";
 import {
   getEmbeddedPostgresTestSupport,
@@ -3006,8 +3007,13 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
       },
     ]);
 
-    // Seed realistic multi-page company background data so PostgreSQL cost
-    // estimates reflect hosted table geometry rather than tiny single-page heaps.
+    // Seed realistic multi-page company background data with genuinely
+    // incompressible JSONB payloads (distinct MD5 blocks per row/segment) so
+    // PostgreSQL stores context_snapshot out-of-line in pg_toast rather than
+    // compressing repeated substrings inline.
+    const incompressiblePayload = (seed: string) =>
+      Array.from({ length: 260 }, (_, idx) => `${seed}-${idx.toString(36)}-${((idx * 2654435761) >>> 0).toString(16).padStart(8, "0")}`).join("|");
+
     await db.execute(sql`
       with bg_issues as (
         insert into issues (id, company_id, title, description, status, priority, issue_number, identifier)
@@ -3015,12 +3021,12 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
           gen_random_uuid(),
           ${companyId}::uuid,
           'Background ' || g,
-          repeat(md5(g::text), 12),
+          (select string_agg(md5(g::text || ':desc:' || b::text), '') from generate_series(1, 12) as b),
           'done',
           'low',
           100 + g,
           'TPC-BG-' || g
-        from generate_series(1, 1500) as g
+        from generate_series(1, 1200) as g
         returning id
       ),
       numbered_issues as (
@@ -3038,13 +3044,13 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
           'succeeded',
           timestamptz '2026-06-01T00:00:00Z' + (g || ' seconds')::interval,
           timestamptz '2026-06-01T00:00:10Z' + (g || ' seconds')::interval,
-          repeat(md5(g::text), 16),
+          (select string_agg(md5(g::text || ':out:' || b::text), '') from generate_series(1, 12) as b),
           jsonb_build_object(
             'issueId', ni.id::text,
-            'paddedPrompt', repeat(md5((g * 17)::text), 512)
+            'paddedPrompt', (select string_agg(md5(g::text || ':ctx:' || b::text), '') from generate_series(1, 320) as b)
           )
-        from generate_series(1, 1500) as g
-        join numbered_issues ni on ni.rn = ((g - 1) % 1500) + 1
+        from generate_series(1, 1200) as g
+        join numbered_issues ni on ni.rn = ((g - 1) % 1200) + 1
         returning id, (context_snapshot ->> 'issueId') as issue_id_text
       )
       insert into activity_log (company_id, run_id, actor_type, actor_id, agent_id, action, entity_type, entity_id, details)
@@ -3057,7 +3063,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
         'issue.updated',
         'issue',
         br.issue_id_text,
-        jsonb_build_object('digest', repeat(md5(br.id::text), 8))
+        jsonb_build_object('digest', md5(br.id::text))
       from bg_runs br
     `);
 
@@ -3076,7 +3082,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
         status: "succeeded",
         startedAt: new Date("2026-06-10T00:00:00.000Z"),
         finishedAt: new Date("2026-06-10T00:01:00.000Z"), // 60_000 ms
-        contextSnapshot: { issueId: rootIssueId, padded: "y".repeat(18_000) },
+        contextSnapshot: { issueId: rootIssueId, padded: incompressiblePayload(rootRunId) },
       },
       {
         id: childActivityOnlyRunId,
@@ -3085,7 +3091,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
         status: "succeeded",
         startedAt: new Date("2026-06-10T00:02:00.000Z"),
         finishedAt: new Date("2026-06-10T00:04:00.000Z"), // 120_000 ms
-        contextSnapshot: { padded: "y".repeat(18_000) },
+        contextSnapshot: { padded: incompressiblePayload(childActivityOnlyRunId) },
       },
       {
         id: childDualRunId,
@@ -3094,7 +3100,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
         status: "succeeded",
         startedAt: new Date("2026-06-10T00:05:00.000Z"),
         finishedAt: new Date("2026-06-10T00:05:45.000Z"), // 45_000 ms (must count once!)
-        contextSnapshot: { issueId: childIssueId, padded: "y".repeat(18_000) },
+        contextSnapshot: { issueId: childIssueId, padded: incompressiblePayload(childDualRunId) },
       },
       {
         id: grandchildRunId,
@@ -3103,7 +3109,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
         status: "succeeded",
         startedAt: new Date("2026-06-10T00:06:00.000Z"),
         finishedAt: new Date("2026-06-10T00:06:30.000Z"), // 30_000 ms
-        contextSnapshot: { issueId: grandchildIssueId, padded: "y".repeat(18_000) },
+        contextSnapshot: { issueId: grandchildIssueId, padded: incompressiblePayload(grandchildRunId) },
       },
       {
         id: hiddenRunId,
@@ -3201,11 +3207,30 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
 
     await db.execute(sql`analyze companies, issues, heartbeat_runs, activity_log, cost_events`);
 
+    // Confirm context_snapshot values exceed TOAST_TUPLE_THRESHOLD (2 KiB) after
+    // compression and are genuinely stored out-of-line in heartbeat_runs's pg_toast table.
+    const toastCheckRows = await db.execute<{ oversized_rows: number; toast_bytes: string }>(sql`
+      select
+        count(*) filter (where pg_column_size(context_snapshot) > 2048)::int as oversized_rows,
+        pg_relation_size((select reltoastrelid from pg_class where oid = 'heartbeat_runs'::regclass))::text as toast_bytes
+      from heartbeat_runs
+      where company_id = ${companyId}::uuid
+    `);
+    const toastCheck = Array.from(toastCheckRows)[0]!;
+    expect(toastCheck.oversized_rows).toBeGreaterThanOrEqual(1200);
+    expect(Number(toastCheck.toast_bytes)).toBeGreaterThan(5_000_000);
+
     const planDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
     try {
+      const readTiming = createIssueCostSummaryReadTiming({ "cost_summary.exclude_root": false });
       const fullCapture = await captureClientQueries(planDb, () =>
-        costService(planDb).issueTreeSummary(companyId, rootIssueId),
+        readTiming.run(() => costService(planDb).issueTreeSummary(companyId, rootIssueId)),
       );
+      const timingHeader = readTiming.header();
+      expect(timingHeader).toContain("paperclip_cost_summary;dur=");
+      expect(timingHeader).toContain("cost_summary_tree;dur=");
+      expect(timingHeader).toContain("cost_summary_events;dur=");
+      expect(timingHeader).toContain("cost_summary_runs;dur=");
       expect(fullCapture.result).toEqual({
         issueId: rootIssueId,
         issueCount: 3,
