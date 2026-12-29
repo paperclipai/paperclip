@@ -2,12 +2,12 @@ import type { Meta, StoryObj } from "@storybook/react-vite";
 import { expect, userEvent, within } from "storybook/test";
 import { appearanceForPalette, type Agent, type Issue } from "@paperclipai/shared";
 import { CoordinatorSidebar } from "@/components/CoordinatorSidebar";
-import { ExperimentalPinnedAgentGridSetting } from "@/components/ExperimentalPinnedAgentGridSetting";
+import { ExperimentalDecChatLayoutSetting } from "@/components/ExperimentalDecChatLayoutSetting";
 import { agentChatPinKey } from "@/components/AgentChatPin";
 import {
-  readExperimentalPinnedAgentGrid,
-  saveExperimentalPinnedAgentGrid,
-} from "@/lib/experimental-pinned-agent-grid";
+  readExperimentalDecChatLayout,
+  saveExperimentalDecChatLayout,
+} from "@/lib/experimental-dec-chat-layout";
 import { getRecentTasksStorageKey, recordRecentTask } from "@/lib/recent-tasks";
 import { prepareFixtureApi } from "../../support/capability-gaps/api";
 import { storybookIssues } from "../../fixtures/paperclipData";
@@ -144,12 +144,12 @@ const meta = {
       implementation: "production",
       boundary: "fixtures",
       notes:
-        "Production CoordinatorSidebar with the experimental Pinned agent grid toggle enabled, backed by in-memory Storybook fixtures for agents, chats, and sidebar pins.",
+        "Production CoordinatorSidebar with the Experimental Dec chat layout toggle enabled, backed by in-memory Storybook fixtures for agents, chats, and sidebar pins.",
     },
   },
   beforeEach: ({ args }) => {
-    const previousToggle = readExperimentalPinnedAgentGrid();
-    saveExperimentalPinnedAgentGrid(true);
+    const previousToggle = readExperimentalDecChatLayout();
+    saveExperimentalDecChatLayout(true);
 
     let currentPins: string[] = [
       ...STORY_AGENTS.slice(0, args.pinnedCount).map((agent) => agentChatPinKey(COMPANY_ID, agent.id)),
@@ -195,7 +195,7 @@ const meta = {
 
     return () => {
       fixture.cleanup();
-      saveExperimentalPinnedAgentGrid(previousToggle);
+      saveExperimentalDecChatLayout(previousToggle);
       if (previousRecent === null) localStorage.removeItem(savedRecentKey);
       else localStorage.setItem(savedRecentKey, previousRecent);
     };
@@ -286,12 +286,12 @@ export const ExperimentalSettingToggle: Story = {
   render: () => (
     <div className="min-h-dvh bg-background p-6 text-foreground">
       <div className="mx-auto max-w-3xl">
-        <ExperimentalPinnedAgentGridSetting />
+        <ExperimentalDecChatLayoutSetting />
       </div>
     </div>
   ),
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await expect(await canvas.findByRole("switch", { name: "Pinned agent grid" })).toBeVisible();
+    await expect(await canvas.findByRole("switch", { name: "Experimental Dec chat layout" })).toBeVisible();
   },
 };
