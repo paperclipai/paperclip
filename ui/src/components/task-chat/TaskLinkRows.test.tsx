@@ -59,6 +59,12 @@ it("draws started tasks under the reply, with dots only while one runs", () => {
   expect(all("message-connector").map((line) => line.dataset.direction)).toEqual(["up", "up", "up"]);
 });
 
+it("names existing tasks that got the message after the tasks it started", () => {
+  show(<StartedTaskRows tasks={[task("PAP-1")]} messaged={[task("PAP-2", { status: "done" })]} />);
+  expect(all("task-link-row").map((row) => row.textContent?.startsWith("Sent to"))).toEqual([false, true]);
+  expect(all("message-connector")).toHaveLength(2);
+});
+
 it("leaves the line out when no reply owns the task", () => {
   show(<StartedTaskRows attached={false} tasks={[task("PAP-1")]} />);
   expect(all("message-connector")).toEqual([]);

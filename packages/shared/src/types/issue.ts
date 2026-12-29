@@ -1470,6 +1470,8 @@ export interface ConversationTaskHandoff {
   reportCommentIds?: string[];
   checkInCommentIds?: string[];
   reportingRunId?: string | null;
+  origin?: "created" | "followed";
+  sentMessages?: { commentId: string; runId: string }[];
   sourceCommentId?: string | null;
   group?: TaskGroup;
   groupReason?: string;

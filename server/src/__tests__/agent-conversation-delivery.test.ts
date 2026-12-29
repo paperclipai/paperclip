@@ -6,7 +6,7 @@ import { conflict } from "../errors.js";
 import { saveChatSettings } from "../services/chat-settings.js";
 import { deliverConversationComments, heldConversationComments, undeliveredConversationComments } from "../services/agent-conversations.js";
 import { conversationDecisionReceiptsService } from "../services/conversation-decision-receipts.js";
-import { chatCompletionDeliveryService, prepareChatCompletionTurn } from "../services/chat-completion-delivery.js";
+import { chatCompletionDeliveryService, followTaskFromChat, prepareChatCompletionTurn } from "../services/chat-completion-delivery.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
@@ -268,6 +268,46 @@ const support = await getEmbeddedPostgresTestSupport();
       actor: { type: "board", source: "local_implicit", userId: chat.conversationUserId! }, userId: chat.conversationUserId! });
     expect(page.items).toMatchObject([{ issueId: task!.id, reportingRunId: run!.id, checkInCommentIds: [replies[0]!.id] }]);
     expect(page.items[0]!.reportCommentIds!.toSorted()).toEqual(replies.map(reply => reply.id).toSorted());
+  });
+
+  it("follows a task from elsewhere once the chat sends it a message, and lists that message", async () => {
+    const { companyId, agentId, chat, comment } = await fixture("idle");
+    const [task] = await db.insert(issues).values({ companyId, title: "Museum visitor information", status: "todo", assigneeAgentId: agentId }).returning();
+    const [turn, work] = await db.insert(heartbeatRuns).values([chat.id, task!.id].map(issueId => ({ companyId, agentId, status: "running",
+      invocationSource: "automation" as const, contextSnapshot: { issueId, conversationSessionGeneration: 0, wakeCommentId: comment.id } }))).returning();
+    const follow = (runId: string) => db.transaction(tx => followTaskFromChat(tx, task!, { agentId, runId }));
+    expect(await follow(work!.id)).toBe(false);
+    expect(await follow(turn!.id)).toBe(true);
+    expect(await follow(turn!.id)).toBe(false);
+    const [note] = await db.insert(issueComments).values([turn!, work!].map(run => ({ companyId, issueId: task!.id, authorAgentId: agentId,
+      createdByRunId: run.id, body: "Open on Sundays too." }))).returning();
+    const page = await conversationDecisionReceiptsService(db).listCreatedTasks(companyId, chat.id, {
+      actor: { type: "board", source: "local_implicit", userId: chat.conversationUserId! }, userId: chat.conversationUserId! });
+    expect(page.items).toMatchObject([{ issueId: task!.id, origin: "followed", sourceCommentId: comment.id,
+      sentMessages: [{ commentId: note!.id, runId: turn!.id }] }]);
+    await issueService(db).update(task!.id, { status: "done" });
+    expect(await db.select().from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.taskId, task!.id)))
+      .toMatchObject([{ outcome: "done", status: "pending" }]);
+  });
+
+  it("lists a task in each chat that sent it a message, and reports it in the chat that started it", async () => {
+    const { companyId, agentId, chat } = await fixture("idle");
+    const [second] = await db.insert(issues).values({ companyId, title: "Second chat", status: "in_review", conversationState: "waiting", assigneeAgentId: agentId,
+      conversationAgentId: agentId, conversationUserId: "second-user" }).returning();
+    const [task] = await db.insert(issues).values({ companyId, title: "Press kit", status: "todo", assigneeAgentId: agentId }).returning();
+    await db.insert(chatTaskHandoffs).values({ taskId: task!.id, companyId, conversationId: chat.id, agentId, sessionGeneration: 0 });
+    const turns = await db.insert(heartbeatRuns).values([chat.id, second!.id].map(nativeIssueId => ({ companyId, agentId, status: "running",
+      invocationSource: "automation" as const, nativeIssueId, contextSnapshot: { issueId: nativeIssueId, conversationSessionGeneration: 0 } }))).returning();
+    for (const turn of [...turns, ...turns]) await db.transaction(tx => followTaskFromChat(tx, task!, { agentId, runId: turn.id }));
+    const notes = await db.insert(issueComments).values(turns.map(turn => ({ companyId, issueId: task!.id, authorAgentId: agentId,
+      createdByRunId: turn.id, body: "Use the new name." }))).returning();
+    const list = (conversation: typeof chat) => conversationDecisionReceiptsService(db).listCreatedTasks(companyId, conversation.id, {
+      actor: { type: "board", source: "local_implicit", userId: conversation.conversationUserId! }, userId: conversation.conversationUserId! });
+    const sent = (turn: (typeof turns)[number]) => [{ commentId: notes.find(note => note.createdByRunId === turn.id)!.id, runId: turn.id }];
+    expect((await list(chat)).items).toMatchObject([{ issueId: task!.id, origin: "created", sentMessages: sent(turns[0]!) }]);
+    expect((await list(second!)).items).toMatchObject([{ issueId: task!.id, origin: "followed", sentMessages: sent(turns[1]!) }]);
+    await issueService(db).update(task!.id, { status: "done" });
+    expect(await db.select().from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.taskId, task!.id))).toHaveLength(1);
   });
 
   it("records every stopped task once, however long ago it stopped", async () => {

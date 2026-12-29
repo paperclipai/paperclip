@@ -8,7 +8,7 @@ Each conversation runs in a new company on a **local** instance, as the person w
 2. **Measures**: time to the first sign from the agent (the 👀 that Paperclip adds to each message does not count), time the chat was busy, time until a finished task was reported, words per message.
 3. **Judge**: a model scores routing, responsiveness, clarity, tone, updates and truthfulness. `compare` shows it two builds of the same conversation blind, in both orders.
 
-The scenarios are in `scenarios.ts`. Model output varies, so read a single failed check in the transcript before acting on it, and use `--repeat 3` for a decision.
+The scenarios are in `scenarios.ts`; those on messages that belong to an existing task are in `follow-up-scenarios.ts`. Model output varies, so read a single failed check in the transcript before acting on it, and use `--repeat 3` for a decision.
 
 ## Run
 
