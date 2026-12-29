@@ -2,7 +2,7 @@
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent, Issue } from "@paperclipai/shared";
 import { BreadcrumbBar } from "../components/BreadcrumbBar";
@@ -107,6 +107,7 @@ const testState = vi.hoisted(() => ({
   issue: null as Issue | null,
   agent: null as Agent | null,
   coordinator: false,
+  isMobile: false,
   liveRuns: [] as Array<Record<string, unknown>>,
   cancelledRunIds: [] as string[],
   postCommentDelay: null as (() => Promise<void>) | null,
@@ -114,7 +115,7 @@ const testState = vi.hoisted(() => ({
 
 vi.mock("../context/SidebarContext", () => ({
   useSidebar: () => ({
-    isMobile: false,
+    isMobile: testState.isMobile,
     sidebarOpen: false,
     setSidebarOpen: vi.fn(),
     toggleSidebar: vi.fn(),
@@ -335,6 +336,7 @@ describe("AgentChat desktop side panel toggle", () => {
     testState.issue = BASE_ISSUE;
     testState.agent = null;
     testState.coordinator = false;
+    testState.isMobile = false;
     testState.liveRuns = [];
     testState.cancelledRunIds = [];
     testState.postCommentDelay = null;
@@ -402,11 +404,18 @@ describe("AgentChat desktop side panel toggle", () => {
     return container.querySelector("aside")?.textContent ?? "";
   }
 
-  async function renderChat(issue: Issue | null) {
+  function HashProbe() {
+    return <span data-testid="location-hash">{useLocation().hash}</span>;
+  }
+
+  const locationHash = () => container.querySelector('[data-testid="location-hash"]')?.textContent;
+
+  async function renderChat(issue: Issue | null, initialEntry = "/PAP/chats/chief-of-staff") {
     await act(async () => {
       root.render(
-        <Harness initialEntry="/PAP/chats/chief-of-staff">
+        <Harness initialEntry={initialEntry}>
           <BreadcrumbBar showPropertiesToggle />
+          <HashProbe />
           <TaskDetailSurface
             conversation={{
               agent: AGENT,
@@ -469,6 +478,28 @@ describe("AgentChat desktop side panel toggle", () => {
     });
     await clickToggle();
     expect(container.querySelector("aside")?.getAttribute("aria-hidden")).toBe("true");
+  });
+
+  it("drops the document hash when the user closes the drawer a document link opened", async () => {
+    localStorage.setItem("paperclip:panel-visible", "false");
+    testState.issue = CHAT_ISSUE;
+    await renderChat(CHAT_ISSUE, "/PAP/chats/chief-of-staff#document-notes");
+    expect(container.querySelector("aside")?.getAttribute("aria-hidden")).not.toBe("true");
+    expect(locationHash()).toBe("#document-notes");
+    await clickToggle();
+    expect(container.querySelector("aside")?.getAttribute("aria-hidden")).toBe("true");
+    expect(locationHash()).toBe("");
+  });
+
+  it("drops the document hash when the user closes the mobile sheet a document link opened", async () => {
+    testState.isMobile = true;
+    testState.issue = CHAT_ISSUE;
+    await renderChat(CHAT_ISSUE, "/PAP/chats/chief-of-staff#document-notes");
+    expect(document.querySelector('[data-testid="mobile-task-side-panel"]')).not.toBeNull();
+    expect(locationHash()).toBe("#document-notes");
+    await clickToggle();
+    expect(document.querySelector('[data-testid="mobile-task-side-panel"]')).toBeNull();
+    expect(locationHash()).toBe("");
   });
 
   it("opens the drawer with the chat task list before the chat is saved", async () => {
