@@ -214,10 +214,11 @@ function summarizeSubagentTree(subagents: readonly TaskChatSubagent[]): { label:
   let completed = 0;
   let failed = 0;
   for (const subagent of subagents) {
-    if (subagent.status === "running") running += 1;
-    else if (subagent.status === "waiting") waiting += 1;
-    else if (subagent.status === "completed") completed += 1;
-    else if (subagent.status === "failed") failed += 1;
+    const { status } = subagent;
+    if (status === "running") running += 1;
+    else if (status === "waiting") waiting += 1;
+    else if (status === "completed") completed += 1;
+    else if (status === "failed") failed += 1;
   }
   const total = subagents.length;
   const activeCount = running + waiting;

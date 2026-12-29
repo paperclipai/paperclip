@@ -268,21 +268,56 @@ describe("TaskChatSubagentCard and TaskChatSubagentTree", () => {
     expect(host.querySelector("[data-testid='task-chat-subagent-body']")?.textContent).toContain("convert.js");
   });
 
-  it("renders a large swarm collection linearly without crashing", () => {
-    const many: TaskChatSubagent[] = Array.from({ length: 200 }, (_, index) => ({
-      id: `sub-${index}`,
-      agentType: `worker-${index + 1}`,
-      description: `Process shard ${index + 1}`,
-      model: "gemini-3.8-flash",
-      status: index < 150 ? "completed" : index < 180 ? "waiting" : "running",
-      progressSummary: index >= 150 ? `Working on shard ${index + 1}` : undefined,
-      activity: [],
-    }));
+  it("renders a large swarm collection linearly within deterministic read bounds", () => {
+    const subagentCount = 200;
+    const maxElementReads = subagentCount * 3;
+    const maxStatusReads = subagentCount * 8;
+    let elementReads = 0;
+    let statusReads = 0;
 
-    const host = renderTree(<TaskChatSubagentTree subagents={many} />);
+    const trackedItems: TaskChatSubagent[] = Array.from({ length: subagentCount }, (_, index) => {
+      const item: TaskChatSubagent = {
+        id: `sub-${index}`,
+        agentType: `worker-${index + 1}`,
+        description: `Process shard ${index + 1}`,
+        model: "gemini-3.8-flash",
+        status: index < 150 ? "completed" : index < 180 ? "waiting" : "running",
+        progressSummary: index >= 150 ? `Working on shard ${index + 1}` : undefined,
+        activity: [],
+      };
+      return new Proxy(item, {
+        get(target, prop, receiver) {
+          if (prop === "status") {
+            statusReads += 1;
+            if (statusReads > maxStatusReads) {
+              throw new Error(`Exceeded linear status read budget (${statusReads} > ${maxStatusReads})`);
+            }
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+    });
+
+    const trackedSubagents = new Proxy(trackedItems, {
+      get(target, prop, receiver) {
+        if (typeof prop === "string" && /^\d+$/.test(prop)) {
+          elementReads += 1;
+          if (elementReads > maxElementReads) {
+            throw new Error(`Exceeded linear element read budget (${elementReads} > ${maxElementReads})`);
+          }
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+
+    const host = renderTree(<TaskChatSubagentTree subagents={trackedSubagents} />);
     const tree = host.querySelector("[data-testid='task-chat-subagent-tree']");
     expect(tree).not.toBeNull();
     expect(tree!.textContent).toContain("Running 200 subagents · 30 waiting · 150 done");
-    expect(host.querySelectorAll("[data-testid='task-chat-subagent-card']")).toHaveLength(200);
+    expect(host.querySelectorAll("[data-testid='task-chat-subagent-card']")).toHaveLength(subagentCount);
+    expect(elementReads).toBeGreaterThan(0);
+    expect(elementReads).toBeLessThanOrEqual(maxElementReads);
+    expect(statusReads).toBeGreaterThan(0);
+    expect(statusReads).toBeLessThanOrEqual(maxStatusReads);
   });
 });
