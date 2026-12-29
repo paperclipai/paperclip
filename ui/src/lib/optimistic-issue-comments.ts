@@ -58,6 +58,7 @@ export function createOptimisticIssueComment(params: {
   authorUserId: string | null;
   clientStatus?: OptimisticIssueComment["clientStatus"];
   queueTargetRunId?: string | null;
+  replyToCommentId?: string | null;
 }): OptimisticIssueComment {
   const now = new Date();
   const clientId = createOptimisticCommentId();
@@ -70,6 +71,7 @@ export function createOptimisticIssueComment(params: {
     authorAgentId: null,
     authorUserId: params.authorUserId,
     body: params.body,
+    replyToCommentId: params.replyToCommentId ?? null,
     presentation: null,
     metadata: null,
     clientStatus: params.clientStatus ?? "pending",

@@ -1,21 +1,50 @@
-import { and, asc, eq, gt, inArray, isNotNull, or, sql } from "drizzle-orm";
-import { heartbeatRuns, museAgentBindings as bindings, museRunnerAssignments as assignments,
+import { and, asc, eq, gt, inArray, isNotNull, isNull, notExists, or, sql } from "drizzle-orm";
+import { heartbeatRuns, nativeRunFinalizations, museAgentBindings as bindings, museRunnerAssignments as assignments,
   museRunnerOperations as operations, externalAgentHolds as holds, type Db } from "@paperclipai/db";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-work-notifications.js";
+import type { ExternalAdmissionTransaction } from "./admission.js";
 
 export type ExternalAgentSettlementScope = { companyId: string; bindingId?: string; runId?: string; issueId?: string };
 
-
-
 export function notifyExternalAgentSettlement(tx: object, scope?: ExternalAgentSettlementScope) {
-
-
   return notifyDeliveryWork(tx, DELIVERY_QUEUES.museMaintenance, scope ? JSON.stringify({
     companyId: scope.companyId, bindingId: scope.bindingId, runId: scope.runId, issueId: scope.issueId,
   }) : "*");
 }
 
+// Disconnect can beat the maintenance pass that releases a successful result.
+// The caller holds the admission guard and binding lock. Do not take a run
+// lock here, since admission takes that lock before the guard.
+export async function releaseCommittedMuseResult(
+  tx: ExternalAdmissionTransaction,
+  binding: typeof bindings.$inferSelect,
+  assignment: typeof assignments.$inferSelect,
+) {
+  if (assignment.status !== "settled" || !assignment.nativeAcceptedAt || !assignment.acceptedResultAt ||
+      assignment.companyId !== binding.companyId || assignment.agentId !== binding.agentId ||
+      assignment.bindingId !== binding.id || assignment.bindingGeneration !== binding.generation) return false;
+  const [run] = await tx.select({ finishedAt: heartbeatRuns.finishedAt }).from(heartbeatRuns)
+    .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.runId, heartbeatRuns.id),
+      eq(nativeRunFinalizations.companyId, binding.companyId), eq(nativeRunFinalizations.phase, "committed")))
+    .where(and(eq(heartbeatRuns.id, assignment.runId), eq(heartbeatRuns.companyId, binding.companyId),
+      eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.status, "succeeded")));
+  if (!run?.finishedAt) return false;
 
+  const unresolved = tx.select({ id: operations.id }).from(operations).where(and(
+    eq(operations.assignmentId, assignment.id), inArray(operations.status, ["unknown", "dispatched", "pending"]),
+  ));
+  const now = new Date();
+  const [released] = await tx.update(holds).set({ workerUnknown: false, releasedAt: now, updatedAt: now })
+    .where(and(eq(holds.provider, "muse"), eq(holds.assignmentId, assignment.id), eq(holds.runId, assignment.runId),
+      eq(holds.companyId, binding.companyId), eq(holds.agentId, binding.agentId),
+      eq(holds.bindingId, binding.id), eq(holds.bindingGeneration, binding.generation),
+      isNull(holds.releasedAt), isNull(holds.stopBoundary), eq(holds.nativeEffectsUnknown, false),
+      notExists(unresolved)))
+    .returning({ id: holds.id });
+  if (!released) return false;
+  await tx.update(assignments).set({ finalizedAt: run.finishedAt }).where(eq(assignments.id, assignment.id));
+  return true;
+}
 
 export function pendingMuseTerminalAssignmentCondition() {
   const unknown = sql`exists(select 1 from ${operations} where ${operations.assignmentId} = ${assignments.id}

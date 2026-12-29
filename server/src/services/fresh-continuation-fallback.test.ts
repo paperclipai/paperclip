@@ -9,13 +9,15 @@ import {
   activityLog, agentWakeupRequests, agents, approvals, authUsers, chatActions, companies, createDb, environmentLeases, environments, executionWorkspaces, heartbeatRuns, issueApprovals, issueRecoveryActions, issueThreadInteractions,
   heartbeatRunEvents, issueComments, issues, nativeRunFinalizations, toolInvocations, companyMemberships,
 } from "@paperclipai/db";
-import { DurablePrpControlPlane } from "../vendor/paperclip-runner/index.js";
+import { buildNativeModelEnvelope, DurablePrpControlPlane } from "../vendor/paperclip-runner/index.js";
+import { buildNativeExecutionInput } from "./native-runtime/native-execution-input.js";
+import { nativeRuntimeContextFixture } from "./native-runtime/runtime-context.test-fixture.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "./execution-recovery-resolution.js";
 import { PENDING_CONTINUATION_BOUND_MS } from "./recovery-continuation-pacing.js";
 import { getExecutionBlocker } from "./execution-blocker.js";
 import {
-  FRESH_CONTINUATIONS_PER_HOUR, FRESH_CONTINUATION_SCHEMA, PERSON_OWNED_FAILURE_CODES, continueHeldExecutions, ensureFreshContinuation,
+  FRESH_CONTINUATIONS_PER_HOUR, FRESH_CONTINUATION_MAX_IDENTICAL_FAILURES, FRESH_CONTINUATION_SCHEMA, PERSON_OWNED_FAILURE_CODES, continueHeldExecutions, ensureFreshContinuation,
   rearmLimitReachedFreshContinuationChecks, resetBacklogContinuationPacingForTests,
   continueFreshInTransaction, expediteFreshContinuationChecks, freshContinuationNote, heldExecutionsAwaitingFreshContinuation, runsAwaitingSystemContinuation, nextFreshContinuationCheckAt, recordFreshContinuationCheck, FRESH_CONTINUATION_PENDING_BOUND_MS, FRESH_CONTINUATION_PROGRESS_BOUND_MS, FRESH_CONTINUATION_SAVED_WORK_BOUND_MS,
 } from "./fresh-continuation-fallback.js";
@@ -84,6 +86,229 @@ suite("fresh-continuation fallback", () => {
   });
 
   afterAll(async () => { await db?.$client.end(); await temporary?.cleanup(); });
+
+  it.each([
+    ["Codex", "Invalid 'input': string too long. Expected at most 1048576 characters."],
+    ["Claude Code", "Prompt is too long"],
+  ])("redelivers a review request when %s rejected its input", async (_provider, diagnostic) => {
+    const issueId = randomUUID();
+    const acceptedId = randomUUID();
+    const rejectedId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Review a change", status: "in_progress", assigneeAgentId: agentId });
+    const context = { issueId };
+    const build = (previousContextRunId?: string) => buildExecutionContinuation({
+      db, companyId, agentId, issueId, context, previousContextRunId, summary: null, exposeLowTrustRaw: false,
+    });
+    const addRequest = async (body: string) => (await db.insert(issueComments).values({
+      companyId, issueId, body, authorType: "user", authorUserId: userId,
+    }).returning())[0]!;
+    await addRequest("Review the old validation check.");
+    await db.insert(heartbeatRuns).values({
+      id: acceptedId, companyId, agentId, issueId, status: "succeeded",
+      contextSnapshot: { ...context, executionContinuation: await build() },
+    });
+    const rejected = await addRequest("Review the revised validation check.");
+    const rejectedInput = await build(acceptedId);
+    const wake = (executionContinuation: Awaited<ReturnType<typeof buildExecutionContinuation>>) => ({
+      reason: "issue_commented", externalChatProvider: "github", issue: { id: issueId }, executionContinuation,
+    });
+    const provider = async (prompt: string) => {
+      expect(prompt).toContain(rejected.body);
+      throw new Error(diagnostic);
+    };
+    const rejection = await provider(renderPaperclipWakePrompt(wake(rejectedInput), { resumedSession: true }))
+      .catch((error: Error) => error.message);
+    expect(rejection).toBe(diagnostic);
+    await db.insert(heartbeatRuns).values({
+      id: rejectedId, companyId, agentId, issueId, status: "failed", error: rejection, errorCode: "acpx_turn_failed",
+      contextSnapshot: { ...context, executionContinuation: rejectedInput },
+    });
+    const latest = await addRequest("Also review the new regression test.");
+    const resumed = await build(rejectedId);
+    expect(resumed.resumeDelta?.messages.map(message => message.id)).toEqual([rejected.id, latest.id]);
+    const prompt = renderPaperclipWakePrompt(wake(resumed), { resumedSession: true });
+    expect(prompt).toContain(rejected.body);
+    expect(prompt).toContain(latest.body);
+    expect(prompt).not.toContain("Review the old validation check.");
+
+    const issueSummary = { id: issueId, identifier: "FCF-1", title: "Review a change", description: null, workMode: "standard" as const };
+    const latestWakeComment = {
+      id: latest.id,
+      body: latest.body,
+      authorType: "user",
+      authorId: userId,
+      author: { type: "user", id: userId },
+      createdByRunId: null,
+      createdAt: latest.createdAt.toISOString(),
+      updatedAt: latest.updatedAt.toISOString(),
+    };
+    const nativeExecution = buildNativeExecutionInput({
+      companyId,
+      runId: randomUUID(),
+      agentId,
+      issue: issueSummary,
+      taskPrompt: "Review the pull request.",
+      resumedSession: true,
+      previousTurn: { runId: rejectedId, task: { title: issueSummary.title, description: issueSummary.description } },
+      wakePayload: {
+        reason: "External chat message received",
+        externalChatProvider: "github",
+        checkedOutByHarness: true,
+        issue: issueSummary,
+        commentIds: [latest.id],
+        latestCommentId: latest.id,
+        comments: [latestWakeComment],
+        commentWindow: { requestedCount: 1, includedCount: 1, missingCount: 0 },
+        fallbackFetchNeeded: false,
+        executionContinuation: resumed,
+      },
+      workspace: { id: randomUUID(), cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
+      normalizedSessionId: `session-${randomUUID()}`,
+      provider: "codex",
+      completionContract: {
+        id: randomUUID(),
+        sha256: `sha256:${"a".repeat(64)}`,
+        schemaVersion: "paperclip.run-result.v1",
+        contract: {
+          revision: "1",
+          objective: "Review the pull request.",
+          criteria: [{ id: "objective", requirement: "Respond to all unread review requests." }],
+        },
+      },
+      runtimeContext: nativeRuntimeContextFixture(),
+    });
+    expect(nativeExecution.continuationPrompt).toBeTruthy();
+    expect(nativeExecution.continuationPrompt).toContain(rejected.body);
+    expect(nativeExecution.continuationPrompt).toContain(latest.body);
+    expect(nativeExecution.continuationPrompt).not.toContain("Review the old validation check.");
+    const resumedEnvelope = JSON.stringify(buildNativeModelEnvelope(nativeExecution, { resumedSession: true }));
+    expect(resumedEnvelope).toContain("paperclip.native-continuation.v1");
+    expect(resumedEnvelope).toContain(rejected.body);
+    expect(resumedEnvelope).toContain(latest.body);
+    expect(resumedEnvelope).not.toContain("Review the old validation check.");
+  });
+
+  it("carries unread rejected requests across an intermediate workspace failure before resume", async () => {
+    const issueId = randomUUID();
+    const acceptedId = randomUUID();
+    const rejectedId = randomUUID();
+    const workspaceFailedId = randomUUID();
+    const deliveredId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId, title: "Review a change", status: "in_progress", assigneeAgentId: agentId });
+    const context = { issueId };
+    const build = (previousContextRunId?: string) => buildExecutionContinuation({
+      db, companyId, agentId, issueId, context, previousContextRunId, summary: null, exposeLowTrustRaw: false,
+    });
+    const addRequest = async (body: string) => (await db.insert(issueComments).values({
+      companyId, issueId, body, authorType: "user", authorUserId: userId,
+    }).returning())[0]!;
+
+    await addRequest("Review the old validation check.");
+    await db.insert(heartbeatRuns).values({
+      id: acceptedId, companyId, agentId, issueId, status: "succeeded",
+      contextSnapshot: { ...context, executionContinuation: await build() },
+    });
+
+    const rejected = await addRequest("Review the revised validation check.");
+    const rejectedInput = await build(acceptedId);
+    await db.insert(heartbeatRuns).values({
+      id: rejectedId, companyId, agentId, issueId, status: "failed",
+      error: "Invalid 'input': string too long. Expected at most 1048576 characters.",
+      errorCode: "provider_input_limit_exceeded",
+      contextSnapshot: { ...context, executionContinuation: rejectedInput },
+    });
+
+    // Next attempt restores the rejected request in its history, then fails before
+    // contacting the provider (e.g. during workspace checks), advancing lastRunId.
+    const workspaceFailedInput = await build(rejectedId);
+    expect(workspaceFailedInput.resumeDelta?.rejectedMessageIds).toEqual([rejected.id]);
+    await db.insert(heartbeatRuns).values({
+      id: workspaceFailedId, companyId, agentId, issueId, status: "failed",
+      error: "Workspace directory not found",
+      errorCode: "workspace_required",
+      contextSnapshot: { ...context, executionContinuation: workspaceFailedInput },
+    });
+
+    const latest = await addRequest("Also review the new regression test.");
+    const resumed = await build(workspaceFailedId);
+    expect(resumed.resumeDelta?.messages.map(message => message.id)).toEqual([rejected.id, latest.id]);
+    expect(resumed.resumeDelta?.rejectedMessageIds).toEqual([rejected.id]);
+
+    const wake = (executionContinuation: Awaited<ReturnType<typeof buildExecutionContinuation>>) => ({
+      reason: "issue_commented", externalChatProvider: "github", issue: { id: issueId }, executionContinuation,
+    });
+    const prompt = renderPaperclipWakePrompt(wake(resumed), { resumedSession: true });
+    expect(prompt).toContain(rejected.body);
+    expect(prompt).toContain(latest.body);
+    expect(prompt).not.toContain("Review the old validation check.");
+
+    const issueSummary = { id: issueId, identifier: "FCF-2", title: "Review a change", description: null, workMode: "standard" as const };
+    const latestWakeComment = {
+      id: latest.id,
+      body: latest.body,
+      authorType: "user",
+      authorId: userId,
+      author: { type: "user", id: userId },
+      createdByRunId: null,
+      createdAt: latest.createdAt.toISOString(),
+      updatedAt: latest.updatedAt.toISOString(),
+    };
+    const nativeExecution = buildNativeExecutionInput({
+      companyId,
+      runId: randomUUID(),
+      agentId,
+      issue: issueSummary,
+      taskPrompt: "Review the pull request.",
+      resumedSession: true,
+      previousTurn: { runId: workspaceFailedId, task: { title: issueSummary.title, description: issueSummary.description } },
+      wakePayload: {
+        reason: "External chat message received",
+        externalChatProvider: "github",
+        checkedOutByHarness: true,
+        issue: issueSummary,
+        commentIds: [latest.id],
+        latestCommentId: latest.id,
+        comments: [latestWakeComment],
+        commentWindow: { requestedCount: 1, includedCount: 1, missingCount: 0 },
+        fallbackFetchNeeded: false,
+        executionContinuation: resumed,
+      },
+      workspace: { id: randomUUID(), cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
+      normalizedSessionId: `session-${randomUUID()}`,
+      provider: "codex",
+      completionContract: {
+        id: randomUUID(),
+        sha256: `sha256:${"a".repeat(64)}`,
+        schemaVersion: "paperclip.run-result.v1",
+        contract: {
+          revision: "1",
+          objective: "Review the pull request.",
+          criteria: [{ id: "objective", requirement: "Respond to all unread review requests." }],
+        },
+      },
+      runtimeContext: nativeRuntimeContextFixture(),
+    });
+    expect(nativeExecution.continuationPrompt).toBeTruthy();
+    expect(nativeExecution.continuationPrompt).toContain(rejected.body);
+    expect(nativeExecution.continuationPrompt).toContain(latest.body);
+    expect(nativeExecution.continuationPrompt).not.toContain("Review the old validation check.");
+    const resumedEnvelope = JSON.stringify(buildNativeModelEnvelope(nativeExecution, { resumedSession: true }));
+    expect(resumedEnvelope).toContain("paperclip.native-continuation.v1");
+    expect(resumedEnvelope).toContain(rejected.body);
+    expect(resumedEnvelope).toContain(latest.body);
+    expect(resumedEnvelope).not.toContain("Review the old validation check.");
+
+    // Once a subsequent attempt succeeds, the previously rejected request is delivered
+    // and no longer carried forward.
+    await db.insert(heartbeatRuns).values({
+      id: deliveredId, companyId, agentId, issueId, status: "succeeded",
+      contextSnapshot: { ...context, executionContinuation: resumed },
+    });
+    const followUp = await addRequest("Thanks, looks good now.");
+    const afterSuccess = await build(deliveredId);
+    expect(afterSuccess.resumeDelta?.messages.map(message => message.id)).toEqual([followUp.id]);
+    expect(afterSuccess.resumeDelta?.rejectedMessageIds).toBeUndefined();
+  });
 
   /** A run that ended without finishing, in the shape today's release leaves it. */
   async function unfinishedRun(seed: Seed) {
@@ -2398,6 +2623,111 @@ suite("fresh-continuation fallback", () => {
     }
     expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused", now }))
       .toEqual({ kind: "person_owned", reason: "fresh_continuation_limit_reached" });
+  }, 60_000);
+
+  // paperclip.staging, PAPERCLIP-BACKEND-13: a plugin environment whose Runner
+  // operation failed the same way on every run (PAP-7791, ~1150 Sentry events;
+  // the 12-22 ACPX profile skew burned 7 runs per task in minutes). A fresh
+  // session cannot fix a failure that repeats identically, so the fallback stops
+  // after FRESH_CONTINUATION_MAX_IDENTICAL_FAILURES instead of the general cap.
+  async function seedPriorContinuationOf(issueId: string, input: { minutesAgo: number; errorCode: string; error: string }) {
+    const now = Date.now();
+    const sourceRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: sourceRunId, companyId, agentId, invocationSource: "automation", issueId,
+      nativeIssueId: issueId, runtimeMode: "native", status: "failed", errorCode: input.errorCode, error: input.error,
+      createdAt: new Date(now - (input.minutesAgo + 2) * 60_000), startedAt: new Date(now - (input.minutesAgo + 2) * 60_000),
+      finishedAt: new Date(now - input.minutesAgo * 60_000), contextSnapshot: { issueId }, nativePhase: "terminal_failure" });
+    await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog", status: "resolved",
+      outcome: "restored", ownerType: "system", cause: "fresh_continuation", fingerprint: `fresh-continuation:${sourceRunId}`,
+      nextAction: "continued", evidence: { runId: sourceRunId, continuationDelivery: "delivered", freshContinuation: {
+        schema: FRESH_CONTINUATION_SCHEMA, sourceRunId, failureCode: input.errorCode,
+        recordedAt: new Date(now - (input.minutesAgo - 1) * 60_000).toISOString() } } });
+  }
+  const pluginFailure = (runId: string) =>
+    `Plugin-provided Runner execution operation unavailable (operation=describe, run ${runId}, attempt 2)`;
+
+  it("stops fresh continuations once the task failed the same way on consecutive runs", async () => {
+    const now = new Date();
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    await seedPriorContinuationOf(f.issueId, { minutesAgo: 40, errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    await seedPriorContinuationOf(f.issueId, { minutesAgo: 20, errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    expect(FRESH_CONTINUATION_MAX_IDENTICAL_FAILURES).toBe(3);
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused", now }))
+      .toEqual({ kind: "person_owned", reason: "fresh_continuation_limit_reached" });
+
+    // The task is left blocked for a person, with no automatic recheck.
+    await settleUnrecoverableExecutions(db, now);
+    expect(await issue(f.issueId)).toMatchObject({ status: "blocked" });
+    expect(await successors(f.runId)).toHaveLength(0);
+    expect(await nextFreshContinuationCheckAt(db, now)).toBeNull();
+    expect(await continueHeldExecutions(db, new Date(now.getTime() + 2 * 60 * 60_000))).toMatchObject({ continued: 0 });
+  }, 60_000);
+
+  it("still stops when an automatic continuation between the identical failures was refused before starting work", async () => {
+    // The execution gate cancelled one continuation before it started work.
+    // Its refusal error is not a failure of the task, so it must not reset the
+    // identical-failure count (the successor check skips such runs too).
+    const now = new Date();
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    await seedPriorContinuationOf(f.issueId, { minutesAgo: 40, errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "automation", issueId: f.issueId,
+      nativeIssueId: f.issueId, runtimeMode: "native", status: "cancelled", errorCode: "execution_reconciliation_required",
+      error: "Execution reconciliation required before this run can start", contextSnapshot: { issueId: f.issueId },
+      createdAt: new Date(now.getTime() - 30 * 60_000), startedAt: null, finishedAt: new Date(now.getTime() - 30 * 60_000) });
+    await seedPriorContinuationOf(f.issueId, { minutesAgo: 20, errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused", now }))
+      .toEqual({ kind: "person_owned", reason: "fresh_continuation_limit_reached" });
+  }, 60_000);
+
+  it("keeps continuing while consecutive failures differ, or before the identical-failure bound", async () => {
+    const now = new Date();
+    // Fewer identical failures than the bound.
+    const early = await unfinishedRun({ runtime: "native", errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    await seedPriorContinuationOf(early.issueId, { minutesAgo: 20, errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    expect(await ensureFreshContinuation(db, { companyId, runId: early.runId, trigger: "recovery_refused", now }))
+      .toMatchObject({ kind: "continued" });
+
+    // Same error code, different failure text (independent transient failures).
+    const mixed = await unfinishedRun({ runtime: "native", errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    await seedPriorContinuationOf(mixed.issueId, { minutesAgo: 40, errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    await seedPriorContinuationOf(mixed.issueId, { minutesAgo: 20, errorCode: "native_session_interrupted",
+      error: "runner_ingress_unavailable: PRP command session.open timed out" });
+    expect(await ensureFreshContinuation(db, { companyId, runId: mixed.runId, trigger: "recovery_refused", now }))
+      .toMatchObject({ kind: "continued" });
+
+    // Long failure texts that share their start but differ after 240 characters.
+    const longPrefix = `${"Runner execution failed while preparing the plugin environment. ".repeat(5)}cause: `;
+    const long = await unfinishedRun({ runtime: "native", errorCode: "native_session_interrupted", error: `${longPrefix}disk full` });
+    await seedPriorContinuationOf(long.issueId, { minutesAgo: 40, errorCode: "native_session_interrupted", error: `${longPrefix}disk full` });
+    await seedPriorContinuationOf(long.issueId, { minutesAgo: 20, errorCode: "native_session_interrupted", error: `${longPrefix}DNS lookup failed` });
+    expect(await ensureFreshContinuation(db, { companyId, runId: long.runId, trigger: "recovery_refused", now }))
+      .toMatchObject({ kind: "continued" });
+
+    // Identical failures before a person's comment no longer count.
+    const reset = await unfinishedRun({ runtime: "native", errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    await seedPriorContinuationOf(reset.issueId, { minutesAgo: 40, errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    await seedPriorContinuationOf(reset.issueId, { minutesAgo: 20, errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    await db.insert(issueComments).values({ companyId, issueId: reset.issueId, authorType: "user", authorUserId: userId,
+      body: "The plugin environment is fixed now", createdAt: new Date(now.getTime() - 5 * 60_000), updatedAt: new Date(now.getTime() - 5 * 60_000) });
+    expect(await ensureFreshContinuation(db, { companyId, runId: reset.runId, trigger: "recovery_refused", now }))
+      .toMatchObject({ kind: "continued" });
+  }, 60_000);
+
+  it("keeps continuing when a run between the identical failures failed differently", async () => {
+    // Fail X (continued), the fresh run fails Y and its automatic retry fails X
+    // (continued), then X again: the continuation source runs all match, but
+    // consecutive runs of the task did not fail the same way.
+    const now = new Date();
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    await seedPriorContinuationOf(f.issueId, { minutesAgo: 40, errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "automation", issueId: f.issueId,
+      nativeIssueId: f.issueId, runtimeMode: "native", status: "failed", errorCode: "native_session_interrupted",
+      error: "runner_ingress_unavailable: PRP command session.open timed out", contextSnapshot: { issueId: f.issueId },
+      createdAt: new Date(now.getTime() - 34 * 60_000), startedAt: new Date(now.getTime() - 34 * 60_000),
+      finishedAt: new Date(now.getTime() - 33 * 60_000), nativePhase: "terminal_failure" });
+    await seedPriorContinuationOf(f.issueId, { minutesAgo: 20, errorCode: "native_session_interrupted", error: pluginFailure(randomUUID()) });
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "recovery_refused", now }))
+      .toMatchObject({ kind: "continued" });
   }, 60_000);
 
   it("resets the consecutive fresh-continuation cap after real progress (succeeded run, human comment, or human retry)", async () => {

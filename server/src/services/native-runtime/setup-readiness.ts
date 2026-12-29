@@ -12,7 +12,7 @@ import { readLocalAiCredentialFile } from "../local-ai-credential-file.js";
 import { CREATE_SETUP_DIRECTORY_SCRIPT, READ_REFRESHED_FILE_SCRIPT } from "./remote-file-checks.js";
 import { readRemoteUserHome } from "./remote-user-home.js";
 import { createNativeSshCommandRunner } from "./native-ssh-command-runner.js";
-import { resolvePaperclipRunnerTransport } from "@paperclipai/adapter-utils/runner-connectivity";
+import { resolveConfiguredRunnerPublicUrl, resolvePaperclipRunnerTransport } from "@paperclipai/adapter-utils/runner-connectivity";
 import { hasSshTunnelSpec } from "@paperclipai/adapter-utils/ssh-runner-tunnel";
 import { createNativeRunnerExecutionDriver } from "./native-runner-execution-driver.js";
 import { setupProbeFailure } from "./setup-probe-failure.js";
@@ -109,7 +109,7 @@ async function probeRemoteNativeCodex(options: {
   }
   const id = crypto.randomUUID();
   const runnerInstanceId = `setup-${id}`;
-  const runnerPublicUrl = process.env.PAPERCLIP_RUNNER_PUBLIC_URL?.trim() || null;
+  const runnerPublicUrl = resolveConfiguredRunnerPublicUrl({ env: process.env, target });
   const ingress =
     (target.transport === "sandbox" && target.effectiveCapabilities?.runnerWebSocketIngress === true) ||
     (target.transport === "ssh" && !runnerPublicUrl && hasSshTunnelSpec(target.spec));
@@ -150,7 +150,7 @@ async function probeRemoteNativeCodex(options: {
         ...createNativeRunnerExecutionDriver({
           target, binding: { companyId: options.context.companyId, runId: id },
           runnerIngressAuthorized: true,
-          runnerPublicUrl: process.env.PAPERCLIP_RUNNER_PUBLIC_URL?.trim() || null,
+          runnerPublicUrl,
           runnerCaBundlePath: process.env.PAPERCLIP_RUNNER_CA_BUNDLE_PATH?.trim() || null,
           processStarted: spawned,
           prepareRemote: async mode => {

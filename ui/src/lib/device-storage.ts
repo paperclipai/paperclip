@@ -16,6 +16,9 @@ export const DEVICE_STORAGE_KEYS = {
   chunkLoadReloadAttempts: "paperclip:chunk-load-reload-attempts",
   sharedPollPrefix: "paperclip:shared-poll:",
   legacyUi: "paperclip.legacy-ui",
+  experimentalDecChatLayout: "paperclip.experimental-dec-chat-layout",
+  experimentalMinichat: "paperclip.experimental-minichat",
+  experimentalPinnedAgentGrid: "paperclip.experimental-pinned-agent-grid",
   theme: "paperclip.theme",
   analyticsConsent: "paperclip.analyticsConsent",
   // This browser's sign-in to a local board as the operator of this computer.
@@ -26,6 +29,7 @@ export const DEVICE_STORAGE_KEYS = {
   skillFolderRailWidth: "paperclip.skills.folderRail.width",
   recordDetailDrawerWidth: "paperclip.records.detailDrawer.width",
   artifactsLayout: "paperclip.artifacts.layout",
+  diffLineWrap: "paperclip.diff-line-wrap",
   skillStudioPaneSizes: "skillStudio.paneSizes",
   taskDetailPropertiesPaneWidth: "taskChatRedesign.taskDetailPropertiesPaneWidth",
   designSandbox: "paperclip.design-proposals.sandbox",

@@ -114,15 +114,16 @@ describe("native workspace sync durable metadata", () => {
     expect(select).not.toHaveBeenCalled();
   });
 
-  it.each(["openai_dot", "grok_bot"] as const)("keeps the %s controller sandbox identity without transferring files", async (provider) => {
+  it.each(["openai_dot", "grok_bot", "muse"] as const)("keeps the %s controller sandbox identity without transferring files", async (provider) => {
     const home = await mkdtemp(path.join(os.tmpdir(), "external-controller-"));
     cleanupDirs.push(home);
     process.env.PAPERCLIP_HOME = home;
     const run = {
       id: "external-run", companyId: "company", agentId: "agent", issueId: "task", nativeIssueId: "task",
-      runtimeMode: "native", driverKind: provider === "grok_bot" ? "grok_bot_mcp" : "openai_dot_mcp",
+      runtimeMode: "native", driverKind: provider === "grok_bot" ? "grok_bot_mcp" : provider === "muse" ? "muse_external" : "openai_dot_mcp",
       runnerProfileJson: { nativeExecutionInput: {
-        schema: "paperclip.native-execution-input.v6", provider: { kind: provider },
+        schema: provider === "muse" ? "paperclip.native-execution-input.v8" : "paperclip.native-execution-input.v6",
+        provider: { kind: provider, ...(provider === "muse" ? { bridgeRevision: "muse-v1" } : {}) },
         workspace: { access: "none", cwd: null },
         binding: { runId: "external-run", companyId: "company", agentId: "agent", issueId: "task" },
       } },

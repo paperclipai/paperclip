@@ -8,12 +8,10 @@ import { badRequest } from "../errors.js";
 
 const fixture = vi.hoisted(() => ({
   service: { list: vi.fn(), start: vi.fn(), devices: vi.fn(), complete: vi.fn(), disconnect: vi.fn(), pairing: vi.fn(), resume: vi.fn() },
-  configured: vi.fn(), enrollment: vi.fn(), activity: vi.fn(),
+  activity: vi.fn(),
 }));
 vi.mock("../services/connectors/tailscale/connections.js", () => ({ tailscaleConnectionService: () => fixture.service }));
 vi.mock("../services/connectors/tailscale/device-login.js", () => ({ tailscaleDeviceLoginService: () => fixture.service }));
-vi.mock("../services/paperclip-cloud-connector.js", () => ({ paperclipCloudConnectorConfigFromEnv: fixture.configured }));
-vi.mock("../services/paperclip-cloud-connector-enrollment.js", () => ({ startPaperclipCloudConnectorEnrollment: fixture.enrollment }));
 vi.mock("../services/activity-log.js", () => ({ logActivity: fixture.activity }));
 vi.mock("../config.js", () => ({ loadConfig: () => ({ authPublicBaseUrl: "http://localhost:3100" }) }));
 
@@ -34,7 +32,6 @@ function app(actor = board) {
 describe("Tailscale connector routes", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    fixture.configured.mockReturnValue({});
     fixture.service.list.mockResolvedValue([{ id: connectionId, name: "Home", status: "connected", companyId }]);
     fixture.service.start.mockResolvedValue({ connection: { id: connectionId }, authorizationUrl: "https://login.tailscale.com/a/oauth_authorize" });
     fixture.service.devices.mockResolvedValue([{ id: "stable-device", name: "Home Mac", online: true }]);
@@ -115,10 +112,8 @@ describe("Tailscale connector routes", () => {
     expect(fixture.activity).not.toHaveBeenCalled();
   });
   it("starts device sign-in without a Cloud broker identity or pilot admission", async () => {
-    fixture.configured.mockReturnValue(null);
     const response = await request(app()).post(path).set("Origin", "http://localhost:3100").send({ name: "Home" });
     expect(response.status).toBe(201);
-    expect(fixture.enrollment).not.toHaveBeenCalled();
     expect(fixture.service.start).toHaveBeenCalledWith({ companyId, userId: "fixture-user", name: "Home" });
     expect(response.headers["cache-control"]).toBe("no-store");
   });

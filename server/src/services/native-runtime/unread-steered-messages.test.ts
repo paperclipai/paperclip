@@ -12,7 +12,7 @@ import {
   issues,
 } from "@paperclipai/db";
 
-import { readUnreadSteeredMessages } from "./unread-steered-messages.js";
+import { readUnreadSteeredMessages, withSteeredAttachments } from "./unread-steered-messages.js";
 import { queuedInteractionSteeringBody } from "../queued-interaction-response.js";
 import {
   getEmbeddedPostgresTestSupport,
@@ -94,5 +94,27 @@ describeEmbeddedPostgres("unread steered messages", () => {
     // The continuation's input reaches the model: nothing is delivered twice.
     await db.insert(heartbeatRunEvents).values(event("item.started", "t2", "userMessage", "t2:input"));
     expect(await readUnreadSteeredMessages(db, { companyId, runId, issueId })).toEqual([]);
+  });
+});
+
+describe("files of unread steered messages", () => {
+  const plain = { id: "plain", text: "Continue" };
+  const shot = { id: "shot", text: "Look ![shot](/api/attachments/abc/content)" };
+  const lost = { id: "lost", text: "And ![this](/api/attachments/def/content)" };
+  const unavailable = expect.stringContaining("could not be opened after a restart");
+
+  it("adds the files, or says that they could not be opened", async () => {
+    const [first, second, third] = await withSteeredAttachments([plain, shot, lost], async (ids) => {
+      expect(ids).toEqual(["plain", "shot", "lost"]);
+      return new Map([["shot", Promise.resolve("staged files")], ["lost", Promise.reject(new Error("staging failed"))]]);
+    });
+    expect(first).toEqual(plain);
+    expect(second).toEqual({ ...shot, text: `${shot.text}\n\nstaged files` });
+    expect(third).toEqual({ ...lost, text: unavailable });
+  });
+
+  it("still returns every message when the files cannot be looked up", async () => {
+    expect(await withSteeredAttachments([plain, shot], async () => { throw new Error("lookup failed"); }))
+      .toEqual([plain, { ...shot, text: unavailable }]);
   });
 });

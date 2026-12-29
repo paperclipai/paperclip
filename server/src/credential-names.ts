@@ -13,7 +13,7 @@ const CREDENTIAL_NAME_SUBSTRINGS = [
   "verifier",
 ] as const;
 
-const CREDENTIAL_NAME_SEGMENTS = new Set(["auth", "key", "jwt", "bearer", "nonce", "sig"]);
+const CREDENTIAL_NAME_SEGMENTS = new Set(["auth", "key", "jwt", "bearer", "nonce", "sig", "permit"]);
 
 const OAUTH_QUERY_PARAMETER_NAMES = new Set(["code", "state", "claim_id", "ticket"]);
 

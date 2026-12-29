@@ -1,13 +1,14 @@
 import { ensureProjectGitAuthorization } from "./project-git-authorization-request.js";
 import { isDeepStrictEqual } from "node:util";
-import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { assertProjectStorageEnvironment, effectiveProjectWorkspacePolicy, requireWorkspaceProviderWorker, type WorkspaceWorkers } from "./project-workspace-provider.js";
 import { releaseProviderRecoveryTransfers } from "./provider-fresh-workspace.js";
 import { disambiguatePluginWorkspaceBranchName, replaceCollidingPluginWorkspaceReservation, retireAbandonedPluginWorkspaceReservation } from "./plugin-workspace-reservations.js";
 import { randomUUID, createHash } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { and, desc, eq, isNotNull, sql } from "drizzle-orm";
 import {
+  builtInManagedResources,
   environmentLeases,
+  environments,
   executionWorkspaces,
   heartbeatRuns,
   issues,
@@ -17,6 +18,7 @@ import {
 } from "@paperclipai/db";
 import {
   readWorkspaceProviderBinding,
+  type Environment,
   type WorkspaceProviderBinding,
   type ExecutionWorkspace,
 } from "@paperclipai/shared";
@@ -46,6 +48,7 @@ export { isPluginWorkspaceLifecycleChangedError, PLUGIN_WORKSPACE_LIFECYCLE_CHAN
 export { callWorkspaceProvider } from "./plugin-workspace-preparation.js";
 export type { WorkspaceWorkers } from "./project-workspace-provider.js";
 type Workspace = typeof executionWorkspaces.$inferSelect;
+type SelectedEnvironment = Pick<Environment, "id" | "driver" | "config">;
 type TaskPlacement = NonNullable<PluginWorkspaceParams["taskLease"]>;
 const preparationPlacementSchema = pluginWorkspaceParamsSchema.pick({
   generation: true, runId: true, agentId: true, taskLease: true,
@@ -471,7 +474,6 @@ export async function preparePluginWorkspace(
           },
         })
         .returning();
-      await notifyStatusCardIssueChange(tx, task.companyId);
       if (bindIssueWorkspace) {
         await tx
           .update(issues)
@@ -603,54 +605,56 @@ export async function preparePluginWorkspace(
     const [task] = postTaskResult.value;
     if (!task || (bindIssueWorkspace && task.executionWorkspaceId !== workspace.id))
       throw conflict("Task workspace binding changed during preparation");
-    if (replacementScope) {
-      const [currentLease] = await tx.update(environmentLeases).set({
-        metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ workspaceProvider: result.binding })}::jsonb`,
-      }).where(replacementScope).returning({ id: environmentLeases.id });
-      if (!currentLease) throw conflict("Workspace Launcher placement changed during preparation");
-    }
-    await notifyTerminalWorkspaceWork(tx, `workspace:${workspace.id}`);
-    const { workspaceProviderPreparationPlacement: _placement, ...metadata } = current.metadata ?? {};
-    const pluginMetadata: Record<string, unknown> = {
-      ...metadata,
-      workspaceProvider: result.binding,
-      workspaceProviderBaseSha: result.baseSha,
-      ...(result.destinationRef !== undefined ? { workspaceProviderDestinationRef: result.destinationRef } : {}),
-      workspaceProviderSource: sourceInput,
-      workspaceProviderRemoved: false,
-      createdByRuntime: result.branchCreatedByRuntime,
-    };
-    const finalMetadata = input.mergeMetadata
-      ? input.mergeMetadata({
-          ...current,
+    return tx.transaction(async (commitTx) => {
+      if (replacementScope) {
+        const [currentLease] = await commitTx.update(environmentLeases).set({
+          metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ workspaceProvider: result.binding })}::jsonb`,
+        }).where(replacementScope).returning({ id: environmentLeases.id });
+        if (!currentLease) throw conflict("Workspace Launcher placement changed during preparation");
+      }
+      await notifyTerminalWorkspaceWork(commitTx, `workspace:${workspace.id}`);
+      const { workspaceProviderPreparationPlacement: _placement, ...metadata } = current.metadata ?? {};
+      const pluginMetadata: Record<string, unknown> = {
+        ...metadata,
+        workspaceProvider: result.binding,
+        workspaceProviderBaseSha: result.baseSha,
+        ...(result.destinationRef !== undefined ? { workspaceProviderDestinationRef: result.destinationRef } : {}),
+        workspaceProviderSource: sourceInput,
+        workspaceProviderRemoved: false,
+        createdByRuntime: result.branchCreatedByRuntime,
+      };
+      const finalMetadata = input.mergeMetadata
+        ? input.mergeMetadata({
+            ...current,
+            providerRef: result.binding.workspaceRef,
+            branchName: result.branchName,
+            status: "active",
+            metadata: pluginMetadata,
+          })
+        : pluginMetadata;
+      const [updated] = await commitTx
+        .update(executionWorkspaces)
+        .set({
           providerRef: result.binding.workspaceRef,
           branchName: result.branchName,
           status: "active",
-          metadata: pluginMetadata,
+          lastUsedAt: new Date(),
+          updatedAt: new Date(),
+          metadata: finalMetadata,
         })
-      : pluginMetadata;
-    const [updated] = await tx
-      .update(executionWorkspaces)
-      .set({
-        providerRef: result.binding.workspaceRef,
-        branchName: result.branchName,
-        status: "active",
-        lastUsedAt: new Date(),
-        updatedAt: new Date(),
-        metadata: finalMetadata,
-      })
-      .where(
-        and(
-          eq(executionWorkspaces.id, workspace.id),
-          eq(executionWorkspaces.companyId, input.companyId),
-          sql`coalesce((${executionWorkspaces.metadata}->>'lifecycleGeneration')::int, 0) = ${workspace.metadata?.lifecycleGeneration ?? 0}`,
-          sql`${executionWorkspaces.providerRef} IS NOT DISTINCT FROM ${workspace.providerRef}`,
-        ),
-      )
-      .returning();
-    if (!updated)
-      throw conflict("Workspace changed before preparation could be recorded");
-    return updated!;
+        .where(
+          and(
+            eq(executionWorkspaces.id, workspace.id),
+            eq(executionWorkspaces.companyId, input.companyId),
+            sql`coalesce((${executionWorkspaces.metadata}->>'lifecycleGeneration')::int, 0) = ${workspace.metadata?.lifecycleGeneration ?? 0}`,
+            sql`${executionWorkspaces.providerRef} IS NOT DISTINCT FROM ${workspace.providerRef}`,
+          ),
+        )
+        .returning();
+      if (!updated)
+        throw conflict("Workspace changed before preparation could be recorded");
+      return updated!;
+    });
   });
   const prepared = await prepare(workspace, placement?.taskLease);
   if (prepared && placement && input.onTaskPrepared) {
@@ -782,12 +786,76 @@ export async function inspectPluginWorkspace(db: Db, workers: WorkspaceWorkers |
       ? Promise.resolve(removedInspection()) : inspectBinding(db, workers, current, recoveryPullRequest));
 }
 
-type PluginWorkspaceFinalizationPlan = { kind: "inspect" } | { kind: "finalize"; taskLease?: TaskPlacement };
+type PluginWorkspaceFinalizationPlan =
+  | { kind: "inspect" }
+  | { kind: "finalize"; taskLease?: TaskPlacement; environment?: SelectedEnvironment };
+
+async function resolvePluginWorkspaceFinalizationEnvironment(
+  db: Db,
+  workspace: Workspace,
+  runId: string,
+  provided?: SelectedEnvironment | null,
+): Promise<SelectedEnvironment | undefined> {
+  let environment: { id: string; driver: string; config: Record<string, unknown> } | undefined;
+  if (provided) {
+    environment = { id: provided.id, driver: provided.driver, config: provided.config };
+  } else {
+    const leases = await db
+      .select({
+        environmentId: environmentLeases.environmentId,
+        executionWorkspaceId: environmentLeases.executionWorkspaceId,
+      })
+      .from(environmentLeases)
+      .where(
+        and(
+          eq(environmentLeases.companyId, workspace.companyId),
+          eq(environmentLeases.heartbeatRunId, runId),
+          isNotNull(environmentLeases.environmentId),
+        ),
+      )
+      .orderBy(desc(environmentLeases.createdAt));
+    const environmentId =
+      leases.find((lease) => lease.executionWorkspaceId === workspace.id)?.environmentId
+      ?? leases[0]?.environmentId;
+    if (!environmentId) return undefined;
+    const [row] = await db
+      .select({
+        id: environments.id,
+        driver: environments.driver,
+        config: environments.config,
+      })
+      .from(environments)
+      .where(eq(environments.id, environmentId))
+      .limit(1);
+    environment = row;
+  }
+  if (environment?.driver !== "plugin") return undefined;
+  const bindings = await db
+    .select({ companyId: builtInManagedResources.companyId })
+    .from(builtInManagedResources)
+    .where(
+      and(
+        eq(builtInManagedResources.resourceKind, "environment"),
+        eq(builtInManagedResources.resourceId, environment.id),
+      ),
+    );
+  if (bindings.length > 0 && !bindings.some((binding) => binding.companyId === workspace.companyId)) {
+    return undefined;
+  }
+  return { id: environment.id, driver: "plugin", config: environment.config };
+}
 
 export async function resolvePluginWorkspaceFinalization(db: Db, workspace: Workspace,
-  context: { runId: string; agentId: string; taskLease?: TaskPlacement | null }): Promise<PluginWorkspaceFinalizationPlan | undefined> {
+  context: { runId: string; agentId: string; taskLease?: TaskPlacement | null; environment?: SelectedEnvironment | null }): Promise<PluginWorkspaceFinalizationPlan | undefined> {
   if (workspace.providerType !== "plugin") return undefined;
-  if (context.taskLease) return { kind: "finalize", taskLease: context.taskLease };
+  if (context.taskLease) {
+    const binding = readWorkspaceProviderBinding(workspace.metadata);
+    const selected = binding ? await pluginRegistryService(db).getById(binding.pluginId) : null;
+    const environment = selected?.manifestJson.workspaceProvider?.workspaceEnvironmentVersion === 1
+      ? await resolvePluginWorkspaceFinalizationEnvironment(db, workspace, context.runId, context.environment)
+      : undefined;
+    return { kind: "finalize", taskLease: context.taskLease, ...(environment ? { environment } : {}) };
+  }
   const binding = readWorkspaceProviderBinding(workspace.metadata);
   if (!binding) throw conflict("Workspace storage ownership is missing");
   const selected = await pluginRegistryService(db).getById(binding.pluginId);
@@ -814,13 +882,16 @@ export async function resolvePluginWorkspaceFinalization(db: Db, workspace: Work
     if (placements.length > 1) throw conflict("Workspace Launcher placement is ambiguous");
     taskLease = placements[0];
   }
-  return { kind: "finalize", taskLease };
+  const environment = selected.manifestJson.workspaceProvider?.workspaceEnvironmentVersion === 1
+    ? await resolvePluginWorkspaceFinalizationEnvironment(db, workspace, context.runId, context.environment)
+    : undefined;
+  return { kind: "finalize", taskLease, ...(environment ? { environment } : {}) };
 }
 
 /** Completion does not need the deletion-safety proof supplied by inspect. */
 export async function finalizePluginWorkspace(db: Db, workers: WorkspaceWorkers | undefined,
   workspace: Workspace, context: { runId: string; agentId: string; taskLease?: TaskPlacement | null;
-    plan?: PluginWorkspaceFinalizationPlan }) {
+    environment?: SelectedEnvironment | null; plan?: PluginWorkspaceFinalizationPlan }) {
   return withRetainedWorkspace(db, workers, workspace, async (current) => {
     if (current.metadata?.workspaceProviderRemoved === true)
       throw conflict("Workspace was removed before finalization");
@@ -832,8 +903,9 @@ export async function finalizePluginWorkspace(db: Db, workers: WorkspaceWorkers 
     if (!plan) throw conflict("The workspace storage plugin is unavailable");
     if (plan.kind === "inspect") return inspectBinding(db, workers, current);
     const taskLease = plan.taskLease;
+    const environment = context.environment ?? plan.environment;
     const result = await callWorkspaceProvider(db, workers, {
-      workspace: current, runId: context.runId, agentId: context.agentId, taskLease, operation: { kind: "finalize", binding },
+      workspace: current, runId: context.runId, agentId: context.agentId, taskLease, environment, operation: { kind: "finalize", binding },
     });
     if (result.kind !== "finalized") throw conflict("Workspace finalization is incomplete");
     return result;

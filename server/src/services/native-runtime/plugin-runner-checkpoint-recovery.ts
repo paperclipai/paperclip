@@ -6,6 +6,7 @@ import {
   isUnsettledRecoveryProbeDrainCommand,
   unsettledControllerCommands,
 } from "./remote-warm-session-recovery.js";
+import { runnerdStateHasNoTurnCommand } from "./native-bootstrap-proof.js";
 
 const IDENTITY_FIELDS = ["runId", "normalizedSessionId", "runnerInstanceId", "environmentLeaseId", "turnId", "itemId"] as const;
 
@@ -18,6 +19,21 @@ function completeIdentity(identity: Record<string, unknown>): identity is Record
 }
 
 type PendingSuspend = Record<string, unknown> & { commandId: string; controllerSeq: number };
+
+function isStoppedBeforeFirstTurn(control: Record<string, unknown>, identity: Record<string, unknown>): boolean {
+  if (!completeIdentity(identity) || !runnerdStateHasNoTurnCommand(control)) return false;
+  const attached = record(control.identity);
+  if (!IDENTITY_FIELDS.every(key => attached[key] === identity[key])) return false;
+  const commands = (control.commands as unknown[]).map(record);
+  const settled = commands.filter((_, index) => !isTrailingRecoveryProbeDrainCommand(commands, index));
+  return unsettledControllerCommands(settled).length === 0
+    && settled.some(command => command.type === "run.attach" && command.status === "completed")
+    && control.ackedSourceSeq === (control.committedEvents as unknown[]).length;
+}
+
+export function isSettledPluginRunnerControlState(control: Record<string, unknown>, identity: Record<string, unknown>): boolean {
+  return isSettledRemoteWarmControlState(control, identity) || isStoppedBeforeFirstTurn(control, identity);
+}
 
 export function pendingPluginRunnerSuspend(control: Record<string, unknown>, identity: Record<string, unknown>): PendingSuspend | null {
   if (!Array.isArray(control.commands) || control.warmTransition != null || control.stagedRunAttachment != null) return null;
@@ -43,7 +59,7 @@ export function pendingPluginRunnerSuspend(control: Record<string, unknown>, ide
     ids.add(command.commandId);
     sequences.add(Number(command.controllerSeq));
   }
-  return isSettledRemoteWarmControlState({ ...control, commands: allCommands.filter(command => command !== suspend) }, identity)
+  return isSettledPluginRunnerControlState({ ...control, commands: allCommands.filter(command => command !== suspend) }, identity)
     ? suspend as PendingSuspend : null;
 }
 
@@ -64,7 +80,7 @@ export function inspectPluginRunnerCheckpointSettlement(control: Record<string, 
     && !inspection.trailingCommands.every((command) => isUnsettledRecoveryProbeDrainCommand(record(command)))) {
     return "not_settled";
   }
-  if (isSettledRemoteWarmControlState(control, identity)) return "settled";
+  if (isSettledPluginRunnerControlState(control, identity)) return "settled";
   const suspend = pendingPluginRunnerSuspend(control, identity);
   if (!suspend || runnerState.lastControllerCommandSeq !== suspend.controllerSeq) return "not_settled";
   const processed = record(runnerState.processedCommands);

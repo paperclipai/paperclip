@@ -174,8 +174,14 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
           .returning({ id: chatActions.id });
         if (issued.length !== 1)
           throw new Error("chat_inbound_wakeup_action_claim_lost");
-        const source = delivery.normalizedEvent as { principal?: { isBot?: boolean }; message?: { text?: string } };
-        if (!isGitHubAutomaticDelivery(delivery) && !source.principal?.isBot && !/^\s*\//.test(source.message?.text ?? "")) {
+        const source = delivery.normalizedEvent as {
+          principal?: { isBot?: boolean };
+          message?: { text?: string; slashCommand?: boolean };
+        };
+        const isSlashCommand =
+          source.message?.slashCommand === true ||
+          /^\s*\//.test(source.message?.text ?? "");
+        if (!isGitHubAutomaticDelivery(delivery) && !source.principal?.isBot && !isSlashCommand) {
           await enqueueFastResponse(tx as unknown as Db, {
             companyId: action.companyId, issueId: String(action.payload.issueId), agentId: String(action.payload.agentId),
             sourceCommentId: String(action.payload.commentId), sourceKey: `comment:${action.payload.commentId}`, acceptedAt,

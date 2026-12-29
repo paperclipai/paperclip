@@ -223,12 +223,22 @@ it("waits for reloaded replies and links, then clicks and reloads the exact save
     expect(selector).toBe(`a[href=${JSON.stringify(href)}]`);
     return { first() { return { async click() { clicks++; } }; } };
   } };
-  const page = { locator(selector: string) { expect(selector).toBe('[id="comment-saved"]'); return reply; },
-    async reload() { reloads++; }, getByTestId(id: string) { expect(id).toBe("issue-detail-header"); return { getByRole(role: string, options: Row) {
+  const page = { locator(selector: string) { if (selector === '[data-task-header] [aria-current="page"]') return {};
+    expect(selector).toBe('[id="comment-saved"]'); return reply; },
+    async reload() { reloads++; }, getByTestId(id: string) { expect(id).toBe("issue-detail-header"); return { or() { return this; }, getByRole(role: string, options: Row) {
       expect(role).toBe("heading"); expect(options).toEqual({ name: "Saved review", exact: true }); return {}; } }; } };
   expect(await openSavedHireResult(page as any, "https://qa.example.test", "QA", [{ id: "saved", authorAgentId: "lead", companyId: "company", issueId: "chat", createdByRunId: "callback" }], "lead",
     { id: "review", identifier: "QA-2", title: "Saved review" }, Date.now() + 3000, { companyId: "company", chatId: "chat", runId: "callback" })).toBe(true);
   expect(visibleReads).toBe(4); expect(linkReads).toBe(2); expect(clicks).toBe(1); expect(reloads).toBe(1);
+});
+it("keeps the browser error when a saved hire result click fails", async () => {
+  const cause = new Error("detached link");
+  const link = { evaluateAll: async () => ["/QA/issues/QA-2"], first: () => ({ click: async () => { throw cause; } }) };
+  const page = { locator: () => ({ isVisible: async () => true, locator: () => link }) };
+  const comment = { id: "saved", authorAgentId: "lead", companyId: "company", issueId: "chat", createdByRunId: "callback" };
+  await expect(openSavedHireResult(page as any, "https://qa.example.test", "QA", [comment], "lead",
+    { id: "review", identifier: "QA-2", title: "Saved review" }, Date.now() + 3000,
+    { companyId: "company", chatId: "chat", runId: "callback" })).rejects.toMatchObject({ code: "hire_result_click_failed", cause });
 });
 it("ends a missing saved result at the original deadline without a click or replay", async () => {
   const page = { locator() { return { async isVisible() { return false; } }; } };
@@ -347,7 +357,7 @@ it.each(["stale", "foreign", "truncated", "late-reply", "wrong-author", "activit
         const href = links.find(href => selector === `a[href=${JSON.stringify(href)}]`);
         return { first() { return { async click() { expect(href).toBeDefined(); visited.push(href!); page.currentUrl = new URL(href!, api.origin).href; } }; } };
       } };
-    }, getByTestId() { return { getByRole() { return {}; } }; } };
+    }, getByTestId() { return { or() { return this; }, getByRole() { return {}; } }; } };
   const context = { api, page, user: { id: "user" }, company: { id: "company", issuePrefix: "QA" },
     agent: { id: "lead", model: "fixed-model", provider, runtimeMode: "native" }, environmentId: "environment" } as unknown as JourneyContext;
   const evidence = { checks: [] } as unknown as JourneyEvidence, owned: Row[] = [];
@@ -378,6 +388,7 @@ it.each(["stale", "foreign", "truncated", "late-reply", "wrong-author", "activit
   await execution;
   if (snapshot === "stale") for (const [, text] of vi.mocked(sendChatMessage).mock.calls.slice(1)) {
     expect(handoffTargets(text)).toEqual({ agents: ["hired"], projects: ["project"] });
+    expect(text).toMatch(/acknowledge.*immediately.*do not wait or poll.*separate reply/i);
   }
   expect(stages).toEqual([0, 1, 4]); expect(runs).toHaveLength(7); expect(sendChatMessage).toHaveBeenCalledTimes(3);
   expect(visited).toEqual(["/QA/issues/QA-1", "/QA/issues/QA-2"]);
@@ -395,7 +406,7 @@ it.each(["earlier-handoff", "foreign-company", "foreign-chat", "wrong-run", "for
     return selector === "a[href]" ? { async evaluateAll() { return [href]; } }
       : { first() { return { async click() { clicked = true; } }; } };
   } };
-  const page = { locator() { return reply; }, async reload() {}, getByTestId() { return { getByRole() { return {}; } }; } };
+  const page = { locator() { return reply; }, async reload() {}, getByTestId() { return { or() { return this; }, getByRole() { return {}; } }; } };
   expect(await openSavedHireResult(page as any, "https://qa.example.test", "QA", [comment], "lead",
     { id: "review", identifier: "QA-2", title: "Review" }, Date.now() + 10,
     { companyId: "company", chatId: "chat", runId: "callback" })).toBe(false);

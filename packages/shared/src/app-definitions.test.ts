@@ -328,7 +328,7 @@ describe("AppDefinition catalog", () => {
         "github",
         "discord",
         "slack",
-        "microsoft-teams",
+        "microsoft-teams-bot",
         "telegram",
         "notion",
         "posthog",
@@ -407,6 +407,24 @@ describe("AppDefinition catalog", () => {
     expect(slackbot.branding).toEqual(slack.branding);
     expect(slackbot.urlPatterns).toEqual([]);
   });
+  it("isolates Microsoft Teams Bot under microsoft-teams-bot without colliding with aggregator Microsoft Teams", async () => {
+    const { aggregatorAppIdentity } = await import("./aggregator-app-catalog.js");
+    const teamsBot = getConnectableAppDefinition("microsoft-teams-bot")!;
+    expect(getConnectableAppDefinition("microsoft-teams")).toBeNull();
+    expect(teamsBot.name).toBe("Microsoft Teams Bot");
+    expect(teamsBot.experimentalFeatureKey).toBe("enableMicrosoftTeamsBot");
+    expect(teamsBot.branding).toEqual({ logoUrl: "/brands/apps/microsoft-teams.svg" });
+    expect(teamsBot.urlPatterns).toEqual([]);
+    expect(teamsBot.methods).toHaveLength(1);
+    expect(teamsBot.methods[0]).toMatchObject({
+      provider: "microsoft-teams",
+      purpose: "channel",
+      transport: "chat_sdk",
+    });
+    expect(aggregatorAppIdentity(teamsBot.slug)).toBe("microsoftteamsbot");
+    expect(aggregatorAppIdentity(teamsBot.name)).toBe("microsoftteamsbot");
+    expect(aggregatorAppIdentity("Microsoft Teams")).toBe("microsoftteams");
+  });
   it("offers GitHub Copilot authentication as its own connector, separate from GitHub tools", () => {
     const github = getAppStoreDefinition("github")!;
     const copilot = getAppStoreDefinition("github-copilot")!;
@@ -466,7 +484,7 @@ describe("AppDefinition catalog", () => {
         publicFields: ["applicationId", "guildId"],
         resources: ["channel"],
       },
-      "microsoft-teams": {
+      "microsoft-teams-bot": {
         credentials: ["clientId", "tenantId", "clientSecret"],
         publicFields: ["clientId", "tenantId"],
         resources: ["team", "channel", "chat"],
@@ -489,7 +507,14 @@ describe("AppDefinition catalog", () => {
         key: "chat-agent",
         label: "Chat with an agent",
         purpose: "channel",
-        provider: slug === "github-code-review-bot" ? "github" : slug === "slackbot" ? "slack" : slug,
+        provider:
+          slug === "github-code-review-bot"
+            ? "github"
+            : slug === "slackbot"
+              ? "slack"
+              : slug === "microsoft-teams-bot"
+                ? "microsoft-teams"
+                : slug,
         transport: "chat_sdk",
         auth: "api_key",
         ownershipModes: ["customer"],
@@ -538,24 +563,24 @@ describe("AppDefinition catalog", () => {
       "Generate the webhook secret in Paperclip",
     );
     expect(channel("github-code-review-bot")?.guidanceMd).toContain("SSL-verified");
-    expect(channel("microsoft-teams")?.guidanceMd).toContain(
+    expect(channel("microsoft-teams-bot")?.guidanceMd).toContain(
       "resource-specific",
     );
-    expect(channel("microsoft-teams")?.guidanceMd).toContain(
+    expect(channel("microsoft-teams-bot")?.guidanceMd).toContain(
       "ChannelMessage.Read.Group",
     );
-    expect(channel("microsoft-teams")?.guidanceMd).toContain(
+    expect(channel("microsoft-teams-bot")?.guidanceMd).toContain(
       "ChatMessage.Read.Chat",
     );
-    expect(channel("microsoft-teams")?.guidanceMd).toContain(
+    expect(channel("microsoft-teams-bot")?.guidanceMd).toContain(
       "work or school organization",
     );
-    expect(channel("microsoft-teams")?.guidanceMd).toContain("teams.live.com");
-    expect(channel("microsoft-teams")?.guidanceMd).toContain("groupChat");
-    expect(channel("microsoft-teams")?.guidanceMd).toContain(
+    expect(channel("microsoft-teams-bot")?.guidanceMd).toContain("teams.live.com");
+    expect(channel("microsoft-teams-bot")?.guidanceMd).toContain("groupChat");
+    expect(channel("microsoft-teams-bot")?.guidanceMd).toContain(
       "receive every message",
     );
-    expect(channel("microsoft-teams")?.guidanceMd).toContain(
+    expect(channel("microsoft-teams-bot")?.guidanceMd).toContain(
       "One team install covers its standard channels",
     );
     expect(channel("telegram")?.guidanceMd).toContain(
@@ -2015,7 +2040,7 @@ describe("SpreadJam and Okara first-class remote MCP connectors", () => {
     const dreamdata = getConnectableAppDefinition("dreamdata");
     expect(dreamdata).toBeDefined();
     expect(dreamdata!.name).toBe("Dreamdata");
-    expect(dreamdata!.experimentalFeatureKey).toBe("enableDreamdataConnector");
+    expect(dreamdata!.experimentalFeatureKey).toBeUndefined();
     expect(dreamdata!.branding).toEqual({
       logoUrl: "/brands/apps/dreamdata.png",
     });
