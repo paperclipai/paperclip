@@ -2491,6 +2491,25 @@ describe("personal Muse control plane",()=>{
     expect(await db.select().from(issues).where(eq(issues.companyId, f.company.id))).toHaveLength(2);
     expect(await db.select().from(museIdleReceipts).where(eq(museIdleReceipts.bindingId, f.binding.id))).toHaveLength(0);
   });
+  it("denies idle Muse task placement outside the effective parent's restricted project", async () => {
+    const f = await fixture();
+    const [source, destination] = await db.insert(projects).values([
+      { companyId: f.company.id, name: "Restricted parent project" },
+      { companyId: f.company.id, name: "Standard project" },
+    ]).returning();
+    const trustBoundary = { mode: "low_trust_review", companyId: f.company.id, projectIds: [source.id] };
+    await db.update(projects).set({ executionWorkspacePolicy: {
+      authorizationPolicy: { trustPreset: "low_trust_review", trustBoundary },
+    } }).where(eq(projects.id, source.id));
+    const [root] = await db.insert(issues).values({ companyId: f.company.id, title: "Restricted root", status: "todo",
+      projectId: source.id, responsibleUserId: f.operatorId }).returning();
+    const [parent] = await db.insert(issues).values({ companyId: f.company.id, title: "Requested child", status: "todo",
+      parentId: root.id, projectId: destination.id, assigneeAgentId: f.agent.id, responsibleUserId: f.operatorId }).returning();
+    await expect(f.broker.act(f.subject, { version: 1, command: "task.create", requestId: randomUUID(),
+      title: "Do not drop project policy", parentId: parent.id })).rejects.toMatchObject({ status: 403 });
+    expect(await db.select().from(issues).where(eq(issues.companyId, f.company.id))).toHaveLength(2);
+    expect(await db.select().from(museIdleReceipts).where(eq(museIdleReceipts.bindingId, f.binding.id))).toHaveLength(0);
+  });
   it.each(["task.create", "task.update"] as const)("rejects an idle Muse delegation cycle through %s without effects", async command => {
     const f = await fixture();
     await f.broker.inspect(f.subject, { version: 1, query: "identify", clientVersion: MUSE_TASK_ACCESS_CLIENT_VERSION });

@@ -10960,14 +10960,14 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
      * a still-open ancestor created by `agentId`. Used to refuse agent
      * delegation cycles: an agent assigning a new child to the agent that
      * created an open ancestor is handing the same work back to its own
-     * delegator (A→B→A hot-potato). One recursive query covers the entire
-     * chain regardless of depth; `UNION` (not `UNION ALL`) deduplicates
-     * revisited rows, so a parent graph corrupted into a loop terminates
-     * instead of recursing forever.
+     * delegator. The supplied company ID, when present, scopes the anchor.
+     * The recursive query stays in that anchor's company at every depth.
+     * `UNION` deduplicates revisited rows so corrupted parent loops terminate.
      */
     findOpenAncestorCreatedByAgent: async (
       parentIssueId: string,
       agentId: string,
+      companyId?: string,
     ): Promise<{
       id: string;
       identifier: string | null;
@@ -10976,16 +10976,18 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       status: string;
     } | null> => {
       const rows = await db.execute(sql`
-        WITH RECURSIVE ancestors(id, parent_id) AS (
-          SELECT id, parent_id FROM issues WHERE id = ${parentIssueId}
+        WITH RECURSIVE ancestors(id, parent_id, company_id) AS (
+          SELECT id, parent_id, company_id FROM issues
+          WHERE id = ${parentIssueId}
+            ${companyId === undefined ? sql.empty() : sql`AND company_id = ${companyId}`}
           UNION
-          SELECT parent.id, parent.parent_id
+          SELECT parent.id, parent.parent_id, parent.company_id
           FROM issues parent
-          JOIN ancestors ON parent.id = ancestors.parent_id
+          JOIN ancestors ON parent.id = ancestors.parent_id AND parent.company_id = ancestors.company_id
         )
         SELECT i.id, i.identifier, i.parent_id, i.created_by_agent_id, i.status
         FROM issues i
-        JOIN ancestors a ON a.id = i.id
+        JOIN ancestors a ON a.id = i.id AND a.company_id = i.company_id
         WHERE i.created_by_agent_id = ${agentId}
           AND i.status NOT IN ('done', 'cancelled')
         LIMIT 1

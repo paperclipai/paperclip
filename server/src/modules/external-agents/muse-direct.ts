@@ -335,7 +335,7 @@ export async function applyMuseDirectTaskChange(
   async function assertNoDelegationCycle(parentId: string | null, assigneeAgentId: string | null) {
     if (!parentId || !assigneeAgentId || assigneeAgentId === subject.agentId) return;
     // An ancestor in the chain may be hidden from the authorizer.
-    if (await svc.findOpenAncestorCreatedByAgent(parentId, assigneeAgentId)) {
+    if (await svc.findOpenAncestorCreatedByAgent(parentId, assigneeAgentId, companyId)) {
       throw conflict("This would delegate work back to an agent that delegated it. Leave it unassigned or choose another assignee.",
         { code: "delegation_cycle" });
     }
@@ -364,13 +364,23 @@ export async function applyMuseDirectTaskChange(
     }
     await assertNoDelegationCycle(parent?.id ?? null, assigneeAgentId);
 
-    const [[agent], [project]] = await Promise.all([
+    const projectIds = [...new Set([projectId, parent?.projectId, adjustedParent?.projectId]
+      .filter((id): id is string => !!id))];
+    const [[agent], policies] = await Promise.all([
       tx.select({ companyId: agents.companyId, permissions: agents.permissions })
         .from(agents).where(and(eq(agents.id, subject.agentId), eq(agents.companyId, companyId))),
-      projectId ? tx.select({ companyId: projects.companyId, executionWorkspacePolicy: projects.executionWorkspacePolicy })
-        .from(projects).where(and(eq(projects.id, projectId), eq(projects.companyId, companyId))) : Promise.resolve([]),
+      projectIds.length ? tx.select({ id: projects.id, companyId: projects.companyId, executionWorkspacePolicy: projects.executionWorkspacePolicy })
+        .from(projects).where(and(inArray(projects.id, projectIds), eq(projects.companyId, companyId))) : Promise.resolve([]),
     ]);
-    if (projectId && !project) throw notFound("Project is unavailable to the current Muse agent and authorizer.");
+    if (policies.length !== projectIds.length) throw notFound("Project is unavailable to the current Muse agent and authorizer.");
+    // A child can have a different project from its root. Never let an
+    // explicit destination or depth adjustment shed a restricted project.
+    for (const source of policies) {
+      if (source.id === projectId) continue;
+      const policy = resolveCoreTrustPreset({ companyId, project: source });
+      if (policy.kind !== "standard") throw forbidden("Cannot place a Muse task outside its restricted parent project.");
+    }
+    const project = policies.find(p => p.id === projectId);
     let trust = resolveCoreTrustPreset({ companyId, agent, project, issue: parent });
     if (trust.kind === "denied") throw forbidden(trust.detail);
     if (adjustedParent) {
