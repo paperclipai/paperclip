@@ -14,6 +14,7 @@ import {
   decisionQueues,
   decisionTriage,
   decisionTriageEvents,
+  heartbeatRuns,
   issueThreadInteractions,
   issueWorkProducts,
   issues,
@@ -54,6 +55,7 @@ describeEmbeddedPostgres("decision queue routes", () => {
     await db.delete(decisionTriage);
     await db.delete(decisionQueues);
     await db.delete(activityLog);
+    await db.delete(heartbeatRuns);
     await db.delete(issueThreadInteractions);
     await db.delete(issueWorkProducts);
     await db.delete(approvals);
@@ -542,5 +544,219 @@ describeEmbeddedPostgres("decision queue routes", () => {
       .send({ sourceKind: "approval", sourceId: randomUUID() })
       .expect(404);
     expect(unauthorized.body).toEqual(missing.body);
+  });
+
+  it("batches source visibility checks across queues and items without N+1 SQL round-trips while preserving board vs agent permissions", async () => {
+    const { companyId, agentId } = await seed();
+    const otherAgentId = randomUUID();
+    await db.insert(agents).values({
+      id: otherAgentId,
+      companyId,
+      name: "Other Agent",
+      role: "engineer",
+      status: "idle",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+
+    const board = boardActor(companyId);
+    const agent = agentActor(companyId, agentId);
+
+    const openIssues = Array.from({ length: 40 }, (_, i) => ({
+      id: randomUUID(),
+      companyId,
+      identifier: `DQC-BATCH-${i + 1}`,
+      title: `Batch issue ${i + 1}`,
+      status: "in_review",
+      assigneeAgentId: agentId,
+    }));
+    const hiddenIssueId = randomUUID();
+    await db.insert(issues).values([
+      ...openIssues,
+      {
+        id: hiddenIssueId,
+        companyId,
+        identifier: "DQC-HIDDEN",
+        title: "Hidden issue",
+        status: "in_review",
+        hiddenAt: new Date("2026-07-01T00:00:00.000Z"),
+      },
+    ]);
+
+    const interactions = openIssues.map((iss) => ({
+      id: randomUUID(),
+      companyId,
+      issueId: iss.id,
+      kind: "ask_user_questions" as const,
+      status: "pending" as const,
+      payload: { version: 1, questions: [] } as never,
+    }));
+    await db.insert(issueThreadInteractions).values(interactions);
+
+    const unlinkedApprovals = Array.from({ length: 20 }, () => ({
+      id: randomUUID(),
+      companyId,
+      type: "request_board_approval",
+      status: "pending",
+      payload: {},
+    }));
+    await db.insert(approvals).values(unlinkedApprovals);
+
+    const ownFailedRunId = randomUUID();
+    const otherFailedRunId = randomUUID();
+    await db.insert(heartbeatRuns).values([
+      {
+        id: ownFailedRunId,
+        companyId,
+        agentId,
+        status: "failed",
+        contextSnapshot: { padded: "x".repeat(18_000) },
+      },
+      {
+        id: otherFailedRunId,
+        companyId,
+        agentId: otherAgentId,
+        status: "failed",
+        contextSnapshot: { padded: "x".repeat(18_000) },
+      },
+    ]);
+
+    const [prsQueue, questionsQueue] = await db
+      .insert(decisionQueues)
+      .values([
+        {
+          companyId,
+          key: "prs",
+          title: "PRs",
+          createdByType: "system",
+          seedRulesEnabled: true,
+        },
+        {
+          companyId,
+          key: "questions",
+          title: "Questions",
+          createdByType: "system",
+          seedRulesEnabled: true,
+        },
+      ])
+      .returning();
+
+    // Seed 146 queue items across 2 queues (including uppercase UUIDs, hidden issues, failed runs, agent alerts, malformed IDs, missing sources, and board-only approvals).
+    const prsItems = [
+      ...openIssues.map((iss, idx) => ({
+        companyId,
+        queueId: prsQueue!.id,
+        sourceKind: "review",
+        sourceId: idx === 0 ? iss.id.toUpperCase() : iss.id,
+        addedByType: "system",
+      })),
+      ...interactions.map((itx) => ({
+        companyId,
+        queueId: prsQueue!.id,
+        sourceKind: "issue_thread_interaction",
+        sourceId: itx.id,
+        addedByType: "system",
+      })),
+      ...unlinkedApprovals.map((appr) => ({
+        companyId,
+        queueId: prsQueue!.id,
+        sourceKind: "approval",
+        sourceId: appr.id,
+        addedByType: "system",
+      })),
+      {
+        companyId,
+        queueId: prsQueue!.id,
+        sourceKind: "failed_run",
+        sourceId: ownFailedRunId,
+        addedByType: "system",
+      },
+      {
+        companyId,
+        queueId: prsQueue!.id,
+        sourceKind: "failed_run",
+        sourceId: otherFailedRunId,
+        addedByType: "system",
+      },
+      {
+        companyId,
+        queueId: prsQueue!.id,
+        sourceKind: "agent_error_alert",
+        sourceId: agentId,
+        addedByType: "system",
+      },
+      {
+        companyId,
+        queueId: prsQueue!.id,
+        sourceKind: "review",
+        sourceId: "not-a-valid-uuid",
+        addedByType: "system",
+      },
+      {
+        companyId,
+        queueId: prsQueue!.id,
+        sourceKind: "review",
+        sourceId: hiddenIssueId,
+        addedByType: "system",
+      },
+      {
+        companyId,
+        queueId: prsQueue!.id,
+        sourceKind: "review",
+        sourceId: randomUUID(),
+        addedByType: "system",
+      },
+    ];
+    const questionItems = interactions.map((itx) => ({
+      companyId,
+      queueId: questionsQueue!.id,
+      sourceKind: "issue_thread_interaction",
+      sourceId: itx.id,
+      addedByType: "system",
+    }));
+
+    await db.insert(decisionQueueItems).values([...prsItems, ...questionItems]);
+
+    const boardQueries: string[] = [];
+    const agentQueries: string[] = [];
+    const itemsQueries: string[] = [];
+    const previousDebug = db.$client.options.debug;
+    try {
+      db.$client.options.debug = (_conn, text) => boardQueries.push(text);
+      const boardList = await request(app(board))
+        .get(`/api/companies/${companyId}/decision-queues`)
+        .expect(200);
+      const byKey = new Map(boardList.body.map((q: { key: string; itemCount: number }) => [q.key, q.itemCount]));
+      // Board sees 40 open reviews + 40 interactions + 20 unlinked approvals + 2 failed_runs + 1 agent_error_alert = 103 in prs, 40 in questions.
+      expect(byKey.get("prs")).toBe(103);
+      expect(byKey.get("questions")).toBe(40);
+      expect(boardList.headers["server-timing"]).toContain("paperclip_decision_queues");
+
+      db.$client.options.debug = (_conn, text) => agentQueries.push(text);
+      const agentList = await request(app(agent))
+        .get(`/api/companies/${companyId}/decision-queues`)
+        .expect(200);
+      const agentByKey = new Map(agentList.body.map((q: { key: string; itemCount: number }) => [q.key, q.itemCount]));
+      // Agent sees 40 open reviews + 40 interactions + 1 own failed_run + 1 same-company agent_error_alert = 82 in prs (20 unlinked approvals + 1 other-agent failed_run hidden), 40 in questions.
+      expect(agentByKey.get("prs")).toBe(82);
+      expect(agentByKey.get("questions")).toBe(40);
+
+      db.$client.options.debug = (_conn, text) => itemsQueries.push(text);
+      const prsItemsRes = await request(app(agent))
+        .get(`/api/companies/${companyId}/decision-queues/prs/items`)
+        .expect(200);
+      expect(prsItemsRes.body).toHaveLength(82);
+      expect(prsItemsRes.headers["server-timing"]).toContain("paperclip_decision_queues");
+    } finally {
+      db.$client.options.debug = previousDebug;
+    }
+
+    // Without batching, 146 items triggered ~350-450 serial SQL queries per request.
+    // Batched resolution must stay bounded (O(sourceKinds), well under 25 queries).
+    expect(boardQueries.length).toBeLessThan(25);
+    expect(agentQueries.length).toBeLessThan(25);
+    expect(itemsQueries.length).toBeLessThan(25);
   });
 });
