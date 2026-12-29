@@ -11,6 +11,18 @@ importers:
 
   .: {}
 
+  ../../packages/plugins/sandbox-providers/azure-foundry:
+    devDependencies:
+      '@types/node':
+        specifier: ^24.0.0
+        version: 24.19.5
+      typescript:
+        specifier: ^7.0.2
+        version: 7.1.2
+      vitest:
+        specifier: ^5.1.2
+        version: 5.1.2(@opentelemetry/api@1.10.0)(@types/node@24.19.5)(vite@7.3.7(@types/node@24.19.5)(yaml@2.9.1))
+
   ../../packages/plugins/sandbox-providers/boxd:
     dependencies:
       '@boxd-sh/sdk':
