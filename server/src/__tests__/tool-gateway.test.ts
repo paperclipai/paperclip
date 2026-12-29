@@ -7554,6 +7554,22 @@ rl.on("line", (line) => {
     expect(cards.every((card) => card.issueId === issue.id)).toBe(true);
   });
 
+  it("withdraws the earlier requests of several ended runs at once", async () => {
+    const { firstRun, requestFrom, startRun, finishRun, requestStatuses } = await setupNoteApprovals();
+
+    await requestFrom(firstRun.id, "Draft A");
+    const secondRun = await startRun();
+    await requestFrom(secondRun.id, "Draft B");
+    await finishRun(firstRun.id);
+    await finishRun(secondRun.id);
+    const thirdRun = await startRun();
+    await requestFrom(thirdRun.id, "Draft C");
+
+    expect(await requestStatuses()).toEqual(["cancelled", "cancelled", "pending"]);
+    const cards = await db.select().from(issueThreadInteractions).orderBy(asc(issueThreadInteractions.createdAt));
+    expect(cards.map((card) => card.status)).toEqual(["cancelled", "cancelled", "pending"]);
+  });
+
   it("keeps an ended run's batch of requests when a newer run asks for the same tool", async () => {
     const { firstRun, requestFrom, startRun, finishRun, requestStatuses } = await setupNoteApprovals();
 

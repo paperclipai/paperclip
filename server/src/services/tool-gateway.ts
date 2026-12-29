@@ -1,6 +1,6 @@
 import { hostProcessesRestricted } from "@paperclipai/adapter-utils/host-process-policy";
 import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
-import { textAsUuid } from "../database-id-filter.js";
+import { inUuidArray, textAsUuid } from "../database-id-filter.js";
 import { getActorTeamIds } from "./authorization-read-scope.js";
 import { runInstallFilter, searchRunPage, type RunSearchInput } from "./run-tool-search.js";
 import { discoveryCodec, operationDigest, readRunToolReference, runToolReference, schemaChunk } from "./run-tool-reference.js";
@@ -3611,29 +3611,33 @@ export function createToolGatewayService(
             and sibling_invocation.tool_name = ${input.toolName}
         )`,
       ));
-    for (const request of stale) {
-      const now = new Date();
-      const withdrawn = await writeToolReviewChange(db, companyId, async tx => {
-        await tx.select({ id: toolActionRequests.id }).from(toolActionRequests)
-          .where(eq(toolActionRequests.id, request.id)).for("update");
-        return tx
-          .update(toolActionRequests)
-          .set({ status: "cancelled", resolvedAt: now, updatedAt: now })
-          .where(and(eq(toolActionRequests.id, request.id), eq(toolActionRequests.status, "pending"), notAskedForByLiveRun))
-          .returning({ id: toolActionRequests.id });
-      });
-      if (withdrawn.length === 0) continue;
-      await db
-        .update(toolInvocations)
-        .set({ approvalState: "expired", idempotencyKey: null, updatedAt: now })
-        .where(eq(toolInvocations.id, request.invocationId));
-      await reflectToolActionInteractionLifecycle({
-        actionRequestId: request.id,
-        status: "cancelled",
-        errorCode: "superseded_by_newer_request",
-        errorMessage: "Replaced by a newer request for the same action.",
-      });
-    }
+    if (stale.length === 0) return;
+    const staleIds = stale.map(request => request.id);
+    const now = new Date();
+    const withdrawn = await writeToolReviewChange(db, companyId, async tx => {
+      await tx.select({ id: toolActionRequests.id }).from(toolActionRequests)
+        .where(inUuidArray(toolActionRequests.id, staleIds))
+        .orderBy(asc(toolActionRequests.id))
+        .for("update");
+      const cancelled = await tx
+        .update(toolActionRequests)
+        .set({ status: "cancelled", resolvedAt: now, updatedAt: now })
+        .where(and(inUuidArray(toolActionRequests.id, staleIds), eq(toolActionRequests.status, "pending"), notAskedForByLiveRun))
+        .returning({ id: toolActionRequests.id, invocationId: toolActionRequests.invocationId });
+      if (cancelled.length > 0) {
+        await tx
+          .update(toolInvocations)
+          .set({ approvalState: "expired", idempotencyKey: null, updatedAt: now })
+          .where(inUuidArray(toolInvocations.id, cancelled.map(request => request.invocationId)));
+      }
+      return cancelled;
+    });
+    await Promise.all(withdrawn.map(request => reflectToolActionInteractionLifecycle({
+      actionRequestId: request.id,
+      status: "cancelled",
+      errorCode: "superseded_by_newer_request",
+      errorMessage: "Replaced by a newer request for the same action.",
+    })));
   }
 
   async function reflectToolActionInteractionLifecycle(input: {
