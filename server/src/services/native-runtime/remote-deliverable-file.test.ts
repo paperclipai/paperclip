@@ -15,7 +15,8 @@ import {
 
 const digest = (body: Buffer) => createHash("sha256").update(body).digest("hex");
 const image = "node:24-bookworm-slim";
-const hasLinuxNode = process.platform === "linux" || spawnSync("docker", ["image", "inspect", image], { stdio: "ignore", timeout: 2_000 }).status === 0;
+const hasNativeNode = process.platform === "linux" || process.platform === "darwin";
+const hasLinuxNode = !hasNativeNode && spawnSync("docker", ["image", "inspect", image], { stdio: "ignore", timeout: 2_000 }).status === 0;
 const body = Buffer.from("newsletter checklist\n");
 const request = { workspaceRoot: "/workspace", contentRef: "checklist.md", byteSize: body.length, sha256: digest(body) };
 const success = { pid: null, startedAt: "2026-09-12T00:00:00Z", exitCode: 0, signal: null, timedOut: false, stdout: body.toString("base64"), stderr: "" };
@@ -84,7 +85,7 @@ describe("remote deliverable admission", () => {
   });
 });
 
-describe.skipIf(!hasLinuxNode)("remote deliverable real Linux descriptor reads", () => {
+describe.skipIf(!hasNativeNode && !hasLinuxNode)("remote deliverable real descriptor reads", () => {
   let root: string;
   let workspaceRoot: string;
   let preload: string | undefined;
@@ -100,8 +101,8 @@ describe.skipIf(!hasLinuxNode)("remote deliverable real Linux descriptor reads",
     mergedOutput = false;
     runner = { execute: vi.fn(async (input) => {
       const nodeArgs = [...(preload ? ["--require", preload] : []), ...(input.args ?? [])];
-      const command = process.platform === "linux" ? process.execPath : "docker";
-      const args = process.platform === "linux" ? nodeArgs : [
+      const command = hasNativeNode ? process.execPath : "docker";
+      const args = hasNativeNode ? nodeArgs : [
         "run", "--rm", "--platform", "linux/amd64", "--network", "none", "--read-only", "--cap-drop", "ALL",
         "-v", `${root}:${root}`, image, "node", ...nodeArgs,
       ];

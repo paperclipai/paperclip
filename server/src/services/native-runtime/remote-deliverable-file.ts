@@ -47,6 +47,21 @@ const { constants } = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const fail = code => { throw new Error('paperclip_runner_file_handoff_' + code); };
+
+async function descriptorPath(fd) {
+  if (process.platform !== 'darwin') return fs.realpath('/proc/self/fd/' + fd);
+  const { spawnSync } = require('node:child_process');
+  const lookup = spawnSync('/usr/bin/perl', ['-e', [
+    'use strict; use warnings;',
+    'use constant F_GETPATH => 50;',
+    'open my $file, "<&=3" or die $!;',
+    'my $path = chr(0) x 1024;',
+    'defined fcntl($file, F_GETPATH, $path) or die $!;',
+    'print unpack("Z*", $path);',
+  ].join(' ')], { stdio: ['ignore', 'pipe', 'pipe', fd], env: {}, timeout: 2000, maxBuffer: 4096 });
+  if (lookup.error || lookup.status !== 0 || !lookup.stdout?.length) throw new Error('Descriptor lookup failed');
+  return new TextDecoder('utf-8', { fatal: true }).decode(lookup.stdout);
+}
 const same = (a, b) => ['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs'].every(key => a[key] === b[key]);
 const within = (root, file) => {
   const relative = path.relative(root, file);
@@ -79,7 +94,7 @@ async function noSymlinks(root, relative, missingCode) {
   try {
     const before = await handle.stat({ bigint: true });
     if (!before.isFile() || before.nlink !== 1n || before.size !== BigInt(input.byteSize) || !same(before, pathBefore)) fail('file_changed');
-    const descriptor = await fs.realpath('/proc/self/fd/' + handle.fd);
+    const descriptor = await descriptorPath(handle.fd);
     if (!within(root, descriptor) || descriptor !== canonical) fail('path_denied');
     const body = Buffer.allocUnsafe(input.byteSize);
     let offset = 0;
