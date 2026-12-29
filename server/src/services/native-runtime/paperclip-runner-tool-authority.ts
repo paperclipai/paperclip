@@ -1778,8 +1778,23 @@ export class PaperclipRunnerToolAuthority {
       }
       case "report_progress": return this.#reportProgress(input);
       case "send_chat_message": return this.#sendChatMessage(input, this.#privacyActor(context.run));
-      case "request_human_input": return this.#requestHumanInput(input,
-        (await captureRunIdentityWithRetry(this.db, this.binding, { readScope: "identity" })).context?.id ?? null);
+      case "request_human_input": {
+        const identity = await captureRunIdentityWithRetry(this.db, this.binding, { readScope: "identity" });
+        try {
+          return await this.#requestHumanInput(input, identity.context?.id ?? null);
+        } catch (error) {
+          // This particular conflict rolls back before a card is created. A rejected
+          // dispatch would leave Grok waiting for an uncertain write indefinitely.
+          if (!this.binding.firstPartyOnly || !(error instanceof HttpError) || error.status !== 409
+            || record(error.details).reason !== "newer_comment_not_delivered") throw error;
+          return {
+            outcome: "failed", code: "newer_comment_not_delivered",
+            message: "No question was created. New user input is queued. Do not repeat this question or poll its status. " +
+              "If you received feedback_required on a chat reply, repeat that same reply call with the original IDs for updated feedback. " +
+              "Otherwise check the current assignment for follow-up input.",
+          };
+        }
+      }
       case "create_task": return this.#createTask(input,
         (await captureRunIdentityWithRetry(this.db, this.binding, { readScope: "identity" })).context?.id ?? null);
       case "reassign_task": return this.#reassignTask(input);

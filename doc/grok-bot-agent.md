@@ -237,8 +237,15 @@ the earlier chunks and start from the new first chunk. The last page returns
 revised answer with that receipt. This path supports up to eight eligible
 comments with a combined encoded size of 128 KiB.
 
-For protected text, ask the sender to remove secrets from the queued message.
-The author can edit a queued message in the chat. If a batch exceeds eight
+For protected text, Paperclip withholds the correction and its receipt.
+The sender can open **Queued message actions**, choose **Edit message**,
+remove the secret and select **Save queued message**. Grok can check for the
+edit by repeating the same reply call with the original IDs after 15 seconds.
+Stop after four checks if the text is still protected. Tell the sender in Grok
+to edit the queued message. Never ask them to paste the protected text into
+a question. If a question returns `newer_comment_not_delivered`, Paperclip
+created no card. Return to the original reply call for the updated correction.
+If a batch exceeds eight
 comments or 128 KiB, ask the author to consolidate or shorten the messages.
 Never answer from a partial correction. Use `get_task_history` once only when
 the response requests it. If a correction is missing or truncated, use the
