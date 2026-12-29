@@ -1,3 +1,4 @@
+import { configuredExternalProvider } from "../../services/external-agent-placement.js";
 import { publishLiveEvent } from "../../services/live-events.js";
 import { createReceiptSignals } from "./receipt-signals.js";
 import { grokIntakeOfferSignals } from "./grok-intake-offer-wait.js";
@@ -95,7 +96,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
       .innerJoin(authUsers, eq(authUsers.id, companyMemberships.principalId))
       .where(and(eq(agents.id, b.agentId), eq(agents.companyId, b.companyId)));
     if (!agent || ["paused", "terminated", "pending_approval"].includes(agent.status) ||
-      agent.adapterType !== "paperclip_runner" || agent.adapterConfig.provider !== actualProvider ||
+      configuredExternalProvider(agent) !== actualProvider ||
       agent.adapterConfig[actualProvider === "muse" ? "museBindingId" : actualProvider === "grok_bot" ? "externalBindingId" : "dotBindingId"] !== b.id) {
       throw forbidden("Current external agent or authorizer authority is unavailable.");
     }

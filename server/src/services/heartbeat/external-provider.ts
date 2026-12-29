@@ -1,3 +1,4 @@
+import { configuredExternalProvider, requireExternalPlacement } from "../external-agent-placement.js";
 import { parseObject } from "../../adapters/utils.js";
 import { parseNativeExecutionInput, type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 
@@ -6,12 +7,18 @@ export function heartbeatExternalProvider(input: {
   run: { runtimeMode: string | null; runnerProfileJson: unknown };
   agent: { adapterType: string; adapterConfig: unknown };
 }): "openai_dot" | "grok_bot" | "muse" | null {
-  const persisted = input.run.runtimeMode === "native"
-    ? parseObject(input.run.runnerProfileJson).nativeExecutionInput : undefined;
-  const provider = persisted !== undefined
-    ? parseNativeExecutionInput(persisted).provider.kind
-    : input.agent.adapterType === "paperclip_runner" ? parseObject(input.agent.adapterConfig).provider : null;
-  return provider === "openai_dot" || provider === "grok_bot" || provider === "muse" ? provider : null;
+  const profile = parseObject(input.run.runnerProfileJson);
+  const persisted = input.run.runtimeMode === "native" ? profile.nativeExecutionInput : undefined;
+  // Recovery follows the admitted execution. New configuration cannot redirect it.
+  if (persisted !== undefined) {
+    const provider = parseNativeExecutionInput(persisted).provider.kind;
+    return provider === "openai_dot" || provider === "grok_bot" || provider === "muse" ? provider : null;
+  }
+  const request = parseObject(profile.interactiveAssignment);
+  if (Object.prototype.hasOwnProperty.call(profile, "interactiveAssignment")) {
+    return requireExternalPlacement(input.agent, request.provider);
+  }
+  return configuredExternalProvider(input.agent);
 }
 
 export function nativeRuntimeHasInstructionFilesystem(backend: string): boolean {
