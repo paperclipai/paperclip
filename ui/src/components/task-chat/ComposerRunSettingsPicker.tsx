@@ -212,7 +212,6 @@ export function ComposerRunSettingsPicker({
   const choices = composerEfforts(agent, model, knownEffortModels);
   const effort = selected.effort && choices.includes(selected.effort) ? selected.effort : null;
   const agentSettings = readComposerRunSettings({ adapterConfig: agent?.adapterConfig }, agent?.adapterType);
-  // A pool replaces the agent's effort with the one of the account it picks.
   const keepsAgentEffort = !poolId && (agent?.adapterType !== "paperclip_runner" || !selected.model || selected.model === agentSettings.model);
   const defaultEffort = keepsAgentEffort && agentSettings.effort && choices.includes(agentSettings.effort) ? agentSettings.effort : null;
   const shownEffort = effort ?? defaultEffort;
