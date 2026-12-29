@@ -1014,6 +1014,8 @@ async function startServerWithDatabaseTeardown(
   }
 
   const uiMode = config.uiDevMiddleware ? "vite-dev" : config.serveUi ? "static" : "none";
+  const { bindStorageServiceDb } = await import("./storage/index.js");
+  bindStorageServiceDb(db);
   const storageService = createStorageServiceFromConfig(config);
   const feedback = feedbackService(db as any, {
     shareClient: createFeedbackTraceShareClientFromConfig(config),

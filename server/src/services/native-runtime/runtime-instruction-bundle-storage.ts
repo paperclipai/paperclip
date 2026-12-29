@@ -2,8 +2,9 @@ import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
 import { assets, type Db } from "@paperclipai/db";
 import type { NativeRuntimeAssetReference } from "../../vendor/paperclip-runner/index.js";
+import { isCompanyStorageRouter } from "../../storage/company-storage-router.js";
 import { getStorageService } from "../../storage/index.js";
-import type { StorageService } from "../../storage/types.js";
+import { isRemoteObjectStorageProvider, type StorageService } from "../../storage/types.js";
 
 export type DurableInstructionAssetFile = {
   path: string;
@@ -35,11 +36,11 @@ function sha256(value: Buffer): string {
 
 function sharedInstructionBundleStorage(override?: StorageService | null): StorageService | null {
   if (override !== undefined) {
-    return override && override.provider === "s3" ? override : null;
+    return override && (isRemoteObjectStorageProvider(override.provider) || isCompanyStorageRouter(override)) ? override : null;
   }
   try {
     const service = getStorageService();
-    return service.provider === "s3" ? service : null;
+    return isRemoteObjectStorageProvider(service.provider) || isCompanyStorageRouter(service) ? service : null;
   } catch {
     return null;
   }

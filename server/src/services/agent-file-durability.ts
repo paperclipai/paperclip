@@ -9,6 +9,7 @@ import { and, eq } from "drizzle-orm";
 import { agentFileRoots, agents, type Db, type DurableAgentFileEntry } from "@paperclipai/db";
 import { HttpError, notFound, unprocessable } from "../errors.js";
 import { getStorageService } from "../storage/index.js";
+import { isRemoteObjectStorageProvider } from "../storage/types.js";
 import { assertInstructionPathSafe, instructionPath, isBinaryInstructionBuffer, MAX_INSTRUCTION_BYTES } from "./agent-instruction-files.js";
 import { cachedAgentFileManifest } from "./agent-file-checkpoints.js";
 import { AgentFileLimitError, MAX_AGENT_DIRECTORY_BYTES, MAX_AGENT_DIRECTORY_ENTRIES, MAX_AGENT_FILE_BYTES } from "./agent-file-store.js";
@@ -182,7 +183,7 @@ export async function initializeDurableAgentFiles(tx: Db, owner: { companyId: st
 
 function storage() {
   const service = getStorageService();
-  if (service.provider !== "s3") throw new HttpError(503, "Durable agent files require shared object storage");
+  if (!isRemoteObjectStorageProvider(service.provider)) throw new HttpError(503, "Durable agent files require shared object storage");
   return service;
 }
 

@@ -13,7 +13,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import { and, eq, getTableColumns, inArray, sql } from "drizzle-orm";
 import { companySkills, companySkillRepositorySnapshots as snapshots, companySkillVersions, companySkillSources, withDedicatedDbConnection, type Db, type SkillPackageFileMapping, type SkillPackageStorageReceipt, type SkillPackageRestoreRecipe, type SkillPackageUpload } from "@paperclipai/db";
 import type { CompanySkillVersionFileInventoryEntry } from "@paperclipai/shared";
+import { isCompanyStorageRouter } from "../storage/company-storage-router.js";
 import { getStorageService, type StorageService } from "../storage/index.js";
+import { isRemoteObjectStorageProvider } from "../storage/types.js";
 import { isStorageUnavailableError, recordedStorageFailureDiagnostics } from "../storage/storage-unavailable.js";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { conflict, notFound } from "../errors.js";
@@ -25,6 +27,14 @@ import { recordFileManifestVerification } from "./file-manifest-cache.js";
 import { assertSkillPackageFileSize, boundedHashStream, extractSkillPackageArchive, MAX_SKILL_MANIFEST_BYTES, MAX_SKILL_PACKAGE_BYTES, packageSha256,
   skillPackageManifest, skillPackageManifestBytes, validateSkillPackageManifest, verifySkillPackageDirectory, relocateSkillPackageVerification, writeSkillPackageArchive,
   mappedSkillPackageFiles, type SkillPackageManifest } from "./skill-package-files.js";
+
+function acceptsStoredSkillProvider(
+  service: StorageService,
+  storedProvider: SkillPackageStorageReceipt["provider"],
+): boolean {
+  if (storedProvider === service.provider) return true;
+  return isCompanyStorageRouter(service) && isRemoteObjectStorageProvider(storedProvider);
+}
 
 /** External storage is the default; false is an explicit rolling-upgrade escape hatch. */
 export function skillPackageStorageEnabled() {
@@ -635,7 +645,7 @@ export function skillPackageStore(
           return manifest;
         }
         try {
-          if (row.storage.provider !== storage().provider) throw new Error("Skill package storage provider changed");
+          if (!acceptsStoredSkillProvider(storage(), row.storage.provider)) throw new Error("Skill package storage provider changed");
           bytes = await withPackageIo(io => readBoundedObject(storage(), row.companyId, row.storage!.manifestKey,
             row.storage!.manifestBytes, row.storage!.manifestSha256, io), signal, storageIo, PACKAGE_IO_DEADLINE_MS);
         } catch (error) {
@@ -745,7 +755,7 @@ export function skillPackageStore(
   }
   async function downloadArchive(row: Descriptor, archivePath: string, signal: AbortSignal) {
     if (!row.storage) throw notFound("Skill package archive is unavailable");
-    if (row.storage.provider !== storage().provider) throw new Error("Skill package storage provider changed");
+    if (!acceptsStoredSkillProvider(storage(), row.storage.provider)) throw new Error("Skill package storage provider changed");
     const { archiveKey, archiveBytes, archiveSha256 } = row.storage;
     if (!Number.isSafeInteger(archiveBytes) || archiveBytes <= 0 || archiveBytes > MAX_SKILL_PACKAGE_BYTES + MAX_SKILL_MANIFEST_BYTES) {
       throw new Error("Invalid skill package archive size");
@@ -776,7 +786,7 @@ export function skillPackageStore(
       const existing = small?.get(key);
       if (existing || !small || small.size < SKILL_PACKAGE_STORAGE_IO_CONCURRENCY) {
         const { provider, archiveKey, archiveBytes, archiveSha256 } = row.storage;
-        if (provider !== storage().provider) throw new Error("Skill package storage provider changed");
+        if (!acceptsStoredSkillProvider(storage(), provider)) throw new Error("Skill package storage provider changed");
         const bytes = existing ?? withPackageIo(signal => readBoundedObject(storage(), companyId, archiveKey,
           archiveBytes, archiveSha256, signal), cancellation, storageIo, PACKAGE_IO_DEADLINE_MS);
         small?.set(key, bytes);
@@ -1183,7 +1193,7 @@ export function skillPackageStore(
         await manifestFor(row, cancellation);
         if (!row.storage) return validate ? withIsolatedPackage(companyId, id, validate, false, cancellation) : true;
       }
-      if (row.storage.provider !== storage().provider) throw new Error("Skill package storage provider changed; migrate its objects before switching storage");
+      if (!acceptsStoredSkillProvider(storage(), row.storage.provider)) throw new Error("Skill package storage provider changed; migrate its objects before switching storage");
       return withPackageIo(async signal => {
         const receipt = row.storage!;
         const bytes = await readBoundedObject(storage(), companyId, receipt.manifestKey, receipt.manifestBytes, receipt.manifestSha256, signal);

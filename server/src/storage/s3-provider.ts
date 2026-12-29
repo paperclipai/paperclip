@@ -23,12 +23,19 @@ import { presignS3Url } from "./s3-presign.js";
 import type { StorageProvider, GetObjectResult, HeadObjectResult, PresignObjectInput, PresignedUrlResult } from "./types.js";
 import { notFound, unprocessable } from "../errors.js";
 
-interface S3ProviderConfig {
+export interface S3ExplicitCredentials {
+  accessKeyId: string;
+  secretAccessKey: string;
+  sessionToken?: string;
+}
+
+export interface S3ProviderConfig {
   bucket: string;
   region: string;
   endpoint?: string;
   prefix?: string;
   forcePathStyle?: boolean;
+  credentials?: S3ExplicitCredentials;
 }
 
 function normalizePrefix(prefix: string | undefined): string {
@@ -249,17 +256,25 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
   if (!region) throw unprocessable("S3 storage region is required");
 
   const prefix = normalizePrefix(config.prefix);
+  const explicitCredentials = config.credentials
+    ? {
+        accessKeyId: config.credentials.accessKeyId,
+        secretAccessKey: config.credentials.secretAccessKey,
+        ...(config.credentials.sessionToken ? { sessionToken: config.credentials.sessionToken } : {}),
+      }
+    : undefined;
   const client = new S3Client({
     region,
     endpoint: config.endpoint,
     forcePathStyle: Boolean(config.forcePathStyle),
+    ...(explicitCredentials ? { credentials: explicitCredentials } : {}),
     requestHandler: {
       httpAgent: { maxSockets: S3_CLIENT_MAX_SOCKETS },
       httpsAgent: { maxSockets: S3_CLIENT_MAX_SOCKETS },
     },
   });
   retryS3RequestTimeouts(client);
-  refreshS3CredentialsOnRejection(client);
+  if (!explicitCredentials) refreshS3CredentialsOnRejection(client);
   // File sources carry Content-MD5 as their integrity check. Send plain bodies
   // so the backend verifies that digest directly; the default client wraps
   // bodies in aws-chunked framing with its own trailing checksum.
@@ -267,10 +282,11 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
     region,
     endpoint: config.endpoint,
     forcePathStyle: Boolean(config.forcePathStyle),
+    ...(explicitCredentials ? { credentials: explicitCredentials } : {}),
     requestChecksumCalculation: "WHEN_REQUIRED",
   });
   retryS3RequestTimeouts(fileClient);
-  refreshS3CredentialsOnRejection(fileClient);
+  if (!explicitCredentials) refreshS3CredentialsOnRejection(fileClient);
 
   async function listExactVersions(key: string, signal?: AbortSignal) {
     const versions = new Set<string>(), cursors = new Set<string>();

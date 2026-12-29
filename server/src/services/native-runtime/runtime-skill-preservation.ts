@@ -12,7 +12,8 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
-import type { StorageService } from "../../storage/types.js";
+import { isCompanyStorageRouter } from "../../storage/company-storage-router.js";
+import { isRemoteObjectStorageProvider, type StorageService } from "../../storage/types.js";
 import { getStorageService } from "../../storage/index.js";
 import { skillPackageStore, withSkillPackageReadScope } from "../skill-package-store.js";
 import { assertSkillSnapshotPath, snapshotFile, skillSnapshotHash } from "../skill-snapshot.js";
@@ -72,7 +73,7 @@ type PackageRow = { contentHash: string; storage: typeof snapshots.$inferSelect.
  * during the object read propagates: it is not evidence either way. */
 function preservedAssetRowDurable(asset: PreservedRuntimeSkill, row: PackageRow) {
   try { manifestFiles(asset.bundle, asset.manifestText); } catch { return false; }
-  return row?.storage?.provider === "s3" && row.storage.durable === true && row.contentHash === asset.packageContentHash;
+  return isRemoteObjectStorageProvider(row?.storage?.provider) && row?.storage?.durable === true && row.contentHash === asset.packageContentHash;
 }
 async function loadPreservedAssetPackageRows(
   db: Db,
@@ -285,7 +286,7 @@ export async function stageNativeRuntimeSkillAssets(db: Db, input: Admission & {
   const source = admissionSource(input), admitted = admittedRuntimeSkills(source);
   if (!admitted.skills.length) return null;
   const shared = storage ?? getStorageService();
-  if (shared.provider !== "s3") return null;
+  if (!isRemoteObjectStorageProvider(shared.provider) && !(isCompanyStorageRouter(shared) && isRemoteObjectStorageProvider(await shared.effectiveProviderIdForCompany(input.companyId)))) return null;
   const cachedBySkillIndex = collectVerifiedPreservedSkills(input.companyId, shared, admitted);
   // Overlap the run's existing-receipt check with the batched snapshot
   // durability lookup for verified cached skills so warm staging takes 1 DB

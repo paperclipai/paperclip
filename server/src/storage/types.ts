@@ -1,6 +1,12 @@
 import type { StorageProvider as StorageProviderId } from "@paperclipai/shared";
 import type { Readable } from "node:stream";
 
+export function isRemoteObjectStorageProvider(
+  provider: StorageProviderId | string | null | undefined,
+): provider is "s3" | "azure_blob" {
+  return provider === "s3" || provider === "azure_blob";
+}
+
 export interface PutObjectInput {
   objectKey: string;
   signal?: AbortSignal;
