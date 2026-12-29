@@ -3,23 +3,27 @@ const RESERVED_DRAG_OVERLAY_SLOTS = 1;
 const SHARED_NON_DRAG_SLOTS = TOTAL_CHARACTER_SLOTS - RESERVED_DRAG_OVERLAY_SLOTS;
 
 const activeNonDragOwners = new Set<symbol>();
-const sharedListeners = new Set<() => void>();
+const sharedRefreshers = new Set<() => void>();
 
 function notifyShared() {
-  for (const listener of sharedListeners) listener();
+  for (const refresh of sharedRefreshers) refresh();
 }
 
 function createCharacterSlots(limit: number, options: { sharedBudget: boolean }) {
   let owners: ReadonlySet<symbol> = new Set();
   const listeners = new Set<() => void>();
   const notify = () => { for (const listener of listeners) listener(); };
+  if (options.sharedBudget) {
+    sharedRefreshers.add(() => {
+      owners = new Set(owners);
+      notify();
+    });
+  }
   return {
     subscribe(listener: () => void) {
       listeners.add(listener);
-      if (options.sharedBudget) sharedListeners.add(listener);
       return () => {
         listeners.delete(listener);
-        if (options.sharedBudget) sharedListeners.delete(listener);
       };
     },
     getSnapshot() { return owners; },
