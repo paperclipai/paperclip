@@ -10,6 +10,7 @@ import { ThemeProvider } from "@/context/ThemeContext";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { queryKeys } from "@/lib/queryKeys";
 import { BlockedTaskCardBody } from "./NeedsYouCardBodies";
+import { HELD_UP_LIST_BATCH } from "./UnblockAskNotice";
 
 const issues = vi.hoisted(() => ({ get: vi.fn(async (..._args: unknown[]): Promise<unknown> => ({ blocks: [] })) }));
 vi.mock("@/api/issues", () => ({ issuesApi: { get: issues.get } }));
@@ -135,9 +136,21 @@ describe("human unblock card", () => {
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
     const list = document.body.querySelector<HTMLElement>("[data-unblock-held-up-list]")!;
     const open = size - size / 5;
-    expect(list.querySelectorAll("[data-unblock-held-up-row]")).toHaveLength(open);
+    expect(list.querySelectorAll("[data-unblock-held-up-row]")).toHaveLength(HELD_UP_LIST_BATCH);
     expect(list.querySelector("[data-unblock-held-up-heading]")?.textContent).toBe(`PAP-3 holds up ${open} tasks`);
+    await act(async () => list.querySelector<HTMLButtonElement>("[data-unblock-held-up-show-more]")!.click());
+    expect(list.querySelectorAll("[data-unblock-held-up-row]")).toHaveLength(HELD_UP_LIST_BATCH * 2);
     expect(priorityReads).toBeLessThanOrEqual(size);
+  });
+
+  it("shows every held-up task and no Show more when they fit in one batch", async () => {
+    issues.get.mockResolvedValueOnce({ blocks: Array.from({ length: HELD_UP_LIST_BATCH }, (_, n) => heldUpTask(n + 10)) });
+    const card = await renderCard({ heldUpTasks: [heldUpTask(10), heldUpTask(11), heldUpTask(12)], heldUpDirectCount: HELD_UP_LIST_BATCH, heldUpTotalCount: HELD_UP_LIST_BATCH });
+    await act(async () => card.querySelector<HTMLButtonElement>("[data-unblock-held-up-more]")!.click());
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    const list = document.body.querySelector<HTMLElement>("[data-unblock-held-up-list]")!;
+    expect(list.querySelectorAll("[data-unblock-held-up-row]")).toHaveLength(HELD_UP_LIST_BATCH);
+    expect(list.querySelector("[data-unblock-held-up-show-more]")).toBeNull();
   });
 });
 
