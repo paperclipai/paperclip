@@ -1,5 +1,6 @@
 import { preserveAcceptedRunUsageProjectionSql } from "../usage-receipts.js";
 import { isContextCompactionRun } from "../context-compaction.js";
+import { isProviderInputLimitError, PROVIDER_INPUT_LIMIT_ERROR_CODE } from "../provider-input-limit.js";
 import { providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
 import { GENERIC_RUN_FAILURE_CODES, NATIVE_PRE_DISPATCH_FAILURE_CODE, NATIVE_PRE_DISPATCH_FAILURE_KEY, NATIVE_PRE_DISPATCH_FAILURE_RECORD,
   PRE_DISPATCH_TASK_WAIT_KEY, failureCauseFromAdapterResult, failureCauseFromError,
@@ -105,7 +106,7 @@ import { cancellationResultJson, controllerLeaseLossCancellation, readRunCancell
 import { isGovernancePauseStop } from "../governance-pause-stop.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE, LegacyControllerLeaseLostError } from "../legacy-controller-lease.js";
 import { isOwnedAiConnectionSelectionRejection } from "../ai-connection-configuration-failure.js";
-import { REVIEWED_CHAT_BINDING_NOT_READY, ReviewedChatBindingNotReadyError, reviewedChatBindingDenialResultJson } from "../reviewed-chat-binding-diagnostics.js";
+import { REVIEWED_CHAT_BINDING_NOT_READY, ReviewedChatBindingDeniedError, ReviewedChatBindingNotReadyError, reviewedChatBindingDenialResultJson } from "../reviewed-chat-binding-diagnostics.js";
 import { reportRunFailure } from "../run-failure-report.js";
 import { accountRunCost } from "../run-cost-accounting.js";
 import { forgetSessionsOfDeletedRun } from "../tool-access/connections/run-session-reset.js";
@@ -171,16 +172,27 @@ type TaskSession = Awaited<ReturnType<RunState["getTaskSession"]>> | null;
 function classifyPreExecutionNativePlatformErrorCode(
   error: unknown,
   depth = 0,
-): "runner_remote_process_identity_unavailable" | "native_log_source_coverage_unproven" | "runner_harness_state_mismatch" | null {
+):
+  | "runner_remote_process_identity_unavailable"
+  | "native_log_source_coverage_unproven"
+  | "runner_harness_state_mismatch"
+  | "native_session_supervisor_busy"
+  | null {
   if (!error || depth > 5) return null;
   const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  if (/\bnative_session_supervisor_busy\b/.test(message)) {
+    return "native_session_supervisor_busy";
+  }
   if (/\brunner_remote_process_identity_unavailable\b/.test(message)) {
     return "runner_remote_process_identity_unavailable";
   }
   if (/\bnative_log_source_coverage_unproven\b/.test(message)) {
     return "native_log_source_coverage_unproven";
   }
-  if (/\brunner_state_identity_mismatch:\s*prior_attach_failed\b/.test(message)) {
+  if (
+    /\brunner_state_identity_mismatch:\s*(?:prior_attach_failed|prior_owner_terminal_state_indeterminate)\b/.test(message) ||
+    /\bprior_owner_terminal_state_indeterminate\b/.test(message)
+  ) {
     return "runner_harness_state_mismatch";
   }
   if (typeof error === "object") {
@@ -405,7 +417,7 @@ function nonRetryablePreflightFailureCode(error: unknown): string | null {
       return "chat_failed_run_retry_not_authorized";
     }
     if (
-      (cause.status === 403 || cause.status === 409 || cause.status === 422) &&
+      (cause.status === 403 || cause.status === 404 || cause.status === 409 || cause.status === 422) &&
       code &&
       NON_RETRYABLE_PREFLIGHT_FAILURE_CODES.has(code)
     ) {
@@ -752,8 +764,10 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             );
     const recordedResponsibleUserDenialCode =
       normalizeResponsibleUserDenialCode(latestRun?.errorCode);
+    const providerInputRejected = outcome === "failed" &&
+      isProviderInputLimitError(adapterResult.errorCode, adapterResult.errorMessage);
     const exhaustedAiProviderPluginKey =
-      outcome === "failed" && shouldCheckAiProviderBudgetExhaustion(adapterResult.errorCode)
+      outcome === "failed" && !providerInputRejected && shouldCheckAiProviderBudgetExhaustion(adapterResult.errorCode)
         ? await findExhaustedBoundAiProviderPluginKey(
             db,
             pluginWorkerManager,
@@ -767,7 +781,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         : outcome === "cancelled"
           ? (latestRun?.errorCode ?? "cancelled")
           : outcome === "failed"
-            ? (exhaustedAiProviderPluginKey
+            ? (providerInputRejected
+                ? PROVIDER_INPUT_LIMIT_ERROR_CODE
+                : exhaustedAiProviderPluginKey
                 ? AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE
                 : (adapterResult.errorCode ??
                   recordedResponsibleUserDenialCode ??
@@ -2467,6 +2483,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         : null;
     const repositoryCatalogUnavailable = !providerDispatchStarted && run.runtimeMode === "legacy"
       && run.nativeSessionId === null && run.runnerInstanceId === null ? findRepositoryCatalogUnavailableError(outerErr) : null;
+    const reviewedChatBindingDenied = outerErr instanceof ReviewedChatBindingDeniedError;
     const reviewedChatBindingNotReady = !providerDispatchStarted && run.runtimeMode === "legacy"
       && run.nativeSessionId === null && run.runnerInstanceId === null && outerErr instanceof ReviewedChatBindingNotReadyError
       ? outerErr : null;
@@ -2629,7 +2646,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ...reviewedChatBindingDenialResultJson(outerErr),
       ...(remoteWorkspaceRestoreFailure ? { remoteWorkspaceRestore: {
         step: remoteWorkspaceRestoreFailure.step, retryable: remoteWorkspaceRestoreFailure.retryable } } : {}),
-      ...(!providerDispatchStarted
+      ...(!providerDispatchStarted && !reviewedChatBindingDenied
         ? { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } }
         : {}),
       ...(!providerDispatchStarted && !signal.aborted
@@ -2752,7 +2769,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               logger.error({ err: escalationError, runId: livenessRun.id }, "failed to record a recovery action for a remote workspace restore failure");
             });
           }
-        } else if (livenessRun.errorCode !== PROJECT_ACCESS_DENIED) {
+        } else if (livenessRun.errorCode !== PROJECT_ACCESS_DENIED && !reviewedChatBindingDenied) {
           // An accepted interaction keeps its own continuation retry, which
           // carries the interaction and escalates on exhaustion.
           const interactionOwnsRetry = isInteractionOwnedTransientSetupCode(livenessRun.errorCode)

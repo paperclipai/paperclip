@@ -25,6 +25,7 @@ import { recognizeLinkPreview, type LinkPreviewState } from "@paperclipai/shared
 import { Link } from "@/lib/router";
 import { useTheme } from "../context/ThemeContext";
 import { useOptionalCompany } from "../context/CompanyContext";
+import { useKnownTaskStatus } from "../context/KnownTasksContext";
 import { mentionChipInlineStyle, parseMentionChipHref } from "../lib/mention-chips";
 import { issuesApi } from "../api/issues";
 import { ApiError } from "../api/client";
@@ -251,6 +252,7 @@ function MarkdownIssueLink({
 }) {
   const queryClient = useQueryClient();
   const chatReference = useCoordinatorChatReference(issuePathId);
+  const knownStatus = useKnownTaskStatus(issuePathId);
   const [engaged, setEngaged] = useState(false);
   const { data, error } = useQuery({
     queryKey: queryKeys.issues.detail(issuePathId),
@@ -294,7 +296,8 @@ function MarkdownIssueLink({
   const status = data?.status;
   // Same presentation inputs as every task view, so a covered blocked task is
   // the blue in-queue glyph here too, not the red blocked one (BUG-07).
-  const statusIconProps = data && status ? taskStatusIconProps({ ...data, status }) : null;
+  const statusIconProps = data && status ? taskStatusIconProps({ ...data, status })
+    : knownStatus;
   const issueLabel = title !== identifier ? `Issue ${identifier}: ${title}` : `Issue ${identifier}`;
 
   // Until the fetch settles we don't yet know whether this viewer can read the

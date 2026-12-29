@@ -92,7 +92,6 @@ export interface InstanceExperimentalSettings {
   enableCombinedInboxTasks: boolean;
   /** The artifact presentation from the artifact directions lab (MVP V1) on the Artifacts page, the panel's Artifacts tab and the task thread. */
   enableArtifactsV1: boolean;
-  enableConferenceRoomChat: boolean;
   enableClassicTaskInterface: boolean;
   /** Require Cmd/Ctrl+Enter to submit task replies and new tasks. */
   enableLegacyComposerSubmit: boolean;
@@ -106,7 +105,7 @@ export interface InstanceExperimentalSettings {
   enableStatusCards: boolean;
   /** Areas of responsibility: per-user areas with the projects, tasks and routines under them. */
   enableResponsibilities: boolean;
-  /** Structured company Record Databases, views, bidirectional relations, and row-backed documents. */
+  /** @deprecated Compatibility key only. Record Databases are always enabled. */
   enableRecords: boolean;
   enableThreeColumnDecisionInbox: boolean;
   /** Browse and install ready-made routine templates in the Routines Directory and let agents recommend them inline. */

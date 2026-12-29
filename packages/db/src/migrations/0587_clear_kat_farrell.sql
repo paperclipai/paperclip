@@ -1,1 +1,0 @@
-CREATE INDEX CONCURRENTLY IF NOT EXISTS "activity_log_company_issue_brief_idx" ON "activity_log" USING btree ("company_id","entity_id","created_at" DESC NULLS FIRST,"id" DESC NULLS FIRST) WHERE "activity_log"."entity_type" = 'issue' AND "activity_log"."action" = 'issue.updated' AND ("activity_log"."details"->'_previous') ? 'description';

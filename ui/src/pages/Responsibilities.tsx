@@ -198,8 +198,14 @@ function OwnerDashboard({ selectedCompanyId, ownerUserId }: { selectedCompanyId:
           // The breadcrumb bar's heading already names the page: search, filter and the counts take the headline's place.
           outlineCounts ? (
             <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2">
-              <div className="design-page-toolbar gap-2">
+              <div
+                data-canonical-toolbar="responsibilities"
+                role="toolbar"
+                aria-label="Responsibilities controls"
+                className="design-page-toolbar gap-2"
+              >
                 <ToolbarSearch
+                  expandable
                   query={search}
                   onQueryChange={setSearch}
                   label="Search your dashboard"

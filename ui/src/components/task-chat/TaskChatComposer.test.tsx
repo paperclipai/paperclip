@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { createReplyDraft, MessageThreadProvider } from "./MessageThreadControls";
 import { act, StrictMode, useState, type ComponentProps, type ReactElement } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
@@ -353,6 +354,31 @@ beforeEach(() => {
       expect(new Set(onAdd.mock.calls.map(call => call[4])).size).toBe(5);
     });
 
+    it("resends an unconfirmed reply to the same message after a reload", async () => {
+      let threads = 0;
+      const inThread = (onAdd: ComponentProps<typeof TaskChatComposer>["onAdd"]) => {
+        const draft = createReplyDraft();
+        const control = { draft, composerRef: { current: null }, currentUserId: null, react: vi.fn(), nameOf: () => "" };
+        render(<MessageThreadProvider control={control}><TaskChatComposer key={String(threads += 1)} onAdd={onAdd} workMode="standard" draftKey="http-reply" /></MessageThreadProvider>);
+        return draft;
+      };
+      const lost = vi.fn().mockRejectedValue(new CommentSubmissionUnknownError());
+      const first = inThread(lost);
+      first.set({ id: "asked", authorName: "Agent", excerpt: "Which date?" });
+      typeText("Friday");
+      await act(async () => sendButton().click());
+      const attemptId = lost.mock.calls[0]![4] as string;
+      expect(loadDraftSubmission("http-reply")?.request?.replyToCommentId).toBe("asked");
+      const onAdd = vi.fn().mockResolvedValue(undefined);
+      const second = inThread(onAdd);
+      second.set({ id: "other", authorName: "Agent", excerpt: "Something else" });
+      const resend = Array.from(container.querySelectorAll("button")).find(button => button.textContent === "Resend now")!;
+      await act(async () => resend.click());
+      expect(onAdd.mock.calls[0]![4]).toBe(attemptId);
+      expect(second.begin(attemptId)).toBe("asked");
+      expect(second.get()?.id).toBe("other");
+    });
+
     it("keeps the request identity and next draft after a lost receipt", async () => {
       let rejectSend!: (error: Error) => void;
       const onAdd = vi.fn()
@@ -636,6 +662,33 @@ beforeEach(() => {
     resolveSend();
     await flushAsync();
     expect(localStorage.getItem(key)).toBe("Keep the unsent next request");
+  });
+
+  it("sends each held reply to the message it was written for", async () => {
+    const settle: Array<() => void> = [];
+    const draft = createReplyDraft();
+    const sentTo: (string | undefined)[] = [];
+    const onAdd = vi.fn((...args: unknown[]) => new Promise<void>(resolve => { sentTo.push(draft.begin(args[4] as string)); settle.push(resolve); }));
+    const control = { draft, composerRef: { current: null }, currentUserId: null, react: vi.fn(), nameOf: () => "" };
+    render(<MessageThreadProvider control={control}><TaskChatComposer onAdd={onAdd} workMode="standard" draftKey="held-replies" /></MessageThreadProvider>);
+    for (const id of ["one", "two", null]) {
+      act(() => draft.set(id ? { id, authorName: "Agent", excerpt: id } : null));
+      typeText(`To ${id}`);
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+      expect(draft.get()).toBeNull();
+    }
+    act(() => draft.set({ id: "next", authorName: "Agent", excerpt: "next" }));
+    for (const count of [2, 3]) {
+      settle[count - 2]!();
+      await flushAsync();
+      await flushAsync();
+      expect(onAdd).toHaveBeenCalledTimes(count);
+    }
+    settle[2]!();
+    await flushAsync();
+    expect(sentTo).toEqual(["one", "two", undefined]);
+    expect(draft.get()?.id).toBe("next");
   });
 
   it("sends messages entered while one is saving, separately and in order", async () => {
@@ -3351,7 +3404,6 @@ beforeEach(() => {
       await flushAsync();
       expect(container.querySelector('[aria-label="Select assignee"]')).toBeNull();
       await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Select model and effort"]')!.click());
-      await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Choose exact model"]')!.click());
       const option = [...document.querySelectorAll<HTMLButtonElement>('button[role="option"]')].find(item => item.textContent?.startsWith("GPT-6 Astra"))!;
       await act(async () => option.click());
       const range = document.querySelector<HTMLInputElement>('input[aria-label="Effort"]')!;
@@ -3408,7 +3460,6 @@ beforeEach(() => {
       act(async () => document.querySelector<HTMLButtonElement>(selector)!.click());
     const chooseModel = async (label: string) => {
       await click('[aria-label="Select model and effort"]');
-      await click('[aria-label="Choose exact model"]');
       const option = [...document.querySelectorAll<HTMLButtonElement>('button[role="option"]')]
         .find((item) => item.textContent?.startsWith(label))!;
       await act(async () => option.click());
@@ -3502,6 +3553,7 @@ beforeEach(() => {
 
       paint("reset");
       await click('[aria-label="Select model and effort"]');
+      await click('[aria-label="Back to selection"]');
       await click('[aria-label="Reset to agent default"]');
       expect(getLastComposerEffort("task-company")).toBeNull();
       paint("after-reset");
@@ -4636,6 +4688,37 @@ beforeEach(() => {
 
       expect(onDismiss).toHaveBeenCalledTimes(1);
       expect(onSkip).not.toHaveBeenCalled();
+    });
+
+    it("uses flex overflow-hidden on desktop takeover when selfScrolling is true so outer card does not double-scroll", () => {
+      renderComposer({
+        onAdd: vi.fn(),
+        workMode: "standard",
+        takeover: {
+          id: "decision-view-1",
+          label: "Review 5 ready social posts",
+          pendingCount: 1,
+          content: <div data-testid="self-scrolling-child">Dynamic view</div>,
+          onDismiss: vi.fn(),
+          onSkip: vi.fn(),
+          hideSkip: true,
+          selfScrolling: true,
+        },
+      });
+
+      const section = container.querySelector<HTMLElement>(
+        '[data-testid="task-chat-composer-takeover"]',
+      );
+      const body = container.querySelector<HTMLElement>(
+        '[data-testid="task-chat-composer-takeover-body"]',
+      );
+      expect(section?.className).toContain("flex");
+      expect(section?.className).toContain("flex-col");
+      expect(section?.className).toContain("overflow-hidden");
+      expect(section?.className).not.toContain("overflow-y-auto");
+      expect(body?.className).toContain("min-h-0");
+      expect(body?.className).toContain("flex-col");
+      expect(body?.className).not.toContain("overflow-y-auto");
     });
   });
 });

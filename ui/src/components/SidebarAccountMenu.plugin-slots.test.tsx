@@ -55,8 +55,13 @@ vi.mock("@/lib/router", () => ({
   ),
 }));
 
-vi.mock("./ThemeToggle", () => ({
-  ThemeToggle: () => <div data-testid="theme-toggle" />,
+vi.mock("@/context/ThemeContext", () => ({
+  useTheme: () => ({
+    theme: "dark",
+    preference: "dark",
+    setTheme: vi.fn(),
+    toggleTheme: vi.fn(),
+  }),
 }));
 
 vi.mock("./SidebarServerInfo", () => ({
@@ -473,6 +478,47 @@ describe("SidebarAccountMenu plugin slots", () => {
     const feedbackLinks = container.querySelectorAll('a[aria-label="Share feedback"]');
     expect(feedbackLinks).toHaveLength(1);
     expect(feedbackLinks[0]?.getAttribute("href")).toBe("https://paperclip.ing/feedback");
+
+    await act(async () => root.unmount());
+  });
+
+  it("aligns account menu row icons on the left without extra size-5 horizontal inset", async () => {
+    mockUsePluginSlots.mockReturnValue({
+      slots: [],
+      isLoading: false,
+      errorMessage: null,
+      error: null,
+      retry: vi.fn(),
+    });
+    mockUseCanInviteCompanyMembers.mockReturnValue(true);
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <TooltipProvider>
+            <SidebarAccountMenu deploymentMode="authenticated" open />
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    const options = document.body.querySelector("[data-flyout-options]");
+    expect(options).not.toBeNull();
+    const rows = Array.from(options!.querySelectorAll<HTMLElement>(":scope > a, :scope > button"));
+    const labels = rows.map((row) => row.textContent?.trim());
+    expect(labels).toEqual(["Settings", "Invite", "Documentation", "Appearance", "Sign out"]);
+
+    for (const row of rows) {
+      const iconSlot = row.firstElementChild;
+      expect(iconSlot, `missing icon slot for ${row.textContent}`).not.toBeNull();
+      expect(iconSlot!.classList.contains("size-4"), `expected size-4 icon slot for ${row.textContent}`).toBe(true);
+      expect(iconSlot!.classList.contains("size-5"), `unexpected size-5 icon slot for ${row.textContent}`).toBe(false);
+    }
 
     await act(async () => root.unmount());
   });

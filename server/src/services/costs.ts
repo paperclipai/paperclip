@@ -4,13 +4,14 @@ import { and, desc, eq, gte, lt, lte, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { activityLog, agents, authUsers, companies, companyMemberships, costEvents, heartbeatRuns, issues, projects, goals, aiSubscriptions } from "@paperclipai/db";
+import { inTextArray, inUuidArray } from "../database-id-filter.js";
 import { notFound, unprocessable, conflict } from "../errors.js";
 import type { BudgetServiceHooks } from "./budgets.js";
 import { logActivity, type LogActivityInput, type ActivityPublication } from "./activity-log.js";
 import { withOperationAccountingTransaction } from "./accounting-transaction.js";
 import { queueBudgetEvaluation } from "./budget-evaluation-work.js";
 import { ensureCostSpendReadCacheHooks } from "./cost-spend-read-cache.js";
-import { visibleIssueCondition } from "./issue-visibility.js";
+import { currentIssueCostSummaryTiming } from "./issue-cost-summary-timing.js";
 
 import { resolveCostDateRange, type CostDateRange } from "./cost-date-range.js";
 export type { CostDateRange } from "./cost-date-range.js";
@@ -254,10 +255,12 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       const childIssues = alias(issues, "child");
 
       // The seed of the recursive CTE: when excludeRoot is true, start from
-      // the direct children so the root issue itself is not counted.
+      // the direct children so the root issue itself is not counted. Keep the
+      // CTE column typed as uuid so recursive parent_id joins use
+      // issues_company_parent_idx instead of casting an indexed column to text.
       const cteSeed = options.excludeRoot
         ? sql`
-            SELECT ${issues.id}
+            SELECT ${issues.id} AS id
             FROM ${issues}
             WHERE ${issues.companyId} = ${companyId}
               AND ${issues.parentId} = ${issueId}
@@ -265,7 +268,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
               AND ${issues.harnessKind} IS NULL
           `
         : sql`
-            SELECT ${issues.id}
+            SELECT ${issues.id} AS id
             FROM ${issues}
             WHERE ${issues.companyId} = ${companyId}
               AND ${issues.id} = ${issueId}
@@ -273,99 +276,88 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
               AND ${issues.harnessKind} IS NULL
           `;
 
-      const cteSeedText = options.excludeRoot
-        ? sql`
-            SELECT (${issues.id})::text AS id
-            FROM ${issues}
-            WHERE ${issues.companyId} = ${companyId}
-              AND ${issues.parentId} = ${issueId}
-              AND ${issues.hiddenAt} IS NULL
-              AND ${issues.harnessKind} IS NULL
-          `
-        : sql`
-            SELECT (${issues.id})::text AS id
-            FROM ${issues}
-            WHERE ${issues.companyId} = ${companyId}
-              AND ${issues.id} = ${issueId}
-              AND ${issues.hiddenAt} IS NULL
-              AND ${issues.harnessKind} IS NULL
-          `;
-
-      const issueTreeCondition = sql<boolean>`
-        ${issues.id} IN (
-          WITH RECURSIVE issue_tree(id) AS (
-            ${cteSeed}
-            UNION ALL
-            SELECT ${childIssues.id}
-            FROM ${issues} ${childIssues}
-            JOIN issue_tree ON ${childIssues.parentId} = issue_tree.id
-            WHERE ${childIssues.companyId} = ${companyId}
-              AND ${childIssues.hiddenAt} IS NULL
-              AND ${childIssues.harnessKind} IS NULL
-          )
-          SELECT id FROM issue_tree
-        )
-      `;
-
-      const runSummarySql = sql`
+      const issueTreeSql = sql`
         WITH RECURSIVE issue_tree(id) AS (
-          ${cteSeedText}
-          UNION ALL
-          SELECT (${childIssues.id})::text
+          ${cteSeed}
+          UNION
+          SELECT ${childIssues.id}
           FROM ${issues} ${childIssues}
-          JOIN issue_tree ON (${childIssues.parentId})::text = issue_tree.id
+          JOIN issue_tree ON ${childIssues.parentId} = issue_tree.id
           WHERE ${childIssues.companyId} = ${companyId}
             AND ${childIssues.hiddenAt} IS NULL
             AND ${childIssues.harnessKind} IS NULL
         )
+        SELECT id::text AS id FROM issue_tree
+      `;
+
+      const timing = currentIssueCostSummaryTiming();
+      const timePhase = <T>(phase: "tree" | "events" | "runs", read: () => Promise<T>) =>
+        timing ? timing.time(phase, read) : read();
+
+      const treeRows = await timePhase("tree", () => db.execute<{ id: string }>(issueTreeSql));
+      const treeIds = Array.from(treeRows, (row) => row.id);
+      if (treeIds.length === 0) {
+        return {
+          issueId,
+          issueCount: 0,
+          includeDescendants: true,
+          costCents: 0,
+          costCentsExact: normalizeCents(0),
+          inputTokens: 0,
+          cachedInputTokens: 0,
+          outputTokens: 0,
+          runCount: 0,
+          runtimeMs: 0,
+        };
+      }
+
+      // Drive both run-link branches via parameterized array probes + UNION
+      // instead of joining a recursive CTE or using OR on heartbeat_runs, so
+      // PostgreSQL probes heartbeat_runs_company_ctx_issue_created_idx and
+      // activity_log_company_entity_created_idx under both auto and generic plans
+      // without scanning or detoasting context_snapshot across the company.
+      const runSummarySql = sql`
+        WITH matched_runs(run_id) AS (
+          SELECT ${heartbeatRuns.id}
+          FROM ${heartbeatRuns}
+          WHERE ${heartbeatRuns.companyId} = ${companyId}
+            AND ${inTextArray(sql`(${heartbeatRuns.contextSnapshot} ->> 'issueId')`, treeIds)}
+            AND ${heartbeatRuns.startedAt} IS NOT NULL
+          UNION
+          SELECT ${activityLog.runId}
+          FROM ${activityLog}
+          WHERE ${activityLog.companyId} = ${companyId}
+            AND ${activityLog.entityType} = 'issue'
+            AND ${inTextArray(activityLog.entityId, treeIds)}
+            AND ${activityLog.runId} IS NOT NULL
+        )
         SELECT
-          count(distinct ${heartbeatRuns.id})::int AS "runCount",
+          count(*)::int AS "runCount",
           coalesce(sum(extract(epoch from (coalesce(${heartbeatRuns.finishedAt}, now()) - ${heartbeatRuns.startedAt})) * 1000), 0)::double precision AS "runtimeMs"
-        FROM ${heartbeatRuns}
-        WHERE ${heartbeatRuns.companyId} = ${companyId}
-          AND ${heartbeatRuns.startedAt} IS NOT NULL
-          AND (
-            ${heartbeatRuns.contextSnapshot} ->> 'issueId' IN (SELECT id FROM issue_tree)
-            OR EXISTS (
-              SELECT 1
-              FROM ${activityLog}
-              JOIN issue_tree ON ${activityLog.entityId} = issue_tree.id
-              WHERE ${activityLog.companyId} = ${companyId}
-                AND ${activityLog.entityType} = 'issue'
-                AND ${activityLog.runId} = ${heartbeatRuns.id}
-            )
-          )
+        FROM matched_runs
+        JOIN ${heartbeatRuns}
+          ON ${heartbeatRuns.id} = matched_runs.run_id
+         AND ${heartbeatRuns.companyId} = ${companyId}
+        WHERE ${heartbeatRuns.startedAt} IS NOT NULL
       `;
 
       // Run cost-event aggregation and run-duration aggregation in parallel.
       // They're separate queries because cost_events fan out per-event and
       // joining heartbeat_runs through them would double-count run durations.
       const [costRowResult, runRowResult] = await Promise.all([
-        db
-          .select({
-            issueCount: sql<number>`count(distinct ${issues.id})::int`,
-            costCents: sumAsNumber(costEvents.costCents),
-          costCentsExact: sql<string>`coalesce(sum(${costEvents.costCents}), 0)::text`,
-            inputTokens: sumAsNumber(ordinaryInputTokens),
-            cachedInputTokens: sumAsNumber(costEvents.cachedInputTokens),
-            outputTokens: sumAsNumber(costEvents.outputTokens),
-          })
-          .from(issues)
-          .leftJoin(
-            costEvents,
-            and(
-              eq(costEvents.companyId, companyId),
-              eq(costEvents.issueId, issues.id),
-            ),
-          )
-          .where(
-            and(
-              eq(issues.companyId, companyId),
-              visibleIssueCondition(),
-              issueTreeCondition,
-            ),
-          ),
-        db.execute(runSummarySql),
+        timePhase("events", () =>
+          db
+            .select({
+              costCents: sumAsNumber(costEvents.costCents),
+              costCentsExact: sql<string>`coalesce(sum(${costEvents.costCents}), 0)::text`,
+              inputTokens: sumAsNumber(ordinaryInputTokens),
+              cachedInputTokens: sumAsNumber(costEvents.cachedInputTokens),
+              outputTokens: sumAsNumber(costEvents.outputTokens),
+            })
+            .from(costEvents)
+            .where(and(eq(costEvents.companyId, companyId), inUuidArray(costEvents.issueId, treeIds))),
+        ),
+        timePhase("runs", () => db.execute(runSummarySql)),
       ]);
 
       const costRow = costRowResult[0];
@@ -375,7 +367,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
 
       return {
         issueId,
-        issueCount: Number(costRow?.issueCount ?? 0),
+        issueCount: treeIds.length,
         includeDescendants: true,
         costCents: Number(costRow?.costCents ?? 0),
         costCentsExact: normalizeCents(costRow?.costCentsExact ?? 0),

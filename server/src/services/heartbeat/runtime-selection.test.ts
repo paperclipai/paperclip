@@ -13,6 +13,7 @@ import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external
 import { captureClientQueries, explainGenericPlan } from "../../__tests__/helpers/query-plan.js";
 import { CHAT_CONTROL_RECOVERY_ADMISSION_KEY } from "../chat-control-recovery-stop.js";
 import { buildNativeRuntimeContext, materializeSelectedSkills, rehydratePinnedSkillAssets } from "../native-runtime/runtime-context.js";
+import { subscribeCompanyLiveEvents } from "../live-events.js";
 import { applyConnectorSkills } from "../connector-runtime.js";
 import * as storageModule from "../../storage/index.js";
 import { createStorageService } from "../../storage/service.js";
@@ -42,6 +43,7 @@ import { createHeartbeatInstructionWorkingCopy } from "./instruction-working-cop
 import { environmentService } from "../environments.js";
 import * as dotRunnerBrokerModule from "../dot-runner-broker.js";
 import * as museRunnerBrokerModule from "../muse-runner-broker.js";
+import { resetTables } from "../../__tests__/helpers/reset-tables.js";
 
 // Keep the real contract, session, and runtime-selection transactions. Replace only
 // filesystem materialization and sandbox synchronization at their external boundaries.
@@ -76,7 +78,7 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
   afterEach(() => vi.unstubAllEnvs());
   beforeEach(async () => {
-    await db.execute(sql`truncate table companies restart identity cascade`);
+    await resetTables(db, "companies");
     vi.clearAllMocks();
     vi.mocked(prepareNativeWorkspaceSync).mockResolvedValue(null);
     vi.mocked(buildNativeRuntimeContext).mockImplementation(async () => {
@@ -428,12 +430,17 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
   it("keeps volume-backed local connector admission independent of object storage", async () => {
     const { input, run, storage, cleanup } = await connectorFixture(false);
     const put = vi.spyOn(storage, "putFile").mockRejectedValue(new Error("Local mode must not upload"));
+    const statuses: Array<Record<string, unknown>> = [];
+    const unsubscribe = subscribeCompanyLiveEvents(run.companyId, event => {
+      if (event.type === "heartbeat.run.status") statuses.push(event.payload);
+    });
     try {
       expect((await selectHeartbeatRuntime(db, input)).selected).toBe(true);
+      expect(statuses).toEqual([expect.objectContaining({ runId: run.id, status: "running", runtimeMode: "native" })]);
       expect((await read(run.id)).runnerProfileJson).not.toHaveProperty("nativeRuntimeSkillPreservation");
       expect(put).not.toHaveBeenCalled();
       expect(await hasLocalRuntimeSkillObligations(db)).toBe(true);
-    } finally { put.mockRestore(); await cleanup(); }
+    } finally { unsubscribe(); put.mockRestore(); await cleanup(); }
   });
 
   it("preserves preparation failure and skips runtime selection", async () => {

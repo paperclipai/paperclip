@@ -32,16 +32,32 @@ function deferred<T>() {
 function makeMockDb(tableRows: Map<unknown, () => Promise<unknown[]> | unknown[]>) {
   const queriedTables: unknown[] = [];
   const joinedTables: unknown[] = [];
+  const selectedFields: Array<{ table: unknown; fields: Record<string, unknown> | undefined }> = [];
   const db = {
-    select: () => ({
+    select: (fields?: Record<string, unknown>) => ({
       from: (table: unknown) => {
         queriedTables.push(table);
-        const execute = () => {
+        selectedFields.push({ table, fields });
+        const execute = async () => {
           const handler = tableRows.get(table);
           if (!handler) {
-            return Promise.resolve([]);
+            return [];
           }
-          return Promise.resolve(handler());
+          const rows = await handler();
+          if (!fields) {
+            return rows;
+          }
+          const keys = Object.keys(fields);
+          return rows.map((row) => {
+            if (!row || typeof row !== "object") return row;
+            const projected: Record<string, unknown> = {};
+            for (const key of keys) {
+              if (key in (row as Record<string, unknown>)) {
+                projected[key] = (row as Record<string, unknown>)[key];
+              }
+            }
+            return projected;
+          });
         };
         const builder: Record<string, unknown> = {
           leftJoin: (joinedTable: unknown) => {
@@ -64,7 +80,7 @@ function makeMockDb(tableRows: Map<unknown, () => Promise<unknown[]> | unknown[]
       },
     }),
   } as unknown as Db;
-  return { db, queriedTables, joinedTables };
+  return { db, queriedTables, joinedTables, selectedFields };
 }
 
 const now = new Date("2026-04-10T12:00:00.000Z");
@@ -446,13 +462,13 @@ describe("tool-access catalog SWR, lightweight installs, and parallel grants aud
       [agents, () => [{ id: "agent-1" }]],
       [companyMemberships, () => {
         if (!grantsResolved) membersQueriedWhileGrantsPending = true;
-        return [{ userId: "user-1", name: "Admin User", email: "admin@example.com" }];
+        return [{ userId: "user-1", name: "Admin User", email: "admin@example.com", image: "/api/assets/admin/content" }];
       }],
       [authUsers, () => []],
       [toolConnectionInstalls, () => []],
     ]);
 
-    const { db, queriedTables } = makeMockDb(tableRows);
+    const { db, queriedTables, selectedFields } = makeMockDb(tableRows);
     const app = mountApp(db, adminActor);
 
     const responsePromise = request(app).get(`/api/tool-connections/${row.id}/grants`).then((res) => res);
@@ -468,7 +484,10 @@ describe("tool-access catalog SWR, lightweight installs, and parallel grants aud
     const res = await responsePromise;
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(res.body.capabilities.canConfigure).toBe(true);
-    expect(res.body.members).toHaveLength(1);
+    expect(selectedFields.find((entry) => entry.table === companyMemberships)?.fields?.image).toBe(authUsers.image);
+    expect(res.body.members).toEqual([
+      { userId: "user-1", name: "Admin User", email: "admin@example.com", image: "/api/assets/admin/content" },
+    ]);
 
     // Non-manager company member must skip listConnectionAudienceMembers (which joins authUsers) and receive empty members array.
     const memberTableRows = new Map<unknown, () => unknown[]>([

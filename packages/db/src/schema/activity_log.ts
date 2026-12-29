@@ -99,5 +99,13 @@ export const activityLog = pgTable(
       )
       .where(sql`(${table.details} ->> 'sourceIssueId') IS NOT NULL`)
       .concurrently(),
+    companyActionIdempotencyKeyIdx: index("activity_log_company_action_idempotency_key_idx")
+      .on(
+        table.companyId,
+        table.action,
+        sql`(${table.details} ->> 'idempotencyKey')`,
+      )
+      .where(sql`(${table.details} ->> 'idempotencyKey') IS NOT NULL`)
+      .concurrently(),
   }),
 );
