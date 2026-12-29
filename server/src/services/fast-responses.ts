@@ -1,4 +1,5 @@
 import { notifyChatResponseAvailability } from "./chat-response-availability.js";
+import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { insertIssueComment } from "./issue-comment-writes.js";
 import { randomUUID } from "node:crypto";
 import {
@@ -39,6 +40,7 @@ import {
   aiConnectionCatalogSlug,
   aiConnectionMetadataSchema,
   centsToUnits,
+  hidesCompanySection,
   unitsToCents,
   updateFastResponseSchema,
   FAST_RESPONSE_DEADLINE_MS,
@@ -53,6 +55,7 @@ import { aiConnectionService } from "./ai-connections.js";
 import { assertCompanyAiBillingPolicyAllowsConnection } from "./ai-billing-policy.js";
 import type { PreparedCloudTrialFastResponse } from "./cloud-trial-proxy.js";
 import { isCloudManagedInstance, type CloudInstanceEnv } from "./cloud-instance.js";
+import { getHiddenSettings } from "./settings-visibility.js";
 import {
   aiProviderPluginService,
   isFastResponseExpiresAtValid,
@@ -153,15 +156,6 @@ export type FastResponseExternalAuthorization = (
   tx: Db,
   request: Request,
 ) => Promise<FastResponsePromptInput>;
-
-const providesOwnChatReplies = sql<boolean>`coalesce(
-  ${agents.adapterType} = 'paperclip_runner' and ${agents.adapterConfig}->>'provider' in ('openai_dot', 'grok_bot', 'muse'),
-  false
-)`;
-
-function isPersonalAgentChat(source: Pick<FastResponseSource, "endpointId" | "sessionGeneration">) {
-  return source.endpointId == null && source.sessionGeneration != null;
-}
 
 function runClaimsComment(
   run: {
@@ -331,6 +325,15 @@ export async function supersedeFastResponse(
 }
 
 /** Called only at an authenticated, accepted human-turn boundary, on its transaction. Never throws. */
+function isCloudManagedFastResponseRuntime(
+  env: CloudInstanceEnv = process.env,
+): boolean {
+  return (
+    isCloudManagedInstance(env) &&
+    hidesCompanySection(getHiddenSettings(env), "company.connections.fastResponses")
+  );
+}
+
 export async function enqueueFastResponse(
   tx: Db,
   source: FastResponseSource,
@@ -346,13 +349,13 @@ export async function enqueueFastResponse(
     const pluginWorkerManager =
       options.pluginWorkerManager ?? getRegisteredPluginWorkerManager(tx);
     const run = async (dbTx: Db) => {
-      const cloudManaged = isCloudManagedInstance(env);
+      const cloudManagedRuntime = isCloudManagedFastResponseRuntime(env);
       const hasPluginProvider = pluginWorkerManager
         ? await aiProviderPluginService(dbTx, pluginWorkerManager, { env }).hasFastResponseRuntimeProvider(
             source.companyId,
           )
         : false;
-      if (cloudManaged) {
+      if (cloudManagedRuntime) {
         if (!hasPluginProvider) return;
         if (source.sponsored && (source.responsibleUserId || !source.endpointId)) return;
       } else {
@@ -422,13 +425,6 @@ export async function enqueueFastResponse(
         return;
       if (await isQueuedBehindActiveIssueRun(dbTx, source))
         return;
-      if (source.agentId && isPersonalAgentChat(source)) {
-        const [agent] = await dbTx.select({ ownReplies: providesOwnChatReplies }).from(agents).where(and(
-          eq(agents.id, source.agentId),
-          eq(agents.companyId, source.companyId),
-        ));
-        if (agent?.ownReplies) return;
-      }
       await notifyDeliveryWork(dbTx, DELIVERY_QUEUES.fastResponse);
       if (source.endpointId && source.deliveryId) {
         await notifyChatResponseAvailability(dbTx, {
@@ -467,8 +463,8 @@ export async function fastResponseSourceCurrent(
   request: Request,
   env: CloudInstanceEnv = process.env,
 ) {
-  const cloudManaged = isCloudManagedInstance(env);
-  if (cloudManaged) {
+  const cloudManagedRuntime = isCloudManagedFastResponseRuntime(env);
+  if (cloudManagedRuntime) {
     if (request.connectionId || request.grantId) return false;
   }
   if (!request.issueId || request.expiresAt.getTime() <= Date.now())
@@ -479,7 +475,7 @@ export async function fastResponseSourceCurrent(
     .where(eq(companies.id, request.companyId));
   const [agent] = request.agentId
     ? await tx
-        .select({ status: agents.status, ownReplies: providesOwnChatReplies })
+        .select({ status: agents.status })
         .from(agents)
         .where(
           and(
@@ -491,8 +487,7 @@ export async function fastResponseSourceCurrent(
   if (
     company?.status !== "active" ||
     (request.agentId &&
-      (!agent || ["paused", "terminated"].includes(agent.status))) ||
-    (agent?.ownReplies && isPersonalAgentChat(request))
+      (!agent || ["paused", "terminated"].includes(agent.status)))
   )
     return false;
   const [issue] = await tx
@@ -622,7 +617,7 @@ export function fastResponseService(
   }
   async function settings(companyId: string): Promise<FastResponseSettings> {
     let savedPluginDefaultAllowSponsored: boolean | null = null;
-    if (isCloudManagedInstance(env)) {
+    if (isCloudManagedFastResponseRuntime(env)) {
       const hasPlugin = await hasPluginFastResponseProvider(db, companyId);
       return {
         companyId,
@@ -797,13 +792,13 @@ export function fastResponseService(
       signal?: AbortSignal;
     } = {},
   ) {
-    const cloudManaged = isCloudManagedInstance(env);
+    const cloudManagedRuntime = isCloudManagedFastResponseRuntime(env);
     let config: typeof companyFastResponses.$inferSelect | undefined;
     let usingPluginRuntime = false;
     let usingCloudTrial = false;
     let cloudTrialModel: string | null = null;
     const requestedPluginKey = pluginKeyFromFastResponseProvider(request.provider);
-    if (cloudManaged) {
+    if (cloudManagedRuntime) {
       if (request.connectionId || request.grantId) {
         throw forbidden("configuration_changed");
       }
@@ -985,7 +980,7 @@ export function fastResponseService(
     if (usingPluginRuntime) {
       return {
         mode: "plugin_runtime" as const,
-        cloudManaged,
+        cloudManagedRuntime,
         model: request.model ?? null,
         provider: request.provider ?? null,
         issue,
@@ -1325,7 +1320,7 @@ export function fastResponseService(
           selected.issue?.description ?? selected.issue?.title ?? "";
         context = {
           attachments: attachments.map((a) => `${a.name} (${a.type})`),
-          agentName: agent?.name ?? "Conference Room assistant",
+          agentName: agent?.name ?? "Paperclip assistant",
           message,
           title: selected.issue?.title,
           recent: recent.reverse().map((c) => c.body),
@@ -1379,7 +1374,7 @@ export function fastResponseService(
               return globalThis.fetch(url, { ...init, headers });
             };
           }
-        } else if (selected.cloudManaged) {
+        } else if (selected.cloudManagedRuntime) {
           await skip(request, "plugin_fast_response_unavailable");
           return { status: "unavailable", reason: "plugin_fast_response_unavailable" };
         } else {
@@ -1523,7 +1518,7 @@ export function fastResponseService(
         } else if (selected.mode === "plugin_runtime") {
           if (
             current.mode !== "plugin_runtime" ||
-            current.cloudManaged !== selected.cloudManaged ||
+            current.cloudManagedRuntime !== selected.cloudManagedRuntime ||
             !pluginRuntime ||
             !(await hasPluginFastResponseProvider(tx, request.companyId, pluginRuntime.pluginKey))
           )
@@ -2038,4 +2033,16 @@ export function fastResponseService(
     hasPending,
     authorize: (tx: Db, request: Request) => resolve(tx, request),
   };
+}
+
+export function registerFastResponseWork(
+  coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
+  fastResponses: Pick<ReturnType<typeof fastResponseService>, "sweepPending" | "hasPending">,
+) {
+  return coordinator.register(DELIVERY_QUEUES.fastResponse, {
+    retryMs: 100,
+    bypassConcurrencyLimit: true,
+    run: (signal) => fastResponses.sweepPending(signal),
+    hasPending: () => fastResponses.hasPending(),
+  });
 }

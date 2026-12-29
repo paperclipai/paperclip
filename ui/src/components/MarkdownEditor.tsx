@@ -39,7 +39,6 @@ import {
   type MDXEditorMethods,
   headingsPlugin,
   imagePlugin,
-  linkDialogPlugin,
   linkPlugin,
   listsPlugin,
   markdownShortcutPlugin,
@@ -73,6 +72,8 @@ import { unescapeBlockquoteMarkers } from "../lib/blockquote-markdown";
 import { unescapeIntrawordUnderscores } from "../lib/underscore-markdown";
 import { unescapeEqualsSigns } from "../lib/equals-markdown";
 import { preserveTrailingMarkdownSpaces, restoreTrailingMarkdownSpaces } from "../lib/trailing-markdown-spaces";
+import { getProjectIcon } from "../lib/project-icons";
+import { applyTextareaPasteLink } from "../lib/paste-link";
 import { pasteNormalizationPlugin } from "../lib/paste-normalization";
 import { cn } from "../lib/utils";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
@@ -91,6 +92,7 @@ export interface MentionOption {
   agentAppearance?: import("@paperclipai/shared").AgentAppearance | null;
   projectId?: string;
   projectColor?: string | null;
+  projectIcon?: string | null;
   userId?: string;
   userImage?: string;
   /** Issue/task references (PAP-95f). `name` carries the searchable identifier + title. */
@@ -1066,7 +1068,6 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       quotePlugin(),
       tablePlugin(),
       linkPlugin({ validateUrl: isSafeMarkdownLinkUrl }),
-      linkDialogPlugin(),
       mentionDeletionPlugin(),
       listEditingPlugin({ submitKeyRef }),
       pasteNormalizationPlugin(),
@@ -1544,6 +1545,29 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
             autoSizeFallbackTextarea(event.target);
           }}
           onBlur={() => onBlur?.()}
+          onPaste={(event) => {
+            if (readOnly) return;
+            const pastedText = event.clipboardData?.getData("text/plain");
+            if (!pastedText) return;
+            const textarea = event.currentTarget;
+            const next = applyTextareaPasteLink(
+              {
+                value,
+                selectionStart: textarea.selectionStart ?? value.length,
+                selectionEnd: textarea.selectionEnd ?? value.length,
+              },
+              pastedText,
+            );
+            if (!next) return;
+            event.preventDefault();
+            onChange(next.value);
+            requestAnimationFrame(() => {
+              if (fallbackTextareaRef.current) {
+                fallbackTextareaRef.current.setSelectionRange(next.selectionStart, next.selectionEnd);
+                autoSizeFallbackTextarea(fallbackTextareaRef.current);
+              }
+            });
+          }}
           onKeyDown={(event) => {
             if (onSubmit && isSubmitShortcut(event)) {
               event.preventDefault();
@@ -1846,12 +1870,16 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
                   <Boxes className="h-3.5 w-3.5 shrink-0 text-(--skill-mention-foreground)" />
                 ) : option.kind === "issue" ? (
                   option.issueStatus && <StatusIcon {...option.issueStatus} size="sm" />
-                ) : option.kind === "project" && option.projectId ? (
-                  <span
-                    className="inline-flex h-2 w-2 rounded-full border border-border/50"
-                    style={{ backgroundColor: option.projectColor ?? "var(--project-none)" }}
-                  />
-                ) : option.kind === "user" ? (
+                ) : option.kind === "project" && option.projectId ? (() => {
+                  const ProjectIcon = getProjectIcon(option.projectIcon);
+                  return (
+                    <ProjectIcon
+                      className="h-3.5 w-3.5 shrink-0"
+                      style={{ color: option.projectColor ?? "var(--project-none)" }}
+                      aria-hidden="true"
+                    />
+                  );
+                })() : option.kind === "user" ? (
                   <MentionAvatar name={option.name} image={option.userImage} />
                 ) : (
                   <AgentAvatar agent={{ id: option.agentId ?? option.id, name: option.name, appearance: option.agentAppearance }} size={16} />

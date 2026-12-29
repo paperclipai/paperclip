@@ -29,9 +29,11 @@ import {
   heartbeatRuns,
   instanceSettings,
   issues,
+  plugins,
   projects,
   teams,
 } from "@paperclipai/db";
+import { RETIRED_BUNDLED_PLUGIN_ALIASES } from "./bundled-plugins.js";
 import {
   ENVIRONMENT_DRIVERS,
   ENVIRONMENT_LEASE_CLEANUP_STATUSES,
@@ -49,9 +51,11 @@ import {
   type UpdateEnvironment,
 } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
+import { inUuidArray } from "../database-id-filter.js";
 import { logActivity } from "./activity-log.js";
 import { getActorTeamIds } from "./authorization-read-scope.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
+import { getManagedInstanceConfig } from "./managed-config.js";
 import {
   resourceStatus,
   stockHash,
@@ -61,6 +65,11 @@ import {
   archiveManagedPluginEnvironment as archiveManagedPluginEnvironmentRow,
   ensureManagedPluginEnvironment as ensureManagedPluginEnvironmentRow,
   findManagedPluginEnvironment as findManagedPluginEnvironmentRow,
+  MANAGED_PLUGIN_DECLARATION_ORDER_METADATA_KEY,
+  MANAGED_PLUGIN_ENVIRONMENT_MARKER_KEY,
+  MANAGED_PLUGIN_INSTANCE_DEFAULT_METADATA_KEY,
+  managedPluginEnvironmentMarker,
+  selectManagedExecutionEnvironment,
   type ManagedPluginEnvironmentInput,
   type ManagedPluginEnvironmentReconcileAction,
 } from "./managed-plugin-environments.js";
@@ -82,7 +91,7 @@ export const KEPT_SANDBOX_LEASE_POLICIES = ["reuse_by_environment", "retain_on_f
  * `attach` must therefore only write through `tx`.
  */
 export async function attachSandboxCreation(db: Db, id: string, scope: { companyId: string; environmentId: string; heartbeatRunId?: string | null },
-  attach: (tx: Db) => Promise<EnvironmentLease>): Promise<EnvironmentLease> {
+  attach: (tx: Db, operation: typeof sandboxCreationOperations.$inferSelect) => Promise<EnvironmentLease>): Promise<EnvironmentLease> {
   return retryTransientLockContention(() => db.transaction(async tx => {
     await assertEnvironmentCompanyBinding(tx as unknown as Db, scope.environmentId, scope.companyId);
     const [operation] = await tx.select().from(sandboxCreationOperations)
@@ -99,7 +108,7 @@ export async function attachSandboxCreation(db: Db, id: string, scope: { company
       if (existing?.status === "active") return existing;
     }
     if (!operation || operation.state !== "pending") throw new Error("Sandbox creation ownership has already transferred");
-    const lease = await attach(tx as unknown as Db);
+    const lease = await attach(tx as unknown as Db, operation);
     await notifyEnvironmentCleanup(tx, { companyId: scope.companyId, runId: operation.runId });
     await tx.update(sandboxCreationOperations).set({ state: "attached", leaseId: lease.id, updatedAt: new Date() })
       .where(eq(sandboxCreationOperations.id, id));
@@ -254,15 +263,48 @@ function hasConstraintName(error: unknown, constraintName: string): boolean {
 }
 
 function toEnvironment(row: EnvironmentRow): Environment {
+  const driver = readEnum(row.driver, ENVIRONMENT_DRIVERS, "environment driver") ?? "local";
+  const config = cloneRecord(row.config) ?? {};
+  let metadata = cloneRecord(row.metadata);
+  if (
+    driver === "plugin" &&
+    metadata?.managedByPaperclip === true &&
+    typeof metadata?.[MANAGED_PLUGIN_ENVIRONMENT_MARKER_KEY] === "string"
+  ) {
+    try {
+      const specs = getManagedInstanceConfig()?.pluginEnvironments ?? [];
+      const marker = metadata[MANAGED_PLUGIN_ENVIRONMENT_MARKER_KEY];
+      const specIndex = specs.findIndex(
+        (spec) =>
+          managedPluginEnvironmentMarker(spec) === marker &&
+          config.pluginKey === spec.pluginKey &&
+          config.driverKey === spec.driverKey,
+      );
+      if (specIndex >= 0) {
+        const spec = specs[specIndex]!;
+        metadata = {
+          ...metadata,
+          ...(metadata[MANAGED_PLUGIN_DECLARATION_ORDER_METADATA_KEY] === undefined
+            ? { [MANAGED_PLUGIN_DECLARATION_ORDER_METADATA_KEY]: specIndex }
+            : {}),
+          ...(spec.instanceDefault && metadata[MANAGED_PLUGIN_INSTANCE_DEFAULT_METADATA_KEY] === undefined
+            ? { [MANAGED_PLUGIN_INSTANCE_DEFAULT_METADATA_KEY]: true }
+            : {}),
+        };
+      }
+    } catch {
+      // Malformed managed-config env is rejected by startup/config tests; leave row metadata untouched.
+    }
+  }
   return {
     id: row.id,
     name: row.name,
     description: row.description ?? null,
-    driver: readEnum(row.driver, ENVIRONMENT_DRIVERS, "environment driver") ?? "local",
+    driver,
     status: readEnum(row.status, ENVIRONMENT_STATUSES, "environment status") ?? "active",
-    config: cloneRecord(row.config) ?? {},
+    config,
     envVars: cloneRecord(row.envVars) ?? {},
-    metadata: cloneRecord(row.metadata),
+    metadata,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   } as Environment;
@@ -1476,6 +1518,52 @@ export function environmentService(db: Db) {
       return match ? toEnvironment(match) : null;
     },
 
+    /**
+     * Find the active platform-managed execution environment for managed-only
+     * fallback resolution when no non-local default environment is set.
+     * Prefers active platform-managed `plugin` environments (honoring any
+     * declared `instanceDefault` spec in `PAPERCLIP_MANAGED_CONFIG` and
+     * non-`(Legacy)` names) before falling back to the legacy `sandbox` slot.
+     */
+    findManagedExecutionEnvironment: async (
+      companyId?: string,
+    ): Promise<Environment | null> => {
+      const rows = await db
+        .select()
+        .from(environments)
+        .where(
+          and(
+            inArray(environments.driver, ["plugin", "sandbox"]),
+            eq(environments.status, "active"),
+            sql`${environments.metadata} -> 'managedByPaperclip' = 'true'::jsonb`,
+          ),
+        )
+        .orderBy(desc(environments.updatedAt));
+      if (rows.length === 0) return null;
+      const mapped = rows.map(toEnvironment);
+      const bindings = companyId
+        ? await db
+          .select({
+            environmentId: builtInManagedResources.resourceId,
+            companyId: builtInManagedResources.companyId,
+          })
+          .from(builtInManagedResources)
+          .where(
+            and(
+              eq(builtInManagedResources.resourceKind, MANAGED_ENVIRONMENT_RESOURCE_KIND),
+              inUuidArray(builtInManagedResources.resourceId, mapped.map((row) => row.id)),
+            ),
+          )
+        : undefined;
+      return (
+        selectManagedExecutionEnvironment(mapped, {
+          companyId,
+          bindings,
+          pluginSpecs: getManagedInstanceConfig()?.pluginEnvironments,
+        }) ?? null
+      );
+    },
+
     create: async (
       companyIdOrInput: string | CreateEnvironment,
       maybeInput?: CreateEnvironment,
@@ -1883,8 +1971,85 @@ export function environmentService(db: Db) {
     }): Promise<EnvironmentLease> => {
       if (input.creationOperationId) {
         const { creationOperationId, ...leaseInput } = input;
-        return attachSandboxCreation(db, creationOperationId, { companyId: input.companyId, environmentId: input.environmentId, heartbeatRunId: input.heartbeatRunId },
-          tx => environmentService(tx).acquireLease({ ...leaseInput, assertCompanyBinding: true }));
+        return attachSandboxCreation(
+          db,
+          creationOperationId,
+          { companyId: input.companyId, environmentId: input.environmentId, heartbeatRunId: input.heartbeatRunId },
+          (tx, operation) => {
+            let metadata = leaseInput.metadata;
+            if (
+              metadata &&
+              metadata.sandboxProviderPlugin === true &&
+              operation.pluginId &&
+              metadata.pluginId !== operation.pluginId
+            ) {
+              const handedOverKey =
+                typeof operation.metadata?.pluginKey === "string" && operation.metadata.pluginKey.trim()
+                  ? operation.metadata.pluginKey
+                  : metadata.pluginKey;
+              metadata = {
+                ...metadata,
+                pluginId: operation.pluginId,
+                ...(handedOverKey ? { pluginKey: handedOverKey } : {}),
+              };
+            }
+            return environmentService(tx).acquireLease({
+              ...leaseInput,
+              metadata,
+              assertCompanyBinding: true,
+            });
+          },
+        );
+      }
+      let normalizedInputMetadata = input.metadata;
+      if (
+        normalizedInputMetadata &&
+        normalizedInputMetadata.sandboxProviderPlugin === true &&
+        typeof db.select === "function"
+      ) {
+        const providerKey =
+          typeof input.provider === "string" && input.provider.trim()
+            ? input.provider.trim()
+            : typeof normalizedInputMetadata.provider === "string"
+              ? normalizedInputMetadata.provider.trim()
+              : "";
+        const alias = Object.values(RETIRED_BUNDLED_PLUGIN_ALIASES).find(
+          (entry) =>
+            entry.driverKey === providerKey ||
+            entry.retiredPluginKey === normalizedInputMetadata?.pluginKey,
+        );
+        if (alias && normalizedInputMetadata.pluginKey !== alias.replacementPluginKey) {
+          const candidateRows = await db
+            .select({
+              id: plugins.id,
+              pluginKey: plugins.pluginKey,
+              status: plugins.status,
+              manifestJson: plugins.manifestJson,
+            })
+            .from(plugins)
+            .where(inArray(plugins.pluginKey, [alias.retiredPluginKey, alias.replacementPluginKey]));
+          const retiredRow = candidateRows.find((row) => row.pluginKey === alias.retiredPluginKey);
+          const replacementRow = candidateRows.find(
+            (row) =>
+              row.pluginKey === alias.replacementPluginKey &&
+              row.status === "ready" &&
+              row.manifestJson?.environmentDrivers?.some(
+                (driver) => driver.driverKey === alias.driverKey && driver.kind === "sandbox_provider",
+              ),
+          );
+          if (
+            replacementRow &&
+            (!retiredRow || retiredRow.status === "uninstalled") &&
+            (normalizedInputMetadata.pluginKey === alias.retiredPluginKey ||
+              (retiredRow && normalizedInputMetadata.pluginId === retiredRow.id))
+          ) {
+            normalizedInputMetadata = {
+              ...normalizedInputMetadata,
+              pluginId: replacementRow.id,
+              pluginKey: replacementRow.pluginKey,
+            };
+          }
+        }
       }
       const now = new Date();
       const replacementLeaseId = input.replacesReusableLeaseId ? randomUUID() : null;
@@ -1906,7 +2071,7 @@ export function environmentService(db: Db) {
         failureReason: null,
         cleanupStatus: null,
         // The holder stamp is written with the row that makes the lease active.
-        metadata: withEnvironmentLeaseController(withoutReusableLeaseHandoff(withoutCleanupVerification(input.metadata))),
+        metadata: withEnvironmentLeaseController(withoutReusableLeaseHandoff(withoutCleanupVerification(normalizedInputMetadata))),
         createdAt: now,
         updatedAt: now,
       };

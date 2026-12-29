@@ -1,3 +1,4 @@
+import type { IssueAttachment } from "@paperclipai/shared";
 import { TaskChatRunnerTimeline } from "./TaskChatRunnerTimeline";
 import { groupImageResources } from "./image-resources";
 import { useState, type ReactNode } from "react";
@@ -6,6 +7,8 @@ import { TaskChatRunHealthBanner } from "./TaskChatRunHealthBanner";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import { Check, ChevronRight, X } from "lucide-react";
 import type {
+  TaskChatLinkedTask,
+  TaskChatReplyTarget,
   TaskChatTurnItem,
   TaskChatTurnChildItem,
 } from "./task-chat-model";
@@ -15,6 +18,8 @@ import { TaskChatRunnerHeader, TaskChatRunnerReply } from "./TaskChatRunnerTurn"
 interface TaskChatTurnProps {
   item: TaskChatTurnItem;
   hideHeader?: boolean;
+  reportedTasks?: readonly TaskChatLinkedTask[];
+  replyTo?: TaskChatReplyTarget;
   renderChild: (child: TaskChatTurnChildItem) => ReactNode;
   /**
    * When the settled turn is attached to its reply bubble (round 9), the
@@ -28,6 +33,7 @@ interface TaskChatTurnProps {
    * stable right edge, outside the expandable fold.
    */
   leading?: ReactNode;
+  attachments?: IssueAttachment[];
 }
 
 /** Metric segments after the label: "38s · 3 tools · +34 −3 · 12.3k tokens". */
@@ -77,14 +83,17 @@ export function TaskChatTurn({
   renderChild,
   timestampPrefix,
   hideHeader,
+  reportedTasks,
+  replyTo,
   leading,
+  attachments,
 }: TaskChatTurnProps) {
   const streamlined = useStreamlinedTaskChatPresentation();
   const parentRow = !item.settled && item.liveStatus != null;
   if (item.standaloneHeader) {
     const continuation = Boolean(item.finalResponse?.fastReplyText);
     const completed = Boolean(item.finalResponse || item.hasSavedReply) && !item.summary.failed;
-    const timeline = <TaskChatRunnerTimeline key={item.id} turnId={item.id} rows={item.items} completed={completed}
+    const timeline = <TaskChatRunnerTimeline key={item.id} turnId={item.id} rows={item.items} completed={completed} keepText={item.continuedAfterSteering}
       history={item.workHistory} renderChild={renderChild} />;
     return (
       <div
@@ -99,9 +108,11 @@ export function TaskChatTurn({
             agentName={item.agentName}
             agentIcon={item.agentIcon}
             agent={item.agent}
+            reportedTasks={reportedTasks ?? item.finalResponse?.reportedTasks}
+            replyTo={replyTo ?? item.finalResponse?.replyTo}
             status={item.summary.failed ? "failed" : "succeeded"}
             startedAtMs={null}
-            statusContent={!item.historical && <span className="min-w-0 truncate text-sm text-muted-foreground">
+            statusContent={!item.historical && !item.runActive && <span className="min-w-0 truncate text-sm text-muted-foreground">
               {item.continuedAfterSteering && (completed ? "Continued after steering" : "Continued after steering · ")}
               {completed ? null : item.summary.durationLabel
                 ? `${item.summary.failed ? "Stopped" : "Worked"} for ${item.summary.durationLabel}`
@@ -113,7 +124,7 @@ export function TaskChatTurn({
         </div> : null}
         <TaskChatRunHealthBanner failures={item.mcpStartupFailures ?? []} />
         {!continuation && timeline}
-        {item.finalResponse && <TaskChatRunnerReply item={item.finalResponse} afterBody={continuation ? timeline : undefined} />}
+        {item.finalResponse && <TaskChatRunnerReply item={item.finalResponse} attachments={attachments} afterBody={continuation ? timeline : undefined} />}
       </div>
     );
   }

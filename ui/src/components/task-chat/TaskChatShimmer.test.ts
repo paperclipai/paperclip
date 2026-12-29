@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { taskChatShimmerOwner, visibleTranscriptPlaceholder } from "./TaskChatShimmer";
-import { THREAD_PREVIEW_CASES } from "../design-sandbox/task-thread-fixtures";
+import { THREAD_PREVIEW_CASES } from "../../../storybook/support/design-sandbox/task-thread-fixtures";
 import { transcriptToTaskChatItems } from "./transcript-adapter";
 import type { TaskChatItem } from "./task-chat-model";
 

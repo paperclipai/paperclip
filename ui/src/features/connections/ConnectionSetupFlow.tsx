@@ -87,7 +87,7 @@ import {
   GOOGLE_WORKSPACE_DEFAULT_SELECTION,
   isGoogleWorkspaceUnifiedSlug,
 } from "@paperclipai/shared";
-import { useCloudInstance } from "@/hooks/useCloudInstance";
+import { useDeploymentHealth } from "@/hooks/useDeploymentHealth";
 import { useNavigate, useParams, useSearchParams } from "@/lib/router";
 import { ONE_CLICK_PARAM, SIGN_IN_GUIDANCE_SLUGS, availableToolConnectionMethods, canUseAutomaticOAuthFastPath, hasOneClickPopup, releaseOneClickPopup, takeOneClickPopup } from "./one-click-oauth";
 import { useCompany } from "@/context/CompanyContext";
@@ -945,12 +945,7 @@ function StandardConnectionSetupFlow({
         if (!destination || destination.closed || !start.handoff) {
           throw new Error("Paperclip couldn’t preserve this sign-in while refreshing your account.");
         }
-        const pendingHandoff = start.handoff.kind !== "paperclip_cloud"
-          || start.handoff.handoffPath !== undefined
-          || start.handoff.reauthPath !== undefined
-          ? start.handoff
-          : start.handoff.session;
-        savePendingCloudHandoff(pendingHandoff, destination.sessionStorage);
+        savePendingCloudHandoff(start.handoff, destination.sessionStorage);
         clearManualOAuthContext();
         setOAuthPhase("starting");
       } else {
@@ -1246,12 +1241,20 @@ function StandardConnectionSetupFlow({
     ),
     [galleryQuery.data, chatConnectorsEnabled, microsoftTeamsBotEnabled, connectorAvailability.enabled],
   );
-  const cloudInstance = useCloudInstance();
+  const deploymentHealth = useDeploymentHealth();
+  const managedOAuthBroker = deploymentHealth?.features?.managedOAuthBroker === true;
+  const galleryApps = galleryQuery.data?.apps;
+  const oauthBrokerAvailable = useMemo(
+    () =>
+      managedOAuthBroker ||
+      Boolean(galleryApps?.some((app) => app.methods.some(connectionMethodUsesManagedConnector))),
+    [managedOAuthBroker, galleryApps],
+  );
   const bundledRequestedDefinition = requestedAppKey
     ? getConnectableAppDefinition(requestedAppKey)
     : null;
   const fullRequestedDefinition = bundledRequestedDefinition
-    ? appDefinitionForDeployment(bundledRequestedDefinition, { cloudHosted: Boolean(cloudInstance) })
+    ? appDefinitionForDeployment(bundledRequestedDefinition, { oauthBrokerAvailable })
     : null;
   const fallbackNonManagedMethod = getManagedConnectorFallbackMethod(entry);
   const fallbackNonManagedMethods = useMemo(() => {
@@ -3068,7 +3071,7 @@ function StandardConnectionSetupFlow({
           />
           {connectionDefaults}
           <div className="mt-6 flex items-center justify-between gap-3">
-            <Button type="button" variant="ghost" onClick={backToGallery}>Back</Button>
+            <Button type="button" variant="ghost" onClick={host === "dialog" && onCancel ? cancelSetup : backToGallery}>Back</Button>
             <Button
               type="button"
               disabled={galleryQuery.isFetching}
@@ -3086,7 +3089,7 @@ function StandardConnectionSetupFlow({
           companyId={selectedCompanyId}
           settingsValid={additionalSettingsValid && !dedicatedAgentMissing}
           entry={entry}
-          selfHostedGoogleApp={!cloudInstance && Boolean(getConnectableAppDefinition(entry.slug)?.methods.some(isCloudOnlyConnectionMethod))}
+          selfHostedGoogleApp={!oauthBrokerAvailable && Boolean(getConnectableAppDefinition(entry.slug)?.methods.some(isCloudOnlyConnectionMethod))}
           error={connectMutation.error ? describeError(connectMutation.error).body : oauthError}
           authorizationUrl={oauthPhase === "error" ? authorizationFallbackUrl : null}
           onOpenAuthorization={openAuthorizationTab}

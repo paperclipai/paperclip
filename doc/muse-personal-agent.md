@@ -5,7 +5,9 @@ This experimental integration connects the existing personal Meta Muse to a name
 ## Current compatibility and release gates
 
 The [December qualification plan](plans/2026-12-22-muse-production-qualification.md)
-covers two-way chat, interruption, latency and release criteria. The current
+covers two-way chat, interruption, latency and release criteria. The
+[personal-agent playbook](PERSONAL-AGENT-PLAYBOOK.md) describes the shared
+request routing and acceptance checks. The current
 [protocol](../packages/shared/src/muse-protocol.ts) installs client 10. The detector
 requests a five-second interval and uses a no-argument script with a nonsecret
 binding header. Public checks return only opaque wake references. Verify an
@@ -38,9 +40,17 @@ The detector uses the newest eligible reference to wake the worker. The authenti
 
 For a successful result, `complete` takes the exact arguments for `paperclip_finish`. It checks the mailbox again and stops if any new items require processing. It submits the accepted canonical report to native finish, preserving independent stable request IDs for both steps. If a command times out, the helper looks up its original receipt. Only an authorized response confirming the command is missing (HTTP 409 with code `muse_operation_not_found`) allows the helper to resend a previously attempted step with the same request ID and exact body. If a correction arrives before that retry, process and acknowledge the correction first. A revised proposal gets a separate stable identity only after a second check that the original is still absent. The original request stays recorded. An unknown outcome requires reconciliation. The manual path remains available for an admitted blocker or an explicitly rejected precondition.
 
-For a single text message from the pairing operator in their current chat, Paperclip identifies the sender and asks Muse to return one final answer in that chat. It suppresses the secondary fast response. A correction on an accepted assignment requires reading the referenced comment through native task history. If a chat stays queued or pickup is delayed, the thread links to the agent’s connection settings after 30 seconds.
+For a single text message from the pairing operator in their current chat, Paperclip identifies the sender and asks Muse to return one final answer in that chat. It suppresses the secondary fast response. A correction can wake an accepted assignment. Read the exact referenced comment through native task history to consume its deferred wake. If a chat stays queued or pickup is delayed, the thread links to the agent’s connection settings after 30 seconds.
 
-A successful background check confirms the connection. Each assignment still needs its own acceptance. If an offer waits 30 seconds, the person who connected Muse can follow the main chat link to check for a request or safety notice. Paperclip cannot infer a private decision from receiver activity. If Muse declines a request, respect that decision and use Stop in Paperclip to cancel the outstanding offer. Inspect the original run before sending any new work. A denied cleanup check alone proves neither a revoked grant nor a stopped private worker.
+A successful background check confirms setup. If Muse’s background detector misses more than one minute of checks plus the reporting delay, the invitation and connection settings show a warning. A fresh check clears the warning. This does not change the agent’s permissions or prove the worker is running. Each assignment still needs its own acceptance. If an offer waits 30 seconds, the person who connected Muse can follow the main chat link to check for a request or safety notice. Paperclip cannot infer a private decision from receiver activity. If Muse declines a request, respect that decision and use Stop in Paperclip to cancel the outstanding offer. Inspect the original run before sending any new work. A denied cleanup check alone proves neither a revoked grant nor a stopped private worker.
+
+### When background checks stop
+
+For an agent assigned directly to Muse, Paperclip keeps new tasks and chats queued once the last saved check is more than 90 seconds old. This allows one minute of silence and 30 seconds for reporting. The queue keeps the original run and wake request without starting a Runner or spending its acceptance window. Leave the message in place. Sending it again creates another request.
+
+The first eligible check after a gap saves contact immediately and asks the queue to recheck the waiting work. During pairing or repair the queue waits for the authenticated background reply. All normal permission, capacity and budget checks still apply. A temporary loss of operator or agent access with otherwise active credentials returns HTTP 403, so the detector can retry after access is restored. A revoked binding, expired credential or elapsed qualification deadline still returns HTTP 410. Reconnect an expired connection from the agent’s settings.
+
+Paperclip cannot restart a suspended detector. A public check alone cannot accept work. If Muse goes offline after a run starts, its existing offer can still expire. Check the original run and any pending effects before retrying. Paperclip does not replay an expired offer on the next check.
 
 Approve Paperclip's hostname through Muse's permission UI. Read the permission scope shown by Muse. Its standing approval may cover a parent domain and all its subdomains. Paperclip cannot grant this permission on Muse's behalf.
 
@@ -52,9 +62,86 @@ Verification still checks the current company, agent, authorizing operator and c
 
 Muse’s Secure Vault/authd owns access and refresh credentials. The Python client stores connection metadata, private task batches and stable operation receipts locally. Keep these files private. The no-argument Bash detector reads the public receiver profile and produces opaque wake references. Empty checks and failures must not wake the model. Access expires after fifteen minutes, refresh rotates automatically, and thirty days of authenticated inactivity requires reconnecting. Signal checks do not extend credential activity.
 
-Assigned work claims an existing native run. Submitted progress, questions, task documents and completion use Paperclip's native authority and receipts. Paperclip displays reported progress. It cannot inspect every private Muse conversation or tool call. When idle, Muse can read permitted company work, create tasks and comment as the named agent. Other Paperclip execution operations require the current assignment.
+### Requests from a Muse conversation
+
+From a fresh Muse conversation, use the [v10 client and paired skill](../server/src/services/scripts/v10/instructions.md#idle-access-and-requesting-work)
+to ask about or change permitted company work. It uses authenticated HTTP calls
+under the paired company and agent, with the operator's access as an additional
+limit. Use `identify` to check the current company, named agent, generation
+and available operations. Public detector checks cannot read a task.
+
+| Request in Muse | Client operation |
+| --- | --- |
+| “Is the release notes task assigned and in progress?” | Use `task.search` with its title, then `task.read` with the matching UUID. Use `task.history` for posted comments, or `task.document.read` with the key for a saved document. |
+| “File an unassigned task called Review the release notes” | Use `task.create`. The new task is an unassigned Todo. |
+| “Add this exact comment to the release notes task” | Use `task.comment` with the task UUID. The normal task comment rules apply. |
+| “Find a reviewer and put this in Backlog” | On a verified v11 installation, use `person.list`, `agent.list` or `project.list`. Clarify ambiguous names before you use `task.create` or `task.update`. |
+| “Research release risks and save a report” | Start managed work with `turn.request`, which creates an assigned intake, or use `work.request` for an eligible task already assigned to Muse. |
+
+A lookup returns current facts and a task link. It starts no task, run,
+workspace or wake. Direct changes need no extra intake. Client 10 supports
+creation and comments. With client 11, assigning an eligible Todo can
+schedule work. An assignment in Backlog does not wake the assignee.
+Paperclip applies its usual task depth limit. A new task requested under a
+child can land beside it only if both parents are permitted. Muse cannot
+delegate work back to an agent that created an open ancestor.
+
+Updates support title, description, priority, one assignee and transitions
+between Backlog and Todo. Use Paperclip for approvals or other status changes.
+Even a title change must wait for pending review, an agent's checkout or
+scheduled execution to clear. Add a comment to send a correction during work.
+Direct access excludes private chats. New direct changes wait for managed work
+to settle. During an accepted assignment a separate question uses the
+connection's permissions and requires a current lease. Stop and unresolved
+native effects block that access.
+
+Pausing a task can leave it In Progress after its execution lock clears.
+Use the task link to change that status in Paperclip. To continue paused
+work, choose **Resume task** in task chat or **Resume work** on the task.
+Use **Resume subtree** for a group. Check whether work has resumed before
+requesting another run. A skipped request with reason
+`issue_tree_hold_active` records the pause at the time of the request.
+Replaying it after a resume cannot start another run.
+
+Use the same command key and body after a lost response. The v11 client
+resubmits that request to check current authority. A pending assignment
+notification resumes with its original queue receipt ID. A saved task can
+have a failed `wakeAdmission`. Tell the user which change was saved and
+that the agent did not start. If admission is uncertain, reconcile that request before doing
+anything else. Never use a new turn to repeat a denied or uncertain change.
+
+For corrections, use the assignment's `get_task_history` with the pending
+`commentIds`. Save the returned text in the current continuation before
+reporting. With v11, send `feedback.consume` with the history request ID
+and the exact comment IDs and revisions you saved. Paperclip checks the
+body and current revision of each comment. A lost history response leaves
+the correction pending. Earlier clients can finish the original report if
+a correction arrives too late. Unread corrections stay queued for follow-up.
+
+### Testing the v11 candidate
+
+Invitations continue to install v10. Before testing v11, verify the exact manifest, client,
+detector and instructions hashes through tenant ingress. The unversioned
+`identify` response must include `"11"` in `supportedClientVersions`.
+Use the [v11 instructions](../server/src/services/scripts/v11/instructions.md)
+for a fresh installation or an explicit upgrade of an idle, verified v10
+binding. An upgrade keeps that binding's v10 state directory, lock and
+journal. List hooks including disabled registrations and pass the exact
+enabled script path to `upgrade --hook-script`, including any numeric suffix.
+Stop if there is no unique match. Keep the registration ID and cadence,
+and leave unrelated hooks alone. The installer publishes the skill and
+wrapper and blocks stale v10 workers before registering v11. If interrupted,
+keep the binding idle and repeat the upgrade with the same path. Use a new
+binding for a rollback to v10. Check that the installed client reports
+the same script path. Verify the expanded catalog and confirm a separate
+autonomous wake actually executes v11 pickup and saves its result.
 
 After a verified background response, the agent can still be finishing setup. Wait for the agent to show ready. If an idle create or comment arrives during that transition, Paperclip allows up to one second for setup to finish before returning a retryable 503. Reuse the original request ID and payload. Paused or revoked agents cannot use this wait to regain access.
+
+Managed work waits for normal admission and native acceptance. Progress,
+questions, task documents and completion use the current assignment's authority
+and durable receipts. Paperclip sees reported progress. Inspect private Muse
+conversations and tool calls in Muse.
 
 Native Muse document writes retain source trust. Higher-trust Muse readers cannot receive quarantined document bodies or revision summaries through direct reads or accepted-plan context. A later rewrite or promotion does not promote older revisions; explicit promotion applies only to the exact current revision. Historical content whose provenance cannot be verified is withheld with an explicit reason.
 
@@ -146,11 +233,13 @@ node cli/node_modules/tsx/dist/cli.mjs scripts/smoke/muse-qualification.ts check
   --state /absolute/private/muse-qualification.json
 ```
 
-Start records a fixed server-owned deadline. Run `check` regularly during the experiment (for example every five minutes using the host's supported scheduler). Each eligible hour has one deterministic task identity. Slots 6, 7 and 8 are reserved for sustained idle. Slot 9 resumes work. A lost creation response retries its original idempotency key. Pending work blocks later samples. At least twenty of twenty-one slots must succeed, and every attempted sample must pass unattended. No direct Muse chat may be used to make a sample pass.
+Start records a fixed server-owned deadline. Run `check` regularly during the experiment (for example every five minutes using the host's supported scheduler). Each eligible hour has one deterministic task identity. Slots 6, 7 and 8 are reserved for sustained idle. The test must show at least two continuous hours of healthy idle time during that three-hour window. The task queued in slot 9 must then succeed unattended. A lost creation response retries its original idempotency key. Pending work blocks later samples. At least twenty of twenty-one slots must succeed, and every attempted sample must pass unattended. No direct Muse chat may be used to make a sample pass.
 
 The server's deadline fencing is independent of the watcher. `check` also performs deadline cleanup before task/document reads, so a broken sample cannot prolong the experiment. Use `stop` with the same state path to end early. `report` reads retained evidence without creating work. If a command is killed while holding its local state lock, verify it is no longer running before removing that lock; the server deadline remains authoritative.
 
-Retain the detector's actual registered hook ID and exact script when installing it. After revocation, and after any qualification deadline has passed, remove the detector in Muse and use `hooks.list({ include_disabled: true })` to verify that exact hook ID and script are absent; an ordinary listing can hide a disabled definition. In the agent's Muse connection settings, choose **Record detector removal observation** and enter the retained hook ID, the actual UTC listing time and the SHA-256 of the secret-free retained observation. Paperclip records `operator_runtime_attestation`, not independent provider confirmation, worker quiescence or release of unknown native effects. Never replace the listing time with the submission time or force cleanup flags.
+Retain the detector's registered hook ID and exact script when installing it. After revocation and any qualification deadline, remove the detector in Muse. Use `hooks.list({ include_disabled: true })` to verify that the hook ID and script are both absent. An ordinary listing can hide a disabled definition.
+
+In the agent's Muse connection settings, choose **Record detector removal observation**. If Muse copied the script to a numbered filename such as `paperclip-muse-<binding>-2.sh`, enter `2` for the suffix. Leave the suffix empty for the original filename. Compare the displayed path with the registered script before confirming. Enter the retained hook ID, actual UTC listing time and SHA-256 of the secret-free observation. Paperclip records the operator's observation as `operator_runtime_attestation`. This does not independently verify removal, worker quiescence or release of unknown native effects. Never replace the listing time with the submission time or force cleanup flags.
 
 Use `--evidence-mode synthetic` for a scripted receiver. Synthetic evidence can calibrate the checker but cannot qualify personal Muse. The report independently requires full duration, native completion/document receipts, cadence coverage, sustained idle, and resolved remote uncertainty. It reports queue-to-offer, queue-to-claim, native acceptance, accepted result and full finalization latency separately. The requested interval remains five seconds; at least 90% of steady observed intervals must be at most seven seconds. Missing persisted contact evidence or any internal or boundary receiver gap longer than one minute fails qualification. Do not replace this with the prior sixty-second hook.
 

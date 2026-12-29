@@ -277,7 +277,7 @@ describeEmbeddedPostgres("connectionIntentService", () => {
     const previous = await settings.getExperimental();
     const service = connectionIntentService(db);
     try {
-      await settings.updateExperimental({ enableChatConnectors: false, enableGitHubReviewBots: false });
+      await settings.updateExperimental({ enableChatConnectors: false });
       expect((await service.search(claims, "github")).results).toEqual(expect.arrayContaining([
         expect.objectContaining({ service: "github-code-review-bot" }),
         expect.objectContaining({ service: "github" }),

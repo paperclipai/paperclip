@@ -22,7 +22,7 @@ export async function collectTurnEvents(
 
 export type MockOpenCodeChatStep =
   | { kind: "tool_call"; id: string; name: string; arguments: Record<string, unknown> }
-  | { kind: "text"; content: string };
+  | { kind: "text"; content: string | ((requestBody: string) => string) };
 
 export async function createMockOpenCodeChatUpstream(script: MockOpenCodeChatStep[]): Promise<{
   proxyUrl: string;
@@ -98,7 +98,7 @@ export async function createMockOpenCodeChatUpstream(script: MockOpenCodeChatSte
           object: "chat.completion.chunk",
           created: 1,
           model: "deepseek/deepseek-v4-flash-0731",
-          choices: [{ index: 0, delta: { role: "assistant", content: action.content }, finish_reason: null }],
+          choices: [{ index: 0, delta: { role: "assistant", content: typeof action.content === "string" ? action.content : action.content(rawBody) }, finish_reason: null }],
         }),
       );
       response.write(

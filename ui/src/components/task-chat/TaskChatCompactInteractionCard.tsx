@@ -39,6 +39,7 @@ import { ToolActionAuditHashCopy } from "@/components/ToolActionAuditHashCopy";
 import { formatBoundedJsonText } from "@/lib/transcriptPresentation";
 import { ConnectionIntentInteractionBody } from "@/features/connections/ConnectionIntentInteractionBody";
 import { RoutineSuggestionCard } from "@/components/RoutineSuggestionCard";
+import { ConnectedRoutineTemplateOfferCard } from "@/components/routines/ConnectedRoutineTemplateOfferCard";
 import { BarProposalCard } from "@/components/responsibilities/BarProposalCard";
 import { AutomationProposalCard } from "@/components/responsibilities/AutomationProposalCard";
 import { DashboardChangesCard } from "@/components/responsibilities/DashboardChangesCard";
@@ -93,6 +94,10 @@ import {
   SuggestedTaskDetailDialog,
   findSuggestedTaskTreeNode,
 } from "@/components/SuggestedTaskDetailDialog";
+import {
+  SuggestedTaskAssigneeInline,
+  resolveSuggestedTaskAssignee,
+} from "@/components/SuggestedTaskAssignee";
 
 const TAKEOVER_TEXTAREA_CLASS =
   "min-h-16 resize-y border-0 bg-muted/35 text-sm shadow-none focus-visible:ring-0 focus-visible:ring-offset-0";
@@ -149,6 +154,11 @@ const KIND_COPY = {
   },
   suggest_routine: {
     fallbackTitle: "Routine offer",
+    label: "Routine",
+    icon: Repeat,
+  },
+  recommend_routine_template: {
+    fallbackTitle: "Routine recommendation",
     label: "Routine",
     icon: Repeat,
   },
@@ -623,6 +633,12 @@ function ReceiptDisclosure({
     request = (
       <p className="text-sm text-foreground">
         Repeat {interaction.payload.title}: {interaction.payload.cadenceLabel}.
+      </p>
+    );
+  } else if (interaction.kind === "recommend_routine_template") {
+    request = (
+      <p className="text-sm text-foreground">
+        {interaction.payload.recommendedTitle}: {interaction.payload.cadenceLabel}.
       </p>
     );
   } else if (interaction.kind === "propose_responsibility_bar") {
@@ -1297,11 +1313,19 @@ function SuggestedTaskRow({
   selected,
   onToggle,
   onInspect,
+  agentMap,
+  currentUserId,
+  userLabelMap,
+  userProfileMap,
 }: {
   node: SuggestedTaskTreeNode;
   selected: Set<string>;
   onToggle: (node: SuggestedTaskTreeNode) => void;
   onInspect: (node: SuggestedTaskTreeNode) => void;
+  agentMap?: SharedInteractionProps["agentMap"];
+  currentUserId?: SharedInteractionProps["currentUserId"];
+  userLabelMap?: SharedInteractionProps["userLabelMap"];
+  userProfileMap?: SharedInteractionProps["userProfileMap"];
 }) {
   if (node.task.hiddenInPreview) return null;
   const hiddenCount = collectSuggestedTaskClientKeys(node).filter(
@@ -1311,6 +1335,14 @@ function SuggestedTaskRow({
         (child) => child.task.clientKey === key && child.task.hiddenInPreview,
       ),
   ).length;
+  const assignee = resolveSuggestedTaskAssignee({
+    agentId: node.task.assigneeAgentId,
+    userId: node.task.assigneeUserId,
+    agentMap,
+    currentUserId,
+    userLabelMap,
+    userProfileMap,
+  });
   return (
     <li>
       <div className="flex items-start gap-2 rounded-sm px-2 py-1.5 hover:bg-muted/50">
@@ -1328,9 +1360,18 @@ function SuggestedTaskRow({
           <span className="block text-sm leading-5 text-foreground">
             {node.task.title}
           </span>
-          {hiddenCount > 0 ? (
-            <span className="block text-xs text-muted-foreground">
-              + {hiddenCount} hidden follow-up
+          {assignee || hiddenCount > 0 ? (
+            <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+              {assignee ? (
+                <SuggestedTaskAssigneeInline
+                  assignee={assignee}
+                  size={16}
+                  testId="suggested-task-row-assignee"
+                />
+              ) : null}
+              {hiddenCount > 0 ? (
+                <span>+ {hiddenCount} hidden follow-up</span>
+              ) : null}
             </span>
           ) : null}
         </button>
@@ -1344,6 +1385,10 @@ function SuggestedTaskRow({
               selected={selected}
               onToggle={onToggle}
               onInspect={onInspect}
+              agentMap={agentMap}
+              currentUserId={currentUserId}
+              userLabelMap={userLabelMap}
+              userProfileMap={userProfileMap}
             />
           ))}
         </ul>
@@ -1357,6 +1402,7 @@ function SuggestedTasksCard({
   agentMap,
   currentUserId,
   userLabelMap,
+  userProfileMap,
   externalReferences,
   onAcceptInteraction,
   onRejectInteraction,
@@ -1368,6 +1414,7 @@ function SuggestedTasksCard({
   agentMap?: SharedInteractionProps["agentMap"];
   currentUserId?: SharedInteractionProps["currentUserId"];
   userLabelMap?: SharedInteractionProps["userLabelMap"];
+  userProfileMap?: SharedInteractionProps["userProfileMap"];
   externalReferences?: SharedInteractionProps["externalReferences"];
   onAcceptInteraction?: SharedInteractionProps["onAcceptInteraction"];
   onRejectInteraction?: SharedInteractionProps["onRejectInteraction"];
@@ -1423,15 +1470,24 @@ function SuggestedTasksCard({
       const children = node.children
         .map(retain)
         .filter((child): child is SuggestedTaskTreeNode => child !== null);
+      const assignee = resolveSuggestedTaskAssignee({
+        agentId: node.task.assigneeAgentId,
+        userId: node.task.assigneeUserId,
+        agentMap,
+        currentUserId,
+        userLabelMap,
+        userProfileMap,
+      });
       const matches =
         node.task.title.toLowerCase().includes(query) ||
-        node.task.description?.toLowerCase().includes(query);
+        node.task.description?.toLowerCase().includes(query) ||
+        assignee?.name.toLowerCase().includes(query);
       return matches || children.length > 0 ? { ...node, children } : null;
     }
     return roots
       .map(retain)
       .filter((node): node is SuggestedTaskTreeNode => node !== null);
-  }, [filter, roots]);
+  }, [agentMap, currentUserId, filter, roots, userLabelMap, userProfileMap]);
 
   function toggle(node: SuggestedTaskTreeNode) {
     setSelected((current) => {
@@ -1495,6 +1551,10 @@ function SuggestedTasksCard({
             selected={selected}
             onToggle={toggle}
             onInspect={(target) => setInspectedClientKey(target.task.clientKey)}
+            agentMap={agentMap}
+            currentUserId={currentUserId}
+            userLabelMap={userLabelMap}
+            userProfileMap={userProfileMap}
           />
         ))}
       </ul>
@@ -1513,6 +1573,7 @@ function SuggestedTasksCard({
         agentMap={agentMap}
         currentUserId={currentUserId}
         userLabelMap={userLabelMap}
+        userProfileMap={userProfileMap}
         externalReferences={externalReferences}
       />
       {rejecting ? (
@@ -1930,12 +1991,16 @@ export function TaskChatCompactInteractionCard({
   agentMap,
   currentUserId,
   userLabelMap,
+  userProfileMap,
   onAcceptInteraction,
   onRejectInteraction,
   onSubmitInteractionAnswers,
   onCancelInteraction,
   onSubmitInteractionVerdicts,
   onSubmitInteractionDecision,
+  onAcceptRoutineTemplateOffer,
+  onDeclineRoutineTemplateOffer,
+  onUndoDeclineRoutineTemplateOffer,
   onUploadImage,
   externalReferences,
   presentation = "timeline",
@@ -1986,7 +2051,7 @@ export function TaskChatCompactInteractionCard({
         <h3 className="text-sm font-medium text-foreground">Suggested Task</h3>
         {audienceLabel ? <p className="text-xs text-muted-foreground">{audienceLabel}</p> : null}
         <SuggestedTasksCard interaction={interaction} agentMap={agentMap} currentUserId={currentUserId}
-          userLabelMap={userLabelMap} externalReferences={externalReferences}
+          userLabelMap={userLabelMap} userProfileMap={userProfileMap} externalReferences={externalReferences}
           onAcceptInteraction={onAcceptInteraction} onRejectInteraction={onRejectInteraction}
           errorMessage={errorMessage} draftKey={draftKey} coordinator />
       </div> : <div className="p-4"><ReceiptDisclosure interaction={interaction} externalReferences={externalReferences} compact /></div>}
@@ -1995,6 +2060,7 @@ export function TaskChatCompactInteractionCard({
 
   if (coordinatorEnabled && presentation === "timeline" && ["accepted", "answered", "rejected"].includes(interaction.status)
     && interaction.kind !== "connection_intent"
+    && interaction.kind !== "recommend_routine_template"
     && interaction.kind !== "request_item_verdicts"
     && interaction.kind !== "request_decision_view"
     && !(interaction.kind === "request_confirmation" && (interaction.payload.toolAction || interaction.payload.secretProposal || interaction.payload.connectionAuthorization || interaction.payload.projectGitAuthorization))) {
@@ -2005,6 +2071,7 @@ export function TaskChatCompactInteractionCard({
     return (
       <DecisionViewCard
         interaction={interaction}
+        presentation={presentation}
         onSubmitDecision={onSubmitInteractionDecision}
         onCancelDecision={onCancelInteraction}
       />
@@ -2013,6 +2080,17 @@ export function TaskChatCompactInteractionCard({
 
   if (interaction.kind === "suggest_routine") {
     return <RoutineSuggestionCard interaction={interaction} />;
+  }
+
+  if (interaction.kind === "recommend_routine_template") {
+    return (
+      <ConnectedRoutineTemplateOfferCard
+        interaction={interaction}
+        onAcceptRoutineTemplateOffer={onAcceptRoutineTemplateOffer}
+        onDeclineRoutineTemplateOffer={onDeclineRoutineTemplateOffer}
+        onUndoDeclineRoutineTemplateOffer={onUndoDeclineRoutineTemplateOffer}
+      />
+    );
   }
 
   if (interaction.kind === "propose_responsibility_bar") {
@@ -2112,6 +2190,7 @@ export function TaskChatCompactInteractionCard({
           agentMap={agentMap}
           currentUserId={currentUserId}
           userLabelMap={userLabelMap}
+          userProfileMap={userProfileMap}
           externalReferences={externalReferences}
           onAcceptInteraction={onAcceptInteraction}
           onRejectInteraction={onRejectInteraction}

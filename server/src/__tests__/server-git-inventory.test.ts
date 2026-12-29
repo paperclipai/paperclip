@@ -37,6 +37,7 @@ const STARTS_GIT_ITSELF: Record<string, number> = {
   "server/src/services/isolated-remote-workspace-source.ts": 2,
   "server/src/services/isolated-repository-rehome.ts": 1,
   "server/src/services/persisted-workspace-source.ts": 3,
+  "server/src/services/remote-workspace-capture-deadline.ts": 1,
   "server/src/services/remote-workspace-files.ts": 1,
   "server/src/services/remote-workspace-migration-git.ts": 2,
   "server/src/services/remote-workspace-readonly-inventory.ts": 1,
@@ -87,7 +88,18 @@ const REPORTS_THE_ERROR: Record<string, number> = {
 type Syntax = { type: string; start: number; end: number; name?: string; id?: Syntax | null; init?: Syntax | null; body?: Syntax | null; local?: Syntax; block?: Syntax; handler?: Syntax | null; callee?: Syntax; object?: Syntax; property?: Syntax; arguments?: Syntax[]; param?: Syntax | null; params?: Syntax[]; argument?: Syntax | null; specifiers?: Syntax[]; imported?: Syntax; source?: Syntax; key?: Syntax; value?: unknown };
 const isSyntax = (value: unknown): value is Syntax => typeof value === "object" && value !== null && typeof (value as Syntax).type === "string";
 const partsOf = (syntax: Syntax) => Object.values(syntax).flatMap((value) => Array.isArray(value) ? value : [value]).filter(isSyntax);
-const everyPart = (syntax: Syntax): Syntax[] => [syntax, ...partsOf(syntax).flatMap(everyPart)];
+function everyPart(syntax: Syntax): Syntax[] {
+  const found: Syntax[] = [];
+  const visit = (value: unknown): void => {
+    if (Array.isArray(value)) for (const entry of value) visit(entry);
+    else if (isSyntax(value)) {
+      found.push(value);
+      for (const key in value) visit(value[key as keyof Syntax]);
+    }
+  };
+  visit(syntax);
+  return found;
+}
 
 function fileOf(file: string, source: string): string {
   const place = source.startsWith(".") ? path.posix.join(path.posix.dirname(file), source) : source.replace(/^@paperclipai\/adapter-utils/, "packages/adapter-utils/src");

@@ -1,17 +1,24 @@
 import {
   CLOUD_TRIAL_EXHAUSTED_ERROR_CODE,
   CLOUD_TRIAL_WORK_REQUIRES_MODEL_ERROR_CODE,
-  FAST_RESPONSE_DEFAULT_MODEL,
-  parseCloudTrialMigrationTargetsEnv,
-  resolveCloudTrialModel,
   type CloudTrialHeldIssueSummary,
-  type CloudTrialMigrationTargetOverrides,
 } from "@paperclipai/shared";
 import { HttpError } from "../errors.js";
 import type { CloudInstanceEnv } from "./cloud-instance.js";
-import { readJsonRecord, stripOpenRouterPrefix } from "./cloud-stack-auth.js";
+import type { RemoteHttpEndpointLookup } from "./remote-http-endpoint-guard.js";
 
-export { readJsonRecord, stripOpenRouterPrefix };
+export function readJsonRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+export function stripOpenRouterPrefix(model: string): string {
+  const trimmed = model.trim();
+  return trimmed.startsWith("openrouter/")
+    ? trimmed.slice("openrouter/".length).trim()
+    : trimmed;
+}
 
 export class CloudTrialExhaustedError extends HttpError {
   constructor(
@@ -70,20 +77,25 @@ export function isCloudTrialGateError(
 export interface CloudTrialStateOptions {
   env?: CloudInstanceEnv;
   fetchImpl?: typeof fetch;
+  lookup?: RemoteHttpEndpointLookup;
+  allowLoopback?: boolean;
   now?: () => number;
 }
 
 /**
- * Pure in-process state for trial-inference work holds, exhaustion timestamps,
- * and local model/migration configuration.
+ * Pure in-process state for trial-inference work holds and exhaustion
+ * timestamps.
  *
- * Performs zero outbound HTTP requests: all hosted trial status, credential
- * issuance, and exhaustion reporting are delegated exclusively to authorized
- * `ai.trial.provide` plugins.
+ * Performs zero outbound HTTP requests: all hosted trial status, model
+ * selection, migration targets, credential issuance, and exhaustion reporting
+ * are delegated exclusively to authorized `ai.trial.provide` plugins.
  */
 export function createCloudTrialState(opts: CloudTrialStateOptions = {}) {
   const env = opts.env ?? process.env;
   const fetchImpl = opts.fetchImpl ?? fetch;
+  const customFetchImpl = opts.fetchImpl && opts.fetchImpl !== fetch ? opts.fetchImpl : undefined;
+  const lookup = opts.lookup;
+  const allowLoopback = opts.allowLoopback;
   const now = opts.now ?? Date.now;
 
   const heldIssuesByCompany = new Map<string, Map<string, CloudTrialHeldIssueSummary>>();
@@ -136,26 +148,13 @@ export function createCloudTrialState(opts: CloudTrialStateOptions = {}) {
     }
   }
 
-  function configuredDefaultModel(): string {
-    return resolveCloudTrialModel(env.PAPERCLIP_CLOUD_TRIAL_MODEL);
-  }
-
-  function configuredFastResponseModel(): string {
-    const raw = env.PAPERCLIP_CLOUD_TRIAL_FAST_RESPONSE_MODEL?.trim();
-    return raw ? stripOpenRouterPrefix(raw) : FAST_RESPONSE_DEFAULT_MODEL;
-  }
-
-  function configuredMigrationTargets(): CloudTrialMigrationTargetOverrides {
-    return parseCloudTrialMigrationTargetsEnv(env.PAPERCLIP_CLOUD_TRIAL_MIGRATION_TARGETS);
-  }
-
   return {
     env,
     fetchImpl,
+    customFetchImpl,
+    lookup,
+    allowLoopback,
     now,
-    configuredDefaultModel,
-    configuredFastResponseModel,
-    configuredMigrationTargets,
     getHeldIssues,
     holdIssue,
     clearHeldIssues,

@@ -149,6 +149,48 @@ WITH RECURSIVE "quarantined_artifact_tree" AS (
           )
       ) THEN target."execution_locked_at"
       ELSE NULL
+    END,
+    "conversation_agent_id" = CASE
+      WHEN EXISTS (
+        SELECT 1
+        FROM "agents" a
+        WHERE a."id" = target."conversation_agent_id"
+          AND a."company_id" = target."company_id"
+          AND (
+            a."permissions"->>'trustPreset' = 'low_trust_review'
+            OR a."permissions"->'authorizationPolicy'->>'trustPreset' = 'low_trust_review'
+            OR a."permissions"->'authorizationPolicy'->'trustBoundary'->>'mode' = 'low_trust_review'
+          )
+      ) THEN target."conversation_agent_id"
+      ELSE NULL
+    END,
+    "conversation_user_id" = CASE
+      WHEN EXISTS (
+        SELECT 1
+        FROM "agents" a
+        WHERE a."id" = target."conversation_agent_id"
+          AND a."company_id" = target."company_id"
+          AND (
+            a."permissions"->>'trustPreset' = 'low_trust_review'
+            OR a."permissions"->'authorizationPolicy'->>'trustPreset' = 'low_trust_review'
+            OR a."permissions"->'authorizationPolicy'->'trustBoundary'->>'mode' = 'low_trust_review'
+          )
+      ) THEN target."conversation_user_id"
+      ELSE NULL
+    END,
+    "conversation_state" = CASE
+      WHEN EXISTS (
+        SELECT 1
+        FROM "agents" a
+        WHERE a."id" = target."conversation_agent_id"
+          AND a."company_id" = target."company_id"
+          AND (
+            a."permissions"->>'trustPreset' = 'low_trust_review'
+            OR a."permissions"->'authorizationPolicy'->>'trustPreset' = 'low_trust_review'
+            OR a."permissions"->'authorizationPolicy'->'trustBoundary'->>'mode' = 'low_trust_review'
+          )
+      ) THEN target."conversation_state"
+      ELSE NULL
     END
   FROM (
     SELECT DISTINCT ON ("id")

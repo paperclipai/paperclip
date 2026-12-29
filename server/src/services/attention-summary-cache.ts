@@ -26,6 +26,7 @@ const SUMMARY_ACTOR_KEY_REGISTRY = {
   isInstanceAdmin: true,
   ignoreInstanceAdmin: true,
   canManageExperimentalSettings: true,
+  experimentalFeatureGrants: true,
   supportSession: true,
   keyId: true,
   keyScope: true,
@@ -35,6 +36,7 @@ const SUMMARY_ACTOR_KEY_REGISTRY = {
   runId: true,
   onBehalfOfUserId: true,
   authorizingUserId: true,
+  mcpMutationReceiptId: true,
   identityContextId: true,
   source: true,
 } satisfies Record<keyof Express.Request["actor"] | keyof AuthorizationActor, true>;
@@ -263,8 +265,10 @@ export function buildAttentionSummaryCacheKey(
         isInstanceAdmin: Boolean(actorRecord.isInstanceAdmin),
         ignoreInstanceAdmin: Boolean(actorRecord.ignoreInstanceAdmin),
         supportSession: Boolean(actorRecord.supportSession),
+        experimentalFeatureGrants: actorRecord.experimentalFeatureGrants ?? null,
         onBehalfOfUserId: actorRecord.onBehalfOfUserId ?? null,
         authorizingUserId: actorRecord.authorizingUserId ?? null,
+        mcpMutationReceiptId: actorRecord.mcpMutationReceiptId ?? null,
         identityContextId: actorRecord.identityContextId ?? null,
         keyId: actorRecord.keyId ?? null,
         keyCompanyId: actorRecord.keyCompanyId ?? null,
@@ -357,7 +361,7 @@ export async function readAttentionSummaryWithSwr(params: {
           const freshUntilMs = baseTimeMs + ttlMs;
           const staleUntilMs = freshUntilMs + swrWindowMs;
           const nextSnoozeAtMs = value.nextSnoozeAt ? Date.parse(value.nextSnoozeAt) : NaN;
-          if (freshUntilMs > writeNowMs) {
+          if (staleUntilMs > writeNowMs) {
             pruneCompanySummaryBucket(store, bucket, writeNowMs);
             bucket.entries.set(actorCacheKey, {
               value: structuredClone(value),

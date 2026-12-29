@@ -57,6 +57,7 @@ import {
   useQueryClient,
   type InfiniteData,
   type QueryClient,
+  type QueryKey,
 } from "@tanstack/react-query";
 import {
   AMBIENT_INVALIDATION_SPACING_MS,
@@ -93,7 +94,6 @@ import {
 } from "../lib/optimistic-issue-runs";
 import { useConnectivityStore } from "../lib/connectivity";
 import { queryKeys } from "../lib/queryKeys";
-import { isReplayWorkContentSourceChange, replayWorkContentQueryKeys } from "../lib/analytics/replay-work-content-keys";
 import { extractCompanyPrefixFromPath, toCompanyRelativePath } from "../lib/company-routes";
 import { useLocation } from "../lib/router";
 import { agentRouteRef } from "../lib/utils";
@@ -903,10 +903,10 @@ function markNonVisibleIssueRunQueriesStale(
     invalidateCachedQueriesOnly(queryClient, queryKeys.issues.liveRuns(issueRef));
     invalidateCachedQueriesOnly(queryClient, queryKeys.issues.activeRun(issueRef));
     if (status && TERMINAL_RUN_STATUSES.has(status)) {
-      invalidateCachedQueriesOnly(queryClient, queryKeys.issues.comments(issueRef));
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.comments(issueRef) });
       invalidateCachedQueriesOnly(queryClient, queryKeys.issues.activity(issueRef));
-      invalidateCachedQueriesOnly(queryClient, queryKeys.issues.attachments(issueRef));
-      invalidateCachedQueriesOnly(queryClient, queryKeys.issues.workProducts(issueRef));
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.attachments(issueRef) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.workProducts(issueRef) });
       invalidateCachedQueriesOnly(queryClient, ["issues", "tree-control-state", issueRef]);
     }
   }
@@ -932,11 +932,33 @@ function hasPatchKey<K extends keyof RunLiveStatusPatch>(
   return Object.prototype.hasOwnProperty.call(patch, key);
 }
 
+const RUN_ACTIVITY_TIME_RESOLUTION_MS = 5_000;
+
+function isRecentTimestampOnlyPatch(
+  run: ActiveRunForIssue | LiveRunForIssue,
+  patch: RunLiveStatusPatch,
+): boolean {
+  if (
+    (hasPatchKey(patch, "message") && patch.message !== run.currentStatusMessage) ||
+    (hasPatchKey(patch, "currentToolName") && patch.currentToolName !== run.currentToolName) ||
+    (hasPatchKey(patch, "lastAssistantSnippet") && patch.lastAssistantSnippet !== run.lastAssistantSnippet) ||
+    (hasPatchKey(patch, "startupStage") && patch.startupStage !== run.startupStage) ||
+    (hasPatchKey(patch, "startupSessionResumed") && patch.startupSessionResumed !== run.startupSessionResumed)
+  ) {
+    return false;
+  }
+  if (!hasPatchKey(patch, "lastEventAt")) return !hasPatchKey(patch, "updatedAt");
+  if (!run.lastEventAt || !patch.lastEventAt) return run.lastEventAt === patch.lastEventAt;
+  const elapsed = new Date(patch.lastEventAt).getTime() - new Date(run.lastEventAt).getTime();
+  return elapsed < RUN_ACTIVITY_TIME_RESOLUTION_MS;
+}
+
 function applyRunLiveStatusPatch<T extends ActiveRunForIssue | LiveRunForIssue>(
   run: T,
   patch: RunLiveStatusPatch,
 ): T {
   if (run.id !== patch.runId) return run;
+  if (isRecentTimestampOnlyPatch(run, patch)) return run;
   return {
     ...run,
     ...(hasPatchKey(patch, "message")
@@ -970,9 +992,9 @@ function applyRunLiveStatusPatchToArray<T extends LiveRunForIssue>(
   if (!runs) return runs;
   let changed = false;
   const nextRuns = runs.map((run) => {
-    if (run.id !== patch.runId) return run;
-    changed = true;
-    return applyRunLiveStatusPatch(run, patch);
+    const next = applyRunLiveStatusPatch(run, patch);
+    if (next !== run) changed = true;
+    return next;
   });
   return changed ? nextRuns : runs;
 }
@@ -1036,15 +1058,15 @@ function applyRunLiveStatusPatchToCaches(
   patch: RunLiveStatusPatch,
   options?: VisibleRouteOptions,
 ): boolean {
-  let changed = false;
-  queryClient.setQueryData(
-    queryKeys.liveRuns(companyId),
-    (current: LiveRunForIssue[] | undefined) => {
-      const nextRuns = applyRunLiveStatusPatchToArray(current, patch);
-      if (nextRuns !== current) changed = true;
-      return nextRuns;
-    },
-  );
+  let tracked = false;
+  const patchRuns = (queryKey: QueryKey) => {
+    const current = queryClient.getQueryData<LiveRunForIssue[]>(queryKey);
+    if (!current?.some((run) => run.id === patch.runId)) return;
+    tracked = true;
+    const next = applyRunLiveStatusPatchToArray(current, patch);
+    if (next !== current) queryClient.setQueryData(queryKey, next);
+  };
+  patchRuns(queryKeys.liveRuns(companyId));
 
   const issueRefs = new Set<string>();
   if (patch.issueId) {
@@ -1075,25 +1097,17 @@ function applyRunLiveStatusPatchToCaches(
   }
 
   for (const issueRef of issueRefs) {
-    queryClient.setQueryData(
-      queryKeys.issues.activeRun(issueRef),
-      (current: ActiveRunForIssue | null | undefined) => {
-        if (!current || current.id !== patch.runId) return current;
-        changed = true;
-        return applyRunLiveStatusPatch(current, patch);
-      },
-    );
-    queryClient.setQueryData(
-      queryKeys.issues.liveRuns(issueRef),
-      (current: LiveRunForIssue[] | undefined) => {
-        const nextRuns = applyRunLiveStatusPatchToArray(current, patch);
-        if (nextRuns !== current) changed = true;
-        return nextRuns;
-      },
-    );
+    const activeRunKey = queryKeys.issues.activeRun(issueRef);
+    const activeRun = queryClient.getQueryData<ActiveRunForIssue | null>(activeRunKey);
+    if (activeRun?.id === patch.runId) {
+      tracked = true;
+      const next = applyRunLiveStatusPatch(activeRun, patch);
+      if (next !== activeRun) queryClient.setQueryData(activeRunKey, next);
+    }
+    patchRuns(queryKeys.issues.liveRuns(issueRef));
   }
 
-  return changed;
+  return tracked;
 }
 
 function shouldSuppressAgentStatusToastForVisibleIssue(
@@ -2412,6 +2426,16 @@ function invalidateActivityQueries(
     }
     return;
   }
+  if (action === "sidebar_preferences.pinned_navigation_updated") {
+    // Another client of this person changed pins. While a save runs here, skip
+    // the refetch so it cannot show a stale order: usePinnedNavigation reads
+    // the server again after its last save, which picks up this change.
+    const ownerId = readString(details?.userId) ?? (actorType === "user" ? actorId : null);
+    if (ownerId && currentActor.userId && ownerId === currentActor.userId) {
+      const key = queryKeys.sidebarPreferences.pinnedNavigation(companyId, ownerId);
+      if (queryClient.isMutating({ mutationKey: key }) === 0) queryClient.invalidateQueries({ queryKey: key });
+    }
+  }
   queryClient.invalidateQueries({ queryKey: queryKeys.activity(companyId) });
   if (entityType === "issue" && (action === "issue.read_marked" || action === "issue.read_unmarked")) {
     const readerId = readString(details?.userId) ?? (actorType === "user" ? actorId : null);
@@ -2533,13 +2557,6 @@ function invalidateActivityQueries(
 
   if (action?.startsWith("ai_connection.") || action?.startsWith("connection_grant.")) {
     queryClient.invalidateQueries({ queryKey: queryKeys.aiConnections.all(companyId) });
-  }
-
-  if (isReplayWorkContentSourceChange(action)) {
-    // A new Google or Slack source must mask session replay at once: the reset
-    // drops the cached lists, so work content stays masked until they reload.
-    void queryClient.resetQueries({ queryKey: replayWorkContentQueryKeys.connections(companyId) });
-    void queryClient.resetQueries({ queryKey: replayWorkContentQueryKeys.chatEndpoints(companyId) });
   }
 
   if (action?.startsWith("primary_agent.") || action?.startsWith("agent.") || action?.startsWith("resource_membership.")) {
@@ -2687,11 +2704,15 @@ function invalidateActivityQueries(
         if (action === "issue.comment_added" || action?.startsWith("issue.queued_comment")) {
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.queuedComments(ref) });
         }
+        if (action?.startsWith("issue.timer_")) {
+          queryClient.invalidateQueries({ queryKey: queryKeys.issues.timers(ref) });
+        }
         const isBoardCommentAction =
           !!action && BOARD_COMMENT_PRODUCING_ACTIONS.has(action);
         if (
           action === "issue.comment_added" ||
           isBoardCommentAction ||
+          action?.startsWith("issue.comment_reaction_") ||
           action === "issue.conversation_session_started" ||
           visibleConversation
         ) {
@@ -2705,6 +2726,9 @@ function invalidateActivityQueries(
           // visible task too, including attachments bound to an existing comment.
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.attachments(ref) });
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.workProducts(ref) });
+        }
+        if (action === "issue.chat_settings_updated") {
+          queryClient.invalidateQueries({ queryKey: queryKeys.issues.chatSettings(ref) });
         }
         if (action === "issue.conversation_session_started") {
           queryClient.invalidateQueries({ queryKey: ["issues", "tree-control-state", ref] });
@@ -2811,7 +2835,10 @@ function invalidateActivityQueries(
     const sourceIssueId = readString((payload.details as Record<string, unknown> | undefined)?.sourceIssueId);
     if (sourceIssueId) queryClient.invalidateQueries({ queryKey: queryKeys.issues.activity(sourceIssueId) });
     queryClient.invalidateQueries({ queryKey: queryKeys.projects.all(companyId) });
-    if (entityId) queryClient.invalidateQueries({ queryKey: queryKeys.projects.detail(entityId) });
+    if (entityId) {
+      queryClient.invalidateQueries({ queryKey: queryKeys.projects.detail(entityId) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.projects.context(entityId) });
+    }
     return;
   }
 
@@ -3097,6 +3124,9 @@ function handleLiveEvent(
     markNonVisibleIssueRunQueriesStale(queryClient, expectedCompanyId, payload, visibleRefs);
     if (event.type === "heartbeat.run.status") {
       const runStatus = String(payload.status);
+      if (!unchangedActiveStatus) {
+        invalidateChatDecisionPanels(queryClient, expectedCompanyId, { entityType: "issue", entityId: payload.issueId, action: event.type });
+      }
       if (!unchangedActiveStatus && shouldRefreshAttentionForHeartbeatRun(queryClient, expectedCompanyId, payload)) {
         scheduleAttentionInvalidation(queryClient, expectedCompanyId, { includeHistory: false });
       }

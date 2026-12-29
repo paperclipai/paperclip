@@ -1,3 +1,4 @@
+import { personRequestKindCondition } from "./task-groups.js";
 import { and, asc, desc, eq, inArray, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -22,7 +23,7 @@ import {
   issueSummaryMap,
   loadBlockedAttentionRootsFast,
   loadIdleExternalChatIssueIds,
-  scopedApprovalExecutionIssueCondition,
+  scopedApprovalAttentionIssueCondition,
   scopedExecutionIssueCondition,
   type IssueSubjectRow,
   type IssueSummaryRow,
@@ -56,6 +57,7 @@ import { BLOCKER_ATTENTION_MAX_NODES, issueService, preloadBlockerAttentionGraph
 
 const EXCLUDED_FEED_INTERACTION_KINDS: ReadonlySet<string> = new Set([
   "suggest_routine",
+  "recommend_routine_template",
   "propose_responsibility_bar",
   "propose_automation",
   "propose_dashboard_changes",
@@ -156,7 +158,7 @@ async function loadApprovalLane(
       .where(and(
         eq(approvals.companyId, companyId),
         eq(approvals.status, "pending"),
-        scopedApprovalExecutionIssueCondition(idleExternalChatIssueIds),
+        scopedApprovalAttentionIssueCondition(idleExternalChatIssueIds),
       ))
       .orderBy(desc(approvals.updatedAt), desc(approvals.id)),
   );
@@ -226,7 +228,7 @@ export async function loadInteractionLane(
         eq(issueThreadInteractions.companyId, companyId),
         sql`${issueThreadInteractions.status} = 'pending'`,
         questionIssueIds ? inUuidArray(issueThreadInteractions.issueId, [...questionIssueIds]) : undefined,
-        questionIssueIds ? eq(issueThreadInteractions.kind, "ask_user_questions") : undefined,
+        questionIssueIds ? personRequestKindCondition() : undefined,
         questionIssueIds ? activeIssueInteractionCondition() : undefined,
       ))
       .orderBy(desc(issueThreadInteractions.updatedAt), desc(issueThreadInteractions.id)),
@@ -897,7 +899,11 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
         .map((row) => row.issueId)
         .filter((id) => !alreadyLoaded(id));
       const allNeededIssueIds = [...neededExecutionIssueIds, ...neededInteractionIssueIds];
-      const hasInteractionIssueIds = neededInteractionIssueIds.length > 0;
+      // Chats are loaded for questions, and for approvals and decisions asked in
+      // a chat (PAP-15194). Other sources still skip them in `attention.ts`.
+      const hasInteractionIssueIds = neededInteractionIssueIds.length > 0
+        || (includeApprovals && pendingApprovals.some((row) => row.linkedIssueId))
+        || (includeAllSources && openDecisions.some((decision) => decision.originIssueId));
 
       // Project/workspace context is loaded only for the final visible page in
       // `attention.ts`; keep this lookup lean (`includeContext = false`) for

@@ -369,6 +369,9 @@ class RunnerdExternalSession implements HarnessSession {
   async reconcile() { return { ...await this.read(), externalStopConfirmed: false, usage: null, cost: null }; }
   async usage() { return null; }
   async interrupt() { await this.#command("run.cancel", {}, `${this.codec.commandPrefix}_cancel`); }
+  checkProtocolIntegrityIfIdle(): boolean {
+    return this.#core?.checkProtocolIntegrityIfIdle() === true && !this.#closed && this.#failure === null;
+  }
   async snapshot(): Promise<PersistedHarnessSession> {
     const state = await this.read();
     // Target-owned state is authoritative. Also retain the controller's recovery

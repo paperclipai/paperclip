@@ -38,6 +38,19 @@ export interface OpenCodeProviderRoute {
   overrideOpenAiCompatible?: {
     name: string;
   };
+  /** OpenRouter host slugs this route never uses. */
+  ignoredHosts?: readonly string[];
+}
+
+/**
+ * Operator setting: comma-separated OpenRouter host slugs to leave out of
+ * routing. The reserved PAPERCLIP_RUNNER_ prefix keeps it out of the agent's
+ * task environment. Unset leaves OpenRouter's own routing unchanged.
+ */
+export const OPENROUTER_IGNORED_HOSTS_ENV = "PAPERCLIP_RUNNER_OPENROUTER_IGNORED_HOSTS";
+
+function openRouterIgnoredHosts(value: string | undefined): string[] {
+  return [...new Set((value ?? "").split(",").map((slug) => slug.trim()).filter((slug) => /^[a-z0-9][a-z0-9/-]*$/.test(slug)))];
 }
 
 export interface OpenCodeProviderProxy {
@@ -100,21 +113,32 @@ export function resolveOpenCodeProviderRoute(
 ): OpenCodeProviderRoute | null {
   if (!modelProvider) return null;
   if (modelProvider === "openrouter") {
-    if (providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_URL) {
+    const aiProxyBaseUrl =
+      providerEnvironment.PAPERCLIP_AI_PROXY_BASE_URL?.trim()
+      || providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_URL?.trim();
+    if (aiProxyBaseUrl) {
+      const aiProxyToken =
+        providerEnvironment.PAPERCLIP_AI_PROXY_TOKEN?.trim()
+          ? providerEnvironment.PAPERCLIP_AI_PROXY_TOKEN
+          : providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_TOKEN
+            ?? providerEnvironment.PAPERCLIP_AI_PROXY_TOKEN
+            ?? "";
       return {
         protocol: "openai_compatible_gateway",
-        baseUrl: providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_URL,
-        key: providerEnvironment.PAPERCLIP_OPENROUTER_PROXY_TOKEN ?? "",
+        baseUrl: aiProxyBaseUrl,
+        key: aiProxyToken,
         localBasePath: "/v1",
         overrideOpenAiCompatible: { name: "OpenRouter" },
       };
     }
+    const ignoredHosts = openRouterIgnoredHosts(providerEnvironment[OPENROUTER_IGNORED_HOSTS_ENV]);
     return {
       protocol: "openai_compatible_gateway",
       baseUrl: "https://openrouter.ai/api/v1",
       key: providerEnvironment.OPENROUTER_API_KEY ?? "",
       localBasePath: "/v1",
       overrideOpenAiCompatible: { name: "OpenRouter" },
+      ...(ignoredHosts.length > 0 ? { ignoredHosts } : {}),
     };
   }
   if (modelProvider === "paperclip" && explicitEnvironment?.PAPERCLIP_AI_PROVIDER_URL) {
@@ -472,6 +496,12 @@ export async function startOpenCodeProviderProxy(
       ) {
         response.writeHead(400).end();
         return;
+      }
+      if (route.ignoredHosts?.length) {
+        const preferences = payload.provider && typeof payload.provider === "object" && !Array.isArray(payload.provider)
+          ? payload.provider : {};
+        payload.provider = { ...preferences, ignore: [...route.ignoredHosts] };
+        body = Buffer.from(JSON.stringify(payload), "utf8");
       }
       // Keep OpenCode's unreadable-media notice attributed to the tool result
       // instead of a synthetic user message the model mistakes for the person.

@@ -1,10 +1,12 @@
-import { readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { createDb, authUsers, companies, companyMemberships, agents, dotAgentBindings, dotMailboxItems, mcpEventSubscriptions, mcpOauthClientMirrorState, mcpOauthDeviceRequests, mcpOauthGrants, mcpOauthRequests, mcpOauthTokens } from "@paperclipai/db";
+import { createDb, authUsers, companies, companyMemberships, agents, dotAgentBindings, dotMailboxItems, instanceSettings, mcpEventSubscriptions, mcpOauthClientMirrorState, mcpOauthDeviceRequests, mcpOauthGrants, mcpOauthRequests, mcpOauthTokens, plugins } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { createPublicMcpOAuth, publicMcpConfig, hashMcpSecret, DEVICE_GRANT } from "../services/public-mcp/oauth.js";
@@ -12,8 +14,13 @@ import { instanceSettingsService } from "../services/instance-settings.js";
 import {
   applyCloudRuntimeIdentityAssertion, CLOUD_CONTROL_AUDIENCE, CLOUD_CONTROL_HEADER, CLOUD_CONTROL_JWS_TYPE,
   CLOUD_RUNTIME_IDENTITY_AUDIENCE, CLOUD_RUNTIME_IDENTITY_ISSUER, CLOUD_RUNTIME_IDENTITY_JWS_TYPE,
-  initializeCloudRuntimeIdentity, resetCloudRuntimeIdentityForTests,
+  initializeCloudRuntimeIdentity, resetCloudControlReplayFenceForTests, resetCloudRuntimeIdentityForTests,
 } from "../services/cloud-runtime-identity.js";
+import { BUNDLED_CATALOG_ROOT_ENV_VAR } from "../services/bundled-plugins.js";
+import { distributionBundleDigest } from "../services/distribution-plugin-catalog.js";
+import { MANAGED_CONFIG_ENV_KEY } from "../services/managed-config.js";
+import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
+import { registerDbPluginWorkerManager, unregisterDbPluginWorkerManager } from "../services/plugin-worker-registry.js";
 import { mcpClientMirrorGeneration } from "../services/public-mcp/client-mirror-contract.js";
 import { dotRunnerBroker } from "../services/dot-runner-broker.js";
 import { publicMcpManagementRoutes, publicMcpIngressRoutes } from "../routes/public-mcp.js";
@@ -358,18 +365,91 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
     const devices = () => db.select({ clientId: mcpOauthDeviceRequests.clientId, ingressOwner: mcpOauthDeviceRequests.ingressOwner,
       requestedCompanyId: mcpOauthDeviceRequests.requestedCompanyId, scopes: mcpOauthDeviceRequests.scopes }).from(mcpOauthDeviceRequests)
       .where(eq(mcpOauthDeviceRequests.clientId, f.client.client_id));
+    const catalogRoot = await mkdtemp(path.join(tmpdir(), "dot-mint-broker-"));
+    const catalogKey = "cloud-mcp-broker";
+    const pluginKey = "paperclip.cloud-mcp-broker";
+    const pluginId = randomUUID();
+    const processToken = Symbol("dot-mint-broker-worker");
+    const pluginDir = path.join(catalogRoot, "distribution", catalogKey);
+    await mkdir(path.join(pluginDir, "dist"), { recursive: true });
+    await writeFile(
+      path.join(pluginDir, "package.json"),
+      JSON.stringify({ version: "1.0.0", paperclipPlugin: { manifest: "./dist/manifest.js", worker: "./dist/worker.js" } }),
+    );
+    await writeFile(path.join(pluginDir, "dist/manifest.js"), "export default {};");
+    await writeFile(path.join(pluginDir, "dist/worker.js"), "export {};");
+    await writeFile(
+      path.join(catalogRoot, "distribution/catalog.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        plugins: [{ key: catalogKey, pluginKey, version: "1.0.0", directory: catalogKey, digest: distributionBundleDigest(pluginDir) }],
+      }),
+    );
+    const workerManager = {
+      isRunning: (id: string) => id === pluginId,
+      getWorker: (id: string) =>
+        id === pluginId
+          ? {
+              pluginId,
+              processToken,
+              supportedMethods: ["getMcpBrokerIdentity", "syncMcpClientMirror"],
+              manifest: { id: pluginKey, capabilities: ["mcp.broker.provide"] },
+            }
+          : undefined,
+      listRunningWorkers: () => [
+        {
+          pluginId,
+          processToken,
+          supportedMethods: ["getMcpBrokerIdentity", "syncMcpClientMirror"],
+          manifest: { id: pluginKey, capabilities: ["mcp.broker.provide"] },
+        },
+      ],
+      call: vi.fn(async (_id: string, method: string) => {
+        if (method === "getMcpBrokerIdentity") {
+          return { configured: true, instanceId, environment: "test" };
+        }
+        return null;
+      }),
+    } as unknown as PluginWorkerManager;
     try {
+      await db.insert(plugins).values({
+        id: pluginId,
+        pluginKey,
+        packageName: "@paperclipai/test-cloud-mcp-broker",
+        version: "1.0.0",
+        apiVersion: 1,
+        categories: ["connector"],
+        manifestJson: {
+          id: pluginKey,
+          apiVersion: 1,
+          version: "1.0.0",
+          displayName: "Test Cloud MCP Broker",
+          description: "Test MCP broker",
+          author: "Tests",
+          categories: ["connector"],
+          capabilities: ["mcp.broker.provide"],
+          entrypoints: { worker: "./dist/worker.js" },
+        },
+        status: "ready",
+      });
+      registerDbPluginWorkerManager(db, workerManager);
       await initializeCloudRuntimeIdentity(db, env);
       await applyCloudRuntimeIdentityAssertion({ db, env, compactJws: signed(CLOUD_RUNTIME_IDENTITY_JWS_TYPE,
         CLOUD_RUNTIME_IDENTITY_AUDIENCE, { claimId: randomUUID(), previousOrigin: config.origin, canonicalOrigin: config.origin,
           stackSlug: "paperclip" }, now, now + 60) });
       vi.stubEnv("PAPERCLIP_CLOUD_STACK_ID", stackId);
       vi.stubEnv("PAPERCLIP_CLOUD_RUNTIME_IDENTITY_JWKS", jwks);
-      vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_INSTANCE_ID", instanceId);
-      vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY", "unused-test-key");
-      vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_SEAL_PRIVATE_KEY", "unused-test-key");
-      vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_ENVIRONMENT", "test");
-      vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_BASE_URL", "https://test.paperclip.app");
+      vi.stubEnv(BUNDLED_CATALOG_ROOT_ENV_VAR, catalogRoot);
+      vi.stubEnv(
+        MANAGED_CONFIG_ENV_KEY,
+        JSON.stringify({
+          v: 1,
+          mode: "cloud",
+          catalogVersion: "1",
+          features: {},
+          plugins: { autoInstall: [catalogKey] },
+        }),
+      );
       await db.insert(mcpOauthClientMirrorState).values({ id: "public", ...mirror })
         .onConflictDoUpdate({ target: mcpOauthClientMirrorState.id, set: mirror });
 
@@ -389,10 +469,15 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
       expect(stale.body.error).toBe("temporarily_unavailable");
       expect(await devices()).toEqual(durable);
     } finally {
+      unregisterDbPluginWorkerManager(db);
+      await db.delete(plugins).where(eq(plugins.id, pluginId));
+      await db.delete(instanceSettings).where(eq(instanceSettings.singletonKey, "cloud-runtime-identity/v1"));
       await db.update(mcpOauthClientMirrorState).set({ dotDeviceCutover: null, receipt: null })
         .where(eq(mcpOauthClientMirrorState.id, "public"));
       vi.unstubAllEnvs();
+      resetCloudControlReplayFenceForTests();
       resetCloudRuntimeIdentityForTests();
+      await rm(catalogRoot, { recursive: true, force: true });
     }
   });
 

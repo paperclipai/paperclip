@@ -61,7 +61,7 @@ describe("task transcript focus", () => {
     render(true, undefined, { ...entry, ready: false });
     const scroller = render(true, undefined, { ...entry, ready: true });
     expect(scroller.scrollTop).toBe(0);
-    expect(container.querySelector('button[aria-label="Scroll to latest"]')).not.toBeNull();
+    expect(scroller.nextElementSibling?.getAttribute("aria-label")).toBe("Scroll to latest");
     act(() => root.render(null));
     const restored = render(true, undefined, { pathname: entry.pathname, ready: true, restore: true });
     expect(restored.scrollTop).toBe(0);
@@ -81,6 +81,21 @@ describe("task transcript focus", () => {
     vi.spyOn(target, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 320, 100, 20));
     render(true, undefined, { ...entry, ready: true });
     expect(scroller.scrollTop).toBe(320);
+  });
+
+  it("opens a chat from an Inbox card at the card, even with older history not loaded (PAP-15194)", () => {
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(300);
+    vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(2000);
+    const entry = { pathname: "/PAP/chats/agent-1", hash: "#interaction-int-1" };
+    const history = { hasMore: true, loading: false, load: vi.fn() };
+    const scroller = render(false, history, { ...entry, ready: false });
+    const target = scroller.querySelector("p")!;
+    target.id = "interaction-int-1";
+    scroller.scrollTop = 0;
+    vi.spyOn(target, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 540, 100, 20));
+    render(false, history, { ...entry, ready: true });
+    expect(scroller.scrollTop).toBe(540);
+    expect(history.load).not.toHaveBeenCalled();
   });
 
   it("exposes a stable named tab stop without pagination and keeps the existing chat semantics", () => {

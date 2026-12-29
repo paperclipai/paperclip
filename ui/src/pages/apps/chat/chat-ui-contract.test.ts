@@ -15,7 +15,6 @@ describe("chat connector UI contract", () => {
   it("retries the selected failed run from every Board entry point", () => {
     for (const file of [
       "AgentDetail.tsx",
-      "AgentDetail.production.tsx",
       "Inbox.tsx",
     ]) {
       const page = source(`../../${file}`);

@@ -114,7 +114,7 @@ export function Workspaces() {
 
   // An outage before the settings load must not redirect away as "disabled".
   if (experimentalSettingsQuery.isLoading || experimentalSettingsView.kind === "reconnecting") {
-    return <PageSkeleton variant="detail" />;
+    return <PageSkeleton variant="list" />;
   }
   // Nor must a failed settings load: with no settings there is no flag to read.
   if (experimentalSettingsView.kind === "error" && experimentalSettingsQuery.data === undefined) {

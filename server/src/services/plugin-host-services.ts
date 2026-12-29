@@ -1,4 +1,5 @@
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
+import { MAX_BUFFERED_ATTACHMENT_BYTES } from "../attachment-types.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { projectGitAuthorizationService } from "./project-git-authorization.js";
 import { createLiveEventDelivery } from "../realtime/live-event-delivery.js";
@@ -78,6 +79,7 @@ import {
   writePluginLocalFolderTextAtomic,
 } from "./plugin-local-folders.js";
 import { createPluginSecretsHandler } from "./plugin-secrets-handler.js";
+import { companyStorageBackendsService } from "./company-storage-backends.js";
 import { logActivity } from "./activity-log.js";
 import type { PluginEventBus } from "./plugin-event-bus.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
@@ -709,12 +711,16 @@ export function buildHostServices(
     manifest?: import("@paperclipai/shared").PaperclipPluginManifestV1;
     heartbeatRuntimeEnv?: Record<string, string | undefined>;
     httpFetchGuard?: PluginHttpFetchGuardOverrides;
+    allowInsecureStorageLoopbackForTest?: boolean;
   } = {},
 ): HostServices & { dispose(): void } {
   const registry = pluginRegistryService(db);
   const stateStore = pluginStateStore(db);
   const pluginDb = pluginDatabaseService(db);
   const secretsHandler = createPluginSecretsHandler({ db, pluginId });
+  const storageBackendsSvc = companyStorageBackendsService(db, {
+    allowInsecureLoopbackForTest: options.allowInsecureStorageLoopbackForTest,
+  });
   const companies = companyService(db);
   const agents = agentService(db);
   const agentsLifecycle = createAgentLifecycle(db);
@@ -1747,6 +1753,24 @@ export function buildHostServices(
         const companyId = ensureCompanyId(params.companyId);
         await ensurePluginAvailableForCompany(companyId);
         return secretsHandler.resolve({ ...params, companyId });
+      },
+    },
+
+    storageBackends: {
+      async get(params) {
+        const companyId = ensureCompanyId(params.companyId);
+        await ensurePluginAvailableForCompany(companyId);
+        return storageBackendsSvc.getStatus(companyId, getStorageService().provider);
+      },
+      async prepareSnapshotTarget(params) {
+        const companyId = ensureCompanyId(params.companyId);
+        await ensurePluginAvailableForCompany(companyId);
+        return storageBackendsSvc.prepareSnapshotTarget({
+          companyId,
+          snapshotKey: params.snapshotKey,
+          contentType: params.contentType,
+          expiresInSeconds: params.expiresInSeconds,
+        });
       },
     },
 
@@ -2842,8 +2866,13 @@ export function buildHostServices(
         // plugin: gate on the parent issue's visibility, same null response.
         if (!(await pluginCanReadIssue(await issues.getById(attachment.issueId)))) return null;
 
-        const maxBytes = typeof params.maxBytes === "number" && params.maxBytes > 0 ? params.maxBytes : null;
-        if (maxBytes !== null && attachment.byteSize > maxBytes) {
+        const requestedMaxBytes =
+          typeof params.maxBytes === "number" && params.maxBytes > 0 ? params.maxBytes : null;
+        const maxBytes =
+          requestedMaxBytes !== null
+            ? Math.min(requestedMaxBytes, MAX_BUFFERED_ATTACHMENT_BYTES)
+            : MAX_BUFFERED_ATTACHMENT_BYTES;
+        if (attachment.byteSize > maxBytes) {
           throw new Error(
             `attachment ${attachment.id} is ${attachment.byteSize} bytes, over the ${maxBytes}-byte cap`,
           );
@@ -2857,7 +2886,7 @@ export function buildHostServices(
           total += buf.length;
           // Defense in depth: enforce the cap during streaming too, so a
           // metadata/object size mismatch can never exceed the requested cap.
-          if (maxBytes !== null && total > maxBytes) {
+          if (total > maxBytes) {
             object.stream.destroy();
             throw new Error(`attachment ${attachment.id} exceeded the ${maxBytes}-byte cap while reading`);
           }

@@ -56,16 +56,6 @@ import {
 
 const runtimeState = vi.hoisted(() => ({
   identity: null as { stackId: string; claimId: string; canonicalOrigin: string } | null,
-  envConfig: null as {
-    baseUrl: string;
-    instanceId: string;
-    environment: "development" | "test" | "staging" | "production";
-    signPrivateKey: string;
-    sealPrivateKey: string;
-  } | null,
-  fallbackSyncMirror: vi.fn(),
-  fallbackSyncRevocation: vi.fn(),
-  fallbackDotAuthority: vi.fn(),
 }));
 
 vi.mock("./cloud-runtime-identity.js", async (importOriginal) => {
@@ -74,19 +64,6 @@ vi.mock("./cloud-runtime-identity.js", async (importOriginal) => {
     ...actual,
     getCloudRuntimeIdentity: () => runtimeState.identity,
     onCloudRuntimeIdentityChange: () => () => {},
-  };
-});
-
-vi.mock("./cloud-stack-jws.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("./cloud-stack-jws.js")>();
-  return {
-    ...actual,
-    cloudStackAuthConfigFromEnv: () => runtimeState.envConfig,
-    createCloudStackJwsClient: () => ({
-      syncMcpClientMirror: runtimeState.fallbackSyncMirror,
-      syncMcpRevocationIndex: runtimeState.fallbackSyncRevocation,
-      dotSubscriptionAuthority: runtimeState.fallbackDotAuthority,
-    }),
   };
 });
 
@@ -125,7 +102,7 @@ function createMockWorkerManager(options: {
   return { manager, call, running };
 }
 
-describe("mcp-broker-plugin caller routing and fallback", () => {
+describe("mcp-broker-plugin caller routing", () => {
   let root: string;
 
   async function writeManagedDistributionPlugin(key: string, pluginKey: string) {
@@ -175,10 +152,6 @@ describe("mcp-broker-plugin caller routing and fallback", () => {
     root = await mkdtemp(path.join(tmpdir(), "mcp-broker-routing-"));
     await writeManagedDistributionPlugin(MANAGED_CATALOG_KEY, MANAGED_PLUGIN_KEY);
     runtimeState.identity = { stackId: STACK_ID, claimId: CLAIM_ID, canonicalOrigin: ORIGIN };
-    runtimeState.envConfig = null;
-    runtimeState.fallbackSyncMirror.mockReset();
-    runtimeState.fallbackSyncRevocation.mockReset();
-    runtimeState.fallbackDotAuthority.mockReset();
     resetCloudControlReplayFenceForTests();
   });
 
@@ -188,7 +161,7 @@ describe("mcp-broker-plugin caller routing and fallback", () => {
     await rm(root, { recursive: true, force: true });
   });
 
-  it("routes startMcpClientMirrorSync through operator-trusted plugin and falls back to cloud-stack-jws when absent", async () => {
+  it("routes startMcpClientMirrorSync through operator-trusted plugin and defers cleanly when absent", async () => {
     const mirrorRow = {
       id: "public",
       revision: 1,
@@ -289,42 +262,21 @@ describe("mcp-broker-plugin caller routing and fallback", () => {
       expect(pluginMirrorCalls).toHaveLength(1);
       expect(pluginMirrorCalls[0]!.instanceId).toBe("inst-plugin-mirror");
       expect(handle.getInstanceId()).toBe("inst-plugin-mirror");
-      expect(runtimeState.fallbackSyncMirror).not.toHaveBeenCalled();
     } finally {
       unregisterDbPluginWorkerManager(db);
     }
 
+    // Without a registered broker plugin, mirror sync defers cleanly without publishing.
     mirrorRow.receipt = null;
     mirrorRow.remoteResponsibility = false;
-    runtimeState.envConfig = {
-      baseUrl: "https://broker.example.test",
-      instanceId: "inst-env-mirror",
-      environment: "test",
-      signPrivateKey: "k1",
-      sealPrivateKey: "k2",
-    };
-    runtimeState.fallbackSyncMirror.mockImplementationOnce(async (serialized: string) => {
-      const parsed = JSON.parse(serialized) as McpClientMirrorRequest;
-      const receipt = {
-        version: 1 as const,
-        instanceId: parsed.instanceId,
-        origin: parsed.origin,
-        revision: parsed.revision,
-        enabled: true,
-        frontDoor: "tenant-personal-v1" as const,
-        deviceStatus: parsed.deviceStatus,
-        generation: "",
-      };
-      receipt.generation = mcpClientMirrorGeneration(receipt);
-      return { complete: true, receipt };
-    });
-    const fallbackRegister = vi.fn();
-    startMcpClientMirrorSync(db, { register: fallbackRegister }, ORIGIN);
-    await fallbackRegister.mock.calls[0]![1].run(new AbortController().signal);
-    expect(runtimeState.fallbackSyncMirror).toHaveBeenCalledTimes(1);
+    const deferredRegister = vi.fn();
+    const deferredHandle = startMcpClientMirrorSync(db, { register: deferredRegister }, ORIGIN);
+    await deferredRegister.mock.calls[0]![1].run(new AbortController().signal);
+    expect(mirrorRow.receipt).toBeNull();
+    expect(deferredHandle.getInstanceId()).toBeUndefined();
   });
 
-  it("routes startMcpRevocationIndexSync through operator-trusted plugin and falls back when absent", async () => {
+  it("routes startMcpRevocationIndexSync through operator-trusted plugin and defers cleanly when absent", async () => {
     const grantRow = {
       id: GRANT_ID,
       companyId: COMPANY_ID,
@@ -412,26 +364,16 @@ describe("mcp-broker-plugin caller routing and fallback", () => {
       await register.mock.calls[0]![1].run(new AbortController().signal);
       expect(pluginCalls).toHaveLength(1);
       expect(pluginCalls[0]!.companyId).toBe(COMPANY_ID);
-      expect(runtimeState.fallbackSyncRevocation).not.toHaveBeenCalled();
     } finally {
       unregisterDbPluginWorkerManager(db);
     }
 
+    // Without a registered broker plugin, revocation sync defers cleanly without publishing.
     grantRow.revocationIndexReceipt = null;
-    runtimeState.envConfig = {
-      baseUrl: "https://broker.example.test",
-      instanceId: "inst-env-rev",
-      environment: "test",
-      signPrivateKey: "k1",
-      sealPrivateKey: "k2",
-    };
-    runtimeState.fallbackSyncRevocation.mockImplementationOnce(async ({ serialized }: { serialized: string }) =>
-      completeRevocation(JSON.parse(serialized) as McpRevocationIndexRequest),
-    );
-    const fallbackRegister = vi.fn();
-    startMcpRevocationIndexSync(db, { register: fallbackRegister }, { key: Buffer.alloc(32, 7).toString("base64url") });
-    await fallbackRegister.mock.calls[0]![1].run(new AbortController().signal);
-    expect(runtimeState.fallbackSyncRevocation).toHaveBeenCalledTimes(1);
+    const deferredRegister = vi.fn();
+    startMcpRevocationIndexSync(db, { register: deferredRegister }, { key: Buffer.alloc(32, 7).toString("base64url") });
+    await deferredRegister.mock.calls[0]![1].run(new AbortController().signal);
+    expect(grantRow.revocationIndexReceipt).toBeNull();
   });
 
   it("enforces enabledCompanies per grant in startMcpRevocationIndexSync without leaking unauthorized company keys", async () => {
@@ -542,8 +484,8 @@ describe("mcp-broker-plugin caller routing and fallback", () => {
     stubManagedProcessEnv({ enabledCompanies: [companyA] });
     registerDbPluginWorkerManager(db, manager);
     try {
-      // 1. Plugin-only (no legacy fallback): companyA publishes through plugin,
-      //    companyB is NEVER sent to the plugin and does not trigger extra plugins queries.
+      // Plugin-only: companyA publishes through plugin,
+      // companyB is NEVER sent to the plugin and does not trigger extra plugins queries.
       const register = vi.fn();
       startMcpRevocationIndexSync(db, { register }, { key: Buffer.alloc(32, 7).toString("base64url") });
       await register.mock.calls[0]![1].run(new AbortController().signal);
@@ -553,37 +495,12 @@ describe("mcp-broker-plugin caller routing and fallback", () => {
       expect(pluginIdentityCalls.every((p) => (p as { companyId?: string })?.companyId === companyA)).toBe(true);
       expect(grantRows[0]!.revocationIndexReceipt).not.toBeNull();
       expect(grantRows[1]!.revocationIndexReceipt).toBeNull();
-      expect(runtimeState.fallbackSyncRevocation).not.toHaveBeenCalled();
-
-      // 2. With legacy fallback configured: companyA still uses plugin, companyB falls back to legacy
-      //    and is STILL never sent to the plugin.
-      grantRows[0]!.revocationIndexReceipt = null;
-      grantRows[1]!.revocationIndexReceipt = null;
-      pluginRevocationCalls.length = 0;
-      pluginIdentityCalls.length = 0;
-      runtimeState.envConfig = {
-        baseUrl: "https://broker.example.test",
-        instanceId: "inst-env-fallback",
-        environment: "test",
-        signPrivateKey: "k1",
-        sealPrivateKey: "k2",
-      };
-      const legacyCompanies: string[] = [];
-      runtimeState.fallbackSyncRevocation.mockImplementation(async ({ companyId, serialized }: { companyId: string; serialized: string }) => {
-        legacyCompanies.push(companyId);
-        return completeRevocation(JSON.parse(serialized) as McpRevocationIndexRequest);
-      });
-      await register.mock.calls[0]![1].run(new AbortController().signal);
-      expect(pluginRevocationCalls).toHaveLength(1);
-      expect(pluginRevocationCalls[0]!.companyId).toBe(companyA);
-      expect(pluginIdentityCalls.every((p) => (p as { companyId?: string })?.companyId === companyA)).toBe(true);
-      expect(legacyCompanies).toEqual([companyB]);
     } finally {
       unregisterDbPluginWorkerManager(db);
     }
   });
 
-  it("routes authorizeDotCloudEvent through operator-trusted plugin, fences rotation, and falls back when absent", async () => {
+  it("routes authorizeDotCloudEvent through operator-trusted plugin, fences rotation, and fails closed when absent", async () => {
     const resource = `${ORIGIN}/mcp/runner`;
     const principal: McpPrincipal = {
       grant: {
@@ -690,7 +607,6 @@ describe("mcp-broker-plugin caller routing and fallback", () => {
         },
         expect.any(Number),
       );
-      expect(runtimeState.fallbackDotAuthority).not.toHaveBeenCalled();
 
       rotateDuringVerify = true;
       await expect(authorizeDotCloudEvent(oauth, principal, proof, vi.fn(), Date.now, { db })).rejects.toMatchObject({
@@ -713,27 +629,12 @@ describe("mcp-broker-plugin caller routing and fallback", () => {
       unregisterDbPluginWorkerManager(db);
     }
 
-    runtimeState.envConfig = {
-      baseUrl: "https://broker.example.test",
-      instanceId: "inst-env-dot",
-      environment: "test",
-      signPrivateKey: "k1",
-      sealPrivateKey: "k2",
-    };
-    runtimeState.fallbackDotAuthority.mockResolvedValueOnce({
-      version: 1,
-      stackId: STACK_ID,
-      instanceId: "inst-env-dot",
-      userId: principal.grant.userId,
-      companyId: COMPANY_ID,
-      grantId: GRANT_ID,
-      clientId: "cloud-client",
-      upstreamClientId: principal.grant.clientId,
-      resource,
-      expiresAt: proof.expiresAt,
+    // Without a registered broker plugin, Dot cloud event authorization fails closed.
+    const fetcher = vi.fn();
+    await expect(authorizeDotCloudEvent(oauth, principal, proof, fetcher, Date.now, { db })).rejects.toMatchObject({
+      code: -32602,
     });
-    await authorizeDotCloudEvent(oauth, principal, proof, vi.fn(), Date.now, { db });
-    expect(runtimeState.fallbackDotAuthority).toHaveBeenCalledTimes(1);
+    expect(fetcher).not.toHaveBeenCalled();
   });
 
   it("uses plugin broker identity in cloud-event-authority, device-cutover, device-mint-authority, and external-agents principal routes", async () => {

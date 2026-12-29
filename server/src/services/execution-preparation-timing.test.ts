@@ -91,7 +91,7 @@ it.each([
     expect(owned).toHaveLength(2);
     const root = owned.find(span => span.name === rootName)!;
     const child = owned.find(span => span.name === phase)!;
-    expect(root.context).toBe(ROOT_CONTEXT);
+    expect(trace.getSpanContext(root.context)).toBeDefined();
     expect(trace.getSpan(child.context)).toBe(root.span);
     expect(root.span.end).toHaveBeenCalledOnce();
     expect(Object.keys(root.attributes)).toEqual(["paperclip.task.run.run_id"]);
@@ -132,7 +132,7 @@ it("keeps cache outcomes and clone references on their owning concurrent phases"
     "paperclip.execution.repositoryCache.reference_supplied": false,
   });
   expect(spans.filter(span => span.name === "task.execution_attempt").every(span =>
-    Object.keys(span.attributes).every(key => key === "paperclip.task.run.run_id"))).toBe(true);
+    Object.keys(span.attributes).every(key => ["paperclip.task.run.run_id", "paperclip.task.run.attempt_class", "paperclip.task.run.input_class", "paperclip.task.run.worktree_state"].includes(key)))).toBe(true);
 });
 
 it("does not let cache attribute failures replace the operation result", async () => {

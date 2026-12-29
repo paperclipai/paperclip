@@ -1,10 +1,7 @@
-import { createHash } from "node:crypto";
-import { createReadStream, createWriteStream } from "node:fs";
+import { createReadStream } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { Transform } from "node:stream";
-import { pipeline } from "node:stream/promises";
 import { Router, type Request, type Response } from "express";
 import { and, eq } from "drizzle-orm";
 import multer from "multer";
@@ -15,11 +12,13 @@ import {
   createRecordColumnSchema,
   createRecordDatabaseSchema,
   createRecordViewSchema,
+  getRecordDatabaseFolderPermissionsQuerySchema,
   getRecordDatabaseQuerySchema,
   linkRecordIssueSchema,
   listCompanyRecordsQuerySchema,
   listRecordDatabasesQuerySchema,
   modifyRecordRelationsSchema,
+  putRecordDatabaseFolderPermissionsSchema,
   putRecordDatabasePermissionsSchema,
   putRecordDocumentBodySchema,
   queryCompanyRecordsSchema,
@@ -33,16 +32,18 @@ import {
 import {
   formatAttachmentSize,
   isAllowedContentType,
-  MAX_ATTACHMENT_BYTES,
   MAX_RECORD_ATTACHMENT_BYTES,
+  MAX_SVG_SANITIZATION_BYTES,
   normalizeUploadAttachmentContentType,
   SVG_CONTENT_TYPE,
 } from "../attachment-types.js";
 import { badRequest, HttpError, notFound, unprocessable } from "../errors.js";
 import {
+  createSpoolStorage,
   recordUploadSpoolLimiter,
   type RecordUploadSpoolLease,
 } from "../services/record-upload-spool-limiter.js";
+import { createDiskSpoolMulterStorage } from "../services/upload-spool.js";
 import type { StorageService } from "../storage/types.js";
 import {
   assetService,
@@ -54,6 +55,7 @@ import {
   resolveRecordServiceActor,
 } from "../services/index.js";
 import { RecordRequirementBlockedError } from "../services/coordination/index.js";
+import { requireDeletionApproval } from "../services/agent-deletion-approval.js";
 import { sanitizeSvgBuffer } from "./assets.js";
 import { registerRecordExportRoutes } from "./records-export.js";
 import { registerRecordHistoryRoutes } from "./records-history.js";
@@ -106,62 +108,6 @@ function respondDomainError(res: Response, err: unknown): boolean {
   return false;
 }
 
-type SpooledUploadedFile = Express.Multer.File & { sha256?: string };
-
-function createSpoolStorage(
-  uploadDir: string,
-  spoolLease: RecordUploadSpoolLease,
-): multer.StorageEngine {
-  return {
-    _handleFile(_req, file, callback) {
-      const destPath = path.join(uploadDir, "upload.bin");
-      const hash = createHash("sha256");
-      let byteSize = 0;
-
-      const meter = new Transform({
-        transform(chunk, _encoding, next) {
-          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-          byteSize += buf.length;
-          try {
-            spoolLease.recordBytes(buf.length);
-          } catch (error) {
-            next(error instanceof Error ? error : new Error(String(error)));
-            return;
-          }
-          hash.update(buf);
-          next(null, buf);
-        },
-      });
-
-      pipeline(file.stream, meter, createWriteStream(destPath, { flags: "wx", mode: 0o600 }))
-        .then(() => {
-          callback(null, {
-            destination: uploadDir,
-            filename: "upload.bin",
-            path: destPath,
-            size: byteSize,
-            sha256: hash.digest("hex"),
-          } as Partial<SpooledUploadedFile>);
-        })
-        .catch((error) => {
-          rm(destPath, { force: true })
-            .catch(() => undefined)
-            .finally(() => callback(error instanceof Error ? error : new Error(String(error))));
-        });
-    },
-    _removeFile(_req, file, callback) {
-      const target = file.path;
-      if (!target) {
-        callback(null);
-        return;
-      }
-      rm(target, { force: true })
-        .then(() => callback(null))
-        .catch((error) => callback(error instanceof Error ? error : new Error(String(error))));
-    },
-  };
-}
-
 export function recordRoutes(db: Db, storage?: StorageService) {
   const router = Router();
   const service = recordsService(db);
@@ -175,7 +121,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     spoolLease: RecordUploadSpoolLease,
   ) {
     const attachmentUpload = multer({
-      storage: createSpoolStorage(uploadDir, spoolLease),
+      storage: createDiskSpoolMulterStorage(uploadDir, spoolLease),
       limits: { fileSize: MAX_RECORD_ATTACHMENT_BYTES, files: 1 },
     });
     await new Promise<void>((resolve, reject) => {
@@ -271,7 +217,7 @@ export function recordRoutes(db: Db, storage?: StorageService) {
     res.status(201).json(created);
   });
 
-  // Register BEFORE /:dbRef so "folders/rename" never matches /:dbRef
+  // Register BEFORE /:dbRef so "folders/rename" and "folders/permissions" never match /:dbRef
   router.post("/companies/:companyId/record-databases/folders/rename", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
@@ -291,6 +237,36 @@ export function recordRoutes(db: Db, storage?: StorageService) {
       },
     );
     res.json(result);
+  });
+
+  router.get("/companies/:companyId/record-databases/folders/permissions", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    const query = getRecordDatabaseFolderPermissionsQuerySchema.parse(req.query);
+    const actor = await resolveRecordActor(req, companyId);
+    res.json(await service.getFolderPermissions(companyId, query.prefix, actor));
+  });
+
+  router.put("/companies/:companyId/record-databases/folders/permissions", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    const body = putRecordDatabaseFolderPermissionsSchema.parse(req.body);
+    const actor = await resolveRecordActor(req, companyId);
+    const updated = await service.putFolderPermissions(companyId, body, actor);
+    await logMutation(
+      req,
+      companyId,
+      "record_database_folder.permissions_updated",
+      "record_database_folder",
+      updated.prefix,
+      {
+        prefix: updated.prefix,
+        accessMode: updated.accessMode,
+        grantCount: updated.permissions.length,
+        managedDatabaseCount: updated.managedDatabaseCount,
+      },
+    );
+    res.json(updated);
   });
 
   router.get("/companies/:companyId/record-databases/:dbRef", async (req, res) => {
@@ -424,6 +400,10 @@ export function recordRoutes(db: Db, storage?: StorageService) {
       const viewId = req.params.viewId as string;
       assertCompanyAccess(req, companyId);
       const actor = await resolveRecordActor(req, companyId);
+      await requireDeletionApproval(db, req.actor, async () => {
+        const view = (await service.listViews(companyId, dbRef, actor)).views.find((candidate) => candidate.id === viewId);
+        return view ? { companyId, kind: "database view", id: view.id, name: view.name, details: "The records stay. You cannot undo a delete." } : null;
+      });
       const deleted = await service.deleteView(companyId, dbRef, viewId, actor);
       await logMutation(req, companyId, "record_view.deleted", "record_view", deleted.id, {
         dbRef,
@@ -807,9 +787,9 @@ export function recordRoutes(db: Db, storage?: StorageService) {
 
       let sanitizedSvgBody: Buffer | null = null;
       if (contentType === SVG_CONTENT_TYPE) {
-        if (file.size > MAX_ATTACHMENT_BYTES) {
+        if (file.size > MAX_SVG_SANITIZATION_BYTES) {
           throw unprocessable(
-            `SVG file is larger than the ${formatAttachmentSize(MAX_ATTACHMENT_BYTES)} sanitization limit`,
+            `SVG file is larger than the ${formatAttachmentSize(MAX_SVG_SANITIZATION_BYTES)} sanitization limit`,
             { code: "record_attachment_too_large" },
           );
         }

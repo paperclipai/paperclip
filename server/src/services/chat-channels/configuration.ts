@@ -60,7 +60,7 @@ import type {
 } from "@paperclipai/shared";
 
 import {
-  MAX_ATTACHMENT_BYTES,
+  MAX_BUFFERED_ATTACHMENT_BYTES,
 } from "../../attachment-types.js";
 
 import {
@@ -1075,7 +1075,7 @@ export function createChatConfiguration(db: Db, options: ChatConfigurationOption
       return {
         provider: "telegram",
         userName,
-        maxDownloadBytes: MAX_ATTACHMENT_BYTES,
+        maxDownloadBytes: MAX_BUFFERED_ATTACHMENT_BYTES,
         transport:
           endpoint.setup.telegramTransport === "long_polling"
             ? "long_polling"

@@ -46,9 +46,9 @@ export function unresolvedLinkTarget(href: string): boolean {
  * /<prefix>/<root>/...; the server serves its API only at /api. */
 export const APP_ROUTE_ROOTS: readonly string[] = ["activity", "agents", "approvals", "apps", "artifacts", "assistant-connections", "audit", "auth",
   "board-chat", "board-claim", "budgets", "chat-identity", "chats", "cli-auth", "companies", "company", "costs", "dashboard", "decisions",
-  "design-guide", "dev", "dot-connect", "execution-workspaces", "goals", "inbox", "instance", "invite", "issues", "mcp-connect", "mcp-device",
+  "design-guide", "dot-connect", "execution-workspaces", "goals", "inbox", "instance", "invite", "issues", "mcp-connect", "mcp-device",
   "oauth-handoff", "onboarding", "org", "plugins", "projects", "records", "requirements", "responsibilities", "routines", "runs", "search", "settings", "skills", "tasks",
-  "tests", "timeline", "tools", "u", "ux-lab", "workspaces"];
+  "teams", "tests", "timeline", "tools", "u", "ux-lab", "workspaces"];
 export type UnservedLinkReason = "protocol-relative" | "not-a-served-route";
 /** Why a rendered same-origin link opens nothing the product serves, or undefined when it does. `savedTargets` are the
  * Markdown targets of the saved reply that rendered it: the board repairs `//PREFIX/...` to `/PREFIX/...`, but the saved

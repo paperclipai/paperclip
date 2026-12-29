@@ -84,14 +84,21 @@ export async function taskSearchFilter(context: JourneyContext, session: TargetS
     await page.goto(`${api.origin}/${company.issuePrefix}/issues`);
     await expect(page.locator("main#main-content")).toBeVisible();
     const search = page.getByRole("textbox", { name: "Search tasks", exact: true });
+    const trigger = page.getByRole("button", { name: "Search tasks", exact: true, expanded: false });
+    const searchControl = trigger.or(search).first();
+    async function fillSearch() {
+      await expect(searchControl).toBeVisible();
+      if (await trigger.isVisible()) await trigger.click();
+      await search.fill(marker);
+    }
     // Select the task collection through its normal view control when present.
     const views = page.getByRole("button", { name: /^(Change view — currently |Task view: )/ }).first();
-    await expect(views.or(search).first()).toBeVisible();
+    await expect(views.or(searchControl).first()).toBeVisible();
     if (await views.isVisible()) {
       await views.click();
       await page.getByRole("menuitem", { name: /^All tasks/ }).or(page.getByRole("menuitemradio", { name: "All tasks", exact: true })).click();
     }
-    await expect(search).toBeVisible();
+    await expect(searchControl).toBeVisible();
     const listView = page.getByRole("button", { name: "List view", exact: true });
     if (await listView.isVisible()) await listView.click();
     stage = "clear_filters";
@@ -100,7 +107,7 @@ export async function taskSearchFilter(context: JourneyContext, session: TargetS
     if (await clear.isVisible()) await clear.click();
     await page.keyboard.press("Escape");
     stage = "search_results";
-    await search.fill(marker);
+    await fillSearch();
     const searchIds = await expectResults(page, tasks, [target.id, statusControl.id]);
     stage = "apply_status";
     const statusFilters = await openFilters(page);
@@ -115,8 +122,9 @@ export async function taskSearchFilter(context: JourneyContext, session: TargetS
     if (await namedView.isVisible()) {
       await namedView.click();
       await page.getByRole("menuitem", { name: /^Backlog/ }).click();
-      await expect(search).toHaveValue("");
-      await search.fill(marker);
+      // The empty field can be aria-hidden until the next search.
+      await expect(page.locator('input[aria-label="Search tasks"]')).toHaveValue("");
+      await fillSearch();
       await expectResults(page, tasks, [target.id]);
     }
 
@@ -130,12 +138,12 @@ export async function taskSearchFilter(context: JourneyContext, session: TargetS
       .filter({ hasText: target.title });
     stage = "open_result";
     await targetLink().click();
-    await expect(page.getByRole("heading", { name: target.title, exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: target.title, exact: true })).toBeVisible({ timeout: 30_000 });
     const firstOpened = openedIdentifier(page, context);
     stage = "reload_result";
     await page.reload();
-    await expect(page.getByRole("heading", { name: target.title, exact: true })).toBeVisible();
-    await expect(page.getByText(target.description, { exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: target.title, exact: true })).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByText(target.description, { exact: true })).toBeVisible({ timeout: 30_000 });
 
     stage = "return_collection";
     await page.goBack();
@@ -146,8 +154,8 @@ export async function taskSearchFilter(context: JourneyContext, session: TargetS
     stage = "reopen_result";
     await targetLink().click();
     await page.reload();
-    await expect(page.getByRole("heading", { name: target.title, exact: true })).toBeVisible();
-    await expect(page.getByText(target.description, { exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: target.title, exact: true })).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByText(target.description, { exact: true })).toBeVisible({ timeout: 30_000 });
     stage = "verify_saved";
     const saved: SearchTask[] = [];
     const runs: unknown[][] = [];

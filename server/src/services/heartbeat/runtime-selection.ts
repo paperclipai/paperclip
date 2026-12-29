@@ -45,6 +45,8 @@ import {
 } from "@paperclipai/db";
 import { getStartupTracer } from "../../instrumentation.js";
 import { documentService } from "../documents.js";
+import { buildHeartbeatRunStatusLiveEventPayload } from "../heartbeat-run-status-payload.js";
+import { publishLiveEvent } from "../live-events.js";
 import { readPortableTaskReseed } from "../plugin-task-ownership.js";
 import type { PluginTaskDescription } from "../environment-task-runtime.js";
 import { managedAgentProfileService } from "../managed-agent-profiles.js";
@@ -160,6 +162,7 @@ export interface HeartbeatRuntimeSelectionInput {
     managedAiRuntime: Awaited<ReturnType<typeof prepareManagedAiRuntime>> | undefined;
     codeModeEnabled?: boolean;
     interactiveDecisionViewsEnabled?: boolean;
+    installableRoutinesEnabled?: boolean;
     preparedInstructionsPromise?: Promise<Pick<HeartbeatRuntimeSelectionInput["config"], "runtimeConfig" | "instructionCopy">>;
   };
   recovery: { nativeLeaseOwner?: string; nativeRestartRecovery?: NativeRestartRecoveryClaim; onNativeExecutionLeaseAcquired?: () => Promise<void> };
@@ -891,7 +894,8 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           currentExecution: nativeExecution,
           executionTargetKind: executionTarget?.kind ?? "local",
           codeModeEnabled: input.config.codeModeEnabled === true,
-        interactiveDecisionViewsEnabled: input.config.interactiveDecisionViewsEnabled === true,
+          interactiveDecisionViewsEnabled: input.config.interactiveDecisionViewsEnabled === true,
+          installableRoutinesEnabled: input.config.installableRoutinesEnabled === true,
           lockedCurrentToolContractFingerprint: persistedProfile.nativeToolContractFingerprint,
         });
       }
@@ -1001,10 +1005,8 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       getNativeFreshSessionHandoff = nativeReviewRequest ? undefined : getFreshSessionHandoff;
       const projectedNativeProviderConfig = nativeRuntimeResolution.profile.backend === "cursor_cloud_api"
         || nativeRuntimeResolution.profile.backend === "codex_app_server"
-        || (nativeRuntimeResolution.profile.backend === "acpx_runtime" && ["claude_local", "grok_local"].includes(agentHarnessType(agent.adapterType, parseObject(agent.adapterConfig))))
+        || nativeRuntimeResolution.profile.backend === "acpx_runtime"
         || nativeRuntimeResolution.profile.backend === "opencode_server"
-        || (nativeRuntimeResolution.profile.backend === "acpx_runtime"
-          && parseObject(agent.adapterConfig).acpxAgent === "copilot")
         ? projectPaperclipRunnerTaskConfig(
             nativeRuntimeResolution.profile.backend,
             agent.adapterConfig,
@@ -1162,6 +1164,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         refreshTools: context.refreshTools === true,
         codeModeEnabled: input.config.codeModeEnabled === true,
         interactiveDecisionViewsEnabled: input.config.interactiveDecisionViewsEnabled === true,
+        installableRoutinesEnabled: input.config.installableRoutinesEnabled === true,
         buildExecution,
       });
       nativeExecution = nativeExecutionWithCheckpoint.execution;
@@ -1351,6 +1354,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
                         {
                           codeModeEnabled: input.config.codeModeEnabled === true,
                           interactiveDecisionViewsEnabled: input.config.interactiveDecisionViewsEnabled === true,
+                          installableRoutinesEnabled: input.config.installableRoutinesEnabled === true,
                           liveApps: usesLiveApps(nativeExecution!),
                         },
                       ),
@@ -1389,6 +1393,11 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
                 (previousNativeRun?.nativeSessionId === nativeSessionId
                   ? previousNativeRun.processStartedAt
                   : null),
+              processHostHash:
+                lockedRun.processHostHash ??
+                (lockedRun.processPid == null && previousNativeRun?.nativeSessionId === nativeSessionId
+                  ? previousNativeRun.processHostHash
+                  : null),
               nativeIssueId: lockedRun.nativeIssueId ?? issueRef.id,
               driverKind:
                 lockedRun.driverKind ??
@@ -1421,6 +1430,13 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
     );
     if (ownershipHeld) onNativeOwnershipHeld();
     if (!nativeSelected) return { selected: false };
+    if (run.runtimeMode !== "native") {
+      publishLiveEvent({
+        companyId: run.companyId,
+        type: "heartbeat.run.status",
+        payload: { ...buildHeartbeatRunStatusLiveEventPayload(run), status: "running", runtimeMode: "native" },
+      });
+    }
     stopControllerLease();
     if (nativeExecution?.provider.kind !== "cursor_cloud" && nativeExecution?.provider.kind !== "azure_foundry" && !activeEnvironmentLease) throw new Error("native_environment_lease_unavailable");
     nativeWorkspaceSync = nativeExecution?.provider.kind === "cursor_cloud" || nativeExecution?.provider.kind === "azure_foundry" || readRemoteWorkspaceAuthority(persistedExecutionWorkspace?.metadata) ? null
