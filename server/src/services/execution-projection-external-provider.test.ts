@@ -57,7 +57,7 @@ const now = new Date("2026-10-13T18:36:00Z");
     const offeredAt = new Date(now.getTime() + 15_000);
     const muse = await fixture("muse", { offeredAt });
     const claimed = await fixture("muse", { companyId: muse.companyId, claimed: true, offeredAt });
-    const dot = await fixture("openai_dot", { companyId: muse.companyId });
+    const dot = await fixture("openai_dot", { companyId: muse.companyId, offeredAt });
     const grok = await fixture("grok_bot", { companyId: muse.companyId, offeredAt });
     // Reservation/claim is not the Runner's native acceptance receipt.
     for (const [table, assignmentId] of [[museRunnerOperations, claimed.assignmentId], [dotRunnerOperations, dot.assignmentId], [dotRunnerOperations, grok.assignmentId]] as const) {
@@ -69,7 +69,10 @@ const now = new Date("2026-10-13T18:36:00Z");
       const projections = await executionProjectionsForRuns(db, muse.companyId, [muse.runId, claimed.runId, dot.runId, grok.runId], offeredAt);
       expect(projections.get(muse.runId)).toMatchObject({ phase: "waiting_for_provider", label: "Waiting for Muse", lastConfirmedActivityAt: offeredAt.toISOString() });
       expect(projections.get(claimed.runId)).toMatchObject({ phase: "waiting_for_provider", label: "Waiting for Muse", lastConfirmedActivityAt: offeredAt.toISOString() });
-      expect(projections.get(dot.runId)).toMatchObject({ phase: "waiting_for_provider", label: "Waiting for Dot" });
+      expect(projections.get(dot.runId)).toMatchObject({
+        phase: "waiting_for_provider", label: "Waiting for Dot", canStop: true,
+        lastConfirmedActivityAt: offeredAt.toISOString(),
+      });
       expect(projections.get(grok.runId)).toMatchObject({
         phase: "waiting_for_provider", label: "Waiting for Grok Bot", canStop: true,
         lastConfirmedActivityAt: offeredAt.toISOString(),

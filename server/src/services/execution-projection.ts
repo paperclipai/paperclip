@@ -457,7 +457,7 @@ export async function executionProjectionsForRuns(
   for (const { runId, offeredAt } of museOffered) waitingByRun.set(runId, { provider: "muse", offeredAt });
   for (const { runId, provider, offeredAt } of dotJournalOffered) {
     if (dotJournalProviderByRun.get(runId) === provider) {
-      waitingByRun.set(runId, provider === "grok_bot" ? { provider, offeredAt } : { provider });
+      waitingByRun.set(runId, { provider, offeredAt });
     }
   }
 
