@@ -194,14 +194,14 @@ function DuetPairingFields({ pairing, url }: { pairing: DotPairing; url: string 
   const id = useId();
   return <>
     <div className="space-y-2">
-      <p>1. Open {connectors} and add a custom connector. Use OAuth with automatic registration. If this URL belongs to another agent, leave it connected and use a separate Claude account. Only reconnect this agent’s own connector.</p>
+      <p>1. Open {connectors}. If another agent uses this URL, leave it connected and use a separate Claude account. Otherwise, add a custom connector or select your organization’s existing listing. Use OAuth with Claude’s OAuth client. Don’t add shared credentials.</p>
       <div className="flex items-center gap-2">
         <Input aria-label="Server URL" className="min-w-0 font-mono" value={url} readOnly onFocus={event => event.target.select()} />
         <CopyText text={url} ariaLabel="Copy server URL" className={buttonVariants({ variant: "outline", size: "sm" })}>Copy URL</CopyText>
       </div>
     </div>
     <div className="space-y-2">
-      <p>2. Paste the code only on the Paperclip consent page. Check the company, agent and permissions before approving. Keep it out of chat.</p>
+      <p>2. Choose Connect in Claude. Paste the code only on the Paperclip consent page. Check the company, agent and permissions before approving. Keep it out of chat.</p>
       <label htmlFor={id} className="text-xs text-muted-foreground">One-use pairing code · Expires {formatDateTime(pairing.expiresAt, { includeYear: false })}</label>
       <div className={`flex items-center gap-2 ${ANALYTICS_NO_CAPTURE_CLASS}`}>
         <Input id={id} type="password" readOnly autoComplete="off" value={pairing.pairingCode} onFocus={event => event.target.select()} />

@@ -63,6 +63,14 @@ export async function waitForReply(ctx: ChatCatalogContext, observationDeadlineA
     accept: ({ issue, runs }) => (observationDeadlineAt === undefined || Date.now() < observationDeadlineAt) && issue?.conversationState === "waiting" && runs.length === 1 && runs.every(run => run.status === "succeeded"),
     reject: ({ runs }) => runs.some(run => ["failed", "cancelled", "timed_out"].includes(run.status)) ? "Initial response failed" : undefined });
 }
+/** The fixture default allows the lead three turns a day; a case that declares more must save its own allowance. */
+export async function allowLeadTurns(ctx: ChatCatalogContext, turns: number) {
+  const leadPath = `/api/agents/${ctx.input.fixtures.agent.id}`;
+  const lead = await ctx.input.api.get<{ runtimeConfig: { heartbeat?: Record<string, unknown> } }>(leadPath);
+  await ctx.input.api.patch(leadPath, { runtimeConfig: { ...lead.runtimeConfig, heartbeat: { ...lead.runtimeConfig.heartbeat, maxDailyRuns: turns } } });
+  if ((await ctx.input.api.get<typeof lead>(leadPath)).runtimeConfig.heartbeat?.maxDailyRuns !== turns)
+    throw new Error(`The fixture requires its declared ${turns}-turn daily lead allowance`);
+}
 /** Before reading a finished turn's reply links: wait (bounded) for each finished source run's saved reply and its render.
  * A saved reply still unrendered after that wait gets one reload and a second wait; the outcome is kept as evidence. */
 const turnReplyWaitCounts = new WeakMap<ChatCatalogContext, number>();

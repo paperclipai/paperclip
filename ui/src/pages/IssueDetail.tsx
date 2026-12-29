@@ -20,6 +20,7 @@ import type {
   AcceptRoutineTemplateOfferInput,
   DeclineRoutineTemplateOfferInput,
   IssueQueuedCommentQueue,
+  MinichatPageContextPayload,
   RecommendRoutineTemplateInteraction,
 } from "@paperclipai/shared";
 import type { RoutineTemplateOfferAcceptedSummary } from "@/components/routines/RoutineTemplateOfferCard";
@@ -194,6 +195,7 @@ import {
   extractIssueTimelineEvents,
   extractIssueWorkModeChanges,
 } from "../lib/issue-timeline-events";
+import { projectChatDraftKey } from "@/components/project-chat/project-chat-room";
 import { queryKeys } from "../lib/queryKeys";
 import { keepPreviousDataForSameQueryTail } from "../lib/query-placeholder-data";
 import { useIssueWorkProducts } from "../hooks/useIssueWorkProducts";
@@ -3713,6 +3715,9 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
   conversation?: {
     agent: Agent; issue: Issue | null; userId?: string | null; ensureIssue: () => Promise<Issue>;
     onReady?: () => void;
+    projectId?: string | null;
+    pageContext?: MinichatPageContextPayload | null;
+    suppressBreadcrumbs?: boolean;
   };
   embeddedPanel?: EmbeddedTaskPanelHost;
 }) {
@@ -3727,7 +3732,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
   const [loadingTitleIssueId, setLoadingTitleIssueId] = useState<string | null>(null);
   useEffect(() => setLoadingTitleIssueId(null), [issueId, companyPrefix]);
   const [draftWorkMode, setDraftWorkMode] = useState<IssueWorkMode>("standard");
-  const draftIssue = useMemo(() => conversation ? agentChatDraft(conversation.agent, draftWorkMode) : undefined, [conversation?.agent, draftWorkMode]);
+  const draftIssue = useMemo(() => conversation ? agentChatDraft(conversation.agent, draftWorkMode, conversation.projectId ?? null) : undefined, [conversation?.agent, conversation?.projectId, draftWorkMode]);
   const pendingDraftWorkMode = useRef<IssueWorkMode | null>(null);
   const { companies, selectedCompanyId } = useCompany();
   // Classic Task Interface remains the sole task-chat-vs-pre-chat switch from
@@ -3877,6 +3882,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
   const coreIssueKey = issueId ? [...queryKeys.issues.detail(issueId), "core"] : null;
   const earlyConversationBootstrapInFlight = Boolean(
     conversation &&
+      !conversation.projectId &&
       registerEarlyAgentChatBootstrapAliases(
         queryClient,
         [
@@ -4455,8 +4461,15 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
   const chatPanelScopeUserKnown = sessionResolved || conversation?.userId !== undefined;
   const chatPanelCompanyId = conversation?.agent.companyId ?? null;
   const chatPanelAgentId = conversation?.agent.id ?? null;
+  const chatPanelProjectScoped = Boolean(conversation?.projectId);
   useLayoutEffect(() => {
-    if (isEmbeddedPanel || !chatPanelCompanyId || !chatPanelAgentId || !chatPanelScopeUserKnown) {
+    if (
+      isEmbeddedPanel ||
+      chatPanelProjectScoped ||
+      !chatPanelCompanyId ||
+      !chatPanelAgentId ||
+      !chatPanelScopeUserKnown
+    ) {
       return;
     }
     const scopeKey = agentChatPanelScopeKey(chatPanelCompanyId, currentUserId, chatPanelAgentId);
@@ -4470,6 +4483,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     };
   }, [
     isEmbeddedPanel,
+    chatPanelProjectScoped,
     chatPanelCompanyId,
     chatPanelAgentId,
     currentUserId,
@@ -4694,13 +4708,14 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     ...childIssues.filter((task) => task.parentId === issue?.id),
     ...(createdTasksQuery.data ?? EMPTY_ISSUES),
   ], [childIssues, createdTasksQuery.data, issue?.id]);
+  const hasConversationProp = Boolean(conversation);
   const resolvedTasksTab = useMemo(() => {
     if (tasksTab) return tasksTab;
     if (!streamlinedTaskDetailEnabled || !issue) return undefined;
     const createdTasks = createdTasksQuery.data ?? EMPTY_ISSUES;
     const hasError = createdTasksQuery.isError || childIssuesError;
     const isPendingRelated = !issue.id.startsWith("chat:")
-      && (childIssuesPending || (!conversation && !issue.conversationAgentId && createdTasksQuery.isPending));
+      && (childIssuesPending || (!hasConversationProp && !issue.conversationAgentId && createdTasksQuery.isPending));
     return {
       count: new Set([
         ...(issue?.createdFrom ? [issue.createdFrom.issue] : []),
@@ -4739,7 +4754,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     issue?.ancestors,
     issue?.createdFrom,
     issue?.conversationAgentId,
-    conversation,
+    hasConversationProp,
     currentUserId,
     resolvedIssueDetailState,
     location.state,
@@ -5992,7 +6007,17 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
         assertCurrentAccount();
         queryClient.setQueryData(queryKeys.issues.detail(writableIssueId), updated);
       }
-      return issuesApi.addComment(writableIssueId, body, reopen, interrupt, attachmentIds, clientRequestId ?? createUuid(), nativeCommand, null, replyToCommentId);
+      return issuesApi.addComment(
+        writableIssueId,
+        body,
+        reopen,
+        interrupt,
+        attachmentIds,
+        clientRequestId ?? createUuid(),
+        nativeCommand,
+        conversation?.pageContext ?? null,
+        replyToCommentId,
+      );
     },
     onMutate: async ({ body, reopen, interrupt, replyToCommentId }) => {
       // Start cache cancellation immediately but do not put it in front of the
@@ -6022,6 +6047,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
             clientStatus: queuedComment ? "queued" : "pending",
             queueTargetRunId: queuedComment?.id ?? null,
             replyToCommentId,
+            pageContext: conversation?.pageContext ?? null,
           })
         : null;
 
@@ -6568,6 +6594,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
             clientStatus: queuedComment ? "queued" : "pending",
             queueTargetRunId: queuedComment?.id ?? null,
             replyToCommentId,
+            pageContext: conversation?.pageContext ?? null,
           })
         : null;
 
@@ -7052,6 +7079,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
   useLayoutEffect(() => {
     if (isEmbeddedPanel) return;
     if (isAgentChatRoute) {
+      if (conversation?.suppressBreadcrumbs) return;
       setBreadcrumbs([
         {
           label: "Chat",
@@ -7088,6 +7116,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
   }, [
     isEmbeddedPanel,
     isAgentChatRoute,
+    conversation?.suppressBreadcrumbs,
     conversationAgentName,
     coordinatorWorkspaceEnabled,
     breadcrumbTitle,
@@ -7443,6 +7472,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
           <LazyAgentChatDraftTasksPanel
             companyId={conversation.agent.companyId}
             agentId={conversation.agent.id}
+            projectId={conversation.projectId}
             conversationScoped={coordinatorWorkspaceEnabled}
           />
         </Suspense>,
@@ -7503,6 +7533,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
           <Suspense fallback={null}>
           <LazyTaskSidePanel
             documentEditor={taskDocumentEditor}
+            projectId={conversation?.projectId}
             pluginPanels={pluginPanels}
             pluginPanelsLoading={pluginPanelsLoading}
             openedPluginPanelKeys={openedPluginPanelKeys.current}
@@ -7589,6 +7620,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     documentDeepLink,
     taskInterfaceSettingsLoaded,
     taskChatShellEnabled,
+    conversation?.projectId,
     taskDocumentEditor,
     currentUserId,
     coordinatorWorkspaceEnabled,
@@ -10327,7 +10359,8 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
                   currentUserId={currentUserId}
                   userLabelMap={userLabelMap}
                   userProfileMap={userProfileMap}
-                  draftKey={conversationAgent ? `paperclip:agent-chat-draft:${issue.companyId}:${currentUserId}:${conversationAgent.id}` : `paperclip:issue-comment-draft:${issue.id}`}
+                  draftKey={conversation?.projectId ? projectChatDraftKey({ companyId: issue.companyId, userId: currentUserId, projectId: conversation.projectId, recipient: `agent:${conversation.agent.id}` })
+                    : conversationAgent ? `paperclip:agent-chat-draft:${issue.companyId}:${currentUserId}:${conversationAgent.id}` : `paperclip:issue-comment-draft:${issue.id}`}
                   reassignOptions={commentReassignOptions}
                   currentAssigneeValue={actualAssigneeValue}
                   suggestedAssigneeValue={suggestedAssigneeValue}
@@ -10617,6 +10650,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
                   <Suspense fallback={null}>
                   <LazyTaskSidePanel
                     documentEditor={taskDocumentEditor}
+                    projectId={conversation?.projectId}
                     pluginPanels={pluginPanels}
                     pluginPanelsLoading={pluginPanelsLoading}
                     openedPluginPanelKeys={openedPluginPanelKeys.current}
