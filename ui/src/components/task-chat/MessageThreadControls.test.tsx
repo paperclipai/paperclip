@@ -97,6 +97,8 @@ it("brings the reply target of an unsent draft back after a reload, and not with
   createReplyDraft(key).set(target);
   expect(createReplyDraft(key).get()).toBeNull();
   saveDraft(key, "Make it shorter");
+  expect(createReplyDraft(key).get()).toBeNull();
+  createReplyDraft(key).set(target);
   expect(createReplyDraft(key).get()).toEqual(target);
   createReplyDraft(key).begin("attempt");
   expect(createReplyDraft(key).get()).toBeNull();

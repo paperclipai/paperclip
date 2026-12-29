@@ -4,7 +4,7 @@ import type { TaskChatItem, TaskChatLinkedTask, TaskChatMessageItem } from "./ta
 function taskAsReported(handoff: ConversationTaskHandoff, commentId: string): TaskChatLinkedTask {
   const ended = handoff.status === "done" || handoff.status === "cancelled";
   if (!ended || !handoff.checkInCommentIds?.includes(commentId)) return handoff;
-  return { ...handoff, status: "in_progress", group: undefined, groupReason: undefined };
+  return { ...handoff, status: "in_progress", displayStatus: null, group: undefined, groupReason: undefined };
 }
 
 export function reportedTasksByComment(handoffs: readonly ConversationTaskHandoff[]) {

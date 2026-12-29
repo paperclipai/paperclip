@@ -107,7 +107,10 @@ export function saveDraftReplyTarget(draftKey: string, target: DraftReplyTarget 
 
 export function loadDraftReplyTarget(draftKey: string): DraftReplyTarget | null {
   try {
-    if (!loadDraft(draftKey).trim() && !loadDraftAttachments(draftKey).length) return null;
+    if (!loadDraft(draftKey).trim() && !loadDraftAttachments(draftKey).length) {
+      saveDraftReplyTarget(draftKey, null);
+      return null;
+    }
     const value = JSON.parse(draftStorage(draftKey).getItem(`${draftKey}:reply:v1`) ?? "null");
     const valid = value && [value.id, value.authorName, value.excerpt].every((entry) => typeof entry === "string")
       && (value.preview === undefined || typeof value.preview === "string");
