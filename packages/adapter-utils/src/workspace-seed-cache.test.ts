@@ -171,6 +171,29 @@ it("overlaps generation reads within a fixed bound for capacity and eviction", a
   }
 });
 
+it("shares the cache directory scan limit across concurrent seed publishers", async () => {
+  const f = await fixture();
+  for (let i = 0; i < 32; i++) await fs.mkdir(path.join(f.workspace, generation(i)), { recursive: true });
+
+  const opendir = fs.opendir.bind(fs);
+  let active = 0, peak = 0;
+  vi.spyOn(fs, "opendir").mockImplementation(async (...args) => {
+    peak = Math.max(peak, ++active);
+    const dir = await opendir(...args);
+    const entries = dir[Symbol.asyncIterator].bind(dir);
+    dir[Symbol.asyncIterator] = async function* () {
+      try { return yield* entries(); } finally { active--; }
+    };
+    return dir;
+  });
+
+  const publish = (i: number) => publishWorkspaceSeedGeneration(f.workspace, generation(i), f.seed, { scope: "company" });
+  expect(await Promise.all([publish(32), publish(33)])).toEqual([true, true]);
+  expect(active).toBe(0);
+  expect(peak).toBeGreaterThan(1);
+  expect(peak).toBeLessThanOrEqual(32);
+});
+
 it("stops new workspace generations at capacity while retaining reusable and per-run seeds", async () => {
   const f = await fixture(); const options = { companyDirectory: f.company, limits: { workspaceGenerations: 1 } };
   expect(await publishWorkspaceSeedGeneration(f.workspace, generation(1), f.seed, options)).toBe(true);

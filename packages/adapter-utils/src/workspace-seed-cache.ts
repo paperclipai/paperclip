@@ -185,13 +185,24 @@ async function evictSeedGenerations(company: string, root: string, input: {
   return true;
 }
 
+let cacheDirectorySlots = 32;
+const waitingForDirectory: Array<() => void> = [];
+
 async function limitedCachePaths(directory: string, limit: number) {
-  const paths: string[] = [];
-  for await (const { name } of await fs.opendir(directory)) {
-    if (paths.length + 1 > limit) return null;
-    paths.push(path.join(directory, name));
+  if (cacheDirectorySlots > 0) cacheDirectorySlots--;
+  else await new Promise<void>(resume => waitingForDirectory.push(resume));
+  try {
+    const paths: string[] = [];
+    for await (const { name } of await fs.opendir(directory)) {
+      if (paths.length + 1 > limit) return null;
+      paths.push(path.join(directory, name));
+    }
+    return paths;
+  } finally {
+    const resume = waitingForDirectory.shift();
+    if (resume) resume();
+    else cacheDirectorySlots++;
   }
-  return paths;
 }
 
 async function generationBytes(directory: string) {
