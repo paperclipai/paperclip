@@ -84,6 +84,11 @@ under the paired company and agent, with the operator's access as an additional
 limit. Use `identify` to check the current company, named agent, generation
 and available operations. Public detector checks cannot read a task.
 
+For a shorter page, pass an integer `limit` from 1 to 50 to `task.list`
+or `task.search`. Both default to 50. Use the returned `nextCursor` as
+`after` to continue. The cursor identifies the last task returned to you.
+If the server reaches its scan limit, narrow the search text.
+
 | Request in Muse | Client operation |
 | --- | --- |
 | “Is the release notes task assigned and in progress?” | Use `task.search` with its title, then `task.read` with the matching UUID. Use `task.history` for posted comments, or `task.document.read` with the key for a saved document. |

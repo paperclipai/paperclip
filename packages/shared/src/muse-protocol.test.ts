@@ -36,6 +36,18 @@ it("keeps Muse directory queries and direct task changes narrow and unambiguous"
     expect(museCommandSchema.safeParse(value).success).toBe(false);
   }
 });
+
+it.each([
+  { version: 1, query: "task.list" },
+  { version: 1, query: "task.search", text: "Release notes" },
+])("accepts optional task page limits from 1 through 50 on $query", (query) => {
+  for (const value of [query, { ...query, limit: 1 }, { ...query, limit: 50 }]) {
+    expect(museQuerySchema.parse(value)).toEqual(value);
+  }
+  for (const limit of [0, 51, 1.5, "1", null]) {
+    expect(museQuerySchema.safeParse({ ...query, limit }).success).toBe(false);
+  }
+});
 const questionSet = {
   schema: "paperclip.question_set.v1",
   questions: [{ id: "answer", prompt: "What should happen next?", required: true, answerMode: "text" }],
