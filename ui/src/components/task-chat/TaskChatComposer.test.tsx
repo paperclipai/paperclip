@@ -33,6 +33,7 @@ import {
   saveDraftSubmission,
 } from "../../lib/composer-draft";
 import { CommentSubmissionUnknownError } from "../../lib/comment-submit-result";
+import { classifySendFailure } from "@/lib/pending-send";
 import { ApiError } from "../../api/api-error";
 import { queryKeys } from "../../lib/queryKeys";
 import { useAccountBoundMutation } from "../../hooks/useAccountBoundMutation";
@@ -951,7 +952,10 @@ beforeEach(() => {
       const settle: Array<{ resolve: () => void; reject: (error: Error) => void }> = [];
       const onAdd = vi.fn((...args: unknown[]) => new Promise<void>((resolve, reject) => {
         sent.push({ body: args[0], id: args[4], to: draft.begin(args[4] as string) });
-        settle.push({ resolve, reject });
+        settle.push({ resolve, reject: reason => {
+          if (classifySendFailure(reason) === "rejected") draft.fail(args[4] as string);
+          reject(reason);
+        } });
       }));
       const control = { draft, composerRef: { current: null }, currentUserId: null, react: vi.fn(), nameOf: () => "" };
       const view = (confirmed: string[] = []) => render(<MessageThreadProvider control={control}>
@@ -1037,6 +1041,43 @@ beforeEach(() => {
         ["To one", "one"], ["To two", "two"], ["To three", "three"],
       ]);
       expect(localStorage.getItem(key)).toBe("Next");
+    });
+
+    it("does not turn an ordinary draft into a reply when a waiting reply is refused", async () => {
+      const { draft, sent, settle } = await failFirst(new ApiError("Refused", 422, {}));
+      await send("To one, fixed");
+      typeText("An ordinary message");
+      settle[1]!.resolve();
+      await flushAsync();
+      await flushAsync();
+      settle[2]!.reject(new ApiError("Refused", 422, {}));
+      await flushAsync();
+      await flushAsync();
+      expect(draft.get()).toBeNull();
+      expect(editable().textContent).toBe("An ordinary message");
+      expect(heldList()?.textContent).toContain("To twoTo three");
+      await send("An ordinary message");
+      for (const index of [3, 4, 5]) {
+        settle[index]!.resolve();
+        await flushAsync();
+        await flushAsync();
+      }
+      expect(sent.slice(3).map(({ body, to }) => [body, to])).toEqual([
+        ["An ordinary message", undefined], ["To two", "two"], ["To three", "three"],
+      ]);
+    });
+
+    it("restores the reply target when a resend is refused", async () => {
+      const { draft, sent, settle } = await failFirst(new TypeError("Failed to fetch"));
+      expect(draft.get()).toBeNull();
+      await press("Resend now");
+      expect(sent).toHaveLength(2);
+      settle[1]!.reject(new ApiError("Refused", 422, {}));
+      await flushAsync();
+      await flushAsync();
+      expect(draft.get()?.id).toBe("one");
+      expect(heldList()?.textContent).toContain("To twoTo three");
+      expect(sent).toHaveLength(2);
     });
 
     it("moves them to the draft on request", async () => {

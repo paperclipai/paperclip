@@ -1675,6 +1675,7 @@ export function TaskChatComposer({
         // A definitive answer: the text is already back in the editor.
         if (taskKey) clearDraftSubmission(taskKey, submission.attemptId);
         if (mountedTaskKey.current === taskKey) {
+          replyDraft?.restoreAttempt(submission.attemptId);
           setUncertainSubmission(null);
           setActionError(describeError(error, { action: "send this message" }).body);
         }
@@ -1698,6 +1699,7 @@ export function TaskChatComposer({
     if (!uncertainSubmission) return;
     settledSubmissionIds.current.add(JSON.stringify([draftKey, uncertainSubmission.attemptId]));
     if (draftKey) clearDraftSubmission(draftKey, uncertainSubmission.attemptId);
+    replyDraft?.restoreAttempt(uncertainSubmission.attemptId);
     setUncertainSubmission(null);
   }
 

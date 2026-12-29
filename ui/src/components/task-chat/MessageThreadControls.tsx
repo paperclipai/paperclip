@@ -19,6 +19,7 @@ export function createReplyDraft() {
   let target: TaskChatReplyTarget | null = null;
   const attempts = new Map<string, TaskChatReplyTarget | null>();
   const replayed = new Map<string, string | undefined>();
+  const assigned = new Set<string>();
   const listeners = new Set<() => void>();
   const set = (next: TaskChatReplyTarget | null) => {
     target = next;
@@ -41,6 +42,7 @@ export function createReplyDraft() {
     },
     assign(attemptId: string, taken: TaskChatReplyTarget | null) {
       attempts.set(attemptId, taken);
+      assigned.add(attemptId);
     },
     replay(attemptId: string, replyToCommentId: string | undefined) {
       if (!attempts.has(attemptId)) replayed.set(attemptId, replyToCommentId);
@@ -54,6 +56,9 @@ export function createReplyDraft() {
       return attempts.get(attemptId)?.id;
     },
     fail(attemptId: string) {
+      if (!assigned.has(attemptId)) this.restoreAttempt(attemptId);
+    },
+    restoreAttempt(attemptId: string) {
       const failed = attempts.get(attemptId);
       if (failed && !target) set(failed);
     },
