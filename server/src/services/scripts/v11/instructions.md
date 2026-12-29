@@ -30,7 +30,21 @@ The client loads the supported `/opt/hatch/skills/skill-creator/bin/dynamic_cred
 
 ### Upgrade an existing v10 binding
 
-Use the verified v11 files and the existing live v10 binding once its active work and recovery have settled. Run `python3 "$HOME/.config/paperclip-muse/v11/client.py" --binding '<existing binding UUID>' upgrade`. The helper confirms the recorded company, agent and generation over Secure Vault and verifies server support and registration for v11 before changing the paired skill and detector wrapper. Keep the exact hook registration and cadence. Use the v11 executable from then on. The v10 state directory stays authoritative, including its mailbox, command keys, prepared request IDs and all continuation files. Use the `statePath` returned by `status` for that binding in the examples below. After interruption, the client rechecks v11 support before completing publication. If verification fails, preserve the binding's files and report the failure. Older bindings must settle their original work and receipts in their installed client before a new setup.
+Use the verified v11 files and the existing live v10 binding once its active work and recovery have settled.
+
+1. List the actual registrations with `hooks.list({include_disabled: true})`. Find the single enabled Paperclip detector for this exact binding and retain its hook ID, absolute script path and cadence. Muse may have copied the script to a name ending in `-2.sh` or another numeric suffix. Use the path from the enabled registration. Stop if the registration is missing, ambiguous, running with arguments, or points to an unrecognized copy. Resolve the exact registration through Muse's supported hook controls before upgrading.
+2. Pass that exact registered script path to the verified installer.
+
+   ```sh
+   python3 "$HOME/.config/paperclip-muse/v11/client.py" --binding '<existing binding UUID>' upgrade \
+     --hook-script '<absolute script path from the enabled Muse registration>'
+   ```
+
+   The client accepts only the known wrapper for this binding under `~/hooks/scripts/`. It confirms the company, agent and generation over Secure Vault, checks server support, and switches the selected wrapper and paired skill in place. Keep the registered ID and cadence. It saves the chosen path before registration and retries interrupted publication on that same path. If verification fails, preserve the binding's files and report the failure.
+3. List hooks again with disabled definitions included. Verify the same hook ID is enabled at the same cadence and its path matches `detectorScriptPath` in the upgrade result. Check that the registered script now launches `v11/detector.sh` with the exact binding and the `v10` state argument. Other copies of the detector for this binding must remain inactive.
+4. End the setup conversation. For qualification, assign new work from Paperclip and observe a separate detector wake run the v11 executable with `pickup --brief`. Verify native acceptance and the saved result. An authenticated `status` response checks identity and version support.
+
+Keep the v10 state directory for this binding. It holds the authoritative mailbox, original command keys, prepared request IDs and continuation files. Use the `statePath` returned by `status` for that binding in the examples below. Older bindings must settle their original work and receipts in their installed client before a new setup.
 
 Use these shell variables in the following examples, replacing the binding with the UUID in the successful pairing receipt:
 
@@ -160,6 +174,8 @@ The client adds `version` and journals a stable command `requestId`:
 Discovery list queries accept optional `queryText`, `limit` (at most 50), and the exact `nextCursor` as `after`. Use the agent or project `id`, or the person's `userId`. Creation requires a title and defaults to unassigned Todo. Creation also accepts `parentId` and `priority`. Use at most one of `assigneeAgentId` or `assigneeUserId`. An update sends only requested fields among title, description, priority, status, and assignee. An update may clear the description or the assignee with an explicit `null` in that field. Direct status changes cover `backlog` and `todo`. Priorities are `critical`, `high`, `medium` and `low`. Omit absent optional fields and substitute real IDs from the paired catalog.
 
 Use one stable command key and exact arguments for each change. Use the successful authenticated result and its task link. After a lost response, `receipt --key` can identify the local request. Submit the unchanged command with the same key to reconcile its receipt through Paperclip. A denied, conflicting or unknown outcome does not authorize a replacement ID, alternate command, or managed intake.
+
+When a saved task change includes `wakeAdmission.status` of `failed`, tell the user the task change was saved and the wake for the assignee failed. Include the task link. Preserve the change and its original command key. Wait for a separate user request before requesting new work.
 
 Use `work.request` for an existing eligible assignment to this Muse agent. Use `turn.request` once for new work the user delegates to Muse. It creates one assigned intake and uses ordinary scheduling and native admission. Wait for the offered assignment and complete the actual requested work there.
 

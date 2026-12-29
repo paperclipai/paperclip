@@ -555,7 +555,7 @@ urllib.request.build_opener = lambda *args: Opener()
         if wrapper:
             installed = client_module.ROOT / "detector.sh"
             installed.write_bytes(detector.read_bytes())
-            invocation = [str(client_module.HOOK_ROOT / ("paperclip-muse-" + BINDING + ".sh"))]
+            invocation = [str(client_module.HOOK_ROOT / ("paperclip-muse-" + BINDING + ".sh") if wrapper is True else wrapper)]
         else:
             invocation = ['bash', str(detector), BINDING]
         result = subprocess.run(invocation,
@@ -1447,6 +1447,29 @@ class WorkerRoundTrips(unittest.TestCase):
     def tool(self):
         return {"status": "completed", "isError": False, "result": {"completionReport": self.report}}
 
+    def assert_legacy_late_correction(self, proof):
+        self.assertEqual(client_module.VERSION, "10")
+        self.accepted()
+        with patch.object(client_module, "http", side_effect=[
+                self.empty, TimeoutError(), proof["reportReceipt"], proof["finishReceipt"]]) as transport:
+            with self.assertRaises(TimeoutError):
+                self.client.complete(ASSIGNMENT, proof["arguments"])
+            self.reopen()
+            for _ in range(2):
+                self.assertEqual(self.client.complete(ASSIGNMENT, proof["arguments"]), proof["finishReceipt"])
+        mailbox, proposal, reconcile, finish = [call.args[1] for call in transport.call_args_list]
+        self.assertEqual([mailbox["query"], proposal["command"], reconcile["query"], finish["command"]],
+                         ["mailbox", "tool", "operation.receipt", "finish"])
+        self.assertEqual(reconcile["requestId"], proposal["requestId"])
+        self.assertEqual(proposal["arguments"], proof["arguments"])
+        self.assertEqual(finish["result"], proof["reportReceipt"]["result"]["completionReport"])
+
+    @unittest.skipUnless(client_module.VERSION == "10", "v10 compatibility after a late correction")
+    def test_legacy_late_correction_completion_recovers_the_admitted_report(self):
+        self.assert_legacy_late_correction({
+            "arguments": self.arguments, "reportReceipt": self.tool(), "finishReceipt": {"status": "completed"},
+        })
+
     def test_brief_pickup_persists_exact_projection_before_return_and_never_claims(self):
         page = self.page()
         with patch.object(client_module, "http", return_value=page) as transport:
@@ -1925,6 +1948,9 @@ class TaskAccessClient(unittest.TestCase):
         original_work = work.read_bytes()
         lock = (previous / "client.lock").stat().st_ino
         wrapper = client_module.HOOK_ROOT / ("paperclip-muse-" + BINDING + ".sh")
+        old_wrapper = wrapper.read_bytes()
+        active_wrapper = wrapper.with_name(wrapper.stem + "-2.sh")
+        shutil.copy2(wrapper, active_wrapper)
         other_hook = wrapper.with_name("unrelated.sh")
         other_hook.write_text("unrelated\n")
         with self.assertRaisesRegex(RuntimeError, "upgrade command first"):
@@ -1935,19 +1961,29 @@ class TaskAccessClient(unittest.TestCase):
             self.assertEqual(url, ORIGIN + "/api/muse/v1/queries")
             calls.append(body)
             return identity()
-        result = self.cli(["upgrade"], {}, transport)
+        result = self.cli(["upgrade", "--hook-script", str(active_wrapper)], {}, transport)
         self.assertEqual(result["statePath"], str(previous))
+        self.assertEqual(result["detectorScriptPath"], str(active_wrapper))
         self.assertEqual(calls, [{"version": 1, "query": "identify"}, {"version": 1, "query": "identify", "clientVersion": "11"}])
         self.assertEqual(journal.read_bytes(), original)
         self.assertEqual(work.read_bytes(), original_work)
         self.assertEqual((previous / "client.lock").stat().st_ino, lock)
         self.assertFalse((client_module.ROOT / BINDING).exists())
-        self.assertIn('v11/detector.sh" "' + BINDING + '" v10', wrapper.read_text())
+        self.assertEqual(wrapper.read_bytes(), old_wrapper)
+        self.assertIn('v11/detector.sh" "' + BINDING + '" v10', active_wrapper.read_text())
         self.assertEqual(other_hook.read_text(), "unrelated\n")
         self.assertIn('MUSE_STATE="$HOME/.config/paperclip-muse/v10/$MUSE_BINDING"', self.client.skill_path().read_text())
-        output, requests = self.run_detector(response={"version": 1, "signal": {"reference": "sha256:" + "a" * 64}}, wrapper=True)
+        output, requests = self.run_detector(response={"version": 1, "signal": {"reference": "sha256:" + "a" * 64}}, wrapper=active_wrapper)
         self.assert_public_request(requests)
-        self.assertIn("v11/client.py", output)
+        self.assertIn('v11/client.py" --binding ' + BINDING + " pickup --brief", output)
+        def pickup(url, body, token):
+            self.assertEqual(token, CREDENTIAL_NAME)
+            self.assertEqual(url, ORIGIN + "/api/muse/v1/queries")
+            self.assertEqual(body, {"version": 1, "query": "mailbox", "after": 12, "includeOffer": True})
+            return {"bindingId": BINDING, "generation": 1, "items": [], "nextCursor": 12}
+        self.assertEqual(self.cli(["pickup", "--brief"], {}, pickup)["nextCursor"], 12)
+        self.assertEqual(self.cli(["status"], {}, transport)["detectorScriptPath"], str(active_wrapper))
+        self.assertEqual(wrapper.read_bytes(), old_wrapper)
         def reconcile(url, body, token):
             self.assertEqual(body, json.loads(original)["command"])
             return {"status": "created", "issueId": ASSIGNMENT}
@@ -1956,7 +1992,10 @@ class TaskAccessClient(unittest.TestCase):
     def test_upgrade_checks_authenticated_scope_and_resumes_interrupted_publication(self):
         previous, _, journal = self.configure_real_v10()
         original = journal.read_bytes()
-        wrapper = client_module.HOOK_ROOT / ("paperclip-muse-" + BINDING + ".sh")
+        canonical = client_module.HOOK_ROOT / ("paperclip-muse-" + BINDING + ".sh")
+        wrapper = canonical.with_name(canonical.stem + "-2.sh")
+        shutil.copy2(canonical, wrapper)
+        upgrade = ["upgrade", "--hook-script", str(wrapper)]
         old_wrapper = wrapper.read_bytes()
         old_skill = self.client.skill_path().read_bytes()
         old_server = {**identity(), "supportedClientVersions": ["10"]}
@@ -1965,34 +2004,35 @@ class TaskAccessClient(unittest.TestCase):
         detector.unlink()
         transport = Mock(return_value=identity())
         with self.assertRaisesRegex(RuntimeError, "Install all three verified v11 assets"):
-            self.cli(["upgrade"], {}, transport)
+            self.cli(upgrade, {}, transport)
         transport.assert_not_called()
         self.assertFalse((previous / "v11-upgrade.json").exists())
         self.assertEqual(wrapper.read_bytes(), old_wrapper)
         detector.write_bytes(detector_bytes)
         for altered in ({"generation": 2}, {"agentId": ASSIGNMENT}, {"companyId": ASSIGNMENT}):
             with self.subTest(altered=altered), self.assertRaises(RuntimeError):
-                self.cli(["upgrade"], {}, lambda *_: {**identity(), **altered})
+                self.cli(upgrade, {}, lambda *_: {**identity(), **altered})
             self.assertFalse((previous / "v11-upgrade.json").exists())
             self.assertEqual(wrapper.read_bytes(), old_wrapper)
         unversioned_old_server = {key: value for key, value in old_server.items() if key != "supportedClientVersions"}
         for response in (unversioned_old_server, old_server):
             transport = Mock(return_value=response)
             with self.assertRaisesRegex(RuntimeError, "has not advertised support"):
-                self.cli(["upgrade"], {}, transport)
+                self.cli(upgrade, {}, transport)
             transport.assert_called_once()
             self.assertFalse((previous / "v11-upgrade.json").exists())
             self.assertEqual(wrapper.read_bytes(), old_wrapper)
             self.assertEqual(self.client.skill_path().read_bytes(), old_skill)
         transport = Mock(side_effect=[identity(), RuntimeError("Synthetic registration failed")])
         with self.assertRaisesRegex(RuntimeError, "registration failed"):
-            self.cli(["upgrade"], {}, transport)
+            self.cli(upgrade, {}, transport)
         self.assertEqual(transport.call_count, 2)
-        self.assertFalse((previous / "v11-upgrade.json").exists())
+        marker = json.loads((previous / "v11-upgrade.json").read_text())
+        self.assertEqual(marker, {"generation": 1, "published": False, "hookScript": wrapper.name})
         self.assertEqual(wrapper.read_bytes(), old_wrapper)
         self.assertEqual(self.client.skill_path().read_bytes(), old_skill)
         with patch.object(client_module, "save_text", side_effect=OSError("Synthetic failed publication")), self.assertRaises(OSError):
-            self.cli(["upgrade"], {}, lambda *_: identity())
+            self.cli(upgrade, {}, lambda *_: identity())
         self.assertEqual(wrapper.read_bytes(), old_wrapper)
         self.assertFalse(json.loads((previous / "v11-upgrade.json").read_text())["published"])
         with self.assertRaisesRegex(RuntimeError, "has not advertised support"):
@@ -2002,7 +2042,54 @@ class TaskAccessClient(unittest.TestCase):
         self.assertFalse(json.loads((previous / "v11-upgrade.json").read_text())["published"])
         result = self.cli(["status"], {}, lambda *_: identity())
         self.assertEqual(result["localClientVersion"], "11")
+        self.assertEqual(result["detectorScriptPath"], str(wrapper))
+        self.assertEqual(canonical.read_bytes(), old_wrapper)
+        self.assertIn('v11/detector.sh" "' + BINDING + '" v10', wrapper.read_text())
         self.assertTrue(json.loads((previous / "v11-upgrade.json").read_text())["published"])
+        self.assertEqual(journal.read_bytes(), original)
+
+    def test_upgrade_verifies_an_already_upgraded_canonical_detector_in_place(self):
+        previous, _, journal = self.configure_real_v10()
+        original = journal.read_bytes()
+        wrapper = client_module.HOOK_ROOT / ("paperclip-muse-" + BINDING + ".sh")
+        upgrade = ["upgrade", "--hook-script", str(wrapper)]
+        transport = Mock(return_value=identity())
+        self.assertEqual(self.cli(upgrade, {}, transport)["detectorScriptPath"], str(wrapper))
+        wrapper_inode = wrapper.stat().st_ino
+        # A previous v11 candidate did not record the selected hook. Require
+        # the explicit registration again and preserve the existing v10 state.
+        client_module.save(previous / "v11-upgrade.json", {"generation": 1, "published": True})
+        transport.reset_mock()
+        with self.assertRaisesRegex(RuntimeError, "exact registered detector"):
+            self.cli(["status"], {}, transport)
+        transport.assert_not_called()
+        for _ in range(2):
+            self.assertEqual(self.cli(upgrade, {}, transport)["detectorScriptPath"], str(wrapper))
+            self.assertEqual(wrapper.stat().st_ino, wrapper_inode)
+        self.assertEqual(journal.read_bytes(), original)
+
+    def test_upgrade_refuses_unknown_or_linked_detector_paths_without_registration(self):
+        previous, _, journal = self.configure_real_v10()
+        original = journal.read_bytes()
+        wrapper = client_module.HOOK_ROOT / ("paperclip-muse-" + BINDING + ".sh")
+        original_wrapper = wrapper.read_bytes()
+        outside = Path(self.temporary.name) / wrapper.name
+        arbitrary = wrapper.with_name("different-hook.sh")
+        symlink = wrapper.with_name(wrapper.stem + "-2.sh")
+        wrong_script = wrapper.with_name(wrapper.stem + "-3.sh")
+        shutil.copy2(wrapper, outside)
+        shutil.copy2(wrapper, arbitrary)
+        symlink.symlink_to(outside)
+        shutil.copy2(wrapper, wrong_script)
+        wrong_script.write_text("#!/usr/bin/env bash\nexit 0\n")
+        transport = Mock(return_value=identity())
+        for path in (outside, arbitrary, symlink, wrong_script):
+            with self.subTest(path=path.name), self.assertRaisesRegex(RuntimeError, "registered detector"):
+                self.cli(["upgrade", "--hook-script", str(path)], {}, transport)
+        transport.assert_not_called()
+        self.assertFalse((previous / "v11-upgrade.json").exists())
+        self.assertEqual(wrapper.read_bytes(), original_wrapper)
+        self.assertEqual(outside.read_bytes(), original_wrapper)
         self.assertEqual(journal.read_bytes(), original)
 
     def test_fresh_configuration_waits_for_authorized_version_before_publishing(self):
@@ -2029,6 +2116,12 @@ class TaskAccessClient(unittest.TestCase):
             self.assertFalse((self.client.directory / "receiver.json").exists())
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--legacy-late-correction"]:
+        proof = json.load(sys.stdin)
+        fixture = WorkerRoundTrips()
+        case = unittest.FunctionTestCase(lambda: fixture.assert_legacy_late_correction(proof),
+                                         setUp=fixture.setUp, tearDown=fixture.tearDown)
+        sys.exit(0 if unittest.TextTestRunner().run(case).wasSuccessful() else 1)
     if sys.argv[1:] == ["--receiver-sequence"]:
         sequence = json.load(sys.stdin)
         BINDING, ORIGIN, SCOPE = sequence["bindingId"], sequence["origin"], sequence["scope"]

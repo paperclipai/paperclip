@@ -92,8 +92,9 @@ native effects block that access.
 
 Use the same command key and body after a lost response. The v11 client
 resubmits that request to check current authority. A pending assignment
-notification resumes with its original queue receipt ID. A skipped admission
-is a failure. If admission is uncertain, reconcile that request before doing
+notification resumes with its original queue receipt ID. A saved task can
+have a failed `wakeAdmission`. Tell the user which change was saved and
+that the agent did not start. If admission is uncertain, reconcile that request before doing
 anything else. Never use a new turn to repeat a denied or uncertain change.
 
 For corrections, use the assignment's `get_task_history` with the pending
@@ -101,20 +102,23 @@ For corrections, use the assignment's `get_task_history` with the pending
 reporting. With v11, send `feedback.consume` with the history request ID
 and the exact comment IDs and revisions you saved. Paperclip checks the
 body and current revision of each comment. A lost history response leaves
-the correction pending. Earlier clients retain their original receipt behavior.
+the correction pending. Earlier clients can finish the original report if
+a correction arrives too late. Unread corrections stay queued for follow-up.
 
 ### Testing the v11 candidate
 
-Invitations continue to install v10 while the four v11 asset routes await
-Cloud deployment. Before testing v11, verify the exact manifest, client,
+Invitations continue to install v10. Before testing v11, verify the exact manifest, client,
 detector and instructions hashes through tenant ingress. The unversioned
 `identify` response must include `"11"` in `supportedClientVersions`.
 Use the [v11 instructions](../server/src/services/scripts/v11/instructions.md)
 for a fresh installation or an explicit upgrade of an idle, verified v10
 binding. An upgrade keeps that binding's v10 state directory, lock and
-journal. Preserve unrelated hooks. Verify the expanded catalog using v11
-and check authenticated pickup separately. A local contract test cannot
-certify an installed detector.
+journal. List hooks including disabled registrations and pass the exact
+enabled script path to `upgrade --hook-script`, including any numeric suffix.
+Stop if there is no unique match. Keep the registration ID and cadence,
+and leave unrelated hooks alone. Check that the installed client reports
+the same script path. Verify the expanded catalog and confirm a separate
+autonomous wake actually executes v11 pickup and saves its result.
 
 After a verified background response, the agent can still be finishing setup. Wait for the agent to show ready. If an idle create or comment arrives during that transition, Paperclip allows up to one second for setup to finish before returning a retryable 503. Reuse the original request ID and payload. Paused or revoked agents cannot use this wait to regain access.
 

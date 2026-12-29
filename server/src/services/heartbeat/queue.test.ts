@@ -265,13 +265,16 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     }).returning())[0] : undefined;
     const receiptId = randomUUID();
     const authorize = vi.fn(async () => {});
+    const suppliedMarkers = { grokChatFollowUpRunId: randomUUID(), museChatFollowUpRunId: randomUUID() };
+    const expectedPayload = { issueId: issue.id, ...(comment ? { commentId: comment.id } : {}) };
     const opts = {
       source: comment ? "automation" as const : "assignment" as const,
       triggerDetail: "system" as const,
       reason: comment ? "issue_commented" : "issue_assigned",
       requestedByActorType: "agent" as const, requestedByActorId: requester.id, requestedByActorCompanyId: f.company.id,
       idempotencyKey: `test-direct:${receiptId}`,
-      payload: { issueId: issue.id, ...(comment ? { commentId: comment.id } : {}) },
+      payload: { ...expectedPayload, ...suppliedMarkers, _paperclipWakeContext: { ...suppliedMarkers } },
+      contextSnapshot: { ...suppliedMarkers },
       issueStateGuard: {
         statuses: ["todo"], assigneeAgentId: f.agent.id,
         statusVersion: issue.statusVersion + (kind === "stale assignment" ? 1 : 0),
@@ -294,9 +297,15 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(receipts).toHaveLength(1);
     expect(receipts[0]).toMatchObject({
       id: receiptId, companyId: f.company.id, agentId: f.agent.id, requestedByActorId: requester.id, idempotencyKey: opts.idempotencyKey,
-      payload: expect.objectContaining(opts.payload),
+      payload: expect.objectContaining(expectedPayload),
     });
     const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agent.id));
+    for (const key of Object.keys(suppliedMarkers)) {
+      expect(receipts[0].payload).not.toHaveProperty(key);
+      expect(receipts[0].payload?._paperclipWakeContext ?? {}).not.toHaveProperty(key);
+      expect(runs[0]?.contextSnapshot ?? {}).not.toHaveProperty(key);
+    }
+    expect(opts.payload).toMatchObject(suppliedMarkers);
     if (kind === "stale assignment") {
       expect(first).toBeNull();
       expect(retry).toBeNull();
@@ -310,7 +319,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
       await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runs[0].id));
       await expect(restarted.enqueueWakeup(f.agent.id, opts)).resolves.toMatchObject({ id: runs[0].id, status: "succeeded" });
     }
-    expect(authorize).toHaveBeenCalledTimes(kind === "stale assignment" ? 0 : kind === "denied assignment" ? 2 : 1);
+    expect(authorize).toHaveBeenCalledTimes(kind === "denied assignment" ? 2 : 1);
   });
 
   async function waitingCompactionFixture() {

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
-  agents, approvals, authUsers, companyMemberships, heartbeatRuns, issueApprovals, issues, projects,
+  agents, approvals, authUsers, companyMemberships, heartbeatRuns, issueApprovals, issues, museIdleReceipts, projects,
   type Db,
 } from "@paperclipai/db";
 import type { AgentConnectionSubject, MuseCommand, MuseQuery } from "@paperclipai/shared";
@@ -33,7 +33,7 @@ type DirectoryQuery = Extract<MuseQuery, { query: "agent.list" | "person.list" |
 type TaskChange = Extract<MuseCommand, { command: "task.create" | "task.update" }>;
 type Target = Pick<Issue, "id" | "assigneeAgentId" | "status" | "statusVersion">;
 
-function actorsFor(subject: AgentConnectionSubject): [AuthorizationActor, AuthorizationActor] {
+export function actorsFor(subject: AgentConnectionSubject): [AuthorizationActor, AuthorizationActor] {
   return [
     { type: "agent", agentId: subject.agentId, companyId: subject.companyId, authorizingUserId: subject.authorizingUserId },
     { type: "board", source: "session", userId: subject.authorizingUserId, ignoreInstanceAdmin: true },
@@ -127,7 +127,7 @@ export function isOrdinaryMuseTask(issue: Pick<Issue, "scope" | "originKind" | "
     !isPersonalDashboardConversation(issue.originKind);
 }
 
-function issueResource(issue: Issue): Extract<AuthorizationResource, { type: "issue" }> {
+export function issueResource(issue: Issue): Extract<AuthorizationResource, { type: "issue" }> {
   return {
     type: "issue", companyId: issue.companyId, issueId: issue.id, projectId: issue.projectId, parentIssueId: issue.parentId,
     status: issue.status, assigneeAgentId: issue.assigneeAgentId, assigneeUserId: issue.assigneeUserId,
@@ -181,20 +181,29 @@ export function museDirectCommentWake(
   return directWake(requestId, "comment", issue, commentId);
 }
 
-export async function queueMuseDirectTaskWake(
-  db: Db, heartbeat: { wakeup: (agentId: string, options: WakeupOptions) => Promise<unknown> },
+type DirectWakeHeartbeat = () => Promise<{ wakeup: (agentId: string, options: WakeupOptions) => Promise<unknown> }>;
+
+// Only an effect denial after current credential and task-read checks can be
+// reported with the saved change. A revoked binding must still fail closed.
+export class MuseWakePermissionDenied extends HttpError {
+  constructor() { super(403, "Muse no longer has permission to schedule this change."); }
+}
+
+async function queueMuseDirectTaskWake(
+  db: Db, heartbeat: DirectWakeHeartbeat,
   subject: AgentConnectionSubject, wake: MuseDirectWake,
   authorize: (tx: ExternalAdmissionTransaction) => Promise<void>,
 ) {
   const { issue, requestId, mutation, commentId } = wake;
-  if (!issue.assigneeAgentId) return;
+  if (!issue.assigneeAgentId) throw conflict("The saved Muse wake has no task assignee.");
   const durableWake: DurableIssueWake = {
     id: wake.receiptId, requestedAt: new Date(wake.requestedAt),
     companyId: subject.companyId, agentId: issue.assigneeAgentId, requestedByAgentId: subject.agentId,
     issueId: issue.id, commentId: commentId ?? null,
     idempotencyKey: `muse-direct:${subject.bindingId}:${subject.generation}:${requestId}`,
   };
-  if (await readDurableIssueWakeReceipt(db, durableWake)) return;
+  const existing = await readDurableIssueWakeReceipt(db, durableWake);
+  if (existing) return existing;
 
   // The scheduler checks task state under lock. Avoid applying pre-admission
   // workspace or trial gates to a stale assignment.
@@ -205,25 +214,23 @@ export async function queueMuseDirectTaskWake(
     eq(issues.statusVersion, issue.statusVersion), eq(issues.assigneeAgentId, issue.assigneeAgentId),
     isNull(issues.hiddenAt), isNull(issues.harnessKind),
   ));
-  if (!current) return;
+  if (!current) return recordDurableIssueWakeRefusal(db, durableWake, "issue_state_guard_mismatch");
   if (await agentTaskWorkspaceHoldRefusesStart(db, {
     companyId: subject.companyId, issueId: issue.id, agentId: issue.assigneeAgentId,
   })) {
-    await recordDurableIssueWakeRefusal(db, durableWake, "issue_workspace_held");
-    return;
+    return recordDurableIssueWakeRefusal(db, durableWake, "issue_workspace_held");
   }
   if (mutation === "create" && !isCloudTrialWorkGateExemptOriginKind(current.originKind)) {
     const gate = await getDefaultCloudTrialInferenceController().holdIssueForWorkGate(db, subject.companyId, {
       id: issue.id, title: current.title, identifier: current.identifier, assigneeAgentId: issue.assigneeAgentId,
     });
     if (gate.held) {
-      await recordDurableIssueWakeRefusal(db, durableWake, "issue_cloud_trial_held");
-      return;
+      return recordDurableIssueWakeRefusal(db, durableWake, "issue_cloud_trial_held");
     }
   }
   const comment = commentId ? { commentId, wakeCommentId: commentId } : {};
   try {
-    await heartbeat.wakeup(issue.assigneeAgentId, {
+    await (await heartbeat()).wakeup(issue.assigneeAgentId, {
       source: commentId ? "automation" : "assignment", triggerDetail: "system",
       reason: commentId ? "issue_commented" : "issue_assigned",
       requestedByActorType: "agent", requestedByActorId: subject.agentId, requestedByActorCompanyId: subject.companyId,
@@ -236,14 +243,49 @@ export async function queueMuseDirectTaskWake(
   } catch (error) {
     // Admission can commit before a transport or post-commit error. Only the
     // exact receipt can establish its outcome, including a competing retry.
-    if (await readDurableIssueWakeReceipt(db, durableWake)) return;
+    const receipt = await readDurableIssueWakeReceipt(db, durableWake);
+    if (receipt) return receipt;
+    if (error instanceof MuseWakePermissionDenied) {
+      return recordDurableIssueWakeRefusal(db, durableWake, "issue_wake_permission_denied");
+    }
     throw error;
   }
-  if (!await readDurableIssueWakeReceipt(db, durableWake)) {
-    throw new HttpError(503, "Task change saved. Wake admission is unresolved. Retry the same request ID.", {
-      code: "MUSE_TASK_WAKE_UNRESOLVED", retryable: true,
-    });
-  }
+  const receipt = await readDurableIssueWakeReceipt(db, durableWake);
+  if (receipt) return receipt;
+  throw new HttpError(503, "Task change saved. Wake admission is unresolved. Retry the same request ID.", {
+    code: "MUSE_TASK_WAKE_UNRESOLVED", retryable: true,
+  });
+}
+
+export async function resolveMuseDirectTaskOutcome(
+  db: Db, heartbeat: DirectWakeHeartbeat, subject: AgentConnectionSubject, digest: string,
+  result: { outcome: Record<string, unknown>; wake: MuseDirectWake | null },
+  authorize: (tx: ExternalAdmissionTransaction, wake: MuseDirectWake) => Promise<void>,
+) {
+  const { wake } = result;
+  if (!wake) return result.outcome;
+  // After either side of a crash the pending receipt resumes the same wake ID.
+  const receipt = await queueMuseDirectTaskWake(db, heartbeat, subject, wake, tx => authorize(tx, wake));
+  const outcome = ["skipped", "cancelled", "failed", "timed_out"].includes(receipt.status)
+    ? { ...result.outcome, wakeAdmission: { status: "failed", admissionStatus: receipt.status, reason: receipt.reason, runId: receipt.runId } }
+    : result.outcome;
+  const receiptScope = and(
+    eq(museIdleReceipts.companyId, subject.companyId), eq(museIdleReceipts.bindingId, subject.bindingId),
+    eq(museIdleReceipts.bindingGeneration, subject.generation), eq(museIdleReceipts.requestId, wake.requestId),
+    eq(museIdleReceipts.digest, digest),
+  );
+  const [saved] = await db.update(museIdleReceipts).set({ outcome }).where(and(receiptScope,
+    sql`${museIdleReceipts.outcome} #>> '{_pendingWake,wake,receiptId}' = ${wake.receiptId}`,
+  )).returning({ outcome: museIdleReceipts.outcome });
+  if (saved) return saved.outcome;
+
+  // A concurrent retry may have seen a different scheduler status before it
+  // finalized the response. Always return the first committed interpretation.
+  const [winner] = await db.select({ outcome: museIdleReceipts.outcome }).from(museIdleReceipts).where(and(receiptScope,
+    sql`not (${museIdleReceipts.outcome} ? '_pendingWake')`,
+  ));
+  if (!winner) throw conflict("The saved Muse command outcome changed. Reconcile it in Paperclip.");
+  return winner.outcome;
 }
 
 export async function applyMuseDirectTaskChange(

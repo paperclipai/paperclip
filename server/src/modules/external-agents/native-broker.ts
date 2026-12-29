@@ -38,7 +38,7 @@ export type NativeOperationOptions = {
   deadline: number;
   beforeReserve?: (tx: ExternalAdmissionTransaction) => Promise<void>;
 };
-interface Binding extends Record<string,unknown> {id:string;companyId:string;agentId:string;generation:number;operatorId:string;status:string;revokedAt:Date|null;grantId:string|null;providerKind:"openai_dot"|"grok_bot"|null}
+interface Binding extends Record<string,unknown> {id:string;companyId:string;agentId:string;generation:number;operatorId:string;status:string;revokedAt:Date|null;grantId:string|null;providerKind:"openai_dot"|"grok_bot"|null;clientVersion:string|null}
 interface Assignment extends Record<string,unknown> {id:string;companyId:string;agentId:string;bindingId:string;bindingGeneration:number;runId:string;normalizedSessionId:string;turnId:string;revision:number;controllerGeneration:number;status:string;acceptBy:Date|string;expiresAt:Date|string;createdAt:Date|string;offeredAt:Date|string;claimedAt:Date|string|null}
 interface Receipt extends Record<string,unknown> {id:string;companyId:string;assignmentId:string;requestId:string;digest:string;command:Record<string,unknown>;status:string;outcome:Record<string,unknown>|null;continuationReceiptId:string|null}
 interface Authority {
@@ -70,7 +70,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
   const store=STORES[provider];
   const bindingTable=sql.raw(store.binding),assignmentTable=sql.raw(store.assignment),operationTable=sql.raw(store.operation),mailboxTable=sql.raw(store.mailbox);
   const ports=new Map<string,{token:symbol;generation:number;send:(command:ExternalProviderOperation)=>Promise<void>;revoke?:()=>Promise<void>;isRunnerConnected?:()=>boolean}>();
-  const bindingColumns=sql.raw(`id,company_id AS "companyId",agent_id AS "agentId",generation,operator_id AS "operatorId",status,revoked_at AS "revokedAt",grant_id AS "grantId",${provider==="muse"?"NULL::text":"provider_kind"} AS "providerKind"`);
+  const bindingColumns=sql.raw(`id,company_id AS "companyId",agent_id AS "agentId",generation,operator_id AS "operatorId",status,revoked_at AS "revokedAt",grant_id AS "grantId",${provider==="muse"?"NULL::text":"provider_kind"} AS "providerKind",${provider==="muse"?"client_version":"NULL::text"} AS "clientVersion"`);
   const assignmentColumns=sql.raw(`id,company_id AS "companyId",agent_id AS "agentId",binding_id AS "bindingId",binding_generation AS "bindingGeneration",run_id AS "runId",normalized_session_id AS "normalizedSessionId",turn_id AS "turnId",revision,controller_generation AS "controllerGeneration",status,accept_by AS "acceptBy",expires_at AS "expiresAt",created_at AS "createdAt",${provider==="muse"?"offered_at":"created_at"} AS "offeredAt",${provider==="muse"?"claimed_at":"accepted_at"} AS "claimedAt"`);
   const receiptColumns=sql.raw(`id,company_id AS "companyId",assignment_id AS "assignmentId",request_id AS "requestId",digest,command,status,outcome,${provider==="muse"?"continuation_receipt_id":"NULL::uuid"} AS "continuationReceiptId"`);
   async function assignment(database:Database,id:string) {return (await database.execute<Assignment>(sql`select ${assignmentColumns} from ${assignmentTable} where id=${id}::uuid`))[0];}
@@ -212,7 +212,8 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
       const [current]=await tx.execute<Assignment>(sql`select ${assignmentColumns} from ${assignmentTable} where id=${a.id}::uuid for update`);
       if(!current||current.status==="fenced"||current.status==="settled"||!isFutureAssignmentTime(current.expiresAt)||current.controllerGeneration!==port.generation)return false;
       await authorizeController(tx,current,port.generation);
-      if (provider === "muse" && command.action === "tool" && command.input.name === "paperclip_finish") {
+      if (provider === "muse" && b.clientVersion === MUSE_TASK_ACCESS_CLIENT_VERSION &&
+          command.action === "tool" && command.input.name === "paperclip_finish") {
         const comments = await unreadMuseFeedback(tx, current);
         if (comments.length) {
           const outcome = { status: "rejected", code: MUSE_FEEDBACK_REQUIRED, message: MUSE_FEEDBACK_MESSAGE, comments };
@@ -281,7 +282,9 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
       // proposals under the assignment lock, after the exact replay check.
       // Only a definitive rejection frees the slot for a revised proposal.
       const proposing = provider === "muse" && command.action === "tool" && command.input.name === "paperclip_finish";
-      if (proposing) {
+      // v10 cannot recover a late feedback rejection. Its unread correction
+      // retains its own deferred wake after this assignment finishes.
+      if (proposing && b.clientVersion === MUSE_TASK_ACCESS_CLIENT_VERSION) {
         const comments = await unreadMuseFeedback(tx, a);
         if (comments.length) throw conflict(MUSE_FEEDBACK_MESSAGE, { code: MUSE_FEEDBACK_REQUIRED, comments });
       }

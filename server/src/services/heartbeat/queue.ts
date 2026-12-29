@@ -45,7 +45,7 @@ import { withExternalAdmissionGuard } from "../../modules/external-agents/index.
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
 import { normalizeAgentNameKey } from "./retries.js";
 import { GROK_CHAT_FOLLOW_UP_RUN_KEY, publishActiveDotComment } from "../dot-assignment-follow-up.js";
-import { MUSE_CHAT_FOLLOW_UP_RUN_KEY, publishActiveMuseComment } from "../muse-assignment-follow-up.js";
+import { findReleasedMuseCorrection, MUSE_CHAT_FOLLOW_UP_RUN_KEY, publishActiveMuseComment } from "../muse-assignment-follow-up.js";
 import {
   type WakeupOptions,
   mergeCoalescedContextSnapshot,
@@ -3950,7 +3950,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     };
     const reason = opts.reason ?? null;
     let payload = opts.payload ? { ...opts.payload } : null;
-    if (payload) delete payload[GROK_CHAT_FOLLOW_UP_RUN_KEY];
+    // Only pre-offer admission may link a comment to an active execution.
+    // Strip caller markers from both the immediate and deferred snapshots.
+    const deferredContext = payload?.[DEFERRED_WAKE_CONTEXT_KEY];
+    const savedContext = deferredContext && typeof deferredContext === "object" && !Array.isArray(deferredContext)
+      ? { ...deferredContext as Record<string, unknown> } : null;
+    if (payload && savedContext) payload[DEFERRED_WAKE_CONTEXT_KEY] = savedContext;
+    for (const record of [payload, contextSnapshot, savedContext]) {
+      if (!record) continue;
+      delete record[GROK_CHAT_FOLLOW_UP_RUN_KEY];
+      delete record[MUSE_CHAT_FOLLOW_UP_RUN_KEY];
+    }
     // Only the board queue route can record interruption authority on an
     // existing receipt. Never accept this internal marker from a wake caller.
     if (payload) {
@@ -4899,8 +4909,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         if (!request) return evaluate;
         return async (tx, admission) => {
           const outcome = await evaluate(tx, admission);
-          if (outcome.kind === "queued" || outcome.kind === "coalesced" || outcome.kind === "deferred") {
-            await request.authorize(tx);
+          // A skipped wake can also write a workspace blocker and comment.
+          if (outcome.kind !== "durable" && outcome.kind !== "replayed") {
+            await request.authorize(tx, outcome.kind === "skipped" ? admission.lockedIssue ?? undefined : undefined);
           }
           return outcome;
         };
@@ -5269,6 +5280,44 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               finishedAt: new Date(),
             });
             return { kind: "skipped" as const };
+          }
+
+          if (agent.adapterType === "paperclip_runner" && parseObject(agent.adapterConfig).provider === "muse" &&
+              issue.assigneeAgentId === agentId && reason === "issue_commented" && wakeCommentId && isUuidLike(wakeCommentId) &&
+              opts.requestedByActorType === "user" && opts.requestedByActorId && enrichedContextSnapshot.source === "issue.comment" &&
+              queuedCommentIdsFromRunContext(enrichedContextSnapshot).every(id => id === wakeCommentId) &&
+              opts.allowRunCoalescing !== false && !opts.manualUserWake && !receiptRequest && !executionWaitRequestId &&
+              !opts.failedRunId && !opts.taskRetryRequestId && !opts.queuedCommentInterruptId && !opts.queuedCommentRequestId &&
+              !explicitResumeSession && enrichedContextSnapshot.forceFreshSession !== true &&
+              !enrichedContextSnapshot.resumeIntent && !enrichedContextSnapshot.followUpRequested &&
+              !payload?.resumeIntent && !payload?.followUpRequested && !payload?.interactionId &&
+              !enrichedContextSnapshot.interactionId && !hasInteractionContinuationWakeContext(enrichedContextSnapshot)) {
+            const bindingId = readNonEmptyString(parseObject(agent.adapterConfig).museBindingId);
+            const chat = isConversation(issue);
+            const plainWake = chat
+              ? source === "on_demand" && triggerDetail === "manual" && issue.conversationAgentId === agentId &&
+                issue.conversationUserId === opts.requestedByActorId && opts.idempotencyKey === `${CONVERSATION_COMMENT_KEY_PREFIX}${wakeCommentId}`
+              : source === "automation" && triggerDetail === "system";
+            const consumed = bindingId && isUuidLike(bindingId) && plainWake ? await findReleasedMuseCorrection(tx, {
+              companyId: issue.companyId, agentId, bindingId, issueId: issue.id, commentId: wakeCommentId,
+              authorId: opts.requestedByActorId, conversationGeneration: chat ? issue.conversationSessionGeneration : undefined,
+            }) : undefined;
+            if (consumed) {
+              const [run] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, consumed.runId));
+              if (run) {
+                const [saved] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+                  eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.agentId, agentId),
+                  eq(agentWakeupRequests.runId, run.id), eq(agentWakeupRequests.status, "coalesced"),
+                  eq(agentWakeupRequests.requestedByActorType, "user"), eq(agentWakeupRequests.requestedByActorId, opts.requestedByActorId),
+                  opts.idempotencyKey ? eq(agentWakeupRequests.idempotencyKey, opts.idempotencyKey) : isNull(agentWakeupRequests.idempotencyKey),
+                  sql`${agentWakeupRequests.payload}->>'commentId' = ${wakeCommentId}`)).limit(1);
+                if (!saved) await tx.insert(agentWakeupRequests).values({ companyId: issue.companyId, agentId, source, triggerDetail,
+                  reason, payload: { ...payload, issueId: issue.id, commentId: wakeCommentId, museAssignmentFollowUp: consumed.assignmentId },
+                  status: "coalesced", runId: run.id, requestedByActorType: "user", requestedByActorId: opts.requestedByActorId,
+                  idempotencyKey: opts.idempotencyKey ?? null, finishedAt: new Date() });
+                return { kind: "replayed" as const, run };
+              }
+            }
           }
 
           if (opts.failedRunId) {

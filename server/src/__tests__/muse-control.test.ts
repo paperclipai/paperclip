@@ -6,7 +6,7 @@ import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import express from "express";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { activityLog, agentCommentary, approvals, budgetPolicies, costEvents, documents, issueApprovals, issueDocuments } from "@paperclipai/db";
+import { activityLog, agentCommentary, approvals, budgetPolicies, completionContracts, costEvents, documents, issueApprovals, issueDocuments, nativeRunResults } from "@paperclipai/db";
 import request from "supertest";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
@@ -46,7 +46,7 @@ import { digestPaperclipSemanticContent, externalOperationDigest, parseNativeExe
 import { actorMiddleware } from "../middleware/auth.js";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
-import { assertMuseReportFeedbackRead, consumeMuseHistoryReceipt, MUSE_CHAT_FOLLOW_UP_RUN_KEY, publishActiveMuseComment } from "../services/muse-assignment-follow-up.js";
+import { assertMuseReportFeedbackRead, consumeMuseHistoryReceipt, MUSE_CHAT_FOLLOW_UP_RUN_KEY, publishActiveMuseComment, unreadMuseFeedback } from "../services/muse-assignment-follow-up.js";
 
 /** Real database/transport authority tests; synthetic provider receipts do not
  * count as live Muse/native qualification evidence. */
@@ -1924,6 +1924,36 @@ describe("personal Muse control plane",()=>{
       await expect(f.broker.act(f.subject, create)).rejects.toThrow();
     } finally { await f.detach(); }
   });
+  it("denies a Muse direct comment after disable during its issue lock wait", async () => {
+    const f = await fixture();
+    const settings = instanceSettingsService(db);
+    const [task] = await db.insert(issues).values({ companyId: f.company.id, title: "Locked task", status: "todo",
+      responsibleUserId: f.operatorId }).returning();
+    let attempt: Promise<{ result: unknown } | { error: unknown }> | undefined;
+    try {
+      await db.transaction(async tx => {
+        const [holder] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+        await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, task.id)).for("update");
+        attempt = f.broker.act(f.subject, { version: 1, command: "task.comment", issueId: task.id,
+          requestId: randomUUID(), body: "The feature will be disabled" }).then(result => ({ result }), error => ({ error }));
+        await expect.poll(async () => {
+          const [row] = await db.execute<{ waiting: boolean }>(sql`select exists (
+            select 1 from pg_stat_activity waiter where waiter.datname = current_database()
+              and waiter.wait_event_type = 'Lock' and ${holder.pid} = any(pg_blocking_pids(waiter.pid))
+          ) as waiting`);
+          return row.waiting;
+        }, { timeout: 5000, interval: 25 }).toBe(true);
+        await settings.updateExperimental({ enableMuse: false });
+      });
+      expect(await attempt).toMatchObject({ error: { status: 403 } });
+      expect(await db.select().from(issueComments).where(eq(issueComments.issueId, task.id))).toHaveLength(0);
+      expect(await db.select().from(museIdleReceipts).where(eq(museIdleReceipts.bindingId, f.binding.id))).toHaveLength(0);
+      expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.company.id))).toHaveLength(0);
+    } finally {
+      await attempt;
+      await settings.updateExperimental({ enableMuse: true });
+    }
+  });
   it("allows a separate Muse task question only with live accepted assignment authority", async () => {
     const f = await active();
     try {
@@ -1960,6 +1990,14 @@ describe("personal Muse control plane",()=>{
     const [saved] = await db.select().from(issues).where(eq(issues.companyId, f.company.id));
     expect(saved.title).toBe(change.title);
     await expect(f.broker.act(f.subject, { ...change, title: "other" })).rejects.toMatchObject({ status: 409 });
+    const pending = wakeup.mock.calls[0][1].durableIssueWake;
+    await db.transaction(async recipient => {
+      await recipient.select({ id: bindings.id }).from(bindings).where(eq(bindings.id, f.binding.id)).for("update");
+      await expect(db.transaction(async tx => {
+        await tx.execute(sql`set local lock_timeout = '500ms'`);
+        await pending.authorize(tx);
+      })).rejects.toMatchObject({ status: 503, details: { code: "muse_admission_contended", retryable: true } });
+    });
     const result = await f.broker.act(f.subject, change);
     expect(result).toMatchObject({ status: "created", issueId: saved.id });
     expect(result).not.toHaveProperty("_pendingWake");
@@ -1974,6 +2012,85 @@ describe("personal Muse control plane",()=>{
     expect(await db.select().from(issues).where(eq(issues.companyId, f.company.id))).toHaveLength(1);
     const [receipt] = await db.select().from(museIdleReceipts).where(eq(museIdleReceipts.bindingId, f.binding.id));
     expect(receipt.outcome).toEqual(result);
+  });
+  it("reports a skipped Muse direct wake separately from the one saved task on concurrent replay", async () => {
+    const f = await fixture();
+    await f.broker.inspect(f.subject, { version: 1, query: "identify", clientVersion: "11" });
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: false } } }).where(eq(agents.id, f.agent.id));
+    const heartbeat = heartbeatService(db, { runtimeEnv: {} });
+    const wakeup = vi.fn(heartbeat.wakeup);
+    museRunnerBroker(db, { heartbeat: { wakeup, cancelRun: heartbeat.cancelRun } });
+    const change = { version: 1, command: "task.create", requestId: randomUUID(), title: "Saved with wake on demand disabled",
+      assigneeAgentId: f.agent.id } as const;
+    const [first, retry] = await Promise.all([f.broker.act(f.subject, change), f.broker.act(f.subject, change)]);
+    const [task] = await db.select().from(issues).where(eq(issues.companyId, f.company.id));
+    expect(first).toMatchObject({ status: "created", issueId: task.id, taskStatus: "todo", assigneeAgentId: f.agent.id,
+      wakeAdmission: { status: "failed", admissionStatus: "skipped", reason: "heartbeat.wakeOnDemand.disabled", runId: null } });
+    expect(retry).toEqual(first);
+    expect(first).not.toHaveProperty("_pendingWake");
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true } } }).where(eq(agents.id, f.agent.id));
+    wakeup.mockClear();
+    await expect(f.broker.act(f.subject, change)).resolves.toEqual(first);
+    expect(wakeup).not.toHaveBeenCalled();
+    expect(await db.select().from(issues).where(eq(issues.companyId, f.company.id))).toHaveLength(1);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.company.id))).toHaveLength(0);
+    const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.company.id));
+    expect(wakes).toHaveLength(1);
+    expect(wakes[0]).toMatchObject({ status: "skipped", runId: null, payload: { issueId: task.id } });
+  });
+  it("keeps a saved Muse update visible when assignment authority is lost before dispatch", async () => {
+    const f = await fixture();
+    await f.broker.inspect(f.subject, { version: 1, query: "identify", clientVersion: "11" });
+    const [project] = await db.insert(projects).values({ companyId: f.company.id, name: "Changed assignment policy" }).returning();
+    const [task] = await db.insert(issues).values({ companyId: f.company.id, title: "Backlog", projectId: project.id,
+      status: "backlog", assigneeAgentId: f.agent.id, responsibleUserId: f.operatorId }).returning();
+    const wakeup = vi.fn(async (_agent: string, options: Parameters<ReturnType<typeof heartbeatService>["wakeup"]>[1]) => {
+      const wake = options?.durableIssueWake;
+      if (!wake) throw new Error("Expected an assignment wake");
+      await db.update(projects).set({ executionWorkspacePolicy: { authorizationPolicy: { assignmentPolicy: { mode: "protected" } } } })
+        .where(eq(projects.id, project.id));
+      await db.transaction(tx => wake.authorize(tx));
+      throw new Error("Expected assignment denial");
+    });
+    museRunnerBroker(db, { heartbeat: { wakeup, cancelRun: vi.fn() } });
+    const command = { version: 1, command: "task.update", issueId: task.id, requestId: randomUUID(), status: "todo" } as const;
+    const saved = await f.broker.act(f.subject, command);
+    expect(saved).toMatchObject({ status: "updated", issueId: task.id, taskStatus: "todo",
+      wakeAdmission: { status: "failed", admissionStatus: "skipped", reason: "issue_wake_permission_denied", runId: null } });
+    await db.update(projects).set({ executionWorkspacePolicy: null }).where(eq(projects.id, project.id));
+    await expect(f.broker.act(f.subject, command)).resolves.toEqual(saved);
+    expect(wakeup).toHaveBeenCalledTimes(1);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.company.id))).toHaveLength(0);
+    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.company.id)))
+      .toMatchObject([{ status: "skipped", reason: "issue_wake_permission_denied" }]);
+    await db.update(bindings).set({ revokedAt: new Date() }).where(eq(bindings.id, f.binding.id));
+    await expect(f.broker.act(f.subject, command)).rejects.toThrow();
+  });
+  it.each(["cancelled", "failed"] as const)("reports a %s Muse wake when reconciling the persisted update", async status => {
+    const f = await fixture();
+    await f.broker.inspect(f.subject, { version: 1, query: "identify", clientVersion: "11" });
+    const [task] = await db.insert(issues).values({ companyId: f.company.id, title: "Backlog",
+      status: "backlog", assigneeAgentId: f.agent.id, responsibleUserId: f.operatorId }).returning();
+    const wakeup = vi.fn(async (agentId: string, options: Parameters<ReturnType<typeof heartbeatService>["wakeup"]>[1]) => {
+      const wake = options?.durableIssueWake;
+      if (!wake) throw new Error("Missing durable issue wake");
+      await db.insert(agentWakeupRequests).values({ id: wake.id, companyId: wake.companyId, agentId, status,
+        source: "assignment", reason: "issue_assigned", idempotencyKey: wake.idempotencyKey,
+        requestedByActorType: "agent", requestedByActorId: wake.requestedByAgentId, payload: { issueId: task.id } });
+      throw new Error("Response lost after saving wake failure");
+    });
+    museRunnerBroker(db, { heartbeat: { wakeup, cancelRun: vi.fn() } });
+    const change = { version: 1, command: "task.update", requestId: randomUUID(), issueId: task.id, status: "todo" } as const;
+    const result = await f.broker.act(f.subject, change);
+    expect(result).toMatchObject({ status: "updated", issueId: task.id, taskStatus: "todo",
+      wakeAdmission: { status: "failed", admissionStatus: status, reason: "issue_assigned", runId: null } });
+    await expect(f.broker.act(f.subject, change)).resolves.toEqual(result);
+    expect(wakeup).toHaveBeenCalledTimes(1);
+    expect(await db.select().from(issues).where(eq(issues.companyId, f.company.id))).toMatchObject([{ id: task.id, status: "todo" }]);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.company.id))).toHaveLength(0);
+    const mutations = await db.select().from(activityLog).where(and(eq(activityLog.companyId, f.company.id),
+      eq(activityLog.entityId, task.id), eq(activityLog.action, "muse.task.update")));
+    expect(mutations).toHaveLength(1);
   });
   it("creates visible idle tasks with supported creation authority and a stable mutation receipt",async()=>{
     const f=await fixture(),command={version:1 as const,command:"task.create" as const,requestId:randomUUID(),title:"Idle intake",description:"Ordinary task intake"};
@@ -2325,6 +2442,38 @@ describe("personal Muse control plane",()=>{
     await expect(f.broker.act(f.subject, command)).rejects.toMatchObject({ status: change === "backlog" ? 409 : 403 });
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agent.id))).toHaveLength(0);
     expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, f.agent.id))).toHaveLength(0);
+  });
+  it("retains the workspace refusal for an eligible Muse work request", async () => {
+    const f = await fixture();
+    const settings = instanceSettingsService(db);
+    const previous = (await settings.getExperimental()).enableIsolatedWorkspaces;
+    const heartbeat = heartbeatService(db, { runtimeEnv: {} });
+    const wakeup = vi.fn(heartbeat.wakeup);
+    museRunnerBroker(db, { heartbeat: { wakeup, cancelRun: heartbeat.cancelRun } });
+    await db.update(bindings).set({ receiverContactAt: new Date(Date.now() - 120_000) }).where(eq(bindings.id, f.binding.id));
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true } } }).where(eq(agents.id, f.agent.id));
+    const [task] = await db.insert(issues).values({ companyId: f.company.id, title: "Projectless isolated worktree",
+      status: "todo", workMode: "standard", assigneeAgentId: f.agent.id, responsibleUserId: f.operatorId,
+      executionWorkspaceSettings: { mode: "isolated_workspace", workspaceStrategy: { type: "git_worktree" } } }).returning();
+    try {
+      await settings.updateExperimental({ enableIsolatedWorkspaces: true });
+      const command = { version: 1, command: "work.request", issueId: task.id, requestId: randomUUID() } as const;
+      const admission = { status: "admission_failed", issueId: task.id, runId: null, admissionStatus: "skipped" };
+      await expect(f.broker.act(f.subject, command)).resolves.toEqual(admission);
+      await expect(f.broker.act(f.subject, command)).resolves.toEqual(admission);
+      expect(wakeup).toHaveBeenCalledTimes(1);
+      expect(await db.select({ id: issues.id, status: issues.status }).from(issues).where(eq(issues.companyId, f.company.id)))
+        .toEqual([{ id: task.id, status: "blocked" }]);
+      expect(await db.select({ status: agentWakeupRequests.status, reason: agentWakeupRequests.reason, runId: agentWakeupRequests.runId })
+        .from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.company.id)))
+        .toEqual([{ status: "skipped", reason: "workspace_worktree_requires_project", runId: null }]);
+      const comments = await db.select({ body: issueComments.body }).from(issueComments).where(eq(issueComments.issueId, task.id));
+      expect(comments).toHaveLength(1);
+      expect(comments[0].body).toContain("workspace_worktree_requires_project");
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.company.id))).toHaveLength(0);
+    } finally {
+      await settings.updateExperimental({ enableIsolatedWorkspaces: previous });
+    }
   });
   it("keeps concurrent turn retries on one assigned intake and one durable wake",async()=>{
     // This fixture exercises ordinary admission independently of a managed worktree env.
@@ -3911,9 +4060,9 @@ describe("personal Muse control plane",()=>{
     expect(manifests[8].body.assets).toEqual({"client.py":{sha256:"0f554db8cd0ccd31389edbbdd442ee7baac0622a7bd12f2449868c904b26cffe"},"detector.sh":{sha256:"1cbd1dd379987c7dadebbc466af312d72065e322d19c1ac2d8931ae2779885d7"},"instructions.md":{sha256:"4b21be49184cfbfeb21b31c9534c35df1e28e8279c17394fbcb12b65767242bf"}});
     expect(manifests[9].body.assets).toEqual({"client.py":{sha256:"c0fe520fa092fed2e878964bca51b9d849f8e11509b5e111f151e98d75a6583a"},"detector.sh":{sha256:"44c28b9019682649611be6a1cf00d9c93efa3d22e0dbafb5d312fc24fda05eea"},"instructions.md":{sha256:"a891e3002fbef4a2fa9d11574502c676d022907473c840e18e1bbc47235b7eee"}});
     expect(manifests[10].body.assets).toEqual({
-      "client.py": { sha256: "93730446035bdb513eda6cfd0836c40568351c7c8e58e912f4f79540f88d5e89" },
+      "client.py": { sha256: "8351c46681e33da5677cf2ad0d51ba91d2139a359d2482daf65884e69173a692" },
       "detector.sh": { sha256: "67f683f24dee81deeb6b5a473ecd3f61f47a8dc22cafcabb240d97371c17ee5b" },
-      "instructions.md": { sha256: "562cd358dbddcfbee6e1ae9864373a6196ce3e00d06737eccec38358345c264a" },
+      "instructions.md": { sha256: "c8080c57d56e0117a243bb0667c7b1e55b01350efe8818267401f798a58d6192" },
     });
     for(const version of versions){
       const manifest=manifests[version-1];expect(manifest.status).toBe(200);expect(manifest.body.assetVersion).toBe(version);expect(manifest.body.clientVersion).toBe(String(version));expect(manifest.headers["cache-control"]).toContain("immutable");
@@ -4324,6 +4473,137 @@ describe("personal Muse control plane",()=>{
     } finally { await f.detach(); }
   });
 
+  it.each(["10", "11"] as const)("coalesces a delayed Muse correction already read by v%s while keeping a changed body pending", async clientVersion => {
+    const f = await active(await oauthFixture(true));
+    try {
+      const heartbeat = heartbeatService(db, { runtimeEnv: {} });
+      await db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true } } }).where(eq(agents.id, f.agent.id));
+      await f.broker.inspect(f.subject, { version: 1, query: "identify", clientVersion });
+      await f.broker.act(f.subject, { version: 1, command: "accept", assignmentId: f.assignment.id, requestId: randomUUID() });
+      const [read, edited, older] = await db.insert(issueComments).values([
+        { body: "Use the revised requirements.", createdAt: new Date(f.assignment.createdAt.getTime() + 1) },
+        { body: "Use the first validation command.", createdAt: new Date(f.assignment.createdAt.getTime() + 2) },
+        { body: "Historical context.", createdAt: new Date(f.assignment.createdAt.getTime() - 1000) },
+      ].map(comment => ({ ...comment, companyId: f.company.id, issueId: f.issue.id,
+        authorType: "user" as const, authorUserId: f.operatorId }))).returning();
+      const authority = new PaperclipRunnerToolAuthority(db, { companyId: f.company.id, agentId: f.agent.id,
+        runId: f.runId, issueId: f.issue.id, museRuntime: true, externalAuthorizingUserId: f.operatorId });
+      const historyRequestId = randomUUID();
+      const result = await authority.execute({ tool: "get_task_history", callId: historyRequestId,
+        arguments: { commentIds: [read.id, edited.id, older.id] } });
+      const outcome = { status: "completed", result };
+      await db.insert(operations).values({ companyId: f.company.id, assignmentId: f.assignment.id,
+        requestId: historyRequestId, digest: "history-receipt", command: { action: "tool", input: { name: "get_task_history" } },
+        status: "settled", outcome });
+      const history = { version: 1, query: "operation.receipt", assignmentId: f.assignment.id, requestId: historyRequestId } as const;
+      const readReferences = [read, edited].map(comment => ({ commentId: comment.id, commentUpdatedAt: comment.updatedAt.toISOString() }));
+      const consume = { version: 1, command: "feedback.consume", assignmentId: f.assignment.id, requestId: randomUUID(),
+        historyRequestId, continuationPersisted: true, comments: readReferences } as const;
+      const followUps = () => db.select().from(mailbox).where(and(eq(mailbox.assignmentId, f.assignment.id), eq(mailbox.kind, "follow_up")));
+      expect(await followUps()).toEqual([]);
+      expect(await f.broker.inspect(f.subject, history)).toEqual(outcome);
+      if (clientVersion === "11") {
+        expect(await followUps()).toEqual([]);
+        const acknowledgement = await f.broker.act(f.subject, { ...consume, comments: readReferences });
+        expect(acknowledgement).toMatchObject({ status: "consumed", comments: readReferences });
+        expect(await f.broker.act(f.subject, { ...consume, comments: readReferences })).toEqual(acknowledgement);
+      }
+      expect((await followUps()).map(item => item.references)).toEqual(expect.arrayContaining(readReferences.map(reference =>
+        expect.objectContaining({ ...reference, consumed: true, consumedCommentUpdatedAt: reference.commentUpdatedAt }))));
+      expect(await followUps()).toHaveLength(2);
+
+      // The old receipt cannot consume an edit with the same millisecond timestamp.
+      await db.update(issueComments).set({ body: "Use the replacement validation command." }).where(eq(issueComments.id, edited.id));
+      const enqueue = (commentId: string) => heartbeat.wakeup(f.agent.id, { source: "on_demand", triggerDetail: "manual",
+        reason: "issue_commented", idempotencyKey: `test-muse-correction:${commentId}`,
+        requestedByActorType: "user", requestedByActorId: f.operatorId, payload: { issueId: f.issue.id, commentId },
+        contextSnapshot: { source: "issue.comment", issueId: f.issue.id, wakeCommentId: commentId } });
+      await enqueue(read.id);
+      await enqueue(edited.id);
+      // Replaying the old history cannot clear the wake for the changed body.
+      await f.broker.inspect(f.subject, history);
+      const getWake = (id: string) => db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, f.agent.id),
+        eq(agentWakeupRequests.idempotencyKey, `test-muse-correction:${id}`)));
+      expect(await getWake(read.id)).toMatchObject([{ status: "coalesced", runId: f.runId }]);
+      expect(await getWake(edited.id)).toMatchObject([{ status: "deferred_issue_execution", runId: null }]);
+      await db.insert(mailbox).values({ companyId: f.company.id, bindingId: f.binding.id,
+        bindingGeneration: f.binding.generation, assignmentId: f.assignment.id, kind: "follow_up",
+        sourceEventId: `malformed-muse-follow-up:${f.assignment.id}`, references: { commentId: "legacy-unparseable-ref" } });
+      expect(await unreadMuseFeedback(db, f.assignment)).toEqual([readReferences[1]]);
+      expect(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agent.id)))
+        .toEqual([{ id: f.runId }]);
+    } finally { await f.detach(); }
+  });
+
+  it.each(["exact", "edited", "failed", "late", "independent", "chat"] as const)("reconciles a Muse correction after task release only with applicable completion evidence (%s)", async scenario => {
+    const f = await active(await oauthFixture(true));
+    try {
+      const heartbeat = heartbeatService(db, { runtimeEnv: {} });
+      await db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true } } }).where(eq(agents.id, f.agent.id));
+      if (scenario === "chat") await db.update(issues).set({ conversationAgentId: f.agent.id, conversationUserId: f.operatorId,
+        conversationState: "active", conversationSessionGeneration: 1 }).where(eq(issues.id, f.issue.id));
+      await f.broker.inspect(f.subject, { version: 1, query: "identify", clientVersion: "10" });
+      await f.broker.act(f.subject, { version: 1, command: "accept", assignmentId: f.assignment.id, requestId: randomUUID() });
+      const [comment] = await db.insert(issueComments).values({ companyId: f.company.id, issueId: f.issue.id,
+        authorType: "user", authorUserId: f.operatorId, body: "Use the corrected specification.",
+        createdAt: new Date(f.assignment.createdAt.getTime() + 1),
+        conversationSessionGeneration: scenario === "chat" ? 1 : null }).returning();
+      const completionReport = { schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: "Processed task." };
+      const saveProposal = () => db.insert(operations).values({ companyId: f.company.id, assignmentId: f.assignment.id,
+        requestId: randomUUID(), digest: "accepted-report", command: { action: "tool", input: { name: "paperclip_finish" } },
+        status: "settled", outcome: { status: "completed", isError: false, result: { completionReport } } });
+      if (scenario === "late") await saveProposal();
+      const [history] = await db.insert(operations).values({ companyId: f.company.id, assignmentId: f.assignment.id,
+        requestId: randomUUID(), digest: "history-receipt", command: { action: "tool", input: { name: "get_task_history" } },
+        status: "settled", outcome: { status: "completed", result: { comments: [
+          { id: comment.id, body: comment.body, updatedAt: comment.updatedAt.toISOString() },
+        ] } } }).returning();
+      await consumeMuseHistoryReceipt(db, history);
+      if (scenario !== "late") await saveProposal();
+      // A v10 receipt replay after proposal may not move the original consumption time.
+      await consumeMuseHistoryReceipt(db, history);
+      await f.broker.act(f.subject, { version: 1, command: "finish", assignmentId: f.assignment.id,
+        requestId: randomUUID(), result: completionReport });
+      const [contract] = await db.insert(completionContracts).values({ companyId: f.company.id, issueId: f.issue.id,
+        revision: 1, schemaVersion: "paperclip.completion-contract.v1", policyVersion: "test", risk: "standard",
+        completionAuthority: "server_arbiter", incompleteCriteriaPolicy: "preserve_non_terminal",
+        contractJson: { revision: "test", criteria: [] }, canonicalSha256: randomUUID(),
+        createdByActorType: "system", createdByActorId: "test" }).returning();
+      await db.update(heartbeatRuns).set({ completionContractId: contract.id,
+        startedAt: new Date(f.assignment.createdAt.getTime() - 1) }).where(eq(heartbeatRuns.id, f.runId));
+      const [result] = await db.insert(nativeRunResults).values({ companyId: f.company.id, issueId: f.issue.id,
+        runId: f.runId, turnId: f.ref.turnId, completionContractId: contract.id, schemaStatus: "accepted",
+        serverFingerprint: randomUUID(), canonicalSha256: randomUUID(), resultJson: { result: completionReport } }).returning();
+      await db.update(nativeRunFinalizations).set({ phase: "committed", resultId: result.id }).where(eq(nativeRunFinalizations.runId, f.runId));
+      await db.update(heartbeatRuns).set({ status: scenario === "failed" ? "failed" : "succeeded", finishedAt: new Date() })
+        .where(eq(heartbeatRuns.id, f.runId));
+      await db.update(issues).set({ executionRunId: null, checkoutRunId: null }).where(eq(issues.id, f.issue.id));
+      if (scenario === "edited") await db.update(issueComments).set({ body: "Use the further revised specification." }).where(eq(issueComments.id, comment.id));
+      // Preserve queued successors for inspection without contacting a provider.
+      await db.update(bindings).set({ receiverContactAt: new Date(Date.now() - 120_000) }).where(eq(bindings.id, f.binding.id));
+      const idempotencyKey = `${scenario === "chat" ? "conversation-comment" : "test-released-muse-correction"}:${comment.id}`;
+      const enqueue = () => heartbeat.wakeup(f.agent.id, { source: scenario === "chat" ? "on_demand" : "automation",
+        triggerDetail: scenario === "chat" ? "manual" : "system", reason: "issue_commented", idempotencyKey,
+        allowRunCoalescing: scenario === "independent" ? false : undefined,
+        requestedByActorType: "user", requestedByActorId: f.operatorId, payload: { issueId: f.issue.id, commentId: comment.id },
+        contextSnapshot: { source: "issue.comment", issueId: f.issue.id, wakeCommentId: comment.id } });
+      const admitted = await enqueue();
+      const wakes = () => db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, f.agent.id),
+        eq(agentWakeupRequests.idempotencyKey, idempotencyKey)));
+      if (scenario === "exact" || scenario === "chat") {
+        expect(admitted?.id).toBe(f.runId);
+        expect((await enqueue())?.id).toBe(f.runId);
+        expect(await wakes()).toMatchObject([{ status: "coalesced", runId: f.runId }]);
+        expect(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agent.id)))
+          .toEqual([{ id: f.runId }]);
+      } else {
+        expect(admitted).toMatchObject({ status: "queued" });
+        expect(admitted?.id).not.toBe(f.runId);
+        expect(await wakes()).toMatchObject([{ status: "queued", runId: admitted?.id }]);
+      }
+    } finally { await f.detach(); }
+  });
+
   it("keeps v11 correction wakes recoverable after a lost history response until exact ingestion is acknowledged", async () => {
     const setup = await oauthFixture(true);
     const f = await active(setup);
@@ -4380,16 +4660,24 @@ describe("personal Muse control plane",()=>{
     } finally { await f.detach(); }
   });
 
-  it("rejects a recovered reserved report if a correction won before dispatch", async () => {
+  it.each([
+    { clientVersion: MUSE_CLIENT_VERSION, recoverReservation: false },
+    { clientVersion: MUSE_CLIENT_VERSION, recoverReservation: true },
+    { clientVersion: MUSE_TASK_ACCESS_CLIENT_VERSION, recoverReservation: true },
+  ])("handles a late correction for client $clientVersion after reservation: $recoverReservation", async ({ clientVersion, recoverReservation }) => {
     const f = await active(await oauthFixture(true));
     let detachRecovery: (() => Promise<void>) | undefined;
     try {
+      await f.broker.inspect(f.subject, { version: 1, query: "identify", clientVersion });
       await f.broker.act(f.subject, { version: 1, command: "accept", assignmentId: f.assignment.id, requestId: randomUUID() });
+      const before = await f.broker.inspect(f.subject, { version: 1, query: "mailbox", after: 0 });
+      const empty = await f.broker.inspect(f.subject, { version: 1, query: "mailbox", after: Number(before.nextCursor) });
+      expect(empty.items).toEqual([]);
       await f.detach();
       const requestId = randomUUID();
       const input = { name: "paperclip_finish", arguments: { summary: "The old report." } };
       const digest = externalOperationDigest("tool", input);
-      await db.insert(operations).values({ companyId: f.company.id, assignmentId: f.assignment.id, requestId, digest,
+      if (recoverReservation) await db.insert(operations).values({ companyId: f.company.id, assignmentId: f.assignment.id, requestId, digest,
         command: { requestId, bindingId: f.binding.id, bindingGeneration: f.binding.generation,
           runId: f.runId, normalizedSessionId: f.ref.normalizedSessionId, turnId: f.ref.turnId,
           assignmentRevision: f.ref.assignmentRevision, action: "tool", input, digest } });
@@ -4399,19 +4687,50 @@ describe("personal Muse control plane",()=>{
         companyId: f.company.id, agentId: f.agent.id, bindingId: f.binding.id, runId: f.runId,
         issueId: f.issue.id, commentId: comment.id,
       }));
-      const send = vi.fn(async () => { throw new Error("Unexpected report dispatch"); });
+      const [wake] = await db.insert(agentWakeupRequests).values({ companyId: f.company.id, agentId: f.agent.id,
+        source: "issue_comment", reason: "issue_commented", status: "deferred_issue_execution",
+        payload: { issueId: f.issue.id, museAssignmentFollowUp: f.assignment.id,
+          _paperclipWakeContext: { wakeCommentIds: [comment.id] } } }).returning();
+      const completionReport = { schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: input.arguments.summary };
+      const send = vi.fn(async (command: ExternalProviderOperation) => {
+        const outcome = command.action === "tool"
+          ? { status: "completed", isError: false, result: { completionReport } }
+          : { status: "completed" };
+        if (command.action === "tool") await assertMuseReportFeedbackRead(db, f.assignment);
+        await f.port.settle({ sourceEventId: "settle_" + command.requestId, payload: { binding: f.ref, requestId: command.requestId, outcome } });
+      });
       detachRecovery = await f.port.attach(send, undefined, true);
-      await vi.waitFor(async () => {
+      const strict = clientVersion === MUSE_TASK_ACCESS_CLIENT_VERSION;
+      if (recoverReservation) await vi.waitFor(async () => {
         const [operation] = await db.select().from(operations).where(eq(operations.requestId, requestId));
-        expect(operation.status).toBe("rejected");
+        expect(operation.status).toBe(strict ? "rejected" : "settled");
       }, { interval: 10, timeout: 750 });
-      expect(await f.broker.inspect(f.subject, { version: 1, query: "operation.receipt", assignmentId: f.assignment.id, requestId }))
-        .toMatchObject({ status: "rejected", code: "muse_feedback_required", comments: [
+      else await f.broker.act(f.subject, { version: 1, command: "tool", assignmentId: f.assignment.id, requestId, ...input });
+      const reportReceipt = await f.broker.inspect(f.subject, { version: 1, query: "operation.receipt", assignmentId: f.assignment.id, requestId });
+      if (strict) {
+        expect(reportReceipt).toMatchObject({ status: "rejected", code: "muse_feedback_required", comments: [
           { commentId: comment.id, commentUpdatedAt: comment.updatedAt.toISOString() },
         ] });
-      expect(send).not.toHaveBeenCalled();
+        expect(send).not.toHaveBeenCalled();
+      } else {
+        expect(reportReceipt).toMatchObject({ status: "completed", isError: false, result: { completionReport } });
+        const finishRequestId = randomUUID();
+        const finishReceipt = await f.broker.act(f.subject, { version: 1, command: "finish",
+          assignmentId: f.assignment.id, requestId: finishRequestId, result: completionReport });
+        expect(finishReceipt).toMatchObject({ status: "completed" });
+        expect(send.mock.calls.map(([command]) => [command.action, command.requestId]))
+          .toEqual([["tool", requestId], ["finish", finishRequestId]]);
+        execFileSync("python3", [
+          fileURLToPath(new URL("./fixtures/muse-client-contract.py", import.meta.url)),
+          fileURLToPath(new URL("../services/scripts/v10/client.py", import.meta.url)),
+          "--legacy-late-correction",
+        ], { input: JSON.stringify({ arguments: input.arguments, reportReceipt, finishReceipt }), stdio: ["pipe", "pipe", "pipe"] });
+        const [assignment] = await db.select().from(assignments).where(eq(assignments.id, f.assignment.id));
+        expect(assignment.status).toBe("settled");
+      }
+      expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id))).toEqual([wake]);
     } finally { await detachRecovery?.(); await f.detach(); }
-  });
+  }, 10_000);
 
   it("links a correction queued before an offer and coalesces it once across history receipt replay", async () => {
     const setup = await oauthFixture(true);
@@ -4455,6 +4774,7 @@ describe("personal Muse control plane",()=>{
   it("delivers corrections before and after acceptance and rejects a stale report with either unread", async () => {
     const f = await active(await oauthFixture(true));
     try {
+      await f.broker.inspect(f.subject, { version: 1, query: "identify", clientVersion: MUSE_TASK_ACCESS_CLIENT_VERSION });
       const publish = async (body: string) => {
         const [comment] = await db.insert(issueComments).values({ companyId: f.company.id, issueId: f.issue.id,
           authorType: "user", authorUserId: f.operatorId, body, createdAt: new Date() }).returning();
@@ -4487,7 +4807,10 @@ describe("personal Muse control plane",()=>{
       const [receipt] = await db.insert(operations).values({ companyId: f.company.id, assignmentId: f.assignment.id,
         requestId: randomUUID(), digest: "history-receipt", command: { action: "tool", input: { name: "get_task_history" } },
         status: "settled", outcome: { status: "completed", result: { comments: expected } } }).returning();
-      await consumeMuseHistoryReceipt(db, receipt);
+      expect(await f.broker.act(f.subject, { version: 1, command: "feedback.consume", assignmentId: f.assignment.id,
+        requestId: randomUUID(), historyRequestId: receipt.requestId, continuationPersisted: true,
+        comments: expected.map(comment => ({ commentId: comment.id, commentUpdatedAt: comment.updatedAt })),
+      })).toMatchObject({ status: "consumed" });
       await expect(assertMuseReportFeedbackRead(db, f.assignment)).resolves.toBeUndefined();
       await expect(f.broker.act(f.subject, report)).resolves.toMatchObject({ status: "completed" });
       expect(f.sent.filter(command => command.input.name === "paperclip_finish")).toHaveLength(1);

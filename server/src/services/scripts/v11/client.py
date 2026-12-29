@@ -8,7 +8,9 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -319,6 +321,7 @@ class Client:
             self.config = json.loads(self.path.read_text()) if self.path.exists() else None
             if self.config is not None: self.validate_profile(self.config)
             self.upgrade_state = self.directory / "v11-upgrade.json"
+            self.upgrade_hook = None
             self.publication = self.directory / "connection-commit.json"
             if self.uses_v10_state:
                 self.publication = self.directory / "connection-commit-v11.json"
@@ -326,11 +329,17 @@ class Client:
                     raise RuntimeError("Finish pending v10 profile publication before upgrading")
                 if self.upgrade_state.exists():
                     marker = json.loads(self.upgrade_state.read_text())
-                    if (not self.config or not isinstance(marker, dict) or set(marker) != {"generation", "published"}
+                    if (not self.config or not isinstance(marker, dict)
+                            or set(marker) not in ({"generation", "published"}, {"generation", "published", "hookScript"})
                             or type(marker["generation"]) is not int or marker["generation"] != self.config.get("generation")
                             or type(marker["published"]) is not bool):
                         raise RuntimeError("Invalid v11 upgrade record; preserve the existing binding state")
-                    if not marker["published"]:
+                    if "hookScript" in marker:
+                        self.upgrade_hook = HOOK_ROOT / self.detector_script_name(marker["hookScript"])
+                    elif not upgrading:
+                        raise RuntimeError("Verify the exact registered detector with the upgrade command")
+                    if not marker["published"] and not upgrading:
+                        self.verify_upgrade_detector(self.upgrade_hook)
                         self.identify_client()
                         self.publish_upgrade()
                 elif not upgrading:
@@ -346,18 +355,51 @@ class Client:
     def require_installed_assets(self):
         if not all((ROOT / name).is_file() for name in REQUIRED_ASSETS):
             raise RuntimeError("Install all three verified v11 assets before updating the binding")
-    def upgrade(self):
+    def detector_script_name(self, name):
+        if not isinstance(name, str) or not re.fullmatch(r"paperclip-muse-" + self.binding + r"(?:-[1-9][0-9]{0,8})?\.sh", name):
+            raise RuntimeError("Use the exact registered detector wrapper for this binding")
+        return name
+    def detector_wrapper(self, version):
+        state_argument = " v10" if version == VERSION and self.uses_v10_state else ""
+        return (f'#!/usr/bin/env bash\nexec bash "$HOME/.config/paperclip-muse/v{version}/detector.sh" '
+                f'"{self.binding}"{state_argument}\n').encode("ascii")
+    def verify_upgrade_detector(self, wrapper):
+        if (wrapper is None or not wrapper.is_absolute() or wrapper.parent != HOOK_ROOT
+                or HOOK_ROOT.is_symlink() or HOOK_ROOT.parent.is_symlink()):
+            raise RuntimeError("Use the exact registered detector inside the managed hooks/scripts directory")
+        self.detector_script_name(wrapper.name)
+        known_wrappers = (self.detector_wrapper("10"), self.detector_wrapper(VERSION))
+        try:
+            fd = os.open(wrapper, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                metadata = os.fstat(stream.fileno())
+                if (stat.S_ISREG(metadata.st_mode) and metadata.st_uid == os.geteuid()
+                        and metadata.st_nlink == 1 and metadata.st_mode & stat.S_IXUSR and not metadata.st_mode & 0o022):
+                    content = stream.read(max(map(len, known_wrappers)) + 1)
+                    if content in known_wrappers: return content
+        except OSError:
+            pass
+        raise RuntimeError("The registered detector is missing or differs from the verified wrapper; stop before upgrading")
+    def upgrade(self, hook_script):
         if not self.uses_v10_state or not self.config or "generation" not in self.config or "delegationScope" not in self.config:
             raise RuntimeError("Upgrade requires authenticated v10 standing delegation and generation")
         self.require_installed_assets()
+        wrapper = Path(hook_script)
+        self.verify_upgrade_detector(wrapper)
+        if self.upgrade_hook is not None and self.upgrade_hook != wrapper:
+            raise RuntimeError("The registered detector does not match the saved upgrade record")
+        self.upgrade_hook = wrapper
         self.check_identity(self.query({"query": "identify"}))
+        self.save_upgrade(False)
         identity = self.identify_client()
-        save(self.upgrade_state, {"generation": self.config["generation"], "published": False})
         self.publish_upgrade()
         return self.status_result(identity)
+    def save_upgrade(self, published):
+        save(self.upgrade_state, {"generation": self.config["generation"], "published": published,
+                                  "hookScript": self.upgrade_hook.name})
     def publish_upgrade(self):
         self._publish_profile(self.config)
-        save(self.upgrade_state, {"generation": self.config["generation"], "published": True})
+        self.save_upgrade(True)
     def credential_name(self):
         if self.config is None: raise RuntimeError("Configure this binding's nonsecret connection profile first")
         return self.config["credentialName"]
@@ -389,18 +431,22 @@ class Client:
         finally: os.close(descriptor)
     def _publish_profile(self, value):
         self.require_installed_assets()
+        wrapper = self.upgrade_hook if self.uses_v10_state else HOOK_ROOT / ("paperclip-muse-" + self.binding + ".sh")
+        target = self.detector_wrapper(VERSION)
+        current = self.verify_upgrade_detector(wrapper) if self.uses_v10_state else None
         self.config = value; save(self.path, value)
         self.publish_delegation_skill()
         save(self.directory / "receiver.json", {"version": 1, "origin": value["origin"], "bindingId": self.binding})
+        if current == target: return
         HOOK_ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
-        wrapper = HOOK_ROOT / ("paperclip-muse-" + self.binding + ".sh")
-        temporary = wrapper.with_name(wrapper.name + ".tmp")
-        state_argument = ' v10' if self.uses_v10_state else ''
-        content = '#!/usr/bin/env bash\nexec bash "$HOME/.config/paperclip-muse/v11/detector.sh" "' + self.binding + '"' + state_argument + '\n'
-        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o700)
-        with os.fdopen(descriptor, "w") as stream:
-            stream.write(content); stream.flush(); os.fsync(stream.fileno())
-        os.chmod(temporary, 0o700); os.replace(temporary, wrapper)
+        descriptor, temporary = tempfile.mkstemp(prefix="." + wrapper.name + ".", dir=HOOK_ROOT)
+        try:
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(target); os.fchmod(stream.fileno(), 0o700); stream.flush(); os.fsync(stream.fileno())
+            if self.uses_v10_state: self.verify_upgrade_detector(wrapper)
+            os.replace(temporary, wrapper)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
         descriptor = os.open(HOOK_ROOT, os.O_RDONLY)
         try: os.fsync(descriptor)
         finally: os.close(descriptor)
@@ -804,6 +850,7 @@ class Client:
         identity["instructionsPath"] = str(ROOT / "instructions.md")
         identity["localClientVersion"] = VERSION
         identity["statePath"] = str(self.directory)
+        if self.upgrade_hook is not None: identity["detectorScriptPath"] = str(self.upgrade_hook)
         identity["standingDelegation"] = self.config.get("delegationScope")
         identity["skillPath"] = str(self.skill_path()) if "delegationScope" in self.config else None
         return identity
@@ -1058,7 +1105,8 @@ def main():
     sub = parser.add_subparsers(dest="mode", required=True)
     configure = sub.add_parser("configure", help="Write only a nonsecret binding profile; OAuth consent belongs to Muse Secure Vault"); configure.add_argument("--origin", required=True)
     for field in ("company-id", "company-name", "agent-id", "agent-name"): configure.add_argument("--" + field, required=True)
-    sub.add_parser("upgrade", help="Verify and retain an existing v10 binding and private journal while switching to v11")
+    upgrade = sub.add_parser("upgrade", help="Verify and retain an existing v10 binding and registered detector while switching to v11")
+    upgrade.add_argument("--hook-script", required=True, help="Exact absolute script path from the enabled Muse hook")
     sub.add_parser("query", help="Read JSON from stdin; see installed instructions.md for exact envelopes")
     sub.add_parser("preflight", help="Read public OAuth metadata for the normal Muse site approval; grants no worker or readiness authority")
     sub.add_parser("status", help="Inspect bound identity and local pending command count")
@@ -1084,7 +1132,7 @@ def main():
     client = Client(args.binding, upgrading=args.mode == "upgrade")
     try:
         if args.mode == "configure": result = client.configure(args.origin, {"companyId": args.company_id, "companyName": args.company_name, "agentId": args.agent_id, "agentName": args.agent_name})
-        elif args.mode == "upgrade": result = client.upgrade()
+        elif args.mode == "upgrade": result = client.upgrade(args.hook_script)
         elif args.mode == "help":
             print((client.skill_path() if client.skill_path().exists() else ROOT / "instructions.md").read_text()); return
         elif args.mode == "preflight": result = public_preflight(client.config["origin"])
