@@ -15,7 +15,9 @@ import {
 } from "@paperclipai/db";
 import { RESPONSIBILITY_DASHBOARD_ORIGIN_KIND } from "@paperclipai/shared";
 import { inUuidArray } from "../database-id-filter.js";
+import { filterReadableAgentsForPrivacy } from "./agent-privacy.js";
 import { firstApprovalIssueId } from "./approval-visibility.js";
+import type { AuthorizationActor } from "./authorization.js";
 import { evaluateAgentInvokability } from "./agent-invokability.js";
 import { listAttentionExhaustedRuns } from "./attention-exhausted-runs.js";
 import { loadDecisionLane } from "./attention-decision-lane.js";
@@ -111,6 +113,7 @@ export type AttentionSourceLaneOptions = {
   readDb: Db;
   cacheDb?: Db;
   companyId: string;
+  actor?: AuthorizationActor;
   readCondition: SQL<boolean>;
   approvalReadCondition?: SQL<boolean>;
   dismissals: ReadonlyMap<string, unknown>;
@@ -511,21 +514,51 @@ async function loadBudgetIncidentLane(options: AttentionSourceLaneOptions) {
       .from(budgetIncidents)
       .where(and(eq(budgetIncidents.companyId, companyId), eq(budgetIncidents.status, "open")))
       .orderBy(desc(budgetIncidents.createdAt));
-    if (rows.length === 0 || summaryOnly) {
-      return rows.map((row) => ({
-        ...row,
-        scopeName: "",
-        approvalStatus: null as string | null,
-      }));
+    if (rows.length === 0) return [];
+    let incidents = summaryOnly
+      ? rows.map((row) => ({
+          ...row,
+          scopeName: "",
+          approvalStatus: null as string | null,
+        }))
+      : await budgetService(readDb).openIncidents(companyId);
+    if (options.actor) {
+      const agentScopeIds = [
+        ...new Set(
+          incidents
+            .filter((row) => row.scopeType === "agent" && UUID_RE.test(row.scopeId))
+            .map((row) => row.scopeId),
+        ),
+      ];
+      if (agentScopeIds.length > 0) {
+        const agentRows = await readDb
+          .select({
+            id: agents.id,
+            companyId: agents.companyId,
+            visibility: agents.visibility,
+            privacyOwnerUserId: agents.privacyOwnerUserId,
+            ownerTeamId: agents.ownerTeamId,
+            createdByUserId: agents.createdByUserId,
+            reportsTo: agents.reportsTo,
+          })
+          .from(agents)
+          .where(and(eq(agents.companyId, companyId), inUuidArray(agents.id, agentScopeIds)));
+        const readableIds = new Set(
+          (await filterReadableAgentsForPrivacy(readDb, companyId, options.actor, agentRows)).map((a) => a.id),
+        );
+        incidents = incidents.filter(
+          (row) => row.scopeType !== "agent" || readableIds.has(row.scopeId),
+        );
+      }
     }
-    return budgetService(readDb).openIncidents(companyId);
+    return incidents;
   });
 }
 
-function loadErroredAgentLane(options: AttentionSourceLaneOptions) {
-  const { readDb, companyId, includeAllSources, timing } = options;
-  if (!includeAllSources) return Promise.resolve([]);
-  return timing.time("lane_errored_agents", () =>
+async function loadErroredAgentLane(options: AttentionSourceLaneOptions) {
+  const { readDb, companyId, actor, includeAllSources, timing } = options;
+  if (!includeAllSources) return [];
+  const rows = await timing.time("lane_errored_agents", () =>
     readDb
       .select({
         id: agents.id,
@@ -534,6 +567,11 @@ function loadErroredAgentLane(options: AttentionSourceLaneOptions) {
         role: agents.role,
         status: agents.status,
         errorReason: agents.errorReason,
+        visibility: agents.visibility,
+        privacyOwnerUserId: agents.privacyOwnerUserId,
+        ownerTeamId: agents.ownerTeamId,
+        createdByUserId: agents.createdByUserId,
+        reportsTo: agents.reportsTo,
         lastRunId: agentRuntimeState.lastRunId,
         lastError: agentRuntimeState.lastError,
         createdAt: agents.createdAt,
@@ -544,6 +582,8 @@ function loadErroredAgentLane(options: AttentionSourceLaneOptions) {
       .where(and(eq(agents.companyId, companyId), eq(agents.status, ATTENTION_AGENT_ERROR_STATUS)))
       .orderBy(desc(agents.updatedAt), desc(agents.id)),
   );
+  if (!actor) return rows;
+  return filterReadableAgentsForPrivacy(readDb, companyId, actor, rows);
 }
 
 export async function loadCompanyAgents(readDb: Db, companyId: string) {

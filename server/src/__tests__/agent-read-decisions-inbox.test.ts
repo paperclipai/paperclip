@@ -543,13 +543,52 @@ describeEmbeddedPostgres("agent read access to user decisions, prioritization, a
       approvalId: privateApprovalId,
     });
 
-    await db.insert(heartbeatRuns).values({
-      id: originRunId,
+    const privateErroredAgentId = randomUUID();
+    const publicFailedRunId = randomUUID();
+    const privateFailedRunId = randomUUID();
+
+    // Seed a private errored agent owned by otherUserId; agentForOwner must not see it in feed or summary.
+    await db.insert(agents).values({
+      id: privateErroredAgentId,
       companyId,
-      agentId,
-      invocationSource: "on_demand",
-      status: "succeeded",
+      name: "SECRET_PRIVATE_AGENT",
+      role: "engineer",
+      status: "error",
+      errorReason: "Confidential crash detail",
+      visibility: "private",
+      privacyOwnerUserId: otherUserId,
+      adapterType: "process",
+      adapterConfig: {},
+      runtimeConfig: {},
     });
+
+    await db.insert(heartbeatRuns).values([
+      {
+        id: originRunId,
+        companyId,
+        agentId,
+        invocationSource: "on_demand",
+        status: "succeeded",
+      },
+      {
+        id: publicFailedRunId,
+        companyId,
+        agentId,
+        invocationSource: "on_demand",
+        status: "succeeded",
+        scopeKind: "issue",
+        issueId: publicIssueId,
+      },
+      {
+        id: privateFailedRunId,
+        companyId,
+        agentId,
+        invocationSource: "on_demand",
+        status: "succeeded",
+        scopeKind: "issue",
+        issueId: privateIssueId,
+      },
+    ]);
     await db.insert(decisions).values({
       id: privateDecisionId,
       companyId,
@@ -658,6 +697,32 @@ describeEmbeddedPostgres("agent read access to user decisions, prioritization, a
         skippedAboveCount: 0,
         latencySeconds: 45,
       },
+      {
+        companyId,
+        userId: ownerUserId,
+        sourceKind: "failed_run",
+        sourceId: publicFailedRunId,
+        action: "resolved",
+        cardType: "problem",
+        title: "Public failed run",
+        projectName: "Visible Run Project",
+        requesterLabel: "Chief of Staff",
+        skippedAboveCount: 0,
+        latencySeconds: 50,
+      },
+      {
+        companyId,
+        userId: ownerUserId,
+        sourceKind: "failed_run",
+        sourceId: privateFailedRunId,
+        action: "resolved",
+        cardType: "problem",
+        title: "SECRET_PRIVATE_RUN",
+        projectName: "Secret Run Project",
+        requesterLabel: "HR Lead",
+        skippedAboveCount: 0,
+        latencySeconds: 50,
+      },
     ]);
 
     await db.insert(invites).values({
@@ -681,7 +746,7 @@ describeEmbeddedPostgres("agent read access to user decisions, prioritization, a
     invalidateAttentionSummaryCache(db, companyId);
 
     // Regular agent without joins:approve and without access to otherUserId's private issue
-    // sees ONLY the public interaction.
+    // or private errored agent sees ONLY the public interaction (not private items, private agent, or join_request).
     const agentFeed = await request(appFor(agentForOwner))
       .get(`/api/companies/${companyId}/attention?view=all`)
       .expect(200);
@@ -691,6 +756,8 @@ describeEmbeddedPostgres("agent read access to user decisions, prioritization, a
     expect(agentItemIds.some((id) => id.includes(privateApprovalId))).toBe(false);
     expect(agentItemIds.some((id) => id.includes(privateDecisionId))).toBe(false);
     expect(agentItemIds.some((id) => id.includes(joinRequestId))).toBe(false);
+    expect(agentItemIds.some((id) => id.includes(privateErroredAgentId))).toBe(false);
+    expect(JSON.stringify(agentFeed.body.items)).not.toContain("SECRET_PRIVATE_AGENT");
 
     const agentSummary = await request(appFor(agentForOwner))
       .get(`/api/companies/${companyId}/attention/summary`)
@@ -730,11 +797,14 @@ describeEmbeddedPostgres("agent read access to user decisions, prioritization, a
       .get(`/api/companies/${companyId}/attention/prioritization`)
       .expect(200);
     expect(agentScopedProfile.body.profile?.profileSource).toBe("scoped");
-    expect(agentScopedProfile.body.profile?.sourceActionCount).toBe(2);
+    expect(agentScopedProfile.body.profile?.sourceActionCount).toBe(3);
     expect(agentScopedProfile.body.profile?.profileText).toContain("Visible Project");
+    expect(agentScopedProfile.body.profile?.profileText).toContain("Visible Run Project");
     expect(agentScopedProfile.body.profile?.profileText).not.toContain("Secret Comp Project");
     expect(agentScopedProfile.body.profile?.profileText).not.toContain("Secret Target Project");
+    expect(agentScopedProfile.body.profile?.profileText).not.toContain("Secret Run Project");
     expect(agentScopedProfile.body.profile?.profileText).not.toContain("SECRET_COMP_TITLE");
+    expect(agentScopedProfile.body.profile?.profileText).not.toContain("SECRET_PRIVATE_RUN");
 
     // Board owner sees join_request too.
     const boardSummary = await request(appFor(boardOwner))

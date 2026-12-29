@@ -1671,6 +1671,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         readDb,
         cacheDb: db,
         companyId,
+        actor: options.actor,
         readCondition,
         approvalReadCondition,
         dismissals,
