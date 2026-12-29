@@ -6722,6 +6722,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     // was lost (killed or crashed), not stopped or broken by this close.
     let runnerLost = false;
     let runnerForceStopped = false;
+    let localRunnerReaped = false;
     let runnerRetained = false;
     const remoteRunnerRetainable = this.#retainUnsettledRemoteRunner
       && this.options.recoveryPurpose !== "stop_cleanup"
@@ -7013,6 +7014,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         const settlement = {
           runnerSuspended,
           runnerRetained,
+          localRunnerReaped,
           providerDrained,
           suspensionState,
           semanticTools: this.#core?.semanticToolSettlementDiagnostics(),
@@ -7070,7 +7072,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           const handle = this.#handle;
           if (!handle || runnerRetained) return;
           if (this.#evidence.runnerExited) {
-            if (runnerForceStopped) await this.#reapLostLocalRunnerLineage(closeDeadline);
+            if (runnerForceStopped) localRunnerReaped = await this.#reapLostLocalRunnerLineage(closeDeadline);
             return;
           }
           handle.child.kill("SIGKILL");
@@ -7088,7 +7090,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           this.#evidence.runnerExited = true;
           this.#evidence.runnerExitCode = result.code;
           this.#evidence.runnerSignal = result.signal as NodeJS.Signals | null;
-          await this.#reapLostLocalRunnerLineage(closeDeadline);
+          localRunnerReaped = await this.#reapLostLocalRunnerLineage(closeDeadline);
         },
         release: release && (async () => {
           const releaseStartedAt = Date.now();
