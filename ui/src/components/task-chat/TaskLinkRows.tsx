@@ -17,23 +17,23 @@ export function MessageConnector({ direction, side = "left", through = false }: 
   side?: "left" | "right";
   through?: boolean;
 }) {
-  const elbow = direction === "up" ? "V6.25a8 8 0 0 0 8 8H18" : "V22.25a8 8 0 0 1 8-8H18";
+  const elbow = direction === "up" ? "V7.25a7 7 0 0 0 7 7H16" : "V21.25a7 7 0 0 1 7-7H16";
   const start = direction === "up" ? 0 : 28;
   return (
     <svg
       aria-hidden
       data-testid="message-connector"
       data-direction={direction}
-      viewBox="0 0 18 28"
+      viewBox="0 0 16 28"
       fill="none"
       stroke="currentColor"
       strokeWidth={1.5}
       className={cn(
-        "pointer-events-none absolute top-0 h-7 w-4.5 text-muted-foreground/50",
-        side === "left" ? "left-1" : "right-4 -scale-x-100",
+        "pointer-events-none absolute top-0 h-7 w-4 text-muted-foreground/50",
+        side === "left" ? "left-2" : "right-4 -scale-x-100",
       )}
     >
-      <path d={`M0.75 ${start}${elbow}${through ? "M0.75 0V28" : ""}`} />
+      <path d={`M2 ${start}${elbow}${through ? "M2 0V28" : ""}`} />
     </svg>
   );
 }
@@ -92,7 +92,7 @@ export function StartedTaskRows({ tasks, messaged = [], attached = true }: {
   return (
     <ul className={cn("w-full min-w-0", attached && "-mt-1")} data-testid="started-task-rows">
       {rows.map(({ task, lead }, index) => (
-        <li key={task.id} className={cn("relative flex h-7 min-w-0 items-center", attached ? "pl-6.5" : "px-1")}>
+        <li key={task.id} className={cn("relative flex h-7 min-w-0 items-center", attached ? "pl-7" : "px-1")}>
           {attached ? <MessageConnector direction="up" through={index < rows.length - 1} /> : null}
           <TaskLinkRow task={task} lead={lead} quicklookSide="bottom" animateEntry={task.animateEntry}
             note={task.group === "waiting_on_you" ? task.groupReason : undefined} />
@@ -142,14 +142,14 @@ export function ReportedTaskRows({ tasks }: { tasks: readonly TaskChatLinkedTask
   return (
     <div className="w-full min-w-0" data-testid="reported-task-rows">
       {grouped ? (
-        <div className="relative flex h-7 items-center pl-6.5">
+        <div className="relative flex h-7 items-center pl-7">
           <MessageConnector direction="down" />
           <TaskCountToggle tasks={tasks} expanded={expanded} listId={listId} onToggle={() => setExpanded(!expanded)} />
         </div>
       ) : null}
       <ul id={listId} hidden={grouped && !expanded}>
         {grouped && !expanded ? null : tasks.map((task, index) => (
-          <li key={task.id} className="relative flex h-7 min-w-0 items-center pl-6.5">
+          <li key={task.id} className="relative flex h-7 min-w-0 items-center pl-7">
             <MessageConnector direction="down" through={grouped || index > 0} />
             <TaskLinkRow task={task} quicklookSide="top" />
           </li>

@@ -2093,6 +2093,29 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(container.textContent).not.toContain("Connecting tools");
   });
 
+  it.each([
+    ["an agent chat", { conversationMode: true }, 1],
+    ["a chat whose run has ended", { conversationMode: true, activeRun: null }, 0],
+    ["a chat with an agent that shows its own progress", { conversationMode: true, own: true }, 0],
+    ["an ordinary task", {}, 0],
+  ])("shows 👀 on a message that waits for the agent's first sign: %s", async (_name, { own, ...extra }: { own?: boolean; conversationMode?: boolean; activeRun?: null }, expected) => {
+    const run = nativeRunningRun();
+    const agent = own ? grokRunnerAgent(run.agentId)
+      : { id: run.agentId, name: "Runner", adapterType: "paperclip_runner", icon: "code" } as Agent;
+    vi.useFakeTimers();
+    try {
+      renderThread({
+        comments: [{ ...createLongThreadComments()[0]!, id: "waiting", body: "Hello", authorType: "user", authorUserId: "board", authorAgentId: null, createdAt: new Date(Date.now() - 60_000), updatedAt: new Date(Date.now() - 60_000) }],
+        onAdd: async () => {}, issueStatus: "in_progress", currentUserId: "board",
+        agentMap: new Map([[agent.id, agent]]), activeRun: run, ...extra,
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+      expect(container.querySelectorAll('[data-testid="task-chat-seen"]')).toHaveLength(expected);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("offers to check the Grok Bot connection after a personal chat waits to start", async () => {
     const run = { ...nativeRunningRun(), status: "queued" as const, startedAt: null };
     const grok = grokRunnerAgent(run.agentId);

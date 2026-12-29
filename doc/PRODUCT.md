@@ -85,6 +85,13 @@ Paperclip supports several ways to run an agent's heartbeat:
 3. **Fire and forget a request** — Paperclip sends a webhook/API call to an externally running agent. The heartbeat is "notify this agent to wake up." OpenClaw-style hooks work this way.
 4. **External adapter plugins** — Paperclip loads adapter packages through the plugin/adapter flow so self-hosted installs can add runtimes without hardcoding them in core.
 
+People can also invite an existing personal agent into a company. From the
+agent's own conversation, supported lookups create no task or run. A direct
+task change records the requested effect and can wake its assignee. Delegating
+work to the agent uses normal admission, execution and reporting. See the
+[personal agent playbook](PERSONAL-AGENT-PLAYBOOK.md) for the capabilities of
+Dot, Grok Bot and Muse.
+
 Agent runs can use project and execution workspaces, managed runtime services such as preview/dev servers, adapter-specific session state, and HTTP/webhook-style execution. We provide sensible defaults, but the adapter is still the boundary: if a runtime can be invoked, observed, and authorized, Paperclip can coordinate it.
 
 When an assignee changes environments within a Runner plugin, an ordinary follow-up
