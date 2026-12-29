@@ -1,9 +1,10 @@
 import { GROK_CHAT_OFFER_MARKDOWN_KEY, RENDERED_TASK_MARKDOWN_KEYS } from "../../lib/task-markdown-context.js";
 import { readOnboardingWelcomeAnswer } from "../onboarding-interview.js";
 import { createHash } from "node:crypto";
-import { eq } from "drizzle-orm";
-import { companies } from "@paperclipai/db";
+import { and, desc, eq, inArray } from "drizzle-orm";
+import { assets, companies, issueAttachments } from "@paperclipai/db";
 import type { Db, agents, agentTaskSessions, heartbeatRuns } from "@paperclipai/db";
+import { readByEarlierTurnCommentIds } from "../queued-comment-delivery.js";
 import { AUTOMATION_CONVERSATION_ORIGIN_KIND, FAST_RESPONSE_AGENT_GUIDANCE, ONBOARDING_CHAT_ORIGIN_KIND, ONBOARDING_FIRST_TASK_ORIGIN_KIND, RESPONSIBILITY_BAR_ORIGIN_KIND, RESPONSIBILITY_DASHBOARD_ORIGIN_KIND, RESPONSIBILITY_STATUS_UPDATE_ORIGIN_KIND, fastResponseHistoryBody, isValidIanaTimeZone } from "@paperclipai/shared";
 import type { PaperclipTurnContext } from "@paperclipai/adapter-utils/server-utils";
 import { parseObject } from "../../adapters/utils.js";
@@ -36,7 +37,7 @@ type IssueContext = NonNullable<Awaited<ReturnType<RunPreparation["getIssueExecu
 
 export interface HeartbeatTaskContextInput {
   run: Pick<typeof heartbeatRuns.$inferSelect, "id"> &
-    Partial<Pick<typeof heartbeatRuns.$inferSelect, "runtimeMode" | "runnerProfileJson">>;
+    Partial<Pick<typeof heartbeatRuns.$inferSelect, "runtimeMode" | "runnerProfileJson" | "retryOfRunId">>;
   agent: Pick<typeof agents.$inferSelect, "id" | "companyId" | "adapterType"> &
     Partial<Pick<typeof agents.$inferSelect, "adapterConfig">>;
   task: {
@@ -55,6 +56,26 @@ export interface HeartbeatTaskContextInput {
   services: {
     issuesSvc: Pick<ReturnType<typeof issueService>, "getAncestors">;
     getPinnedSkillTestContext: RunPreparation["getPinnedSkillTestContext"];
+  };
+  preloaded?: {
+    wakeCommentsPromise?: Promise<Awaited<ReturnType<typeof readHeartbeatWakeComments>>>;
+    redactionValuesPromise?: Promise<string[]>;
+    companyIssuePrefixPromise?: Promise<{ issuePrefix: string } | undefined>;
+    readByEarlierTurnPromise?: Promise<Set<string>>;
+    wakeAttachmentsPromise?: Promise<
+      Array<{
+        id: string;
+        issueCommentId: string | null;
+        filename: string | null;
+        contentType: string | null;
+        byteSize: number | null;
+      }>
+    >;
+    conversationOwnerPreferencePromise?: Promise<Awaited<ReturnType<ReturnType<typeof workspacePreferenceService>["get"]>> | null>;
+    conversationConfirmationsPromise?: Promise<Awaited<ReturnType<typeof getConversationConfirmationContext>>>;
+    continuationSummaryPromise?: Promise<Awaited<ReturnType<typeof getIssueContinuationSummaryDocument>>>;
+    executionContinuationPromise?: Promise<Awaited<ReturnType<typeof buildExecutionContinuation>> | null>;
+    taskPlanPromise?: Promise<Awaited<ReturnType<typeof getTaskPlanContext>>>;
   };
 }
 
@@ -106,7 +127,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   })();
 
   const summaryPromise = issueRef && !isConversation(issueContext)
-    ? getIssueContinuationSummaryDocument(db, issueRef.id)
+    ? (input.preloaded?.continuationSummaryPromise ?? getIssueContinuationSummaryDocument(db, issueRef.id))
     : Promise.resolve(null);
   // Skip the ancestor lookup query completely when issueContext already proves
   // parentId is null (all chat conversations and root issues), or pass the known
@@ -121,15 +142,80 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   const pinnedSkillTestPromise = isSkillTest && issueRef
     ? getPinnedSkillTestContext(agent.companyId, issueRef.id)
     : Promise.resolve(null);
-  const wakeCommentsPromise = readHeartbeatWakeComments(
-    db,
-    agent.companyId,
-    readNonEmptyString(context.issueId),
-    commentIds,
+  const targetIssueId = readNonEmptyString(context.issueId);
+  const wakeCommentsPromise =
+    input.preloaded?.wakeCommentsPromise ??
+    readHeartbeatWakeComments(db, agent.companyId, targetIssueId, commentIds);
+  const issueRedactionValuesPromise =
+    input.preloaded?.redactionValuesPromise ??
+    (issueRef
+      ? createRunSecretRedactionRegistry(db).redactionValuesForIssue(agent.companyId, issueRef.id)
+      : Promise.resolve<string[]>([]));
+  // Start attachment and earlier-turn reads in parallel with wakeCommentsPromise
+  // when the wake comment list fits within the inline window (8 comments).
+  const canOverlapWakeCommentSubreads = Boolean(
+    typeof db.select === "function" && targetIssueId && commentIds.length > 0 && commentIds.length <= 8,
   );
-  const issueRedactionValuesPromise = issueRef
-    ? createRunSecretRedactionRegistry(db).redactionValuesForIssue(agent.companyId, issueRef.id)
-    : Promise.resolve<string[]>([]);
+  const overlappedReadByEarlierTurnPromise =
+    input.preloaded?.readByEarlierTurnPromise ??
+    (canOverlapWakeCommentSubreads
+      ? readByEarlierTurnCommentIds(db, {
+          companyId: agent.companyId,
+          issueId: targetIssueId!,
+          agentId: agent.id,
+          commentIds,
+          currentRunId: run.id ?? null,
+        }).catch(() => new Set<string>())
+      : undefined);
+  const overlappedWakeAttachmentsPromise =
+    input.preloaded?.wakeAttachmentsPromise ??
+    (canOverlapWakeCommentSubreads
+      ? db
+          .select({
+            id: issueAttachments.id,
+            issueCommentId: issueAttachments.issueCommentId,
+            filename: assets.originalFilename,
+            contentType: assets.contentType,
+            byteSize: assets.byteSize,
+          })
+          .from(issueAttachments)
+          .innerJoin(
+            assets,
+            and(
+              eq(issueAttachments.assetId, assets.id),
+              eq(assets.companyId, agent.companyId),
+            ),
+          )
+          .where(
+            and(
+              eq(issueAttachments.companyId, agent.companyId),
+              eq(issueAttachments.issueId, targetIssueId!),
+              inArray(issueAttachments.issueCommentId, commentIds),
+            ),
+          )
+          .orderBy(desc(issueAttachments.createdAt), desc(issueAttachments.id))
+          .limit(21)
+      : undefined);
+  overlappedWakeAttachmentsPromise?.catch(() => {});
+
+  const earlyExecutionContinuationPromise =
+    issueRef && !isConversation(issueContext) && issueContext?.assigneeAgentId === agent.id && !isSkillTest
+      ? (input.preloaded?.executionContinuationPromise ??
+          buildExecutionContinuation({
+            db,
+            companyId: agent.companyId,
+            issueId: issueRef.id,
+            agentId: agent.id,
+            runId: run.id,
+            currentRunRetryTarget: run.retryOfRunId,
+            hasChildIssues: (issueContext as { hasChildIssues?: boolean }).hasChildIssues,
+            context: { ...context },
+            previousContextRunId: taskSession?.lastRunId,
+            summary: null,
+            exposeLowTrustRaw,
+          }))
+      : null;
+  earlyExecutionContinuationPromise?.catch(() => {});
 
   const loadContinuationAndWake = async () => {
     const [summaryRead, wakeCommentsRead, pinnedRead] = await Promise.allSettled([
@@ -168,17 +254,25 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     }
     const executionContinuationPromise =
       issueRef && !isConversation(issueContext) && issueContext?.assigneeAgentId === agent.id
-        ? buildExecutionContinuation({
-            db,
-            companyId: agent.companyId,
-            issueId: issueRef.id,
-            agentId: agent.id,
-            runId: run.id,
-            context: continuationContext,
-            previousContextRunId: taskSession?.lastRunId,
-            summary: safeContinuationSummaryValue?.body ?? null,
-            exposeLowTrustRaw,
-          })
+        ? (earlyExecutionContinuationPromise
+            ? earlyExecutionContinuationPromise.then((envelope) =>
+                envelope && safeContinuationSummaryValue?.body
+                  ? { ...envelope, completedWork: safeContinuationSummaryValue.body }
+                  : envelope,
+              )
+            : buildExecutionContinuation({
+                db,
+                companyId: agent.companyId,
+                issueId: issueRef.id,
+                agentId: agent.id,
+                runId: run.id,
+                currentRunRetryTarget: run.retryOfRunId,
+                hasChildIssues: (issueContext as { hasChildIssues?: boolean }).hasChildIssues,
+                context: continuationContext,
+                previousContextRunId: taskSession?.lastRunId,
+                summary: safeContinuationSummaryValue?.body ?? null,
+                exposeLowTrustRaw,
+              }))
         : Promise.resolve(null);
     const [executionContinuationRes, paperclipWakePayloadRes] = await Promise.allSettled([
       executionContinuationPromise,
@@ -209,6 +303,9 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
         simplifiedEnglishInteractions:
           experimentalInstanceSettings.enableSimplifiedEnglishInteractions ===
           true,
+        preloadedRedactionValues: issueRedactionValuesPromise,
+        preloadedReadByEarlierTurnPromise: overlappedReadByEarlierTurnPromise,
+        preloadedAttachmentRowsDescPromise: overlappedWakeAttachmentsPromise,
       }),
     ]);
     if (executionContinuationRes.status === "rejected") throw executionContinuationRes.reason;
@@ -250,10 +347,11 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
       ? liveVoiceExecutionGuidance(db, { companyId: agent.companyId, issueId: issueContext.id, agentId: agent.id })
       : Promise.resolve(null),
     isConversation(issueContext) && issueContext?.conversationUserId && !input.policy.recovering
-      ? workspacePreferenceService(db).get(issueContext.conversationUserId)
+      ? (input.preloaded?.conversationOwnerPreferencePromise ?? workspacePreferenceService(db).get(issueContext.conversationUserId))
       : Promise.resolve(null),
     issueRef?.conversationAgentId && !issueRef.identifier
-      ? db.select({ issuePrefix: companies.issuePrefix }).from(companies).where(eq(companies.id, agent.companyId)).then((rows) => rows[0])
+      ? (input.preloaded?.companyIssuePrefixPromise ??
+        db.select({ issuePrefix: companies.issuePrefix }).from(companies).where(eq(companies.id, agent.companyId)).then((rows) => rows[0]))
       : Promise.resolve(undefined),
     onboardingChat && issueRef && interactionId
       && context.interactionKind === "ask_user_questions" && context.interactionStatus === "answered"
@@ -349,17 +447,27 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
         )
       : Promise.resolve(null),
     issueRef && isConversation(issueContext)
-      ? getConversationConfirmationContext({ db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id })
+      ? (input.preloaded?.conversationConfirmationsPromise ??
+        getConversationConfirmationContext({ db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id }))
       : Promise.resolve(null),
-    issueRef && !isConversation(issueContext)
-      ? getTaskPlanContext({
+    issueRef && !isConversation(issueContext) && !acceptedPlan
+      ? (input.preloaded?.taskPlanPromise ??
+        getTaskPlanContext({
           db,
           companyId: agent.companyId,
           issueId: issueRef.id,
-          approvedRevisionId: acceptedPlan?.revisionId,
+          approvedRevisionId: undefined,
           exposeLowTrustRaw,
-        })
-      : Promise.resolve(null),
+        }))
+      : issueRef && !isConversation(issueContext)
+        ? getTaskPlanContext({
+            db,
+            companyId: agent.companyId,
+            issueId: issueRef.id,
+            approvedRevisionId: acceptedPlan?.revisionId,
+            exposeLowTrustRaw,
+          })
+        : Promise.resolve(null),
     !issueRef && experimentalInstanceSettings.enableResponsibilities === true
       && readNonEmptyString(context.wakeReason) === "heartbeat_timer"
       ? loadStandingCheckGuidance(db, { companyId: agent.companyId, agentId: agent.id })
