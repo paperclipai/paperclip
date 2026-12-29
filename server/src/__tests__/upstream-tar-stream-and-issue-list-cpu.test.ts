@@ -134,7 +134,7 @@ describe("upstream tar/stream, tool definitions, and issue-list CPU fixes", () =
     const actor: AuthorizationActor = {
       type: "board",
       userId,
-      source: "session",
+      source: "local_implicit",
       isInstanceAdmin: true,
     };
     const boardShape = await resolveBoardIssueReadShape(ctx.db, actor);

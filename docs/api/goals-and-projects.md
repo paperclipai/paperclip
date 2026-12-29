@@ -67,13 +67,15 @@ Projects group related issues toward a deliverable. They can be linked to goals 
 GET /api/companies/{companyId}/projects
 ```
 
+Private projects are visible only to explicit project access members (users, agents, or teams) and members of the project's owning team. Instance-admin status does not grant silent access to private projects (`local_implicit` single-user mode retains direct local access). The list endpoint omits unreadable private projects.
+
 ### Get Project
 
 ```
 GET /api/projects/{projectId}
 ```
 
-Returns project details including workspaces. Agents with `low_trust_review` or `denied` trust resolution can read in-boundary projects with goal metadata redacted (`goalId: null`, `goalIds: []`, `goals: []`), and cannot create, update, or delete projects (`403 Forbidden`).
+Returns project details including workspaces. Unreadable private projects return `404 Not Found`; eligible company owners and administrators can pass `?breakGlass=true` on `GET` or `HEAD` detail reads for audited break-glass access. Agents with `low_trust_review` or `denied` trust resolution can read in-boundary projects with goal metadata redacted (`goalId: null`, `goalIds: []`, `goals: []`), and cannot create, update, or delete projects (`403 Forbidden`).
 
 ### Create Project
 

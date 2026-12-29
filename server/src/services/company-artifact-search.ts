@@ -7,7 +7,9 @@ const BROAD_DOCUMENT_BODY_HIT_FLOOR = 40;
 const BROAD_DOCUMENT_SAMPLE_LIMIT = 24;
 const BROAD_DOCUMENT_SAMPLE_MIN_COUNT = 10;
 
-export type DocumentArtifactSearchResolver = () => Promise<SQL<boolean>>;
+export type DocumentArtifactSearchResolver = (() => Promise<SQL<boolean>>) & {
+  isBroadMatch?: () => Promise<boolean>;
+};
 
 export type ArtifactCursor = {
   updatedAt: string;
@@ -40,6 +42,7 @@ export async function runWithArtifactSearchPlanCost<T>(
   db: Db,
   enabled: boolean,
   runQuery: (execDb: Db) => Promise<T>,
+  options?: { preferTrigramIndex?: boolean },
 ): Promise<T> {
   if (!enabled || typeof db.transaction !== "function") {
     return runQuery(db);
@@ -47,6 +50,13 @@ export async function runWithArtifactSearchPlanCost<T>(
   return db.transaction(
     async (tx) => {
       await tx.execute(sql`SET LOCAL random_page_cost = 2.0`);
+      if (options?.preferTrigramIndex) {
+        // Reflect TOASTed `latest_body` heap-tuple fetch/detoast cost (without
+        // scaling GIN's `cpu_index_tuple_cost`) so PostgreSQL chooses
+        // `BitmapAnd(company_id, documents_latest_body_search_idx)` on large
+        // companies while keeping small companies on `company_id` indexes.
+        await tx.execute(sql`SET LOCAL cpu_tuple_cost = 0.5`);
+      }
       return runQuery(tx as unknown as Db);
     },
     { isolationLevel: "repeatable read", accessMode: "read only" },
@@ -105,19 +115,22 @@ function nonToastDocumentMatchArms(
     ${issueLinkedMatchArms(companyId, pattern, issueDocuments, "document_id")}`;
 }
 
-function hasUsableTrigramLiteral(pattern: string): boolean {
+const TRIGRAM_WORD_CHAR = /[\p{L}\p{N}]/u;
+
+export function hasUsableTrigramLiteral(pattern: string): boolean {
   let run = 0;
   for (let i = 0; i < pattern.length; i += 1) {
     const ch = pattern[i]!;
     if (ch === "\\") {
       if (i + 1 < pattern.length) {
-        run += 1;
+        const escaped = pattern[i + 1]!;
+        run = TRIGRAM_WORD_CHAR.test(escaped) ? run + 1 : 0;
         if (run >= 3) return true;
         i += 1;
       }
       continue;
     }
-    if (ch === "%" || ch === "_") {
+    if (ch === "%" || ch === "_" || !TRIGRAM_WORD_CHAR.test(ch)) {
       run = 0;
       continue;
     }
@@ -140,7 +153,7 @@ export async function probeBroadDocumentArtifactSearch(
   const sampleAgentGuard = options?.agentAuthoredOnly
     ? sql`AND ("d"."created_by_agent_id" IS NOT NULL OR "d"."updated_by_agent_id" IS NOT NULL)`
     : sql``;
-  const rows = (await db.execute(sql`
+  const probeSql = sql`
     WITH "body_match_floor" AS (
       SELECT 1 AS "ok"
       FROM ${documents}
@@ -165,7 +178,15 @@ export async function probeBroadDocumentArtifactSearch(
     INNER JOIN ${documents} AS "doc"
       ON "doc"."id" = "s"."id"
       AND "doc"."company_id" = ${companyId}
-  `)) as unknown as Array<{ matched?: number | string; sampled?: number | string }> | undefined;
+  `;
+  const runProbe = (execDb: Pick<Db, "execute">) =>
+    execDb.execute(probeSql) as unknown as Promise<Array<{ matched?: number | string; sampled?: number | string }> | undefined>;
+  // Prefer BitmapAnd(company_id, documents_latest_body_search_idx) over Seq Scan
+  // or B-tree Index Scan + TOAST filter on small-heap TOASTed `documents` tables,
+  // while keeping `company_id` inside the scan for multi-tenant isolation.
+  const rows = typeof (db as Partial<Db>).transaction === "function"
+    ? await runWithArtifactSearchPlanCost(db as Db, true, (execDb) => runProbe(execDb), { preferTrigramIndex: true })
+    : await runProbe(db);
   const matched = Number(rows?.[0]?.matched ?? 0);
   const sampled = Number(rows?.[0]?.sampled ?? 0);
   return sampled >= BROAD_DOCUMENT_SAMPLE_MIN_COUNT && matched * 5 >= sampled * 2;
@@ -231,17 +252,23 @@ export function createDocumentArtifactSearchResolver(
   pattern: string,
   options?: { agentAuthoredOnly?: boolean },
 ): DocumentArtifactSearchResolver {
+  let broadPromise: Promise<boolean> | null = null;
   let conditionPromise: Promise<SQL<boolean>> | null = null;
-  return () => {
-    conditionPromise ??= probeBroadDocumentArtifactSearch(db, companyId, pattern, options)
-      .then((broadDocumentMatch) =>
-        documentArtifactSearchCondition(companyId, pattern, {
-          broadDocumentMatch,
-          agentAuthoredOnly: options?.agentAuthoredOnly,
-        }),
-      );
+  const isBroadMatch = () => {
+    broadPromise ??= probeBroadDocumentArtifactSearch(db, companyId, pattern, options);
+    return broadPromise;
+  };
+  const resolver: DocumentArtifactSearchResolver = () => {
+    conditionPromise ??= isBroadMatch().then((broadDocumentMatch) =>
+      documentArtifactSearchCondition(companyId, pattern, {
+        broadDocumentMatch,
+        agentAuthoredOnly: options?.agentAuthoredOnly,
+      }),
+    );
     return conditionPromise;
   };
+  resolver.isBroadMatch = isBroadMatch;
+  return resolver;
 }
 
 export async function countMatchingDocumentArtifacts(

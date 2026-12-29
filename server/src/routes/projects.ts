@@ -558,7 +558,6 @@ export function projectRoutes(db: Db, storage?: StorageService) {
         }),
       ]);
       const bypassesProjectPrivacy =
-        boardReadDecision.reason === "allow_instance_admin" ||
         boardReadDecision.reason === "allow_local_board";
       if (boardReadDecision.allowed) {
         const projectsNeedingPerProjectCheck = listedProjects.filter(

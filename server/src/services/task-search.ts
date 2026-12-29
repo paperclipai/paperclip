@@ -5,6 +5,7 @@ import { COMPANY_SEARCH_MAX_QUERY_LENGTH, COMPANY_SEARCH_MAX_TOKENS } from "@pap
 import { visibleIssueCondition } from "./issue-visibility.js";
 import {
   computeFuzzyTrgmThreshold,
+  hasUsableWordTrigram,
   probeRareTokenCandidateSuperset,
   uniqueAsciiTrigrams,
 } from "./task-search-probe.js";
@@ -234,6 +235,7 @@ export async function probeBroadTaskSearchContext(
         FROM issue_documents d
         JOIN documents body ON body.id = d.document_id AND body.company_id = d.company_id
         WHERE d.company_id = ${companyId}
+          AND body.company_id = ${companyId}
           AND ${docTitleTerm}
         LIMIT ${sql.raw(String(DOCUMENT_PROBE_LIMIT))}
       )
@@ -243,6 +245,7 @@ export async function probeBroadTaskSearchContext(
         FROM issue_documents d
         JOIN documents body ON body.id = d.document_id AND body.company_id = d.company_id
         WHERE d.company_id = ${companyId}
+          AND body.company_id = ${companyId}
           AND (body.title IS NULL OR NOT (${docTitleTerm}))
           AND ${docBodyTerm}
         LIMIT ${sql.raw(String(DOCUMENT_PROBE_LIMIT))}
@@ -360,13 +363,22 @@ export async function runWithTaskSearchContextProbe<T>(
       if (fuzzyThreshold !== null) {
         await tx.execute(sql.raw(`SET LOCAL pg_trgm.word_similarity_threshold = ${fuzzyThreshold.toFixed(2)}`));
       }
-      const contextProbe = includeContext && search.tokens.length === 1
-        ? await probeBroadTaskSearchContext(tx, companyId, search, includeContext)
-        : undefined;
+      let contextProbe: TaskSearchContextProbe | undefined;
+      if (includeContext && search.tokens.length === 1) {
+        const preferTrigramForProbe = hasUsableWordTrigram(search.tokens[0]!);
+        if (preferTrigramForProbe) {
+          await tx.execute(sql`SET LOCAL cpu_tuple_cost = 0.5`);
+        }
+        contextProbe = await probeBroadTaskSearchContext(tx, companyId, search, includeContext);
+        if (preferTrigramForProbe) {
+          await tx.execute(sql`SET LOCAL cpu_tuple_cost = DEFAULT`);
+        }
+      }
       const literalCandidateIds = options?.enableRareTokenProbe && search.tokens.length >= 2
         ? await probeRareTokenCandidateSuperset(tx, companyId, search, {
             includeContext,
             issueScopeFilter: options.issueScopeFilter,
+            inTransaction: true,
           })
         : undefined;
       return runQuery(tx, contextProbe, {
@@ -425,6 +437,7 @@ export function taskSearchContextMaskQueries(
   // (evaluating only 1 token per branch rather than re-evaluating all N ILIKEs
   // inside bit_or over the union of matches), while emitting compact integer
   // bitmasks so downstream intersection and flag projection stay subplan-free.
+  const hasSmallCandidateSet = literalCandidateIds !== undefined && literalCandidateIds.length > 0;
   let commentHits: SQL;
   if (!includeContext || n === 0 || literalCandidateIds?.length === 0) {
     commentHits = sql`SELECT NULL::uuid AS issue_id, 0::int AS mask WHERE false`;
@@ -482,9 +495,63 @@ export function taskSearchContextMaskQueries(
     );
   }
 
+  const CANDIDATE_DOC_DIRECT_CAP = 200;
+  const indexedDocumentHits = sql.join(
+    search.patterns.map((_, index) => sql`
+      SELECT d.issue_id, ${1 << index}::int AS mask
+      FROM issue_documents d
+      JOIN documents body ON body.id = d.document_id AND body.company_id = d.company_id
+      WHERE d.company_id = ${companyId}
+        ${documentIssueGuard}
+        AND ${taskSearchTermMatch(sql`body.title`, search, index)}
+      GROUP BY d.issue_id
+      UNION ALL
+      SELECT d.issue_id, ${1 << index}::int AS mask
+      FROM issue_documents d
+      JOIN documents body ON body.id = d.document_id AND body.company_id = d.company_id
+      WHERE d.company_id = ${companyId}
+        ${documentIssueGuard}
+        AND (body.title IS NULL OR NOT (${taskSearchTermMatch(sql`body.title`, search, index)}))
+        AND ${taskSearchTermMatch(sql`body.latest_body`, search, index)}
+      GROUP BY d.issue_id
+    `),
+    sql` UNION ALL `,
+  );
+
   let documentHits: SQL;
   if (!includeContext || n === 0 || literalCandidateIds?.length === 0) {
     documentHits = sql`SELECT NULL::uuid AS issue_id, 0::int AS mask WHERE false`;
+  } else if (hasSmallCandidateSet) {
+    // Materialize the linked document IDs (capped at CANDIDATE_DOC_DIRECT_CAP + 1)
+    // so normal candidate sets drive directly from `issue_documents_company_issue_updated_idx`
+    // + `documents_pkey`, while unusually large document histories fall back to
+    // the GIN-indexed per-token path.
+    const docBitmask = taskSearchBitmaskOf(
+      search.patterns.map((_, index) => sql`(${taskSearchTermMatch(sql`body.title`, search, index)} OR ${taskSearchTermMatch(sql`body.latest_body`, search, index)})`),
+    );
+    documentHits = sql`
+      WITH candidate_issue_docs AS MATERIALIZED (
+        SELECT d.issue_id, d.document_id
+        FROM issue_documents d
+        WHERE d.company_id = ${companyId}
+          AND d.issue_id = ANY(${sql.param([...literalCandidateIds])}::uuid[])
+        LIMIT ${sql.raw(String(CANDIDATE_DOC_DIRECT_CAP + 1))}
+      ),
+      candidate_doc_stats AS MATERIALIZED (
+        SELECT count(*)::int AS cnt FROM candidate_issue_docs
+      )
+      SELECT cid.issue_id, bit_or(${docBitmask})::int AS mask
+      FROM candidate_issue_docs cid
+      JOIN documents body ON body.id = cid.document_id AND body.company_id = ${companyId}
+      WHERE (SELECT cnt FROM candidate_doc_stats) <= ${CANDIDATE_DOC_DIRECT_CAP}
+      GROUP BY cid.issue_id
+      HAVING bit_or(${docBitmask})::int <> 0
+      UNION ALL
+      SELECT issue_id, bit_or(mask)::int AS mask
+      FROM (${indexedDocumentHits}) dh
+      WHERE (SELECT cnt FROM candidate_doc_stats) > ${CANDIDATE_DOC_DIRECT_CAP}
+      GROUP BY issue_id
+    `;
   } else if (n === 1 && contextProbe?.precomputedDocumentIssueIds !== undefined) {
     const precomputed = literalCandidateIds
       ? contextProbe.precomputedDocumentIssueIds.filter((id) => literalCandidateIds.includes(id))
@@ -563,6 +630,7 @@ export function taskSearchContextMaskQueries(
   const documents = !includeContext
     || n === 0
     || literalCandidateIds?.length === 0
+    || hasSmallCandidateSet
     || (n === 1 && (contextProbe?.precomputedDocumentIssueIds !== undefined || contextProbe?.broadDocumentShortCircuit))
     ? documentHits
     : sql`
@@ -671,7 +739,6 @@ export function taskSearchCtes(
   });
 
   const titleTerms = taskSearchTitleTerms(search);
-  const issueTerms = taskSearchIssueTerms(search);
   const wordTerms = taskSearchWordTerms(search).map(
     (wordTerm, index) => sql`(${titleTerms[index]!} AND ${wordTerm})`,
   );
@@ -802,6 +869,10 @@ export function taskSearchCtes(
     ? sql`LEFT JOIN fuzzy_document_masks dm ON dm.issue_id = issues.id`
     : sql`LEFT JOIN document_masks dm ON dm.issue_id = issues.id`;
 
+  const fuzzyZeroIssueMask = literalCandidateIds?.length === 0;
+  const fuzzyIssueMaskJoin = fuzzyZeroIssueMask
+    ? sql``
+    : sql`LEFT JOIN (SELECT id, bit_or(mask)::int AS mask FROM issue_masks GROUP BY id) im ON im.id = issues.id`;
   const matchedCtes = fuzzyAllowed
     ? sql`
     literal_matches AS MATERIALIZED (
@@ -823,12 +894,13 @@ export function taskSearchCtes(
       UNION ALL
       ${projectFlags({
         fuzzyMatch: sql`true`,
-        issueMaskExpr: taskSearchBitmaskOf(issueTerms),
+        issueMaskExpr: fuzzyZeroIssueMask ? sql`0::int` : sql`COALESCE(im.mask, 0)`,
         commentMaskExpr: sql`COALESCE(cm.mask, 0)`,
         documentMaskExpr: sql`COALESCE(dm.mask, 0)`,
       })}
       FROM fuzzy_candidates fc
       JOIN issues ON issues.id = fc.id
+      ${fuzzyIssueMaskJoin}
       ${fuzzyCommentJoin}
       ${fuzzyDocumentJoin}
     )${includeDisplayStatus ? sql`,

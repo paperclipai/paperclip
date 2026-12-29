@@ -166,7 +166,7 @@ describe("projects list performance and fail-closed authorization", () => {
     );
   });
 
-  it("skips decideReads for instance-admin board actors even when private projects are present", async () => {
+  it("still runs decideReads on private projects for instance-admin board actors (no silent bypass)", async () => {
     mocks.listProjects.mockResolvedValue([
       { id: projectAId, companyId, name: "Open A", visibility: "open" },
       { id: projectBId, companyId, name: "Private B", visibility: "private" },
@@ -177,11 +177,44 @@ describe("projects list performance and fail-closed authorization", () => {
       action: "project:read",
       explanation: "Instance admin",
     });
+    mocks.decideReads.mockResolvedValue([
+      { allowed: false, reason: "deny_project_private" },
+    ]);
 
     const app = createRouteApp({
       type: "board",
       userId: "admin-1",
       source: "session",
+      isInstanceAdmin: true,
+      companyIds: [companyId],
+    });
+
+    const res = await request(app).get(`/api/companies/${companyId}/projects`);
+    expect(res.status).toBe(200);
+    expect(res.body.map((p: { id: string }) => p.id)).toEqual([projectAId]);
+    expect(mocks.decideReads).toHaveBeenCalledTimes(1);
+    expect(mocks.decideReads).toHaveBeenCalledWith(
+      expect.objectContaining({ type: "board", userId: "admin-1", isInstanceAdmin: true }),
+      [{ type: "project", companyId, projectId: projectBId }],
+    );
+  });
+
+  it("skips decideReads for local_implicit board actors even when private projects are present", async () => {
+    mocks.listProjects.mockResolvedValue([
+      { id: projectAId, companyId, name: "Open A", visibility: "open" },
+      { id: projectBId, companyId, name: "Private B", visibility: "private" },
+    ]);
+    mocks.decide.mockResolvedValue({
+      allowed: true,
+      reason: "allow_local_board",
+      action: "project:read",
+      explanation: "Local board",
+    });
+
+    const app = createRouteApp({
+      type: "board",
+      userId: "local-board",
+      source: "local_implicit",
       isInstanceAdmin: true,
       companyIds: [companyId],
     });

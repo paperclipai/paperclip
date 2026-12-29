@@ -270,6 +270,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       // The AWS connector graduated from Experimental; ignore historical off values.
       enableAwsConnector: true,
       enableAzureFoundry: parsed.data.enableAzureFoundry ?? false,
+      enableByocStorage: parsed.data.enableByocStorage ?? false,
       enableOpenAiDot: parsed.data.enableOpenAiDot ?? false,
       enableMuse: parsed.data.enableMuse ?? false,
       enableGrokBot: parsed.data.enableGrokBot ?? false,
@@ -351,6 +352,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableGoogleWorkspaceSelfManagedConnector: true,
     enableAwsConnector: true,
     enableAzureFoundry: false,
+    enableByocStorage: false,
     enableAgentChat: true,
     enableCombinedInboxTasks: false,
     enableArtifactsV1: true,

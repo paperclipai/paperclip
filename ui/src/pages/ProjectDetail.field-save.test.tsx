@@ -97,9 +97,14 @@ vi.mock("@/plugins/launchers", () => ({ PluginLauncherOutlet: () => null }));
 vi.mock("@/components/SummarySlotCard", () => ({ SummarySlotCard: () => null }));
 vi.mock("@/components/ProjectProperties", () => ({
   ProjectProperties: ({ onFieldUpdate }: { onFieldUpdate?: (field: string, data: Record<string, unknown>) => void }) => (
-    <button type="button" data-save-env onClick={() => onFieldUpdate?.("env", { env: { FONTAWESOME_AUTH_TOKEN: "plain" } })}>
-      Save env
-    </button>
+    <div>
+      <button type="button" data-save-env onClick={() => onFieldUpdate?.("env", { env: { FONTAWESOME_AUTH_TOKEN: "plain" } })}>
+        Save env
+      </button>
+      <button type="button" data-save-name onClick={() => onFieldUpdate?.("name", { name: "Renamed Platform" })}>
+        Save name
+      </button>
+    </div>
   ),
 }));
 vi.mock("@/components/ProjectWorkspacesContent", () => ({
@@ -236,5 +241,41 @@ describe("ProjectDetail field autosave", () => {
     } finally {
       process.off("unhandledRejection", unhandled);
     }
+  });
+
+  it("renames a project on save and replaces the route slug without losing the settings tab", async () => {
+    const renamedProject: Project = {
+      ...makeProject(),
+      name: "Renamed Platform",
+      urlKey: "renamed-platform",
+      updatedAt: new Date("2026-04-01T00:05:00.000Z"),
+    };
+    api.updateProject.mockResolvedValue(renamedProject);
+
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        <QueryClientProvider client={queryClient}>
+          <ProjectDetail />
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    const saveName = container.querySelector<HTMLButtonElement>("[data-save-name]");
+    expect(saveName).not.toBeNull();
+    await act(async () => {
+      saveName?.click();
+    });
+    await flush();
+
+    expect(api.updateProject).toHaveBeenCalledTimes(1);
+    expect(api.updateProject).toHaveBeenCalledWith(
+      PROJECT_ID,
+      { name: "Renamed Platform" },
+      COMPANY_ID,
+    );
+    expect(route.navigate).toHaveBeenCalledWith("/projects/renamed-platform/configuration", { replace: true });
+    expect(api.pushToast).not.toHaveBeenCalled();
   });
 });
