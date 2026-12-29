@@ -131,6 +131,16 @@ export async function recordChatCompletion(tx: Connection, before: Issue, after:
   return true;
 }
 
+export async function keepReportedBlock(tx: Connection, input: { companyId: string; taskId: string; reportedVersion: number; restoredVersion: number }) {
+  if (input.reportedVersion === input.restoredVersion) return;
+  const task = and(eq(deliveries.companyId, input.companyId), eq(deliveries.taskId, input.taskId));
+  const [reported] = await tx.select({ id: deliveries.id }).from(deliveries).where(and(task, eq(deliveries.statusVersion, input.reportedVersion),
+    inArray(deliveries.outcome, ["blocked", "stopped"]), eq(deliveries.status, "delivered")));
+  if (!reported) return;
+  await tx.delete(deliveries).where(and(task, eq(deliveries.statusVersion, input.restoredVersion), eq(deliveries.status, "pending")));
+  await tx.update(deliveries).set({ statusVersion: input.restoredVersion, outcome: "blocked" }).where(eq(deliveries.id, reported.id));
+}
+
 async function isConversationRun(tx: Connection, handoff: typeof handoffs.$inferSelect, runId: string | null | undefined) {
   if (!runId) return false;
   const [run] = await tx.select({ nativeIssueId: heartbeatRuns.nativeIssueId, contextSnapshot: heartbeatRuns.contextSnapshot })
