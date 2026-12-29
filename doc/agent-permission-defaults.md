@@ -128,6 +128,12 @@ a request ID with the same arguments reads the receipt without another attempt.
 Agent and authorizing user permissions both apply. Direct tools cannot resolve
 review decisions or take over a running task. See [Grok Bot](grok-bot-agent.md).
 
+Direct access varies by provider. [Dot](openai-dot-runner.md#starting-work-from-a-dot-conversation)
+can list its open assignments while idle. [Muse](muse-personal-agent.md#requests-from-a-muse-conversation)
+has its own authenticated task reads, creation and comments. Check the
+[personal agent playbook](PERSONAL-AGENT-PLAYBOOK.md) before extending either
+catalog or borrowing another provider's admission rules.
+
 Agent @-mentions are context links only: they do not wake the mentioned agent,
 assign work, or forward comments to another task. Normal comment feedback still
 routes to the current assignee. Work for another agent requires explicit

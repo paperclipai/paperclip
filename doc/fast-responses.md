@@ -12,6 +12,8 @@ Task creation, task comments (including comments submitted with updates), steeri
 
 Agent chats do not use fast responses. When Paperclip accepts a person's message in an agent chat, it puts 👀 on the message in the agent's name, in the same transaction. This needs no model or connection. The first text in the chat is the agent's own answer. Paperclip does not add 👀 to slash commands, or when the agent is paused. In personal chats with Dot, Grok Bot and Muse, Paperclip shows run progress while the paired agent prepares its own reply.
 
+See the [personal agent playbook](PERSONAL-AGENT-PLAYBOOK.md) for how to verify one saved answer after a correction or retry.
+
 The durable request is unique by `(company_id, source_key)`. The worker runs at most eight pending requests per sweep, receives database work signals, and expires excess work. A claimed request is never regenerated after a restart. A stale claimed request becomes an unknown billing outcome with its reservation retained.
 
 The visible acknowledgement is an ordinary attributed issue comment with server-owned `origin = fast_response`, a request reference and no heartbeat run. Its source turn is retained on the request. Message details explain its provenance. It must not settle a conversation, supersede an interaction, count as recovery progress, trigger an agent subscription, or inherit a worked-run summary. Agent context labels receipts and includes standing guidance to start substantive work without another generic acknowledgement. Receipt insertion does not steer or interrupt an active model.
