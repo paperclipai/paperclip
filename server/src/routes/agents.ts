@@ -6558,8 +6558,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
     const touchesAccessMembers = hasOwn(patchData, "accessMembers");
     delete patchData.accessMembers;
     const touchesVisibility = hasOwn(patchData, "visibility");
+    const touchesPrivacyAuthorityFields =
+      hasOwn(patchData, "ownerTeamId") || hasOwn(patchData, "reportsTo");
     const touchesPrivacyFields = touchesVisibility || touchesAccessMembers;
-    if (touchesPrivacyFields) {
+    if (touchesPrivacyFields || (existing.visibility === "private" && touchesPrivacyAuthorityFields)) {
       if (!(await canActorManageAgentPrivacy(db, req, existing))) {
         res.status(403).json({
           error: "Only the agent privacy owner, manager agent, team lead, or an administrator can change agent access",
@@ -6982,7 +6984,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
         applyExistingWithoutClaim:
           req.actor.type !== "agent" && applyStoredClaudeLogin,
       },
-      ...(touchesPrivacyFields
+      ...(touchesPrivacyFields || touchesPrivacyAuthorityFields
         ? {
             beforeUpdate: async (
               tx: Db,
@@ -6992,33 +6994,42 @@ function inlineAgentFileMimeType(filename: string): string | null {
               >,
               patch: { visibility?: string | null; privacyOwnerUserId?: string | null },
             ) => {
-              if (!(await canActorManageAgentPrivacy(tx, req, lockedExisting))) {
+              if (
+                (touchesPrivacyFields || lockedExisting.visibility === "private") &&
+                !(await canActorManageAgentPrivacy(tx, req, lockedExisting))
+              ) {
                 throw forbidden(
                   "Only the agent privacy owner, manager agent, team lead, or an administrator can change agent access",
                 );
               }
-              const nextVisibility =
-                patch.visibility !== undefined
-                  ? patch.visibility
-                  : lockedExisting.visibility;
-              if (nextVisibility === "private" && !lockedExisting.privacyOwnerUserId) {
-                patch.privacyOwnerUserId = resolveInitialAgentPrivacyOwnerUserId(
-                  req.actor,
-                  lockedExisting.privacyOwnerUserId,
-                );
+              if (touchesPrivacyFields) {
+                const nextVisibility =
+                  patch.visibility !== undefined
+                    ? patch.visibility
+                    : lockedExisting.visibility;
+                if (nextVisibility === "private" && !lockedExisting.privacyOwnerUserId) {
+                  patch.privacyOwnerUserId = resolveInitialAgentPrivacyOwnerUserId(
+                    req.actor,
+                    lockedExisting.privacyOwnerUserId,
+                  );
+                }
               }
             },
-            afterUpdate: async (tx: Db, updated: { id: string; companyId: string; visibility?: string | null; privacyOwnerUserId?: string | null }) => {
-              await syncPrivateAgentAccessMembers(tx, {
-                companyId: updated.companyId,
-                agentId: updated.id,
-                visibility: updated.visibility === "private" ? "private" : "open",
-                privacyOwnerUserId: updated.privacyOwnerUserId ?? null,
-                actor: req.actor,
-                accessMembers: patchAccessMembers,
-                replace: touchesAccessMembers,
-              });
-            },
+            ...(touchesPrivacyFields
+              ? {
+                  afterUpdate: async (tx: Db, updated: { id: string; companyId: string; visibility?: string | null; privacyOwnerUserId?: string | null }) => {
+                    await syncPrivateAgentAccessMembers(tx, {
+                      companyId: updated.companyId,
+                      agentId: updated.id,
+                      visibility: updated.visibility === "private" ? "private" : "open",
+                      privacyOwnerUserId: updated.privacyOwnerUserId ?? null,
+                      actor: req.actor,
+                      accessMembers: patchAccessMembers,
+                      replace: touchesAccessMembers,
+                    });
+                  },
+                }
+              : {}),
           }
         : {}),
     };
