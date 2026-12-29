@@ -3615,6 +3615,15 @@ export function createToolGatewayService(
         ne(toolInvocations.runId, runId),
         sql`${heartbeatRuns.status} not in ('queued', 'running')`,
         notAskedForByLiveRun,
+        sql`not exists (
+          select 1 from ${toolActionRequests} sibling
+          join ${toolInvocations} sibling_invocation on sibling_invocation.id = sibling.invocation_id
+          where sibling.company_id = ${companyId}
+            and sibling.issue_id = ${issueId}
+            and sibling.id <> ${toolActionRequests.id}
+            and sibling_invocation.run_id = ${toolInvocations.runId}
+            and sibling_invocation.tool_name = ${input.toolName}
+        )`,
       ));
     for (const request of stale) {
       const now = new Date();

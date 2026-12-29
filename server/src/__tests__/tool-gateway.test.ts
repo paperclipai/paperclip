@@ -7556,17 +7556,28 @@ rl.on("line", (line) => {
     expect(cards.every((card) => card.issueId === issue.id)).toBe(true);
   });
 
-  it("withdraws an ended run's other requests when a newer run repeats one of them", async () => {
+  it("keeps an ended run's batch of requests when a newer run asks for the same tool", async () => {
     const { firstRun, requestFrom, startRun, finishRun, requestStatuses } = await setupNoteApprovals();
 
     await requestFrom(firstRun.id, "Draft A");
     await requestFrom(firstRun.id, "Draft B");
     await finishRun(firstRun.id);
-    // The repeat reuses the pending "Draft B" request instead of creating one.
+    const secondRun = await startRun();
+    await requestFrom(secondRun.id, "Draft C");
+
+    expect(await requestStatuses()).toEqual(["pending", "pending", "pending"]);
+  });
+
+  it("keeps an ended run's batch of requests when a newer run repeats one of them", async () => {
+    const { firstRun, requestFrom, startRun, finishRun, requestStatuses } = await setupNoteApprovals();
+
+    await requestFrom(firstRun.id, "Draft A");
+    await requestFrom(firstRun.id, "Draft B");
+    await finishRun(firstRun.id);
     const secondRun = await startRun();
     await requestFrom(secondRun.id, "Draft B");
 
-    expect(await requestStatuses()).toEqual(["cancelled", "pending"]);
+    expect(await requestStatuses()).toEqual(["pending", "pending"]);
   });
 
   it("keeps a repeated request when the same run then asks for another action", async () => {
@@ -7583,23 +7594,17 @@ rl.on("line", (line) => {
     expect(await requestStatuses()).toEqual(["pending", "pending"]);
   });
 
-  it("leaves one live request per action when a newer run repeats each of an ended run's requests", async () => {
-    const { firstRun, requestFrom, startRun, finishRun } = await setupNoteApprovals();
+  it("reuses each request of an ended run's batch when a newer run repeats them all", async () => {
+    const { firstRun, requestFrom, startRun, finishRun, requestStatuses } = await setupNoteApprovals();
 
     await requestFrom(firstRun.id, "Draft A");
     await requestFrom(firstRun.id, "Draft B");
     await finishRun(firstRun.id);
     const secondRun = await startRun();
-    // Repeating A reuses it and withdraws the first run's B, which this run
-    // has not asked for yet. Repeating B then asks for B afresh.
     await requestFrom(secondRun.id, "Draft A");
     await requestFrom(secondRun.id, "Draft B");
 
-    const requests = await db.select().from(toolActionRequests).orderBy(asc(toolActionRequests.createdAt));
-    const live = requests.filter((request) => request.status === "pending");
-    expect(new Set(live.map((request) => request.canonicalArgumentsHash)).size).toBe(2);
-    expect(live[0]!.id).toBe(requests[0]!.id);
-    expect(requests.map((request) => request.status)).toEqual(["pending", "cancelled", "pending"]);
+    expect(await requestStatuses()).toEqual(["pending", "pending"]);
   });
 
   it("withdraws a repeated request once the run that repeated it has ended", async () => {
