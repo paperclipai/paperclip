@@ -296,7 +296,7 @@ export async function executionProjectionsForRuns(
     // Read each provider journal once for the batch, never once per task.
     museRunIds.length
       ? read(async () => db
-        .select({ runId: museRunnerAssignments.runId })
+        .select({ runId: museRunnerAssignments.runId, offeredAt: museRunnerAssignments.offeredAt })
         .from(museRunnerAssignments)
         .innerJoin(museAgentBindings, and(
           eq(museAgentBindings.id, museRunnerAssignments.bindingId),
@@ -453,7 +453,7 @@ export async function executionProjectionsForRuns(
   ]));
 
   const waitingByRun = new Map<string, WaitingExternalProvider>();
-  for (const { runId } of museOffered) waitingByRun.set(runId, { provider: "muse" });
+  for (const { runId, offeredAt } of museOffered) waitingByRun.set(runId, { provider: "muse", offeredAt });
   for (const { runId, provider, offeredAt } of dotJournalOffered) {
     if (dotJournalProviderByRun.get(runId) === provider) {
       waitingByRun.set(runId, provider === "grok_bot" ? { provider, offeredAt } : { provider });
@@ -841,8 +841,10 @@ export function projectExecution(
         /* No execution confirmation. */
       }
     }
-    if (leaseConfirmed && waitingForProvider) {
-      projection.nextAction = "The assignment is offered. Waiting for the external agent to accept it.";
+    if (waitingForProvider && (leaseConfirmed || (waitingForProvider.provider === "muse" && !coordinator))) {
+      projection.nextAction = waitingForProvider.provider === "muse"
+        ? "Muse has not accepted this assignment yet."
+        : "The assignment is offered. Waiting for the external agent to accept it.";
       if (waitingForProvider.offeredAt) projection.lastConfirmedActivityAt = waitingForProvider.offeredAt.toISOString();
       return set("waiting_for_provider", `Waiting for ${externalProviderLabels[waitingForProvider.provider]}`);
     }

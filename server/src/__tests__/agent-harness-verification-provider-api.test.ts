@@ -176,4 +176,92 @@ describe.skipIf(!support.supported)("Cursor Cloud API controller activation", ()
     expect(fetch).not.toHaveBeenCalled();
     await noComputerWork();
   });
+
+  it("hires and verifies a Microsoft Foundry hosted agent on Cloud when the default environment is a plugin Computer", async () => {
+    await instanceSettingsService(db).updateExperimental({
+      enableManagedSandboxOnly: true,
+      enableNativeRunner: true,
+      enableAzureFoundry: true,
+    });
+    const pluginId = randomUUID();
+    await db.insert(plugins).values({
+      id: pluginId,
+      pluginKey: pluginId,
+      packageName: "paperclip-cloud-agent-computer",
+      version: "1.0.0",
+      status: "ready",
+      manifestJson: {
+        capabilities: ["environment.drivers.register"],
+        environmentDrivers: [{
+          driverKey: "tasks",
+          requiresAgent: true,
+          supportsTasks: true,
+          warmTaskVersion: 1,
+          supportedAdapters: ["codex_local", "claude_local", "opencode_local"],
+        }],
+      } as never,
+    });
+    const [computer] = await db.insert(environments).values({
+      name: "Paperclip Computer",
+      driver: "plugin",
+      status: "active",
+      config: { pluginKey: pluginId, driverKey: "tasks", driverConfig: {} },
+    }).returning();
+    await instanceSettingsService(db).update({ defaultEnvironmentId: computer.id });
+    expect(await environmentService(db).findManagedSandboxEnvironment(companyId)).toBeNull();
+
+    const foundryConfig = {
+      provider: "azure_foundry",
+      connectionId: "00000000-0000-4000-8000-000000000099",
+      foundryAgentName: "pc-langgraph-architect",
+      foundryAgentVersion: "2",
+      foundryProtocol: "responses",
+      enablePaperclipMcp: true,
+    };
+    const lifecycle = createAgentLifecycle(db);
+    const hired = await lifecycle.requestHire(companyId, {
+      name: "Foundry LangGraph Architect",
+      adapterType: "paperclip_runner",
+      adapterConfig: foundryConfig,
+      runtimeConfig: { heartbeat: { enabled: false } },
+    });
+    expect(hired).toMatchObject({
+      defaultEnvironmentId: null,
+      adapterType: "paperclip_runner",
+      adapterConfig: expect.objectContaining({
+        provider: "azure_foundry",
+        foundryAgentName: "pc-langgraph-architect",
+        lifecycleMode: "per_turn",
+      }),
+    });
+
+    const probe = vi.spyOn(requireServerAdapter("paperclip_runner"), "testEnvironment");
+    const driver = createLifecycleDriver(db, {} as never);
+    const worker = configureAgentLifecycle(db, driver);
+    workers.push(worker);
+    await worker.process(hired.id);
+
+    expect(await current(hired.id)).toMatchObject({
+      status: "idle",
+      lifecycleState: "ready",
+      lifecycleHolds: [],
+      defaultEnvironmentId: null,
+    });
+    expect(probe).toHaveBeenCalledOnce();
+    expect(await probe.mock.results[0]!.value).toMatchObject({
+      status: "pass",
+      checks: [{ code: "azure_foundry_profile_selected", level: "info" }],
+    });
+    await noComputerWork();
+
+    await instanceSettingsService(db).updateGeneral({ executionMode: "kubernetes" });
+    await expect(lifecycle.requestHire(companyId, {
+      name: "Forbidden Foundry Hire",
+      adapterType: "paperclip_runner",
+      adapterConfig: foundryConfig,
+    })).rejects.toMatchObject({
+      status: 422,
+      details: { code: "provider_api_kubernetes_execution_unsupported" },
+    });
+  });
 });

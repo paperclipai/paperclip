@@ -32,6 +32,11 @@ import { badRequest, forbidden, notFound } from "../../errors.js";
 import { assertAssignableAgent } from "../agent-assignability.js";
 import { authorizationService } from "../authorization.js";
 import {
+  evaluateTeamResponsibilityPermissions,
+  intersectResponsibilityActorTeamIds,
+  resolveEffectiveResponsibilityTeamIds,
+} from "./responsibility-team-access.js";
+import {
   assertDatabasePermission,
   evaluateEffectivePermissions,
   toAuthorizationActorForRecords,
@@ -40,36 +45,23 @@ import {
 } from "../records/common.js";
 import { resolveDatabaseOrThrow } from "../records/databases.js";
 
-const SKILL_REF_RE = /(?:^|[\s(`])(?:\/|\$)([a-z0-9][a-z0-9_-]{1,80})\b/gi;
-
-export function extractReferencedSkillSlugs(
-  texts: ReadonlyArray<string | null | undefined>,
-): string[] {
-  const found = new Set<string>();
-  for (const text of texts) {
-    if (!text) continue;
-    SKILL_REF_RE.lastIndex = 0;
-    let match: RegExpExecArray | null = null;
-    while ((match = SKILL_REF_RE.exec(text)) !== null) {
-      const slug = match[1]?.toLowerCase();
-      if (slug) found.add(slug);
-    }
-  }
-  return [...found];
-}
+export { extractReferencedSkillSlugs } from "./responsibility-team-access.js";
 
 export function evaluateResponsibilityEffectivePermissions(params: {
   actor?: RecordServiceActor;
   responsibility: {
     ownerUserId: string;
+    ownerTeamId?: string | null;
     accessMode: ResponsibilityAccessMode;
   };
   permissionRows: readonly Pick<
     ResponsibilityPermissionRow,
     "principalType" | "principalId" | "canRead" | "canEdit" | "canManage"
   >[];
+  actorTeamIds?: readonly string[];
 }): { read: boolean; edit: boolean; manage: boolean } {
   const { actor, responsibility, permissionRows } = params;
+  const actorTeamIds = params.actorTeamIds ?? [];
   if (!actor) return { read: true, edit: true, manage: true };
 
   const isViewer =
@@ -78,12 +70,21 @@ export function evaluateResponsibilityEffectivePermissions(params: {
     !actor.isInstanceAdmin &&
     !actor.isLocalImplicit;
 
-  const isPrivilegedOwner =
+  const isDirectOwner =
     actor.actorType === "user" &&
-    (Boolean(actor.isLocalImplicit) ||
-      Boolean(actor.isInstanceAdmin) ||
-      actor.membershipRole === "owner" ||
-      Boolean(actor.userId && actor.userId === responsibility.ownerUserId));
+    Boolean(actor.userId && actor.userId === responsibility.ownerUserId);
+
+  const isTeamScoped = Boolean(responsibility.ownerTeamId);
+
+  // Team-scoped responsibilities never grant silent admin/owner inheritance;
+  // non-member admins must use explicit audited break-glass.
+  const isPrivilegedOwner =
+    isDirectOwner ||
+    (!isTeamScoped &&
+      actor.actorType === "user" &&
+      (Boolean(actor.isLocalImplicit) ||
+        Boolean(actor.isInstanceAdmin) ||
+        actor.membershipRole === "owner"));
 
   if (isPrivilegedOwner && !isViewer) {
     return { read: true, edit: true, manage: true };
@@ -106,6 +107,15 @@ export function evaluateResponsibilityEffectivePermissions(params: {
       manage: isViewer ? false : direct.canManage,
     };
   }
+
+  const effectiveTeamIds = intersectResponsibilityActorTeamIds(actor, actorTeamIds);
+  const teamDecision = evaluateTeamResponsibilityPermissions({
+    effectiveTeamIds,
+    ownerTeamId: responsibility.ownerTeamId,
+    permissionRows,
+    isViewer,
+  });
+  if (teamDecision) return teamDecision;
 
   const roleTokens = new Set<string>(["*"]);
   if (actor.actorType === "user") {
@@ -157,26 +167,34 @@ export async function assertResponsibilityCoordinationAccessInTx(params: {
     .limit(1);
   if (!resp) throw notFound("Responsibility not found");
 
-  const permRows = await tx
-    .select()
-    .from(responsibilityPermissions)
-    .where(
-      and(
-        eq(responsibilityPermissions.companyId, resp.companyId),
-        eq(responsibilityPermissions.responsibilityId, resp.id),
+  const [permRows, actorTeamIds] = await Promise.all([
+    tx
+      .select()
+      .from(responsibilityPermissions)
+      .where(
+        and(
+          eq(responsibilityPermissions.companyId, resp.companyId),
+          eq(responsibilityPermissions.responsibilityId, resp.id),
+        ),
       ),
-    );
+    resolveEffectiveResponsibilityTeamIds(tx, resp.companyId, actor),
+  ]);
 
   const effective = evaluateResponsibilityEffectivePermissions({
     actor,
     responsibility: {
       ownerUserId: resp.ownerUserId,
+      ownerTeamId: resp.ownerTeamId ?? null,
       accessMode: (resp.accessMode ?? "company_open") as ResponsibilityAccessMode,
     },
     permissionRows: permRows,
+    actorTeamIds,
   });
 
   if (!effective[action]) {
+    if (action === "read" && Boolean(resp.ownerTeamId)) {
+      throw notFound("Responsibility not found");
+    }
     throw forbidden(`Permission denied: cannot ${action} responsibility`, {
       code: "responsibility_permission_denied",
       action,
@@ -196,19 +214,23 @@ export async function filterReadableResponsibilityIdsInTx(
   const readable = new Set<string>();
   if (uniqueIds.length === 0) return readable;
 
-  const respRows = await tx
-    .select({
-      id: responsibilities.id,
-      ownerUserId: responsibilities.ownerUserId,
-      accessMode: responsibilities.accessMode,
-    })
-    .from(responsibilities)
-    .where(
-      and(
-        eq(responsibilities.companyId, companyId),
-        inArray(responsibilities.id, uniqueIds),
+  const [respRows, actorTeamIds] = await Promise.all([
+    tx
+      .select({
+        id: responsibilities.id,
+        ownerUserId: responsibilities.ownerUserId,
+        ownerTeamId: responsibilities.ownerTeamId,
+        accessMode: responsibilities.accessMode,
+      })
+      .from(responsibilities)
+      .where(
+        and(
+          eq(responsibilities.companyId, companyId),
+          inArray(responsibilities.id, uniqueIds),
+        ),
       ),
-    );
+    resolveEffectiveResponsibilityTeamIds(tx, companyId, actor),
+  ]);
   if (respRows.length === 0) return readable;
 
   const permRows = await tx
@@ -235,9 +257,11 @@ export async function filterReadableResponsibilityIdsInTx(
       actor,
       responsibility: {
         ownerUserId: resp.ownerUserId,
+        ownerTeamId: resp.ownerTeamId ?? null,
         accessMode: (resp.accessMode ?? "company_open") as ResponsibilityAccessMode,
       },
       permissionRows: permsByRespId.get(resp.id) ?? [],
+      actorTeamIds,
     });
     if (effective.read) readable.add(resp.id);
   }

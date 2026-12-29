@@ -90,7 +90,6 @@ function seedBoardAccess(client: QueryClient, isInstanceAdmin = true) {
   const session: BoardBootstrapSession = {
     session: { id: "sess-1", userId: "user-1" },
     user: { id: "user-1", email: "user@example.test", name: "User", image: null },
-    sentryDsn: null,
     boardBootstrap: {
       userId: "user-1",
       companies: [],

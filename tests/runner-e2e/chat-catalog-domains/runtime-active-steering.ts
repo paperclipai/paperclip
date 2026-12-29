@@ -2,7 +2,7 @@ import { expect } from "@playwright/test";
 import { writeFile } from "node:fs/promises";
 import type { IssueQueuedCommentQueue } from "../../../packages/shared/src/types/issue.js";
 import { pollUntil } from "../api.js";
-import { submitTaskReply } from "../user-actions.js";
+import { holdAutomaticSteering, submitTaskReply } from "../user-actions.js";
 import { readRegisteredArtifacts, RegisteredArtifactNotFoundError } from "../registered-artifact.js";
 import { checks, type Entity } from "./internal-support.js";
 import { probeAgentPermission, cleanupIdentityProbes } from "./identity-support.js";
@@ -87,6 +87,7 @@ async function queuedSteeringControls(ctx: ChatCatalogContext, targetId: string,
 export const runtimeActiveSteeringCases = [runtimeDefinition("steering.steer-active", async ctx => {
   const state: Record<string, unknown> = await busyRuntimeWorker(ctx), task = state.task as Entity, source = ctx.input.page.url();
   await ctx.input.page.goto(`/${ctx.input.fixtures.company.issuePrefix}/issues/${task.identifier ?? task.id}`, { waitUntil: "domcontentloaded" });
+  const releaseSteering = await holdAutomaticSteering(ctx.input.page);
   await submitTaskReply(ctx.input.page, direction);
   const before = await pollUntil({ label: "Running task queue states its harness steering capability for the saved human blue message", deadlineAt: Date.now() + 30_000,
     load: () => ctx.input.api.get<IssueQueuedCommentQueue>(`/api/issues/${task.id}/queued-comments`),
@@ -100,7 +101,7 @@ export const runtimeActiveSteeringCases = [runtimeDefinition("steering.steer-act
   if (before.steeringDisposition === "available" ? !controls.steerControlEnabled : controls.steerControlEnabled || !controls.continuationControlVisible)
     throw new Error("The queued message controls contradict the advertised steering capability");
   await ctx.input.page.goto(source, { waitUntil: "domcontentloaded" });
-  return { ...state, humanId: session.user.id, queueBefore: before, targetId, ...controls };
+  return { ...state, humanId: session.user.id, queueBefore: before, targetId, releaseSteering, ...controls };
 }, gradeActiveSteering, {
   authentication: "human-session", expectedRunCount: 3, minimumRunCount: 2, attemptTimeoutMs: 720_000, oracleVersion: "paperclip.chat-catalog.runtime.steer-active.v9",
   setupPolicy: runtimeQueueCases[0]!.setupPolicy, verifySetup: runtimeQueueCases[0]!.verifySetup,
@@ -133,6 +134,8 @@ export const runtimeActiveSteeringCases = [runtimeDefinition("steering.steer-act
       const controls = await queuedSteeringControls(ctx, targetId, after.steeringDisposition);
       state.unsupportedStateRetained = after.steeringDisposition === "unsupported" && after.targetRunId === state.workerRunId && !controls.steerControlEnabled && controls.continuationControlVisible;
     } else {
+      await queuedSteeringControls(ctx, targetId, "available");
+      await (state.releaseSteering as () => Promise<void>)();
       const response = ctx.input.page.waitForResponse(r => r.request().method() === "POST" && new URL(r.url()).pathname === `${endpoint}/${targetId}/steer`);
       await ctx.input.page.getByTestId(`task-chat-queued-steer-${targetId}`).click(); state.humanSteerSelected = true;
       const result = await response; state.steerStatus = result.status();

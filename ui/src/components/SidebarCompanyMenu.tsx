@@ -3,7 +3,6 @@ import { lazy, Suspense, useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   Check,
-  ChevronsUpDown,
   LogOut,
   Plus,
   RefreshCw,
@@ -40,7 +39,6 @@ import { useCompanyHomePath } from "@/hooks/useCompanyHomePath";
 interface SidebarCompanyMenuProps {
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
-  showChevron?: boolean;
 }
 
 const TRIGGER_WORKSPACE_ICON_CLASS = `size-5 shrink-0 ${uiStyle("rounded-md", "rounded-sm")} text-(length:--text-micro)`;
@@ -109,15 +107,15 @@ function StaticCompanyItem({
   );
 }
 
-export function SidebarCompanyMenu({ showChevron, ...props }: SidebarCompanyMenuProps = {}) {
+export function SidebarCompanyMenu(props: SidebarCompanyMenuProps = {}) {
   return (
     <PluginOrganizationSwitcher {...props}>
-      <BuiltinCompanyMenu {...props} showChevron={showChevron} />
+      <BuiltinCompanyMenu {...props} />
     </PluginOrganizationSwitcher>
   );
 }
 
-function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange, showChevron = true }: SidebarCompanyMenuProps) {
+function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange }: SidebarCompanyMenuProps) {
   const [internalOpen, setInternalOpen] = useState(false);
   const [isEditingOrder, setIsEditingOrder] = useState(false);
   const { companies, selectedCompany, setSelectedCompanyId, companyListUnavailable, retryCompanies } =
@@ -198,15 +196,9 @@ function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange, showChevron = 
       <DropdownMenuTrigger asChild>
         <Button
           variant="ghost"
-          // The nav icon column sits at nav px-3 + item mx-2 + item px-2.
-          // Match that inset with wrapper px-3 + trigger px-4. Override the
-          // Button's direct-SVG padding too so the expanded chevron cannot pull
-          // the avatar four pixels left of the nav icons.
-          // `min-w-0` on every link of the flex chain (button → label row → label)
-          // is what lets the name truncate: a flex item's default `min-width:auto`
-          // floors it at its content width, so without it a long name widens the
-          // trigger past the sidebar and pushes the chevron out of bounds.
-          className="h-9 min-w-0 flex-1 justify-start gap-2 px-4 text-left hover:bg-sidebar-accent hover:text-sidebar-accent-foreground has-[>svg]:px-4 dark:hover:bg-sidebar-accent dark:hover:text-sidebar-accent-foreground"
+          // Wrapper px-3 and trigger px-4 align the avatar with the nav icons.
+          // Keep the label shrinkable so long names leave room for adjacent controls.
+          className="h-9 min-w-0 flex-1 justify-start gap-2 px-4 text-left hover:bg-sidebar-accent hover:text-sidebar-accent-foreground dark:hover:bg-sidebar-accent dark:hover:text-sidebar-accent-foreground"
           aria-label={
             currentName
               ? `Open ${currentName} ${switcherNoun} switcher`
@@ -217,14 +209,13 @@ function BuiltinCompanyMenu({ open: controlledOpen, onOpenChange, showChevron = 
           <span className={cn("flex min-w-0 flex-1 items-center gap-2", ANALYTICS_MASK_CLASS)}>
             {selectedCompany ? <WorkspaceIcon company={selectedCompany} /> : null}
             <TruncatedText
+              marquee
               marqueeResetKey={open}
-              className={`min-w-0 truncate ${uiStyle("text-sm font-bold", "flex-1 text-base font-bold tracking-tight")} text-foreground`}
-              title={currentName ?? undefined}
+              className={`min-w-0 flex-1 truncate ${uiStyle("text-sm font-bold", "text-base font-bold tracking-tight")} text-foreground`}
             >
               {currentName ?? `Select ${switcherNoun}`}
             </TruncatedText>
           </span>
-          {showChevron && <ChevronsUpDown className="size-3.5 shrink-0 text-muted-foreground" />}
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent

@@ -29,9 +29,16 @@ agent-directory operation label, the owner state (`alive`, `dead`, `unknown`,
 the owner is this process or predates it, the owner's age, and the contender's
 wait in milliseconds (each capped at seven days). Unknown labels and invalid
 values are omitted. The record never includes the owner's PID or file paths.
-Run-failure reports use it for their `restoreLock*` fields. When the server
-reports an uncaught timeout to Sentry, the event gets this record as an
-event-local `directory_merge_lock` context and an
+Run-failure reports use it for their `restoreLock*` fields. For uncaught
+timeouts, Core passes the raw `ERR_WORKSPACE_RESTORE_LOCK_TIMEOUT` error to the
+external server error-reporting hook's `captureException(error, reference)`
+callback (see [doc/observability.md](observability.md#external-error-reporting-hooks))
+without attaching contexts or tags itself. To index these timeouts in your error
+tracker, have your reporter call
+`directoryMergeLockTimeoutDiagnosticsFor(error)` (exported from
+`@paperclipai/adapter-utils/directory-merge-lock-diagnostics`) inside
+`captureException` and, when non-null, attach the returned record as an
+event-local `directory_merge_lock` context and set an
 `error_code=workspace_restore_lock_timeout` tag. The error message, which names
 the lock file, and default grouping are unchanged. An owner much older than the
 contender's wait points to a stuck holder; a recent owner points to contention.

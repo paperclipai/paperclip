@@ -26,7 +26,7 @@ vi.mock("@/lib/task-panel-browse", async (importActual) => {
 vi.mock("@/lib/router", () => ({
   Link: ({ to, children, disableIssueQuicklook: _quicklook, issuePrefetch: _prefetch, state: _state, ...props }: ComponentProps<"a"> & {
     to: string; children?: ReactNode; disableIssueQuicklook?: boolean; issuePrefetch?: unknown; state?: unknown;
-  }) => <a href={to} {...props} onClick={(event) => { event.preventDefault(); props.onClick?.(event); }}>{children}</a>,
+  }) => <a href={to} {...props} onClick={(event) => { props.onClick?.(event); event.preventDefault(); }}>{children}</a>,
 }));
 
 const now = Date.now();
@@ -54,9 +54,9 @@ let root: Root, container: HTMLDivElement, client: QueryClient;
 let listedTasks: Issue[] = allTasks;
 const peek: TaskPanelPeek = { open: vi.fn(), isOpen: (ref) => ref === "ACM-4", currentTaskRefs: [parent.id, "ACM-1"] };
 
-async function render() {
+async function render(peekOverride: TaskPanelPeek = peek) {
   await act(async () => root.render(
-    <QueryClientProvider client={client}><TooltipProvider><TaskPanelPeekContext.Provider value={peek}>
+    <QueryClientProvider client={client}><TooltipProvider><TaskPanelPeekContext.Provider value={peekOverride}>
       <TaskPanelIndex task={parent} subtasks={subtasks} createdTasks={[]} projects={[]} />
     </TaskPanelPeekContext.Provider></TooltipProvider></QueryClientProvider>,
   ));
@@ -222,4 +222,23 @@ it("indexes a full list only when its data arrives, however often the filter cha
   await act(async () => button((element) => element.textContent === "Clear").click());
   expect(container.querySelectorAll('section[aria-label="All tasks"] [data-slot="task-browse-row"]').length).toBe(200);
   expect(indexWork.tasksIndexed).toBe(indexedOnLoad);
+});
+
+it("hides the side panel button and opens rows directly in the side panel when opensOnClick is true", async () => {
+  await render({ ...peek, opensOnClick: true });
+
+  expect(container.querySelector("button[data-task-peek]")).toBeNull();
+  const title = [...container.querySelectorAll<HTMLAnchorElement>('ul[aria-label="Subtasks"] li a')][0]!;
+  await act(async () => title.click());
+  expect(peek.open).toHaveBeenCalledWith({ taskRef: "ACM-3", title: "Build the page" });
+
+  vi.mocked(peek.open).mockClear();
+  const metaClick = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0, metaKey: true });
+  await act(async () => { title.dispatchEvent(metaClick); });
+  expect(peek.open).not.toHaveBeenCalled();
+
+  await act(async () => button((element) => element.textContent?.startsWith("All tasks") === true).click());
+  const currentRowLink = container.querySelector<HTMLAnchorElement>('li[aria-current="page"] a')!;
+  await act(async () => currentRowLink.click());
+  expect(peek.open).not.toHaveBeenCalled();
 });

@@ -7,7 +7,7 @@ import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { usePageContentReady } from "../hooks/usePageContentReady";
 import { startTransition, useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, Navigate, useNavigate, useSearchParams } from "@/lib/router";
+import { Link, Navigate, useLocation, useNavigate, useSearchParams } from "@/lib/router";
 import { Plus, Repeat } from "lucide-react";
 import { routinesApi } from "../api/routines";
 import { foldersApi } from "../api/folders";
@@ -29,7 +29,7 @@ import { groupBy } from "../lib/groupBy";
 import { createIssueDetailLocationState } from "../lib/issueDetailBreadcrumb";
 import { collectLiveIssueIds } from "../lib/liveIssueIds";
 import { EmptyState } from "../components/EmptyState";
-import { IssuesList } from "../components/IssuesList";
+import { TaskCollection } from "../components/TaskCollection";
 import { PageSkeleton } from "../components/PageSkeleton";
 import { QueryErrorState, useQueryView } from "../components/QueryView";
 import { describeError } from "../api/errors";
@@ -64,6 +64,10 @@ import {
 } from "../components/folders/FolderControls";
 import { useUpdateIssueMutation } from "../hooks/useUpdateIssueMutation";
 import { useRecordRoutineRunInRecents } from "@/hooks/useRecordRoutineRunInRecents";
+import { experimentalSettingsQueryOptions } from "./records/records-queries";
+import { RoutinesViewSwitch } from "../components/routines/RoutinesViewSwitch";
+import { ConnectedRoutineTemplateStarterShelf } from "../components/routines/RoutineTemplateStarterShelf";
+import { MinichatTrigger } from "../components/minichat/MinichatTrigger";
 
 type RoutinesTab = "routines" | "runs";
 
@@ -221,6 +225,7 @@ export function Routines() {
   const { selectedCompanyId } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
   const queryClient = useQueryClient();
+  const location = useLocation();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { pushToast } = useToastActions();
@@ -234,6 +239,8 @@ export function Routines() {
   const [runDialogRoutine, setRunDialogRoutine] = useState<RoutineListItem | null>(null);
   const [composerOpen, setComposerOpen] = useState(false);
   const [createFolderId, setCreateFolderId] = useState<string | null>(null);
+  const [starterInspectorCompanyId, setStarterInspectorCompanyId] = useState<string | null>(null);
+  const starterInspectorOpen = Boolean(selectedCompanyId && starterInspectorCompanyId === selectedCompanyId);
   const { enabled: streamlinedUiEnabled } = useStreamlinedUiEnabled();
   const legacyRunsRequested = searchParams.get("tab") === "runs";
   const activeTab: RoutinesTab = !streamlinedUiEnabled && legacyRunsRequested ? "runs" : "routines";
@@ -257,6 +264,8 @@ export function Routines() {
     }, 200);
     return () => window.clearTimeout(timer);
   }, [trimmedQuery]);
+  const { data: experimentalSettings } = useQuery(experimentalSettingsQueryOptions());
+  const enableInstallableRoutines = experimentalSettings?.enableInstallableRoutines === true;
   const routinesQuery = useQuery({
     ...routineListQueryOptions(selectedCompanyId!, { view: "list" }),
     enabled: !!selectedCompanyId,
@@ -449,6 +458,7 @@ export function Routines() {
     mutationFn: ({ id, data }: { id: string; data?: RoutineRunDialogSubmitData }) => routinesApi.run(id, {
       ...(data?.variables && Object.keys(data.variables).length > 0 ? { variables: data.variables } : {}),
       ...(data?.assigneeAgentId !== undefined ? { assigneeAgentId: data.assigneeAgentId } : {}),
+      ...(data?.assigneeAdapterOverrides !== undefined ? { assigneeAdapterOverrides: data.assigneeAdapterOverrides } : {}),
       ...(data?.projectId !== undefined ? { projectId: data.projectId } : {}),
       ...(data?.executionWorkspaceId !== undefined ? { executionWorkspaceId: data.executionWorkspaceId } : {}),
       ...(data?.executionWorkspacePreference !== undefined
@@ -534,6 +544,44 @@ export function Routines() {
   const canShowFolderRail = routineViewState.groupBy === "folder" && hasRoutineFolders;
   const showFolderRail = canShowFolderRail && !routineViewState.folderRailCollapsed;
 
+  const activeFolderLabel = useMemo(() => {
+    if (folderSelection === "all") return null;
+    if (folderSelection === "unfiled") return "Unfiled";
+    return folderById.get(folderSelection)?.name ?? null;
+  }, [folderById, folderSelection]);
+
+  const minichatTrigger = useMemo(
+    () => (
+      <MinichatTrigger
+        context={{
+          kind: "routine",
+          kindLabel: "Routines",
+          entityTitle: "Routines",
+          pageUrl: `${location.pathname}${location.search}`,
+          params: [
+            {
+              label: "View",
+              value: activeTab === "runs" ? "Recent Runs" : "Routines overview",
+            },
+            { label: "Total", value: `${routines?.length ?? 0} routines` },
+            { label: "Showing", value: `${sortedRoutines.length} routines` },
+            ...(activeFolderLabel ? [{ label: "Folder", value: activeFolderLabel }] : []),
+            ...(query.trim() ? [{ label: "Search", value: query.trim() }] : []),
+          ],
+        }}
+      />
+    ),
+    [
+      activeFolderLabel,
+      activeTab,
+      location.pathname,
+      location.search,
+      query,
+      routines?.length,
+      sortedRoutines.length,
+    ],
+  );
+
   function setFolderSelection(selection: FolderSelection) {
     setSearchParams((current) => {
       const params = new URLSearchParams(current);
@@ -605,10 +653,13 @@ export function Routines() {
               Recurring work definitions that materialize into auditable execution tasks.
             </p>
           </div>
-          <Button onClick={openCreateRoutine}>
-            <Plus className="mr-2 h-4 w-4" />
-            Create routine
-          </Button>
+          <div className="flex items-center gap-1.5">
+            <Button onClick={openCreateRoutine}>
+              <Plus className="mr-2 h-4 w-4" />
+              Create routine
+            </Button>
+            {minichatTrigger}
+          </div>
         </div>
         <Tabs value={activeTab} onValueChange={handleLegacyTabChange}>
           <PageTabBar
@@ -621,7 +672,8 @@ export function Routines() {
             ]}
           />
         </Tabs>
-        <IssuesList
+        <TaskCollection
+          companyId={selectedCompanyId}
           issues={routineExecutionIssues ?? []}
           isLoading={recentRunsLoading || recentRunsView.kind === "reconnecting"}
           error={recentRunsView.kind === "error" ? (recentRunsView.error as Error) : null}
@@ -630,8 +682,12 @@ export function Routines() {
           agents={agents}
           projects={projects}
           liveIssueIds={liveIssueIds}
-          viewStateKey="paperclip:routine-recent-runs-view"
+          collectionKey="routine-recent-runs"
+          ariaLabel="Recent routine runs"
           issueLinkState={recentRunsIssueLinkState}
+          enableRoutineTasksFilter={false}
+          showNewTask={false}
+          emptyMessage="No routine runs yet."
           onUpdateIssue={(id, data) => updateIssue.mutate({ id, data })}
         />
       </div>
@@ -640,8 +696,13 @@ export function Routines() {
 
   const emptyList = sortedRoutines.length === 0;
   return (
-    <div className={cn("min-w-0 max-w-full space-y-6", emptyList && "empty-state-page")}>
+    <div className={cn("min-w-0 max-w-full space-y-6", emptyList && !enableInstallableRoutines && "empty-state-page")}>
       <h1 className="sr-only">Routines</h1>
+      {enableInstallableRoutines ? (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <RoutinesViewSwitch activeView="mine" myRoutinesCount={routines?.length} />
+        </div>
+      ) : null}
       <RoutinesToolbar
         query={query} onQueryChange={query => updateRoutineView({ query })}
         sortField={routineViewState.sortField} sortDir={routineViewState.sortDir} groupBy={routineViewState.groupBy}
@@ -654,6 +715,7 @@ export function Routines() {
         folderRailCollapsed={routineViewState.folderRailCollapsed}
         onToggleFolderRail={canShowFolderRail ? () => updateRoutineView({ folderRailCollapsed: !routineViewState.folderRailCollapsed }) : undefined}
         tasksHref="/issues?view=all&originKind=routine_execution&sortField=created&sortDir=desc"
+        trailingAction={minichatTrigger}
       />
 
       {!streamlinedUiEnabled ? (
@@ -746,8 +808,21 @@ export function Routines() {
               onCreateFolder={() => openCreateFolder()}
             />
           ) : null}
-          {visibleRoutines.length === 0 && !routineViewState.statuses.length ? (
-            <EmptyState placement="upper" message="No active routines." action="New routine" onAction={openCreateRoutine} />
+          {(visibleRoutines.length === 0 && !routineViewState.statuses.length) || (enableInstallableRoutines && starterInspectorOpen) ? (
+            enableInstallableRoutines ? (
+              <ConnectedRoutineTemplateStarterShelf
+                key={selectedCompanyId}
+                companyId={selectedCompanyId}
+                agents={(agents ?? []).filter((agent) => agent.status !== "terminated")}
+                projects={projects ?? []}
+                onCreateCustomRoutine={openCreateRoutine}
+                onInspectorOpenChange={(open) =>
+                  setStarterInspectorCompanyId(open ? selectedCompanyId : null)
+                }
+              />
+            ) : (
+              <EmptyState placement="upper" message="No active routines." action="New routine" onAction={openCreateRoutine} />
+            )
           ) : sortedRoutines.length === 0 ? (
             <EmptyState placement="upper"
               message={query.trim() ? "No routines match your search." : routineFilterKeys.some(key => routineViewState[key].length) || folderSelection === "all" ? "No routines match this view." : "This folder is empty."}
@@ -866,6 +941,7 @@ export function Routines() {
         projects={projects ?? []}
         defaultProjectId={runDialogRoutine?.projectId ?? null}
         defaultAssigneeAgentId={runDialogRoutine?.assigneeAgentId ?? null}
+        defaultAssigneeAdapterOverrides={runDialogRoutine?.assigneeAdapterOverrides ?? null}
         variables={runDialogRoutine?.variables ?? []}
         isPending={runRoutine.isPending}
         onSubmit={(data) => {

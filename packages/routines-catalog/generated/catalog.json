@@ -1,0 +1,428 @@
+{
+  "schemaVersion": 1,
+  "packageName": "@paperclipai/routines-catalog",
+  "packageVersion": "0.1.0",
+  "generatedAt": "2026-12-24T18:37:32.841Z",
+  "templates": [
+    {
+      "id": "paperclipai:routines:morning-open-loops",
+      "key": "paperclipai/routines/morning-open-loops",
+      "kind": "bundled",
+      "slug": "morning-open-loops",
+      "name": "Morning open-loops briefing",
+      "tagline": "Scans your inbox, pending approvals, blocked work, and failed routines into a 45-second morning briefing.",
+      "category": "chief-of-staff",
+      "icon": "sunrise",
+      "tags": [
+        "briefing",
+        "inbox",
+        "approvals",
+        "chief-of-staff",
+        "daily-ops"
+      ],
+      "recommendedRole": "general",
+      "defaultSchedule": {
+        "frequency": "weekdays",
+        "hour": 7,
+        "minute": 30
+      },
+      "defaultCadenceLabel": "Weekdays at 7:30 AM",
+      "defaultCronExpression": "30 7 * * 1-5",
+      "defaultPolicies": {
+        "priority": "medium",
+        "concurrencyPolicy": "coalesce_if_active",
+        "catchUpPolicy": "skip_missed",
+        "activityGatePolicy": "always"
+      },
+      "requiredConnections": [],
+      "optionalConnections": [],
+      "recommendedSkills": [],
+      "setupFields": [],
+      "estimatedReadMinutes": 1,
+      "path": "catalog/bundled/morning-open-loops",
+      "entrypoint": "ROUTINE.md",
+      "sampleOutputPath": "sample-output.md",
+      "hasSampleOutput": true,
+      "files": [
+        {
+          "path": "ROUTINE.md",
+          "kind": "routine",
+          "sizeBytes": 2006,
+          "sha256": "1c85d4237169065941f75b60c304d4c8e92efded17a27f0bcc2338836705d945"
+        },
+        {
+          "path": "sample-output.md",
+          "kind": "sample-output",
+          "sizeBytes": 669,
+          "sha256": "ac2c0442ade857917c5f4b1d97e077c2a81a3e79cdd70084e72dfc5bc75c0454"
+        }
+      ],
+      "contentHash": "sha256:b3502585821751197a7f0675dbc8840fe73ede0ddceb61934673635c7f414290"
+    },
+    {
+      "id": "paperclipai:routines:hourly-pr-followup",
+      "key": "paperclipai/routines/hourly-pr-followup",
+      "kind": "bundled",
+      "slug": "hourly-pr-followup",
+      "name": "Hourly PR follow-up",
+      "tagline": "Keeps your open GitHub PRs moving — fixes failing CI, addresses review feedback, and merges when green.",
+      "category": "engineering",
+      "icon": "git-pull-request",
+      "tags": [
+        "github",
+        "pull-requests",
+        "ci",
+        "code-review",
+        "engineering"
+      ],
+      "recommendedRole": "engineer",
+      "defaultSchedule": {
+        "frequency": "hourly",
+        "minute": 0
+      },
+      "defaultCadenceLabel": "Every hour",
+      "defaultCronExpression": "0 * * * *",
+      "defaultPolicies": {
+        "priority": "medium",
+        "concurrencyPolicy": "coalesce_if_active",
+        "catchUpPolicy": "skip_missed",
+        "activityGatePolicy": "always"
+      },
+      "requiredConnections": [
+        "github"
+      ],
+      "optionalConnections": [
+        "slack"
+      ],
+      "recommendedSkills": [
+        "paperclipai/bundled/software-development/github-pr-workflow"
+      ],
+      "setupFields": [
+        {
+          "key": "github_author",
+          "label": "GitHub username",
+          "type": "text",
+          "placeholder": "e.g. octocat",
+          "hint": "Only pull requests authored by this GitHub handle will be touched.",
+          "autoFillFrom": "github.login",
+          "required": true
+        },
+        {
+          "key": "merge_mode",
+          "label": "When checks & review pass",
+          "type": "select",
+          "required": true,
+          "default": "auto_merge",
+          "options": [
+            {
+              "value": "auto_merge",
+              "label": "Merge automatically when green"
+            },
+            {
+              "value": "ask_first",
+              "label": "Notify me in chat before merging"
+            }
+          ]
+        }
+      ],
+      "estimatedReadMinutes": 1,
+      "path": "catalog/bundled/hourly-pr-followup",
+      "entrypoint": "ROUTINE.md",
+      "sampleOutputPath": "sample-output.md",
+      "hasSampleOutput": true,
+      "files": [
+        {
+          "path": "ROUTINE.md",
+          "kind": "routine",
+          "sizeBytes": 2473,
+          "sha256": "10f2caf594c2177cdf8770d0b845b1c38be325729f983a237cefa74b78c55a66"
+        },
+        {
+          "path": "sample-output.md",
+          "kind": "sample-output",
+          "sizeBytes": 322,
+          "sha256": "d32488e673868571546aaa2fd1efe88b99557f8738841cdabd9b4f2ca5f997e9"
+        }
+      ],
+      "contentHash": "sha256:7df0fd869c70d176320105a3d710552e9c0010f1c91df749c49fbfa17e371849"
+    },
+    {
+      "id": "paperclipai:routines:daily-staging-qa-smoke",
+      "key": "paperclipai/routines/daily-staging-qa-smoke",
+      "kind": "bundled",
+      "slug": "daily-staging-qa-smoke",
+      "name": "Daily staging QA smoke",
+      "tagline": "Checks staging health each morning, traces failing journeys, and opens a targeted fix PR.",
+      "category": "engineering",
+      "icon": "flask-conical",
+      "tags": [
+        "qa",
+        "staging",
+        "smoke-test",
+        "reliability",
+        "engineering"
+      ],
+      "recommendedRole": "qa",
+      "defaultSchedule": {
+        "frequency": "daily",
+        "hour": 6,
+        "minute": 30
+      },
+      "defaultCadenceLabel": "Daily at 6:30 AM",
+      "defaultCronExpression": "30 6 * * *",
+      "defaultPolicies": {
+        "priority": "high",
+        "concurrencyPolicy": "coalesce_if_active",
+        "catchUpPolicy": "skip_missed",
+        "activityGatePolicy": "always"
+      },
+      "requiredConnections": [
+        "github"
+      ],
+      "optionalConnections": [],
+      "recommendedSkills": [
+        "paperclipai/bundled/quality/qa-acceptance"
+      ],
+      "setupFields": [
+        {
+          "key": "staging_url",
+          "label": "Staging URL",
+          "type": "text",
+          "placeholder": "https://staging.example.com",
+          "hint": "Base URL of the staging environment to smoke-test each morning.",
+          "required": true
+        }
+      ],
+      "estimatedReadMinutes": 1,
+      "path": "catalog/bundled/daily-staging-qa-smoke",
+      "entrypoint": "ROUTINE.md",
+      "sampleOutputPath": null,
+      "hasSampleOutput": false,
+      "files": [
+        {
+          "path": "ROUTINE.md",
+          "kind": "routine",
+          "sizeBytes": 1676,
+          "sha256": "8aca03f2dfdaf233a23670a8ed386689f79a8910cdcd6c320f190d9ebddb72b2"
+        }
+      ],
+      "contentHash": "sha256:f81fb1473664b8c1e804103ae7157b1745c50ea6b60743cb8e952388e1f4a812"
+    },
+    {
+      "id": "paperclipai:routines:sentry-triage-repair",
+      "key": "paperclipai/routines/sentry-triage-repair",
+      "kind": "bundled",
+      "slug": "sentry-triage-repair",
+      "name": "Sentry triage and repair",
+      "tagline": "Groups new Sentry error spikes, filters noise, traces root causes in code, and drafts fixes.",
+      "category": "quality-ops",
+      "icon": "bug",
+      "tags": [
+        "sentry",
+        "errors",
+        "triage",
+        "reliability",
+        "quality-ops"
+      ],
+      "recommendedRole": "qa",
+      "defaultSchedule": {
+        "frequency": "hourly",
+        "minute": 0,
+        "intervalHours": 6
+      },
+      "defaultCadenceLabel": "Every 6 hours",
+      "defaultCronExpression": "0 */6 * * *",
+      "defaultPolicies": {
+        "priority": "high",
+        "concurrencyPolicy": "coalesce_if_active",
+        "catchUpPolicy": "skip_missed",
+        "activityGatePolicy": "always"
+      },
+      "requiredConnections": [
+        "sentry",
+        "github"
+      ],
+      "optionalConnections": [],
+      "recommendedSkills": [],
+      "setupFields": [
+        {
+          "key": "sentry_project",
+          "label": "Sentry project slug",
+          "type": "text",
+          "placeholder": "e.g. paperclip-server",
+          "hint": "Limits triage to errors from this Sentry project.",
+          "autoFillFrom": "sentry.project",
+          "required": true
+        }
+      ],
+      "estimatedReadMinutes": 1,
+      "path": "catalog/bundled/sentry-triage-repair",
+      "entrypoint": "ROUTINE.md",
+      "sampleOutputPath": null,
+      "hasSampleOutput": false,
+      "files": [
+        {
+          "path": "ROUTINE.md",
+          "kind": "routine",
+          "sizeBytes": 1901,
+          "sha256": "72317b580703405573906dbe537d3b81be68f7253fb56a15b8687c0de747fd74"
+        }
+      ],
+      "contentHash": "sha256:3016175310995ee86e2344f4ecbfa9daab89afb4936eb4bb2f93613d2f1ef43a"
+    },
+    {
+      "id": "paperclipai:routines:daily-discord-briefing",
+      "key": "paperclipai/routines/daily-discord-briefing",
+      "kind": "bundled",
+      "slug": "daily-discord-briefing",
+      "name": "Daily Discord briefing",
+      "tagline": "Distills the past 24 hours of Discord discussions into key bug reports, feature asks, and unanswered questions.",
+      "category": "community",
+      "icon": "message-square",
+      "tags": [
+        "discord",
+        "community",
+        "briefing",
+        "feedback"
+      ],
+      "recommendedRole": "community",
+      "defaultSchedule": {
+        "frequency": "daily",
+        "hour": 6,
+        "minute": 0
+      },
+      "defaultCadenceLabel": "Daily at 6:00 AM",
+      "defaultCronExpression": "0 6 * * *",
+      "defaultPolicies": {
+        "priority": "medium",
+        "concurrencyPolicy": "coalesce_if_active",
+        "catchUpPolicy": "skip_missed",
+        "activityGatePolicy": "always"
+      },
+      "requiredConnections": [
+        "discord"
+      ],
+      "optionalConnections": [],
+      "recommendedSkills": [],
+      "setupFields": [],
+      "estimatedReadMinutes": 1,
+      "path": "catalog/bundled/daily-discord-briefing",
+      "entrypoint": "ROUTINE.md",
+      "sampleOutputPath": null,
+      "hasSampleOutput": false,
+      "files": [
+        {
+          "path": "ROUTINE.md",
+          "kind": "routine",
+          "sizeBytes": 1436,
+          "sha256": "06c3ac051adf4b3a061f1c1338469d06b00c8069a28f1dea5b2c4cf5146aa6df"
+        }
+      ],
+      "contentHash": "sha256:0dd51524f0a9b50da500bf84b33ecb4c76be6058cdbc4c0d6f37bd7419f08f7b"
+    },
+    {
+      "id": "paperclipai:routines:support-queue-rollup",
+      "key": "paperclipai/routines/support-queue-rollup",
+      "kind": "bundled",
+      "slug": "support-queue-rollup",
+      "name": "Support queue priority rollup",
+      "tagline": "Surfaces urgent customer requests, security holds, and design-partner threads waiting on review.",
+      "category": "support",
+      "icon": "life-buoy",
+      "tags": [
+        "support",
+        "plain",
+        "triage",
+        "customers"
+      ],
+      "recommendedRole": "support",
+      "defaultSchedule": {
+        "frequency": "weekdays",
+        "hour": 9,
+        "minute": 0
+      },
+      "defaultCadenceLabel": "Weekdays at 9:00 AM",
+      "defaultCronExpression": "0 9 * * 1-5",
+      "defaultPolicies": {
+        "priority": "high",
+        "concurrencyPolicy": "coalesce_if_active",
+        "catchUpPolicy": "skip_missed",
+        "activityGatePolicy": "always"
+      },
+      "requiredConnections": [
+        "plain"
+      ],
+      "optionalConnections": [],
+      "recommendedSkills": [],
+      "setupFields": [],
+      "estimatedReadMinutes": 1,
+      "path": "catalog/bundled/support-queue-rollup",
+      "entrypoint": "ROUTINE.md",
+      "sampleOutputPath": null,
+      "hasSampleOutput": false,
+      "files": [
+        {
+          "path": "ROUTINE.md",
+          "kind": "routine",
+          "sizeBytes": 1319,
+          "sha256": "db7cb4bd916146f0f2e1867b83ef78db90fc344ff6b03fadd28ebce0aeb49a0b"
+        }
+      ],
+      "contentHash": "sha256:153e6a82ede2598af3c491c113d498a3c413912a885de848fded98ae339b5425"
+    },
+    {
+      "id": "paperclipai:routines:weekly-docs-drift-audit",
+      "key": "paperclipai/routines/weekly-docs-drift-audit",
+      "kind": "bundled",
+      "slug": "weekly-docs-drift-audit",
+      "name": "Weekly docs drift audit",
+      "tagline": "Audits README and product docs against the week's merged PRs and opens a minimal cleanup PR.",
+      "category": "engineering",
+      "icon": "file-text",
+      "tags": [
+        "docs",
+        "github",
+        "maintenance",
+        "drift",
+        "engineering"
+      ],
+      "recommendedRole": "engineer",
+      "defaultSchedule": {
+        "frequency": "weekly",
+        "hour": 9,
+        "minute": 0,
+        "dayOfWeek": "monday"
+      },
+      "defaultCadenceLabel": "Mondays at 9:00 AM",
+      "defaultCronExpression": "0 9 * * 1",
+      "defaultPolicies": {
+        "priority": "low",
+        "concurrencyPolicy": "coalesce_if_active",
+        "catchUpPolicy": "skip_missed",
+        "activityGatePolicy": "always"
+      },
+      "requiredConnections": [
+        "github"
+      ],
+      "optionalConnections": [],
+      "recommendedSkills": [
+        "paperclipai/bundled/docs/doc-maintenance"
+      ],
+      "setupFields": [],
+      "estimatedReadMinutes": 1,
+      "path": "catalog/bundled/weekly-docs-drift-audit",
+      "entrypoint": "ROUTINE.md",
+      "sampleOutputPath": null,
+      "hasSampleOutput": false,
+      "files": [
+        {
+          "path": "ROUTINE.md",
+          "kind": "routine",
+          "sizeBytes": 1425,
+          "sha256": "9233030de8c01e3ae98e147b946e4467fa27ab1aff9f5521695fbd9162381ed2"
+        }
+      ],
+      "contentHash": "sha256:d88f1628eb61e44eb540c4980d92952ee88186812b96f6279d1f3c7bec294321"
+    }
+  ]
+}

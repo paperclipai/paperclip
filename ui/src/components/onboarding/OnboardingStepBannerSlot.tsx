@@ -1,31 +1,9 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef } from "react";
 import type { PluginOnboardingStepBannerProps } from "@paperclipai/plugin-sdk/ui";
 import { PluginSlotMount, usePluginSlots, type ResolvedPluginSlot } from "@/plugins/slots";
 
-const EMPTY_FAILED_SLOT_KEYS: ReadonlySet<string> = new Set();
-
 function getSlotKey(slot: ResolvedPluginSlot): string {
   return `${slot.pluginId}:${slot.pluginVersion}:${slot.id}`;
-}
-
-function SlotFailureReporter({
-  slotKey,
-  scopeKey,
-  onFail,
-  onRecover,
-}: {
-  slotKey: string;
-  scopeKey: string;
-  onFail: (scopeKey: string, slotKey: string) => void;
-  onRecover: (scopeKey: string, slotKey: string) => void;
-}) {
-  useEffect(() => {
-    onFail(scopeKey, slotKey);
-    return () => {
-      onRecover(scopeKey, slotKey);
-    };
-  }, [scopeKey, slotKey, onFail, onRecover]);
-  return null;
 }
 
 export interface OnboardingStepBannerSlotProps {
@@ -38,7 +16,7 @@ export interface OnboardingStepBannerSlotProps {
   hasCreatedAgent: boolean;
   dismissed: boolean;
   onDismiss: () => void;
-  fallback?: ReactNode;
+  onActiveChange?: (active: boolean) => void;
 }
 
 export function OnboardingStepBannerSlot({
@@ -51,45 +29,17 @@ export function OnboardingStepBannerSlot({
   hasCreatedAgent,
   dismissed,
   onDismiss,
-  fallback = null,
+  onActiveChange,
 }: OnboardingStepBannerSlotProps) {
   const { slots, isLoading, hasDiscoveryFailure, errorMessage } = usePluginSlots({
     slotTypes: ["onboardingStepBanner"],
     companyId,
   });
 
-  const [failedState, setFailedState] = useState<{
-    scopeKey: string;
-    keys: ReadonlySet<string>;
-  }>(() => ({
-    scopeKey: "",
-    keys: EMPTY_FAILED_SLOT_KEYS,
-  }));
-
-  const handleSlotFail = useCallback((scopeKey: string, slotKey: string) => {
-    setFailedState((prev) => {
-      const base = prev.scopeKey === scopeKey ? prev.keys : EMPTY_FAILED_SLOT_KEYS;
-      if (base.has(slotKey)) return prev;
-      const next = new Set(base);
-      next.add(slotKey);
-      return { scopeKey, keys: next };
-    });
-  }, []);
-
-  const handleSlotRecover = useCallback((scopeKey: string, slotKey: string) => {
-    setFailedState((prev) => {
-      if (prev.scopeKey !== scopeKey || !prev.keys.has(slotKey)) return prev;
-      const next = new Set(prev.keys);
-      next.delete(slotKey);
-      return { scopeKey, keys: next };
-    });
-  }, []);
-
   const sessionKey = `${companyId ?? ""}:${step}`;
   const latchedRef = useRef<{
     sessionKey: string;
-    mode: "legacy" | "plugin";
-    slots?: ResolvedPluginSlot[];
+    slots: ResolvedPluginSlot[];
   } | null>(null);
   if (latchedRef.current && latchedRef.current.sessionKey !== sessionKey) {
     latchedRef.current = null;
@@ -99,63 +49,129 @@ export function OnboardingStepBannerSlot({
   const isDiscoverySuccess = !isLoading && !hasDiscoveryError;
 
   if (isDiscoverySuccess) {
-    if (slots.length === 0) {
-      latchedRef.current = { sessionKey, mode: "legacy" };
-    } else {
-      latchedRef.current = { sessionKey, mode: "plugin", slots };
-    }
-  } else if (!latchedRef.current) {
-    if (isLoading && !hasDiscoveryError) {
-      return null;
-    }
-    latchedRef.current = { sessionKey, mode: "legacy" };
+    latchedRef.current = { sessionKey, slots };
   }
 
-  if (latchedRef.current.mode === "legacy") {
-    return <>{fallback}</>;
+  const onActiveChangeRef = useRef(onActiveChange);
+  onActiveChangeRef.current = onActiveChange;
+
+  const activeBySlotRef = useRef(new Map<string, boolean>());
+  const slotActiveHandlersRef = useRef(new Map<string, (active: boolean) => void>());
+  const slotErrorHandlersRef = useRef(new Map<string, () => void>());
+  const hasReportedRef = useRef(false);
+  const lastEmittedRef = useRef<boolean | null>(null);
+
+  const emitAggregateActive = () => {
+    if (!hasReportedRef.current) return;
+    const nextActive = Array.from(activeBySlotRef.current.values()).some(Boolean);
+    if (lastEmittedRef.current !== nextActive) {
+      lastEmittedRef.current = nextActive;
+      onActiveChangeRef.current?.(nextActive);
+    }
+  };
+
+  const getSlotActiveHandler = (slotKey: string) => {
+    let handler = slotActiveHandlersRef.current.get(slotKey);
+    if (!handler) {
+      handler = (active: boolean) => {
+        hasReportedRef.current = true;
+        activeBySlotRef.current.set(slotKey, active);
+        emitAggregateActive();
+      };
+      slotActiveHandlersRef.current.set(slotKey, handler);
+    }
+    return handler;
+  };
+
+  const getSlotErrorHandler = (slotKey: string) => {
+    let handler = slotErrorHandlersRef.current.get(slotKey);
+    if (!handler) {
+      handler = () => {
+        if (activeBySlotRef.current.delete(slotKey)) {
+          emitAggregateActive();
+        }
+      };
+      slotErrorHandlersRef.current.set(slotKey, handler);
+    }
+    return handler;
+  };
+
+  const activeSlots = latchedRef.current?.slots ?? [];
+  const activeSlotKeysSignature = activeSlots.map(getSlotKey).join("\0");
+
+  useEffect(() => {
+    const validKeys = new Set(activeSlots.map(getSlotKey));
+    let removed = false;
+    for (const key of activeBySlotRef.current.keys()) {
+      if (!validKeys.has(key)) {
+        activeBySlotRef.current.delete(key);
+        removed = true;
+      }
+    }
+    for (const key of slotActiveHandlersRef.current.keys()) {
+      if (!validKeys.has(key)) {
+        slotActiveHandlersRef.current.delete(key);
+      }
+    }
+    for (const key of slotErrorHandlersRef.current.keys()) {
+      if (!validKeys.has(key)) {
+        slotErrorHandlersRef.current.delete(key);
+      }
+    }
+    if (removed) {
+      emitAggregateActive();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionKey, activeSlotKeysSignature]);
+
+  useEffect(() => {
+    return () => {
+      activeBySlotRef.current.clear();
+      slotActiveHandlersRef.current.clear();
+      slotErrorHandlersRef.current.clear();
+      if (lastEmittedRef.current === true) {
+        lastEmittedRef.current = false;
+        onActiveChangeRef.current?.(false);
+      }
+    };
+  }, []);
+
+  if (!latchedRef.current || activeSlots.length === 0) {
+    return null;
   }
 
-  const activeSlots = latchedRef.current.slots ?? [];
-  const activeSlotKeys = activeSlots.map(getSlotKey);
-  const scopeKey = `${sessionKey}\0${activeSlotKeys.join("\0")}`;
-  const failedKeys = failedState.scopeKey === scopeKey ? failedState.keys : EMPTY_FAILED_SLOT_KEYS;
-  const allSlotsFailed = activeSlotKeys.length > 0 && activeSlotKeys.every((key) => failedKeys.has(key));
-
-  const slotProps: Omit<PluginOnboardingStepBannerProps, "context"> = {
-    onboardingStepBanner: {
-      step,
-      companyId,
-      isMobile,
-      hasSelectedSource,
-      hasSetupAgent,
-      hasCreatedAgent,
-      dismissed,
-      onDismiss,
-    },
+  const baseBannerProps = {
+    step,
+    companyId,
+    isMobile,
+    hasSelectedSource,
+    hasSetupAgent,
+    hasCreatedAgent,
+    dismissed,
+    onDismiss,
   };
 
   return (
     <>
-      {activeSlots.map((slot, index) => {
-        const slotKey = activeSlotKeys[index]!;
+      {activeSlots.map((slot) => {
+        const slotKey = getSlotKey(slot);
+        const slotProps: Omit<PluginOnboardingStepBannerProps, "context"> = {
+          onboardingStepBanner: {
+            ...baseBannerProps,
+            onActiveChange: getSlotActiveHandler(slotKey),
+          },
+        };
         return (
           <PluginSlotMount
             key={slotKey}
             slot={slot}
             context={{ companyId, companyPrefix }}
-            componentProps={{ ...slotProps }}
-            fallback={
-              <SlotFailureReporter
-                slotKey={slotKey}
-                scopeKey={scopeKey}
-                onFail={handleSlotFail}
-                onRecover={handleSlotRecover}
-              />
-            }
+            componentProps={slotProps}
+            fallback={null}
+            onError={getSlotErrorHandler(slotKey)}
           />
         );
       })}
-      {allSlotsFailed ? fallback : null}
     </>
   );
 }

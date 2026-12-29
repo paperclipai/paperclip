@@ -13,12 +13,16 @@ export const createDecisionQueueSchema = z.object({
   key: decisionQueueKeySchema,
   title: z.string().trim().min(1).max(120),
   description: z.string().trim().max(2_000).nullable().optional(),
+  ownerTeamId: z.string().uuid().nullable().optional(),
+  visibility: z.enum(["open", "private"]).optional(),
   retentionDays: z.number().int().min(1).max(3_650).nullable().optional(),
 }).strict();
 
 export const updateDecisionQueueSchema = z.object({
   title: z.string().trim().min(1).max(120).optional(),
   description: z.string().trim().max(2_000).nullable().optional(),
+  ownerTeamId: z.string().uuid().nullable().optional(),
+  visibility: z.enum(["open", "private"]).optional(),
   retentionDays: z.number().int().min(1).max(3_650).nullable().optional(),
   seedRulesEnabled: z.boolean().optional(),
 }).strict().refine((value) => Object.keys(value).length > 0, "At least one queue field is required");

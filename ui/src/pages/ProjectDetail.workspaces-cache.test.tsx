@@ -18,6 +18,9 @@ const api = vi.hoisted(() => ({
   listProjects: vi.fn(),
   listAllIssues: vi.fn(),
   listIssues: vi.fn(),
+  listCompactIssues: vi.fn(),
+  listLabels: vi.fn(),
+  listUserDirectory: vi.fn(),
   listExecutionWorkspaces: vi.fn(),
   listExecutionWorkspaceSummaries: vi.fn(),
   listAgents: vi.fn(),
@@ -46,6 +49,13 @@ vi.mock("@/api/issues", () => ({
   issuesApi: {
     listAll: api.listAllIssues,
     list: api.listIssues,
+    listCompact: api.listCompactIssues,
+    listLabels: api.listLabels,
+  },
+}));
+vi.mock("@/api/access", () => ({
+  accessApi: {
+    listUserDirectory: api.listUserDirectory,
   },
 }));
 vi.mock("@/api/execution-workspaces", () => ({
@@ -68,7 +78,10 @@ vi.mock("@/context/CompanyContext", () => ({
 }));
 vi.mock("@/context/PanelContext", () => ({ usePanel: () => ({ closePanel: vi.fn() }) }));
 vi.mock("@/context/SidebarContext", () => ({ useSidebar: () => ({ isMobile: false }) }));
-vi.mock("@/context/ToastContext", () => ({ useToastActions: () => ({ pushToast: vi.fn() }) }));
+vi.mock("@/context/ToastContext", () => ({
+  useToastActions: () => ({ pushToast: vi.fn() }),
+  useOptionalToastActions: () => ({ pushToast: vi.fn() }),
+}));
 vi.mock("@/context/BreadcrumbContext", () => ({ useBreadcrumbs: () => ({ setBreadcrumbs: vi.fn() }) }));
 vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
   useCoordinatorWorkspaceEnabled: () => ({ loaded: true, enabled: true }),
@@ -95,7 +108,6 @@ vi.mock("@/plugins/slots", () => ({
   usePluginSlots: () => ({ slots: [], isLoading: false }),
 }));
 vi.mock("@/plugins/launchers", () => ({ PluginLauncherOutlet: () => null }));
-vi.mock("@/components/SummarySlotCard", () => ({ SummarySlotCard: () => null }));
 vi.mock("@/components/ProjectProperties", () => ({
   ProjectProperties: ({ project }: { project: Project }) => <div data-project-config>{project.name}</div>,
 }));
@@ -104,22 +116,36 @@ vi.mock("@/components/ProjectWorkspacesContent", () => ({
     <div data-project-workspaces>{summaries.map((s) => s.key).join(",")}</div>
   ),
 }));
-vi.mock("@/components/IssuesList", () => ({
-  IssuesList: ({ issues, isLoading }: { issues: Issue[]; isLoading?: boolean }) => (
-    <div data-issues-list data-loading={String(Boolean(isLoading))}>
-      {issues.map((issue) => (
+vi.mock("@/components/PageSkeleton", () => ({
+  PageSkeleton: ({ variant }: { variant?: string }) => <div data-page-skeleton={variant ?? "default"} />,
+}));
+vi.mock("@/context/DialogContext", () => ({ useDialogActions: () => ({ openNewIssue: vi.fn() }) }));
+vi.mock("@/hooks/useTaskCancellation", () => ({
+  TaskCancellationDismissedError: class extends Error {},
+  useTaskCancellation: () => vi.fn(),
+}));
+vi.mock("@/hooks/useWarmTaskDetailCode", () => ({ useWarmTaskDetailCode: () => {} }));
+vi.mock("@/hooks/useIssueRowDetails", () => ({
+  useIssueRowDetails: () => ({ enrichIssueRow: (issue: Issue) => issue, error: null, retry: vi.fn() }),
+}));
+vi.mock("@/components/TaskListToolbar", () => ({
+  TaskListToolbar: () => <div data-task-list-toolbar />,
+}));
+vi.mock("@/components/TaskList", () => ({
+  includeTaskListAncestors: <T,>(_all: readonly T[], matching: readonly T[]) => [...matching],
+  TaskList: ({ items }: { items: Array<{ issue: Issue }> }) => (
+    <div data-issues-list>
+      {items.map(({ issue }) => (
         <span key={issue.id} data-project-issue>{issue.title}</span>
       ))}
     </div>
   ),
 }));
-vi.mock("@/components/PageSkeleton", () => ({
-  PageSkeleton: ({ variant }: { variant?: string }) => <div data-page-skeleton={variant ?? "default"} />,
-}));
 vi.mock("@/lib/router", () => ({
   useParams: () => route.params,
   useNavigate: () => route.navigate,
   useLocation: () => ({ pathname: route.pathname, search: route.search, hash: "" }),
+  useSearchParams: () => [new URLSearchParams(route.search), vi.fn()] as const,
   Navigate: ({ to }: { to: string }) => <div data-navigate={to} />,
   Link: ({ children, to }: { children: ReactNode; to: string }) => <a href={to}>{children}</a>,
 }));
@@ -214,6 +240,9 @@ describe("ProjectDetail Tasks <-> Workspaces bounded issue cache reuse", () => {
     api.listProjects.mockImplementation(never);
     api.listAllIssues.mockResolvedValue([]);
     api.listIssues.mockResolvedValue([]);
+    api.listCompactIssues.mockResolvedValue([]);
+    api.listLabels.mockResolvedValue([]);
+    api.listUserDirectory.mockResolvedValue({ users: [] });
     api.listExecutionWorkspaces.mockResolvedValue([]);
     api.listExecutionWorkspaceSummaries.mockResolvedValue([]);
     api.listAgents.mockImplementation(never);
@@ -234,7 +263,7 @@ describe("ProjectDetail Tasks <-> Workspaces bounded issue cache reuse", () => {
     vi.restoreAllMocks();
   });
 
-  it("reuses the bounded project issues cache across Tasks <-> Workspaces when showAgentCreatedTasks=true with zero unbounded list calls", async () => {
+  it("reuses the bounded project issues cache across Tasks <-> Workspaces with zero extra fetches", async () => {
     showAgentCreatedTasksState.value = true;
     const secondaryWorkspace = makeWorkspace({
       id: "workspace-secondary",
@@ -247,7 +276,7 @@ describe("ProjectDetail Tasks <-> Workspaces bounded issue cache reuse", () => {
     client.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), [project]);
     client.setQueryData(queryKeys.instance.experimentalSettings, { enableIsolatedWorkspaces: true });
     api.getProject.mockResolvedValue(project);
-    api.listAllIssues.mockResolvedValue([
+    api.listCompactIssues.mockResolvedValue([
       createIssue({
         id: "issue-secondary-agent",
         companyId: COMPANY_ID,
@@ -259,7 +288,7 @@ describe("ProjectDetail Tasks <-> Workspaces bounded issue cache reuse", () => {
       }),
     ]);
 
-    // 1. Start on Tasks tab with showAgentCreatedTasks=true -> single bounded listAll fetch.
+    // 1. Start on Tasks tab -> single bounded listCompact index fetch that seeds workspace issues cache.
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
@@ -270,10 +299,11 @@ describe("ProjectDetail Tasks <-> Workspaces bounded issue cache reuse", () => {
     await vi.waitFor(() => {
       expect(container.textContent).toContain("Agent secondary task");
     });
-    expect(api.listAllIssues).toHaveBeenCalledTimes(1);
+    expect(api.listCompactIssues).toHaveBeenCalledTimes(1);
+    expect(api.listAllIssues).not.toHaveBeenCalled();
     expect(api.listIssues).not.toHaveBeenCalled();
 
-    // 2. Switch to Workspaces tab -> reuses warm [..., true] cache with 0 extra issue fetches.
+    // 2. Switch to Workspaces tab -> reuses warm workspace issues cache with 0 extra issue fetches.
     route.pathname = "/ACME/projects/platform-core/workspaces";
     await act(async () => {
       root.render(
@@ -285,7 +315,8 @@ describe("ProjectDetail Tasks <-> Workspaces bounded issue cache reuse", () => {
     await vi.waitFor(() => {
       expect(container.querySelector("[data-project-workspaces]")?.textContent).toContain(`project:${secondaryWorkspace.id}`);
     });
-    expect(api.listAllIssues).toHaveBeenCalledTimes(1);
+    expect(api.listCompactIssues).toHaveBeenCalledTimes(1);
+    expect(api.listAllIssues).not.toHaveBeenCalled();
     expect(api.listIssues).not.toHaveBeenCalled();
 
     // 3. Switch back to Tasks tab -> still fresh, 0 extra issue fetches.
@@ -300,12 +331,12 @@ describe("ProjectDetail Tasks <-> Workspaces bounded issue cache reuse", () => {
     await vi.waitFor(() => {
       expect(container.textContent).toContain("Agent secondary task");
     });
-    expect(api.listAllIssues).toHaveBeenCalledTimes(1);
+    expect(api.listCompactIssues).toHaveBeenCalledTimes(1);
+    expect(api.listAllIssues).not.toHaveBeenCalled();
     expect(api.listIssues).not.toHaveBeenCalled();
   });
 
-  it("uses bounded listAll (never unbounded list) on Workspaces when showAgentCreatedTasks=false and avoids refetches when bouncing between tabs", async () => {
-    showAgentCreatedTasksState.value = false;
+  it("avoids refetches when bouncing between Tasks and Workspaces tabs within staleTime", async () => {
     const secondaryWorkspace = makeWorkspace({
       id: "workspace-secondary",
       name: "secondary-checkout",
@@ -317,37 +348,25 @@ describe("ProjectDetail Tasks <-> Workspaces bounded issue cache reuse", () => {
     client.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), [project]);
     client.setQueryData(queryKeys.instance.experimentalSettings, { enableIsolatedWorkspaces: true });
     api.getProject.mockResolvedValue(project);
-    api.listAllIssues.mockImplementation(async (_companyId, filters) => {
-      if (filters.includeAgentCreatedTasks === false) {
-        return [
-          createIssue({
-            id: "issue-human",
-            companyId: COMPANY_ID,
-            projectId: PROJECT_ID,
-            title: "Human task",
-          }),
-        ];
-      }
-      return [
-        createIssue({
-          id: "issue-human",
-          companyId: COMPANY_ID,
-          projectId: PROJECT_ID,
-          title: "Human task",
-        }),
-        createIssue({
-          id: "issue-agent-secondary",
-          companyId: COMPANY_ID,
-          projectId: PROJECT_ID,
-          createdByAgentId: "agent-1",
-          projectWorkspaceId: secondaryWorkspace.id,
-          executionWorkspaceId: null,
-          title: "Agent secondary task",
-        }),
-      ];
-    });
+    api.listCompactIssues.mockResolvedValue([
+      createIssue({
+        id: "issue-human",
+        companyId: COMPANY_ID,
+        projectId: PROJECT_ID,
+        title: "Human task",
+      }),
+      createIssue({
+        id: "issue-agent-secondary",
+        companyId: COMPANY_ID,
+        projectId: PROJECT_ID,
+        createdByAgentId: "agent-1",
+        projectWorkspaceId: secondaryWorkspace.id,
+        executionWorkspaceId: null,
+        title: "Agent secondary task",
+      }),
+    ]);
 
-    // 1. Tasks tab fetches filtered bounded listAll.
+    // 1. Tasks tab fetches bounded listCompact index (includes agent-created tasks, seeds workspace cache).
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
@@ -358,10 +377,11 @@ describe("ProjectDetail Tasks <-> Workspaces bounded issue cache reuse", () => {
     await vi.waitFor(() => {
       expect(container.textContent).toContain("Human task");
     });
-    expect(api.listAllIssues).toHaveBeenCalledTimes(1);
+    expect(api.listCompactIssues).toHaveBeenCalledTimes(1);
+    expect(api.listAllIssues).not.toHaveBeenCalled();
     expect(api.listIssues).not.toHaveBeenCalled();
 
-    // 2. Switch to Workspaces tab -> fetches unfiltered bounded listAll (never unbounded list).
+    // 2. Switch to Workspaces tab -> reuses seeded cache (zero extra issue fetches).
     route.pathname = "/ACME/projects/platform-core/workspaces";
     await act(async () => {
       root.render(
@@ -373,7 +393,8 @@ describe("ProjectDetail Tasks <-> Workspaces bounded issue cache reuse", () => {
     await vi.waitFor(() => {
       expect(container.querySelector("[data-project-workspaces]")?.textContent).toContain(`project:${secondaryWorkspace.id}`);
     });
-    expect(api.listAllIssues).toHaveBeenCalledTimes(2);
+    expect(api.listCompactIssues).toHaveBeenCalledTimes(1);
+    expect(api.listAllIssues).not.toHaveBeenCalled();
     expect(api.listIssues).not.toHaveBeenCalled();
 
     // 3. Bounce Tasks -> Workspaces within staleTime -> 0 additional fetches.
@@ -393,7 +414,8 @@ describe("ProjectDetail Tasks <-> Workspaces bounded issue cache reuse", () => {
         </QueryClientProvider>,
       );
     });
-    expect(api.listAllIssues).toHaveBeenCalledTimes(2);
+    expect(api.listCompactIssues).toHaveBeenCalledTimes(1);
+    expect(api.listAllIssues).not.toHaveBeenCalled();
     expect(api.listIssues).not.toHaveBeenCalled();
   });
 });

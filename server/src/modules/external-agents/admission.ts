@@ -1,7 +1,8 @@
 import type { Db } from "@paperclipai/db";
-import { agents, heartbeatRuns, issues, dotRunnerAssignments, externalAgentHolds, museRunnerAssignments } from "@paperclipai/db";
+import { agents, heartbeatRuns, issues, dotAgentBindings, dotRunnerAssignments, externalAgentHolds, museRunnerAssignments } from "@paperclipai/db";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { conflict, forbidden } from "../../errors.js";
+import { agentMutationInFlightSql } from "../../services/public-mcp/agent-mutation-fence.js";
 import { fenceTerminalDotAssignments } from "./dot-assignment-fencing.js";
 export type ExternalAdmissionTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 /** Acquire only after the queue's issue/wake/run locks. Generation/stop operations acquire this guard before binding locks. */
@@ -17,8 +18,15 @@ export async function withExternalExecutionAdmission<T>(tx:ExternalAdmissionTran
   if(locked?.issueId!==run.issueId)throw conflict("Native run task changed during admission.");
   return withExternalAdmissionGuard(tx,companyId,agentId,action);
 }
-export function externalOverlapSubqueriesSql(companyId: string, agentId: string) {
+export function externalOverlapSubqueriesSql(companyId: string, agentId: string, mode: "managed" | "direct" = "managed") {
+  const directWrite = mode === "direct" ? sql`false`
+    : sql`case when exists (
+        select 1 from ${dotAgentBindings}
+        where ${dotAgentBindings.companyId} = ${companyId} and ${dotAgentBindings.agentId} = ${agentId}
+          and ${dotAgentBindings.providerKind} = 'grok_bot'
+      ) then ${agentMutationInFlightSql(companyId, agentId)} else false end`;
   return sql`
+    ${directWrite} AS "hasDirectWrite",
     EXISTS (
       SELECT 1 FROM ${externalAgentHolds}
       WHERE ${externalAgentHolds.companyId} = ${companyId}
@@ -61,8 +69,11 @@ export async function resolveExternalOverlapCheck(
   tx: ExternalAdmissionTransaction,
   companyId: string,
   agentId: string,
-  snapshot: { hasHold: boolean; hasMuse: boolean; dotBindingId: string | null; hasClaimed: boolean },
+  snapshot: { hasHold: boolean; hasMuse: boolean; dotBindingId: string | null; hasClaimed: boolean; hasDirectWrite: boolean },
 ): Promise<void> {
+  if (snapshot.hasDirectWrite) {
+    throw conflict("A direct task change is in progress. Retry managed admission when it finishes.", { code: "external_direct_write_in_progress" });
+  }
   const { hasHold, hasMuse, dotBindingId, hasClaimed } = snapshot;
   if (!hasHold && !hasMuse && !hasClaimed && dotBindingId && await fenceTerminalDotAssignments(tx, { companyId, agentId, bindingId: dotBindingId, provider: "openai_dot" })) {
     const activeDot = and(eq(dotRunnerAssignments.companyId, companyId), eq(dotRunnerAssignments.agentId, agentId), inArray(dotRunnerAssignments.status, ["offered", "accepted"]));
@@ -86,18 +97,21 @@ export function extractSingleSqlRow<T>(rows: unknown, operation: string): T {
 
 export async function assertNoExternalOverlap(tx: ExternalAdmissionTransaction, companyId: string, agentId: string): Promise<void> {
   const rows = await tx.execute<{
+    hasDirectWrite: boolean;
     hasHold: boolean;
     hasMuse: boolean;
     dotBindingId: string | null;
     hasClaimed: boolean;
   }>(sql`SELECT ${externalOverlapSubqueriesSql(companyId, agentId)}`);
   const row = extractSingleSqlRow<{
+    hasDirectWrite: boolean;
     hasHold: boolean;
     hasMuse: boolean;
     dotBindingId: string | null;
     hasClaimed: boolean;
   }>(rows, "assertNoExternalOverlap");
   await resolveExternalOverlapCheck(tx, companyId, agentId, {
+    hasDirectWrite: Boolean(row.hasDirectWrite),
     hasHold: Boolean(row.hasHold),
     hasMuse: Boolean(row.hasMuse),
     dotBindingId: row.dotBindingId ?? null,

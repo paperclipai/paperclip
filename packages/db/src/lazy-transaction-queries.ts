@@ -3,6 +3,7 @@ import { RelationalQueryBuilder } from "drizzle-orm/pg-core/query-builders/query
 import { drizzle, type PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import type { TableRelationalConfig } from "drizzle-orm";
 import type postgres from "postgres";
+import "./drizzle-driver-prepare.js";
 import { statementCountingLogger } from "./statement-count.js";
 
 type Callback = (tx: Transaction) => unknown;

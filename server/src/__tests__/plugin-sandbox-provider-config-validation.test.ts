@@ -1,13 +1,18 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { validatePluginSandboxProviderConfig } from "../services/plugin-environment-driver.ts";
+import {
+  validatePluginEnvironmentDriverConfig,
+  validatePluginSandboxProviderConfig,
+} from "../services/plugin-environment-driver.ts";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.ts";
 import type { Db } from "@paperclipai/db";
 
 const mockList = vi.fn();
+const mockGetByKey = vi.fn();
 
 vi.mock("../services/plugin-registry.js", () => ({
   pluginRegistryService: () => ({
     list: mockList,
+    getByKey: mockGetByKey,
   }),
 }));
 
@@ -116,5 +121,50 @@ describe("validatePluginSandboxProviderConfig secret-ref bindings", () => {
         apiKey: "raw-provider-key",
       },
     });
+  });
+
+  it("canonicalizes secret_ref bindings and strips client-supplied resolvedConnection in validatePluginEnvironmentDriverConfig", async () => {
+    mockGetByKey.mockResolvedValue({
+      id: PLUGIN_ID,
+      pluginKey: "acme.secure-sandbox-provider",
+      status: "ready",
+      manifestJson: {
+        environmentDrivers: [
+          {
+            driverKey: "secure-driver",
+            kind: "environment_driver",
+            displayName: "Secure Driver",
+            configSchema: {
+              type: "object",
+              properties: {
+                apiKey: { type: "string", format: "secret-ref" },
+              },
+            },
+          },
+        ],
+      },
+    });
+    const workerManager = createWorkerManager();
+
+    const validated = await validatePluginEnvironmentDriverConfig({
+      db: {} as Db,
+      workerManager,
+      config: {
+        pluginKey: "acme.secure-sandbox-provider",
+        driverKey: "secure-driver",
+        driverConfig: {
+          apiKey: { type: "secret_ref", secretId: SECRET_ID, version: "latest" },
+          resolvedConnection: { credentialBound: true },
+        },
+      },
+    });
+
+    expect(workerManager.call).toHaveBeenCalledWith(PLUGIN_ID, "environmentValidateConfig", {
+      driverKey: "secure-driver",
+      config: {
+        apiKey: SECRET_ID,
+      },
+    });
+    expect(validated.driverConfig).toEqual({ apiKey: SECRET_ID });
   });
 });
