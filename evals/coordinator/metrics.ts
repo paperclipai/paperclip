@@ -71,12 +71,14 @@ function combinedUntil(trace: Trace, task: TraceTask, doneAt: number) {
 export function repeatedReports(trace: Trace) {
   let repeated = 0;
   for (const task of handedOff(trace)) {
-    const done = task.statuses.find(entry => entry.status === "done");
-    if (!done) continue;
-    const reports = agentMessages(trace).filter(message => message.at >= done.at && mentions(message, task) &&
-      !chatRuns(trace).some(run => run.id === message.runId && run.startedAt! < done.at));
-    repeated += reports.slice(1).filter((message, index) =>
-      !personMessages(trace).some(asked => asked.at > reports[index]!.at && asked.at < message.at)).length;
+    for (const [index, done] of task.statuses.entries()) {
+      if (done.status !== "done") continue;
+      const until = task.statuses.slice(index + 1).find(entry => entry.status === "done")?.at ?? Infinity;
+      const reports = agentMessages(trace).filter(message => message.at >= done.at && message.at < until && mentions(message, task) &&
+        !chatRuns(trace).some(run => run.id === message.runId && run.startedAt! < done.at));
+      repeated += reports.slice(1).filter((message, nth) =>
+        !personMessages(trace).some(asked => asked.at > reports[nth]!.at && asked.at < message.at)).length;
+    }
   }
   return repeated;
 }

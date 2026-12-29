@@ -800,6 +800,25 @@ describe("PaperclipRunnerToolAuthority", () => {
     }
   });
 
+  it("finds a finished task by words of its title in any order", async () => {
+    const [museum, garden] = [randomUUID(), randomUUID()];
+    await db.insert(issues).values([
+      { id: museum, companyId, title: "Write the visitor information for the pottery museum", status: "done" },
+      { id: garden, companyId, title: "Write the visitor information for the garden", description: "Besucher im Café", status: "todo" },
+    ]);
+    const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId });
+    const search = async (query: string) => (await authority.execute({ tool: "search_tasks", callId: randomUUID(), arguments: { query } }) as
+      { tasks: { id: string }[] }).tasks.map(task => task.id).toSorted();
+    try {
+      expect(await search("museum visitor information")).toEqual([museum]);
+      expect(await search("  Information  VISITOR ")).toEqual([museum, garden].toSorted());
+      expect(await search("museum garden")).toEqual([]);
+      expect(await search("CAFÉ visitor")).toEqual([garden]);
+    } finally {
+      await db.delete(issues).where(inArray(issues.id, [museum, garden]));
+    }
+  });
+
   it("bounds database reads for a deep native search page", async () => {
     // Exercise the native channel check when issue privacy SQL does not filter
     // private channel rows ahead of it.

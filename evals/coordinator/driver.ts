@@ -73,6 +73,7 @@ export async function runScenario(board: Board, scenario: Scenario, options: { p
       });
     steps.set((comment.comment ?? comment).id, step.key);
     void steer(board, chat.id, (comment.comment ?? comment).id, steered);
+    await observe();
     console.log(`    ${((sentAt - startedAt) / 1000).toFixed(0).padStart(4)} s  sent ${step.key}`);
   }
   let quietSince: number | null = null;
