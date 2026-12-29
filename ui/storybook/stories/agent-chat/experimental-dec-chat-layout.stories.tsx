@@ -21,13 +21,14 @@ const meta = {
       implementation: "production",
       boundary: "fixtures",
       notes:
-        "Mounts production Layout, BreadcrumbBar, AgentConversationsSidebar (topNavSwitcher), AgentChat, and ExperimentalDecChatLayoutSetting backed by in-memory Storybook fixtures.",
+        "Mounts production Layout, CoordinatorSidebar, BreadcrumbBar, AgentConversationsSidebar (topNavSwitcher), AgentChat, and ExperimentalDecChatLayoutSetting backed by in-memory Storybook fixtures.",
     },
   },
   args: {
     sidebarScenario: "conversation",
     scenario: "returning",
     contextInitiallyOpen: false,
+    coordinator: true,
     experimentalDecChatLayout: true,
   },
   render: (args) => <AgentChatPrototype key={JSON.stringify(args)} {...args} />,
@@ -40,6 +41,9 @@ export const DesktopTopNav: Story = {
   name: "01 · Desktop · Top nav switcher (Dark)",
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
+    const grid = await canvas.findByRole("region", { name: "Pinned agents" }, { timeout: 10_000 });
+    await expect(grid).toBeVisible();
+    await expect(await within(grid).findByRole("button", { name: "Pin agent" }, { timeout: 10_000 })).toBeVisible();
     await expect(
       await canvas.findByRole("button", { name: /Switch agent\. Currently Researcher/ }, { timeout: 10_000 }),
     ).toBeVisible();
@@ -64,14 +68,18 @@ export const AgentPickerOpen: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     const page = within(canvasElement.ownerDocument.body);
+    await expect(
+      await canvas.findByRole("region", { name: "Pinned agents" }, { timeout: 10_000 }),
+    ).toBeVisible();
     const trigger = await canvas.findByRole(
       "button",
       { name: /Switch agent\. Currently Researcher/ },
       { timeout: 10_000 },
     );
     await userEvent.click(trigger);
-    await expect(await page.findByPlaceholderText("Search by name or role…")).toBeVisible();
-    await expect(await page.findByLabelText("3 unread messages from Analyst")).toHaveTextContent("3");
+    const dialog = await page.findByRole("dialog");
+    await expect(await within(dialog).findByPlaceholderText("Search by name or role…")).toBeVisible();
+    await expect(await within(dialog).findByLabelText("3 unread messages from Analyst")).toHaveTextContent("3");
   },
 };
 
@@ -89,6 +97,8 @@ export const UnreadOtherChats: Story = {
   },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
+    const grid = await canvas.findByRole("region", { name: "Pinned agents" }, { timeout: 10_000 });
+    await expect(await within(grid).findByLabelText("3 unread messages from Analyst")).toHaveTextContent("3");
     await expect(
       await canvas.findByLabelText("15 unread messages in other chats"),
     ).toHaveTextContent("15");
