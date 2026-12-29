@@ -608,21 +608,18 @@ describe("ProjectDetail Workspaces tab cache reuse and AbortSignal forwarding", 
       .mockResolvedValueOnce([makeExecutionWorkspaceSummary("exec-ws-recovered")]);
     api.listExecutionWorkspacesByIds.mockResolvedValue([makeExecutionWorkspace("exec-ws-recovered")]);
 
-    // 1. Workspaces tab with the summaries request pending (primary workspace => intrinsic tab).
     await renderPage();
     await vi.waitFor(() => {
       expect(api.listExecutionWorkspaceSummaries).toHaveBeenCalledTimes(1);
     });
     expect(firstSignal?.aborted).toBe(false);
 
-    // 2. Tasks tab: no fallback discovery needed, so the summaries request is aborted.
     route.pathname = "/ACME/projects/platform-core/issues";
     await renderPage();
     await vi.waitFor(() => {
       expect(firstSignal?.aborted).toBe(true);
     });
 
-    // 3. Back to Workspaces: a fresh summaries request loads the tab.
     route.pathname = "/ACME/projects/platform-core/workspaces";
     await renderPage();
     await vi.waitFor(() => {

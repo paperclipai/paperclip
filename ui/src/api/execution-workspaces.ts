@@ -122,11 +122,6 @@ export const executionWorkspacesApi = {
       ? api.get<ExecutionWorkspace[]>(path, options)
       : api.get<ExecutionWorkspace[]>(path);
   },
-  /**
-   * Full records for specific workspaces, read in server-sized chunks of ids.
-   * Prefer this over an unfiltered project list: a project with many shared
-   * workspace records otherwise downloads every full record.
-   */
   listByIds: async (companyId: string, ids: readonly string[], options?: RequestOptions) => {
     const chunks: string[][] = [];
     for (let index = 0; index < ids.length; index += EXECUTION_WORKSPACE_SUMMARY_IDS_MAX) {

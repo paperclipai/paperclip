@@ -87,14 +87,6 @@ function runtimeServiceSummary(
   };
 }
 
-/**
- * Ids of the execution workspaces the project workspaces tab can surface,
- * decided from lightweight summaries with the same rules as
- * `buildProjectWorkspaceSummaries`: workspaces linked from an issue, excluding
- * archived ones and shared ones on the project's primary (or absent) workspace,
- * plus unlinked workspaces that are neither archived nor `shared_workspace`.
- * The tab then needs full records for these ids only.
- */
 export function selectProjectTabExecutionWorkspaceIds(input: {
   project: ProjectWorkspaceLike;
   issues: readonly Pick<ProjectWorkspaceLinkedIssue, "executionWorkspaceId" | "projectWorkspaceId">[];
@@ -111,8 +103,6 @@ export function selectProjectTabExecutionWorkspaceIds(input: {
     if (summary.mode === "shared_workspace" && linkedProjectWorkspaceId === primaryId) continue;
     ids.add(summary.id);
   }
-  // Mirrors the unlinked pass in buildProjectWorkspaceSummaries: non-shared,
-  // non-archived execution workspaces show even with no linked task.
   for (const summary of input.summaries) {
     if (summary.status === "archived" || summary.mode === "shared_workspace") continue;
     ids.add(summary.id);

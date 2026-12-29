@@ -491,7 +491,6 @@ describe("selectProjectTabExecutionWorkspaceIds", () => {
       expect(buildProjectWorkspaceSummaries({ project: project as never, issues, executionWorkspaces: selected }))
         .toEqual(buildProjectWorkspaceSummaries({ project: project as never, issues, executionWorkspaces }));
       expect(ids).not.toContain("archived");
-      // Upstream shows non-shared, non-archived workspaces even with no linked task.
       expect(ids).toContain("unreferenced");
     });
   }
