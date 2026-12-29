@@ -12,7 +12,11 @@ import {
   type Db,
 } from "@paperclipai/db";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
-import type { StorageService } from "../../storage/types.js";
+import {
+  isCompanyStorageRouter,
+  resolveEffectiveStorageDestinationNamespace,
+} from "../../storage/company-storage-router.js";
+import { isRemoteObjectStorageProvider, type StorageService } from "../../storage/types.js";
 import { getStorageService } from "../../storage/index.js";
 import { skillPackageStore, withSkillPackageReadScope } from "../skill-package-store.js";
 import { assertSkillSnapshotPath, snapshotFile, skillSnapshotHash } from "../skill-snapshot.js";
@@ -72,7 +76,7 @@ type PackageRow = { contentHash: string; storage: typeof snapshots.$inferSelect.
  * during the object read propagates: it is not evidence either way. */
 function preservedAssetRowDurable(asset: PreservedRuntimeSkill, row: PackageRow) {
   try { manifestFiles(asset.bundle, asset.manifestText); } catch { return false; }
-  return row?.storage?.provider === "s3" && row.storage.durable === true && row.contentHash === asset.packageContentHash;
+  return isRemoteObjectStorageProvider(row?.storage?.provider) && row?.storage?.durable === true && row.contentHash === asset.packageContentHash;
 }
 async function loadPreservedAssetPackageRows(
   db: Db,
@@ -149,8 +153,8 @@ function verifiedPreservedSkillsMap(storage: StorageService): Map<string, Cached
   return map;
 }
 
-function verifiedPreservedSkillKey(companyId: string, storage: StorageService, bundle: NativeRuntimeAssetReference): string {
-  return `${resolvePaperclipInstanceRoot()}:${companyId}:${storage.provider}:${bundle.digest}:${bundle.manifestDigest}:${bundle.fileCount}:${bundle.totalBytes}`;
+function verifiedPreservedSkillKey(companyId: string, destinationNamespace: string, bundle: NativeRuntimeAssetReference): string {
+  return `${resolvePaperclipInstanceRoot()}:${companyId}:${destinationNamespace}:${bundle.digest}:${bundle.manifestDigest}:${bundle.fileCount}:${bundle.totalBytes}`;
 }
 
 function rememberVerifiedPreservedSkill(
@@ -169,6 +173,7 @@ function rememberVerifiedPreservedSkill(
 function collectVerifiedPreservedSkills(
   companyId: string,
   storage: StorageService,
+  destinationNamespace: string,
   admitted: ReturnType<typeof admittedRuntimeSkills>,
 ): Map<number, { cacheKey: string; candidate: PreservedRuntimeSkill }> {
   const cacheMap = verifiedPreservedSkillsMap(storage);
@@ -176,7 +181,7 @@ function collectVerifiedPreservedSkills(
   const cachedBySkillIndex = new Map<number, { cacheKey: string; candidate: PreservedRuntimeSkill }>();
   for (let index = 0; index < admitted.skills.length; index++) {
     const skill = admitted.skills[index]!;
-    const cacheKey = verifiedPreservedSkillKey(companyId, storage, skill.bundle);
+    const cacheKey = verifiedPreservedSkillKey(companyId, destinationNamespace, skill.bundle);
     const cached = cacheMap.get(cacheKey);
     if (cached && now - cached.verifiedAt < VERIFIED_PRESERVED_SKILL_TTL_MS) {
       cachedBySkillIndex.set(index, {
@@ -215,8 +220,11 @@ async function captureSkills(
   const store = skillPackageStore(db, shared);
   const allowCache = options?.allowVerifiedCache === true;
   const cacheMap = allowCache ? verifiedPreservedSkillsMap(shared) : null;
+  const destinationNamespace = cacheMap
+    ? await resolveEffectiveStorageDestinationNamespace(shared, companyId)
+    : "";
   const cachedBySkillIndex = cacheMap
-    ? options?.preloadedCache?.cachedBySkillIndex ?? collectVerifiedPreservedSkills(companyId, shared, admitted)
+    ? options?.preloadedCache?.cachedBySkillIndex ?? collectVerifiedPreservedSkills(companyId, shared, destinationNamespace, admitted)
     : new Map<number, { cacheKey: string; candidate: PreservedRuntimeSkill }>();
   const batchedRows = cacheMap && cachedBySkillIndex.size > 0
     ? options?.preloadedCache?.batchedRows ?? await loadPreservedAssetPackageRows(
@@ -227,7 +235,7 @@ async function captureSkills(
     : new Map<string, NonNullable<PackageRow>>();
   return Promise.all(admitted.skills.map(async (skill, index): Promise<PreservedRuntimeSkill> => {
     signal?.throwIfAborted();
-    const cacheKey = cacheMap ? verifiedPreservedSkillKey(companyId, shared, skill.bundle) : null;
+    const cacheKey = cacheMap ? verifiedPreservedSkillKey(companyId, destinationNamespace, skill.bundle) : null;
     const cachedEntry = cachedBySkillIndex.get(index);
     if (cacheMap && cachedEntry) {
       if (preservedAssetRowDurable(cachedEntry.candidate, batchedRows.get(cachedEntry.candidate.packageSnapshotId))) {
@@ -285,8 +293,9 @@ export async function stageNativeRuntimeSkillAssets(db: Db, input: Admission & {
   const source = admissionSource(input), admitted = admittedRuntimeSkills(source);
   if (!admitted.skills.length) return null;
   const shared = storage ?? getStorageService();
-  if (shared.provider !== "s3") return null;
-  const cachedBySkillIndex = collectVerifiedPreservedSkills(input.companyId, shared, admitted);
+  if (!isRemoteObjectStorageProvider(shared.provider) && !(isCompanyStorageRouter(shared) && isRemoteObjectStorageProvider(await shared.effectiveProviderIdForCompany(input.companyId)))) return null;
+  const destinationNamespace = await resolveEffectiveStorageDestinationNamespace(shared, input.companyId);
+  const cachedBySkillIndex = collectVerifiedPreservedSkills(input.companyId, shared, destinationNamespace, admitted);
   // Overlap the run's existing-receipt check with the batched snapshot
   // durability lookup for verified cached skills so warm staging takes 1 DB
   // round-trip instead of 2 serial queries.
