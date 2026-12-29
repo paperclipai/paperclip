@@ -2202,7 +2202,8 @@ describe("TaskChatThread runtime transcript selection", () => {
       renderThread({ ...props, activeRun: { ...run, execution: { ...execution, lastConfirmedActivityAt: null } } });
       expect(status()).toBe("Waiting for Grok Bot");
       expect(connectionLink()).toBeNull();
-      renderThread({ ...props, activeRun: { ...run, execution: { ...execution, phase: "working", label: "Working" } } });
+      renderThread({ ...props, activeRun: { ...run, startedAt: new Date(Date.now() - 35_000).toISOString(),
+        execution: { ...execution, phase: "working", label: "Working" } } });
       expect(status()).toMatch(/^Working for /);
       expect(connectionLink()).toBeNull();
 
@@ -2216,6 +2217,49 @@ describe("TaskChatThread runtime transcript selection", () => {
         agentMap: new Map([[grok.id, { ...grok, adapterConfig: { provider: "openai_dot" } }]]) });
       expect(status()).toMatch(/^Waiting for Dot · /);
       expect(connectionLink()).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([false, true])("keeps the Grok connection and Stop available on a long working turn after reload (personal chat=%s)", async (conversationMode) => {
+    vi.useFakeTimers();
+    try {
+      const run = nativeRunningRun();
+      const grok = grokRunnerAgent(run.agentId);
+      const onAdd = vi.fn(async () => {});
+      const onCancelRun = vi.fn(async () => {});
+      const props = { comments: [], onAdd, onCancelRun, conversationMode, issueStatus: "in_progress",
+        agentMap: new Map([[grok.id, grok]]) };
+      const execution: ExecutionProjection = {
+        phase: "working", label: "Working", cause: null, canStop: true,
+        lastConfirmedActivityAt: new Date().toISOString(), retryAt: null, attempt: 1, maxAttempts: 3,
+        recoveryOwner: null, nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null,
+      };
+      const activeRun = { ...run, execution, startedAt: new Date(Date.now() - 59_000).toISOString() };
+      const link = () => container.querySelector('a[href="/agents/my-grok/runtime"]');
+      renderThread({ ...props, activeRun });
+      expect(link()).toBeNull();
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_100); });
+      expect(link()?.textContent).toBe("View Grok Bot connection");
+      expect(container.textContent).toContain("You don’t need to resend your message.");
+      expect(container.textContent).not.toContain("Waiting for Grok Bot");
+      render(<TaskChatThread key="reopened" {...props} activeRun={{ ...activeRun,
+        startedAt: new Date(Date.now() - 298_000).toISOString() }} />);
+      expect(link()?.textContent).toBe("View Grok Bot connection");
+      expect(container.textContent).toContain("You don’t need to resend your message.");
+      const stop = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]')!;
+      expect(stop.disabled).toBe(false);
+      await act(async () => { stop.click(); });
+      expect(onCancelRun).toHaveBeenCalledOnce();
+      expect(onAdd).not.toHaveBeenCalled();
+      render(<TaskChatThread key="reopened" {...props} />);
+      expect(link()).toBeNull();
+      expect(container.textContent).not.toContain("You don’t need to resend your message.");
+      renderThread({ ...props, activeRun, agentMap: new Map([[grok.id, museRunnerAgent(grok.id)]]) });
+      expect(container.textContent).not.toContain("You don’t need to resend your message.");
+      renderThread({ ...props, activeRun: { ...activeRun, execution: { ...execution, phase: "reconnecting" } } });
+      expect(link()).toBeNull();
     } finally {
       vi.useRealTimers();
     }

@@ -3144,11 +3144,17 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     && (tailAgent.adapterConfig?.provider === "grok_bot" || tailAgent.adapterConfig?.provider === "muse")
     ? tailAgent.adapterConfig.provider : null;
   const delayedExternalPickup = tailStatus === "running" && liveRun?.execution?.phase === "waiting_for_provider" && !!externalProvider;
+  const workingGrok = externalProvider === "grok_bot" && tailStatus === "running" && liveRun?.execution?.phase === "working";
   const queuedExternalChat = conversationMode && tailStatus === "queued" && !!externalProvider;
   const providerLabel = externalProvider === "muse" ? "Muse" : "Grok Bot";
-  const waitAction = tailAgent && (delayedExternalPickup || queuedExternalChat)
+  const waitAction = tailAgent && (delayedExternalPickup || queuedExternalChat || workingGrok)
     && !aiConnectionRouterBindingSchema.safeParse(tailAgent.runtimeConfig?.aiConnection).success
     ? <>
+        {workingGrok && (
+          <span className="text-xs text-muted-foreground">
+            You don’t need to resend your message.
+          </span>
+        )}
         {externalProvider === "muse" && queuedExternalChat && (
           <span className="text-xs text-muted-foreground">Paperclip queued your message. No need to resend it.</span>
         )}
@@ -3162,7 +3168,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
           </span>
         )}
         <Link to={agentDetailHref(agentRouteRef(tailAgent), "runtime")} className="text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground">
-          {delayedExternalPickup || externalProvider === "muse" ? `View ${providerLabel} connection` : `Check ${providerLabel} connection`}
+          {queuedExternalChat && externalProvider === "grok_bot" ? "Check Grok Bot connection" : `View ${providerLabel} connection`}
         </Link>
       </>
     : null;
