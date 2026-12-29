@@ -45,6 +45,17 @@ describe.skipIf(!executablePath && process.env.CI)("following a chat task link",
     expect(page.url()).toBe(`${origin}/COM/issues/COM-1`);
     await page.close();
   });
+  it("waits for the side panel to give way to the page", async () => {
+    const page = await browser.newPage();
+    await page.route(`${origin}/**`, route => route.fulfill({ contentType: "text/html", body:
+      `<aside><a data-testid="right-task-open-full" href="/COM/issues/COM-1">Open task</a><button>More</button></aside><script>
+        document.querySelector("a").onclick = event => { event.preventDefault(); history.pushState({}, "", "/COM/issues/COM-1");
+          setTimeout(() => { document.body.innerHTML = "<h1>Website task</h1>"; }, 300); };</script>` }));
+    await page.goto(`${origin}/COM/chats/ceo`);
+    await settleOpenedTask(page, task, { timeout: 5000 });
+    expect(await page.getByRole("button", { name: "More" }).count()).toBe(0);
+    await page.close();
+  });
   it.each([["wrong-panel", "COM-10"], ["wrong-document", "COM-10"], ["nothing", "no task"]] as const)("rejects a link that opens %s, even with the same title", async (opens, shown) => {
     const page = await chat(opens);
     await expect(settleOpenedTask(page, task, { timeout: 700 })).rejects.toThrow(`did not open COM-1; the side panel showed ${shown}`);
