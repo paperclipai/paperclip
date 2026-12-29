@@ -451,17 +451,19 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     previousShellRoute.current = { pathname: location.pathname, surface: contextualSurface };
   }, [companyPrefix, contextualSurface, location.pathname]);
 
+  const companyCreationLocalDisabled =
+    (health?.features?.companyCreation?.mode ?? "local") !== "local";
   useEffect(() => {
     if (companiesLoading || onboardingTriggered.current) return;
     if (health?.deploymentMode === "authenticated") return;
-    // Cloud provisions the single company for a stack, and POST /companies is a
-    // 403 floor there — auto-opening the wizard could only dead-end.
-    if (health?.cloud) return;
+    // Hosts that own company creation forbid POST /companies here — auto-opening
+    // the local wizard could only dead-end.
+    if (companyCreationLocalDisabled) return;
     if (companies.length === 0) {
       onboardingTriggered.current = true;
       openOnboarding();
     }
-  }, [companies, companiesLoading, openOnboarding, health?.cloud, health?.deploymentMode]);
+  }, [companies, companiesLoading, openOnboarding, companyCreationLocalDisabled, health?.deploymentMode]);
 
   useEffect(() => {
     if (!companyPrefix || companiesLoading || companies.length === 0) return;
