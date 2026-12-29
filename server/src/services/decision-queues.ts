@@ -1,7 +1,7 @@
 import { pullRequestSeedProductCondition } from "./decision-queue-seed-rules.js";
 import { decisionPrioritizationService } from "./decision-prioritization.js";
 import { notifyApprovalQueueWork } from "./approval-work-notifications.js";
-import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   decisionQueueItems,
@@ -521,26 +521,21 @@ export function decisionQueueService(db: Db) {
       }
 
       const queueIds = accessibleQueues.map((row) => row.id);
-      const itemRows = await timePhase("items", async () => {
-        const loaded: Array<{ queueId: string; sourceKind: string; sourceId: string }> = [];
-        for (let offset = 0; offset < queueIds.length; offset += 500) {
-          const batch = await db
-            .select({
-              queueId: decisionQueueItems.queueId,
-              sourceKind: decisionQueueItems.sourceKind,
-              sourceId: decisionQueueItems.sourceId,
-            })
-            .from(decisionQueueItems)
-            .where(
-              and(
-                eq(decisionQueueItems.companyId, companyId),
-                inArray(decisionQueueItems.queueId, queueIds.slice(offset, offset + 500)),
-              ),
-            );
-          loaded.push(...batch);
-        }
-        return loaded;
-      });
+      const itemRows = await timePhase("items", () =>
+        db
+          .select({
+            queueId: decisionQueueItems.queueId,
+            sourceKind: decisionQueueItems.sourceKind,
+            sourceId: decisionQueueItems.sourceId,
+          })
+          .from(decisionQueueItems)
+          .where(
+            and(
+              eq(decisionQueueItems.companyId, companyId),
+              inUuidArray(decisionQueueItems.queueId, queueIds),
+            ),
+          ),
+      );
 
       const readableKeys = await timePhase("visibility", () =>
         resolveReadableDecisionSourceKeys(

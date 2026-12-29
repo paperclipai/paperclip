@@ -25,6 +25,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { errorHandler } from "../middleware/index.js";
 import { decisionQueueRoutes } from "../routes/decision-queues.js";
 import { decisionQueueService } from "../services/decision-queues.js";
@@ -117,14 +118,14 @@ describeEmbeddedPostgres("decision queue routes", () => {
     return { companyId, agentId, issueId, interactionId, approvalId };
   }
 
-  function app(actor: Record<string, unknown>) {
+  function app(actor: Record<string, unknown>, database: ReturnType<typeof createDb> = db) {
     const testApp = express();
     testApp.use(express.json());
     testApp.use((req, _res, next) => {
       (req as any).actor = actor;
       next();
     });
-    testApp.use("/api", decisionQueueRoutes(db));
+    testApp.use("/api", decisionQueueRoutes(database));
     testApp.use(errorHandler);
     return testApp;
   }
@@ -719,44 +720,68 @@ describeEmbeddedPostgres("decision queue routes", () => {
 
     await db.insert(decisionQueueItems).values([...prsItems, ...questionItems]);
 
-    const boardQueries: string[] = [];
-    const agentQueries: string[] = [];
-    const itemsQueries: string[] = [];
-    const previousDebug = db.$client.options.debug;
+    const connectionUrl = external ?? tempDb!.connectionString;
+    const meteredDb = createDb(connectionUrl);
+    const meter = meterDatabaseStatements(meteredDb, connectionUrl);
+    const measureRequest = async <T>(work: () => Promise<T>) => {
+      const before = meter.read();
+      const result = await work();
+      const after = meter.read();
+      return {
+        result,
+        statements: after.statements - before.statements,
+        waits: after.waits - before.waits,
+      };
+    };
+
     try {
-      db.$client.options.debug = (_conn, text) => boardQueries.push(text);
-      const boardList = await request(app(board))
-        .get(`/api/companies/${companyId}/decision-queues`)
-        .expect(200);
-      const byKey = new Map(boardList.body.map((q: { key: string; itemCount: number }) => [q.key, q.itemCount]));
+      const boardMeasured = await measureRequest(() =>
+        request(app(board, meteredDb))
+          .get(`/api/companies/${companyId}/decision-queues`)
+          .expect(200),
+      );
+      const byKey = new Map(
+        boardMeasured.result.body.map((q: { key: string; itemCount: number }) => [q.key, q.itemCount]),
+      );
       // Board sees 40 open reviews + 40 interactions + 20 unlinked approvals + 2 failed_runs + 1 agent_error_alert = 103 in prs, 40 in questions.
       expect(byKey.get("prs")).toBe(103);
       expect(byKey.get("questions")).toBe(40);
-      expect(boardList.headers["server-timing"]).toContain("paperclip_decision_queues");
+      expect(boardMeasured.result.headers["server-timing"]).toContain("paperclip_decision_queues");
+      expect(boardMeasured.result.headers["server-timing"]).toContain("dq_queues;dur=");
+      expect(boardMeasured.result.headers["server-timing"]).toContain("dq_items;dur=");
+      expect(boardMeasured.result.headers["server-timing"]).toContain("dq_visibility;dur=");
 
-      db.$client.options.debug = (_conn, text) => agentQueries.push(text);
-      const agentList = await request(app(agent))
-        .get(`/api/companies/${companyId}/decision-queues`)
-        .expect(200);
-      const agentByKey = new Map(agentList.body.map((q: { key: string; itemCount: number }) => [q.key, q.itemCount]));
+      const agentMeasured = await measureRequest(() =>
+        request(app(agent, meteredDb))
+          .get(`/api/companies/${companyId}/decision-queues`)
+          .expect(200),
+      );
+      const agentByKey = new Map(
+        agentMeasured.result.body.map((q: { key: string; itemCount: number }) => [q.key, q.itemCount]),
+      );
       // Agent sees 40 open reviews + 40 interactions + 1 own failed_run + 1 same-company agent_error_alert = 82 in prs (20 unlinked approvals + 1 other-agent failed_run hidden), 40 in questions.
       expect(agentByKey.get("prs")).toBe(82);
       expect(agentByKey.get("questions")).toBe(40);
 
-      db.$client.options.debug = (_conn, text) => itemsQueries.push(text);
-      const prsItemsRes = await request(app(agent))
-        .get(`/api/companies/${companyId}/decision-queues/prs/items`)
-        .expect(200);
-      expect(prsItemsRes.body).toHaveLength(82);
-      expect(prsItemsRes.headers["server-timing"]).toContain("paperclip_decision_queues");
-    } finally {
-      db.$client.options.debug = previousDebug;
-    }
+      const itemsMeasured = await measureRequest(() =>
+        request(app(agent, meteredDb))
+          .get(`/api/companies/${companyId}/decision-queues/prs/items`)
+          .expect(200),
+      );
+      expect(itemsMeasured.result.body).toHaveLength(82);
+      expect(itemsMeasured.result.headers["server-timing"]).toContain("paperclip_decision_queues");
 
-    // Without batching, 146 items triggered ~350-450 serial SQL queries per request.
-    // Batched resolution must stay bounded (O(sourceKinds), well under 25 queries).
-    expect(boardQueries.length).toBeLessThan(25);
-    expect(agentQueries.length).toBeLessThan(25);
-    expect(itemsQueries.length).toBeLessThan(25);
+      // Without batching, 146 items triggered ~350-450 serial SQL statements and waits per request.
+      // Batched resolution must record real work (> 0) and stay bounded (O(sourceKinds)).
+      for (const sample of [boardMeasured, agentMeasured, itemsMeasured]) {
+        expect(sample.statements).toBeGreaterThan(0);
+        expect(sample.statements).toBeLessThan(25);
+        expect(sample.waits).toBeGreaterThan(0);
+        expect(sample.waits).toBeLessThan(20);
+      }
+    } finally {
+      meter.uninstall();
+      await meteredDb.$client.end({ timeout: 1 });
+    }
   });
 });
