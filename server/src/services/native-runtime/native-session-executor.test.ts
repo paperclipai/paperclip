@@ -16396,11 +16396,12 @@ describe("native warm session supervision", () => {
       },
     );
 
-    it.each(["reaped", "unproven", "unsettled-tool"] as const)(
+    it.each(["reaped", "reaped-on-recheck", "unproven", "unsettled-tool"] as const)(
       "continues a local session whose previous Runner did not suspend only once that Runner is proven stopped (%s)", async mode => {
         const { base } = fixture(`local-reaped-${mode}`);
+        const recheck = vi.fn(async () => false);
         const failure = new NativeSessionCloseUnrecoverableError({ runnerSuspended: false,
-          localRunnerReaped: mode !== "unproven" }, mode !== "unsettled-tool");
+          localRunnerReaped: mode === "reaped" || mode === "unsettled-tool" }, mode !== "unsettled-tool", recheck);
         const close = vi.fn(async (): Promise<void> => { throw failure; });
         const collectStopped = vi.fn(async () => {});
         const retirementFailed = vi.fn(async () => {});
@@ -16415,16 +16416,24 @@ describe("native warm session supervision", () => {
           await executePaperclipNativeSession({ db: leaseDb(base), execution: base, runnerInstanceId: "runner",
             instructionWorkingCopy: { hasChanges: async () => false, collectStopped, retirementFailed } });
           const followUp = { ...base, binding: { ...base.binding, runId: `${base.binding.runId}-follow-up` } };
-          const attempt = executePaperclipNativeSession({ db: leaseDb(followUp), execution: followUp,
+          const start = () => executePaperclipNativeSession({ db: leaseDb(followUp), execution: followUp,
             runnerInstanceId: "runner", refreshTools: true });
-          if (mode === "reaped") {
+          if (mode === "reaped-on-recheck") {
+            await expect(start()).rejects.toThrow(failure.message);
+            expect(collectStopped).not.toHaveBeenCalled();
+            recheck.mockResolvedValue(true);
+            retirementFailed.mockClear();
+          }
+          const attempt = start();
+          if (mode.startsWith("reaped")) {
             await attempt;
             expect(retirementFailed).not.toHaveBeenCalled();
           } else {
             await expect(attempt).rejects.toThrow(failure.message);
             expect(collectStopped).not.toHaveBeenCalled();
           }
-          expect(state.execute).toHaveBeenCalledTimes(mode === "reaped" ? 2 : 1);
+          expect(state.execute).toHaveBeenCalledTimes(mode.startsWith("reaped") ? 2 : 1);
+          expect(recheck).toHaveBeenCalledTimes({ reaped: 0, "reaped-on-recheck": 2, unproven: 1, "unsettled-tool": 0 }[mode]);
         } finally {
           close.mockResolvedValue(undefined);
           await closeIdleWarmNativeSessionsForRestart();
@@ -28717,7 +28726,7 @@ describe("runnerd provider runtime wiring", () => {
     },
   );
 
-  it.each(["runner-stopped", "runner-stopped-during-attach", "runner-stopped-during-turn-start", "runner-alive-during-attach", "runner-abandoned", "runner-abandoned-with-thread", "runner-abandoned-with-stuck-provider", "runner-abandoned-with-late-diagnostic", "runner-abandoned-with-unsent-output", "runner-of-other-start", "runner-alive"] as const)(
+  it.each(["runner-stopped", "runner-stopped-during-attach", "runner-stopped-during-snapshot", "runner-stopped-during-turn-start", "runner-alive-during-attach", "runner-abandoned", "runner-abandoned-with-thread", "runner-abandoned-with-stuck-provider", "runner-abandoned-with-late-diagnostic", "runner-abandoned-with-unsent-output", "runner-of-other-start", "runner-alive"] as const)(
     "starts the next local turn after a killed controller left a finished warm owner only once its Runner is stopped: %s",
     async mode => {
       const stuckProvider = mode === "runner-abandoned-with-stuck-provider";
@@ -28771,6 +28780,7 @@ describe("runnerd provider runtime wiring", () => {
         ...durableControlPlaneState(identity),
         commands: [{ type: "turn.start", status: "completed" },
           ...(mode.endsWith("-during-attach") ? [{ type: "run.attach", status: "pending" }, { type: "runner.drain", status: "pending" }] : []),
+          ...(mode === "runner-stopped-during-snapshot" ? [{ type: "session.snapshot", status: "pending" }, { type: "run.attach", status: "pending" }] : []),
           ...(mode === "runner-stopped-during-turn-start" ? [{ type: "turn.start", status: "pending" }] : [])],
         committedEvents: [{ eventType: "run.terminal", envelope: { ...identity, payload: { reportedWorkDisposition: "done" } } }],
       }));
@@ -28843,7 +28853,7 @@ describe("runnerd provider runtime wiring", () => {
         expect(existsSync(join(scoped, "continuity-breaks"))).toBe(false);
         expect(JSON.parse(await readFile(join(scoped, "runner/runner-state.json"), "utf8"))).toMatchObject({ lifecycle: "suspended", outbox: [] });
         expect(JSON.parse(await readFile(join(scoped, "runner/codex-provider-state.json"), "utf8"))).toMatchObject({ threadId: "warm-thread" });
-      } else if (mode === "runner-stopped" || mode === "runner-stopped-during-attach" || mode === "runner-abandoned" || unsentOutput) {
+      } else if (mode === "runner-stopped" || mode === "runner-stopped-during-attach" || mode === "runner-stopped-during-snapshot" || mode === "runner-abandoned" || unsentOutput) {
         await expect(launch).resolves.toBeDefined();
         if (abandoned) expect(abandoned.signalCode).toBe("SIGTERM");
         expect(state.createBackend).toHaveBeenCalledOnce();

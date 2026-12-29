@@ -33,7 +33,7 @@ import { resolveCodexCommand } from "../drivers/codex/codex-command.js";
 import { isCanonicalProviderEventType } from "../provider-events.js";
 import { execFileSync } from "node:child_process";
 import { readLinuxProcessStartedAt } from "./linux-process-start.js";
-import { reapExitedRunnerLineage } from "./runner-lineage-reap.js";
+import { exitedRunnerLineageStopped, reapExitedRunnerLineage } from "./runner-lineage-reap.js";
 import { createHash, randomUUID } from "node:crypto";
 import {
   appendFileSync,
@@ -7268,6 +7268,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         // that barrier cannot rule out one last admitted tool callback.
         throw new NativeSessionCloseUnrecoverableError(
           settlement, this.#core?.semanticToolResultsSettled() === true,
+          await this.#localRunnerStopRecheck(closeStartedAt),
         );
       }
       if (!preparationConfirmed) {
@@ -10661,23 +10662,38 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
   /** True only when a runnerd this transport spawned on this host has exited
    * and its journalled provider and tool processes are proven stopped. */
   async #reapLostLocalRunnerLineage(closeDeadline: number): Promise<boolean> {
+    const lineage = await this.#exitedLocalRunnerLineage();
+    if (!lineage) return false;
+    const report = await reapExitedRunnerLineage({
+      ...lineage,
+      // A small floor keeps the proof possible when close already used its budget.
+      timeoutMs: Math.max(5_000, closeDeadline - Date.now()),
+    });
+    this.#diagnostic(`native_session_runner_loss_lineage ${JSON.stringify(report ?? { verified: false, reason: "report_unavailable" })}`);
+    return report?.verified === true;
+  }
+
+  async #localRunnerStopRecheck(closeStartedAt: number): Promise<(() => Promise<boolean>) | undefined> {
+    const lineage = await this.#exitedLocalRunnerLineage();
+    return lineage
+      ? () => exitedRunnerLineageStopped({ ...lineage, runnerStartedAt: new Date(closeStartedAt), timeoutMs: 5_000 })
+      : undefined;
+  }
+
+  async #exitedLocalRunnerLineage(): Promise<{ runnerBinaryPath: string; stateDirectory: string; runnerPid: number } | null> {
     const handle = this.#handle;
     const runnerPid = handle?.child.pid;
     // A launcher-owned runnerd may run elsewhere (a remote sandbox), and an
     // adopted runnerd is not this process's child, so its exit is not ours to
     // confirm. Only a direct local spawn is reaped here.
     if (!handle || runnerPid === undefined || this.options.runnerProcessLauncher
-      || this.options.adoptExistingRunner || !(await this.#runnerHasExited())) return false;
-    const report = await reapExitedRunnerLineage({
+      || this.options.adoptExistingRunner || !(await this.#runnerHasExited())) return null;
+    return {
       runnerBinaryPath: this.options.runnerBinary
         ?? (this.options.prepareLaunch ? "paperclip-runnerd" : defaultCapabilityRunnerdBinary()),
       stateDirectory: this.options.runnerStateDirectory ?? resolve(this.#root, "runner"),
       runnerPid,
-      // A small floor keeps the proof possible when close already used its budget.
-      timeoutMs: Math.max(5_000, closeDeadline - Date.now()),
-    });
-    this.#diagnostic(`native_session_runner_loss_lineage ${JSON.stringify(report ?? { verified: false, reason: "report_unavailable" })}`);
-    return report?.verified === true;
+    };
   }
 
   async #runnerHasExitedDuringWait(
