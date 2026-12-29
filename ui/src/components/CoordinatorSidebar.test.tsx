@@ -766,6 +766,32 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
     }
   });
 
+  it("keeps an unpinned agent visible with a Pin button while viewing its chat route after unread clears", () => {
+    saveExperimentalPinnedAgentGrid(true);
+    mockChatsOverride = [
+      { id: "chat-codie", conversationAgentId: "agent-codie", updatedAt: new Date(5_000), isUnreadForMe: false },
+      { id: "chat-speko", conversationAgentId: "agent-speko", updatedAt: new Date(9_000), isUnreadForMe: false, unreadMessageCount: 0 },
+    ] as unknown as Issue[];
+    try {
+      seedPins([`agent-chat:${COMPANY_ID}:agent-codie`]);
+      renderSidebar("/PAP/chats/speko");
+
+      const grid = container.querySelector<HTMLElement>('[data-slot="pinned-agent-grid"]');
+      expect(grid).not.toBeNull();
+      const gridLinks = Array.from(grid!.querySelectorAll<HTMLAnchorElement>('[data-slot="pinned-agent-tile"]'));
+      expect(gridLinks.map((link) => link.getAttribute("href"))).toEqual([
+        "/PAP/chats/codie",
+        "/PAP/chats/speko",
+      ]);
+      expect(gridLinks[1]?.getAttribute("aria-current")).toBe("page");
+      expect(grid!.querySelector('button[aria-label="Pin Speko"]')).not.toBeNull();
+      expect(grid!.querySelector('button[aria-label="Unpin Speko"]')).toBeNull();
+    } finally {
+      mockChatsOverride = undefined;
+      saveExperimentalPinnedAgentGrid(false);
+    }
+  });
+
   it("renders the enabled pinned agent grid and paginated picker within a deterministic linear work budget for a large roster", () => {
     const totalAgents = 250;
     const pinnedCount = 12;
