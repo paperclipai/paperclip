@@ -56,7 +56,19 @@ import {
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import { agentInstructionsService, agentInstructionsBundleMode } from "../agent-instructions.js";
 import { agentInstructionRevisionService } from "../agent-instruction-revisions.js";
-import { readDurableAgentFileBytes, resolveDurableAgentFileEntry } from "../agent-file-durability.js";
+import {
+  readDurableAgentFileBytes,
+  resolveDurableAgentFileEntry,
+} from "../agent-file-durability.js";
+import {
+  deleteCachedInstructionBundle,
+  getCachedInstructionBundle,
+  isRealInstructionCacheDbHandle,
+  managedAgentInstructionBundleMap,
+  readManagedAgentInstructionCacheGeneration,
+  rememberInstructionBundle,
+  rememberManagedAgentInstructionBundle,
+} from "./runtime-instruction-cache.js";
 import {
   maxDurableInstructionBundleEncodedBytes,
   persistDurableInstructionBundle,
@@ -398,46 +410,52 @@ export async function publishSkillVersion(db: Db, version: StoredSkillVersion): 
   return preparedSkillSource(await installSkillVersion(db, version));
 }
 
-const MAX_CACHED_INSTRUCTION_BUNDLES = 256;
-const cachedInstructionBundles = new Map<string, {
-  contentKey: string;
-  entryPath: string;
-  bundle: NativeRuntimeAssetReference;
-}>();
-
-function rememberInstructionBundle(
-  cacheKey: string,
-  entry: { contentKey: string; entryPath: string; bundle: NativeRuntimeAssetReference },
-) {
-  cachedInstructionBundles.delete(cacheKey);
-  while (cachedInstructionBundles.size >= MAX_CACHED_INSTRUCTION_BUNDLES) {
-    cachedInstructionBundles.delete(cachedInstructionBundles.keys().next().value!);
-  }
-  cachedInstructionBundles.set(cacheKey, entry);
-}
-
 async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, agentFiles = false) {
   const cacheKey = `${resolvePaperclipInstanceRoot()}:${agent.companyId}:${agent.id}:${agentFiles ? "agent_files" : "export"}`;
+  const canUseDbManagedCache = isRealInstructionCacheDbHandle(db) && (agentFiles || agentInstructionsBundleMode(agent) === "managed");
+  const configKey = canUseDbManagedCache ? sha256(JSON.stringify(agent.adapterConfig ?? null)) : "";
+  if (canUseDbManagedCache) {
+    const dbCached = managedAgentInstructionBundleMap(db).get(cacheKey);
+    if (dbCached && dbCached.configKey === configKey) {
+      const verified = await verifyCachedPublishedAsset(dbCached.bundle.digest, dbCached.bundle.manifestDigest);
+      if (verified) {
+        await persistDurableInstructionBundle(db, { companyId: agent.companyId, agentId: agent.id }, verified.bundle, dbCached.files, {
+          maxEncodedBytes: MAX_DURABLE_INSTRUCTION_BUNDLE_ENCODED_BYTES,
+        }).catch(() => undefined);
+        return { entryPath: dbCached.entryPath, bundle: verified.bundle };
+      }
+      managedAgentInstructionBundleMap(db).delete(cacheKey);
+    }
+  }
+  const instructionCacheGeneration = canUseDbManagedCache
+    ? readManagedAgentInstructionCacheGeneration(db)
+    : 0;
   if (agentFiles) {
     const current = await agentInstructionRevisionService(db).readCommittedForRuntime({ companyId: agent.companyId, agentId: agent.id });
     if (!current) throw new Error("Configured instruction entry is missing");
     const entryPath = safeRelativePath(current.revision.entryFile, "instruction entry path");
     const contentBuffer = Buffer.from(current.content, "utf8");
     const contentKey = `${current.revision.id}:${entryPath}:${sha256(contentBuffer)}`;
-    const cached = cachedInstructionBundles.get(cacheKey);
+    const cached = getCachedInstructionBundle(cacheKey);
     const files = [{ path: entryPath, content: contentBuffer, mode: 0o444 }];
     if (cached && cached.contentKey === contentKey) {
       const verified = await verifyCachedPublishedAsset(cached.bundle.digest, cached.bundle.manifestDigest);
       if (verified) {
+        if (canUseDbManagedCache) {
+          rememberManagedAgentInstructionBundle(db, cacheKey, { configKey, entryPath, bundle: verified.bundle, files }, instructionCacheGeneration);
+        }
         await persistDurableInstructionBundle(db, { companyId: agent.companyId, agentId: agent.id }, verified.bundle, files, {
           maxEncodedBytes: MAX_DURABLE_INSTRUCTION_BUNDLE_ENCODED_BYTES,
         }).catch(() => undefined);
         return { entryPath, bundle: verified.bundle };
       }
-      cachedInstructionBundles.delete(cacheKey);
+      deleteCachedInstructionBundle(cacheKey);
     }
     const bundle = await materializeAsset(files);
     rememberInstructionBundle(cacheKey, { contentKey, entryPath, bundle });
+    if (canUseDbManagedCache) {
+      rememberManagedAgentInstructionBundle(db, cacheKey, { configKey, entryPath, bundle, files }, instructionCacheGeneration);
+    }
     await persistDurableInstructionBundle(db, { companyId: agent.companyId, agentId: agent.id }, bundle, files, {
       maxEncodedBytes: MAX_DURABLE_INSTRUCTION_BUNDLE_ENCODED_BYTES,
     }).catch(() => undefined);
@@ -461,19 +479,25 @@ async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, agentFi
   if (!(entryPath in exported.files)) throw new Error(`configured instruction entry is missing: ${entryPath}`);
   const files = Object.entries(exported.files).map(([relativePath, content]) => ({ path: safeRelativePath(relativePath, "instruction path"), content: Buffer.from(content, "utf8"), mode: 0o444 }));
   const contentKey = `${entryPath}:${manifestFilesDigest(files.map((file) => ({ path: file.path, sha256: sha256(file.content), size: file.content.byteLength })))}`;
-  const cached = cachedInstructionBundles.get(cacheKey);
+  const cached = getCachedInstructionBundle(cacheKey);
   if (cached && cached.contentKey === contentKey) {
     const verified = await verifyCachedPublishedAsset(cached.bundle.digest, cached.bundle.manifestDigest);
     if (verified) {
+      if (canUseDbManagedCache) {
+        rememberManagedAgentInstructionBundle(db, cacheKey, { configKey, entryPath, bundle: verified.bundle, files }, instructionCacheGeneration);
+      }
       await persistDurableInstructionBundle(db, { companyId: agent.companyId, agentId: agent.id }, verified.bundle, files, {
         maxEncodedBytes: MAX_DURABLE_INSTRUCTION_BUNDLE_ENCODED_BYTES,
       }).catch(() => undefined);
       return { entryPath, bundle: verified.bundle };
     }
-    cachedInstructionBundles.delete(cacheKey);
+    deleteCachedInstructionBundle(cacheKey);
   }
   const bundle = await materializeAsset(files);
   rememberInstructionBundle(cacheKey, { contentKey, entryPath, bundle });
+  if (canUseDbManagedCache) {
+    rememberManagedAgentInstructionBundle(db, cacheKey, { configKey, entryPath, bundle, files }, instructionCacheGeneration);
+  }
   await persistDurableInstructionBundle(db, { companyId: agent.companyId, agentId: agent.id }, bundle, files, {
     maxEncodedBytes: MAX_DURABLE_INSTRUCTION_BUNDLE_ENCODED_BYTES,
   }).catch(() => undefined);
