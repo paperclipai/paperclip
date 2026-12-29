@@ -236,6 +236,34 @@ describe("direct paired agent MCP through the task routes", () => {
     return response.body.result.structuredContent.result;
   }
 
+  async function raceTaskUpdate(
+    taskId: string,
+    startUpdate: () => PromiseLike<request.Response>,
+    changeTask: (tx: Pick<typeof db, "insert" | "update">) => Promise<void>,
+  ) {
+    let update: Promise<request.Response> | undefined;
+    try {
+      await db.transaction(async tx => {
+        await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, taskId)).for("update");
+        const [backend] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+        update = Promise.resolve(startUpdate());
+        await Promise.race([
+          vi.waitFor(async () => {
+            const [activity] = await db.execute<{ waiting: boolean }>(sql`select exists (
+              select 1 from pg_stat_activity where datname = current_database() and ${backend!.pid} = any(pg_blocking_pids(pid))
+            ) as waiting`);
+            expect(activity?.waiting).toBe(true);
+          }, { timeout: 8_000, interval: 25 }),
+          update.then(response => { throw new Error(`Edit ended before waiting on the task lock: ${JSON.stringify(response.body.result?.structuredContent)}`); }),
+        ]);
+        await changeTask(tx);
+      });
+    } finally {
+      await update;
+    }
+    return update!;
+  }
+
   it("discovers and looks up ordinary company tasks by identifier and UUID without starting work", async () => {
     const f = await fixture();
     const app = makeApp();
@@ -466,6 +494,24 @@ describe("direct paired agent MCP through the task routes", () => {
     expect(afterApproval?.status).toBe("in_progress");
   });
 
+  it.each(directProviders)("$provider rejects an idle task status change if a different assignee takes over under the lock", async ({ provider, prefix }) => {
+    const f = await fixture(provider);
+    const app = makeApp();
+    const [peer] = await db.insert(agents).values({ companyId: f.companyId, name: "Peer", role: "engineer" }).returning({ id: agents.id });
+    const [task] = await db.insert(issues).values({ companyId: f.companyId, title: "Restock spare cables",
+      status: "in_progress", assigneeAgentId: f.agentId }).returning({ id: issues.id });
+    const taskId = task!.id;
+    const response = await raceTaskUpdate(taskId,
+      () => send(app, f.token, `${prefix}_update_task`, { taskId, status: "backlog", requestId: randomUUID() }),
+      async tx => {
+        await tx.update(issues).set({ assigneeAgentId: peer!.id }).where(eq(issues.id, taskId));
+      });
+    expect(response.body.result.structuredContent).toMatchObject({ outcome: "rejected", status: 409 });
+    const [persisted] = await db.select().from(issues).where(eq(issues.id, taskId));
+    expect(persisted).toMatchObject({ status: "in_progress", assigneeAgentId: peer!.id,
+      checkoutRunId: null, executionRunId: null });
+  });
+
   it("allows one of two concurrent writes at the current rate limit and keeps its receipt readable", async () => {
     const f = await fixture();
     const app = makeApp();
@@ -502,32 +548,14 @@ describe("direct paired agent MCP through the task routes", () => {
     const updateTask = (fields: Record<string, unknown> = edit) =>
       send(app, f.token, `${prefix}_update_task`, { requestId: randomUUID(), ...fields });
 
-    let checkedOutResponse: request.Response | undefined;
-    let queuedEdit: Promise<request.Response> | undefined;
-    try {
-      await db.transaction(async tx => {
-        await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, taskId)).for("update");
-        const [backend] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
-        queuedEdit = updateTask().then(response => response);
-        await Promise.race([
-          vi.waitFor(async () => {
-            const [activity] = await db.execute<{ waiting: boolean }>(sql`select exists (
-              select 1 from pg_stat_activity where datname = current_database() and ${backend!.pid} = any(pg_blocking_pids(pid))
-            ) as waiting`);
-            expect(activity?.waiting).toBe(true);
-          }, { timeout: 8_000, interval: 25 }),
-          queuedEdit.then(response => { throw new Error(`Edit ended before waiting on the task lock: ${JSON.stringify(response.body.result?.structuredContent)}`); }),
-        ]);
-        const [run] = await tx.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: peer!.id,
-          issueId: taskId, nativeIssueId: taskId, status: "running", invocationSource: "assignment",
-        }).returning({ id: heartbeatRuns.id });
-        await tx.update(issues).set({ status: "in_progress", assigneeAgentId: peer!.id,
-          checkoutRunId: run!.id, executionRunId: run!.id }).where(eq(issues.id, taskId));
-      });
-    } finally {
-      checkedOutResponse = await queuedEdit;
-    }
-    expect(checkedOutResponse?.body.result.structuredContent).toMatchObject({ outcome: "rejected", status: 409, code: "MCP_ACTIVE_EXECUTION" });
+    const checkedOutResponse = await raceTaskUpdate(taskId, updateTask, async tx => {
+      const [run] = await tx.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: peer!.id,
+        issueId: taskId, nativeIssueId: taskId, status: "running", invocationSource: "assignment",
+      }).returning({ id: heartbeatRuns.id });
+      await tx.update(issues).set({ status: "in_progress", assigneeAgentId: peer!.id,
+        checkoutRunId: run!.id, executionRunId: run!.id }).where(eq(issues.id, taskId));
+    });
+    expect(checkedOutResponse.body.result.structuredContent).toMatchObject({ outcome: "rejected", status: 409, code: "MCP_ACTIVE_EXECUTION" });
     const [checkedOut] = await db.select().from(issues).where(eq(issues.id, taskId));
     expect(checkedOut).toMatchObject({ title: task!.title, description: task!.description, priority: task!.priority });
 
