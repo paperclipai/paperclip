@@ -215,6 +215,21 @@ describe("DirectChatPeopleNav", () => {
     expect(container.textContent).toContain("Show older conversations");
   });
 
+  it("returns the same failure while the failed read stays the same", async () => {
+    api.directory.mockResolvedValue(people(2));
+    api.list.mockRejectedValue(new Error("boom"));
+    let seen: ReturnType<typeof useDirectChatPeople> | null = null;
+    function Probe() {
+      seen = useDirectChatPeople("company-1");
+      return null;
+    }
+    await render(<Probe />);
+    const first = seen!.failure;
+    expect(first).not.toBeNull();
+    await render(<Probe />);
+    expect(seen!.failure).toBe(first);
+  });
+
   it("keeps the people it has and shows the failure when conversations fail to load", async () => {
     api.directory.mockResolvedValue(people(2));
     api.list.mockRejectedValue(new Error("boom"));
