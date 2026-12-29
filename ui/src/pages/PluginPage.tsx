@@ -23,6 +23,11 @@ import { NotFoundPage } from "./NotFound";
  * @see doc/plugins/PLUGIN_SPEC.md §24.4 — Company-Context Plugin Page
  */
 export function PluginPage() {
+  const { pluginId, pluginRoutePath } = useParams<{ pluginId?: string; pluginRoutePath?: string }>();
+  return <PluginPageContent key={`${pluginId ?? ""}/${pluginRoutePath ?? ""}`} />;
+}
+
+function PluginPageContent() {
   const params = useParams<{
     companyPrefix?: string;
     pluginId?: string;
