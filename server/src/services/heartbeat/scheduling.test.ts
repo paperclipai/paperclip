@@ -190,6 +190,34 @@ describe.skipIf(!postgres.supported)("heartbeat scheduling database boundary", (
     expect(await readIssue(f.issue.id)).toMatchObject({ monitorNextCheckAt: replacement, monitorAttemptCount: 0 });
   });
 
+  it("consumes an in_review conversation monitor even if the dispatched run activates the conversation to in_progress first", async () => {
+    const f = await fixture();
+    await db
+      .update(issues)
+      .set({
+        status: "in_review",
+        conversationAgentId: f.agent.id,
+        conversationUserId: "chat-user",
+        conversationState: "waiting",
+      })
+      .where(eq(issues.id, f.issue.id));
+    f.deps.enqueueWakeup.mockImplementationOnce(async () => {
+      // Simulate prepareConversationTurn activating the waiting chat before dispatch returns.
+      await db
+        .update(issues)
+        .set({ status: "in_progress", conversationState: "active" })
+        .where(eq(issues.id, f.issue.id));
+      return admitted;
+    });
+    expect(await f.scheduler.tickTimers(now)).toEqual({ checked: 1, enqueued: 1, skipped: 0 });
+    expect(await readIssue(f.issue.id)).toMatchObject({
+      status: "in_progress",
+      monitorNextCheckAt: null,
+      monitorWakeRequestedAt: null,
+      monitorAttemptCount: 1,
+    });
+  });
+
   it("backs off non-hold deferred monitors exponentially without bumping updatedAt or starving tied monitors", async () => {
     const f = await fixture();
     const initialUpdatedAt = new Date(now.getTime() - 120_000);
