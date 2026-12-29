@@ -668,35 +668,8 @@ export function parseManagedConfigEnv(env: ManagedConfigEnv): ManagedInstanceCon
 }
 
 let cache: { raw: string | undefined; config: ManagedInstanceConfig | null } | null = null;
-type LiveOverlayEntry = { raw: string; config: ManagedInstanceConfig; contentHash: string };
-let liveOverlay: LiveOverlayEntry | null = null;
+let liveOverlay: { raw: string; config: ManagedInstanceConfig; contentHash: string } | null = null;
 let liveOverlayGeneration = 0;
-
-export interface LiveManagedConfigSnapshot {
-  readonly overlay: LiveOverlayEntry | null;
-}
-
-/**
- * Captures the current process-local live overlay so transactional callers can
- * roll back in-memory activation if database `COMMIT` fails.
- */
-export function snapshotLiveManagedInstanceConfig(): LiveManagedConfigSnapshot {
-  return { overlay: liveOverlay };
-}
-
-/**
- * Restores a previously captured process-local live overlay snapshot and bumps
- * the live-overlay generation so downstream caches re-read the restored state.
- */
-export function restoreLiveManagedInstanceConfig(
-  snapshot: LiveManagedConfigSnapshot,
-  env: ManagedConfigEnv = process.env,
-): void {
-  if (env === process.env) {
-    liveOverlay = snapshot.overlay;
-    liveOverlayGeneration += 1;
-  }
-}
 
 /**
  * Monotonic generation bumped whenever a live managed-config update is applied

@@ -1,25 +1,10 @@
-import { notifyPluginAvailability } from "./delivery-work-notifications.js";
-import { notifyLiveRunRecovery, notifyLiveResourceRecovery } from "./live-run-recovery-notifications.js";
-import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
-import { notifyRunDispatch } from "./run-dispatch-notifications.js";
-import { notifyNativeEnvironmentSettlement } from "./native-environment-settlement-notifications.js";
-import { notifyMuseContactVerification, notifyExternalAgentSettlement } from "../modules/external-agents/index.js";
-import { notifyExternalConversationSettlement } from "./external-conversation-settlement-notifications.js";
-import { notifyNativeRecoveryNotices } from "./native-recovery-notice-notifications.js";
-import { notifyNativeRunProjection } from "./native-run-projection-notifications.js";
-import { notifyNativeResultCommit } from "./native-result-commit-notifications.js";
-import { notifyNativeWorkspaceFinalization } from "./native-workspace-finalization-notifications.js";
-import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
-import { notifyInstructionCollection } from "./instruction-collection-notifications.js";
-import { notifyDirectoryCleanup } from "./directory-cleanup-notifications.js";
-import { notifyInstructionCommit } from "./instruction-commit-notifications.js";
-import { notifyScheduledRetryCancellation } from "./scheduled-retry-cancellation-notifications.js";
-import { notifyToolConnectionHealth } from "./tool-connection-health-notifications.js";
-import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import {
-  getResolvedCloudTrialInferenceEnabled,
-  setResolvedCloudTrialInferenceEnabled,
-} from "./cloud-onboarding-state.js";
+  hasConnectorFlagDiff,
+  hasExperimentalFlagDiff,
+  invalidateConnectorRuntimes,
+  notifyExperimentalFlagSideEffects,
+} from "./instance-settings-notifications.js";
+import { setResolvedCloudTrialInferenceEnabled } from "./cloud-onboarding-state.js";
 import type { Db } from "@paperclipai/db";
 import { companies, instanceSettings } from "@paperclipai/db";
 
@@ -54,13 +39,11 @@ import {
   applyOperatorGeneralDefaults,
   stripOperatorGeneralEchoes,
 } from "@paperclipai/shared";
-import { eq, sql } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import {
   commitLiveManagedInstanceConfig,
   getLiveManagedConfigGeneration,
   getManagedInstanceConfig,
-  restoreLiveManagedInstanceConfig,
-  snapshotLiveManagedInstanceConfig,
   type LiveManagedConfigApplyResult,
   type ManagedInstanceConfig,
   type PreparedLiveManagedConfig,
@@ -546,73 +529,21 @@ export function stripCloudCatalogDefaultEchoes(
 
 let liveManagedConfigApplyTail: Promise<void> = Promise.resolve();
 
+type PendingLiveSideEffects = {
+  generation: number;
+  connectorInvalidation: boolean;
+  experimentalChanged: boolean;
+  mcpTasksChanged: boolean;
+  museChanged: boolean;
+  worktreeChanged: boolean;
+};
+
+let pendingLiveSideEffects: PendingLiveSideEffects | null = null;
+
 function serializeLiveManagedConfigApply<T>(work: () => Promise<T>): Promise<T> {
   const next = liveManagedConfigApplyTail.then(work, work);
   liveManagedConfigApplyTail = next.then(() => undefined, () => undefined);
   return next;
-}
-
-function hasExperimentalFlagDiff(
-  before: InstanceExperimentalSettings,
-  after: InstanceExperimentalSettings,
-): boolean {
-  const beforeRecord = before as unknown as Record<string, unknown>;
-  const afterRecord = after as unknown as Record<string, unknown>;
-  const keys = new Set([...Object.keys(beforeRecord), ...Object.keys(afterRecord)]);
-  for (const key of keys) {
-    if (key === "managedKeys") continue;
-    if (beforeRecord[key] !== afterRecord[key]) {
-      return true;
-    }
-  }
-  return false;
-}
-
-async function notifyExperimentalFlagSideEffects(
-  tx: InstanceSettingsTransaction,
-  beforeExperimental: InstanceExperimentalSettings,
-  afterExperimental: InstanceExperimentalSettings,
-  options: {
-    forceMcpTasks?: boolean;
-    forceWorktreeRunExecution?: boolean;
-  } = {},
-) {
-  await notifyPluginAvailability(tx);
-  if (options.forceMcpTasks || beforeExperimental.enableMcpTasks !== afterExperimental.enableMcpTasks) {
-    await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpTasks);
-  }
-  await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpIngressHandoffs);
-  await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpClientMirror);
-  await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpRevocationIndex, "*");
-  await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpEvents, "*");
-  await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, "*");
-  await notifyDeliveryWork(tx, DELIVERY_QUEUES.grokDispatch);
-  if (beforeExperimental.enableMuse !== afterExperimental.enableMuse) {
-    await notifyMuseContactVerification(tx);
-  }
-  if (
-    options.forceWorktreeRunExecution
-    || beforeExperimental.enableWorktreeRunExecution !== afterExperimental.enableWorktreeRunExecution
-  ) {
-    await notifyScheduledRetryCancellation(tx);
-    await notifyRunDispatch(tx);
-    await notifyDeferredExecutionEligibility(tx);
-    await notifyLiveRunRecovery(tx);
-    await notifyLiveResourceRecovery(tx);
-    await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
-    await notifyExternalAgentSettlement(tx);
-    await notifyInstructionCommit(tx);
-    await notifyDirectoryCleanup(tx);
-    await notifyInstructionCollection(tx);
-    await notifyCancelledWorkspacePreservation(tx);
-    await notifyExternalConversationSettlement(tx);
-    await notifyNativeRecoveryNotices(tx);
-    await notifyNativeRunProjection(tx);
-    await notifyNativeEnvironmentSettlement(tx);
-    await notifyNativeResultCommit(tx);
-    await notifyNativeWorkspaceFinalization(tx);
-  }
-  await notifyToolConnectionHealth(tx, "*");
 }
 
 export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "update" | "transaction">, options: InstanceSettingsServiceOptions = {}) {
@@ -906,81 +837,108 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
     },
 
     /**
-     * Atomically applies a validated live `PAPERCLIP_MANAGED_CONFIG` overlay:
-     * diffs effective experimental flags against read-only `instance_settings`,
-     * invalidates connector runtimes in `company_id` order when connector flags
-     * flip, fires experimental/cache notifications + `beforeCommit`, and
-     * activates the in-memory overlay before `COMMIT` (rolling back on error).
+     * Applies a validated live `PAPERCLIP_MANAGED_CONFIG` overlay without
+     * exposing uncommitted flags:
+     * 1. Commits `beforeCommit` (audit rows) while reading `instance_settings`
+     *    read-only and computing the effective experimental diff.
+     * 2. Activates the in-memory overlay, trial-inference state, and settings
+     *    cache invalidation strictly after that commit succeeds.
+     * 3. Runs post-activation connector runtime invalidation (in `company_id`
+     *    order) and experimental/cache wakes, retaining pending flags for retry
+     *    if the post-activation transaction fails.
      */
     applyLiveManagedConfig: (
       prepared: Extract<PreparedLiveManagedConfig, { ok: true }>,
       hooks?: {
         beforeCommit?: (tx: InstanceSettingsTransaction) => Promise<void>;
+        afterCommit?: () => void;
       },
     ): Promise<Extract<LiveManagedConfigApplyResult, { applied: true }>> =>
       serializeLiveManagedConfigApply(async () => {
-        const previousOverlay = snapshotLiveManagedInstanceConfig();
-        const previousTrialInference = getResolvedCloudTrialInferenceEnabled();
-        let overlayActivated = false;
-        let committed: Extract<LiveManagedConfigApplyResult, { applied: true }> | undefined;
-        try {
-          await db.transaction(async (tx) => {
-            const [row] = await tx
-              .select({ experimental: instanceSettings.experimental })
-              .from(instanceSettings)
-              .where(eq(instanceSettings.singletonKey, DEFAULT_SINGLETON_KEY));
-            const storedExperimental = row?.experimental ?? {};
-            const beforeExperimental = toExperimentalViewForState(
-              storedExperimental,
-              resolveManagedState(),
-              { syncTrialInference: false },
-            );
-            const afterExperimental = toExperimentalViewForState(
-              storedExperimental,
-              computeManagedStateFor(prepared.config, -1),
-              { syncTrialInference: false },
-            );
-            const connectorFlagsChanged =
-              beforeExperimental.enablePublicMcp !== afterExperimental.enablePublicMcp
-              || beforeExperimental.enableChatConnectors !== afterExperimental.enableChatConnectors
-              || beforeExperimental.enableMicrosoftTeamsBot !== afterExperimental.enableMicrosoftTeamsBot;
-            if (connectorFlagsChanged) {
-              await tx.execute(sql`
-                DO $$
-                DECLARE company uuid;
-                BEGIN
-                  FOR company IN SELECT DISTINCT company_id FROM agents ORDER BY company_id LOOP
-                    PERFORM paperclip_invalidate_connector_company(company);
-                  END LOOP;
-                END;
-                $$
-              `);
-            }
-            if (hasExperimentalFlagDiff(beforeExperimental, afterExperimental)) {
-              await notifyExperimentalFlagSideEffects(tx, beforeExperimental, afterExperimental);
-            }
-            if (hooks?.beforeCommit) {
-              await hooks.beforeCommit(tx);
-            }
-            committed = commitLiveManagedInstanceConfig(prepared, runtimeEnv);
-            if (!options.runtimeEnv) {
-              setResolvedCloudTrialInferenceEnabled(afterExperimental.enableCloudTrialInference === true);
-            }
-            overlayActivated = true;
-            await announceInstanceSettingsChange(tx);
-          });
-        } catch (error) {
-          if (overlayActivated) {
-            restoreLiveManagedInstanceConfig(previousOverlay, runtimeEnv);
-            if (!options.runtimeEnv) {
-              setResolvedCloudTrialInferenceEnabled(previousTrialInference);
-            }
-            invalidateInstanceSettingsCache();
+        const useProcessOverlay = runtimeEnv === process.env;
+        const activePending =
+          useProcessOverlay
+          && pendingLiveSideEffects !== null
+          && pendingLiveSideEffects.generation === getLiveManagedConfigGeneration()
+            ? pendingLiveSideEffects
+            : null;
+
+        let beforeExperimental!: InstanceExperimentalSettings;
+        let afterExperimental!: InstanceExperimentalSettings;
+        await db.transaction(async (tx) => {
+          const [row] = await tx
+            .select({ experimental: instanceSettings.experimental })
+            .from(instanceSettings)
+            .where(eq(instanceSettings.singletonKey, DEFAULT_SINGLETON_KEY));
+          const storedExperimental = row?.experimental ?? {};
+          beforeExperimental = toExperimentalViewForState(
+            storedExperimental,
+            resolveManagedState(),
+            { syncTrialInference: false },
+          );
+          afterExperimental = toExperimentalViewForState(
+            storedExperimental,
+            computeManagedStateFor(prepared.config, -1),
+            { syncTrialInference: false },
+          );
+          if (hooks?.beforeCommit) {
+            await hooks.beforeCommit(tx);
           }
-          throw error;
+        });
+
+        // Commit succeeded: activate the in-memory overlay strictly post-commit
+        // so concurrent requests never observe uncommitted flags and subsequent
+        // worker/connector wakes always read the committed overlay.
+        const committed = commitLiveManagedInstanceConfig(prepared, runtimeEnv);
+        if (!options.runtimeEnv) {
+          setResolvedCloudTrialInferenceEnabled(afterExperimental.enableCloudTrialInference === true);
         }
-        if (!committed) {
-          throw new Error("Live managed config transaction completed without committing overlay");
+        invalidateInstanceSettingsCache();
+        hooks?.afterCommit?.();
+
+        const connectorInvalidation =
+          Boolean(activePending?.connectorInvalidation)
+          || hasConnectorFlagDiff(beforeExperimental, afterExperimental);
+        const experimentalChanged =
+          Boolean(activePending?.experimentalChanged)
+          || hasExperimentalFlagDiff(beforeExperimental, afterExperimental);
+        const mcpTasksChanged =
+          Boolean(activePending?.mcpTasksChanged)
+          || beforeExperimental.enableMcpTasks !== afterExperimental.enableMcpTasks;
+        const museChanged =
+          Boolean(activePending?.museChanged)
+          || beforeExperimental.enableMuse !== afterExperimental.enableMuse;
+        const worktreeChanged =
+          Boolean(activePending?.worktreeChanged)
+          || beforeExperimental.enableWorktreeRunExecution !== afterExperimental.enableWorktreeRunExecution;
+
+        if (useProcessOverlay) {
+          pendingLiveSideEffects = {
+            generation: getLiveManagedConfigGeneration(),
+            connectorInvalidation,
+            experimentalChanged,
+            mcpTasksChanged,
+            museChanged,
+            worktreeChanged,
+          };
+        }
+
+        await db.transaction(async (tx) => {
+          if (connectorInvalidation) {
+            await invalidateConnectorRuntimes(tx);
+          }
+          if (experimentalChanged) {
+            await notifyExperimentalFlagSideEffects(tx, beforeExperimental, afterExperimental, {
+              forceMcpTasks: mcpTasksChanged,
+              forceMuse: museChanged,
+              forceWorktreeRunExecution: worktreeChanged,
+            });
+          }
+          await announceInstanceSettingsChange(tx);
+        });
+
+        if (useProcessOverlay) {
+          pendingLiveSideEffects = null;
         }
         return committed;
       }),

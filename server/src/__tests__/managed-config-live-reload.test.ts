@@ -366,7 +366,7 @@ describe("live managed-config reload", () => {
       expect(executedSql.filter((stmt) => stmt.includes("paperclip_invalidate_connector_company"))).toHaveLength(1);
     });
 
-    it("syncs trial-inference state on live reload and rolls back in-memory state if COMMIT fails", async () => {
+    it("does not expose new flags before commit and preserves state if COMMIT fails", async () => {
       const app = createApp();
       const enableTrialDoc = makeDoc({ features: { enableTeams: false, enableCloudTrialInference: true } });
       const enableBody = JSON.stringify({ serialized: enableTrialDoc });
@@ -378,6 +378,9 @@ describe("live managed-config reload", () => {
         .expect(200);
       expect(getResolvedCloudTrialInferenceEnabled()).toBe(true);
 
+      let observedPreCommitTeams: boolean | undefined;
+      let observedPreCommitTeamsBot: boolean | undefined;
+      let observedPreCommitTrial: boolean | null | undefined;
       const failingCommitApp = createApp(
         { type: "none" },
         {
@@ -390,11 +393,17 @@ describe("live managed-config reload", () => {
               })),
               execute: vi.fn(async () => []),
             });
+            // Simulate a concurrent reader while the audit transaction is still uncommitted.
+            observedPreCommitTeams = getManagedInstanceConfig()?.features.enableTeams;
+            observedPreCommitTeamsBot = getManagedInstanceConfig()?.features.enableMicrosoftTeamsBot;
+            observedPreCommitTrial = getResolvedCloudTrialInferenceEnabled();
             throw new Error("commit_failed");
           }),
         },
       );
-      const nextDoc = makeDoc({ features: { enableTeams: true, enableCloudTrialInference: false } });
+      const nextDoc = makeDoc({
+        features: { enableTeams: true, enableMicrosoftTeamsBot: true, enableCloudTrialInference: false },
+      });
       const nextBody = JSON.stringify({ serialized: nextDoc });
       await request(failingCommitApp)
         .put("/api/instance/managed-config")
@@ -403,9 +412,86 @@ describe("live managed-config reload", () => {
         .send(nextBody)
         .expect(500);
 
+      expect(observedPreCommitTeams).toBe(false);
+      expect(observedPreCommitTeamsBot).toBeUndefined();
+      expect(observedPreCommitTrial).toBe(true);
       expect(getManagedInstanceConfig()?.features.enableTeams).toBe(false);
       expect(getManagedInstanceConfig()?.features.enableCloudTrialInference).toBe(true);
       expect(getResolvedCloudTrialInferenceEnabled()).toBe(true);
+    });
+
+    it("retries pending connector invalidation and worker wakes if the post-activation transaction fails", async () => {
+      const executedSql: string[] = [];
+      let failPostActivationTx = true;
+      let txIndex = 0;
+      const app = createApp(
+        { type: "none" },
+        {
+          transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => {
+            txIndex += 1;
+            const current = txIndex;
+            const tx = {
+              select: vi.fn(() => ({
+                from: vi.fn(() => ({
+                  where: vi.fn(async () => [{ experimental: {} }]),
+                })),
+              })),
+              execute: vi.fn(async (query: { queryChunks?: unknown[] }) => {
+                const text = (query?.queryChunks ?? [])
+                  .map((chunk) => {
+                    if (typeof chunk === "string") return chunk;
+                    if (chunk && typeof chunk === "object" && "value" in chunk && Array.isArray(chunk.value)) {
+                      return chunk.value.join("");
+                    }
+                    return "";
+                  })
+                  .join("");
+                executedSql.push(text);
+                return [];
+              }),
+            };
+            const result = await fn(tx);
+            if (failPostActivationTx && current === 2) {
+              throw new Error("notify_tx_failed");
+            }
+            return result;
+          }),
+        },
+      );
+
+      const connectorBody = JSON.stringify({
+        serialized: makeDoc({ features: { enableTeams: false, enableMicrosoftTeamsBot: true } }),
+      });
+      await request(app)
+        .put("/api/instance/managed-config")
+        .set("content-type", "application/json")
+        .set("x-paperclip-cloud-control", signAssertion(connectorBody))
+        .send(connectorBody)
+        .expect(500);
+
+      // Tx 1 committed, so the overlay is active and pending side effects remain armed for retry.
+      expect(getManagedInstanceConfig()?.features.enableMicrosoftTeamsBot).toBe(true);
+
+      executedSql.length = 0;
+      failPostActivationTx = false;
+      await request(app)
+        .put("/api/instance/managed-config")
+        .set("content-type", "application/json")
+        .set("x-paperclip-cloud-control", signAssertion(connectorBody))
+        .send(connectorBody)
+        .expect(200);
+      expect(executedSql.filter((stmt) => stmt.includes("paperclip_invalidate_connector_company"))).toHaveLength(1);
+      expect(executedSql.some((stmt) => stmt.includes("paperclip_plugin_availability"))).toBe(true);
+
+      // Once the retry succeeds, a subsequent identical payload does not re-invalidate connectors.
+      executedSql.length = 0;
+      await request(app)
+        .put("/api/instance/managed-config")
+        .set("content-type", "application/json")
+        .set("x-paperclip-cloud-control", signAssertion(connectorBody))
+        .send(connectorBody)
+        .expect(200);
+      expect(executedSql.some((stmt) => stmt.includes("paperclip_invalidate_connector_company"))).toBe(false);
     });
 
     it("serializes overlapping live managed-config reloads so a failed commit cannot clobber a queued update", async () => {
@@ -466,7 +552,7 @@ describe("live managed-config reload", () => {
       releaseFirstCommit();
 
       const [firstRes, secondRes] = await Promise.all([firstReq, secondReq]);
-      expect(txCount).toBe(2);
+      expect(txCount).toBe(3);
       expect(firstRes.status).toBe(500);
       expect(secondRes.status).toBe(200);
       expect(getManagedInstanceConfig()?.features.enableTeams).toBe(false);

@@ -655,8 +655,10 @@ export function instanceSettingsRoutes(
             ),
           );
         },
+        afterCommit: () => {
+          publishActivitiesBestEffort(postCommitActivityPublications, "instance.managed_config.live_reloaded");
+        },
       });
-      publishActivitiesBestEffort(postCommitActivityPublications, "instance.managed_config.live_reloaded");
       return {
         status: 200 as const,
         body: {
