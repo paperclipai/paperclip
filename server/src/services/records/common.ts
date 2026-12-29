@@ -804,10 +804,8 @@ export function evaluateEffectivePermissions(
   const isPrivilegedBoardOwner =
     actor.actorType === "user" &&
     (Boolean(actor.isLocalImplicit) ||
-      Boolean(actor.isInstanceAdmin) ||
       (!isTeamOwnedRestricted &&
-        (actor.membershipRole === "owner" ||
-          Boolean(actor.userId && database.createdByUserId === actor.userId))));
+        Boolean(actor.userId && database.createdByUserId === actor.userId)));
 
   if (database.accessMode === "restricted" && isPrivilegedBoardOwner) {
     return finalize({ ...ALL_PERMS });
@@ -1378,6 +1376,7 @@ export async function putPermissionsForDatabase(
     }
 
     const now = new Date();
+    const prevAccessMode = lockedDatabase.accessMode;
     let nextAccessMode = lockedDatabase.accessMode;
     if (input.accessMode && input.accessMode !== lockedDatabase.accessMode) {
       nextAccessMode = input.accessMode;
@@ -1397,6 +1396,41 @@ export async function putPermissionsForDatabase(
       );
 
     const grantsToInsert = [...input.permissions];
+    if (
+      prevAccessMode !== "restricted" &&
+      nextAccessMode === "restricted" &&
+      actor?.actorType === "user" &&
+      actor.userId &&
+      !actor.isLocalImplicit &&
+      !seenPrincipals.has(`user:${actor.userId}`)
+    ) {
+      const candidateRows: EvaluableRecordDatabasePermission[] = grantsToInsert.map((grant) => ({
+        principalType: grant.principalType,
+        principalId: grant.principalId.trim(),
+        canRead: grant.canRead ?? true,
+        canCreate: grant.canCreate ?? true,
+        canUpdate: grant.canUpdate ?? true,
+        canDelete: grant.canDelete ?? true,
+        canManageSchema: grant.canManageSchema ?? false,
+      }));
+      const wouldLockOutSelf = !evaluateEffectivePermissions(
+        actor,
+        { ...lockedDatabase, accessMode: nextAccessMode },
+        candidateRows,
+      ).manage_schema;
+      if (wouldLockOutSelf) {
+        seenPrincipals.add(`user:${actor.userId}`);
+        grantsToInsert.push({
+          principalType: "user",
+          principalId: actor.userId,
+          canRead: true,
+          canCreate: true,
+          canUpdate: true,
+          canDelete: true,
+          canManageSchema: true,
+        });
+      }
+    }
     if (
       nextAccessMode === "restricted" &&
       actor?.actorType === "agent" &&
