@@ -26,6 +26,7 @@ import { chatShareRoutes } from "../routes/chat-shares.js";
 import { directChatRoutes } from "../routes/direct-chats.js";
 import { chatShareService } from "../services/chat-shares.js";
 import { loadUnreadSidebarDirectChats } from "../services/sidebar-badges.js";
+import { postShareToDirectChats } from "../services/direct-chat-writes.js";
 import { activityService } from "../services/activity.js";
 import { agentActionAuditService } from "../services/agent-action-audit.js";
 import type { AuthorizationActor } from "../services/authorization.js";
@@ -557,6 +558,27 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
     expect(chat!.lastMessageAt.getTime()).toBe(later.getTime());
     expect(chat!.userLowLastReadAt!.getTime()).toBe(later.getTime());
     expect(chat!.userHighLastReadAt!.getTime()).toBe(later.getTime());
+  });
+
+  it("stamps a message after the conversation lock, not at the start of its transaction", async () => {
+    const ctx = await seed();
+    const { issue, comment } = await ctx.task("open");
+    const share = await ctx
+      .as(ctx.sender)
+      .post(`/api/companies/${ctx.companyId}/chat-shares`)
+      .send({ issueId: issue.id, items: [{ type: "comment", id: comment.id }], recipients: [{ type: "user", id: ctx.recipient }] });
+    // A share whose transaction started well before it reached the conversation:
+    // a read stored in between must not be later than the share's message.
+    const startedAt = await db.transaction(async (tx) => {
+      const started = (await tx.execute(sql`select now() as at, pg_sleep(0.08)`)) as unknown as Array<{ at: string | Date }>;
+      await postShareToDirectChats(tx, { companyId: ctx.companyId, senderUserId: ctx.sender, recipientUserIds: [ctx.recipient], shareId: share.body.id });
+      return new Date(started[0]!.at).getTime();
+    });
+    const messages = await db.select().from(directChatMessages).orderBy(directChatMessages.createdAt);
+    const [chat] = await db.select().from(directChats);
+    expect(messages).toHaveLength(2);
+    expect(messages[1]!.createdAt.getTime() - startedAt).toBeGreaterThanOrEqual(60);
+    expect(chat!.lastMessageAt.getTime() - startedAt).toBeGreaterThanOrEqual(60);
   });
 
   it("pages through the caller's conversations, so an older one stays reachable", async () => {
