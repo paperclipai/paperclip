@@ -928,9 +928,9 @@ describePg("warm controller & post-environment E2E statement-metered fast-path",
         expect(registerCredHandoffSpy).not.toHaveBeenCalled();
 
         for (const sample of samples) {
-          expect(sample.controllerWaits).toBeLessThanOrEqual(5);
+          expect(sample.controllerWaits).toBeLessThanOrEqual(7);
           expect(sample.controllerStatements).toBeLessThanOrEqual(12);
-          expect(sample.totalWaits).toBeLessThanOrEqual(32);
+          expect(sample.totalWaits).toBeLessThanOrEqual(34);
           expect(sample.totalStatements).toBeLessThanOrEqual(60);
         }
         expect(medianControllerMs).toBeLessThan(80);

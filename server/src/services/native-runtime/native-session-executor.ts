@@ -14738,30 +14738,6 @@ export async function executePaperclipNativeSession(input: {
       prefetchLiveAppsForRun(runId, input.db, input.execution);
     }
     const stageAttachments = () => createRunPreparationTiming(runId, "native.controller")("attachment_staging", prepareAttachments);
-    if (!needsWarmRetirement && hasUnreleasedIdleWarmNativeSessionOwner(input) && !input.restartRecovery) {
-      let prestartedStage: Promise<PromiseSettledResult<typeof input>> | null = null;
-      const ensurePrestartedStage = () => {
-        prestartedStage ??= Promise.allSettled([stageAttachments()]).then(([settled]) => settled);
-        return prestartedStage;
-      };
-      try {
-        return await executePaperclipNativeSessionWithinScope(
-          input,
-          async () => {
-            const settled = await ensurePrestartedStage();
-            if (settled.status === "rejected") throw settled.reason;
-            return settled.value;
-          },
-          false,
-          ownDiagnosticLease,
-          () => {
-            void ensurePrestartedStage();
-          },
-        );
-      } finally {
-        if (prestartedStage) await prestartedStage;
-      }
-    }
     return needsWarmRetirement
       ? await executePaperclipNativeSessionWithinScope(input, stageAttachments, false, ownDiagnosticLease)
       : await executePaperclipNativeSessionWithinScope(await stageAttachments(), undefined, false, ownDiagnosticLease);
@@ -14889,14 +14865,13 @@ async function executePaperclipNativeSessionWithinScope(
   prepareAfterClaim?: () => Promise<Parameters<typeof executePaperclipNativeSession>[0]>,
   cleanupOnly = false,
   ownDiagnosticLease?: (lease: NativeDiagnosticLease) => void,
-  startPreClaimOverlap?: () => void,
 ): Promise<AdapterExecutionResult> {
   // Drop this attempt's restart-recovery flush however it ends (a failure that
   // never finishes its trace included), without touching a newer attempt's.
   const runId = input.execution.binding.runId;
   const priorFlush = nativeRunRecoveryFlushers.get(runId);
   try {
-    return await executePaperclipNativeSessionAttempt(input, prepareAfterClaim, cleanupOnly, ownDiagnosticLease, startPreClaimOverlap);
+    return await executePaperclipNativeSessionAttempt(input, prepareAfterClaim, cleanupOnly, ownDiagnosticLease);
   } finally {
     const current = nativeRunRecoveryFlushers.get(runId);
     if (current !== undefined && current !== priorFlush) nativeRunRecoveryFlushers.delete(runId);
@@ -15119,7 +15094,6 @@ async function executePaperclipNativeSessionAttempt(
   prepareAfterClaim?: () => Promise<Parameters<typeof executePaperclipNativeSession>[0]>,
   cleanupOnly = false,
   ownDiagnosticLease?: (lease: NativeDiagnosticLease) => void,
-  startPreClaimOverlap?: () => void,
 ): Promise<AdapterExecutionResult> {
   const attemptDiagnosticLeases: NativeDiagnosticLease[] = [];
   const ownRunDiagnosticLease = ownDiagnosticLease;
@@ -15716,7 +15690,6 @@ async function executePaperclipNativeSessionAttempt(
     input.leaseOwner ?? `${effectiveRunnerInstanceId}:${randomUUID()}`;
   const controller = await currentNativeControllerIdentity();
   const controllerHostHash = (await currentControllerProcess()).hostHash;
-  startPreClaimOverlap?.();
   const executionLeaseTtlMs = input.runnerExecutionTarget?.kind === "remote"
     ? REMOTE_CONTROLLER_LEASE_MS : NATIVE_SESSION_EXECUTION_LEASE_TTL_MS;
   let attempt: number;
@@ -16519,7 +16492,11 @@ async function executePaperclipNativeSessionAttempt(
   // OpenCode and ACPX report their current turn; Codex reports a cumulative run delta.
   // Rebuild per-turn state from the durable event log when a controller resumes.
   const turnAccounting = ["opencode", "acpx"].includes(input.execution.provider.kind) ? createNativeTurnAccounting(input.execution.provider) : null;
-  if ((turnAccounting || cursorCloudAccounting) && (Boolean(input.restartRecovery) || attempt > 1)) {
+  const canSkipWarmAttemptOneAccountingHistory =
+    !input.restartRecovery &&
+    attempt === 1 &&
+    hasUnreleasedIdleWarmNativeSessionOwner({ ...input, ignoreWarmOwner: otherSandboxPredecessorEnded });
+  if ((turnAccounting || cursorCloudAccounting) && !canSkipWarmAttemptOneAccountingHistory) {
     const history = await timeController("accounting_history", () => input.db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents).where(and(
       eq(heartbeatRunEvents.companyId, input.execution.binding.companyId), eq(heartbeatRunEvents.runId, input.execution.binding.runId),
       or(sql`${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>'kind' = 'usage'`,
@@ -18402,7 +18379,7 @@ async function executePaperclipNativeSessionAttempt(
         trace.activate(runnerSessionStartupScope);
         const providerTurnWait = nativeProviderStartedTurns(input.execution.provider)
           ? await nativeProviderTurnWaitOptions(input.db, input.execution.binding, {
-              skipPriorEventLookup: !input.restartRecovery && attempt === 1,
+              skipPriorEventLookup: Boolean(existingWarmSession) && !input.restartRecovery && attempt === 1,
             })
           : undefined;
         const runExecution = async () => {
