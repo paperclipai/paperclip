@@ -707,19 +707,32 @@ it("still fails closed when a real close grace period cannot fit a durable suspe
     success: true,
     contentItems: [],
   }));
+  let resumed: ReturnType<typeof createCapabilityRunnerdCodexTransport> | undefined;
   try {
-    await bundle.transport.request("thread/start", {
+    const opened = await bundle.transport.request("thread/start", {
       cwd: tmpdir(),
       dynamicTools: [],
     });
+    const { id, sessionId } = opened.thread as { id: string; sessionId: string };
     const closed = bundle.transport.close();
     await expect(closed).rejects.toMatchObject({
       code: "native_session_close_unrecoverable",
       semanticToolsSettled: true,
+      settlement: { runnerSuspended: false, localRunnerReaped: true },
     });
     // Retirement preserves the original rejected promise and its proof.
     expect(bundle.transport.close()).toBe(closed);
+    resumed = createCapabilityRunnerdCodexTransport({
+      runnerBinary: defaultCapabilityRunnerdBinary(),
+      codexCommand: fakeCodex,
+      codexArgs: fakeCodexArgs(stateDirectory),
+      stateDirectory,
+      prpIdentity: identity,
+      resumeProviderSession: { driverSessionId: id, providerSessionId: sessionId },
+    });
+    expect((await resumed.transport.request("thread/read", {})).thread).toMatchObject({ id, sessionId });
   } finally {
+    await resumed?.transport.close().catch(() => undefined);
     await rm(stateDirectory, { recursive: true, force: true });
   }
 }, 30_000);

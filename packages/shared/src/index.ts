@@ -3295,6 +3295,7 @@ export {
 } from "./issue-creation-source.js";
 
 export * from "./grok-bot.js";
+export * from "./claude-duet.js";
 export * from "./agent-observability.js";
 export * from "./prompt-injection-prevention.js";
 

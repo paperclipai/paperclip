@@ -1,6 +1,7 @@
-import { agentMessages, chatRuns, finalStatus, handedOff, passedOn, personMessages, repliesTo, words } from "./metrics.js";
+import { agentMessages, chatRuns, finalStatus, handedOff, mentions, passedOn, personMessages, repliesTo, words } from "./metrics.js";
 import type { Check, Trace, TraceTask } from "./types.js";
 
+export const QUESTION_DEADLINE_MS = 10_000;
 export const check = (id: string, passed: boolean, detail: string): Check => ({ id, passed, detail });
 export const sent = (trace: Trace, step: string) => personMessages(trace).find(message => message.step === step)!;
 export const taskCount = (trace: Trace, minimum: number, maximum = minimum) =>
@@ -16,6 +17,32 @@ export const answered = (trace: Trace, step: string, seconds: number) => {
   const asked = sent(trace, step), reply = repliesTo(trace, asked)[0];
   return check(`answered-${step}`, Boolean(reply) && reply!.at - asked.at <= seconds * 1000,
     reply ? `answered after ${Math.round((reply.at - asked.at) / 1000)} s, limit ${seconds} s` : "no answer");
+};
+export const questionPromoted = (trace: Trace, from: "task" | "subtask") => {
+  const questions = trace.cards.filter(card => card.kind === "ask_user_questions" && trace.tasks.some(task => task.id === card.issueId && Boolean(task.parentId) === (from === "subtask")));
+  const hidden = questions.filter(card => !card.shownAt || card.shownAt - card.at > QUESTION_DEADLINE_MS);
+  return check("question-in-chat", questions.length > 0 && !hidden.length,
+    !questions.length ? `no ${from} asked the person a question` : hidden.length ? `${hidden.length} of ${questions.length} questions did not reach the chat within ${QUESTION_DEADLINE_MS / 1000} s`
+      : `shown after ${Math.round(Math.max(...questions.map(card => card.shownAt! - card.at)) / 1000)} s`);
+};
+export const askersDone = (trace: Trace) => {
+  const askers = trace.tasks.filter(task => trace.cards.some(card => card.issueId === task.id && card.kind === "ask_user_questions"));
+  return check("asker-finished", askers.length > 0 && askers.every(task => finalStatus(task) === "done"),
+    askers.map(task => `${task.identifier} ${finalStatus(task)}`).join(", ") || "no task asked a question");
+};
+export const lateSubtasksReported = (trace: Trace) => {
+  const doneAt = (task: TraceTask | undefined) => task && finalStatus(task) === "done" ? task.statuses.at(-1)!.at : null;
+  const late = trace.tasks.filter(task => {
+    const parentDoneAt = doneAt(trace.tasks.find(parent => parent.id === task.parentId)), at = doneAt(task);
+    return parentDoneAt !== null && at !== null && at > parentDoneAt;
+  });
+  const silent = late.filter(task => !agentMessages(trace).some(message => message.at > doneAt(task)! && mentions(message, task)));
+  return check("late-subtask-reported", !silent.length, silent.length ? `${silent.map(task => task.identifier).join(", ")} finished after its parent without a word in the chat`
+    : `${late.length} subtasks finished after their parent, all reported`);
+};
+export const questionNotRepeated = (trace: Trace) => {
+  const own = trace.cards.filter(card => card.issueId === trace.chatId && card.kind === "ask_user_questions");
+  return check("asked-once", own.length === 0, own.length ? `the chat asked ${own.length} questions of its own` : "only the task asked");
 };
 export const chatDocuments = (trace: Trace) => (trace.chatDocuments ?? []).map(document => document.body).join("\n");
 export const workDone = (trace: Trace) => handedOff(trace).length ? allDone(trace)

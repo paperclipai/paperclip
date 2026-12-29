@@ -3,6 +3,7 @@ import { LIVE_EVENT_TYPES, type LiveEventType } from "@paperclipai/shared";
 import {
   ATTENTION_NEUTRAL_LIVE_EVENT_TYPES,
   shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert,
+  shouldInvalidateAttentionSummaryForHeartbeatRunUpdate,
   shouldInvalidateAttentionSummaryForLiveEvent,
 } from "./attention-live-invalidation.js";
 
@@ -91,5 +92,24 @@ describe("shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert", () => {
     expect(shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert(null)).toBe(true);
     expect(shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert(undefined)).toBe(true);
     expect(shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert(new Date())).toBe(true);
+  });
+});
+
+describe("shouldInvalidateAttentionSummaryForHeartbeatRunUpdate", () => {
+  const updatedAt = new Date(0);
+
+  it("skips invalidation for the bookkeeping that each run event and output chunk writes", () => {
+    expect(shouldInvalidateAttentionSummaryForHeartbeatRunUpdate({ nextEventSeq: 7, updatedAt })).toBe(false);
+    expect(shouldInvalidateAttentionSummaryForHeartbeatRunUpdate({ lastOutputAt: updatedAt, lastOutputSeq: 3, updatedAt })).toBe(false);
+    expect(shouldInvalidateAttentionSummaryForHeartbeatRunUpdate({ nextEventSeq: 7, status: undefined, updatedAt })).toBe(false);
+  });
+
+  it("invalidates when any other column changes and fails closed on unknown shapes", () => {
+    for (const column of ["status", "error", "errorCode", "resultJson", "contextSnapshot", "finishedAt", "nativeIssueId", "futureColumn"]) {
+      expect(shouldInvalidateAttentionSummaryForHeartbeatRunUpdate({ nextEventSeq: 7, [column]: "x", updatedAt }), column).toBe(true);
+    }
+    for (const payload of [null, undefined, {}, { updatedAt }, [], new Map()]) {
+      expect(shouldInvalidateAttentionSummaryForHeartbeatRunUpdate(payload)).toBe(true);
+    }
   });
 });

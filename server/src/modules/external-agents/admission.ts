@@ -23,7 +23,7 @@ export function externalOverlapSubqueriesSql(companyId: string, agentId: string,
     : sql`case when exists (
         select 1 from ${dotAgentBindings}
         where ${dotAgentBindings.companyId} = ${companyId} and ${dotAgentBindings.agentId} = ${agentId}
-          and ${dotAgentBindings.providerKind} in ('grok_bot', 'openai_dot')
+          and ${dotAgentBindings.providerKind} in ('grok_bot', 'openai_dot', 'claude_duet')
       ) then ${agentMutationInFlightSql(companyId, agentId)} else false end`;
   return sql`
     ${directWrite} AS "hasDirectWrite",
@@ -53,12 +53,12 @@ export function externalOverlapSubqueriesSql(companyId: string, agentId: string,
         AND ${heartbeatRuns.agentId} = ${agentId}
         AND ${heartbeatRuns.status} = 'running'
         AND (
-          ${heartbeatRuns.driverKind} IN ('openai_dot_mcp', 'grok_bot_mcp', 'muse_external')
+          ${heartbeatRuns.driverKind} IN ('openai_dot_mcp', 'grok_bot_mcp', 'claude_duet_mcp', 'muse_external')
           OR EXISTS (
             SELECT 1 FROM ${agents}
             WHERE ${agents.id} = ${agentId}::uuid
               AND ${agents.companyId} = ${companyId}::uuid
-              AND ${agents.adapterConfig}->>'provider' IN ('openai_dot', 'grok_bot', 'muse')
+              AND ${agents.adapterConfig}->>'provider' IN ('openai_dot', 'grok_bot', 'claude_duet', 'muse')
           )
         )
     ) AS "hasClaimed"

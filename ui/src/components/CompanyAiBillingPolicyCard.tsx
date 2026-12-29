@@ -88,8 +88,6 @@ export function CompanyAiBillingPolicyCard({
             onClick={() => {
               if (isLocked) {
                 setConfirmRelax(true);
-              } else {
-                onChangePolicy?.("allow_paid");
               }
             }}
             className={cn(
