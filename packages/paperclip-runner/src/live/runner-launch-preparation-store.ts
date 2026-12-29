@@ -14,6 +14,10 @@ const schema = "paperclip.runner.launch-preparation-store.v1";
 const saveQueues = new Map<string, Promise<void>>();
 const sameIdentity = (left: DurableRecoveryIdentity, right: DurableRecoveryIdentity) =>
   Object.keys(right).every(key => left[key as keyof DurableRecoveryIdentity] === right[key as keyof DurableRecoveryIdentity]);
+const sameSessionLineage = (left: DurableRecoveryIdentity, right: DurableRecoveryIdentity) =>
+  left.runnerInstanceId === right.runnerInstanceId &&
+  left.environmentLeaseId === right.environmentLeaseId &&
+  left.normalizedSessionId === right.normalizedSessionId;
 
 /** Keep the current and previous run through an interrupted authority handoff. */
 export class RunnerLaunchPreparationStore {
@@ -35,8 +39,28 @@ export class RunnerLaunchPreparationStore {
     return value.entries;
   }
 
-  load(identity: DurableRecoveryIdentity): LaunchPreparation | undefined {
-    return this.#read().find(entry => sameIdentity(entry.requirements.identity, identity));
+  load(identity: DurableRecoveryIdentity, expectedConfigurationId?: string): LaunchPreparation | undefined {
+    const entries = this.#read();
+    const exact = entries.find(entry => sameIdentity(entry.requirements.identity, identity));
+    if (exact) return exact;
+    if (!expectedConfigurationId) return undefined;
+    const compatible = entries.find(
+      entry =>
+        sameSessionLineage(entry.requirements.identity, identity) &&
+        entry.prepared.configurationId === expectedConfigurationId,
+    );
+    if (!compatible) return undefined;
+    const requirements: RunnerProviderLaunchRequirements = {
+      ...compatible.requirements,
+      identity: structuredClone(identity),
+    };
+    const prepared: PreparedRunnerProviderLaunch = {
+      ...compatible.prepared,
+      requirementsDigest: runnerLaunchRequirementsDigest(requirements),
+      provider: structuredClone(compatible.prepared.provider),
+    };
+    validatePreparedRunnerLaunch(requirements, prepared);
+    return { requirements, prepared };
   }
 
   #prepareSave(

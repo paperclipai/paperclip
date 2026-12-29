@@ -144,6 +144,7 @@ class RunnerdExternalSession implements HarnessSession {
   #process: RunnerProcessHandle | null = null;
   #events: PrpEvent[] = [];
   #waiters = new Set<() => void>();
+  #unsubscribeCoreState: (() => void) | null = null;
   #release: (() => Promise<void> | void) | null = null;
   #detachPort: (() => Promise<void>) | null = null;
   #closed = false;
@@ -235,6 +236,7 @@ class RunnerdExternalSession implements HarnessSession {
     });
     // Rehydrate the projection from the authenticated transport journal. Broker
     // persistence happens before ACK, so these events have durable projections.
+    this.#unsubscribeCoreState = core.onReadableStateChange(() => this.#wake());
     this.#events = core.store.state.committedEvents.map(e => e.envelope.payload as unknown as PrpEvent);
     const registration = o.controlPlaneRegistration ? await o.controlPlaneRegistration(core, o.identity, signal) : null;
     this.#release = registration?.release ?? null;
@@ -307,6 +309,7 @@ class RunnerdExternalSession implements HarnessSession {
     const deadline = Date.now() + 30_000;
     while (Date.now() < deadline) {
       if (this.#failure) throw this.#failure;
+      if (this.#closed) throw new Error("dot_runner_unavailable");
       const command = this.#core.getCommand(id);
       if (command?.status === "completed") return (command.result?.result ?? {}) as Record<string, unknown>;
       if (command && ["failed", "rejected"].includes(command.status)) {
@@ -315,7 +318,18 @@ class RunnerdExternalSession implements HarnessSession {
         throw error;
       }
       if (command?.status === "indeterminate") throw new Error("dot_runner_operation_unknown_reconcile_required");
-      await new Promise(r => setTimeout(r, 20));
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) break;
+      await new Promise<void>(resolve => {
+        const wake = () => {
+          clearTimeout(timer);
+          this.#waiters.delete(wake);
+          resolve();
+        };
+        const timer = setTimeout(wake, Math.min(remainingMs, 50));
+        timer.unref?.();
+        this.#waiters.add(wake);
+      });
     }
     throw new Error("dot_runner_command_pending_reconcile_with_same_request_id");
   }
@@ -393,7 +407,10 @@ class RunnerdExternalSession implements HarnessSession {
       lastSourceSequence: this.#events.at(-1)?.sourceSeq ?? 0 };
   }
   async detachControllerForRestart() {
-    this.#closed = true; this.#wake();
+    this.#closed = true;
+    this.#unsubscribeCoreState?.();
+    this.#unsubscribeCoreState = null;
+    this.#wake();
     await this.#detachPort?.(); await this.#release?.(); await this.#core?.stop();
     await this.#core?.drainPendingConnectionProcessing();
     this.#core?.retireSemanticToolCallbacks();

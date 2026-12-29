@@ -1558,6 +1558,7 @@ export class CapabilityLiveSession {
       this.#config.workingDirectory,
     );
     let admissionFailure: unknown = null;
+    let attachPersistPromise: Promise<void> | null = null;
     if (this.#terminalTurns.length > 0) {
       if (admission.transport.attachRun !== undefined) {
         const bindingId = randomUUID().replaceAll("-", "");
@@ -1569,7 +1570,10 @@ export class CapabilityLiveSession {
         try {
           await admission.transport.attachRun(binding);
           this.#providerRunBinding = binding;
-          await this.#persist();
+          // Pipeline store persistence across turn/start via #persistChain so
+          // warm turns do not pay a serial store save RTT before turn/start.
+          attachPersistPromise = this.#persist();
+          void attachPersistPromise.catch(() => undefined);
         } catch (error) {
           admissionFailure = error;
         }
@@ -1585,12 +1589,15 @@ export class CapabilityLiveSession {
       admissionFailure ??= error;
     }
     if (this.#pendingTurnAdmission !== admission) {
+      if (attachPersistPromise) await attachPersistPromise.catch(() => undefined);
       throw new Error("Capability live turn admission was abandoned during teardown");
     }
     if (admissionFailure !== null) {
+      if (attachPersistPromise) await attachPersistPromise.catch(() => undefined);
       return this.#failTurnAdmission(admission, userEntryId, admissionFailure);
     }
     if (admission.cancellation !== null) {
+      if (attachPersistPromise) await attachPersistPromise.catch(() => undefined);
       return this.#completeInterruptedAdmission(admission, userEntryId);
     }
     if (workspaceBefore === null) {
@@ -1605,6 +1612,7 @@ export class CapabilityLiveSession {
       this.#transport !== admission.transport ||
       this.#status !== "running"
     ) {
+      if (attachPersistPromise) await attachPersistPromise.catch(() => undefined);
       return this.#failTurnAdmission(
         admission,
         userEntryId,
@@ -1624,7 +1632,9 @@ export class CapabilityLiveSession {
         input: [userInput(value)],
         ...(options.reasoningMode === undefined ? {} : { reasoningMode: options.reasoningMode }),
       });
+      if (attachPersistPromise) await attachPersistPromise;
     } catch (error) {
+      if (attachPersistPromise) await attachPersistPromise.catch(() => undefined);
       if (this.#pendingTurnAdmission !== admission) {
         await terminal.catch(() => undefined);
         throw error;

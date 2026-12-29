@@ -110,3 +110,30 @@ it("serializes concurrent saveAsync calls on the same directory without losing e
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+it("retargets a compatible same-session entry when expectedConfigurationId matches and rejects mismatched lineage or configuration", () => {
+  const root = mkdtempSync(join(tmpdir(), "runner-preparation-retarget-"));
+  try {
+    const store = new RunnerLaunchPreparationStore(root);
+    const prime = preparation("run-1");
+    store.save(prime.requirements, prime.prepared, prime.requirements.identity);
+
+    const nextIdentity = {
+      ...prime.requirements.identity,
+      runId: "run-4",
+      turnId: "turn-run-4",
+      itemId: "item-run-4",
+    };
+    expect(store.load(nextIdentity)).toBeUndefined();
+    expect(store.load(nextIdentity, "wrong-config")).toBeUndefined();
+    expect(store.load({ ...nextIdentity, normalizedSessionId: "other-session" }, prime.prepared.configurationId)).toBeUndefined();
+
+    const retargeted = store.load(nextIdentity, prime.prepared.configurationId);
+    expect(retargeted).toBeDefined();
+    expect(retargeted?.requirements.identity).toEqual(nextIdentity);
+    expect(retargeted?.prepared.configurationId).toBe(prime.prepared.configurationId);
+    expect(retargeted?.prepared.requirementsDigest).toBe(runnerLaunchRequirementsDigest(retargeted!.requirements));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
