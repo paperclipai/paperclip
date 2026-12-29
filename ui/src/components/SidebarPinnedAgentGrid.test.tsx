@@ -2,7 +2,7 @@
 
 import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent, Issue } from "@paperclipai/shared";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -265,6 +265,11 @@ describe("SidebarPinnedAgentGrid", () => {
     vi.useFakeTimers();
     try {
       const onReorder = vi.fn();
+      let currentPath = "";
+      function LocationProbe() {
+        currentPath = useLocation().pathname;
+        return null;
+      }
       const pins = [
         agentChatPinKey(COMPANY_ID, "agent-mayer"),
         agentChatPinKey(COMPANY_ID, "agent-codie"),
@@ -276,6 +281,7 @@ describe("SidebarPinnedAgentGrid", () => {
       act(() => {
         root!.render(
           <MemoryRouter initialEntries={["/PAP/issues"]}>
+            <LocationProbe />
             <TooltipProvider>
               <SidebarPinnedAgentGrid
                 items={items}
@@ -292,11 +298,14 @@ describe("SidebarPinnedAgentGrid", () => {
 
       const wrappers = Array.from(container.querySelectorAll<HTMLElement>('[data-slot="pinned-agent-tile-wrapper"]'));
       const links = Array.from(container.querySelectorAll<HTMLAnchorElement>('[data-slot="pinned-agent-tile"]'));
+      const avatarImgs = Array.from(container.querySelectorAll<HTMLImageElement>('[data-slot="pinned-agent-tile"] img'));
       expect(wrappers).toHaveLength(3);
 
-      // Every pinned link disables native HTML5 dragging so pointer/mouse drag isn't hijacked.
       for (const link of links) {
         expect(link.getAttribute("draggable")).toBe("false");
+      }
+      for (const img of avatarImgs) {
+        expect(img.getAttribute("draggable")).toBe("false");
       }
       const nativeDragEvent = new Event("dragstart", { bubbles: true, cancelable: true });
       wrappers[0]!.dispatchEvent(nativeDragEvent);
@@ -338,20 +347,52 @@ describe("SidebarPinnedAgentGrid", () => {
         document.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, clientX: 36, clientY: 36 }));
       });
 
+      const postDropClick = new MouseEvent("click", { bubbles: true, cancelable: true });
+      act(() => {
+        links[2]!.dispatchEvent(postDropClick);
+      });
+      expect(postDropClick.defaultPrevented).toBe(true);
+      expect(currentPath).toBe("/PAP/issues");
+
       expect(onReorder).toHaveBeenCalledWith([
         agentChatPinKey(COMPANY_ID, "agent-speko"),
         agentChatPinKey(COMPANY_ID, "agent-mayer"),
         agentChatPinKey(COMPANY_ID, "agent-codie"),
       ]);
 
-      // + Add tile remains the last child in the grid and is not a sortable tile wrapper.
       const gridChildren = Array.from(wrappers[0]!.parentElement!.children);
       expect(gridChildren[gridChildren.length - 1]?.getAttribute("data-slot")).toBe("pin-agent-tile");
 
-      // Flush dnd-kit's 50ms post-drag document click-suppression timer.
       act(() => {
-        vi.advanceTimersByTime(60);
+        vi.advanceTimersByTime(120);
       });
+
+      const normalClick = new MouseEvent("click", { bubbles: true, cancelable: true });
+      act(() => {
+        links[0]!.dispatchEvent(normalClick);
+      });
+      expect(normalClick.defaultPrevented).toBe(true);
+      expect(currentPath).toBe("/PAP/chats/agent-mayer");
+
+      act(() => {
+        wrappers[1]!.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 116, clientY: 36 }));
+      });
+      act(() => {
+        document.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX: 100, clientY: 36 }));
+      });
+      act(() => {
+        document.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, clientX: 100, clientY: 36 }));
+      });
+      act(() => {
+        vi.advanceTimersByTime(120);
+      });
+
+      const postTimeoutClick = new MouseEvent("click", { bubbles: true, cancelable: true });
+      act(() => {
+        links[1]!.dispatchEvent(postTimeoutClick);
+      });
+      expect(postTimeoutClick.defaultPrevented).toBe(true);
+      expect(currentPath).toBe("/PAP/chats/agent-codie");
     } finally {
       vi.useRealTimers();
     }
@@ -682,5 +723,88 @@ describe("SidebarPinnedAgentGrid", () => {
     expect(
       container.querySelector<HTMLButtonElement>('[data-slot="pinned-agent-grid-show-more"]')?.textContent,
     ).toContain(`${totalAgents - PINNED_AGENT_GRID_PAGE_SIZE * 2} remaining`);
+  });
+
+  it("animates actively working agents in the sidebar grid, respects reduced motion, and settles smoothly back to idle", () => {
+    vi.useFakeTimers();
+    let reducedMatches = false;
+    vi.stubGlobal(
+      "matchMedia",
+      vi.fn().mockImplementation((query: string) => ({
+        matches: query.includes("reduced-motion") ? reducedMatches : false,
+        media: query,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+      })),
+    );
+
+    const pins = [
+      agentChatPinKey(COMPANY_ID, "agent-codie"),
+      agentChatPinKey(COMPANY_ID, "agent-mayer"),
+    ];
+
+    function StatusToggleGrid({ codieStatus }: { codieStatus: Agent["status"] }) {
+      const currentAgents = agents.map((agent) =>
+        agent.id === "agent-codie" ? { ...agent, status: codieStatus } : agent,
+      );
+      const items = buildPinnedAgentGridItems(pins, currentAgents, chats);
+      return (
+        <MemoryRouter initialEntries={["/PAP/issues"]}>
+          <TooltipProvider>
+            <SidebarPinnedAgentGrid
+              items={items}
+              availableAgents={[]}
+              canPin={true}
+              onPin={vi.fn()}
+              onUnpin={vi.fn()}
+              onReorder={vi.fn()}
+            />
+          </TooltipProvider>
+        </MemoryRouter>
+      );
+    }
+
+    try {
+      root = createRoot(container);
+      act(() => {
+        root!.render(<StatusToggleGrid codieStatus="running" />);
+      });
+
+      const codieTile = container.querySelector('[data-agent-id="agent-codie"]')!;
+      const mayerTile = container.querySelector('[data-agent-id="agent-mayer"]')!;
+      const animatedWrapper = codieTile.querySelector('[data-working-animated="true"]')!;
+      expect(animatedWrapper).not.toBeNull();
+      expect(mayerTile.querySelector('[data-working-animated="true"]')).toBeNull();
+      const characterRootBeforeIdle = animatedWrapper.firstElementChild;
+      expect(characterRootBeforeIdle).not.toBeNull();
+
+      act(() => {
+        root!.render(<StatusToggleGrid codieStatus="idle" />);
+      });
+      const animatedWrapperWhileSettling = codieTile.querySelector('[data-working-animated="true"]')!;
+      expect(animatedWrapperWhileSettling).not.toBeNull();
+      expect(animatedWrapperWhileSettling.firstElementChild).toBe(characterRootBeforeIdle);
+
+      act(() => {
+        vi.advanceTimersByTime(220);
+      });
+      expect(codieTile.querySelector('[data-working-animated="true"]')).toBeNull();
+
+      reducedMatches = true;
+      act(() => {
+        root!.unmount();
+      });
+      root = createRoot(container);
+      act(() => {
+        root!.render(<StatusToggleGrid codieStatus="running" />);
+      });
+      const reducedCodieTile = container.querySelector('[data-agent-id="agent-codie"]')!;
+      expect(reducedCodieTile.querySelector('[data-working-animated="true"]')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
   });
 });
