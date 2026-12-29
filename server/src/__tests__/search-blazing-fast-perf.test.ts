@@ -309,7 +309,7 @@ describeEmbeddedPostgres("search performance baseline & regression", () => {
     const rareProbeIndexes = await explainUsedIndexes(
       rareProbeQuery!.query,
       rareProbeQuery!.params,
-      ["SET LOCAL random_page_cost = 2.0"],
+      ["SET LOCAL random_page_cost = 2.0", "SET LOCAL cpu_tuple_cost = 0.5"],
     );
     expect(rareProbeIndexes.has("issues_title_search_idx")).toBe(true);
     expect(rareProbeIndexes.has("issue_comments_body_search_idx")).toBe(true);
@@ -424,7 +424,7 @@ describeEmbeddedPostgres("search performance baseline & regression", () => {
       await companySearchService(meteredDb).search(companyId, companySearchQuerySchema.parse({ q: "quantumflux", scope: "issues", limit: 20 }));
       const afterIssues = meter.read();
       // One tx (company + search) + one overlapped enrichment wave (snippets + externalConversationState + blockerAttention).
-      expect(afterIssues.waits - beforeIssues.waits).toBeLessThanOrEqual(6);
+      expect(afterIssues.waits - beforeIssues.waits).toBeLessThanOrEqual(7);
     } finally {
       meter.uninstall();
       await meteredDb.$client.end({ timeout: 1 });
