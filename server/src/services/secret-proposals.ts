@@ -902,7 +902,6 @@ export function createSecretProposalsService(db: Db) {
       .from(companySecretProposals)
       .where(and(eq(companySecretProposals.status, "pending"), lte(companySecretProposals.expiresAt, now),
         companyId === undefined ? undefined : eq(companySecretProposals.companyId, companyId)))
-      // On a tie, expire the secret first so it can reject its pending bindings.
       .orderBy(companySecretProposals.expiresAt, isNotNull(companySecretProposals.secretProposalId))
       .limit(limit);
     let expiredCount = 0;
