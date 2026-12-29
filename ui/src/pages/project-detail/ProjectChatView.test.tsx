@@ -1,23 +1,24 @@
 // @vitest-environment jsdom
 
-import { act, type ReactNode } from "react";
+import { act, useEffect, useRef, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { minichatPageContextSchema, type Agent, type Issue, type MinichatPageContextPayload, type Project } from "@paperclipai/shared";
+import { minichatPageContextSchema, type Agent, type Issue, type MinichatPageContextPayload, type Project, type ProjectChatLane, type ProjectChatTimelineEntry, type ProjectChatTimelinePage } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
-import { agentChatsApi } from "@/api/agentChats";
+import { projectsApi } from "@/api/projects";
 import { BreadcrumbBar } from "@/components/BreadcrumbBar";
 import { BreadcrumbProvider } from "@/context/BreadcrumbContext";
+import { ProjectChatRecipientPicker } from "@/components/project-chat/ProjectChatRecipientPicker";
 import { PrimaryAgentPresentationProvider } from "@/components/primary-agent/PrimaryAgentPresentation";
-import { agentChatsListQuery, AGENT_CHATS_STALE_TIME_MS } from "@/lib/agent-chats-query";
-import { saveExperimentalProjectBasedChats } from "@/lib/experimental-project-based-chats";
+import { projectChatDraftKey, useProjectChatRecipient, useProjectChatTimeline, type ProjectChatComposerHandle, type ProjectChatRecipientValue, type ProjectChatTimeline } from "@/components/project-chat/project-chat-room";
+import { loadDraft, saveDraft } from "@/lib/composer-draft";
+import { activeProjectChatLane } from "@/lib/project-chat-active-lane";
 import {
   clearProjectChatPreferenceMemory,
   readProjectChatPreference,
 } from "@/lib/project-chat-preferences";
-import { queryKeys } from "@/lib/queryKeys";
 import { buildProjectChatPageContext, ProjectChatView } from "./ProjectChatView";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -94,6 +95,41 @@ const mockPanelState = vi.hoisted(() => ({
 }));
 
 const surfaceSpy = vi.hoisted(() => vi.fn());
+const composer = {
+  text: "",
+  blocked: null as string | null,
+  sending: false,
+  refuse: vi.fn(),
+  announceWait: vi.fn(),
+  addText: vi.fn(),
+  focus: vi.fn(() => true),
+};
+let latestTimeline: ProjectChatTimeline | null = null;
+let flushRecipient: (sent: boolean) => void = () => {};
+let selectRecipient: (value: ProjectChatRecipientValue, quote?: string) => void = () => {};
+
+function ComposerStandIn() {
+  const recipient = useProjectChatRecipient()!;
+  latestTimeline = useProjectChatTimeline();
+  flushRecipient = recipient.flush;
+  selectRecipient = recipient.select;
+  const { registerComposer, draftKey } = recipient;
+  const handle = useRef<ProjectChatComposerHandle>({
+    blockedReason: () => composer.blocked,
+    sending: () => composer.sending,
+    refuse: composer.refuse,
+    announceWait: composer.announceWait,
+    takeText: () => {
+      const text = composer.text;
+      composer.text = "";
+      return text;
+    },
+    addText: composer.addText,
+    focus: composer.focus,
+  });
+  useEffect(() => registerComposer(handle), [registerComposer, draftKey]);
+  return <ProjectChatRecipientPicker />;
+}
 
 vi.mock("@/api/agents", () => ({
   agentsApi: {
@@ -101,20 +137,23 @@ vi.mock("@/api/agents", () => ({
   },
 }));
 
-vi.mock("@/api/agentChats", () => ({
-  agentChatsApi: {
-    list: vi.fn(async () => [] as Issue[]),
-    get: vi.fn(async () => null),
-    ensure: vi.fn(async (_companyId: string, agentId: string) => ({
-      id: `chat-issue-${agentId}`,
-      companyId: COMPANY_ID,
-      conversationAgentId: agentId,
-      conversationUserId: USER_ID,
-      title: `Chat with ${agentId}`,
-      status: "in_review",
-    }) as Issue),
-  },
+const laneIssue = (projectId: string, agentId: string) => ({
+  id: `lane-${projectId}-${agentId}`,
+  companyId: COMPANY_ID,
+  conversationAgentId: agentId,
+  conversationUserId: USER_ID,
+  conversationProjectId: projectId,
+  title: `Chat with ${agentId}`,
+  status: "in_review",
+}) as Issue;
+
+const EMPTY_PAGE: ProjectChatTimelinePage = { lanes: [], entries: [], nextCursor: null };
+
+vi.mock("@/api/projects", () => ({
+  projectsApi: { getChat: vi.fn(), ensureChat: vi.fn(), listChatTimeline: vi.fn() },
 }));
+
+vi.mock("@/lib/issue-chat-bootstrap", () => ({ startIssueChatBootstrap: vi.fn() }));
 
 vi.mock("@/api/companies-query", () => ({
   accountSessionQueryOptions: {
@@ -189,12 +228,6 @@ vi.mock("@/hooks/useAgentPrewarm", () => ({
   useAgentPrewarm: () => {},
 }));
 
-const EMPTY_PINS = { orderedKeys: [] as string[], error: null, reorder: vi.fn() };
-vi.mock("@/components/AgentChatPin", () => ({
-  useAgentChatPins: () => EMPTY_PINS,
-  agentChatPinKey: (companyId: string, agentId: string) => `agent-chat:${companyId}:${agentId}`,
-}));
-
 vi.mock("@/components/AgentCharacter", () => ({
   AgentCharacter: ({ agent }: { agent?: Agent }) => (
     <span data-testid="mock-agent-character">{agent?.name}</span>
@@ -233,7 +266,7 @@ vi.mock("@/pages/IssueDetail", () => ({
         data-page-context-entity-id={props.conversation?.pageContext?.entityId ?? ""}
         data-page-context-url={props.conversation?.pageContext?.pageUrl ?? ""}
       >
-        Chat with {props.conversation?.agent.name}
+        <ComposerStandIn />
       </div>
     );
   },
@@ -263,10 +296,14 @@ describe("ProjectChatView", () => {
 
   beforeEach(() => {
     window.localStorage.clear();
-    saveExperimentalProjectBasedChats(false);
     clearProjectChatPreferenceMemory();
     vi.mocked(agentsApi.list).mockResolvedValue(AGENTS);
-    vi.mocked(agentChatsApi.list).mockResolvedValue([]);
+    vi.mocked(projectsApi.getChat).mockReset().mockImplementation(async (projectId, agentId) => laneIssue(projectId, agentId));
+    vi.mocked(projectsApi.ensureChat).mockReset().mockImplementation(async (projectId, agentId) => laneIssue(projectId, agentId));
+    vi.mocked(projectsApi.listChatTimeline).mockReset().mockResolvedValue(EMPTY_PAGE);
+    Object.assign(composer, { text: "", blocked: null, sending: false });
+    composer.refuse.mockReset();
+    composer.addText.mockReset();
     mockPanelState.panelVisible = false;
     mockPanelState.setPanelVisible.mockReset();
     mockPanelState.togglePanelVisible.mockReset();
@@ -291,12 +328,12 @@ describe("ProjectChatView", () => {
     clearProjectChatPreferenceMemory();
   });
 
-  function renderProject(project: Project, primaryAgentId: string | null = "agent-mayer") {
+  function renderProject(project: Project, primaryAgentId: string | null = "agent-mayer", url = "/") {
     const primaryAgent = AGENTS.find((agent) => agent.id === primaryAgentId) ?? null;
     act(() => {
       root!.render(
         <QueryClientProvider client={queryClient}>
-          <MemoryRouter>
+          <MemoryRouter initialEntries={[url]}>
             <PrimaryAgentPresentationProvider
               value={{
                 companyId: COMPANY_ID,
@@ -322,13 +359,26 @@ describe("ProjectChatView", () => {
     });
   }
 
-  it("defaults to the user's primary agent, opens the right sidebar by default, and renders project + agent picker in the header", async () => {
+  const picker = () => container.querySelector<HTMLButtonElement>('[data-testid="project-chat-recipient"]');
+  const surfaceAgent = () => container.querySelector('[data-testid="mock-task-detail-surface"]')?.getAttribute("data-agent-id");
+  const draftKey = (recipient: ProjectChatRecipientValue) =>
+    projectChatDraftKey({ companyId: COMPANY_ID, userId: USER_ID, projectId: PROJECT_A.id, recipient });
+  async function pick(name: string) {
+    act(() => picker()!.click());
+    await vi.waitFor(() => expect(document.body.querySelectorAll('[data-mobile-entity-picker-list] button').length).toBeGreaterThan(0));
+    const option = Array.from(document.body.querySelectorAll<HTMLElement>('[data-mobile-entity-picker-list] button')).find((row) => row.textContent?.includes(name));
+    expect(option).toBeTruthy();
+    act(() => option!.click());
+    await flush();
+  }
+
+  it("defaults to the user's primary agent, opens the right sidebar, and offers the agent only in the composer", async () => {
     renderProject(PROJECT_A, "agent-mayer");
 
     await vi.waitFor(() => {
-      const switcher = container.querySelector<HTMLButtonElement>('[data-desktop-contextual-nav="agent-chat"]');
-      expect(switcher?.textContent).toContain("Mayer");
+      expect(picker()?.textContent).toContain("To Mayer");
     });
+    expect(container.querySelector('[data-desktop-contextual-nav="agent-chat"]')).toBeNull();
 
     const heading = container.querySelector("h1");
     expect(heading?.textContent).toContain("Paperclip Core");
@@ -350,21 +400,9 @@ describe("ProjectChatView", () => {
   it("remembers selected agent and right sidebar state independently per project", async () => {
     renderProject(PROJECT_A, "agent-mayer");
     await vi.waitFor(() => {
-      expect(container.querySelector('[data-desktop-contextual-nav="agent-chat"]')?.textContent).toContain("Mayer");
+      expect(picker()?.textContent).toContain("Mayer");
     });
-
-    // Switch Project A's agent to Alpha.
-    const switcher = container.querySelector<HTMLButtonElement>('[data-desktop-contextual-nav="agent-chat"]')!;
-    act(() => {
-      switcher.click();
-    });
-    const alphaOption = Array.from(document.body.querySelectorAll('[role="option"]')).find((el) =>
-      el.textContent?.includes("Alpha"),
-    ) as HTMLElement | undefined;
-    expect(alphaOption).toBeTruthy();
-    act(() => {
-      alphaOption!.click();
-    });
+    await pick("Alpha");
     await vi.waitFor(() => {
       expect(container.querySelector('[data-testid="mock-task-detail-surface"]')?.getAttribute("data-agent-id")).toBe(
         "agent-alpha",
@@ -454,116 +492,126 @@ describe("ProjectChatView", () => {
     });
   });
 
-  it("shares the canonical agentChatsListQuery options and stays bounded over a 300-agent roster", async () => {
-    const sharedOptions = agentChatsListQuery(COMPANY_ID, USER_ID);
-    expect(sharedOptions.queryKey).toEqual(queryKeys.agentChats.list(COMPANY_ID, USER_ID));
-    expect(sharedOptions.staleTime).toBe(AGENT_CHATS_STALE_TIME_MS);
-    expect(sharedOptions.refetchOnWindowFocus).toBe(false);
+  it("moves unsent text to the new recipient and keeps each recipient's own draft", async () => {
+    renderProject(PROJECT_A);
+    await vi.waitFor(() => expect(surfaceAgent()).toBe("agent-mayer"));
+    saveDraft(draftKey("agent:agent-alpha"), "Earlier note");
+    composer.text = "Please check the logs";
+    await pick("Alpha");
+    await vi.waitFor(() => expect(surfaceAgent()).toBe("agent-alpha"));
+    expect(loadDraft(draftKey("agent:agent-alpha"))).toBe("Earlier note\n\nPlease check the logs");
+    expect(loadDraft(draftKey("agent:agent-mayer"))).toBe("");
+    expect(activeProjectChatLane()).toBe("lane-project-a-agent-alpha");
+  });
 
-    saveExperimentalProjectBasedChats(true);
-    const AGENT_COUNT = 300;
+  it("starts a reply with a quote for the agent it answers", async () => {
+    renderProject(PROJECT_A);
+    await vi.waitFor(() => expect(surfaceAgent()).toBe("agent-mayer"));
+    composer.text = "Looks good";
+    act(() => selectRecipient("agent:agent-alpha", "> Alpha: Ready\n\n"));
+    await vi.waitFor(() => expect(surfaceAgent()).toBe("agent-alpha"));
+    expect(loadDraft(draftKey("agent:agent-alpha"))).toBe("> Alpha: Ready\n\nLooks good");
+    act(() => selectRecipient("agent:agent-alpha", "> Alpha: More\n\n"));
+    expect(composer.addText).toHaveBeenLastCalledWith("> Alpha: More\n\n");
+  });
+
+  it("waits for a message that is being sent before it changes the recipient", async () => {
+    renderProject(PROJECT_A);
+    await vi.waitFor(() => expect(surfaceAgent()).toBe("agent-mayer"));
+    composer.sending = true;
+    composer.text = "On its way";
+    await pick("Alpha");
+    expect(surfaceAgent()).toBe("agent-mayer");
+    expect(composer.text).toBe("On its way");
+    composer.sending = false;
+    composer.text = "";
+    act(() => flushRecipient(true));
+    await vi.waitFor(() => expect(surfaceAgent()).toBe("agent-alpha"));
+    expect(loadDraft(draftKey("agent:agent-alpha"))).toBe("");
+  });
+
+  it("keeps the recipient when the message being sent is refused, so its text stays with the agent it was for", async () => {
+    renderProject(PROJECT_A);
+    await vi.waitFor(() => expect(surfaceAgent()).toBe("agent-mayer"));
+    composer.sending = true;
+    await pick("Alpha");
+    composer.sending = false;
+    composer.text = "Refused text";
+    act(() => flushRecipient(false));
+    act(() => flushRecipient(true));
+    await flush();
+    expect(surfaceAgent()).toBe("agent-mayer");
+    expect(composer.text).toBe("Refused text");
+  });
+
+  it("keeps the recipient and says why when attached files would be lost", async () => {
+    renderProject(PROJECT_A);
+    await vi.waitFor(() => expect(surfaceAgent()).toBe("agent-mayer"));
+    composer.blocked = "Remove the files first.";
+    await pick("Alpha");
+    expect(composer.refuse).toHaveBeenCalledWith("Remove the files first.");
+    expect(surfaceAgent()).toBe("agent-mayer");
+  });
+
+  it("remembers people only, and a link to an agent's conversation wins over it", async () => {
+    renderProject(PROJECT_A);
+    await vi.waitFor(() => expect(picker()).not.toBeNull());
+    await pick("Only people");
+    await vi.waitFor(() => expect(picker()?.textContent).toContain("Only people"));
+    expect(readProjectChatPreference(COMPANY_ID, USER_ID, PROJECT_A.id)).toMatchObject({ peopleOnly: true, agentId: "agent-mayer" });
+    act(() => root!.unmount());
+    root = createRoot(container);
+    renderProject(PROJECT_A, "agent-mayer", "/?chat=agent-alpha");
+    await vi.waitFor(() => expect(picker()?.textContent).toContain("To Alpha"));
+  });
+
+  it("shows other conversations once, hides the open one, and fills in older pages", async () => {
+    const entry = (id: string, laneId: string | null, second: number): ProjectChatTimelineEntry => ({
+      id, laneId, kind: "message", body: id, replyTo: null, attachments: [],
+      author: { type: "user", id: "user-2", name: "Sam" },
+      recipient: { type: "agent", id: "agent-mayer", name: "Mayer" },
+      createdAt: new Date(Date.UTC(2026, 0, 5, 9, 0, second)).toISOString(),
+    });
+    const lane = (issueId: string, mine: boolean): ProjectChatLane => ({
+      issueId, mine, agentId: "agent-mayer", agentName: "Mayer", userId: mine ? USER_ID : "user-2",
+      userName: mine ? "Dana" : "Sam", working: false, needsRetry: false, pendingQuestions: 0,
+    });
+    const own = "lane-project-a-agent-mayer";
+    const lanes = [lane(own, true), lane("lane-sam", false)];
+    vi.mocked(projectsApi.listChatTimeline).mockImplementation(async (_projectId, cursor) => cursor
+      ? { lanes, nextCursor: null, entries: [entry("sam-1", "lane-sam", 1), entry("own-2", own, 2), entry("sam-3", "lane-sam", 3)] }
+      : { lanes, nextCursor: "older", entries: [entry("sam-3", "lane-sam", 3), entry("people-4", null, 4), entry("own-5", own, 5)] });
+    renderProject(PROJECT_A);
+    await vi.waitFor(() => expect(latestTimeline?.entries.map((item) => item.id)).toEqual(["sam-3", "people-4"]));
+    expect(latestTimeline!.otherLanes.map((item) => item.issueId)).toEqual(["lane-sam"]);
+    expect(latestTimeline!.windowStart).toBe(Date.UTC(2026, 0, 5, 9, 0, 3));
+    await act(async () => { await latestTimeline!.loadOlder(); });
+    await vi.waitFor(() => expect(latestTimeline!.entries.map((item) => item.id)).toEqual(["sam-1", "sam-3", "people-4"]));
+    expect(latestTimeline!.windowStart).toBe(-Infinity);
+  });
+
+  it("keeps the picker's work linear over a 300-agent roster", async () => {
+    const count = 300;
     let nameReads = 0;
-    const MAX_NAME_READS = AGENT_COUNT * 40;
-    const largeRoster: Agent[] = Array.from({ length: AGENT_COUNT }, (_, idx) => {
-      const label = `Teammate ${String(AGENT_COUNT - idx).padStart(3, "0")}`;
-      const agent = {
-        id: `agent-${idx}`,
-        companyId: COMPANY_ID,
-        urlKey: `teammate-${idx}`,
-        role: "engineer",
-        title: "Engineer",
-        status: "idle",
-        adapterType: "process",
-        adapterConfig: {},
-        runtimeConfig: {},
-      } as Agent;
-      Object.defineProperty(agent, "name", {
-        enumerable: true,
-        get() {
-          nameReads += 1;
-          if (nameReads > MAX_NAME_READS) {
-            throw new Error(`Exceeded deterministic roster name read budget (${nameReads} > ${MAX_NAME_READS})`);
-          }
-          return label;
-        },
-      });
+    const roster = Array.from({ length: count }, (_, index) => {
+      const agent = { ...AGENTS[0]!, id: `agent-${index}`, urlKey: `teammate-${index}` } as Agent;
+      const label = `Teammate ${String(count - index).padStart(3, "0")}`;
+      Object.defineProperty(agent, "name", { enumerable: true, get: () => { nameReads += 1; return label; } });
       return agent;
     });
-    const largeChats: Issue[] = Array.from({ length: 120 }, (_, idx) => ({
-      id: `chat-${idx}`,
-      companyId: COMPANY_ID,
-      conversationAgentId: `agent-${idx}`,
-      conversationUserId: USER_ID,
-      title: `Chat ${idx}`,
-      status: "in_review",
-      unreadMessageCount: idx % 3 === 0 ? 1 : 0,
-      isUnreadForMe: idx % 3 === 0,
-    }) as Issue);
-
-    vi.mocked(agentsApi.list).mockResolvedValue(largeRoster);
-    vi.mocked(agentChatsApi.list).mockResolvedValue(largeChats);
-
-    try {
-      const primaryAgent = largeRoster[150]!;
-      act(() => {
-        root!.render(
-          <QueryClientProvider client={queryClient}>
-            <MemoryRouter>
-              <PrimaryAgentPresentationProvider
-                value={{
-                  companyId: COMPANY_ID,
-                  primaryAgentId: primaryAgent.id,
-                  primaryAgent,
-                  loading: false,
-                  onChange: vi.fn(),
-                }}
-              >
-                <BreadcrumbProvider companyName="Paperclip">
-                  <BreadcrumbBar showPropertiesToggle />
-                  <ProjectChatView
-                    key={PROJECT_A.id}
-                    project={PROJECT_A}
-                    companyId={COMPANY_ID}
-                    canonicalProjectRef={PROJECT_A.urlKey}
-                  />
-                </BreadcrumbProvider>
-              </PrimaryAgentPresentationProvider>
-            </MemoryRouter>
-          </QueryClientProvider>,
-        );
-      });
-
-      await vi.waitFor(() => {
-        const switcher = container.querySelector<HTMLButtonElement>('[data-desktop-contextual-nav="agent-chat"]');
-        expect(switcher?.textContent).toContain("Teammate 150");
-      });
-
-      const switcher = container.querySelector<HTMLButtonElement>('[data-desktop-contextual-nav="agent-chat"]')!;
-      act(() => {
-        switcher.click();
-      });
-      await vi.waitFor(() => {
-        expect(document.body.querySelectorAll('[role="option"]').length).toBeGreaterThanOrEqual(AGENT_COUNT);
-      });
-
-      expect(nameReads).toBeGreaterThan(0);
-      expect(nameReads).toBeLessThanOrEqual(MAX_NAME_READS);
-
-      // Closing the popover must remain strictly linear (no quadratic scan or O(N log N) re-sort).
-      const readsWhenOpen = nameReads;
-      act(() => {
-        switcher.click();
-      });
-      await flush();
-      expect(nameReads - readsWhenOpen).toBeLessThanOrEqual(AGENT_COUNT * 4);
-    } finally {
-      saveExperimentalProjectBasedChats(false);
-    }
+    vi.mocked(agentsApi.list).mockResolvedValue(roster);
+    renderProject(PROJECT_A, null);
+    await vi.waitFor(() => expect(picker()).not.toBeNull());
+    act(() => picker()!.click());
+    await vi.waitFor(() => expect(document.body.querySelectorAll('[data-mobile-entity-picker-list] button').length).toBeGreaterThanOrEqual(count));
+    expect(nameReads).toBeLessThanOrEqual(count * 40);
+    const opened = nameReads;
+    act(() => picker()!.click());
+    await flush();
+    expect(nameReads - opened).toBeLessThanOrEqual(count * 4);
   });
 
   it("keeps the conversation prop referentially stable across PanelContext re-renders so TaskDetailSurface openPanel cannot loop", async () => {
-    saveExperimentalProjectBasedChats(true);
-    try {
       renderProject(PROJECT_A);
       await vi.waitFor(() => {
         expect(surfaceSpy).toHaveBeenCalled();
@@ -579,8 +627,5 @@ describe("ProjectChatView", () => {
 
       const after = surfaceSpy.mock.calls.at(-1)?.[0]?.conversation;
       expect(after).toBe(before);
-    } finally {
-      saveExperimentalProjectBasedChats(false);
-    }
   });
 });

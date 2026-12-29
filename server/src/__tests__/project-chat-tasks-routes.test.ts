@@ -1,20 +1,29 @@
+import { randomUUID } from "node:crypto";
+import { eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents,
+  authUsers,
   companies,
   companyMemberships,
   createDb,
   heartbeatRuns,
+  issueComments,
+  issueRecoveryActions,
   issueRelations,
   issues,
   issueThreadInteractions,
   projects,
 } from "@paperclipai/db";
-import type { ProjectChatTaskPage } from "@paperclipai/shared";
+import type { ProjectChatTaskPage, ProjectChatTimelinePage } from "@paperclipai/shared";
 import { errorHandler } from "../middleware/index.js";
+import { projectChatConversationGuard } from "../middleware/project-chat-conversation-guard.js";
+import { issueRoutes } from "../routes/issues.js";
 import { projectRoutes } from "../routes/projects.js";
+import { getConversationByAgentRefWithReadState } from "../services/agent-chat-read-state.js";
+import { loadProjectChatRoomContext } from "../services/project-chat.js";
 import type { StorageService } from "../storage/types.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -44,7 +53,9 @@ const support = await getEmbeddedPostgresTestSupport();
       } as Express.Request["actor"];
       next();
     });
+    app.use("/api", projectChatConversationGuard(db));
     app.use("/api", projectRoutes(db, stubStorage));
+    app.use("/api", issueRoutes(db, stubStorage));
     app.use(errorHandler);
     return app;
   }
@@ -272,5 +283,184 @@ const support = await getEmbeddedPostgresTestSupport();
       .get(`/api/projects/${projectId}/chat-tasks`)
       .query({ companyId, cursor: "not-a-valid-cursor" })
       .expect(400);
+  });
+
+  describe("one chat with several people and agents", () => {
+    const dana = "user-room-dana";
+    const sam = "user-room-sam";
+    const at = (minute: number) => new Date(Date.UTC(2026, 0, 5, 9, minute));
+    let roomId: string;
+    let mayerId: string;
+    let cliptoonId: string;
+    let privateAgentId: string;
+    const lanes: Record<string, string> = {};
+
+    const as = (user: string) => createApp({ userId: user });
+    const openLane = async (user: string, agent: string) =>
+      (await request(as(user)).post(`/api/projects/${roomId}/chats/${agent}`).send({}).expect(200)).body;
+    const readTimeline = async (user: string, query: Record<string, unknown> = {}) =>
+      (await request(as(user)).get(`/api/projects/${roomId}/chat-timeline`).query(query).expect(200)).body as ProjectChatTimelinePage;
+    const say = async (lane: string, author: { user?: string; agent?: string }, body: string, minute: number) => {
+      const [comment] = await db.insert(issueComments).values({
+        companyId, issueId: lane, body, createdAt: at(minute),
+        authorUserId: author.user ?? null, authorAgentId: author.agent ?? null,
+      }).returning();
+      return comment!.id;
+    };
+
+    beforeAll(async () => {
+      await db.insert(authUsers).values([dana, sam].map((id) => ({
+        id, name: id === dana ? "Dana" : "Sam", email: `${id}@example.test`, emailVerified: true,
+        createdAt: at(0), updatedAt: at(0),
+      })));
+      await db.insert(companyMemberships).values([dana, sam].map((principalId) => ({
+        companyId, principalType: "user", principalId, membershipRole: "operator", status: "active",
+      })));
+      const created = await db.insert(agents).values([
+        { companyId, name: "Mayer", status: "idle", adapterType: "process" },
+        { companyId, name: "Cliptoon", status: "idle", adapterType: "process" },
+        { companyId, name: "Private Penny", status: "idle", adapterType: "process", visibility: "private", createdByUserId: dana, privacyOwnerUserId: dana },
+      ]).returning();
+      [mayerId, cliptoonId, privateAgentId] = created.map((agent) => agent.id) as [string, string, string];
+      const [room] = await db.insert(projects).values({ companyId, name: "Website relaunch", status: "in_progress" }).returning();
+      roomId = room!.id;
+      lanes.danaMayer = (await openLane(dana, mayerId)).id;
+      lanes.danaCliptoon = (await openLane(dana, cliptoonId)).id;
+      lanes.samMayer = (await openLane(sam, mayerId)).id;
+    });
+
+    it("keeps one conversation for each person and agent, also when two tabs open it at once", async () => {
+      const opened = await Promise.all([openLane(sam, cliptoonId), openLane(sam, cliptoonId), openLane(sam, cliptoonId)]);
+      expect(new Set(opened.map((lane) => lane.id)).size).toBe(1);
+      expect(new Set([lanes.danaMayer, lanes.danaCliptoon, lanes.samMayer, opened[0].id]).size).toBe(4);
+      expect(opened[0]).toMatchObject({ conversationAgentId: cliptoonId, conversationUserId: sam, conversationProjectId: roomId, projectId: roomId });
+      const again = await request(as(sam)).get(`/api/projects/${roomId}/chats/${cliptoonId}`).expect(200);
+      expect(again.body.id).toBe(opened[0].id);
+    });
+
+    it("leaves a person's direct chat with the same agent alone", async () => {
+      const direct = await getConversationByAgentRefWithReadState(db, { companyId, userId: dana, agentRef: mayerId, readCondition: sql`true` });
+      expect(direct).toMatchObject({ status: "found", conversation: null });
+    });
+
+    it("shows everyone the same messages with who wrote them and who they are for", async () => {
+      const question = await say(lanes.danaMayer!, { user: dana }, "Plan the launch page", 1);
+      await say(lanes.samMayer!, { user: sam }, "Write the pricing copy", 2);
+      await say(lanes.danaCliptoon!, { user: dana }, "Make the hero video", 3);
+      await say(lanes.samMayer!, { agent: mayerId }, "Pricing copy is ready", 4);
+      const [reply] = await db.insert(issueComments).values({
+        companyId, issueId: lanes.danaMayer!, body: "Launch page is planned", authorAgentId: mayerId,
+        replyToCommentId: question, createdAt: at(5),
+      }).returning();
+      const forDana = await readTimeline(dana);
+      const forSam = await readTimeline(sam);
+      expect(forSam.entries).toEqual(forDana.entries);
+      expect(forDana.entries.map((entry) => [entry.author.name, entry.recipient.name, entry.body])).toEqual([
+        ["Dana", "Mayer", "Plan the launch page"],
+        ["Sam", "Mayer", "Write the pricing copy"],
+        ["Dana", "Cliptoon", "Make the hero video"],
+        ["Mayer", "Sam", "Pricing copy is ready"],
+        ["Mayer", "Dana", "Launch page is planned"],
+      ]);
+      expect(forDana.entries.find((entry) => entry.id === reply!.id)?.replyTo).toMatchObject({ id: question, authorName: "Dana" });
+      expect(forDana.lanes.filter((lane) => lane.mine).map((lane) => lane.agentName).sort()).toEqual(["Cliptoon", "Mayer"]);
+      expect(forSam.lanes.find((lane) => lane.issueId === lanes.danaMayer)?.mine).toBe(false);
+    });
+
+    it("pages through a busy chat without gaps or repeats", async () => {
+      const whole = await readTimeline(dana);
+      const seen: string[] = [];
+      let cursor: string | null = null;
+      do {
+        const page: ProjectChatTimelinePage = await readTimeline(dana, { limit: 2, ...(cursor ? { cursor } : {}) });
+        seen.unshift(...page.entries.map((entry) => entry.id));
+        cursor = page.nextCursor;
+      } while (cursor);
+      expect(seen).toEqual(whole.entries.map((entry) => entry.id));
+    });
+
+    it("posts a message to people once, even when the request is repeated", async () => {
+      const send = (body: string, clientRequestId: string, user = sam) =>
+        request(as(user)).post(`/api/projects/${roomId}/chat-messages`).send({ body, clientRequestId });
+      const [first, second] = await Promise.all([send("I am out tomorrow", "people-1"), send("I am out tomorrow", "people-1")]);
+      expect([first.status, second.status]).toEqual([201, 201]);
+      expect(first.body.id).toBe(second.body.id);
+      await send("Something else", "people-1").expect(409);
+      await send("Thanks", "people-1", dana).expect(201);
+      const { entries } = await readTimeline(dana);
+      const people = entries.filter((entry) => entry.recipient.type === "people");
+      expect(people.map((entry) => [entry.author.name, entry.body, entry.laneId])).toEqual([
+        ["Sam", "I am out tomorrow", null], ["Dana", "Thanks", null],
+      ]);
+    });
+
+    it("gives an agent what others said as background, without the messages of its own conversation", async () => {
+      const context = await loadProjectChatRoomContext(db, { companyId, issueId: lanes.danaMayer!, agentId: mayerId });
+      for (const body of ["Write the pricing copy", "Make the hero video", "I am out tomorrow"]) expect(context).toContain(body);
+      expect(context).not.toContain("Plan the launch page");
+      const task = await db.select({ id: issues.id }).from(issues).where(eq(issues.identifier, "PCT-1"));
+      expect(await loadProjectChatRoomContext(db, { companyId, issueId: task[0]!.id, agentId: mayerId })).toBeNull();
+    });
+
+    it("tells people which conversation waits for an answer or needs another try", async () => {
+      await db.insert(issueThreadInteractions).values({
+        companyId, issueId: lanes.danaCliptoon!, kind: "ask_user_questions", status: "pending", title: "Which colour?",
+        payload: { version: 1, questions: [] }, createdByAgentId: cliptoonId, createdAt: at(6),
+      });
+      await db.insert(issueRecoveryActions).values({
+        companyId, sourceIssueId: lanes.samMayer!, kind: "active_run_watchdog", status: "active", ownerType: "board",
+        cause: "run_failed", fingerprint: "room-1", nextAction: "Try again",
+      });
+      const { lanes: seen, entries } = await readTimeline(sam);
+      const byId = new Map(seen.map((lane) => [lane.issueId, lane]));
+      expect(byId.get(lanes.danaCliptoon!)).toMatchObject({ pendingQuestions: 1, needsRetry: false });
+      expect(byId.get(lanes.samMayer!)).toMatchObject({ pendingQuestions: 0, needsRetry: true });
+      expect(entries.find((entry) => entry.kind === "question")).toMatchObject({
+        body: "Which colour?", questionStatus: "pending", author: { name: "Cliptoon" }, recipient: { name: "Dana" },
+      });
+    });
+
+    it("lets everyone read a conversation, but only its own person write to it or change it", async () => {
+      const lane = `/api/issues/${lanes.danaMayer}`;
+      await db.update(issues).set({ identifier: "PCT-9001" }).where(eq(issues.id, lanes.danaMayer!));
+      await request(as(sam)).get(lane).expect(200);
+      const attempts = [
+        request(as(sam)).post(`${lane}/comments`).send({ body: "I take over" }),
+        request(as(sam)).patch(lane).send({ title: "Mine now" }),
+        request(as(sam)).patch(lane).send({ status: "cancelled" }),
+        request(as(sam)).put(`${lane}/title`).send({ title: "Mine now" }),
+        request(as(sam)).put(`${lane}/documents/plan`).send({ title: "Plan", format: "markdown", body: "Other plan" }),
+        request(as(sam)).delete(lane),
+        request(as(sam)).post(`${lane}/interactions/${randomUUID()}/respond`).send({ answers: [] }),
+        request(as(sam)).patch("/api/ISSUES/pct-9001").send({ title: "Mine now" }),
+        request(as(sam)).patch("/api/issues/PCT%2D9001").send({ title: "Mine now" }),
+      ];
+      expect((await Promise.all(attempts)).map((response) => response.status)).toEqual(attempts.map(() => 403));
+      const [stored] = await db.select().from(issues).where(eq(issues.id, lanes.danaMayer!));
+      expect(stored!.title).not.toBe("Mine now");
+      await request(as(dana)).put(`${lane}/title`).send({ title: "Launch" }).expect(200);
+      await request(as(sam)).post(`${lane}/read`).send({}).expect(200);
+    });
+
+    it("lets people read a private agent's messages but not write to it", async () => {
+      const lane = await openLane(dana, privateAgentId);
+      await say(lane.id, { agent: privateAgentId }, "Budget is checked", 7);
+      expect((await readTimeline(sam)).entries.some((entry) => entry.body === "Budget is checked")).toBe(true);
+      await request(as(sam)).post(`/api/projects/${roomId}/chats/${privateAgentId}`).send({}).expect(404);
+    });
+
+    it("refuses agents, people outside the company, and new messages after the project is archived", async () => {
+      const agentApp = createApp({ type: "agent", agentId: mayerId, companyId, userId: undefined } as never);
+      const outsider = createApp({ userId: "user-elsewhere", companyIds: [otherCompanyId] });
+      for (const app of [agentApp, outsider]) {
+        const read = await request(app).get(`/api/projects/${roomId}/chat-timeline`);
+        const write = await request(app).post(`/api/projects/${roomId}/chat-messages`).send({ body: "Hello", clientRequestId: "x" });
+        expect([403, 404]).toContain(read.status);
+        expect([403, 404]).toContain(write.status);
+      }
+      await db.update(projects).set({ archivedAt: at(8) }).where(eq(projects.id, roomId));
+      await request(as(dana)).post(`/api/projects/${roomId}/chat-messages`).send({ body: "Late", clientRequestId: "late" }).expect(409);
+      expect((await readTimeline(dana)).entries.length).toBeGreaterThan(0);
+    });
   });
 });

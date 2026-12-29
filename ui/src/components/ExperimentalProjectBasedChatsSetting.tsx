@@ -31,7 +31,7 @@ export function ExperimentalProjectBasedChatsSetting() {
       }
     >
       <p id="experimental-project-based-chats-description">
-        Open projects directly into an agent chat scoped to the project, with a top-header agent picker and the project’s tasks sidebar open by default. Defaults to your primary agent and remembers your selected agent and sidebar state per project in this browser.
+        Open projects directly into one chat for everyone in the project, with the project’s tasks sidebar open by default. Choose the agent for each message in the message box. This browser remembers your last choice and the sidebar for each project.
       </p>
       <p className="text-xs">
         Applies immediately in this browser. Project settings remain reachable from the header menu.

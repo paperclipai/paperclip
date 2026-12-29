@@ -434,6 +434,8 @@ function ComposerEditor({ draft, value, companyId, assigneeAgentId, prewarmEnabl
   return <LazyMarkdownEditor {...props} value={body} />;
 }
 
+const RECIPIENT_WAITS_FOR_CONFIRMATION = "The recipient changes as soon as your last message is confirmed.";
+
 export function TaskChatComposer({
   onAdd,
   creation,
@@ -802,16 +804,20 @@ export function TaskChatComposer({
   }, [draftKey]);
 
   const projectRecipient = useProjectChatRecipient();
+  const awaitingConfirmation = Boolean(replayableRequest(uncertainSubmission, draftOwner));
   const projectChatHandle: ProjectChatComposerHandle = {
     blockedReason() {
       if (queuedEdit) return "Finish editing your message before you change who it goes to.";
-      if (uncertainSubmission) return "Your last message isn't confirmed yet. Send it again or discard it before you change who it goes to.";
+      if (uncertainSubmission && !awaitingConfirmation) return "Your last message isn't confirmed yet. Send it again or discard it before you change who it goes to.";
       if (heldBehindFailure && heldMessagesRef.current.length) return "Send your waiting messages before you change who they go to.";
       if (attachmentsRef.current.some((item) => !sendingAttachmentIds?.has(item.id)))
         return "Remove the attached files before you change who the message goes to.";
       return null;
     },
-    sending: () => submittingRef.current || heldMessagesRef.current.length > 0,
+    sending: () => submittingRef.current || heldMessagesRef.current.length > 0 || awaitingConfirmation,
+    announceWait() {
+      if (awaitingConfirmation) setActionError(RECIPIENT_WAITS_FOR_CONFIRMATION);
+    },
     refuse: setActionError,
     takeText() {
       const target = replyDraft?.take();
@@ -836,11 +842,12 @@ export function TaskChatComposer({
   projectChatHandleRef.current = projectChatHandle;
   const registerProjectComposer = projectRecipient?.registerComposer;
   useEffect(() => registerProjectComposer?.(projectChatHandleRef), [registerProjectComposer]);
-  const composerSettled = !submitting && heldMessages.length === 0;
+  const composerSettled = !submitting && heldMessages.length === 0 && !awaitingConfirmation;
+  const lastSendRefused = Boolean(actionError) && actionError !== RECIPIENT_WAITS_FOR_CONFIRMATION;
   const flushProjectRecipient = projectRecipient?.flush;
   useEffect(() => {
-    if (composerSettled) flushProjectRecipient?.();
-  }, [composerSettled, flushProjectRecipient]);
+    if (composerSettled) flushProjectRecipient?.(!lastSendRefused);
+  }, [composerSettled, flushProjectRecipient, lastSendRefused]);
 
   const acceptRestoredDraft = useRef((_draft: RestoredDraft) => {});
   acceptRestoredDraft.current = (restored) => {

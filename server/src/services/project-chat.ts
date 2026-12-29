@@ -6,6 +6,7 @@ import {
   heartbeatRuns,
   issueAttachments,
   issueComments,
+  issueRecoveryActions,
   issues,
   issueThreadInteractions,
   projectChatMessages,
@@ -64,6 +65,11 @@ async function loadLanes(db: Db, input: {
     userId: sql<string>`${issues.conversationUserId}`,
     userName: authUsers.name,
     runStatus: heartbeatRuns.status,
+    needsRetry: sql<boolean>`exists (
+      select 1 from ${issueRecoveryActions} recovery
+      where recovery.company_id = ${input.companyId} and recovery.source_issue_id = ${issues.id}
+        and recovery.status in ('active', 'escalated') and recovery.owner_type in ('board', 'user')
+    )`,
   }).from(issues)
     .innerJoin(agents, and(eq(agents.id, issues.conversationAgentId), eq(agents.companyId, issues.companyId)))
     .leftJoin(authUsers, eq(authUsers.id, issues.conversationUserId))

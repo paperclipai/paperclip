@@ -78,7 +78,7 @@ export const ProjectChatEntry = memo(function ProjectChatEntry({ entry }: { entr
       data-lane={entry.laneId ?? undefined}
       className={cn("group/entry flex w-full min-w-0 flex-col gap-1", own && "items-end")}
     >
-      <div className="flex max-w-full items-center gap-2 text-xs text-muted-foreground">
+      <div className={cn("flex max-w-full items-center gap-2 text-xs text-muted-foreground", own && "flex-row-reverse px-1")}>
         {own ? null : entry.author.type === "agent" ? (
           <AgentAvatar agent={identity?.agentById.get(entry.author.id) ?? { id: entry.author.id }} name={name} size={20} />
         ) : (
@@ -137,7 +137,9 @@ export function ProjectChatActivity() {
   const working = timeline.otherLanes.filter((lane) => lane.working);
   const asking = timeline.otherLanes.filter((lane) => lane.mine && lane.pendingQuestions > 0
     && recipient.agents.some((agent) => agent.id === lane.agentId));
-  if (!timeline.failed && working.length === 0 && asking.length === 0) return null;
+  const stuck = timeline.otherLanes.filter((lane) => lane.mine && lane.needsRetry
+    && recipient.agents.some((agent) => agent.id === lane.agentId));
+  if (!timeline.failed && stuck.length === 0 && working.length === 0 && asking.length === 0) return null;
   return (
     <div
       role="status"
@@ -150,6 +152,16 @@ export function ProjectChatActivity() {
           <button type="button" className="underline" onClick={() => void timeline.retry()}>Try again</button>
         </span>
       ) : null}
+      {stuck.map((lane) => (
+        <button
+          key={`stuck:${lane.issueId}`}
+          type="button"
+          className="font-label text-destructive underline"
+          onClick={() => recipient.select(`agent:${lane.agentId}`)}
+        >
+          {lane.agentName} couldn't finish your last message
+        </button>
+      ))}
       {asking.map((lane) => (
         <button
           key={`ask:${lane.issueId}`}

@@ -1,8 +1,15 @@
 // @vitest-environment jsdom
 
+import { QueryClient } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent } from "@paperclipai/shared";
-import { isAccountStorageKey } from "./account-browser-data";
+import {
+  BROWSER_DATA_OWNER_KEY,
+  clearBrowserDataForSignOut,
+  isAccountStorageKey,
+  reconcileBrowserDataOwner,
+  startBrowserDataOwnerGuard,
+} from "./account-browser-data";
 import {
   clearProjectChatPreferenceMemory,
   readProjectChatPreference,
@@ -144,5 +151,56 @@ describe("project-chat-preferences", () => {
       agentId: "agent-recovered",
       sidebarOpen: false,
     });
+  });
+
+  it("clears in-memory and dirty fallback preferences on sign-out, account switch, cross-tab owner change, and storage removal", async () => {
+    window.localStorage.setItem(BROWSER_DATA_OWNER_KEY, "user-1");
+    window.sessionStorage.setItem(BROWSER_DATA_OWNER_KEY, "user-1");
+
+    // 1. Clean stored choice must not be resurrected after sign-out without a page reload.
+    saveProjectChatPreference("company-1", "user-1", "proj-a", { agentId: "agent-2", sidebarOpen: false });
+    await clearBrowserDataForSignOut();
+    expect(readProjectChatPreference("company-1", "user-1", "proj-a")).toEqual({});
+
+    // 2. Dirty in-memory choice (failed storage write) must also clear on sign-out.
+    const setItemSpy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("QuotaExceededError");
+    });
+    saveProjectChatPreference("company-1", "user-1", "proj-a", { agentId: "agent-dirty", sidebarOpen: false });
+    setItemSpy.mockRestore();
+    expect(readProjectChatPreference("company-1", "user-1", "proj-a")).toEqual({
+      agentId: "agent-dirty",
+      sidebarOpen: false,
+    });
+    await clearBrowserDataForSignOut();
+    expect(readProjectChatPreference("company-1", "user-1", "proj-a")).toEqual({});
+
+    // 3. Account-owner change clears in-memory choices too.
+    window.localStorage.setItem(BROWSER_DATA_OWNER_KEY, "user-1");
+    window.sessionStorage.setItem(BROWSER_DATA_OWNER_KEY, "user-1");
+    saveProjectChatPreference("company-1", "user-1", "proj-b", { agentId: "agent-3", sidebarOpen: false });
+    await reconcileBrowserDataOwner("user-2");
+    expect(readProjectChatPreference("company-1", "user-1", "proj-b")).toEqual({});
+
+    // 4. Cross-tab owner change clears dirty in-memory choices immediately.
+    window.localStorage.setItem(BROWSER_DATA_OWNER_KEY, "user-2");
+    window.sessionStorage.setItem(BROWSER_DATA_OWNER_KEY, "user-2");
+    const dirtyCrossTabSpy = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new Error("QuotaExceededError");
+    });
+    saveProjectChatPreference("company-1", "user-2", "proj-c", { agentId: "agent-4", sidebarOpen: false });
+    dirtyCrossTabSpy.mockRestore();
+    const stop = startBrowserDataOwnerGuard(new QueryClient(), window);
+    try {
+      window.dispatchEvent(new StorageEvent("storage", { key: BROWSER_DATA_OWNER_KEY, newValue: "user-3" }));
+      expect(readProjectChatPreference("company-1", "user-2", "proj-c")).toEqual({});
+    } finally {
+      stop();
+    }
+
+    // 5. Clearing localStorage directly does not resurrect a previously persisted clean key.
+    saveProjectChatPreference("company-1", "user-3", "proj-d", { agentId: "agent-5", sidebarOpen: false });
+    window.localStorage.clear();
+    expect(readProjectChatPreference("company-1", "user-3", "proj-d")).toEqual({});
   });
 });

@@ -94,7 +94,7 @@ import {
   removeLiveRunById,
 } from "../lib/optimistic-issue-runs";
 import { useConnectivityStore } from "../lib/connectivity";
-import { activeProjectChatLane } from "../lib/project-chat-active-lane";
+import { activeProjectChatLane, isVisibleProjectChatLane } from "../lib/project-chat-active-lane";
 import { queryKeys } from "../lib/queryKeys";
 import { extractCompanyPrefixFromPath, toCompanyRelativePath } from "../lib/company-routes";
 import { useLocation } from "../lib/router";
@@ -690,6 +690,13 @@ function overlaps(a: Set<string>, b: Set<string>): boolean {
   return false;
 }
 
+function isInVisibleProjectChat(pathname: string, issueId: string | null, options?: VisibleRouteOptions): boolean {
+  return issueId !== null
+    && isVisibleProjectChatLane(issueId)
+    && (options?.isForegrounded ?? isPageForegrounded())
+    && toCompanyRelativePath(pathname).startsWith("/projects/");
+}
+
 function shouldSuppressActivityToastForVisibleIssue(
   queryClient: QueryClient,
   pathname: string,
@@ -699,6 +706,7 @@ function shouldSuppressActivityToastForVisibleIssue(
   const entityType = readString(payload.entityType);
   const entityId = readString(payload.entityId);
   if (entityType !== "issue" || !entityId) return false;
+  if (isInVisibleProjectChat(pathname, entityId, options)) return true;
 
   const context = resolveVisibleIssueRouteContext(
     queryClient,
@@ -728,6 +736,8 @@ function shouldSuppressRunStatusToastForVisibleIssue(
     decodeURIComponent(visibleRunId) === readString(payload.runId)
   )
     return true;
+  const issueId = readString(payload.issueId);
+  if (isInVisibleProjectChat(pathname, issueId, options)) return true;
   const context = resolveVisibleIssueRouteContext(
     queryClient,
     pathname,
@@ -735,7 +745,6 @@ function shouldSuppressRunStatusToastForVisibleIssue(
   );
   if (!context) return false;
 
-  const issueId = readString(payload.issueId);
   if (issueId) return context.subtreeIssueRefs.has(issueId);
   const runId = readString(payload.runId);
   if (runId) return context.subtreeRunIds.has(runId);

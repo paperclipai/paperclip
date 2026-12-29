@@ -38,7 +38,7 @@ import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { loadDraft, saveDraft } from "@/lib/composer-draft";
 import { startIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
 import { isColdIssueChat } from "@/lib/issueDetailCache";
-import { setActiveProjectChatLane } from "@/lib/project-chat-active-lane";
+import { setActiveProjectChatLane, setVisibleProjectChatLanes } from "@/lib/project-chat-active-lane";
 import {
   isSelectableChatAgent,
   readProjectChatPreference,
@@ -229,9 +229,6 @@ export function ProjectChatView({
     [companyId, userId, project.id],
   );
 
-  // Bind a per-project PanelVisibilityScope (defaulting to open when unset) so
-  // PanelContext restores and persists this project's right sidebar state without
-  // clobbering global or per-agent chat panel preferences.
   const panelScopeKey = `project-chat:${prefScopeKey}`;
   const setPanelVisibleRef = useRef(setPanelVisible);
   setPanelVisibleRef.current = setPanelVisible;
@@ -312,6 +309,10 @@ export function ProjectChatView({
     companyId, project.id, laneId, session.isFetched && sessionCurrent,
   );
 
+  useLayoutEffect(
+    () => setVisibleProjectChatLanes([...lanes.map((lane) => lane.issueId), ...(laneId ? [laneId] : [])]),
+    [lanes, laneId],
+  );
   const myLaneAgentIds = useMemo(
     () => lanes.flatMap((lane) => (lane.mine ? [lane.agentId] : [])).join("\0"),
     [lanes],
@@ -356,6 +357,7 @@ export function ProjectChatView({
     }
     if (composer?.sending()) {
       waitingChoice.current = { value, quote };
+      composer.announceWait();
       return;
     }
     waitingChoice.current = null;
@@ -404,9 +406,10 @@ export function ProjectChatView({
       if (composerRef.current === handle) composerRef.current = null;
     };
   }, []);
-  const flushRecipient = useCallback(() => {
+  const flushRecipient = useCallback((sent: boolean) => {
     const waiting = waitingChoice.current;
-    if (waiting) selectRecipient(waiting.value, waiting.quote);
+    if (!sent) waitingChoice.current = null;
+    else if (waiting) selectRecipient(waiting.value, waiting.quote);
   }, [selectRecipient]);
   const recipient = useMemo<ProjectChatRecipient | null>(() => recipientValue ? {
     value: recipientValue,
@@ -532,7 +535,6 @@ export function ProjectChatView({
     }
   }, [activeAgent, effectiveChat, companyId, client, userId, project.id]);
 
-  // When a project has no selectable agents yet, still populate the right tasks sidebar.
   const noActiveAgents = !waitingForDefaultAgent && !agents.isPending && !activeAgent && agentsView.kind !== "error";
   useLayoutEffect(() => {
     if (!noActiveAgents || isMobile) return;
@@ -581,31 +583,31 @@ export function ProjectChatView({
   if (failed) {
     return (
       <QueryErrorState
-          size="page"
-          error={failed.error}
-          action="load this project chat"
-          onRetry={failed.retry}
-          retrying={failed.isFetching}
-        />
+        size="page"
+        error={failed.error}
+        action="load this project chat"
+        onRetry={failed.retry}
+        retrying={failed.isFetching}
+      />
     );
   }
 
   if (!activeAgent) {
     return (
       <div className="mx-auto flex max-w-md flex-col items-start gap-3 py-12">
-          <p className="text-sm font-medium text-foreground">No active agents available for this project.</p>
-          <p className="text-sm text-muted-foreground">
-            Create or resume an agent to start chatting in {project.name}.
-          </p>
-          <div className="flex items-center gap-2">
-            <Button variant="outline" size="sm" asChild>
-              <Link to="/agents/all">Browse agents</Link>
-            </Button>
-            <Button variant="ghost" size="sm" asChild>
-              <Link to={projectDetailHref(canonicalProjectRef, "general")}>Project settings</Link>
-            </Button>
-          </div>
+        <p className="text-sm font-medium text-foreground">No active agents available for this project.</p>
+        <p className="text-sm text-muted-foreground">
+          Create or resume an agent to start chatting in {project.name}.
+        </p>
+        <div className="flex items-center gap-2">
+          <Button variant="outline" size="sm" asChild>
+            <Link to="/agents/all">Browse agents</Link>
+          </Button>
+          <Button variant="ghost" size="sm" asChild>
+            <Link to={projectDetailHref(canonicalProjectRef, "general")}>Project settings</Link>
+          </Button>
         </div>
+      </div>
     );
   }
 

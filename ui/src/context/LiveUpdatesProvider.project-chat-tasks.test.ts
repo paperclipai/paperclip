@@ -2,6 +2,7 @@
 
 import { QueryClient } from "@tanstack/react-query";
 import { describe, expect, it } from "vitest";
+import { setVisibleProjectChatLanes } from "@/lib/project-chat-active-lane";
 import { queryKeys } from "@/lib/queryKeys";
 import { __liveUpdatesTestUtils } from "./LiveUpdatesProvider";
 
@@ -101,5 +102,25 @@ describe("LiveUpdatesProvider project chat tasks run-change invalidation", () =>
 
     expect(client.getQueryState(projectATasksKey)?.isInvalidated).toBe(false);
     client.clear();
+  });
+});
+
+describe("LiveUpdatesProvider notices about conversations in an open project chat", () => {
+  it("stay quiet for every conversation on screen, and only there", () => {
+    const client = new QueryClient();
+    const activity = (issueId: string, path: string, isForegrounded = true) =>
+      __liveUpdatesTestUtils.shouldSuppressActivityToastForVisibleIssue(client, path, { entityType: "issue", entityId: issueId }, { isForegrounded });
+    const run = (issueId: string, path: string) =>
+      __liveUpdatesTestUtils.shouldSuppressRunStatusToastForVisibleIssue(client, path, { issueId, runId: "run-1" }, { isForegrounded: true });
+    const close = setVisibleProjectChatLanes(["lane-mine", "lane-sam"]);
+    for (const lane of ["lane-mine", "lane-sam"]) {
+      expect(activity(lane, "/PAP/projects/website")).toBe(true);
+      expect(run(lane, "/PAP/projects/website")).toBe(true);
+    }
+    expect(activity("lane-elsewhere", "/PAP/projects/website")).toBe(false);
+    expect(activity("lane-sam", "/PAP/issues/PAP-1")).toBe(false);
+    expect(activity("lane-sam", "/PAP/projects/website", false)).toBe(false);
+    close();
+    expect(activity("lane-sam", "/PAP/projects/website")).toBe(false);
   });
 });

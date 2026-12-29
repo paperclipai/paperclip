@@ -1533,6 +1533,7 @@ export interface ProjectChatLane {
   userName: string | null;
   mine: boolean;
   working: boolean;
+  needsRetry: boolean;
   pendingQuestions: number;
 }
 

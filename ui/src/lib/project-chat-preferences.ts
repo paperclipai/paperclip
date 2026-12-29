@@ -48,8 +48,8 @@ export function readProjectChatPreference(
   try {
     const raw = window.localStorage.getItem(key);
     if (raw !== null) return parsePreference(raw);
-    const fallback = memoryFallback.get(key);
-    return fallback ? { ...fallback } : {};
+    memoryFallback.delete(key);
+    return {};
   } catch {
     const fallback = memoryFallback.get(key);
     return fallback ? { ...fallback } : {};

@@ -26,6 +26,7 @@ export interface ProjectChatIdentity {
 export interface ProjectChatComposerHandle {
   blockedReason: () => string | null;
   sending: () => boolean;
+  announceWait: () => void;
   refuse: (reason: string) => void;
   takeText: () => string;
   addText: (text: string) => void;
@@ -39,7 +40,7 @@ export interface ProjectChatRecipient {
   draftKey: string;
   select: (value: ProjectChatRecipientValue, quote?: string) => void;
   registerComposer: (handle: RefObject<ProjectChatComposerHandle>) => () => void;
-  flush: () => void;
+  flush: (sent: boolean) => void;
 }
 
 export const ProjectChatTimelineContext = createContext<ProjectChatTimeline | null>(null);
