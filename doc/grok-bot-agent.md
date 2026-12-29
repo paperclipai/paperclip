@@ -50,11 +50,16 @@ the original request.
 
 If a connected Bot still shows older Paperclip tools after an upgrade, select
 **Copy tool refresh prompt** in Runtime and paste it into that Bot’s chat.
-Grok checks the saved tools and task creation status options, then uses
-`RestartMcpServers` once if it needs to refresh them.
-This briefly reconnects all installed MCP servers. The saved Paperclip
-connection, credentials, permissions, app settings, and routine stay in place.
-Grok checks that the direct task tools are available without calling them.
+Grok checks the saved tools, the `backlog` and `todo` creation statuses,
+`includeAttachments` on `paperclip_grok_get_task`, and `receiptOnly` on
+`paperclip_grok_request_work`. If a check fails, Grok uses
+`RestartMcpServers` once only after confirming the restart scope and that
+every affected connection and Bot is idle. It then repeats all checks.
+If scope or idleness is uncertain, or other work is active, Grok stops.
+The restart briefly reconnects all installed MCP servers and may affect
+other Bots. It keeps the saved Paperclip connection, credentials,
+permissions, app settings, and routine.
+Grok inspects the task tool schemas without calling them.
 
 If Runtime shows **Agent access ended**, inspect and stop any open work, then
 use **Disconnect agent access** to remove the old pairing. Select **Reconnect

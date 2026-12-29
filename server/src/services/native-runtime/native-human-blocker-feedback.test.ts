@@ -135,6 +135,21 @@ describe("human blocker request admission", () => {
     await expect(assertNativeHumanBlockerRequest(db, binding, cited("approval", saved!.id))).rejects.toThrow("request_human_input");
   });
 
+  it("lets a chat wait on the linked budget approval that Paperclip filed, but not a task that needs a wake", async () => {
+    const binding = { ...await fixture(), conversationMode: true };
+    const [saved] = await db.insert(approvals).values({ companyId: binding.companyId, type: "budget_override_required",
+      requestedByAgentId: null, status: "pending", payload: {} }).returning();
+    const result = cited("approval", saved!.id);
+    await expect(assertNativeHumanBlockerRequest(db, binding, result)).rejects.toThrow("request_human_input");
+    await db.insert(issueApprovals).values({ companyId: binding.companyId, issueId: binding.issueId, approvalId: saved!.id });
+    await expect(assertNativeHumanBlockerRequest(db, binding, result)).resolves.toBeUndefined();
+    await expect(assertNativeHumanBlockerRequest(db, { ...binding, conversationMode: false }, result)).rejects.toThrow("request_human_input");
+    for (const patch of [{ type: "release" }, { status: "approved" }]) {
+      await db.update(approvals).set({ type: "budget_override_required", status: "pending", ...patch }).where(eq(approvals.id, saved!.id));
+      await expect(assertNativeHumanBlockerRequest(db, binding, result)).rejects.toThrow("request_human_input");
+    }
+  });
+
   it("accepts an open decision with continuation, then rejects expiry or a completed decision", async () => {
     const binding = await fixture();
     const [saved] = await db.insert(decisions).values({ companyId: binding.companyId, originIssueId: binding.issueId,
