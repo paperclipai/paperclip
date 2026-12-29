@@ -6973,6 +6973,23 @@ export function createToolGatewayService(
    * and credential for this one call. The run context comes only from the
    * session, never from tool arguments.
    */
+  async function executeLegacyPluginTool(
+    session: ToolGatewaySession,
+    tool: ToolGatewayDescriptor,
+    parameters: unknown,
+    executionTimeoutMs: number,
+  ) {
+    if (!session.agentId || !session.runId) {
+      throw new ToolGatewayHttpError(403, "Plugin tools require an agent run context", "agent_context_required");
+    }
+    return runWithTimeout(
+      pluginToolDispatcher!.executeTool(tool.name, parameters, {
+        agentId: session.agentId, runId: session.runId, companyId: session.companyId, projectId: session.projectId ?? "",
+      }),
+      executionTimeoutMs,
+    );
+  }
+
   async function executePluginConnectionTool(
     session: ToolGatewaySession,
     tool: ToolGatewayDescriptor,
@@ -12945,7 +12962,8 @@ export function createToolGatewayService(
   async function findApprovedTool(session: ToolGatewaySession, invocation: typeof toolInvocations.$inferSelect) {
     const digest = invocation.policyExplanation?.runOperationDigest;
     if (digest === undefined) return findToolForSession(session, invocation.toolName);
-    const { companyId, agentId, runId, issueId, catalogEntryId } = invocation;
+    const { companyId, agentId, runId, issueId } = invocation;
+    const catalogEntryId = invocation.catalogEntryId ?? stringValue(invocation.policyExplanation?.runCatalogEntryId);
     if (!agentId || !runId || !catalogEntryId) {
       throw new ToolGatewayHttpError(403, "Action unavailable for this run", "run_tool_unavailable");
     }
@@ -13242,13 +13260,7 @@ export function createToolGatewayService(
               executeBuiltinTool(session, tool, parameters, invocation.id),
               executionTimeoutMs,
             )
-          : (() => {
-              throw new ToolGatewayHttpError(
-                409,
-                "Plugin actions cannot execute outside their originating run",
-                "approved_execution_unsupported",
-              );
-            })();
+          : await executeLegacyPluginTool(session, tool, parameters, executionTimeoutMs);
       const resultValidation = await validateToolContent({
         value: result,
         direction: "result",
@@ -16705,6 +16717,7 @@ export function createToolGatewayService(
         }
         if (runDigest) {
           accessDecision.policyExplanation = { ...accessDecision.policyExplanation, runOperationDigest: runDigest,
+            ...(tool.providerType === "paperclip_plugin" && { runCatalogEntryId: tool.catalogEntryId }),
             ...(tool.requiredInstructions && { runGuidanceDigest: hashToolValue(tool.requiredInstructions) }),
           };
         }
@@ -17005,16 +17018,6 @@ export function createToolGatewayService(
       try {
         await assertCurrentGatewayIssuer(session, tool, effectiveParameters, invocationId, !!input.approvedActionRequestId);
         const executionTimeoutMs = timeoutMs(input.timeoutMs, tool);
-        if (
-          tool.providerType === "paperclip_plugin" &&
-          (!session.agentId || !session.runId)
-        ) {
-          throw new ToolGatewayHttpError(
-            403,
-            "Plugin tools require an agent run context",
-            "agent_context_required",
-          );
-        }
         const connectedMcpExecution =
           (tool.providerType === "mcp_remote_http" || tool.providerType === "provider_rest")
             ? await executeRemoteHttpTool(
@@ -17048,19 +17051,7 @@ export function createToolGatewayService(
           : tool.providerType === "paperclip_plugin_connection"
             ? await executePluginConnectionTool(session, tool, effectiveParameters, input.timeoutMs)
           : tool.providerType === "paperclip_plugin"
-            ? await runWithTimeout(
-                pluginToolDispatcher!.executeTool(
-                  tool.name,
-                  effectiveParameters,
-                  {
-                    agentId: session.agentId!,
-                    runId: session.runId!,
-                    companyId: session.companyId,
-                    projectId: session.projectId ?? "",
-                  },
-                ),
-                executionTimeoutMs,
-              )
+            ? await executeLegacyPluginTool(session, tool, effectiveParameters, executionTimeoutMs)
             : await runWithTimeout(
                 executeBuiltinTool(session, tool, effectiveParameters, invocationId),
                 executionTimeoutMs,
