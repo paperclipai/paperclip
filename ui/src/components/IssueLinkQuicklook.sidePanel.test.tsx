@@ -83,3 +83,31 @@ it("offers the side panel as the one button on the hover card, only when asked t
   await act(async () => buttons[0]!.click());
   expect(onSelect).toHaveBeenCalledTimes(1);
 });
+
+it("omits the side panel button on the hover card and opens in the side panel on title click when opensOnClick is true", async () => {
+  const issue = { id: "other-id", identifier: "ACM-2", title: "Other task", status: "todo", priority: "medium", updatedAt: new Date() };
+  vi.spyOn(api, "get").mockResolvedValue(issue);
+
+  await render({ ...peek, opensOnClick: true });
+  const trigger = [...container.querySelectorAll("a")].find((element) => element.textContent === "other")!;
+  await act(async () => {
+    trigger.focus();
+  });
+  for (let i = 0; i < 3; i += 1) {
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+  }
+
+  const card = document.body.querySelector("[data-quicklook]");
+  expect(card).toBeTruthy();
+  expect(card?.querySelector('[data-slot="task-preview-actions"]')).toBeNull();
+  expect(card?.textContent).not.toContain("Open in side panel");
+  expect(card?.textContent).not.toContain("Show in side panel");
+
+  const titleLink = card?.querySelector<HTMLAnchorElement>('[data-slot="task-preview-title"]')!;
+  expect(titleLink).toBeTruthy();
+  expect(titleLink.hasAttribute("data-side-panel-click")).toBe(true);
+  const titleClick = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 });
+  await act(async () => { titleLink.dispatchEvent(titleClick); });
+  expect(titleClick.defaultPrevented).toBe(true);
+  expect(open).toHaveBeenCalledWith({ taskRef: "ACM-2", title: "Other task" });
+});
