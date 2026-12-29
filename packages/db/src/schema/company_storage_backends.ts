@@ -14,15 +14,21 @@ import type {
   CompanyStorageBackendStoredSecretRefs,
   CompanyStorageProvider,
 } from "@paperclipai/shared";
-import { companies } from "./companies.js";
+
+export interface CompanyStorageDeletionSecretMaterial {
+  provider: "local_encrypted";
+  material: Record<string, unknown>;
+}
 
 export const companyStorageBackends = pgTable(
   "company_storage_backends",
   {
     id: uuid("id").primaryKey().defaultRandom(),
-    companyId: uuid("company_id")
-      .notNull()
-      .references(() => companies.id, { onDelete: "cascade" }),
+    // Intentionally omits an ON DELETE CASCADE foreign key to companies.id (like
+    // stored_object_deletions, execution_workspace_restore_points, and
+    // google_pending_revocations) so tombstoned BYO credentials survive until
+    // queued post-deletion object and run-log cleanup drains.
+    companyId: uuid("company_id").notNull(),
     provider: text("provider").$type<CompanyStorageProvider>().notNull(),
     status: text("status").$type<CompanyStorageBackendStatus>().notNull().default("active"),
     config: jsonb("config")
@@ -31,6 +37,9 @@ export const companyStorageBackends = pgTable(
     secretRefs: jsonb("secret_refs")
       .$type<CompanyStorageBackendStoredSecretRefs>()
       .notNull(),
+    deletionSecretMaterials: jsonb("deletion_secret_materials")
+      .$type<Record<string, CompanyStorageDeletionSecretMaterial> | null>(),
+    pendingCompanyDeletionAt: timestamp("pending_company_deletion_at", { withTimezone: true }),
     fallbackReadDefault: boolean("fallback_read_default").notNull().default(true),
     lastProbedAt: timestamp("last_probed_at", { withTimezone: true }),
     createdByUserId: text("created_by_user_id"),

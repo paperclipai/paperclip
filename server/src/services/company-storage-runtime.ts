@@ -46,6 +46,16 @@ export function wrapWithCompanyStorageRouter(
         throw err;
       }
     },
+    loadCompanyBackendGenerations: async (companyIds) => {
+      try {
+        return await backendsSvc.loadActiveProviderGenerationsForCompanies(companyIds);
+      } catch (err) {
+        if (isDatabasePoolClosedError(err)) {
+          return new Map(companyIds.map((id) => [id, null]));
+        }
+        throw err;
+      }
+    },
   });
 }
 

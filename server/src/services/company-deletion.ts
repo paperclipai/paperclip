@@ -22,6 +22,11 @@ import type { Db } from "@paperclipai/db";
 import { eq, inArray } from "drizzle-orm";
 import { createAgentLifecycle, processAgentLifecycle } from "./agent-lifecycle.js";
 import { requestRestorePointDeletion } from "./git-restore-point-ledger.js";
+import {
+  prepareCompanyStorageBackendDeletion,
+  retainCompanyStorageBackendForDeletion,
+  settleDeletedCompanyStorageBackend,
+} from "./company-storage-deletion.js";
 import { requestCompanyStoredObjectDeletion } from "./tool-access/connections/stored-object-deletion.js";
 import { queueCompanyGoogleRevocations } from "./tool-access/connections/google-pending-revocation.js";
 import { agentLifecycleCompanyDeletion } from "../modules/agent-lifecycle/company-deletion.js";
@@ -104,6 +109,7 @@ async function lockCompanyAndSweepLateActivity(tx: DeletionTx, companyId: string
 
 export async function deleteCompany(db: Db, id: string, actorUserId?: string | null) {
   await preparePhotonCompanyDeletion(db, id, actorUserId);
+  const presealedStorageMaterials = await prepareCompanyStorageBackendDeletion(db, id);
   const tailscaleDeletion = createTailscaleCompanyDeletion();
   const lifecycle = createAgentLifecycle(db);
   const companyAgents = await db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, id));
@@ -123,6 +129,11 @@ export async function deleteCompany(db: Db, id: string, actorUserId?: string | n
           .where(eq(companies.id, id)).for("no key update");
         if (!existing) return null;
         await requestCompanyStoredObjectDeletion(tx as unknown as Db, id);
+        await retainCompanyStorageBackendForDeletion(
+          tx as unknown as Db,
+          id,
+          presealedStorageMaterials,
+        );
         await queueCompanyGoogleRevocations(tx as unknown as Db, id, "company_deleted");
         await mcpCompanyDeletion.deleteCompanyData(tx, id);
         await notifyExternalObjectRefresh(tx, id);
@@ -199,6 +210,7 @@ export async function deleteCompany(db: Db, id: string, actorUserId?: string | n
         await tx.delete(assets).where(eq(assets.companyId, id));
         await tx.delete(goals).where(eq(goals.companyId, id));
         await requestRestorePointDeletion(tx, { companyId: id });
+        await settleDeletedCompanyStorageBackend(tx as unknown as Db, id);
         await tx.delete(executionWorkspaces).where(eq(executionWorkspaces.companyId, id));
         await tx.delete(projects).where(eq(projects.companyId, id));
         await lockAgentsAndSweepLateActivity(tx, id);

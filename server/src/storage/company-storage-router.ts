@@ -30,11 +30,21 @@ export interface CompanyStorageBackendGenerationDescriptor {
   buildProvider: () => Promise<StorageProvider>;
 }
 
+export interface ResolvedCompanyCleanupTarget {
+  effectiveProvider: StorageProviderId;
+  primaryService: StorageService;
+  defaultService: StorageService | null;
+  fallbackReadDefault: boolean;
+}
+
 export interface CompanyStorageRouter extends StorageService {
   readonly [ROUTER_BRAND]: true;
   invalidateCompany(companyId?: string): void;
   resolveProviderForCompany(companyId: string): Promise<ResolvedCompanyStorageBackend | null>;
   resolveServiceForCompany(companyId: string): Promise<StorageService>;
+  resolveCleanupTargetsForCompanies(
+    companyIds: readonly string[],
+  ): Promise<Map<string, ResolvedCompanyCleanupTarget>>;
   effectiveProviderIdForCompany(companyId: string): Promise<StorageProviderId>;
   effectiveDestinationNamespaceForCompany(companyId: string): Promise<string>;
 }
@@ -50,6 +60,9 @@ export interface CreateCompanyStorageRouterOptions {
   loadCompanyBackendGeneration?: (
     companyId: string,
   ) => Promise<CompanyStorageBackendGenerationDescriptor | null>;
+  loadCompanyBackendGenerations?: (
+    companyIds: readonly string[],
+  ) => Promise<Map<string, CompanyStorageBackendGenerationDescriptor | null>>;
   /**
    * Option B (unit-test seam): direct loader with optional TTL when no durable
    * generation descriptor is supplied.
@@ -193,14 +206,11 @@ export function createCompanyStorageRouter(
     byGeneration.set(generationKey, { companyId, resolved });
   }
 
-  async function resolveViaGeneration(
+  async function instantiateFromDescriptor(
     companyId: string,
-    loader: NonNullable<CreateCompanyStorageRouterOptions["loadCompanyBackendGeneration"]>,
-  ): Promise<ResolvedRouterBackend | null> {
-    const epochBefore = currentEpoch(companyId);
-    const descriptor = await loader(companyId);
-    if (!descriptor) return null;
-
+    descriptor: CompanyStorageBackendGenerationDescriptor,
+    epochBefore: string,
+  ): Promise<ResolvedRouterBackend> {
     const hit = byGeneration.get(descriptor.generationKey);
     if (hit) {
       byGeneration.delete(descriptor.generationKey);
@@ -235,6 +245,16 @@ export function createCompanyStorageRouter(
 
     inFlightByGeneration.set(descriptor.generationKey, buildPromise);
     return buildPromise;
+  }
+
+  async function resolveViaGeneration(
+    companyId: string,
+    loader: NonNullable<CreateCompanyStorageRouterOptions["loadCompanyBackendGeneration"]>,
+  ): Promise<ResolvedRouterBackend | null> {
+    const epochBefore = currentEpoch(companyId);
+    const descriptor = await loader(companyId);
+    if (!descriptor) return null;
+    return instantiateFromDescriptor(companyId, descriptor, epochBefore);
   }
 
   async function resolveForCompany(companyId: string): Promise<ResolvedRouterBackend | null> {
@@ -327,6 +347,68 @@ export function createCompanyStorageRouter(
       return entry ? entry.service : defaultStorage;
     },
 
+    async resolveCleanupTargetsForCompanies(
+      companyIds: readonly string[],
+    ): Promise<Map<string, ResolvedCompanyCleanupTarget>> {
+      const uniqueIds = [...new Set(companyIds.filter(Boolean))];
+      const out = new Map<string, ResolvedCompanyCleanupTarget>();
+      if (uniqueIds.length === 0) return out;
+
+      if (options.loadCompanyBackendGenerations) {
+        const epochsBefore = new Map(uniqueIds.map((id) => [id, currentEpoch(id)]));
+        const descriptors = await options.loadCompanyBackendGenerations(uniqueIds);
+        await Promise.all(
+          uniqueIds.map(async (cid) => {
+            const descriptor = descriptors.get(cid) ?? null;
+            if (!descriptor) {
+              out.set(cid, {
+                effectiveProvider: defaultStorage.provider,
+                primaryService: defaultStorage,
+                defaultService: null,
+                fallbackReadDefault: false,
+              });
+              return;
+            }
+            const resolved = await instantiateFromDescriptor(
+              cid,
+              descriptor,
+              epochsBefore.get(cid)!,
+            );
+            out.set(cid, {
+              effectiveProvider: resolved.provider.id,
+              primaryService: resolved.service,
+              defaultService: defaultStorage,
+              fallbackReadDefault: resolved.fallbackReadDefault,
+            });
+          }),
+        );
+        return out;
+      }
+
+      await Promise.all(
+        uniqueIds.map(async (cid) => {
+          const entry = await resolveForCompany(cid);
+          out.set(
+            cid,
+            entry
+              ? {
+                  effectiveProvider: entry.provider.id,
+                  primaryService: entry.service,
+                  defaultService: defaultStorage,
+                  fallbackReadDefault: entry.fallbackReadDefault,
+                }
+              : {
+                  effectiveProvider: defaultStorage.provider,
+                  primaryService: defaultStorage,
+                  defaultService: null,
+                  fallbackReadDefault: false,
+                },
+          );
+        }),
+      );
+      return out;
+    },
+
     async effectiveProviderIdForCompany(companyId: string): Promise<StorageProviderId> {
       if (options.loadCompanyBackendGeneration) {
         const descriptor = await options.loadCompanyBackendGeneration(companyId);
@@ -410,12 +492,12 @@ export function createCompanyStorageRouter(
         return;
       }
       await custom.service.deleteObject(companyId, objectKey, deleteOptions);
-      if (custom.fallbackReadDefault) {
-        await defaultStorage.deleteObject(companyId, objectKey, deleteOptions).catch((err) => {
-          if (isObjectNotFoundError(err)) return;
-          throw err;
-        });
-      }
+      // Always delete any pre-BYO copy from the default bucket as well,
+      // regardless of the read-only fallbackReadDefault preference.
+      await defaultStorage.deleteObject(companyId, objectKey, deleteOptions).catch((err) => {
+        if (isObjectNotFoundError(err)) return;
+        throw err;
+      });
     },
 
     async abortIncompleteUploads(

@@ -117,19 +117,52 @@ export function createPublicMcpTransfers(db: Db, oauth: PublicMcpOAuth, api: Api
         sql`(${mcpAttachmentUploads.attachmentId} IS NULL OR NOT EXISTS (
           SELECT 1 FROM issue_attachments attachment WHERE attachment.id = ${mcpAttachmentUploads.attachmentId}))`,
       )).orderBy(asc(mcpAttachmentUploads.id)).limit(20).for("update", { skipLocked: true });
+      const targetsByCompany = routerMode && abandoned.length > 0
+        ? await storage.resolveCleanupTargetsForCompanies([
+            ...new Set(abandoned.map((u) => u.companyId)),
+          ])
+        : null;
       for (const upload of abandoned) {
         try {
-          if (routerMode) {
-            const effectiveProvider = await resolveEffectiveStorageProvider(storage, upload.companyId);
-            const custom = await storage.resolveProviderForCompany(upload.companyId);
+          if (targetsByCompany) {
+            const target = targetsByCompany.get(upload.companyId);
+            if (!target) continue;
             const matches =
-              upload.storageProvider === effectiveProvider ||
-              Boolean(custom?.fallbackReadDefault && upload.storageProvider === storage.provider);
+              upload.storageProvider === target.effectiveProvider ||
+              upload.storageProvider === storage.provider;
             if (!matches) continue;
-          }
-          await storage.deleteObject(upload.companyId, upload.objectKey);
-          if ((await storage.headObject(upload.companyId, upload.objectKey)).exists !== false) {
-            throw new Error("MCP upload storage cleanup could not be confirmed");
+            await target.primaryService.deleteObject(upload.companyId, upload.objectKey);
+            if (target.defaultService) {
+              await target.defaultService
+                .deleteObject(upload.companyId, upload.objectKey)
+                .catch((err: unknown) => {
+                  const status = (err as { status?: number; statusCode?: number; code?: string; name?: string }) ?? {};
+                  if (
+                    status.status === 404 ||
+                    status.statusCode === 404 ||
+                    status.code === "ENOENT" ||
+                    status.code === "NoSuchKey" ||
+                    status.name === "NoSuchKey"
+                  ) {
+                    return;
+                  }
+                  throw err;
+                });
+            }
+            const [primaryHead, defaultHead] = await Promise.all([
+              target.primaryService.headObject(upload.companyId, upload.objectKey),
+              target.defaultService
+                ? target.defaultService.headObject(upload.companyId, upload.objectKey)
+                : Promise.resolve({ exists: false as const }),
+            ]);
+            if (primaryHead.exists !== false || defaultHead.exists !== false) {
+              throw new Error("MCP upload storage cleanup could not be confirmed");
+            }
+          } else {
+            await storage.deleteObject(upload.companyId, upload.objectKey);
+            if ((await storage.headObject(upload.companyId, upload.objectKey)).exists !== false) {
+              throw new Error("MCP upload storage cleanup could not be confirmed");
+            }
           }
         } catch {
           // Cleanup is opportunistic across companies. Retain this uncertainty

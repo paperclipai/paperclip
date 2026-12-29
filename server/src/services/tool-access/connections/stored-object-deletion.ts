@@ -1,6 +1,7 @@
 import { asc, eq, lte, sql } from "drizzle-orm";
 import { assets, heartbeatRuns, runnerApiResponseReservations, storedObjectDeletions, type Db } from "@paperclipai/db";
 import { isRunLogStoreType, type RunLogStore } from "../../run-log-store.js";
+import { settleDeletedCompanyStorageBackend } from "../../company-storage-deletion.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
 import type { StorageService } from "../../../storage/types.js";
 
@@ -42,6 +43,7 @@ export function createStoredObjectDeletion(db: Db, deps: {
       .orderBy(asc(storedObjectDeletions.notBefore), asc(storedObjectDeletions.id))
       .limit(OBJECT_BATCH_SIZE);
     let failure: unknown = null;
+    const touchedCompanyIds = new Set<string>();
     for (const row of rows) {
       if (signal.aborted) break;
       try {
@@ -54,6 +56,7 @@ export function createStoredObjectDeletion(db: Db, deps: {
           await deps.storage().deleteObject(row.companyId, row.objectKey, { signal, allVersions: true });
         }
         await db.delete(storedObjectDeletions).where(eq(storedObjectDeletions.id, row.id));
+        touchedCompanyIds.add(row.companyId);
       } catch (error) {
         failure ??= error;
         await db
@@ -65,6 +68,9 @@ export function createStoredObjectDeletion(db: Db, deps: {
           })
           .where(eq(storedObjectDeletions.id, row.id));
       }
+    }
+    for (const cid of touchedCompanyIds) {
+      await settleDeletedCompanyStorageBackend(db, cid).catch(() => {});
     }
     if (failure) throw failure;
   }

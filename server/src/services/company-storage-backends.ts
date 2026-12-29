@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 import {
   companySecrets,
   companyStorageBackends,
@@ -33,6 +33,10 @@ import {
   invalidateCompanyStorageRouterCache,
   type ResolvedCompanyStorageBackend,
 } from "../storage/company-storage-router.js";
+import {
+  extractCompanyStorageReferencedSecretIds,
+  resolveTombstonedCompanyStorageSecret,
+} from "./company-storage-deletion.js";
 import { createS3StorageProvider } from "../storage/s3-provider.js";
 import type { StorageProvider } from "../storage/types.js";
 import { instanceSettingsService } from "./instance-settings.js";
@@ -110,10 +114,22 @@ async function validateAndResolveS3EndpointUrl(
   return parsed.toString().replace(/\/+$/, "");
 }
 
-async function readStreamToBuffer(stream: Readable): Promise<Buffer> {
+async function readBoundedStreamToBuffer(stream: Readable, maxBytes: number): Promise<Buffer> {
   const chunks: Buffer[] = [];
-  for await (const chunk of stream) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  let total = 0;
+  try {
+    for await (const chunk of stream) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.byteLength;
+      if (total > maxBytes) {
+        stream.destroy();
+        throw new Error(`Probe response exceeded maximum expected size of ${maxBytes} bytes`);
+      }
+      chunks.push(buf);
+    }
+  } catch (err) {
+    stream.destroy();
+    throw err;
   }
   return Buffer.concat(chunks);
 }
@@ -184,19 +200,42 @@ export function companyStorageBackendsService(
     const [row] = await db
       .select()
       .from(companyStorageBackends)
-      .where(eq(companyStorageBackends.companyId, companyId));
+      .where(
+        and(
+          eq(companyStorageBackends.companyId, companyId),
+          isNull(companyStorageBackends.pendingCompanyDeletionAt),
+        ),
+      );
     return row ?? null;
   }
 
-  async function resolveCompanySecret(companyId: string, secretId: string): Promise<string> {
-    return secretsSvc.resolveSecretValue(companyId, secretId, "latest", {
-      accessContext: {
-        consumerType: "system",
-        consumerId: "company_storage_backend",
-        actorType: "system",
-        actorId: null,
-      },
-    });
+  async function resolveCompanySecret(
+    rowOrCompanyId: CompanyStorageBackendRow | string,
+    secretId: string,
+  ): Promise<string> {
+    const companyId =
+      typeof rowOrCompanyId === "string" ? rowOrCompanyId : rowOrCompanyId.companyId;
+    const row = typeof rowOrCompanyId === "string" ? null : rowOrCompanyId;
+    if (row && row.pendingCompanyDeletionAt !== null) {
+      const tombstoned = await resolveTombstonedCompanyStorageSecret(row, secretId);
+      if (tombstoned !== null) return tombstoned;
+    }
+    try {
+      return await secretsSvc.resolveSecretValue(companyId, secretId, "latest", {
+        accessContext: {
+          consumerType: "system",
+          consumerId: "company_storage_backend",
+          actorType: "system",
+          actorId: null,
+        },
+      });
+    } catch (err) {
+      if (row) {
+        const tombstoned = await resolveTombstonedCompanyStorageSecret(row, secretId);
+        if (tombstoned !== null) return tombstoned;
+      }
+      throw err;
+    }
   }
 
   async function assertSecretBelongsToCompany(companyId: string, secretId: string): Promise<void> {
@@ -233,22 +272,6 @@ export function companyStorageBackendsService(
     return created.id;
   }
 
-  function extractReferencedSecretIds(row: CompanyStorageBackendRow): string[] {
-    if (row.provider === "s3") {
-      const refs = row.secretRefs as CompanyStorageS3SecretRefs;
-      return [
-        refs.accessKeyIdSecretId,
-        refs.secretAccessKeySecretId,
-        ...(refs.sessionTokenSecretId ? [refs.sessionTokenSecretId] : []),
-      ].filter(Boolean);
-    }
-    const refs = row.secretRefs as CompanyStorageAzureBlobSecretRefs;
-    return [
-      ...(refs.accountKeySecretId ? [refs.accountKeySecretId] : []),
-      ...(refs.clientSecretSecretId ? [refs.clientSecretSecretId] : []),
-    ].filter(Boolean);
-  }
-
   async function instantiateProviderFromRow(
     row: CompanyStorageBackendRow,
   ): Promise<StorageProvider> {
@@ -257,10 +280,10 @@ export function companyStorageBackendsService(
       const refs = row.secretRefs as CompanyStorageS3SecretRefs;
       const [endpoint, accessKeyId, secretAccessKey, sessionToken] = await Promise.all([
         validateAndResolveS3EndpointUrl(cfg.endpoint, options),
-        resolveCompanySecret(row.companyId, refs.accessKeyIdSecretId),
-        resolveCompanySecret(row.companyId, refs.secretAccessKeySecretId),
+        resolveCompanySecret(row, refs.accessKeyIdSecretId),
+        resolveCompanySecret(row, refs.secretAccessKeySecretId),
         refs.sessionTokenSecretId
-          ? resolveCompanySecret(row.companyId, refs.sessionTokenSecretId)
+          ? resolveCompanySecret(row, refs.sessionTokenSecretId)
           : Promise.resolve(undefined),
       ]);
       return createS3StorageProvider({
@@ -286,7 +309,7 @@ export function companyStorageBackendsService(
       if (!refs.accountKeySecretId) {
         throw unprocessable("Azure Blob shared_key backend is missing accountKeySecretId");
       }
-      const accountKey = await resolveCompanySecret(row.companyId, refs.accountKeySecretId);
+      const accountKey = await resolveCompanySecret(row, refs.accountKeySecretId);
       return createAzureBlobStorageProvider({
         authMode: "shared_key",
         containerUrl: cfg.containerUrl,
@@ -301,7 +324,7 @@ export function companyStorageBackendsService(
     if (!refs.clientSecretSecretId || !cfg.tenantId || !cfg.clientId) {
       throw unprocessable("Azure Blob Entra Service Principal backend is incomplete");
     }
-    const clientSecret = await resolveCompanySecret(row.companyId, refs.clientSecretSecretId);
+    const clientSecret = await resolveCompanySecret(row, refs.clientSecretSecretId);
     return createAzureBlobStorageProvider({
       authMode: "entra_service_principal",
       companyId: row.companyId,
@@ -442,7 +465,13 @@ export function companyStorageBackendsService(
         signal,
       });
       const readBack = await provider.getObject({ objectKey: probeKey, signal });
-      const actualBytes = await readStreamToBuffer(readBack.stream);
+      if (readBack.contentLength !== undefined && readBack.contentLength > payload.byteLength) {
+        readBack.stream.destroy();
+        throw new Error(
+          `Probe response content-length ${readBack.contentLength} exceeded expected ${payload.byteLength} bytes`,
+        );
+      }
+      const actualBytes = await readBoundedStreamToBuffer(readBack.stream, payload.byteLength);
       const actualSha256 = createHash("sha256").update(actualBytes).digest("hex");
       if (actualSha256 !== expectedSha256) {
         throw new Error("Round-trip SHA-256 verification failed");
@@ -696,45 +725,113 @@ export function companyStorageBackendsService(
       await assertByocStorageEnabled();
       const deletedRows = await db
         .delete(companyStorageBackends)
-        .where(eq(companyStorageBackends.companyId, companyId))
+        .where(
+          and(
+            eq(companyStorageBackends.companyId, companyId),
+            isNull(companyStorageBackends.pendingCompanyDeletionAt),
+          ),
+        )
         .returning({ id: companyStorageBackends.id });
       invalidateCompanyStorageRouterCache(companyId);
       return { deleted: deletedRows.length > 0 };
     },
 
+    async loadActiveProviderGenerationsForCompanies(
+      companyIds: readonly string[],
+    ): Promise<Map<string, CompanyStorageBackendGenerationDescriptor | null>> {
+      const uniqueCompanyIds = [...new Set(companyIds.filter(Boolean))];
+      const result = new Map<string, CompanyStorageBackendGenerationDescriptor | null>();
+      for (const cid of uniqueCompanyIds) result.set(cid, null);
+      if (uniqueCompanyIds.length === 0) return result;
+
+      const [experimental, rows] = await Promise.all([
+        instanceSettings.getExperimental(),
+        db
+          .select()
+          .from(companyStorageBackends)
+          .where(inArray(companyStorageBackends.companyId, uniqueCompanyIds)),
+      ]);
+      const byocEnabled = experimental.enableByocStorage === true;
+      const eligibleRows = rows.filter(
+        (row) =>
+          row.pendingCompanyDeletionAt !== null ||
+          (byocEnabled && row.status === "active"),
+      );
+      if (eligibleRows.length === 0) return result;
+
+      const liveSecretIds = [
+        ...new Set(
+          eligibleRows
+            .filter((row) => row.pendingCompanyDeletionAt === null)
+            .flatMap((row) => extractCompanyStorageReferencedSecretIds(row)),
+        ),
+      ];
+      const secretMetaRows =
+        liveSecretIds.length > 0
+          ? await db
+              .select({
+                id: companySecrets.id,
+                companyId: companySecrets.companyId,
+                latestVersion: companySecrets.latestVersion,
+                status: companySecrets.status,
+                updatedAt: companySecrets.updatedAt,
+              })
+              .from(companySecrets)
+              .where(inArray(companySecrets.id, liveSecretIds))
+          : [];
+      const secretsByCompany = new Map<string, typeof secretMetaRows>();
+      for (const s of secretMetaRows) {
+        let bucket = secretsByCompany.get(s.companyId);
+        if (!bucket) {
+          bucket = [];
+          secretsByCompany.set(s.companyId, bucket);
+        }
+        bucket.push(s);
+      }
+
+      for (const row of eligibleRows) {
+        const isTombstoned = row.pendingCompanyDeletionAt !== null;
+        const referencedIds = new Set(extractCompanyStorageReferencedSecretIds(row));
+        const companySecretsMeta = (secretsByCompany.get(row.companyId) ?? []).filter((s) =>
+          referencedIds.has(s.id),
+        );
+        const secretFingerprint = isTombstoned
+          ? `tombstoned:${row.pendingCompanyDeletionAt!.getTime()}`
+          : companySecretsMeta
+              .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+              .map((s) => `${s.id}:${s.status}:v${s.latestVersion}:${s.updatedAt.getTime()}`)
+              .join("|");
+        const fallbackReadDefault = isTombstoned ? true : row.fallbackReadDefault;
+        const generationKey = createHash("sha256")
+          .update(
+            JSON.stringify([
+              row.companyId,
+              row.id,
+              row.provider,
+              row.status,
+              fallbackReadDefault,
+              row.updatedAt.getTime(),
+              row.config,
+              row.secretRefs,
+              secretFingerprint,
+            ]),
+          )
+          .digest("hex");
+        result.set(row.companyId, {
+          generationKey,
+          providerId: row.provider,
+          fallbackReadDefault,
+          buildProvider: () => instantiateProviderFromRow(row),
+        });
+      }
+      return result;
+    },
+
     async loadActiveProviderGenerationForCompany(
       companyId: string,
     ): Promise<CompanyStorageBackendGenerationDescriptor | null> {
-      const experimental = await instanceSettings.getExperimental();
-      if (experimental.enableByocStorage !== true) {
-        return null;
-      }
-      const row = await getRow(companyId);
-      if (!row || row.status !== "active") {
-        return null;
-      }
-      const secretIds = extractReferencedSecretIds(row);
-      const secretMeta = secretIds.length > 0
-        ? await db.select({
-            id: companySecrets.id,
-            latestVersion: companySecrets.latestVersion,
-            status: companySecrets.status,
-            updatedAt: companySecrets.updatedAt,
-          }).from(companySecrets).where(and(eq(companySecrets.companyId, companyId), inArray(companySecrets.id, secretIds)))
-        : [];
-      const secretFingerprint = secretMeta
-        .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-        .map((s) => `${s.id}:${s.status}:v${s.latestVersion}:${s.updatedAt.getTime()}`)
-        .join("|");
-      const generationKey = createHash("sha256")
-        .update(JSON.stringify([row.companyId, row.id, row.provider, row.status, row.fallbackReadDefault, row.updatedAt.getTime(), row.config, row.secretRefs, secretFingerprint]))
-        .digest("hex");
-      return {
-        generationKey,
-        providerId: row.provider,
-        fallbackReadDefault: row.fallbackReadDefault,
-        buildProvider: () => instantiateProviderFromRow(row),
-      };
+      const batch = await this.loadActiveProviderGenerationsForCompanies([companyId]);
+      return batch.get(companyId) ?? null;
     },
 
     async loadActiveProviderForCompany(

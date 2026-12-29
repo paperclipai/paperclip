@@ -1,5 +1,5 @@
 {
-  "id": "6504117f-d781-4cdf-ac4b-ed33a6b76f09",
+  "id": "76e369ef-e4cb-4c29-bd45-af9897ac6dd1",
   "prevId": "398c05a6-f31b-4798-bfe9-7c63b7b70fa7",
   "version": "7",
   "dialect": "postgresql",
@@ -24922,6 +24922,18 @@
           "primaryKey": false,
           "notNull": true
         },
+        "deletion_secret_materials": {
+          "name": "deletion_secret_materials",
+          "type": "jsonb",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "pending_company_deletion_at": {
+          "name": "pending_company_deletion_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "fallback_read_default": {
           "name": "fallback_read_default",
           "type": "boolean",
@@ -25000,21 +25012,7 @@
           "with": {}
         }
       },
-      "foreignKeys": {
-        "company_storage_backends_company_id_companies_id_fk": {
-          "name": "company_storage_backends_company_id_companies_id_fk",
-          "tableFrom": "company_storage_backends",
-          "tableTo": "companies",
-          "columnsFrom": [
-            "company_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
+      "foreignKeys": {},
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
       "policies": {},

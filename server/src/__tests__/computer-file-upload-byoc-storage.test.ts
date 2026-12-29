@@ -50,6 +50,7 @@ import {
   computerTransferDownloadRoutes,
 } from "../routes/computer-file-uploads.js";
 import { createComputerFileUploadService } from "../services/computer-file-upload.js";
+import { createObjectRunLogStore } from "../services/object-run-log-store.js";
 
 const COMPANY_A = "11111111-1111-4111-8111-111111111111";
 const COMPANY_B = "22222222-2222-4222-8222-222222222222";
@@ -82,7 +83,8 @@ function makeComputerEnvironment(): Environment {
 }
 
 function createPresigningMemoryProvider(id: "s3" | "azure_blob", origin: string) {
-  const objects = new Map<string, { bytes: Buffer; contentType: string }>();
+  const objects = new Map<string, { bytes: Buffer; contentType: string; etag: string }>();
+  let nextRev = 1;
   const deletedKeys: string[] = [];
   const provider: StorageProvider = {
     id,
@@ -96,7 +98,7 @@ function createPresigningMemoryProvider(id: "s3" | "azure_blob", origin: string)
             }
             return Buffer.concat(chunks);
           })();
-      objects.set(input.objectKey, { bytes, contentType: input.contentType });
+      objects.set(input.objectKey, { bytes, contentType: input.contentType, etag: `"etag-${nextRev++}"` });
       return { integrity: "server_verified_md5" };
     },
     async getObject(input) {
@@ -108,16 +110,47 @@ function createPresigningMemoryProvider(id: "s3" | "azure_blob", origin: string)
         stream: Readable.from(found.bytes),
         contentType: found.contentType,
         contentLength: found.bytes.length,
+        etag: found.etag,
       };
     },
     async headObject(input) {
       const found = objects.get(input.objectKey);
       if (!found) return { exists: false };
-      return { exists: true, contentType: found.contentType, contentLength: found.bytes.length };
+      return {
+        exists: true,
+        contentType: found.contentType,
+        contentLength: found.bytes.length,
+        etag: found.etag,
+      };
     },
     async deleteObject(input) {
       deletedKeys.push(input.objectKey);
       objects.delete(input.objectKey);
+    },
+    async putObjectConditional(input) {
+      const existing = objects.get(input.objectKey);
+      if ("ifNoneMatch" in input && input.ifNoneMatch === "*" && existing) {
+        throw Object.assign(new Error("PreconditionFailed"), {
+          status: 412,
+          name: "PreconditionFailed",
+        });
+      }
+      if ("ifMatch" in input && input.ifMatch !== undefined && existing?.etag !== input.ifMatch) {
+        throw Object.assign(new Error("PreconditionFailed"), {
+          status: 412,
+          name: "PreconditionFailed",
+        });
+      }
+      const bytes = Buffer.isBuffer(input.body) ? Buffer.from(input.body) : Buffer.alloc(0);
+      const etag = `"etag-${nextRev++}"`;
+      objects.set(input.objectKey, { bytes, contentType: input.contentType, etag });
+      return { etag };
+    },
+    async listObjects(input) {
+      const keys = [...objects.keys()]
+        .filter((k) => k.startsWith(input.prefix))
+        .sort();
+      return { keys };
     },
     async presignPutObject(input) {
       return {
@@ -419,5 +452,77 @@ describe("computer file uploads with CompanyStorageRouter", () => {
     await expect(
       localFallbackRouter.presignGetObject!(COMPANY_A, historicalKey, { expiresInSeconds: 300 }),
     ).rejects.toMatchObject({ status: 422 });
+
+    // 4. Deleting historical files or run logs removes pre-BYO copies from default storage
+    // even when fallbackReadDefault is false, and resolveCleanupTargetsForCompanies batches lookups!
+    let batchCalls = 0;
+    const strictRouter = createCompanyStorageRouter({
+      defaultStorage: createStorageService(defaultS3.provider),
+      loadCompanyBackendGenerations: async (cids) => {
+        batchCalls += 1;
+        return new Map(
+          cids.map((cid) => [
+            cid,
+            cid === COMPANY_A
+              ? {
+                  generationKey: "gen-strict-no-fallback",
+                  providerId: "azure_blob" as const,
+                  fallbackReadDefault: false,
+                  buildProvider: async () => byoAzure.provider,
+                }
+              : null,
+          ]),
+        );
+      },
+    });
+    const batchTargets = await strictRouter.resolveCleanupTargetsForCompanies([
+      COMPANY_A,
+      COMPANY_A,
+      COMPANY_B,
+    ]);
+    expect(batchCalls).toBe(1);
+    expect(batchTargets.get(COMPANY_A)?.effectiveProvider).toBe("azure_blob");
+    expect(batchTargets.get(COMPANY_B)?.effectiveProvider).toBe("s3");
+
+    await strictRouter.deleteObject(COMPANY_A, historicalKey);
+    expect(defaultS3.objects.has(historicalKey)).toBe(false);
+
+    const strictLogStore = createObjectRunLogStore({
+      provider: defaultS3.provider,
+      keyPrefix: "run-logs",
+      resolveCompanyBackend: async (cid) =>
+        cid === COMPANY_A ? { provider: byoAzure.provider, fallbackReadDefault: false } : null,
+      assertWriterAuthority: async () => {},
+    });
+    const preByoLogStore = createObjectRunLogStore({
+      provider: defaultS3.provider,
+      keyPrefix: "run-logs",
+      resolveCompanyBackend: async () => null,
+      assertWriterAuthority: async () => {},
+    });
+    const oldLogHandle = await preByoLogStore.begin({
+      companyId: COMPANY_A,
+      agentId: AGENT_A,
+      runId: "run-pre-byo-delete-check",
+      newRun: true,
+      assertWriterAuthority: async () => {},
+    });
+    await preByoLogStore.append(oldLogHandle, {
+      stream: "stdout",
+      chunk: "pre-byo-log-must-be-deleted\n",
+      ts: "2026-12-28T00:05:00.000Z",
+      seq: 1,
+    });
+    await preByoLogStore.finalize(oldLogHandle);
+    expect(
+      [...defaultS3.objects.keys()].some((k) => k.includes("run-pre-byo-delete-check/objects/")),
+    ).toBe(true);
+
+    // Even with fallbackReadDefault: false, remove() MUST delete the historical log payload objects from defaultS3!
+    await strictLogStore.remove!(oldLogHandle, new AbortController().signal);
+    expect(
+      [...defaultS3.objects.keys()].some((k) => k.includes("run-pre-byo-delete-check/objects/")),
+    ).toBe(false);
+    await expect(preByoLogStore.read(oldLogHandle)).rejects.toThrow();
   });
 });

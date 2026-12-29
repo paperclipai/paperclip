@@ -6,6 +6,7 @@ import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
+  assets,
   companies,
   companyMemberships,
   companySecrets,
@@ -22,6 +23,9 @@ import { instanceSettingsService } from "../services/instance-settings.js";
 import { createPluginEventBus } from "../services/plugin-event-bus.js";
 import { buildHostServices } from "../services/plugin-host-services.js";
 import { companyStorageBackendsService } from "../services/company-storage-backends.js";
+import { wrapWithCompanyStorageRouter } from "../services/company-storage-runtime.js";
+import { deleteCompany } from "../services/company-deletion.js";
+import { createStoredObjectDeletion } from "../services/tool-access/connections/stored-object-deletion.js";
 import { secretService } from "../services/secrets.js";
 import { storageBackendRoutes } from "../routes/storage-backends.js";
 import { createMemoryStorageProviderForTest } from "../storage/company-storage-router.js";
@@ -603,5 +607,208 @@ describeEmbeddedPostgres("company BYO storage backend routes & plugin storage.ba
     await expect(guardedS3.headObject({ objectKey: `${companyAId}/k` })).rejects.toThrow(
       /private or reserved/i,
     );
+  });
+
+  it("retains sealed BYO storage credentials across deleteCompany until queued object deletions drain, and rejects oversized probe responses", async () => {
+    await instanceSettingsService(db).updateExperimental({ enableByocStorage: true });
+    const s3Objects = new Map<string, Buffer>();
+    const s3DeletedKeys: string[] = [];
+    let forceOversizedProbeResponse = false;
+
+    const s3Server = createServer(async (req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      const key = url.pathname.replace(/^\/+/, "");
+      if (req.method === "PUT") {
+        s3Objects.set(key, await readBody(req));
+        res.writeHead(200, { ETag: '"s3-etag"' });
+        res.end();
+        return;
+      }
+      if (req.method === "HEAD") {
+        const found = s3Objects.get(key);
+        if (!found) {
+          res.writeHead(404);
+          res.end();
+          return;
+        }
+        res.writeHead(200, { "Content-Length": String(found.length) });
+        res.end();
+        return;
+      }
+      if (req.method === "GET") {
+        if (url.searchParams.has("versions")) {
+          const bucketPrefix = `${key.replace(/\/+$/, "")}/`;
+          const prefixFilter = url.searchParams.get("prefix") ?? "";
+          const matchingVersions = [...s3Objects.keys()]
+            .filter((fullKey) => fullKey.startsWith(bucketPrefix))
+            .map((fullKey) => fullKey.slice(bucketPrefix.length))
+            .filter((objKey) => objKey.startsWith(prefixFilter))
+            .map(
+              (objKey) =>
+                `<Version><Key>${objKey}</Key><VersionId>null</VersionId><IsLatest>true</IsLatest></Version>`,
+            )
+            .join("");
+          res.writeHead(200, { "Content-Type": "application/xml" });
+          res.end(
+            `<?xml version="1.0" encoding="UTF-8"?><ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>false</IsTruncated>${matchingVersions}</ListVersionsResult>`,
+          );
+          return;
+        }
+        if (forceOversizedProbeResponse) {
+          // Stream chunks larger than the 61-byte probe payload without Content-Length
+          res.writeHead(200, { "Content-Type": "application/octet-stream" });
+          res.write(Buffer.alloc(4096, 0x41));
+          res.end();
+          return;
+        }
+        const found = s3Objects.get(key);
+        if (!found) {
+          res.writeHead(404, { "Content-Type": "application/xml" });
+          res.end("<Error><Code>NoSuchKey</Code></Error>");
+          return;
+        }
+        res.writeHead(200, { "Content-Length": String(found.length) });
+        res.end(found);
+        return;
+      }
+      if (req.method === "DELETE") {
+        s3DeletedKeys.push(key);
+        s3Objects.delete(key);
+        res.writeHead(204);
+        res.end();
+        return;
+      }
+      res.writeHead(405);
+      res.end();
+    });
+    await new Promise<void>((resolve) => s3Server.listen(0, "127.0.0.1", resolve));
+    const s3Endpoint = `http://127.0.0.1:${(s3Server.address() as { port: number }).port}`;
+
+    const delCompanyId = randomUUID();
+    await db.insert(companies).values({ id: delCompanyId, name: "Delete Co", issuePrefix: "DELC" });
+    await db.insert(companyMemberships).values({
+      companyId: delCompanyId,
+      principalType: "user",
+      principalId: adminUserId,
+      membershipRole: "owner",
+      status: "active",
+    });
+
+    try {
+      const app = buildTestApp({
+        userId: adminUserId,
+        companyIds: [delCompanyId],
+        isInstanceAdmin: true,
+      });
+
+      // 1. Oversized probe response is aborted cleanly with 422 without buffering unbounded data
+      forceOversizedProbeResponse = true;
+      const oversizedProbe = await request(app)
+        .post(`/api/companies/${delCompanyId}/storage-backend/probe`)
+        .send({
+          provider: "s3",
+          config: {
+            bucket: "company-a-del-bucket",
+            region: "us-west-2",
+            endpoint: s3Endpoint,
+            forcePathStyle: true,
+            keyPrefix: "del-prefix",
+          },
+          credentials: {
+            accessKeyId: "AKIA_DELETE_TEST",
+            secretAccessKey: "SECRET_DELETE_TEST_PLAINTEXT_NEVER_IN_DB",
+          },
+        });
+      expect(oversizedProbe.status).toBe(422);
+      forceOversizedProbeResponse = false;
+
+      // 2. Configure BYO S3 storage for delCompanyId and store an asset in its BYO bucket
+      const putRes = await request(app)
+        .put(`/api/companies/${delCompanyId}/storage-backend`)
+        .send({
+          provider: "s3",
+          config: {
+            bucket: "company-a-del-bucket",
+            region: "us-west-2",
+            endpoint: s3Endpoint,
+            forcePathStyle: true,
+            keyPrefix: "del-prefix",
+          },
+          credentials: {
+            accessKeyId: "AKIA_DELETE_TEST",
+            secretAccessKey: "SECRET_DELETE_TEST_PLAINTEXT_NEVER_IN_DB",
+          },
+        })
+        .expect(200);
+      expect(putRes.body.effectiveProvider).toBe("s3");
+
+      const defaultStorage = createStorageService(createMemoryStorageProviderForTest("local_disk"));
+      const routedStorage = wrapWithCompanyStorageRouter(db, defaultStorage, {
+        allowInsecureLoopbackForTest: true,
+      });
+      const storedAsset = await routedStorage.putFile({
+        companyId: delCompanyId,
+        namespace: "attachments",
+        originalFilename: "confidential.pdf",
+        contentType: "application/pdf",
+        body: Buffer.from("company-a-confidential-bytes", "utf8"),
+      });
+      expect(storedAsset.provider).toBe("s3");
+      const expectedS3PathKey = `company-a-del-bucket/del-prefix/${storedAsset.objectKey}`;
+      expect(s3Objects.has(expectedS3PathKey)).toBe(true);
+
+      await db.insert(assets).values({
+        companyId: delCompanyId,
+        provider: "s3",
+        objectKey: storedAsset.objectKey,
+        contentType: storedAsset.contentType,
+        byteSize: storedAsset.byteSize,
+        sha256: storedAsset.sha256,
+        originalFilename: storedAsset.originalFilename,
+      });
+
+      // 3. Delete delCompanyId -> companies & company_secrets rows are removed, while tombstoned
+      // company_storage_backends row retains encrypted deletionSecretMaterials (no plaintext!)
+      await deleteCompany(db, delCompanyId, adminUserId);
+      const remainingSecrets = await db
+        .select()
+        .from(companySecrets)
+        .where(eq(companySecrets.companyId, delCompanyId));
+      expect(remainingSecrets).toHaveLength(0);
+
+      const [tombstonedBackend] = await db
+        .select()
+        .from(companyStorageBackends)
+        .where(eq(companyStorageBackends.companyId, delCompanyId));
+      expect(tombstonedBackend).toBeDefined();
+      expect(tombstonedBackend!.pendingCompanyDeletionAt).not.toBeNull();
+      expect(JSON.stringify(tombstonedBackend!.deletionSecretMaterials)).not.toContain(
+        "SECRET_DELETE_TEST_PLAINTEXT_NEVER_IN_DB",
+      );
+
+      // 4. Drain queued stored_object_deletions -> deletes the file from delCompanyId's BYO S3 bucket
+      // and then automatically settles/removes the tombstoned company_storage_backends row!
+      const cleaner = createStoredObjectDeletion(db, {
+        runLogStore: () => ({
+          begin: vi.fn(),
+          append: vi.fn(),
+          finalize: vi.fn(),
+          read: vi.fn(),
+          remove: vi.fn(async () => undefined),
+        }),
+        storage: () => routedStorage,
+      });
+      await cleaner.drain(new AbortController().signal);
+
+      expect(s3DeletedKeys).toContain(expectedS3PathKey);
+      expect(s3Objects.has(expectedS3PathKey)).toBe(false);
+      const settledBackends = await db
+        .select()
+        .from(companyStorageBackends)
+        .where(eq(companyStorageBackends.companyId, delCompanyId));
+      expect(settledBackends).toHaveLength(0);
+    } finally {
+      await new Promise<void>((resolve) => s3Server.close(() => resolve()));
+    }
   });
 });

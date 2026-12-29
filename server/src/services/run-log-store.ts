@@ -186,21 +186,22 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
   async function resolveMirrorTargets(logRef: string): Promise<{
     primary: { provider: StorageProvider; key: string } | null;
     fallbackRead: { provider: StorageProvider; key: string } | null;
+    defaultDelete: { provider: StorageProvider; key: string } | null;
   }> {
     const companyId = resolveCompanyMirror ? extractCompanyIdFromLogRef(logRef) : null;
     const companyMirror = companyId ? await resolveCompanyMirror!(companyId) : null;
     if (companyMirror) {
+      const defaultTarget = s3 ? { provider: s3.provider, key: s3Key(logRef) } : null;
       return {
         primary: { provider: companyMirror.provider, key: companyByoKey(logRef) },
-        fallbackRead:
-          companyMirror.fallbackReadDefault && s3
-            ? { provider: s3.provider, key: s3Key(logRef) }
-            : null,
+        fallbackRead: companyMirror.fallbackReadDefault ? defaultTarget : null,
+        defaultDelete: defaultTarget,
       };
     }
     return {
       primary: s3 ? { provider: s3.provider, key: s3Key(logRef) } : null,
       fallbackRead: null,
+      defaultDelete: null,
     };
   }
 
@@ -645,10 +646,13 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
       if (targets.primary) {
         await targets.primary.provider.deleteObject({ objectKey: targets.primary.key, signal });
       }
-      if (targets.fallbackRead) {
-        await targets.fallbackRead.provider
-          .deleteObject({ objectKey: targets.fallbackRead.key, signal })
-          .catch(() => {});
+      if (targets.defaultDelete) {
+        await targets.defaultDelete.provider
+          .deleteObject({ objectKey: targets.defaultDelete.key, signal })
+          .catch((err) => {
+            if (isS3NotFoundError(err)) return;
+            throw err;
+          });
       }
     },
 

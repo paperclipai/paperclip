@@ -671,7 +671,11 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
           })
           .catch(() => {});
         await companyByoJournal(custom.provider, companyId, handle.logRef, "background").remove(signal);
-        if (!custom.fallbackReadDefault) return;
+        const dj = defaultJournal(handle.logRef, "background");
+        if ((await dj.head(signal)) !== null) {
+          await dj.remove(signal);
+        }
+        return;
       }
       await defaultJournal(handle.logRef, "background").remove(signal);
     },
