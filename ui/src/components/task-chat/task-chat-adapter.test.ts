@@ -471,4 +471,40 @@ describe("groupFastReplies", () => {
     expect(grouped.filter(item => item.kind === "message" && item.fastReplyText)).toHaveLength(500);
     expect(items[1]).not.toHaveProperty("hasContinuation");
   });
+
+  it("hoists replyTo and reportedTasks from continuations onto the opening fast_response receipt", () => {
+    const prompt = { kind: "message" as const, id: "user-1", author: "human" as const, text: "can we fix the root cause please" };
+    const replyTo = { id: "user-1", authorName: "You", excerpt: "can we fix the root cause please" };
+    const reportedTasks = [{ id: "h1", issueId: "t1", identifier: "PAP-1", title: "Fix monitor loop", status: "done" as const }];
+    const comments = new Map<string, IssueChatComment>([
+      ["user-1", { consumedByRunId: "run" } as IssueChatComment],
+      [receipt.id, { fastResponseSourceCommentId: "user-1" } as IssueChatComment],
+    ]);
+
+    const { items: withReplyTo } = groupFastReplies([prompt, receipt, { ...answer, replyTo }], comments);
+    expect(withReplyTo[1]).toMatchObject({ id: receipt.id, hasContinuation: true, replyTo });
+    expect(withReplyTo[2]).toMatchObject({ id: answer.id, fastReplyText: receipt.text });
+    expect(withReplyTo[2]).not.toHaveProperty("replyTo");
+
+    const turn = {
+      id: "turn-1",
+      kind: "turn" as const,
+      sourceRunId: "run",
+      standaloneHeader: true,
+      settled: true,
+      agent,
+      items: [],
+      summary: { toolCount: 1, added: 0, removed: 0 },
+      finalResponse: { ...answer, replyTo, reportedTasks },
+    };
+    const { items: withTurn } = groupFastReplies([prompt, receipt, turn], comments);
+    expect(withTurn[1]).toMatchObject({ id: receipt.id, hasContinuation: true, replyTo, reportedTasks });
+    const groupedTurn = withTurn[2];
+    expect(groupedTurn?.kind).toBe("turn");
+    if (groupedTurn?.kind === "turn") {
+      expect(groupedTurn.finalResponse).toMatchObject({ id: answer.id, fastReplyText: receipt.text });
+      expect(groupedTurn.finalResponse).not.toHaveProperty("replyTo");
+      expect(groupedTurn.finalResponse).not.toHaveProperty("reportedTasks");
+    }
+  });
 });

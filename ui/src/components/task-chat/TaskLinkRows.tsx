@@ -133,7 +133,7 @@ export function ReportedTaskRows({ tasks }: { tasks: readonly TaskChatLinkedTask
   const listId = useId();
   const grouped = tasks.length > 1;
   return (
-    <div className="-mb-1 w-full min-w-0" data-testid="reported-task-rows">
+    <div className="w-full min-w-0" data-testid="reported-task-rows">
       {grouped ? (
         <div className="relative flex h-7 items-center pl-6.5">
           <MessageConnector direction="down" />
