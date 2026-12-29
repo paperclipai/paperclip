@@ -2,7 +2,9 @@ import { useQueryView } from "@/components/QueryView";
 import { useEffect, useMemo, useRef, useState, type MutableRefObject } from "react";
 import { AnimatePresence, LayoutGroup, motion, useAnimationControls, useIsPresent } from "motion/react";
 import { ChevronRight } from "lucide-react";
-import { TASK_GROUPS, TASK_GROUP_LABELS, type ConversationTaskHandoff, type TaskGroup } from "@paperclipai/shared";
+import { TASK_GROUPS, TASK_GROUP_LABELS, type Agent, type ConversationTaskHandoff, type TaskGroup } from "@paperclipai/shared";
+import { useOptionalCompany } from "@/context/CompanyContext";
+import { useCompanyAgentMap } from "@/hooks/useCompanyAgentMap";
 import { ChatUpdateLevelMenu } from "./ChatUpdateLevelMenu";
 import { useCoordinatorChatTaskHandoffs } from "./CoordinatorChatTaskHandoffs";
 import { CoordinatorCreatedTaskLink } from "./CoordinatorTaskCommitment";
@@ -189,6 +191,7 @@ function AnimatedGroupCount({
 function AnimatedTaskRow({
   conversationIssueId,
   task,
+  assigneeAgent,
   cue,
   wasVisibleOnPrevRender,
   accordionStaggerIndex,
@@ -198,6 +201,7 @@ function AnimatedTaskRow({
 }: {
   conversationIssueId: string;
   task: ConversationTaskHandoff;
+  assigneeAgent: Agent | null;
   cue?: ActiveTaskCue;
   wasVisibleOnPrevRender: boolean;
   accordionStaggerIndex: number | null;
@@ -320,6 +324,7 @@ function AnimatedTaskRow({
       <motion.div animate={settleControls}>
         <CoordinatorCreatedTaskLink
           task={task}
+          assigneeAgent={assigneeAgent}
           variant="list"
           inertGhost={!isPresent}
           transitionCue={cue ? { kind: cue.cue, nonce: cue.nonce } : undefined}
@@ -341,6 +346,7 @@ function TaskGroupSection({
   conversationIssueId,
   group,
   tasks,
+  agentById,
   visibleCount,
   onShowMore,
   open,
@@ -360,6 +366,7 @@ function TaskGroupSection({
   conversationIssueId: string;
   group: TaskGroup;
   tasks: ConversationTaskHandoff[];
+  agentById: ReadonlyMap<string, Agent>;
   visibleCount: number;
   onShowMore: (nextCount: number) => void;
   open: boolean;
@@ -465,6 +472,7 @@ function TaskGroupSection({
                     key={task.id}
                     conversationIssueId={conversationIssueId}
                     task={task}
+                    assigneeAgent={task.assigneeAgentId ? agentById.get(task.assigneeAgentId) ?? null : null}
                     cue={taskCues.get(task.id)}
                     wasVisibleOnPrevRender={prevVisibleIds.has(task.id)}
                     accordionStaggerIndex={justExpanded ? index : null}
@@ -500,10 +508,20 @@ function TaskGroupSection({
 }
 
 /** The task list is source-conversation scoped, independent of reassignment. */
-export function CoordinatorConversationTasksPanel({ conversationIssueId }: { conversationIssueId: string }) {
+export function CoordinatorConversationTasksPanel({ conversationIssueId, companyId: providedCompanyId }: {
+  conversationIssueId: string;
+  companyId?: string;
+}) {
+  const company = useOptionalCompany();
+  const companyId = providedCompanyId ?? company?.selectedCompanyId ?? null;
   const tasks = useCoordinatorChatTaskHandoffs(conversationIssueId);
   const tasksView = useQueryView(tasks);
   const waiting = ["loading", "reconnecting"].includes(tasksView.kind);
+  const hasAssignedAgents = useMemo(
+    () => tasks.handoffs.some((task) => Boolean(task.assigneeAgentId)),
+    [tasks.handoffs],
+  );
+  const agentById = useCompanyAgentMap(companyId, hasAssignedAgents);
   const reducedMotion = useChatTasksReducedMotion();
   const motionScale = useChatTasksMotionScale();
   const timings = useMemo(
@@ -842,6 +860,7 @@ export function CoordinatorConversationTasksPanel({ conversationIssueId }: { con
                   }}
                 >
                   <TaskGroupSection
+                    agentById={agentById}
                     conversationIssueId={conversationIssueId}
                     {...entry}
                     visibleCount={groupVisibleCounts[entry.group] ?? CHAT_TASKS_GROUP_PAGE_SIZE}

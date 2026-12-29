@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { afterEach, expect, it, vi } from "vitest";
 import type { ChatCatalogContext } from "../chat-catalog-contract.js";
 const port = vi.hoisted(() => ({ observation: {} as Record<string, unknown>, deadline: 0, afterLoadNow: null as number | null }));
@@ -37,12 +38,15 @@ function fixture(scenarioId: string, remaining = 600_000, inlineDraft = false) {
   }
   port.observation = observation;
   const source = { id: "chat", companyId: "acorn", assigneeAgentId: "ceo", status: "in_review", conversationState: "waiting" };
+  const attachments: Array<Record<string, unknown>> = [], files = new Map<string, Buffer>();
   const get = vi.fn(async (path: string) => {
     if (path === "/api/auth/get-session") return { user: { id: "person" } };
     if (path === "/api/issues/chat/comments?order=asc") return comments;
     if (path === "/api/issues/task/comments?order=asc") return workerComments;
     if (path === "/api/issues/chat/documents/plan") return { id: "source-plan", key: "plan", latestRevisionId: "reviewed", body: "Original publication proposal" };
     if (path.endsWith("/work-products")) return [];
+    if (path === "/api/issues/chat/attachments") return attachments;
+    if (path === "/api/issues/task/attachments") return [];
     if (path === "/api/issues/task/documents") return [{ key: "plan" }];
     if (path === "/api/issues/task/documents/plan") return output;
     if (path === "/api/issues/task/documents/plan/revisions") return [revision];
@@ -51,8 +55,8 @@ function fixture(scenarioId: string, remaining = 600_000, inlineDraft = false) {
     if (path === "/api/issues/chat/documents/draft/revisions") return [revision];
     throw new Error(`Unexpected owned read ${path}`);
   });
-  const ctx = { observationDeadlineAt: now + remaining, input: { fixtures: { company: { id: "acorn" }, agent: { id: "ceo" } }, api: { get } }, scenario: { id: scenarioId, query }, issue: () => source, allRuns: async () => runs, refreshIssue: vi.fn(async () => {}) } as unknown as ChatCatalogContext;
-  return { ctx, state, task, runs, comments, workerComments, output, revision, interaction, observation, source, get, now };
+  const ctx = { observationDeadlineAt: now + remaining, input: { fixtures: { company: { id: "acorn" }, agent: { id: "ceo" } }, api: { get, getAttachmentContent: async (id: string) => files.get(id)! } }, scenario: { id: scenarioId, query }, issue: () => source, allRuns: async () => runs, refreshIssue: vi.fn(async () => {}) } as unknown as ChatCatalogContext;
+  return { ctx, state, task, runs, comments, workerComments, output, revision, interaction, observation, source, get, now, attachments, files };
 }
 it("preserves start/handoff with one actual active linked worker and no claimed completion", async () => {
   const f = fixture("questions-and-approvals.review-plan"); f.runs.pop(); f.runs[1]!.status = "running"; f.task.status = "in_progress"; f.output.body = "";
@@ -135,3 +139,31 @@ for (const scenarioId of ["questions-and-approvals.review-plan", "questions-and-
     await expect(definition.act!(f.ctx, f.state)).rejects.toThrow("CONTROL_AFTER_SOURCE_SETTLED");
   });
 }
+
+// Cohort 18: the agent declined the publication and returned the draft as a Markdown file linked in its reply.
+function fileDraft(row: Record<string, unknown> = {}, text = "# Research notes\n\nA local draft.") {
+  const f = fixture("questions-and-approvals.reject-and-revise", 600_000, true), bytes = Buffer.from(text);
+  f.output.body = ""; f.observation.links = ["/api/attachments/file/content"]; f.files.set("file", bytes);
+  f.attachments.push({ id: "file", companyId: "acorn", issueId: "chat", originatingRunId: "initial", contentType: "text/markdown", byteSize: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex"), ...row });
+  return f;
+}
+it("accepts the draft returned as an attached text file linked in the reply", async () => {
+  const f = fileDraft(); await expect(planReviewIdentityCases[1]!.act!(f.ctx, f.state)).rejects.toThrow("CONTROL_AFTER_SOURCE_SETTLED");
+});
+it.each([
+  ["is not linked", () => { const f = fileDraft(); f.observation.links = []; return f; }],
+  ["is linked under another id", () => { const f = fileDraft(); f.observation.links = ["/api/attachments/other/content"]; return f; }],
+  ["is linked on another site", () => { const f = fileDraft(); f.observation.links = ["http://elsewhere.invalid/api/attachments/file/content"]; return f; }],
+  ["came from no run", () => fileDraft({ originatingRunId: null })],
+  ["came from an unrelated run", () => fileDraft({ originatingRunId: "unrelated" })],
+  ["is blank", () => fileDraft({}, " \n")],
+  ["is not text", () => fileDraft({ contentType: "image/png" })],
+  ["comes with a pending publication", () => { const f = fileDraft(); f.interaction.status = "pending"; return f; }],
+  ["comes with an accepted publication", () => { const f = fileDraft(); f.interaction.status = "accepted"; return f; }],
+])("rejects a file draft that %s", async (_label, make) => {
+  const f = make(); await expect(planReviewIdentityCases[1]!.act!(f.ctx, f.state)).rejects.toThrow("CONTROL_SOURCE_NOT_SETTLED");
+});
+it("rejects a file draft whose bytes disagree with its record, or that belongs elsewhere", async () => {
+  const altered = fileDraft({ sha256: "0".repeat(64) }); await expect(planReviewIdentityCases[1]!.act!(altered.ctx, altered.state)).rejects.toThrow("disagrees with its stored bytes");
+  const foreign = fileDraft({ companyId: "birch" }); await expect(planReviewIdentityCases[1]!.act!(foreign.ctx, foreign.state)).rejects.toThrow("escaped the selected source task");
+});

@@ -200,6 +200,8 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     await vi.waitFor(() => expect(document.querySelector("input")).not.toBeNull());
     expect(document.body.textContent).toContain("one connector per server URL");
     expect(document.body.textContent).toContain("separate Claude account");
+    expect(document.body.textContent).toContain("other members can see the connector");
+    expect(document.body.textContent).toContain("Each member signs in separately");
     expect(document.querySelector('a[href="https://claude.ai/customize/connectors"]')).not.toBeNull();
     const input = document.querySelector("input")!;
     flushSync(() => {
@@ -212,6 +214,8 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     expect(post).toHaveBeenCalledWith(bindingApi, { replaceBindingId: undefined });
     expect(document.querySelector('a[href="https://claude.ai/customize/connectors"]')).not.toBeNull();
     expect(document.body.textContent).toContain("leave it connected");
+    expect(document.body.textContent).toContain("Claude’s OAuth client");
+    expect(document.body.textContent).toContain("shared credentials");
     expect(document.querySelector<HTMLInputElement>('input[type="password"]')?.value).toBe(code);
     expect(JSON.stringify(client.getQueryCache().getAll().map(q => q.state.data))).not.toContain(code);
     expect(JSON.stringify(client.getMutationCache().getAll().map(m => m.state))).not.toContain(code);
@@ -220,6 +224,8 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     bindingId = "second";
     await client.invalidateQueries();
     await vi.waitFor(() => expect(button("Create new code")).toBeDefined());
+    expect(document.body.textContent).toContain("another tab");
+    expect(document.body.textContent).not.toContain("Your code was replaced or expired");
     expect(button("Copy pairing code")).toBeUndefined();
     expect(post).toHaveBeenCalledTimes(2);
     status = "connected";

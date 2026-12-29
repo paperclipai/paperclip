@@ -6,6 +6,7 @@ import type { ConversationTaskHandoff, IssueSummary } from "@paperclipai/shared"
 import type { SuggestTasksInteraction } from "@/lib/issue-thread-interactions";
 import { issueSummaryBatchQuery } from "@/lib/issue-summary-batch-query";
 import { Link } from "@/lib/router";
+import { AgentAvatar, type AvatarAgent } from "@/components/AgentAvatar";
 import { StatusIcon } from "@/components/StatusIcon";
 import { useTaskPanelPeek } from "@/context/TaskPanelPeekContext";
 import { CoordinatorRelativeTime } from "./CoordinatorRelativeTime";
@@ -242,10 +243,11 @@ function AnimatedListStatusIcon({
 /** A server-confirmed task identity as a card row or compact list item. An
  * accepted suggestion settles into the card variant, and the conversation's
  * Tasks tab lists the compact borderless variant. */
-export function CoordinatorCreatedTaskLink({ task, createdAt, updatedAt, variant = "card", inertGhost = false, transitionCue }: {
+export function CoordinatorCreatedTaskLink({ task, createdAt, updatedAt, variant = "card", assigneeAgent, inertGhost = false, transitionCue }: {
   createdAt?: Date | string | null;
   updatedAt?: Date | string | null;
   variant?: "card" | "list";
+  assigneeAgent?: AvatarAgent | null;
   /** Render a non-interactive visual clone (used while a row is exiting). */
   inertGhost?: boolean;
   /** Optional live transition cue from the tasks panel to sync arrival micro-bursts. */
@@ -253,6 +255,7 @@ export function CoordinatorCreatedTaskLink({ task, createdAt, updatedAt, variant
   task: Pick<ConversationTaskHandoff, "issueId" | "identifier" | "title"> & {
     status?: ConversationTaskHandoff["status"];
     groupReason?: string;
+    assigneeAgentId?: string | null;
     createdAt?: string;
     updatedAt?: string;
   } & Partial<Pick<IssueSummary, "displayStatus" | "externalConversationState" | "blockerAttention">>;
@@ -260,6 +263,7 @@ export function CoordinatorCreatedTaskLink({ task, createdAt, updatedAt, variant
   const OpenIcon = useTaskPanelPeek()?.opensOnClick ? ChevronRight : ArrowUpRight;
   const isList = variant === "list";
   const listTimestamp = updatedAt ?? task.updatedAt ?? createdAt ?? task.createdAt ?? null;
+  const assigneeLabel = assigneeAgent?.name?.trim() || "Agent";
   const content = (
     <>
       {isList ? (
@@ -279,10 +283,40 @@ export function CoordinatorCreatedTaskLink({ task, createdAt, updatedAt, variant
       )}
       <span className="min-w-0 flex-1">
         <span className={cn("block truncate text-sm font-medium", isList && "leading-5", ANALYTICS_WORK_CONTENT_CLASS)}>{task.title}</span>
-        <span className="block truncate text-xs text-muted-foreground">
-          <span className="font-mono">{task.identifier ?? task.issueId}</span>
-          {isList ? null : <> · {task.groupReason ?? "Created"}</>}
-        </span>
+        {isList ? (
+          assigneeAgent ? (
+            <span className="mt-0.5 flex min-w-0 items-center text-xs text-muted-foreground">
+              <span
+                data-slot="task-assignee-indicator"
+                title={`Assigned to ${assigneeLabel}`}
+                className="inline-flex min-w-0 items-center gap-1 text-xs text-muted-foreground"
+              >
+                <AgentAvatar agent={assigneeAgent} size={16} label={`Assigned to ${assigneeLabel}`} />
+                {assigneeAgent.name ? <span className="truncate">{assigneeAgent.name}</span> : null}
+              </span>
+            </span>
+          ) : null
+        ) : (
+          <span className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+            <span className="min-w-0 truncate">
+              <span className="font-mono">{task.identifier ?? task.issueId}</span>
+              <> · {task.groupReason ?? "Created"}</>
+            </span>
+            {assigneeAgent ? (
+              <>
+                <span aria-hidden="true" className="shrink-0">·</span>
+                <span
+                  data-slot="task-assignee-indicator"
+                  title={`Assigned to ${assigneeLabel}`}
+                  className="inline-flex min-w-0 shrink-0 items-center gap-1 text-xs text-muted-foreground"
+                >
+                  <AgentAvatar agent={assigneeAgent} size={16} label={`Assigned to ${assigneeLabel}`} />
+                  {assigneeAgent.name ? <span className="max-w-28 truncate">{assigneeAgent.name}</span> : null}
+                </span>
+              </>
+            ) : null}
+          </span>
+        )}
       </span>
       {isList ? (
         listTimestamp ? <CoordinatorRelativeTime value={listTimestamp} compact focusable={false} className="shrink-0 text-xs leading-5 text-muted-foreground tabular-nums" /> : null

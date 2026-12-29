@@ -4298,6 +4298,11 @@ describe("personal Muse control plane",()=>{
     expect(pairing.setupInstruction).toMatch(/authenticated status.*Secure Vault authorization unavailable.*preserve.*hooks.*journals/i);
     expect(pairing.setupInstruction).toContain(`paperclip-muse-${pairing.bindingId} in Muse Settings > Connectors > Connected`);
     expect(pairing.setupInstruction).toMatch(/Repair connection.*fresh prompt.*never reuse/i);
+    const wrapper = `#!/usr/bin/env bash\nexec bash "$HOME/.config/paperclip-muse/v10/detector.sh" "${pairing.bindingId}"\n`;
+    expect(pairing.setupInstruction).toContain(createHash("sha256").update(wrapper).digest("hex"));
+    expect(pairing.setupInstruction).toMatch(/0700.*hooks\.list\(\{include_disabled: true\}\).*hooks\.add script_path.*inline script.*trailing newline/s);
+    expect(pairing.setupInstruction).toMatch(/hooks\.add script_path.*hooks\.list\(\{include_disabled: true\}\).*no arguments.*exactly five seconds/s);
+    expect(pairing.setupInstruction).toMatch(/managed copy.*same SHA-256.*hook ID.*suffix.*cleanup/s);
   });
 
   it("redeems Muse PKCE ticket into its exact agent/operator grant and keeps pre-token polling pending",async()=>{

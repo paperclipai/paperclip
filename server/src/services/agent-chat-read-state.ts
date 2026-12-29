@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, getTableColumns, ilike, inArray, isNotNull, ne, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, ilike, inArray, isNotNull, isNull, ne, sql, type SQL } from "drizzle-orm";
 import { agents, issueComments, issueReadStates, issues, type Db } from "@paperclipai/db";
 import { isUuidLike, normalizeAgentUrlKey, type IssueDisplayStatus } from "@paperclipai/shared";
 import { sqlPositiveIntLiteral } from "../database-id-filter.js";
@@ -169,6 +169,7 @@ export async function listConversationsWithReadState(
         eq(issues.companyId, companyId),
         eq(issues.conversationUserId, userId),
         isNotNull(issues.conversationAgentId),
+        isNull(issues.conversationProjectId),
         readCondition,
       ),
     )
@@ -210,6 +211,7 @@ export async function listConversationsForPicker(
     eq(issues.companyId, companyId),
     eq(issues.conversationUserId, userId),
     isNotNull(issues.conversationAgentId),
+    isNull(issues.conversationProjectId),
     readCondition,
   ];
   if (trimmedQ.length > 0) {
@@ -268,9 +270,10 @@ export async function getConversationByAgentRefWithReadState(
     agentRef: string;
     readCondition: SQL<boolean>;
     includeIssueProjections?: boolean;
+    projectId?: string | null;
   },
 ): Promise<ResolvedConversationByAgentRef> {
-  const { companyId, userId, readCondition, includeIssueProjections = false } = input;
+  const { companyId, userId, readCondition, includeIssueProjections = false, projectId = null } = input;
   const raw = input.agentRef.trim();
   if (raw.length === 0) return { status: "not_found" };
 
@@ -336,6 +339,7 @@ export async function getConversationByAgentRefWithReadState(
         eq(issues.companyId, companyId),
         eq(issues.conversationAgentId, matchedAgents.id),
         eq(issues.conversationUserId, userId),
+        projectId ? eq(issues.conversationProjectId, projectId) : isNull(issues.conversationProjectId),
       ),
     )
     .leftJoin(

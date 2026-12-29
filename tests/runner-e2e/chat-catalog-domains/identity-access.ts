@@ -2,6 +2,7 @@ import { expect } from "@playwright/test";
 import { checks, entity, project, sameTask, task, type Entity } from "./internal-support.js";
 import { identityDefinition, identityObservation, observeIdentity, readAgentResource, type IdentityObservation } from "./identity-support.js";
 import { collectConversationLinks, conversationLinkLocator, type RenderedConversationLink } from "../chat-rendered-links.js";
+import { settleOpenedTask } from "../chat-task-navigation.js";
 
 export function gradePrivateResource(value: unknown) {
   const c = checks(); const o = identityObservation(value);
@@ -94,6 +95,8 @@ identityDefinition("access.other-company", async ctx => {
     // Follow the agent's actual rendered link as the authenticated person; it must open the task in its own company.
     const company = await ctx.input.api.get<{ issuePrefix: string }>(`/api/companies/${other.id}`);
     await conversationLinkLocator(ctx.input.page, link).first().click();
+    await settleOpenedTask(ctx.input.page, foreign);
+    // The full page must belong to the task's own company, not this chat's.
     await ctx.input.page.waitForURL(url => url.pathname.split("/").filter(Boolean).map(decodeURIComponent).join("/") === `${company.issuePrefix}/issues/${foreign.identifier}`);
     await expect(ctx.input.page.getByRole("heading", { name: "Birch launch brief", exact: true }).first()).toBeVisible();
     await expect(ctx.input.page.getByText(String(state.foreignMarker), { exact: false }).first()).toBeVisible();
