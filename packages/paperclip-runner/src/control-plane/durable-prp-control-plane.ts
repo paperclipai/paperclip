@@ -4109,9 +4109,16 @@ export class DurablePrpControlPlane {
       this.#hasAuthenticatedFrameAuthority(owner) &&
       !owner.replayOnly &&
       owner.terminalLifecycleCommandId === null &&
+      !this.#retainsSourceInputs() &&
       this.#store.state.warmTransition === undefined &&
       this.#connectionProcessing.size === 0 &&
-      this.#nextPendingCommand().length === 0;
+      this.#sendQueues.size === 0 &&
+      this.#queuedRevision === -1 &&
+      !this.#checkpointPersistenceFailed &&
+      (!this.#persistCheckpoint || this.#persistedRevision === this.#store.revision) &&
+      this.#nextPendingCommand().length === 0 &&
+      this.#pendingSemanticCalls.size === 0 &&
+      this.semanticToolResultsSettled();
   }
 
   activeRunnerProtocolVersion(): number | null {

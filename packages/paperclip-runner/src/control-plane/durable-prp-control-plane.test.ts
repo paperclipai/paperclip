@@ -1605,13 +1605,16 @@ it("does not dispatch after the authenticated owner changes during checkpoint pe
   try {
     await core.start();
     const client = (await authenticate(core, core.issueBootstrapTicket()))!;
+    await vi.waitFor(() => expect(core.checkProtocolIntegrityIfIdle()).toBe(true));
     sendSecure(client, semanticInputEvent());
     await vi.waitFor(() => expect(entered).toBe(true));
+    expect(core.checkProtocolIntegrityIfIdle()).toBe(false);
     owner = "replacement-owner"; release();
     const ack = await receiveSecure(client);
     expect(dispatch).not.toHaveBeenCalled();
     expect(ack!.kind).toBe("ack");
     expect(core.store.state.commands).toEqual([]);
+    expect(core.checkProtocolIntegrityIfIdle()).toBe(false);
     client.socket.destroy();
   } finally { release(); await core.stop(); rmSync(root, { recursive: true, force: true }); }
 });
