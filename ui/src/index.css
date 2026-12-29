@@ -546,6 +546,7 @@
   --sidebar-agent-tile-working-ring: color-mix(in srgb, var(--interactive) 20%, transparent);
   --sidebar-agent-tile-working-glow: 0 0 14px color-mix(in srgb, var(--interactive) 16%, transparent), inset 0 0 0 1px var(--sidebar-agent-tile-working-ring);
   --sidebar-agent-tile-working-aura: radial-gradient(circle, color-mix(in srgb, var(--interactive) 22%, transparent) 0%, transparent 70%);
+  --motion-sidebar-agent-working-aura: 2.6s;
   --side-panel-tab-radius: var(--radius-xl);
   --side-panel-control-radius: var(--radius-xl);
   --side-panel-launcher-width: var(--sz-320px);
@@ -8452,9 +8453,19 @@ html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
   animation: pinned-agent-tile-settle var(--motion-duration-slow) var(--motion-ease-out-expo) var(--motion-duration-instant) both;
 }
 
-.pinned-agent-tile-working {
-  background-color: var(--sidebar-agent-tile-working-bg);
-  box-shadow: var(--sidebar-agent-tile-working-glow);
+@layer components {
+  .pinned-agent-tile-working {
+    background-color: var(--sidebar-agent-tile-working-bg);
+  }
+
+  .pinned-agent-tile-working::before {
+    content: "";
+    pointer-events: none;
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    box-shadow: var(--sidebar-agent-tile-working-glow);
+  }
 }
 
 @keyframes pinned-agent-working-aura-pulse {
@@ -8464,7 +8475,7 @@ html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
 
 .pinned-agent-working-aura {
   background: var(--sidebar-agent-tile-working-aura);
-  animation: pinned-agent-working-aura-pulse 2.6s ease-in-out infinite;
+  animation: pinned-agent-working-aura-pulse var(--motion-sidebar-agent-working-aura) var(--motion-ease-in-out) infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {

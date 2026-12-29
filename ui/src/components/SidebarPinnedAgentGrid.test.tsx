@@ -699,7 +699,7 @@ describe("SidebarPinnedAgentGrid", () => {
     );
     const largeChats = largeRoster.map((agent, index) => ({
       conversationAgentId: agent.id,
-      isUnreadForMe: index === 0 || index === 2,
+      isUnreadForMe: index < 3,
       unreadMessageCount: index === 0 ? 2 : 0,
     })) as unknown as Pick<Issue, "conversationAgentId" | "isUnreadForMe" | "unreadMessageCount">[];
     const pins = largeRoster.slice(0, pinnedCount).map((agent) => agentChatPinKey(COMPANY_ID, agent.id));
@@ -740,7 +740,9 @@ describe("SidebarPinnedAgentGrid", () => {
     });
 
     expect(container.querySelectorAll('[data-slot="pinned-agent-tile"]')).toHaveLength(pinnedCount);
-    expect(container.querySelector('[aria-label="Agent 001 needs attention"]')).not.toBeNull();
+    // Agent 001 has both an error status and an unread message; both cues stay visible.
+    expect(container.querySelector('[data-slot="pinned-agent-status"][aria-label="Agent 001 needs attention"]')).not.toBeNull();
+    expect(container.querySelector('[data-slot="pinned-agent-unread"][aria-label="Unread messages from Agent 001"]')).not.toBeNull();
 
     const openPicker = container.querySelector<HTMLButtonElement>('button[aria-label="Pin agent"]')!;
     act(() => {

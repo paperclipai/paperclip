@@ -275,34 +275,41 @@ function tileUnreadLabel(item: SidebarPinnedAgentItem): string | undefined {
 }
 
 function AgentTileStatusDot({ item }: { item: SidebarPinnedAgentItem }) {
-  if (item.isUnread) {
-    return (
-      <span
-        data-slot="pinned-agent-unread"
-        aria-label={tileUnreadLabel(item)}
-        className="pointer-events-none absolute -right-0.5 bottom-0 inline-flex size-2 rounded-full bg-interactive ring-2 ring-sidebar"
-      />
-    );
-  }
-  if (item.hasError) {
-    return (
-      <span
-        data-slot="pinned-agent-status"
-        aria-label={`${item.agent.name} needs attention`}
-        className="pointer-events-none absolute -right-0.5 bottom-0 inline-flex size-2 rounded-full bg-destructive ring-2 ring-sidebar"
-      />
-    );
-  }
-  if (item.isPaused) {
-    return (
-      <span
-        data-slot="pinned-agent-status"
-        aria-label={`${item.agent.name} is paused`}
-        className="pointer-events-none absolute -right-0.5 bottom-0 inline-flex size-2 rounded-full bg-warning ring-2 ring-sidebar"
-      />
-    );
-  }
-  return null;
+  const statusDot = item.hasError ? (
+    <span
+      data-slot="pinned-agent-status"
+      aria-label={`${item.agent.name} needs attention`}
+      className={cn(
+        "pointer-events-none absolute bottom-0 inline-flex size-2 rounded-full bg-destructive ring-2 ring-sidebar",
+        item.isUnread ? "-left-0.5" : "-right-0.5",
+      )}
+    />
+  ) : item.isPaused ? (
+    <span
+      data-slot="pinned-agent-status"
+      aria-label={`${item.agent.name} is paused`}
+      className={cn(
+        "pointer-events-none absolute bottom-0 inline-flex size-2 rounded-full bg-warning ring-2 ring-sidebar",
+        item.isUnread ? "-left-0.5" : "-right-0.5",
+      )}
+    />
+  ) : null;
+
+  const unreadDot = item.isUnread ? (
+    <span
+      data-slot="pinned-agent-unread"
+      aria-label={tileUnreadLabel(item)}
+      className="pointer-events-none absolute -right-0.5 bottom-0 inline-flex size-2 rounded-full bg-interactive ring-2 ring-sidebar"
+    />
+  ) : null;
+
+  if (!statusDot && !unreadDot) return null;
+  return (
+    <>
+      {statusDot}
+      {unreadDot}
+    </>
+  );
 }
 
 function DraggedAgentTileOverlay({
@@ -515,7 +522,7 @@ function SortableAgentGridTile({
             data-agent-id={item.agent.id}
             data-working={item.isRunning ? "true" : undefined}
             className={cn(
-              "flex w-full min-w-0 flex-col items-center gap-1 rounded-lg px-1 pt-2 pb-1.5 text-center text-muted-foreground transition-colors outline-none hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-ring aria-[current=page]:bg-sidebar-accent aria-[current=page]:text-sidebar-accent-foreground aria-[current=page]:ring-1 aria-[current=page]:ring-border",
+              "relative flex w-full min-w-0 flex-col items-center gap-1 rounded-lg px-1 pt-2 pb-1.5 text-center text-muted-foreground transition-colors outline-none hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-ring aria-[current=page]:bg-sidebar-accent aria-[current=page]:text-sidebar-accent-foreground aria-[current=page]:ring-1 aria-[current=page]:ring-border",
               item.isRunning && "pinned-agent-tile-working",
               canDrag && isAnyDragging && "cursor-grabbing",
             )}
