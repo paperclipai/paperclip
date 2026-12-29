@@ -57,6 +57,7 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
     const [company] = await db.insert(companies).values({ name: "Dot onboarding", issuePrefix: "DO" + randomBytes(3).toString("hex") }).returning();
     await db.insert(companyMemberships).values({ companyId: company!.id, principalType: "user", principalId: userId, membershipRole: "owner", status: "active" });
     if (provider !== "openai_dot") await accessService(db).setPrincipalPermission(company!.id, "user", userId, "agents:create", true, userId);
+    if (provider === "claude_duet") await accessService(db).setPrincipalPermission(company!.id, "user", userId, "agents:configure", true, userId);
     const [agent] = await db.insert(agents).values({ companyId: company!.id, name: provider === "grok_bot" ? "Grok Bot" : provider === "claude_duet" ? "My Duet" : "Dot",
       adapterType: "paperclip_runner", adapterConfig: { provider, ...(provider !== "openai_dot" ? { allowUnmeteredProvider: true } : {}) },
       lifecycleState, status: lifecycleState === "ready" ? "active" : "paused" }).returning();
@@ -78,6 +79,24 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
   async function connect(f: Awaited<ReturnType<typeof fixture>>) {
     return exchange(f, await f.oauth.consentDotPairing(f.id, f.pairing.pairingCode));
   }
+
+  it.each(["private", "lost configuration access"])("rechecks Duet operator access at consent after a valid preview (%s)", async change => {
+    const f = await fixture(undefined, "ready", "claude_duet");
+    const preview = () => f.oauth.describeDotPairing(f.id, f.pairing.pairingCode);
+    expect((await preview()).agent.id).toBe(f.agent.id);
+    if (change === "private") {
+      const other = randomUUID();
+      await db.insert(authUsers).values({ id: other, name: "New owner", email: other + "@example.test", createdAt: new Date(), updatedAt: new Date() });
+      await db.insert(companyMemberships).values({ companyId: f.company.id, principalType: "user", principalId: other, membershipRole: "owner", status: "active" });
+      await db.update(agents).set({ visibility: "private", privacyOwnerUserId: other }).where(eq(agents.id, f.agent.id));
+    } else {
+      await accessService(db).setPrincipalPermission(f.company.id, "user", f.userId, "agents:configure", false, f.userId);
+    }
+    await expect(preview()).rejects.toMatchObject({ code: "invalid_grant" });
+    await expect(f.oauth.consentDotPairing(f.id, f.pairing.pairingCode)).rejects.toMatchObject({ code: "invalid_grant" });
+    const [binding] = await db.select().from(dotAgentBindings).where(eq(dotAgentBindings.id, f.pairing.bindingId));
+    expect(binding).toMatchObject({ status: "pairing", grantId: null });
+  });
 
   it("pairs Duet only through renewable Claude browser consent and keeps wake unverified", async () => {
     const f = await fixture(undefined, "ready", "claude_duet");

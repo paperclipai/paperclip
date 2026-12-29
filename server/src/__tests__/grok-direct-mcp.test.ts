@@ -150,6 +150,7 @@ describe("direct paired agent MCP through the task routes", () => {
     const [company] = await db.insert(companies).values({ name: "MCP team", issuePrefix: uniqueIssuePrefix("GM") }).returning();
     const companyId = company!.id;
     const userId = await addPerson(companyId, membershipRole);
+    if (provider === "claude_duet") await accessService(db).setPrincipalPermission(companyId, "user", userId, "agents:configure", true, userId);
     const [agent] = await db.insert(agents).values({
       companyId, name: provider, adapterType: "paperclip_runner", status: "active", adapterConfig: { provider, allowUnmeteredProvider: true },
     }).returning();

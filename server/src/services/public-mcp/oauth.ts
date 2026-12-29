@@ -6,6 +6,8 @@ import { prepareMcpClientMutation, recordMcpClientChange } from "./client-mirror
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { authorizeExternalBotBinding, authorizeExternalBotOperator, externalBotEnabled, requireGrokRefreshScope } from "../external-bot-authority.js";
 import { updateAgentConfigurationInTransaction } from "../agent-configuration-transaction.js";
+import { canActorReadPrivateAgent } from "../agent-privacy.js";
+import { authorizationService, type AuthorizationActor } from "../authorization.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { canConfigureAgentConnection } from "../../modules/agent-lifecycle/index.js";
@@ -394,7 +396,18 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
     const [agent] = await queryDb.select().from(agents).where(and(eq(agents.id, binding.agentId), eq(agents.companyId, binding.companyId))).for("update");
     if (!agent || agent.adapterType !== "paperclip_runner" || agent.adapterConfig.provider !== binding.providerKind || !canConfigureAgentConnection(agent)) throw invalidGrant();
     if (binding.providerKind === "grok_bot" || binding.providerKind === "claude_duet") {
-      await authorizeExternalBotOperator(queryDb, binding.companyId, binding.operatorId);
+      const membership = await authorizeExternalBotOperator(queryDb, binding.companyId, binding.operatorId);
+      if (binding.providerKind === "claude_duet") {
+        // The operator may have lost access since issuing the code or previewing consent.
+        const actor: AuthorizationActor = { type: "board", source: "session", userId: binding.operatorId,
+          companyIds: [binding.companyId], memberships: [membership], isInstanceAdmin: false };
+        if (!await canActorReadPrivateAgent(queryDb, actor, agent)) throw invalidGrant();
+        const authorization = authorizationService(queryDb);
+        const resource = { type: "agent" as const, companyId: binding.companyId, agentId: agent.id };
+        for (const action of ["agent:read", "agent_config:update"] as const) {
+          if (!(await authorization.decide({ actor, action, resource })).allowed) throw invalidGrant();
+        }
+      }
     }
     return { request, binding, agent };
   }

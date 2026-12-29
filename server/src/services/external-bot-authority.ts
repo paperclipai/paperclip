@@ -213,6 +213,7 @@ export async function authorizeExternalBotOperator(db: Db, companyId: string, op
     ));
   if (!operator || operator.membership.membershipRole === "viewer") throw new McpOAuthError("access_denied", "Sign in with permission to manage this agent.", 403);
   await checkOperatorPermission(db, operator);
+  return operator.membership;
 }
 
 type OperatorRows = Omit<NonNullable<RetainedAuthorizationRows["boardPermission"]>, "permissionKey">;
