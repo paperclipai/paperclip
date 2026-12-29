@@ -286,6 +286,10 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
       createdAt: new Date(),
       updatedAt: new Date(),
     });
+    const refPrefix = `REF${randomUUID().replaceAll("-", "").slice(0, 6).toUpperCase()}`;
+    const ref1 = `${refPrefix}-1`;
+    const ref2 = `${refPrefix}-2`;
+    const ref3 = `${refPrefix}-3`;
     const targetId = randomUUID();
     const subjectId = randomUUID();
     const sourceId = randomUUID();
@@ -293,7 +297,7 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
       {
         id: targetId,
         companyId,
-        identifier: "REF-1",
+        identifier: ref1,
         title: "Outbound Target",
         status: "todo",
         priority: "medium",
@@ -302,9 +306,9 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
       {
         id: subjectId,
         companyId,
-        identifier: "REF-2",
+        identifier: ref2,
         title: "Subject Issue",
-        description: "Depends on REF-1 for setup",
+        description: `Depends on ${ref1} for setup`,
         status: "todo",
         priority: "medium",
         assigneeUserId: userId,
@@ -313,9 +317,9 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
       {
         id: sourceId,
         companyId,
-        identifier: "REF-3",
+        identifier: ref3,
         title: "Inbound Source",
-        description: "Tracks REF-2 progress",
+        description: `Tracks ${ref2} progress`,
         status: "todo",
         priority: "medium",
         createdByUserId: userId,
@@ -336,7 +340,7 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
     expect(patchRes.body.relatedWork.outbound[0].issue.id).toBe(targetId);
     expect(patchRes.body.relatedWork.inbound).toHaveLength(1);
     expect(patchRes.body.relatedWork.inbound[0].issue.id).toBe(sourceId);
-    expect(patchRes.body.referencedIssueIdentifiers).toEqual(["REF-1"]);
+    expect(patchRes.body.referencedIssueIdentifiers).toEqual([ref1]);
 
     const [commentActivity] = await ctx.db
       .select({ details: activityLog.details })
@@ -351,7 +355,7 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
       .orderBy(desc(activityLog.createdAt))
       .limit(1);
     expect(commentActivity?.details).toMatchObject({
-      currentReferencedIssues: [expect.objectContaining({ id: targetId, identifier: "REF-1" })],
+      currentReferencedIssues: [expect.objectContaining({ id: targetId, identifier: ref1 })],
     });
   });
 
@@ -368,12 +372,17 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
       createdAt: new Date(),
       updatedAt: new Date(),
     });
+    const keySuffix = randomUUID().replaceAll("-", "").slice(0, 6).toUpperCase();
+    const externalIdentifier = `EXT${keySuffix}-1`;
+    const internalIdentifier = `INT${keySuffix}-1`;
+    const warmupIdentifier = `WRM${keySuffix}-1`;
     const agentId = randomUUID();
     const applicationId = randomUUID();
     const connectionId = randomUUID();
     const endpointId = randomUUID();
     const externalIssueId = randomUUID();
     const internalIssueId = randomUUID();
+    const warmupIssueId = randomUUID();
     await ctx.db.insert(agents).values({
       id: agentId,
       companyId,
@@ -386,7 +395,7 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
       {
         id: externalIssueId,
         companyId,
-        identifier: "EXT-1",
+        identifier: externalIdentifier,
         title: "Slack Conversation Issue",
         status: "todo",
         priority: "medium",
@@ -396,11 +405,20 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
       {
         id: internalIssueId,
         companyId,
-        identifier: "INT-1",
+        identifier: internalIdentifier,
         title: "Internal Issue",
         status: "todo",
         priority: "medium",
         assigneeAgentId: agentId,
+        createdByUserId: userId,
+      },
+      {
+        id: warmupIssueId,
+        companyId,
+        identifier: warmupIdentifier,
+        title: "Unassigned Warmup Issue",
+        status: "backlog",
+        priority: "medium",
         createdByUserId: userId,
       },
     ]);
@@ -448,7 +466,7 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
       expect((baseExt as Record<string, unknown>)?.externalConversationState).toBeUndefined();
 
       await request(boardApp)
-        .post(`/api/issues/${internalIssueId}/comments`)
+        .post(`/api/issues/${warmupIssueId}/comments`)
         .send({ body: "Warmup board comment" })
         .expect(201);
 
@@ -482,53 +500,72 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
           .limit(1);
         expect(wakeRun?.contextSnapshot).toMatchObject({
           issueId: externalIssueId,
-          taskKey: "EXT-1",
+          taskKey: externalIdentifier,
         });
       });
 
-      meter.startLog();
-      await request(boardApp)
-        .post(`/api/issues/${internalIssueId}/comments`)
-        .send({ body: "Please check internal goal" })
-        .expect(201);
-      const intLog = meter.stopLog();
-      expect(intLog.some((s) => s.sql.includes('left join "agents"'))).toBe(true);
-
-      const runsBeforeFault = await freshDb
-        .select({ id: heartbeatRuns.id })
-        .from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)));
-      const session = (freshDb as unknown as { session: { prepareQuery: (...args: unknown[]) => { execute: (...args: unknown[]) => Promise<unknown> } } }).session;
-      const origPrepare = session.prepareQuery;
-      session.prepareQuery = (query: unknown, ...rest: unknown[]) => {
-        const prepared = origPrepare.call(session, query, ...rest);
-        const sqlText = (query as { sql?: string })?.sql ?? "";
-        if (sqlText.includes("chat_conversations")) {
-          const origExec = prepared.execute.bind(prepared);
-          void origExec;
-          prepared.execute = async () => {
-            throw new Error("simulated chat_conversations lookup failure");
-          };
-        }
-        return prepared;
-      };
-      meter.startLog();
+      const intDb = createDb(ctx.connectionString);
+      const intMeter = meterDatabaseStatements(intDb, ctx.connectionString);
       try {
-        const faultRes = await request(boardApp)
-          .post(`/api/issues/${externalIssueId}/comments`)
-          .send({ body: "Do not steer or fork session on lookup failure" });
-        expect(faultRes.status).toBeGreaterThanOrEqual(500);
+        const intBoardApp = routeAppWithActor(intDb, boardActor as Express.Request["actor"]);
+        intMeter.startLog();
+        await request(intBoardApp)
+          .post(`/api/issues/${internalIssueId}/comments`)
+          .send({ body: "Please check internal goal" })
+          .expect(201);
+        const intLog = intMeter.stopLog();
+        expect(intLog.some((s) => s.sql.includes('left join "agents"'))).toBe(true);
       } finally {
-        session.prepareQuery = origPrepare;
+        intMeter.uninstall();
+        await intDb.$client.end({ timeout: 1 });
       }
-      const faultLog = meter.stopLog();
-      expect(faultLog.some((s) => s.sql.includes('left join "agents"'))).toBe(false);
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      const runsAfterFault = await freshDb
-        .select({ id: heartbeatRuns.id })
-        .from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)));
-      expect(runsAfterFault).toHaveLength(runsBeforeFault.length);
+
+      const faultDb = createDb(ctx.connectionString);
+      const faultMeter = meterDatabaseStatements(faultDb, ctx.connectionString);
+      try {
+        const faultBoardApp = routeAppWithActor(faultDb, boardActor as Express.Request["actor"]);
+        const countExternalRuns = async () => {
+          const rows = await faultDb
+            .select({ id: heartbeatRuns.id, contextSnapshot: heartbeatRuns.contextSnapshot })
+            .from(heartbeatRuns)
+            .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)));
+          return rows.filter(
+            (row) => (row.contextSnapshot as { issueId?: string } | null)?.issueId === externalIssueId,
+          ).length;
+        };
+        const externalRunsBeforeFault = await countExternalRuns();
+        const session = (faultDb as unknown as { session: { prepareQuery: (...args: unknown[]) => { execute: (...args: unknown[]) => Promise<unknown> } } }).session;
+        const origPrepare = session.prepareQuery;
+        session.prepareQuery = (query: unknown, ...rest: unknown[]) => {
+          const prepared = origPrepare.call(session, query, ...rest);
+          const sqlText = (query as { sql?: string })?.sql ?? "";
+          if (sqlText.includes("chat_conversations")) {
+            const origExec = prepared.execute.bind(prepared);
+            void origExec;
+            prepared.execute = async () => {
+              throw new Error("simulated chat_conversations lookup failure");
+            };
+          }
+          return prepared;
+        };
+        faultMeter.startLog();
+        try {
+          const faultRes = await request(faultBoardApp)
+            .post(`/api/issues/${externalIssueId}/comments`)
+            .send({ body: "Do not steer or fork session on lookup failure" });
+          expect(faultRes.status).toBeGreaterThanOrEqual(500);
+        } finally {
+          session.prepareQuery = origPrepare;
+        }
+        const faultLog = faultMeter.stopLog();
+        expect(faultLog.some((s) => s.sql.includes('left join "agents"'))).toBe(false);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        const externalRunsAfterFault = await countExternalRuns();
+        expect(externalRunsAfterFault).toBe(externalRunsBeforeFault);
+      } finally {
+        faultMeter.uninstall();
+        await faultDb.$client.end({ timeout: 1 });
+      }
     } finally {
       meter.uninstall();
       await freshDb.$client.end({ timeout: 1 });
