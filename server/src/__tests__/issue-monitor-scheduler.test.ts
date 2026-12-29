@@ -351,10 +351,8 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
       contextSnapshot: { issueId } });
     await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId: failedRunId, phase: "retryable_failure" });
     const heartbeat = heartbeatService(db);
-    // While the failed run still waits for its own retry, the monitor waits too.
     expect((await heartbeat.tickTimers(new Date("2026-04-11T12:31:00.000Z"))).enqueued).toBe(0);
 
-    // The person pressed Retry instead, and that new run succeeded.
     const retryRunId = randomUUID();
     await db.insert(heartbeatRuns).values({ id: retryRunId, companyId, agentId, nativeIssueId: issueId, runtimeMode: "native",
       status: "succeeded", nativePhase: "committed", startedAt: new Date("2026-04-11T12:10:00.000Z"),
@@ -382,7 +380,6 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
     const heartbeat = heartbeatService(db);
     expect((await heartbeat.tickTimers(new Date("2026-04-11T12:31:00.000Z"))).enqueued).toBe(0);
 
-    // The second Retry names only the first Retry, and succeeds.
     await db.insert(heartbeatRuns).values({ id: randomUUID(), companyId, agentId, nativeIssueId: issueId, runtimeMode: "native",
       status: "succeeded", nativePhase: "committed", startedAt: new Date("2026-04-11T11:40:00.000Z"),
       finishedAt: new Date("2026-04-11T11:50:00.000Z"),

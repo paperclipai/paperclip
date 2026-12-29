@@ -982,15 +982,8 @@ export function createHeartbeatScheduling(
     }
   }
 
-  /** How many failed Retry runs back a succeeded Retry still releases the monitor. */
   const MAX_REPLACED_RETRY_CHAIN = 20;
 
-  // A native run that is still executing, or whose finalization is unsettled,
-  // holds the task's monitor. One exception: a failed run waiting to retry
-  // itself (`retryable_failure`) no longer holds it once a Retry has replaced
-  // it and succeeded. Each Retry run names the run it replaces in
-  // `previousRunId`, and a Retry can itself fail and be retried, so the check
-  // follows that chain back from the succeeded Retry through failed Retry runs.
   function noActiveNativeMonitorRun() {
     return sql`not exists (select 1 from ${heartbeatRuns} monitor_run
       where monitor_run.company_id = ${issues.companyId}
