@@ -321,7 +321,8 @@ async function boardRevisedBrief(db: Db, issue: typeof issues.$inferSelect, afte
     revision: sql<string | null>`${activityLog.details}->>'_descriptionRevision'`,
     legacyDescription: sql<string | null>`
       case when not (${activityLog.details} ? '_descriptionRevision')
-        and ${activityLog.details}#>>'{_previous,description}' is distinct from ${activityLog.details}->>'description'
+        and (${activityLog.details}#>'{changes,description,updated}' = 'true'::jsonb
+          or ${activityLog.details}#>>'{_previous,description}' is distinct from ${activityLog.details}->>'description')
         then ${activityLog.details}->>'description' end`,
   }).from(activityLog).where(and(
     eq(activityLog.companyId, issue.companyId),

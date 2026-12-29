@@ -306,7 +306,10 @@ function buildActivityLogRow(
     const previous = input.details?._previous;
     const description = input.details?.description;
     if (previous && typeof previous === "object" && "description" in previous) {
-      const revision = typeof description === "string" && description !== previous.description
+      const changes = input.details?.changes;
+      const change = changes && typeof changes === "object" && "description" in changes ? changes.description : null;
+      const confirmed = change !== null && typeof change === "object" && "updated" in change && change.updated === true;
+      const revision = typeof description === "string" && (confirmed || description !== previous.description)
         ? issueDescriptionRevision(input.companyId, input.entityId, description)
         : null;
       details = { ...details, _descriptionRevision: revision };

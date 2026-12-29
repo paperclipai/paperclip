@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { activityLog, agents, authUsers, companyMemberships, companySkillRepositorySnapshots, principalPermissionGrants, environments, environmentLeases, companies, completionContracts, costEvents, createDb, applyPendingMigrations, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, executionWorkspaces, heartbeatRuns, issueComments, issues, nativeRunFinalizations, workspaceOperations, type Db } from "@paperclipai/db";
 import { accountRunCost } from "../run-cost-accounting.js";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
@@ -714,6 +714,44 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     expect(await coordinators(run.id)).toHaveLength(1);
     expect(prepareNativeWorkspaceSync).not.toHaveBeenCalled();
     expect(buildNativeRuntimeContext).not.toHaveBeenCalled();
+  });
+
+  it("keeps a revised board brief shortened to the first 200 characters via PATCH", async () => {
+    const [{ routeApp, seedCompanyWithBoardAccess }, { issueRoutes }, { default: request }] = await Promise.all([
+      import("../../__tests__/helpers/route-test-harness.js"),
+      import("../../routes/issues.js"),
+      import("supertest"),
+    ]);
+    vi.stubEnv("PAPERCLIP_DECISION_SIGNING_SECRET", randomUUID());
+    const { companyId, userId, actor } = await seedCompanyWithBoardAccess(db, "Brief changes");
+    await db.insert(authUsers).values({ id: userId, name: "Editor", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    const [agent] = await db.insert(agents).values({ companyId, name: "Reviewer", adapterType: "process" }).returning();
+    const description = "Compare the delivery estimates. ".padEnd(200, "x");
+    const [issue] = await db.insert(issues).values({
+      companyId, title: "Suppliers", description: description + " Wait for another quote.", createdByUserId: userId,
+    }).returning();
+    const scope = { companyId, issueId: issue.id };
+    await db.insert(issueComments).values({
+      ...scope, authorType: "user", authorUserId: userId, body: "Just list the names.", createdAt: new Date(1000), updatedAt: new Date(1000),
+    });
+    await request(routeApp(db, actor, issueRoutes)).patch(`/api/issues/${issue.id}`).send({ description }).expect(200);
+    const [edit] = await db.select().from(activityLog).where(and(
+      eq(activityLog.entityId, issue.id), eq(activityLog.action, "issue.updated"),
+    ));
+    expect(edit?.details).toMatchObject({
+      _previous: { description }, changes: { description: { from: description, to: description, updated: true } },
+    });
+    await db.update(issues).set({ assigneeAgentId: agent.id }).where(eq(issues.id, issue.id));
+    const objective = async (wakeReason: string) => (await buildExecutionContinuation({
+      db, ...scope, agentId: agent.id, context: { wakeReason }, summary: null, exposeLowTrustRaw: false,
+    })).objective;
+    expect(await objective("issue_tree_resumed")).toBe(description);
+    expect(await objective("issue_monitor_due")).toBe(description);
+    expect(edit!.details?._descriptionRevision).toEqual(expect.any(String));
+    await db.update(activityLog).set({
+      details: sql`${activityLog.details} - '_descriptionRevision'`,
+    }).where(eq(activityLog.id, edit!.id));
+    expect(await objective("issue_monitor_due")).toBe(description);
   });
 
   it("recognizes the current board edit when activity logging masks the home path", async () => {
