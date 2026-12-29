@@ -358,6 +358,10 @@ function TaskChatBubbleContent({
       ? -1
       : Math.max(0, mediaRefs.findIndex((ref) => ref.url === lightboxSrc));
   const startedTasks = item.startedTasks?.length ? <StartedTaskRows tasks={item.startedTasks} /> : null;
+  const overlapsOwnBubble =
+    isOwnMessage &&
+    bodyText.length > 0 &&
+    (artifactsV1 || (imageRefs.length === 0 && attachmentRefs.length === 0));
   return (
     <div
       data-conversation-message={isHuman ? "human" : "agent"}
@@ -523,7 +527,12 @@ function TaskChatBubbleContent({
         </div>
       ) : null}
       {afterBody ? null : startedTasks}
-      <MessageReactions messageId={item.id} reactions={item.reactions} className={isOwnMessage ? "justify-end" : undefined} />
+      <MessageReactions
+        messageId={item.id}
+        reactions={item.reactions}
+        overlapBubble={overlapsOwnBubble}
+        className={isOwnMessage ? "justify-end" : undefined}
+      />
       {afterBody && <div className="self-stretch">{afterBody}</div>}
       {afterBody ? startedTasks : null}
       {coordinator && recordedTimestamp && attachedTurn ? <span className="px-1 text-(length:--text-micro) text-muted-foreground"><CoordinatorRelativeTime value={recordedTimestamp!} /></span> : null}
