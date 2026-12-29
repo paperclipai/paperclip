@@ -1478,6 +1478,8 @@ export interface ConversationTaskHandoff {
   title: string;
   status: IssueStatus;
   createdAt: string;
+  /** Last update timestamp of the linked task. */
+  updatedAt?: string;
   /** Durable creation provenance; null for older or human-created handoffs. */
   sourceRunId: string | null;
   /** When present, the accepted suggestion already renders this task card. */
