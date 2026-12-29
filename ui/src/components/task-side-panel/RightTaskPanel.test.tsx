@@ -406,7 +406,6 @@ describe("RightTaskPanel", () => {
     const back = () => container.querySelector<HTMLButtonElement>('button[aria-label^="Back to"]')!;
     expect(breadcrumb().textContent).toBe("TasksPAP-302");
 
-    // One-step trail (Tasks > PAP-302): back arrow and Tasks are a single button, not two.
     const trailContainer = breadcrumb().parentElement!;
     const singleStepButtons = [...trailContainer.querySelectorAll<HTMLButtonElement>("button")];
     expect(singleStepButtons).toHaveLength(1);
@@ -417,13 +416,11 @@ describe("RightTaskPanel", () => {
     expect(singleStepButtons[0]!.querySelector("svg")).not.toBeNull();
     expect(topbar().querySelectorAll('button[aria-label="Back to Tasks"]')).toHaveLength(1);
 
-    // Drilled deeper (Tasks > PAP-302 > Artifacts): separate single-step back button + ancestor crumbs.
     await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="Artifacts"]')!.click());
     expect(breadcrumb().textContent).toBe("TasksPAP-302Artifacts");
     expect(back().getAttribute("aria-label")).toBe("Back to PAP-302");
     expect(trailContainer.querySelectorAll("button")).toHaveLength(3);
 
-    // Stepping back returns to the single combined "← Tasks" button.
     await act(async () => back().click());
     expect(onSelect).not.toHaveBeenCalled();
     expect(trailContainer.querySelectorAll("button")).toHaveLength(1);
