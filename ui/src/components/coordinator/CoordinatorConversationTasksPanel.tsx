@@ -38,8 +38,10 @@ export function CoordinatorConversationTasksPanel({ conversationIssueId }: { con
     return TASK_GROUPS.map(group => ({ group, tasks: visible.filter(task => (task.group ?? "working") === group) })).filter(entry => entry.tasks.length);
   }, [tasks.handoffs, needle]);
   return <section className="space-y-4" aria-label="Tasks from this conversation">
-    <div className="flex items-center justify-between gap-2"><h2 className="text-lg font-medium">Tasks</h2><ChatUpdateLevelMenu conversationIssueId={conversationIssueId} /></div>
-    <ToolbarSearch query={query} onQueryChange={setQuery} label="Search conversation tasks" placeholder="Search tasks or IDs…" />
+    <div className="flex items-center justify-end gap-2">
+      <ToolbarSearch expandable query={query} onQueryChange={setQuery} label="Search conversation tasks" placeholder="Search tasks or IDs…" />
+      <ChatUpdateLevelMenu conversationIssueId={conversationIssueId} />
+    </div>
     {waiting && <p role="status" className="text-sm text-muted-foreground">Loading tasks…</p>}
     {(tasksView.kind === "error") && <div role="alert" className="space-y-2"><p className="text-sm">Tasks couldn’t load.</p><Button variant="outline" onClick={() => void tasks.refetch()}>Retry</Button></div>}
     {groups.map(entry => <TaskGroupSection key={entry.group} {...entry} searching={!!needle} />)}
