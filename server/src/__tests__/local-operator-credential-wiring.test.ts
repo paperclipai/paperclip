@@ -15,6 +15,7 @@ import {
   verifyLocalOperatorReadCookieValue,
   LOCAL_OPERATOR_READ_COOKIE_WINDOW_MS,
 } from "@paperclipai/shared/local-operator-credential";
+import { selectLocalOperatorSocketProtocol } from "@paperclipai/shared/local-operator-constants";
 
 describe("the local operator credential setting", () => {
   it("requires the credential for every value except an explicit off, so a typo keeps the protection", () => {
@@ -30,8 +31,7 @@ describe("the local operator credential setting", () => {
 });
 
 describe("the operator socket subprotocol", () => {
-  it("answers with the marker or the page's own protocol, never the entry that carries the token", async () => {
-    const { selectLocalOperatorSocketProtocol } = await import("../realtime/live-events-ws.js");
+  it("answers with the marker or the page's own protocol, never the entry that carries the token", () => {
     expect(selectLocalOperatorSocketProtocol(new Set(["paperclip.operator", "paperclip.operator.v1.secret"])))
       .toBe("paperclip.operator");
     expect(selectLocalOperatorSocketProtocol(new Set(["app.v2", "paperclip.operator", "paperclip.operator.v1.secret"])))

@@ -4,8 +4,8 @@ import { runsThatUsedGoogleWorkspace } from "../services/tool-access/connections
 import { localAgentProcessBoundary } from "../middleware/local-agent-process-boundary.js";
 import { localOperatorCredential } from "../middleware/local-operator-credential.js";
 import {
-  LOCAL_OPERATOR_SOCKET_PROTOCOL,
   parseLocalOperatorSocketProtocols,
+  selectLocalOperatorSocketProtocol,
 } from "@paperclipai/shared/local-operator-constants";
 import { agentApiKeyAuthenticationQuery } from "../middleware/auth.js";
 import {
@@ -270,13 +270,6 @@ function headersFromIncomingMessage(req: IncomingMessage): Headers {
     headers.set(key, raw);
   }
   return headers;
-}
-
-/** The subprotocol to answer with: the page's own first protocol, else the operator marker, never the token. */
-export function selectLocalOperatorSocketProtocol(protocols: Set<string>): string | false {
-  const offered = parseLocalOperatorSocketProtocols([...protocols].join(","));
-  if (offered.others.length) return offered.others[0]!;
-  return offered.offeredMarker ? LOCAL_OPERATOR_SOCKET_PROTOCOL : false;
 }
 
 export async function authorizeUpgrade(

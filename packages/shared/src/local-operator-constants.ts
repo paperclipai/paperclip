@@ -49,3 +49,10 @@ export function parseLocalOperatorSocketProtocols(header: string | string[] | un
   }
   return { token, offeredMarker, others };
 }
+
+/** The subprotocol a server answers with: the page's own first protocol, else the operator marker, never the token. */
+export function selectLocalOperatorSocketProtocol(protocols: Iterable<string>): string | false {
+  const offered = parseLocalOperatorSocketProtocols([...protocols].join(","));
+  if (offered.others.length) return offered.others[0]!;
+  return offered.offeredMarker ? LOCAL_OPERATOR_SOCKET_PROTOCOL : false;
+}
