@@ -4,6 +4,8 @@ import type { AttentionItem, AttentionProviderLimit, AttentionRunHistoryEntry } 
 import { alias } from "drizzle-orm/pg-core";
 import { createHash } from "node:crypto";
 import { sqlPositiveIntLiteral, textAsUuid } from "../database-id-filter.js";
+import { filterReadableAgentIdsForAttention } from "./attention-agent-budget-lanes.js";
+import type { AuthorizationActor } from "./authorization.js";
 import { attentionIssueCondition } from "./issue-visibility.js";
 
 export function runTaskIdSql(cols: { issueId: SQLWrapper; nativeIssueId: SQLWrapper; contextSnapshot: SQLWrapper }) {
@@ -278,9 +280,24 @@ export function attentionRunHistoryQuery(db: Db, companyId: string, readConditio
     .orderBy(sql`${topRuns.runCreatedAt} desc nulls last`, sql`${topRuns.runId} desc nulls last`);
 }
 
-export async function attentionRunHistory(db: Db, companyId: string, readCondition: SQL,
-  before?: { at: string; id: string }): Promise<AttentionRunHistoryEntry[]> {
-  const rows = await attentionRunHistoryQuery(db, companyId, readCondition, before);
+export async function attentionRunHistory(
+  db: Db,
+  companyId: string,
+  readCondition: SQL,
+  before?: { at: string; id: string },
+  actor?: AuthorizationActor,
+): Promise<AttentionRunHistoryEntry[]> {
+  const rawRows = await attentionRunHistoryQuery(db, companyId, readCondition, before);
+  let rows = rawRows;
+  if (actor && rawRows.length > 0) {
+    const readableAgentIds = await filterReadableAgentIdsForAttention(
+      db,
+      companyId,
+      actor,
+      rawRows.map((row) => row.agentId),
+    );
+    rows = rawRows.filter((row) => readableAgentIds.has(row.agentId));
+  }
   return rows.map(({ status, holdStatus, recordedAt, code, resumed, ...row }) => ({ ...row, recordedAt,
     reason: ["native_provider_usage_limit", "provider_limit_wait"].includes(code ?? "") ? "Provider usage limit" : "Failed run",
     outcome: status === "done" ? "Task completed" : status === "cancelled" ? "Task cancelled" : resumed ? "Work resumed"

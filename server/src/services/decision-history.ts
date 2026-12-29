@@ -3,6 +3,7 @@ import { alias } from "drizzle-orm/pg-core";
 import { activityLog, agents, approvals, budgetIncidents, companies, decisions, decisionTargetIssues, issueApprovals, issues, issueThreadInteractions, projects, type Db } from "@paperclipai/db";
 import { ATTENTION_RECEIPT_OUTCOME_TEXT, type DecisionHistoryAction, type DecisionHistoryItem, type DecisionHistoryPage, type DecisionHistoryQuery, type DecisionHistoryResultOutcome } from "@paperclipai/shared";
 import { approvalReadSqlCondition, issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
+import { filterReadableAgentIdsForAttention } from "./attention-agent-budget-lanes.js";
 import { badRequest } from "../errors.js";
 import { approvalTitle, MAX_INSTIGATOR_CHAIN_DEPTH } from "./attention.js";
 import { readAttentionHandledDetails } from "./attention-receipts.js";
@@ -894,6 +895,28 @@ export function decisionHistoryService(db: Db) {
           };
         });
         const page = pageDecisionHistory([...interactionItems, ...decisionItems, ...approvalItems], limit, sort);
+        if (options.actor && page.items.length > 0) {
+          const candidateAgentIds = page.items.flatMap((item) =>
+            [item.agentId, item.resolvedByAgentId].filter((id): id is string => Boolean(id)),
+          );
+          if (candidateAgentIds.length > 0) {
+            const readableAgentIds = await filterReadableAgentIdsForAttention(
+              db,
+              companyId,
+              options.actor,
+              candidateAgentIds,
+            );
+            for (const item of page.items) {
+              if (item.agentId && !readableAgentIds.has(item.agentId)) {
+                item.agentId = null;
+                item.agentName = null;
+              }
+              if (item.resolvedByAgentId && !readableAgentIds.has(item.resolvedByAgentId)) {
+                item.resolvedByAgentId = null;
+              }
+            }
+          }
+        }
         const handledFor = await timing.time("handled_for", () => handledForBySource(db, companyId, page.items));
         for (const item of page.items) item.handledForUserId = handledFor.get(item.id) ?? null;
         setRootAttrs({ "attention.history.item_count": page.items.length });

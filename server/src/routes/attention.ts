@@ -132,7 +132,7 @@ export function attentionRoutes(
       res.status(429).json({ error: "Run history rate limit exceeded", retryAfterSeconds: rate.retryAfterSeconds });
       return;
     }
-    res.json(await attentionRunHistory(db, companyId, await issueReadSqlCondition(db, req.actor), before?.data));
+    res.json(await attentionRunHistory(db, companyId, await issueReadSqlCondition(db, req.actor), before?.data, req.actor));
   });
 
   router.get("/companies/:companyId/attention/history", async (req, res) => {
