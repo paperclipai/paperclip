@@ -2,6 +2,23 @@ import { createContext, useCallback, useContext, useMemo, useRef, useState, type
 import type { TaskChatItem } from "../task-chat/task-chat-model";
 import { groupImageResources } from "../task-chat/image-resources";
 import { isShareable } from "./share-items";
+import type { AvatarAgent } from "@/components/AgentAvatar";
+
+export interface ChatShareDraftRecipient {
+  kind: "user" | "agent";
+  id: string;
+  name: string;
+  image: string | null;
+  agent?: AvatarAgent;
+}
+
+/** What the share form holds. It lives with the selection so Back keeps it. */
+export interface ChatShareDraft {
+  recipients: readonly ChatShareDraftRecipient[];
+  note: string;
+}
+
+const EMPTY_DRAFT: ChatShareDraft = { recipients: [], note: "" };
 
 export type ChatShareStage = "rest" | "selecting" | "share";
 
@@ -21,6 +38,9 @@ export interface ChatShareSelection {
   clear: () => void;
   cancel: () => void;
   setStage: (stage: ChatShareStage) => void;
+  /** Kept from the first Share until Cancel or a completed send. */
+  draft: ChatShareDraft;
+  setDraft: (update: (current: ChatShareDraft) => ChatShareDraft) => void;
 }
 
 const ChatShareSelectionContext = createContext<ChatShareSelection | null>(null);
@@ -36,6 +56,7 @@ export function ChatShareSelectionProvider({ items, children }: { items: readonl
   const idSet = useMemo(() => new Set(ids), [ids]);
   const [stage, setStage] = useState<ChatShareStage>("rest");
   const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set());
+  const [draft, setDraft] = useState<ChatShareDraft>(EMPTY_DRAFT);
   const anchor = useRef<string | null>(null);
 
   const toggle = useCallback(
@@ -67,6 +88,7 @@ export function ChatShareSelectionProvider({ items, children }: { items: readonl
   const cancel = useCallback(() => {
     setStage("rest");
     setSelected(new Set());
+    setDraft(EMPTY_DRAFT);
     anchor.current = null;
   }, []);
   const selectAll = useCallback(() => setSelected(new Set(ids)), [ids]);
@@ -87,8 +109,10 @@ export function ChatShareSelectionProvider({ items, children }: { items: readonl
       clear,
       cancel,
       setStage,
+      draft,
+      setDraft,
     };
-  }, [stage, rows, idSet, selected, begin, toggle, selectAll, clear, cancel]);
+  }, [stage, rows, idSet, selected, draft, begin, toggle, selectAll, clear, cancel]);
 
   return <ChatShareSelectionContext.Provider value={value}>{children}</ChatShareSelectionContext.Provider>;
 }
