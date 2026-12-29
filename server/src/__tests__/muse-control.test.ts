@@ -4501,7 +4501,8 @@ describe("personal Muse control plane",()=>{
         historyRequestId, continuationPersisted: true, comments: readReferences } as const;
       const followUps = () => db.select().from(mailbox).where(and(eq(mailbox.assignmentId, f.assignment.id), eq(mailbox.kind, "follow_up")));
       expect(await followUps()).toEqual([]);
-      expect(await f.broker.inspect(f.subject, history)).toEqual(outcome);
+      // Durable receipts carry JSON timestamps even when the in-process tool returns Date objects.
+      expect(await f.broker.inspect(f.subject, history)).toEqual(JSON.parse(JSON.stringify(outcome)));
       if (clientVersion === "11") {
         expect(await followUps()).toEqual([]);
         const acknowledgement = await f.broker.act(f.subject, { ...consume, comments: readReferences });
