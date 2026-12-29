@@ -20,6 +20,11 @@ const routineFolderIds: Record<string, string> = {
   "weekly-review": "folder-review",
   "nightly-triage": "folder-ops",
 };
+const routineFolders = [
+  { id: "folder-review", name: "Reviews", color: "indigo", kind: "routine", parentId: null, position: 0, itemCount: 1 },
+  { id: "folder-ops", name: "Operations", color: "emerald", kind: "routine", parentId: null, position: 1, itemCount: 1 },
+];
+const emptyFolder = { id: "folder-ideas", name: "Ideas", color: "cyan", kind: "routine", parentId: null, position: 2, itemCount: 0 };
 function routinesForStory(withFolders: boolean) {
   return withFolders
     ? baseRoutines.map((routine) => ({ ...routine, folderId: routineFolderIds[routine.id] ?? null }))
@@ -36,14 +41,13 @@ const meta = {
   beforeEach: ({ parameters }) => {
     const withFolders = Boolean(parameters.withFolders);
     const storyRoutines = routinesForStory(withFolders);
+    const folders = withFolders ? [...routineFolders, ...(parameters.emptyFolder ? [emptyFolder] : [])] : [];
     localStorage.removeItem(routineViewStorageKey("company-storybook", "user-board"));
     return prepareFixtureApi([
+      { path: "/api/instance/settings/experimental", read: () => ({ enableInstallableRoutines: Boolean(parameters.directory) }) },
       { path: "/api/workspace-preferences/me", read: () => ({ userId: "user-board", coordinatorWorkspaceEnabled: false, updatedAt: null }) },
       { path: "/api/companies/company-storybook/routines", read: () => storyRoutines },
-      { path: "/api/companies/company-storybook/folders", read: () => ({ folders: withFolders ? [
-        { id: "folder-review", name: "Reviews", color: "indigo", kind: "routine", parentId: null, position: 0, itemCount: 1 },
-        { id: "folder-ops", name: "Operations", color: "emerald", kind: "routine", parentId: null, position: 1, itemCount: 1 },
-      ] : [], allCount: storyRoutines.length, unfiledCount: withFolders ? 1 : storyRoutines.length }) },
+      { path: "/api/companies/company-storybook/folders", read: () => ({ folders, allCount: storyRoutines.length, unfiledCount: withFolders ? 1 : storyRoutines.length }) },
       { path: "/api/companies/company-storybook/user-directory", read: () => ({ users: [
         { principalId: "user-board", status: "active", user: { name: "Taylor Morgan", email: "taylor@example.test", image: null } },
         { principalId: "person-alex", status: "active", user: { name: "Alex Chen", email: "alex@example.test", image: null } },
@@ -55,4 +59,5 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 export const Default: Story = {};
 export const GroupedByFolder: Story = { parameters: { withFolders: true } };
+export const DirectoryAndEmptyFolder: Story = { parameters: { withFolders: true, emptyFolder: true, directory: true } };
 export const LinkedFilters: Story = { parameters: { initialEntries: [`/PAP/routines?projects=${storybookProjects[0].id}&responsibleUsers=person-alex&statuses=active`] } };
