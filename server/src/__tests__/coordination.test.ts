@@ -2107,7 +2107,7 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
     const personalConvReq = adminViewOwnerOnlyReqs.body.requirements.find(
       (r: { requirement: { key: string } }) => r.requirement.key === "personal_dashboard_conv_task",
     );
-    expect(normalPrivReq?.outcome).toBe("met");
+    expect(normalPrivReq?.outcome).toBe("unmet");
     expect(personalConvReq?.outcome).toBe("unmet");
     expect(personalConvReq?.reason).not.toContain("Confidential Owner Personal Dashboard Thread");
     expect(personalConvReq?.reason).not.toContain(personalDashboardIssue.identifier ?? "NEVER");
@@ -2988,6 +2988,18 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
     expect(
       memberOverview.body.requirements.find((r: { id: string }) => r.id === secretReqId),
     ).toBeUndefined();
+    // Personal company_open responsibilities keep coordination permissions (standards/sharing)
+    // separate from owner-only detail mutations on /api/responsibilities/:id.
+    expect(memberOverview.body.responsibility.effectivePermissions).toEqual({
+      read: true,
+      edit: true,
+      manage: false,
+    });
+    expect(memberOverview.body.responsibility.detailPermissions).toEqual({
+      edit: false,
+      delete: false,
+    });
+    expect(memberOverview.body.responsibility.permissions).toBeUndefined();
 
     // 8. Owner-directed agent can update Standards on a restricted responsibility without explicit agent grant,
     // while undirected agents cannot edit/dismiss another owner's proposed responsibility or delete links/databases

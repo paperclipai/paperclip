@@ -308,6 +308,30 @@ describe("instance settings routes", () => {
       expect(enabled.enableThreeColumnDecisionInbox).toBe(true);
     });
 
+    it("accepts a trusted tenant grant without static IDs and keeps operator controls in force", async () => {
+      vi.stubEnv("PAPERCLIP_EXPERIMENTAL_FEATURE_GRANTS", undefined);
+      const actor = { ...cloudAdmin, experimentalFeatureGrants: ["enableThreeColumnDecisionInbox"] };
+      const app = createApp(actor);
+      const allowed = { ...enabled, canUseThreeColumnDecisionInbox: true };
+      expect((await request(app).get(path)).body).toEqual(allowed);
+      expect((await request(app).get("/api/instance/settings")).body.experimental).toEqual(allowed);
+      expect((await request(app).patch(path).send(enabled).expect(200)).body).toEqual(allowed);
+      for (const denied of [
+        cloudAdmin,
+        { ...actor, source: "session" },
+        { ...actor, supportSession: true },
+        { ...actor, experimentalFeatureGrants: ["enableGoalsSidebarLink"] },
+      ]) {
+        const other = request(createApp(denied));
+        const header = { "x-paperclip-cloud-experimental-grants": "enableThreeColumnDecisionInbox" };
+        expect((await other.get(path).set(header)).body.enableThreeColumnDecisionInbox).toBe(false);
+        await other.patch(path).set(header).send(enabled).expect(403);
+      }
+      vi.stubEnv("PAPERCLIP_HIDDEN_SETTINGS", "instance.experimental.*");
+      await request(app).patch(path).send({ enableThreeColumnDecisionInbox: false }).expect(403);
+      expect(mockInstanceSettingsService.updateExperimental).toHaveBeenCalledTimes(1);
+    });
+
     it.each([undefined, "not-json", '{"enableThreeColumnDecisionInbox":"employee"}'])(
       "keeps restricted features off without a valid grant (%s)", async raw => {
         vi.stubEnv("PAPERCLIP_EXPERIMENTAL_FEATURE_GRANTS", raw);
@@ -622,6 +646,20 @@ describe("instance settings routes", () => {
       await request(app).patch("/api/instance/settings/experimental")
         .send({ enableFastResponses: true }).expect(403);
       expect(mockInstanceSettingsService.updateExperimental).not.toHaveBeenCalled();
+    });
+
+    it("exempts retired enableRecords from hidden-setting rejection on legacy PATCH payloads", async () => {
+      vi.stubEnv("PAPERCLIP_HIDDEN_SETTINGS", "instance.experimental,instance.experimental.enableRecords");
+      mockInstanceSettingsService.getExperimental.mockResolvedValue({
+        enableRecords: true,
+        enableGoalsSidebarLink: false,
+      });
+      const app = createApp(localAdminActor());
+      await request(app)
+        .patch("/api/instance/settings/experimental")
+        .send({ enableRecords: false })
+        .expect(200);
+      expect(mockInstanceSettingsService.updateExperimental).toHaveBeenCalledWith({ enableRecords: false });
     });
   });
 

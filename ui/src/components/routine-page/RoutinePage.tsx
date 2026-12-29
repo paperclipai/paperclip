@@ -1,10 +1,12 @@
 import { useId, useState, type ReactNode } from "react";
 import {
   ROUTINE_ORIGIN_KIND_CATALOG_TEMPLATE,
+  type Agent,
   type Issue,
   type RoutineDetail,
   type RoutineTrigger,
 } from "@paperclipai/shared";
+import type { AdapterModel } from "@/api/agents";
 import {
   ArrowLeft,
   CalendarClock,
@@ -12,8 +14,10 @@ import {
   ChevronDown,
   Copy,
   GitBranch,
+  Globe,
   History,
   KeyRound,
+  Lock,
   MessageSquare,
   MoreHorizontal,
   Pencil,
@@ -29,6 +33,8 @@ import { RunButton } from "@/components/AgentActionButtons";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { ScheduleEditor } from "@/components/ScheduleEditor";
 import { TaskSummaryList } from "@/components/TaskSummaryList";
+import { TeamBadge } from "@/components/teams/TeamBadge";
+import type { ResourceAccessEntity } from "@/components/teams/types";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import {
@@ -44,6 +50,11 @@ import { deriveInitials } from "@/components/Identity";
 import { copyTextToClipboard } from "@/lib/clipboard";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
+import {
+  RoutineAgentRunSettingsPicker,
+  formatRoutineAdapterOverridesSummary,
+  type RoutineAgentRunSettingsChange,
+} from "./RoutineAgentRunSettingsPicker";
 import {
   ROUTINE_STATE_LABELS,
   WEBHOOK_HEALTH_LABELS,
@@ -76,10 +87,28 @@ export type RoutineScheduleChange = { cronExpression: string; timezone: string }
 export type RoutinePageProps = {
   routine: RoutineDetail;
   agent: RoutinePageAgent | null;
+  /** Full agent list for picking default agent, model, and effort inline like the composer. */
+  agents?: readonly Agent[];
+  /** True while an inline default agent / model / effort change is saving. */
+  agentSettingsPending?: boolean;
+  /** Saves a default agent, model, or effort change directly from the routine page. */
+  onChangeAgentSettings?: (change: RoutineAgentRunSettingsChange) => void;
+  /** Optional model catalog override for Storybook previews. */
+  modelOptionsOverride?: readonly (AdapterModel & { detail?: string })[];
+  /** Initial open state for the inline agent/model picker (Storybook previews). */
+  initialAgentPickerOpen?: boolean;
+  initialAgentPickerView?: "settings" | "agents" | "models";
   project: RoutinePageProject | null;
   responsibleUser: RoutinePerson | null;
   /** Leave undefined while areas of responsibility are switched off; the field is then hidden. */
   responsibilities?: readonly RoutineResponsibility[];
+  /** Principals (owners + explicit people, agents, teams) with access when the routine is private. */
+  accessPrincipals?: readonly ResourceAccessEntity[];
+  accessLoading?: boolean;
+  /** True when the explicit access-members request failed. */
+  accessError?: boolean;
+  /** Opens the share modal to view or edit who can access a private routine. */
+  onManageAccess?: () => void;
   /** Tasks this routine created, newest first. Pass the pages loaded so far. */
   history: readonly Issue[];
   historyLoading?: boolean;
@@ -134,6 +163,113 @@ function PersonAvatar({ person }: { person: RoutinePerson }) {
       {person.avatarUrl ? <AvatarImage src={person.avatarUrl} alt="" /> : null}
       <AvatarFallback>{deriveInitials(person.name)}</AvatarFallback>
     </Avatar>
+  );
+}
+
+const MAX_STACKED_ACCESS_AVATARS = 4;
+
+function StackedAccessAvatar({ entity }: { entity: ResourceAccessEntity }) {
+  if (entity.entityType === "team") {
+    return (
+      <span
+        title={entity.displayName}
+        className="inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-background ring-2 ring-background"
+      >
+        <TeamBadge size="sm" className="size-5 rounded-full [&>svg]:size-3" />
+      </span>
+    );
+  }
+  if (entity.entityType === "agent") {
+    return (
+      <span
+        title={entity.displayName}
+        className="inline-flex size-5 shrink-0 items-center justify-center overflow-hidden rounded-full bg-background ring-2 ring-background"
+      >
+        <AgentAvatar
+          agent={{
+            id: entity.entityId,
+            name: entity.displayName,
+            appearance: entity.appearance,
+          }}
+          size={20}
+        />
+      </span>
+    );
+  }
+  return (
+    <Avatar size="xs" title={entity.displayName} className="ring-2 ring-background" aria-hidden="true">
+      {entity.avatarUrl ? <AvatarImage src={entity.avatarUrl} alt="" /> : null}
+      <AvatarFallback>{deriveInitials(entity.displayName)}</AvatarFallback>
+    </Avatar>
+  );
+}
+
+function PrivateAccessSummaryRow({
+  principals,
+  loading = false,
+  error = false,
+  onManageAccess,
+}: {
+  principals: readonly ResourceAccessEntity[];
+  loading?: boolean;
+  error?: boolean;
+  onManageAccess?: () => void;
+}) {
+  const visible = principals.slice(0, MAX_STACKED_ACCESS_AVATARS);
+  const overflowCount = Math.max(0, principals.length - visible.length);
+  const summaryLabel = loading
+    ? "Loading…"
+    : error
+      ? "Couldn’t load access"
+      : principals.length === 0
+        ? "Only you"
+        : principals.length === 1
+          ? principals[0]!.displayName
+          : `${principals.length} with access`;
+
+  const content = (
+    <>
+      <Lock className="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+      <span className="shrink-0 font-medium">Private</span>
+      {!loading && !error && visible.length > 0 ? (
+        <span className="flex shrink-0 items-center -space-x-1.5 pl-1" aria-hidden="true">
+          {visible.map((entity) => (
+            <StackedAccessAvatar key={entity.id} entity={entity} />
+          ))}
+          {overflowCount > 0 ? (
+            <span className="inline-flex size-5 shrink-0 items-center justify-center rounded-full border border-border bg-muted text-(length:--text-nano) font-medium text-muted-foreground ring-2 ring-background">
+              +{overflowCount}
+            </span>
+          ) : null}
+        </span>
+      ) : null}
+      <span className={cn("ml-auto min-w-0 truncate text-xs", error ? "text-destructive" : "text-muted-foreground")}>
+        {summaryLabel}
+      </span>
+    </>
+  );
+
+  if (!onManageAccess) {
+    return (
+      <div
+        data-testid="routine-visibility-row"
+        className="flex min-w-0 items-center gap-2 py-1.5 text-sm"
+      >
+        {content}
+      </div>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      data-testid="routine-visibility-row"
+      className={rowButtonClass}
+      aria-label={`Private routine visibility: ${summaryLabel}. Click to edit access`}
+      onClick={onManageAccess}
+    >
+      {content}
+    </button>
   );
 }
 
@@ -425,9 +561,19 @@ function Instructions({
 export function RoutinePage({
   routine,
   agent,
+  agents,
+  agentSettingsPending = false,
+  onChangeAgentSettings,
+  modelOptionsOverride,
+  initialAgentPickerOpen = false,
+  initialAgentPickerView = "settings",
   project,
   responsibleUser,
   responsibilities,
+  accessPrincipals = [],
+  accessLoading = false,
+  accessError = false,
+  onManageAccess,
   history,
   historyLoading = false,
   historyError,
@@ -562,14 +708,37 @@ export function RoutinePage({
         </Field>
 
         <Field label="Default agent">
-          {agent ? (
-            <Link
-              to={`/agents/${agent.urlKey ?? agent.id}`}
-              className="flex w-fit max-w-full items-center gap-2 py-1.5 text-sm font-medium hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            >
-              <AgentAvatar agent={agent} size={20} className="shrink-0" />
-              <span className="truncate">{agent.name}</span>
-            </Link>
+          {onChangeAgentSettings && agents && !archived ? (
+            <div className="py-0.5">
+              <RoutineAgentRunSettingsPicker
+                companyId={routine.companyId}
+                agents={agents}
+                assigneeAgentId={routine.assigneeAgentId}
+                overrides={routine.assigneeAdapterOverrides}
+                onChange={onChangeAgentSettings}
+                disabled={agentSettingsPending}
+                modelOptionsOverride={modelOptionsOverride}
+                initialOpen={initialAgentPickerOpen}
+                initialView={initialAgentPickerView}
+              />
+            </div>
+          ) : agent ? (
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 py-1.5">
+              <Link
+                to={`/agents/${agent.urlKey ?? agent.id}`}
+                className="flex w-fit max-w-full items-center gap-2 text-sm font-medium hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <AgentAvatar agent={agent} size={20} className="shrink-0" />
+                <span className="truncate">{agent.name}</span>
+              </Link>
+              {(() => {
+                const fullAgent = agents?.find((candidate) => candidate.id === routine.assigneeAgentId);
+                const summary = formatRoutineAdapterOverridesSummary(routine.assigneeAdapterOverrides, fullAgent?.adapterType);
+                return summary ? (
+                  <span className="text-xs text-muted-foreground">{summary}</span>
+                ) : null;
+              })()}
+            </div>
           ) : (
             <Button variant="outline" size="sm" className="w-fit" onClick={onEdit}>Choose an agent</Button>
           )}
@@ -599,6 +768,17 @@ export function RoutinePage({
             <p className="py-1.5 text-sm text-muted-foreground">No project</p>
           )}
         </Field>
+
+        {routine.visibility === "private" ? (
+          <Field label="Visibility">
+            <PrivateAccessSummaryRow
+              principals={accessPrincipals}
+              loading={accessLoading}
+              error={accessError}
+              onManageAccess={onManageAccess}
+            />
+          </Field>
+        ) : null}
 
         {responsibilities ? (
           <Field label="Responsibility">
@@ -744,12 +924,17 @@ export function RoutineSubpage({
 export type RoutinePageActionsProps = {
   archived?: boolean;
   runPending?: boolean;
+  visibility?: "open" | "private";
+  canManagePrivacy?: boolean;
+  privacyPending?: boolean;
   /** Start with the menu open, for review. */
   defaultMenuOpen?: boolean;
   onEdit: () => void;
   onRunNow: () => void;
   onOpenVersionHistory: () => void;
   onOpenAuditLog: () => void;
+  onMakePrivate?: () => void;
+  onRequestMakePublic?: () => void;
   onArchive: () => void;
   onRestore?: () => void;
 };
@@ -758,14 +943,21 @@ export type RoutinePageActionsProps = {
 export function RoutinePageActions({
   archived = false,
   runPending = false,
+  visibility = "open",
+  canManagePrivacy = true,
+  privacyPending = false,
   defaultMenuOpen = false,
   onEdit,
   onRunNow,
   onOpenVersionHistory,
   onOpenAuditLog,
+  onMakePrivate,
+  onRequestMakePublic,
   onArchive,
   onRestore,
 }: RoutinePageActionsProps) {
+  const isPrivate = visibility === "private";
+  const showPrivacyAction = !archived && (isPrivate ? Boolean(onRequestMakePublic) : Boolean(onMakePrivate));
   return (
     <div className="flex items-center gap-1">
       {archived ? null : (
@@ -788,6 +980,29 @@ export function RoutinePageActions({
             <ScrollText />
             Audit log
           </DropdownMenuItem>
+          {showPrivacyAction ? (
+            <>
+              <DropdownMenuSeparator />
+              {isPrivate ? (
+                <DropdownMenuItem
+                  disabled={!canManagePrivacy || privacyPending}
+                  variant="destructive"
+                  onSelect={onRequestMakePublic}
+                >
+                  <Globe />
+                  Make public
+                </DropdownMenuItem>
+              ) : (
+                <DropdownMenuItem
+                  disabled={!canManagePrivacy || privacyPending}
+                  onSelect={onMakePrivate}
+                >
+                  <Lock />
+                  Make private
+                </DropdownMenuItem>
+              )}
+            </>
+          ) : null}
           <DropdownMenuSeparator />
           {archived && onRestore ? (
             <DropdownMenuItem onSelect={onRestore}>Restore routine</DropdownMenuItem>

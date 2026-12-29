@@ -18,14 +18,15 @@ import {
 import { logger } from "../middleware/logger.js";
 import { getServerInfoSnapshot, type ServerInfoSnapshot } from "../server-info.js";
 import {
+  deriveLegacyCloudHostHealthContracts,
   getCloudStackContext,
   isCloudManagedInstance,
   type CloudInstanceEnv,
 } from "../services/cloud-instance.js";
 import { getCloudRuntimeIdentity } from "../services/cloud-runtime-identity.js";
+import { resolveHostHealthContracts } from "../services/host-health-config.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
 import { getAvailableHarnesses } from "../services/harness-availability.js";
-import { getNativeConnectorYieldOverrides } from "../services/connection-native-yield.js";
 import {
   inspectDatabaseBackupHealth,
   type DatabaseBackupHealthStatus,
@@ -129,26 +130,41 @@ function redactedDatabaseBackupHealth(databaseBackup: DatabaseBackupHealthStatus
   };
 }
 
-function getCloudHealthStatus(env: CloudInstanceEnv) {
+function getHostHealthContracts(env: CloudInstanceEnv) {
   const context = getCloudStackContext(env);
-  if (!context) return undefined;
-  const runtimeIdentity = env === process.env ? getCloudRuntimeIdentity() : null;
+  const rawRuntimeIdentity = env === process.env ? getCloudRuntimeIdentity() : null;
+  const runtimeIdentity = rawRuntimeIdentity
+    ? {
+        canonicalOrigin: rawRuntimeIdentity.canonicalOrigin,
+        stackSlug: rawRuntimeIdentity.stackSlug,
+      }
+    : undefined;
   const availableHarnesses = getAvailableHarnesses(env);
-  const nativeConnectorYieldOverrides = getNativeConnectorYieldOverrides(env);
+  const { auth, features: hostFeatures, connectorPolicy } = resolveHostHealthContracts(env, {
+    legacyFallback: context ? deriveLegacyCloudHostHealthContracts(context) : undefined,
+    localCompanyCreationForbidden: isCloudManagedInstance(env),
+  });
+  const nativeConnectorYieldOverrides = connectorPolicy?.yieldOverrides;
+
+  const cloud = context
+    ? {
+        managed: true as const,
+        managedBy: "paperclip-cloud" as const,
+        stackSlug: context.stackSlug,
+        cloudBaseUrl: context.cloudOrigin,
+        ...(availableHarnesses !== undefined ? { availableHarnesses } : {}),
+        ...(nativeConnectorYieldOverrides !== undefined ? { nativeConnectorYieldOverrides } : {}),
+        ...(runtimeIdentity ? { runtimeIdentity } : {}),
+      }
+    : undefined;
 
   return {
-    managed: true as const,
-    managedBy: "paperclip-cloud" as const,
-    stackSlug: context.stackSlug,
-    cloudBaseUrl: context.cloudOrigin,
-    ...(availableHarnesses !== undefined ? { availableHarnesses } : {}),
-    ...(nativeConnectorYieldOverrides !== undefined ? { nativeConnectorYieldOverrides } : {}),
-    ...(runtimeIdentity ? {
-      runtimeIdentity: {
-        canonicalOrigin: runtimeIdentity.canonicalOrigin,
-        stackSlug: runtimeIdentity.stackSlug,
-      },
-    } : {}),
+    availableHarnesses,
+    runtimeIdentity,
+    auth,
+    hostFeatures,
+    connectorPolicy,
+    cloud,
   };
 }
 
@@ -275,7 +291,21 @@ export function healthRoutes(
     const startupRecovery = getStartupRecoveryState();
     const healthStatus =
       startupRecovery.phase === "ready" ? "ok" : "starting";
-    const cloud = getCloudHealthStatus(runtimeEnv);
+    const {
+      availableHarnesses,
+      runtimeIdentity,
+      auth,
+      hostFeatures,
+      connectorPolicy,
+      cloud,
+    } = getHostHealthContracts(runtimeEnv);
+    const sharedHostContracts = {
+      ...(availableHarnesses !== undefined ? { availableHarnesses } : {}),
+      ...(runtimeIdentity ? { runtimeIdentity } : {}),
+      ...(auth ? { auth } : {}),
+      ...(connectorPolicy ? { connectorPolicy } : {}),
+      ...(cloud ? { cloud } : {}),
+    };
     const preferredOnboardingModels = onboardingModels(runtimeEnv);
     // Operator-hidden settings ride every response (like `cloud`): the list
     // holds UI surface names only, and the settings nav needs it before any
@@ -329,7 +359,8 @@ export function healthRoutes(
               commit,
               serverInfo,
               ...(Object.keys(preferredOnboardingModels).length ? { onboardingModels: preferredOnboardingModels } : {}),
-              ...(cloud ? { cloud } : {}),
+              ...(hostFeatures ? { features: hostFeatures } : {}),
+              ...sharedHostContracts,
               ...(hiddenSettings.length ? { hiddenSettings } : {}),
               ...processIdentity,
               ...operatorSignIn,
@@ -338,7 +369,8 @@ export function healthRoutes(
               status: healthStatus,
               deploymentMode: opts.deploymentMode,
               commit,
-              ...(cloud ? { cloud } : {}),
+              ...(hostFeatures ? { features: hostFeatures } : {}),
+              ...sharedHostContracts,
               ...(hiddenSettings.length ? { hiddenSettings } : {}),
               ...operatorSignIn,
             },
@@ -357,7 +389,8 @@ export function healthRoutes(
         deploymentExposure: opts.deploymentExposure,
         commit,
         warmStandby: true,
-        ...(cloud ? { cloud } : {}),
+        ...(hostFeatures ? { features: hostFeatures } : {}),
+        ...sharedHostContracts,
         ...(hiddenSettings.length ? { hiddenSettings } : {}),
         ...operatorSignIn,
       });
@@ -468,6 +501,7 @@ export function healthRoutes(
         error: "database_unreachable",
         ...(exposeFullDetails ? { serverInfo } : {}),
         ...(workspace ? { workspace } : {}),
+        ...(runtimeIdentity ? { runtimeIdentity } : {}),
         ...(cloud ? { cloud } : {}),
         ...processIdentity,
       });
@@ -519,7 +553,8 @@ export function healthRoutes(
         // plane needs readiness without a board session, and nothing else about
         // this instance becomes visible.
         ...(workspaceReadiness ? { workspace: workspaceReadiness } : {}),
-        ...(cloud ? { cloud } : {}),
+        ...(hostFeatures ? { features: hostFeatures } : {}),
+        ...sharedHostContracts,
         ...(hiddenSettings.length ? { hiddenSettings } : {}),
         ...operatorSignIn,
       });
@@ -542,6 +577,7 @@ export function healthRoutes(
       features: {
         companyDeletionEnabled: opts.companyDeletionEnabled,
         interactiveDecisionViewsEnabled: true,
+        ...hostFeatures,
       },
       serverInfo,
       startupRecovery,
@@ -550,7 +586,7 @@ export function healthRoutes(
       ...(warnings ? { warnings } : {}),
       ...(devServer ? { devServer } : {}),
       ...(workspaceReadiness ? { workspace: workspaceReadiness } : {}),
-      ...(cloud ? { cloud } : {}),
+      ...sharedHostContracts,
       ...(hiddenSettings.length ? { hiddenSettings } : {}),
       ...processIdentity,
       ...operatorSignIn,

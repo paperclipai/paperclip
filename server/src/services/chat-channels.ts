@@ -2532,6 +2532,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                 githubInboundTaskTitle(message.text, githubAutomatic, githubIssue),
                 `${PROVIDER_LABELS[taskEndpoint.provider]} conversation`,
               ),
+              titleNeedsGeneration: true,
               description: `Started from ${PROVIDER_LABELS[taskEndpoint.provider]}: ${resource.label}`,
               status: "todo",
               priority: "medium",

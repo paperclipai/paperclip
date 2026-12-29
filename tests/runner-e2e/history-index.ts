@@ -100,6 +100,7 @@ function campaignRow(campaign: RunnerE2EHistoryCampaign) {
 
 export function renderRunnerHistoryIndex(
   history: RunnerE2EHistoryIndex,
+  options: { historyRoot?: string | null; env?: NodeJS.ProcessEnv } = {},
 ) {
   const campaigns = [...history.campaigns].sort((left, right) => Date.parse(right.generatedAt) - Date.parse(left.generatedAt));
   const passed = campaigns.filter(
@@ -245,7 +246,7 @@ export function renderRunnerHistoryIndex(
   </style>
 </head>
 <body>
-  ${renderReportShell({ history, historySuites: suites })}
+  ${renderReportShell({ history, historyRoot: options.historyRoot, historySuites: suites, env: options.env })}
   <main>
     <header>
       <div>
@@ -304,7 +305,7 @@ export function renderRunnerHistoryIndex(
     <details data-index-trends hidden><summary>Campaign trends</summary>${renderReportHistory(history, { chartsOnly: true })}</details>
     <footer><span>Updated ${html(date(history.updatedAt))} UTC</span><span>Immutable campaign reports · Declared screenshots and normalized results</span></footer>
   </main></div></div>
-  <script type="application/json" data-index-data>${historyBrowserJson(history, runnerMatrix)}</script>
+  <script type="application/json" data-index-data>${historyBrowserJson(history, runnerMatrix, { env: options.env })}</script>
   <script>${reportShellScript}${historyBrowserScript}
   </script>
 </body>

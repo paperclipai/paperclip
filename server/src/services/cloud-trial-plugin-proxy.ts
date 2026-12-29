@@ -424,8 +424,6 @@ export function createCloudTrialPluginProxyHelper(
         OPENROUTER_API_KEY: "",
         PAPERCLIP_AI_PROXY_BASE_URL: proxyUrl,
         PAPERCLIP_AI_PROXY_TOKEN: token,
-        PAPERCLIP_OPENROUTER_PROXY_URL: proxyUrl,
-        PAPERCLIP_OPENROUTER_PROXY_TOKEN: token,
       },
       secretValues: [token, creds.apiKey],
       defaultModel,

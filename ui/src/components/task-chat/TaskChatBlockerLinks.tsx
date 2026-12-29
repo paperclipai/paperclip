@@ -6,10 +6,9 @@ import type {
 import { useMemo } from "react";
 import { useQueries } from "@tanstack/react-query";
 import { ISSUE_SUMMARIES_MAX_IDS } from "@paperclipai/shared";
-import { issuesApi } from "@/api/issues";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { createIssueDetailPath } from "@/lib/issueDetailBreadcrumb";
-import { queryKeys } from "@/lib/queryKeys";
+import { issueSummaryBatchQuery } from "@/lib/issue-summary-batch-query";
 import { taskStatusIconProps, type TaskStatusPresentationInput } from "@/lib/task-status-presentation";
 import { StatusIcon } from "../StatusIcon";
 import {
@@ -159,11 +158,7 @@ function useLiveWorkStatusPresentation(
     return chunks;
   }, [blockers]);
   const results = useQueries({
-    queries: batches.map((ids) => ({
-      queryKey: queryKeys.issues.summaryBatch(companyId ?? "__none__", userId, ids),
-      queryFn: ({ signal }: { signal: AbortSignal }) => issuesApi.summaries(companyId!, ids, { signal }),
-      enabled: Boolean(companyId),
-    })),
+    queries: batches.map((ids) => issueSummaryBatchQuery(companyId, userId, ids)),
   });
   const summaries = results.flatMap((result) => result.data ?? []);
   return (blocker) => {

@@ -845,4 +845,62 @@ describeEmbeddedPostgres("teams foundation (Phase 1)", { concurrent: false }, ()
       .where(eq(teamMembers.id, soloMember.id));
     expect(demotedRow?.role).toBe("member");
   });
+
+  it("lets standard-trust user-directed agents discover private teams their responsible user belongs to, without exposing unrelated or low-trust private teams", async () => {
+    const company = await seedCompany();
+    const ownerId = await seedUserMember(company.id, "owner");
+    const otherUserId = await seedUserMember(company.id, "operator");
+    const ownerActor = boardActor(company.id, ownerId, "owner");
+    const otherActor = boardActor(company.id, otherUserId, "operator");
+
+    const svc = teamService(db);
+    const foundersTeam = await svc.createTeam(
+      company.id,
+      { name: "Founders", defaultResourceVisibility: "team_private" },
+      ownerActor,
+    );
+    const otherPrivateTeam = await svc.createTeam(
+      company.id,
+      { name: "Other Private", defaultResourceVisibility: "team_private" },
+      otherActor,
+    );
+    const openTeam = await svc.createTeam(
+      company.id,
+      { name: "Company Open", defaultResourceVisibility: "company_open" },
+      ownerActor,
+    );
+
+    const stdAgent = await seedAgent(company.id, { trustPreset: "standard" });
+    const lowAgent = await seedAgent(company.id, { trustPreset: "low_trust_review" });
+
+    const stdApp = createApp(db, {
+      type: "agent",
+      agentId: stdAgent.id,
+      companyId: company.id,
+      onBehalfOfUserId: ownerId,
+      onBehalfOfMemberships: [{ companyId: company.id, membershipRole: "owner", status: "active" }],
+      source: "agent_jwt",
+    });
+    const stdRes = await request(stdApp).get(`/api/companies/${company.id}/teams`);
+    expect(stdRes.status).toBe(200);
+    const stdTeamIds = (stdRes.body as Array<{ id: string }>).map((t) => t.id);
+    expect(stdTeamIds).toContain(foundersTeam.id);
+    expect(stdTeamIds).toContain(openTeam.id);
+    expect(stdTeamIds).not.toContain(otherPrivateTeam.id);
+
+    const lowApp = createApp(db, {
+      type: "agent",
+      agentId: lowAgent.id,
+      companyId: company.id,
+      onBehalfOfUserId: ownerId,
+      onBehalfOfMemberships: [{ companyId: company.id, membershipRole: "owner", status: "active" }],
+      source: "agent_jwt",
+    });
+    const lowRes = await request(lowApp).get(`/api/companies/${company.id}/teams`);
+    expect(lowRes.status).toBe(200);
+    const lowTeamIds = (lowRes.body as Array<{ id: string }>).map((t) => t.id);
+    expect(lowTeamIds).toContain(openTeam.id);
+    expect(lowTeamIds).not.toContain(foundersTeam.id);
+    expect(lowTeamIds).not.toContain(otherPrivateTeam.id);
+  });
 });

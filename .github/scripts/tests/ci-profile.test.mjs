@@ -337,6 +337,50 @@ test("profiling uses only infrastructure CODEOWNERS resolved at trusted master",
   ]);
 });
 
+test("CODEOWNERS resolve in two queries and fall back to REST without weakening checks", () => {
+  const sha = "a".repeat(40);
+  const people = { owner: 123, second: 456 };
+  const answer = (overrides = {}) => {
+    const calls = [];
+    const query = (text, variables) => {
+      calls.push(variables);
+      if (variables.expression) {
+        return { repository: overrides.source ?? {
+          databaseId: 1170821064, object: { text: ".github/** @owner @second\n", isTruncated: false },
+        } };
+      }
+      return Object.fromEntries(Object.entries(variables).map(([key, login]) => [key,
+        overrides.user ? overrides.user(login) : { __typename: "User", databaseId: people[login], login }]));
+    };
+    return { calls, query };
+  };
+  const restCalls = [];
+  const rest = (endpoint) => {
+    restCalls.push(endpoint);
+    if (endpoint.includes("CODEOWNERS")) return { encoding: "base64", content: Buffer.from(".github/** @owner\n").toString("base64") };
+    return { id: 789, type: "User" };
+  };
+  const primary = answer();
+  assert.deepEqual(trustedOwnerIds(rest, sha, primary.query), [123, 456]);
+  assert.deepEqual(primary.calls, [{ expression: `${sha}:.github/CODEOWNERS` }, { u0: "owner", u1: "second" }]);
+  assert.deepEqual(restCalls, []);
+
+  const rejected = [
+    { source: { databaseId: 999, object: { text: ".github/** @owner\n", isTruncated: false } } },
+    { source: { databaseId: 1170821064, object: null } },
+    { source: { databaseId: 1170821064, object: { text: ".github/** @owner\n", isTruncated: true } } },
+    { source: { databaseId: 1170821064, object: { text: ".github/** @org/team\n", isTruncated: false } } },
+    { user: () => null },
+    { user: (login) => ({ __typename: "Bot", databaseId: 1, login }) },
+    { user: () => ({ __typename: "User", databaseId: 1, login: "someone-else" }) },
+    { user: (login) => ({ __typename: "User", databaseId: 0, login }) },
+  ];
+  for (const overrides of rejected) {
+    assert.deepEqual(trustedOwnerIds(rest, sha, answer(overrides).query), [789], JSON.stringify(overrides));
+    assert.throws(() => trustedOwnerIds(() => { throw new Error("REST quota exhausted"); }, sha, answer(overrides).query));
+  }
+});
+
 test("export paces batches and retries only rejected transient events", async () => {
   const events = Array.from({ length: 501 }, () => ({ data: {} }));
   const sizes = [];

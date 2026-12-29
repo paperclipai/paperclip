@@ -214,6 +214,43 @@ export const createTaskAction = {
             "minLength": 1,
             "maxLength": 140,
             "description": "Optional channel path (for example 'build/auth') or channel UUID."
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "minLength": 1,
+            "maxLength": 256,
+            "description": "Optional explicit model ID override for this task (for example 'claude-fable-4-7', 'gpt-6-astra', or 'gemini-4-carbon-high')."
+          },
+          "modelTier": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "default",
+              "frontier",
+              null
+            ],
+            "description": "Optional semantic model tier for this task. Use 'frontier' to run the assignee on its highest-capability available model and reasoning effort without hardcoding a model ID."
+          },
+          "reasoningEffort": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max",
+              "ultra",
+              null
+            ],
+            "description": "Optional reasoning/thinking effort override for this task."
           }
         },
         "required": [
@@ -320,6 +357,33 @@ export const createTaskAction = {
                   "string",
                   "null"
                 ]
+              },
+              "modelOverride": {
+                "type": [
+                  "object",
+                  "null"
+                ],
+                "properties": {
+                  "model": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "modelTier": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "reasoningEffort": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  }
+                },
+                "additionalProperties": false
               }
             },
             "required": [

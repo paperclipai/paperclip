@@ -20,7 +20,7 @@ export interface AcpxCapabilityProfile {
   readonly toolRefreshOnResume?: boolean;
   readonly toolCatalog?: NativeToolCatalog;
   readonly usage: "reported" | "unverified";
-  readonly steering: "unsupported" | "owned-extension" | "owned-extension-pending";
+  readonly steering: "unsupported" | "provider-prompt" | "provider-extension" | "owned-extension" | "owned-extension-pending";
   readonly followUp: "controller-queue" | "owned-extension-pending";
   readonly artifacts: "policy_disabled" | "references-pending";
   readonly extensionRequests: readonly string[];
@@ -37,7 +37,7 @@ export const ACPX_CAPABILITY_PROFILES: Readonly<Record<QualifiedAcpxAgent, AcpxC
     permissions: ANTIGRAVITY_RELEASED ? "interactive" : "unverified", questions: ANTIGRAVITY_RELEASED ? "form" : "not-exposed",
     plans: "semantic-only", tools: "unverified",
     recovery: ANTIGRAVITY_RELEASED ? "session-load" : "unverified",
-    usage: "unverified", steering: "unsupported", followUp: "controller-queue",
+    usage: "unverified", steering: ANTIGRAVITY_RELEASED ? "provider-prompt" : "unsupported", followUp: "controller-queue",
     artifacts: "policy_disabled", extensionRequests: [], extensionNotifications: [],
   },
   claude: {
@@ -58,7 +58,7 @@ export const ACPX_CAPABILITY_PROFILES: Readonly<Record<QualifiedAcpxAgent, AcpxC
     toolRefreshOnResume: true,
     displayName: "Grok Build", qualification: "qualified", models: "explicit-provider-verified",
     permissions: "interactive", questions: "form", plans: "native", tools: "authenticated-mcp",
-    recovery: "session-load", usage: "unverified", steering: "unsupported", followUp: "controller-queue",
+    recovery: "session-load", usage: "unverified", steering: "provider-extension", followUp: "controller-queue",
     artifacts: "policy_disabled", extensionRequests: [], extensionNotifications: [],
   },
   cursor: {

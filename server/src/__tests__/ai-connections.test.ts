@@ -2342,6 +2342,186 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     expect(readAiConnectionConfigurationFailure(missingAgentPermission)).toBeNull();
     expect(sharedBinding).toEqual({ ...binding, mode: "shared", ...shared });
   });
+  it("falls back to an eligible personal default on credential_not_shared without relaxing install or routing gates", async () => {
+    const shared = await create("alice", "Alice-only shared", "shared");
+    const sharedBinding = { ...binding, mode: "shared" as const, ...shared };
+    const tools = toolAccessService(db);
+    await tools.replaceConnectionGrantMembers(shared.connectionId, shared.grantId, ["alice"], { actorType: "user", actorId: "alice" });
+
+    // Create an isolated user with an eligible company-wide personal default.
+    const fallbackUserId = `fallback-${randomUUID().slice(0, 8)}`;
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: fallbackUserId,
+      status: "active",
+      membershipRole: "member",
+    });
+    const userDefaultSaved = await create(fallbackUserId, "Fallback personal default", "personal");
+
+    // list() reports restrictedAudience for restricted shared grants and omits it for unrestricted grants.
+    const aliceListRestricted = await service.list(companyId, "alice");
+    expect(aliceListRestricted.find((account) => account.id === shared.connectionId)?.restrictedAudience).toEqual({ userCount: 1, teamCount: 0 });
+
+    // Without allowPersonalDefaultFallback, strict selection still rejects.
+    const strictRejection = await service.select({ ...input, userId: fallbackUserId, binding: sharedBinding }).catch((error) => error);
+    expect(readAiConnectionConfigurationFailure(strictRejection)).toBe("ai_connection_credential_not_shared");
+
+    // With allowPersonalDefaultFallback, the user's eligible personal default (installed for this agent) is used.
+    const fallback = await service.select({
+      ...input,
+      userId: fallbackUserId,
+      binding: sharedBinding,
+      allowPersonalDefaultFallback: true,
+    });
+    expect(fallback.connection.id).toBe(userDefaultSaved.connectionId);
+    expect(fallback.grant.id).toBe(userDefaultSaved.grantId);
+    expect(fallback.attribution).toMatchObject({
+      connectionId: userDefaultSaved.connectionId,
+      grantId: userDefaultSaved.grantId,
+      mode: "responsible_user",
+      responsibleUserId: fallbackUserId,
+    });
+
+    // If the user's personal default is NOT installed for an agent, fallback must not bypass agent-install gates.
+    const unpermittedAgentId = randomUUID();
+    await db.insert(agents).values({ id: unpermittedAgentId, companyId, name: "Unpermitted agent", adapterType: "claude_local" });
+    await db.delete(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId, userDefaultSaved.connectionId));
+    const noInstallFallback = await service.select({
+      ...input,
+      agentId: unpermittedAgentId,
+      userId: fallbackUserId,
+      binding: sharedBinding,
+      allowPersonalDefaultFallback: true,
+    }).catch((error) => error);
+    expect(readAiConnectionConfigurationFailure(noInstallFallback)).toBe("ai_connection_credential_not_shared");
+
+    // Custom-routed pinned connections never fall back to a generic personal default.
+    const routed = await service.save(
+      companyId,
+      "alice",
+      {
+        provider: "openrouter",
+        method: "api_key",
+        name: "Routed Alice-only",
+        ownership: "personal",
+        apiKey: "fixture-routed",
+        allAgents: true,
+        agentIds: [],
+        routing: {
+          kind: "boundless",
+          protocol: "chat",
+          auth: "bearer",
+          models: [{ id: "openai/gpt-5.4", label: "GPT 5.4" }],
+        },
+      },
+      "fixture-routed-secret",
+    );
+    const routedBinding = { provider: "openrouter" as const, method: "api_key" as const, mode: "delegated" as const, ...routed };
+    const routedFallback = await service.select({
+      ...input,
+      userId: fallbackUserId,
+      adapterType: "codex_local",
+      model: "openai/gpt-5.4",
+      binding: routedBinding,
+      allowPersonalDefaultFallback: true,
+    }).catch((error) => error);
+    expect(readAiConnectionConfigurationFailure(routedFallback)).toBe("ai_connection_credential_not_shared");
+
+    // Unrestricted shared grant has no restrictedAudience.
+    await tools.replaceConnectionGrantMembers(shared.connectionId, shared.grantId, [], { actorType: "user", actorId: "alice" });
+    const aliceListUnrestricted = await service.list(companyId, "alice");
+    expect(aliceListUnrestricted.find((account) => account.id === shared.connectionId)?.restrictedAudience).toBeUndefined();
+  });
+  it("exposes aiAccessMismatch in setupOptions and lets complete() install the user's personal default for the agent", async () => {
+    const shared = await create("alice", "Devin-only Claude", "shared");
+    const sharedBinding = { ...binding, mode: "shared" as const, ...shared };
+    const tools = toolAccessService(db);
+    await tools.replaceConnectionGrantMembers(shared.connectionId, shared.grantId, ["alice"], { actorType: "user", actorId: "alice" });
+
+    // Create a fresh agent pinned to Alice's restricted shared grant, and a fresh user with a personal default NOT installed on this agent.
+    const bugBotId = randomUUID();
+    const issueId = randomUUID();
+    const runId = randomUUID();
+    const dottaUserId = `dotta-${randomUUID().slice(0, 8)}`;
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: dottaUserId,
+      status: "active",
+      membershipRole: "member",
+    });
+    await db.insert(agents).values({
+      id: bugBotId,
+      companyId,
+      name: "Bug Bot",
+      adapterType: "claude_local",
+      runtimeConfig: { aiConnection: sharedBinding },
+    });
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Access mismatch recovery",
+      status: "in_progress",
+      assigneeAgentId: bugBotId,
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId: bugBotId,
+      status: "running",
+      responsibleUserId: dottaUserId,
+      contextSnapshot: { issueId },
+    });
+    const dottaPersonal = await service.save(
+      companyId,
+      dottaUserId,
+      {
+        provider: "anthropic",
+        method: "api_key",
+        ownership: "personal",
+        name: "My Claude subscription",
+        apiKey: "fixture-dotta",
+        agentIds: [],
+        allAgents: false,
+      },
+      "fixture-dotta-key",
+    );
+
+    const intents = connectionIntentService(db);
+    const card = await intents.request(
+      { sub: bugBotId, company_id: companyId, run_id: runId, responsible_user_id: dottaUserId },
+      "anthropic",
+      { purpose: "ai" },
+    );
+    expect(card.state).toBe("needs_user_action");
+
+    const setup = await intents.setupOptions(card.interactionId!, { canUpdateAgentConfig: true });
+    expect(setup.existingConnections).toEqual([]);
+    expect(setup.aiAccessMismatch).toMatchObject({
+      configuredConnectionName: "Devin-only Claude",
+      canSwitchToResponsibleUserDefault: true,
+    });
+    expect(setup.aiAccessMismatch?.availableConnections.map((c) => c.id)).toContain(dottaPersonal.connectionId);
+
+    const resolved = await intents.complete(card.interactionId!, dottaPersonal.connectionId, dottaUserId);
+    expect(resolved.status).toBe("accepted");
+    expect(resolved.result).toMatchObject({ outcome: "connected", connectionId: dottaPersonal.connectionId });
+
+    // Agent's saved config remains unchanged for Alice, while Dotta's runs now resolve via personal default fallback.
+    const [savedAgent] = await db.select().from(agents).where(eq(agents.id, bugBotId));
+    expect(savedAgent.runtimeConfig.aiConnection).toEqual(sharedBinding);
+    const resolvedForDotta = await service.select({
+      companyId,
+      agentId: bugBotId,
+      userId: dottaUserId,
+      adapterType: "claude_local",
+      binding: sharedBinding,
+      allowPersonalDefaultFallback: true,
+    });
+    expect(resolvedForDotta.connection.id).toBe(dottaPersonal.connectionId);
+    expect(resolvedForDotta.attribution.mode).toBe("responsible_user");
+  });
   it.each(["inactive_owner", "wrong_binding_kind", "wrong_company_membership"] as const)(
     "does not classify other credential authorization denials as sharing configuration: %s", async (cause) => {
       const owner = `sharing-${cause}-owner`;
