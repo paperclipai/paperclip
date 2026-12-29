@@ -1,4 +1,4 @@
-import { lazy, Suspense, useLayoutEffect, useMemo, useState, type ReactNode } from "react";
+import { lazy, Suspense, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { groupImageResources } from "./image-resources";
 import { McpAppTurnViews } from "@/components/mcp-app/McpAppTurnViews";
 import { TaskBrowserActivity } from "../task-side-panel/TaskBrowserActivity";
@@ -42,6 +42,7 @@ import { TaskChatSubagentTree } from "./TaskChatSubagentCard";
 import { TaskChatRunnerActivityGroup } from "./TaskChatRunnerActivityGroup";
 import { TaskChatActivityPhase } from "./TaskChatActivityPhase";
 import { TaskChatThinking } from "./TaskChatThinking";
+import { useOffscreenRows } from "./useOffscreenRows";
 import { TaskMessageScroller, type ScrollingHistory } from "./TaskMessageScroller";
 import { TaskChatProtocolActivityRow } from "./TaskChatProtocolActivityRow";
 import { TaskChatPlanPreviewCard } from "./TaskChatPlanPreviewCard";
@@ -722,8 +723,11 @@ export function TaskChatThreadView({
     issueTimersBusy, issueTimerErrors, onCancelTimer, onRescheduleTimer,
     companyId, replayMask, pluginEmbedRunByItemId,
   ]);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  useOffscreenRows(bodyRef, history);
   const body = (
     <div
+      ref={bodyRef}
       className={cn(
         "paperclip-mobile-thread mx-auto flex w-full max-w-(--tc-shell-max-w) flex-col px-1 py-3 md:px-4 md:py-4",
         streamlined ? "md:px-0" : "gap-5",
