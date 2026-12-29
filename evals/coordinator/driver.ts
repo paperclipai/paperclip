@@ -102,9 +102,13 @@ export async function runScenario(board: Board, scenario: Scenario, options: { p
 const openTaskQuestion = (trace: Trace) => trace.cards.find(card => card.issueId !== trace.chatId && card.kind === "ask_user_questions" && card.status === "pending" && card.inChat);
 export function answersFor(questions: Row[], say: string) {
   const chosen = new RegExp(`(^|[^\\p{L}\\p{N}-])${say.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\p{L}\\p{N}-])`, "iu");
-  return questions.map(question => {
-    const matches = (question.options ?? []).filter((option: Row) => chosen.test(option.label));
-    return { questionId: question.id, optionIds: matches.length === 1 ? [matches[0].id] : [], ...(matches.length === 1 ? {} : { otherText: say }) };
+  const matched = questions.map(question => (question.options ?? []).filter((option: Row) => chosen.test(option.label)));
+  const anyChosen = matched.some(options => options.length === 1);
+  return questions.map((question, index) => {
+    const options = matched[index]!;
+    return options.length === 1
+      ? { questionId: question.id, optionIds: [options[0].id] }
+      : { questionId: question.id, optionIds: [], otherText: anyChosen ? "You decide." : say };
   });
 }
 async function answerCard(board: Board, card: TraceCard, say: string) {

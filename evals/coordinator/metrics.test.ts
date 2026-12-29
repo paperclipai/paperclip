@@ -62,6 +62,9 @@ describe("coordinator metrics", () => {
     expect(answersFor(options("Gold tier (recommended)", "Silver tier"), "gold")).toEqual([{ questionId: "q", optionIds: ["o0"] }]);
     expect(answersFor(options("Vegetarian", "Mixed, half vegetarian"), "vegetarian")).toEqual([{ questionId: "q", optionIds: [], otherText: "vegetarian" }]);
     expect(answersFor([{ id: "q" }], "gold")).toEqual([{ questionId: "q", optionIds: [], otherText: "gold" }]);
+    expect(answersFor([...options("Gold", "Silver"), { id: "name" }], "gold")).toEqual([
+      { questionId: "q", optionIds: ["o0"] }, { questionId: "name", optionIds: [], otherText: "You decide." },
+    ]);
   });
   it("counts the report of a reopened task as a new report", () => {
     const trace = base(), task = trace.tasks[0]!;
