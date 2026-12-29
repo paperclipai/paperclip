@@ -58,8 +58,8 @@ test("a routine delivers a first digest, unread state, source link and replyable
     await expect(page.getByLabel(/unread chats/)).toBeVisible();
     await page.goto(f.route);
     await expect(page.getByText("Morning PR digest", { exact: true })).toBeVisible();
-    const sourceLink = page.getByRole("link", { name: `From ${source.identifier}`, exact: true });
-    await expect(sourceLink).toBeVisible();
+    const sourceLink = page.getByTestId("from-task-line");
+    await expect(sourceLink).toContainText(source.title);
     await expect.poll(async () => (await json(await request.get(f.chatPath))).isUnreadForMe).toBe(false);
     await sourceLink.click();
     const beside = page.locator("[data-right-task-panel]");

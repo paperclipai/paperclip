@@ -6,7 +6,7 @@ import { CoordinatorRelativeTime } from "./CoordinatorRelativeTime";
 type LinkProps = ComponentProps<typeof Link>;
 
 /**
- * One settled event in an agent chat: a task that was created or a request
+ * One settled event in an agent chat, such as a request
  * that closed. It is history, so it is one quiet line with the weight of a
  * finished activity row. Anything that still needs the viewer stays a card.
  */
@@ -23,7 +23,7 @@ export function CoordinatorChatLine({
 }: {
   to: LinkProps["to"];
   icon: ReactNode;
-  /** What happened, in a word or two: "Created", "Approved", "3 approve, 2 hold". */
+  /** What happened, in a word or two: "Approved", "3 approve, 2 hold". */
   lead: ReactNode;
   leadClassName?: string;
   /** What it happened to: the task title or the request title. */
