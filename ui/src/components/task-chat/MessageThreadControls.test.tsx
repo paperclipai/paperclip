@@ -100,6 +100,40 @@ it.each([[undefined, "#comment-old"], ["/issues/PAP-2", "/issues/PAP-2#comment-o
   expect(container.querySelector('[data-testid="task-chat-reply-line"]')?.getAttribute("href")).toBe(expected);
 });
 
+it("renders a chat bubble icon instead of literal 'You' for current-user reply references and preserves other authors", async () => {
+  const control = createThreadControl();
+  await act(async () => root.render(
+    <MemoryRouter><QueryClientProvider client={new QueryClient()}><MessageThreadProvider control={control}>
+      <MessageReplyLine target={{ id: "u1", authorName: "You", isCurrentUser: true, excerpt: "now that we have the connector aligned" }} />
+      <MessageReplyLine target={{ id: "a1", authorName: "Mayer", excerpt: "Started investigating." }} />
+      <MessageReplyLine target={{ id: "u2", authorName: "Alex", excerpt: "Can you check staging?" }} />
+      <MessageReplyLine target={{ id: "d1", authorName: "", excerpt: "Earlier message" }} />
+    </MessageThreadProvider></QueryClientProvider></MemoryRouter>,
+  ));
+
+  const lines = [...container.querySelectorAll<HTMLAnchorElement>('[data-testid="task-chat-reply-line"]')];
+  expect(lines).toHaveLength(4);
+
+  const [selfLine, agentLine, otherHumanLine, deletedLine] = lines;
+  const icon = selfLine.querySelector('[data-testid="task-chat-reply-author-icon"]');
+  expect(icon).not.toBeNull();
+  expect(icon?.tagName.toLowerCase()).toBe("svg");
+  expect(icon?.getAttribute("aria-hidden")).toBe("true");
+  expect(selfLine.textContent).toBe("now that we have the connector aligned");
+  expect(selfLine.textContent).not.toContain("You");
+  expect(selfLine.getAttribute("aria-label")).toBe("Reply to your message: now that we have the connector aligned");
+
+  expect(agentLine.querySelector('[data-testid="task-chat-reply-author-icon"]')).toBeNull();
+  expect(agentLine.textContent).toBe("MayerStarted investigating.");
+  expect(agentLine.getAttribute("aria-label")).toBeNull();
+
+  expect(otherHumanLine.querySelector('[data-testid="task-chat-reply-author-icon"]')).toBeNull();
+  expect(otherHumanLine.textContent).toBe("AlexCan you check staging?");
+
+  expect(deletedLine.querySelector('[data-testid="task-chat-reply-author-icon"]')).toBeNull();
+  expect(deletedLine.textContent).toBe("Earlier message");
+});
+
 it("brings the reply target of an unsent draft back after a reload, and not without a draft or after sending", () => {
   const key = "paperclip:agent-chat-draft:reload", target = { id: "m", authorName: "Mayer", excerpt: "Friday works." };
   createReplyDraft(key).set(target);

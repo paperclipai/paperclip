@@ -4191,8 +4191,15 @@
     {
       "idx": 600,
       "version": "7",
-      "when": 1798555714489,
-      "tag": "0600_wandering_dorian_gray",
+      "when": 1798557549977,
+      "tag": "0600_useful_shiver_man",
+      "breakpoints": true
+    },
+    {
+      "idx": 601,
+      "version": "7",
+      "when": 1798568302607,
+      "tag": "0601_dazzling_nightshade",
       "breakpoints": true
     }
   ]

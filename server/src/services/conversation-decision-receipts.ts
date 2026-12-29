@@ -153,37 +153,41 @@ export function conversationDecisionReceiptsService(db: Db) {
           }
         : {}),
     });
-    const handoffBase = db
-      .select(selectFields(true))
-      .from(chatTaskHandoffs)
-      .innerJoin(issues, and(eq(issues.id, chatTaskHandoffs.taskId), eq(issues.companyId, companyId)));
-
-    const handoffQuery = options.verifyLiveConversation
-      ? (() => {
-          const conversationIssue = alias(issues, "conversation_issue");
-          return handoffBase
-            .innerJoin(conversationIssue, and(
-              eq(conversationIssue.id, chatTaskHandoffs.conversationId),
-              eq(conversationIssue.companyId, chatTaskHandoffs.companyId),
-            ))
-            .where(and(
-              eq(chatTaskHandoffs.companyId, companyId),
-              eq(chatTaskHandoffs.conversationId, conversation.id),
-              eq(chatTaskHandoffs.agentId, conversationIssue.conversationAgentId),
-              eq(conversationIssue.conversationUserId, options.userId),
-              readable,
-              options.extraIssueCondition,
-            ));
-        })()
-      : handoffBase.where(and(
+    const handoffArm = (taskLink: typeof issues.id | typeof issues.parentId, extraCondition?: SQL) => {
+      const base = db
+        .select(selectFields(true))
+        .from(chatTaskHandoffs)
+        .innerJoin(issues, and(eq(taskLink, chatTaskHandoffs.taskId), eq(issues.companyId, companyId)));
+      if (!options.verifyLiveConversation) {
+        return base.where(and(
           eq(chatTaskHandoffs.companyId, companyId),
           eq(chatTaskHandoffs.conversationId, conversation.id),
           eq(chatTaskHandoffs.agentId, conversation.conversationAgentId!),
           readable,
+          extraCondition,
           options.extraIssueCondition,
         ));
+      }
+      const conversationIssue = alias(issues, "conversation_issue");
+      return base
+        .innerJoin(conversationIssue, and(
+          eq(conversationIssue.id, chatTaskHandoffs.conversationId),
+          eq(conversationIssue.companyId, chatTaskHandoffs.companyId),
+        ))
+        .where(and(
+          eq(chatTaskHandoffs.companyId, companyId),
+          eq(chatTaskHandoffs.conversationId, conversation.id),
+          eq(chatTaskHandoffs.agentId, conversationIssue.conversationAgentId),
+          eq(conversationIssue.conversationUserId, options.userId),
+          readable,
+          extraCondition,
+          options.extraIssueCondition,
+        ));
+    };
+    const handoffQuery = handoffArm(issues.id).unionAll(handoffArm(issues.parentId,
+      sql`not exists (select 1 from chat_task_handoffs own_handoff where own_handoff.task_id = ${issues.id})`));
 
-    // Combine handoff and direct branches into one UNION ALL query so each arm
+    // Combine handoff, handed-off subtask and direct branches into one UNION ALL query so each arm
     // drives from its own index (chat_task_handoffs_source_idx and
     // issues_company_assignee_status_idx / issues_company_human_creator_idx)
     // in a single database round-trip without OR-defeating index selection.
@@ -336,7 +340,7 @@ export function conversationDecisionReceiptsService(db: Db) {
           .where(and(eq(chatTaskFollows.companyId, companyId), eq(chatTaskFollows.conversationId, conversationId),
             eq(chatTaskFollows.agentId, conversation.conversationAgentId!)))).as("links");
       const rows = await db.select({ issueId: issues.id, identifier: issues.identifier, title: issues.title,
-        status: issues.status, createdAt: links.createdAt, sourceCommentId: links.sourceCommentId, origin: links.origin, sourceRunId: issues.originRunId,
+        status: issues.status, createdAt: links.createdAt, updatedAt: issues.updatedAt, sourceCommentId: links.sourceCommentId, origin: links.origin, sourceRunId: issues.originRunId,
         createdAtCursor: sql<string>`${links.createdAt}::text`,
         suggestionInteractionId: sql<string | null>`(select ${issueThreadInteractions.id} from ${issueThreadInteractions}
           where ${issueThreadInteractions.companyId} = ${companyId} and ${issueThreadInteractions.issueId} = ${conversationId}
@@ -373,7 +377,7 @@ export function conversationDecisionReceiptsService(db: Db) {
       ]);
       return {
         items: page.map(({ createdAtCursor: _cursor, ...row }) => ({ ...row,
-          group: groups.get(row.issueId)?.group, groupReason: groups.get(row.issueId)?.reason, sentMessages: sentMessages.get(row.issueId) ?? [], id: `chat_handoff:${row.issueId}`, status: row.status as ConversationTaskHandoff["status"], createdAt: row.createdAt.toISOString() })),
+          group: groups.get(row.issueId)?.group, groupReason: groups.get(row.issueId)?.reason, sentMessages: sentMessages.get(row.issueId) ?? [], id: `chat_handoff:${row.issueId}`, status: row.status as ConversationTaskHandoff["status"], createdAt: row.createdAt.toISOString(), updatedAt: (row.updatedAt ?? row.createdAt).toISOString() })),
         nextCursor: rows.length > limit && last
           ? Buffer.from(JSON.stringify({ at: last.createdAtCursor, id: last.issueId })).toString("base64url") : null,
       };

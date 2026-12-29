@@ -237,10 +237,14 @@ async function runReleaseDrain(
       { liveNonSelfCommentIds: candidate.queuedCommentIds, containedSelfAuthoredComment: false };
     // The message is an authorization edge for this independent response,
     // even when an earlier turn already received the message itself.
-    const retainDeliveredCommentBindings = candidate.payload.mutation === "interaction" &&
+    const replyTargets = run.contextSnapshot.deferredReplyCommentIds;
+    const deferredReply = run.status === "succeeded" && run.agentId === candidate.agentId &&
+      run.contextSnapshot.skipIssueComment === true && run.contextSnapshot.deferredReplyWakeId === candidate.id &&
+      candidate.requestedByActorType === "user" && Array.isArray(replyTargets);
+    const retainDeliveredCommentBindings = deferredReply || (candidate.payload.mutation === "interaction" &&
       Boolean(readNonEmptyString(candidate.deferredContextSeed.interactionId)) &&
       ["accepted", "answered", "rejected"].includes(String(candidate.deferredContextSeed.interactionStatus)) &&
-      Boolean(readNonEmptyString(candidate.deferredContextSeed.source)?.startsWith("chat:"));
+      Boolean(readNonEmptyString(candidate.deferredContextSeed.source)?.startsWith("chat:")));
     if (
       !candidate.authorizedFailedChatRetry &&
       candidate.queuedCommentIds.length > 0
@@ -258,6 +262,10 @@ async function runReleaseDrain(
     // Retained messages a run already received only authorize the response.
     // They are not fresh input, so they must not reopen a finished task.
     const bindingOnlyCommentIds = new Set(retainDeliveredCommentBindings ? liveness.deliveredCommentIds ?? [] : []);
+    if (deferredReply && !liveness.liveNonSelfCommentIds.some(id => !bindingOnlyCommentIds.has(id)
+      && replyTargets.includes(id))) {
+      liveness.liveNonSelfCommentIds = [];
+    }
     // A length mismatch is the only way the lists can differ: the adapter derives `liveNonSelfCommentIds` with `.filter`, so it is always a subsequence of `queuedCommentIds`.
     const liveCommentIdsDiffer = liveness.liveNonSelfCommentIds.length !== candidate.queuedCommentIds.length;
 

@@ -73,9 +73,14 @@ queued without a specific reason. A queue behind other work shows a place in lin
 In task or personal chat, **Waiting for Grok Bot** without a place in line means
 Paperclip offered the assignment and Grok has yet to accept it. A prolonged
 pickup wait adds **View Grok Bot connection**, which also opens Runtime.
-Refreshing the chat restores the wait from the saved offer. The status and link
-clear when Grok accepts it. **Stop** remains available during the wait. Check for
-an existing run before sending the same request again.
+Refreshing the chat restores the wait from the saved offer. Acceptance clears
+the pickup status. If the run is still **Working** a minute after it started,
+Paperclip shows the connection link. Personal chats and turns with a queued
+message also remind you that you don’t need to resend it. Both survive a reload. The chat footer suggests checking
+the Grok Bot desktop app for approvals. Paperclip cannot tell whether
+Grok is waiting for approval. In Grok Bot, review the requested action and
+destination before approving or declining. You can use **Stop** in Paperclip
+without resending the message. Check Grok for activity before retrying.
 
 ## Asking Grok about Paperclip
 
@@ -190,6 +195,13 @@ call returns pending, check the original request ID with
 `paperclip_grok_operation_status` before starting work. Never send a second
 accept request with a new ID.
 
+During a server restart, an assignment read or operation status check can
+return `pending` with `phase: "reconnecting"`. Wait for `retryAfterMs` and
+repeat that same read with the original IDs. Paperclip keeps the assignment
+and its receipts fenced until Runner reconnects. Do not start new work,
+repeat acceptance, or retry a write while waiting. If Paperclip reports that
+authority has ended, stop.
+
 A compact direct chat offer includes the conversation context, agent
 instructions, a reply report, and the context and history schemas. When the
 offer advertises `paperclip_grok_accept_and_reply`, Grok can accept and
@@ -212,12 +224,35 @@ On `feedback_required`, apply the returned comments in order and retry the
 same call with the revised answer and `arguments.feedbackReceipt`. Paperclip
 checks the exact messages again when reserving the report. If the response
 was lost, the corrections stay unread. A changed message set needs a fresh
-receipt. The inline path supports up to eight eligible plain-text comments,
-4 KiB per comment and 8 KiB for the complete set including metadata. Use
-`get_task_history` once when the response requests it. If history omits or
-truncates a correction, leave it queued and use the regular blocked or
-follow-up workflow. Skip status checks on feedback. Check status for
+receipt. The inline path supports up to eight eligible plain-text comments
+within 8 KiB total, including metadata. A single correction can use the
+remaining space even if the history preview would truncate it.
+
+When a long correction needs more space, the same call can return a
+`chunk` and a `nextCursor`. Repeat the call with the same IDs and set
+`arguments.feedbackCursor` to that cursor. Keep chunks in order by comment ID
+and offset. A retry can return the same chunk. If the comments change, discard
+the earlier chunks and start from the new first chunk. The last page returns
+`feedbackReceipt`. Remove `feedbackCursor`, apply all corrections, and send the
+revised answer with that receipt. This path supports up to eight eligible
+comments with a combined encoded size of 128 KiB.
+
+For protected text, ask the sender to remove secrets from the queued message.
+The author can edit a queued message in the chat. If a batch exceeds eight
+comments or 128 KiB, ask the author to consolidate or shorten the messages.
+Never answer from a partial correction. Use `get_task_history` once only when
+the response requests it. If a correction is missing or truncated, use the
+regular blocked workflow. Skip status checks on feedback. Check status for
 pending or lost operations.
+
+When a correction arrives after the report was accepted, Paperclip holds the
+old reply until the new message has a durable place in the queue. On
+`follow_up_pending`, wait for `retryAfterMs` and repeat the same finish call
+with its original IDs. Paperclip suppresses the outdated answer and delivers
+the correction to the next turn. If the agent has reached its daily run
+limit, the saved correction waits in the outbox until the limit resets.
+The same connection can then resume with the original question and the
+correction together. Do not send a second reply yourself.
 
 The Runner's first accepted report
 is final. If another operator message is queued before the finish is

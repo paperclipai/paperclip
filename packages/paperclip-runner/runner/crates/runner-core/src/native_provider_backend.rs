@@ -439,10 +439,10 @@ impl CommandExecutor for NativeProviderCommandExecutor {
                     return Ok(true);
                 }
                 self.credentials.poll(true)?;
-                if self.credentials.pending().is_some() || !executor.host_park_ready()? {
+                if self.credentials.pending().is_some() || !executor.idle_provider_ready()? {
                     return Ok(false);
                 }
-                executor.prepare_for_park(deadline)?;
+                executor.prepare_idle_session(deadline)?;
                 Ok(true)
             }
             _ => Ok(true),

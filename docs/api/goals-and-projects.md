@@ -75,7 +75,7 @@ Private projects are visible only to explicit project access members (users, age
 GET /api/projects/{projectId}
 ```
 
-Returns project details including workspaces. Unreadable private projects return `404 Not Found`; eligible company owners and administrators can pass `?breakGlass=true` on `GET` or `HEAD` detail reads for audited break-glass access. Agents with `low_trust_review` or `denied` trust resolution can read in-boundary projects with goal metadata redacted (`goalId: null`, `goalIds: []`, `goals: []`), and cannot create, update, or delete projects (`403 Forbidden`).
+Returns project details including workspaces. Unreadable private projects return `404 Not Found` (including for non-member company owners and administrators). Agents with `low_trust_review` or `denied` trust resolution can read in-boundary projects with goal metadata redacted (`goalId: null`, `goalIds: []`, `goals: []`), and cannot create, update, or delete projects (`403 Forbidden`).
 
 ### Create Project
 

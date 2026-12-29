@@ -151,6 +151,7 @@ import type { createHeartbeatQueue } from "./queue.js";
 import type { createHeartbeatRunControl, HeartbeatRunControlDependencies } from "./run-control.js";
 import type { issueService } from "../issues.js";
 import type { recoveryService } from "../recovery/index.js";
+import { isRunCancellationRefusal } from "../budget-reservations.js";
 import type { BudgetServiceHooks } from "../budgets.js";
 import type { providerTraceStore } from "../provider-trace-store.js";
 import type { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
@@ -1812,10 +1813,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const workspaceValidationFailure = findWorkspaceValidationFailure(err);
     const configurationIncompleteFailure =
       findConfigurationIncompleteFailure(err) ?? dotConfigIncompleteFailure(err, run);
+    const recordedRun = await getRun(run.id).catch(() => null);
     const recordedResponsibleUserDenialCode =
-      normalizeResponsibleUserDenialCode(
-        (await getRun(run.id).catch(() => null))?.errorCode,
-      );
+      normalizeResponsibleUserDenialCode(recordedRun?.errorCode);
     // The runtime resolution is scoped to the adapter try block. The
     // durable coordinator is also the stronger authority here: legacy
     // runs simply have no row, while native result-less exhaustion keeps
@@ -1904,8 +1904,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       : !storageUnavailable ? thrownMessage
         : failureErrorCode === STORAGE_UNAVAILABLE_CODE ? storageUnavailableMessage(err) : storageUnavailableHeldMessage(err);
     const failureCause = GENERIC_RUN_FAILURE_CODES.has(failureErrorCode) ? thrownFailureCause : null;
-    logger.error({ err: identityRedactor.redact({ message: err instanceof Error ? err.message : String(err), stack: err instanceof Error ? err.stack : undefined }), runId,
-      errorCode: failureErrorCode, failureCause: thrownFailureCause }, "heartbeat execution failed");
+    if (recordedRun?.status === "cancelled" && isRunCancellationRefusal(err)) {
+      logger.info({ runId, errorCode: recordedRun.errorCode }, "run stopped before dispatch");
+    } else {
+      logger.error({ err: identityRedactor.redact({ message: err instanceof Error ? err.message : String(err), stack: err instanceof Error ? err.stack : undefined }), runId,
+        errorCode: failureErrorCode, failureCause: thrownFailureCause }, "heartbeat execution failed");
+    }
 
     let logSummary: {
       bytes: number | null;

@@ -6,7 +6,7 @@ import { WAITING_TO_START_LABEL, useWaitingToStart } from "./useWaitingToStart";
 import { McpAppTurnViews, mcpAppRunRefreshKey } from "@/components/mcp-app/McpAppTurnViews";
 import { ToolCallProgressRunProvider } from "./tool-call-progress";
 import { lazy, Suspense, useLayoutEffect, useRef, type ReactNode } from "react";
-import type { ExecutionProjection, RunStartupStage } from "@paperclipai/shared";
+import type { ExecutionProjection, IssueAttachment, RunStartupStage } from "@paperclipai/shared";
 import { RUN_STARTUP_STAGE_LABELS, runStartupStageLabel, useHeldLabel } from "./run-startup-stage";
 import { useSecondTick } from "@/hooks/useSecondTick";
 import { cn } from "@/lib/utils";
@@ -120,7 +120,7 @@ function RunnerTurnStatus({
   const suffix = terminal
     ? elapsed ? ` ${failed ? "after" : "for"} ${elapsed}` : ""
     : elapsed ? `${waitingLabel ? " · " : " for "}${elapsed}` : "";
-  const statusVisibility = waitingForProvider ? undefined : "group-has-[[data-work-disclosure]]/runner:hidden";
+  const statusVisibility = waitingForProvider ? undefined : "runner-turn-status";
 
   return (
     <span
@@ -136,14 +136,18 @@ function RunnerTurnStatus({
   );
 }
 
-function RunnerCurrentActivityTail({ status, waitingLabel, startupLabel }: {
+function RunnerCurrentActivityTail({ status, waitingLabel, startupLabel, immediateStartupEnd = false }: {
   status: string;
   waitingLabel?: string | null;
   /** The claimed run's startup step; work in progress, so it shimmers like Thinking. */
   startupLabel?: string | null;
+  /** Clear startup subtitle immediately when a warm resumed turn enters Thinking. */
+  immediateStartupEnd?: boolean;
 }) {
   const shimmer = useTaskChatShimmer("working");
-  const heldStartupLabel = useHeldLabel(waitingLabel ? null : startupLabel ?? null);
+  const heldStartupLabel = useHeldLabel(waitingLabel ? null : startupLabel ?? null, {
+    immediateEnd: immediateStartupEnd,
+  });
   if (isTerminalRunStatus(status)) return null;
   return <div className="mt-1 flex min-h-7 min-w-0 items-center gap-2 px-1 py-1 text-xs text-muted-foreground" data-testid="task-chat-current-activity" data-turn-position="tail">
     <span className={cn(!waitingLabel && shimmer && "shimmer-text shimmer-text-muted")} aria-live="polite" data-testid="task-chat-current-activity-label">{waitingLabel ?? heldStartupLabel ?? "Thinking"}</span>
@@ -210,12 +214,17 @@ export function TaskChatRunnerHeader({
   const waitingLabel = runnerWaitingLabel(props, waitingToStart);
   const agentQueue = agentQueueWaitFor(props);
   const waitingForProvider = props.status === "running" && props.execution?.phase === "waiting_for_provider";
-  const grokPickupWait = waitingForProvider && Boolean(waitAction);
-  const offeredAtMs = grokPickupWait ? Date.parse(props.execution?.lastConfirmedActivityAt ?? "") : NaN;
+  const providerPickupWait = waitingForProvider && Boolean(waitAction);
+  const offeredAtMs = providerPickupWait ? Date.parse(props.execution?.lastConfirmedActivityAt ?? "") : NaN;
   const pickupStartedAtMs = Number.isFinite(offeredAtMs) ? offeredAtMs : null;
-  const providerPickupDelayed = useWaitingToStart(pickupStartedAtMs !== null, pickupStartedAtMs);
+  const workingWithAction = props.status === "running" && props.execution?.phase === "working" && Boolean(waitAction);
+  const providerDelayed = useWaitingToStart(
+    providerPickupWait || workingWithAction,
+    workingWithAction ? props.startedAtMs : pickupStartedAtMs,
+    workingWithAction ? 60_000 : undefined,
+  );
   const showWaitAction = !statusContent && !agentQueue &&
-    (providerPickupDelayed || (waitingToStart && waitingLabel === WAITING_TO_START_LABEL));
+    (providerDelayed || (waitingToStart && waitingLabel === WAITING_TO_START_LABEL));
   const waitingAction = showWaitAction ? waitAction : null;
   const replySlot = props.agentName ? (
     <AgentReplyReference
@@ -232,7 +241,7 @@ export function TaskChatRunnerHeader({
       {replySlot}
       <div className={cn("flex min-h-6 min-w-0 items-center gap-2 pb-1", !props.agentName && "px-1", waitingAction && "flex-wrap")} data-testid="task-chat-runner-identity-row">
         {props.agentName ? <TaskChatAgentIdentity agentName={props.agentName} agentIcon={props.agentIcon} agent={props.agent} /> : null}
-        {statusContent ?? (agentQueue ? <AgentQueueWait queue={agentQueue} /> : null) ?? <RunnerTurnStatus status={props.status} startedAtMs={grokPickupWait ? pickupStartedAtMs : props.startedAtMs}
+        {statusContent ?? (agentQueue ? <AgentQueueWait queue={agentQueue} /> : null) ?? <RunnerTurnStatus status={props.status} startedAtMs={providerPickupWait ? pickupStartedAtMs : props.startedAtMs}
           finishedAtMs={props.finishedAtMs} continuedAfterSteering={props.continuedAfterSteering}
           waitingLabel={waitingLabel} waitingForProvider={waitingForProvider} />}
         {waitingAction}
@@ -241,11 +250,12 @@ export function TaskChatRunnerHeader({
   );
 }
 
-export function TaskChatRunnerReply({ item, showIdentity = false, streaming = false, afterBody }: {
+export function TaskChatRunnerReply({ item, showIdentity = false, streaming = false, afterBody, attachments }: {
   item: TaskChatMessageItem;
   showIdentity?: boolean;
   afterBody?: ReactNode;
   streaming?: boolean;
+  attachments?: IssueAttachment[];
 }) {
   const reply = useRef<HTMLDivElement>(null);
   const nextWordAt = useRef(0);
@@ -276,6 +286,7 @@ export function TaskChatRunnerReply({ item, showIdentity = false, streaming = fa
           animateEntry={false}
           hideAgentIdentity={!showIdentity}
           afterBody={afterBody}
+          attachments={attachments}
           actions={<TaskChatBubbleActions copyText={replyCopyText(item)} message={item} fastResponse={Boolean(item.fastReplyText)} />}
         />
       </MarkdownWordStreaming.Provider>
@@ -306,6 +317,7 @@ export function TaskChatRunnerTurn({
   showHeader = true,
   fastReplyText,
   turnId = `${runId}:turn`,
+  attachments,
   onRuntimeRequestDecision,
 }: {
   /** Stable identity used to clear replay-latched final text for the next turn. */
@@ -341,6 +353,7 @@ export function TaskChatRunnerTurn({
   showHeader?: boolean;
   fastReplyText?: string;
   turnId?: string;
+  attachments?: IssueAttachment[];
   onRuntimeRequestDecision?: (
     item: TaskChatRuntimeRequestItem,
     decision: TaskChatRuntimeRequestDecision,
@@ -451,6 +464,7 @@ export function TaskChatRunnerTurn({
       <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} />
       {final ? (
         <TaskChatRunnerReply item={{ ...final, authorName: agentName ?? undefined, agentIcon, agent, fastReplyText }}
+          attachments={attachments}
           afterBody={fastReplyText ? timeline : undefined}
           streaming={!terminal && final.streaming && remainingItems.length === timelineItems.length}
           showIdentity={!fastReplyText && continuedAfterSteering} />
@@ -461,7 +475,8 @@ export function TaskChatRunnerTurn({
       {!final && currentActivityItems.length === 0 && execution?.phase !== "waiting_for_provider"
         && !(status === "queued" && (waitingLabel || agentQueueWaitFor({ status, execution })))
         ? <RunnerCurrentActivityTail status={status} waitingLabel={waitingLabel}
-          startupLabel={runnerStartupLabel(status, startupStage, startupSessionResumed)} /> : null}
+          startupLabel={runnerStartupLabel(status, startupStage, startupSessionResumed)}
+          immediateStartupEnd={startupSessionResumed} /> : null}
     </div></ToolCallProgressRunProvider></TaskChatShimmerScope>
   );
 }

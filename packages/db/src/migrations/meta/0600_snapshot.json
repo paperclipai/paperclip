@@ -1,5 +1,5 @@
 {
-  "id": "1abe2fcf-9d5c-43d7-b756-3a8284440768",
+  "id": "eb0f904b-b159-41ee-9e16-2cdcd4c1e616",
   "prevId": "59c33558-1894-4101-8ddd-b479c00c01dd",
   "version": "7",
   "dialect": "postgresql",
@@ -16052,6 +16052,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "latest_source_comment_id": {
+          "name": "latest_source_comment_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -16157,6 +16163,19 @@
           "tableTo": "issue_comments",
           "columnsFrom": [
             "source_comment_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        },
+        "chat_task_handoffs_latest_source_comment_id_issue_comments_id_fk": {
+          "name": "chat_task_handoffs_latest_source_comment_id_issue_comments_id_fk",
+          "tableFrom": "chat_task_handoffs",
+          "tableTo": "issue_comments",
+          "columnsFrom": [
+            "latest_source_comment_id"
           ],
           "columnsTo": [
             "id"
@@ -44692,28 +44711,6 @@
           ],
           "isUnique": false,
           "where": "(\"heartbeat_runs\".\"usage_json\"->>'accountingLateReceiptPending') = 'true'",
-          "concurrently": true,
-          "method": "btree",
-          "with": {}
-        },
-        "heartbeat_runs_company_retry_of_idx": {
-          "name": "heartbeat_runs_company_retry_of_idx",
-          "columns": [
-            {
-              "expression": "company_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "retry_of_run_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"heartbeat_runs\".\"retry_of_run_id\" IS NOT NULL",
           "concurrently": true,
           "method": "btree",
           "with": {}
