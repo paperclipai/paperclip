@@ -1262,6 +1262,38 @@ describePostgres("heartbeat retry module database wiring", () => {
     expect((successor?.contextSnapshot as Record<string, unknown> | null)?.providerQuotaRetryAttempt).toBe(1);
   });
 
+  it.each([undefined, "2026-10-08T15:00:00.000Z"])(
+    "counts a quota retry and exhausts it when the reset time becomes known (initial reset: %s)",
+    async (retryNotBefore) => {
+      const { run, agent, issue } = await fixture();
+      const testNow = new Date("2026-10-08T14:00:00Z");
+      const [failed] = await db.update(heartbeatRuns).set({
+        errorCode: "provider_quota",
+        resultJson: { ...run.resultJson, errorFamily: "provider_quota", ...(retryNotBefore ? { retryNotBefore } : {}) },
+      }).where(eq(heartbeatRuns.id, run.id)).returning();
+      const { retries } = boundRetries();
+      const result = await retries.scheduleBoundedRetryForRun(failed!, agent, { now: testNow, quotaWaitElapsed: true });
+      expect(result.outcome).toBe("scheduled");
+      const [successor] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, run.id));
+      expect(successor!.contextSnapshot).toMatchObject({ providerQuotaRetryAttempt: 1 });
+      const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, successor!.wakeupRequestId!));
+      expect(wake!.payload).toMatchObject({ providerQuotaRetryAttempt: 1 });
+      if (retryNotBefore) {
+        expect(successor!.contextSnapshot).toHaveProperty("providerQuotaRetryNotBefore", retryNotBefore);
+      } else {
+        expect(successor!.contextSnapshot).not.toHaveProperty("providerQuotaRetryNotBefore");
+      }
+      const [retried] = await db.update(heartbeatRuns).set({
+        status: "failed", finishedAt: testNow, errorCode: "provider_quota",
+        resultJson: { ...run.resultJson, errorFamily: "provider_quota", retryNotBefore: "2026-10-08T16:00:00.000Z" },
+      }).where(eq(heartbeatRuns.id, successor!.id)).returning();
+      await db.update(issues).set({ executionRunId: successor!.id, checkoutRunId: successor!.id }).where(eq(issues.id, issue.id));
+      expect(await retries.scheduleBoundedRetryForRun(retried!, agent, { now: testNow }))
+        .toMatchObject({ outcome: "retry_exhausted", attempt: 2, maxAttempts: 1 });
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, successor!.id))).toEqual([]);
+    },
+  );
+
   it("schedules standard bounded retry for temporary model capacity failure", async () => {
     const { run, agent } = await fixture();
     const testNow = new Date("2026-10-08T14:00:00Z");

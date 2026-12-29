@@ -1067,12 +1067,12 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         ...(transientRetryNotBefore
           ? { transientRetryNotBefore: transientRetryNotBefore.toISOString() }
           : {}),
-        ...(transientRecovery?.errorFamily === "provider_quota" &&
-        transientRetryNotBefore
+        ...(transientRecovery?.errorFamily === "provider_quota"
           ? {
               providerQuotaRetryAttempt: nextQuotaAttempt,
-              providerQuotaRetryNotBefore:
-                transientRetryNotBefore.toISOString(),
+              ...(transientRetryNotBefore
+                ? { providerQuotaRetryNotBefore: transientRetryNotBefore.toISOString() }
+                : {}),
             }
           : {}),
         ...(codexTransientFallbackMode ? { codexTransientFallbackMode } : {}),
@@ -1459,12 +1459,12 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
                         transientRetryNotBefore.toISOString(),
                     }
                   : {}),
-                ...(transientRecovery?.errorFamily === "provider_quota" &&
-                transientRetryNotBefore
+                ...(transientRecovery?.errorFamily === "provider_quota"
                   ? {
                       providerQuotaRetryAttempt: nextQuotaAttempt,
-                      providerQuotaRetryNotBefore:
-                        transientRetryNotBefore.toISOString(),
+                      ...(transientRetryNotBefore
+                        ? { providerQuotaRetryNotBefore: transientRetryNotBefore.toISOString() }
+                        : {}),
                     }
                   : {}),
                 ...(codexTransientFallbackMode
@@ -1718,12 +1718,12 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         ...(transientRetryNotBefore
           ? { transientRetryNotBefore: transientRetryNotBefore.toISOString() }
           : {}),
-        ...(transientRecovery?.errorFamily === "provider_quota" &&
-        transientRetryNotBefore
+        ...(transientRecovery?.errorFamily === "provider_quota"
           ? {
               providerQuotaRetryAttempt: nextQuotaAttempt,
-              providerQuotaRetryNotBefore:
-                transientRetryNotBefore.toISOString(),
+              ...(transientRetryNotBefore
+                ? { providerQuotaRetryNotBefore: transientRetryNotBefore.toISOString() }
+                : {}),
             }
           : {}),
         ...(codexTransientFallbackMode ? { codexTransientFallbackMode } : {}),
