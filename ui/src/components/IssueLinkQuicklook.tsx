@@ -178,6 +178,7 @@ export function IssueQuicklookCard({
   linkState,
   compact = false,
   sidePanelAction,
+  titleOpensInSidePanel = false,
   onTitleClick,
 }: {
   issue: IssueQuicklookIssue;
@@ -185,6 +186,7 @@ export function IssueQuicklookCard({
   linkState?: unknown;
   compact?: boolean;
   sidePanelAction?: { shown: boolean; onSelect: () => void };
+  titleOpensInSidePanel?: boolean;
   onTitleClick?: React.MouseEventHandler<HTMLAnchorElement>;
 }) {
   const appearance = useFlyoutAppearance();
@@ -222,6 +224,7 @@ export function IssueQuicklookCard({
 
       <RouterDom.Link
         data-slot="task-preview-title"
+        data-side-panel-click={titleOpensInSidePanel ? "" : undefined}
         to={linkTo}
         state={linkState ?? withIssueDetailHeaderSeed(null, issue)}
         onClick={onTitleClick}
@@ -513,6 +516,7 @@ export const IssueLinkQuicklook = React.forwardRef<
             linkTo={detailPath}
             linkState={prefetchedState}
             compact
+            titleOpensInSidePanel={peekable && Boolean(peek?.opensOnClick)}
             onTitleClick={peek && peekable ? (event) => {
               if (takeTaskPanelPeekClick(event, peek, { taskRef: peekRef, title: peekTitle })) {
                 close();

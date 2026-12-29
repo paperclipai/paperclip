@@ -105,6 +105,7 @@ it("omits the side panel button on the hover card and opens in the side panel on
 
   const titleLink = card?.querySelector<HTMLAnchorElement>('[data-slot="task-preview-title"]')!;
   expect(titleLink).toBeTruthy();
+  expect(titleLink.hasAttribute("data-side-panel-click")).toBe(true);
   const titleClick = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 });
   await act(async () => { titleLink.dispatchEvent(titleClick); });
   expect(titleClick.defaultPrevented).toBe(true);
