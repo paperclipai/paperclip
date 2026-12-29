@@ -3785,6 +3785,7 @@
       "chat-catalog-domains/internal-support.ts",
       "chat-catalog-domains/identity-support.ts",
       "chat-flow.ts",
+      "chat-rendered-links.ts",
       "../../cli/node_modules/tsx/dist/loader.mjs",
       "../../cli/src/index.ts",
       "../../packages/plugins/create-paperclip-plugin/src/index.ts",
@@ -3793,7 +3794,7 @@
       "../../packages/plugins/sdk/dist/index.js",
       "chat-scenarios/plugins.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.external.use-plugin-tool.v2",
+    "oracleVersion": "paperclip.chat-catalog.external.use-plugin-tool.v3",
     "expectedRunCount": 2,
     "expectedHumanMessageCount": 2,
     "turnTimeoutMs": 120000,
