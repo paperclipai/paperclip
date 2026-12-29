@@ -83,10 +83,18 @@ const PAID_CLOUD_ROUTING_FLAG_ENV_VARS = [
   "GOOGLE_GENAI_USE_VERTEXAI",
 ] as const;
 
+const RUNNER_PAID_HOST_KEYS = [
+  ...PI_PAID_PROVIDER_API_KEY_ENV_VARS,
+  "CODEX_API_KEY",
+  "CURSOR_API_KEY",
+  "CURSOR_AUTH_TOKEN",
+  "GROK_API_KEY",
+] as const;
+
 const HOST_FALLBACK_KEYS_BY_ADAPTER: Record<string, readonly string[]> = {
   codex_local: ["OPENAI_API_KEY", "CODEX_API_KEY"],
   claude_local: ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
-  cursor_local: ["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN", "OPENAI_API_KEY"],
+  cursor: ["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN", "OPENAI_API_KEY"],
   cursor_cloud: ["CURSOR_API_KEY", "CURSOR_AUTH_TOKEN"],
   gemini_local: [
     "GEMINI_API_KEY",
@@ -130,13 +138,8 @@ const HOST_FALLBACK_KEYS_BY_ADAPTER: Record<string, readonly string[]> = {
   ],
   copilot_runtime: ["COPILOT_GITHUB_TOKEN"],
   antigravity_runtime: ["GEMINI_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", "GOOGLE_API_KEY"],
-  paperclip_runner: [
-    ...PI_PAID_PROVIDER_API_KEY_ENV_VARS,
-    "CODEX_API_KEY",
-    "CURSOR_API_KEY",
-    "CURSOR_AUTH_TOKEN",
-    "GROK_API_KEY",
-  ],
+  acpx_local: RUNNER_PAID_HOST_KEYS,
+  paperclip_runner: RUNNER_PAID_HOST_KEYS,
 };
 
 function isTruthyEnvFlag(value: unknown): boolean {
