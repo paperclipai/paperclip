@@ -163,7 +163,10 @@ describe("TaskChatBubble hover-revealed right-aligned footer", () => {
     expect(footers).toHaveLength(1);
     expect(footers[0]?.className).toContain("justify-end");
     expect(footers[0]?.className).toContain("opacity-0");
+    expect(footers[0]?.className).toContain("group-focus-within/message:opacity-100");
     expect(footers[0]?.textContent).toBe("5m ago");
+    const timestampSpan = footers[0]?.querySelector("span");
+    expect(timestampSpan?.getAttribute("tabindex")).toBe("0");
 
     const sendingRow = container.querySelectorAll('[data-conversation-message="human"]')[1];
     expect(sendingRow?.textContent).toContain("Sending…");

@@ -598,7 +598,10 @@ function TaskChatBubbleContent({
             MESSAGE_FOOTER_HOVER_CLASS,
           )}
         >
-          <span className="text-(length:--text-micro) text-muted-foreground">
+          <span
+            tabIndex={0}
+            className="rounded-sm text-(length:--text-micro) text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          >
             {footerLine}
           </span>
         </div>
