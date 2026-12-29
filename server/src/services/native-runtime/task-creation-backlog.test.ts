@@ -23,6 +23,7 @@ import {
 } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { createPluginWorkspaceFixture } from "../../__tests__/helpers/plugin-workspaces.js";
+import { registerTaskCreationWakeCases } from "../../__tests__/helpers/task-creation-wake-cases.js";
 import { errorHandler } from "../../middleware/error-handler.js";
 import { issueRoutes } from "../../routes/issues.js";
 import { documentService } from "../documents.js";
@@ -107,6 +108,8 @@ describe("runner backlog task creation", () => {
       expectedAssigneeActorId: f.agentId, expectedStatusVersion: assigned!.statusVersion, reason: "Owner takes over", idempotencyKey: "back-to-person" } });
     expect((await db.select().from(issues).where(eq(issues.id, human!.id)))[0]).toMatchObject({ assigneeAgentId: null, assigneeUserId: userId });
   });
+
+  registerTaskCreationWakeCases(async () => ({ db, ...await fixture(false) }));
 
   it.each([false, true])("persists the plan without waking an assigned backlog task (conversation=%s)", async conversation => {
     const f = await fixture(conversation);
