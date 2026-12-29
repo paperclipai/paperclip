@@ -3,6 +3,7 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MotionConfig } from "motion/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ConversationTaskHandoff } from "@paperclipai/shared";
 import { MemoryRouter } from "@/lib/router";
@@ -337,5 +338,99 @@ describe("CoordinatorConversationTasksPanel", () => {
     expect(link!.classList.contains("coordinator-created-task-list")).toBe(false);
     expect(link!.textContent).toContain("PAP-101 · Running");
     expect(link!.lastElementChild?.tagName.toLowerCase()).toBe("svg");
+  });
+
+  it("emits semantic transition cues on live arrivals, cross-section moves, in-place updates, and collapsed-section landings without flashing on initial mount", async () => {
+    await render(<CoordinatorConversationTasksPanel conversationIssueId="chat-1" />);
+
+    // Cold initial load should never flash arrival cues or group pulses.
+    expect(container.querySelector("[data-task-cue]")).toBeNull();
+    expect(container.querySelector("[data-group-pulse]")).toBeNull();
+    expect(container.querySelector('[data-testid="conversation-tasks-working"] [data-animated-count="true"]')).not.toBeNull();
+
+    // 1. Live task arrival in Working.
+    const arrivedTask: ConversationTaskHandoff = {
+      id: "task-new",
+      issueId: "task-new",
+      identifier: "PAP-109",
+      title: "Verify webhook retries",
+      status: "in_progress",
+      group: "working",
+      groupReason: "Running",
+      sourceRunId: null,
+      suggestionInteractionId: null,
+      createdAt: "2026-12-28T13:00:00.000Z",
+      updatedAt: "2026-12-28T13:00:00.000Z",
+    };
+    currentHandoffs = [arrivedTask, ...defaultMockHandoffs];
+    await render(<CoordinatorConversationTasksPanel conversationIssueId="chat-1" />);
+    expect(container.querySelector('[data-task-row-id="task-new"]')?.getAttribute("data-task-cue")).toBe("arrived");
+
+    // 2. Cross-section move: Working -> Waiting on you (open -> open).
+    currentHandoffs = currentHandoffs.map((task) =>
+      task.id === "task-1"
+        ? { ...task, status: "in_review", group: "waiting_on_you", groupReason: "Ready for your review", updatedAt: "2026-12-28T13:01:00.000Z" }
+        : task,
+    );
+    await render(<CoordinatorConversationTasksPanel conversationIssueId="chat-1" />);
+    const movedRow = container.querySelector('[data-testid="conversation-tasks-waiting_on_you"] [data-task-row-id="task-1"]');
+    expect(movedRow).not.toBeNull();
+    expect(movedRow?.getAttribute("data-task-cue")).toBe("needs_you");
+    expect(movedRow?.querySelector('[data-status-burst="review"]')).not.toBeNull();
+
+    // 3. Cross-section move into collapsed Resolved -> pulses the Resolved trigger + shows +1 delta.
+    currentHandoffs = currentHandoffs.map((task) =>
+      task.id === "task-new"
+        ? { ...task, status: "done", group: "resolved", groupReason: "Done", updatedAt: "2026-12-28T13:02:00.000Z" }
+        : task,
+    );
+    await render(<CoordinatorConversationTasksPanel conversationIssueId="chat-1" />);
+    const resolvedTrigger = container.querySelector('[data-testid="conversation-tasks-resolved"] button');
+    expect(resolvedTrigger?.getAttribute("data-group-pulse")).toBe("resolved");
+    expect(resolvedTrigger?.textContent).toContain("2");
+    expect(resolvedTrigger?.querySelector(".chat-tasks-count-delta")?.textContent).toBe("+1");
+
+    // 4. In-place completion inside an open section fires the emerald micro-burst sparks.
+    currentHandoffs = currentHandoffs.map((task) =>
+      task.id === "task-2"
+        ? { ...task, status: "done", title: "Update onboarding checklist (v2)", updatedAt: "2026-12-28T13:03:00.000Z" }
+        : task,
+    );
+    await render(<CoordinatorConversationTasksPanel conversationIssueId="chat-1" />);
+    const updatedRow = container.querySelector('[data-task-row-id="task-2"]');
+    expect(updatedRow?.getAttribute("data-task-cue")).toBe("resolved");
+    expect(updatedRow?.querySelector('[data-status-burst="done"]')).not.toBeNull();
+    expect(updatedRow?.textContent).toContain("Update onboarding checklist (v2)");
+  });
+
+  it("respects reduced motion by suppressing transition cues and rolling counters while keeping live state accurate", async () => {
+    await render(
+      <MotionConfig reducedMotion="always">
+        <CoordinatorConversationTasksPanel conversationIssueId="chat-1" />
+      </MotionConfig>,
+    );
+
+    const section = container.querySelector('section[aria-label="Tasks from this conversation"]');
+    expect(section?.getAttribute("data-reduced-motion")).toBe("true");
+    expect(section?.querySelector('[data-animated-count="true"]')).toBeNull();
+
+    // Move task-1 to waiting_on_you and add a new task while reduced motion is active.
+    currentHandoffs = [
+      ...defaultMockHandoffs.map((task) =>
+        task.id === "task-1"
+          ? { ...task, status: "in_review" as const, group: "waiting_on_you" as const, updatedAt: "2026-12-28T13:10:00.000Z" }
+          : task,
+      ),
+    ];
+    await render(
+      <MotionConfig reducedMotion="always">
+        <CoordinatorConversationTasksPanel conversationIssueId="chat-1" />
+      </MotionConfig>,
+    );
+
+    expect(section?.querySelector("[data-task-cue]")).toBeNull();
+    expect(section?.querySelector("[data-group-pulse]")).toBeNull();
+    expect(section?.querySelector("[data-status-burst]")).toBeNull();
+    expect(section?.querySelector('[data-testid="conversation-tasks-waiting_on_you"] a[href="/PAP/issues/PAP-101"]')).not.toBeNull();
   });
 });
