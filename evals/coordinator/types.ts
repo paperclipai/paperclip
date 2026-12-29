@@ -23,7 +23,7 @@ export interface TraceTask {
   statuses: { status: string; at: number }[];
   groups: { group: string; at: number }[];
   documents: { key: string; title: string; body: string; updatedAt?: number; versions?: { at: number; body: string }[] }[];
-  comments: { actor: Actor; body: string; at: number }[];
+  comments: { actor: Actor; body: string; at: number; runId?: string | null }[];
 }
 export interface TraceCard {
   id: string;
@@ -83,6 +83,7 @@ export interface Scenario {
   projects?: { name: string; description: string }[];
   steps: Step[];
   task?: { title: string; description: string };
+  taskFirst?: boolean;
   maxSeconds: number;
   startWithoutAsking: boolean;
   reportsWithheld?: boolean;

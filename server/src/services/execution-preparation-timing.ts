@@ -1,8 +1,9 @@
+import { runParent } from "../task-run-trace.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { withDatabaseOperation } from "@paperclipai/db";
 import { EXECUTION_PREPARATION_SPAN_ATTRS, getActiveStepContext, runWithRuntimeParent } from "@paperclipai/adapter-utils/acpx-engine/startup-timing";
 import { createHash } from "node:crypto";
-import { isSpanContextValid, ROOT_CONTEXT, SpanStatusCode, trace, type Context, type Span } from "@opentelemetry/api";
+import { isSpanContextValid, SpanStatusCode, trace, type Context, type Span } from "@opentelemetry/api";
 import { noteRunStartupStep } from "./run-startup-stage.js";
 
 type PreparationPhase = "environment_selection" | "execution_configuration" | "session"
@@ -204,7 +205,7 @@ export function isRunPhaseActive(phase: ExecutionPhase): boolean {
  * dispatch is visible without an OTLP endpoint. Bounded: phases under 50 ms are
  * left out, at most 200 per run, and at most 256 runs are held until drained.
  */
-export type RecordedPreparationPhase = { name: string; startedAtMs: number; endedAtMs: number; outcome: "ok" | "failed" };
+export type RecordedPreparationPhase = { dispatchBoundary?: "callback"; name: string; startedAtMs: number; endedAtMs: number; outcome: "ok" | "failed" };
 const recordedPreparationPhases = new Map<string, RecordedPreparationPhase[]>();
 const MIN_RECORDED_PHASE_MS = 50;
 const MAX_RECORDED_PHASES_PER_RUN = 200;
@@ -295,19 +296,22 @@ function measureTraced<T>(runId: string, name: string, work: () => T | Promise<T
     }));
   }
   try {
-    const parent = independent ? undefined : activeParent ?? getRunExecutionTraceContext(runId);
-    const trigger = parent ? undefined : trace.getActiveSpan()?.spanContext();
+    const local = independent ? undefined : activeParent ?? getRunExecutionTraceContext(runId);
+    const parent = local ?? runParent(runId);
+    const ambient = local ? undefined : trace.getActiveSpan()?.spanContext();
+    const trigger = ambient && ambient.traceId !== trace.getSpanContext(parent)?.traceId ? ambient : undefined;
     const traced = trace.getTracer(name.startsWith("heartbeat.prepare.") ? "paperclip.heartbeat-preparation"
       : name.startsWith("native.controller.") ? "paperclip.native-controller" : "paperclip.execution").startActiveSpan(name, {
       attributes: { [EXECUTION_PREPARATION_SPAN_ATTRS.runId]: createHash("sha256").update(runId).digest("hex").slice(0, 12),
+        ...(name === "execution.dispatch_admission" ? { "paperclip.task.run.dispatch_boundary": "wrapper" } : {}),
         ...Object.fromEntries((["fileCount", "bytes"] as const).flatMap(key =>
           typeof counts[key] === "number" && Number.isSafeInteger(counts[key]) && counts[key]! >= 0
             ? [[EXECUTION_PREPARATION_SPAN_ATTRS[key], counts[key]!]] : [])),
       },
       ...(trigger && isSpanContextValid(trigger) ? { links: [{ context: trigger }] } : {}),
-    }, parent ?? ROOT_CONTEXT, span => {
+    }, parent, span => {
       let childContext: Context | undefined;
-      try { childContext = trace.setSpan(parent ?? ROOT_CONTEXT, span); } catch {}
+      try { childContext = trace.setSpan(parent, span); } catch {}
       return run(span, childContext);
     });
     void Promise.resolve(traced).catch(() => undefined);
@@ -340,6 +344,11 @@ export function recordRunHistory(runId: string, attempt: "original" | "retry" | 
     if (!root.ended && ["first", "follow_up"].includes(value))
       root.span?.setAttribute(EXECUTION_PREPARATION_SPAN_ATTRS.inputClass, value);
   }).catch(() => {});
+}
+
+export function attemptContext(runId: string): Context | undefined {
+  const root = attempts.getStore()?.root;
+  return endpointEnabled() && root?.runId === runId && !root.ended ? root.parent : undefined;
 }
 
 export function withRunExecutionTiming<T>(runId: string, work: () => T | Promise<T>): Promise<T> {
@@ -426,6 +435,10 @@ export function measureToolDiscovery<T>(schedule: (work: () => Promise<T>) => Pr
     catch (error) { failed = true; throw error; }
     finally { queued(failed); }
   });
+}
+
+export function withControllerOperation<T>(phase: PreparationPhase, work: () => T | Promise<T>): Promise<T> {
+  return withDatabaseOperation(`native.controller.${phase}`, async () => work());
 }
 
 export function createRunPreparationTiming(runId: string, scope: "heartbeat.prepare" | "native.controller" = "heartbeat.prepare") {
