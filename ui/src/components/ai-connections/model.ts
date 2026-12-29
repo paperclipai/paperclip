@@ -81,6 +81,7 @@ export function aiConnectionDisplayLabel(connection: AiConnectionSummary) {
     ? `${aiConnectionProviderName(connection)} subscription`
     : connection.name;
   const whose = connection.accountLabel
+    || (connection.method === "subscription" ? connection.name.trim() : "")
     || (connection.ownership === "shared" ? "Company shared" : connection.ownerName);
   return [title, whose].filter(Boolean).join(" · ");
 }
