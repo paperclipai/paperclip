@@ -1313,4 +1313,52 @@ describe("SidebarPinnedAgentGrid", () => {
     expect(document.body.querySelector('input[aria-label="Filter agents"]')).toBeNull();
     expect(container.querySelector('[data-slot="pin-agent-tile"]:not([data-exiting="true"])')).toBeNull();
   });
+
+  it("does not render a redundant tooltip on hover or focus while preserving visible label, keyboard focus, and kebab menu", () => {
+    const pins = [
+      agentChatPinKey(COMPANY_ID, "agent-codie"),
+      agentChatPinKey(COMPANY_ID, "agent-mayer"),
+    ];
+    const items = buildPinnedAgentGridItems(pins, agents, chats);
+
+    root = createRoot(container);
+    act(() => {
+      root!.render(
+        <MemoryRouter initialEntries={["/PAP/chats/agent-codie"]}>
+          <TooltipProvider delayDuration={0}>
+            <SidebarPinnedAgentGrid
+              items={items}
+              availableAgents={[agents[2]!]}
+              canPin={true}
+              onPin={vi.fn()}
+              onUnpin={vi.fn()}
+              onReorder={vi.fn()}
+            />
+          </TooltipProvider>
+        </MemoryRouter>,
+      );
+    });
+
+    const codieTile = container.querySelector<HTMLAnchorElement>('[data-slot="pinned-agent-tile"][data-agent-id="agent-codie"]');
+    expect(codieTile).not.toBeNull();
+    expect(codieTile?.textContent).toContain("Codie");
+    expect(codieTile?.getAttribute("title")).toBeNull();
+    expect(codieTile?.getAttribute("data-state")).toBeNull();
+
+    act(() => {
+      codieTile!.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, pointerType: "mouse" }));
+      codieTile!.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+      codieTile!.focus();
+    });
+
+    expect(document.activeElement).toBe(codieTile);
+    expect(document.body.querySelector('[data-slot="tooltip-content"]')).toBeNull();
+    expect(document.body.querySelector('[role="tooltip"]')).toBeNull();
+
+    // Hover/focus kebab menu remains accessible and functional.
+    openTileMenu(container, "Codie");
+    expect(findMenuItemByText("Agent profile")?.getAttribute("href")).toBe("/PAP/agents/agent-codie");
+    expect(findMenuItemByText("Agent settings")?.getAttribute("href")).toBe("/PAP/agents/agent-codie/configuration");
+    expect(findMenuItemByText("Unpin")).not.toBeNull();
+  });
 });
