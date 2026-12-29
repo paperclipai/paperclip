@@ -194,6 +194,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
   async function listReadableIssues(s:AgentConnectionSubject,q:Extract<MuseQuery,{query:"task.list"|"task.search"}>,prefix:string) {
     const actor=agentActor(s),condition=await issueReadSqlCondition(db,actor),authorization=authorizationService(db);
     const { isOrdinaryMuseTask } = await import("./muse-direct.js");
+    const limit=q.limit??50;
     const tasks:Array<Pick<typeof issues.$inferSelect,"id"|"identifier"|"title"|"status"|"assigneeAgentId"|"assigneeUserId"> & {url:string}>=[];
     let cursor=q.after,scanned=0;
     // Bound ordinary decisions without exposing the last denied candidate as
@@ -207,7 +208,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
           id:issue.id,identifier:issue.identifier,title:issue.title,status:issue.status,
           assigneeAgentId:issue.assigneeAgentId,assigneeUserId:issue.assigneeUserId,url:taskUrl(prefix,issue),
         });
-        if(tasks.length===50)return {tasks,nextCursor:tasks.at(-1)!.id};
+        if(tasks.length===limit)return {tasks,nextCursor:tasks.at(-1)!.id};
       }
       if(candidates.length<50)return {tasks,nextCursor:tasks.at(-1)?.id??null};
     }

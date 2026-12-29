@@ -116,9 +116,10 @@ const feedbackReference = z.object({
   commentId: id,
   commentUpdatedAt: z.iso.datetime({ precision: 3 }),
 }).strict();
+const pageLimit = z.int().min(1).max(50).optional();
 const directory = {
   ...envelope, queryText: z.string().trim().min(1).max(200).optional(),
-  limit: z.int().min(1).max(50).optional(),
+  limit: pageLimit,
 };
 const taskFields = {
   status: z.enum(["backlog", "todo"]).optional(),
@@ -163,8 +164,8 @@ export const museQuerySchema = z.discriminatedUnion("query", [
   z.object({ ...envelope, query: z.literal("assignment.read"), assignmentId: id }).strict(),
   z.object({ ...envelope, query: z.literal("input.pending"), assignmentId: id, nativeRequestId }).strict(),
   z.object({ ...envelope, query: z.literal("operation.receipt"), assignmentId: id, requestId: id }).strict(),
-  z.object({ ...envelope, query: z.literal("task.list"), after: id.optional() }).strict(),
-  z.object({ ...envelope, query: z.literal("task.search"), text: z.string().trim().min(1).max(500), after: id.optional() }).strict(),
+  z.object({ ...envelope, query: z.literal("task.list"), after: id.optional(), limit: pageLimit }).strict(),
+  z.object({ ...envelope, query: z.literal("task.search"), text: z.string().trim().min(1).max(500), after: id.optional(), limit: pageLimit }).strict(),
   z.object({ ...envelope, query: z.literal("task.read"), issueId: id }).strict(),
   z.object({ ...envelope, query: z.literal("task.history"), issueId: id }).strict(),
   z.object({ ...envelope, query: z.literal("task.document.read"), issueId: id, key: z.string().min(1).max(100) }).strict(),

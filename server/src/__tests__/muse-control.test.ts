@@ -1443,23 +1443,32 @@ describe("personal Muse control plane",()=>{
   });
   it.each(["task.list","task.search"] as const)("fills bounded authorized pages after rejected idle %s candidates",async(query)=>{
     const f=await idleReadFixture();await db.delete(issues).where(eq(issues.companyId,f.company.id));
-    const ids=(high:boolean)=>Array.from({length:51},()=>`${high?"f0000000":"00000000"}-${randomBytes(2).toString("hex")}-4${randomBytes(2).toString("hex").slice(1)}-8${randomBytes(2).toString("hex").slice(1)}-${randomBytes(6).toString("hex")}`).sort();
-    const denied=ids(false),allowed=ids(true);
+    const ids=(prefix:string,length:number)=>Array.from({length},()=>`${prefix}-${randomBytes(2).toString("hex")}-4${randomBytes(2).toString("hex").slice(1)}-8${randomBytes(2).toString("hex").slice(1)}-${randomBytes(6).toString("hex")}`).sort();
+    const denied=[...ids("00000000",51),...ids("e8000000",1)],allowed=[...ids("e0000000",1),...ids("f0000000",50)];
     await db.insert(issues).values([...denied.map(id=>({id,companyId:f.company.id,projectId:f.outsideProject.id,title:"pagination-forbidden"})),...allowed.map(id=>({id,companyId:f.company.id,projectId:f.allowedProject.id,title:"pagination-allowed"}))]);
-    const request=query==="task.search"?{version:1 as const,query,text:"pagination"}:{version:1 as const,query};
-    const first=await f.broker.inspect(f.subject,request) as {tasks:Array<{id:string}>,nextCursor:string};
+    const input=query==="task.search"?{version:1 as const,query,text:"pagination"}:{version:1 as const,query};
+    const first=await f.broker.inspect(f.subject,input) as {tasks:Array<{id:string}>,nextCursor:string};
     expect(first.tasks.map(task=>task.id)).toEqual(allowed.slice(0,50));expect(first.nextCursor).toBe(allowed[49]);
-    const last=await f.broker.inspect(f.subject,{...request,after:first.nextCursor}) as {tasks:Array<{id:string}>,nextCursor:string};
+    const last=await f.broker.inspect(f.subject,{...input,after:first.nextCursor}) as {tasks:Array<{id:string}>,nextCursor:string};
     expect(last.tasks.map(task=>task.id)).toEqual(allowed.slice(50));expect(last.nextCursor).toBe(allowed[50]);
-    expect((await f.broker.inspect(f.subject,{...request,after:last.nextCursor}) as {tasks:unknown[]}).tasks).toEqual([]);
-    for(const id of denied)expect(JSON.stringify([first,last])).not.toContain(id);
+    expect((await f.broker.inspect(f.subject,{...input,after:last.nextCursor}) as {tasks:unknown[]}).tasks).toEqual([]);
+
+    const app=transport();
+    const limitedPage=async(after?:string)=>(await request(app).post("/api/muse/v1/queries")
+      .set("Authorization",`Bearer ${f.tokens!.access_token}`).send({...input,limit:1,...(after?{after}:{})}).expect(200)).body;
+    const limitedFirst=await limitedPage(),limitedSecond=await limitedPage(limitedFirst.nextCursor);
+    expect(limitedFirst).toMatchObject({tasks:[{id:allowed[0]}],nextCursor:allowed[0]});
+    expect(limitedSecond).toMatchObject({tasks:[{id:allowed[1]}],nextCursor:allowed[1]});
+    expect(await limitedPage(last.nextCursor)).toEqual({tasks:[],nextCursor:null});
+    expect(JSON.stringify([first,last,limitedFirst,limitedSecond])).not.toContain("pagination-forbidden");
+    for(const id of denied)expect(JSON.stringify([first,last,limitedFirst,limitedSecond])).not.toContain(id);
   });
   it.each(["task.list","task.search"] as const)("fails closed at the authorized scan limit for idle %s and accepts narrower search",async(query)=>{
     const f=await idleReadFixture();await db.delete(issues).where(eq(issues.companyId,f.company.id));
     const denied=Array.from({length:201},()=>`00000000-${randomBytes(2).toString("hex")}-4${randomBytes(2).toString("hex").slice(1)}-8${randomBytes(2).toString("hex").slice(1)}-${randomBytes(6).toString("hex")}`);
     const allowedId=`f0000000-${randomBytes(2).toString("hex")}-4${randomBytes(2).toString("hex").slice(1)}-8${randomBytes(2).toString("hex").slice(1)}-${randomBytes(6).toString("hex")}`;
     await db.insert(issues).values([...denied.map(id=>({id,companyId:f.company.id,projectId:f.outsideProject.id,title:"bounded-collection forbidden"})),{id:allowedId,companyId:f.company.id,projectId:f.allowedProject.id,title:"bounded-collection narrow-match"}]);
-    const request=query==="task.search"?{version:1 as const,query,text:"bounded-collection"}:{version:1 as const,query};
+    const request=query==="task.search"?{version:1 as const,query,text:"bounded-collection",limit:1}:{version:1 as const,query,limit:1};
     await expect(f.broker.inspect(f.subject,request)).rejects.toMatchObject({status:422,message:"Task collection exceeds its read limit. Use task.search with a narrower query."});
     const narrow=await f.broker.inspect(f.subject,{version:1,query:"task.search",text:"narrow-match"}) as {tasks:Array<{id:string}>,nextCursor:string};
     expect(narrow.tasks.map(task=>task.id)).toEqual([allowedId]);expect(narrow.nextCursor).toBe(allowedId);
