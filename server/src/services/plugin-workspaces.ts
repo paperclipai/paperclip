@@ -50,7 +50,6 @@ export type { WorkspaceWorkers } from "./project-workspace-provider.js";
 type Workspace = typeof executionWorkspaces.$inferSelect;
 type SelectedEnvironment = Pick<Environment, "id" | "driver" | "config">;
 type TaskPlacement = NonNullable<PluginWorkspaceParams["taskLease"]>;
-const UUID_RE = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 const preparationPlacementSchema = pluginWorkspaceParamsSchema.pick({
   generation: true, runId: true, agentId: true, taskLease: true,
 });
@@ -815,21 +814,21 @@ async function resolvePluginWorkspaceFinalizationEnvironment(
         ),
       )
       .orderBy(desc(environmentLeases.createdAt));
-    const workspaceConfig = workspace.metadata?.config;
-    const fallbackEnvironmentId =
-      workspaceConfig && typeof workspaceConfig === "object" && !Array.isArray(workspaceConfig)
-        ? (workspaceConfig as Record<string, unknown>).environmentId
-        : undefined;
     const environmentId =
       leases.find((lease) => lease.executionWorkspaceId === workspace.id)?.environmentId
-      ?? leases[0]?.environmentId
-      ?? (typeof fallbackEnvironmentId === "string" && UUID_RE.test(fallbackEnvironmentId) ? fallbackEnvironmentId : null);
+      ?? leases[0]?.environmentId;
     if (!environmentId) return undefined;
     const [row] = await db
-      .select({ id: environments.id, driver: environments.driver, config: environments.config })
+      .select({
+        id: environments.id,
+        driver: environments.driver,
+        status: environments.status,
+        config: environments.config,
+      })
       .from(environments)
       .where(eq(environments.id, environmentId))
       .limit(1);
+    if (row?.status !== "active") return undefined;
     environment = row;
   }
   if (environment?.driver !== "plugin") return undefined;

@@ -868,7 +868,7 @@ describe("native workspace finalization recovery", () => {
     }
   });
 
-  it.each(["active lease", "retry after failed finalize and released lease", "workspace config fallback"] as const)(
+  it.each(["active lease", "retry after failed finalize and released lease"] as const)(
     "forwards the plugin environment during finalization when workspaceEnvironmentVersion is 1 (%s)",
     async scenario => {
       const pluginId = randomUUID(), environmentId = randomUUID(), workspaceId = randomUUID();
@@ -889,21 +889,16 @@ describe("native workspace finalization recovery", () => {
         id: workspaceId, companyId, projectId, name: "Plugin env worktree", providerType: "plugin",
         providerRef: binding.workspaceRef, mode: "isolated_workspace", strategyType: "git_worktree",
         branchName: "task-branch",
-        metadata: {
-          workspaceProvider: binding,
-          ...(scenario === "workspace config fallback" ? { config: { environmentId } } : {}),
-        },
+        metadata: { workspaceProvider: binding },
       });
       const { runId, issueId } = await seedRun({ executionWorkspaceId: workspaceId, title: `Finalize with env: ${scenario}` });
-      if (scenario !== "workspace config fallback") {
-        await db.insert(environmentLeases).values({
-          companyId, environmentId, executionWorkspaceId: workspaceId, heartbeatRunId: runId, issueId,
-          status: scenario === "active lease" ? "active" : "released",
-          releasedAt: scenario === "active lease" ? null : new Date(),
-          provider: `plugin:${pluginKey}:sandbox-tasks`, providerLeaseId: "task-123",
-          metadata: { pluginId, agentId, driverKey: "sandbox-tasks", runnerTaskLease: true },
-        });
-      }
+      await db.insert(environmentLeases).values({
+        companyId, environmentId, executionWorkspaceId: workspaceId, heartbeatRunId: runId, issueId,
+        status: scenario === "active lease" ? "active" : "released",
+        releasedAt: scenario === "active lease" ? null : new Date(),
+        provider: `plugin:${pluginKey}:sandbox-tasks`, providerLeaseId: "task-123",
+        metadata: { pluginId, agentId, driverKey: "sandbox-tasks", runnerTaskLease: true },
+      });
       if (scenario === "retry after failed finalize and released lease") {
         await db.insert(workspaceOperations).values({
           companyId, executionWorkspaceId: workspaceId, heartbeatRunId: runId, issueId,
@@ -925,7 +920,13 @@ describe("native workspace finalization recovery", () => {
     },
   );
 
-  it.each(["opt-out provider", "foreign environment pluginKey", "foreign company environment"] as const)(
+  it.each([
+    "opt-out provider",
+    "foreign environment pluginKey",
+    "workspace config without run lease",
+    "inactive environment",
+    "foreign company environment",
+  ] as const)(
     "omits environment during finalization for %s",
     async scenario => {
       const pluginId = randomUUID(), environmentId = randomUUID(), workspaceId = randomUUID();
@@ -942,6 +943,7 @@ describe("native workspace finalization recovery", () => {
       });
       await db.insert(environments).values({
         id: environmentId, name: `Guarded tasks ${environmentId}`, driver: "plugin",
+        status: scenario === "inactive environment" ? "archived" : "active",
         config: {
           pluginKey: scenario === "foreign environment pluginKey" ? "other-plugin" : pluginKey,
           driverKey: "sandbox-tasks",
@@ -969,11 +971,11 @@ describe("native workspace finalization recovery", () => {
         branchName: "task-branch",
         metadata: {
           workspaceProvider: binding,
-          ...(scenario === "foreign company environment" ? { config: { environmentId } } : {}),
+          ...(scenario === "workspace config without run lease" ? { config: { environmentId } } : {}),
         },
       });
       const { runId, issueId } = await seedRun({ executionWorkspaceId: workspaceId, title: `Finalize guard: ${scenario}` });
-      if (scenario !== "foreign company environment") {
+      if (scenario !== "workspace config without run lease") {
         await db.insert(environmentLeases).values({
           companyId, environmentId, executionWorkspaceId: workspaceId, heartbeatRunId: runId, issueId,
           status: "active", provider: `plugin:${pluginKey}:sandbox-tasks`, providerLeaseId: "task-guard",
