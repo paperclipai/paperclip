@@ -21,6 +21,7 @@ import {
   issueWorkProducts,
   nativeRunFinalizations,
   nativeRunResults,
+  projectAccessMembers,
   projectContextItems,
   projects,
   projectWorkspaces,
@@ -1021,11 +1022,17 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(uploadRes.status).toBe(201);
     const assetId = uploadRes.body.assetId as string;
 
-    // Mark the project private (non-members cannot read it)
+    // Mark the project private (non-members cannot read it; owner is an access member)
     await db
       .update(projects)
       .set({ visibility: "private", privacyOwnerUserId: userId })
       .where(eq(projects.id, projectId));
+    await db.insert(projectAccessMembers).values({
+      companyId,
+      projectId,
+      subjectType: "user",
+      subjectId: userId,
+    });
 
     const [assetRow] = await db
       .select()

@@ -193,6 +193,13 @@ GitHub-hosted runners. The gate resolves CODEOWNERS through two GraphQL queries,
 which use a separate quota, and uses REST only if a query fails. Keep the number
 of REST requests per gate low; `ci-routing.test.mjs` enforces a limit.
 
+`actions/setup-node` makes two REST requests in each job whose runner image does
+not contain the Node version of `.nvmrc`. The AWS image does not contain it.
+`pr-trusted.yml` and `release-verify.yml` start many such jobs, so their Node
+setup steps set `token: ""`. The requests then use the anonymous quota of the
+runner's own IP address. If that quota is empty, the action downloads Node from
+nodejs.org.
+
 A stale admission roster can allocate only the short metadata gate; the fresh CODEOWNERS check still denies PR execution for a removed owner.
 
 AWS runners are sometimes lost mid-job. `ci-runner-loss-rerun.yml` re-runs the

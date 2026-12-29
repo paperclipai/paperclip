@@ -45,6 +45,8 @@ import {
   microsoftFoundryConnectionSummarySchema,
   microsoftFoundryDiscoveredModelSchema,
   microsoftFoundryDiscoveredAgentSchema,
+  probeCompanyStorageBackendSchema,
+  upsertCompanyStorageBackendSchema,
   updateDecisionModelSchema,
   updatePromptInjectionPreventionSchema,
   updateAgentObservabilitySchema,
@@ -13283,6 +13285,67 @@ registerCurrentRoute({
     401: r.unauthorized,
     403: r.forbidden,
     404: r.notFound,
+    422: r.unprocessable,
+  },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  method: "get",
+  path: "/api/companies/{companyId}/storage-backend",
+  tags: ["environments"],
+  summary: "Get company BYO object storage backend status",
+  responses: {
+    200: r.ok(),
+    401: r.unauthorized,
+    403: r.forbidden,
+    422: r.unprocessable,
+  },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  method: "put",
+  path: "/api/companies/{companyId}/storage-backend",
+  tags: ["environments"],
+  summary: "Configure or update a company BYO object storage backend",
+  body: upsertCompanyStorageBackendSchema,
+  responses: {
+    200: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    422: r.unprocessable,
+  },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  method: "post",
+  path: "/api/companies/{companyId}/storage-backend/probe",
+  tags: ["environments"],
+  summary: "Run a round-trip write, SHA-256 read verification, and delete probe against a company storage backend",
+  body: probeCompanyStorageBackendSchema,
+  responses: {
+    200: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    422: r.unprocessable,
+  },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  method: "delete",
+  path: "/api/companies/{companyId}/storage-backend",
+  tags: ["environments"],
+  summary: "Remove a company BYO object storage backend configuration",
+  responses: {
+    200: r.ok(z.object({ deleted: z.boolean() })),
+    401: r.unauthorized,
+    403: r.forbidden,
     422: r.unprocessable,
   },
 });
