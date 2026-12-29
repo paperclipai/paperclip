@@ -1,4 +1,4 @@
-import { and, asc, eq, gte, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNotNull, isNull, sql } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
@@ -8,12 +8,17 @@ import type { NativeExecutionInput, ProviderTurnWaitOptions } from "../../vendor
 type NativeRunScope = { companyId: string; runId: string; issueId: string; agentId: string };
 
 export async function nativeProviderTurnWaitStartedAt(db: Db, scope: Pick<NativeRunScope, "companyId" | "runId">) {
-  const [first] = await db.select({ createdAt: heartbeatRunEvents.createdAt }).from(heartbeatRunEvents).where(and(
+  const [latest] = await db.select({
+    eventType: heartbeatRunEvents.eventType,
+    awaitingProviderTurn: sql<string | null>`${heartbeatRunEvents.payload} -> 'prpEvent' -> 'payload' ->> 'awaitingProviderTurn'`,
+    createdAt: heartbeatRunEvents.createdAt,
+  }).from(heartbeatRunEvents).where(and(
     eq(heartbeatRunEvents.companyId, scope.companyId), eq(heartbeatRunEvents.runId, scope.runId),
-    eq(heartbeatRunEvents.eventType, "turn.completed"),
-    sql`${heartbeatRunEvents.payload} -> 'prpEvent' -> 'payload' ->> 'awaitingProviderTurn' = 'true'`,
-  )).orderBy(asc(heartbeatRunEvents.seq)).limit(1);
-  return first?.createdAt instanceof Date ? first.createdAt.getTime() : null;
+    inArray(heartbeatRunEvents.eventType, ["turn.started", "turn.completed", "turn.failed", "turn.cancelled"]),
+    sql`${heartbeatRunEvents.payload} -> 'prpEvent' is not null`,
+  )).orderBy(desc(heartbeatRunEvents.seq)).limit(1);
+  if (latest?.eventType !== "turn.completed" || latest.awaitingProviderTurn !== "true") return null;
+  return latest.createdAt instanceof Date ? latest.createdAt.getTime() : null;
 }
 
 export async function personCommentedDuringNativeRun(db: Db, scope: NativeRunScope) {
