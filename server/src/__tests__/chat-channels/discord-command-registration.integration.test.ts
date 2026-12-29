@@ -1,3 +1,5 @@
+import { discordCommandSchedule } from "../../services/chat-channels/discord/command-schedule.js";
+import { notifyDiscordCommandRegistration } from "../../services/chat-channels/discord/command-work-notifications.js";
 import { nativeChatProgressWork } from "../../services/chat-native-progress-work.js";
 import { cloudActorHeaderSourceFromHeaders, resolveCloudTenantActor } from "../../middleware/auth.js";
 import { cloudTenantPrimaryCompanyId } from "../../services/cloud-instance.js";
@@ -18,7 +20,7 @@ import path from "node:path";
 import request from "supertest";
 import { and, asc, eq, inArray, like, or, sql } from "drizzle-orm";
 import { beforeAll, describe, expect, it, vi } from "vitest";
-import { agentWakeupRequests, activityLog, authUsers, chatActions, chatConversations, chatDeliveries, chatDiscordCommandOwners, chatEndpointLeases, chatEndpointResources, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, chatPublications, companySecrets, companyMemberships, heartbeatRunEvents, heartbeatRuns, issueComments, issues, toolConnections } from "@paperclipai/db";
+import { agentWakeupRequests, activityLog, authUsers, chatActions, chatConversations, chatDeliveries, chatDiscordCommandOwners, chatEndpointLeases, chatEndpointResources, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, chatPublications, companySecrets, secretAccessEvents, companyMemberships, heartbeatRunEvents, heartbeatRuns, issueComments, issues, toolConnections } from "@paperclipai/db";
 import type { Message, Thread } from "chat";
 import { type ChatChannelServiceOptions, type ChatChannelService } from "../../services/chat-channels.js";
 import type { InternalSetupState } from "../../services/chat-channels/runtime-types.js";
@@ -396,6 +398,62 @@ describeEmbeddedPostgres("chat channels: discord command registration", () => {
         expect(onError).not.toHaveBeenCalled();
       } finally {
         release(); await coordinator.stop(); vi.useRealTimers();
+        await retireRegistrationFixture(f.service, f.endpoint.id);
+      }
+    });
+
+    it.each([
+      ["attention", "Discord Gateway disconnected; reconnecting"],
+      ["active", "Discord server is temporarily unavailable; reconnecting"],
+      ["verifying", "Discord Gateway connecting"],
+    ] as const)("defers due command work in %s / %s and resumes on ready", async (status, healthMessage) => {
+      const f = await registrationFixture("unavailable");
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"], shouldAdvanceTime: true });
+      const onError = vi.fn();
+      const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError });
+      const scope = { kind: "endpoint", id: f.endpoint.id } as const;
+      const reconcile = vi.fn(async () => {});
+      const schedule = discordCommandSchedule(db, reconcile);
+      const audits = async () => db.select({ n: sql<number>`count(*)::int` }).from(secretAccessEvents)
+        .where(and(eq(secretAccessEvents.companyId, f.fixture.companyId),
+          eq(secretAccessEvents.consumerId, f.endpoint.connectionId!)));
+      try {
+        await f.configure();
+        await f.makeDue();
+        // The control proves that a due row reaches the real scheduler.
+        expect(await schedule.load(scope)).toHaveLength(1);
+        await schedule.check(f.endpoint.id);
+        expect(reconcile).toHaveBeenCalledOnce();
+        const before = await audits();
+        expect(before[0].n).toBeGreaterThan(0);
+        const calls = [...f.calls];
+        const receiver = f.runtime.get(f.endpoint.id);
+        expect(receiver).not.toBeNull();
+        await db.update(chatEndpoints).set({ status, healthMessage })
+          .where(eq(chatEndpoints.id, f.endpoint.id));
+        expect(await schedule.load(scope)).toEqual([]);
+        expect(await schedule.check(f.endpoint.id)).toBeNull();
+        expect(reconcile).toHaveBeenCalledOnce();
+        await f.service.registerCommandWork(coordinator, () => true).ready;
+        await vi.advanceTimersByTimeAsync(31_000);
+        await vi.waitFor(() => expect(coordinator.nextWakeAt()).toBeNull());
+        await vi.advanceTimersByTimeAsync(120_000);
+        expect(await audits()).toEqual(before);
+        expect(f.calls).toEqual(calls);
+        expect(f.runtime.get(f.endpoint.id)).toBe(receiver);
+        // Use the same state and work notification as the gateway-ready producer.
+        f.available();
+        await db.transaction(async tx => {
+          await tx.update(chatEndpoints).set({ status: "active", healthMessage: "Connected" })
+            .where(eq(chatEndpoints.id, f.endpoint.id));
+          await notifyDiscordCommandRegistration(tx, scope);
+        });
+        await vi.advanceTimersByTimeAsync(31_000);
+        await vi.waitFor(() => expect(f.calls.slice(calls.length)).toEqual(["GET", "POST"]));
+        expect((await audits())[0].n).toBeGreaterThan(before[0].n);
+        expect(onError).not.toHaveBeenCalled();
+      } finally {
+        await coordinator.stop(); vi.useRealTimers();
         await retireRegistrationFixture(f.service, f.endpoint.id);
       }
     });

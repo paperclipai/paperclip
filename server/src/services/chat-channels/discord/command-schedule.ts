@@ -18,6 +18,7 @@ export function discordCommandSchedule(db: Db, reconcile: (endpointId: string) =
       signal?.throwIfAborted();
       const rows = await db.select({
         id: chatEndpoints.id,
+        healthMessage: chatEndpoints.healthMessage,
         companyId: chatEndpoints.companyId,
         connectionId: chatEndpoints.connectionId,
         applicationId: chatEndpoints.botExternalId,
@@ -39,6 +40,8 @@ export function discordCommandSchedule(db: Db, reconcile: (endpointId: string) =
       for (const row of rows) {
         signal?.throwIfAborted();
         if (!row.applicationId || !row.guildId) continue;
+        // Ready/guild_available wakes this worker again. Reconnection keeps running.
+        if (row.healthMessage?.startsWith("Discord ")) continue;
         const dueAt = await readDiscordCommandRegistrationDeadline(db, {
           companyId: row.companyId, endpointId: row.id,
           applicationId: row.applicationId, guildId: row.guildId,

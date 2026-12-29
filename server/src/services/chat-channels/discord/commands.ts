@@ -113,6 +113,8 @@ export function createDiscordCommands(db: Db, options: DiscordCommandsOptions) {
         applicationId: record.endpoint.botExternalId,
         guildId: record.endpoint.providerAccountId,
       };
+      // Recheck after the credential lease; an outage may have begun while waiting.
+      if (!force && record.endpoint.healthMessage?.startsWith("Discord ")) return;
       const fence = runtimeContextForRecord(record);
       const authorize = async (tx: DbTransaction) => {
         const endpoint = await tx
