@@ -71,7 +71,7 @@ interface AttentionQueueRowProps {
   /** "Snooze for me" in the Close… menu. */
   onSnooze?: (item: AttentionItem, snoozedUntil: string) => void;
   /** "Withdraw request" closes it for everyone; only cards whose `closeModes` allow it. */
-  onWithdraw?: (item: AttentionItem, reason: string) => void;
+  onWithdraw?: (item: AttentionItem) => void;
   /** "Transfer to @x" (interactions only). */
   onTransfer?: (item: AttentionItem, userId: string) => void;
   /** A close or transfer of this card is in flight. */
