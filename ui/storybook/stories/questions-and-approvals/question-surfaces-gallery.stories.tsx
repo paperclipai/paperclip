@@ -638,7 +638,9 @@ export const ExpandedAttentionQueueRow: Story = {
     const canvas = within(canvasElement);
     await expect(canvasElement.querySelector("[data-attention-row]")).not.toBeNull();
     await expect(canvasElement.querySelector("[data-needs-you-panel]")).toBeNull();
-    await expect(canvas.getByRole("button", { name: "Collapse decision" })).toBeVisible();
+    const footer = canvasElement.querySelector<HTMLElement>("[data-decision-footer]");
+    await expect(footer).not.toBeNull();
+    await expect(within(footer!).getByRole("button", { name: "Collapse decision" })).toBeVisible();
     await expect(canvas.getByRole("radio", { name: /Keep Tasks visible/ })).toBeVisible();
   },
 };
