@@ -1540,7 +1540,8 @@ async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, 
         const owner = discardable ? pluginTaskSessionOwners.get(entry.session) : undefined;
         localRunnerReaped = !entry.providerLeaseId && !entry.pluginTaskId
           && error instanceof NativeSessionCloseUnrecoverableError
-          && error.settlement?.localRunnerReaped === true && error.semanticToolsSettled;
+          && error.semanticToolsSettled
+          && (error.settlement?.localRunnerReaped === true || await error.recheckLocalRunnerStopped?.() === true);
         const retiredWithoutCheckpoint = localRunnerReaped || discardable && (owner
           ? owner.isRetired() || await owner.retireSupersededTask().catch(stopError => {
             options?.onForcedStopFailed?.(stopError);

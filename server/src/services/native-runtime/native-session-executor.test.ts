@@ -16395,11 +16395,12 @@ describe("native warm session supervision", () => {
       },
     );
 
-    it.each(["reaped", "unproven", "unsettled-tool"] as const)(
+    it.each(["reaped", "reaped-on-recheck", "unproven", "unsettled-tool"] as const)(
       "continues a local session whose previous Runner did not suspend only once that Runner is proven stopped (%s)", async mode => {
         const { base } = fixture(`local-reaped-${mode}`);
+        const recheck = vi.fn(async () => false);
         const failure = new NativeSessionCloseUnrecoverableError({ runnerSuspended: false,
-          localRunnerReaped: mode !== "unproven" }, mode !== "unsettled-tool");
+          localRunnerReaped: mode === "reaped" || mode === "unsettled-tool" }, mode !== "unsettled-tool", recheck);
         const close = vi.fn(async (): Promise<void> => { throw failure; });
         const collectStopped = vi.fn(async () => {});
         const retirementFailed = vi.fn(async () => {});
@@ -16414,16 +16415,24 @@ describe("native warm session supervision", () => {
           await executePaperclipNativeSession({ db: leaseDb(base), execution: base, runnerInstanceId: "runner",
             instructionWorkingCopy: { hasChanges: async () => false, collectStopped, retirementFailed } });
           const followUp = { ...base, binding: { ...base.binding, runId: `${base.binding.runId}-follow-up` } };
-          const attempt = executePaperclipNativeSession({ db: leaseDb(followUp), execution: followUp,
+          const start = () => executePaperclipNativeSession({ db: leaseDb(followUp), execution: followUp,
             runnerInstanceId: "runner", refreshTools: true });
-          if (mode === "reaped") {
+          if (mode === "reaped-on-recheck") {
+            await expect(start()).rejects.toThrow(failure.message);
+            expect(collectStopped).not.toHaveBeenCalled();
+            recheck.mockResolvedValue(true);
+            retirementFailed.mockClear();
+          }
+          const attempt = start();
+          if (mode.startsWith("reaped")) {
             await attempt;
             expect(retirementFailed).not.toHaveBeenCalled();
           } else {
             await expect(attempt).rejects.toThrow(failure.message);
             expect(collectStopped).not.toHaveBeenCalled();
           }
-          expect(state.execute).toHaveBeenCalledTimes(mode === "reaped" ? 2 : 1);
+          expect(state.execute).toHaveBeenCalledTimes(mode.startsWith("reaped") ? 2 : 1);
+          expect(recheck).toHaveBeenCalledTimes({ reaped: 0, "reaped-on-recheck": 2, unproven: 1, "unsettled-tool": 0 }[mode]);
         } finally {
           close.mockResolvedValue(undefined);
           await closeIdleWarmNativeSessionsForRestart();
