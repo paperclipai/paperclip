@@ -52,10 +52,10 @@ export type SearchCandidateCaps = {
 async function runInSearchReadTransaction<T>(
   db: Db,
   taskSearch: TaskSearch,
-  run: (execDb: Db, useFuzzyTrgmPrefilter: boolean) => Promise<T>,
+  run: (execDb: Db, useFuzzyTrgmPrefilter: boolean, inTransaction: boolean) => Promise<T>,
 ): Promise<T> {
   if (typeof db.transaction !== "function") {
-    return run(db, false);
+    return run(db, false, false);
   }
   const fuzzyThreshold = computeFuzzyTrgmThreshold(taskSearch);
   return db.transaction(
@@ -64,7 +64,7 @@ async function runInSearchReadTransaction<T>(
       if (fuzzyThreshold !== null) {
         await tx.execute(sql.raw(`SET LOCAL pg_trgm.word_similarity_threshold = ${fuzzyThreshold.toFixed(2)}`));
       }
-      return run(tx as unknown as Db, fuzzyThreshold !== null);
+      return run(tx as unknown as Db, fuzzyThreshold !== null, true);
     },
     { isolationLevel: "repeatable read", accessMode: "read only" },
   );
@@ -461,7 +461,7 @@ async function selectSearchOrderCandidatePage(
   const orderSpec = buildSearchOrderSpec(sortField, sortDir);
   const offsetClause = offset > 0 ? sql`OFFSET ${offset}` : sql``;
 
-  return runInSearchReadTransaction(db, taskSearch, async (execDb, useFuzzyTrgmPrefilter) => {
+  return runInSearchReadTransaction(db, taskSearch, async (execDb, useFuzzyTrgmPrefilter, inTransaction) => {
     const fuzzy = taskSearchFuzzyCondition(taskSearch, { useTrgmPrefilter: useFuzzyTrgmPrefilter });
 
     // Atomically probes non-seed rows strictly ahead of `cutoff` and, when
@@ -555,6 +555,7 @@ async function selectSearchOrderCandidatePage(
         allowSingleToken: true,
         issueScopeFilter: whereClause,
         probeCap: rareTokenProbeCap,
+        inTransaction,
       });
       if (literalCandidateIds !== undefined) {
         if (literalCandidateIds.length === 0) {
@@ -612,6 +613,7 @@ async function selectSearchOrderCandidatePage(
         allowSingleToken: true,
         issueScopeFilter: scopedFilter,
         probeCap: rareTokenProbeCap,
+        inTransaction,
       });
     }
 
@@ -818,7 +820,7 @@ export async function selectSearchCandidatePage(
   const ascendingActivity = sortField === "updated" && sortDir === "asc";
   const n = taskSearch.tokens.length;
 
-  const pageRows = await runInSearchReadTransaction(db, taskSearch, async (execDb, useFuzzyTrgmPrefilter) => {
+  const pageRows = await runInSearchReadTransaction(db, taskSearch, async (execDb, useFuzzyTrgmPrefilter, inTransaction) => {
     const runTier1 = () =>
       executeSearchTierPage(execDb, {
         companyId,
@@ -915,6 +917,7 @@ export async function selectSearchCandidatePage(
     const literalCandidateIds = await probeRareTokenCandidateSuperset(execDb, companyId, taskSearch, {
       allowSingleToken: true,
       probeCap: caps?.rareTokenProbeCap,
+      inTransaction,
     });
     if (literalCandidateIds !== undefined) {
       return runTier3(literalCandidateIds);

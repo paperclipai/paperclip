@@ -138,7 +138,7 @@ vi.mock("@/components/MarkdownEditor", () => ({
       focus: () => {},
     }));
     editorCallbacks.change = onChange;
-    return <div data-testid="mock-editor">{value}</div>;
+    return <div data-testid="mock-editor" contentEditable suppressContentEditableWarning>{value}</div>;
   }),
 }));
 
