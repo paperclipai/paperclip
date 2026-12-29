@@ -50,6 +50,21 @@ export function buildInboxDismissedAtByKey(dismissals: InboxDismissal[], now: nu
   return new Map(entries);
 }
 
+/**
+ * When the next snooze of a share or a conversation ends, or null when none
+ * is running. The map above hides such a row only until then, so whoever
+ * holds the map builds it again at this time.
+ */
+export function nextChatSharingSnoozeEnd(dismissals: InboxDismissal[], now: number = Date.now()): number | null {
+  let next: number | null = null;
+  for (const dismissal of dismissals) {
+    if (dismissal.kind !== "snooze" || !dismissal.snoozedUntil || !CHAT_SHARING_KEY.test(dismissal.itemKey)) continue;
+    const until = normalizeTimestamp(dismissal.snoozedUntil);
+    if (until > now && (next === null || until < next)) next = until;
+  }
+  return next;
+}
+
 export function loadReadInboxItems(): Set<string> {
   try {
     const raw = localStorage.getItem(READ_ITEMS_KEY);

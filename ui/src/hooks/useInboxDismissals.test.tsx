@@ -66,6 +66,19 @@ describe("useInboxDismissals fallback", () => {
     expect(latest!.dismissedAtByKey.get("approval:a-1")).toBe(1_000);
   });
 
+  it("shows a snoozed conversation again when its snooze ends, without a remount or a new answer", async () => {
+    const snooze = {
+      id: "d-2", companyId: "company-1", userId: "user-1", itemKey: "dm:user-2", kind: "snooze",
+      dismissedAt: new Date(), snoozedUntil: new Date(Date.now() + 200),
+    } as unknown as InboxDismissal;
+    list.mockResolvedValue([snooze]);
+    await render(null);
+    await vi.waitFor(() => expect(latest).toMatchObject({ hasServerData: true }));
+    expect(latest!.dismissedAtByKey.get("dm:user-2")).toBe(Number.POSITIVE_INFINITY);
+    await vi.waitFor(() => expect(latest!.dismissedAtByKey.has("dm:user-2")).toBe(false), { timeout: 2_000 });
+    expect(list).toHaveBeenCalledTimes(1);
+  });
+
   it("waits as before without a saved list", async () => {
     list.mockReturnValue(new Promise(() => {}));
     await render(null);
