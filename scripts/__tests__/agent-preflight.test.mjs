@@ -163,19 +163,32 @@ test("install falls back to direct pnpm when disk lease refuses the path, and st
   );
 });
 
-test("resolvePnpm falls back to npm install -g when mise install fails transiently", { skip: process.platform === "win32" }, t => {
+test("resolvePnpm falls back to npm install -g when mise install fails transiently and prepends npm global bin ahead of broken shims", { skip: process.platform === "win32" }, t => {
   const { root } = worktree(t);
   execFileSync("git", ["init", "--quiet"], { cwd: root });
   writeFileSync(path.join(root, "package.json"), JSON.stringify({ packageManager: "pnpm@9.15.4" }));
   const bin = path.join(root, "bin");
-  mkdirSync(bin);
+  const npmPrefix = path.join(root, "npm-global");
+  const npmBin = path.join(npmPrefix, "bin");
   const marker = path.join(root, "npm-installed-pnpm");
-  const script = (name, body) => writeFileSync(path.join(bin, name), `#!/bin/sh\nset -eu\n${body}\n`, { mode: 0o755 });
-  script("pnpm", `test -f "$MARKER" || exit 127
-case "$*" in --version) echo 9.15.4;; "install --frozen-lockfile --prefer-offline") echo installed > node_modules/.modules.yaml;; *) exit 2;; esac`);
-  script("mise", 'echo "mise ERROR Failed to install aqua:pnpm/pnpm@9.15.4: http2 error" >&2; exit 1');
-  script("npm", 'test "$*" = "install -g pnpm@9.15.4"; : > "$MARKER"');
-  const env = { ...process.env, PATH: bin, MARKER: marker };
+  mkdirSync(bin);
+  mkdirSync(npmBin, { recursive: true });
+  const script = (dir, name, body) => writeFileSync(path.join(dir, name), `#!/bin/sh\nset -eu\n${body}\n`, { mode: 0o755 });
+  // Broken mise shim stays on PATH ahead of npm's global bin directory.
+  script(bin, "pnpm", "exit 127");
+  script(npmBin, "pnpm", `test -f "$MARKER" || exit 127
+case "$*" in
+  --version) echo 9.15.4;;
+  "install --frozen-lockfile --prefer-offline") echo installed > node_modules/.modules.yaml;;
+  *) exit 2;;
+esac`);
+  script(bin, "mise", 'echo "mise ERROR Failed to install aqua:pnpm/pnpm@9.15.4: http2 error" >&2; exit 1');
+  script(bin, "npm", `case "$*" in
+  "install -g pnpm@9.15.4") : > "$MARKER";;
+  "prefix -g") echo "$NPM_PREFIX";;
+  *) exit 2;;
+esac`);
+  const env = { ...process.env, PATH: bin, NPM_PREFIX: npmPrefix, MARKER: marker };
   const results = preflight({ root, options: parseArguments(["--deps-only"]), env }).results;
   assert.equal(results[0].step, "install");
   assert.equal(results[0].action, "ran");

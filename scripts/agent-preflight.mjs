@@ -128,7 +128,16 @@ function resolvePnpm(root, env) {
         throw installError;
       }
     }
-    if (!usedNpmFallback) {
+    if (usedNpmFallback) {
+      const npmPrefix = execFileSync("npm", ["prefix", "-g"], {
+        cwd: root, env, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"],
+      }).trim();
+      if (npmPrefix) {
+        const npmBinDir = process.platform === "win32" ? npmPrefix : path.join(npmPrefix, "bin");
+        // Prepend npm's global bin dir ahead of any inactive mise shim on PATH.
+        env = { ...env, PATH: [npmBinDir, env.PATH].filter(Boolean).join(path.delimiter) };
+      }
+    } else {
       const binary = execFileSync("mise", ["which", "pnpm", "--tool", packageManager], {
         cwd: root, env: miseEnv, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"],
       }).trim();
