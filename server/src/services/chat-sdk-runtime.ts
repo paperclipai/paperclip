@@ -608,10 +608,16 @@ function isOfficialTeamsConnectorHost(hostname: string): boolean {
 
 function isCanonicalTeamsConnectorPath(pathname: string): boolean {
   // A Bot Connector service URL is a base URL, not an arbitrary connector API
-  // route. Microsoft-owned URLs use either no path or one bounded
-  // region/service segment such as /amer, /amer-client-ss.msg, or /teams.
+  // route. Microsoft-owned URLs use either no path, one bounded
+  // region/service segment such as /amer, /amer-client-ss.msg, or /teams, or
+  // (observed live, 2026-12-29) a region segment followed by the tenant's
+  // GUID, e.g. /emea/2dd08a8d-2e46-4a4e-a82f-bee31cc71f11/.
   return (
-    pathname === "/" || /^\/[a-z0-9][a-z0-9._-]{0,127}\/?$/i.test(pathname)
+    pathname === "/" ||
+    /^\/[a-z0-9][a-z0-9._-]{0,127}\/?$/i.test(pathname) ||
+    /^\/[a-z0-9][a-z0-9._-]{0,63}\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/?$/i.test(
+      pathname,
+    )
   );
 }
 

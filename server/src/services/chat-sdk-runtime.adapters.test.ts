@@ -3767,6 +3767,9 @@ describe("Chat SDK published adapter integration", () => {
       "https://smba.trafficmanager.net/amer-client-ss.msg/",
       "https://smba.infra.gcc.teams.microsoft.com/teams/",
       "https://smba.infra.gov.teams.microsoft.us/teams/",
+      // Observed live 2026-12-29: a region segment followed by the tenant's
+      // GUID, distinct from the single-segment shapes above.
+      "https://smba.trafficmanager.net/emea/2dd08a8d-2e46-4a4e-a82f-bee31cc71f11/",
     ];
 
     for (const [index, serviceUrl] of serviceUrls.entries()) {
