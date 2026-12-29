@@ -23,6 +23,7 @@ import {
 } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
 import { inboxDismissalRoutes } from "../routes/inbox-dismissals.js";
+import { buildOpenApiSpec } from "../routes/openapi.js";
 import { inboxDismissalService } from "../services/inbox-dismissals.ts";
 import { sidebarBadgeRoutes } from "../routes/sidebar-badges.js";
 import { sidebarBadgeService } from "../services/sidebar-badges.ts";
@@ -257,6 +258,38 @@ describeEmbeddedPostgres("inbox dismissals", () => {
       .post(`/api/companies/${companyId}/inbox-dismissals`)
       .send({ itemKey: "issue:issue-1" })
       .expect(400);
+  });
+
+  it("keeps an archived conversation out of what an agent reads, and in what its person reads", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Paperclip", issuePrefix: `D${companyId.slice(0, 5).toUpperCase()}`, requireBoardApprovalForNewAgents: false });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Agent", role: "engineer" });
+    await dismissalsSvc.dismiss(companyId, "board-user", "dm:user-2", new Date());
+    await dismissalsSvc.dismiss(companyId, "board-user", "approval:a-1", new Date());
+    const appFor = (actor: unknown) => {
+      const app = express();
+      app.use((req, _res, next) => { (req as any).actor = actor; next(); });
+      app.use("/api", inboxDismissalRoutes(db));
+      app.use(errorHandler);
+      return app;
+    };
+    const keys = (body: Array<{ itemKey: string }>) => body.map((row) => row.itemKey).sort();
+
+    const person = await request(appFor({ type: "board", source: "local_implicit", userId: "board-user", companyIds: [companyId], isInstanceAdmin: false }))
+      .get(`/api/companies/${companyId}/inbox-dismissals`).expect(200);
+    expect(keys(person.body)).toEqual(["approval:a-1", "dm:user-2"]);
+
+    const agent = await request(appFor({ type: "agent", source: "agent_jwt", agentId, companyId, onBehalfOfUserId: "board-user", onBehalfOfMemberships: [{ companyId, membershipRole: "member", status: "active" }] }))
+      .get(`/api/companies/${companyId}/inbox-dismissals`).expect(200);
+    expect(keys(agent.body)).toEqual(["approval:a-1"]);
+  });
+
+  it("publishes the conversation key in the request schema", () => {
+    const spec = buildOpenApiSpec() as any;
+    const pattern = spec.paths["/api/companies/{companyId}/inbox-dismissals"].post.requestBody.content["application/json"].schema.properties.itemKey.pattern;
+    expect(new RegExp(pattern).test("dm:user-2")).toBe(true);
+    expect(new RegExp(pattern).test("share:s-1")).toBe(true);
   });
 
   it("stores an attention card fingerprint and rejects one on other inbox items", async () => {

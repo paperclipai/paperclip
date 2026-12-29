@@ -71,7 +71,9 @@ export function inboxDismissalRoutes(db: Db) {
     const ctx = await resolveUserInboxReadContext(db, req, companyId, { requestedUserId });
 
     const dismissals = await svc.list(companyId, ctx.userId);
-    res.json(dismissals);
+    // A `dm:` key ends in the id of the person the user talks to in private.
+    // A conversation is for its two people only, so an agent is not told of it.
+    res.json(ctx.isAgent ? dismissals.filter((dismissal) => !dismissal.itemKey.startsWith("dm:")) : dismissals);
   });
 
   router.post(

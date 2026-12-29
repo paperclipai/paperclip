@@ -8312,7 +8312,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}/inbox-dismissals",
   tags: ["inbox"],
   summary: "List inbox dismissals and snoozes",
-  description: "Board users read their own dismissals and snoozes; authorized agents may read their responsible user's dismissals (or another user via userId when authorized by their inbox agent policy or an inbox:manage grant).",
+  description: "Board users read their own dismissals and snoozes; authorized agents may read their responsible user's dismissals (or another user via userId when authorized by their inbox agent policy or an inbox:manage grant). An agent is not given the archived conversations between people (`dm:` keys).",
   request: {
     params: z.object({ companyId: z.string() }),
     query: z.object({ userId: z.string().min(1).optional() }),
@@ -8334,7 +8334,7 @@ registry.registerPath({
           .trim()
           .min(1)
           .regex(
-            /^(approval|join|run|attention|share):.+$/,
+            /^(approval|join|run|attention|share|dm):.+$/,
             "Unsupported inbox item key",
           ),
         kind: z.enum(["dismiss", "snooze"]).optional(),
