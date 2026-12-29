@@ -120,7 +120,7 @@ function RunnerTurnStatus({
   const suffix = terminal
     ? elapsed ? ` ${failed ? "after" : "for"} ${elapsed}` : ""
     : elapsed ? `${waitingLabel ? " · " : " for "}${elapsed}` : "";
-  const statusVisibility = waitingForProvider ? undefined : "group-has-[[data-work-disclosure]]/runner:hidden";
+  const statusVisibility = waitingForProvider ? undefined : "runner-turn-status";
 
   return (
     <span

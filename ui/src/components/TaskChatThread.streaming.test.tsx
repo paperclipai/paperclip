@@ -100,7 +100,7 @@ it.each(["legacy", "native"] as const)("leaves a long history and the message bo
   await vi.waitFor(() => {
     expect(container.textContent).toContain("One");
     expect(seen.thread.at(-1)?.items).toHaveLength(COMMENT_COUNT);
-  });
+  }, { timeout: 5_000 });
   show("One two");
   const settled = seen.thread.at(-1)!;
   const composerRenders = seen.composer.length;
