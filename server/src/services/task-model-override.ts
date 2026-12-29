@@ -70,6 +70,7 @@ export function summarizeAgentModelRuntime(agent: AgentModelRuntimeTarget): Agen
 }
 
 function resolveCatalogAdapterType(adapterType: string, config: Record<string, unknown>): string {
+  if (adapterType === "cursor_cloud") return "cursor";
   if (adapterType !== "paperclip_runner") return adapterType;
   const provider = readTrimmedString(config.provider);
   const acpxAgent = readTrimmedString(config.acpxAgent);
@@ -84,6 +85,7 @@ function resolveCatalogAdapterType(adapterType: string, config: Record<string, u
   }
   if (provider === "claude_managed") return "claude_local";
   if (provider === "opencode") return "opencode_local";
+  if (provider === "cursor_cloud") return "cursor";
   return "codex_local";
 }
 

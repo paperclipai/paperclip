@@ -386,6 +386,39 @@ describe("resolveTaskAssigneeAdapterOverrides", () => {
     expect(haikuExplicitModel?.applied.reasoningEffort).toBeNull();
   });
 
+  it("routes Cursor Cloud agents to the cursor catalog instead of codex_local", async () => {
+    const listModels = vi.fn(async () => [
+      { id: "claude-sonnet-5", label: "Claude Sonnet 5" },
+      { id: "claude-fable-5-1", label: "Claude Fable 5.1" },
+      { id: "gpt-5.6-sol", label: "GPT-5.6 Sol" },
+    ]);
+    const runnerCursorCloud = await resolveTaskAssigneeAdapterOverrides(
+      {
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "cursor_cloud", model: "claude-sonnet-5" },
+      },
+      { modelTier: "frontier" },
+      { listModels },
+    );
+    expect(listModels).toHaveBeenCalledWith("cursor");
+    expect(runnerCursorCloud?.assigneeAdapterOverrides).toEqual({
+      adapterConfig: {
+        model: "claude-fable-5-1",
+      },
+    });
+    expect(runnerCursorCloud?.applied.model).toBe("claude-fable-5-1");
+
+    const directCursorCloud = await resolveTaskAssigneeAdapterOverrides(
+      {
+        adapterType: "cursor_cloud",
+        adapterConfig: { model: "claude-sonnet-5" },
+      },
+      { modelTier: "frontier" },
+      { listModels },
+    );
+    expect(directCursorCloud?.assigneeAdapterOverrides.adapterConfig.model).toBe("claude-fable-5-1");
+  });
+
   it("returns null when no override or modelTier=default is requested", async () => {
     expect(await resolveTaskAssigneeAdapterOverrides(null, {})).toBeNull();
     expect(await resolveTaskAssigneeAdapterOverrides(null, { modelTier: "default" })).toBeNull();
