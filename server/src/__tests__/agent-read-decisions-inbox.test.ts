@@ -913,7 +913,7 @@ describeEmbeddedPostgres("agent read access to user decisions, prioritization, a
         status: "resolved",
         title: "Private requester confirmation",
         createdByAgentId: privateLongNameAgentId,
-        payload: { requestKind: "confirm" },
+        payload: { prompt: "Confirm?" } as never,
       },
       {
         id: publicInteractionId,
@@ -923,7 +923,7 @@ describeEmbeddedPostgres("agent read access to user decisions, prioritization, a
         status: "resolved",
         title: "Public requester confirmation",
         createdByAgentId: agentId,
-        payload: { requestKind: "confirm" },
+        payload: { prompt: "Confirm?" } as never,
       },
     ]);
     await db.insert(userDecisionBehaviorEvents).values([
