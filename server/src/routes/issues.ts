@@ -1,3 +1,7 @@
+import { changeCommentReactionSchema, updateChatSettingsSchema } from "@paperclipai/shared";
+import { changeCommentReaction, withCommentReactions } from "../services/comment-reactions.js";
+import { readChatSettings, saveChatSettings } from "../services/chat-settings.js";
+import { steerChatFollowUp } from "../services/chat-follow-up-steering.js";
 import {
   hasPluginAvailabilitySubscription,
   lockSubscription,
@@ -546,6 +550,7 @@ import {
   type IssueThreadInteractionResolverAudienceDecision,
   type IssueThreadInteractionResolverRestriction,
 } from "../services/issue-thread-interaction-resolution.js";
+import { requireDeletionApproval } from "../services/agent-deletion-approval.js";
 import { resolveSelectedSuggestedTasks } from "../services/issue-thread-interactions.js";
 import { presentReviewQuestion } from "../services/question-interaction-answers.js";
 import {
@@ -10613,6 +10618,10 @@ export function issueRoutes(
       "Label not found",
     );
     if (!existing) return;
+    await requireDeletionApproval(db, req.actor, {
+      companyId: existing.companyId, kind: "label", id: existing.id, name: existing.name,
+      details: "The label is removed from every task. You cannot undo a delete.",
+    });
     const removed = await svc.deleteLabel(labelId);
     if (!removed) {
       res.status(404).json({ error: "Label not found" });
@@ -14149,6 +14158,9 @@ export function issueRoutes(
     if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return;
     if (!(await assertDeliverableMutationAllowedByRunContext(req, res, issue)))
       return;
+    await requireDeletionApproval(db, req.actor, {
+      companyId: existing.companyId, kind: "work product", id: existing.id, name: existing.title,
+    });
     const removed = await workProductsSvc.remove(id, req.actor.type === "agent" ? req.actor.agentId : null);
     if (!removed) {
       res.status(404).json({ error: "Work product not found" });
@@ -16722,7 +16734,7 @@ export function issueRoutes(
         return;
       }
       const commentOnlyUpdate = Boolean(req.body.comment || req.body.summary) && Object.keys(req.body).every(key =>
-        ["comment", "summary", "commentClientRequestId", "commentKvLabels", "commentSchemaBlocks", "attachmentIds", "onBehalfOfUserId"].includes(key));
+        ["comment", "summary", "commentClientRequestId", "replyToCommentId", "commentKvLabels", "commentSchemaBlocks", "attachmentIds", "onBehalfOfUserId"].includes(key));
       const issueMutationAccess = commentOnlyUpdate ? await assertAgentIssueCommentAllowed(req, res, existing) : await assertAgentIssueMutationAllowed(
         req,
         res,
@@ -16755,6 +16767,7 @@ export function issueRoutes(
         summary: rawSummaryBody,
         output: rawOutputBody,
         commentClientRequestId,
+        replyToCommentId: commentReplyToId,
         commentKvLabels: rawCommentKvLabels,
         commentSchemaBlocks: rawCommentSchemaBlocks,
         attachmentIds: commentAttachmentIds,
@@ -16993,6 +17006,10 @@ export function issueRoutes(
       }
       if (commentAttachmentIds !== undefined && !commentBody) {
         res.status(400).json({ error: "Attachment ids require a comment" });
+        return;
+      }
+      if (commentReplyToId && !commentBody) {
+        res.status(400).json({ error: "A reply target requires a comment" });
         return;
       }
       const reviewPolicyChangeRequested =
@@ -18272,7 +18289,7 @@ export function issueRoutes(
         (existing.visibility === "private" || existing.privacyRootIssueId !== null) &&
         updateFields.visibility === "open";
       const shouldUseTransactionalIssueUpdate =
-        Boolean(commentAttachmentIds?.length) ||
+        Boolean(commentAttachmentIds?.length || commentReplyToId) ||
         agentCommentUpdate ||
         commentWithAdapterOverrides ||
         commentWithStructuredPayload ||
@@ -18408,7 +18425,7 @@ export function issueRoutes(
                 updated.statusVersion = (updated.statusVersion ?? 0) + 1;
               }
             }
-            if (commentAttachmentIds?.length || commentWithAdapterOverrides || commentWithStructuredPayload || agentCommentUpdate) {
+            if (commentAttachmentIds?.length || commentReplyToId || commentWithAdapterOverrides || commentWithStructuredPayload || agentCommentUpdate) {
               // Adapter settings, reassignment, comment and upload binding commit together.
               // A failed comment or invalid receipt rolls back the issue update.
               const commentSchemaBlocksForCommit = resolveCommentSchemaBlocksForCommit();
@@ -18424,6 +18441,7 @@ export function issueRoutes(
                 },
                 {
                   attachmentIds: commentAttachmentIds,
+                  replyToCommentId: commentReplyToId,
                   ...(validatedPatchCommentKvLabels !== undefined
                     ? { kvLabels: validatedPatchCommentKvLabels }
                     : {}),
@@ -19727,6 +19745,11 @@ export function issueRoutes(
     );
     if (!existing) return;
     if (!(await assertAgentIssueMutationAllowed(req, res, existing))) return;
+    const confirmationInteractionId = await requireDeletionApproval(db, req.actor, {
+      companyId: existing.companyId, kind: "task", id: existing.id,
+      name: existing.identifier ? `${existing.identifier}: ${existing.title}` : existing.title,
+      details: "The task, its messages, documents and files are deleted. You cannot undo a delete; cancelling a task keeps them.",
+    });
     const attachments = await svc.listAttachments(id, existing.companyId);
 
     const issue = await svc.remove(id, req.actor.type === "agent" ? req.actor.agentId : null);
@@ -19758,7 +19781,7 @@ export function issueRoutes(
       action: "issue.deleted",
       entityType: "issue",
       entityId: issue.id,
-      details: { parentId: issue.parentId },
+      details: { parentId: issue.parentId, ...(confirmationInteractionId ? { confirmationInteractionId } : {}) },
     });
 
     // The removed child can no longer pass live read authorization. Notify
@@ -20070,7 +20093,8 @@ export function issueRoutes(
     const hasSwarmCandidate = window.comments.some((comment) => Boolean(comment.authorUserId && !comment.authorAgentId));
     // Keep secret redaction lookup after the comment window read so a secret
     // registered before a newly written comment is always seen and masked.
-    const [swarmMarkers, redactForIssue] = await Promise.all([
+    const [withReactions, swarmMarkers, redactForIssue] = await Promise.all([
+      withCommentReactions(db, issue.companyId, window.comments),
       hasSwarmCandidate
         ? loadAntigravitySwarmCommentMarkers(db, issue.companyId, issue.id)
         : Promise.resolve(new Set<string>() as ReadonlySet<string>),
@@ -20079,7 +20103,7 @@ export function issueRoutes(
         window.comments.length > 0 ? [issue.id] : [],
       ),
     ]);
-    const comments = applyAntigravitySwarmMarkers(window.comments, swarmMarkers);
+    const comments = applyAntigravitySwarmMarkers(withReactions, swarmMarkers);
     const payload = window.conversation
       ? {
           comments,
@@ -20144,7 +20168,7 @@ export function issueRoutes(
       await runRedactions.redactForIssue(
         issue.companyId,
         issue.id,
-        applyAntigravitySwarmMarkers(comments, swarmMarkers),
+        applyAntigravitySwarmMarkers(await withCommentReactions(db, issue.companyId, comments), swarmMarkers),
       ),
     );
   });
@@ -22101,6 +22125,64 @@ export function issueRoutes(
     res.json(deleted);
   });
 
+  router.post("/issues/:id/comment-reactions", validate(changeCommentReactionSchema), async (req, res) => {
+    const issue = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Issue not found");
+    if (!issue || !(await assertAgentIssueCommentAllowed(req, res, issue))) return;
+    if (issue.conversationAgentId && req.actor.type === "board" && req.actor.userId !== issue.conversationUserId) {
+      throw forbidden("Only the conversation owner can react to messages");
+    }
+    const actor = getActorInfo(req);
+    if (actor.actorType === "agent" && !actor.runId) throw forbidden("Agent reactions require an authenticated run");
+    if (actor.actorType === "user" && !req.body.commentId) throw badRequest("Choose the message to react to");
+    if (!(await assertCrossIssueInfluenceWithinRunCap(req, res, issue, "comment"))) return;
+    const { changed, ...result } = await changeCommentReaction(db, {
+      companyId: issue.companyId, issueId: issue.id, commentId: req.body.commentId, emoji: req.body.emoji, remove: req.body.remove,
+      actor: actor.actorType === "agent" ? { agentId: actor.agentId!, runId: actor.runId! } : { userId: actor.actorId },
+    });
+    if (changed) {
+      await logActivity(db, {
+        companyId: issue.companyId, actorType: actor.actorType, actorId: actor.actorId, agentId: actor.agentId, runId: actor.runId,
+        agentApiKeyId: actor.agentApiKeyId, entityType: "issue", entityId: issue.id,
+        action: req.body.remove ? "issue.comment_reaction_removed" : "issue.comment_reaction_added",
+        details: { commentId: result.commentId, emoji: req.body.emoji, identifier: issue.identifier },
+      });
+    }
+    res.json(result);
+  });
+
+  async function chatSettingsConversation(req: Request, res: Response) {
+    const issue = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Conversation not found");
+    if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return null;
+    const allowed = req.actor.type === "agent" ? req.actor.agentId === issue.conversationAgentId : req.actor.userId === issue.conversationUserId;
+    if (!issue.conversationAgentId || !allowed) throw notFound("Conversation not found");
+    return issue;
+  }
+
+  router.get("/issues/:id/chat-settings", async (req, res) => {
+    const issue = await chatSettingsConversation(req, res);
+    if (issue) res.json(await readChatSettings(db, issue));
+  });
+
+  router.put("/issues/:id/chat-settings", validate(updateChatSettingsSchema), async (req, res) => {
+    const issue = await chatSettingsConversation(req, res);
+    if (!issue) return;
+    const actor = getActorInfo(req);
+    if (actor.actorType === "agent") {
+      const [run] = actor.runId ? await db.select().from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.id, actor.runId), eq(heartbeatRuns.companyId, issue.companyId))) : [];
+      if ((run?.nativeIssueId ?? run?.contextSnapshot?.issueId) !== issue.id) {
+        throw forbidden("Only a turn in this chat can change its update setting");
+      }
+    }
+    const settings = await saveChatSettings(db, issue, req.body, actor.actorType);
+    await logActivity(db, {
+      companyId: issue.companyId, actorType: actor.actorType, actorId: actor.actorId, agentId: actor.agentId, runId: actor.runId,
+      agentApiKeyId: actor.agentApiKeyId, action: "issue.chat_settings_updated", entityType: "issue", entityId: issue.id,
+      details: { updateLevel: settings.updateLevel },
+    });
+    res.json(settings);
+  });
+
   router.post("/issues/:id/comments/:commentId/undo", async (req, res) => {
     assertBoard(req);
     const issue = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Issue not found");
@@ -22569,6 +22651,7 @@ export function issueRoutes(
           const chatCommentMetadata = mergeCommentPageContextMetadata(undefined, req.body.pageContext);
           const saved = await svc.addComment(issue.id, req.body.body, { userId }, {
             clientRequestId: req.body.clientRequestId, authorType: "user", attachmentIds: req.body.attachmentIds,
+            replyToCommentId: req.body.replyToCommentId,
             ...(chatCommentMetadata ? { metadata: chatCommentMetadata } : {}),
             ...(validatedCommentKvLabels !== undefined ? { kvLabels: validatedCommentKvLabels } : {}),
             ...(validatedCommentSchemaBlocks.length > 0 || req.body.schemaBlocks !== undefined
@@ -23040,6 +23123,7 @@ export function issueRoutes(
             ? { schemaBlocks: validatedCommentSchemaBlocks }
             : {}),
           clientRequestId: actor.actorType === "user" ? req.body.clientRequestId : undefined,
+          replyToCommentId: req.body.replyToCommentId,
           mirrorToSlack: actor.actorType === "user",
         };
         let txResult: {
@@ -23174,6 +23258,7 @@ export function issueRoutes(
             ? { schemaBlocks: validatedCommentSchemaBlocks }
             : {}),
           clientRequestId: actor.actorType === "user" ? req.body.clientRequestId : undefined,
+          replyToCommentId: req.body.replyToCommentId,
           mirrorToSlack: actor.actorType === "user",
           authorizationReason: commentAuthorizationReason,
         };
@@ -23816,6 +23901,11 @@ export function issueRoutes(
           heartbeat
             .wakeup(agentId, wakeup)
             .then((wakeRun) => {
+              if (actor.actorType === "agent" && wakeIssueId === currentIssue.id && wakeup.payload?.commentId === comment.id) {
+                void steerChatFollowUp(db, queuedCommentQueue, { companyId: currentIssue.companyId, taskId: currentIssue.id,
+                  commentId: comment.id, sourceRunId: comment.createdByRunId ?? null, actor })
+                  .catch((err) => logger.warn({ err, issueId: currentIssue.id }, "failed to pass a chat follow-up into the running turn"));
+              }
               if (wakeup.reason !== ISSUE_BLOCKERS_RESOLVED_WAKE_REASON || !wakeRun) return;
               const payload =
                 wakeup.payload && typeof wakeup.payload === "object"
@@ -24366,6 +24456,10 @@ export function issueRoutes(
     if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return;
     if (!(await assertDeliverableMutationAllowedByRunContext(req, res, issue)))
       return;
+
+    await requireDeletionApproval(db, req.actor, {
+      companyId: attachment.companyId, kind: "file", id: attachment.id, name: attachment.originalFilename,
+    });
 
     let mcpCleanup: McpAttachmentCleanup | null = null;
     try {

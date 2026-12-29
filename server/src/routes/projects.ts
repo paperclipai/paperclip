@@ -33,6 +33,7 @@ import {
   removeProjectContextFolder,
   removeProjectContextItem,
 } from "../services/project-context.js";
+import { requireDeletionApproval } from "../services/agent-deletion-approval.js";
 import { projectToolContext } from "../services/project-tool-context.js";
 import { museExternalAgents, withExternalExecutionAdmission } from "../modules/external-agents/index.js";
 import { parseNativeExecutionInput } from "../vendor/paperclip-runner/index.js";
@@ -42,7 +43,7 @@ import { normalizeProjectRepositoryUrl, resolveProjectRepositorySelection } from
 import { toolAccessService } from "../services/tool-access.js";
 import { Router, type Request, type Response } from "express";
 import type { Db } from "@paperclipai/db";
-import { agents, authUsers, companyMemberships, instanceUserRoles, issues, projectAccessMembers, teamMembers, teams } from "@paperclipai/db";
+import { agents, authUsers, companyMemberships, instanceUserRoles, issues, projectAccessMembers, projectContextItems, teamMembers, teams } from "@paperclipai/db";
 import {
   autoUnassignLowTrustAssignees,
   findPrivateSubtreeIssueIdsForProjects,
@@ -1514,6 +1515,10 @@ export function projectRoutes(db: Db, storage?: StorageService) {
     if (!existing) return;
     if (!(await assertProjectReadAllowed(req, res, existing))) return;
     if (!(await assertProjectWorkspaceWriteAllowed(req, res, existing))) return;
+    await requireDeletionApproval(db, req.actor, async () => {
+      const workspace = (await svc.listWorkspaces(id)).find((candidate) => candidate.id === workspaceId);
+      return workspace ? { companyId: existing.companyId, kind: "project workspace", id: workspace.id, name: workspace.name } : null;
+    });
     const workspace = await svc.removeWorkspace(id, workspaceId);
     if (!workspace) {
       res.status(404).json({ error: "Project workspace not found" });
@@ -1811,6 +1816,10 @@ export function projectRoutes(db: Db, storage?: StorageService) {
     if (!(await assertProjectReadAllowed(req, res, existing))) return;
     await assertAgentCanMutateProjects(req, existing.companyId);
 
+    await requireDeletionApproval(db, req.actor, async () => rawFolder.trim()
+      ? { companyId: existing.companyId, kind: "project folder", id: `${existing.id}/${rawFolder.trim()}`, name: rawFolder,
+        details: "The folder and all files in it are deleted. You cannot undo a delete." }
+      : null);
     const removed = await removeProjectContextFolder(db, existing.companyId, existing.id, rawFolder);
     if (!removed) {
       res.status(400).json({ error: "Valid folder name is required" });
@@ -1844,6 +1853,11 @@ export function projectRoutes(db: Db, storage?: StorageService) {
       return;
     }
 
+    await requireDeletionApproval(db, req.actor, async () => {
+      const [item] = await db.select({ id: projectContextItems.id, title: projectContextItems.title }).from(projectContextItems).where(and(
+        eq(projectContextItems.companyId, existing.companyId), eq(projectContextItems.projectId, existing.id), eq(projectContextItems.id, itemId)));
+      return item ? { companyId: existing.companyId, kind: "project item", id: item.id, name: item.title } : null;
+    });
     const deleted = await removeProjectContextItem(db, existing.companyId, existing.id, itemId);
     if (!deleted) {
       res.status(404).json({ error: "Project context item not found" });
@@ -1871,6 +1885,10 @@ export function projectRoutes(db: Db, storage?: StorageService) {
     if (!existing) return;
     if (!(await assertProjectReadAllowed(req, res, existing))) return;
     await assertAgentCanMutateProjects(req, existing.companyId);
+    const confirmationInteractionId = await requireDeletionApproval(db, req.actor, {
+      companyId: existing.companyId, kind: "project", id: existing.id, name: existing.name,
+      details: "The project and its settings are deleted. You cannot undo a delete; archiving a project can be undone.",
+    });
     const project = await svc.remove(id);
     if (!project) {
       res.status(404).json({ error: "Project not found" });
@@ -1886,6 +1904,7 @@ export function projectRoutes(db: Db, storage?: StorageService) {
       action: "project.deleted",
       entityType: "project",
       entityId: project.id,
+      ...(confirmationInteractionId ? { runId: actor.runId, details: { confirmationInteractionId } } : {}),
     });
 
     res.json(project);

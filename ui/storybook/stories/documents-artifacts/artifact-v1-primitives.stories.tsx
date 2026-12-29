@@ -2,6 +2,7 @@ import type { Meta, StoryObj } from "@storybook/react-vite";
 import { useState, type ReactNode } from "react";
 import { Hexagon, Package } from "lucide-react";
 import { EmptyState } from "@/components/EmptyState";
+import { EMPTY_GRAPHIC_KIND } from "@/components/artifacts/v1/kinds";
 import { ArtifactEmptyGraphic } from "@/components/artifacts/v1/ArtifactEmptyGraphic";
 import { ArtifactsV1Filters, type ArtifactsV1View } from "@/components/artifacts/v1/ArtifactsV1Filters";
 import { ProjectsToolbar } from "@/components/ProjectsToolbar";
@@ -147,7 +148,7 @@ export const EmptyArtifactViews: Story = {
     const [view, setView] = useState<ArtifactsV1View>("tasks");
     return <div className="bg-background p-6 text-foreground">
       <ArtifactsV1Filters view={view} onViewChange={setView} />
-      <EmptyState icon={Package} graphic={<ArtifactEmptyGraphic stack={view === "tasks"} kind={view === "tasks" || view === "all" ? "file" : view === "text" ? "code" : view} />} message={view === "tasks" ? "No artifact stacks yet." : "No artifacts of this type yet."} />
+      <EmptyState icon={Package} graphic={<ArtifactEmptyGraphic stack={view === "tasks"} kind={view === "tasks" ? "file" : EMPTY_GRAPHIC_KIND[view]} />} message={view === "tasks" ? "No artifact stacks yet." : "No artifacts of this type yet."} />
     </div>;
   },
 };

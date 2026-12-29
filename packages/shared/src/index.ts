@@ -3357,3 +3357,5 @@ export {
   CONNECTION_GRANT_MEMBER_SUBJECT_TYPES,
 } from "./types/tool-access.js";
 export { connectionGrantMemberSubjectTypeSchema } from "./validators/tool-access.js";
+
+export * from "./chat-coordination.js";

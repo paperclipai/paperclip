@@ -127,7 +127,15 @@ export interface TaskChatTokenUsage {
 }
 
 /** A human/agent/system message bubble. */
+export interface TaskChatReplyTarget {
+  id: string;
+  authorName: string;
+  excerpt: string;
+}
+
 export interface TaskChatMessageItem {
+  replyTo?: TaskChatReplyTarget;
+  reactions?: import("@paperclipai/shared").CommentReaction[];
   questionReceipt?: import("@paperclipai/shared").AskUserQuestionsInteraction;
   origin?: "comment" | "fast_response";
   hasContinuation?: boolean;
