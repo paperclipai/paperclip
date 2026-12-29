@@ -3403,6 +3403,35 @@ describe("issue comment reopen routes", () => {
     );
   });
 
+  it.each(["returnAssignee", "currentStageAttemptId", "currentStageId"])(
+    "rejects approval comments if %s changed before the transaction",
+    async (field) => {
+      const reviewerAgentId = "33333333-3333-4333-8333-333333333333";
+      const policy = await createAgentReviewPolicy(reviewerAgentId)!;
+      const issue = createReviewIssue(policy, reviewerAgentId);
+      const replacement = "44444444-4444-4444-8444-444444444444";
+      mockIssueService.getById.mockResolvedValue(issue);
+      mockIssueService.getByIdForUpdate.mockResolvedValue({
+        ...issue,
+        executionState: {
+          ...issue.executionState,
+          [field]: field === "returnAssignee" ? { type: "agent", agentId: replacement } : replacement,
+        },
+      });
+      const res = await request(await installActor(createApp(), {
+        type: "agent", agentId: reviewerAgentId, companyId: "company-1",
+        source: "agent_key", runId: "run-review-stale",
+      }))
+        .post(`/api/issues/${issue.id}/comments`)
+        .send({ body: "kind: review\ndecision: approved\nsummary: ship it" });
+
+      expect(res.status).toBe(409);
+      expect(res.body.error).toBe("Review changed. Reload before approving by comment.");
+      expect(mockIssueService.addComment).not.toHaveBeenCalled();
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+    },
+  );
+
   it("auto-approves a reviewer comment with structured review metadata", async () => {
     const reviewerAgentId = "33333333-3333-4333-8333-333333333333";
     const policy = await createAgentReviewPolicy(reviewerAgentId)!;

@@ -23217,6 +23217,18 @@ export function issueRoutes(
         const postCommitIssueActions: IssuePostCommitAction[] = [];
         try {
           txResult = await db.transaction(async (tx) => {
+            // A return-owner repair preserves the attempt ID. Fence the full review snapshot.
+            const locked = await svc.getByIdForUpdate(id, tx);
+            if (!locked) throw new AutoApprovalIssueMissingError();
+            if (
+              locked.status !== currentIssue.status ||
+              locked.assigneeAgentId !== currentIssue.assigneeAgentId ||
+              locked.assigneeUserId !== currentIssue.assigneeUserId ||
+              !isDeepStrictEqual(locked.executionPolicy, currentIssue.executionPolicy) ||
+              !isDeepStrictEqual(locked.executionState, currentIssue.executionState)
+            ) {
+              throw conflict("Review changed. Reload before approving by comment.");
+            }
             if (actor.actorType === "agent") {
               await assertLowTrustTaskWriteAllowed(
                 tx,
