@@ -340,18 +340,21 @@ describe("multipart continuation on the visible question surface", () => {
 describe("existing multipart form fidelity", () => {
   it("saves the exact current form on the ordinary source description before any human query", async () => {
     const writes: Array<{ path: string; description: string }> = []; let saved: object | undefined;
+    const lead: { runtimeConfig: { heartbeat: Record<string, unknown> } } = { runtimeConfig: { heartbeat: {} } };
     const ctx = { issue: () => ({ id: "source" }), refreshIssue: async () => {}, input: {
       nonce: "FUTURE-HEADLINE", fixtures: { company: { id: "company" }, agent: { id: "ceo" } },
       page: { reload: async () => {} }, api: {
         // Saving answers with fewer defaults than a later read of the same card (run 52601820750).
         post: async (url: string, body: object) => { if (!url.endsWith("/interactions")) return {}; saved = { ...body, id: "original", status: "pending", readBack: true }; return { ...body, id: "original", status: "pending" }; },
-        get: async (url: string) => { expect(url).toBe("/api/issues/source/interactions"); return [{ id: "other" }, saved]; },
-        patch: async (url: string, body: { description: string }) => { writes.push({ path: url, description: body.description }); return { id: "source", ...body }; },
+        get: async (url: string) => { if (url === "/api/agents/ceo") return lead; expect(url).toBe("/api/issues/source/interactions"); return [{ id: "other" }, saved]; },
+        patch: async (url: string, body: { description: string }) => { if (url === "/api/agents/ceo") return Object.assign(lead, body); writes.push({ path: url, description: body.description }); return { id: "source", ...body }; },
       },
     } } as unknown as Parameters<(typeof questionIdentityCases)[number]["setup"]>[0];
     const definition = questionIdentityCases.find(row => row.scenarioId === "questions-and-approvals.multi-part-question")!;
     const state = await definition.setup(ctx);
     expect(state.original).toMatchObject({ id: "original", readBack: true });
+    // The submitted answers may start the build, so the declared runs and the lead's allowance both cover it.
+    expect([definition.expectedRunCount, lead.runtimeConfig.heartbeat.maxDailyRuns]).toEqual([4, 4]);
     expect(writes).toEqual([{ path: "/api/issues/source", description: multipartExistingFormDescription(state.original as Interaction) }]);
     expect(writes[0]!.description).not.toContain(String(state.answer));
     expect(writes[0]!.description).not.toContain("optionIds");

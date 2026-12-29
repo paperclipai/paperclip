@@ -200,7 +200,7 @@ async function externalFixture(input: Parameters<typeof fixture>[0] = {}) {
   const remoteBinary = join(f.options.target.remoteCwd, ".paperclip-runtime", "paperclip-runner", "bin", "paperclip-runnerd");
   const runnerBinary = join(dirname(f.options.target.remoteCwd), "controller-runnerd");
   const script = f.runnerScript.replace(JSON.stringify(metadata),
-    JSON.stringify({ ...metadata, externalProviderCapabilities: ["grok_bot_mcp", "openai_dot_mcp", "muse_external_v1"] }));
+    JSON.stringify({ ...metadata, externalProviderCapabilities: ["grok_bot_mcp", "openai_dot_mcp", "claude_duet_mcp", "muse_external_v1"] }));
   const expectedDigest = `sha256:${createHash("sha256").update(script).digest("hex")}`;
   await writeFile(runnerBinary, script, { mode: 0o700 });
   await writeFile(f.runnerSource, script, { mode: 0o700 });
@@ -213,7 +213,7 @@ async function externalFixture(input: Parameters<typeof fixture>[0] = {}) {
 }
 
 describe("remote external Runner artifact preparation", () => {
-  it.each(["grok_bot_mcp", "openai_dot_mcp", "muse_external_v1"] as const)(
+  it.each(["grok_bot_mcp", "openai_dot_mcp", "claude_duet_mcp", "muse_external_v1"] as const)(
     "keeps the exact retained runnerd for %s without uploading",
     async requiredProvider => {
       const f = await externalFixture({ workspaceName: "workspace with 'quotes' and $shell" });

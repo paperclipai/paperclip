@@ -597,7 +597,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
     : operation.kind === "resume" ? [metadata.runnerTaskHarness, savedIdentity?.harness].find(value => typeof value === "string") as string | undefined
     : undefined;
   if (gatedHarness && driver.supportedAdapters) {
-    const adapter = agentHarnessName("paperclip_runner", ["codex", "opencode", "openai_dot", "grok_bot", "muse"].includes(gatedHarness)
+    const adapter = agentHarnessName("paperclip_runner", ["codex", "opencode", "openai_dot", "grok_bot", "claude_duet", "muse"].includes(gatedHarness)
       ? { provider: gatedHarness } : { provider: "acpx", acpxAgent: gatedHarness });
     if (!pluginDriverSupportedAdapters(driver, worker.supportedMethods)?.includes(adapter)) {
       throw new Error("Plugin Runner harness is unavailable on this environment");

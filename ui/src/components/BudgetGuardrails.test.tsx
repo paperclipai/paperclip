@@ -274,4 +274,23 @@ describe("Budget guardrails UI components", () => {
     });
     expect(onChangePolicy).toHaveBeenCalledWith("allow_paid");
   });
+
+  it("ignores no-op clicks on Allow API keys & hosted credits when allow_paid is already active", () => {
+    const onChangePolicy = vi.fn();
+    const el = render(
+      <CompanyAiBillingPolicyCard
+        companyName="Acme Co"
+        policy="allow_paid"
+        onChangePolicy={onChangePolicy}
+      />,
+    );
+
+    const allowPaidCard = Array.from(el.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("Allow API keys & hosted credits"),
+    );
+    act(() => {
+      allowPaidCard!.click();
+    });
+    expect(onChangePolicy).not.toHaveBeenCalled();
+  });
 });

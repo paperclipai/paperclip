@@ -1,3 +1,4 @@
+import { answerInput } from "../chat-task-navigation.js";
 import { chatCatalogNativePhaseDeadline, chatCatalogNativePhaseIsTimely, chatCatalogOriginalPhaseDeadline } from "../chat-catalog-contract.js";
 import { expect, type Locator } from "@playwright/test";
 import { createIssueThreadInteractionSchema } from "../../../packages/shared/src/validators/issue.js";
@@ -57,7 +58,7 @@ type FormQuestion = { answerMode?: string; customAnswer?: { label?: string } };
 export async function openAnswerEditor(form: Pick<Locator, "getByTestId" | "getByRole">, question: FormQuestion | undefined, timeout?: number): Promise<Locator> {
   const text = question?.answerMode === "text";
   if (!text) await form.getByRole("radio", { name: question?.customAnswer?.label ?? "Other", exact: true }).click({ timeout });
-  const editor = form.getByTestId(text ? "question-text-answer-composer" : "question-other-answer-composer").locator('[contenteditable="true"],textarea').first();
+  const editor = answerInput(form.getByTestId(text ? "question-text-answer-composer" : "question-other-answer-composer"));
   await editor.waitFor({ state: "visible", timeout });
   return editor;
 }
@@ -381,8 +382,13 @@ export const questionIdentityCases = [
       await answerRequiredQuestion(ctx, String(state.answer));
     },
   }),
-  identityDefinition("questions-and-approvals.multi-part-question", ctx => questionFixture(ctx, true), gradeQuestions, {
-    expectedRunCount: 2, observe: observeQuestion, oracleVersion: "paperclip.chat-catalog.required-question.v8",
+  identityDefinition("questions-and-approvals.multi-part-question", async ctx => {
+    // The submitted answers let the build begin: first reply, continuation, the build task it may start, and that task's report.
+    await allowLeadTurns(ctx, 4);
+    return questionFixture(ctx, true);
+  }, gradeQuestions, {
+    expectedRunCount: 4, minimumRunCount: 2, observe: observeQuestion, oracleVersion: "paperclip.chat-catalog.required-question.v9",
+    runPolicy: { kind: "source-settled-with-active-work", maximumActiveWorkerRuns: 1, leadOwnedTasks: true },
     sourceFiles: ["chat-catalog-domains/identity-support.ts", "chat-catalog-domains/internal-support.ts", "chat-catalog-domains/identity-questions-and-approvals.ts", "chat-scenarios/questions-and-approvals.yaml", "../../packages/paperclip-runner/src/protocol-actions/request-human-input.ts", "chat-catalog-flow.ts", "chat-flow.ts", "cleanup-verification.ts", "runner.spec.ts"],
     async verifyResult(ctx, _state, value) {
       if (await ctx.input.page.getByTestId("task-chat-composer-input").isVisible()) return;
@@ -467,7 +473,7 @@ export const questionIdentityCases = [
       const form = page.getByTestId("task-chat-composer-takeover");
       const historical = page.locator(`[id=${JSON.stringify(`interaction-${entity(state, "original").id}`)}]`);
       await historical.click();
-      await form.getByTestId("question-text-answer-composer").locator('[contenteditable="true"],textarea').first().fill(String(state.answer));
+      await answerInput(form.getByTestId("question-text-answer-composer")).fill(String(state.answer));
       await form.getByRole("button", { name: /^Dismiss / }).click();
       await page.reload({ waitUntil: "domcontentloaded" });
       const current = (await cards(ctx)).find(card => card.id === entity(state, "original").id);
@@ -475,7 +481,7 @@ export const questionIdentityCases = [
       state.afterDismissRuns = (await ctx.allRuns()).length;
       await historical.click(); await expect(form).toBeVisible();
       state.reopenedSame = await form.getByText("What is the product name?", { exact: true }).isVisible();
-      state.reopenedDraft = await form.getByTestId("question-text-answer-composer").locator('[contenteditable="true"],textarea').first()
+      state.reopenedDraft = await answerInput(form.getByTestId("question-text-answer-composer"))
         .evaluate(element => element instanceof HTMLTextAreaElement ? element.value : element.textContent ?? "");
       state.gateBeforeAnswerPending = (await cards(ctx)).some(card => card.id === entity(state, "protectedGate").id && card.status === "pending" && !card.result);
       await beforeAnswer(ctx, state);

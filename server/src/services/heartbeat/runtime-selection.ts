@@ -723,12 +723,13 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       nativeRuntimeResolution.profile.backend === "muse_external"
         ? museRunnerBroker(db).snapshot(agent.companyId, agent.id, String(runnerAdapterConfig.museBindingId ?? ""))
         : Promise.resolve(undefined),
-      ["openai_dot_mcp", "grok_bot_mcp"].includes(nativeRuntimeResolution.profile.backend)
+      ["openai_dot_mcp", "grok_bot_mcp", "claude_duet_mcp"].includes(nativeRuntimeResolution.profile.backend)
         ? dotRunnerBroker(db).snapshot(
             agent.companyId,
             agent.id,
-            String(runnerAdapterConfig[nativeRuntimeResolution.profile.backend === "grok_bot_mcp" ? "externalBindingId" : "dotBindingId"] ?? ""),
-            nativeRuntimeResolution.profile.backend === "grok_bot_mcp" ? "grok_bot" : "openai_dot",
+            String(runnerAdapterConfig[nativeRuntimeResolution.profile.backend === "openai_dot_mcp" ? "dotBindingId" : "externalBindingId"] ?? ""),
+            nativeRuntimeResolution.profile.backend === "claude_duet_mcp" ? "claude_duet"
+              : nativeRuntimeResolution.profile.backend === "grok_bot_mcp" ? "grok_bot" : "openai_dot",
           )
         : Promise.resolve(undefined),
       nativeRuntimeResolution.profile.backend === "azure_foundry_agent_api"
@@ -798,7 +799,7 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
           })),
       measureRunPhase("runtime_selection.runtime_context", () => buildNativeRuntimeContext({
         appTools: nativeReview || issueRef.workMode === "skill_test" ||
-          ["grok_bot_mcp", "muse_external"].includes(nativeRuntimeResolution.profile.backend) ? "disabled" : "live",
+          ["grok_bot_mcp", "claude_duet_mcp", "muse_external"].includes(nativeRuntimeResolution.profile.backend) ? "disabled" : "live",
         db,
         agent,
         runId: run.id,
@@ -1071,10 +1072,10 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
                 ["codex", "opencode", "acpx"].includes(nativeProvider.provider)
                   ? worktreeGuidance(persistedExecutionWorkspace)
                   : null,
-                !["openai_dot_mcp", "grok_bot_mcp", "muse_external", "cursor_cloud_api", "azure_foundry_agent_api"].includes(nativeRuntimeResolution.profile.backend) && projectRepositoryPaths.length > 0
+                !["openai_dot_mcp", "grok_bot_mcp", "claude_duet_mcp", "muse_external", "cursor_cloud_api", "azure_foundry_agent_api"].includes(nativeRuntimeResolution.profile.backend) && projectRepositoryPaths.length > 0
                   ? `## Project repositories\nThe task workspace also contains these editable Git repositories:\n${projectRepositoryPaths.map((repo) => `- ${repo}`).join("\n")}`
                   : null,
-                configuredSecretGuidance(input.config.configuredSecretNames ?? []),
+                nativeProvider.provider === "claude_duet" ? null : configuredSecretGuidance(input.config.configuredSecretNames ?? []),
               ].filter(Boolean).join("\n\n"),
               initialCommunicationGuidance: nativeReviewRequest ? null : readNonEmptyString(context.paperclipTaskCommunicationGuidance),
               wakePayload: context.paperclipWake,
@@ -1453,12 +1454,12 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       resourceDisposition: providerResourceDispositionForRun,
       workspaceGitIndexRefresh: nativeExecution?.provider.kind === "opencode",
       // Grok's task attachment grants use Paperclip storage independently of the Runner sandbox.
-      controllerOnly: !persistedExecutionWorkspace && (
+      controllerOnly: nativeExecution?.provider.kind === "claude_duet" || (!persistedExecutionWorkspace && (
         nativeExecution?.provider.kind === "grok_bot"
         || nativeExecution?.provider.kind === "muse"
         || (nativeExecution?.provider.kind === "openai_dot" && context.conversationMode === true
           && resolvedConfig.dotWorkspaceAccess !== true && resolvedConfig.dotAttachmentAccess !== true)
-      ),
+      )),
       onCheckpoint: input.workspace.onCheckpoint,
       onPhase: input.workspace.onPhase,
       onEvent: onAdapterEvent,

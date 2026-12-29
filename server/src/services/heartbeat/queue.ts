@@ -30,7 +30,7 @@ import { notifyStrandedAgentStatus } from "../live-run-recovery-notifications.js
 import { notifyExternalConversationSettlement } from "../external-conversation-settlement-notifications.js";
 import { notifyRoutineExecutionStatus } from "../routine-execution-status-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
-import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
+import { collectedDuetRuns, notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { notifyNativeStatusReassessment } from "../native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery, notifyUnsafeWorkspaceExportRunChange } from "../unsafe-workspace-export-notifications.js";
 import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-preservation-notifications.js";
@@ -642,6 +642,12 @@ type DirectClaimHint = {
   run: typeof heartbeatRuns.$inferSelect;
   agent: typeof agents.$inferSelect;
 };
+
+// Both direct-claim paths bypass dispatch, where the pickup receipt is checked.
+function requiresManualPickup(agent: Pick<typeof agents.$inferSelect, "adapterType" | "adapterConfig">) {
+  return agent.adapterType === "paperclip_runner" && agent.adapterConfig.provider === "claude_duet";
+}
+
 type QueuedDispatchRequest = {
   attachSetupRequest: boolean;
   retryRefused: boolean;
@@ -684,7 +690,7 @@ export interface HeartbeatQueueDependencies extends Pick<HeartbeatRetryDependenc
   isReattachPhaseActive?: () => boolean;
   /** Before a dispatch pass, refresh admission inputs that have gone stale; null when current. */
   refreshRunAdmission?: () => Promise<void> | null;
-  canStartNewExternalBotWork: (agent: typeof agents.$inferSelect) => Promise<boolean>;
+  canStartNewExternalBotWork: (agent: typeof agents.$inferSelect, runId?: string) => Promise<boolean>;
   executeRun: (runId: string) => Promise<void>;
   onClaimedRunPrefetch?: (run: typeof heartbeatRuns.$inferSelect, agent: typeof agents.$inferSelect) => void;
   releaseIssueExecutionAndPromote: (run: Pick<HeartbeatRun, "id" | "companyId">, options?: { suppressImmediateRecovery?: boolean; resumeStrandedQueue?: boolean; deferredPostCommitEffects?: WakeQueuePostCommitEffect[] }) => Promise<unknown>;
@@ -1602,7 +1608,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           ? Promise.resolve(evaluateAgentInvokability(toAgentOrgRow(prefetchedAgent), companyAgents))
           : getAgentInvokability(prefetchedAgent)
         : Promise.resolve(undefined),
-      prefetchedAgent && !run.startedAt ? canStartNewExternalBotWork(prefetchedAgent) : Promise.resolve(undefined),
+      prefetchedAgent && !run.startedAt ? canStartNewExternalBotWork(prefetchedAgent, run.id) : Promise.resolve(undefined),
       prefetchedAgent
         ? budgets.getInvocationBlock(run.companyId, run.agentId, { issueId: initialIssueId, projectId: initialProjectId })
         : Promise.resolve(undefined),
@@ -1685,7 +1691,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           companyAgents
             ? Promise.resolve(evaluateAgentInvokability(toAgentOrgRow(agent!), companyAgents))
             : getAgentInvokability(agent!),
-          !run.startedAt ? canStartNewExternalBotWork(agent!) : Promise.resolve(true),
+          !run.startedAt ? canStartNewExternalBotWork(agent!, run.id) : Promise.resolve(true),
           budgets.getInvocationBlock(run.companyId, run.agentId, { issueId, projectId }),
           getHeartbeatDailyCapBlock(agent!, parseHeartbeatPolicy(agent!), {
             excludeRunId: run.id,
@@ -3743,10 +3749,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       if (availableSlots <= 0) return [];
 
       if (queuedRunsResult.status === "rejected") throw queuedRunsResult.reason;
-      const queuedRuns = queuedRunsResult.value;
+      let queuedRuns = queuedRunsResult.value;
       forgetSettledClaimBackoffs(agentId, queuedRuns);
       if (queuedRuns.length === 0) return [];
-      if (queuedRuns.every(run => !run.startedAt) && !(await canStartNewExternalBotWork(agent))) return [];
+      if (requiresManualPickup(agent)) {
+        // Waiting for manual pickup is not a failed claim. Do not schedule backoff or allocate Runner.
+        const collected = await collectedDuetRuns(db, agent.companyId, agent.id,
+          readNonEmptyString(agent.adapterConfig.externalBindingId) ?? "", queuedRuns.map(run => run.id));
+        queuedRuns = queuedRuns.filter(run => collected.has(run.id));
+        if (!queuedRuns.length) return [];
+      } else if (queuedRuns.every(run => !run.startedAt) && !(await canStartNewExternalBotWork(agent))) return [];
 
       // Single-candidate fast path: when only one run is queued and not in backoff,
       // multi-run dispatch sorting (dependency readiness, issue priority, and start-history
@@ -4124,6 +4136,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       return false;
     };
     const isInteractiveDirectClaimCandidate = Boolean(
+      !requiresManualPickup(agent) &&
       prefetchedIssueIdForPauseHold &&
       opts.requestedByActorType === "user" &&
       Boolean(opts.requestedByActorId) &&
@@ -4357,7 +4370,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         dotRequest.companyId !== agent.companyId || dotRequest.issueId !== issueId ||
         dotRequest.requestId !== payload?.dotRequestId || source !== "assignment" ||
         opts.requestedByActorType !== "agent" || opts.requestedByActorId !== agentId ||
-        agent.adapterType !== "paperclip_runner" || !["openai_dot", "grok_bot"].includes(String(parseObject(agent.adapterConfig).provider)) ||
+        agent.adapterType !== "paperclip_runner" || !["openai_dot", "claude_duet", "grok_bot"].includes(String(parseObject(agent.adapterConfig).provider)) ||
         opts.idempotencyKey !== dotRequest.idempotencyKey)) {
       throw conflict("Dot work request does not match its admission authority.");
     }
@@ -6362,11 +6375,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // leave unread input available for the next assignment.
             const followUpProvider = parseObject(agent.adapterConfig).provider;
             const museFollowUp = followUpProvider === "muse";
-            const bindingId = readNonEmptyString(parseObject(agent.adapterConfig)[museFollowUp ? "museBindingId" : followUpProvider === "grok_bot" ? "externalBindingId" : "dotBindingId"]);
+            const bindingId = readNonEmptyString(parseObject(agent.adapterConfig)[museFollowUp ? "museBindingId" : followUpProvider === "openai_dot" ? "dotBindingId" : "externalBindingId"]);
             const followUpPayloadKey = museFollowUp ? "museAssignmentFollowUp" : "dotAssignmentFollowUp";
             let followUp: false | { assignmentId: string; consumed: boolean } = false;
             let pendingFollowUps: typeof agentWakeupRequests.$inferSelect[] = [];
-            if (agent.adapterType === "paperclip_runner" && ["openai_dot", "grok_bot", "muse"].includes(String(followUpProvider))
+            if (agent.adapterType === "paperclip_runner" && ["openai_dot", "claude_duet", "grok_bot", "muse"].includes(String(followUpProvider))
                 && bindingId && activeExecutionRun.agentId === agentId && issue.assigneeAgentId === agentId
                 && reason === "issue_commented" && wakeCommentId && opts.allowRunCoalescing !== false
                 && enrichedContextSnapshot.forceFreshSession !== true && !explicitResumeSession && !opts.manualUserWake
@@ -6431,7 +6444,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
             // The offer may not exist yet. Remember which execution this
             // ordinary chat send was deferred behind without consuming it.
-            const preOfferChatFollowUp = (followUpProvider === "grok_bot" || followUpProvider === "openai_dot" || museFollowUp) && bindingId &&
+            const preOfferChatFollowUp = (followUpProvider === "grok_bot" || followUpProvider === "openai_dot" || followUpProvider === "claude_duet" || museFollowUp) && bindingId &&
               activeExecutionRun.agentId === agentId && issue.conversationAgentId === agentId && issue.assigneeAgentId === agentId &&
               issue.conversationUserId && opts.requestedByActorType === "user" &&
               opts.requestedByActorId === issue.conversationUserId &&
@@ -7753,6 +7766,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     }
     const policy = parseHeartbeatPolicy(agent);
     if (
+      requiresManualPickup(agent) ||
       !policy.wakeOnDemand ||
       policy.maxDailyRuns != null ||
       policy.maxDailyCostCents != null ||

@@ -1,3 +1,4 @@
+import { answerInput } from "../chat-task-navigation.js";
 import { expect } from "@playwright/test";
 import { writeFile } from "node:fs/promises";
 import type { ActivityEvent } from "../../../packages/shared/src/types/activity.js";
@@ -159,7 +160,7 @@ export const runtimeApprovalQueueCases = [runtimeDefinition("steering.approval-d
       const reopen = ctx.input.page.getByRole("button", { name: /answer|respond|question/i }).filter({ hasText: /answer|respond/i });
       if (!(await ctx.input.page.getByTestId("task-chat-composer-takeover").isVisible())) await reopen.first().click();
       const form = ctx.input.page.getByTestId("task-chat-composer-takeover"); await expect(form).toBeVisible();
-      await form.getByTestId("question-text-answer-composer").locator('[contenteditable="true"],textarea').first().fill("Acorn");
+      await answerInput(form.getByTestId("question-text-answer-composer")).fill("Acorn");
       await form.getByRole("button", { name: /^(Submit|Send) answers$/ }).click(); state.humanAnswerSubmitted = true;
     }
     const answered = await pollUntil({ label: "Same real human naming interaction receives Acorn exactly once", deadlineAt: Date.now() + 20_000,
