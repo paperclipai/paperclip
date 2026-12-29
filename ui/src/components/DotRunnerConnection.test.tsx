@@ -78,6 +78,32 @@ describe("DotRunnerConnection", () => {
     expect(el.textContent).toContain("Event subscription: expired");
     expect(el.textContent).toContain("Ask the Dot to subscribe again");
     expect(el.textContent).toContain("You do not need to pair it again");
+    expect(el.textContent).not.toContain("Create a new prompt");
+  });
+
+  it("renews the pending prompt on the same agent after returning to its runtime page", async () => {
+    const resourceUrl = "https://paperclip.example/mcp/runner";
+    const id = "33333333-3333-4333-8333-333333333333";
+    const nextId = "44444444-4444-4444-8444-444444444444";
+    const state = { enabled: true, resourceUrl, canConfigureConnection: true,
+      binding: { id, status: "pairing", connected: false, subscriptionVerified: false, hasPendingChallenge: false } };
+    apiMock.get.mockResolvedValueOnce(state);
+    apiMock.get.mockResolvedValue({ ...state, binding: { ...state.binding, id: nextId } });
+    apiMock.post.mockResolvedValue({ bindingId: nextId, pairingCode: "fake-renewed-code", expiresAt: new Date(Date.now() + 300_000).toISOString() });
+    const el = await renderConnection();
+    const guide = el.querySelector("details")!;
+    expect(guide.querySelector("summary")?.textContent).toBe("Set up the plugin manually");
+    guide.open = true;
+    const renew = Array.from(el.querySelectorAll("button")).find(button => button.textContent === "Create a new prompt");
+    expect(renew).toBeDefined();
+    await act(async () => renew!.click());
+    expect(apiMock.post).toHaveBeenCalledWith(
+      "/companies/11111111-1111-4111-8111-111111111111/agents/22222222-2222-4222-8222-222222222222/dot-binding",
+      { replaceBindingId: id },
+    );
+    expect(apiMock.delete).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(el.querySelector('button[aria-label="Set up with Dot"]')).not.toBeNull());
+    expect(el.querySelector("details")?.open).toBe(true);
   });
 
   it("keeps Dot setup short enough for chat and explicitly authorizes the avatar import", () => {

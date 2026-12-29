@@ -13,6 +13,9 @@ import { Dialog } from "../ui/dialog";
 
 const mocks = vi.hoisted(() => ({
   getExperimental: vi.fn(),
+  createDotInvite: vi.fn(),
+  getDotConnection: vi.fn(),
+  pairDot: vi.fn(),
 }));
 
 vi.mock("@/context/CompanyContext", () => ({
@@ -27,9 +30,9 @@ vi.mock("@/api/instanceSettings", () => ({
 
 vi.mock("@/api/dotInvitations", () => ({
   dotInvitationsApi: {
-    create: vi.fn(),
-    connection: vi.fn(),
-    pair: vi.fn(),
+    create: mocks.createDotInvite,
+    connection: mocks.getDotConnection,
+    pair: mocks.pairDot,
     retry: vi.fn(),
   },
 }));
@@ -111,6 +114,28 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     });
     await flushReact();
   }
+
+  it("gives a new Dot user the manual plugin path next to the setup prompt", async () => {
+    const resourceUrl = "https://paperclip.example/mcp/runner";
+    mocks.createDotInvite.mockResolvedValue({ agent: { id: "agent-1" } });
+    mocks.getDotConnection.mockResolvedValueOnce({ enabled: true, resourceUrl, canConfigureConnection: true, binding: null });
+    mocks.getDotConnection.mockResolvedValue({ enabled: true, resourceUrl, canConfigureConnection: true, binding: { id: "pending-1", status: "pairing" } });
+    mocks.pairDot.mockResolvedValue({ bindingId: "pending-1", pairingCode: "fake-code", expiresAt: new Date(Date.now() + 300_000).toISOString() });
+    await renderDialog({ experimental: { enableOpenAiDot: true } });
+    Array.from(document.querySelectorAll("button")).find(button => button.textContent?.includes("Your Dot in ChatGPT"))!.click();
+    await flushReact();
+
+    expect(document.querySelector('button[aria-label="Copy setup prompt"]')).not.toBeNull();
+    const guide = document.querySelector("[role=dialog] details");
+    expect(guide?.querySelector("summary")?.textContent).toBe("Set up the plugin manually");
+    expect(guide?.querySelector("a")?.href).toBe("https://chatgpt.com/plugins");
+    expect(guide?.textContent).toContain("Add custom MCP server");
+    expect(guide?.textContent).toContain(resourceUrl);
+    expect(guide?.textContent).toContain("OAuth");
+    expect(guide?.textContent).toContain("CIMD");
+    expect(guide?.textContent).toContain("reuse it");
+    expect(guide?.textContent).not.toContain("fake-code");
+  });
 
   it("shows operator-managed copy for OpenAI Dot when instance.experimental.enableOpenAiDot is hidden", async () => {
     await renderDialog({
