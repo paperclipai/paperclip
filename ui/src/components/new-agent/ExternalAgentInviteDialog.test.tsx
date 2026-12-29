@@ -113,6 +113,7 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
       );
     });
     await flushReact();
+    return client;
   }
 
   it("gives a new Dot user the manual plugin path next to the setup prompt", async () => {
@@ -121,12 +122,12 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     mocks.getDotConnection.mockResolvedValueOnce({ enabled: true, resourceUrl, canConfigureConnection: true, binding: null });
     mocks.getDotConnection.mockResolvedValue({ enabled: true, resourceUrl, canConfigureConnection: true, binding: { id: "pending-1", status: "pairing" } });
     mocks.pairDot.mockResolvedValue({ bindingId: "pending-1", pairingCode: "fake-code", expiresAt: new Date(Date.now() + 300_000).toISOString() });
-    await renderDialog({ experimental: { enableOpenAiDot: true } });
+    const client = await renderDialog({ experimental: { enableOpenAiDot: true } });
     Array.from(document.querySelectorAll("button")).find(button => button.textContent?.includes("Your Dot in ChatGPT"))!.click();
     await flushReact();
 
     expect(document.querySelector('button[aria-label="Copy setup prompt"]')).not.toBeNull();
-    const guide = document.querySelector("[role=dialog] details");
+    const guide = document.querySelector<HTMLDetailsElement>("[role=dialog] details");
     expect(guide?.querySelector("summary")?.textContent).toBe("Set up the plugin manually");
     expect(guide?.querySelector("a")?.href).toBe("https://chatgpt.com/plugins");
     expect(guide?.textContent).toContain("Add custom MCP server");
@@ -135,6 +136,18 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     expect(guide?.textContent).toContain("CIMD");
     expect(guide?.textContent).toContain("reuse it");
     expect(guide?.textContent).not.toContain("fake-code");
+
+    guide!.open = true;
+    mocks.getDotConnection.mockResolvedValue({ enabled: true, resourceUrl, canConfigureConnection: true,
+      binding: { id: "pending-1", status: "connected", connected: true } });
+    await client.invalidateQueries({ queryKey: ["dot-binding", "company-1", "agent-1"] });
+    await flushReact();
+
+    const finishingGuide = document.querySelector<HTMLDetailsElement>("[role=dialog] details");
+    expect(finishingGuide?.open).toBe(true);
+    expect(finishingGuide?.textContent).toContain("attach the plugin if needed");
+    expect(finishingGuide?.textContent).not.toContain("Enter the one-use code");
+    expect(document.querySelector('button[aria-label="Copy setup prompt"]')).toBeNull();
   });
 
   it("shows operator-managed copy for OpenAI Dot when instance.experimental.enableOpenAiDot is hidden", async () => {

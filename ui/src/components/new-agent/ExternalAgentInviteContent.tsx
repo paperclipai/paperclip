@@ -231,7 +231,7 @@ export function ExternalAgentInviteContent({
           <p className="text-xs text-muted-foreground">Receiver contact is persisted in batches and may lag. Setup never creates a task. Provider usage and cost are unavailable.</p>
         </>
         : busy && !prompt && connection.phase === "waiting" && !(dot && dotResourceUrl) ? <p role="status" className="text-sm text-muted-foreground">Preparing your invitation…</p> : dot ? <>
-        {connection.phase === "waiting" && dotResourceUrl && <DotManualPairingGuide resourceUrl={dotResourceUrl} />}
+        {connection.phase !== "ready" && dotResourceUrl && <DotManualPairingGuide resourceUrl={dotResourceUrl} connected={connecting} />}
         <div className="border-t pt-6"><DotConnectionChecks state={connection} />
           {connection.phase === "waiting" && <p className="mt-4 text-xs text-muted-foreground">Dot uses your OpenAI account. Provider usage and cost aren’t reported to Paperclip.</p>}</div>
         {connection.problem === "event_timeout" && <Button variant="outline" disabled={busy} onClick={onRetry}>Retry test event</Button>}

@@ -104,6 +104,14 @@ describe("DotRunnerConnection", () => {
     expect(apiMock.delete).not.toHaveBeenCalled();
     await vi.waitFor(() => expect(el.querySelector('button[aria-label="Set up with Dot"]')).not.toBeNull());
     expect(el.querySelector("details")?.open).toBe(true);
+
+    apiMock.get.mockResolvedValue({ ...state, binding: { ...state.binding, id: nextId, status: "connected", connected: true } });
+    const refresh = Array.from(el.querySelectorAll("button")).find(button => button.textContent === "Refresh connection")!;
+    await act(async () => refresh.click());
+    await vi.waitFor(() => expect(el.textContent).toContain("Connection: connected"));
+    expect(el.querySelector("details")?.open).toBe(true);
+    expect(el.querySelector("details")?.textContent).toContain("attach the plugin if needed");
+    expect(el.querySelector("details")?.textContent).not.toContain("Enter the one-use code");
   });
 
   it("keeps Dot setup short enough for chat and explicitly authorizes the avatar import", () => {

@@ -86,7 +86,7 @@ export function DotRunnerConnection({ companyId, agentId, bindingId, onBinding }
       <p className="text-xs text-muted-foreground">Setup prompt expires {new Date(pairing.expiresAt).toLocaleTimeString()}.</p>
     </div>}
     {pending && !setupPrompt && <p className="text-sm text-muted-foreground">Get a fresh code to continue setup. If you already added a plugin for this agent in ChatGPT, keep using it.</p>}
-    {pending && resourceUrl && <DotManualPairingGuide resourceUrl={resourceUrl} />}
+    {resourceUrl && b && b.status !== "ready" && (pending || b.connected) && <DotManualPairingGuide resourceUrl={resourceUrl} connected={b.connected} />}
     <div className="flex flex-wrap items-center gap-2">
       {!b && <Button type="button" variant="outline" disabled={cannotPair} onClick={() => pair.mutate()}>Pair Dot</Button>}
       {pending && !setupPrompt && <Button type="button" variant="outline" disabled={cannotPair} onClick={() => pair.mutate(b.id)}>Create a new prompt</Button>}
