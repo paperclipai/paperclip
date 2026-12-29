@@ -41972,27 +41972,28 @@ describe("pre-claim terminal settlement and warm reusable lease identity sync", 
       },
     });
 
-    const claimantChangedStopError = () => Object.assign(new Error("Sandbox cleanup placement changed"), {
+    const claimantChangedError = (operation: string) => Object.assign(new Error("Sandbox cleanup placement changed"), {
       pluginTaskError: {
-        operation: "stop",
+        operation,
         rpcErrorCode: "worker_error",
         cause: "worker_exception",
         retryable: true,
       },
     });
 
+    let successorClaimedSandbox = false;
     const runnerTask1 = vi.fn(async (op: { kind: string; requirements?: RunnerProviderLaunchRequirements; configurationId?: string; provider?: string }) => {
       if (op.kind === "describe") return makeDescription("sandbox-warm");
       if (op.kind === "prepare" && op.requirements) return makePrepared("sandbox-warm", op.requirements);
       if (op.kind === "check_project_auth") {
         return { kind: "project_auth", taskId: "sandbox-warm", configurationId: op.configurationId ?? "cfg", provider: op.provider ?? "openai", allowed: true };
       }
+      if (successorClaimedSandbox && ["stop", "status", "read_state", "credentials", "complete"].includes(op.kind)) {
+        // Predecessor's superseded lease is rejected once successor claims the same physical sandbox task.
+        throw claimantChangedError(op.kind);
+      }
       if (op.kind === "status") {
         return { kind: "status", taskId: "sandbox-warm", phase: "running", executionStopped: false, sessionStateAvailable: false };
-      }
-      if (op.kind === "stop") {
-        // Predecessor's superseded lease is rejected once successor claims the same physical sandbox task.
-        throw claimantChangedStopError();
       }
       if (op.kind === "credentials") {
         return { kind: "credentials", taskId: "sandbox-warm", credential: null };
@@ -42013,7 +42014,8 @@ describe("pre-claim terminal settlement and warm reusable lease identity sync", 
     });
 
     let successorStoppedTask1 = false;
-    const runnerTask2 = vi.fn(async (op: { kind: string; requirements?: RunnerProviderLaunchRequirements; configurationId?: string; provider?: string }) => {
+    const runnerTask2 = vi.fn(async (op: { kind: string; identity?: Record<string, unknown>; requirements?: RunnerProviderLaunchRequirements; configurationId?: string; provider?: string }) => {
+      successorClaimedSandbox = true;
       if (op.kind === "describe") return makeDescription("sandbox-warm");
       if (op.kind === "prepare" && op.requirements) return makePrepared("sandbox-warm", op.requirements);
       if (op.kind === "check_project_auth") {
@@ -42030,8 +42032,18 @@ describe("pre-claim terminal settlement and warm reusable lease identity sync", 
           phase: successorStoppedTask1 ? "completed" : "running",
           ...(successorStoppedTask1 ? { exitCode: 0 } : {}),
           executionStopped: successorStoppedTask1,
-          sessionStateAvailable: false,
+          sessionStateAvailable: true,
         };
+      }
+      if (op.kind === "read_state") {
+        return {
+          kind: "state",
+          taskId: "sandbox-warm",
+          state: { schema: "paperclip.runner.durable.state.v1", lifecycle: "suspended", ...op.identity },
+        };
+      }
+      if (op.kind === "credentials") {
+        return { kind: "credentials", taskId: "sandbox-warm", credential: null };
       }
       if (op.kind === "complete") {
         return { kind: "accepted", taskId: "sandbox-warm" };
@@ -42101,6 +42113,7 @@ describe("pre-claim terminal settlement and warm reusable lease identity sync", 
         state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
         const transportOptions = state.createTransport.mock.calls.at(-1)![0] as RunnerTransportOptions & {
           prepareLaunch: NonNullable<import("../../vendor/paperclip-runner/index.js").RunnerExecutionDriver["prepareLaunch"]>;
+          readRunnerState: NonNullable<import("../../vendor/paperclip-runner/index.js").RunnerExecutionDriver["readRunnerState"]>;
           runnerProcessLauncher: NonNullable<import("../../vendor/paperclip-runner/index.js").RunnerExecutionDriver["runnerProcessLauncher"]>;
           controlPlaneRegistration: NonNullable<import("../../vendor/paperclip-runner/index.js").RunnerExecutionDriver["controlPlaneRegistration"]>;
         };
@@ -42149,6 +42162,8 @@ describe("pre-claim terminal settlement and warm reusable lease identity sync", 
         await registration1.release();
         await options.onSession?.({
           close: vi.fn(async () => {
+            const suspendedState = await transportOptions.readRunnerState();
+            expect(suspendedState.lifecycle).toBe("suspended");
             await registration1!.checkpoint!("settled");
           }),
         });
@@ -42236,6 +42251,9 @@ describe("pre-claim terminal settlement and warm reusable lease identity sync", 
 
     const resumeSpy = vi.spyOn(environmentTaskRuntime, "resolvePluginTaskResume").mockResolvedValue("sandbox-warm");
     let result2!: Awaited<ReturnType<typeof executePaperclipNativeSession>>;
+    // Successor lease acquisition (`environmentResumeLease`) moves active claimant ownership
+    // to run-2 before `executePaperclipNativeSession` starts retiring the warm predecessor.
+    successorClaimedSandbox = true;
     try {
       result2 = await executePaperclipNativeSession({
         db: db2,
@@ -42256,6 +42274,9 @@ describe("pre-claim terminal settlement and warm reusable lease identity sync", 
 
     expect(result2.exitCode).toBe(0);
     expect(runnerTask1).not.toHaveBeenCalledWith(expect.objectContaining({ kind: "stop" }), expect.anything());
+    expect(runnerTask1).not.toHaveBeenCalledWith(expect.objectContaining({ kind: "read_state" }), expect.anything());
+    expect(runnerTask1).not.toHaveBeenCalledWith(expect.objectContaining({ kind: "credentials" }), expect.anything());
+    expect(runnerTask2).toHaveBeenCalledWith(expect.objectContaining({ kind: "read_state" }), { expectedTaskId: "sandbox-warm" });
     expect(runnerTask2).toHaveBeenCalledWith(expect.objectContaining({ kind: "stop" }), { expectedTaskId: "sandbox-warm" });
     expect(runnerTask2).toHaveBeenCalledWith(expect.objectContaining({ kind: "status" }), { expectedTaskId: "sandbox-warm" });
     expect(runnerTask2).toHaveBeenCalledWith(expect.objectContaining({ kind: "complete" }), { expectedTaskId: "sandbox-warm" });
@@ -42317,7 +42338,7 @@ describe("pre-claim terminal settlement and warm reusable lease identity sync", 
       },
     });
 
-    const runnerTask1 = vi.fn(async (op: { kind: string; requirements?: RunnerProviderLaunchRequirements; configurationId?: string; provider?: string }) => {
+    const runnerTask1 = vi.fn(async (op: { kind: string; identity?: Record<string, unknown>; requirements?: RunnerProviderLaunchRequirements; configurationId?: string; provider?: string }) => {
       if (op.kind === "describe") return makeDescription("sandbox-task-1");
       if (op.kind === "prepare" && op.requirements) return makePrepared("sandbox-task-1", op.requirements);
       if (op.kind === "check_project_auth") {
@@ -42325,6 +42346,9 @@ describe("pre-claim terminal settlement and warm reusable lease identity sync", 
       }
       if (op.kind === "status") {
         return { kind: "status", taskId: "sandbox-task-1", phase: "running", executionStopped: false, sessionStateAvailable: false };
+      }
+      if (op.kind === "read_state") {
+        return { kind: "state", taskId: "sandbox-task-1", state: { schema: "paperclip.runner.durable.state.v1", lifecycle: "suspended", ...op.identity } };
       }
       if (op.kind === "stop") {
         throw new Error("stop failed on old sandbox");
@@ -42403,6 +42427,7 @@ describe("pre-claim terminal settlement and warm reusable lease identity sync", 
         state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
         const transportOptions = state.createTransport.mock.calls.at(-1)![0] as RunnerTransportOptions & {
           prepareLaunch: NonNullable<import("../../vendor/paperclip-runner/index.js").RunnerExecutionDriver["prepareLaunch"]>;
+          readRunnerState: NonNullable<import("../../vendor/paperclip-runner/index.js").RunnerExecutionDriver["readRunnerState"]>;
           runnerProcessLauncher: NonNullable<import("../../vendor/paperclip-runner/index.js").RunnerExecutionDriver["runnerProcessLauncher"]>;
           controlPlaneRegistration: NonNullable<import("../../vendor/paperclip-runner/index.js").RunnerExecutionDriver["controlPlaneRegistration"]>;
         };
@@ -42451,6 +42476,8 @@ describe("pre-claim terminal settlement and warm reusable lease identity sync", 
         await registration1.release();
         await options.onSession?.({
           close: vi.fn(async () => {
+            const suspendedState = await transportOptions.readRunnerState();
+            expect(suspendedState.lifecycle).toBe("suspended");
             await registration1!.checkpoint!("settled");
           }),
         });
