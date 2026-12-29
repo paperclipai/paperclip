@@ -390,3 +390,9 @@ export {
 } from "./teams.js";
 export { chatShares, chatShareItems, chatShareRecipients } from "./chat_shares.js";
 export { directChats, directChatMessages } from "./direct_chats.js";
+export {
+  companyStorageBackends,
+  type CompanyStorageBackendRow,
+  type CompanyStorageDeletionSecretMaterial,
+  type NewCompanyStorageBackendRow,
+} from "./company_storage_backends.js";

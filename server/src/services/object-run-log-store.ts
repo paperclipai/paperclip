@@ -1,5 +1,6 @@
 import { beginIdleTrackedWork } from "./task-admission.js";
 import { createHash, randomUUID } from "node:crypto";
+import type { ResolvedCompanyStorageBackend } from "../storage/company-storage-router.js";
 import type { StorageProvider } from "../storage/types.js";
 import type { RunLogStore, RunLogHandle, RunLogBeginInput } from "./run-log-store.js";
 import { createObjectByteJournal, ObjectJournalSourcePrefixProofUnavailableError, acquireObjectJournalUpload, trackObjectJournalWriter,
@@ -19,6 +20,8 @@ export interface ObjectRunLogStoreOptions {
   keyPrefix: string;
   flushMs?: number;
   segmentBytes?: number;
+  /** Optional per-company BYO object storage resolver so company runs store segments in the company's bucket. */
+  resolveCompanyBackend?: (companyId: string) => Promise<ResolvedCompanyStorageBackend | null>;
 
   assertWriterAuthority: (input: RunLogBeginInput) => Promise<void>;
 }
@@ -67,14 +70,275 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
     for (const wake of capacityWaiters) wake();
     capacityWaiters.clear();
   };
-  function journal(logRef: string, readPriority?: ObjectJournalIOPriority) {
-    if (!/^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/.test(logRef))
+  function extractCompanyIdFromLogRef(logRef: string): string {
+    const cleanRef = logRef.replace(/\.archive$/, "");
+    if (!/^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/.test(cleanRef)) {
       throw new Error("Invalid object log reference");
+    }
+    return cleanRef.split("/")[0]!;
+  }
+  function defaultJournal(logRef: string, readPriority?: ObjectJournalIOPriority) {
+    extractCompanyIdFromLogRef(logRef);
     return createObjectByteJournal({
       provider: options.provider,
       prefix: `${options.keyPrefix}/segments-v1/${logRef}`,
       readPriority,
     });
+  }
+  function normalizedKeyPrefix(): string {
+    return options.keyPrefix.replace(/^\/+/, "").replace(/\/+$/, "") || "run-logs";
+  }
+  function pendingMigrationMarkerKey(companyId: string, logRef: string): string {
+    extractCompanyIdFromLogRef(logRef);
+    return `${companyId}/${normalizedKeyPrefix()}/segments-v1/${logRef}/pending-default-migration-v1.json`;
+  }
+  function companyByoJournal(
+    companyProvider: StorageProvider,
+    companyId: string,
+    logRef: string,
+    readPriority?: ObjectJournalIOPriority,
+  ) {
+    extractCompanyIdFromLogRef(logRef);
+    return createObjectByteJournal({
+      provider: companyProvider,
+      prefix: `${companyId}/${normalizedKeyPrefix()}/segments-v1/${logRef}`,
+      readPriority,
+    });
+  }
+  async function migrateFromDefaultJournal(
+    input: RunLogBeginInput,
+    logRef: string,
+    companyProvider: StorageProvider,
+    primaryStore: ReturnType<typeof createObjectByteJournal>,
+    fallbackStore: ReturnType<typeof createObjectByteJournal>,
+    markerKey: string,
+  ): Promise<{
+    store: ReturnType<typeof createObjectByteJournal>;
+    writer: ObjectJournalWriter;
+    sourcePrefixVerified: boolean;
+  }> {
+    // Fence any prior writer on the default bucket before migrating its committed prefix.
+    const fencedLegacy = await fallbackStore.claim({
+      assertAuthority: () => options.assertWriterAuthority(input),
+      newRun: false,
+      signal: input.signal,
+    });
+    const legacyPrefixVerified =
+      fencedLegacy.head.generation > 1 &&
+      (await fallbackStore.hasVerifiedSourcePrefix(fencedLegacy.head, input.signal));
+
+    // Persist the unfinished-migration marker in the company's BYO bucket BEFORE claiming
+    // primaryStore so interrupted migrations are tracked explicitly without making healthy
+    // BYO journals depend on the instance default bucket.
+    const markerBody = Buffer.from(
+      JSON.stringify({ v: 1, legacyBytes: fencedLegacy.head.end }),
+      "utf8",
+    );
+    await companyProvider.putObject({
+      objectKey: markerKey,
+      body: markerBody,
+      contentType: "application/json",
+      contentLength: markerBody.byteLength,
+      signal: input.signal,
+    });
+
+    let migratedWriter = await primaryStore.claim({
+      assertAuthority: () => options.assertWriterAuthority(input),
+      newRun: false,
+      signal: input.signal,
+    });
+    if (migratedWriter.head.end <= fencedLegacy.head.end) {
+      if (migratedWriter.head.end > 0) {
+        const primaryDigest = createHash("sha256");
+        const legacyDigest = createHash("sha256");
+        for (let off = 0; off < migratedWriter.head.end; off += segmentBytes) {
+          const len = Math.min(segmentBytes, migratedWriter.head.end - off);
+          primaryDigest.update(
+            await primaryStore.readRange(migratedWriter.head, off, len, input.signal),
+          );
+          legacyDigest.update(
+            await fallbackStore.readRange(fencedLegacy.head, off, len, input.signal),
+          );
+        }
+        if (primaryDigest.digest("hex") !== legacyDigest.digest("hex")) {
+          throw new Error("Interrupted run log migration prefix digest mismatch");
+        }
+      }
+      for (
+        let start = migratedWriter.head.end;
+        start < fencedLegacy.head.end;
+        start += segmentBytes
+      ) {
+        const length = Math.min(segmentBytes, fencedLegacy.head.end - start);
+        const isLast = start + length >= fencedLegacy.head.end;
+        const chunk = await fallbackStore.readRange(
+          fencedLegacy.head,
+          start,
+          length,
+          input.signal,
+        );
+        if (chunk.byteLength !== length) {
+          throw new Error(
+            "Incomplete prefix read while migrating resumed run log to company BYO storage",
+          );
+        }
+        migratedWriter = await primaryStore.append(
+          migratedWriter,
+          chunk,
+          input.signal,
+          isLast ? fencedLegacy.head.sequence : migratedWriter.head.sequence,
+          isLast ? fencedLegacy.head.sourceCursor : migratedWriter.head.sourceCursor,
+        );
+      }
+      if (
+        migratedWriter.head.end === fencedLegacy.head.end &&
+        legacyPrefixVerified &&
+        !(await primaryStore.hasVerifiedSourcePrefix(migratedWriter.head, input.signal))
+      ) {
+        migratedWriter = await primaryStore.recordVerifiedSourcePrefix(
+          migratedWriter,
+          fencedLegacy.head.sourceCursor,
+          input.signal,
+        );
+      }
+    }
+
+    // Migration complete: remove the marker so future resumes and live reads stay 100% on the BYO bucket.
+    await companyProvider.deleteObject({ objectKey: markerKey, signal: input.signal });
+    const sourcePrefixVerified =
+      migratedWriter.head.generation > 1 &&
+      (await primaryStore.hasVerifiedSourcePrefix(migratedWriter.head, input.signal));
+    return { store: primaryStore, writer: migratedWriter, sourcePrefixVerified };
+  }
+  async function claimWriteJournal(
+    input: RunLogBeginInput,
+    logRef: string,
+  ): Promise<{
+    store: ReturnType<typeof createObjectByteJournal>;
+    writer: ObjectJournalWriter;
+    sourcePrefixVerified: boolean;
+  }> {
+    const custom = options.resolveCompanyBackend
+      ? await options.resolveCompanyBackend(input.companyId)
+      : null;
+    if (!custom) {
+      const store = defaultJournal(logRef);
+      const writer = await store.claim({
+        assertAuthority: () => options.assertWriterAuthority(input),
+        newRun: input.newRun,
+        signal: input.signal,
+      });
+      const sourcePrefixVerified =
+        writer.head.generation > 1 && (await store.hasVerifiedSourcePrefix(writer.head, input.signal));
+      return { store, writer, sourcePrefixVerified };
+    }
+
+    const primaryStore = companyByoJournal(custom.provider, input.companyId, logRef);
+    if (input.newRun === true) {
+      const writer = await primaryStore.claim({
+        assertAuthority: () => options.assertWriterAuthority(input),
+        newRun: true,
+        signal: input.signal,
+      });
+      return { store: primaryStore, writer, sourcePrefixVerified: false };
+    }
+
+    // Only consult defaultJournal when fallbackReadDefault is enabled AND either:
+    // (a) no BYO journal exists yet for this resumed run, or
+    // (b) a pending-default-migration marker exists in the BYO bucket from an interrupted migration.
+    // Open BYO journals without an unfinished migration never touch the instance default bucket!
+    if (custom.fallbackReadDefault) {
+      const markerKey = pendingMigrationMarkerKey(input.companyId, logRef);
+      const existingPrimaryHead = await primaryStore.head(input.signal);
+      if (!existingPrimaryHead || existingPrimaryHead.head.deleted) {
+        const fallbackStore = defaultJournal(logRef);
+        const existingFallbackHead = await fallbackStore.head(input.signal);
+        if (existingFallbackHead && !existingFallbackHead.head.deleted) {
+          return migrateFromDefaultJournal(
+            input,
+            logRef,
+            custom.provider,
+            primaryStore,
+            fallbackStore,
+            markerKey,
+          );
+        }
+      } else if (!existingPrimaryHead.head.closed) {
+        const pendingMarker = await custom.provider.headObject({
+          objectKey: markerKey,
+          signal: input.signal,
+        });
+        if (pendingMarker.exists) {
+          const fallbackStore = defaultJournal(logRef);
+          return migrateFromDefaultJournal(
+            input,
+            logRef,
+            custom.provider,
+            primaryStore,
+            fallbackStore,
+            markerKey,
+          );
+        }
+      }
+    }
+
+    const writer = await primaryStore.claim({
+      assertAuthority: () => options.assertWriterAuthority(input),
+      newRun: input.newRun,
+      signal: input.signal,
+    });
+    const sourcePrefixVerified =
+      writer.head.generation > 1 &&
+      (await primaryStore.hasVerifiedSourcePrefix(writer.head, input.signal));
+    return { store: primaryStore, writer, sourcePrefixVerified };
+  }
+  async function resolveReadSnapshot(
+    handle: RunLogHandle,
+    opts: { signal?: AbortSignal; priority?: ObjectJournalIOPriority },
+  ): Promise<{
+    store: ReturnType<typeof createObjectByteJournal>;
+    snapshot: ObjectJournalWriter | null | undefined;
+  }> {
+    const activeWriter = writers.get(handle);
+    if (activeWriter) {
+      const snap = (await activeWriter.journal.head(opts.signal)) ?? activeWriter.writer;
+      return { store: activeWriter.journal, snapshot: snap };
+    }
+    const priority = opts.priority ?? "interactive";
+    const companyId = extractCompanyIdFromLogRef(handle.logRef);
+    const custom = options.resolveCompanyBackend
+      ? await options.resolveCompanyBackend(companyId)
+      : null;
+    if (custom) {
+      const primaryStore = companyByoJournal(custom.provider, companyId, handle.logRef, priority);
+      const primarySnap = await primaryStore.head(opts.signal);
+      if (primarySnap && !primarySnap.head.deleted) {
+        if (!primarySnap.head.closed && custom.fallbackReadDefault) {
+          const markerKey = pendingMigrationMarkerKey(companyId, handle.logRef);
+          const pendingMarker = await custom.provider.headObject({
+            objectKey: markerKey,
+            signal: opts.signal,
+          });
+          if (pendingMarker.exists) {
+            const fallbackStore = defaultJournal(handle.logRef, priority);
+            const fallbackSnap = await fallbackStore.head(opts.signal);
+            if (
+              fallbackSnap &&
+              !fallbackSnap.head.deleted &&
+              fallbackSnap.head.end > primarySnap.head.end
+            ) {
+              return { store: fallbackStore, snapshot: fallbackSnap };
+            }
+          }
+        }
+        return { store: primaryStore, snapshot: primarySnap };
+      }
+      if (!custom.fallbackReadDefault) {
+        return { store: primaryStore, snapshot: primarySnap };
+      }
+    }
+    const fallbackStore = defaultJournal(handle.logRef, priority);
+    return { store: fallbackStore, snapshot: await fallbackStore.head(opts.signal) };
   }
   function schedule(state: WriterState) {
     if (state.closed || state.failure || state.timer || state.flushing || !state.pending.length)
@@ -232,13 +496,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
   return {
     async begin(input) {
       const logRef = `${input.companyId}/${input.agentId}/${input.runId}`;
-      const store = journal(logRef);
-      const writer = await store.claim({
-        assertAuthority: () => options.assertWriterAuthority(input),
-        newRun: input.newRun,
-        signal: input.signal,
-      });
-      const sourcePrefixVerified = writer.head.generation > 1 && await store.hasVerifiedSourcePrefix(writer.head, input.signal);
+      const { store, writer, sourcePrefixVerified } = await claimWriteJournal(input, logRef);
       const handle: RunLogHandle = {
         store: "s3_segments",
         logRef,
@@ -336,8 +594,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
     },
     async read(handle, opts = {}) {
       if (handle.store !== "s3_segments" && handle.store !== "s3_archive") throw new Error("Invalid object run log backend");
-      const store = journal(handle.logRef, opts.priority ?? "interactive"),
-        snapshot = await store.head(opts.signal) ?? writers.get(handle)?.writer;
+      const { store, snapshot } = await resolveReadSnapshot(handle, opts);
       if (!snapshot || snapshot.head.deleted) throw notFound("Run log not found");
       const offset = Math.max(0, opts.offset ?? 0),
         limit = opts.limitBytes ?? 256_000;
@@ -402,7 +659,25 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
     },
     async remove(handle, signal) {
       if (handle.store !== "s3_segments" && handle.store !== "s3_archive") throw new Error("Invalid object run log backend");
-      await journal(handle.logRef, "background").remove(signal);
+      const companyId = extractCompanyIdFromLogRef(handle.logRef);
+      const custom = options.resolveCompanyBackend
+        ? await options.resolveCompanyBackend(companyId)
+        : null;
+      if (custom) {
+        await custom.provider
+          .deleteObject({
+            objectKey: pendingMigrationMarkerKey(companyId, handle.logRef),
+            signal,
+          })
+          .catch(() => {});
+        await companyByoJournal(custom.provider, companyId, handle.logRef, "background").remove(signal);
+        const dj = defaultJournal(handle.logRef, "background");
+        if ((await dj.head(signal)) !== null) {
+          await dj.remove(signal);
+        }
+        return;
+      }
+      await defaultJournal(handle.logRef, "background").remove(signal);
     },
     async flushInflightMirrors() {
       await Promise.all([...writers.values()].map(flush));

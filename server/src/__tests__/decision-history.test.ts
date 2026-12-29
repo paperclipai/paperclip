@@ -1030,7 +1030,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
       const captureCalls = <T>(fn: () => Promise<T>) => captureClientQueries(planDb, fn);
       const explainGeneric = (captured: Parameters<typeof explainGenericPlan>[1]) => explainGenericPlan(planDb, captured);
 
-      const actor = { type: "board" as const, userId, isInstanceAdmin: true, companyIds: [companyId] };
+      const actor = { type: "board" as const, userId, source: "local_implicit" as const, isInstanceAdmin: true, companyIds: [companyId] };
       const historySvc = decisionHistoryService(planDb);
 
       const newest = await captureCalls(() => historySvc.list(companyId, { actor, userId, scope: "all", limit: 10, sort: "newest" }));
