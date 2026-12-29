@@ -591,6 +591,22 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
     expect(logged[0]!.details).toMatchObject({ messageId: retried.body.id, recipientUserIds: [ctx.recipient] });
   });
 
+  it("saves a read and its activity entry together, so a retry after a failed entry still records it", async () => {
+    const ctx = await seed();
+    const chats = `/api/companies/${ctx.companyId}/direct-chats`;
+    await ctx.as(ctx.sender).post(`${chats}/${ctx.recipient}/messages`).send({ body: "Lunch?" });
+    const svc = directChatService(db);
+    await expect(
+      svc.markRead(ctx.companyId, ctx.recipient, ctx.sender, {}, async () => { throw new Error("activity down"); }),
+    ).rejects.toThrow("activity down");
+
+    const retried = await ctx.as(ctx.recipient).post(`${chats}/${ctx.sender}/read`).send({});
+    expect(retried.body).toEqual({ changed: true });
+    const logged = await db.select().from(activityLog).where(eq(activityLog.action, "direct_chat.read"));
+    expect(logged).toHaveLength(1);
+    expect((await ctx.as(ctx.recipient).post(`${chats}/${ctx.sender}/read`).send({})).body).toEqual({ changed: false });
+  });
+
   it("does not move a conversation's times back when a send lands after a newer write", async () => {
     const ctx = await seed();
     const chats = `/api/companies/${ctx.companyId}/direct-chats`;
