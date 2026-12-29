@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  agentFileRoots,
   agents,
   authUsers,
   companies,
@@ -39,13 +40,13 @@ import {
   readManagedAgentInstructionCacheGeneration,
   rememberManagedAgentInstructionBundle,
 } from "../services/native-runtime/runtime-instruction-cache.js";
+import * as storageModule from "../storage/index.js";
 import { createStorageService } from "../storage/service.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import {
   bindStagedNativeRuntimeSkillAssets,
   stageNativeRuntimeSkillAssets,
 } from "../services/native-runtime/runtime-skill-preservation.js";
-import * as agentFileDurability from "../services/agent-file-durability.js";
 import { agentInstructionsService } from "../services/agent-instructions.js";
 import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
@@ -329,6 +330,12 @@ describePg("warm controller & post-environment fast-path (embedded postgres + st
     const home = await mkdtemp(join(tmpdir(), "pc-warm-skill-instr-"));
     tempDirs.push(home);
     vi.stubEnv("PAPERCLIP_HOME", home);
+    vi.stubEnv("PAPERCLIP_DURABLE_AGENT_FILES", "true");
+    const fakeRemoteStorage = createStorageService({
+      ...createLocalDiskStorageProvider(join(home, "objects")),
+      id: "s3",
+    });
+    vi.spyOn(storageModule, "getStorageService").mockReturnValue(fakeRemoteStorage);
 
     const companyId = randomUUID();
     const agentId = randomUUID();
@@ -468,29 +475,31 @@ describePg("warm controller & post-environment fast-path (embedded postgres + st
     });
     expect(ctx3.instructions.bundle.digest).not.toBe(ctx1.instructions.bundle.digest);
 
-    // Mid-commit race regression: begin an instruction save whose pre-commit
-    // `invalidateAgentFileProjection` has already fired, perform a concurrent
-    // `buildNativeRuntimeContext` read BEFORE the `fileStorageDb` save transaction
-    // commits (which caches pre-commit v2), then let the save commit v3 and assert
-    // the next `buildNativeRuntimeContext` read serves v3 rather than stale v2!
+    // Mid-commit race regression on durable storage (`agent_file_roots` head already
+    // exists from v2, so concurrent readers read the committed v2 durable head without
+    // waiting on the writer's `agents FOR UPDATE` lock): pause `fakeRemoteStorage.putFile`
+    // inside `persistDurableAgentFiles` AFTER pre-commit `invalidateAgentFileProjection`
+    // has run, execute a concurrent `buildNativeRuntimeContext` read (which caches v2),
+    // then let `revisions.commit` commit v3 on `fileStorageDb` and verify post-commit
+    // invalidation serves v3 on the next read!
+    expect(await db.select().from(agentFileRoots).where(eq(agentFileRoots.agentId, agentId))).toHaveLength(1);
     const head2 = (await revisions.readCurrent({ companyId, agentId }, editorActor))!;
     let enteredMidCommit!: () => void;
     let releaseMidCommit!: () => void;
+    let midCommitIntercepted = false;
     const midCommitReached = new Promise<void>((r) => {
       enteredMidCommit = r;
     });
     const midCommitGate = new Promise<void>((r) => {
       releaseMidCommit = r;
     });
-    const realPersistDurable = agentFileDurability.persistDurableAgentFiles;
-    const persistSpy = vi
-      .spyOn(agentFileDurability, "persistDurableAgentFiles")
-      .mockImplementationOnce(async (...args) => {
-        const persisted = await realPersistDurable(...args);
-        enteredMidCommit();
-        await midCommitGate;
-        return persisted;
-      });
+    const realPutFile = fakeRemoteStorage.putFile.bind(fakeRemoteStorage);
+    const putFileSpy = vi.spyOn(fakeRemoteStorage, "putFile").mockImplementationOnce(async (...args) => {
+      midCommitIntercepted = true;
+      enteredMidCommit();
+      await midCommitGate;
+      return realPutFile(...args);
+    });
     try {
       const pendingCommitV3 = revisions.commit(
         {
@@ -504,7 +513,6 @@ describePg("warm controller & post-environment fast-path (embedded postgres + st
         editorActor,
       );
       await midCommitReached;
-      // Concurrent reader runs AFTER pre-commit invalidation, BEFORE v3 commits:
       const midCommitCtx = await buildNativeRuntimeContext({
         db,
         agent: agentRow!,
@@ -513,12 +521,13 @@ describePg("warm controller & post-environment fast-path (embedded postgres + st
         runtimeSkillEntries: [],
         appTools: "disabled",
       });
+      expect(midCommitIntercepted).toBe(true);
       expect(midCommitCtx.instructions.bundle.digest).toBe(ctx3.instructions.bundle.digest);
       releaseMidCommit();
       await pendingCommitV3;
     } finally {
       releaseMidCommit();
-      persistSpy.mockRestore();
+      putFileSpy.mockRestore();
     }
 
     const ctx4 = await buildNativeRuntimeContext({
@@ -536,15 +545,10 @@ describePg("warm controller & post-environment fast-path (embedded postgres + st
       { path: "SKILL.md", content: Buffer.from("# Fast Skill\n"), mode: 0o444 },
     ]);
     const ctxWithSkill = {
-      ...ctx3,
+      ...ctx4,
       skills: [{ key: "fast-skill", runtimeName: "fast-skill", versionId: null, bundle: skillBundle }],
     };
     ctxWithSkill.aggregateDigest = canonicalNativeRuntimeContextDigest(ctxWithSkill);
-
-    const fakeRemoteStorage = createStorageService({
-      ...createLocalDiskStorageProvider(join(home, "objects")),
-      id: "s3",
-    });
 
     const makeExec = (rId: string) =>
       buildNativeExecutionInput({
