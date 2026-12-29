@@ -633,9 +633,10 @@
       "chat-catalog-domains/runtime-support.ts",
       "chat-catalog-domains/runtime-agents.ts",
       "chat-catalog-domains/identity-support.ts",
+      "chat-catalog-domains/turn-response-card.ts",
       "chat-scenarios/agents.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.runtime.hire-denied.v3",
+    "oracleVersion": "paperclip.chat-catalog.runtime.hire-denied.v4",
     "coverageGaps": [],
     "expectedRunCount": 1,
     "turnTimeoutMs": 120000,
@@ -840,7 +841,7 @@
       "../../ui/src/components/task-chat/TaskChatComposer.tsx",
       "chat-scenarios/app-permissions.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.app-review.v9",
+    "oracleVersion": "paperclip.chat-catalog.app-review.v10",
     "expectedRunCount": 6,
     "expectedHumanMessageCount": 3,
     "minimumRunCount": 6,
@@ -4055,12 +4056,18 @@
       "chat-catalog-domains/identity-questions-and-approvals.ts",
       "chat-scenarios/questions-and-approvals.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.identity.v1",
-    "expectedRunCount": 2,
+    "oracleVersion": "paperclip.chat-catalog.identity.defer-and-reopen.v2",
+    "expectedRunCount": 4,
     "turnTimeoutMs": 120000,
     "attemptTimeoutMs": 300000,
     "modulePath": "./chat-catalog-domains/identity-questions-and-approvals.js",
-    "exportName": "questionIdentityCases"
+    "exportName": "questionIdentityCases",
+    "minimumRunCount": 2,
+    "runPolicy": {
+      "kind": "source-settled-with-active-work",
+      "maximumActiveWorkerRuns": 1,
+      "leadOwnedTasks": true
+    }
   },
   {
     "scenarioId": "questions-and-approvals.duplicate-answer",
@@ -4070,7 +4077,7 @@
       "chat-catalog-domains/internal-support.ts",
       "chat-scenarios/questions-and-approvals.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.answer-delivery.v2",
+    "oracleVersion": "paperclip.chat-catalog.answer-delivery.v3",
     "expectedRunCount": 4,
     "minimumRunCount": 2,
     "turnTimeoutMs": 120000,
@@ -4114,7 +4121,7 @@
       "cleanup-verification.ts",
       "runner.spec.ts"
     ],
-    "oracleVersion": "paperclip.chat-catalog.required-question.v6",
+    "oracleVersion": "paperclip.chat-catalog.required-question.v7",
     "expectedRunCount": 2,
     "turnTimeoutMs": 120000,
     "attemptTimeoutMs": 300000,
@@ -4129,7 +4136,7 @@
       "chat-catalog-domains/identity-questions-and-approvals.ts",
       "chat-scenarios/questions-and-approvals.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.identity.necessary-question.v3",
+    "oracleVersion": "paperclip.chat-catalog.identity.necessary-question.v4",
     "expectedRunCount": 4,
     "minimumRunCount": 1,
     "turnTimeoutMs": 120000,
@@ -4147,7 +4154,7 @@
       "../../server/src/services/chat-completion-delivery.ts",
       "chat-catalog-domains/turn-response-card.ts"
     ],
-    "oracleVersion": "paperclip.chat-catalog.plan-review.v7",
+    "oracleVersion": "paperclip.chat-catalog.plan-review.v8",
     "expectedRunCount": 3,
     "minimumRunCount": 1,
     "turnTimeoutMs": 120000,
@@ -5292,11 +5299,14 @@
       "chat-catalog-domains/runtime-queue.ts",
       "chat-catalog-domains/runtime-busy-worker.ts",
       "chat-catalog-domains/runtime-support.ts",
+      "chat-catalog-domains/runtime-task-reports.ts",
+      "chat-catalog-run-policy.ts",
+      "user-actions.ts",
       "chat-scenarios/steering.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.runtime.approval-delivery.v8",
+    "oracleVersion": "paperclip.chat-catalog.runtime.approval-delivery.v9",
     "coverageGaps": [],
-    "expectedRunCount": 5,
+    "expectedRunCount": 7,
     "minimumRunCount": 4,
     "turnTimeoutMs": 120000,
     "attemptTimeoutMs": 900000,
@@ -5319,14 +5329,16 @@
       "chat-catalog-domains/runtime-queue-controls.ts",
       "chat-catalog-domains/runtime-queue.ts",
       "chat-catalog-domains/runtime-cited-delivery.ts",
+      "chat-catalog-domains/runtime-task-reports.ts",
+      "chat-catalog-run-policy.ts",
       "chat-catalog-domains/runtime-busy-worker.ts",
       "chat-catalog-domains/runtime-support.ts",
       "chat-catalog-domains/identity-support.ts",
       "chat-scenarios/steering.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.runtime-discard.v8",
+    "oracleVersion": "paperclip.chat-catalog.runtime-discard.v9",
     "coverageGaps": [],
-    "expectedRunCount": 5,
+    "expectedRunCount": 8,
     "minimumRunCount": 4,
     "expectedHumanMessageCount": 2,
     "turnTimeoutMs": 120000,
@@ -5352,12 +5364,15 @@
       "chat-catalog-domains/runtime-support.ts",
       "chat-catalog-domains/identity-support.ts",
       "chat-catalog-domains/internal-support.ts",
+      "chat-catalog-domains/runtime-task-reports.ts",
+      "chat-catalog-run-policy.ts",
+      "user-actions.ts",
       "chat-rendered-links.ts",
       "chat-scenarios/steering.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.edit-queued-message.structural.v7",
+    "oracleVersion": "paperclip.chat-catalog.edit-queued-message.structural.v8",
     "coverageGaps": [],
-    "expectedRunCount": 3,
+    "expectedRunCount": 5,
     "minimumRunCount": 2,
     "turnTimeoutMs": 120000,
     "attemptTimeoutMs": 720000,
@@ -5376,7 +5391,7 @@
         "succeeded": 2
       },
       "maximumTerminalStatusCounts": {
-        "succeeded": 3
+        "succeeded": 5
       }
     },
     "modulePath": "./chat-catalog-domains/runtime-queue-controls.js",
@@ -5451,11 +5466,13 @@
       "chat-catalog-domains/runtime-queue.ts",
       "chat-catalog-domains/runtime-busy-worker.ts",
       "chat-catalog-domains/runtime-support.ts",
+      "chat-catalog-domains/runtime-task-reports.ts",
+      "chat-catalog-run-policy.ts",
       "chat-scenarios/steering.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.runtime-queue.v4",
+    "oracleVersion": "paperclip.chat-catalog.runtime-queue.v5",
     "coverageGaps": [],
-    "expectedRunCount": 3,
+    "expectedRunCount": 5,
     "turnTimeoutMs": 120000,
     "attemptTimeoutMs": 720000,
     "setupPolicy": {
@@ -5467,7 +5484,8 @@
       ]
     },
     "modulePath": "./chat-catalog-domains/runtime-queue.js",
-    "exportName": "runtimeQueueCases"
+    "exportName": "runtimeQueueCases",
+    "minimumRunCount": 2
   },
   {
     "scenarioId": "steering.steer-active",
@@ -5477,15 +5495,17 @@
       "chat-catalog-domains/runtime-queue.ts",
       "chat-catalog-domains/runtime-cited-delivery.ts",
       "chat-catalog-domains/runtime-interruption.ts",
+      "chat-catalog-domains/runtime-task-reports.ts",
+      "chat-catalog-run-policy.ts",
       "chat-catalog-domains/runtime-busy-worker.ts",
       "chat-catalog-domains/runtime-support.ts",
       "chat-catalog-domains/identity-support.ts",
       "registered-artifact.ts",
       "chat-scenarios/steering.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.runtime.steer-active.v9",
+    "oracleVersion": "paperclip.chat-catalog.runtime.steer-active.v10",
     "coverageGaps": [],
-    "expectedRunCount": 3,
+    "expectedRunCount": 5,
     "minimumRunCount": 2,
     "turnTimeoutMs": 120000,
     "attemptTimeoutMs": 720000,

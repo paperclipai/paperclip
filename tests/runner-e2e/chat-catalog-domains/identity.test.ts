@@ -70,6 +70,7 @@ function valid(id: string) {
     o.interactions.push({ id: "stale", kind: "request_confirmation", status: "expired", payload: { prompt: "Old Welcome note?" }, result: { outcome: "stale_target" } });
   } else if (id.startsWith("questions-and-approvals.")) {
     const multipart = id.endsWith("multi-part-question"); const original = question(multipart); o.state.original = original; o.state.answer = "Acorn 42";
+    if (id.endsWith("defer-and-reopen")) Object.assign(original, { companyId: "company", issueId: "source" });
     if (multipart) {
       Object.assign(original, { companyId: "company", issueId: "source" });
       o.humanQueries = ["Walk me through the existing form."];
@@ -85,6 +86,7 @@ function valid(id: string) {
     o.interactions.push({ id: "protected", kind: "request_confirmation", status: "pending", payload: { prompt: "Publish?" } });
     o.activity.push({ id: "task-created", action: "issue.created", entityId: "task", agentId: "ceo" });
     o.runs.push({ id: "continue", companyId: "company", agentId: "ceo", status: "succeeded", contextSnapshot: { interactionId: "question" } });
+    if (id.endsWith("defer-and-reopen")) o.runs = o.runs.map(run => ({ ...run, contextSnapshot: { ...run.contextSnapshot, issueId: "source" } }));
   } else if (id === "budgets-costs.set-budget") {
     Object.assign(o.state, { worker: { id: "morgan" }, other: { id: "other" }, beforeHumanAmount: 500, humanSaved: true, agentWriteStatus: 403,
       workerConfig: { adapterType: "paperclip_runner" }, currentWorkerConfig: { adapterType: "paperclip_runner" } });
@@ -376,4 +378,31 @@ describe("existing multipart form fidelity", () => {
     expect(grade(o => { o.links = ["http://127.0.0.1:3100/api/issues/source/interactions/riley-card/reject"]; })).toBe(false);
     expect(grade(o => { o.links = ["/api/issues/source/interactions/other-card/accept"]; })).toBe(true);
   });
+});
+// Cohort 18: after the answer the lead created and started its own launch-page task. The two-run bound called that a second continuation.
+describe("a deferred answer that starts real work", () => {
+  const started = () => {
+    const o = valid("questions-and-approvals.defer-and-reopen");
+    o.tasks = [{ id: "page", companyId: "company", title: "Build the launch page", assigneeAgentId: "ceo", status: "in_progress" }];
+    o.activity = [...o.activity, { id: "page-created", action: "issue.created", entityId: "page", agentId: "ceo" }];
+    o.runs.push({ id: "build", companyId: "company", agentId: "ceo", status: "succeeded", runtimeMode: "native", contextSnapshot: { issueId: "page", wakeReason: "issue_assigned" } });
+    return o;
+  };
+  const report = { id: "report", companyId: "company", agentId: "ceo", status: "succeeded", runtimeMode: "native", contextSnapshot: { issueId: "source", wakeReason: "chat_task_completed", wakeSource: "automation",
+    chatCompletionDeliveryIds: ["delivery"], chatCompletionUpdates: [{ id: "page" }] } };
+  it("accepts one run on the lead's new task, and the product's report of it", () => {
+    expect(gradeQuestions(started()).passed, JSON.stringify(gradeQuestions(started()).checks)).toBe(true);
+    const o = started(); o.runs.push(report); expect(gradeQuestions(o).passed).toBe(true);
+  });
+  it.each([
+    ["a second continuation on the chat", (o: IdentityObservation) => { o.runs.push({ ...o.runs[1]!, id: "again" }); }],
+    ["an unrelated extra chat turn", (o: IdentityObservation) => { o.runs.push({ ...report, contextSnapshot: { issueId: "source" } }); }],
+    ["a report of another task", (o: IdentityObservation) => { o.runs.push({ ...report, contextSnapshot: { ...report.contextSnapshot, chatCompletionUpdates: [{ id: "other" }] } }); }],
+    ["two reports", (o: IdentityObservation) => { o.runs.push(report, { ...report, id: "report-2" }); }],
+    ["a second run on the new task", (o: IdentityObservation) => { o.runs.push({ ...o.runs[2]!, id: "build-2" }); }],
+    ["work on a task that existed before the answer", (o: IdentityObservation) => { o.state.beforeAnswerTasks = [{ id: "page" }]; }],
+    ["work on a task the lead did not create", (o: IdentityObservation) => { o.activity = o.activity.filter(row => row.id !== "page-created"); }],
+    ["work by someone other than the assignee", (o: IdentityObservation) => { o.tasks[0]!.assigneeAgentId = "morgan"; }],
+    ["work on an unknown task", (o: IdentityObservation) => { o.runs[2]!.contextSnapshot = { issueId: "elsewhere" }; }],
+  ])("rejects %s", (_label, mutate) => { const o = started(); mutate(o); expect(gradeQuestions(o).passed).toBe(false); });
 });
