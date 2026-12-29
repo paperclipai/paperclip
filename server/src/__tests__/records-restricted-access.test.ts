@@ -538,11 +538,11 @@ describeEmbeddedPostgres("Restricted record databases explicit permissions enfor
       ).toBe(true);
     }
 
-    // Company owner can still use explicit audited breakGlass=true read, whereas member cannot
+    // ?breakGlass=true does not bypass restricted record databases for owners or members
     await request(app)
       .get(`/api/companies/${companyId}/record-databases/${accountsDbId}?breakGlass=true`)
       .set("x-test-user-id", ownerOutsideId)
-      .expect(200);
+      .expect(403);
 
     await request(app)
       .get(`/api/companies/${companyId}/record-databases/${accountsDbId}?breakGlass=true`)
