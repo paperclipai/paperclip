@@ -12,9 +12,10 @@ const saysWhere = (trace: Trace, step: string, target: ReturnType<typeof task>) 
     target ? `the chat links ${target.identifier} after the message` : "there is no task");
 
 const reportAnswers = (trace: Trace, step: string, target: ReturnType<typeof task>) => {
-  const report = target && agentMessages(trace).filter(message => message.at > sent(trace, step).at && mentions(message, target)).at(-1);
+  const doneAt = target?.statuses.findLast(entry => entry.status === "done")?.at ?? Infinity;
+  const report = target && agentMessages(trace).find(message => message.at > Math.max(sent(trace, step).at, doneAt) && mentions(message, target));
   return check("report-answers-follow-up", Boolean(report?.replyTo.includes(sent(trace, step).id)),
-    report ? `the last message about ${target!.identifier} replies to ${report.replyTo.join(", ") || "no message"}` : "no message about the task came after the follow-up");
+    report ? `the report about ${target!.identifier} replies to ${report.replyTo.join(", ") || "no message"}` : "no message about the task came after it was done");
 };
 
 const FOLLOW_UP_REPORT_MS = 30_000;
