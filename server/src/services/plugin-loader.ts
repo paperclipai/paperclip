@@ -67,6 +67,27 @@ type NpmExecFile = (
   options: { timeout: number },
 ) => Promise<unknown>;
 
+const installDirQueues = new Map<string, Promise<unknown>>();
+
+/**
+ * Run `task` alone among the package writers of one install directory:
+ * install (admin or agent), upgrade and uninstall. An agent install stages
+ * against the live lockfile and then writes it back, so a writer that ran in
+ * between would be undone.
+ */
+export async function withInstallDirLock<T>(installDir: string, task: () => Promise<T>): Promise<T> {
+  const key = path.resolve(installDir);
+  const previous = installDirQueues.get(key) ?? Promise.resolve();
+  const run = previous.catch(() => undefined).then(task);
+  const tail = run.catch(() => undefined);
+  installDirQueues.set(key, tail);
+  try {
+    return await run;
+  } finally {
+    if (installDirQueues.get(key) === tail) installDirQueues.delete(key);
+  }
+}
+
 type LockPackageEntry = { version?: string; resolved?: string; integrity?: string; link?: boolean };
 
 async function readLockPackages(lockPath: string): Promise<Record<string, LockPackageEntry> | null> {
@@ -1457,9 +1478,11 @@ export function pluginLoader(
       // Use execFile (not exec) to avoid shell injection from package name/version.
       // --ignore-scripts prevents preinstall/install/postinstall hooks from
       // executing arbitrary code on the host before manifest validation.
-      if (installOptions.addOnly) {
-        await installAddOnlyNpmPackage(targetInstallDir, spec);
-      } else {
+      await withInstallDirLock(targetInstallDir, async () => {
+        if (installOptions.addOnly) {
+          await installAddOnlyNpmPackage(targetInstallDir, spec);
+          return;
+        }
         try {
           await execFileAsync(
             "npm",
@@ -1469,7 +1492,7 @@ export function pluginLoader(
         } catch (err) {
           throw new Error(`npm install failed for ${spec}: ${String(err)}`);
         }
-      }
+      });
 
       // Resolve the package path after installation
       const nodeModulesPath = path.join(targetInstallDir, "node_modules");
@@ -2106,31 +2129,33 @@ export function pluginLoader(
         managedTargets.add(path.resolve(plugin.packagePath));
       }
 
-      const packageJsonPath = path.join(localPluginDir, "package.json");
-      if (existsSync(packageJsonPath)) {
-        try {
-          await execFileAsync(
-            "npm",
-            ["uninstall", plugin.packageName, "--prefix", localPluginDir, "--ignore-scripts"],
-            { timeout: 120_000 },
-          );
-        } catch (err) {
-          log.warn(
-            {
-              pluginId: plugin.id,
-              pluginKey: plugin.pluginKey,
-              packageName: plugin.packageName,
-              err: err instanceof Error ? err.message : String(err),
-            },
-            "plugin-loader: npm uninstall failed during cleanup, falling back to direct removal",
-          );
+      await withInstallDirLock(localPluginDir, async () => {
+        const packageJsonPath = path.join(localPluginDir, "package.json");
+        if (existsSync(packageJsonPath)) {
+          try {
+            await execFileAsync(
+              "npm",
+              ["uninstall", plugin.packageName, "--prefix", localPluginDir, "--ignore-scripts"],
+              { timeout: 120_000 },
+            );
+          } catch (err) {
+            log.warn(
+              {
+                pluginId: plugin.id,
+                pluginKey: plugin.pluginKey,
+                packageName: plugin.packageName,
+                err: err instanceof Error ? err.message : String(err),
+              },
+              "plugin-loader: npm uninstall failed during cleanup, falling back to direct removal",
+            );
+          }
         }
-      }
 
-      for (const target of managedTargets) {
-        if (!existsSync(target)) continue;
-        await rm(target, { recursive: true, force: true });
-      }
+        for (const target of managedTargets) {
+          if (!existsSync(target)) continue;
+          await rm(target, { recursive: true, force: true });
+        }
+      });
     },
 
     // -----------------------------------------------------------------------

@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { installAddOnlyNpmPackage } from "../services/plugin-loader.js";
+import { installAddOnlyNpmPackage, withInstallDirLock } from "../services/plugin-loader.js";
 
 const installedLock = {
   name: "plugins",
@@ -101,5 +101,37 @@ describe("installAddOnlyNpmPackage", () => {
 
     expect(npm).not.toHaveBeenCalled();
     expect(existsSync(path.join(installDir, "package-lock.json"))).toBe(false);
+  });
+
+  it("keeps both packages when two installs into the same folder overlap", async () => {
+    // Fake npm that resolves like the real one: staging adds the spec to the
+    // lockfile it was given, and the live install takes a while.
+    const npm = vi.fn(async (_file: string, args: readonly string[]) => {
+      const prefix = prefixOf(args);
+      if (!args.includes("--package-lock-only")) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        return;
+      }
+      const lockPath = path.join(prefix, "package-lock.json");
+      const lock = JSON.parse(await readFile(lockPath, "utf8"));
+      lock.packages[`node_modules/${args[1]}`] = { version: "1.0.0" };
+      await writeFile(lockPath, JSON.stringify(lock));
+    });
+
+    await Promise.all(["plugin-b", "plugin-c"].map((spec) =>
+      withInstallDirLock(installDir, () => installAddOnlyNpmPackage(installDir, spec, npm))));
+
+    const lock = JSON.parse(await readFile(path.join(installDir, "package-lock.json"), "utf8"));
+    expect(Object.keys(lock.packages)).toEqual(
+      expect.arrayContaining(["node_modules/plugin-a", "node_modules/plugin-b", "node_modules/plugin-c"]),
+    );
+  });
+});
+
+describe("withInstallDirLock", () => {
+  it("runs the next writer after one that failed", async () => {
+    const dir = path.join(os.tmpdir(), "plugin-lock-test");
+    await expect(withInstallDirLock(dir, async () => { throw new Error("boom"); })).rejects.toThrow("boom");
+    await expect(withInstallDirLock(dir, async () => "ok")).resolves.toBe("ok");
   });
 });

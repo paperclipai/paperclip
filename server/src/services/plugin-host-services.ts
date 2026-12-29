@@ -3347,6 +3347,11 @@ export function buildHostServices(
           const membership = await access.getMembership(companyId, params.principalType as PrincipalType, params.principalId);
           if (!membership) throw new Error("Principal is not a member of this company");
         }
+        // The install route trusts plugins:install only when an instance admin
+        // saved it, and here the plugin names the grantor itself.
+        if (params.grants.some((grant) => grant.permissionKey === "plugins:install")) {
+          throw new Error("Plugins cannot grant plugins:install; an instance admin turns it on from the agent's permissions");
+        }
         await access.setPrincipalGrants(
           companyId,
           params.principalType as PrincipalType,
