@@ -1,4 +1,4 @@
-import { lazy, Suspense, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { lazy, memo, Suspense, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { groupImageResources } from "./image-resources";
 import { McpAppTurnViews } from "@/components/mcp-app/McpAppTurnViews";
 import { TaskBrowserActivity } from "../task-side-panel/TaskBrowserActivity";
@@ -284,6 +284,13 @@ function TypewrittenWelcome({ item, historyVisible, onComplete }: {
   </div>;
 }
 
+// Live updates rebuild the timeline wrappers, but retain unchanged task and receipt objects.
+const SettledChatLine = memo(function SettledChatLine(item: Extract<TaskChatItem, { kind: "task_handoff" | "decision_receipt" }>) {
+  return item.kind === "decision_receipt"
+    ? <CoordinatorChatDecisionReceipt receipt={item.receipt} />
+    : <StartedTaskRows attached={false} tasks={[{ ...item.handoff, animateEntry: item.animateEntry }]} />;
+});
+
 function renderItem(
   item: TaskChatItem,
   onApprovalDecision?: (statusItemId: string, optionId: string) => void,
@@ -315,8 +322,8 @@ function renderItem(
 ) {
   switch (item.kind) {
     case "pending_question": return <CoordinatorChatPendingQuestion item={item.question} />;
-    case "task_handoff": return <StartedTaskRows attached={false} tasks={[{ ...item.handoff, animateEntry: item.animateEntry }]} />;
-    case "decision_receipt": return <CoordinatorChatDecisionReceipt receipt={item.receipt} />;
+    case "task_handoff":
+    case "decision_receipt": return <SettledChatLine {...item} />;
     case "browser": return <TaskBrowserActivity browser={item.browser} label={item.label} onOpen={onOpenBrowser} />;
     case "timer":
       return (

@@ -115,6 +115,7 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
             <AgentCharacter
               agent={activeAgent}
               size={40}
+              motion="pointer"
               trackingScope="page"
               followCursor
               className="pointer-events-none align-middle [&_canvas]:scale-105"
@@ -333,7 +334,7 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
                   onClick={event => { if (onSelect) { event.preventDefault(); onSelect(agent); } }}
                   className="shrink-0 after:absolute after:inset-0 after:rounded-md focus-visible:outline-none focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring">
                   {uiRefresh && selected && !agent.appearance?.customAvatarAssetId
-                    ? <AgentCharacter agent={agent} size={40} trackingScope="page" followCursor className="pointer-events-none align-middle [&_canvas]:scale-120" />
+                    ? <AgentCharacter agent={agent} size={40} motion="pointer" trackingScope="page" followCursor className="pointer-events-none align-middle [&_canvas]:scale-120" />
                     : <AgentAvatar agent={agent} size={40} />}
                 </Link>
                 <span className="agent-pin-text pointer-events-none relative flex min-w-0 flex-1 flex-col gap-0.5">

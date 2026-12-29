@@ -84,6 +84,34 @@ it("can follow the whole page while measuring gaze from the character and cleani
   expect(remove.mock.calls.some(([event]) => event === "pointermove")).toBe(true);
 });
 
+it("stops drawing the chat portrait once its gaze settles and wakes for the next pointer movement", () => {
+  const page = document.documentElement;
+  const player = createCharacter(target, characterDefinition(appearanceForPalette("arctic-blue")), {
+    trackingScope: "page", displaySize: 40, pointerOnly: true,
+  });
+  players.push(player);
+  intersect([{ isIntersecting: true }]);
+  expect(frames.size).toBe(0);
+
+  function settle() {
+    const start = performance.now();
+    for (let i = 1; i <= 8 && frames.size; i++) {
+      expect(frames.size).toBe(1);
+      const [id, frame] = [...frames][0];
+      frames.delete(id);
+      frame(start + i * 100);
+    }
+    expect(frames.size).toBe(0);
+    return renderer.render.mock.calls.at(-1)?.[3];
+  }
+  for (const clientX of [100, 200]) {
+    page.dispatchEvent(Object.assign(new Event("pointermove"), { pointerType: "mouse", clientX, clientY: 0 }));
+  }
+  expect(settle().x).toBe(1);
+  page.dispatchEvent(new Event("pointerleave"));
+  expect(settle()).toEqual({ x: 0, y: 0 });
+});
+
 it("blends from the displayed pose and can reverse a sleep transition mid-frame", () => {
   const player = create();
   intersect([{ isIntersecting: true }]);
