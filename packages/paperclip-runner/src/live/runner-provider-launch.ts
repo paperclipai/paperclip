@@ -251,6 +251,39 @@ export function validatePreparedRunnerLaunch(
 }
 
 /**
+ * Retargets an already-validated prepared provider descriptor onto a follow-up
+ * run in the same session lineage when the underlying launch policy/config is
+ * unchanged, then re-validates fail-closed against the target requirements.
+ */
+export function retargetPreparedRunnerProviderLaunch(
+  prepared: PreparedRunnerProviderLaunch,
+  requirements: RunnerProviderLaunchRequirements,
+): PreparedRunnerProviderLaunch {
+  const provider = structuredClone(prepared.provider);
+  if (requirements.provider === "acpx") {
+    provider.runId = requirements.identity.runId;
+  }
+  if (
+    requirements.runtimeContext !== null &&
+    typeof provider.runtimeContext === "object" &&
+    provider.runtimeContext !== null
+  ) {
+    provider.runtimeContext = {
+      ...(provider.runtimeContext as Record<string, unknown>),
+      mcp: structuredClone(requirements.runtimeContext.mcp),
+      aggregateDigest: requirements.runtimeContext.aggregateDigest,
+    };
+  }
+  const retargeted: PreparedRunnerProviderLaunch = {
+    configurationId: prepared.configurationId,
+    requirementsDigest: runnerLaunchRequirementsDigest(requirements),
+    provider,
+  };
+  validatePreparedRunnerLaunch(requirements, retargeted);
+  return retargeted;
+}
+
+/**
  * The directory that the environment resolved for the provider. Core records
  * it for session metadata and recovery; runnerd checks it on its filesystem.
  * Providers without a filesystem working directory return null.

@@ -5,11 +5,94 @@ import { idle, json, send, setup } from "./agent-chat.shared";
 test.use({ trace: "retain-on-failure" });
 test.setTimeout(120_000);
 
-/**
- * Agent chat shared questions, history pagination, and retired opt-out
- * coverage (part 2 of agent-chat-projects-handoff.spec.ts) to keep every
- * serial E2E spec under the 85s shard ceiling.
- */
+for (const selection of [
+  { ids: ["101"] },
+  { ids: ["101", "102"] },
+  {
+    ids: ["101"],
+    urls: [
+      "https://github.com/chat-fixture/frontend",
+      "https://github.com/octocat/Hello-World",
+    ],
+  },
+])
+  test(`authorized repository discovery and selection: ${JSON.stringify(selection)}`, async ({
+    page,
+    request,
+  }) => {
+    const f = await setup(request);
+    try {
+      const secret = await json(
+        await request.post(`/api/companies/${f.company.id}/secrets`, {
+          data: {
+            name: "Deterministic GitHub credential",
+            value: "paperclip-e2e-repository-fixture",
+          },
+        }),
+      );
+      await json(
+        await request.post(`/api/companies/${f.company.id}/tools/connections`, {
+          data: {
+            name: "Fixture GitHub",
+            applicationName: "Fixture GitHub",
+            transport: "rest_api",
+            authKind: "api_key",
+            credentialPolicy: "shared",
+            status: "active",
+            enabled: true,
+            config: {
+              sourceTemplateKey: "github",
+              baseUrl: "https://api.github.com",
+            },
+            credentialSecretRefs: [
+              {
+                configPath: "headers.Authorization",
+                secretId: secret.id,
+                versionSelector: "latest",
+              },
+            ],
+          },
+        }),
+      );
+      const repos = await json(
+        await request.get(
+          `/api/companies/${f.company.id}/project-repositories`,
+        ),
+      );
+      expect(repos.repositories.map((repo: any) => repo.id).sort()).toEqual([
+        "101",
+        "102",
+      ]);
+      await page.goto(f.route);
+      await send(page, {
+        action: "project",
+        name: "Selected repositories",
+        ...selection,
+      });
+      await idle(request, f.chatPath);
+      const project = (
+        await json(await request.get(`/api/companies/${f.company.id}/projects`))
+      )[0];
+      expect(project).toBeTruthy();
+      expect(
+        project.workspaces
+          .map((w: any) => w.metadata?.githubRepositoryId)
+          .filter(Boolean)
+          .sort(),
+      ).toEqual(selection.ids);
+      expect(new Set(project.workspaces.map((w: any) => w.repoUrl)).size).toBe(
+        project.workspaces.length,
+      );
+      await expect(
+        page.getByRole("article", {
+          name: "Project created: Selected repositories",
+        }),
+      ).toHaveCount(1);
+    } finally {
+      await f.restore();
+    }
+  });
+
 test("shared questions resume and existing project reuse creates no project card", async ({
   page,
   request,
@@ -70,10 +153,6 @@ test("shared questions resume and existing project reuse creates no project card
       }),
     );
     expect(ordinaryChild.parentId).toBe(task.id);
-    // The delegated task finishes on its own and wakes the conversation with
-    // a completion reporting turn. Wait for that turn to post its reply and
-    // settle before reading status, or this read can catch the conversation
-    // mid-turn.
     await idle(request, f.chatPath, 4);
     expect(
       (await json(await request.get(`/api/issues/${chat.id}`))).status,
@@ -96,7 +175,6 @@ test("shared history loads older messages without replacing the latest turn", as
     await expect(
       page.getByText("History message 64", { exact: true }),
     ).toBeVisible();
-    // Scroll the shared transcript, including its older-page sentinel.
     await page.getByText("History message 64", { exact: true }).hover();
     for (
       let attempt = 0;

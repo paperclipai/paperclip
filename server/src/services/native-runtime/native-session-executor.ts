@@ -49,7 +49,7 @@ import { crashPoint } from "@paperclipai/shared/crash-points";
 export { nativeUsageCostUsd, nativeUsageBiller, normalizeNativeUsage } from "./native-usage-accounting.js";
 import { measureRunnerOperation, recordRunnerTimingReceipt } from "./runner-operation-timing.js";
 import { formatNativeRunLogEvent } from "./native-run-log-export.js";
-import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
+import { hasAcknowledgedExternalReplyDecline, notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { notifyNativeResultCommit } from "../native-result-commit-notifications.js";
 import { releaseRetainedNativeSessionCleanup } from "../retained-native-session-cleanup-notifications.js";
 import { registerIdleLocalWorkProbe, type IdleLocalWork } from "../idle-local-work.js";
@@ -199,7 +199,8 @@ import { createNativeGitHubAccess, type NativeGitHubAccess } from "./native-gith
 import { resolveGitHubOperationCredentials } from "../github-operation-credentials.js";
 import type { ManagedAiCredentialWritebackBinding } from "../managed-ai-credential-writeback.js";
 import { prepareNativeCredentialWriteback } from "./native-credential-writeback.js";
-import { completeManagedNativeCredentialTurn } from "./managed-native-credentials.js";
+import { createNativeCredentialStore } from "./native-credential-store.js";
+import { completeManagedNativeCredentialTurn, removeLaunchCredentialsOnClose } from "./managed-native-credentials.js";
 import { createLocalNativeQuestionBridge } from "./local-native-question-bridge.js";
 import { createArtifactInstaller, createPluginArtifactInstaller } from "./artifact-transfer.js";
 import { imageGenerationBindingForRun } from "./generate-image-tool.js";
@@ -1501,8 +1502,12 @@ async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, 
   onForcedStopFailed?: (error: unknown) => void;
   timeController?: ReturnType<typeof createRunPreparationTiming>;
   sameSandboxRetirementTarget?: AdapterExecutionTarget | null;
-}) {
-  if (entry.controllerDetachedForRestart) return detachReleasedWarmNativeSession(entry);
+}): Promise<{ localRunnerReaped: boolean }> {
+  let localRunnerReaped = false;
+  if (entry.controllerDetachedForRestart) {
+    await detachReleasedWarmNativeSession(entry);
+    return { localRunnerReaped };
+  }
   const measure = <T>(phase: Parameters<ReturnType<typeof createRunPreparationTiming>>[0], work: () => Promise<T>) =>
     options?.timeController ? options.timeController(phase, work) : work();
   const retirementTask = sameSandboxRetirementTask(entry, options?.sameSandboxRetirementTarget);
@@ -1533,7 +1538,10 @@ async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, 
         // owner, other close errors can mean controller authority is still live.
         const discardable = options?.discardUnsettledSession === true;
         const owner = discardable ? pluginTaskSessionOwners.get(entry.session) : undefined;
-        const retiredWithoutCheckpoint = discardable && (owner
+        localRunnerReaped = !entry.providerLeaseId && !entry.pluginTaskId
+          && error instanceof NativeSessionCloseUnrecoverableError
+          && error.settlement?.localRunnerReaped === true && error.semanticToolsSettled;
+        const retiredWithoutCheckpoint = localRunnerReaped || discardable && (owner
           ? owner.isRetired() || await owner.retireSupersededTask().catch(stopError => {
             options?.onForcedStopFailed?.(stopError);
             return false;
@@ -1559,6 +1567,7 @@ async function closeWarmNativeSession(entry: WarmNativeSession, reason: string, 
         if (collectCopy) await entry.instructionCopy?.collectStopped();
       });
     }
+    return { localRunnerReaped };
   }
   finally { await stopping; }
 }
@@ -1649,8 +1658,8 @@ async function retireWarmPredecessor(
   const directoryWaitDeadline = Date.now() + warmRetirementDirectoryWait.timeoutMs;
   for (;;) {
     try {
-      await closeWarmNativeSession(entry, reason, closeArg);
-      return "retired";
+      const { localRunnerReaped } = await closeWarmNativeSession(entry, reason, closeArg);
+      return localRunnerReaped ? "forgotten" : "retired";
     } catch (error) {
       if (error instanceof AgentDirectoryOperationBusyError) {
         if (Date.now() + warmRetirementDirectoryWait.pollMs <= directoryWaitDeadline) {
@@ -16094,17 +16103,17 @@ async function executePaperclipNativeSessionAttempt(
     }
     return replacement;
   };
-  const retireUnretainedRemoteControllerState = async () => {
-    if (!input.useRunnerd || input.runnerExecutionTarget?.kind !== "remote" || otherSandboxPredecessorEnded) return;
+  const retireUnretainedControllerState = async () => {
+    if (!input.useRunnerd || otherSandboxPredecessorEnded) return;
     let migration: Awaited<ReturnType<typeof migrateRunnerdStateRootForExecution>>;
     try {
       migration = await timeController("state_migration", () => migrateRunnerdStateRootForExecution({
         db: input.db,
         execution: input.execution,
         preparedExecutionAdmission: input.preparedExecutionAdmission,
-        allowVerifiedBackup: true,
+        allowVerifiedBackup: input.runnerExecutionTarget?.kind === "remote",
         retainedWarmOwnerRunId: undefined,
-        allowLocalRecovery: false,
+        allowLocalRecovery: input.runnerExecutionTarget?.kind !== "remote",
         installableRoutinesEnabled: input.installableRoutinesEnabled === true,
         codeModeEnabled: input.codeModeEnabled === true,
         interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled === true,
@@ -16183,14 +16192,11 @@ async function executePaperclipNativeSessionAttempt(
       forgetWarmNativeSession(scope, entry);
     } finally { entry.busy = false; }
     if (preparedCopy) throw new Error("native_instruction_preparation_configuration_changed");
-    if (input.useRunnerd && input.runnerExecutionTarget?.kind === "remote") {
-      if (retirementOutcome === "retired") {
-        await timeController("refresh_warm_projection", () =>
-          refreshRetiredWarmOwnerProjection(controllerProjectionInput(input, { runId: entry.runId, issueId: entry.issueId })),
-        );
-      } else {
-        await retireUnretainedRemoteControllerState();
-      }
+    if (retirementOutcome === "forgotten") await retireUnretainedControllerState();
+    else if (input.useRunnerd && input.runnerExecutionTarget?.kind === "remote") {
+      await timeController("refresh_warm_projection", () =>
+        refreshRetiredWarmOwnerProjection(controllerProjectionInput(input, { runId: entry.runId, issueId: entry.issueId })),
+      );
     }
     persistedWarmSession = loadWarmNativeCheckpoint(
       input.execution,
@@ -16246,7 +16252,7 @@ async function executePaperclipNativeSessionAttempt(
     const registered = warmNativeSessions.get(warmSessionId);
     if (registered && isDifferentSandboxTarget(registered, input.runnerExecutionTarget)) {
       if (forgetUnretiredOwnerOnOtherSandbox(warmSessionId, registered, input.runnerExecutionTarget)) {
-        await retireUnretainedRemoteControllerState();
+        await retireUnretainedControllerState();
       } else if (
         otherSandboxPredecessorEnded &&
         !registered.released &&
@@ -16885,6 +16891,12 @@ async function executePaperclipNativeSessionAttempt(
     },
   );
   let controlPlane = createControlPlanePort();
+  const rebindRunnerInstance = () => {
+    controlPlaneInstanceId = `${effectiveRunnerInstanceId}:control`;
+    liveQuestions.close();
+    liveQuestions = createLiveQuestionsBridge();
+    controlPlane = createControlPlanePort();
+  };
   let native: Awaited<ReturnType<typeof executeNativeSession>>;
   let acceptedOutcome: NativeAcceptedOutcome | null = null;
   let releaseGoalController: (() => void) | null = null;
@@ -17037,7 +17049,9 @@ async function executePaperclipNativeSessionAttempt(
       }
       if (syncPreDescribeIncompatible || syncPostDescribeIncompatible || liveAppsIncompatible) {
         if (usedCachedEntryDescription) pluginTaskDescription = undefined;
+        const previousRunnerInstanceId = effectiveRunnerInstanceId;
         await timeController("retire_warm_entry", () => retireWarmEntry(warmSessionId, entry));
+        if (effectiveRunnerInstanceId !== previousRunnerInstanceId) rebindRunnerInstance();
       } else {
         if (entry.busy && entry.instructionPreparationRunId !== input.execution.binding.runId) throw new Error("native_session_supervisor_busy");
         if (entry.instructionWorkingCopy?.runId && entry.instructionPreparationRunId !== input.execution.binding.runId) {
@@ -17402,10 +17416,7 @@ async function executePaperclipNativeSessionAttempt(
                 eq(heartbeatRuns.agentId, input.execution.binding.agentId),
               ),
             );
-          controlPlaneInstanceId = `${effectiveRunnerInstanceId}:control`;
-          liveQuestions.close();
-          liveQuestions = createLiveQuestionsBridge();
-          controlPlane = createControlPlanePort();
+          rebindRunnerInstance();
           producerUsage = await initProducerUsage();
         }
         remoteWarmRecovery = undefined;
@@ -18905,6 +18916,7 @@ async function executePaperclipNativeSessionAttempt(
         if (stoppedRun && (pendingStartupStop || hasAcknowledgedNativeStopIntent(stoppedRun) || hasAcknowledgedNativeReassignmentStopIntent(stoppedRun)
           || governancePauseStop || hasAcknowledgedNativeLifecycleStopIntent(stoppedRun)
           || hasAcknowledgedNativeGitHubSupersessionStopIntent(stoppedRun)
+          || (stoppedRun.status === "running" && await hasAcknowledgedExternalReplyDecline(input.db, stoppedRun))
           || (stoppedRun.status === "cancelled" && hasAcknowledgedNativeRunStopReceipt(stoppedRun))
           || (error instanceof NativeCancellationPendingRecoveryError && hasAcknowledgedNativeRunStopReceipt(stoppedRun)))) {
           const [settled] = await writeExecutionControl(input.db, [DELIVERY_QUEUES.executionFinalization, DELIVERY_QUEUES.accounting], tx => tx.update(nativeRunFinalizations).set({
@@ -26701,6 +26713,9 @@ async function createRunnerdBackendWithinSessionClaim(
     if (credentials?.bindTurn && !boundManagedSessions.has(session)) {
       boundManagedSessions.add(session);
       return credentials.bindTurn(session);
+    }
+    if (!credentials?.bindTurn && !remoteTarget && !preconfiguredHome && input.execution.provider.kind === "codex") {
+      removeLaunchCredentialsOnClose(session, createNativeCredentialStore({ filename: "auth.json", localHome: join(root, "codex-home") }).remove);
     }
     return session;
   };

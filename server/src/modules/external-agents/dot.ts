@@ -10,6 +10,7 @@ import { duetCanReadRun, duetRunFields, duetTaskCondition, readableDuetTaskIds }
 import { connectDuet, duetDirectTaskPolicy, duetInstructions, duetQuestionGuidance, duetToolDefinitions } from "./duet.js";
 import { dotDirectTaskPolicy } from "./dot-direct.js";
 import { grokDirectTaskPolicy } from "./grok-direct.js";
+import { grokChatDecline } from "./grok-chat-decline.js";
 import { dotFeedbackCursorPattern, dotFeedbackDeferredMessage, dotFeedbackNeedsNextTurn, dotFeedbackReceipt,
   dotFeedbackReceiptLimit, dotFeedbackRequired, readDotFeedbackPage } from "./dot-chat-feedback.js";
 import { isActorLowTrustReview } from "../../services/low-trust-privacy.js";
@@ -20,6 +21,7 @@ import {
   compactGrokChatOffer,
   expandGrokShortReply,
   grokAssignmentInboxInstructions,
+  grokDeclineCall, GROK_DECLINE_REPLY, GROK_DECLINE_INSTRUCTIONS,
   GROK_INLINE_FEEDBACK_MAX_BYTES,
   grokFeedbackPage,
   type GrokFeedbackComment,
@@ -743,6 +745,7 @@ function createBroker(db: Db) {
         accounting: { usage: null, cost: null },
         ...(compact ? { ...compact, completionContract: assignment.projection.completionContract,
           assignmentInstructions: DIRECT_CHAT_INSTRUCTIONS,
+          declineCall: grokDeclineCall(assignmentId),
           replyCall: { assignmentId, requestId: assignmentId, name: GROK_ACCEPT_AND_REPLY,
             arguments: { summary: "", satisfiedContract: compact.replyReport.arguments.completionClaim.contractRevision } },
         } : {}),
@@ -851,7 +854,39 @@ function createBroker(db: Db) {
       await authorizeAcceptedGrokAssignment(principal, assignmentId);
       return { ...receipt, feedback: unread
         ? { status: "feedback_required", message: "Use the combined reply call below to receive the latest corrections." }
-        : { status: "clear" }, completionInstructions: GROK_CHAT_REPLY_INSTRUCTIONS };
+        : { status: "clear" }, completionInstructions: GROK_CHAT_REPLY_INSTRUCTIONS +
+          (unread ? "" : ` For offers with declineCall only. ${GROK_DECLINE_INSTRUCTIONS}`) };
+    },
+    async grokDeclineReply(principal: McpPrincipal, assignmentId: string, requestId: string, args: unknown) {
+      const { binding, assignment } = await authorizeAssignment(principal, assignmentId, true);
+      if (binding.providerKind !== "grok_bot") throw fail("Expected a Grok chat.");
+      const decline = grokChatDecline(assignment, requestId, args);
+      if (assignment.status === "settled") return decline.receipt(db);
+      if (assignment.status !== "accepted") throw fail("This reply has not been accepted.");
+      const heartbeat = await admissionHeartbeat(db);
+      try {
+        await this.read(principal, assignmentId, { compactReply: true });
+        await heartbeat.cancelRun(assignment.runId, "Grok reported that the user declined the reply", {
+          expectedStatus: "running", suppressImmediateRecovery: true,
+          resultJson: { cancelledByActorType: "agent", cancelledByAgentId: binding.agentId },
+          beforeNativeCancellationFence: tx => decline.commit(tx, async query => {
+            const current = await authorizeAcceptedGrokAssignment(principal, assignmentId, query);
+            const { run, issue } = current;
+            if (!issue || run?.driverKind !== "grok_bot_mcp" || isGrokProactiveRequest(run.contextSnapshot, current.binding) ||
+              !await canCombineGrokChatReply(current, query) || run.resultJson?.startupCancellation ||
+              run.resultJson?.nativeCancellation || run.resultJson?.executionCancellation || run.resultJson?.cancellation ||
+              Object.keys(run.resultJson?.semanticToolReceipts ?? {}).length ||
+              await hasUnqueuedExternalChatFeedback(query, current.binding, issue, run.createdAt) ||
+              (await unreadExternalChatFeedbackIds(query, current.binding, assignmentId, issue)).length) {
+              throw fail("The chat changed. Do not publish a declined reply. Check the current assignment.");
+            }
+          }),
+        });
+      } catch (error) {
+        const latest = await authorizeAssignment(principal, assignmentId, true);
+        if (latest.assignment.status !== "settled") throw error;
+      }
+      return decline.receipt(db);
     },
     async grokReportAndFinish(principal: McpPrincipal, assignmentId: string, requestId: string,
       { reportRequestId, report, feedbackReceipt, feedbackCursor }: z.infer<typeof grokReportAndFinishArguments>) {
@@ -1609,6 +1644,11 @@ export function createDotRunnerMcpTools(
       }
       if (name === "paperclip_grok_accept") {
         return { outcome: "completed", result: await broker.grokAccept(principal, String(input.assignmentId), String(input.requestId)) };
+      }
+      if (name === "paperclip_grok_tool" && input.name === GROK_DECLINE_REPLY) {
+        return { outcome: "completed", result: await broker.grokDeclineReply(
+          principal, String(input.assignmentId), String(input.requestId), input.arguments,
+        ) };
       }
       if (name === "paperclip_grok_tool" && input.name === GROK_REPORT_AND_FINISH) {
         return { outcome: "completed", result: await broker.grokReportAndFinish(

@@ -213,7 +213,8 @@ export const ThreePinnedDark: Story = {
     const canvas = within(canvasElement);
     const grid = await canvas.findByRole("region", { name: "Pinned agents" });
     await expect(within(grid).getByRole("link", { name: /Codie/ })).toHaveAttribute("aria-current", "page");
-    await expect(within(grid).getByLabelText("3 unread messages from Codie")).toHaveTextContent("3");
+    await expect(within(grid).getByLabelText("3 unread messages from Codie")).toBeVisible();
+    await expect(within(grid).getByLabelText("3 unread messages from Codie")).toHaveTextContent("");
     await expect(within(grid).getByLabelText("Unread messages from Mayer")).toBeVisible();
     // Nova, Quinn, and Iris auto-surface because they have unread messages (6 total = 2 full rows).
     await expect(within(grid).getByRole("link", { name: /Nova/ })).toBeVisible();

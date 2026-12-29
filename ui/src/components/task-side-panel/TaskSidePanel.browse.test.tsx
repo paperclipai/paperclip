@@ -142,6 +142,7 @@ it("lets the panel's own task lists open a task beside them, once per task", asy
   expect(tabs()).toEqual(["Properties*", "Tasks"]);
   await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="Close Tasks"]')!.click());
   expect(tabs()).toEqual(["Properties*"]);
+  await act(async () => { await vi.waitFor(() => expect(document.activeElement?.getAttribute("data-side-panel-tab-target")).toBe("properties")); });
   await act(async () => [...container.querySelectorAll<HTMLButtonElement>("button")].find((element) => element.getAttribute("aria-label") === "Open a new tab")!.click());
   const launcherItems = [...document.querySelectorAll('[cmdk-item], [role="option"]')];
   const launcherTasks = launcherItems.find((item) => item.textContent?.includes("1 related task"));
