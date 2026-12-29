@@ -754,7 +754,10 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
     const recoveryPromise = loadRecoveryLane(options);
     const reviewsPromise = loadReviewLane(options, idleExternalChatIssueIdsPromise);
     const fastBlockedRootsPromise = loadFastBlockedRootsLane(options);
-    const decisionsLanePromise = loadDecisionLane(options);
+    const decisionsLanePromise = loadDecisionLane({
+      ...options,
+      readCondition: options.actor ? options.readCondition : undefined,
+    });
     const joinsPromise = loadJoinLane(options);
     const failedLanePromise = loadFailedRunLane(options, recoveryPromise);
     const budgetIncidentsPromise = loadBudgetIncidentLane(options);
