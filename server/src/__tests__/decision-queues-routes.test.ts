@@ -8,7 +8,9 @@ import {
   activityLog,
   agents,
   approvals,
+  authUsers,
   companies,
+  companyMemberships,
   createDb, applyPendingMigrations,
   decisionQueueItems,
   decisionQueues,
@@ -61,8 +63,10 @@ describeEmbeddedPostgres("decision queue routes", () => {
     await db.delete(issueWorkProducts);
     await db.delete(approvals);
     await db.delete(issues);
+    await db.delete(companyMemberships);
     await db.delete(agents);
     await db.delete(companies);
+    await db.delete(authUsers);
   });
 
   afterAll(async () => {
@@ -550,20 +554,56 @@ describeEmbeddedPostgres("decision queue routes", () => {
   it("batches source visibility checks across queues and items without N+1 SQL round-trips while preserving board vs agent permissions", async () => {
     const { companyId, agentId } = await seed();
     const otherAgentId = randomUUID();
-    await db.insert(agents).values({
-      id: otherAgentId,
+    const alertAgentIds = Array.from({ length: 15 }, () => randomUUID());
+    await db.insert(agents).values([
+      {
+        id: otherAgentId,
+        companyId,
+        name: "Other Agent",
+        role: "engineer",
+        status: "idle",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      },
+      ...alertAgentIds.map((id, idx) => ({
+        id,
+        companyId,
+        name: `Alert Agent ${idx + 1}`,
+        role: "engineer",
+        status: "error",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        runtimeConfig: {},
+        permissions: {},
+      })),
+    ]);
+
+    const authorizingUserId = `auth-user-${randomUUID()}`;
+    const now = new Date();
+    await db.insert(authUsers).values({
+      id: authorizingUserId,
+      name: "Authorizing Member",
+      email: `${authorizingUserId}@example.test`,
+      emailVerified: true,
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.insert(companyMemberships).values({
       companyId,
-      name: "Other Agent",
-      role: "engineer",
-      status: "idle",
-      adapterType: "codex_local",
-      adapterConfig: {},
-      runtimeConfig: {},
-      permissions: {},
+      principalType: "user",
+      principalId: authorizingUserId,
+      status: "active",
+      membershipRole: "owner",
+      updatedAt: now,
     });
 
     const board = boardActor(companyId);
-    const agent = agentActor(companyId, agentId);
+    const agent = {
+      ...agentActor(companyId, agentId),
+      authorizingUserId,
+    };
 
     const openIssues = Array.from({ length: 40 }, (_, i) => ({
       id: randomUUID(),
@@ -681,13 +721,13 @@ describeEmbeddedPostgres("decision queue routes", () => {
         sourceId: otherFailedRunId,
         addedByType: "system",
       },
-      {
+      ...[agentId, ...alertAgentIds].map((id) => ({
         companyId,
         queueId: prsQueue!.id,
         sourceKind: "agent_error_alert",
-        sourceId: agentId,
+        sourceId: id,
         addedByType: "system",
-      },
+      })),
       {
         companyId,
         queueId: prsQueue!.id,
@@ -743,8 +783,8 @@ describeEmbeddedPostgres("decision queue routes", () => {
       const byKey = new Map(
         boardMeasured.result.body.map((q: { key: string; itemCount: number }) => [q.key, q.itemCount]),
       );
-      // Board sees 40 open reviews + 40 interactions + 20 unlinked approvals + 2 failed_runs + 1 agent_error_alert = 103 in prs, 40 in questions.
-      expect(byKey.get("prs")).toBe(103);
+      // Board sees 40 open reviews + 40 interactions + 20 unlinked approvals + 2 failed_runs + 16 agent_error_alerts = 118 in prs, 40 in questions.
+      expect(byKey.get("prs")).toBe(118);
       expect(byKey.get("questions")).toBe(40);
       expect(boardMeasured.result.headers["server-timing"]).toContain("paperclip_decision_queues");
       expect(boardMeasured.result.headers["server-timing"]).toContain("dq_queues;dur=");
@@ -759,8 +799,8 @@ describeEmbeddedPostgres("decision queue routes", () => {
       const agentByKey = new Map(
         agentMeasured.result.body.map((q: { key: string; itemCount: number }) => [q.key, q.itemCount]),
       );
-      // Agent sees 40 open reviews + 40 interactions + 1 own failed_run + 1 same-company agent_error_alert = 82 in prs (20 unlinked approvals + 1 other-agent failed_run hidden), 40 in questions.
-      expect(agentByKey.get("prs")).toBe(82);
+      // Agent with authorizingUserId sees 40 open reviews + 40 interactions + 1 own failed_run + 16 same-company agent_error_alerts = 97 in prs (20 unlinked approvals + 1 other-agent failed_run hidden), 40 in questions.
+      expect(agentByKey.get("prs")).toBe(97);
       expect(agentByKey.get("questions")).toBe(40);
 
       const itemsMeasured = await measureRequest(() =>
@@ -768,7 +808,7 @@ describeEmbeddedPostgres("decision queue routes", () => {
           .get(`/api/companies/${companyId}/decision-queues/prs/items`)
           .expect(200),
       );
-      expect(itemsMeasured.result.body).toHaveLength(82);
+      expect(itemsMeasured.result.body).toHaveLength(97);
       expect(itemsMeasured.result.headers["server-timing"]).toContain("paperclip_decision_queues");
 
       // Without batching, 146 items triggered ~350-450 serial SQL statements and waits per request.

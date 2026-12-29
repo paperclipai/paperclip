@@ -16,7 +16,6 @@ import { isUuidLike, type AttentionSourceKind } from "@paperclipai/shared";
 import { inUuidArray } from "../database-id-filter.js";
 import {
   authorizationService,
-  READ_DECISION_CONCURRENCY,
   type AuthorizationActor,
   type AuthorizationResource,
 } from "./authorization.js";
@@ -41,31 +40,6 @@ export function decisionSourceKey(sourceKind: AttentionSourceKind, sourceId: str
 
 function canonicalSourceKey(sourceKind: AttentionSourceKind, lowerId: string): string {
   return `${sourceKind}:${lowerId}`;
-}
-
-async function mapWithConcurrency<T, R>(
-  items: readonly T[],
-  concurrency: number,
-  mapper: (item: T) => Promise<R>,
-): Promise<R[]> {
-  if (items.length === 0) return [];
-  const results = new Array<R>(items.length);
-  let next = 0;
-  let failed = false;
-  await Promise.all(
-    Array.from({ length: Math.min(concurrency, items.length) }, async () => {
-      while (!failed && next < items.length) {
-        const index = next++;
-        try {
-          results[index] = await mapper(items[index]!);
-        } catch (error) {
-          failed = true;
-          throw error;
-        }
-      }
-    }),
-  );
-  return results;
 }
 
 /**
@@ -334,7 +308,7 @@ export async function resolveReadableDecisionSourceKeys(
   const authz = authorizationService(db);
   const uniqueIssueEntries = [...issueResourcesByLowerId.entries()];
   let needsCompanyScopeDecision = false;
-  const uniqueAgentAlertIds = new Set<string>();
+  const uniqueAgentAlertsByLowerId = new Map<string, string>();
 
   for (const [key, source] of resolvedByCanonicalKey.entries()) {
     if (!source.exists) continue;
@@ -342,7 +316,7 @@ export async function resolveReadableDecisionSourceKeys(
     const colonIdx = key.indexOf(":");
     const sourceKind = key.slice(0, colonIdx) as AttentionSourceKind;
     if (sourceKind === "agent_error_alert" && source.agentId) {
-      uniqueAgentAlertIds.add(source.agentId);
+      uniqueAgentAlertsByLowerId.set(source.agentId.toLowerCase(), source.agentId);
       continue;
     }
     if (sourceKind === "failed_run" && actor.type === "agent") {
@@ -353,38 +327,36 @@ export async function resolveReadableDecisionSourceKeys(
     }
   }
 
-  const batchReadResources: Array<Extract<AuthorizationResource, { type: "issue" | "company" }>> =
-    uniqueIssueEntries.map(([, resource]) => resource);
+  const uniqueAgentEntries = [...uniqueAgentAlertsByLowerId.entries()];
+  const batchReadResources: Array<
+    Extract<AuthorizationResource, { type: "issue" | "company" | "agent" }>
+  > = uniqueIssueEntries.map(([, resource]) => resource);
   if (needsCompanyScopeDecision) {
     batchReadResources.push({ type: "company", companyId });
   }
+  for (const [, agentId] of uniqueAgentEntries) {
+    batchReadResources.push({ type: "agent", companyId, agentId });
+  }
 
-  const [batchDecisions, agentDecisions] = await Promise.all([
-    batchReadResources.length > 0 ? authz.decideReads(actor, batchReadResources) : Promise.resolve([]),
-    uniqueAgentAlertIds.size > 0
-      ? mapWithConcurrency([...uniqueAgentAlertIds], READ_DECISION_CONCURRENCY, async (agentId) => ({
-          lowerId: agentId.toLowerCase(),
-          allowed: (
-            await authz.decide({
-              actor,
-              action: "agent:read",
-              resource: { type: "agent", companyId, agentId },
-            })
-          ).allowed,
-        }))
-      : Promise.resolve([]),
-  ]);
+  const batchDecisions =
+    batchReadResources.length > 0 ? await authz.decideReads(actor, batchReadResources) : [];
 
   const issueAllowedByLowerId = new Map<string, boolean>();
   for (let i = 0; i < uniqueIssueEntries.length; i++) {
     issueAllowedByLowerId.set(uniqueIssueEntries[i]![0], batchDecisions[i]?.allowed ?? false);
   }
+  const companyDecisionOffset = uniqueIssueEntries.length;
   const companyScopeAllowed = needsCompanyScopeDecision
-    ? (batchDecisions[uniqueIssueEntries.length]?.allowed ?? false)
+    ? (batchDecisions[companyDecisionOffset]?.allowed ?? false)
     : false;
-  const agentAllowedByLowerId = new Map<string, boolean>(
-    agentDecisions.map((entry) => [entry.lowerId, entry.allowed]),
-  );
+  const agentDecisionOffset = companyDecisionOffset + (needsCompanyScopeDecision ? 1 : 0);
+  const agentAllowedByLowerId = new Map<string, boolean>();
+  for (let i = 0; i < uniqueAgentEntries.length; i++) {
+    agentAllowedByLowerId.set(
+      uniqueAgentEntries[i]![0],
+      batchDecisions[agentDecisionOffset + i]?.allowed ?? false,
+    );
+  }
 
   const readableKeys = new Set<string>();
   for (const input of sources) {
