@@ -20,5 +20,7 @@ function createCharacterSlots(limit: number) {
 // Other app surfaces retain the single-hero budget. Org leaders share a bounded pool.
 export const characterSlot = createCharacterSlots(1);
 export const orgChartCharacterSlots = createCharacterSlots(8);
+// Bounded pool for live working characters in the sidebar pinned agent grid.
+export const sidebarGridCharacterSlots = createCharacterSlots(8);
 // Dedicated single slot for an active drag overlay so dragging never contends with the page hero.
 export const dragOverlayCharacterSlot = createCharacterSlots(1);

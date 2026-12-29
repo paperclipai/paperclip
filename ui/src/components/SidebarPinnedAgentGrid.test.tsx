@@ -683,4 +683,84 @@ describe("SidebarPinnedAgentGrid", () => {
       container.querySelector<HTMLButtonElement>('[data-slot="pinned-agent-grid-show-more"]')?.textContent,
     ).toContain(`${totalAgents - PINNED_AGENT_GRID_PAGE_SIZE * 2} remaining`);
   });
+
+  it("animates actively working agents in the sidebar grid, respects reduced motion, and settles smoothly back to idle", () => {
+    vi.useFakeTimers();
+    let reducedMatches = false;
+    vi.stubGlobal(
+      "matchMedia",
+      vi.fn().mockImplementation((query: string) => ({
+        matches: query.includes("reduced-motion") ? reducedMatches : false,
+        media: query,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+      })),
+    );
+
+    const pins = [
+      agentChatPinKey(COMPANY_ID, "agent-codie"),
+      agentChatPinKey(COMPANY_ID, "agent-mayer"),
+    ];
+
+    function StatusToggleGrid({ codieStatus }: { codieStatus: Agent["status"] }) {
+      const currentAgents = agents.map((agent) =>
+        agent.id === "agent-codie" ? { ...agent, status: codieStatus } : agent,
+      );
+      const items = buildPinnedAgentGridItems(pins, currentAgents, chats);
+      return (
+        <MemoryRouter initialEntries={["/PAP/issues"]}>
+          <TooltipProvider>
+            <SidebarPinnedAgentGrid
+              items={items}
+              availableAgents={[]}
+              canPin={true}
+              onPin={vi.fn()}
+              onUnpin={vi.fn()}
+              onReorder={vi.fn()}
+            />
+          </TooltipProvider>
+        </MemoryRouter>
+      );
+    }
+
+    try {
+      root = createRoot(container);
+      act(() => {
+        root!.render(<StatusToggleGrid codieStatus="running" />);
+      });
+
+      const codieTile = container.querySelector('[data-agent-id="agent-codie"]')!;
+      const mayerTile = container.querySelector('[data-agent-id="agent-mayer"]')!;
+      expect(codieTile.querySelector('[data-working-animated="true"]')).not.toBeNull();
+      expect(mayerTile.querySelector('[data-working-animated="true"]')).toBeNull();
+
+      // Transition from working -> idle keeps the character mounted briefly to ease out, then releases.
+      act(() => {
+        root!.render(<StatusToggleGrid codieStatus="idle" />);
+      });
+      expect(codieTile.querySelector('[data-working-animated="true"]')).not.toBeNull();
+
+      act(() => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(codieTile.querySelector('[data-working-animated="true"]')).toBeNull();
+
+      // Under prefers-reduced-motion, even a working agent stays static.
+      reducedMatches = true;
+      act(() => {
+        root!.unmount();
+      });
+      root = createRoot(container);
+      act(() => {
+        root!.render(<StatusToggleGrid codieStatus="running" />);
+      });
+      const reducedCodieTile = container.querySelector('[data-agent-id="agent-codie"]')!;
+      expect(reducedCodieTile.querySelector('[data-working-animated="true"]')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
 });

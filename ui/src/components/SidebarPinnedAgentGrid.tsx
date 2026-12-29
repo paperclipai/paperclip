@@ -48,6 +48,7 @@ import { useScrollbarWhileScrolling } from "./side-panel/use-scrollbar-while-scr
 
 export const PIN_PICKER_PAGE_SIZE = 24;
 export const PINNED_AGENT_GRID_PAGE_SIZE = 24;
+const WORKING_IDLE_SETTLE_MS = 280;
 
 interface GridMotionTiming {
   baseMs: number;
@@ -336,11 +337,34 @@ function SortableAgentGridTile({
 }) {
   const canDrag = canPin && item.isPinned;
   const [tooltipOpen, setTooltipOpen] = useState(false);
+  const [settlingToIdle, setSettlingToIdle] = useState(false);
+  const wasRunningRef = useRef(item.isRunning);
   const sortable = useSortable({
     id: item.key,
     disabled: !canDrag,
     transition: sortableTransition,
   });
+  const canAnimateCharacter = !prefersReducedMotion && !item.agent.appearance?.customAvatarAssetId && !sortable.isDragging;
+
+  useEffect(() => {
+    const wasRunning = wasRunningRef.current;
+    wasRunningRef.current = item.isRunning;
+
+    if (!canAnimateCharacter || item.isRunning) {
+      setSettlingToIdle(false);
+      return;
+    }
+
+    if (!wasRunning) return;
+
+    setSettlingToIdle(true);
+    const timer = window.setTimeout(() => {
+      setSettlingToIdle(false);
+    }, WORKING_IDLE_SETTLE_MS);
+    return () => window.clearTimeout(timer);
+  }, [canAnimateCharacter, item.isRunning]);
+
+  const useLiveWorkingCharacter = canAnimateCharacter && (item.isRunning || settlingToIdle);
   const unreadLabel =
     item.unreadCount > 0
       ? `${item.unreadCount} unread ${item.unreadCount === 1 ? "message" : "messages"} from ${item.agent.name}`
@@ -391,8 +415,24 @@ function SortableAgentGridTile({
               canDrag && isAnyDragging && "cursor-grabbing",
             )}
           >
-            <span className="relative inline-flex items-center justify-center">
-              <AgentAvatar agent={item.agent} size={48} />
+            <span
+              className="relative inline-flex items-center justify-center"
+              data-working-animated={useLiveWorkingCharacter ? "true" : undefined}
+            >
+              {useLiveWorkingCharacter ? (
+                <AgentCharacter
+                  agent={item.agent}
+                  size={48}
+                  state={item.isRunning ? "working" : "idle"}
+                  workingSeed={item.agent.id}
+                  animationGroup="sidebar-grid"
+                  transitionStates={true}
+                  followCursor={false}
+                  followRotation={false}
+                />
+              ) : (
+                <AgentAvatar agent={item.agent} size={48} />
+              )}
               <AgentTileStatusDot item={item} />
             </span>
             <span className="w-full truncate text-(length:--text-micro) font-medium leading-tight">
