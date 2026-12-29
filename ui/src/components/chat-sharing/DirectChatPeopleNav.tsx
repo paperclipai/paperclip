@@ -145,15 +145,31 @@ export function useDirectChatPeople(companyId: string | null, search = "") {
   }, [directory, chats, currentUserId, search]);
 
   // A failed read is shown with the rows that did load, not as an empty list.
-  const failure = directoryQuery.error
-    ? { error: directoryQuery.error, action: "load people", retry: () => void directoryQuery.refetch(), retrying: directoryQuery.isFetching }
-    : chatsQuery.error
-      ? { error: chatsQuery.error, action: "load your conversations with people", retry: () => void chatsQuery.refetch(), retrying: chatsQuery.isFetching }
-      : olderQuery.error
-        ? { error: olderQuery.error, action: "load older conversations", retry: () => void olderQuery.fetchNextPage(), retrying: olderQuery.isFetching }
-        : countQuery.error && countQuery.data === undefined
-          ? { error: countQuery.error, action: "count your unread conversations", retry: () => void countQuery.refetch(), retrying: countQuery.isFetching }
-          : null;
+  // The result is kept while the failed read stays the same, so what depends
+  // on it is not worked out again on every render.
+  const directoryError = directoryQuery.error;
+  const directoryRetrying = directoryQuery.isFetching;
+  const refetchDirectory = directoryQuery.refetch;
+  const chatsError = chatsQuery.error;
+  const chatsRetrying = chatsQuery.isFetching;
+  const refetchChats = chatsQuery.refetch;
+  const olderError = olderQuery.error;
+  const olderRetrying = olderQuery.isFetching;
+  const countError = countQuery.data === undefined ? countQuery.error : null;
+  const countRetrying = countQuery.isFetching;
+  const refetchCount = countQuery.refetch;
+  const failure = useMemo(() => {
+    if (directoryError) return { error: directoryError, action: "load people", retry: () => void refetchDirectory(), retrying: directoryRetrying };
+    if (chatsError) return { error: chatsError, action: "load your conversations with people", retry: () => void refetchChats(), retrying: chatsRetrying };
+    if (olderError) return { error: olderError, action: "load older conversations", retry: () => void fetchOlder(), retrying: olderRetrying };
+    if (countError) return { error: countError, action: "count your unread conversations", retry: () => void refetchCount(), retrying: countRetrying };
+    return null;
+  }, [
+    directoryError, directoryRetrying, refetchDirectory,
+    chatsError, chatsRetrying, refetchChats,
+    olderError, olderRetrying, fetchOlder,
+    countError, countRetrying, refetchCount,
+  ]);
   // With Chat sharing off, what an earlier read left in the cache is not
   // offered: every action on it would call an API that is now disabled.
   if (!enabled) return { enabled: false, people: NO_PEOPLE, failure: null, older: null };
