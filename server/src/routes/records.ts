@@ -55,6 +55,7 @@ import {
   resolveRecordServiceActor,
 } from "../services/index.js";
 import { RecordRequirementBlockedError } from "../services/coordination/index.js";
+import { requireDeletionApproval } from "../services/agent-deletion-approval.js";
 import { sanitizeSvgBuffer } from "./assets.js";
 import { registerRecordExportRoutes } from "./records-export.js";
 import { registerRecordHistoryRoutes } from "./records-history.js";
@@ -399,6 +400,10 @@ export function recordRoutes(db: Db, storage?: StorageService) {
       const viewId = req.params.viewId as string;
       assertCompanyAccess(req, companyId);
       const actor = await resolveRecordActor(req, companyId);
+      await requireDeletionApproval(db, req.actor, async () => {
+        const view = (await service.listViews(companyId, dbRef, actor)).views.find((candidate) => candidate.id === viewId);
+        return view ? { companyId, kind: "database view", id: view.id, name: view.name, details: "The records stay. You cannot undo a delete." } : null;
+      });
       const deleted = await service.deleteView(companyId, dbRef, viewId, actor);
       await logMutation(req, companyId, "record_view.deleted", "record_view", deleted.id, {
         dbRef,

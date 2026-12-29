@@ -92,7 +92,6 @@ export interface InstanceExperimentalSettings {
   enableCombinedInboxTasks: boolean;
   /** The artifact presentation from the artifact directions lab (MVP V1) on the Artifacts page, the panel's Artifacts tab and the task thread. */
   enableArtifactsV1: boolean;
-  enableConferenceRoomChat: boolean;
   enableClassicTaskInterface: boolean;
   /** Require Cmd/Ctrl+Enter to submit task replies and new tasks. */
   enableLegacyComposerSubmit: boolean;

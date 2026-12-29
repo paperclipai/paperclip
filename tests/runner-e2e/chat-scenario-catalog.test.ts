@@ -54,6 +54,7 @@ it("validates the complete planned chat catalog against its schema and feature m
     "runs-adapters/model-accounts",
   ];
   const retiredFrozenScope = [
+    "agent-chat/conference-room",
     "status-cards/archive",
     "status-cards/authoring",
     "status-cards/generation",
@@ -62,7 +63,7 @@ it("validates the complete planned chat catalog against its schema and feature m
   expect([...covered].filter(id => !mapped.has(id)).sort()).toEqual(retiredFrozenScope);
   expect([...mapped].filter(id => !covered.has(id)).sort()).toEqual(outsideFrozenScope);
   expect(covered.size).toBe(186);
-  expect(mapped.size).toBe(189);
+  expect(mapped.size).toBe(188);
   const defaults = parseDocument(readFileSync(new URL("defaults.yaml", catalog), "utf8"), { uniqueKeys: true });
   expect(defaults.errors).toEqual([]);
   expect(defaults.toJS()).toMatchObject({ schema_version: 1, status: "planned" });
