@@ -178,9 +178,12 @@ async function dueStates(tx: Connection, conversation: Issue, rows: readonly Aud
   if (!rows.length) return new Map();
   const preference = await readUpdatePreference(tx, conversation.id);
   const wanted = rows.filter(row => current(row) && chatUpdateIsDue(preference?.level ?? DEFAULT_CHAT_UPDATE_LEVEL, row.delivery.outcome));
-  const facts = await loadTaskGroupFacts(tx, { companyId: conversation.companyId, viewerUserId: conversation.conversationUserId,
-    taskIds: wanted.filter(row => !["done", "cancelled"].includes(row.delivery.outcome)).map(row => row.task.id) });
-  const running = await loadRunningTaskIds(tx, conversation.companyId, wanted.filter(row => row.delivery.outcome === "still_running").map(row => row.task.id));
+  const taskIds = (matches: (outcome: ChatTaskOutcome) => boolean) => wanted.filter(row => matches(row.delivery.outcome)).map(row => row.task.id);
+  const [facts, running] = await Promise.all([
+    loadTaskGroupFacts(tx, { companyId: conversation.companyId, viewerUserId: conversation.conversationUserId,
+      taskIds: taskIds(outcome => !["done", "cancelled"].includes(outcome)) }),
+    loadRunningTaskIds(tx, conversation.companyId, taskIds(outcome => outcome === "still_running")),
+  ]);
   const states = new Map(rows.map((row): [string, DueState] => [row.delivery.id, "no"]));
   for (const row of wanted) states.set(row.delivery.id, dueState(row.delivery.outcome, facts.get(row.task.id), running.has(row.task.id)));
   return states;
