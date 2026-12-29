@@ -143,7 +143,7 @@ import {
 import {
   describePriorSandboxLeaseStatuses, describeUnansweredToolInputs, isToolInputEvent, toolInputCallId,
 } from "./native-unanswered-tool-inputs.js";
-import { createRunPreparationTiming } from "../execution-preparation-timing.js";
+import { createRunPreparationTiming, withControllerOperation } from "../execution-preparation-timing.js";
 import { endRunStartup, noteRunStartupSessionResumed } from "../run-startup-stage.js";
 import { CONFIGURED_ENVIRONMENT_KEYS, configuredEnvironment, PROVIDER_CREDENTIAL_ENVIRONMENT_KEYS } from "../../vendor/paperclip-runner/index.js";
 import { pluginTaskConfiguredEnvironment } from "./plugin-configured-environment.js";
@@ -3643,17 +3643,37 @@ async function retireSupersededWarmNativeSessions(
     db?: Db;
     companyId?: string;
     timeController?: ReturnType<typeof createRunPreparationTiming>;
+    wait?: <T>(work: () => Promise<T>) => Promise<T>;
   },
 ): Promise<void> {
   const measure = <T>(phase: Parameters<ReturnType<typeof createRunPreparationTiming>>[0], work: () => Promise<T>) =>
     options?.timeController ? options.timeController(phase, work) : work();
-  for (const [scope, entry] of warmNativeSessions) {
+  for (const [scope, initialEntry] of [...warmNativeSessions]) {
     if (scope === nextSessionScope) continue;
-    const logicalOwner = entry.ownerScope === ownerScope;
+    let entry: WarmNativeSession | undefined = initialEntry;
+    let logicalOwner = entry.ownerScope === ownerScope;
     if (logicalOwner && forgetUnretiredOwnerOnOtherSandbox(scope, entry, target)) continue;
-    const priorIngress = entry.ingressOwner;
-    const physicalOwner = ingress && priorIngress && nativeWarmIngressAllocation(priorIngress.ingress) === nativeWarmIngressAllocation(ingress.claim.ingress);
+    let priorIngress = entry.ingressOwner;
+    let physicalOwner = Boolean(
+      ingress && priorIngress && nativeWarmIngressAllocation(priorIngress.ingress) === nativeWarmIngressAllocation(ingress.claim.ingress),
+    );
     if (!logicalOwner && !physicalOwner) continue;
+    if (settlingNativeSessionScopes.has(scope) || closingWarmNativeSessions.has(scope)) {
+      await measure("wait_warm_settled", () => (
+        options?.wait
+          ? options.wait(() => waitForWarmNativeSessionSettled(scope))
+          : waitForWarmNativeSessionSettled(scope)
+      ));
+      entry = warmNativeSessions.get(scope);
+      if (!entry) continue;
+      logicalOwner = entry.ownerScope === ownerScope;
+      if (logicalOwner && forgetUnretiredOwnerOnOtherSandbox(scope, entry, target)) continue;
+      priorIngress = entry.ingressOwner;
+      physicalOwner = Boolean(
+        ingress && priorIngress && nativeWarmIngressAllocation(priorIngress.ingress) === nativeWarmIngressAllocation(ingress.claim.ingress),
+      );
+      if (!logicalOwner && !physicalOwner) continue;
+    }
     // This run's own instruction-directory reservation on the prior owner of
     // the same task is not contention. A follow-up that cannot resume the
     // saved session reserves that directory, then must retire the old provider
@@ -15070,7 +15090,9 @@ async function executePaperclipNativeSessionAttempt(
       let outcome: "ok" | "failed" = "failed";
       let attributes: Record<string, string | number | boolean> | undefined;
       try {
-        const result = await rawTimeController(phase, work);
+        const result = await (scope && activeControllerTrace
+          ? activeControllerTrace.run(scope, () => withControllerOperation(phase, work))
+          : rawTimeController(phase, work));
         outcome = "ok";
         if (phase === "assigned_mcp" && result && typeof result === "object" && "cacheMeta" in result) {
           const meta = (
@@ -15266,7 +15288,7 @@ async function executePaperclipNativeSessionAttempt(
       await trace.end(environmentScope, { endedAtMs: environmentEndedAtMs, deferRunLog: true });
     }
     for (const span of pendingControllerSpans.splice(0)) {
-      await trace.record(span, { deferRunLog: true });
+      await trace.record({ ...span, preparationExport: "local" }, { deferRunLog: true });
     }
   });
   let retainedTransition: VerifiedWarmTransitionBinding | undefined;
@@ -15861,13 +15883,19 @@ async function executePaperclipNativeSessionAttempt(
     // must prove its same-controller successor. Shared staging stays after
     // strict predecessor suspension; it cannot run on a failed claim/Stop.
     const ingress = nativeWarmIngressIdentity(input.execution, input.runnerExecutionTarget);
+    const retirementWaitContext = claimedStartupContext;
     if (input.useRunnerd && !claimedStopCleanup) await retireSupersededWarmNativeSessions(
       nativeSessionOwnerScope(input.execution, input.runnerExecutionTarget?.environmentId ?? null),
       nativeSessionScopeKey(input.execution), nativeSessionKey(input.execution), input.execution.binding.runId,
       ingress ? { db: input.db, claim: { ...input.execution.binding, ingress, leaseOwner,
         controllerBootId: controller.bootId, controllerGeneration } } : undefined,
       input.runnerExecutionTarget,
-      { db: input.db, companyId: input.execution.binding.companyId, timeController },
+      {
+        db: input.db,
+        companyId: input.execution.binding.companyId,
+        timeController,
+        ...(retirementWaitContext ? { wait: <T>(work: () => Promise<T>) => retirementWaitContext.wait(work) } : {}),
+      },
     );
     claimedStartupContext?.assertOpen();
     if (prepareAfterClaim) input = await prepareAfterClaim();

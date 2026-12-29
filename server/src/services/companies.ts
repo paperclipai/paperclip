@@ -26,6 +26,7 @@ import {
   costEvents,
 } from "@paperclipai/db";
 import { conflict, notFound, unprocessable } from "../errors.js";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { isCloudManagedInstance } from "./cloud-instance.js";
 import { notifyCloudOfPrimaryCompanyLifecycleChange } from "./cloud-lifecycle-sync.js";
 import {
@@ -260,15 +261,18 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
   }
 
   return {
+    // The company reads below are pure selects, so they replay after a
+    // dropped pooled socket (for example `write EPIPE`) instead of failing.
     list: async () => {
-      const rows = await getCompanyQuery(db);
+      const rows = await retryIdempotentDatabaseOperation(() => getCompanyQuery(db));
       return rows.map((row) => enrichCompany(row));
     },
 
     listByIds: async (ids: readonly string[]) => {
       const uniqueIds = [...new Set(ids.filter((id) => UUID_RE.test(id)))];
       if (uniqueIds.length === 0) return [];
-      const rows = await getCompanyQuery(db).where(inArray(companies.id, uniqueIds));
+      const rows = await retryIdempotentDatabaseOperation(() =>
+        getCompanyQuery(db).where(inArray(companies.id, uniqueIds)));
       return rows.map((row) => enrichCompany(row));
     },
 
@@ -278,9 +282,9 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       // as HTTP 500 from GET /api/companies/:companyId. Treat them as
       // not-found so the route returns 404.
       if (!UUID_RE.test(id)) return null;
-      const row = await getCompanyQuery(db)
+      const row = await retryIdempotentDatabaseOperation(() => getCompanyQuery(db)
         .where(eq(companies.id, id))
-        .then((rows) => rows[0] ?? null);
+        .then((rows) => rows[0] ?? null));
       if (!row) return null;
       return enrichCompany(row);
     },

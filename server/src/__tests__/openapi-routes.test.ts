@@ -67,6 +67,7 @@ const apiPrefixes: Record<string, string> = {
   "decisions.ts": "/api",
   "decision-training.ts": "/api",
   "environments.ts": "/api",
+  "storage-backends.ts": "/api",
   "execution-workspaces.ts": "/api",
   "task-workspaces.ts": "/api",
   "file-resources.ts": "/api",
@@ -1908,5 +1909,21 @@ describe("GET /api/openapi.json deployment-mode authentication", () => {
     await request(buildModeApp("authenticated", "agent"))
       .get("/api/openapi.json")
       .expect(200);
+  });
+
+  it("documents host-neutral /api/health contract fields in the OpenAPI schema", () => {
+    const doc = buildOpenApiDocument() as {
+      paths: Record<string, { get?: { responses?: Record<string, { content?: { "application/json"?: { schema?: { properties?: Record<string, unknown> } } } }> } }>;
+    };
+    const okProps = doc.paths["/api/health"]?.get?.responses?.["200"]?.content?.["application/json"]?.schema?.properties;
+    expect(okProps).toBeDefined();
+    expect(okProps).toHaveProperty("availableHarnesses");
+    expect(okProps).toHaveProperty("runtimeIdentity");
+    expect(okProps).toHaveProperty("auth");
+    expect(okProps).toHaveProperty("features");
+    expect(okProps).toHaveProperty("connectorPolicy");
+    const unavailableProps =
+      doc.paths["/api/health"]?.get?.responses?.["503"]?.content?.["application/json"]?.schema?.properties;
+    expect(unavailableProps).toHaveProperty("runtimeIdentity");
   });
 });

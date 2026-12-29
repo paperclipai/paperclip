@@ -389,3 +389,9 @@ export {
   type TeamMemberRow,
   type NewTeamMemberRow,
 } from "./teams.js";
+export {
+  companyStorageBackends,
+  type CompanyStorageBackendRow,
+  type CompanyStorageDeletionSecretMaterial,
+  type NewCompanyStorageBackendRow,
+} from "./company_storage_backends.js";

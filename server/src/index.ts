@@ -1014,6 +1014,8 @@ async function startServerWithDatabaseTeardown(
   }
 
   const uiMode = config.uiDevMiddleware ? "vite-dev" : config.serveUi ? "static" : "none";
+  const { bindCompanyStorageRouterDb } = await import("./services/company-storage-runtime.js");
+  bindCompanyStorageRouterDb(db);
   const storageService = createStorageServiceFromConfig(config);
   const feedback = feedbackService(db as any, {
     shareClient: createFeedbackTraceShareClientFromConfig(config),
@@ -2606,6 +2608,7 @@ async function startServerWithDatabaseTeardown(
       // so the error handler recognizes a request that outlived the drain.
       closeDatabase: () => {
         (app.locals as { paperclipDatabaseClosing?: boolean }).paperclipDatabaseClosing = true;
+        bindCompanyStorageRouterDb(null);
         return closeDatabaseClients();
       },
       stopEmbeddedPostgres,

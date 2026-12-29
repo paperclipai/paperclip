@@ -236,8 +236,7 @@ export class CodexHarnessSession
       this.result === null &&
       ((this.conversationMode === "task" && this.terminal) ||
         (this.conversationMode === "prepared" && !this.terminal)) &&
-      this.currentGoal?.status !== "active" &&
-      !this.awaitingProviderTurn;
+      this.currentGoal?.status !== "active";
     if (
       (this.terminal && !inSessionDispositionRecovery) ||
       (input.dispositionOnlyRecovery === true && !inSessionDispositionRecovery) ||
