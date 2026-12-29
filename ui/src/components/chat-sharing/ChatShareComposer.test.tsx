@@ -163,6 +163,56 @@ describe("chat share composer", () => {
     expect(container.querySelector('button[aria-label="Remove Maya Okafor"]')).toBeNull();
   });
 
+  it("keeps a newer draft when an earlier send finishes after Cancel", async () => {
+    function Harness() {
+      const selection = useChatShareSelection()!;
+      return (
+        <>
+          <button data-testid="cancel-now" onClick={() => selection.cancel()}>cancel</button>
+          <button data-testid="share-now" onClick={() => { if (selection.stage === "rest") selection.begin(COMMENT); selection.setStage("share"); }}>share</button>
+          {selection.stage === "share" ? (
+            <ChatShareComposer companyId="c1" issueId="i1" currentUserId="me" mobile={false} streamlined selectionText={() => ""} />
+          ) : null}
+        </>
+      );
+    }
+    api.issue.mockResolvedValue({ id: "i1", identifier: "ACM-3", title: "Brand deck", visibility: "open" });
+    let finishFirstSend: (value: { id: string }) => void = () => {};
+    api.create.mockReturnValueOnce(new Promise((resolve) => { finishFirstSend = resolve; }));
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ChatShareSelectionProvider items={ITEMS}>
+            <Harness />
+          </ChatShareSelectionProvider>
+        </QueryClientProvider>,
+      );
+    });
+    const note = () => container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Note"]');
+    await click(container.querySelector('[data-testid="share-now"]'));
+    await add("may", "Maya Okafor");
+    await click(container.querySelector('button[aria-label="Send"]'));
+    expect(api.create).toHaveBeenCalledTimes(1);
+
+    await click(container.querySelector('[data-testid="cancel-now"]'));
+    await click(container.querySelector('[data-testid="share-now"]'));
+    await add("may", "Maya Okafor");
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(note(), "Second share");
+      note()!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    await act(async () => { finishFirstSend({ id: "s1" }); });
+    await settle();
+    expect(api.pushToast).toHaveBeenCalledWith(expect.objectContaining({ title: "Sent to Maya Okafor" }));
+    expect(note()?.value).toBe("Second share");
+    expect(container.querySelector('button[aria-label="Remove Maya Okafor"]')).not.toBeNull();
+  });
+
   it("previews what the recipient will get", async () => {
     await mount("open");
     expect(container.querySelector("[data-testid=chat-share-excerpt]")).toBeNull();
