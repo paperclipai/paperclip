@@ -47,20 +47,6 @@ const STRICT_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0
 const text = (v: unknown) => (typeof v === "string" ? v : null);
 export type ExecutionProjectionPhase = "finalizations" | "queue_lines" | "predecessor_cleanup";
 type Run = ExecutionProjectionRunInput;
-type Coordinator = Pick<
-  typeof nativeRunFinalizations.$inferSelect,
-  | "runId"
-  | "issueId"
-  | "phase"
-  | "attempt"
-  | "leaseExpiresAt"
-  | "resultId"
-  | "decisionId"
-  | "failureCode"
-  | "failureDetail"
-  | "controlDeadlineAt"
-  | "nextAttemptAt"
->;
 const coordinatorColumns = {
   runId: nativeRunFinalizations.runId,
   issueId: nativeRunFinalizations.issueId,
@@ -74,6 +60,7 @@ const coordinatorColumns = {
   controlDeadlineAt: nativeRunFinalizations.controlDeadlineAt,
   nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
 };
+type Coordinator = Pick<typeof nativeRunFinalizations.$inferSelect, keyof typeof coordinatorColumns>;
 
 const executionProjectionRunsStatement = preparedStatement((db: Db) =>
   db
