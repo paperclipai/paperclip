@@ -41,6 +41,7 @@ import { createHeartbeatInstructionWorkingCopy } from "./instruction-working-cop
 import { environmentService } from "../environments.js";
 import * as dotRunnerBrokerModule from "../dot-runner-broker.js";
 import * as museRunnerBrokerModule from "../muse-runner-broker.js";
+import { resetTables } from "../../__tests__/helpers/reset-tables.js";
 
 // Keep the real contract, session, and runtime-selection transactions. Replace only
 // filesystem materialization and sandbox synchronization at their external boundaries.
@@ -75,7 +76,7 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
   afterEach(() => vi.unstubAllEnvs());
   beforeEach(async () => {
-    await db.execute(sql`truncate table companies restart identity cascade`);
+    await resetTables(db, "companies");
     vi.clearAllMocks();
     vi.mocked(prepareNativeWorkspaceSync).mockResolvedValue(null);
     vi.mocked(buildNativeRuntimeContext).mockImplementation(async () => {

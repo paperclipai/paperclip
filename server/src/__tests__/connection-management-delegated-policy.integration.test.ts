@@ -128,7 +128,13 @@ describe("connection management delegated policy and profile access", () => {
     expect(await f.request("PATCH", `${path}/${created.body.id}`, { selectors: {} })).toMatchObject({ status: 403 });
     expect(await f.request("PATCH", `${path}/${created.body.id}`, { selectors: { agentId: other.id } })).toMatchObject({ status: 403 });
     expect(await f.request("POST", path, { name: "Company rule", policyType: "allow", selectors: {} })).toMatchObject({ status: 403 });
-    expect(await f.request("DELETE", `${path}/${created.body.id}`)).toMatchObject({ status: 200 });
+    expect(await f.request("DELETE", `${path}/${created.body.id}`)).toMatchObject({ status: 403 });
+    const waiting = await f.request("DELETE", `${path}/${created.body.id}`, undefined, f.jwt);
+    expect(waiting, JSON.stringify(waiting)).toMatchObject({ status: 409, body: { details: { code: "delete_confirmation_required" } } });
+    expect(await server.db.select().from(toolPolicies).where(eq(toolPolicies.id, created.body.id))).toHaveLength(1);
+    await server.db.update(issueThreadInteractions).set({ status: "accepted", resolvedByUserId: f.userId, resolvedAt: new Date() })
+      .where(eq(issueThreadInteractions.id, waiting.body.details.confirmationId));
+    expect(await f.request("DELETE", `${path}/${created.body.id}`, undefined, f.jwt)).toMatchObject({ status: 200 });
   });
 
   it("bounds and deduplicates resource selectors before per-resource database work", async () => {

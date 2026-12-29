@@ -53,6 +53,7 @@ import {
   writeImportTransferPart,
 } from "../services/company-import-transfers.js";
 import { companyTransferRunService } from "../services/company-transfer-runs.js";
+import { createCompanyArtifactsReadTiming } from "../services/company-artifacts-timing.js";
 import {
   emergencyResumeCompany,
   emergencyStopCompany,
@@ -447,15 +448,36 @@ export function companyRoutes(db: Db, storage?: StorageService, options?: Compan
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     const query = companyArtifactsQuerySchema.parse(req.query);
-    const readCondition = await issueReadSqlCondition(db, req.actor);
-    if (query.view === "picker") {
-      res.json(await artifacts.listPicker(companyId, query, { readCondition }));
-      return;
-    }
-    res.json(await artifacts.list(companyId, query, {
-      userId: query.starred && req.actor.type === "board" ? req.actor.userId : undefined,
-      readCondition,
-    }));
+    const timing = createCompanyArtifactsReadTiming();
+    const payload = await timing.run(
+      {
+        "artifacts.read.view": query.view === "picker" ? "picker" : "list",
+        "artifacts.read.group_by": query.groupBy,
+        "artifacts.read.kind": query.kind,
+        "artifacts.read.starred": Boolean(query.starred),
+        "artifacts.read.has_search": Boolean(query.q),
+        "artifacts.read.has_cursor": Boolean(query.cursor),
+        "artifacts.read.has_group_issue": Boolean(query.groupIssueId),
+        "artifacts.read.limit": query.limit,
+      },
+      async (setAttrs) => {
+        const readCondition = await timing.time("auth", () => issueReadSqlCondition(db, req.actor));
+        if (query.view === "picker") {
+          const result = await artifacts.listPicker(companyId, query, { readCondition, timing });
+          setAttrs({ "artifacts.read.result_count": result.items.length });
+          return result;
+        }
+        const result = await artifacts.list(companyId, query, {
+          userId: query.starred && req.actor.type === "board" ? req.actor.userId : undefined,
+          readCondition,
+          timing,
+        });
+        setAttrs({ "artifacts.read.result_count": result.groups?.length ?? result.artifacts.length });
+        return result;
+      },
+    );
+    res.setHeader("Server-Timing", timing.header());
+    res.json(payload);
   });
 
   router.get("/:companyId/timeline", async (req, res) => {

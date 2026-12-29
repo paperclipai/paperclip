@@ -2,14 +2,22 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { loadLocalAppBrandAssets } from "@/lib/app-brand-assets";
+import {
+  getCachedAppBrandManifest,
+  loadLocalAppBrandAssets,
+} from "@/lib/app-brand-assets";
 import { AppLogo } from "./AppLogo";
 
 vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 
-vi.mock("@/lib/app-brand-assets", () => ({
-  loadLocalAppBrandAssets: vi.fn(),
-}));
+vi.mock("@/lib/app-brand-assets", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/app-brand-assets")>();
+  return {
+    ...actual,
+    getCachedAppBrandManifest: vi.fn(() => null),
+    loadLocalAppBrandAssets: vi.fn(),
+  };
+});
 
 describe("AppLogo", () => {
   let host: HTMLDivElement;
@@ -69,5 +77,23 @@ describe("AppLogo", () => {
         expect(img.getAttribute("decoding")).toBe("async");
       }
     });
+  });
+
+  it("renders synchronously from the cached brand manifest without triggering an async load", async () => {
+    vi.mocked(getCachedAppBrandManifest).mockReturnValue({
+      schemaVersion: 1,
+      providers: [
+        { slug: "slack", provider: "Slack", localAsset: "/brands/apps/slack.svg" },
+      ],
+    });
+
+    await act(async () => {
+      root.render(<AppLogo name="Slack" brandKey="slack" />);
+    });
+
+    const img = host.querySelector("img");
+    expect(img).not.toBeNull();
+    expect(img?.getAttribute("src")).toBe("/brands/apps/slack.svg");
+    expect(loadLocalAppBrandAssets).not.toHaveBeenCalled();
   });
 });

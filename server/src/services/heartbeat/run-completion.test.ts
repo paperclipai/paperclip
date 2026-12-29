@@ -77,6 +77,7 @@ import { NativePredecessorRetirementUnprovenError } from "../native-runtime/pred
 import { createUnconfirmedPluginCheckpointError } from "../environment-task-runtime.js";
 import { pluginTaskResumeRefused } from "../plugin-task-resume.js";
 import { executionWorkspaceService } from "../execution-workspaces.js";
+import { resetTables } from "../../__tests__/helpers/reset-tables.js";
 
 vi.mock("../live-events.js", () => ({ publishLiveEvent: vi.fn() }));
 vi.mock("../../error-reporter.js", async importOriginal => {
@@ -208,7 +209,7 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
       await database?.cleanup();
     }
   }, 2 * EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
-  beforeEach(async () => { await db.execute(sql`truncate table companies restart identity cascade`); });
+  beforeEach(async () => { await resetTables(db, "companies"); });
 
   async function fixture(patch: Partial<typeof heartbeatRuns.$inferInsert> = {}, issuePrefix = "CMP") {
     const [company] = await db.insert(companies).values({ name: "Completion", issuePrefix }).returning();
@@ -1692,6 +1693,90 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     } else expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
   });
 
+  it.each([
+    {
+      label: "interaction continuation missing response",
+      denialReason: "question_response_missing",
+      contextSnapshot: {
+        source: "issue.interaction.respond",
+        externalChatContinuation: true,
+        interactionId: randomUUID(),
+        interactionStatus: "answered",
+        interactionKind: "ask_user_questions",
+        mutation: "interaction",
+        wakeReason: "issue_commented",
+      },
+    },
+    {
+      label: "direct external chat principal denial",
+      denialReason: "principal_denied",
+      contextSnapshot: {
+        source: "chat:slack",
+        paperclipWake: { externalChatProvider: "slack" },
+      },
+    },
+  ] as const)(
+    "does not mark ReviewedChatBindingDeniedError ($label) as a bootstrap automatic retry in TS or SQL",
+    async ({ denialReason, contextSnapshot }) => {
+      const f = await fixture({ contextSnapshot });
+      await f.completion.failRunSetup(f.setup(new ReviewedChatBindingDeniedError(denialReason)));
+      const failed = await read(f.run.id);
+      expect(failed).toMatchObject({
+        status: "failed",
+        errorCode: "setup_failed",
+        error: "reviewed_chat_execution_binding_not_authorized",
+        resultJson: expect.objectContaining({
+          reviewedChatBinding: { denialReason },
+        }),
+      });
+      expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+      expect(f.deps.scheduleInteractionContinuationInfrastructureRetryIfEligible).not.toHaveBeenCalled();
+      expect(continuesAutomatically(failed!)).toBe(false);
+      const [sqlRow] = await db
+        .select({
+          continues: sql<boolean>`coalesce(${continuesAutomaticallySql("heartbeat_runs")}, false)`,
+          setupBeforeWork: sql<boolean>`coalesce(${setupFailureBeforeProviderWorkSql("heartbeat_runs")}, false)`,
+        })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, f.run.id));
+      expect(sqlRow).toEqual({ continues: false, setupBeforeWork: false });
+
+      // A retry child that later hits a binding denial must also be terminal in TS and SQL.
+      const retryChild = await fixture(
+        {
+          retryOfRunId: f.run.id,
+          scheduledRetryReason: "interaction_continuation_infra_retry",
+          contextSnapshot: {
+            ...contextSnapshot,
+            wakeReason: "interaction_continuation_infra_retry",
+          },
+        },
+        `RC${randomUUID().slice(0, 4)}`,
+      );
+      await retryChild.completion.failRunSetup(retryChild.setup(new ReviewedChatBindingDeniedError(denialReason)));
+      const failedChild = await read(retryChild.run.id);
+      expect(failedChild).toMatchObject({
+        status: "failed",
+        errorCode: "setup_failed",
+        error: "reviewed_chat_execution_binding_not_authorized",
+        resultJson: expect.objectContaining({
+          reviewedChatBinding: { denialReason },
+        }),
+      });
+      expect(retryChild.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+      expect(retryChild.deps.scheduleInteractionContinuationInfrastructureRetryIfEligible).not.toHaveBeenCalled();
+      expect(continuesAutomatically(failedChild!)).toBe(false);
+      const [childSqlRow] = await db
+        .select({
+          continues: sql<boolean>`coalesce(${continuesAutomaticallySql("heartbeat_runs")}, false)`,
+          setupBeforeWork: sql<boolean>`coalesce(${setupFailureBeforeProviderWorkSql("heartbeat_runs")}, false)`,
+        })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, retryChild.run.id));
+      expect(childSqlRow).toEqual({ continues: false, setupBeforeWork: false });
+    },
+  );
+
   it("keeps an answered chat interaction on its own bounded continuation retry", async () => {
     const f = await fixture({ contextSnapshot: { source: "issue.interaction.respond", externalChatContinuation: true,
       interactionId: "interaction-1", interactionStatus: "answered", interactionKind: "ask_user_questions",
@@ -1986,6 +2071,34 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
         resultJson: { failureCause: "40001", nativePreDispatchFailure: { version: 1, providerWorkStarted: false } } });
       expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent,
         { retryReason: "interrupted_preparation" });
+    });
+
+    it.each([
+      ["08P01", "server login has been failing, cached error: server conn crashed? (server_login_retry)"],
+      ["EPIPE", "write EPIPE"],
+    ] as const)("re-queues a setup failure on wrapped Database query failed (%s) before dispatch", async (causeCode, detail) => {
+      const f = await nativeFixture();
+      const driver = Object.assign(new Error(detail), { code: causeCode });
+      const queryErr = new Error('Failed query: select "id" from "heartbeat_runs" where "id" = $1\nparams: run-1', { cause: driver });
+      await f.completion.failRunSetup({ ...f.setup(queryErr), nativeDispatchMayHaveStarted: false });
+      expect(await read(f.run.id)).toMatchObject({
+        status: "failed",
+        errorCode: "setup_failed",
+        error: `Database query failed (${causeCode})`,
+        resultJson: {
+          failureCause: causeCode,
+          nativePreDispatchFailure: { version: 1, providerWorkStarted: false },
+        },
+      });
+      expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(
+        expect.objectContaining({ id: f.run.id }),
+        f.agent,
+        { retryReason: "interrupted_preparation" },
+      );
+      expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(
+        expect.objectContaining({ id: f.run.id }),
+        expect.objectContaining({ suppressImmediateRecovery: true }),
+      );
     });
 
     it("keeps the hold once the run's history shows a native process start", async () => {

@@ -20,7 +20,7 @@ export function agentUsuallySteers(agent: Pick<Agent, "adapterType" | "adapterCo
 
 export function messageCanJoinLiveTurn(body: string): boolean {
   const text = body.trim();
-  return text !== "/new" && !/^\/swarm(?:\s|$)/.test(text) && !/\/api\/(?:attachments|assets)\/[^\s/)]+\/content/.test(text);
+  return text !== "/new" && !/^\/swarm(?:\s|$)/.test(text);
 }
 
 export type LivePlacement = { targetRunId: string; anchorAt: string; sequence: number; comment?: IssueComment };

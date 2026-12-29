@@ -191,14 +191,14 @@ describe("IssueThreadInteractionCard", () => {
     const accept = vi.fn();
     try {
       const host = renderCard({ interaction, onAcceptInteraction: accept });
-      await vi.waitFor(async () => {
+      const button = await vi.waitFor(async () => {
         await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
-        expect(host.querySelector('option[value="grant"]')).not.toBeNull();
+        expect(host.textContent).toContain("test-octo · GitHub");
+        const btn = [...host.querySelectorAll("button")].find(button => button.textContent === "Authorize and continue")!;
+        expect(btn.disabled).toBe(false);
+        return btn;
       });
-      const select = host.querySelector<HTMLSelectElement>('select[aria-label="GitHub account for project"]')!;
-      expect(select).not.toBeNull();
-      await act(async () => { select.value = "grant"; select.dispatchEvent(new Event("change", { bubbles: true })); });
-      const button = [...host.querySelectorAll("button")].find(button => button.textContent === "Authorize and continue")!;
+      expect(host.querySelector('select[aria-label="GitHub account for project"]')).toBeNull();
       await act(async () => button.click());
       expect(accept).toHaveBeenCalledWith(interaction, undefined, ["grant"]);
     } finally { options.mockRestore(); }

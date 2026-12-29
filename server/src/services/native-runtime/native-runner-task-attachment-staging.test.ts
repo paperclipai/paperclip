@@ -4,6 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
 
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -17,6 +18,7 @@ import { issueService } from "../issues.js";
 import {
   renderNativeRunnerStagedAttachmentPrompt,
   stageNativeRunnerWakeAttachments,
+  steeredCommentAttachments,
   type NativeRunnerAttachmentSource,
 } from "./native-runner-file-handoff.js";
 import {
@@ -326,5 +328,73 @@ describe("native task-description attachment staging", () => {
       }),
     ]);
     await local.cleanup();
+  });
+
+  it("stages and serves only the files of a person's message that joins the running turn", async () => {
+    await setWakeComments([]);
+    const env = { PAPERCLIP_AGENT_JWT_SECRET: randomUUID() };
+    const app = express();
+    app.use(runnerAttachmentDownloadRoutes(db, storage, env));
+    const steered = await issueService(db).addComment(issueId, "See this", { userId });
+    const body = Buffer.from("steered screenshot");
+    const file = await attach({ body, filename: "steered.png", contentType: "image/png", issueCommentId: steered.id });
+    const agentComment = await issueService(db).addComment(issueId, "Agent note", { agentId });
+    await attach({ body, filename: "agent.png", contentType: "image/png", issueCommentId: agentComment.id });
+
+    const local = await stage({ steeredCommentId: steered.id });
+    try {
+      expect(local.attachments).toEqual([
+        expect.objectContaining({ id: file.id, filename: "steered.png", unavailableReason: null }),
+      ]);
+      await expect(readFile(path.join(workspaceRoot, local.attachments[0]!.workspaceRelativePath!))).resolves.toEqual(body);
+    } finally {
+      await local.cleanup();
+    }
+    expect((await stage({ steeredCommentId: agentComment.id })).attachments).toEqual([]);
+    const byComment = await steeredCommentAttachments(db, {
+      companyId, issueId, commentIds: [steered.id, agentComment.id, "not-a-comment"],
+    });
+    expect([...byComment]).toEqual([[steered.id, { ids: [file.id], byteSize: body.length }]]);
+
+    const stalled = new AbortController();
+    const stalledStage = stage({
+      steeredCommentId: steered.id,
+      signal: stalled.signal,
+      storage: {
+        ...storage,
+        getObject: async () => {
+          queueMicrotask(() => stalled.abort());
+          return { stream: new Readable({ read() {} }), contentLength: body.length };
+        },
+      },
+    });
+    expect((await stalledStage).attachments).toEqual([
+      expect.objectContaining({ id: file.id, unavailableReason: "attachment_staging_failed" }),
+    ]);
+    await (await stalledStage).cleanup();
+
+    let source!: NativeRunnerAttachmentSource;
+    await (await stage({
+      steeredCommentId: steered.id,
+      binding: { ...binding, workspaceRoot, executionTargetKind: "remote" },
+      downloadRemoteAttachment: async (requested) => {
+        source = requested;
+        return "/run/attachment-downloads/steered.png";
+      },
+    })).cleanup();
+    expect(source).toMatchObject({ kind: "steered", attachmentId: file.id, sourceCommentId: steered.id });
+    const download = (requested: NativeRunnerAttachmentSource) => request(app).get(RUNNER_ATTACHMENT_DOWNLOAD_PATH)
+      .set("Authorization", `Bearer ${createRunnerAttachmentGrant(binding, requested, "turn", "https://tenant.example/file", env).token}`);
+    expect((await download(source).expect(200)).body).toEqual(body);
+    await download({ ...source, kind: "wake" }).expect(404);
+    await download({ ...source, sourceCommentId: commentId }).expect(404);
+
+    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, runId));
+    try {
+      await download(source).expect(404);
+      await expect(stage({ steeredCommentId: steered.id })).rejects.toThrow();
+    } finally {
+      await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, runId));
+    }
   });
 });
