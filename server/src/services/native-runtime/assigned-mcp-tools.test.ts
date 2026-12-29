@@ -1,3 +1,4 @@
+import { createLiveAssignedMcpTools } from "./live-assigned-mcp-tools.js";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { context, trace } from "@opentelemetry/api";
@@ -841,6 +842,78 @@ describe("assigned MCP runner tools", () => {
     const error = new Error("gateway_token_revoked");
     f.listToolsForNamedGateway.mockRejectedValue(error);
     await expect(createAssignedMcpTools(f)).rejects.toBe(error);
+  });
+
+  describe.each(["completed", "replayed"])("plugin tool results with %s status", (status) => {
+    it.each([false, true])("returns data without content through the call wrapper: %s", async (wrapped) => {
+      const f = fixture([descriptor("demo-plugin:structured")]);
+      f.executeTool.mockResolvedValue({ status, result: { data: { ok: true } } });
+      const assigned = await createAssignedMcpTools(f);
+      const name = assigned.definitions()[0]!.name as string;
+      const call = wrapped
+        ? { tool: callName, arguments: { name, arguments: {} } }
+        : { tool: name, arguments: {} };
+      await expect(assigned.execute(call)).resolves.toEqual({ data: { ok: true } });
+    });
+
+    it("bounds and redacts plugin errors without exposing remote provider text", async () => {
+      const f = fixture([{ ...descriptor("plugin:sync"), providerType: "paperclip_plugin" }, descriptor("remote:sync")]);
+      f.executeTool.mockResolvedValue({ status, result: { error: "Authorization: Bearer private-token-value\n" + "x".repeat(3000) } });
+      const assigned = await createAssignedMcpTools(f);
+      const [plugin, remote] = assigned.definitions();
+      const failure = await assigned.execute({ tool: plugin!.name as string, arguments: {} }).catch((error: Error) => error);
+      expect(failure).toBeInstanceOf(ToolGatewayHttpError);
+      const message = (failure as Error).message;
+      expect(message).not.toContain("private-token-value");
+      expect(message).toHaveLength("assigned_tool_error: ".length + PAPERCLIP_REFUSAL_MAX_CHARACTERS);
+      await expect(assigned.execute({ tool: remote!.name as string, arguments: {} })).rejects.toMatchObject({
+        message: "assigned_tool_error: The connected tool reported an error.",
+      });
+    });
+
+    it.each([
+      { error: "plugin refused the call", message: "assigned_tool_error: plugin refused the call", errorStatus: 422 },
+      { error: "", message: "assigned_tool_error: The connected tool reported an error.", errorStatus: 422 },
+      { error: "resource_denied: plugin refused the call", message: "resource_denied: plugin refused the call", errorStatus: 422 },
+      { error: "Busy now (code: busy, retryable)", message: "tool_busy: Busy now (code: busy, retryable)", errorStatus: 429 },
+    ])("rejects plugin errors through direct and wrapped calls: %j", async ({ error, message, errorStatus }) => {
+      const f = fixture([{ ...descriptor("demo-plugin:failing"), providerType: "paperclip_plugin" }]);
+      f.executeTool.mockResolvedValue({ status, result: { error } });
+      const assigned = await createAssignedMcpTools(f);
+      const name = assigned.definitions()[0]!.name as string;
+      for (const call of [
+        { tool: name, arguments: {} },
+        { tool: callName, arguments: { name, arguments: {} } },
+      ]) {
+        await expect(assigned.execute(call)).rejects.toMatchObject({ reasonCode: "tool_error", status: errorStatus, message });
+      }
+    });
+  });
+
+  it("preserves redacted failures only for the plugin connection resolved by the live gateway", async () => {
+    const gateway = {
+      createSession: async () => ({ id: "session", token: "test", expiresAt: new Date(Date.now() + 60_000) }),
+      revokeSession: async () => {},
+      executeTool: async ({ runTarget }: { runTarget: { ref: string; onResolved: (tool: ToolGatewayDescriptor) => void } }) => {
+        runTarget.onResolved({
+          ...descriptor("sync"), providerType: runTarget.ref === "plugin" ? "paperclip_plugin_connection" : "mcp_remote_http",
+        });
+        throw gatewayToolError("resource_denied: Select a workspace\nAuthorization: Bearer private-token-value");
+      },
+    } as unknown as ToolGatewayService;
+    const tools = createLiveAssignedMcpTools({
+      db: {} as Db, gateway, budget: { toolCatalog: undefined },
+      binding: { companyId: "company", agentId: "agent", runId: "run", issueId: null },
+    });
+    try {
+      const invoke = (ref: string) => tools.execute({ tool: callName, arguments: { name: "sync", ref, arguments: {} } });
+      const failure = await invoke("plugin").catch((error: Error) => error);
+      expect(failure).toMatchObject({ message: expect.stringMatching(/^resource_denied: Select a workspace/) });
+      expect((failure as Error).message).not.toContain("private-token-value");
+      await expect(invoke("remote")).rejects.toMatchObject({ message: "resource_denied: The connected tool reported an error." });
+    } finally {
+      tools.close?.();
+    }
   });
 
   it("rejects error payloads and incomplete outcomes, and accepts successful replay", async () => {
