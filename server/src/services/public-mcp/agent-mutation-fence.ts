@@ -2,7 +2,7 @@ import { dotAgentBindings, mcpMutationReceipts as receipts, mcpOauthGrants as gr
 import { and, eq, isNull, or, sql } from "drizzle-orm";
 import type { Request } from "express";
 import { forbidden } from "../../errors.js";
-import { dotDirectReadySql } from "../../modules/external-agents/dot-direct-readiness.js";
+import { dotDirectReadySql } from "../../modules/external-agents/index.js";
 
 const fresh = sql`${receipts.createdAt} > statement_timestamp() - interval '5 minutes'`;
 

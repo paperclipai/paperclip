@@ -1298,7 +1298,7 @@ export function createDotRunnerMcpTools(
       return { ...definition, schema: turnSchema.extend(offerOption),
         description: directTools.grok_bot.length
           ? `Start managed work you will perform yourself. Creates an assigned task and starts Runner. For a lookup, creation, assignment, comment or edit, use the corresponding direct tool instead. ${GROK_INTAKE_PICKUP_INSTRUCTIONS}`
-          : `${definition.description} ${GROK_INTAKE_PICKUP_INSTRUCTIONS} ${GROK_INTAKE_HANDOFF_INSTRUCTIONS}` };
+          : `Start a governed Runner turn for a request from your Grok Bot conversation, even when no task is assigned. Creates one auditable intake task using normal permissions and admission. Retry the exact prompt with the same UUID. ${GROK_INTAKE_PICKUP_INSTRUCTIONS} ${GROK_INTAKE_HANDOFF_INSTRUCTIONS}` };
     }
     if (definition.name === "paperclip_grok_request_work") {
       return { ...definition, schema: workSchema.extend(offerOption),
