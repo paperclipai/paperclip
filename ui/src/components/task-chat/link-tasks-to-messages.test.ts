@@ -1,6 +1,6 @@
 import type { ConversationTaskHandoff } from "@paperclipai/shared";
 import { describe, expect, it } from "vitest";
-import { linkTasksToMessages, reportedTasksByComment } from "./link-tasks-to-messages";
+import { linkTasksToMessages, messagedTasksByRun, reportedTasksByComment } from "./link-tasks-to-messages";
 import type { TaskChatItem, TaskChatMessageItem } from "./task-chat-model";
 
 const NONE = new Map();
@@ -43,6 +43,35 @@ describe("linkTasksToMessages", () => {
     const reports = reportedTasksByComment([handoff("one", { reportCommentIds: ["a", "b"] }), handoff("two", { reportCommentIds: ["b"] })]);
     const linked = linkTasksToMessages([reply("a"), reply("b"), reply("c")], reports, NONE) as TaskChatMessageItem[];
     expect(linked.map((item) => item.reportedTasks?.map((task) => task.issueId))).toEqual([["one"], ["one", "two"], undefined]);
+  });
+
+  it("shows under a reply which existing tasks its turn sent a message to", () => {
+    const sent = (runId: string) => ({ sentMessages: [{ commentId: `note-${runId}`, runId }] });
+    const messaged = messagedTasksByRun([handoff("own", sent("run-1")), handoff("earlier", sent("run-2")),
+      handoff("elsewhere", { origin: "followed", sourceRunId: "run-2", ...sent("run-2") })]);
+    const linked = linkTasksToMessages([reply("a"), reply("b", { sourceRunId: "run-2" }), reply("c", { sourceRunId: "run-2" })],
+      NONE, NONE, messaged) as TaskChatMessageItem[];
+    expect(linked.map((item) => item.messagedTasks?.map((task) => task.issueId))).toEqual([undefined, undefined, ["earlier", "elsewhere"]]);
+  });
+
+  it("reads each sent message and reply once in a chat with a long history", () => {
+    const size = 2_000, tasks = 100, limit = size * 12;
+    let reads = 0;
+    const counted = <T extends object>(value: T, key: keyof T) => {
+      const stored = value[key];
+      return Object.defineProperty(value, key, { enumerable: true, get() {
+        if (++reads > limit) throw new Error("repeated scan");
+        return stored;
+      } });
+    };
+    const runs = Array.from({ length: size }, (_, index) => `run-${index + 10}`);
+    const messaged = messagedTasksByRun(Array.from({ length: tasks }, (_, task) => handoff(`task-${task}`, {
+      sentMessages: runs.filter((_, index) => index % tasks === task).map((runId) => counted({ commentId: `note-${runId}`, runId }, "runId")),
+    })));
+    const linked = linkTasksToMessages(runs.map((runId) => counted(reply(runId, { sourceRunId: runId }) as TaskChatMessageItem, "sourceRunId")),
+      NONE, NONE, messaged) as TaskChatMessageItem[];
+    expect(linked.every((item) => item.messagedTasks?.length === 1)).toBe(true);
+    expect(reads).toBeGreaterThanOrEqual(size * 2);
   });
 
   it("names the task that sent a message from elsewhere", () => {

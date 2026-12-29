@@ -56,8 +56,9 @@ function useEntrance(id: string, animate: boolean) {
   return entering;
 }
 
-function TaskLinkRow({ task, animateEntry = false, note, quicklookSide }: {
+function TaskLinkRow({ task, animateEntry = false, lead, note, quicklookSide }: {
   task: TaskChatLinkedTask;
+  lead?: string;
   animateEntry?: boolean;
   note?: string;
   quicklookSide: "top" | "bottom";
@@ -73,6 +74,7 @@ function TaskLinkRow({ task, animateEntry = false, note, quicklookSide }: {
         entering && "tc-enter-bubble",
       )}
     >
+      {lead ? <span className="shrink-0">{lead}</span> : null}
       <TaskStatus task={task} />
       <span className={cn("truncate", ANALYTICS_WORK_CONTENT_CLASS)}>{task.title}</span>
       {note ? <span className="shrink-0 text-xs">· {note}</span> : null}
@@ -81,13 +83,18 @@ function TaskLinkRow({ task, animateEntry = false, note, quicklookSide }: {
   );
 }
 
-export function StartedTaskRows({ tasks, attached = true }: { tasks: readonly TaskChatLinkedTask[]; attached?: boolean }) {
+export function StartedTaskRows({ tasks, messaged = [], attached = true }: {
+  tasks: readonly TaskChatLinkedTask[];
+  messaged?: readonly TaskChatLinkedTask[];
+  attached?: boolean;
+}) {
+  const rows = [...tasks.map((task) => ({ task, lead: undefined })), ...messaged.map((task) => ({ task, lead: "Sent to" }))];
   return (
     <ul className={cn("w-full min-w-0", attached && "-mt-1")} data-testid="started-task-rows">
-      {tasks.map((task, index) => (
+      {rows.map(({ task, lead }, index) => (
         <li key={task.id} className={cn("relative flex h-7 min-w-0 items-center", attached ? "pl-6.5" : "px-1")}>
-          {attached ? <MessageConnector direction="up" through={index < tasks.length - 1} /> : null}
-          <TaskLinkRow task={task} quicklookSide="bottom" animateEntry={task.animateEntry}
+          {attached ? <MessageConnector direction="up" through={index < rows.length - 1} /> : null}
+          <TaskLinkRow task={task} lead={lead} quicklookSide="bottom" animateEntry={task.animateEntry}
             note={task.group === "waiting_on_you" ? task.groupReason : undefined} />
         </li>
       ))}
@@ -109,7 +116,7 @@ function TaskCountToggle({ tasks, expanded, listId, onToggle, from = false }: {
           <button type="button" aria-expanded={expanded} aria-controls={listId} onClick={onToggle}
             data-testid="task-count-toggle"
             className={cn(
-              "inline-flex min-h-7 w-fit items-center gap-1.5 rounded-sm text-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+              "inline-flex h-7 w-fit items-center gap-1.5 whitespace-nowrap rounded-sm text-sm text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
               from && "px-1",
             )}>
             {from ? <span>From</span> : null}
@@ -133,7 +140,7 @@ export function ReportedTaskRows({ tasks }: { tasks: readonly TaskChatLinkedTask
   const listId = useId();
   const grouped = tasks.length > 1;
   return (
-    <div className="-mb-1 w-full min-w-0" data-testid="reported-task-rows">
+    <div className="w-full min-w-0" data-testid="reported-task-rows">
       {grouped ? (
         <div className="relative flex h-7 items-center pl-6.5">
           <MessageConnector direction="down" />
@@ -174,9 +181,9 @@ export function FromTaskLine({ task }: { task: TaskChatLinkedTask }) {
     <Link
       to={taskPath(task)}
       data-testid="from-task-line"
-      className="group/from flex min-h-7 w-fit max-w-full min-w-0 items-center gap-1.5 rounded-sm px-1 text-sm text-muted-foreground no-underline hover:no-underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      className="group/from flex h-7 w-fit max-w-full min-w-0 items-center gap-1.5 rounded-sm px-1 text-sm text-muted-foreground no-underline hover:no-underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
     >
-      <span className="shrink-0">From</span>
+      <span className="shrink-0 whitespace-nowrap">From</span>
       <TaskStatus task={task} />
       <span className={cn("truncate text-foreground", ANALYTICS_WORK_CONTENT_CLASS)}>{task.title}</span>
       <ChevronRight
