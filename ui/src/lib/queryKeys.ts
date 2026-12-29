@@ -371,6 +371,8 @@ export const queryKeys = {
     labels: (companyId: string) => ["issues", companyId, "labels"] as const,
     listByProject: (companyId: string, projectId: string) =>
       ["issues", companyId, "project", projectId] as const,
+    listChatTasksByProject: (companyId: string, projectId: string) =>
+      ["issues", companyId, "project", projectId, "chat-tasks"] as const,
     listPluginOperationsByProject: (
       companyId: string,
       projectId: string,

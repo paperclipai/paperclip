@@ -17,6 +17,7 @@ import {
   groupSidebarTasks,
 } from "./CoordinatorConversationTasksPanel";
 import { CoordinatorCreatedTaskLink } from "./CoordinatorTaskCommitment";
+import { AgentTaskCard } from "@/components/chat/AgentWorkPanels";
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -325,17 +326,17 @@ describe("CoordinatorConversationTasksPanel", () => {
 
     const waitingLink = container.querySelector<HTMLAnchorElement>('a[href="/PAP/issues/PAP-100"]')!;
     expect(waitingLink.textContent).toContain("Approve rollout plan");
-    expect(waitingLink.textContent).toContain("PAP-100");
+    expect(waitingLink.textContent).not.toContain("PAP-100");
     expect(waitingLink.textContent).not.toContain("Ready for your review");
 
     const workingLink = container.querySelector<HTMLAnchorElement>('a[href="/PAP/issues/PAP-101"]')!;
     expect(workingLink.textContent).toContain("Refactor billing webhook");
-    expect(workingLink.textContent).toContain("PAP-101");
+    expect(workingLink.textContent).not.toContain("PAP-101");
     expect(workingLink.textContent).not.toContain("Running");
     expect(workingLink.querySelector("time")?.getAttribute("datetime")).toBe("2026-12-28T11:45:00.000Z");
   });
 
-  it("keeps search results borderless and compact without redundant status text", async () => {
+  it("keeps search results borderless and compact without task IDs or redundant status text", async () => {
     await render(<CoordinatorConversationTasksPanel conversationIssueId="chat-1" />);
 
     const trigger = container.querySelector<HTMLButtonElement>("[data-toolbar-search-trigger]")!;
@@ -358,8 +359,8 @@ describe("CoordinatorConversationTasksPanel", () => {
     expect(link!.classList.contains("coordinator-created-task-list")).toBe(true);
     expect(link!.closest(".border-border")).toBeNull();
     expect(link!.textContent).toContain("Ship chat search bar");
-    expect(link!.textContent).toContain("PAP-103");
-    expect(link!.textContent).not.toContain("PAP-103 · Done");
+    expect(link!.textContent).not.toContain("PAP-103");
+    expect(link!.querySelector("span.flex-1")?.textContent).toBe("Ship chat search bar");
   });
 
   it("paginates large groups like Resolved incrementally and triggers server pagination at the end", async () => {
@@ -420,7 +421,7 @@ describe("CoordinatorConversationTasksPanel", () => {
     expect(link!.lastElementChild?.tagName.toLowerCase()).toBe("svg");
   });
 
-  it("renders the assigned agent indicator below the task title on right-sidebar task links", async () => {
+  it("shows the assigned agent indicator in place of the task ID below the title on right-sidebar task links", async () => {
     await render(
       <CoordinatorCreatedTaskLink
         task={defaultMockHandoffs[1]!}
@@ -434,13 +435,44 @@ describe("CoordinatorConversationTasksPanel", () => {
     expect(indicator?.getAttribute("title")).toBe("Assigned to Antigravity");
     expect(indicator?.textContent).toContain("Antigravity");
     expect(indicator?.querySelector('[data-slot="agent-avatar"]')).not.toBeNull();
-    // Assignee must sit inside the title/metadata stack (below title), with timestamp at the trailing edge.
+    // Task ID must not appear in right-sidebar list rows; assignee occupies its slot below the title.
+    expect(link.textContent).not.toContain("PAP-101");
     const timeEl = link.querySelector("time");
     expect(link.lastElementChild).toBe(timeEl);
     expect(indicator?.closest("span.flex-1")?.textContent).toContain(defaultMockHandoffs[1]!.title);
   });
 
-  it("renders project-scoped tasks grouped with assigned agent indicators in CoordinatorProjectTasksPanel", async () => {
+  it("shows the assigned agent indicator in place of the task ID on AgentTaskCard", async () => {
+    await render(
+      <AgentTaskCard
+        task={{
+          id: "task-card-1",
+          companyId: "company-1",
+          identifier: "PAP-404",
+          title: "Investigate webhook retries",
+          status: "in_progress",
+          priority: "medium",
+          assigneeAgentId: "agent-1",
+          assigneeUserId: null,
+          projectId: "project-1",
+          createdAt: new Date("2026-12-28T10:00:00.000Z"),
+          updatedAt: new Date("2026-12-28T11:45:00.000Z"),
+        } as never}
+        assigneeAgent={mockAgents[0]}
+      />,
+    );
+    const card = container.querySelector<HTMLAnchorElement>('[data-testid="agent-task-card"]')!;
+    expect(card).not.toBeNull();
+    expect(card.textContent).toContain("Investigate webhook retries");
+    expect(card.textContent).not.toContain("PAP-404");
+    const indicator = card.querySelector<HTMLElement>('[data-slot="task-assignee-indicator"]');
+    expect(indicator).not.toBeNull();
+    expect(indicator?.textContent).toContain("Antigravity");
+    expect(indicator?.querySelector('[data-slot="agent-avatar"]')).not.toBeNull();
+    expect(card.querySelector("time")).not.toBeNull();
+  });
+
+  it("renders project-scoped tasks grouped with assigned agent indicators and no task IDs in CoordinatorProjectTasksPanel", async () => {
     await render(
       <CoordinatorProjectTasksPanel
         companyId="company-1"
@@ -453,7 +485,9 @@ describe("CoordinatorConversationTasksPanel", () => {
       const taskOne = container.querySelector<HTMLAnchorElement>('a[href="/PAP/issues/PAP-201"]');
       const taskTwo = container.querySelector<HTMLAnchorElement>('a[href="/PAP/issues/PAP-202"]');
       expect(taskOne?.querySelector('[data-slot="task-assignee-indicator"]')?.textContent).toContain("Antigravity");
+      expect(taskOne?.textContent).not.toContain("PAP-201");
       expect(taskTwo?.querySelector('[data-slot="task-assignee-indicator"]')?.textContent).toContain("Mayer");
+      expect(taskTwo?.textContent).not.toContain("PAP-202");
     });
   });
 

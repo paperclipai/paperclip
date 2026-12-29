@@ -560,4 +560,27 @@ describe("ProjectChatView", () => {
       saveExperimentalProjectBasedChats(false);
     }
   });
+
+  it("keeps the conversation prop referentially stable across PanelContext re-renders so TaskDetailSurface openPanel cannot loop", async () => {
+    saveExperimentalProjectBasedChats(true);
+    try {
+      renderProject(PROJECT_A);
+      await vi.waitFor(() => {
+        expect(surfaceSpy).toHaveBeenCalled();
+      });
+      const before = surfaceSpy.mock.calls.at(-1)?.[0]?.conversation;
+      expect(before).toBeTruthy();
+
+      // Trigger a PanelContext re-render (as openPanel() does when TaskDetailSurface mounts the right sidebar).
+      act(() => {
+        for (const listener of mockPanelState.listeners) listener();
+      });
+      await flush();
+
+      const after = surfaceSpy.mock.calls.at(-1)?.[0]?.conversation;
+      expect(after).toBe(before);
+    } finally {
+      saveExperimentalProjectBasedChats(false);
+    }
+  });
 });

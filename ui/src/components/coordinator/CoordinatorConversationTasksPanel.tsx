@@ -220,7 +220,7 @@ export function CoordinatorProjectTasksPanel({
   const needle = serverSearch.toLocaleLowerCase();
 
   const tasksQuery = useInfiniteQuery({
-    queryKey: [...queryKeys.issues.listByProject(companyId, projectId), "chat-tasks", userId ?? "", serverSearch] as const,
+    queryKey: [...queryKeys.issues.listChatTasksByProject(companyId, projectId), userId ?? "", serverSearch] as const,
     initialPageParam: null as string | null,
     queryFn: ({ pageParam, signal }) =>
       projectsApi.listChatTasks(

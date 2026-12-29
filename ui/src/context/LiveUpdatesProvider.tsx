@@ -1765,6 +1765,44 @@ function clearPendingChatDecisionPanelInvalidations(
   pendingScopedPanelSettles.delete(queryClient);
 }
 
+function isProjectChatTasksQueryKey(queryKey: readonly unknown[], companyId: string, projectId?: string | null): boolean {
+  return (
+    queryKey[0] === "issues" &&
+    queryKey[1] === companyId &&
+    queryKey[2] === "project" &&
+    queryKey[4] === "chat-tasks" &&
+    (!projectId || queryKey[3] === projectId)
+  );
+}
+
+function invalidateProjectChatTasks(
+  queryClient: ReturnType<typeof useQueryClient>,
+  companyId: string,
+  payload?: Record<string, unknown>,
+) {
+  const projectId = readString(payload?.projectId);
+  const filters = {
+    queryKey: ["issues", companyId, "project"] as const,
+    predicate: (query: { queryKey: readonly unknown[] }) =>
+      isProjectChatTasksQueryKey(query.queryKey, companyId, projectId),
+  };
+  const cache = typeof queryClient.getQueryCache === "function" ? queryClient.getQueryCache() : null;
+  const fetchingPromises: Array<Promise<unknown>> = [];
+  if (cache && typeof cache.findAll === "function") {
+    for (const query of cache.findAll(filters)) {
+      if (query.state.fetchStatus === "fetching" && query.promise) {
+        fetchingPromises.push(query.promise);
+      }
+    }
+  }
+  queryClient.invalidateQueries(filters, { cancelRefetch: false });
+  if (fetchingPromises.length > 0) {
+    void Promise.allSettled(fetchingPromises).then(() => {
+      queryClient.invalidateQueries(filters, { cancelRefetch: false });
+    });
+  }
+}
+
 function invalidateChatDecisionPanels(
   queryClient: ReturnType<typeof useQueryClient>,
   companyId: string,
@@ -2523,6 +2561,10 @@ function invalidateActivityQueries(
     for (const queryKey of [queryKeys.attention(companyId), ["decisions", companyId, "task-record"], ["issues", "decision-receipts"], ["issues", "chat-handoffs"], ["issues", "pending-questions"]]) {
       void queryClient.resetQueries({ queryKey });
     }
+    void queryClient.resetQueries({
+      queryKey: ["issues", companyId, "project"],
+      predicate: (query) => isProjectChatTasksQueryKey(query.queryKey, companyId),
+    });
   } else if (decisionActivity.decisionProjectionChanged) {
     if (action?.startsWith("issue.thread_interaction_")) {
       invalidateInteractionRecordViews(queryClient, companyId, undefined, {
@@ -3110,6 +3152,7 @@ function handleLiveEvent(
         toastEligible,
         inboxMineUrgency: options?.inboxMineUrgency,
       });
+      invalidateProjectChatTasks(queryClient, expectedCompanyId, payload);
       if (!liveRunsPatched) {
         // A new run we couldn't reconstruct from the event — refetch once to add it.
         queryClient.invalidateQueries({

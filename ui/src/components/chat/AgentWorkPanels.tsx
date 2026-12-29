@@ -190,25 +190,24 @@ export function AgentTaskCard({
           {task.title}
         </span>
       </div>
-      <div className="flex items-center gap-1.5 pl-6 text-xs text-muted-foreground">
-        <span className="font-mono">{task.identifier ?? task.id.slice(0, 8)}</span>
-        <span aria-hidden>·</span>
-        <time dateTime={new Date(task.updatedAt).toISOString()} title={new Date(task.updatedAt).toLocaleString()}>
+      <div className="flex min-w-0 items-center gap-1.5 pl-6 text-xs text-muted-foreground">
+        {assigneeAgent ? (
+          <>
+            <span
+              data-slot="task-assignee-indicator"
+              title={`Assigned to ${assigneeLabel}`}
+              className="inline-flex min-w-0 items-center gap-1 text-xs text-muted-foreground"
+            >
+              <AgentAvatar agent={assigneeAgent} size={16} label={`Assigned to ${assigneeLabel}`} />
+              {assigneeAgent.name ? <span className="truncate">{assigneeAgent.name}</span> : null}
+            </span>
+            <span aria-hidden className="shrink-0">·</span>
+          </>
+        ) : null}
+        <time className="shrink-0" dateTime={new Date(task.updatedAt).toISOString()} title={new Date(task.updatedAt).toLocaleString()}>
           {relativeTime(task.updatedAt)}
         </time>
       </div>
-      {assigneeAgent ? (
-        <div className="pl-6">
-          <span
-            data-slot="task-assignee-indicator"
-            title={`Assigned to ${assigneeLabel}`}
-            className="inline-flex max-w-full items-center gap-1.5 text-xs text-muted-foreground"
-          >
-            <AgentAvatar agent={assigneeAgent} size={16} label={`Assigned to ${assigneeLabel}`} />
-            {assigneeAgent.name ? <span className="truncate">{assigneeAgent.name}</span> : null}
-          </span>
-        </div>
-      ) : null}
     </Link>
   );
 }

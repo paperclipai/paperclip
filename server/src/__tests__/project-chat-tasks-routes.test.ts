@@ -136,10 +136,9 @@ const support = await getEmbeddedPostgresTestSupport();
       kind: "ask_user_questions",
       status: "pending",
       title: "Pick copy variant",
-      prompt: "Which copy variant should we ship?",
       payload: {
         version: 1,
-        questions: [{ id: "q1", prompt: "Variant?", selectionMode: "single", options: [{ id: "a", label: "A" }] }],
+        questions: [{ id: "q1", prompt: "Variant?", selectionMode: "single", required: true, options: [{ id: "a", label: "A" }] }],
       },
       createdByAgentId: agentId,
     });

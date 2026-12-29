@@ -1,5 +1,6 @@
 import { expect, within } from "storybook/test";
 import type { Meta, StoryObj } from "@storybook/react-vite";
+import { appearanceForPalette } from "@paperclipai/shared";
 import { ExperimentalProjectBasedChatsSetting } from "@/components/ExperimentalProjectBasedChatsSetting";
 import { CoordinatorProjectTasksPanel } from "@/components/coordinator/CoordinatorConversationTasksPanel";
 import { CoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
@@ -75,6 +76,7 @@ const meta = {
             adapterType: "process",
             adapterConfig: {},
             runtimeConfig: {},
+            appearance: appearanceForPalette("bubblegum-sky"),
           },
           {
             id: "agent-codie",
@@ -87,6 +89,7 @@ const meta = {
             adapterType: "process",
             adapterConfig: {},
             runtimeConfig: {},
+            appearance: appearanceForPalette("coral-mint"),
           },
         ],
       },
@@ -136,8 +139,11 @@ export const DefaultDark: Story = {
     await expect(
       await canvas.findByRole("switch", { name: "Project-based chats" }),
     ).toBeVisible();
-    await expect(await canvas.findByText("PAP-101")).toBeVisible();
+    await expect(
+      await canvas.findByText("Wire project-based chats toggle and top header picker"),
+    ).toBeVisible();
     await expect(await canvas.findByText("Codie")).toBeVisible();
+    await expect(canvas.queryByText("PAP-101")).toBeNull();
   },
 };
 

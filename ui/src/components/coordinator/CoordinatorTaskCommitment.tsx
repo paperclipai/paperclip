@@ -155,25 +155,40 @@ export function CoordinatorCreatedTaskLink({ task, createdAt, updatedAt, variant
     )}
     <span className="min-w-0 flex-1">
       <span className={cn("block truncate text-sm font-medium", isList && "leading-5", ANALYTICS_WORK_CONTENT_CLASS)}>{task.title}</span>
-      <span className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
-        <span className="min-w-0 truncate">
-          <span className="font-mono">{task.identifier ?? task.issueId}</span>
-          {isList ? null : <> · {task.groupReason ?? "Created"}</>}
-        </span>
-        {assigneeAgent ? (
-          <>
-            <span aria-hidden="true" className="shrink-0">·</span>
+      {isList ? (
+        assigneeAgent ? (
+          <span className="mt-0.5 flex min-w-0 items-center text-xs text-muted-foreground">
             <span
               data-slot="task-assignee-indicator"
               title={`Assigned to ${assigneeLabel}`}
-              className="inline-flex min-w-0 shrink-0 items-center gap-1 text-xs text-muted-foreground"
+              className="inline-flex min-w-0 items-center gap-1 text-xs text-muted-foreground"
             >
               <AgentAvatar agent={assigneeAgent} size={16} label={`Assigned to ${assigneeLabel}`} />
-              {assigneeAgent.name ? <span className="max-w-28 truncate">{assigneeAgent.name}</span> : null}
+              {assigneeAgent.name ? <span className="truncate">{assigneeAgent.name}</span> : null}
             </span>
-          </>
-        ) : null}
-      </span>
+          </span>
+        ) : null
+      ) : (
+        <span className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+          <span className="min-w-0 truncate">
+            <span className="font-mono">{task.identifier ?? task.issueId}</span>
+            <> · {task.groupReason ?? "Created"}</>
+          </span>
+          {assigneeAgent ? (
+            <>
+              <span aria-hidden="true" className="shrink-0">·</span>
+              <span
+                data-slot="task-assignee-indicator"
+                title={`Assigned to ${assigneeLabel}`}
+                className="inline-flex min-w-0 shrink-0 items-center gap-1 text-xs text-muted-foreground"
+              >
+                <AgentAvatar agent={assigneeAgent} size={16} label={`Assigned to ${assigneeLabel}`} />
+                {assigneeAgent.name ? <span className="max-w-28 truncate">{assigneeAgent.name}</span> : null}
+              </span>
+            </>
+          ) : null}
+        </span>
+      )}
     </span>
     {isList ? (
       listTimestamp ? <CoordinatorRelativeTime value={listTimestamp} compact focusable={false} className="shrink-0 text-xs leading-5 text-muted-foreground tabular-nums" /> : null
