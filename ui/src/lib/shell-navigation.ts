@@ -32,6 +32,10 @@ export function getCompanyPathSegments(pathname: string, companyPrefix: string |
  * `/projects/:projectId/issues`) that become a project-scoped agent chat when
  * the experimental Project-based chats toggle is enabled.
  */
+export function hasProjectChatParam(search: string): boolean {
+  return Boolean(new URLSearchParams(search).get("chat"));
+}
+
 export function isProjectChatShellRoute(companySegments: readonly string[], search = ""): boolean {
   const root = companySegments[0]?.toLowerCase();
   const projectRef = companySegments[1];

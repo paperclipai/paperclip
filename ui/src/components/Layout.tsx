@@ -64,6 +64,7 @@ import { pinDocumentScrollToZero } from "../lib/pin-document-scroll";
 import {
   classifyShellRoute,
   getCompanyPathSegments,
+  hasProjectChatParam,
   isProjectChatShellRoute,
   rememberContextualSidebarOrigin,
   type ContextualSidebarSurface,
@@ -236,7 +237,7 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
   const experimentalProjectBasedChats = useExperimentalProjectBasedChats();
   const isAgentChatRoute = agentChatEnabled && companyPathSegments[0]?.toLowerCase() === "chats";
   const isProjectChatRoute =
-    experimentalProjectBasedChats &&
+    (experimentalProjectBasedChats || hasProjectChatParam(location.search)) &&
     agentChatEnabled &&
     isProjectChatShellRoute(companyPathSegments, location.search);
   useLayoutEffect(() => {

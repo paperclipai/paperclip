@@ -73,6 +73,7 @@ import type {
   Issue,
   IssueComment,
   LiveEvent,
+  ProjectChatTimelinePage,
 } from "@paperclipai/shared";
 import type { RunForIssue } from "../api/activity";
 import type { ActiveRunForIssue, LiveRunForIssue } from "../api/heartbeats";
@@ -93,6 +94,7 @@ import {
   removeLiveRunById,
 } from "../lib/optimistic-issue-runs";
 import { useConnectivityStore } from "../lib/connectivity";
+import { activeProjectChatLane } from "../lib/project-chat-active-lane";
 import { queryKeys } from "../lib/queryKeys";
 import { extractCompanyPrefixFromPath, toCompanyRelativePath } from "../lib/company-routes";
 import { useLocation } from "../lib/router";
@@ -571,9 +573,10 @@ function resolveVisibleIssueRouteContext(
 
   const relativePath = toCompanyRelativePath(pathname);
   const segments = relativePath.split("/").filter(Boolean);
-  if (!["issues", "chats"].includes(segments[0]) || !segments[1]) return null;
+  const projectChatLaneId = segments[0] === "projects" ? activeProjectChatLane() : null;
+  if ((!["issues", "chats"].includes(segments[0]) && !projectChatLaneId) || !segments[1]) return null;
 
-  let issueRef = decodeURIComponent(segments[1]);
+  let issueRef = projectChatLaneId ?? decodeURIComponent(segments[1]);
   if (segments[0] === "chats") {
     const session = queryClient.getQueryData<Awaited<ReturnType<typeof authApi.getSession>>>(queryKeys.auth.session);
     const userId = session?.user?.id ?? session?.session?.userId ?? null;
@@ -1800,6 +1803,32 @@ function invalidateProjectChatTasks(
     void Promise.allSettled(fetchingPromises).then(() => {
       queryClient.invalidateQueries(filters, { cancelRefetch: false });
     });
+  }
+}
+
+function invalidateProjectChatTimelines(
+  queryClient: ReturnType<typeof useQueryClient>,
+  companyId: string,
+  payload: Record<string, unknown>,
+) {
+  if (typeof queryClient.getQueryCache !== "function") return;
+  const details = readRecord(payload.details);
+  const entityId = readString(payload.entityId);
+  const issueId = readString(payload.issueId) ?? (readString(payload.entityType) === "issue" ? entityId : null);
+  const projectId = readString(payload.entityType) === "project" ? entityId : readString(details?.conversationProjectId);
+  const queries = queryClient.getQueryCache().findAll({
+    queryKey: queryKeys.projectChat.all(companyId),
+    predicate: ({ queryKey, state }) => {
+      if (queryKey[3] !== "timeline") return false;
+      if (projectId && queryKey[2] === projectId) return true;
+      const pages = (state.data as InfiniteData<ProjectChatTimelinePage> | undefined)?.pages ?? [];
+      return Boolean(issueId) && pages.some((page) => page.lanes.some((lane) => lane.issueId === issueId));
+    },
+  });
+  for (const query of queries) {
+    const refresh = () => queryClient.invalidateQueries({ queryKey: query.queryKey, exact: true }, { cancelRefetch: false });
+    if (query.state.fetchStatus === "fetching" && query.promise) void query.promise.then(refresh, refresh);
+    else void refresh();
   }
 }
 
@@ -3110,6 +3139,9 @@ function handleLiveEvent(
   // changes no cached run state and must not invalidate queries several times a second.
   if (event.type === "heartbeat.run.tool_progress") return;
   const payload = event.payload ?? {};
+  if (event.type === "activity.logged" || event.type === "heartbeat.run.queued" || event.type === "heartbeat.run.status") {
+    invalidateProjectChatTimelines(queryClient, expectedCompanyId, payload);
+  }
   // Resolve membership before terminal lifecycle patches remove live-run rows.
   const suppressRunToast =
     event.type === "heartbeat.run.status" &&

@@ -974,6 +974,7 @@ export interface Issue {
   conversationAgentId?: string | null;
   conversationAgentStatus?: import("../constants.js").AgentStatus | null;
   conversationUserId?: string | null;
+  conversationProjectId?: string | null;
   /** Server-owned Slack lifecycle projection; not writable through task updates. */
   externalConversationState?: "active" | "waiting" | null;
   /** External chat provider when this task originated from a chat channel (e.g. slack, telegram, github). */
@@ -1521,6 +1522,36 @@ export interface ProjectChatTask {
 
 export interface ProjectChatTaskPage {
   items: ProjectChatTask[];
+  nextCursor: string | null;
+}
+
+export interface ProjectChatLane {
+  issueId: string;
+  agentId: string;
+  agentName: string;
+  userId: string;
+  userName: string | null;
+  mine: boolean;
+  working: boolean;
+  pendingQuestions: number;
+}
+
+export interface ProjectChatTimelineEntry {
+  id: string;
+  kind: "message" | "question";
+  laneId: string | null;
+  author: { type: "user" | "agent"; id: string; name: string | null };
+  recipient: { type: "user" | "agent" | "people"; id: string | null; name: string | null };
+  body: string;
+  replyTo: { id: string; authorName: string | null; excerpt: string } | null;
+  attachments: Array<{ id: string; filename: string | null; contentType: string; contentPath: string }>;
+  questionStatus?: string;
+  createdAt: string;
+}
+
+export interface ProjectChatTimelinePage {
+  lanes: ProjectChatLane[];
+  entries: ProjectChatTimelineEntry[];
   nextCursor: string | null;
 }
 

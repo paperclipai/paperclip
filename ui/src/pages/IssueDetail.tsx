@@ -195,6 +195,7 @@ import {
   extractIssueTimelineEvents,
   extractIssueWorkModeChanges,
 } from "../lib/issue-timeline-events";
+import { projectChatDraftKey } from "@/components/project-chat/project-chat-room";
 import { queryKeys } from "../lib/queryKeys";
 import { keepPreviousDataForSameQueryTail } from "../lib/query-placeholder-data";
 import { useIssueWorkProducts } from "../hooks/useIssueWorkProducts";
@@ -3731,7 +3732,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
   const [loadingTitleIssueId, setLoadingTitleIssueId] = useState<string | null>(null);
   useEffect(() => setLoadingTitleIssueId(null), [issueId, companyPrefix]);
   const [draftWorkMode, setDraftWorkMode] = useState<IssueWorkMode>("standard");
-  const draftIssue = useMemo(() => conversation ? agentChatDraft(conversation.agent, draftWorkMode) : undefined, [conversation?.agent, draftWorkMode]);
+  const draftIssue = useMemo(() => conversation ? agentChatDraft(conversation.agent, draftWorkMode, conversation.projectId ?? null) : undefined, [conversation?.agent, conversation?.projectId, draftWorkMode]);
   const pendingDraftWorkMode = useRef<IssueWorkMode | null>(null);
   const { companies, selectedCompanyId } = useCompany();
   // Classic Task Interface remains the sole task-chat-vs-pre-chat switch from
@@ -3881,6 +3882,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
   const coreIssueKey = issueId ? [...queryKeys.issues.detail(issueId), "core"] : null;
   const earlyConversationBootstrapInFlight = Boolean(
     conversation &&
+      !conversation.projectId &&
       registerEarlyAgentChatBootstrapAliases(
         queryClient,
         [
@@ -10349,7 +10351,8 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
                   currentUserId={currentUserId}
                   userLabelMap={userLabelMap}
                   userProfileMap={userProfileMap}
-                  draftKey={conversationAgent ? `paperclip:agent-chat-draft:${issue.companyId}:${currentUserId}:${conversationAgent.id}` : `paperclip:issue-comment-draft:${issue.id}`}
+                  draftKey={conversation?.projectId ? projectChatDraftKey({ companyId: issue.companyId, userId: currentUserId, projectId: conversation.projectId, recipient: `agent:${conversation.agent.id}` })
+                    : conversationAgent ? `paperclip:agent-chat-draft:${issue.companyId}:${currentUserId}:${conversationAgent.id}` : `paperclip:issue-comment-draft:${issue.id}`}
                   reassignOptions={commentReassignOptions}
                   currentAssigneeValue={actualAssigneeValue}
                   suggestedAssigneeValue={suggestedAssigneeValue}

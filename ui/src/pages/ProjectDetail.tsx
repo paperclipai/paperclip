@@ -44,6 +44,7 @@ import {
 } from "./project-detail/project-settings-navigation";
 import { useProjectWorkspacesVisibility } from "./project-detail/useProjectWorkspacesVisibility";
 import { Button } from "@/components/ui/button";
+import { hasProjectChatParam } from "@/lib/shell-navigation";
 import { cn } from "@/lib/utils";
 import { PluginLauncherOutlet } from "@/plugins/launchers";
 import { PluginSlotMount, PluginSlotOutlet, usePluginSlots } from "@/plugins/slots";
@@ -104,7 +105,7 @@ export function ProjectDetail() {
   const pluginTabFromSearch = isProjectPluginTab(activeView) ? activeView : null;
   const isSettingsView = isProjectSettingsView(activeView);
   const showProjectChat =
-    projectBasedChatsEnabled && agentChatEnabled && activeView === "tasks" && !filter;
+    (projectBasedChatsEnabled || hasProjectChatParam(location.search)) && agentChatEnabled && activeView === "tasks" && !filter;
 
   const projectQuery = useQuery(
     projectDetailQueryOptions(queryClient, routeProjectRef, lookupCompanyId),

@@ -1,7 +1,9 @@
 import type {
+  Issue,
   Project,
   ProjectAccessMember,
   ProjectChatTaskPage,
+  ProjectChatTimelinePage,
   ProjectContextInput,
   ProjectContextItem,
   ProjectContextUploadResponse,
@@ -124,6 +126,19 @@ export const projectsApi = {
       form,
     );
   },
+  getChat: (projectId: string, agentId: string, options?: RequestOptions) =>
+    api.get<Issue | null>(`/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(agentId)}`, options),
+  ensureChat: (projectId: string, agentId: string) =>
+    api.post<Issue>(`/projects/${encodeURIComponent(projectId)}/chats/${encodeURIComponent(agentId)}`, {}),
+  listChatTimeline: (projectId: string, cursor: string | null, options?: RequestOptions) =>
+    api.get<ProjectChatTimelinePage>(
+      `/projects/${encodeURIComponent(projectId)}/chat-timeline${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`,
+      options,
+    ),
+  postChatMessage: (projectId: string, input: { body: string; clientRequestId: string }) =>
+    api.post<{ id: string; body: string; createdAt: string }>(
+      `/projects/${encodeURIComponent(projectId)}/chat-messages`, input,
+    ),
   listChatTasks: (
     projectId: string,
     params?: { companyId?: string; cursor?: string | null; limit?: number; q?: string },

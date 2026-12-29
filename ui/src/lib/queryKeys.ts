@@ -1,4 +1,10 @@
 export const queryKeys = {
+  projectChat: {
+    all: (companyId: string) => ["project-chat", companyId] as const,
+    timeline: (companyId: string, projectId: string) => ["project-chat", companyId, projectId, "timeline"] as const,
+    lane: (companyId: string, projectId: string, userId: string | null, agentId: string | undefined) =>
+      ["project-chat", companyId, projectId, "lane", userId, agentId] as const,
+  },
   agentSetupProgress: (id: string | null) => ["agent-setup-progress", id] as const,
   linkPreview: (companyId: string, userId: string | null, url: string) =>
     ["link-preview", companyId, userId, url] as const,

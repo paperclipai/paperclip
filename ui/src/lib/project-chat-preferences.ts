@@ -2,6 +2,7 @@ import type { Agent } from "@paperclipai/shared";
 
 export interface ProjectChatPreference {
   agentId?: string | null;
+  peopleOnly?: boolean;
   sidebarOpen?: boolean;
 }
 
@@ -24,6 +25,7 @@ function parsePreference(raw: string | null): ProjectChatPreference {
     if (typeof record.agentId === "string" && record.agentId.length > 0) {
       pref.agentId = record.agentId;
     }
+    if (record.peopleOnly === true) pref.peopleOnly = true;
     if (typeof record.sidebarOpen === "boolean") {
       pref.sidebarOpen = record.sidebarOpen;
     }
@@ -85,7 +87,7 @@ export function clearProjectChatPreferenceMemory(): void {
   dirtyMemoryKeys.clear();
 }
 
-function isSelectableChatAgent(agent: Agent): boolean {
+export function isSelectableChatAgent(agent: Agent): boolean {
   return agent.status !== "terminated" && agent.status !== "pending_approval";
 }
 

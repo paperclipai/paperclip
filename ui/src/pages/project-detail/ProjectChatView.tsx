@@ -1,13 +1,24 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type SyntheticEvent } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject, type SyntheticEvent } from "react";
+import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CircleCheck, MoreVertical, Settings, Settings2 } from "lucide-react";
-import type { Agent, Issue, MinichatPageContextPayload, Project } from "@paperclipai/shared";
-import { agentChatsApi } from "@/api/agentChats";
+import type { Agent, Issue, MinichatPageContextPayload, Project, ProjectChatLane } from "@paperclipai/shared";
 import { accountSessionQueryOptions, useAccountIdentity } from "@/api/companies-query";
-import { AgentConversationSidebar } from "@/components/AgentConversationSidebar";
-import { useAgentChatPins } from "@/components/AgentChatPin";
+import { projectsApi } from "@/api/projects";
 import { CoordinatorProjectTasksPanel } from "@/components/coordinator/CoordinatorConversationTasksPanel";
 import { usePrimaryAgentPresentation } from "@/components/primary-agent/PrimaryAgentPresentation";
+import {
+  PROJECT_CHAT_PEOPLE,
+  ProjectChatIdentityContext,
+  ProjectChatLaneAgentContext,
+  ProjectChatRecipientContext,
+  ProjectChatTimelineContext,
+  projectChatDraftKey,
+  type ProjectChatComposerHandle,
+  type ProjectChatIdentity,
+  type ProjectChatRecipient,
+  type ProjectChatRecipientValue,
+  type ProjectChatTimeline,
+} from "@/components/project-chat/project-chat-room";
 import { ProjectTile } from "@/components/ProjectTile";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
@@ -17,37 +28,36 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { DOCUMENT_TITLE_SEPARATOR, useBreadcrumbs } from "@/context/BreadcrumbContext";
+import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { usePanel } from "@/context/PanelContext";
 import { useSidebar } from "@/context/SidebarContext";
 import { useAgentPrewarm } from "@/hooks/useAgentPrewarm";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { resourceMembershipState, useResourceMemberships } from "@/hooks/useResourceMemberships";
-import { AGENT_CHATS_STALE_TIME_MS, agentChatsListQuery } from "@/lib/agent-chats-query";
 import { companyAgentsQuery } from "@/lib/company-agents-query";
+import { loadDraft, saveDraft } from "@/lib/composer-draft";
 import { startIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
 import { isColdIssueChat } from "@/lib/issueDetailCache";
+import { setActiveProjectChatLane } from "@/lib/project-chat-active-lane";
 import {
+  isSelectableChatAgent,
   readProjectChatPreference,
   resolveProjectChatAgentId,
   resolveProjectChatSidebarOpen,
   saveProjectChatPreference,
 } from "@/lib/project-chat-preferences";
 import { queryKeys } from "@/lib/queryKeys";
-import { Link } from "@/lib/router";
+import { Link, useSearchParams } from "@/lib/router";
 import { agentRouteRef } from "@/lib/utils";
 import { agentDetailHref } from "@/pages/agent-detail-navigation";
 import { TaskDetailSurface } from "@/pages/IssueDetail";
 import { projectDetailHref } from "./project-settings-navigation";
 
 const EMPTY_AGENTS: Agent[] = [];
+const EMPTY_LANES: ProjectChatLane[] = [];
+const PROJECT_CHAT_STALE_TIME_MS = 30_000;
 const AGENT_NAME_COLLATOR = new Intl.Collator(undefined, { sensitivity: "base" });
 
-/**
- * Build the structured `pageContext` attached to chat messages sent from a
- * project chat view so the agent receives the active project identity even
- * though the underlying per-agent conversation issue is shared across projects.
- */
 export function buildProjectChatPageContext(
   project: Pick<Project, "id" | "name" | "urlKey">,
   canonicalProjectRef: string,
@@ -136,6 +146,42 @@ function ProjectChatActionsMenu({
   );
 }
 
+function useProjectChatRoomTimeline(companyId: string, projectId: string, laneId: string | null, enabled: boolean) {
+  const query = useInfiniteQuery({
+    queryKey: queryKeys.projectChat.timeline(companyId, projectId),
+    queryFn: ({ pageParam, signal }) => projectsApi.listChatTimeline(projectId, pageParam, { signal }),
+    initialPageParam: null as string | null,
+    getNextPageParam: (page) => page.nextCursor,
+    staleTime: PROJECT_CHAT_STALE_TIME_MS,
+    enabled,
+  });
+  const { data, hasNextPage, isFetchingNextPage, isFetchNextPageError, fetchNextPage, isError, refetch } = query;
+  const lanes = data?.pages[0]?.lanes ?? EMPTY_LANES;
+  const content = useMemo(() => {
+    const seen = new Set<string>();
+    const all = [...(data?.pages ?? [])].reverse().flatMap((page) => page.entries)
+      .filter((entry) => !seen.has(entry.id) && seen.add(entry.id));
+    return {
+      entries: all.filter((entry) => entry.laneId === null || entry.laneId !== laneId),
+      oldest: all.length > 0 ? Date.parse(all[0]!.createdAt) : null,
+    };
+  }, [data?.pages, laneId]);
+  const otherLanes = useMemo(() => lanes.filter((lane) => lane.issueId !== laneId), [lanes, laneId]);
+  const windowStart = hasNextPage && content.oldest !== null ? content.oldest : -Infinity;
+  const timeline = useMemo<ProjectChatTimeline>(() => ({
+    entries: content.entries,
+    otherLanes,
+    windowStart,
+    hasOlder: hasNextPage,
+    loadingOlder: isFetchingNextPage,
+    olderError: isFetchNextPageError,
+    loadOlder: fetchNextPage,
+    failed: isError && !isFetchNextPageError,
+    retry: refetch,
+  }), [content.entries, otherLanes, windowStart, hasNextPage, isFetchingNextPage, isFetchNextPageError, fetchNextPage, isError, refetch]);
+  return { timeline, lanes, pending: query.isPending && query.fetchStatus !== "paused" };
+}
+
 export function ProjectChatView({
   project,
   companyId,
@@ -153,21 +199,16 @@ export function ProjectChatView({
   } = usePanel();
   const {
     setBreadcrumbs,
-    setBreadcrumbTitleAddon,
     setBreadcrumbToolbarAction,
   } = useBreadcrumbs();
   const { enabled: coordinatorWorkspaceEnabled } = useCoordinatorWorkspaceEnabled();
   const primary = usePrimaryAgentPresentation(companyId);
-  const agentChatPins = useAgentChatPins();
 
   const session = useQuery(accountSessionQueryOptions);
   const { current: sessionCurrent } = useAccountIdentity();
+  const [searchParams, setSearchParams] = useSearchParams();
   const userId = session.data?.user?.id ?? session.data?.session?.userId ?? null;
   const agents = useQuery(companyAgentsQuery(companyId));
-  const chats = useQuery({
-    ...agentChatsListQuery(companyId, userId),
-    enabled: sessionCurrent,
-  });
   const memberships = useResourceMemberships(companyId);
 
   const roster = agents.data ?? EMPTY_AGENTS;
@@ -175,31 +216,14 @@ export function ProjectChatView({
     () => roster.filter((agent) => agent.status !== "terminated"),
     [roster],
   );
-  const chatByAgentId = useMemo(
-    () =>
-      new Map(
-        (chats.data ?? []).flatMap((chat) =>
-          chat.conversationAgentId ? [[chat.conversationAgentId, chat] as const] : [],
-        ),
-      ),
-    [chats.data],
-  );
-  const pinnedKeysSignature = agentChatPins.orderedKeys.join("\0");
-  const pinnedAgentIds = useMemo(() => {
-    const prefix = `agent-chat:${companyId}:`;
-    return pinnedKeysSignature
-      ? pinnedKeysSignature
-          .split("\0")
-          .filter((key) => key.startsWith(prefix))
-          .map((key) => key.slice(prefix.length))
-      : [];
-  }, [companyId, pinnedKeysSignature]);
-
   const prefScopeKey = `${companyId}:${userId ?? "__local_board__"}:${project.id}`;
-  const [selectedAgentOverride, setSelectedAgentOverride] = useState<{
+  const linkedAgentId = searchParams.get("chat");
+  const [chosenRecipient, setChosenRecipient] = useState<{
     scopeKey: string;
-    agentId: string;
+    agentId: string | null;
+    peopleOnly: boolean;
   } | null>(null);
+  const currentChoice = chosenRecipient?.scopeKey === prefScopeKey ? chosenRecipient : null;
   const savedPreference = useMemo(
     () => readProjectChatPreference(companyId, userId, project.id),
     [companyId, userId, project.id],
@@ -258,155 +282,153 @@ export function ProjectChatView({
     }
   }, [panelVisible, panelScopeKey, companyId, userId, project.id, setPanelVisibilityScope]);
 
-  const waitingForDefaultAgent =
-    !agents.isFetched || (!selectedAgentOverride && !savedPreference.agentId && Boolean(primary?.loading));
+  const wantedAgentId = currentChoice?.agentId ?? linkedAgentId ?? savedPreference.agentId ?? null;
+  const waitingForDefaultAgent = !agents.isFetched || (!wantedAgentId && Boolean(primary?.loading));
 
-  const resolvedAgentId = useMemo(() => {
-    if (waitingForDefaultAgent) return null;
-    const overrideId =
-      selectedAgentOverride?.scopeKey === prefScopeKey ? selectedAgentOverride.agentId : null;
-    return resolveProjectChatAgentId({
-      agents: activeRoster,
-      primaryAgentId: primary?.primaryAgentId ?? null,
-      savedAgentId: overrideId ?? savedPreference.agentId ?? null,
-    });
-  }, [
-    waitingForDefaultAgent,
-    selectedAgentOverride,
-    prefScopeKey,
-    activeRoster,
-    primary?.primaryAgentId,
-    savedPreference.agentId,
-  ]);
+  const resolvedAgentId = useMemo(() => waitingForDefaultAgent ? null : resolveProjectChatAgentId({
+    agents: activeRoster,
+    primaryAgentId: primary?.primaryAgentId ?? null,
+    savedAgentId: wantedAgentId,
+  }), [waitingForDefaultAgent, activeRoster, primary?.primaryAgentId, wantedAgentId]);
+  const peopleOnly = currentChoice ? currentChoice.peopleOnly : !linkedAgentId && savedPreference.peopleOnly === true;
 
   const activeAgent = useMemo(
     () => (resolvedAgentId ? activeRoster.find((agent) => agent.id === resolvedAgentId) : undefined),
     [activeRoster, resolvedAgentId],
   );
 
+  const laneKey = queryKeys.projectChat.lane(companyId, project.id, userId, activeAgent?.id);
+  const chat = useQuery({
+    queryKey: laneKey,
+    staleTime: PROJECT_CHAT_STALE_TIME_MS,
+    refetchOnWindowFocus: false,
+    queryFn: ({ signal }) => projectsApi.getChat(project.id, activeAgent!.id, { signal }),
+    enabled: Boolean(activeAgent && session.isFetched && sessionCurrent),
+  });
+  const effectiveChat = chat.data ?? null;
+  const laneId = effectiveChat?.id ?? null;
+  useLayoutEffect(() => laneId ? setActiveProjectChatLane(laneId) : undefined, [laneId]);
+  const { timeline, lanes, pending: timelinePending } = useProjectChatRoomTimeline(
+    companyId, project.id, laneId, session.isFetched && sessionCurrent,
+  );
+
+  const myLaneAgentIds = useMemo(
+    () => lanes.flatMap((lane) => (lane.mine ? [lane.agentId] : [])).join("\0"),
+    [lanes],
+  );
   const orderedAgents = useMemo(() => {
-    const byId = new Map(activeRoster.map((agent) => [agent.id, agent]));
-    const conversations = (chats.data ?? []).flatMap((chat) => {
-      const agent = chat.conversationAgentId ? byId.get(chat.conversationAgentId) : undefined;
-      return agent ? [agent] : [];
-    });
-    const listedIds = new Set(conversations.map((agent) => agent.id));
-    if (activeAgent && !listedIds.has(activeAgent.id)) {
-      conversations.unshift(activeAgent);
-      listedIds.add(activeAgent.id);
-    }
-    const teammates = activeRoster
-      .filter(
-        (agent) =>
-          !listedIds.has(agent.id) &&
-          (!memberships.isSuccess || resourceMembershipState(memberships.data, "agent", agent.id) !== "left"),
-      )
-      .sort((left, right) => AGENT_NAME_COLLATOR.compare(left.name, right.name));
-    return [...conversations, ...teammates];
-  }, [activeRoster, chats.data, activeAgent, memberships.isSuccess, memberships.data]);
+    const mine = new Set(myLaneAgentIds.split("\0"));
+    return activeRoster
+      .filter((agent) => agent.id === activeAgent?.id || mine.has(agent.id) || (isSelectableChatAgent(agent)
+        && (!memberships.isSuccess || resourceMembershipState(memberships.data, "agent", agent.id) !== "left")))
+      .sort((left, right) => Number(mine.has(right.id)) - Number(mine.has(left.id))
+        || AGENT_NAME_COLLATOR.compare(left.name, right.name));
+  }, [activeRoster, activeAgent?.id, myLaneAgentIds, memberships.isSuccess, memberships.data]);
+  const agentById = useMemo(() => new Map(roster.map((agent) => [agent.id, agent])), [roster]);
 
-  const visibleAgentIds = useMemo(
-    () => new Set(orderedAgents.map((agent) => agent.id)),
-    [orderedAgents],
+  const recipientValue: ProjectChatRecipientValue | null = peopleOnly
+    ? PROJECT_CHAT_PEOPLE
+    : activeAgent ? `agent:${activeAgent.id}` : null;
+  const composerRef = useRef<RefObject<ProjectChatComposerHandle> | null>(null);
+  const waitingChoice = useRef<{ value: ProjectChatRecipientValue; quote: string } | null>(null);
+  const focusNextComposer = useRef(false);
+  const draftKeyFor = useCallback(
+    (recipient: ProjectChatRecipientValue) => projectChatDraftKey({ companyId, userId, projectId: project.id, recipient }),
+    [companyId, userId, project.id],
   );
-  const unreadMessageCounts = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const chat of chats.data ?? []) {
-      if (chat.conversationAgentId && chat.unreadMessageCount && visibleAgentIds.has(chat.conversationAgentId)) {
-        counts.set(chat.conversationAgentId, chat.unreadMessageCount);
+  useEffect(() => {
+    waitingChoice.current = null;
+  }, [prefScopeKey]);
+
+  const selectRecipient = useCallback((value: ProjectChatRecipientValue, quote = "") => {
+    if (!recipientValue) return;
+    const composer = composerRef.current?.current;
+    if (value === recipientValue) {
+      waitingChoice.current = null;
+      if (quote) composer?.addText(quote);
+      else composer?.focus();
+      return;
+    }
+    const refusal = composer?.blockedReason();
+    if (refusal) {
+      composer?.refuse(refusal);
+      return;
+    }
+    if (composer?.sending()) {
+      waitingChoice.current = { value, quote };
+      return;
+    }
+    waitingChoice.current = null;
+    const text = composer?.takeText() ?? "";
+    saveDraft(draftKeyFor(recipientValue), "");
+    const nextKey = draftKeyFor(value);
+    const moved = quote ? `${quote}${text}` : text;
+    if (moved.trim()) {
+      const waiting = loadDraft(nextKey);
+      const merged = waiting.trim() ? `${waiting.trimEnd()}\n\n${moved}` : moved;
+      saveDraft(nextKey, merged);
+      if (loadDraft(nextKey) !== merged) {
+        composer?.addText(text);
+        composer?.refuse("An earlier message there isn't confirmed yet. Clear this text, then switch to check it.");
+        return;
       }
     }
-    return counts;
-  }, [chats.data, visibleAgentIds]);
-  const unreadAgentIds = useMemo(
-    () =>
-      (chats.data ?? []).flatMap((chat) =>
-        chat.isUnreadForMe && chat.conversationAgentId ? [chat.conversationAgentId] : [],
-      ),
-    [chats.data],
-  );
-  const existingChatAgentIds = useMemo(() => {
-    const ids = (chats.data ?? []).flatMap((chat) =>
-      chat.conversationAgentId ? [chat.conversationAgentId] : [],
-    );
-    if (activeAgent && !chatByAgentId.has(activeAgent.id)) ids.unshift(activeAgent.id);
-    return ids;
-  }, [chats.data, chatByAgentId, activeAgent]);
+    focusNextComposer.current = true;
+    const agentId = value === PROJECT_CHAT_PEOPLE ? resolvedAgentId : value.slice("agent:".length);
+    setChosenRecipient({ scopeKey: prefScopeKey, agentId, peopleOnly: value === PROJECT_CHAT_PEOPLE });
+    saveProjectChatPreference(companyId, userId, project.id, { agentId, peopleOnly: value === PROJECT_CHAT_PEOPLE });
+    if (linkedAgentId && agentId && linkedAgentId !== agentId) {
+      setSearchParams((current) => {
+        const next = new URLSearchParams(current);
+        next.set("chat", agentId);
+        return next;
+      }, { replace: true });
+    }
+    void client.invalidateQueries({ queryKey: queryKeys.projectChat.timeline(companyId, project.id) }, { cancelRefetch: false });
+  }, [recipientValue, draftKeyFor, resolvedAgentId, prefScopeKey, companyId, userId, project.id, linkedAgentId, setSearchParams, client]);
 
-  const handleSelectAgent = useCallback(
-    (agent: Agent) => {
-      setSelectedAgentOverride({ scopeKey: prefScopeKey, agentId: agent.id });
-      saveProjectChatPreference(companyId, userId, project.id, { agentId: agent.id });
-      const existing = chatByAgentId.get(agent.id);
-      if (existing?.id && isColdIssueChat(client, [existing.id, existing.identifier])) {
-        void startIssueChatBootstrap(client, companyId, existing.id, [existing.id, existing.identifier]);
-      }
-    },
-    [prefScopeKey, companyId, userId, project.id, chatByAgentId, client],
+  const registerComposer = useCallback((handle: RefObject<ProjectChatComposerHandle>) => {
+    composerRef.current = handle;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    if (focusNextComposer.current) {
+      focusNextComposer.current = false;
+      timer = setTimeout(() => handle.current.focus(), 0);
+    }
+    return () => {
+      if (timer) clearTimeout(timer);
+      if (composerRef.current === handle) composerRef.current = null;
+    };
+  }, []);
+  const flushRecipient = useCallback(() => {
+    const waiting = waitingChoice.current;
+    if (waiting) selectRecipient(waiting.value, waiting.quote);
+  }, [selectRecipient]);
+  const recipient = useMemo<ProjectChatRecipient | null>(() => recipientValue ? {
+    value: recipientValue,
+    label: recipientValue === PROJECT_CHAT_PEOPLE ? "only people" : activeAgent?.name ?? "",
+    agents: orderedAgents,
+    draftKey: draftKeyFor(recipientValue),
+    select: selectRecipient,
+    registerComposer,
+    flush: flushRecipient,
+  } : null, [recipientValue, activeAgent?.name, orderedAgents, draftKeyFor, selectRecipient, registerComposer, flushRecipient]);
+  const identity = useMemo<ProjectChatIdentity>(
+    () => ({ companyId, projectId: project.id, currentUserId: userId, agentById }),
+    [companyId, project.id, userId, agentById],
   );
-
-  const refetchAgents = agents.refetch;
-  const refetchChats = chats.refetch;
-  const refetchSession = session.refetch;
-  const handleRetryAgents = useCallback(() => {
-    void refetchAgents();
-    void refetchChats();
-    void refetchSession();
-  }, [refetchAgents, refetchChats, refetchSession]);
 
   const agentsView = useQueryView(agents);
   const sessionView = useQueryView(session);
-  const pickerError = agentsView.kind === "error" ? agents.error : null;
-
   useLayoutEffect(() => {
-    const activeAgentName = activeAgent?.name?.trim();
     setBreadcrumbs([
       {
         label: project.name,
         leading: <ProjectTile color={project.color ?? null} icon={project.icon ?? null} size="sm" />,
         leadingKey: `${project.id}:${project.color ?? ""}:${project.icon ?? ""}`,
-        documentTitle: activeAgentName
-          ? `${activeAgentName}${DOCUMENT_TITLE_SEPARATOR}${project.name}`
-          : project.name,
+        documentTitle: project.name,
       },
     ]);
-  }, [setBreadcrumbs, project.id, project.name, project.color, project.icon, activeAgent?.name]);
-
-  const desktopAgentSwitcher = useMemo(
-    () =>
-      isMobile ? null : (
-        <AgentConversationSidebar
-          topNavSwitcher
-          agents={orderedAgents}
-          availableAgents={activeRoster}
-          existingChatAgentIds={existingChatAgentIds}
-          activeId={activeAgent?.id}
-          activeAgent={activeAgent}
-          unreadAgentIds={unreadAgentIds}
-          unreadMessageCounts={unreadMessageCounts}
-          pinnedAgentIds={pinnedAgentIds}
-          loading={agents.isPending || waitingForDefaultAgent}
-          error={pickerError}
-          onRetry={handleRetryAgents}
-          onSelect={handleSelectAgent}
-        />
-      ),
-    [
-      isMobile,
-      orderedAgents,
-      activeRoster,
-      existingChatAgentIds,
-      activeAgent,
-      unreadAgentIds,
-      unreadMessageCounts,
-      pinnedAgentIds,
-      agents.isPending,
-      waitingForDefaultAgent,
-      pickerError,
-      handleRetryAgents,
-      handleSelectAgent,
-    ],
-  );
+  }, [setBreadcrumbs, project.id, project.name, project.color, project.icon]);
 
   const desktopToolbarActions = useMemo(
     () =>
@@ -421,35 +443,11 @@ export function ProjectChatView({
   );
 
   useEffect(() => {
-    setBreadcrumbTitleAddon(desktopAgentSwitcher);
-    return () => setBreadcrumbTitleAddon(null);
-  }, [desktopAgentSwitcher, setBreadcrumbTitleAddon]);
-
-  useEffect(() => {
     setBreadcrumbToolbarAction(desktopToolbarActions);
     return () => setBreadcrumbToolbarAction(null);
   }, [desktopToolbarActions, setBreadcrumbToolbarAction]);
 
-  const chatKey = queryKeys.agentChats.detail(companyId, userId, activeAgent?.id);
-  const chat = useQuery({
-    queryKey: chatKey,
-    staleTime: AGENT_CHATS_STALE_TIME_MS,
-    refetchOnWindowFocus: false,
-    queryFn: () => agentChatsApi.get(companyId, activeAgent!.id),
-    initialData: () => {
-      if (!activeAgent || !session.isSuccess) return undefined;
-      return client
-        .getQueryData<Issue[]>(queryKeys.agentChats.list(companyId, userId))
-        ?.find((issue) => issue.companyId === companyId && issue.conversationAgentId === activeAgent.id);
-    },
-    initialDataUpdatedAt: () => {
-      const listState = client.getQueryState(queryKeys.agentChats.list(companyId, userId));
-      return listState?.isInvalidated ? 0 : listState?.dataUpdatedAt;
-    },
-    enabled: Boolean(activeAgent && session.isFetched),
-  });
   const chatView = useQueryView(chat);
-  const effectiveChat = chat.data;
 
   const bootstrappedChatKeyRef = useRef<string | null>(null);
   const bootstrapKey =
@@ -466,8 +464,8 @@ export function ProjectChatView({
     }
   }
 
-  const chatTargetKey = activeAgent?.id
-    ? `${companyId}:${userId ?? ""}:${activeAgent.id}`
+  const chatTargetKey = activeAgent?.id && !peopleOnly
+    ? `${companyId}:${userId ?? ""}:${project.id}:${activeAgent.id}`
     : null;
   const [engagedChatKey, setEngagedChatKey] = useState<string | null>(null);
   useEffect(() => {
@@ -496,29 +494,28 @@ export function ProjectChatView({
     issueId: effectiveChat?.id ?? null,
     source: "composer",
     mode: composerEngaged ? "full" : "memory_only",
-    enabled: Boolean(activeAgent?.id),
+    enabled: Boolean(activeAgent?.id) && !peopleOnly,
   });
 
   const creating = useRef<Promise<Issue> | null>(null);
   useEffect(() => {
     creating.current = null;
-  }, [companyId, userId, activeAgent?.id]);
+  }, [companyId, userId, project.id, activeAgent?.id]);
 
   const ensureIssue = useCallback(async () => {
     if (!activeAgent) throw new Error("Agent not found");
     if (effectiveChat) return effectiveChat;
-    const promise = (creating.current ??= agentChatsApi.ensure(companyId, activeAgent.id));
+    const promise = (creating.current ??= projectsApi.ensureChat(project.id, activeAgent.id));
     try {
       const issue = await promise;
       client.setQueryData(queryKeys.issues.detail(issue.id), issue);
-      client.setQueryData(queryKeys.agentChats.detail(companyId, userId, activeAgent.id), issue);
-      void client.invalidateQueries({ queryKey: queryKeys.agentChats.list(companyId, userId) });
+      client.setQueryData(queryKeys.projectChat.lane(companyId, project.id, userId, activeAgent.id), issue);
       return issue;
     } catch (error) {
       creating.current = null;
       throw error;
     }
-  }, [activeAgent, effectiveChat, companyId, client, userId]);
+  }, [activeAgent, effectiveChat, companyId, client, userId, project.id]);
 
   // When a project has no selectable agents yet, still populate the right tasks sidebar.
   const noActiveAgents = !waitingForDefaultAgent && !agents.isPending && !activeAgent && agentsView.kind !== "error";
@@ -533,25 +530,8 @@ export function ProjectChatView({
     return () => closePanel();
   }, [noActiveAgents, isMobile, openPanel, closePanel, companyId, project.id, coordinatorWorkspaceEnabled]);
 
-  const mobileSwitcher = isMobile ? (
-    <div className="-mx-(--main-content-gutter) -mt-(--main-content-gutter) mb-3 flex items-center gap-1 border-b border-border bg-background pr-2">
-      <div className="min-w-0 flex-1 [&>div]:border-b-0">
-        <AgentConversationSidebar
-          mobileSwitcher
-          agents={orderedAgents}
-          availableAgents={activeRoster}
-          existingChatAgentIds={existingChatAgentIds}
-          activeId={activeAgent?.id}
-          activeAgent={activeAgent}
-          unreadAgentIds={unreadAgentIds}
-          unreadMessageCounts={unreadMessageCounts}
-          pinnedAgentIds={pinnedAgentIds}
-          loading={agents.isPending || waitingForDefaultAgent}
-          error={pickerError}
-          onRetry={handleRetryAgents}
-          onSelect={handleSelectAgent}
-        />
-      </div>
+  const mobileActions = isMobile ? (
+    <div className="-mx-(--main-content-gutter) -mt-(--main-content-gutter) mb-3 flex justify-end border-b border-border bg-background py-1 pr-2">
       <ProjectChatActionsMenu
         canonicalProjectRef={canonicalProjectRef}
         projectName={project.name}
@@ -570,7 +550,7 @@ export function ProjectChatView({
       activeAgent
         ? {
             agent: activeAgent,
-            issue: effectiveChat ?? null,
+            issue: effectiveChat,
             userId,
             ensureIssue,
             projectId: project.id,
@@ -589,7 +569,7 @@ export function ProjectChatView({
   if (agents.isPending || session.isPending || waitingForDefaultAgent || reconnecting) {
     return (
       <>
-        {mobileSwitcher}
+        {mobileActions}
         <p className="py-4 text-sm text-muted-foreground">Loading project chat…</p>
       </>
     );
@@ -599,7 +579,7 @@ export function ProjectChatView({
   if (failed) {
     return (
       <>
-        {mobileSwitcher}
+        {mobileActions}
         <QueryErrorState
           size="page"
           error={failed.error}
@@ -614,7 +594,7 @@ export function ProjectChatView({
   if (!activeAgent) {
     return (
       <>
-        {mobileSwitcher}
+        {mobileActions}
         <div className="mx-auto flex max-w-md flex-col items-start gap-3 py-12">
           <p className="text-sm font-medium text-foreground">No active agents available for this project.</p>
           <p className="text-sm text-muted-foreground">
@@ -633,18 +613,18 @@ export function ProjectChatView({
     );
   }
 
-  if (chat.isPending) {
+  if (chat.isPending || timelinePending) {
     return (
       <>
-        {mobileSwitcher}
+        {mobileActions}
         <p className="py-4 text-sm text-muted-foreground">Loading conversation…</p>
       </>
     );
   }
 
   return (
-    <>
-      {mobileSwitcher}
+    <ProjectChatRoom identity={identity} timeline={timeline} recipient={recipient} laneAgentName={activeAgent.name}>
+      {mobileActions}
       <div
         className="contents"
         onFocusCapture={handleComposerEngage}
@@ -655,6 +635,24 @@ export function ProjectChatView({
           conversation={conversationProp!}
         />
       </div>
-    </>
+    </ProjectChatRoom>
+  );
+}
+
+function ProjectChatRoom({ identity, timeline, recipient, laneAgentName, children }: {
+  identity: ProjectChatIdentity;
+  timeline: ProjectChatTimeline;
+  recipient: ProjectChatRecipient | null;
+  laneAgentName: string;
+  children: ReactNode;
+}) {
+  return (
+    <ProjectChatIdentityContext.Provider value={identity}>
+      <ProjectChatRecipientContext.Provider value={recipient}>
+        <ProjectChatLaneAgentContext.Provider value={laneAgentName}>
+          <ProjectChatTimelineContext.Provider value={timeline}>{children}</ProjectChatTimelineContext.Provider>
+        </ProjectChatLaneAgentContext.Provider>
+      </ProjectChatRecipientContext.Provider>
+    </ProjectChatIdentityContext.Provider>
   );
 }

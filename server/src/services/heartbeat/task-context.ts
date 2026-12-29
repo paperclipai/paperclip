@@ -14,6 +14,7 @@ import { buildExecutionContinuation } from "../execution-continuation.js";
 import { getIssueContinuationSummaryDocument } from "../issue-continuation-summary.js";
 import type { issueService } from "../issues.js";
 import { createRunSecretRedactionRegistry, redactRegisteredSecretValues } from "../run-secret-redaction.js";
+import { loadProjectChatRoomContext } from "../project-chat.js";
 import { getTaskPlanContext } from "../task-plan-context.js";
 import { loadResponsibilityBarGuidance } from "../responsibility-bar-guidance.js";
 import { loadAutomationConversationGuidance } from "../automation-conversation-guidance.js";
@@ -238,6 +239,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     taskPlanResult,
     standingChecksResult,
     issueRedactionValuesResult,
+    projectChatRoomResult,
   ] = await Promise.allSettled([
     summaryPromise,
     ancestorsPromise,
@@ -363,6 +365,9 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
       ? loadStandingCheckGuidance(db, { companyId: agent.companyId, agentId: agent.id })
       : Promise.resolve(null),
     issueRedactionValuesPromise,
+    issueRef && issueContext?.conversationProjectId
+      ? loadProjectChatRoomContext(db, { companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id })
+      : Promise.resolve(null),
   ]);
   if (summary.status === "rejected") throw summary.reason;
   if (ancestors.status === "rejected") throw ancestors.reason;
@@ -595,7 +600,8 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   context.paperclipInstallableRoutinesEnabled = experimentalInstanceSettings.enableInstallableRoutines === true;
   context.paperclipCodeModeEnabled = experimentalInstanceSettings.enableCodeMode === true;
   context.paperclipInteractiveDecisionViewsEnabled = true;
-  const assignmentPrefix = liveVoiceTaskPrefix;
+  const projectChatRoom = unwrapSettled(projectChatRoomResult);
+  const assignmentPrefix = `${liveVoiceTaskPrefix}${projectChatRoom ? `${projectChatRoom}\n\n` : ""}`;
   // Experimental standing checks (enableResponsibilities): a timer wake with
   // no task carries the agent's active standing checks, rebuilt each wake.
   // A wake with no task builds no task markdown; never let that read as "null".

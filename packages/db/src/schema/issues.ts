@@ -35,6 +35,7 @@ export const issues = pgTable(
     conversationState: text("conversation_state").$type<"active" | "waiting">(),
     conversationSessionGeneration: integer("conversation_session_generation").notNull().default(0),
     conversationBoundaryCommentId: uuid("conversation_boundary_comment_id"),
+    conversationProjectId: uuid("conversation_project_id").references(() => projects.id),
     projectId: uuid("project_id").references(() => projects.id),
     channelId: uuid("channel_id").references(() => channels.id, { onDelete: "set null" }),
     projectWorkspaceId: uuid("project_workspace_id").references(() => projectWorkspaces.id, { onDelete: "set null" }),
@@ -118,7 +119,17 @@ export const issues = pgTable(
   (table) => ({
     visibilityCheck: check("issues_visibility_check", sql`${table.visibility} in ('open', 'private')`),
     scopeCheck: check("issues_scope_check", sql`${table.scope} in ('board', 'channel', 'agent', 'chat')`),
-    conversationIdentityIdx: uniqueIndex("issues_conversation_identity_idx").on(table.companyId, table.conversationAgentId, table.conversationUserId),
+    conversationIdentityIdx: uniqueIndex("issues_direct_conversation_identity_idx")
+      .on(table.companyId, table.conversationAgentId, table.conversationUserId)
+      .where(sql`${table.conversationProjectId} is null`)
+      .concurrently(),
+    projectConversationIdentityIdx: uniqueIndex("issues_project_conversation_identity_idx")
+      .on(table.companyId, table.conversationProjectId, table.conversationAgentId, table.conversationUserId)
+      .where(sql`${table.conversationProjectId} is not null`)
+      .concurrently(),
+    conversationProjectCheck: check("issues_conversation_project_check", sql`${table.conversationProjectId} is null or (
+      ${table.conversationAgentId} is not null and ${table.projectId} is not null and ${table.projectId} = ${table.conversationProjectId}
+    )`),
     conversationIdentityCheck: check("issues_conversation_identity_check", sql`(
       ${table.conversationAgentId} is null and ${table.conversationUserId} is null and ${table.conversationState} is null
     ) or (

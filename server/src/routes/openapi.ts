@@ -137,6 +137,8 @@ import {
   createProjectSchema,
   projectContextInputSchema,
   updateProjectSchema,
+  projectChatTimelineQuerySchema,
+  createProjectChatMessageSchema,
   addProjectAccessMemberSchema,
   createProjectWorkspaceSchema,
   updateProjectWorkspaceSchema,
@@ -1552,6 +1554,10 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "GET /api/issues/{id}/decision-receipts",
   "GET /api/issues/{id}/chat-handoffs",
   "GET /api/projects/{id}/chat-tasks",
+  "GET /api/projects/{id}/chats/{agentRef}",
+  "POST /api/projects/{id}/chats/{agentRef}",
+  "GET /api/projects/{id}/chat-timeline",
+  "POST /api/projects/{id}/chat-messages",
   "POST /api/companies/{companyId}/attention/prioritization/reset",
   "POST /api/companies/{companyId}/attention/{sourceKind}/{sourceId}/claim",
   "POST /api/companies/{companyId}/attention/{sourceKind}/{sourceId}/close",
@@ -6035,6 +6041,60 @@ registry.registerPath({
     params: z.object({ companyId: z.string() }),
   },
   responses: { 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/projects/{id}/chats/{agentRef}",
+  tags: ["projects"],
+  summary: "Get your conversation with one agent in a project chat",
+  description:
+    "Returns the signed-in user's own conversation with this agent in this project, or null when it has not started.",
+  request: {
+    params: z.object({ id: z.string(), agentRef: z.string() }),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/projects/{id}/chats/{agentRef}",
+  tags: ["projects"],
+  summary: "Open your conversation with one agent in a project chat",
+  description:
+    "Returns the signed-in user's own conversation with this agent in this project and creates it once when needed. Send messages to it with POST /api/issues/{id}/comments.",
+  request: {
+    params: z.object({ id: z.string(), agentRef: z.string() }),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/projects/{id}/chat-timeline",
+  tags: ["projects"],
+  summary: "Read a shared project chat",
+  description:
+    "Merges every readable conversation of the project chat with the messages for people only, newest page first and each page in reading order. Every entry names its author and its one recipient.",
+  request: {
+    params: z.object({ id: z.string() }),
+    query: projectChatTimelineQuerySchema,
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/projects/{id}/chat-messages",
+  tags: ["projects"],
+  summary: "Send a project chat message to people only",
+  description:
+    "Adds a message that no agent is asked to answer. Repeating a clientRequestId returns the first message.",
+  request: {
+    params: z.object({ id: z.string() }),
+    body: jsonBody(createProjectChatMessageSchema),
+  },
+  responses: { 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable },
 });
 
 registry.registerPath({
