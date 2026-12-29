@@ -752,7 +752,7 @@
     "packages/shared/src/types/project.ts": "c959926146ee60fe848893f28495b80a71d50a14",
     "packages/shared/src/types/quota.ts": "a0686a9afb3111a4de093f66200dc0c9152e883e",
     "packages/shared/src/types/recent-tasks.ts": "03125eb32ba60dfb07cec1ebb064f412286938f6",
-    "packages/shared/src/types/records.ts": "a68b4fe2281b94eb1f3b0eae271f956f1e6b05b1",
+    "packages/shared/src/types/records.ts": "22faad8fa225a94e2c91e87ab9faba41f87422e0",
     "packages/shared/src/types/resource-memberships.ts": "9eab6fad50facf3e489f8c40e5bedd92e1d1faf8",
     "packages/shared/src/types/responsibility.ts": "208723965b243fe8c0f92f0d68b538dfb6771cc3",
     "packages/shared/src/types/routine-templates.ts": "27f458b1107cf9d5746974d7457e67862e5c92c4",
