@@ -1040,11 +1040,26 @@ function createBroker(db: Db) {
     async tasks(principal: McpPrincipal, after: string | null = null) {
       const b = await principalBinding(principal);
       const scope = b.providerKind === "claude_duet" ? await duetTaskCondition(db, b) : eq(issues.companyId, b.companyId);
-      const candidates = await db.select({ id: issues.id, identifier: issues.identifier, title: issues.title, status: issues.status }).from(issues)
-        .where(and(scope, eq(issues.assigneeAgentId, b.agentId), inArray(issues.status, ["todo", "in_progress", "blocked"]), after ? gt(issues.id, after) : undefined)).orderBy(asc(issues.id)).limit(50);
+      const pageSize = 50;
+      const readPage = (cursor: string | null) => db
+        .select({ id: issues.id, identifier: issues.identifier, title: issues.title, status: issues.status }).from(issues)
+        .where(and(scope, eq(issues.assigneeAgentId, b.agentId), inArray(issues.status, ["todo", "in_progress", "blocked"]),
+          cursor ? gt(issues.id, cursor) : undefined)).orderBy(asc(issues.id)).limit(pageSize);
+      let candidates = await readPage(after);
       if (b.providerKind !== "claude_duet") return candidates;
-      const readable = await readableDuetTaskIds(db, b, candidates.map(task => task.id));
-      return candidates.filter(task => readable.has(task.id));
+      // The client's cursor is the last *visible* ID. Fill a page across any
+      // policy gaps without returning the ID or title of a rejected task.
+      const visible: typeof candidates = [];
+      while (candidates.length) {
+        const readable = await readableDuetTaskIds(db, b, candidates.map(task => task.id));
+        for (const task of candidates) {
+          if (readable.has(task.id)) visible.push(task);
+          if (visible.length === pageSize) return visible;
+        }
+        if (candidates.length < pageSize) break;
+        candidates = await readPage(candidates[candidates.length - 1]!.id);
+      }
+      return visible;
     },
     async setAvatar(principal: McpPrincipal, input: SetAgentAvatarInput) {
       const b = await principalBinding(principal, false);
@@ -1099,18 +1114,22 @@ function createBroker(db: Db) {
         if (!current || current.revokedAt || current.generation !== b.generation || current.status !== "ready") throw fail("Binding changed before admission.");
         const [company] = await tx.select().from(companies).where(eq(companies.id, b.companyId));
         const [agent] = await tx.select().from(agents).where(eq(agents.id, b.agentId));
-        if (company?.status !== "active" || !agent || ["paused", "terminated", "pending_approval"].includes(agent.status)
-          || await budgetServiceInTransaction(tx as unknown as Db).getInvocationBlock(b.companyId, b.agentId, { projectId })) throw fail("Company, agent, or budget authority is unavailable.");
+        if (company?.status !== "active" || !agent || ["paused", "terminated", "pending_approval"].includes(agent.status)) {
+          throw fail("Company or agent authority is unavailable.");
+        }
         const access = authorizationService(tx as unknown as Db);
         const actor = { type: "agent", source: "agent_jwt", companyId: b.companyId, agentId: b.agentId, onBehalfOfUserId: b.operatorId,
           ...(b.providerKind === "claude_duet" ? { authorizingUserId: b.operatorId } : {}) } as const;
-        // Task assignment does not establish visibility of a caller-supplied project.
+        // Hide inaccessible projects before looking up their budget or replaying a receipt.
         if (projectId) {
           const [target] = await tx.select({ id: projects.id }).from(projects)
             .where(and(eq(projects.companyId, b.companyId), eq(projects.id, projectId))).for("share");
           if (!target || !(await access.decide({
             actor, action: "project:read", resource: { type: "project", companyId: b.companyId, projectId },
           })).allowed) throw fail("Project not found");
+        }
+        if (await budgetServiceInTransaction(tx as unknown as Db).getInvocationBlock(b.companyId, b.agentId, { projectId })) {
+          throw fail("Company, agent, or budget authority is unavailable.");
         }
         const decision = await access.decide({
           actor, action: "tasks:assign", resource: { type: "issue", companyId: b.companyId, assigneeAgentId: b.agentId, assigneeUserId: null, projectId: projectId ?? null, parentIssueId: null },
