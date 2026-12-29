@@ -707,6 +707,24 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(await sourceOf("Unrelated")).toBe(aside.id);
   });
 
+  it("links two tasks from one turn each to the message that asked for it", async () => {
+    const f = await handedOffTask();
+    const messages = await db.insert(issueComments).values(["Write the visitor information for the pottery museum, one page",
+      "Write the visitor information for the botanic garden, one page"].map((body, index) => ({ companyId: f.company.id, issueId: f.issue.id,
+        authorType: "user" as const, authorUserId: f.user.id, body, createdAt: new Date(Date.now() + index) }))).returning();
+    const [museum, garden] = [messages.find(message => message.body.includes("museum"))!, messages.find(message => message.body.includes("garden"))!];
+    const [turn] = await db.insert(heartbeatRuns).values({ companyId: f.company.id, agentId: f.agent.id, status: "running",
+      contextSnapshot: { issueId: f.issue.id, wakeCommentId: museum.id, conversationReplyBoundaryCommentId: garden.id, conversationSessionGeneration: 0 },
+      resultJson: { queuedSteeringAcknowledgements: { [garden.id]: { status: "acknowledged" } } } }).returning();
+    const sourceOf = async (title: string, description: string) => {
+      const [task] = await db.insert(issues).values({ companyId: f.company.id, title, description, status: "todo", createdByAgentId: f.agent.id }).returning();
+      await db.transaction(tx => recordChatHandoff(tx, task, turn.id));
+      return (await db.select().from(chatTaskHandoffs).where(eq(chatTaskHandoffs.taskId, task.id)))[0].sourceCommentId;
+    };
+    expect(await sourceOf("Visitor information for the pottery museum", "Write one page")).toBe(museum.id);
+    expect(await sourceOf("Visitor information for the garden", "Write one page, same layout as the pottery museum")).toBe(garden.id);
+  });
+
   it("reports work that stopped for good once, also when the person only wants to hear about what needs them", async () => {
     const f = await handedOffTask();
     await saveChatSettings(db, f.issue, { updateLevel: "needs_me", updateNote: "only ping me if you need me" }, "agent");

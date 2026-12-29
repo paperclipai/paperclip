@@ -59,6 +59,12 @@ it("draws started tasks under the reply, with dots only while one runs", () => {
   expect(all("message-connector").map((line) => line.dataset.direction)).toEqual(["up", "up", "up"]);
 });
 
+it("names existing tasks that got the message after the tasks it started", () => {
+  show(<StartedTaskRows tasks={[task("PAP-1")]} messaged={[task("PAP-2", { status: "done" })]} />);
+  expect(all("task-link-row").map((row) => row.textContent?.startsWith("Sent to"))).toEqual([false, true]);
+  expect(all("message-connector")).toHaveLength(2);
+});
+
 it("leaves the line out when no reply owns the task", () => {
   show(<StartedTaskRows attached={false} tasks={[task("PAP-1")]} />);
   expect(all("message-connector")).toEqual([]);
@@ -229,4 +235,72 @@ it("reserves vertical reply space above agent identity in coordinator mode and s
   expect(all("task-chat-reply-slot-spacer")).toHaveLength(0);
   expect(all("from-task-line")).toHaveLength(1);
   expect(isBefore(all("from-task-line")[0], all("task-chat-runner-identity-row")[0])).toBe(true);
+});
+
+it("centers the left connector stem over the 20px avatar slot and gives consistent vertical gap across all above-avatar variants", () => {
+  const baseMessage: TaskChatMessageItem = {
+    id: "m-align",
+    kind: "message",
+    author: "agent",
+    authorName: "Mayer",
+    agent: { id: "agent-mayer", name: "Mayer" },
+    text: "Aligned above the avatar.",
+  };
+
+  // User-message reply reference: stem at left-2 (8px) + x=2 -> 10px center of size-5 (20px) avatar.
+  show(
+    <ThemeProvider>
+      <TaskChatBubble item={{ ...baseMessage, replyTo: { id: "u1", authorName: "You", excerpt: "in the tasks tab" } }} />
+    </ThemeProvider>,
+  );
+  const replySlot = all("task-chat-reply-slot")[0]!;
+  expect(replySlot.className).toContain("pb-1.5");
+  const replyConnector = all("message-connector")[0]!;
+  expect(replyConnector.getAttribute("class")).toContain("left-2");
+  expect(replyConnector.getAttribute("class")).toContain("w-4");
+  expect(replyConnector.getAttribute("viewBox")).toBe("0 0 16 28");
+  expect(replyConnector.querySelector("path")?.getAttribute("d")).toContain("M2 28");
+  expect(replyConnector.parentElement?.className).toContain("pl-7");
+
+  // Grouped reported-task reference: shares the same centered stem and vertical spacing.
+  show(
+    <ThemeProvider>
+      <TaskChatBubble item={{ ...baseMessage, reportedTasks: [task("PAP-1"), task("PAP-2")] }} />
+    </ThemeProvider>,
+  );
+  expect(all("task-chat-reply-slot")[0]!.className).toContain("pb-1.5");
+  const taskConnector = all("message-connector")[0]!;
+  expect(taskConnector.getAttribute("class")).toContain("left-2");
+  expect(taskConnector.querySelector("path")?.getAttribute("d")).toContain("M2 28");
+  expect(taskConnector.parentElement?.className).toContain("pl-7");
+
+  // Routine/source From-task reference and coordinator reserved spacer: share the same vertical slot padding.
+  show(
+    <ThemeProvider>
+      <TaskChatBubble
+        item={{
+          ...baseMessage,
+          chatMessage: {
+            sourceTaskId: "t1",
+            sourceTaskIdentifier: "PAP-9",
+            sourceRunId: "run-1",
+            contentHash: "hash-1",
+          },
+          sourceTask: task("PAP-9", { title: "Daily briefing", status: "done" }),
+        }}
+      />
+    </ThemeProvider>,
+  );
+  expect(all("task-chat-reply-slot")[0]!.className).toContain("pb-1.5");
+  expect(all("from-task-line")).toHaveLength(1);
+
+  show(
+    <ThemeProvider>
+      <CoordinatorPresentation.Provider value>
+        <TaskChatBubble item={baseMessage} />
+      </CoordinatorPresentation.Provider>
+    </ThemeProvider>,
+  );
+  expect(all("task-chat-reply-slot")[0]!.className).toContain("pb-1.5");
+  expect(all("task-chat-reply-slot-spacer")).toHaveLength(1);
 });

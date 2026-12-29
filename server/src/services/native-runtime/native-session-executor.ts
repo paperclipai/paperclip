@@ -175,7 +175,7 @@ import { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
 import { redactNativeFailureError } from "./native-failure-redaction.js";
 import { parseCodexCliVersion } from "./codex-runtime-compatibility.js";
 import { createNativeToolTrace, type NativeToolTrace } from "./native-tool-trace.js";
-import { createNativeProviderFailureObservation, nativeAttemptProviderFailure, nativeProviderUsageLimitFromEvent, type NativeTurnFailureDiagnostic } from "./native-provider-failure.js";
+import { ACPX_STALLED_TOOL_ERROR_CODE, createNativeProviderFailureObservation, nativeAttemptProviderFailure, nativeProviderUsageLimitFromEvent, type NativeTurnFailureDiagnostic } from "./native-provider-failure.js";
 import { explainNativeTurnFailure } from "./native-run-failure-explanation.js";
 import { nativeStartupRetryExhaustedAction, nativeStartupRetryWait, planNativeStartupRetry } from "./native-startup-retry.js";
 import { nativeToolCatalogFallbackMode, openWithNativeToolCatalog, type NativeToolCatalogStartup } from "./native-tool-catalog-fallback.js";
@@ -12272,6 +12272,7 @@ export function nativeSessionFailureDisposition(
     sourceFailureCode === "runner_remote_artifact_verification_failed" ||
     sourceFailureCode === "runner_remote_provider_verification_unavailable" && !options.freshBootstrap ||
     sourceFailureCode === "native_provider_terminal_failed" ||
+    sourceFailureCode === ACPX_STALLED_TOOL_ERROR_CODE ||
     sourceFailureCode === NATIVE_PROVIDER_STATE_INCOMPATIBLE ||
     sourceFailureCode === NATIVE_PROVIDER_SIDE_EFFECT_PENDING ||
     sourceFailureCode === NATIVE_CURRENT_WAKE_COMMENTS_UNREAD ||
@@ -12765,6 +12766,7 @@ function classifyNativeSessionFailure(
   | "native_permission_declined"
   | typeof NATIVE_RUN_PAYLOAD_TOO_LARGE
   | "native_provider_terminal_failed"
+  | typeof ACPX_STALLED_TOOL_ERROR_CODE
   | "native_governed_wait_settlement_pending"
   | typeof NATIVE_PROVIDER_STATE_INCOMPATIBLE
   | typeof NATIVE_PROVIDER_SIDE_EFFECT_PENDING
@@ -12841,6 +12843,7 @@ function classifyNativeSessionFailure(
   if (error instanceof NativeProviderSideEffectPendingError) return NATIVE_PROVIDER_SIDE_EFFECT_PENDING;
   if (error instanceof NativeProviderTerminalFailure) {
     if (error.providerCode === "approval_required") return "native_provider_approval_required";
+    if (error.providerCode === ACPX_STALLED_TOOL_ERROR_CODE) return ACPX_STALLED_TOOL_ERROR_CODE;
     // A /swarm turn the swarm route failed by its own closed code (no result,
     // helpers timed out, a blocked escape): each automatic attempt is a full,
     // billed swarm, so the person decides whether to retry it. Interruptions
@@ -19254,7 +19257,7 @@ async function executePaperclipNativeSessionAttempt(
                     ? NATIVE_SANDBOX_DISK_FULL_ACTION
                   : sourceFailureCode === NATIVE_RUN_PAYLOAD_TOO_LARGE
                     ? NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION
-                  : sourceFailureCode === "native_provider_terminal_failed"
+                  : sourceFailureCode === "native_provider_terminal_failed" || sourceFailureCode === ACPX_STALLED_TOOL_ERROR_CODE
                     ? "The provider session is permanently unusable. Verify stopped execution, completed actions, and task context before starting a linked continuation."
                   : sourceFailureCode === "native_governed_wait_settlement_pending"
                     ? "The work and waiting state are saved. Confirm shutdown of the retained execution and settle that same handoff without repeating provider work."
@@ -19575,7 +19578,7 @@ async function executePaperclipNativeSessionAttempt(
                 ? NATIVE_SANDBOX_DISK_FULL_ACTION
               : sourceFailureCode === NATIVE_RUN_PAYLOAD_TOO_LARGE
                 ? NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION
-              : sourceFailureCode === "native_provider_terminal_failed"
+              : sourceFailureCode === "native_provider_terminal_failed" || sourceFailureCode === ACPX_STALLED_TOOL_ERROR_CODE
                 ? "Verify that the failed provider stopped and reconcile its action outcomes. A linked continuation can proceed only after these checks succeed."
               : sourceFailureCode === "native_provider_model_rejected" && !recoveryEvidence.providerSessionEstablished
                 ? NATIVE_STARTUP_MODEL_REJECTED_ACTION
@@ -22767,6 +22770,20 @@ export async function createRunnerdBackend(input: {
   }
 }
 
+const VERIFY_REMOTE_EXTERNAL_RUNNER_ARTIFACT_SCRIPT = `
+metadata=$(mktemp) || exit 71
+trap 'rm -f "$metadata"' 0
+"$1" --build-metadata > "$metadata" || exit 71
+metadata_bytes=$(wc -c < "$metadata") || exit 71
+if command -v sha256sum >/dev/null 2>&1; then
+  checksum=$(sha256sum < "$1") || exit 72
+else
+  checksum=$(shasum -a 256 < "$1") || exit 72
+fi
+cat "$metadata" || exit 71
+printf '\\npaperclip-artifact-v1 %s %s\\n' "$metadata_bytes" "\${checksum%% *}"
+`;
+
 export async function prepareRemoteExternalRunnerArtifact({
   target, runner, runnerBinary, remoteBinary, requiredMode, requiredProvider, expectedDigest,
   explicitRunnerBinary, recovery, trace,
@@ -22810,18 +22827,25 @@ export async function prepareRemoteExternalRunnerArtifact({
     if (reused === "unsafe-directory") throw new Error("runner_remote_artifact_directory_unsafe");
     if (!reused) await stageRemoteRunnerFile({ target, runner, sourcePath: runnerBinary, targetPath: remoteBinary, mode: 0o700 });
   }
-  const metadata = await runner.execute({ command: remoteBinary, args: ["--build-metadata"], bypassSession: true, timeoutMs: 30000 });
-  if (metadata.exitCode !== 0 || metadata.timedOut) throw new Error(formatRemoteArtifactVerificationError("build metadata", metadata));
-  assertRemoteRunnerBuildMetadata(JSON.parse(metadata.stdout), requiredMode, requiredProvider);
-  const checksum = await runner.execute({ command: "sh", args: ["-c",
-    'if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi', "paperclip-dot-artifact", remoteBinary],
-    bypassSession: true, timeoutMs: 10000 });
-  if (checksum.exitCode !== 0 || checksum.timedOut || `sha256:${checksum.stdout.trim().split(/\s+/)[0]}` !== expectedDigest) {
-    throw new Error(formatRemoteArtifactVerificationError(
-      "checksum",
-      checksum,
-      checksum.exitCode === 0 && !checksum.timedOut ? "digest mismatch" : undefined,
-    ));
+  const verification = await runner.execute({
+    command: "sh", args: ["-c", VERIFY_REMOTE_EXTERNAL_RUNNER_ARTIFACT_SCRIPT, "paperclip-dot-artifact", remoteBinary],
+    bypassSession: true, timeoutMs: 30000,
+  });
+  if (verification.exitCode !== 0 || verification.timedOut || verification.signal) {
+    const stage = verification.exitCode === 72 ? "checksum" : "build metadata";
+    throw new Error(formatRemoteArtifactVerificationError(stage, verification));
+  }
+  const output = verification.stdout.trimEnd();
+  const checksumStart = output.lastIndexOf("\n");
+  const metadata = output.slice(0, checksumStart);
+  const receipt = /^paperclip-artifact-v1\s+(\d+)\s+([a-f0-9]{64})$/.exec(output.slice(checksumStart + 1));
+  if (checksumStart === -1 || !receipt || Number(receipt[1]) !== Buffer.byteLength(metadata)) {
+    throw new Error("runner_remote_artifact_metadata_invalid");
+  }
+  assertRemoteRunnerBuildMetadata(JSON.parse(metadata), requiredMode, requiredProvider);
+  const checksum = receipt[2];
+  if (`sha256:${checksum}` !== expectedDigest) {
+    throw new Error(formatRemoteArtifactVerificationError("checksum", verification, "digest mismatch"));
   }
 }
 

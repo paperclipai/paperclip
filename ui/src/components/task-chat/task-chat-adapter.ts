@@ -52,12 +52,14 @@ function authorKind(comment: IssueChatComment): TaskChatAuthorKind {
   return "agent";
 }
 
+const messageTimeFormat = new Intl.DateTimeFormat([], { hour: "numeric", minute: "2-digit" });
+
 /** Shared bubble-footer time format ("2:34 PM") — also used by the description bubble (PAP-375). */
 export function formatTaskChatTimestamp(value: unknown): string | undefined {
   if (!value) return undefined;
   const d = value instanceof Date ? value : new Date(value as string);
   if (Number.isNaN(d.getTime())) return undefined;
-  return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  return messageTimeFormat.format(d);
 }
 
 /** Keep every comment footer on the same compact, user-visible timestamp. */
@@ -164,6 +166,7 @@ export function commentsToTaskChatItems(
     items.push({
       ...(replyTo ? { replyTo } : {}),
       ...(comment.reactions?.length ? { reactions: comment.reactions } : {}),
+      ...(comment.referencedAttachments?.length ? { referencedAttachments: comment.referencedAttachments } : {}),
       id: comment.id || comment.clientId || `${comment.createdAt}`,
       renderKey: comment.clientId ?? comment.id,
       kind: "message",

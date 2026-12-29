@@ -163,6 +163,7 @@ import { agentService } from "../agents.js";
 import { approvalService } from "../approvals.js";
 import { documentService } from "../documents.js";
 import { issueService } from "../issues.js";
+import { searchWords } from "../search-words.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { readPersistedConfirmationDecision } from "../confirmation-decision.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext, type NativeReviewAssignmentContext } from "./native-review-participant.js";
@@ -1628,6 +1629,7 @@ export class PaperclipRunnerToolAuthority {
         const limit = boundedLimit(input.limit, 50, 200);
         const cursor = input.cursor === undefined ? null : requiredUuid(input.cursor).toLowerCase();
         const query = typeof input.query === "string" ? input.query.toLowerCase() : "";
+        const words = searchWords(query);
         const baseReadCondition = await issueReadSqlCondition(this.db, this.#privacyActor(context.run));
         const resolvedSearch = await resolveRunnerTaskSearchFilters(
           this.db,
@@ -1661,8 +1663,10 @@ export class PaperclipRunnerToolAuthority {
           const rows: NativeSearchTask[] = await service.listNativeSearchBatch(this.binding.companyId, {
             ...resolvedSearch, statuses, afterId, query, limit: batchLimit,
           });
-          const matching = rows.filter(task =>
-            !query || `${task.identifier} ${task.title} ${task.description ?? ""}`.toLowerCase().includes(query));
+          const matching = rows.filter(task => {
+            const text = `${task.identifier} ${task.title} ${task.description ?? ""}`.toLowerCase();
+            return words.every(word => text.includes(word));
+          });
           const readable = this.binding.museRuntime
             ? await this.#readableMuseTaskIds(context.run, matching.map(task => task.id))
             : null;
