@@ -7539,8 +7539,6 @@ rl.on("line", (line) => {
   it("withdraws an earlier unanswered request when a newer run asks again for the same action", async () => {
     const { issue, firstRun, requestFrom, startRun, finishRun, requestStatuses } = await setupNoteApprovals();
 
-    // The first run asks, then ends waiting for an answer. The reader replies
-    // with a comment instead, and the agent's next run asks again differently.
     await requestFrom(firstRun.id, "Draft A");
     await finishRun(firstRun.id);
     const secondRun = await startRun();
@@ -7585,8 +7583,6 @@ rl.on("line", (line) => {
 
     await requestFrom(firstRun.id, "Draft A");
     await finishRun(firstRun.id);
-    // The next run still wants A, and also asks for B. The reused A request
-    // stays linked to the first run, but this run asked for it too.
     const secondRun = await startRun();
     await requestFrom(secondRun.id, "Draft A");
     await requestFrom(secondRun.id, "Draft B");
@@ -7621,7 +7617,6 @@ rl.on("line", (line) => {
     expect(await requestStatuses()).toEqual(["cancelled", "pending"]);
   });
 
-  /** Resolves once another connection is waiting on a row lock, or once `call` settles without waiting. */
   async function untilWaitingOnLock(call: Promise<unknown>) {
     let settled = false;
     void call.then(() => { settled = true; }, () => { settled = true; });
@@ -7634,7 +7629,6 @@ rl.on("line", (line) => {
     }
   }
 
-  /** Runs `hold` in a transaction and keeps it open until `commit()` is called. */
   function heldTransaction(hold: (tx: typeof db) => Promise<void>) {
     let commit!: () => void;
     let ready!: () => void;
@@ -7655,8 +7649,6 @@ rl.on("line", (line) => {
     await finishRun(firstRun.id);
     const secondRun = await startRun();
     const [requestA] = await db.select().from(toolActionRequests);
-    // The run's repeat of A holds A and records that this run asked for it,
-    // but has not committed yet when the run's call for B looks for stale requests.
     const repeat = heldTransaction(async tx => {
       await tx.select({ id: toolActionRequests.id }).from(toolActionRequests)
         .where(eq(toolActionRequests.id, requestA!.id)).for("update");
@@ -7687,7 +7679,6 @@ rl.on("line", (line) => {
     await finishRun(firstRun.id);
     const secondRun = await startRun();
     const [requestA] = await db.select().from(toolActionRequests);
-    // Another call's cleanup withdraws A but has not committed when the repeat of A matches it.
     const cleanup = heldTransaction(async tx => {
       await tx.update(toolActionRequests).set({ status: "cancelled", resolvedAt: new Date() })
         .where(eq(toolActionRequests.id, requestA!.id));
@@ -7701,7 +7692,6 @@ rl.on("line", (line) => {
     await cleanup.done;
     await repeatA;
 
-    // The repeat must not answer with the withdrawn request; it posts a new one.
     expect(await requestStatuses()).toEqual(["cancelled", "pending"]);
   });
 
@@ -7715,7 +7705,6 @@ rl.on("line", (line) => {
     await finishRun(firstRun.id);
     const secondRun = await startRun();
     const [requestA] = await db.select().from(toolActionRequests);
-    // The person answers A, but the answer has not committed when the repeat of A matches it.
     const decision = heldTransaction(async tx => {
       await tx.update(toolActionRequests).set({ status: answer, decidedAt: new Date() })
         .where(eq(toolActionRequests.id, requestA!.id));
@@ -7735,7 +7724,6 @@ rl.on("line", (line) => {
     const outcome = await repeatA;
     expect(outcome).not.toBe("approval_required");
     if (expectedCode) expect(outcome).toBe(expectedCode);
-    // No second card for an action the person already answered.
     expect(await db.select().from(toolActionRequests)).toHaveLength(1);
   });
 
@@ -7744,7 +7732,6 @@ rl.on("line", (line) => {
 
     await requestFrom(firstRun.id, "Draft A");
     await finishRun(firstRun.id);
-    // The person approves A before the next run asks for B.
     await db.update(toolActionRequests).set({ status: "approved", decidedAt: new Date() });
     const secondRun = await startRun();
     await requestFrom(secondRun.id, "Draft B");
@@ -7755,10 +7742,8 @@ rl.on("line", (line) => {
   it("keeps earlier requests from runs that are still in progress", async () => {
     const { firstRun, requestFrom, startRun, requestStatuses } = await setupNoteApprovals();
 
-    // One run may ask for several actions of the same tool.
     await requestFrom(firstRun.id, "Draft A");
     await requestFrom(firstRun.id, "Draft B");
-    // Another run on the task that is still running keeps its request too.
     const otherRun = await startRun();
     await requestFrom(otherRun.id, "Draft C");
 
