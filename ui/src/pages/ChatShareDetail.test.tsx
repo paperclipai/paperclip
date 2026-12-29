@@ -172,6 +172,19 @@ describe("ChatShareDetail", () => {
     await vi.waitFor(() => expect(container.textContent).not.toContain("agents down"));
   });
 
+  it("shows a failed read of who is signed in with a retry, and reads the share once it answers", async () => {
+    api.session.mockReset();
+    api.session.mockRejectedValueOnce(new Error("session down")).mockResolvedValue({ user: { id: "user-1" }, session: { userId: "user-1" } });
+    await render();
+    await vi.waitFor(() => expect(container.textContent).toContain("session down"));
+    expect(container.querySelector("[data-chat-share-item]")).not.toBeNull();
+    expect(api.markRead).not.toHaveBeenCalled();
+    const retry = [...container.querySelectorAll("button")].find((button) => /retry|try again/i.test(button.textContent ?? ""))!;
+    await act(async () => retry.click());
+    await vi.waitFor(() => expect(container.textContent).not.toContain("session down"));
+    await vi.waitFor(() => expect(api.markRead).toHaveBeenCalledTimes(1));
+  });
+
   it("says not found when the server has no such share", async () => {
     api.getShare.mockRejectedValue(new ApiError("Not found", 404, { error: "Not found" }));
     await render();
