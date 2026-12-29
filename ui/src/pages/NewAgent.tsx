@@ -12,7 +12,7 @@ import {
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useCompany } from "@/context/CompanyContext";
 import { useAzureFoundryEnabled } from "@/hooks/useAzureFoundryEnabled";
-import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
+import { useHarnessPolicy } from "@/hooks/useHarnessPolicy";
 import { pendingAgentSetupChoice } from "@/lib/agent-setup-choice";
 import { queryKeys } from "@/lib/queryKeys";
 import { useNavigate, useSearchParams } from "@/lib/router";
@@ -43,7 +43,7 @@ export function NewAgent() {
   const { selectedCompanyId } = useCompany();
   const [params] = useSearchParams();
   const navigate = useNavigate();
-  const harnessPolicy = useCloudHarnessPolicy();
+  const harnessPolicy = useHarnessPolicy();
   const { enabled: azureFoundryEnabled } = useAzureFoundryEnabled();
 
   useEffect(() => {

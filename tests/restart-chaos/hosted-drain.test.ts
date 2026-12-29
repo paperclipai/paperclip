@@ -120,7 +120,10 @@ describe("hosted request records", () => {
 
   it("marks a health answer that is not a readable 200 as failed in the saved record too", async () => {
     const answers = [new Response("not json", { status: 200 }), new Response("{}", { status: 404 })];
-    const api = new HostedApi(hostedTarget("https://release-proof-1.staging.paperclip.app", "release-proof-1.staging.paperclip.app"), "t", 1_000,
+    const api = new HostedApi(hostedTarget("https://release-proof-1.staging.example.test", "release-proof-1.staging.example.test", {
+      PAPERCLIP_HOSTED_TEST_DOMAIN_SUFFIXES: "staging.example.test,test.example.test",
+      PAPERCLIP_HOSTED_SHARED_STAGING_HOSTS: "none",
+    }), "t", 1_000,
       (async () => answers.shift()!) as unknown as typeof fetch);
     expect((await api.health()).ok).toBe(false);
     expect((await api.health()).ok).toBe(false);
