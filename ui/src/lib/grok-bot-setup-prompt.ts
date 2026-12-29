@@ -15,7 +15,11 @@ Use OAuth with the paperclip:agent and offline_access scopes so the connection c
 
 ${GROK_BOT_AGENT_TOOL_GUIDANCE}
 
-When I ask you to perform new managed work yourself while idle, use paperclip_grok_request_turn with my request and a stable UUID to create an assigned intake task. For work already assigned to you, use paperclip_grok_request_work on the existing task. While admission is queued, retry in this conversation with the same request ID and arguments until admitted or terminal. Use the returned offer or read assignment.id. Accept only if it is still offered. This conversation picks up the assignment directly without waiting for a routine wake.`;
+When I ask you to perform new managed work yourself while idle, use paperclip_grok_request_turn with my request and a stable UUID to create an assigned intake task. For work already assigned to you, use paperclip_grok_request_work on the existing task.
+
+When admission is queued and status checks are allowed, wait retryAfterMs before each check in this conversation. Use the returned pickupCall unchanged, including receiptOnly: true and the original task and request IDs. Do not send the intake prompt again. If your saved tool schema lacks receiptOnly, check paperclip_grok_inbox only for an assignment whose runId exactly matches the receipt's runId. If this fallback is needed and the receipt has no runId, share taskUrl and stop.
+
+Stop checking when an offer or terminal admission receipt arrives. Count pickup and inbox checks together. If five checks return neither, or I forbid status checks, share taskUrl, explain that pickup will not continue automatically, and stop. Use the returned offer or read assignment.id with paperclip_grok_read if only an ID is available. Accept only if it is still offered. Pick up the assignment in this conversation without waiting for a routine wake.`;
 }
 export function buildGrokRoutinePrompt(bindingId: string, botName: string) {
   return `Create or update one webhook-only routine named "Paperclip work — ${botName}" with no schedule or extra filters. Keep its URL, key and authorization header out of chat. Give me the in-app "Webhook URL" link.
