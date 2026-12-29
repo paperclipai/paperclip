@@ -38,6 +38,19 @@ function Begin() {
   return selection.stage === "rest" ? <button onClick={() => selection.begin(COMMENT)}>begin</button> : <span data-stage={selection.stage} />;
 }
 
+function Staged() {
+  const selection = useChatShareSelection()!;
+  if (selection.stage === "share") {
+    return <ChatShareComposer companyId="c1" issueId="i1" currentUserId="me" mobile={false} streamlined selectionText={() => ""} />;
+  }
+  return (
+    <>
+      <button data-testid="to-share" onClick={() => { if (selection.stage === "rest") selection.begin(COMMENT); selection.setStage("share"); }}>share</button>
+      <button data-testid="cancel" onClick={() => selection.cancel()}>cancel</button>
+    </>
+  );
+}
+
 describe("chat share composer", () => {
   let container: HTMLDivElement;
   let root: ReturnType<typeof createRoot>;
@@ -112,6 +125,42 @@ describe("chat share composer", () => {
       title: "Sent to Maya Okafor and Print Buyer", action: { label: "View sent", href: "/ACM/shares" },
     }));
     expect(container.querySelector("[data-stage]")).toBeNull();
+  });
+
+  it("keeps the recipients and the note when Back unmounts the form, and drops them on Cancel", async () => {
+    api.issue.mockResolvedValue({ id: "i1", identifier: "ACM-3", title: "Brand deck", visibility: "open" });
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ChatShareSelectionProvider items={ITEMS}>
+            <Staged />
+          </ChatShareSelectionProvider>
+        </QueryClientProvider>,
+      );
+    });
+    const note = () => container.querySelector<HTMLTextAreaElement>('textarea[aria-label="Note"]');
+    const back = () => [...container.querySelectorAll("button")].find((button) => button.textContent === "Back");
+    await click(container.querySelector('[data-testid="to-share"]'));
+    await add("may", "Maya Okafor");
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(note(), "For Friday");
+      note()!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await click(back());
+    expect(note()).toBeNull();
+    await click(container.querySelector('[data-testid="to-share"]'));
+    expect(note()!.value).toBe("For Friday");
+    expect(container.querySelector('button[aria-label="Remove Maya Okafor"]')).not.toBeNull();
+
+    await click(back());
+    await click(container.querySelector('[data-testid="cancel"]'));
+    await click(container.querySelector('[data-testid="to-share"]'));
+    expect(note()!.value).toBe("");
+    expect(container.querySelector('button[aria-label="Remove Maya Okafor"]')).toBeNull();
   });
 
   it("previews what the recipient will get", async () => {
