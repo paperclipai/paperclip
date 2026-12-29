@@ -32,20 +32,13 @@ sidebar aggregate counts also remain company-wide: they may include private
 work in totals, but do not expose titles, descriptions, or identifiers. The
 issue list/count APIs themselves are viewer-filtered.
 
-## Audited break-glass
+## Admin access and break-glass
 
-Company owners and admins do not silently inherit private-task access. A normal
-task detail request still returns `404`. When an owner or admin has a legitimate
-emergency need, they must deliberately request the task with
-`?breakGlass=true`.
-
-Every successful break-glass read writes both:
-
-- an `issue.break_glass_read` audit row containing the actor, task id, and time;
-- a warning system notice on the private task so its owners can see that access occurred.
-
-The flag does not change the canonical read predicate, create a grant, or make
-future reads implicit. Non-admin members and agents cannot use it.
+Company owners and admins do not inherit private-task access, and there is no
+`?breakGlass=true` query parameter bypass. Private tasks, private projects,
+private teams, and other private resources remain strictly private unless access
+is explicitly granted — matching Slack's default private-channel model. Explicit
+opt-in enterprise break-glass may be added later as a separate governed feature.
 
 Cloud customer-success inspection is a separate operator capability. When an
 operator enables it, the dedicated Cloud-signed permit can read private task

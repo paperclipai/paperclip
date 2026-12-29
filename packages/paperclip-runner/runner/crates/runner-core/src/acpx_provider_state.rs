@@ -180,6 +180,35 @@ impl AcpxProviderState {
         self.scope.active_turn_id()
     }
 
+    /// Rebinds this provider state to a new run in-process while retaining its
+    /// settled turn identity tombstones across the live provider process epoch.
+    pub fn rebind_run(&mut self, next_run_id: impl Into<String>) -> Result<(), LocalRunnerError> {
+        if self.scope.active_turn_id().is_some() || self.has_pending_requests() {
+            return Err(LocalRunnerError::invalid(
+                "ACPX provider state cannot rebind run while work is active",
+            ));
+        }
+        self.scope.rebind_run(next_run_id)?;
+        self.provider_requests = 0;
+        self.plan_revision = 0;
+        self.assistant_text.clear();
+        self.assistant_text_segment = 0;
+        self.user_message_read = false;
+        self.earlier_answers = EarlierTurnAnswers::default();
+        self.progress_text.clear();
+        self.progress_text_truncated = false;
+        self.progress_item_id = None;
+        self.progress_segment_count = 0;
+        self.last_flushed_message_id = None;
+        self.assistant_message_id = None;
+        self.native_assistant_message = None;
+        self.native_assistant_message_ids.clear();
+        self.semantic_result = None;
+        self.attempted_turn_controls.clear();
+        self.history_event_diagnostics = 0;
+        Ok(())
+    }
+
     pub(crate) fn validate_new_turn_identity(&self, turn_id: &str) -> Result<(), LocalRunnerError> {
         self.scope.validate_new_turn_identity(turn_id)
     }

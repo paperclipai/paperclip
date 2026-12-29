@@ -1366,6 +1366,7 @@ const issueAdmissionFields = {
   id: issues.id,
   companyId: issues.companyId,
   identifier: issues.identifier,
+  conversationSessionGeneration: issues.conversationSessionGeneration,
   conversationBoundaryCommentId: issues.conversationBoundaryCommentId,
   conversationAgentId: issues.conversationAgentId,
   conversationUserId: issues.conversationUserId,
