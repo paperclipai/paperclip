@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import http from "node:http";
 import { tmpdir } from "node:os";
@@ -59,9 +59,13 @@ test("git fetch aborts a stalled HTTP stream when GIT_HTTP_LOW_SPEED_* are confi
   assert.ok(prTrustedEnv.GIT_HTTP_LOW_SPEED_LIMIT, "pr-trusted.yml must define GIT_HTTP_LOW_SPEED_LIMIT");
 
   const sockets = new Set();
+  let requestsReceived = 0;
   const server = http.createServer((_req, res) => {
+    requestsReceived += 1;
     res.writeHead(200, { "Content-Type": "application/x-git-upload-pack-advertisement" });
-    // Intentionally never finish or write bytes to simulate a stalled TCP/HTTPS stream.
+    res.flushHeaders();
+    // Send a partial git pkt-line header and then stall the stream indefinitely.
+    res.write("001e# service=git-upload-pack\n");
   });
   server.on("connection", (socket) => sockets.add(socket));
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -74,21 +78,37 @@ test("git fetch aborts a stalled HTTP stream when GIT_HTTP_LOW_SPEED_* are confi
     assert.equal(init.status, 0, init.stderr);
 
     const startedAt = Date.now();
-    const fetchResult = spawnSync(
-      "git",
-      ["-C", checkoutDir, "fetch", "--no-tags", "--depth=1", `http://127.0.0.1:${address.port}/paperclip.git`],
-      {
-        env: {
-          ...process.env,
-          GIT_TERMINAL_PROMPT: "0",
-          GIT_HTTP_LOW_SPEED_LIMIT: prTrustedEnv.GIT_HTTP_LOW_SPEED_LIMIT,
-          GIT_HTTP_LOW_SPEED_TIME: "2",
+    const fetchResult = await new Promise((resolve, reject) => {
+      const child = spawn(
+        "git",
+        ["-C", checkoutDir, "fetch", "--no-tags", "--depth=1", `http://127.0.0.1:${address.port}/paperclip.git`],
+        {
+          env: {
+            ...process.env,
+            GIT_TERMINAL_PROMPT: "0",
+            GIT_HTTP_LOW_SPEED_LIMIT: prTrustedEnv.GIT_HTTP_LOW_SPEED_LIMIT,
+            GIT_HTTP_LOW_SPEED_TIME: "2",
+          },
+          stdio: ["ignore", "pipe", "pipe"],
         },
-        encoding: "utf8",
-        timeout: 10_000,
-      },
-    );
+      );
+      let stderr = "";
+      child.stderr.setEncoding("utf8");
+      child.stderr.on("data", (chunk) => { stderr += chunk; });
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+      }, 10_000);
+      child.on("error", (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+      child.on("close", (status, signal) => {
+        clearTimeout(timer);
+        resolve({ status, signal, stderr });
+      });
+    });
     const elapsedMs = Date.now() - startedAt;
+    assert.ok(requestsReceived >= 1, "HTTP server must receive the git fetch request and flush partial bytes");
     assert.notEqual(fetchResult.status, 0, "stalled git fetch must exit non-zero so actions/checkout can retry");
     assert.equal(fetchResult.signal, null, "git itself must abort cleanly before process timeout");
     assert.ok(elapsedMs >= 1500 && elapsedMs < 8000, `expected abort in ~2s, got ${elapsedMs}ms`);
