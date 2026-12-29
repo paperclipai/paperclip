@@ -180,6 +180,13 @@ export function ProjectDetail() {
       ? syncProjectRouteAfterRename(queryClient, navigate, { ...route, updated })
       : false;
     if (!redirected && isLatestSave) {
+      if (
+        updated &&
+        route.lookupCompanyId === updated.companyId &&
+        (route.routeProjectRef === updated.id || route.routeProjectRef === projectRouteRef(updated))
+      ) {
+        queryClient.setQueryData([...queryKeys.projects.detail(route.routeProjectRef), updated.companyId], updated);
+      }
       queryClient.invalidateQueries({ queryKey: queryKeys.projects.detail(route.routeProjectRef) });
     }
     queryClient.invalidateQueries({ queryKey: queryKeys.projects.detail(projectLookupRef) });
@@ -199,6 +206,10 @@ export function ProjectDetail() {
         queryClient.invalidateQueries({ queryKey: ["issues"] });
         queryClient.invalidateQueries({ queryKey: queryKeys.projects.accessMembers(updated?.id ?? projectLookupRef) });
       }
+    },
+    onError: (error) => {
+      const { title, body } = describeError(error, { action: "save project" });
+      pushToast({ title, body, tone: "error" });
     },
   });
 
@@ -352,6 +363,11 @@ export function ProjectDetail() {
   const updateProjectField = useCallback(async (field: ProjectConfigFieldKey, data: Record<string, unknown>) => {
     const requestId = (fieldSaveRequestIds.current[field] ?? 0) + 1;
     fieldSaveRequestIds.current[field] = requestId;
+    const existingTimer = fieldSaveTimers.current[field];
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+      delete fieldSaveTimers.current[field];
+    }
     setFieldState(field, "saving");
     try {
       const updated = await projectsApi.update(projectLookupRef, data, resolvedCompanyId ?? lookupCompanyId);
@@ -548,7 +564,7 @@ export function ProjectDetail() {
           <div className="min-w-0 space-y-2">
             <InlineEditor
               value={project.name}
-              onSave={(name) => updateProject.mutate({ name })}
+              onSave={(name) => updateProject.mutateAsync({ name })}
               as="h2"
               className="text-xl font-bold"
             />

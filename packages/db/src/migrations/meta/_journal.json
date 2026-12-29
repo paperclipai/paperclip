@@ -4163,15 +4163,22 @@
     {
       "idx": 596,
       "version": "7",
-      "when": 1798508325438,
-      "tag": "0596_tearful_squadron_sinister",
+      "when": 1798516202612,
+      "tag": "0596_amusing_randall",
       "breakpoints": true
     },
     {
       "idx": 597,
       "version": "7",
-      "when": 1798508339429,
-      "tag": "0597_wonderful_jean_grey",
+      "when": 1798518516050,
+      "tag": "0597_high_the_hunter",
+      "breakpoints": true
+    },
+    {
+      "idx": 598,
+      "version": "7",
+      "when": 1798518631170,
+      "tag": "0598_futuristic_aaron_stack",
       "breakpoints": true
     }
   ]
