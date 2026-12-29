@@ -1,5 +1,5 @@
 import { changeCommentReactionSchema, updateChatSettingsSchema } from "@paperclipai/shared";
-import { changeCommentReaction, markChatMessageSeen, withCommentReactions } from "../services/comment-reactions.js";
+import { changeCommentReaction, withCommentReactions } from "../services/comment-reactions.js";
 import { readChatSettings, saveChatSettings } from "../services/chat-settings.js";
 import { steerChatFollowUp } from "../services/chat-follow-up-steering.js";
 import {
@@ -22663,9 +22663,6 @@ export function issueRoutes(
             action: "issue.comment_added", entityType: "issue", entityId: issue.id,
             details: { commentId: saved.id, identifier: issue.identifier },
           }, publications);
-          if (!existing) await markChatMessageSeen(tx, {
-            companyId: issue.companyId, issueId: issue.id, commentId: saved.id, agentId: issue.conversationAgentId!, body: saved.body,
-          });
           return saved;
         });
         for (const publication of publications) publishActivity(publication);
@@ -22680,8 +22677,7 @@ export function issueRoutes(
         for (const result of chatPostCommitResults) {
           if (result.status === "rejected") throw result.reason;
         }
-        const [accepted] = await withCommentReactions(db, issue.companyId, [comment]);
-        res.status(201).json(accepted);
+        res.status(201).json(comment);
         return;
       }
       if (req.actor.type === "agent" && req.body.onBehalfOfUserId != null) {
