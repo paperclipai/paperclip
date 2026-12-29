@@ -5,7 +5,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { monitorEventLoopDelay } from "node:perf_hooks";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   findRunMarkedProcesses,
   readBootId,
@@ -414,6 +414,31 @@ linuxOnly("run descendant teardown", () => {
         await fs.rm(procRoot, { recursive: true, force: true });
       }
     }
+
+    it("gives a process time to exit even when the initial scan takes longer than the grace period", async () => {
+      await withFixture(async (procRoot) => {
+        const runId = randomUUID();
+        await writeFixtureProcess(procRoot, leader);
+        const lineage = new RunProcessLineage(runId);
+        // The process exits after SIGTERM, before the next scan.
+        const sample = vi.spyOn(lineage, "sampleAsync")
+          .mockResolvedValueOnce([{ pid: leader.pid, startTime: String(leader.startTime) }])
+          .mockResolvedValue([]);
+        const kill = vi.spyOn(process, "kill").mockReturnValue(true);
+        vi.useFakeTimers({ toFake: ["Date"] });
+        try {
+          const stopping = terminateRunMarkedProcesses(runId, { procRoot, lineage, graceMs: 100, pollMs: 10 });
+          vi.setSystemTime(Date.now() + 200);
+          const result = await stopping;
+          expect(kill).toHaveBeenCalledWith(leader.pid, "SIGTERM");
+          expect(result.forceKilled).toEqual([]);
+        } finally {
+          vi.useRealTimers();
+          kill.mockRestore();
+          sample.mockRestore();
+        }
+      });
+    });
 
     it("owns an unmarked member of a dead leader's session that started before the leader was seen gone", async () => {
       await withFixture(async (procRoot) => {

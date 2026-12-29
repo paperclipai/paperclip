@@ -684,8 +684,8 @@ const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
  * SIGKILL. The process table is scanned again on every poll during the grace
  * period; a run process that appears then (for example a cleanup child that a
  * SIGTERM handler starts) receives the first signal and the rest of the grace
- * period. The grace period ends early only when no run process is left. The
- * whole teardown is bounded by the grace period plus a short SIGKILL settle.
+ * period. The grace period starts after the initial scan and ends early only
+ * when no run process is left. A short settle period follows SIGKILL.
  * Calling it again for a finished run is a no-op.
  */
 export async function terminateRunMarkedProcesses(
@@ -701,10 +701,10 @@ export async function terminateRunMarkedProcesses(
   const pollMs = Math.max(10, opts.pollMs ?? 100);
   const signal = opts.signal ?? "SIGTERM";
   const found = new Map<string, RunProcessIdentity>();
-  const deadline = Date.now() + graceMs;
 
   let current = await scan();
   if (current.length === 0) return { found: [], forceKilled: [], survivors: [] };
+  const deadline = Date.now() + graceMs;
   while (current.length > 0) {
     for (const identity of current) {
       const key = identityKey(identity);
