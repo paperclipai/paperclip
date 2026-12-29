@@ -23,8 +23,6 @@ const staleDispatchReconciliationExemptions = {
   issue_terminal_status: true,
   issue_review_participant_changed: true,
   issue_in_backlog: true,
-  // A comment-superseded scheduled retry is cancelled before dispatch, so it
-  // has no provider actions to reconcile either.
   scheduled_retry_superseded: true,
   // This code requires its own executionWait receipt in pre-dispatch-execution-wait.ts.
   execution_reconciliation_required: false,
