@@ -11,7 +11,7 @@ import { Button } from "../ui/button";
 import { DialogDescription, DialogTitle } from "../ui/dialog";
 import { cn } from "@/lib/utils";
 
-export type ExternalAgentPreset = "dot" | "grok_bot" | "muse" | "hermes" | "other";
+export type ExternalAgentPreset = "dot" | "grok_bot" | "muse" | "claude_duet" | "hermes" | "other";
 export type DotConnectionState = {
   phase: "waiting" | "connected" | "subscribed" | "testing" | "finishing" | "ready";
   problem?: "event_timeout" | "prompt_unavailable" | "offline" | "agent_unavailable";
@@ -20,14 +20,16 @@ export type DotConnectionState = {
 const presets = [
   { id: "dot", name: "Dot", adapter: "openai_dot", description: "Your Dot in ChatGPT" },
   { id: "grok_bot", name: "Grok Bot", adapter: "grok_bot", description: "An existing Bot in Grok" },
+  { id: "claude_duet", name: "Claude Duet", adapter: "claude_duet", description: "Your personal agent in Claude" },
   { id: "muse", name: "Muse — Personal agent", adapter: "muse", description: "Your personal Muse at muse.ai" },
   { id: "hermes", name: "Hermes", adapter: "hermes_gateway", description: "An existing Hermes agent" },
   { id: "other", name: "Other", adapter: "http", description: "Any agent that can connect to Paperclip" },
 ] as const;
 
-export function ExternalAgentPresetPicker({ onSelect, dotDisabledReason, grokDisabledReason, museEnabled = false }: { onSelect: (preset: ExternalAgentPreset) => void; dotDisabledReason?: string; grokDisabledReason?: string; museEnabled?: boolean }) {
-  return <div className={cn("grid grid-cols-2 gap-3", !museEnabled && "sm:grid-cols-4")}>
-    {presets.filter(preset => preset.id !== "muse" || museEnabled).map(preset => <button
+export function ExternalAgentPresetPicker({ onSelect, dotDisabledReason, grokDisabledReason, museEnabled = false, duetEnabled = false }: { onSelect: (preset: ExternalAgentPreset) => void; dotDisabledReason?: string; grokDisabledReason?: string; museEnabled?: boolean; duetEnabled?: boolean }) {
+  const available = presets.filter(preset => (preset.id !== "muse" || museEnabled) && (preset.id !== "claude_duet" || duetEnabled));
+  return <div className={cn("grid grid-cols-2 gap-3", available.length > 4 ? "sm:grid-cols-3" : "sm:grid-cols-4")}>
+    {available.map(preset => <button
       key={preset.id}
       type="button"
       onClick={() => onSelect(preset.id)}
@@ -136,9 +138,10 @@ export function MuseConnectionChecks({ state }: { state: MuseConnectionState }) 
 /** Shared presentation for the invitation flow. The caller owns invitations and watching. */
 export function ExternalAgentInviteContent({
   preset, prompt, companyName, museAgentName, connection, onSelect, onBack, onClose, onCopied, onRetry, onNewPrompt,
-  dotDisabledReason, dotResourceUrl, grokDisabledReason, busy = false, error, approvalHref, museEnabled = false, museConnection, museDraft, onMuseDraftChange, onMuseContinue,
+  dotDisabledReason, dotResourceUrl, grokDisabledReason, busy = false, error, approvalHref, museEnabled = false, duetEnabled = false, museConnection, museDraft, onMuseDraftChange, onMuseContinue,
 }: {
   museEnabled?: boolean;
+  duetEnabled?: boolean;
   museAgentName?: string;
   museConnection?: MuseConnectionState;
   museDraft?: MuseInvitationDraft;
@@ -201,7 +204,7 @@ export function ExternalAgentInviteContent({
         </div>
       </div>
       {error && <div role="alert" className="space-y-3 text-sm text-destructive"><p>{error}</p>{!museAwaitingInvitation && <Button variant="outline" disabled={busy} onClick={onRetry}>Try again</Button>}</div>}
-      {!provider ? <><ExternalAgentPresetPicker onSelect={onSelect} dotDisabledReason={dotDisabledReason} grokDisabledReason={grokDisabledReason} museEnabled={museEnabled} />
+      {!provider ? <><ExternalAgentPresetPicker onSelect={onSelect} dotDisabledReason={dotDisabledReason} grokDisabledReason={grokDisabledReason} museEnabled={museEnabled} duetEnabled={duetEnabled} />
         {dotDisabledReason && <p className="text-sm text-muted-foreground">{dotDisabledReason}</p>}{grokDisabledReason && grokDisabledReason !== dotDisabledReason && <p className="text-sm text-muted-foreground">{grokDisabledReason}</p>}</>
         : approvalHref ? <p className="text-sm text-muted-foreground">An organization admin needs to approve this agent before {muse ? "Muse" : "Dot"} can connect. This page will update after approval.</p>
         : museAwaitingInvitation ? busy ? <p role="status" className="text-sm text-muted-foreground">Loading Muse invitation…</p> : null

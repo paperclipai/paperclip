@@ -2221,6 +2221,77 @@ describe("TaskChatThread runtime transcript selection", () => {
     }
   });
 
+  it("copies only the current Duet run for queued and offered work and removes the link on acceptance", async () => {
+    const clipboard = await import("@/lib/clipboard");
+    const write = vi.spyOn(clipboard, "copyTextToClipboard").mockResolvedValue(undefined);
+    const run = nativeRunningRun();
+    const agent = { ...grokRunnerAgent(run.agentId), name: "Leo", urlKey: "leo", adapterConfig: { provider: "claude_duet" } };
+    const props = { comments: [], onAdd: async () => {}, issueStatus: "in_progress", agentMap: new Map([[agent.id, agent]]) };
+    const execution: ExecutionProjection = { phase: "waiting_for_provider", label: "Waiting for Claude Duet", cause: null, manualPickup: "claude_duet",
+      canStop: true, lastConfirmedActivityAt: new Date(Date.now() - QUEUED_START_GRACE_MS - 1).toISOString(),
+      retryAt: null, attempt: 1, maxAttempts: 3, recoveryOwner: null, nextAction: null,
+      permittedActions: [], predecessorRunId: null, successorRunId: null };
+    const link = () => container.querySelector<HTMLAnchorElement>('a[href="https://claude.ai/duet"]');
+    const copyPickup = async () => {
+      const copy = [...container.querySelectorAll("button")].find(button => button.textContent === "Copy pickup prompt");
+      await act(async () => { copy!.click(); });
+      return write.mock.calls.at(-1)?.[0];
+    };
+    renderThread({ ...props, activeRun: { ...run, status: "queued", startedAt: null, createdAt: new Date().toISOString(),
+      execution: { ...execution, phase: "queued", label: "Waiting for Claude Duet pickup", cause: "manual_pickup" } } });
+    expect(link()?.rel).toContain("noreferrer");
+    expect(container.textContent).toContain("Waiting for Claude Duet pickup");
+    const prompt = await copyPickup();
+    expect(prompt).toContain(`agentId is ${agent.id}`);
+    expect(prompt).toContain("ready is true");
+    expect(prompt).toContain(`paperclip_duet_pick_up with runId ${run.id}`);
+    expect(prompt).toContain(`assignment.runId matches ${run.id}`);
+    expect(prompt).not.toContain("pendingPickup");
+    renderThread({ ...props, activeRun: { ...run, execution } });
+    expect(link()?.rel).toContain("noreferrer");
+    expect(await copyPickup()).toBe(prompt);
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(container.querySelector('a[href="/agents/leo/runtime"]')?.textContent).toBe("View Claude Duet connection");
+    renderThread({ ...props, activeRun: { ...run, execution: { ...execution, phase: "working", label: "Working" } } });
+    expect(link()).toBeNull();
+    renderThread({ ...props, activeRun: { ...run, status: "queued", startedAt: null,
+      execution: { ...execution, phase: "queued", label: "Queued", manualPickup: undefined } } });
+    expect(link()).toBeNull();
+  });
+
+  it.each(["task", "chat", "classic"] as const)("restores the two exact queued Duet pickups behind active work on %s reload", async surface => {
+    const clipboard = await import("@/lib/clipboard");
+    const write = vi.spyOn(clipboard, "copyTextToClipboard").mockResolvedValue(undefined);
+    const Thread = surface === "classic" ? IssueChatThread : TaskChatThread;
+    const activeRun = nativeRunningRun();
+    const queued = (position: number) => ({
+      ...activeRun, id: `queued-${position}`, status: "queued" as const, startedAt: null, agentName: "Leo",
+      execution: {
+        manualPickup: "claude_duet", phase: "queued", label: "Waiting for Claude Duet pickup", cause: "agent_at_capacity",
+        agentQueue: { agentId: activeRun.agentId, agentName: "Leo", position, queuedCount: 2, runningCount: 1, maxConcurrentRuns: 1 },
+        nextAction: `This turn is ${position} of 2 in line. When the current work finishes, ask Claude Duet to collect this turn.`,
+        lastConfirmedActivityAt: null, retryAt: null, attempt: 1, maxAttempts: 3, recoveryOwner: null,
+        permittedActions: [], predecessorRunId: null, successorRunId: null,
+      } satisfies ExecutionProjection,
+    });
+    // The agent list may still be loading. Only the projection identifies pickup work.
+    const props = { comments: [], onAdd: async () => {}, issueStatus: "in_progress", issueId: "task-one",
+      conversationMode: surface === "chat", liveRuns: [queued(2), queued(1), activeRun], activeRun };
+    const buttons = () => [...container.querySelectorAll("button")].filter(b => b.textContent === "Copy pickup prompt");
+    render(<Thread {...props} />);
+    expect(buttons()).toHaveLength(2);
+    render(<Thread key="reload" {...props} />);
+    expect(buttons()).toHaveLength(2);
+    expect(container.textContent).toContain("1 of 2 in line");
+    expect(container.textContent).toContain("2 of 2 in line");
+    for (const button of buttons()) await act(async () => { button.click(); });
+    expect(write.mock.calls.map(([prompt]) => prompt.match(/Only work on run ([\w-]+)/)?.[1])).toEqual(["queued-1", "queued-2"]);
+    render(<Thread key="reload" {...props} liveRuns={[queued(2)]} activeRun={queued(2)} />);
+    expect(buttons()).toHaveLength(1);
+    render(<Thread key="reload" {...props} issueStatus="cancelled" />);
+    expect(buttons()).toHaveLength(0);
+  });
+
   it("offers Muse connection links for queued personal chats and delayed pickup", async () => {
     const run = nativeRunningRun();
     const muse = museRunnerAgent(run.agentId);

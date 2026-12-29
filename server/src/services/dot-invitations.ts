@@ -12,14 +12,19 @@ import { dotRunnerBroker } from "./dot-runner-broker.js";
 import { resolveExternalRunnerEnvironmentId } from "./agent-runner-selection.js";
 import { notFound, unprocessable } from "../errors.js";
 
-/** One unfinished invitation per operator/company. Only non-secret references are persisted. */
-export function dotInvitationService(db: Db, provider: "openai_dot" | "grok_bot" = "openai_dot") {
-  const invitationKey = provider === "grok_bot" ? "grokInvitation" : "dotInvitation";
-  const source = provider === "grok_bot" ? "grok-invitation" : "dot-invitation";
-  const providerName = provider === "grok_bot" ? "Grok Bot" : "Dot";
+const invitationProviders = {
+  openai_dot: { invitationKey: "dotInvitation", source: "dot-invitation", providerName: "Dot" },
+  grok_bot: { invitationKey: "grokInvitation", source: "grok-invitation", providerName: "Grok Bot" },
+  claude_duet: { invitationKey: "duetInvitation", source: "duet-invitation", providerName: "Claude Duet" },
+} as const;
+
+/** One unfinished invitation per provider, operator and company. Persist only non-secret references. */
+export function dotInvitationService(db: Db, provider: keyof typeof invitationProviders = "openai_dot") {
+  const { invitationKey, source, providerName } = invitationProviders[provider];
   async function pending(database: Db, companyId: string, operatorId: string, recoverIncomplete = false) {
     const rows = await database.select({ agent: agents, binding: dotAgentBindings })
-      .from(agents).leftJoin(dotAgentBindings, and(eq(dotAgentBindings.agentId, agents.id), isNull(dotAgentBindings.revokedAt)))
+      .from(agents).leftJoin(dotAgentBindings, and(eq(dotAgentBindings.agentId, agents.id),
+        eq(dotAgentBindings.companyId, agents.companyId), eq(dotAgentBindings.providerKind, provider), isNull(dotAgentBindings.revokedAt)))
       .where(and(eq(agents.companyId, companyId), ne(agents.status, "terminated"),
         eq(agents.adapterType, "paperclip_runner"), sql`${agents.adapterConfig}->>'provider' = ${provider}`,
         sql`((${recoverIncomplete} and ${agents.metadata}->${invitationKey}->>'operatorId' = ${operatorId}
@@ -31,8 +36,9 @@ export function dotInvitationService(db: Db, provider: "openai_dot" | "grok_bot"
   }
   async function describe(agent: Pick<typeof agents.$inferSelect, "id" | "name" | "companyId" | "status" | "role" | "reportsTo" | "metadata">, database: Db = db) {
     const approval = await approvalService(database).findOpenHireApprovalForAgent(agent.companyId, agent.id);
+    const binding = await dotRunnerBroker(database).bindingForAgent(agent.companyId, agent.id);
     return { agent: { id: agent.id, name: agent.name, status: agent.status, ...(provider === "grok_bot" ? { role: agent.role, reportsTo: agent.reportsTo, botName: (agent.metadata?.[invitationKey] as { botName?: string } | undefined)?.botName ?? agent.name } : {}) }, approvalId: approval?.id ?? null,
-      binding: await dotRunnerBroker(database).bindingForAgent(agent.companyId, agent.id) };
+      binding: binding?.providerKind === provider ? binding : null };
   }
   return {
     async resume(companyId: string, operatorId: string) {
