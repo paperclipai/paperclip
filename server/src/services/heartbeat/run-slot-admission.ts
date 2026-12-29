@@ -147,6 +147,7 @@ export async function pipelineExternalAdmissionGuardAndRunSlotCheck(
   const agentLimit = row.agentLimit == null ? null : Number(row.agentLimit);
   const slotAvailable = agentLimit == null || runningCount < agentLimit;
   return { slotAvailable, runningCount, agentLimit };
+}
 
 export async function findLiveAgentRun(db: Pick<Db, "select">, input: { companyId: string; agentId: string }) {
   const [run] = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
