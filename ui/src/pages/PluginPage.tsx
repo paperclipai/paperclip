@@ -51,10 +51,11 @@ export function PluginPage() {
     [companies, resolvedCompanyId],
   );
 
-  const { data: contributions } = useQuery({
+  const { data: contributions, isFetching } = useQuery({
     queryKey: queryKeys.plugins.uiContributions,
     queryFn: () => pluginsApi.listUiContributions(),
     enabled: !!resolvedCompanyId && (!!pluginId || !!pluginRoutePath),
+    refetchOnMount: "always",
   });
 
   const pageSlot = useMemo(() => {
@@ -135,7 +136,7 @@ export function PluginPage() {
     );
   }
 
-  if (!contributions) {
+  if (!contributions || (!pageSlot && isFetching)) {
     return <div className="text-sm text-muted-foreground">Loading…</div>;
   }
 
