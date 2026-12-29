@@ -1721,13 +1721,10 @@ export function decisionPrioritizationService(
         .filter((e) => e.sourceKind === "budget_alert" && UUID_RE.test(e.sourceId))
         .map((e) => e.sourceId),
     )];
+    const directIssueSourceKinds = new Set<string>(["review", "blocker_attention", "productivity_review"]);
     const directIssueIds = [...new Set(
       rawEvents
-        .filter(
-          (e) =>
-            (e.sourceKind === "review_requested" || e.sourceKind === "blocked_issue") &&
-            UUID_RE.test(e.sourceId),
-        )
+        .filter((e) => directIssueSourceKinds.has(e.sourceKind) && UUID_RE.test(e.sourceId))
         .map((e) => e.sourceId),
     )];
 
@@ -1928,7 +1925,7 @@ export function decisionPrioritizationService(
       if (event.sourceKind === "recovery_action") return readableRecoveryActions.has(event.sourceId);
       if (event.sourceKind === "agent_error_alert") return readableAgents.has(event.sourceId);
       if (event.sourceKind === "budget_alert") return readableBudgetAlerts.has(event.sourceId);
-      if (event.sourceKind === "review_requested" || event.sourceKind === "blocked_issue") {
+      if (directIssueSourceKinds.has(event.sourceKind)) {
         return readableIssues.has(event.sourceId);
       }
       return false;
