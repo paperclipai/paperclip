@@ -797,6 +797,10 @@ impl ExternalCommandExecutor {
                 let submitted = &op.input["result"];
                 if state.completion.as_ref() != Some(submitted)
                     && state.completion_input.as_ref() != Some(submitted)
+                    && state
+                        .completion
+                        .as_ref()
+                        .is_none_or(|report| &crate::durable::sanitize_value(report) != submitted)
                 {
                     return Err(invalid("Dot must successfully invoke paperclip_finish or paperclip_block with this result first"));
                 }
@@ -1774,6 +1778,63 @@ mod tests {
                 .payload,
             canonical
         );
+    }
+    #[test]
+    fn finish_accepts_only_the_exact_visible_receipt_after_redaction() {
+        let dir = TestDirectory::new();
+        let mut e = prepared(dir.path());
+        accept(&mut e);
+        let report = json!({"schema":"paperclip.run_result.v1","reportedWorkDisposition":"done","summary":"Ticket sample-2048 resolved",
+            "completionClaim":{"contractRevision":"contract-1","objectiveSatisfied":true,"criteria":[{"criterionId":"criterion-1","status":"satisfied","evidenceRefs":[]}],"remainingWork":[]},
+            "evidence":[],"verification":[],"attentionRequests":[],"artifacts":[]});
+        call(
+            &mut e,
+            "external_provider.operation",
+            operation(
+                "report",
+                "tool",
+                json!({"name":"paperclip_finish","arguments":report}),
+            ),
+        );
+        call(
+            &mut e,
+            "semantic_tool.result",
+            json!({"callId":"report","operationId":"paperclip_finish","result":{"accepted":true,"completionReport":report},"isError":false}),
+        );
+        let events = e.poll_events().unwrap();
+        let receipt = events
+            .iter()
+            .rev()
+            .find(|event| {
+                event.event_type == "external_provider.operation_settled"
+                    && event.payload["requestId"] == "report"
+            })
+            .unwrap();
+        let visible = crate::durable::sanitize_value(&receipt.payload);
+        let echoed = &visible["outcome"]["result"]["completionReport"];
+        assert_eq!(echoed["summary"], "Ticket [REDACTED] resolved");
+        drop(e);
+        let mut e = DotCommandExecutor::with_runner_config(dir.path(), &config(dir.path()));
+        let mut changed = echoed.clone();
+        changed["summary"] = json!("Ticket sample-2049 resolved");
+        assert_eq!(&crate::durable::sanitize_value(&changed), echoed);
+        assert!(e
+            .execute(&command(
+                "external_provider.operation",
+                operation("changed", "finish", json!({"result":changed})),
+            ))
+            .is_err());
+        call(
+            &mut e,
+            "external_provider.operation",
+            operation("finish", "finish", json!({"result":echoed})),
+        );
+        let events = e.poll_events().unwrap();
+        let mut proposals = events
+            .iter()
+            .filter(|event| event.event_type == "run.result.proposed");
+        assert_eq!(proposals.next().unwrap().payload, report);
+        assert!(proposals.next().is_none());
     }
     #[test]
     fn wrong_epoch_and_expired_offers_fail_closed() {
