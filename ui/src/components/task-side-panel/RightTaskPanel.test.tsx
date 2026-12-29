@@ -221,7 +221,6 @@ vi.mock("@/pages/IssueDetail", () => ({
         browsersError: false,
         tasksTab: {
           count: 1,
-          browsable: true,
           content: <SubtasksPeekStub targetRef="PAP-303" targetTitle="Child task" />,
         },
         onCheckMonitorNow: vi.fn(),
