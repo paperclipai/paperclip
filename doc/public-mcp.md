@@ -7,6 +7,11 @@ approvals. The existing named agent gateways and native runner checks remain
 separate. The accepted roadmap is in
 [the implementation plan](plans/2026-09-30-paperclip-public-mcp-and-plugins.md).
 
+To act as a **named agent**, follow the [personal agent playbook](PERSONAL-AGENT-PLAYBOOK.md).
+Dot and Grok Bot use a separate agent grant on `/mcp/runner`. A direct task
+lookup through that connection retains the agent's identity. Never substitute
+a person's `/mcp/paperclip` grant when an agent operation is unavailable.
+
 ## Enable an instance
 
 Assistant connections are on for every authenticated instance with a public URL,
@@ -463,16 +468,13 @@ organization consent, example delegation and retrieval conversations, and
 revocation. Assistant conversations are explicitly illustrative; product
 screens use isolated service fixtures. No paid work or real OAuth runs here.
 
-Local cross-links expect Paperclip Storybook on port 6106 and Cloud on 6107.
-The default scripts use port 6006; launch these in separate terminals with
-explicit overrides:
+Local cross-links expect Paperclip Storybook on port 6106 and any hosted
+companion Storybook on port 6107. The default script uses port 6006; launch
+Paperclip Storybook with an explicit override:
 
 ```sh
 # From the Paperclip repository's ui/ directory:
 pnpm exec storybook dev --port 6106 --config-dir storybook/.storybook --no-open
-
-# From the paperclip-cloud repository's web/ directory:
-npm run storybook -- --port 6107
 ```
 
 When published elsewhere, open the companion Storybook separately. Each

@@ -53,6 +53,7 @@ export interface CoordinatorNeedsYouFiltersPopoverProps {
   onAssigneeChange: (value: CoordinatorAssignee) => void;
   assigneeDisabled?: boolean;
   showAssigneeFilter: boolean;
+  showGroupFilter?: boolean;
   groupBy: NeedsYouGroup;
   onGroupByChange: (value: NeedsYouGroup) => void;
   onClear: () => void;
@@ -70,6 +71,7 @@ export function CoordinatorNeedsYouFiltersPopover({
   onAssigneeChange,
   assigneeDisabled = false,
   showAssigneeFilter,
+  showGroupFilter = true,
   groupBy,
   onGroupByChange,
   onClear,
@@ -118,7 +120,7 @@ export function CoordinatorNeedsYouFiltersPopover({
     (agentFilter ? 1 : 0) +
     (projectFilter ? 1 : 0) +
     (showAssigneeFilter && assignee && assignee !== "me" ? 1 : 0) +
-    (groupBy !== "type" ? 1 : 0);
+    (showGroupFilter && groupBy !== "type" ? 1 : 0);
 
   const resetSearches = () => {
     setAssigneeSearch("");
@@ -176,32 +178,36 @@ export function CoordinatorNeedsYouFiltersPopover({
             ) : null}
           </div>
 
-          <div className="space-y-1.5">
-            <span className="text-xs text-muted-foreground">Group by</span>
-            <div className="flex flex-wrap gap-1.5" data-filter-options="group-by">
-              {GROUP_OPTIONS.map((option) => {
-                const isActive = groupBy === option.value;
-                return (
-                  <button
-                    key={option.value}
-                    type="button"
-                    aria-pressed={isActive}
-                    className={cn(
-                      "rounded-full border px-2.5 py-1 text-xs transition-colors",
-                      isActive
-                        ? "border-primary bg-primary text-primary-foreground"
-                        : "border-border text-muted-foreground hover:border-foreground/30 hover:text-foreground",
-                    )}
-                    onClick={() => onGroupByChange(option.value)}
-                  >
-                    {option.label}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+          {showGroupFilter ? (
+            <>
+              <div className="space-y-1.5">
+                <span className="text-xs text-muted-foreground">Group by</span>
+                <div className="flex flex-wrap gap-1.5" data-filter-options="group-by">
+                  {GROUP_OPTIONS.map((option) => {
+                    const isActive = groupBy === option.value;
+                    return (
+                      <button
+                        key={option.value}
+                        type="button"
+                        aria-pressed={isActive}
+                        className={cn(
+                          "rounded-full border px-2.5 py-1 text-xs transition-colors",
+                          isActive
+                            ? "border-primary bg-primary text-primary-foreground"
+                            : "border-border text-muted-foreground hover:border-foreground/30 hover:text-foreground",
+                        )}
+                        onClick={() => onGroupByChange(option.value)}
+                      >
+                        {option.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
 
-          <div className="border-t border-border" />
+              <div className="border-t border-border" />
+            </>
+          ) : null}
 
           <div className={cn("grid grid-cols-1 gap-4", showAssigneeFilter ? "md:grid-cols-3" : "md:grid-cols-2")}>
             {showAssigneeFilter && assignee ? (

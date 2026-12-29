@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { PluginTrialGateOverlayProps } from "@paperclipai/plugin-sdk/ui";
 import { useCompany } from "@/context/CompanyContext";
 import { useCloudTrialStatus } from "@/hooks/useCloudTrialStatus";
@@ -9,58 +9,28 @@ import {
 } from "@/lib/cloud-trial-gate";
 import { PluginSlotMount, usePluginSlots, type ResolvedPluginSlot } from "@/plugins/slots";
 
-const CloudTrialExhaustedModal = lazy(() =>
-  import("@/components/CloudTrialExhaustedModal").then((module) => ({
-    default: module.CloudTrialExhaustedModal,
-  })),
-);
-
-const EMPTY_FAILED_SLOT_KEYS: ReadonlySet<string> = new Set();
-
 function getSlotKey(slot: ResolvedPluginSlot): string {
   return `${slot.pluginId}:${slot.pluginVersion}:${slot.id}`;
 }
 
-function SlotFailureReporter({
-  slotKey,
-  scopeKey,
-  onFail,
-  onRecover,
-}: {
-  slotKey: string;
-  scopeKey: string;
-  onFail: (scopeKey: string, slotKey: string) => void;
-  onRecover: (scopeKey: string, slotKey: string) => void;
-}) {
-  useEffect(() => {
-    onFail(scopeKey, slotKey);
-    return () => {
-      onRecover(scopeKey, slotKey);
-    };
-  }, [scopeKey, slotKey, onFail, onRecover]);
-  return null;
-}
-
 /**
- * Global shell controller that watches the selected company's Cloud starter
- * inference status and surfaces the connect-a-model overlay whenever a trial
- * gate activates (`exhausted` or `work_requires_model`) or the user clicks a
- * "Connect a model" CTA after dismissing it.
+ * Global shell controller that watches the selected company's starter-trial
+ * inference status and mounts registered `trialGateOverlay` plugin UI slots
+ * whenever a trial gate activates (`exhausted` or `work_requires_model`) or
+ * the user clicks a "Connect a model" CTA after dismissing it.
  *
- * When a plugin registers a `trialGateOverlay` UI slot, mounts it inside
- * `PluginSlotMount`'s ErrorBoundary (suppressing the legacy modal while
- * retaining `<CloudTrialExhaustedModal />` as fallback if discovery fails,
- * none is registered, or every registered plugin slot throws).
+ * Mounts each slot inside `PluginSlotMount`'s ErrorBoundary with
+ * `fallback={null}`, rendering nothing when no plugin registers the slot,
+ * discovery fails, or a slot throws.
  */
 export function CloudTrialGate() {
   const { selectedCompanyId, selectedCompany } = useCompany();
-  // Dismissible modal: users may close it, leaving LLM actions blocked until
+  // Dismissible overlay: users may close it, leaving LLM actions blocked until
   // they connect a model provider. Clicking "Connect a model" or triggering a
   // new gate condition (e.g., creating another held task) re-opens it.
   const [modalOpen, setModalOpen] = useState(false);
-  // Keep the modal mounted on its confirmation screen after migration flips
-  // `status` to "migrated" and empties `trialAgentIds`, until the user clicks
-  // "Continue to workspace".
+  // Keep the overlay mounted on its confirmation screen after migration flips
+  // `status` to "migrated" and empties `trialAgentIds`, until the user closes it.
   const [holdingMigrationSuccess, setHoldingMigrationSuccess] = useState(false);
   const [lastGatedStatus, setLastGatedStatus] = useState<CloudTrialInferenceStatusCompat | null>(null);
   const lastTriggerKeyRef = useRef<string | null>(null);
@@ -71,33 +41,6 @@ export function CloudTrialGate() {
     companyId: selectedCompanyId,
     enabled: Boolean(selectedCompanyId),
   });
-
-  const [failedState, setFailedState] = useState<{
-    scopeKey: string;
-    keys: ReadonlySet<string>;
-  }>(() => ({
-    scopeKey: "",
-    keys: EMPTY_FAILED_SLOT_KEYS,
-  }));
-
-  const handleSlotFail = useCallback((scopeKey: string, slotKey: string) => {
-    setFailedState((prev) => {
-      const base = prev.scopeKey === scopeKey ? prev.keys : EMPTY_FAILED_SLOT_KEYS;
-      if (base.has(slotKey)) return prev;
-      const next = new Set(base);
-      next.add(slotKey);
-      return { scopeKey, keys: next };
-    });
-  }, []);
-
-  const handleSlotRecover = useCallback((scopeKey: string, slotKey: string) => {
-    setFailedState((prev) => {
-      if (prev.scopeKey !== scopeKey || !prev.keys.has(slotKey)) return prev;
-      const next = new Set(prev.keys);
-      next.delete(slotKey);
-      return { scopeKey, keys: next };
-    });
-  }, []);
 
   const isGated = Boolean(selectedCompanyId) && llmBlocked && Boolean(status);
   const triggerKey = isGated
@@ -139,8 +82,7 @@ export function CloudTrialGate() {
   const sessionKey = selectedCompanyId ?? "";
   const latchedRef = useRef<{
     sessionKey: string;
-    mode: "legacy" | "plugin";
-    slots?: ResolvedPluginSlot[];
+    slots: ResolvedPluginSlot[];
   } | null>(null);
   if (latchedRef.current && latchedRef.current.sessionKey !== sessionKey) {
     latchedRef.current = null;
@@ -151,13 +93,9 @@ export function CloudTrialGate() {
 
   if (selectedCompanyId) {
     if (isDiscoverySuccess) {
-      if (slots.length === 0) {
-        latchedRef.current = { sessionKey, mode: "legacy" };
-      } else {
-        latchedRef.current = { sessionKey, mode: "plugin", slots };
-      }
-    } else if (!latchedRef.current && (!isLoading || hasDiscoveryError)) {
-      latchedRef.current = { sessionKey, mode: "legacy" };
+      latchedRef.current = { sessionKey, slots };
+    } else if (!latchedRef.current) {
+      return null;
     }
   }
 
@@ -167,12 +105,12 @@ export function CloudTrialGate() {
     Boolean(modalStatus) &&
     (modalOpen || holdingMigrationSuccess);
 
-  if (!selectedCompanyId || !modalStatus || !shouldShowModal) {
+  if (!selectedCompanyId || !modalStatus || !shouldShowModal || !latchedRef.current) {
     return null;
   }
 
-  if (!latchedRef.current) {
-    // Plugin discovery is still loading — defer legacy modal to avoid flashing.
+  const activeSlots = latchedRef.current.slots;
+  if (activeSlots.length === 0) {
     return null;
   }
 
@@ -192,34 +130,6 @@ export function CloudTrialGate() {
     setHoldingMigrationSuccess(true);
   };
 
-  const legacyModal = (
-    <Suspense fallback={null}>
-      <CloudTrialExhaustedModal
-        open={shouldShowModal}
-        companyId={selectedCompanyId}
-        status={modalStatus}
-        required={false}
-        onOpenChange={(open) => {
-          if (!open) {
-            handleClose();
-          }
-        }}
-        onMigrationStart={handleMigrationStart}
-        onMigrated={handleMigrated}
-      />
-    </Suspense>
-  );
-
-  if (latchedRef.current.mode === "legacy") {
-    return legacyModal;
-  }
-
-  const activeSlots = latchedRef.current.slots ?? [];
-  const activeSlotKeys = activeSlots.map(getSlotKey);
-  const scopeKey = `${sessionKey}\0${activeSlotKeys.join("\0")}`;
-  const failedKeys = failedState.scopeKey === scopeKey ? failedState.keys : EMPTY_FAILED_SLOT_KEYS;
-  const allSlotsFailed = activeSlotKeys.length > 0 && activeSlotKeys.every((key) => failedKeys.has(key));
-
   const trialGateOverlay: PluginTrialGateOverlayProps = {
     companyId: selectedCompanyId,
     open: shouldShowModal,
@@ -232,8 +142,8 @@ export function CloudTrialGate() {
 
   return (
     <>
-      {activeSlots.map((slot, index) => {
-        const slotKey = activeSlotKeys[index]!;
+      {activeSlots.map((slot) => {
+        const slotKey = getSlotKey(slot);
         return (
           <PluginSlotMount
             key={slotKey}
@@ -243,18 +153,10 @@ export function CloudTrialGate() {
               companyPrefix: selectedCompany?.issuePrefix ?? null,
             }}
             componentProps={{ trialGateOverlay }}
-            fallback={
-              <SlotFailureReporter
-                slotKey={slotKey}
-                scopeKey={scopeKey}
-                onFail={handleSlotFail}
-                onRecover={handleSlotRecover}
-              />
-            }
+            fallback={null}
           />
         );
       })}
-      {allSlotsFailed ? legacyModal : null}
     </>
   );
 }

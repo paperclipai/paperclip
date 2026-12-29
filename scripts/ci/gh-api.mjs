@@ -13,6 +13,15 @@ export function isUnknownEscapeFlagError(error) {
   return /unknown flag:?\s+--allow-escape-sequences/.test(String(error?.stderr ?? error?.message ?? ""));
 }
 
+const transientErrorPattern = /HTTP 50[0234]|HTTP 52[0-4]|Bad Gateway|Service Unavailable|Gateway Timeout|Internal Server Error|ECONNRESET|ETIMEDOUT|TLS handshake|unexpected EOF|connection reset|timed out|temporary failure/i;
+
+export function isTransientGhApiError(error) {
+  if (!error || error.killed) return false;
+  return transientErrorPattern.test(String(error.stderr ?? error.message ?? ""));
+}
+
+const defaultSleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
 // A server test shard's job log is 30-65 MB (actions run 43133035381) and one
 // download took 59 s on its own. Three in parallel overran the old 120 s limit,
 // so the weekly refresh died mid-download and the shard weights stopped moving.
@@ -28,13 +37,25 @@ function conciseError(endpoint, error) {
 }
 
 // Calls `gh api` with argv only; no shell sees the endpoint. `run` exists for tests.
-export async function ghApi(endpoint, { json = true, run = execute } = {}) {
+export async function ghApi(endpoint, { json = true, run = execute, maxRetries = 3, baseDelayMs = 1000, sleep = defaultSleep } = {}) {
   const options = { encoding: "utf8", ...(json ? jsonFetchOptions : logFetchOptions) };
-  const call = async flags => {
+  const callOnce = async flags => {
     try {
       return await run("gh", ["api", ...flags, endpoint], options);
     } catch (error) {
       throw conciseError(endpoint, error);
+    }
+  };
+  const call = async flags => {
+    let attempt = 0;
+    while (true) {
+      try {
+        return await callOnce(flags);
+      } catch (error) {
+        if (attempt >= maxRetries || !isTransientGhApiError(error)) throw error;
+        attempt += 1;
+        await sleep(baseDelayMs * (2 ** (attempt - 1)));
+      }
     }
   };
   let result;

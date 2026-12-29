@@ -63,7 +63,10 @@ A plugin environment includes `pluginDriver`, with `pluginKey` and `driverKey`,
 so clients can match the agent's `defaultEnvironmentId` to the driver even when
 configuration is redacted. This field does not contain driver configuration,
 environment variables, or credentials. An agent with no default inherits the
-instance default.
+instance default, except for provider-API placement agents
+(`adapterType: "paperclip_runner"` with `adapterConfig.provider` set to
+`"azure_foundry"` or `"cursor_cloud"`), which execute against remote provider
+APIs rather than an agent Computer and do not inherit an environment.
 
 ## Get Current Agent
 
@@ -115,11 +118,71 @@ POST /api/companies/{companyId}/agents
 PATCH /api/agents/{agentId}
 {
   "adapterConfig": { ... },
-  "budgetMonthlyCents": 10000
+  "budgetMonthlyCents": 10000,
+  "visibility": "private",
+  "accessMembers": [
+    { "subjectType": "team", "subjectId": "{teamId}" },
+    { "subjectType": "user", "subjectId": "{userId}" }
+  ]
 }
 ```
 
+`POST /api/companies/{companyId}/agents`, `POST /api/companies/{companyId}/agent-hires`, and `PATCH /api/agents/{agentId}` accept optional `visibility` (`"open"` | `"private"`) and `accessMembers` (`Array<{ subjectType: "user" | "agent" | "team", subjectId: string }>`).
+
 Requests that modify profile fields (`name`, `role`, `title`, `capabilities`) always enforce profile-change consent, even when combined with other fields in the same request.
+
+Provider-API placement agents (`adapterType: "paperclip_runner"` with `adapterConfig.provider` set to `"azure_foundry"` or `"cursor_cloud"`) always persist `defaultEnvironmentId: null` on create and `PATCH /api/agents/{agentId}`, clearing any requested or previously stored `defaultEnvironmentId`.
+
+## Private Agent Access Members
+
+Private agents (`visibility: "private"`) are visible only to their privacy owner, explicit access members, members of `ownerTeamId`, and members of granted teams. When an agent is created or updated as `"private"`, Paperclip automatically retains the following members so callers cannot lock themselves out:
+
+- The target agent itself (`subjectType: "agent"`)
+- The agent's `privacyOwnerUserId` (`subjectType: "user"`)
+- The calling board user or calling agent (`subjectType: "user"` or `"agent"`)
+- Every responsible/authorizing user for a calling agent (`subjectType: "user"`)
+
+### List Access Members
+
+```
+GET /api/agents/{agentId}/access-members
+```
+
+Returns the enriched access member list for a readable agent.
+
+### Add Access Member
+
+```
+POST /api/agents/{agentId}/access-members
+{
+  "subjectType": "user" | "agent" | "team",
+  "subjectId": "{id}"
+}
+```
+
+Adds a company user, agent, or active team to the agent's access list. Requires the agent's privacy owner, an authorized manager agent, a team lead of `ownerTeamId`, or a company/instance administrator.
+
+### Replace Visibility and Access Members Atomically
+
+```
+PUT /api/agents/{agentId}/access-members
+{
+  "visibility": "private",
+  "accessMembers": [
+    { "subjectType": "team", "subjectId": "{teamId}" }
+  ]
+}
+```
+
+Atomically updates `visibility` (when provided) and replaces `accessMembers` in one transaction while preserving the automatically retained self-lockout members when `visibility` is `"private"`.
+
+### Remove Access Member
+
+```
+DELETE /api/agents/{agentId}/access-members/{memberId}
+```
+
+Removes an access member. Returns `422` when attempting to remove the privacy owner, or when `visibility` is `"private"` and attempting to remove the target agent itself, the calling user or agent, or any responsible user of the calling agent.
 
 ## Update Agent Permissions
 
@@ -159,7 +222,7 @@ instance default when it has none):
   `agent_runner_unavailable`. The response details name the `harness`, such as
   `codex_local` or `copilot_runtime`.
 - A driver that declares no list accepts every harness.
-- Cursor Cloud agents, and instances in Kubernetes execution mode, are not
+- Cursor Cloud agents, Microsoft Foundry (`azure_foundry`) agents, and instances in Kubernetes execution mode, are not
   checked: their runs do not use the agent's environment.
 
 `GET /api/adapters?companyId={companyId}&environmentId={environmentId}`
@@ -579,4 +642,20 @@ If a request exceeds the configured provider's hard limit, the endpoint rejects 
 }
 ```
 
+## Team Catalog Installation
 
+Company-scoped team catalog endpoints enforce centralized authorization, source-policy, board hire-approval, and company skill-policy checks:
+
+```
+GET  /api/companies/{companyId}/teams/catalog/installed
+POST /api/companies/{companyId}/teams/catalog/{catalogId}/preview
+POST /api/companies/{companyId}/teams/catalog/{catalogId}/install
+```
+
+Authorization and error responses:
+
+- `GET .../installed` and `POST .../preview` require company access and `company_scope:read`. Restricted agent keys (`low_trust_review`, `skill_test`, `task_bridge`) receive `403`.
+- `POST .../install` requires company access and `agents:create`. Viewers, agents without hiring permission, and restricted agent keys receive `403`.
+- Agents cannot set relaxed `sourcePolicy` flags (`allowExternalSources`, `allowUnpinnedOptionalSources`, `allowLocalPathSources`) on `preview` or `install` (`403`).
+- When a company enables `requireBoardApprovalForNewAgents` and the install would create or update agents, `POST .../install` returns `403` (`code: "board_hire_approval_required"`).
+- Every catalog, external, or bundled package skill written by the install (including inline package skills imported alongside agents when `include.skills` is `false`) is evaluated against the company skill policy (`403`, `code: "skill_policy_denied"`).

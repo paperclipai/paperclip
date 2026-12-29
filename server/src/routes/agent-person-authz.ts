@@ -188,6 +188,33 @@ export async function isRoutineReadableByRequest(
 }
 
 /**
+ * Whether the request carries standard trust (non-agent requests always do).
+ */
+export async function isStandardTrustRequest(
+  db: Db,
+  req: Request,
+  companyId: string,
+): Promise<boolean> {
+  if (req.actor.type !== "agent") return true;
+  const trust = await resolveAgentRequestTrust(db, req, companyId);
+  return trust.kind === "standard";
+}
+
+/**
+ * Throws 403 when an agent request does not resolve to standard trust.
+ */
+export async function assertStandardTrustAgent(
+  db: Db,
+  req: Request,
+  companyId: string,
+  message: string,
+): Promise<void> {
+  if (!(await isStandardTrustRequest(db, req, companyId))) {
+    throw forbidden(message);
+  }
+}
+
+/**
  * Low-trust agents cannot create, modify, restore, or trigger routines (even
  * their own), preventing persistent instruction injection and cross-agent
  * privilege escalation.
@@ -197,11 +224,12 @@ export async function assertAgentCanMutateRoutines(
   req: Request,
   companyId: string,
 ): Promise<void> {
-  if (req.actor.type !== "agent") return;
-  const trust = await resolveAgentRequestTrust(db, req, companyId);
-  if (trust.kind !== "standard") {
-    throw forbidden("Low-trust agents cannot create, modify, or trigger routines");
-  }
+  await assertStandardTrustAgent(
+    db,
+    req,
+    companyId,
+    "Low-trust agents cannot create, modify, or trigger routines",
+  );
 }
 
 /**

@@ -7,6 +7,7 @@ export { builtInAgentRoutes } from "./built-in-agents.js";
 export { folderRoutes } from "./folders.js";
 export { recordRoutes } from "./records.js";
 export { teamsCatalogRoutes } from "./teams-catalog.js";
+export { teamRoutes } from "./teams.js";
 export { agentRoutes } from "./agents.js";
 export { projectRoutes } from "./projects.js";
 export { issueRoutes } from "./issues.js";
@@ -19,6 +20,8 @@ export {
 } from "./file-resources.js";
 export { routineRoutes } from "./routines.js";
 export { routineSuggestionRoutes } from "./routine-suggestions.js";
+export { routineTemplateRoutes } from "./routine-templates.js";
+export { routineTemplateOfferRoutes } from "./routine-template-offers.js";
 export { goalRoutes } from "./goals.js";
 export { responsibilityRoutes } from "./responsibilities.js";
 export { responsibilityAreaRoutes } from "./responsibility-areas.js";

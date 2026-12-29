@@ -24,6 +24,7 @@ import {
   ensureAdapterExecutionTargetCommandResolvable,
   ensureAdapterExecutionTargetLocalWorkspace,
   ensureAdapterExecutionTargetRuntimeCommandInstalled,
+  filterRuntimeMcpServersForExecutionTarget,
   prepareAdapterExecutionTargetRuntime,
   adapterExecutionTargetDuplexObservabilityRecorder,
   adapterExecutionTargetEnablesSandboxDuplexBridge,
@@ -420,6 +421,8 @@ export async function runClaudeLogin(input: {
   });
 }
 
+export { filterRuntimeMcpServersForExecutionTarget };
+
 export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExecutionResult> {
   const providerStop = createProviderStoppedBoundary(ctx.onProviderStopped);
   const engineSelection = await resolveClaudeExecutionEngineForRun(ctx);
@@ -582,7 +585,12 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     instructionsContents: combinedInstructionsContents,
     onLog,
   });
-  const runtimeMcpServers = ctx.runtimeMcp?.getServers() ?? [];
+  const rawRuntimeMcpServers = ctx.runtimeMcp?.getServers() ?? [];
+  const runtimeMcpServers = filterRuntimeMcpServersForExecutionTarget(
+    rawRuntimeMcpServers,
+    executionTarget,
+    authToken,
+  );
   const runtimeMcpIdentity = JSON.stringify(
     runtimeMcpServers.map(({ name, url, connectionId }) => ({ name, url, connectionId })),
   );

@@ -5,6 +5,7 @@ import { markCachedSession, verifyCachedSession, hasUnverifiedSession } from "./
 import { isLiveReconciledQuery, LIVE_EVENT_FREE_STALE_TIME_MS } from "./live-reconcile";
 import { queryKeys } from "./queryKeys";
 import { createUuid } from "./uuid";
+import { subscribeToQueryState } from "./query-cache-events";
 
 export const QUERY_CACHE_PREFIX = "paperclip:query-cache:v1:";
 export const QUERY_CACHE_ACTIVE = `${QUERY_CACHE_PREFIX}active`;
@@ -255,10 +256,17 @@ export function persistedQueryScope(key: readonly unknown[], data: unknown, user
   if (key.length === 1 && root === "health") return null;
   if (root === "companies" && second === "list" && third === userId && key.length === 3) return null;
   if (root === "access" && second === "current-board-access" && third === userId && key.length === 3 && object(data)?.userId === userId) return null;
-  if (root === "instance" && key.length === 2 && ["experimental-settings", "general-settings"].includes(String(second))) return null;
+  if (root === "instance" && key.length === 2 && second === "experimental-settings") {
+    const settings = object(data);
+    return settings?.canUseThreeColumnDecisionInbox || settings?.enableThreeColumnDecisionInbox ? undefined : null;
+  }
+  if (root === "instance" && key.length === 2 && second === "general-settings") return null;
   if (root === "workspace-preferences" && second === userId && key.length === 2 && object(data)?.userId === userId) return null;
   if (root === "sidebar-preferences" && second === "company-order" && third === userId && key.length === 3) return null;
   if (root === "plugins" && second === "ui-contributions" && key.length === 2) return null;
+  if (root === "sidebar-preferences" && second === "pinned-navigation" && key.length === 4 && key[3] === userId) {
+    return typeof third === "string" && companyIds.includes(third) ? third : undefined;
+  }
   if (root === "issues" && second === "detail" && (key.length === 3 || (key.length === 4 && key[3] === "core"))) {
     const companyId = object(data)?.companyId;
     return typeof companyId === "string" && companyIds.includes(companyId) ? companyId : undefined;
@@ -469,7 +477,7 @@ export function startPersistedQueryCache(client: QueryClient, options: {
     let data = queryDisplayData(query.queryKey, query.state.data, deniedIssues);
     if (hashKey(query.queryKey) === hashKey(queryKeys.auth.session)) {
       const user = object(object(data)?.user)!;
-      data = { session: { userId }, user: { id: userId, name: user.name, email: user.email, image: user.image }, sentryDsn: null };
+      data = { session: { userId }, user: { id: userId, name: user.name, email: user.email, image: user.image } };
     } else if (Array.isArray(object(data)?.pages)) {
       const value = object(data)!;
       data = { ...value, pages: (value.pages as unknown[]).slice(0, 1), pageParams: (value.pageParams as unknown[] | undefined)?.slice(0, 1) };
@@ -501,6 +509,8 @@ export function startPersistedQueryCache(client: QueryClient, options: {
     }
   };
   const isFreshLiveEventFree = (query: SavedQuery) => {
+    if (query.queryKey[0] === "instance" && query.queryKey[1] === "experimental-settings"
+      && object(query.state.data)?.enableThreeColumnDecisionInbox === false) return false;
     const ageMs = now() - query.state.dataUpdatedAt;
     return !isLiveReconciledQuery(query) && !query.state.isInvalidated && ageMs >= 0 && ageMs < LIVE_EVENT_FREE_STALE_TIME_MS;
   };
@@ -680,7 +690,7 @@ export function startPersistedQueryCache(client: QueryClient, options: {
       return storageKeys(storage).some(key => key.startsWith(prefix) && key !== recordKey(owner!, null) && !kept.has(key));
     } catch { return true; }
   };
-  const unsubscribe = client.getQueryCache().subscribe(event => {
+  const unsubscribe = subscribeToQueryState(client, event => {
     if (disposed) return;
     // Any answer or local write replaces what was restored.
     if (event.type === "updated" && event.action.type === "success") restoredReads.get(client)?.delete(event.query.queryHash);

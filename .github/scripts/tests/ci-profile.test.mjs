@@ -6,7 +6,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildTrace, normalizeChecks, pendingChecks, traceUrl } from "../../../scripts/ci-profile/trace.mjs";
-import { createEtagPaginatedClient, sendEvents, settledChecks } from "../../../scripts/ci-profile/export.mjs";
+import { createEtagPaginatedClient, ghWithRetry, resolveHoneycombConfig, sendEvents, settledChecks } from "../../../scripts/ci-profile/export.mjs";
+import { buildProfileStepSummary } from "../../../scripts/ci-profile/initialize.mjs";
 import { associatedOwnerPr, associatedProfilePr, ciOwners, exportMode, sampleRate, trustedOwnerIds } from "../../../scripts/ci-profile/authorize.mjs";
 
 const at = (seconds) => new Date(1_800_000_000_000 + seconds * 1000).toISOString();
@@ -336,6 +337,50 @@ test("profiling uses only infrastructure CODEOWNERS resolved at trusted master",
   ]);
 });
 
+test("CODEOWNERS resolve in two queries and fall back to REST without weakening checks", () => {
+  const sha = "a".repeat(40);
+  const people = { owner: 123, second: 456 };
+  const answer = (overrides = {}) => {
+    const calls = [];
+    const query = (text, variables) => {
+      calls.push(variables);
+      if (variables.expression) {
+        return { repository: overrides.source ?? {
+          databaseId: 1170821064, object: { text: ".github/** @owner @second\n", isTruncated: false },
+        } };
+      }
+      return Object.fromEntries(Object.entries(variables).map(([key, login]) => [key,
+        overrides.user ? overrides.user(login) : { __typename: "User", databaseId: people[login], login }]));
+    };
+    return { calls, query };
+  };
+  const restCalls = [];
+  const rest = (endpoint) => {
+    restCalls.push(endpoint);
+    if (endpoint.includes("CODEOWNERS")) return { encoding: "base64", content: Buffer.from(".github/** @owner\n").toString("base64") };
+    return { id: 789, type: "User" };
+  };
+  const primary = answer();
+  assert.deepEqual(trustedOwnerIds(rest, sha, primary.query), [123, 456]);
+  assert.deepEqual(primary.calls, [{ expression: `${sha}:.github/CODEOWNERS` }, { u0: "owner", u1: "second" }]);
+  assert.deepEqual(restCalls, []);
+
+  const rejected = [
+    { source: { databaseId: 999, object: { text: ".github/** @owner\n", isTruncated: false } } },
+    { source: { databaseId: 1170821064, object: null } },
+    { source: { databaseId: 1170821064, object: { text: ".github/** @owner\n", isTruncated: true } } },
+    { source: { databaseId: 1170821064, object: { text: ".github/** @org/team\n", isTruncated: false } } },
+    { user: () => null },
+    { user: (login) => ({ __typename: "Bot", databaseId: 1, login }) },
+    { user: () => ({ __typename: "User", databaseId: 1, login: "someone-else" }) },
+    { user: (login) => ({ __typename: "User", databaseId: 0, login }) },
+  ];
+  for (const overrides of rejected) {
+    assert.deepEqual(trustedOwnerIds(rest, sha, answer(overrides).query), [789], JSON.stringify(overrides));
+    assert.throws(() => trustedOwnerIds(() => { throw new Error("REST quota exhausted"); }, sha, answer(overrides).query));
+  }
+});
+
 test("export paces batches and retries only rejected transient events", async () => {
   const events = Array.from({ length: 501 }, () => ({ data: {} }));
   const sizes = [];
@@ -360,6 +405,23 @@ test("export paces batches and retries only rejected transient events", async ()
   assert.deepEqual(retried, [[1, 2], [2]]);
   assert.equal(pauses.at(-1), 1000);
   await assert.rejects(sendEvents([events[0]], "test-only", "paperclip-ci", async () => ({ ok: true, json: async () => [{ status: 400 }] })), /status 400/);
+  await assert.rejects(sendEvents([events[0]], "test-only", ""), /HONEYCOMB_CI_DATASET is not configured/);
+  assert.throws(() => resolveHoneycombConfig({}, { dryRun: false }), /HONEYCOMB_CI_DATASET is not configured/);
+  assert.deepEqual(resolveHoneycombConfig({}, { dryRun: true }), { dataset: "", team: "", environment: "" });
+  assert.deepEqual(
+    resolveHoneycombConfig({ HONEYCOMB_CI_DATASET: "ds", HONEYCOMB_TEAM: "org", HONEYCOMB_ENVIRONMENT: "prod" }),
+    { dataset: "ds", team: "org", environment: "prod" },
+  );
+  const envSummary = buildProfileStepSummary({
+    GITHUB_REPOSITORY: "example/repo", GITHUB_RUN_ID: "42", GITHUB_RUN_ATTEMPT: "1",
+    HONEYCOMB_TEAM: "org", HONEYCOMB_ENVIRONMENT: "staging", HONEYCOMB_CI_DATASET: "ci-ds",
+  }, 1_800_000_000);
+  assert.match(envSummary, /https:\/\/ui\.honeycomb\.io\/org\/environments\/staging\/datasets\/ci-ds\/trace\?/);
+  const fallbackSummary = buildProfileStepSummary({
+    GITHUB_REPOSITORY: "example/repo", GITHUB_RUN_ID: "42", GITHUB_RUN_ATTEMPT: "1",
+  }, 1_800_000_000);
+  assert.doesNotMatch(fallbackSummary, /ui\.honeycomb\.io/);
+  assert.match(fallbackSummary, /Trace ID: `[a-f0-9]{32}`/);
 });
 
 function secretReference(text, includeQuoted = false) {
@@ -585,4 +647,43 @@ test("createEtagPaginatedClient uses minute-based backoff for headerless 429 and
     crossOrigin("/repos/paperclipai/paperclip/commits/abc/check-runs?per_page=100", "check_runs"),
     /Refusing unexpected pagination URL/,
   );
+});
+
+test("ghWithRetry retries transient 5xx gh api failures and export paginates jobs at per_page=50", () => {
+  const sleeps = [];
+  let attempts = 0;
+  const recovered = ghWithRetry(["/repos/paperclipai/paperclip/actions/runs/1/attempts/1/jobs?per_page=50"], {
+    run: () => {
+      attempts += 1;
+      if (attempts < 3) {
+        throw Object.assign(new Error("Command failed: gh api"), {
+          status: 1,
+          stderr: Buffer.from("gh: Server Error (HTTP 502)\n"),
+        });
+      }
+      return Buffer.from('{"jobs":[]}');
+    },
+    sleep: (ms) => sleeps.push(ms),
+    baseDelayMs: 50,
+  });
+  assert.equal(recovered.toString(), '{"jobs":[]}');
+  assert.equal(attempts, 3);
+  assert.deepEqual(sleeps, [50, 100]);
+
+  let nonTransientAttempts = 0;
+  assert.throws(() => ghWithRetry(["/repos/paperclipai/paperclip/actions/runs/999"], {
+    run: () => {
+      nonTransientAttempts += 1;
+      throw Object.assign(new Error("Command failed: gh api"), {
+        status: 1,
+        stderr: Buffer.from("gh: Not Found (HTTP 404)\n"),
+      });
+    },
+    sleep: () => { throw new Error("must not sleep on 404"); },
+  }), /Command failed/);
+  assert.equal(nonTransientAttempts, 1);
+
+  const exportSource = readFileSync(new URL("../../../scripts/ci-profile/export.mjs", import.meta.url), "utf8");
+  assert.match(exportSource, /\/jobs\?per_page=50\b/);
+  assert.doesNotMatch(exportSource, /\/jobs\?per_page=100\b/);
 });

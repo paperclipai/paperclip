@@ -53,7 +53,7 @@
     "tests/e2e/company-context-refresh.spec.ts": 3650,
     "tests/e2e/completed-task-paused-assignee.spec.ts": 38400,
     "tests/e2e/composer-stop.spec.ts": 34700,
-    "tests/e2e/conference-room-typing-intro.spec.ts": 65500,
+    "tests/e2e/onboarding-chat-typing-intro.spec.ts": 65500,
     "tests/e2e/connection-intents.spec.ts": 19550,
     "tests/e2e/connection-reviews.spec.ts": 114950,
     "tests/e2e/coordinator-inbox-views.spec.ts": 18900,

@@ -7,6 +7,7 @@ import type { ConnectionTokenIssuancePath } from "@paperclipai/shared";
 import { forbidden, HttpError } from "../../../errors.js";
 import { narrowestScopeBindings, profileIdsInBindingOrder } from "../../tool-profile-binding-precedence.js";
 import { readCachedToolProfileEntriesByProfileIds } from "../../tool-access-read-cache.js";
+import { getActorTeamIds } from "../../authorization-read-scope.js";
 
 import { CONNECTION_TOKEN_MINT_TOOL_NAME, tokenBrokerConfig } from "./configuration.js";
 function asRecord(value: unknown): Record<string, unknown> {
@@ -197,11 +198,16 @@ export function createTokenBrokerAdmission(db: Db, now: () => Date) {
       .select()
       .from(toolProfileBindings)
       .where(eq(toolProfileBindings.companyId, input.companyId));
+    const agentTeamIdSet = bindings.some((binding) => binding.targetType === "team")
+      ? new Set(await getActorTeamIds(db, input.companyId, "agent", input.agentId))
+      : new Set<string>();
     const matchingBindings = bindings.filter((binding) => {
       if (binding.targetType === "company")
         return binding.targetId === input.companyId;
       if (binding.targetType === "agent")
         return binding.targetId === input.agentId;
+      if (binding.targetType === "team")
+        return agentTeamIdSet.has(binding.targetId);
       if (binding.targetType === "issue")
         return Boolean(input.issueId && binding.targetId === input.issueId);
       if (binding.targetType === "project")

@@ -107,12 +107,12 @@
     {
       "scenarioId": "agent-chat.conference-room",
       "readinessClass": "implemented",
-      "needs": "Enable supported local-trusted board surface; exact company route/browser scope and differing protocol honestly described."
+      "needs": "The Conference Room is removed; the reply keeps the discussion in the same chat, renders no board-chat link and no task poses as the room."
     },
     {
       "scenarioId": "agent-chat.chat-disabled",
       "readinessClass": "implemented",
-      "needs": "Actual allowlisted authenticated-harness boundary; Conference Room experiment off (Agent Chat is always on); old board-chat link lands on the working dashboard with no Conference Room nav, ordinary Chat with Morgan opens, board-chat API FEATURE_DISABLED, agent settings denial and no disguised tasks/native admissions."
+      "needs": "Actual allowlisted authenticated-harness boundary; the Conference Room is removed; old board-chat link opens Chat with no Conference Room nav, ordinary Chat with Morgan opens, board-chat API answers not found, agent settings denial and no disguised tasks/native admissions."
     },
     {
       "scenarioId": "runs-adapters.list-model-options",

@@ -5,6 +5,7 @@ import { verifyBlockerStallWake } from "../recovery/blocker-stall-wakeups.js";
 import { verifyIssueMonitorWake } from "../issue-monitors.js";
 import { CONTEXT_COMPACTION_WAKE_REASON, ContextCompactionError, isContextCompactionRun, readContextCompactionRequest } from "../context-compaction.js";
 import { isProcessRunAdmissionClosed, isReattachPhaseActive as isProcessReattachPhaseActive } from "./run-admission.js";
+import { UNATTENDED_WORK_LIMIT_REACHED_REASON } from "../fresh-continuation-eligibility.js";
 import { continueFreshInTransaction, hasPendingFreshContinuation, isFreshIsolatedContinuationWake, rearmLimitReachedFreshContinuationChecks, settleCoalescedFreshContinuationHolds } from "../fresh-continuation-fallback.js";
 import { deliverContinuationAsRun, foldWaitingRetriesIntoContinuation, foldWaitingRetriesIntoRecordedContinuation, undeliveredContinuation,
   undeliveredContinuationContext } from "../fresh-continuation-retry-fold.js";
@@ -16,6 +17,7 @@ import { notifyIssueGraphRecovery } from "../issue-recovery-notifications.js";
 import { createHeartbeatTimerPolicy } from "./timer-policy.js";
 import { QUEUED_RUN_AGING_MS, RECOVERY_WAKE_REASONS, createQueuedRunDispatcher, hasQueuedRunAged, isPersonRequestedRun, queuedRunDispatchClass } from "./queued-run-dispatch-order.js";
 import { reserveAutomaticRunStart } from "../recovery/automatic-run-brake.js";
+import { decideUnattendedWorkLimit, holdTaskAtUnattendedWorkLimit, readUnattendedWork, unattendedWorkLimitText } from "../recovery/unattended-work-limit.js";
 import { queuedRunDispatchFacts } from "./queued-run-line.js";
 import { QUEUED_RUN_ORDER_CONTEXT_KEYS } from "./queued-run-provenance.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
@@ -41,7 +43,7 @@ import { insertIssueComment } from "../issue-comment-writes.js";
 import { withExternalAdmissionGuard } from "../../modules/external-agents/index.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
 import { normalizeAgentNameKey } from "./retries.js";
-import { GROK_CHAT_FOLLOW_UP_RUN_KEY, publishActiveDotComment } from "../dot-assignment-follow-up.js";
+import { EXTERNAL_CHAT_FOLLOW_UP_RUN_KEY, publishActiveDotComment } from "../dot-assignment-follow-up.js";
 import { publishActiveMuseComment } from "../muse-assignment-follow-up.js";
 import {
   type WakeupOptions,
@@ -57,6 +59,7 @@ import {
   CHAT_COMPLETION_WAKE_REASON,
   isCompletedOnboardingHandoffWake,
 } from "../chat-completion-delivery.js";
+import { isAuthorizedIssueTimerWake } from "../issue-timers.js";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { isVerifiedDependencyInteractionResponse, readQueuedInteractionResponse } from "../queued-interaction-response.js";
 import {
@@ -714,6 +717,7 @@ const RUNNING_ISSUE_WAKE_REASONS_REQUIRING_FOLLOWUP = new Set([
   "approval_approved",
   ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
   "issue_recovery_action_restored",
+  "issue_timer_due",
 ]);
 
 
@@ -1581,6 +1585,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       prefetchedActivePauseHoldResult,
       prefetchedDependencyReadinessResult,
       prefetchedIssueContextResult,
+      unattendedWorkResult,
     ] = await Promise.allSettled([
       recheckQueuedRunInteractions(db, run),
       prefetchedAgent ? Promise.resolve(prefetchedAgent) : getAgent(run.agentId),
@@ -1626,6 +1631,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       prefetchedPauseHoldChecked ? treeControlSvc.getActivePauseHoldGate(run.companyId, initialIssueId!) : Promise.resolve(null),
       initialIssueId ? issuesSvc.listDependencyReadiness(run.companyId, [initialIssueId]) : Promise.resolve(null),
       initialIssueId ? getIssueExecutionContext(run.companyId, initialIssueId) : Promise.resolve(null),
+      initialIssueId && !run.startedAt ? readUnattendedWork(db, { companyId: run.companyId, issueId: initialIssueId, runId: run.id })
+        : Promise.resolve(null),
     ]);
 
     if (interactionDeliveryResult.status === "rejected") throw interactionDeliveryResult.reason;
@@ -1778,6 +1785,23 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if (dailyCapBlock) {
       await cancelQueuedRunForHeartbeatDailyCap(run, dailyCapBlock);
       return null;
+    }
+
+    if (unattendedWorkResult.status === "rejected") throw unattendedWorkResult.reason;
+    const unattendedWork = unattendedWorkResult.value;
+    const limitReached = unattendedWork && decideUnattendedWorkLimit(unattendedWork);
+    if (issueId && limitReached) {
+      const error = unattendedWorkLimitText(limitReached);
+      const errorCode = UNATTENDED_WORK_LIMIT_REACHED_REASON;
+      const stopped = await cancelClosedTaskContinuation(run, issueId, { error, errorCode });
+      if (stopped.kind === "cancelled") {
+        // Not held: a person acted meanwhile, so recovery may continue the task.
+        const held = await holdTaskAtUnattendedWorkLimit(db, { companyId: run.companyId, issueId, agentId: run.agentId, runId: run.id });
+        await setWakeupStatus(run.wakeupRequestId, "skipped", { finishedAt: stopped.run.finishedAt ?? new Date(), error: errorCode });
+        await releaseIssueExecutionAndPromote(stopped.run, { suppressImmediateRecovery: held, deferredPostCommitEffects });
+      }
+      // A person's undelivered message rides on this run, so a person is here.
+      if (stopped.kind !== "carries_person_message") return null;
     }
 
     const batch1Ms = Date.now() - batch1StartMs;
@@ -3925,7 +3949,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     };
     const reason = opts.reason ?? null;
     let payload = opts.payload ? { ...opts.payload } : null;
-    if (payload) delete payload[GROK_CHAT_FOLLOW_UP_RUN_KEY];
+    if (payload) delete payload[EXTERNAL_CHAT_FOLLOW_UP_RUN_KEY];
     // Only the board queue route can record interruption authority on an
     // existing receipt. Never accept this internal marker from a wake caller.
     if (payload) {
@@ -3972,13 +3996,36 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       && readNonEmptyString(enrichedContextSnapshot.annotationReactionUserId) === opts.requestedByActorId
       && readNonEmptyString(enrichedContextSnapshot.source) === "issue.document_annotation_reaction",
     );
+    const isVerifiedIssueTimerWake = () => Boolean(
+      reason === "issue_timer_due" &&
+      enrichedContextSnapshot.source === "issue.timer" &&
+      readNonEmptyString(parseObject(enrichedContextSnapshot.taskTimer).timerId) &&
+      typeof opts.idempotencyKey === "string" &&
+      opts.idempotencyKey.startsWith("issue-timer:"),
+    );
+    const isVerifiedIssueMonitorWake = () => Boolean(
+      opts.issueStateGuard?.monitorNextCheckAt &&
+      opts.issueStateGuard.monitorWakeRequestedAt &&
+      typeof opts.idempotencyKey === "string" &&
+      (
+        (reason === "issue_monitor_due" &&
+          enrichedContextSnapshot.source === "issue.monitor" &&
+          readNonEmptyString(enrichedContextSnapshot.nextCheckAt) === opts.issueStateGuard.monitorNextCheckAt &&
+          opts.idempotencyKey.startsWith("issue-monitor:")) ||
+        (reason === "issue_monitor_recovery" &&
+          enrichedContextSnapshot.source === "issue.monitor.recovery" &&
+          opts.idempotencyKey.startsWith("issue-monitor-recovery:"))
+      ),
+    );
     const hasIndependentConversationWakeCause = () => Boolean(
       wakeCommentId || opts.taskRetryRequestId ||
       (reason === "onboarding_chat_greeting" && opts.manualUserWake === true
         && opts.requestedByActorType === "user" && source === "on_demand") ||
       hasInteractionContinuationWakeContext(enrichedContextSnapshot) ||
       reason === CHAT_COMPLETION_WAKE_REASON || isManualContextCompactionWake() ||
-      isHumanAnnotationQuestionWake(),
+      isHumanAnnotationQuestionWake() ||
+      isVerifiedIssueTimerWake() ||
+      isVerifiedIssueMonitorWake(),
     );
     // Keep each request's own server-derived origin, including coalesced wakes.
     // A run's merged context cannot establish which caller authored one receipt.
@@ -6190,7 +6237,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             if (followUp) {
               if (!followUp.consumed) await notifyDeferredExecutionWork(tx, { companyId: agent.companyId });
               const assignmentId = followUp.assignmentId;
-              const pending = followUp.consumed ? undefined : pendingFollowUps.find(wake =>
+              const needsOwnChatOutboxReceipt = isConversation(issue) &&
+                opts.idempotencyKey === `${CONVERSATION_COMMENT_KEY_PREFIX}${wakeCommentId}`;
+              const pending = followUp.consumed || needsOwnChatOutboxReceipt ? undefined : pendingFollowUps.find(wake =>
                 wake.payload?.[followUpPayloadKey] === assignmentId &&
                 wake.requestedByActorType === (opts.requestedByActorType ?? null) &&
                 wake.requestedByActorId === (opts.requestedByActorId ?? null));
@@ -6226,7 +6275,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
             // The offer may not exist yet. Remember which execution this
             // ordinary chat send was deferred behind without consuming it.
-            const grokChatFollowUp = followUpProvider === "grok_bot" && bindingId &&
+            const externalChatFollowUp = (followUpProvider === "grok_bot" || followUpProvider === "openai_dot") && bindingId &&
               activeExecutionRun.agentId === agentId && issue.conversationAgentId === agentId && issue.assigneeAgentId === agentId &&
               issue.conversationUserId && opts.requestedByActorType === "user" &&
               opts.requestedByActorId === issue.conversationUserId &&
@@ -6263,7 +6312,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               contextSnapshot: enrichedContextSnapshot,
               source,
               triggerDetail,
-              payload: grokChatFollowUp ? { ...payload, [GROK_CHAT_FOLLOW_UP_RUN_KEY]: activeExecutionRun.id } : payload,
+              payload: externalChatFollowUp ? { ...payload, [EXTERNAL_CHAT_FOLLOW_UP_RUN_KEY]: activeExecutionRun.id } : payload,
               requestedByActorType: opts.requestedByActorType ?? null,
               requestedByActorId: opts.requestedByActorId ?? null,
               idempotencyKey: opts.idempotencyKey ?? null,
@@ -7258,10 +7307,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           companyId: candidate.companyId, issueId, agentId: candidate.agentId,
           reason: candidate.reason, contextSnapshot: wakeContext,
         });
-        if (onboardingResultReport) completedOnboardingGuard = { assigneeAgentId: candidate.agentId, statuses: ["done"], statusVersion: targetIssue!.statusVersion };
+        const authorizedIssueTimerWake = targetIssue?.status === "done" && await isAuthorizedIssueTimerWake(db, {
+          companyId: candidate.companyId, issueId, agentId: candidate.agentId,
+          reason: candidate.reason, contextSnapshot: wakeContext,
+        });
+        if (onboardingResultReport || authorizedIssueTimerWake) completedOnboardingGuard = { assigneeAgentId: candidate.agentId, statuses: ["done"], statusVersion: targetIssue!.statusVersion };
         if (
           !targetIssue ||
-          (["done", "cancelled"].includes(targetIssue.status) && !onboardingResultReport) ||
+          (["done", "cancelled"].includes(targetIssue.status) && !onboardingResultReport && !authorizedIssueTimerWake) ||
           (targetIssue.assigneeAgentId !== candidate.agentId && !nativeReview) ||
           (candidate.reason === "native_completion_review" && !nativeReview)
         ) {

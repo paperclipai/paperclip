@@ -28,11 +28,15 @@ function wrappedByTranslation(parent: Node, child: Node): boolean {
 
 interface ReplacementTracker {
   inserted: WeakMap<Node, Element>;
-  replacements: WeakMap<Node, Element>;
+  replacements: WeakMap<Node, Node>;
 }
 
 function isTextNode(node: Node | null | undefined): node is Text {
   return !!node && node.nodeType === Node.TEXT_NODE;
+}
+
+function isReactManaged(node: Node | null | undefined): boolean {
+  return !!node && Object.keys(node).some((key) => key.startsWith("__reactFiber$"));
 }
 
 function recordReplacements(records: MutationRecord[], tracker: ReplacementTracker) {
@@ -51,6 +55,10 @@ function recordReplacements(records: MutationRecord[], tracker: ReplacementTrack
     if (!isTextNode(removed)) continue;
     if (wrapper) {
       tracker.replacements.set(removed, wrapper);
+      continue;
+    }
+    if (added) {
+      if (isReactManaged(removed) && !isReactManaged(added)) tracker.replacements.set(removed, added);
       continue;
     }
     if (record.addedNodes.length > 0) continue;
@@ -74,7 +82,7 @@ export function startTranslationDomGuard(): () => void {
     observer.observe(document.documentElement, { childList: true, subtree: true });
   }
 
-  const replacementInside = (parent: Node, node: Node): Element | null => {
+  const replacementInside = (parent: Node, node: Node): Node | null => {
     if (observer) recordReplacements(observer.takeRecords(), tracker);
     const replacement = tracker.replacements.get(node);
     return replacement && replacement.parentNode === parent ? replacement : null;
@@ -88,8 +96,11 @@ export function startTranslationDomGuard(): () => void {
           native.removeChild.call(this, replacement);
           return child;
         }
-        if (hasPageTranslationMarker()) return child;
-      } else if (this.contains(child) && (hasPageTranslationMarker() || wrappedByTranslation(this, child))) {
+        if (hasPageTranslationMarker() || isReactManaged(child)) return child;
+      } else if (
+        this.contains(child)
+        && (hasPageTranslationMarker() || wrappedByTranslation(this, child) || isReactManaged(child))
+      ) {
         return native.removeChild.call(child.parentNode, child) as T;
       }
     }

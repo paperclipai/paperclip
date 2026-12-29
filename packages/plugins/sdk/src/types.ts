@@ -772,6 +772,22 @@ export interface PluginSecretsClient {
 }
 
 /**
+ * `ctx.storageBackends` — inspect company BYO object storage metadata and mint
+ * company-scoped presigned snapshot targets (for `$HOME` computer snapshots).
+ *
+ * Requires `storage.backends.provide` capability.
+ */
+export interface PluginStorageBackendsClient {
+  get(companyId?: string): Promise<import("@paperclipai/shared").CompanyStorageBackendStatusResponse>;
+  prepareSnapshotTarget(input: {
+    companyId?: string;
+    snapshotKey: string;
+    contentType?: string;
+    expiresInSeconds?: number;
+  }): Promise<import("@paperclipai/shared").CompanyStorageSnapshotTarget>;
+}
+
+/**
  * Input for writing a plugin activity log entry.
  *
  * @see PLUGIN_SPEC.md §21.4 — Activity Log Changes
@@ -1503,7 +1519,7 @@ export interface PluginBudgetIncidentSummary {
 export interface PluginIssueInvocationBlockSummary {
   issueId: string;
   agentId: string;
-  scopeType: "company" | "agent" | "project";
+  scopeType: "company" | "agent" | "project" | "team";
   scopeId: string;
   scopeName: string;
   reason: string;
@@ -1793,8 +1809,10 @@ export interface PluginIssuesClient {
    *
    * Company-scoped and audit-logged host-side; there is no URL surface. Returns
    * `null` for an unknown or cross-company attachment id (indistinguishable by
-   * design). Pass `maxBytes` to refuse over-cap assets — the host throws rather
-   * than partially reading when the stored size exceeds the cap.
+   * design). Buffered base64 reads are capped by the host at 10 MB; pass a
+   * smaller `maxBytes` to tighten the cap further (larger values are clamped to
+   * the 10 MB host ceiling). The host throws rather than partially reading when
+   * the stored size exceeds the effective cap.
    */
   getAttachmentContent(
     attachmentId: string,
@@ -1856,7 +1874,7 @@ export interface PluginAgentRuntimeSkill {
 }
 
 export interface PluginAgentConnectionAssignments {
-  features: { publicMcp: boolean; chatConnectors: boolean };
+  features: { publicMcp: boolean; chatConnectors: boolean; microsoftTeamsBot?: boolean };
   connections: Array<{ id: string; name: string; transport: string; enabled: boolean; status: string }>;
   profileIds: string[];
 }
@@ -2378,6 +2396,9 @@ export interface PluginContext {
   /** Write activity log entries. Requires `activity.log.write`. */
   activity: PluginActivityClient;
 
+  /** Inspect company BYO storage metadata and mint snapshot upload/download targets. Requires `storage.backends.provide`. */
+  storageBackends: PluginStorageBackendsClient;
+
   /** Report Runner task startup stages. Requires `environment.drivers.register`. */
   environmentTasks: PluginEnvironmentTasksClient;
 
@@ -2484,6 +2505,7 @@ export type {
 } from "./oauth-broker.js";
 
 export type {
+  TrialMigrationModelOption,
   TrialInferenceGetStatusParams,
   TrialInferenceStatusResult,
   TrialInferenceResolveCredentialsParams,
@@ -2492,3 +2514,14 @@ export type {
   TrialInferenceOnAgentsMigratedParams,
   TrialInferenceAckResult,
 } from "./trial-inference.js";
+
+export type {
+  InspectionAuthorityAuditContext,
+  InspectionAuthorizeReadParams,
+  InspectionAuthorizeReadResult,
+  InspectionLivenessTarget,
+  InspectionAuthorizeLivenessParams,
+  InspectionAuthorizeLivenessResult,
+  InspectionFormatResponseParams,
+  InspectionFormatResponseResult,
+} from "./inspection-authority.js";

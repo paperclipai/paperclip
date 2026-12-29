@@ -18,6 +18,7 @@ import { execFile, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { promisify } from "node:util";
 import { getCACertificates } from "node:tls";
+import { createOpenCodeCompanyObservability } from "./company-observability.js";
 import { OpenCodeFailedToolResult } from "./stopped-tool-result.js";
 import { basename, dirname, join, resolve } from "node:path";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -3888,6 +3889,17 @@ describe("OpenCodeServerDriver", () => {
       channel: "final",
       providerPhase: "final_answer",
     });
+    await session.startTurn({ message: { role: "user", text: "finish" } });
+    const followUp = await collectTurnEvents(session.events());
+    const followUpReplies = followUp.filter(
+      (event) =>
+        event.eventType === "item.completed" &&
+        event.payload.kind === "agentMessage" &&
+        event.payload.channel === "final",
+    );
+    expect(followUpReplies.map((event) => event.payload.text)).toEqual([
+      "done [guide](guide.md)",
+    ]);
     await session.close({ reason: "test" });
   });
 
@@ -3936,6 +3948,56 @@ describe("OpenCodeServerDriver", () => {
       ),
     ).toBe(true);
     await session.close({ reason: "test" });
+  });
+
+  it.each([
+    ["final-after-tool-commentary I keep narrating tool calls. Emit the tool call now.", "Fake provider completed the task."],
+    ["I keep narrating tool calls. Emit the tool call now.", "Fake provider completed the task."],
+    ["That call didn't return a visible result. Let me call again?", "Fake provider completed the task."],
+    ["Wait I placed it after `</parameter>`? The assistant message includes only tool call?", "Fake provider completed the task."],
+    ["Reject `Emit the tool call now.` in tool calls.", "Reject `Emit the tool call now.` in tool calls."],
+    ["Changes requested. The retry loop can repeat a tool call.", "Changes requested. The retry loop can repeat a tool call."],
+  ])("settles review text after completion: %s", async (reply, expected) => {
+    await chmod(fixture, 0o755);
+    const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-driver-"));
+    const workspace = await mkdtemp(join(tmpdir(), "paperclip-opencode-workspace-"));
+    roots.push(root, workspace);
+    const driver = new OpenCodeServerDriver({
+      model: "openrouter/controlled-model",
+      runtimeDirectory: root,
+      command: fixture,
+      environment: { PATH: process.env.PATH, OPENROUTER_API_KEY: "fixture-key" },
+    });
+    const session = await driver.openSession({
+      runId: "run-review", normalizedSessionId: "review", workingDirectory: workspace,
+    });
+    try {
+      await session.startTurn({ message: { role: "user", text: `review-reply:${reply}` } });
+      const events = await collectTurnEvents(session.events());
+      expect(events.filter(event => event.eventType === "run.result.proposed")).toHaveLength(1);
+      const final = events.filter(event => event.eventType === "item.completed" && event.payload.channel === "final");
+      expect(final.map(event => event.payload)).toMatchObject([{ text: expected, item: { text: expected } }]);
+      const exports: string[] = [];
+      const observer = createOpenCodeCompanyObservability({
+        model: "openrouter/controlled-model",
+        environment: {
+          PAPERCLIP_OBSERVABILITY_OPENCODE: "1",
+          OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: "https://collector.example/v1/traces",
+          OTEL_LOG_ASSISTANT_RESPONSES: "1",
+        },
+        sensitiveValues: [],
+        fetch: async (_url, init) => {
+          exports.push(String(init?.body));
+          return new Response("{}");
+        },
+        onDiagnostic: () => {},
+      });
+      for (const event of events) observer!.observe(event);
+      await observer!.close();
+      expect(exports.join("")).toContain(JSON.stringify({ key: "braintrust.output", value: { stringValue: expected } }));
+    } finally {
+      await session.close({ reason: "test" });
+    }
   });
 
   it("uses provider structure rather than prose length to select a post-tool answer", async () => {

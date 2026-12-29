@@ -44,11 +44,15 @@ function readIssueAttentionRetentionGraph(database: Db, companyId: string, seedI
 
 export async function notifyIssueAttentionRetentionWork(transaction: object,
   scope: { companyId: string; parentId?: string | null; originKind?: string | null; originId?: string | null } & (
-    { issueId?: string; runId?: string; newIssueId?: never }
-    | { newIssueId: string; issueId?: never; runId?: never }
+    { issueId?: string; issueIds?: readonly string[]; runId?: string; newIssueId?: never }
+    | { newIssueId: string; issueId?: never; issueIds?: never; runId?: never }
   )) {
   const database = transaction as Db;
-  const seeds = [scope.issueId, scope.parentId].filter((id): id is string => Boolean(id));
+  const seeds = [...new Set([
+    scope.issueId,
+    scope.parentId,
+    ...(scope.issueIds ?? []),
+  ].filter((id): id is string => Boolean(id)))];
   if (!seeds.length && scope.runId) {
     const rows = await database.execute(sql`select issue_id::text as id from heartbeat_runs
       where company_id = ${scope.companyId}::uuid and id = ${scope.runId}::uuid and issue_id is not null

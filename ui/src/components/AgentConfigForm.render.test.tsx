@@ -569,7 +569,10 @@ describe("AgentConfigForm session replay masking", () => {
     { cloud: true, refreshable: false, catalog: "copilot", refreshVisible: true },
   ])("offers the right model refresh for $catalog (Cloud $cloud, adapter discovery $refreshable)", async ({ cloud, refreshable, catalog, refreshVisible }) => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
-    client.setQueryData(queryKeys.health, { status: "ok", cloud: cloud ? { managed: true } : null });
+    client.setQueryData(queryKeys.health, {
+      status: "ok",
+      features: cloud ? { managedRuntime: true } : undefined,
+    });
     client.setQueryData(queryKeys.adapters.availability("company-1", null), [
       { type: "claude_local", modelCatalogRefreshable: refreshable },
     ]);
@@ -986,5 +989,84 @@ describe("AgentConfigForm session replay masking", () => {
         acpxAgent: "grok",
       }),
     );
+  });
+
+  it("hides the Environment override section for paperclip_runner azure_foundry agents even when non-local environments exist", async () => {
+    mockEnvironmentsApi.list.mockResolvedValue([
+      makeEnvironment({ id: "env-local", name: "Local", driver: "local" }),
+      makeEnvironment({ id: "sandbox-1", name: "Paperclip Computer", driver: "sandbox", config: { provider: "daytona" } }),
+    ]);
+    mockEnvironmentsApi.capabilities.mockResolvedValue(SANDBOX_CAPABILITIES);
+    mockInstanceSettingsApi.get.mockResolvedValue({ defaultEnvironmentId: "sandbox-1" });
+    mockInstanceSettingsApi.getExperimental.mockResolvedValue({
+      enableEnvironments: true,
+      enableNativeRunner: true,
+      enableAzureFoundry: true,
+    });
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    roots.push(root);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    // Baseline sanity check: ordinary codex paperclip_runner agent renders Environment override
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <TooltipProvider>
+            <ToastProvider>
+              <AgentConfigForm
+                mode="edit"
+                agent={makeAgent({
+                  id: "agent-codex-1",
+                  adapterType: "paperclip_runner",
+                  adapterConfig: { provider: "codex", model: "gpt-5" },
+                })}
+                onSave={vi.fn()}
+              />
+            </ToastProvider>
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+    expect(container.querySelector('[data-config-section="environment"]')).not.toBeNull();
+    expect(container.querySelector('button[aria-label="Environment override"]')).not.toBeNull();
+
+    const foundryAgent = makeAgent({
+      id: "agent-foundry-1",
+      adapterType: "paperclip_runner",
+      adapterConfig: {
+        provider: "azure_foundry",
+        foundryConnectionId: "11111111-1111-4111-8111-111111111111",
+        foundryProjectEndpoint: "https://demo.services.ai.azure.com/api/projects/p1",
+        foundryAgentName: "pc-sample-analyst",
+        foundryAgentVersion: "6",
+        foundryProtocol: "responses",
+      },
+      defaultEnvironmentId: null,
+      runtimeConfig: {},
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <TooltipProvider>
+            <ToastProvider>
+              <AgentConfigForm
+                mode="edit"
+                agent={foundryAgent}
+                onSave={vi.fn()}
+              />
+            </ToastProvider>
+          </TooltipProvider>
+        </QueryClientProvider>,
+      );
+    });
+    await flushReact();
+
+    expect(container.querySelector('[data-config-section="environment"]')).toBeNull();
+    expect(container.querySelector('button[aria-label="Environment override"]')).toBeNull();
   });
 });

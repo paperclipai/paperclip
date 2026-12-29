@@ -36,8 +36,8 @@ vi.mock("@/context/BreadcrumbContext", () => ({
 vi.mock("@/context/ToastContext", () => ({
   useToast: () => ({ pushToast: fixture.pushToast }),
 }));
-vi.mock("@/hooks/useCloudInstance", () => ({
-  useCloudInstance: () => false,
+vi.mock("@/hooks/useDeploymentHealth", () => ({
+  useDeploymentHealth: () => null,
 }));
 vi.mock("@/hooks/useChatConnectorsEnabled", () => ({
   useChatConnectorsEnabled: () => ({ enabled: false }),
@@ -61,8 +61,6 @@ vi.mock("@/api/tools", () => ({
     startOAuth: (...args: unknown[]) => fixture.startOAuth(...args),
     putConnectionInstalls: (...args: unknown[]) => fixture.putConnectionInstalls(...args),
     getConnection: (...args: unknown[]) => fixture.getConnection(...args),
-    getCloudConnectorEnrollment: vi.fn(),
-    startCloudConnectorEnrollment: vi.fn(),
   },
 }));
 vi.mock("@/api/agents", () => ({

@@ -1,3 +1,10 @@
+import {
+  isPassiveTeamsAction,
+  normalizeTeamsSelectionAction,
+  teamsAdaptiveCardFromMessage,
+  teamsSelectionValues,
+  type TeamsAdaptiveCardPayload,
+} from "./chat-channels/microsoft-teams/cards.js";
 import { isPassiveSlackAction, normalizeSlackSelectionAction, slackSelectionValues } from "./chat-channels/slack/cards.js";
 import { PhotonChatAdapter, parsePhotonThreadId } from "./photon/adapter.js";
 import { PhotonLineAuthentication } from "./photon/cloud.js";
@@ -35,6 +42,7 @@ import {
   Chat,
   type ActionEvent,
   type Adapter,
+  type AdapterPostableMessage,
   type Attachment,
   type Author,
   type Channel,
@@ -56,7 +64,7 @@ import {
   type WebhookOptions,
 } from "chat";
 import type { StateAdapter } from "chat";
-import { MAX_ATTACHMENT_BYTES } from "../attachment-types.js";
+import { MAX_BUFFERED_ATTACHMENT_BYTES } from "../attachment-types.js";
 import {
   deriveTeamsInlineImageLocator,
   parseTeamsInlineImageLocator,
@@ -1201,6 +1209,30 @@ export function scopeMicrosoftTeamsEgress(
   };
   let defaultApi = teams.app.api;
   const apiScope = new AsyncLocalStorage<TeamsApiClientInternals>();
+  const adaptiveCardScope = new AsyncLocalStorage<TeamsAdaptiveCardPayload>();
+  const applyAdaptiveCardOverride = (activity: unknown): unknown => {
+    const override = adaptiveCardScope.getStore();
+    if (!override || !isRecord(activity) || !Array.isArray(activity.attachments)) {
+      return activity;
+    }
+    const index = activity.attachments.findIndex(
+      (attachment) =>
+        isRecord(attachment) &&
+        attachment.contentType === "application/vnd.microsoft.card.adaptive",
+    );
+    if (index < 0) return activity;
+    const attachments = activity.attachments.slice();
+    attachments[index] = {
+      contentType: "application/vnd.microsoft.card.adaptive",
+      content: override,
+    };
+    return { ...activity, attachments };
+  };
+  if (typeof teams.app.send === "function") {
+    const originalSend = teams.app.send.bind(teams.app);
+    teams.app.send = (conversationId: string, activity: unknown) =>
+      originalSend(conversationId, applyAdaptiveCardOverride(activity));
+  }
   Object.defineProperty(teams.app, "api", {
     configurable: true,
     enumerable: true,
@@ -1227,7 +1259,65 @@ export function scopeMicrosoftTeamsEgress(
       defaultApi.http,
       defaultApi._apiClientSettings,
     );
-    return await apiScope.run(scopedApi, operation);
+    const proxiedApi = new Proxy(scopedApi, {
+      get(target, prop, receiver) {
+        const value = Reflect.get(target, prop, receiver);
+        if (
+          prop === "conversations" &&
+          value &&
+          typeof value === "object" &&
+          typeof (value as { activities?: unknown }).activities === "function"
+        ) {
+          return new Proxy(value as Record<string, unknown>, {
+            get(convTarget, convProp, convReceiver) {
+              const convValue = Reflect.get(convTarget, convProp, convReceiver);
+              if (convProp === "activities" && typeof convValue === "function") {
+                return (conversationId: string) => {
+                  const activities = Reflect.apply(convValue, convTarget, [
+                    conversationId,
+                  ]);
+                  if (
+                    !activities ||
+                    typeof activities !== "object" ||
+                    typeof (activities as { update?: unknown }).update !==
+                      "function"
+                  ) {
+                    return activities;
+                  }
+                  return new Proxy(activities as Record<string, unknown>, {
+                    get(actTarget, actProp, actReceiver) {
+                      const actValue = Reflect.get(
+                        actTarget,
+                        actProp,
+                        actReceiver,
+                      );
+                      if (
+                        actProp === "update" &&
+                        typeof actValue === "function"
+                      ) {
+                        return (messageId: string, activity: unknown) =>
+                          Reflect.apply(actValue, actTarget, [
+                            messageId,
+                            applyAdaptiveCardOverride(activity),
+                          ]);
+                      }
+                      return typeof actValue === "function"
+                        ? actValue.bind(actTarget)
+                        : actValue;
+                    },
+                  });
+                };
+              }
+              return typeof convValue === "function"
+                ? convValue.bind(convTarget)
+                : convValue;
+            },
+          });
+        }
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    return await apiScope.run(proxiedApi, operation);
   };
   const withThreadServiceUrl = async <T>(
     threadId: string,
@@ -1352,10 +1442,24 @@ export function scopeMicrosoftTeamsEgress(
   for (const methodName of TEAMS_THREAD_SCOPED_METHODS) {
     const original = teams[methodName];
     if (typeof original !== "function") continue;
-    teams[methodName] = (threadId: string, ...args: unknown[]) =>
-      withThreadServiceUrl(threadId, async () =>
-        Reflect.apply(original, teams, [threadId, ...args]),
+    teams[methodName] = (threadId: string, ...args: unknown[]) => {
+      const messageArg =
+        methodName === "postMessage" || methodName === "postChannelMessage"
+          ? args[0]
+          : methodName === "postEphemeral" || methodName === "editMessage"
+            ? args[1]
+            : undefined;
+      const adaptiveCard = teamsAdaptiveCardFromMessage(
+        messageArg as AdapterPostableMessage,
       );
+      const execute = () =>
+        withThreadServiceUrl(threadId, async () =>
+          Reflect.apply(original, teams, [threadId, ...args]),
+        );
+      return adaptiveCard
+        ? adaptiveCardScope.run(adaptiveCard, execute)
+        : execute();
+    };
   }
   const originalOpenDM = teams.openDM;
   teams.openDM = async (userId: string) => {
@@ -1524,7 +1628,9 @@ function createProviderAdapter(
         nativeStreaming: true,
         userName: config.userName,
       };
-      const adapter = hardenTelegramAdapter(createTelegramAdapter(adapterConfig));
+      const adapter = hardenTelegramAdapter(createTelegramAdapter(adapterConfig), {
+        requireHooks: true,
+      });
       const parser = adapter as unknown as {
         extractAttachments(raw: TelegramRawMessage): Attachment[];
         parseTelegramMessage(
@@ -2001,8 +2107,19 @@ function registerCallbacks(
   if (callbacks.onAction) {
     chat.onAction(async (sourceEvent) => {
       if (provider === "slack" && isPassiveSlackAction(sourceEvent)) return;
-      const event = provider === "slack" ? normalizeSlackSelectionAction(sourceEvent) : sourceEvent;
-      const selectionValues = provider === "slack" ? slackSelectionValues(sourceEvent) : undefined;
+      if (provider === "microsoft-teams" && isPassiveTeamsAction(sourceEvent)) return;
+      const event =
+        provider === "slack"
+          ? normalizeSlackSelectionAction(sourceEvent)
+          : provider === "microsoft-teams"
+            ? normalizeTeamsSelectionAction(sourceEvent)
+            : sourceEvent;
+      const selectionValues =
+        provider === "slack"
+          ? slackSelectionValues(sourceEvent)
+          : provider === "microsoft-teams"
+            ? teamsSelectionValues(sourceEvent)
+            : undefined;
       const transport = actionTransport();
       if (!acceptsProviderScope(event.raw)) {
         if (transport === "discord_gateway") {
@@ -3099,7 +3216,7 @@ export class ChatSdkEndpointRuntime {
         ) ||
         metadata.type !== "image" ||
         metadata.mimeType !== locator.mimeType ||
-        (metadata.size !== undefined && metadata.size > MAX_ATTACHMENT_BYTES)
+        (metadata.size !== undefined && metadata.size > MAX_BUFFERED_ATTACHMENT_BYTES)
       )
         return null;
       const normalized: ChatSdkAttachmentRecoveryDescriptor = {
@@ -3143,8 +3260,8 @@ export class ChatSdkEndpointRuntime {
             http.get(teamsInlineImageDownloadUrl(locator), {
               responseType: "arraybuffer",
               maxRedirects: 0,
-              maxContentLength: MAX_ATTACHMENT_BYTES,
-              maxBodyLength: MAX_ATTACHMENT_BYTES,
+              maxContentLength: MAX_BUFFERED_ATTACHMENT_BYTES,
+              maxBodyLength: MAX_BUFFERED_ATTACHMENT_BYTES,
               timeout: 10_000,
               signal,
             }),
@@ -3155,7 +3272,7 @@ export class ChatSdkEndpointRuntime {
             !result.data ||
             (!(result.data instanceof ArrayBuffer) &&
               !ArrayBuffer.isView(result.data)) ||
-            result.data.byteLength > MAX_ATTACHMENT_BYTES
+            result.data.byteLength > MAX_BUFFERED_ATTACHMENT_BYTES
           )
             throw new Error("Image exceeds attachment bound");
           return Buffer.from(

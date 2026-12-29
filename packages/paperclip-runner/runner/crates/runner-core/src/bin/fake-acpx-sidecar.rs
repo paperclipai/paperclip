@@ -414,6 +414,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if command == "session.goal.get" {
                 source_goal_revision += 1;
                 response["result"]["providerRevision"] = json!(source_goal_revision);
+                if let Some(delay_secs) = fault
+                    .strip_prefix("slow-goal=")
+                    .and_then(|value| value.parse::<u64>().ok())
+                {
+                    std::thread::sleep(std::time::Duration::from_secs(delay_secs));
+                }
             }
             if command == "session.goal.get"
                 && matches!(fault.as_str(), "read-diagnostic" | "read-burst")
@@ -440,8 +446,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 )?;
                 next_sequence += 1;
             }
-            if command == "session.snapshot" && fault == "slow-snapshot" {
-                std::thread::sleep(std::time::Duration::from_secs(1));
+            if command == "session.snapshot"
+                && (fault == "slow-snapshot" || fault.starts_with("slow-snapshot="))
+            {
+                let delay_secs = fault
+                    .strip_prefix("slow-snapshot=")
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(1);
+                std::thread::sleep(std::time::Duration::from_secs(delay_secs));
                 write_json(
                     &mut stdout,
                     &json!({"protocolVersion":GENERATED_ACPX_SIDECAR_PROTOCOL_VERSION,

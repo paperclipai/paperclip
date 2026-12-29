@@ -18,6 +18,10 @@ env:
   # Empty keeps the PR default of one Vitest retry (scripts/ci/vitest-retry.mjs).
   # Set the CI_VITEST_RETRY repository variable to 0 to switch retries off.
   PAPERCLIP_VITEST_RETRY: ${{ vars.CI_VITEST_RETRY }}
+  # Abort stalled git HTTPS pack fetches after 25s (<1 KiB/s) so actions/checkout
+  # retries on a fresh socket instead of hanging 15-30m until TCP/job timeout.
+  GIT_HTTP_LOW_SPEED_LIMIT: "1024"
+  GIT_HTTP_LOW_SPEED_TIME: "25"
 
 concurrency:
   group: ${{ github.event_name == 'merge_group' && format('merge-group-{0}', github.ref) || (github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number)) || format('{0}-{1}', github.event_name, github.ref) }}
@@ -52,6 +56,7 @@ jobs:
           fetch-depth: 2
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
+          token: ""
           node-version-file: .nvmrc
           package-manager-cache: false
       - name: Check source-diff eligibility
@@ -68,6 +73,7 @@ jobs:
         if: steps.eligible.outputs.enabled == 'true'
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
+          token: ""
           node-version-file: .nvmrc
           package-manager-cache: false
       - name: Check preinstalled pnpm
@@ -149,6 +155,10 @@ jobs:
       - name: Initialize CI profile
         continue-on-error: true
         if: env.PAPERCLIP_CI_PROFILE == 'true'
+        env:
+          HONEYCOMB_TEAM: ${{ vars.HONEYCOMB_TEAM || 'paperclip' }}
+          HONEYCOMB_ENVIRONMENT: ${{ vars.HONEYCOMB_ENVIRONMENT || 'test' }}
+          HONEYCOMB_CI_DATASET: ${{ vars.HONEYCOMB_CI_DATASET || 'paperclip-ci' }}
         run: node scripts/ci-profile/initialize.mjs
 
       - name: Select compatible Node test command
@@ -208,6 +218,7 @@ jobs:
       - name: Setup Node.js for pnpm bootstrap
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
+          token: ""
           node-version-file: .nvmrc
           package-manager-cache: false
 
@@ -445,6 +456,7 @@ jobs:
       - name: Setup Node.js for pnpm bootstrap
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
+          token: ""
           node-version-file: .nvmrc
           package-manager-cache: false
 
@@ -713,6 +725,7 @@ jobs:
       - name: Setup Node.js for pnpm bootstrap
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
+          token: ""
           node-version-file: .nvmrc
           package-manager-cache: false
 
@@ -891,6 +904,7 @@ jobs:
       - name: Setup Node.js for pnpm bootstrap
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
+          token: ""
           node-version-file: .nvmrc
           package-manager-cache: false
 
@@ -976,6 +990,7 @@ jobs:
       - name: Setup Node.js for pnpm bootstrap
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
+          token: ""
           node-version-file: .nvmrc
           package-manager-cache: false
 
@@ -1032,7 +1047,7 @@ jobs:
     name: verify
     if: ${{ always() }}
     needs: [gate, test_selection, policy, typecheck_release_registry, general_tests, verify_paperclip_runner, build, docker_context_integrity, sandbox_provider_tests, verify_serialized_server, canary_dry_run, verify_runner_e2e_support]
-    runs-on: ubuntu-slim
+    runs-on: ${{ startsWith(needs.gate.outputs.runner, 'runs-on/fleet=') && needs.gate.outputs.runner || 'ubuntu-slim' }}
     timeout-minutes: 5
     steps:
       - name: Validate every planned suite result
@@ -1089,6 +1104,7 @@ jobs:
       - name: Setup Node.js for pnpm bootstrap
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
+          token: ""
           node-version-file: .nvmrc
           package-manager-cache: false
 
@@ -1342,6 +1358,7 @@ jobs:
       - name: Setup Node.js for pnpm bootstrap
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
+          token: ""
           node-version-file: .nvmrc
           package-manager-cache: false
 
@@ -1589,6 +1606,7 @@ jobs:
       - name: Setup Node.js for pnpm bootstrap
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
+          token: ""
           node-version-file: .nvmrc
           package-manager-cache: false
 
@@ -1698,6 +1716,7 @@ jobs:
       - name: Setup Node.js for pnpm bootstrap
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
+          token: ""
           node-version-file: .nvmrc
           package-manager-cache: false
 
@@ -1933,6 +1952,7 @@ jobs:
       - name: Setup Node.js for pnpm bootstrap
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
+          token: ""
           node-version-file: .nvmrc
           package-manager-cache: false
 
@@ -2066,7 +2086,7 @@ jobs:
     name: e2e
     if: ${{ always() }}
     needs: [gate, policy, e2e_shards]
-    runs-on: ubuntu-slim
+    runs-on: ${{ startsWith(needs.gate.outputs.runner, 'runs-on/fleet=') && needs.gate.outputs.runner || 'ubuntu-slim' }}
     timeout-minutes: 5
     steps:
       - name: Validate every planned suite result

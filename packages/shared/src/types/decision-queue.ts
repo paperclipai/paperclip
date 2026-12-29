@@ -31,6 +31,8 @@ export interface DecisionQueue {
   key: string;
   title: string;
   description: string | null;
+  ownerTeamId?: string | null;
+  visibility?: "open" | "private";
   createdByType: "agent" | "user" | "system";
   createdByAgentId: string | null;
   createdByUserId: string | null;

@@ -627,7 +627,9 @@ async function resolveAgentEnvironmentForCompany(db: Db, companyId: string, defa
   const environmentId = defaultEnvironmentId ?? settings.defaultEnvironmentId;
   let environment = environmentId ? await envs.getById(environmentId) : null;
   if (managedSandboxRequired(settings.experimental) && (!environment || environment.driver === "local")) {
-    environment = await envs.findManagedSandboxEnvironment(companyId);
+    environment = typeof envs.findManagedExecutionEnvironment === "function"
+      ? await envs.findManagedExecutionEnvironment(companyId)
+      : await envs.findManagedSandboxEnvironment(companyId);
     if (!environment) throw unprocessable("The managed sandbox is unavailable. Restore Paperclip Sandbox and retry.", {
       code: "managed_sandbox_unavailable", ...(executionMode ? { executionMode } : {}),
     });

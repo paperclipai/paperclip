@@ -10,7 +10,9 @@ import { matchesAdapterLoginTarget, useAdapterLoginCancellation } from "./useAda
 import { QueryStateConflictError } from "@/lib/query-client";
 import { ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS, antigravityModelGroup, isAccountBoundAcpxAgent } from "@/lib/native-model-catalog";
 import { resolveModelForAiConnectionChange, useConnectionModels } from "./ai-connections/useConnectionModels";
-import { agentHarnessName, agentHarnessType, agentRunner, paperclipRunnerProfileForHarness, normalizeClaudeRunnerOptions, type AgentRunnerChoice } from "@paperclipai/shared";
+import { agentHarnessName, agentHarnessType, agentRunner, isProviderApiRunnerProvider, paperclipRunnerProfileForHarness, normalizeClaudeRunnerOptions, resolveModelUpgrade, type AgentRunnerChoice } from "@paperclipai/shared";
+import { AgentModelUpgradeBanner } from "./agents/AgentModelUpgradeBanner";
+import { adapterAvailabilityQueryOptions } from "../adapters/adapters-query";
 import { adaptersApi } from "../api/adapters";
 import { canQualifyRunnerEnvironment, qualifyRunnerEnvironment } from "../lib/qualify-claude-setup";
 import { aiRoutingHarness } from "@paperclipai/shared";
@@ -126,8 +128,8 @@ import { useProposalReview } from "../pages/secrets/proposal-review";
 import { AGENT_ACCESS_CONFIG_PATH_PREFIX } from "../lib/secret-delivery";
 import { shouldShowLegacyWorkingDirectoryField } from "../lib/legacy-agent-config";
 import { listAdapterOptions, listVisibleAdapterTypes } from "../adapters/metadata";
-import { useCloudInstance, useCloudInstanceStatus } from "@/hooks/useCloudInstance";
-import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
+import { useDeploymentHealthStatus } from "@/hooks/useDeploymentHealth";
+import { useHarnessPolicy } from "@/hooks/useHarnessPolicy";
 import { getAdapterDisplay, getAdapterLabel } from "../adapters/adapter-display-registry";
 import { useDisabledAdaptersSync } from "../adapters/use-disabled-adapters";
 import { buildAgentUpdatePatch, buildEffectiveAdapterConfig, omitUndefinedEntries, type AgentConfigOverlay } from "../lib/agent-config-patch";
@@ -796,8 +798,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     return selected?.driver === "local" ? "" : rawCurrentDefaultEnvironmentId;
   }, [environments, rawCurrentDefaultEnvironmentId]);
   const runnerDiscovery = useQuery({
-    queryKey: queryKeys.adapters.availability(selectedCompanyId, rawCurrentDefaultEnvironmentId || null),
-    queryFn: () => adaptersApi.list({ companyId: selectedCompanyId!, environmentId: rawCurrentDefaultEnvironmentId || null }),
+    ...adapterAvailabilityQueryOptions(selectedCompanyId, rawCurrentDefaultEnvironmentId || null),
     enabled: Boolean(selectedCompanyId),
   });
   const runnerDiscoveryView = useQueryView(runnerDiscovery);
@@ -807,11 +808,6 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     ? (runner === "paperclip" || (runner === "auto" && runnerAvailability?.defaultRunner === "paperclip") ? "paperclip_runner" : harnessType)
     : adapterType;
   const isCursorCloudRunner = harnessType === "cursor_cloud" && fieldsAdapterType === "paperclip_runner";
-  useEffect(() => {
-    if (props.mode !== "create" || !isCursorCloudRunner || !props.values.defaultEnvironmentId) return;
-    props.onChange({ defaultEnvironmentId: "" });
-  }, [props.mode, isCursorCloudRunner, isCreate ? props.values.defaultEnvironmentId : undefined,
-    isCreate ? props.onChange : undefined]);
   useEffect(() => {
     if (props.mode !== "create" || !isRunnerHarness) return;
     const resolvedRunner = runner === "auto" ? runnerAvailability?.defaultRunner : runner;
@@ -838,6 +834,12 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const isGrokBotRunner = runnerProvider === "grok_bot";
   const isMuseRunner = runnerProvider === "muse";
   const isAzureFoundryRunner = runnerProvider === "azure_foundry";
+  const isProviderApiRunner = isCursorCloudRunner || isProviderApiRunnerProvider(runnerProvider);
+  useEffect(() => {
+    if (props.mode !== "create" || !isProviderApiRunner || !props.values.defaultEnvironmentId) return;
+    props.onChange({ defaultEnvironmentId: "" });
+  }, [props.mode, isProviderApiRunner, isCreate ? props.values.defaultEnvironmentId : undefined,
+    isCreate ? props.onChange : undefined]);
   const productHarnessName = agentHarnessName(adapterType, effectiveConfig);
   const isAntigravityRunner = adapterType === "paperclip_runner" && productHarnessName === "antigravity_runtime";
   const isCopilotRunner = adapterType === "paperclip_runner" && productHarnessName === "copilot_runtime";
@@ -1162,10 +1164,10 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   // Only applies in create mode and only once the K8s environment is loaded; if
   // none is available the UI surfaces a notice instead of silently selecting it.
   useEffect(() => {
-    if (!isCreate || !set || isCursorCloudRunner || !forcedKubernetes || !kubernetesEnvironment) return;
+    if (!isCreate || !set || isProviderApiRunner || !forcedKubernetes || !kubernetesEnvironment) return;
     if (currentDefaultEnvironmentId === kubernetesEnvironment.id) return;
     set({ defaultEnvironmentId: kubernetesEnvironment.id });
-  }, [isCreate, set, isCursorCloudRunner, forcedKubernetes, kubernetesEnvironment, currentDefaultEnvironmentId]);
+  }, [isCreate, set, isProviderApiRunner, forcedKubernetes, kubernetesEnvironment, currentDefaultEnvironmentId]);
 
   const runnableEnvironments = useMemo(
     () => environments.filter((environment) => {
@@ -1200,8 +1202,8 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const modelProvider = adapterType === "opencode_local" && aiConnectionBindingSchema.safeParse(currentAiConnection).data?.provider === "openrouter" ? "openrouter" : runnerProvider;
   const runnerAcpxAgent = adapterType === "paperclip_runner" && runnerProvider === "acpx"
     ? String(isCreate ? props.values.adapterSchemaValues?.acpxAgent ?? "claude" : eff("adapterConfig", "acpxAgent", config.acpxAgent ?? "claude")) : undefined;
-  const cloudStatus = useCloudInstanceStatus();
-  const cloud = Boolean(cloudStatus.cloud);
+  const healthStatus = useDeploymentHealthStatus();
+  const managedRuntime = healthStatus.health?.features?.managedRuntime === true;
   const effectiveDotEnvironmentId =
     (rawCurrentDefaultEnvironmentId || null) ?? instanceSettings?.defaultEnvironmentId ?? null;
   const effectiveDotEnvironment = effectiveDotEnvironmentId
@@ -1216,16 +1218,16 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     forcedKubernetes ||
     instanceSettings === undefined ||
     instanceSettingsQuery.isError ||
-    !cloudStatus.isReady ||
-    cloud ||
+    !healthStatus.isReady ||
+    managedRuntime ||
     (Boolean(effectiveDotEnvironmentId) && (
       environmentsQuery.data === undefined ||
       environmentsQuery.isError ||
       effectiveDotEnvironment === null ||
       effectiveDotEnvironment.driver !== "local"
     ));
-  const harnessPolicy = useCloudHarnessPolicy();
-  const cloudHarnessAllowed = !cloud || harnessPolicy.isCloudHarnessAllowed(adapterType, { provider: runnerProvider, acpxAgent: runnerAcpxAgent });
+  const harnessPolicy = useHarnessPolicy();
+  const cloudHarnessAllowed = harnessPolicy.isCloudHarnessAllowed(adapterType, { provider: runnerProvider, acpxAgent: runnerAcpxAgent });
   const modelAiBinding = aiConnectionBindingSchema.safeParse(currentAiConnection).data;
   const [createManagedHarnessKey, setCreateManagedHarnessKey] = useState<string | null>(null);
   const editedAgentId = isCreate ? undefined : props.agent.id;
@@ -1234,9 +1236,9 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const managedHarnesses = useMemo(() => {
     const listed = listManagedAiHarnesses(aiAccounts.data?.pluginProviders);
     return listed.filter(
-      (item) => (!cloud || harnessPolicy.isCloudHarnessAllowed(item.baseHarness)) && !adapterPickerDisabledTypes.has(item.baseHarness),
+      (item) => harnessPolicy.isCloudHarnessAllowed(item.baseHarness) && !adapterPickerDisabledTypes.has(item.baseHarness),
     );
-  }, [aiAccounts.data?.pluginProviders, cloud, harnessPolicy, adapterPickerDisabledTypes]);
+  }, [aiAccounts.data?.pluginProviders, harnessPolicy, adapterPickerDisabledTypes]);
   const activeManagedHarness = useMemo(() => {
     if (isCreate) {
       return createManagedHarnessKey
@@ -1297,7 +1299,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   // Fetch adapter models for the effective provider, including unsaved changes.
   const modelAdapterType = accountBoundCatalog ? "paperclip_runner" : isRunnerHarness ? harnessType : adapterType;
   const allowAdapterRefresh = supportsAdapterModelRefresh(adapterType)
-    && (!cloud || modelAdapterType !== "claude_local" || runnerAvailability?.modelCatalogRefreshable === true);
+    && (!managedRuntime || modelAdapterType !== "claude_local" || runnerAvailability?.modelCatalogRefreshable === true);
   const savedAgentCatalogProvider = !isCreate && props.agent.adapterType === "paperclip_runner"
     ? String(props.agent.adapterConfig.provider ?? "codex")
     : undefined;
@@ -1408,7 +1410,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     hideInstructionsFile: hideInstructionsFile || hideHostPaths || isExternalRunner,
     managedSandboxOnly: hideHostPaths || isExternalRunner,
     perTurnOnly: runnerDiscovery.data?.find(item => item.type === "paperclip_runner")?.warmAdapters?.includes(productHarnessName) === false,
-    availableHarnesses: cloud ? harnessPolicy.availableHarnesses : undefined,
+    availableHarnesses: harnessPolicy.availableHarnesses,
     openAiDotEnabled: experimentalSettings?.enableOpenAiDot === true,
     museEnabled: experimentalSettings?.enableMuse === true,
     dotWorkspaceAccessUnsupported,
@@ -2177,7 +2179,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
       )}
 
       {/* ---- Execution ---- */}
-      {isCursorCloudRunner ? null : forcedKubernetes ? (
+      {isProviderApiRunner ? null : forcedKubernetes ? (
         // Instance execution policy forces the managed Kubernetes sandbox
         // (executionMode=kubernetes): never offer local / non-Kubernetes targets.
         // Render the environment read-only instead of the selectable picker.
@@ -2259,39 +2261,43 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
           )}
         </div>}
         <div data-agent-tile={panels ? "" : undefined} className={cn(cards ? cardBody : "px-4 pb-3 space-y-3")}>
-          {isAzureFoundryRunner && !isCreate && (
-            <FoundryHiredAgentPanel
-              foundryAgentName={String(eff("adapterConfig", "foundryAgentName", config.foundryAgentName) ?? props.agent.name)}
-              foundryAgentVersion={
-                typeof eff("adapterConfig", "foundryAgentVersion", config.foundryAgentVersion) === "string"
-                  ? String(eff("adapterConfig", "foundryAgentVersion", config.foundryAgentVersion))
-                  : null
-              }
-              foundryProtocol={
-                eff("adapterConfig", "foundryProtocol", config.foundryProtocol) === "a2a"
-                  ? "a2a"
-                  : "responses"
-              }
-              enablePaperclipMcp={Boolean(eff("adapterConfig", "enablePaperclipMcp", config.enablePaperclipMcp ?? false))}
-              maxEstimatedSessionCostUsd={
-                Number(eff("adapterConfig", "maxEstimatedSessionCostUsd", config.maxEstimatedSessionCostUsd ?? 5)) || 5
-              }
-              companyContextInstructions={String(
-                eff("adapterConfig", "companyContextInstructions", config.companyContextInstructions ?? "") ?? "",
-              )}
-              foundryPortalUrl={
-                typeof eff("adapterConfig", "foundryPortalUrl", config.foundryPortalUrl) === "string"
-                  ? String(eff("adapterConfig", "foundryPortalUrl", config.foundryPortalUrl))
-                  : null
-              }
-              onChangeProtocol={(next) => mark("adapterConfig", "foundryProtocol", next)}
-              onChangeEnablePaperclipMcp={(next) => mark("adapterConfig", "enablePaperclipMcp", next)}
-              onChangeMaxSessionCostUsd={(next) => mark("adapterConfig", "maxEstimatedSessionCostUsd", next)}
-              onChangeCompanyContextInstructions={(next) =>
-                mark("adapterConfig", "companyContextInstructions", next || undefined)
-              }
-            />
-          )}
+          {isAzureFoundryRunner && !isCreate && (() => {
+            void eff("adapterConfig", "enablePaperclipMcp", config.enablePaperclipMcp);
+            return (
+              <FoundryHiredAgentPanel
+                foundryAgentName={String(eff("adapterConfig", "foundryAgentName", config.foundryAgentName) ?? props.agent.name)}
+                foundryAgentVersion={
+                  typeof eff("adapterConfig", "foundryAgentVersion", config.foundryAgentVersion) === "string"
+                    ? String(eff("adapterConfig", "foundryAgentVersion", config.foundryAgentVersion))
+                    : null
+                }
+                foundryProtocol={
+                  eff("adapterConfig", "foundryProtocol", config.foundryProtocol) === "a2a"
+                    ? "a2a"
+                    : "responses"
+                }
+                maxEstimatedSessionCostUsd={
+                  Number(eff("adapterConfig", "maxEstimatedSessionCostUsd", config.maxEstimatedSessionCostUsd ?? 5)) || 5
+                }
+                companyContextInstructions={String(
+                  eff("adapterConfig", "companyContextInstructions", config.companyContextInstructions ?? "") ?? "",
+                )}
+                foundryPortalUrl={
+                  typeof eff("adapterConfig", "foundryPortalUrl", config.foundryPortalUrl) === "string"
+                    ? String(eff("adapterConfig", "foundryPortalUrl", config.foundryPortalUrl))
+                    : null
+                }
+                onChangeProtocol={(next) => {
+                  mark("adapterConfig", "foundryProtocol", next);
+                  mark("adapterConfig", "enablePaperclipMcp", next === "responses");
+                }}
+                onChangeMaxSessionCostUsd={(next) => mark("adapterConfig", "maxEstimatedSessionCostUsd", next)}
+                onChangeCompanyContextInstructions={(next) =>
+                  mark("adapterConfig", "companyContextInstructions", next || undefined)
+                }
+              />
+            );
+          })()}
           {showAdapterTypeField && isGrokBotRunner && (
             <Field label="Harness" hint={help.adapterType}>
               <div className="inline-flex items-center gap-1.5">
@@ -2613,6 +2619,37 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                 detectModelLabel="Detect model"
                 emptyDetectHint="No model detected. Select or enter one manually."
               />
+              {(() => {
+                const modelUpgrade = resolveModelUpgrade(currentModelId, models, {
+                  antigravityCatalog:
+                    runnerAcpxAgent === "antigravity" && modelAiBinding?.method !== "api_key"
+                      ? "account"
+                      : "server",
+                });
+                if (!modelUpgrade) return null;
+                return (
+                  <AgentModelUpgradeBanner
+                    upgrade={modelUpgrade}
+                    onUpgrade={(v) => {
+                      const supportedEfforts = setupEfforts(isRunnerHarness ? harnessType : adapterType, v);
+                      const clearUnsupportedEffort = ["codex_local", "claude_local", "grok_local"].includes(isRunnerHarness ? harnessType : adapterType)
+                        && Boolean(currentThinkingEffort)
+                        && !supportedEfforts.includes(String(currentThinkingEffort));
+                      if (isCreate) {
+                        set!({
+                          model: v,
+                          ...(clearUnsupportedEffort ? { thinkingEffort: "" } : {}),
+                        });
+                        return;
+                      }
+                      mark("adapterConfig", "model", connectionModels?.resolveModel(v) || v || undefined);
+                      if (clearUnsupportedEffort) {
+                        for (const key of ["modelReasoningEffort", "reasoningEffort", "effort"]) mark("adapterConfig", key, undefined);
+                      }
+                    }}
+                  />
+                );
+              })()}
               {refreshModelsError ? (
                 <p className="text-xs text-destructive">{refreshModelsError}</p>
               ) : connectionModelsError ? (
@@ -4862,8 +4899,7 @@ export function AdapterTypeDropdown({
   nativeRunnerEnabled?: boolean;
   nativeAcpxHarnessesEnabled?: boolean;
 }) {
-  const cloud = Boolean(useCloudInstance());
-  const harnessPolicy = useCloudHarnessPolicy();
+  const harnessPolicy = useHarnessPolicy();
   const selectedManaged = managedHarnesses.find((item) => item.choiceId === value);
   const selectedDisplay = getAdapterDisplay(value);
   const antigravityQualified = nativeAcpxHarnessesEnabled && PAPERCLIP_RUNNER_ACPX_PROFILES.some(profile => profile.value === "antigravity" && profile.qualified);
@@ -4874,9 +4910,9 @@ export function AdapterTypeDropdown({
       ...(copilotQualified ? [{ value: "copilot_runtime", label: adapterLabels.copilot_runtime ?? getAdapterLabel("copilot_runtime"), experimental: false, comingSoon: false }] : []),
       ...(openAiDotEnabled ? [{ value: "openai_dot", label: "OpenAI Dot", experimental: true, comingSoon: false }] : []),
       ...(museEnabled ? [{ value: "muse", label: "Muse — Personal agent", experimental: true, comingSoon: false }] : []),
-    ].filter(item => (!cloud || harnessPolicy.isCloudHarnessAllowed(item.value)) && !item.comingSoon && (item.value !== "paperclip_runner" || nativeRunnerEnabled) && !disabledTypes.has(item.value))
+    ].filter(item => harnessPolicy.isCloudHarnessAllowed(item.value) && !item.comingSoon && (item.value !== "paperclip_runner" || nativeRunnerEnabled) && !disabledTypes.has(item.value))
       .sort((a, b) => Number(a.value === "paperclip_runner") - Number(b.value === "paperclip_runner")),
-    [cloud, harnessPolicy, disabledTypes, openAiDotEnabled, nativeRunnerEnabled, museEnabled, antigravityQualified, copilotQualified]);
+    [harnessPolicy, disabledTypes, openAiDotEnabled, nativeRunnerEnabled, museEnabled, antigravityQualified, copilotQualified]);
   return <SelectPopover aria-label="Harness" value={value} onValueChange={onChange}
     displayValue={selectedManaged ? (
       <span className="inline-flex min-w-0 items-center gap-1.5">

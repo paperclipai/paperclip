@@ -209,6 +209,12 @@ export interface AdapterSandboxExecutionTarget extends AdapterExecutionTargetWor
    */
   readonly effectiveCapabilities?: EffectiveExecutionCapabilities | null;
   /**
+   * When true, this sandbox target requires provider WebSocket ingress and must
+   * fail closed rather than falling through to direct outbound WSS when
+   * `effectiveCapabilities.runnerWebSocketIngress` is not granted.
+   */
+  readonly requireRunnerWebSocketIngress?: boolean;
+  /**
    * Per-run duplex bridge kill switch. The host stamps it on the same seam as
    * `effectiveCapabilities`. `true` selects the duplex transport only when the
    * capability `duplexCommandStream` is also `true`; any other value keeps the
@@ -588,6 +594,30 @@ export function adapterExecutionTargetUsesPaperclipBridge(
   target: AdapterExecutionTarget | null | undefined,
 ): boolean {
   return target?.kind === "remote";
+}
+
+export function isRemoteSandboxExecutionTarget(
+  target: { kind?: string; transport?: string } | null | undefined,
+): boolean {
+  return target?.kind === "remote" && target.transport === "sandbox";
+}
+
+export function filterRuntimeMcpServersForExecutionTarget<
+  T extends { token?: string | null; connectionId?: string | null },
+>(
+  servers: readonly T[],
+  executionTarget: { kind?: string; transport?: string } | null | undefined,
+  authToken: string | null | undefined,
+): T[] {
+  if (!isRemoteSandboxExecutionTarget(executionTarget)) {
+    return [...servers];
+  }
+  const normalizedAuthToken = typeof authToken === "string" ? authToken.trim() : "";
+  return servers.filter((server) => {
+    if (server.connectionId === "paperclip-project-tools") return false;
+    if (normalizedAuthToken.length > 0 && server.token === normalizedAuthToken) return false;
+    return true;
+  });
 }
 
 export function describeAdapterExecutionTarget(

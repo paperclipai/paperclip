@@ -37,12 +37,23 @@ vi.mock("@/context/CompanyContext", async (importActual) => ({
   ...(await importActual<typeof import("@/context/CompanyContext")>()),
   useOptionalCompany: () => selectedCompany.current,
 }));
-vi.mock("@/hooks/useAgentChatEnabled", () => ({ useAgentChatEnabled: () => ({ enabled: false }) }));
-vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({ useCoordinatorWorkspaceEnabled: () => ({ enabled: false }) }));
+const coordinatorFlag = vi.hoisted(() => ({ enabled: false }));
+vi.mock("@/hooks/useAgentChatEnabled", () => ({ useAgentChatEnabled: () => coordinatorFlag }));
+vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({ useCoordinatorWorkspaceEnabled: () => coordinatorFlag }));
+vi.mock("@/components/coordinator/CoordinatorConversationTasksPanel", () => ({
+  CoordinatorConversationTasksPanel: () => <div data-testid="chat-task-list"><PeekProbe /></div>,
+}));
 vi.mock("@/hooks/useTaskBrowsers", () => ({ useTaskBrowsers: () => ({ data: [] }) }));
 vi.mock("@/hooks/useIssueDocuments", () => ({ useIssueDocuments: () => ({ data: [] }) }));
 vi.mock("@/hooks/useIssuePlanDocument", () => ({ useIssuePlanDocument: () => ({ data: null }) }));
 vi.mock("@/components/IssueProperties", () => ({ IssueProperties: () => <div data-testid="properties" /> }));
+vi.mock("./RightTaskPanel", () => ({
+  RightTaskPanel: ({ taskRef, parentCrumb }: { taskRef: string; parentCrumb?: { label: string; onSelect: () => void } }) => (
+    <div data-testid="right-task-panel-stub">
+      RightTaskPanel:{taskRef}{parentCrumb ? <button type="button" onClick={parentCrumb.onSelect}>{`Back to ${parentCrumb.label}`}</button> : null}
+    </div>
+  ),
+}));
 
 const issue = { id: "task", companyId: "company", identifier: "TASK-1", title: "Task", status: "todo", priority: "medium" } as Issue;
 const other = {
@@ -54,7 +65,15 @@ let root: Root, container: HTMLDivElement, client: QueryClient;
 
 function PeekProbe() {
   const peek = useTaskPanelPeek();
-  return <button type="button" onClick={() => peek?.open({ taskRef: "TASK-2", title: "Other task" })}>{peek ? "probe" : "no peek"}</button>;
+  return (
+    <button
+      type="button"
+      data-opens-on-click={peek?.opensOnClick ? "true" : "false"}
+      onClick={() => peek?.open({ taskRef: "TASK-2", title: "Other task" })}
+    >
+      {peek ? "probe" : "no peek"}
+    </button>
+  );
 }
 
 async function render(props: Partial<TaskSidePanelProps> = {}) {
@@ -86,6 +105,7 @@ function seed(tabsToSeed = [taskPanelPropertiesTab()]) {
 
 beforeEach(() => {
   window.localStorage.clear();
+  coordinatorFlag.enabled = false;
   resetTaskPanelBrowseForTests();
   resetCarriedTaskPanelStateForTests();
   selectedCompany.current = null;
@@ -106,19 +126,12 @@ afterEach(async () => {
   await act(async () => root.unmount()); client.clear(); container.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals();
 });
 
-it("opens a requested task in its own tab and reads it without a composer", async () => {
+it("opens a requested task in its own tab", async () => {
   seed();
   const onTaskOpened = vi.fn();
   await render({ openTask: { taskRef: "TASK-2", title: "Other task", requestId: 1 }, onTaskOpened });
   expect(tabs()).toEqual(["Properties", "TASK-2*"]);
   expect(onTaskOpened).toHaveBeenCalledTimes(1);
-  expect(container.querySelector("h2")?.textContent).toBe("Other task");
-  expect(container.textContent).toContain("Draft is ready for review.");
-  expect(container.textContent).toContain("Write the launch post.");
-  expect(container.textContent).toContain("2 updates, newest first");
-  expect(container.querySelector("textarea")).toBeNull();
-  const open = [...container.querySelectorAll("a")].find((link) => link.textContent === "Open task");
-  expect(open?.getAttribute("href")).toBe("/issues/TASK-2");
   expect(readTaskSidePanelState("account", "company", "task", false)?.state.activeTabId).toBe("task:TASK-2");
 });
 
@@ -133,6 +146,7 @@ it("lets the panel's own task lists open a task beside them, once per task", asy
   await act(async () => (launcherTasks as HTMLElement).click());
   expect(tabs()).toEqual(["Properties", "Tasks*"]);
   const probe = () => [...container.querySelectorAll<HTMLButtonElement>("button")].find((element) => element.textContent === "probe")!;
+  expect(probe().getAttribute("data-opens-on-click")).toBe("true");
   await act(async () => probe().click());
   expect(tabs()).toEqual(["Properties", "Tasks", "TASK-2*"]);
   await act(async () => [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((tab) => tab.textContent === "Tasks")!.click());
@@ -182,22 +196,50 @@ it("uses a hand-off once, so later tab changes on that task are not replaced", a
   expect(tabs()).toEqual(["Tasks*"]);
 });
 
-it("marks another company's task title as masked for session replay", async () => {
-  seed();
-  selectedCompany.current = { selectedCompanyId: "company" };
-  await render({ openTask: { taskRef: "TASK-2", title: "Other task", requestId: 1 } });
-  expect(container.querySelector("h2 a")?.className).toContain(ANALYTICS_WORK_CONTENT_CLASS);
-  await act(async () => root.unmount());
-  root = createRoot(container);
-  client.clear();
-  selectedCompany.current = { selectedCompanyId: "another-company" };
-  await render({ openTask: { taskRef: "TASK-2", title: "Other task", requestId: 2 } });
-  expect(container.querySelector("h2 a")?.className).toContain(ANALYTICS_MASK_CLASS);
-  expect(container.querySelector("h2 a")?.className).not.toContain(ANALYTICS_WORK_CONTENT_CLASS);
-});
-
 it("keeps today's tabs when the Tasks tab does not browse and nothing was carried", async () => {
   seed();
   await render({ tasksTab: { count: 0, content: <div data-testid="tasks-index" /> }, taskPeekEnabled: false });
   expect(tabs()).toEqual(["Properties*"]);
+});
+
+it("shows a task in the full task view, edge to edge", async () => {
+  seed();
+  await render({ openTask: { taskRef: "TASK-2", title: "Other task", requestId: 1 } });
+  expect(tabs()).toEqual(["Properties", "TASK-2*"]);
+  expect(container.querySelector('[data-testid="right-task-panel-stub"]')?.textContent).toBe("RightTaskPanel:TASK-2");
+  const viewport = container.querySelector('[data-side-panel-content-viewport="true"]');
+  expect(viewport?.className).toContain("overflow-hidden");
+  expect(viewport?.className).not.toContain("p-4");
+});
+
+it("opens a chat's tasks inside its Tasks tab and returns to the list", async () => {
+  coordinatorFlag.enabled = true;
+  const chat = { ...issue, conversationAgentId: "agent" } as Issue;
+  const panel = () => container.querySelector('[data-testid="right-task-panel-stub"]');
+  const list = () => container.querySelector('[data-testid="chat-task-list"]');
+  await render({ issue: chat, openTask: { taskRef: "TASK-2", title: "Other task", requestId: 1 } });
+  expect(tabs()).toEqual(["Tasks*"]);
+  expect(panel()?.textContent).toContain("RightTaskPanel:TASK-2");
+  expect(list()?.closest("[hidden]")).not.toBeNull();
+  expect(readTaskSidePanelState("account", "company", "task", false)?.state.tabs[0]?.payload)
+    .toEqual({ kind: "agent-tasks", taskRef: "TASK-2", taskTitle: "Other task" });
+
+  await render({ issue: chat, openTask: null });
+  await act(async () => panel()!.querySelector("button")!.click());
+  expect(panel()).toBeNull();
+  expect(list()?.closest("[hidden]")).toBeNull();
+  await act(async () => list()!.querySelector("button")!.click());
+  expect(tabs()).toEqual(["Tasks*"]);
+  expect(panel()?.textContent).toContain("RightTaskPanel:TASK-2");
+});
+
+it("renders a bottom separator line on the standalone tab header when mounted without a header slot", async () => {
+  seed();
+  await render();
+  const viewport = container.querySelector('[data-side-panel-content-viewport="true"]');
+  const header = viewport?.previousElementSibling;
+  expect(header).not.toBeNull();
+  expect(header?.className).toContain("h-(--side-panel-header-height)");
+  expect(header?.className).toContain("border-b");
+  expect(header?.className).toContain("border-border");
 });

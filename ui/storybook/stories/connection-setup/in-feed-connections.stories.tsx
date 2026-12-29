@@ -269,7 +269,7 @@ export const MultipleRequests: Story = { render: () => <Feed multiple /> };
 export const ConnectedAndResumed: Story = { render: () => <Feed resolved /> };
 export const HistoricalCards: Story = { render: () => <Host><Card interaction={connected} /><Card interaction={declined} /><Card interaction={expired} /></Host> };
 
-function IdentityHost({ kind = "agent", unavailable = false, loading = false }: { kind?: "agent" | "user" | "organization"; unavailable?: boolean; loading?: boolean }) {
+function IdentityHost({ kind = "agent", unavailable = false, loading = false }: { kind?: "agent" | "user" | "organization" | "team"; unavailable?: boolean; loading?: boolean }) {
   const [identity, setIdentity] = useState(kind);
   const [selected, setSelected] = useState(new Set([pending.payload.requestingAgentId]));
   return <Host><AccessStep companyId={pending.companyId} authKind="oauth" grantKind={identity} setGrantKind={setIdentity}

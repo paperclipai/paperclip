@@ -27,6 +27,7 @@ import {
   projects,
   routines,
   secretAccessEvents,
+  teams,
   toolConnections,
   userSecretDeclarations,
   userSecretDefinitions,
@@ -83,6 +84,7 @@ import type {
 import { isSecretProviderClientError } from "../secrets/types.js";
 import { isRemoteSecretProviderOutageCause, markRemoteSecretProviderOutage } from "../secrets/remote-provider-outage.js";
 import { authorizationDeniedDetails, authorizationService } from "./authorization.js";
+import { getActorTeamIds } from "./authorization-read-scope.js";
 import { findActiveServerAdapter } from "../adapters/index.js";
 import {
   listSecretRuntimeBindings, lockSecretRuntimeTargets, removeSecretRuntimeBindings,
@@ -815,6 +817,7 @@ type SecretResolutionErrorCode =
   | "secret_inactive"
   | "secret_scope_invalid"
   | "secret_system_only"
+  | "secret_team_access_denied"
   | "responsible_user_missing"
   | "user_secret_definition_missing"
   | "user_secret_definition_inactive"
@@ -916,6 +919,7 @@ function secretResolutionErrorCode(error: unknown): SecretResolutionErrorCode {
       case "secret_deleted":
       case "secret_inactive":
       case "secret_system_only":
+      case "secret_team_access_denied":
       case "version_missing":
       case "version_inactive":
       case "provider_error":
@@ -1242,6 +1246,7 @@ function createSecretService(db: Db | DbTransaction) {
   type NormalizeEnvOptions = {
     strictMode?: boolean;
     fieldPath?: string;
+    actor?: { userId?: string | null; agentId?: string | null };
   };
   type NormalizeAdapterConfigOptions = {
     strictMode?: boolean;
@@ -1699,12 +1704,102 @@ function createSecretService(db: Db | DbTransaction) {
     await db.insert(secretAccessEvents).values(row);
   }
 
+  async function assertValidActiveTeam(
+    companyId: string,
+    ownerTeamId: string,
+    source: Pick<Db | DbTransaction, "select"> = db,
+  ) {
+    const [team] = await source
+      .select({ id: teams.id })
+      .from(teams)
+      .where(and(
+        eq(teams.id, ownerTeamId),
+        eq(teams.companyId, companyId),
+        isNull(teams.archivedAt),
+      ))
+      .limit(1);
+    if (!team) {
+      throw notFound("Team not found");
+    }
+    return team;
+  }
+
+  async function assertActorInTeam(
+    companyId: string,
+    ownerTeamId: string,
+    actor: { userId?: string | null; agentId?: string | null } | undefined,
+    message: string,
+    source: Pick<Db | DbTransaction, "select"> = db,
+  ) {
+    if (actor?.agentId) {
+      const teamIds = await getActorTeamIds(source, companyId, "agent", actor.agentId);
+      if (!teamIds.includes(ownerTeamId)) {
+        throw forbidden(message, { code: "secret_team_access_denied" });
+      }
+      return;
+    }
+    if (actor?.userId && actor.userId !== "board") {
+      const teamIds = await getActorTeamIds(source, companyId, "user", actor.userId);
+      if (!teamIds.includes(ownerTeamId)) {
+        throw forbidden(message, { code: "secret_team_access_denied" });
+      }
+    }
+  }
+
+  async function assertTeamSecretResolutionAccess(
+    companyId: string,
+    secret: typeof companySecrets.$inferSelect,
+    bindingContext: SecretBindingContext | undefined,
+    accessContext: SecretConsumerContext | undefined,
+  ) {
+    if (secret.scope !== "team") return;
+    if (!secret.ownerTeamId) {
+      throw forbidden("Team secret has no active owner team", { code: "secret_team_access_denied" });
+    }
+    const agentId = accessContext?.actorType === "agent" && accessContext.actorId
+      ? accessContext.actorId
+      : bindingContext?.consumerType === "agent"
+        ? bindingContext.consumerId
+        : null;
+    if (agentId) {
+      const agentTeamIds = await getActorTeamIds(db, companyId, "agent", agentId);
+      if (!agentTeamIds.includes(secret.ownerTeamId)) {
+        throw forbidden("Agent is not a member of the team that owns this secret", {
+          code: "secret_team_access_denied",
+        });
+      }
+      const responsibleUserId = accessContext?.responsibleUserId ?? bindingContext?.responsibleUserId ?? null;
+      if (responsibleUserId?.trim()) {
+        const userTeamIds = await getActorTeamIds(db, companyId, "user", responsibleUserId.trim());
+        if (!userTeamIds.includes(secret.ownerTeamId)) {
+          throw forbidden("Responsible user is not a member of the team that owns this secret", {
+            code: "secret_team_access_denied",
+          });
+        }
+      }
+      return;
+    }
+    if (accessContext?.actorType === "user" && accessContext.actorId && accessContext.actorId !== "board") {
+      const userTeamIds = await getActorTeamIds(db, companyId, "user", accessContext.actorId);
+      if (!userTeamIds.includes(secret.ownerTeamId)) {
+        throw forbidden("User is not a member of the team that owns this secret", {
+          code: "secret_team_access_denied",
+        });
+      }
+      return;
+    }
+    throw forbidden("Team-scoped secrets require a team-member agent or user context", {
+      code: "secret_team_access_denied",
+    });
+  }
+
   async function assertSecretInCompany(
     companyId: string,
     secretId: string,
     source: Pick<Db | DbTransaction, "select"> = db,
+    actor?: { userId?: string | null; agentId?: string | null },
   ) {
-    const [secret] = await assertSecretsBindable(companyId, [secretId], source);
+    const [secret] = await assertSecretsBindable(companyId, [secretId], source, undefined, actor);
     return secret;
   }
 
@@ -1713,6 +1808,7 @@ function createSecretService(db: Db | DbTransaction) {
     secretIds: string[],
     source: Pick<Db | DbTransaction, "select"> = db,
     lock?: "key share",
+    actor?: { userId?: string | null; agentId?: string | null },
   ) {
     if (secretIds.length === 0) return [];
     const uniqueIds = [...new Set(secretIds)];
@@ -1728,7 +1824,21 @@ function createSecretService(db: Db | DbTransaction) {
       if (!secret) throw notFound("Secret not found");
       if (secret.status === "deleted") throw notFound("Secret not found");
       if (secret.companyId !== companyId) throw unprocessable("Secret must belong to same company");
-      if (secret.scope !== "company") throw unprocessable("Secret references require company-scoped secrets");
+      if (secret.scope !== "company" && secret.scope !== "team") {
+        throw unprocessable("Secret references require company-scoped or team-scoped secrets");
+      }
+      if (secret.scope === "team") {
+        if (!secret.ownerTeamId) throw notFound("Secret not found");
+        if (actor) {
+          await assertActorInTeam(
+            companyId,
+            secret.ownerTeamId,
+            actor,
+            "You must be a member of this team to bind a team secret",
+            source,
+          );
+        }
+      }
       if (secret.systemPurpose) throw forbidden("System-owned secrets cannot be bound to agent or environment credentials");
       secrets.push(secret);
     }
@@ -1806,9 +1916,14 @@ function createSecretService(db: Db | DbTransaction) {
     return found;
   }
 
-  async function lockCompanySecretsForBindings(executor: SecretBindingDb, companyId: string, refs: Array<{ secretId: string }>) {
+  async function lockCompanySecretsForBindings(
+    executor: SecretBindingDb,
+    companyId: string,
+    refs: Array<{ secretId: string }>,
+    actor?: { userId?: string | null; agentId?: string | null },
+  ) {
     const secretIds = [...new Set(refs.map((ref) => ref.secretId))].sort();
-    await assertSecretsBindable(companyId, secretIds, executor, "key share");
+    await assertSecretsBindable(companyId, secretIds, executor, "key share", actor);
   }
 
   async function getProviderConfigById(id: string) {
@@ -1994,7 +2109,12 @@ function createSecretService(db: Db | DbTransaction) {
     const instanceOwned = secret.scope === "instance" && options?.instanceOwner &&
       secret.ownerAgentId === (options.instanceOwner.agentId ?? null) &&
       secret.ownerProjectId === (options.instanceOwner.projectId ?? null) && secret.ownerPluginId === options.instanceOwner.pluginId;
-    if (secret.scope !== "company" && !(secret.scope === "user" && options?.allowUserSecretScope) && !instanceOwned) {
+    if (
+      secret.scope !== "company"
+      && secret.scope !== "team"
+      && !(secret.scope === "user" && options?.allowUserSecretScope)
+      && !instanceOwned
+    ) {
       throw unprocessable("User-scoped secrets must be resolved through user secret declarations", {
         code: "secret_scope_invalid",
       });
@@ -2009,6 +2129,9 @@ function createSecretService(db: Db | DbTransaction) {
       }
       if (secret.status !== "active") {
         throw unprocessable("Secret is not active", { code: "secret_inactive" });
+      }
+      if (secret.scope === "team") {
+        await assertTeamSecretResolutionAccess(companyId, secret, bindingContext, accessContext);
       }
       if (!systemPurposeAllowsResolution(secret.systemPurpose ?? null, systemPurpose ?? null, [
         bindingContext,
@@ -2074,8 +2197,8 @@ function createSecretService(db: Db | DbTransaction) {
           provider: providerId,
           context: accessContext ?? UNATTRIBUTED_SECRET_READ,
           credentialOwnerUserId: secret.ownerUserId ?? null,
-          credentialSubjectType: secret.scope === "user" ? "user" : null,
-          credentialSubjectId: secret.ownerUserId ?? null,
+          credentialSubjectType: secret.scope === "user" ? "user" : secret.scope === "team" ? "team" : null,
+          credentialSubjectId: secret.scope === "user" ? (secret.ownerUserId ?? null) : secret.scope === "team" ? (secret.ownerTeamId ?? null) : null,
           outcome: "success",
         }, accessEventBatch).catch(() => undefined),
       ]);
@@ -2104,8 +2227,8 @@ function createSecretService(db: Db | DbTransaction) {
         provider: providerId,
         context: accessContext,
         credentialOwnerUserId: secret.ownerUserId ?? null,
-        credentialSubjectType: secret.scope === "user" ? "user" : null,
-        credentialSubjectId: secret.ownerUserId ?? null,
+        credentialSubjectType: secret.scope === "user" ? "user" : secret.scope === "team" ? "team" : null,
+        credentialSubjectId: secret.scope === "user" ? (secret.ownerUserId ?? null) : secret.scope === "team" ? (secret.ownerTeamId ?? null) : null,
         outcome: "failure",
         errorCode,
       }, accessEventBatch).catch(() => undefined);
@@ -2420,7 +2543,7 @@ function createSecretService(db: Db | DbTransaction) {
           errorCode,
         },
       }).catch(() => undefined);
-      if (errorCode === "binding_missing" || errorCode === "secret_scope_invalid") {
+      if (errorCode === "binding_missing" || errorCode === "secret_scope_invalid" || errorCode === "secret_team_access_denied") {
         throw forbidden("Secret access is not granted for this agent");
       }
       throw error;
@@ -2489,12 +2612,25 @@ function createSecretService(db: Db | DbTransaction) {
     const bindings = [...new Map([...directBindings, ...runtimeBindings].map((binding) => [binding.id, binding])).values()];
     if (bindings.length === 0) return [];
 
+    let effectiveTeamIds = await getActorTeamIds(db, companyId, "agent", context.agentId);
+    if (effectiveTeamIds.length > 0 && context.responsibleUserId?.trim()) {
+      const responsibleUserTeamIds = new Set(
+        await getActorTeamIds(db, companyId, "user", context.responsibleUserId.trim()),
+      );
+      effectiveTeamIds = effectiveTeamIds.filter((teamId) => responsibleUserTeamIds.has(teamId));
+    }
+    const scopeFilter = effectiveTeamIds.length > 0
+      ? or(
+          eq(companySecrets.scope, "company"),
+          and(eq(companySecrets.scope, "team"), inArray(companySecrets.ownerTeamId, effectiveTeamIds)),
+        )
+      : eq(companySecrets.scope, "company");
     const secrets = await db
       .select()
       .from(companySecrets)
       .where(and(
         eq(companySecrets.companyId, companyId),
-        eq(companySecrets.scope, "company"),
+        scopeFilter,
         eq(companySecrets.status, "active"),
         inArray(companySecrets.id, [...new Set(bindings.map((binding) => binding.secretId))]),
       ));
@@ -2667,7 +2803,7 @@ function createSecretService(db: Db | DbTransaction) {
         projectionAllowlistKey: binding.projectionAllowlistKey,
       };
     }
-    await assertSecretsBindable(companyId, referencedSecretIds);
+    await assertSecretsBindable(companyId, referencedSecretIds, db, undefined, opts?.actor);
     return normalized;
   }
 
@@ -2737,7 +2873,7 @@ function createSecretService(db: Db | DbTransaction) {
     }
     const binding = canonicalizeBinding(parsed.data as EnvBinding);
     if (binding.type === "secret_ref") {
-      await assertSecretInCompany(companyId, binding.secretId);
+      await assertSecretInCompany(companyId, binding.secretId, db, input.actor);
       return {
         type: "secret_ref",
         secretId: binding.secretId,
@@ -2919,6 +3055,8 @@ function createSecretService(db: Db | DbTransaction) {
     companyId: string,
     input: {
       name: string;
+      scope?: "company" | "team";
+      ownerTeamId?: string | null;
       provider: SecretProvider;
       providerConfigId?: string | null;
       value?: string | null;
@@ -2933,7 +3071,40 @@ function createSecretService(db: Db | DbTransaction) {
     instanceOwner?: InstanceSecretOwner,
     systemPurpose?: SecretSystemPurpose,
   ) {
-    const existing = instanceOwner ? null : await getByNameUncached(companyId, input.name);
+    if (input.scope && input.scope !== "company" && input.scope !== "team") {
+      throw unprocessable("Secrets created here must have scope 'company' or 'team'");
+    }
+    if (input.scope === "team" && !input.ownerTeamId) {
+      throw unprocessable("Team-scoped secrets require ownerTeamId");
+    }
+    if (input.ownerTeamId && input.scope && input.scope !== "team") {
+      throw unprocessable("ownerTeamId can only be set for team-scoped secrets");
+    }
+    const secretScope: "company" | "team" | "instance" = instanceOwner
+      ? "instance"
+      : (input.scope === "team" || input.ownerTeamId ? "team" : "company");
+    const ownerTeamId = secretScope === "team" ? (input.ownerTeamId ?? null) : null;
+    if (secretScope === "team") {
+      if (!ownerTeamId) throw unprocessable("Team-scoped secrets require ownerTeamId");
+      await assertValidActiveTeam(companyId, ownerTeamId);
+    }
+
+    const existing = instanceOwner
+      ? null
+      : secretScope === "team"
+        ? await db
+            .select()
+            .from(companySecrets)
+            .where(and(
+              eq(companySecrets.companyId, companyId),
+              eq(companySecrets.scope, "team"),
+              eq(companySecrets.ownerTeamId, ownerTeamId!),
+              isNull(companySecrets.systemPurpose),
+              eq(companySecrets.name, input.name),
+              ne(companySecrets.status, "deleted"),
+            ))
+            .then((rows) => rows[0] ?? null)
+        : await getByNameUncached(companyId, input.name);
     if (existing) throw conflict(`Secret already exists: ${input.name}`);
     const key = normalizeSecretKey(input.key ?? input.name);
     if (!key) throw unprocessable("Secret key is required");
@@ -2942,7 +3113,8 @@ function createSecretService(db: Db | DbTransaction) {
       .from(companySecrets)
       .where(and(
         eq(companySecrets.companyId, companyId),
-        eq(companySecrets.scope, "company"),
+        eq(companySecrets.scope, secretScope),
+        ...(secretScope === "team" ? [eq(companySecrets.ownerTeamId, ownerTeamId!)] : []),
         eq(companySecrets.key, key),
         ne(companySecrets.status, "deleted"),
       ))
@@ -2975,11 +3147,12 @@ function createSecretService(db: Db | DbTransaction) {
       .insert(companySecrets)
       .values({
         companyId,
-        scope: instanceOwner ? "instance" : "company",
+        scope: secretScope,
         systemPurpose: systemPurpose ?? null,
         ownerAgentId: instanceOwner?.agentId ?? null,
         ownerProjectId: instanceOwner?.projectId ?? null,
         ownerPluginId: instanceOwner?.pluginId ?? null,
+        ownerTeamId,
         key,
         name: input.name,
         provider: input.provider,
@@ -3366,6 +3539,7 @@ function createSecretService(db: Db | DbTransaction) {
     patch: {
       name?: string;
       key?: string;
+      ownerTeamId?: string | null;
       status?: "active" | "disabled" | "archived" | "deleted";
       providerConfigId?: string | null;
       description?: string | null;
@@ -3377,8 +3551,36 @@ function createSecretService(db: Db | DbTransaction) {
     if (!secret) throw notFound("Secret not found");
     if (secret.status === "deleted") throw notFound("Secret not found");
 
+    if (patch.ownerTeamId !== undefined && secret.scope !== "team") {
+      throw unprocessable("ownerTeamId can only be set on team-scoped secrets");
+    }
+    const nextOwnerTeamId = secret.scope === "team"
+      ? (patch.ownerTeamId === undefined ? secret.ownerTeamId : patch.ownerTeamId)
+      : secret.ownerTeamId;
+    if (secret.scope === "team" && patch.ownerTeamId !== undefined && patch.ownerTeamId !== secret.ownerTeamId) {
+      if (!patch.ownerTeamId) {
+        throw unprocessable("Team-scoped secrets require ownerTeamId");
+      }
+      await assertValidActiveTeam(secret.companyId, patch.ownerTeamId);
+    }
+
     if (patch.name && patch.name !== secret.name) {
-      const duplicate = await getByNameUncached(secret.companyId, patch.name);
+      const duplicate = secret.scope === "team"
+        ? (nextOwnerTeamId
+            ? await db
+                .select()
+                .from(companySecrets)
+                .where(and(
+                  eq(companySecrets.companyId, secret.companyId),
+                  eq(companySecrets.scope, "team"),
+                  eq(companySecrets.ownerTeamId, nextOwnerTeamId),
+                  isNull(companySecrets.systemPurpose),
+                  eq(companySecrets.name, patch.name),
+                  ne(companySecrets.status, "deleted"),
+                ))
+                .then((rows) => rows[0] ?? null)
+            : null)
+        : await getByNameUncached(secret.companyId, patch.name);
       if (duplicate && duplicate.id !== secret.id) {
         throw conflict(`Secret already exists: ${patch.name}`);
       }
@@ -3386,16 +3588,19 @@ function createSecretService(db: Db | DbTransaction) {
     const nextKey = patch.key ? normalizeSecretKey(patch.key) : secret.key;
     if (!nextKey) throw unprocessable("Secret key is required");
     if (nextKey !== secret.key) {
-      const duplicateKey = await db
-        .select()
-        .from(companySecrets)
-        .where(and(
-          eq(companySecrets.companyId, secret.companyId),
-          eq(companySecrets.scope, "company"),
-          eq(companySecrets.key, nextKey),
-          ne(companySecrets.status, "deleted"),
-        ))
-        .then((rows) => rows[0] ?? null);
+      const duplicateKey = secret.scope === "team" && !nextOwnerTeamId
+        ? null
+        : await db
+            .select()
+            .from(companySecrets)
+            .where(and(
+              eq(companySecrets.companyId, secret.companyId),
+              eq(companySecrets.scope, secret.scope),
+              ...(secret.scope === "team" && nextOwnerTeamId ? [eq(companySecrets.ownerTeamId, nextOwnerTeamId)] : []),
+              eq(companySecrets.key, nextKey),
+              ne(companySecrets.status, "deleted"),
+            ))
+            .then((rows) => rows[0] ?? null);
       if (duplicateKey && duplicateKey.id !== secret.id) {
         throw conflict(`Secret key already exists: ${nextKey}`);
       }
@@ -3447,6 +3652,7 @@ function createSecretService(db: Db | DbTransaction) {
       .set({
         key: deleting ? `${secret.key}__deleted__${secret.id}` : nextKey,
         name: deleting ? `${secret.name}__deleted__${secret.id}` : patch.name ?? secret.name,
+        ownerTeamId: nextOwnerTeamId,
         status: patch.status ?? secret.status,
         providerConfigId:
           patch.providerConfigId === undefined ? secret.providerConfigId : patch.providerConfigId,
@@ -5160,7 +5366,18 @@ function createSecretService(db: Db | DbTransaction) {
       return { ...health, checkedAt };
     },
 
-    list: async (companyId: string) => {
+    list: async (
+      companyId: string,
+      options?: { actorTeamIds?: readonly string[]; includeAllTeamSecrets?: boolean },
+    ) => {
+      const scopeFilter = options?.includeAllTeamSecrets
+        ? or(eq(companySecrets.scope, "company"), eq(companySecrets.scope, "team"))
+        : options?.actorTeamIds && options.actorTeamIds.length > 0
+          ? or(
+              eq(companySecrets.scope, "company"),
+              and(eq(companySecrets.scope, "team"), inArray(companySecrets.ownerTeamId, [...options.actorTeamIds])),
+            )
+          : eq(companySecrets.scope, "company");
       const [secretRows, referenceCounts] = await Promise.all([
         db
           .select({
@@ -5175,7 +5392,7 @@ function createSecretService(db: Db | DbTransaction) {
           .from(companySecrets)
           .where(and(
             eq(companySecrets.companyId, companyId),
-            eq(companySecrets.scope, "company"),
+            scopeFilter,
             isNull(companySecrets.systemPurpose),
             ne(companySecrets.status, "deleted"),
           ))
@@ -5200,8 +5417,17 @@ function createSecretService(db: Db | DbTransaction) {
       }));
     },
 
-    listCatalog: async (companyId: string) =>
-      db
+    listCatalog: async (
+      companyId: string,
+      options?: { actorTeamIds?: readonly string[] },
+    ) => {
+      const scopeFilter = options?.actorTeamIds && options.actorTeamIds.length > 0
+        ? or(
+            eq(companySecrets.scope, "company"),
+            and(eq(companySecrets.scope, "team"), inArray(companySecrets.ownerTeamId, [...options.actorTeamIds])),
+          )
+        : eq(companySecrets.scope, "company");
+      return db
         .select({
           id: companySecrets.id,
           name: companySecrets.name,
@@ -5211,11 +5437,12 @@ function createSecretService(db: Db | DbTransaction) {
         .from(companySecrets)
         .where(and(
           eq(companySecrets.companyId, companyId),
-          eq(companySecrets.scope, "company"),
+          scopeFilter,
           isNull(companySecrets.systemPurpose),
           ne(companySecrets.status, "deleted"),
         ))
-        .orderBy(desc(companySecrets.createdAt)),
+        .orderBy(desc(companySecrets.createdAt));
+    },
 
     listBindings: (companyId: string, secretId?: string) =>
       db
@@ -5940,6 +6167,8 @@ function createSecretService(db: Db | DbTransaction) {
       companyId: string,
       input: {
         name: string;
+        scope?: "company" | "team";
+        ownerTeamId?: string | null;
         provider: SecretProvider;
         providerConfigId?: string | null;
         value?: string | null;
@@ -6018,6 +6247,7 @@ function createSecretService(db: Db | DbTransaction) {
       patch: {
         name?: string;
         key?: string;
+        ownerTeamId?: string | null;
         status?: "active" | "disabled" | "archived" | "deleted";
         providerConfigId?: string | null;
         description?: string | null;
@@ -6043,8 +6273,9 @@ function createSecretService(db: Db | DbTransaction) {
       label?: string | null;
       projectionClass?: SecretProjectionClass;
       projectionAllowlistKey?: string | null;
+      actor?: { userId?: string | null; agentId?: string | null };
     }) => {
-      await assertSecretInCompany(input.companyId, input.secretId);
+      await assertSecretInCompany(input.companyId, input.secretId, db, input.actor);
       assertSecretBindingConfigPath(input);
       assertClass3StaticLeaseAllowed({
         targetType: input.targetType,
@@ -6095,7 +6326,7 @@ function createSecretService(db: Db | DbTransaction) {
         projectionClass?: SecretProjectionClass;
         projectionAllowlistKey?: string | null;
       }>,
-      options?: { replaceAll?: boolean },
+      options?: { replaceAll?: boolean; actor?: { userId?: string | null; agentId?: string | null } },
     ) => {
       const normalizedRefs: Array<{
         secretId: string;
@@ -6130,7 +6361,7 @@ function createSecretService(db: Db | DbTransaction) {
       const pathPrefixes = [...new Set(normalizedRefs.map((ref) => ref.configPath.split(".")[0]))];
 
       await db.transaction(async (tx) => {
-        await lockCompanySecretsForBindings(tx, companyId, normalizedRefs);
+        await lockCompanySecretsForBindings(tx, companyId, normalizedRefs, options?.actor);
         if (options?.replaceAll) {
           await tx
             .delete(companySecretBindings)
@@ -6242,6 +6473,12 @@ function createSecretService(db: Db | DbTransaction) {
           throw unprocessable(
             `Secret referenced at ${ref.configPath} was not found`,
             { code: "secret_missing", configPath: ref.configPath },
+          );
+        }
+        if (secret.scope !== "company") {
+          throw unprocessable(
+            `Secret referenced at ${ref.configPath} must be company-scoped`,
+            { code: "secret_scope_invalid", configPath: ref.configPath },
           );
         }
         if (secret.systemPurpose) {

@@ -3,9 +3,8 @@
 // selection, projection, upload and verification path. Each case selects one
 // existing everyday-workflows reliability cell; it does not change the prompt,
 // grader, budget or runtime. Six plan cells run native OpenCode with DeepSeek
-// 1017 through OpenRouter. queue-steer must steer an active turn, which the
-// OpenCode driver does not support (`steering: false`), so the plan uses the
-// existing native Codex Daytona cell for it. The other native Codex and ACPX
+// 1017 through OpenRouter. queue-steer uses the existing native
+// Codex Daytona cell: the plan was made before OpenCode could steer a turn. The other native Codex and ACPX
 // reliability cells stay explicit-only extras outside the plan.
 
 export const reliabilityPlanKey = 'reliability';

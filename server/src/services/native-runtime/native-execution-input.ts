@@ -1,7 +1,14 @@
 import type { PaperclipTurnContext } from "@paperclipai/adapter-utils/server-utils";
 import { resolvePaperclipRunnerCursorMode, resolvePaperclipRunnerPiThinkingLevel } from "@paperclipai/adapter-utils";
 import { createHash } from "node:crypto";
+import { moveChatGuidesToSession } from "./chat-session-guides.js";
 import { buildNativeContinuationPrompt } from "./native-continuation.js";
+import {
+  AZURE_FOUNDRY_TURN_INPUT_MIN_SIDE_BYTES,
+  AZURE_FOUNDRY_TURN_INPUT_SIDE_MAX_BYTES,
+  AZURE_FOUNDRY_TURN_INPUT_TOTAL_RESERVE_BYTES,
+  buildAzureFoundryTurnInput,
+} from "./azure-foundry-turn-input.js";
 import type {
   NativeAcpxAgent,
   NativeAcpxPermissionMode,
@@ -233,7 +240,9 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
       : input.wakePayload;
   // Build the full bootstrap through the same owner as legacy adapters.
   // Verified native resume selection stays at the existing session boundary.
-  const assignmentPrompt = input.taskPrompt;
+  const { taskPrompt: assignmentPrompt, runtimeContext } = input.conversationMode && input.provider === "acpx" && input.acpxAgent === "grok"
+    ? moveChatGuidesToSession(input.taskPrompt, input.runtimeContext)
+    : input;
   // The envelope copies these beside the task prompt; they get their own share.
   const interactionResponses = boundInteractionResponsesForRunnerTurn(input.interactionResponses ?? []);
   // The bounded continuation the bootstrap prompt actually renders.
@@ -250,6 +259,7 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
     boundContinuationForRunnerTurn: {
       maxBytes: Math.max(RUNNER_TURN_HISTORY_MIN_BYTES,
         RUNNER_TURN_PROMPT_MAX_BYTES - Buffer.byteLength(assignmentPrompt, "utf8") - RUNNER_TURN_WAKE_RESERVE_BYTES
+          - (input.provider === "azure_foundry" ? AZURE_FOUNDRY_TURN_INPUT_TOTAL_RESERVE_BYTES : 0)
           - runnerCommandBytes(interactionResponses)),
       onBound: (continuation: ExecutionContinuationEnvelope) => { renderedContinuation = continuation; },
     },
@@ -306,6 +316,10 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
   const completionSources = !externalChatTurn && !input.conversationMode && input.taskPrompt.trim()
     ? verifiedCompletionSources(input.turnContext, input.completionContract.sources ?? [])
     : [];
+  const directReply = input.conversationMode === true && !externalChatTurn && executionMode !== "plan"
+    && wake?.reason === "issue_commented"
+    && (input.provider === undefined || input.provider === "codex" || input.provider === "opencode"
+      || (input.provider === "acpx" && swarmRequest === undefined && ["claude", "grok", "antigravity"].includes(acpxProfile!.agent)));
   const prepared = {
     schema: input.grokEffort !== undefined || input.grokDisableWebSearch !== undefined ? "paperclip.native-execution-input.v10"
       : input.claudeEffort !== undefined ? "paperclip.native-execution-input.v9"
@@ -441,9 +455,43 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
       contractRevision: input.completionContract.contract.revision,
       criteria: completionSources,
     } } : {}),
+    ...(directReply ? { directReply: true as const } : {}),
+    ...(input.provider === "azure_foundry" ? (() => {
+      const guidance = [input.initialCommunicationGuidance, input.freshSessionHandoff].filter(Boolean).join("\n\n");
+      const envelopePrompt = guidance ? `${guidance}\n\n${taskPrompt}` : taskPrompt;
+      const baseEnvelopeBytes = runnerCommandBytes({
+        identifier: input.issue.identifier ?? input.issue.id,
+        title: externalChatTurn ? "External chat follow-up" : input.issue.title,
+        prompt: envelopePrompt,
+        planningContext: input.planningContext ?? null,
+        completionContract: input.completionContract.contract,
+        interactionResponses,
+      });
+      const remainingEnvelopeBudget = Math.max(
+        AZURE_FOUNDRY_TURN_INPUT_MIN_SIDE_BYTES * 2,
+        RUNNER_TURN_PROMPT_MAX_BYTES - baseEnvelopeBytes,
+      );
+      const maxSideBytes = Math.min(
+        AZURE_FOUNDRY_TURN_INPUT_SIDE_MAX_BYTES,
+        Math.floor(remainingEnvelopeBudget / 2),
+      );
+      return {
+        foundryTurnInput: buildAzureFoundryTurnInput({
+          issue: input.issue,
+          previousIssue: input.previousTurn?.task ?? null,
+          externalChatTurn,
+          externalChatSkillDescription,
+          conversationMode: input.conversationMode,
+          wakePayload,
+          renderedContinuation,
+          interactionResponses,
+          maxSideBytes,
+        }),
+      };
+    })() : {}),
     interactionResponses,
     credentialBindings: [],
-    runtimeContext: input.runtimeContext,
+    runtimeContext,
   };
   // Report the messages this turn delivers whole, from the structures it sends:
   // the compact resume delta when present, else the bounded bootstrap history.

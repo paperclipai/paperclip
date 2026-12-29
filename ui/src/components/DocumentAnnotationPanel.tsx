@@ -65,6 +65,8 @@ export interface AnnotationPanelProps {
   agentMap?: ReadonlyMap<string, Pick<Agent, "id" | "name"> & Partial<Pick<Agent, "icon" | "appearance">>>;
   /** Resolve `<authorUserId>` to a display name. */
   userProfileMap?: ReadonlyMap<string, CompanyUserProfile>;
+  /** Override the pathname used when copying an annotation deep link (e.g., right-panel tasks). */
+  annotationLinkPathname?: string;
 }
 
 export function DocumentAnnotationPanel(props: AnnotationPanelProps) {
@@ -106,7 +108,7 @@ export function DocumentAnnotationPanel(props: AnnotationPanelProps) {
 }
 
 export function AnnotationPanelBody(props: AnnotationPanelProps) {
-  const copyAnnotationLink = useCopyAnnotationLink();
+  const copyAnnotationLink = useCopyAnnotationLink(props.annotationLinkPathname);
   const [composerValue, setComposerValue] = useState("");
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
@@ -633,15 +635,15 @@ export function truncate(value: string, limit: number) {
  * The trigger is a menu item that closes on click, so the confirmation is a
  * toast rather than an inline state nobody would still be looking at.
  */
-export function useCopyAnnotationLink() {
+export function useCopyAnnotationLink(pathnameOverride?: string) {
   const copyWithToast = useCopyToast();
   return useCallback(
     (documentKey: string, threadId: string) => {
       if (typeof window === "undefined") return;
-      const { pathname } = window.location;
+      const pathname = pathnameOverride || window.location.pathname;
       const hash = `#document-${encodeURIComponent(documentKey)}&thread=${encodeURIComponent(threadId)}`;
       void copyWithToast(`${window.location.origin}${pathname}${hash}`, "Link copied");
     },
-    [copyWithToast],
+    [copyWithToast, pathnameOverride],
   );
 }

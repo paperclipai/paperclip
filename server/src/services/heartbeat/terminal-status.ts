@@ -13,3 +13,9 @@ export function isHeartbeatRunTerminalStatus(
 ): status is HeartbeatRunTerminalStatus {
   return HEARTBEAT_RUN_TERMINAL_STATUSES.includes(status as HeartbeatRunTerminalStatus);
 }
+
+export function isHeartbeatRunRuntimeStatusActive(
+  status: string | null | undefined,
+): boolean {
+  return status === "queued" || status === "running";
+}

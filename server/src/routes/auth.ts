@@ -12,7 +12,6 @@ import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { unauthorized } from "../errors.js";
 import { boardMutationGuard } from "../middleware/board-mutation-guard.js";
 import { validate } from "../middleware/validate.js";
-import { resolveSentryDsns } from "../sentry-dsn.js";
 import { logger } from "../middleware/logger.js";
 import { loadBoardBootstrap } from "../services/board-bootstrap.js";
 import {
@@ -70,7 +69,9 @@ export function authRoutes(db: Db) {
       loadCurrentUserProfile(db, req.actor.userId),
       bootstrap,
       getDefaultCloudTrialInferenceController()
-        .resolveOnboardingConfig(db)
+        .resolveOnboardingConfig(db, {
+          ...(req.actor.companyIds?.[0] ? { companyId: req.actor.companyIds[0] } : {}),
+        })
         .catch(() => null),
     ]);
     const cloudTrialInferenceEnabled =
@@ -89,13 +90,6 @@ export function authRoutes(db: Db) {
         userId: req.actor.userId,
       },
       user,
-      // The browser reads this value to open its own Sentry gate — see
-      // `ui/src/lib/sentry.ts`. `req.actor.type` already gates this whole
-      // handler, so no second authorization check runs here. This field
-      // carries the front-end DSN only; it never carries the backend DSN.
-      sentryDsn: resolveSentryDsns().frontend,
-      // Match the server SDK's runtime environment, including in reused images.
-      sentryEnvironment: process.env.SENTRY_ENVIRONMENT || null,
       ...(onboardingVariant ? { onboardingVariant } : {}),
     });
     res.json({ ...session, ...(boardBootstrap ? { boardBootstrap } : {}) });

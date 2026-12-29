@@ -1,7 +1,12 @@
 import { addCents, normalizeCents, usdToUnits, unitsToCents, type BudgetAttemptBreakdown } from "@paperclipai/shared";
 import { and, eq, gte, inArray, lt, ne, or, sql, type SQL } from "drizzle-orm";
-import { budgetPolicies, budgetReservations, budgetRunAttempts, browserUseRuns, browserUseSessions, costEvents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { agents, budgetPolicies, budgetReservations, budgetRunAttempts, browserUseRuns, browserUseSessions, costEvents, heartbeatRuns, issues, projects, teamMembers, type Db } from "@paperclipai/db";
 import { withBudgetSpan } from "./budget-tracing.js";
+import {
+  buildTeamGroupLedgerSubquery,
+  buildTeamGroupRunCapSubquery,
+  type TeamWindowPolicyEntry,
+} from "./budget-team-scope-sql.js";
 import {
   isCacheableCostSpendDbHandle,
   readCachedBudgetLedgerSpends,
@@ -132,6 +137,42 @@ function sentinelDate(offsetSec: number): Date {
   return new Date(1_900_000_000_000 + offsetSec * 1_000);
 }
 
+function assignPolicyScopeGroups(
+  entries: ReadonlyArray<{ policy: Pick<SpendPolicy, "companyId" | "scopeType" | "scopeId"> }>,
+): {
+  companyGroups: number[];
+  scopeGroups: number[];
+  firstPosByCompanyGroup: number[];
+  firstPosByScopeGroup: number[];
+} {
+  const companyGroupById = new Map<string, number>();
+  const scopeGroupByKey = new Map<string, number>();
+  const companyGroups = new Array<number>(entries.length);
+  const scopeGroups = new Array<number>(entries.length);
+  const firstPosByCompanyGroup: number[] = [];
+  const firstPosByScopeGroup: number[] = [];
+
+  for (let pos = 0; pos < entries.length; pos += 1) {
+    const { companyId, scopeType, scopeId } = entries[pos]!.policy;
+    let cGroup = companyGroupById.get(companyId);
+    if (cGroup === undefined) {
+      cGroup = companyGroupById.size;
+      companyGroupById.set(companyId, cGroup);
+      firstPosByCompanyGroup.push(pos);
+    }
+    const scopeKey = `${companyId}:${scopeType}:${scopeId}`;
+    let sGroup = scopeGroupByKey.get(scopeKey);
+    if (sGroup === undefined) {
+      sGroup = scopeGroupByKey.size;
+      scopeGroupByKey.set(scopeKey, sGroup);
+      firstPosByScopeGroup.push(pos);
+    }
+    companyGroups[pos] = cGroup;
+    scopeGroups[pos] = sGroup;
+  }
+  return { companyGroups, scopeGroups, firstPosByCompanyGroup, firstPosByScopeGroup };
+}
+
 function scopeCovers(
   a: Pick<SpendPolicy, "companyId" | "scopeType" | "scopeId">,
   b: Pick<SpendPolicy, "companyId" | "scopeType" | "scopeId">,
@@ -141,8 +182,23 @@ function scopeCovers(
   return a.scopeType === b.scopeType && a.scopeId === b.scopeId;
 }
 
+function ledgerScopeCovers(
+  a: Pick<SpendPolicy, "companyId" | "scopeType" | "scopeId">,
+  b: Pick<SpendPolicy, "companyId" | "scopeType" | "scopeId">,
+): boolean {
+  if (a.companyId !== b.companyId) return false;
+  // Team ledger aggregates execute in isolated per-team subqueries (`team_ledger_k`)
+  // rather than `ledger_base`, so a company-scope policy never covers a team
+  // policy's scan bounds; only another window on the same team can subsume it.
+  if (a.scopeType === "team" || b.scopeType === "team") {
+    return a.scopeType === "team" && b.scopeType === "team" && a.scopeId === b.scopeId;
+  }
+  if (a.scopeType === "company") return true;
+  return a.scopeType === b.scopeType && a.scopeId === b.scopeId;
+}
+
 function ledgerCovers(a: BudgetLedgerSpendRequest, b: BudgetLedgerSpendRequest): boolean {
-  if (!scopeCovers(a.policy, b.policy)) return false;
+  if (!ledgerScopeCovers(a.policy, b.policy)) return false;
   if (a.policy.windowKind === "lifetime") return true;
   if (b.policy.windowKind === "lifetime") return false;
   return (
@@ -197,6 +253,41 @@ function aliasSqlColumns(values: Record<string, SQL>) {
   return Object.fromEntries(Object.entries(values).map(([key, value]) => [key, value.as(key)]));
 }
 
+export function teamScopeMatchSql(
+  companyId: string,
+  teamId: string,
+  agentIdExpr: SQL,
+  projectIdExpr: SQL,
+  projectIdIsText = false,
+): SQL {
+  const projectIdMatchSql = projectIdIsText
+    ? sql`p.id = (case when (${projectIdExpr}) ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then (${projectIdExpr})::uuid else null end)`
+    : sql`p.id = ${projectIdExpr}`;
+  return sql`(
+    (${agentIdExpr} is not null and (
+      exists (
+        select 1 from ${teamMembers} tm
+        where tm.company_id = ${companyId}
+          and tm.team_id = ${teamId}
+          and tm.subject_type = 'agent'
+          and tm.subject_id = ${agentIdExpr}::text
+      )
+      or exists (
+        select 1 from ${agents} a
+        where a.company_id = ${companyId}
+          and a.id = ${agentIdExpr}
+          and a.owner_team_id = ${teamId}
+      )
+    ))
+    or (${projectIdExpr} is not null and exists (
+      select 1 from ${projects} p
+      where p.company_id = ${companyId}
+        and ${projectIdMatchSql}
+        and p.owner_team_id = ${teamId}
+    ))
+  )`;
+}
+
 function buildLedgerSubquery(
   db: Db,
   items: ReadonlyArray<BudgetLedgerSpendRequest & { index: number }>,
@@ -204,9 +295,29 @@ function buildLedgerSubquery(
 ) {
   const ledgerColumns: Record<string, SQL> = {};
   const ledgerPredicates: SQL[] = [];
+  const teamGroups = new Map<string, { companyId: string; teamId: string; policies: TeamWindowPolicyEntry[] }>();
+  let hasNonTeamPolicy = false;
+
   for (let pos = 0; pos < items.length; pos += 1) {
     const { policy, index, window } = items[pos]!;
     const { start, end } = window;
+    if (policy.scopeType === "team") {
+      const groupKey = `${policy.companyId}:${policy.scopeId}`;
+      let group = teamGroups.get(groupKey);
+      if (!group) {
+        group = { companyId: policy.companyId, teamId: policy.scopeId, policies: [] };
+        teamGroups.set(groupKey, group);
+      }
+      group.policies.push({
+        index,
+        windowKind: policy.windowKind,
+        start,
+        end,
+        includeInBounds: !ledgerMask || Boolean(ledgerMask[pos]),
+      });
+      continue;
+    }
+    hasNonTeamPolicy = true;
     const hasTimeBounds = policy.windowKind !== "lifetime";
     const ledger = and(
       eq(costEvents.companyId, policy.companyId),
@@ -232,7 +343,52 @@ function buildLedgerSubquery(
     ledgerColumns[`unpriced${index}`] = sql`count(*) filter (where ${ledger} and ${costEvents.costStatus} = 'unpriced' and ${costEvents.billingType} <> 'subscription_included'
       and not ${exemptFromUnpricedBlock})::int`;
   }
-  return db.select(aliasSqlColumns(ledgerColumns)).from(costEvents).where(or(...ledgerPredicates));
+
+  if (teamGroups.size === 0) {
+    return db.select(aliasSqlColumns(ledgerColumns)).from(costEvents).where(or(...ledgerPredicates));
+  }
+
+  const relations: SQL[] = [];
+  if (hasNonTeamPolicy) {
+    const baseSubquery = db.select(aliasSqlColumns(ledgerColumns)).from(costEvents).where(or(...ledgerPredicates));
+    relations.push(sql`(${baseSubquery}) as ledger_base`);
+  }
+  let groupIndex = 0;
+  for (const group of teamGroups.values()) {
+    const subquery = buildTeamGroupLedgerSubquery({
+      groupIndex,
+      companyId: group.companyId,
+      teamId: group.teamId,
+      policies: group.policies,
+    });
+    relations.push(sql`(${subquery}) as ${sql.raw(`team_ledger_${groupIndex}`)}`);
+    groupIndex += 1;
+  }
+  return sql`select * from ${sql.join(relations, sql` cross join `)}`;
+}
+
+export function browserExposureSql() {
+  // Hosted browser work is a separate paid operation from its parent run.
+  // Its durable hold survives unknown POST outcomes and monthly rollover.
+  const browserHold = sql`${browserUseRuns.result}->'paperclipBudgetHold'`;
+  const hasBrowserHold = sql`coalesce(jsonb_typeof(${browserHold}) = 'object'
+    and ${browserHold}->>'invocationId' = ${browserUseRuns.invocationId}::text, false)`;
+  // Earlier browser rows did not persist a cap/dispatch projection. Their
+  // unfinished work remains unknown until a terminal receipt is accounted.
+  const legacyBrowserPending = sql`not ${hasBrowserHold} and ${browserUseRuns.eventsDrained} = 0
+    and (${browserUseRuns.providerRunId} is not null or ${browserUseRuns.status} in ('creating', 'unknown', 'queued', 'dispatching', 'running'))`;
+  const browserIndexPredicate = sql`((coalesce(jsonb_typeof(${browserUseRuns.result}->'paperclipBudgetHold') = 'object', false) AND (${browserUseRuns.result}->'paperclipBudgetHold'->>'state') = 'held') OR (${browserUseRuns.eventsDrained} = 0 AND (${browserUseRuns.providerRunId} IS NOT NULL OR ${browserUseRuns.status} IN ('creating', 'unknown', 'queued', 'dispatching', 'running'))))`;
+  const browserProjectIdExpr = sql`case when ${hasBrowserHold} then ${browserHold}->>'projectId' else ${issues.projectId}::text end`;
+  // A successful uncapped POST still has no bounded monetary exposure until
+  // terminal accounting. Introducing a budget cannot treat that work as free.
+  // Older holds had no explicit flag: zero meant an uncapped dispatch. New
+  // capped zero holds are distinct, and unstarted reservations are not spend.
+  const uncapped = sql`case when ${browserHold}->>'uncapped' = 'false' then false
+    when ${browserHold}->>'uncapped' = 'true' then true
+    else coalesce(${normalizedNumericCents(sql`${browserHold}->>'amountCents'`)}, 0) = 0 end`;
+  const dispatched = sql`(${browserUseRuns.providerRunId} is not null or ${browserHold}->>'dispatchCommittedAt' is not null)`;
+  const unknown = sql`((${legacyBrowserPending}) or ${browserHold}->>'billingUnknown' = 'true' or (${uncapped} and ${dispatched}))`;
+  return { browserHold, hasBrowserHold, legacyBrowserPending, browserIndexPredicate, browserProjectIdExpr, unknown };
 }
 
 function buildNonLedgerSubqueries(
@@ -253,44 +409,34 @@ function buildNonLedgerSubqueries(
     const includeInWhere = !scopeMask || scopeMask[pos];
     const held = and(eq(budgetReservations.companyId, policy.companyId), sql`${budgetReservations.state} = 'held'`,
       policy.scopeType === "agent" ? eq(budgetReservations.agentId, policy.scopeId) : undefined,
-      policy.scopeType === "project" ? eq(budgetReservations.projectId, policy.scopeId) : undefined)!;
-    // Hosted browser work is a separate paid operation from its parent run.
-    // Its durable hold survives unknown POST outcomes and monthly rollover.
-    const browserHold = sql`${browserUseRuns.result}->'paperclipBudgetHold'`;
-    const hasBrowserHold = sql`coalesce(jsonb_typeof(${browserHold}) = 'object'
-      and ${browserHold}->>'invocationId' = ${browserUseRuns.invocationId}::text, false)`;
-    // Earlier browser rows did not persist a cap/dispatch projection. Their
-    // unfinished work remains unknown until a terminal receipt is accounted.
-    const legacyBrowserPending = sql`not ${hasBrowserHold} and ${browserUseRuns.eventsDrained} = 0
-      and (${browserUseRuns.providerRunId} is not null or ${browserUseRuns.status} in ('creating', 'unknown', 'queued', 'dispatching', 'running'))`;
-    const browserIndexPredicate = sql`((coalesce(jsonb_typeof(${browserUseRuns.result}->'paperclipBudgetHold') = 'object', false) AND (${browserUseRuns.result}->'paperclipBudgetHold'->>'state') = 'held') OR (${browserUseRuns.eventsDrained} = 0 AND (${browserUseRuns.providerRunId} IS NOT NULL OR ${browserUseRuns.status} IN ('creating', 'unknown', 'queued', 'dispatching', 'running'))))`;
+      policy.scopeType === "project" ? eq(budgetReservations.projectId, policy.scopeId) : undefined,
+      policy.scopeType === "team"
+        ? teamScopeMatchSql(policy.companyId, policy.scopeId, sql`${budgetReservations.agentId}`, sql`${budgetReservations.projectId}`, false)
+        : undefined)!;
+    const { browserHold, hasBrowserHold, legacyBrowserPending, browserIndexPredicate, browserProjectIdExpr, unknown } = browserExposureSql();
     const browser = and(eq(browserUseRuns.companyId, policy.companyId), eq(browserUseSessions.companyId, policy.companyId),
       browserIndexPredicate,
       sql`((${hasBrowserHold} and ${browserHold}->>'state' = 'held') or (${legacyBrowserPending}))`,
       policy.scopeType === "agent" ? eq(browserUseSessions.agentId, policy.scopeId) : undefined,
-      policy.scopeType === "project" ? sql`case when ${hasBrowserHold} then ${browserHold}->>'projectId'
-        else ${issues.projectId}::text end = ${policy.scopeId}` : undefined)!;
+      policy.scopeType === "project" ? sql`${browserProjectIdExpr} = ${policy.scopeId}` : undefined,
+      policy.scopeType === "team"
+        ? teamScopeMatchSql(policy.companyId, policy.scopeId, sql`${browserUseSessions.agentId}`, browserProjectIdExpr, true)
+        : undefined)!;
     if (includeInWhere) {
       browserPredicates.push(browser);
     }
     browserColumns[`held${index}`] = sql`coalesce(sum(${normalizedNumericCents(sql`${browserHold}->>'amountCents'`)}) filter (where ${browser}), 0)::text`;
-    // A successful uncapped POST still has no bounded monetary exposure until
-    // terminal accounting. Introducing a budget cannot treat that work as free.
-    // Older holds had no explicit flag: zero meant an uncapped dispatch. New
-    // capped zero holds are distinct, and unstarted reservations are not spend.
-    const uncapped = sql`case when ${browserHold}->>'uncapped' = 'false' then false
-      when ${browserHold}->>'uncapped' = 'true' then true
-      else coalesce(${normalizedNumericCents(sql`${browserHold}->>'amountCents'`)}, 0) = 0 end`;
-    const dispatched = sql`(${browserUseRuns.providerRunId} is not null or ${browserHold}->>'dispatchCommittedAt' is not null)`;
-    browserColumns[`unknown${index}`] = sql`count(*) filter (where ${browser} and
-      ((${legacyBrowserPending}) or ${browserHold}->>'billingUnknown' = 'true' or (${uncapped} and ${dispatched})))::int`;
+    browserColumns[`unknown${index}`] = sql`count(*) filter (where ${browser} and ${unknown})::int`;
     const inWindow = policy.windowKind === "calendar_month_utc"
       ? sql`coalesce(${heartbeatRuns.finishedAt}, ${nowIso}::timestamptz) >= ${start.toISOString()}::timestamptz
         and coalesce(${heartbeatRuns.finishedAt}, ${nowIso}::timestamptz) < ${end.toISOString()}::timestamptz` : sql`true`;
     const lateReceiptDebt = sql`(${usage}->>'accountingLateReceiptPending') = 'true'`;
     const run = and(eq(heartbeatRuns.companyId, policy.companyId), or(sql`${heartbeatRuns.costAccountingPending} = true`, lateReceiptDebt),
       policy.scopeType === "agent" ? eq(heartbeatRuns.agentId, policy.scopeId) : undefined,
-      policy.scopeType === "project" ? sql`${usage}->'ledgerScope'->>'projectId' = ${policy.scopeId}` : undefined)!;
+      policy.scopeType === "project" ? sql`${usage}->'ledgerScope'->>'projectId' = ${policy.scopeId}` : undefined,
+      policy.scopeType === "team"
+        ? teamScopeMatchSql(policy.companyId, policy.scopeId, sql`${heartbeatRuns.agentId}`, sql`${usage}->'ledgerScope'->>'projectId'`, true)
+        : undefined)!;
     const terminal = and(run, inArray(heartbeatRuns.status, ["succeeded", "failed", "timed_out", "cancelled", "interrupted"]), or(inWindow, lateReceiptDebt))!;
     // Keep correlated subqueries in nested SQL chunks. Drizzle strips column
     // qualifiers from a single-table selection's direct column chunks.
@@ -363,10 +509,11 @@ function getCompiledBillableTemplate(
   scopeMask: readonly boolean[],
 ): CompiledSqlTemplate<BillableBindCtx> | null {
   if (billable.length > MAX_TEMPLATED_POLICIES_PER_BATCH) return null;
+  const groups = assignPolicyScopeGroups(billable);
   const shapeKey = billable
     .map(
       ({ policy, index }, pos) =>
-        `${index}:${policy.scopeType}:${policy.windowKind === "lifetime" ? "L" : policy.windowKind === "calendar_month_utc" ? "M" : "R"}:${ledgerMask[pos] ? 1 : 0}:${scopeMask[pos] ? 1 : 0}`,
+        `${index}:${policy.scopeType}:c${groups.companyGroups[pos]}:s${groups.scopeGroups[pos]}:${policy.windowKind === "lifetime" ? "L" : policy.windowKind === "calendar_month_utc" ? "M" : "R"}:${ledgerMask[pos] ? 1 : 0}:${scopeMask[pos] ? 1 : 0}`,
     )
     .join("|");
   const existing = billableTemplates.get(shapeKey);
@@ -377,12 +524,16 @@ function getCompiledBillableTemplate(
   sentinelResolvers.set(nowSentinelIso, (ctx) => ctx.nowIso);
 
   const sentinelItems = billable.map(({ policy, index }, pos) => {
-    const companySentinel = sentinelUuid(1, pos);
-    const scopeSentinel = sentinelUuid(2, pos);
+    const cGroup = groups.companyGroups[pos]!;
+    const sGroup = groups.scopeGroups[pos]!;
+    const companySourcePos = groups.firstPosByCompanyGroup[cGroup]!;
+    const scopeSourcePos = groups.firstPosByScopeGroup[sGroup]!;
+    const companySentinel = sentinelUuid(1, cGroup);
+    const scopeSentinel = sentinelUuid(2, sGroup);
     const startSentinel = sentinelDate(pos * 2 + 1);
     const endSentinel = sentinelDate(pos * 2 + 2);
-    sentinelResolvers.set(companySentinel, (ctx) => ctx.entries[pos]!.policy.companyId);
-    sentinelResolvers.set(scopeSentinel, (ctx) => ctx.entries[pos]!.policy.scopeId);
+    sentinelResolvers.set(companySentinel, (ctx) => ctx.entries[companySourcePos]!.policy.companyId);
+    sentinelResolvers.set(scopeSentinel, (ctx) => ctx.entries[scopeSourcePos]!.policy.scopeId);
     sentinelResolvers.set(startSentinel.toISOString(), (ctx) => ctx.entries[pos]!.window.start.toISOString());
     sentinelResolvers.set(endSentinel.toISOString(), (ctx) => ctx.entries[pos]!.window.end.toISOString());
     return {
@@ -410,10 +561,11 @@ function getCompiledLedgerOnlyTemplate(
   ledgerMask: readonly boolean[],
 ): CompiledSqlTemplate<LedgerTemplateBindCtx> | null {
   if (items.length > MAX_TEMPLATED_POLICIES_PER_BATCH) return null;
+  const groups = assignPolicyScopeGroups(items);
   const shapeKey = items
     .map(
       ({ policy }, pos) =>
-        `${pos}:${policy.scopeType}:${policy.windowKind === "lifetime" ? "L" : policy.windowKind === "calendar_month_utc" ? "M" : "R"}:${ledgerMask[pos] ? 1 : 0}`,
+        `${pos}:${policy.scopeType}:c${groups.companyGroups[pos]}:s${groups.scopeGroups[pos]}:${policy.windowKind === "lifetime" ? "L" : policy.windowKind === "calendar_month_utc" ? "M" : "R"}:${ledgerMask[pos] ? 1 : 0}`,
     )
     .join("|");
   const existing = ledgerOnlyTemplates.get(shapeKey);
@@ -421,12 +573,16 @@ function getCompiledLedgerOnlyTemplate(
 
   const sentinelResolvers = new Map<unknown, (ctx: LedgerTemplateBindCtx) => unknown>();
   const sentinelItems = items.map(({ policy }, pos) => {
-    const companySentinel = sentinelUuid(5, pos);
-    const scopeSentinel = sentinelUuid(6, pos);
+    const cGroup = groups.companyGroups[pos]!;
+    const sGroup = groups.scopeGroups[pos]!;
+    const companySourcePos = groups.firstPosByCompanyGroup[cGroup]!;
+    const scopeSourcePos = groups.firstPosByScopeGroup[sGroup]!;
+    const companySentinel = sentinelUuid(5, cGroup);
+    const scopeSentinel = sentinelUuid(6, sGroup);
     const startSentinel = sentinelDate(pos * 2 + 200);
     const endSentinel = sentinelDate(pos * 2 + 201);
-    sentinelResolvers.set(companySentinel, (ctx) => ctx.entries[pos]!.policy.companyId);
-    sentinelResolvers.set(scopeSentinel, (ctx) => ctx.entries[pos]!.policy.scopeId);
+    sentinelResolvers.set(companySentinel, (ctx) => ctx.entries[companySourcePos]!.policy.companyId);
+    sentinelResolvers.set(scopeSentinel, (ctx) => ctx.entries[scopeSourcePos]!.policy.scopeId);
     sentinelResolvers.set(startSentinel.toISOString(), (ctx) => ctx.entries[pos]!.window.start.toISOString());
     sentinelResolvers.set(endSentinel.toISOString(), (ctx) => ctx.entries[pos]!.window.end.toISOString());
     return {
@@ -454,10 +610,11 @@ function getCompiledNonLedgerBillableTemplate(
   scopeMask: readonly boolean[],
 ): CompiledSqlTemplate<BillableBindCtx> | null {
   if (billable.length > MAX_TEMPLATED_POLICIES_PER_BATCH) return null;
+  const groups = assignPolicyScopeGroups(billable);
   const shapeKey = billable
     .map(
       ({ policy, index }, pos) =>
-        `${index}:${policy.scopeType}:${policy.windowKind === "lifetime" ? "L" : policy.windowKind === "calendar_month_utc" ? "M" : "R"}:${scopeMask[pos] ? 1 : 0}`,
+        `${index}:${policy.scopeType}:c${groups.companyGroups[pos]}:s${groups.scopeGroups[pos]}:${policy.windowKind === "lifetime" ? "L" : policy.windowKind === "calendar_month_utc" ? "M" : "R"}:${scopeMask[pos] ? 1 : 0}`,
     )
     .join("|");
   const existing = nonLedgerBillableTemplates.get(shapeKey);
@@ -468,12 +625,16 @@ function getCompiledNonLedgerBillableTemplate(
   sentinelResolvers.set(nowSentinelIso, (ctx) => ctx.nowIso);
 
   const sentinelItems = billable.map(({ policy, index }, pos) => {
-    const companySentinel = sentinelUuid(7, pos);
-    const scopeSentinel = sentinelUuid(8, pos);
+    const cGroup = groups.companyGroups[pos]!;
+    const sGroup = groups.scopeGroups[pos]!;
+    const companySourcePos = groups.firstPosByCompanyGroup[cGroup]!;
+    const scopeSourcePos = groups.firstPosByScopeGroup[sGroup]!;
+    const companySentinel = sentinelUuid(7, cGroup);
+    const scopeSentinel = sentinelUuid(8, sGroup);
     const startSentinel = sentinelDate(pos * 2 + 300);
     const endSentinel = sentinelDate(pos * 2 + 301);
-    sentinelResolvers.set(companySentinel, (ctx) => ctx.entries[pos]!.policy.companyId);
-    sentinelResolvers.set(scopeSentinel, (ctx) => ctx.entries[pos]!.policy.scopeId);
+    sentinelResolvers.set(companySentinel, (ctx) => ctx.entries[companySourcePos]!.policy.companyId);
+    sentinelResolvers.set(scopeSentinel, (ctx) => ctx.entries[scopeSourcePos]!.policy.scopeId);
     sentinelResolvers.set(startSentinel.toISOString(), (ctx) => ctx.entries[pos]!.window.start.toISOString());
     sentinelResolvers.set(endSentinel.toISOString(), (ctx) => ctx.entries[pos]!.window.end.toISOString());
     return {
@@ -502,8 +663,22 @@ function buildRunCapDrizzleSql(
 ): SQL {
   const attemptColumns: Record<string, SQL> = {};
   const attemptPredicates: SQL[] = [];
+  const teamGroups = new Map<string, { companyId: string; teamId: string; policies: TeamWindowPolicyEntry[] }>();
+  let hasNonTeamPolicy = false;
+
   for (const { policy, index, window } of runCapPolicies) {
     const { start, end } = window;
+    if (policy.scopeType === "team") {
+      const groupKey = `${policy.companyId}:${policy.scopeId}`;
+      let group = teamGroups.get(groupKey);
+      if (!group) {
+        group = { companyId: policy.companyId, teamId: policy.scopeId, policies: [] };
+        teamGroups.set(groupKey, group);
+      }
+      group.policies.push({ index, windowKind: policy.windowKind, start, end, includeInBounds: true });
+      continue;
+    }
+    hasNonTeamPolicy = true;
     const hasTimeBounds = policy.windowKind !== "lifetime";
     const predicate = and(
       eq(budgetRunAttempts.companyId, policy.companyId),
@@ -527,9 +702,30 @@ function buildRunCapDrizzleSql(
     attemptColumns[`preLeaseFailed${index}`] = sql`count(*) filter (where ${predicate} and (${budgetRunAttempts.outcome} = 'pre_lease_failed' or ${budgetRunAttempts.triggerKind} = 'pre_lease_failed'))::int`;
     attemptColumns[`oldest${index}`] = sql`min(${budgetRunAttempts.attemptedAt}) filter (where ${predicate})`;
   }
-  const columns = (values: Record<string, SQL>) => Object.fromEntries(Object.entries(values).map(([key, value]) => [key, value.as(key)]));
-  const attemptQuery = db.select(columns(attemptColumns)).from(budgetRunAttempts).where(or(...attemptPredicates));
-  return sql`select row_to_json(attempts) as attempts from (${attemptQuery}) attempts`;
+
+  if (teamGroups.size === 0) {
+    const attemptQuery = db.select(aliasSqlColumns(attemptColumns)).from(budgetRunAttempts).where(or(...attemptPredicates));
+    return sql`select row_to_json(attempts) as attempts from (${attemptQuery}) attempts`;
+  }
+
+  const relations: SQL[] = [];
+  if (hasNonTeamPolicy) {
+    const baseQuery = db.select(aliasSqlColumns(attemptColumns)).from(budgetRunAttempts).where(or(...attemptPredicates));
+    relations.push(sql`(${baseQuery}) as attempts_base`);
+  }
+  let groupIndex = 0;
+  for (const group of teamGroups.values()) {
+    const subquery = buildTeamGroupRunCapSubquery({
+      groupIndex,
+      companyId: group.companyId,
+      teamId: group.teamId,
+      policies: group.policies,
+      excludeRunId,
+    });
+    relations.push(sql`(${subquery}) as ${sql.raw(`team_attempts_${groupIndex}`)}`);
+    groupIndex += 1;
+  }
+  return sql`select row_to_json(attempts) as attempts from (select * from ${sql.join(relations, sql` cross join `)}) attempts`;
 }
 
 function getCompiledRunCapTemplate(
@@ -538,9 +734,15 @@ function getCompiledRunCapTemplate(
   hasExcludeRunId: boolean,
 ): CompiledSqlTemplate<RunCapBindCtx> | null {
   if (runCapPolicies.length > MAX_TEMPLATED_POLICIES_PER_BATCH) return null;
-  const shapeKey = `${hasExcludeRunId ? "ex" : "all"}|` + runCapPolicies
-    .map(({ policy, index }) => `${index}:${policy.scopeType}:${policy.windowKind === "lifetime" ? "L" : "B"}`)
-    .join("|");
+  const groups = assignPolicyScopeGroups(runCapPolicies);
+  const shapeKey =
+    `${hasExcludeRunId ? "ex" : "all"}|` +
+    runCapPolicies
+      .map(
+        ({ policy, index }, pos) =>
+          `${index}:${policy.scopeType}:c${groups.companyGroups[pos]}:s${groups.scopeGroups[pos]}:${policy.windowKind === "lifetime" ? "L" : "B"}`,
+      )
+      .join("|");
   const existing = runCapTemplates.get(shapeKey);
   if (existing) return existing;
 
@@ -550,12 +752,16 @@ function getCompiledRunCapTemplate(
     sentinelResolvers.set(excludeSentinel, (ctx) => ctx.excludeRunId);
   }
   const sentinelItems = runCapPolicies.map(({ policy, index }, pos) => {
-    const companySentinel = sentinelUuid(3, pos);
-    const scopeSentinel = sentinelUuid(4, pos);
+    const cGroup = groups.companyGroups[pos]!;
+    const sGroup = groups.scopeGroups[pos]!;
+    const companySourcePos = groups.firstPosByCompanyGroup[cGroup]!;
+    const scopeSourcePos = groups.firstPosByScopeGroup[sGroup]!;
+    const companySentinel = sentinelUuid(3, cGroup);
+    const scopeSentinel = sentinelUuid(4, sGroup);
     const startSentinel = sentinelDate(pos * 2 + 100);
     const endSentinel = sentinelDate(pos * 2 + 101);
-    sentinelResolvers.set(companySentinel, (ctx) => ctx.entries[pos]!.policy.companyId);
-    sentinelResolvers.set(scopeSentinel, (ctx) => ctx.entries[pos]!.policy.scopeId);
+    sentinelResolvers.set(companySentinel, (ctx) => ctx.entries[companySourcePos]!.policy.companyId);
+    sentinelResolvers.set(scopeSentinel, (ctx) => ctx.entries[scopeSourcePos]!.policy.scopeId);
     sentinelResolvers.set(startSentinel.toISOString(), (ctx) => ctx.entries[pos]!.window.start.toISOString());
     sentinelResolvers.set(endSentinel.toISOString(), (ctx) => ctx.entries[pos]!.window.end.toISOString());
     return {

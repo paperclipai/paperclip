@@ -69,6 +69,7 @@ export type {
 } from "./mcp-broker.js";
 export { mcpBrokerErrorData } from "./mcp-broker.js";
 import type {
+  TrialMigrationModelOption,
   TrialInferenceGetStatusParams,
   TrialInferenceStatusResult,
   TrialInferenceResolveCredentialsParams,
@@ -78,6 +79,7 @@ import type {
   TrialInferenceAckResult,
 } from "./trial-inference.js";
 export type {
+  TrialMigrationModelOption,
   TrialInferenceGetStatusParams,
   TrialInferenceStatusResult,
   TrialInferenceResolveCredentialsParams,
@@ -86,6 +88,26 @@ export type {
   TrialInferenceOnAgentsMigratedParams,
   TrialInferenceAckResult,
 } from "./trial-inference.js";
+import type {
+  InspectionAuthorityAuditContext,
+  InspectionAuthorizeReadParams,
+  InspectionAuthorizeReadResult,
+  InspectionLivenessTarget,
+  InspectionAuthorizeLivenessParams,
+  InspectionAuthorizeLivenessResult,
+  InspectionFormatResponseParams,
+  InspectionFormatResponseResult,
+} from "./inspection-authority.js";
+export type {
+  InspectionAuthorityAuditContext,
+  InspectionAuthorizeReadParams,
+  InspectionAuthorizeReadResult,
+  InspectionLivenessTarget,
+  InspectionAuthorizeLivenessParams,
+  InspectionAuthorizeLivenessResult,
+  InspectionFormatResponseParams,
+  InspectionFormatResponseResult,
+} from "./inspection-authority.js";
 /**
  * JSON-RPC 2.0 message types and protocol helpers for the host ↔ worker IPC
  * channel.
@@ -138,6 +160,8 @@ import type {
   ExternalObjectMentionSourceKind,
   EnvSecretRefBinding,
   WebhookBrokerChannel,
+  CompanyStorageBackendStatusResponse,
+  CompanyStorageSnapshotTarget,
 } from "@paperclipai/shared";
 export type { PluginLauncherRenderContextSnapshot } from "@paperclipai/shared";
 
@@ -1939,6 +1963,26 @@ export interface HostToWorkerMethods {
     params: TrialInferenceOnAgentsMigratedParams,
     result: TrialInferenceAckResult,
   ];
+  /** Authorize an incoming read-only inspection query via an operator-trusted `inspection.authority.provide` plugin. Sensitive: never log. */
+  authorizeInspectionRead: [
+    params: InspectionAuthorizeReadParams,
+    result: InspectionAuthorizeReadResult,
+  ];
+  /** Authorize an incoming run-liveness query via an operator-trusted `inspection.authority.provide` plugin. Sensitive: never log. */
+  authorizeInspectionLiveness: [
+    params: InspectionAuthorizeLivenessParams,
+    result: InspectionAuthorizeLivenessResult,
+  ];
+  /** Optionally format an already-redacted, bounded read-only inspection response via an operator-trusted `inspection.authority.provide` plugin. */
+  formatInspectionResponse: [
+    params: InspectionFormatResponseParams,
+    result: InspectionFormatResponseResult | null,
+  ];
+  /** Evaluate a team management or access-grant policy hook via a `teams.policy.provide` plugin. */
+  "teams.policy.evaluate": [
+    params: Record<string, unknown>,
+    result: { allowed?: boolean; reason?: string; code?: string } | null,
+  ];
 }
 
 /** Union of all host→worker method names. */
@@ -2023,6 +2067,10 @@ const optionalWorkerMethods = [
   "resolveTrialInferenceCredentials",
   "markTrialInferenceExhausted",
   "notifyTrialAgentsMigrated",
+  "authorizeInspectionRead",
+  "authorizeInspectionLiveness",
+  "formatInspectionResponse",
+  "teams.policy.evaluate",
 ] as const;
 
 // Classify every RPC exactly once while keeping the public arrays usable with any method name.
@@ -2196,6 +2244,21 @@ export interface WorkerToHostMethods {
   "secrets.resolve": [
     params: { secretRef: string | EnvSecretRefBinding; companyId?: string; configPath?: string },
     result: string,
+  ];
+
+  // Company BYO storage backends
+  "storageBackends.get": [
+    params: { companyId?: string },
+    result: CompanyStorageBackendStatusResponse,
+  ];
+  "storageBackends.prepareSnapshotTarget": [
+    params: {
+      companyId?: string;
+      snapshotKey: string;
+      contentType?: string;
+      expiresInSeconds?: number;
+    },
+    result: CompanyStorageSnapshotTarget,
   ];
 
   // Activity

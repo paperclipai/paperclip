@@ -1,7 +1,7 @@
 import { notifyChatResponseAvailability } from "./chat-response-availability.js";
+import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { insertIssueComment } from "./issue-comment-writes.js";
 import { randomUUID } from "node:crypto";
-import { sanitizeQuarantinedCommentForHigherTrust } from "./source-trust.js";
 import {
   and,
   desc,
@@ -40,6 +40,7 @@ import {
   aiConnectionCatalogSlug,
   aiConnectionMetadataSchema,
   centsToUnits,
+  hidesCompanySection,
   unitsToCents,
   updateFastResponseSchema,
   FAST_RESPONSE_DEADLINE_MS,
@@ -54,12 +55,7 @@ import { aiConnectionService } from "./ai-connections.js";
 import { assertCompanyAiBillingPolicyAllowsConnection } from "./ai-billing-policy.js";
 import type { PreparedCloudTrialFastResponse } from "./cloud-trial-proxy.js";
 import { isCloudManagedInstance, type CloudInstanceEnv } from "./cloud-instance.js";
-import {
-  CLOUD_SPONSORED_FAST_RESPONSE_PROVIDER,
-  getDefaultCloudFastResponseKeyStore,
-  type CloudFastResponseKeyStore,
-  type PreparedCloudSponsoredFastResponse,
-} from "./cloud-fast-response-key-store.js";
+import { getHiddenSettings } from "./settings-visibility.js";
 import {
   aiProviderPluginService,
   isFastResponseExpiresAtValid,
@@ -74,11 +70,12 @@ import { firstTurnClaimedCommentIds } from "./native-runtime/first-turn-queued-i
 
 const PLUGIN_SPONSORED_FAST_RESPONSE_PROVIDER_PREFIX = "plugin_sponsored:" as const;
 const PLUGIN_FAST_RESPONSE_PROVIDER_PREFIX = "plugin:" as const;
+const LEGACY_CLOUD_SPONSORED_FAST_RESPONSE_PROVIDER = "openrouter_fast_response" as const;
 const PLUGIN_FAST_RESPONSE_LOOKUP_MAX_MS = 1_000;
 
 function isCloudSponsoredProvider(provider: string | null | undefined): boolean {
   return (
-    provider === CLOUD_SPONSORED_FAST_RESPONSE_PROVIDER ||
+    provider === LEGACY_CLOUD_SPONSORED_FAST_RESPONSE_PROVIDER ||
     (typeof provider === "string" &&
       provider.startsWith(PLUGIN_SPONSORED_FAST_RESPONSE_PROVIDER_PREFIX))
   );
@@ -159,15 +156,6 @@ export type FastResponseExternalAuthorization = (
   tx: Db,
   request: Request,
 ) => Promise<FastResponsePromptInput>;
-
-const providesOwnChatReplies = sql<boolean>`coalesce(
-  ${agents.adapterType} = 'paperclip_runner' and ${agents.adapterConfig}->>'provider' in ('openai_dot', 'grok_bot', 'muse'),
-  false
-)`;
-
-function isPersonalAgentChat(source: Pick<FastResponseSource, "endpointId" | "sessionGeneration">) {
-  return source.endpointId == null && source.sessionGeneration != null;
-}
 
 function runClaimsComment(
   run: {
@@ -337,12 +325,20 @@ export async function supersedeFastResponse(
 }
 
 /** Called only at an authenticated, accepted human-turn boundary, on its transaction. Never throws. */
+function isCloudManagedFastResponseRuntime(
+  env: CloudInstanceEnv = process.env,
+): boolean {
+  return (
+    isCloudManagedInstance(env) &&
+    hidesCompanySection(getHiddenSettings(env), "company.connections.fastResponses")
+  );
+}
+
 export async function enqueueFastResponse(
   tx: Db,
   source: FastResponseSource,
   options: {
     env?: CloudInstanceEnv;
-    cloudFastResponseKeyStore?: CloudFastResponseKeyStore;
     pluginWorkerManager?: PluginWorkerManager;
   } = {},
 ) {
@@ -350,19 +346,17 @@ export async function enqueueFastResponse(
     if (!source.issueId || (!source.agentId && !source.sourceKey.startsWith("board:")))
       return;
     const env = options.env ?? process.env;
-    const keyStore =
-      options.cloudFastResponseKeyStore ?? getDefaultCloudFastResponseKeyStore();
     const pluginWorkerManager =
       options.pluginWorkerManager ?? getRegisteredPluginWorkerManager(tx);
     const run = async (dbTx: Db) => {
-      const cloudSponsored = isCloudManagedInstance(env);
+      const cloudManagedRuntime = isCloudManagedFastResponseRuntime(env);
       const hasPluginProvider = pluginWorkerManager
         ? await aiProviderPluginService(dbTx, pluginWorkerManager, { env }).hasFastResponseRuntimeProvider(
             source.companyId,
           )
         : false;
-      if (cloudSponsored) {
-        if (!hasPluginProvider && keyStore.isInCooldown()) return;
+      if (cloudManagedRuntime) {
+        if (!hasPluginProvider) return;
         if (source.sponsored && (source.responsibleUserId || !source.endpointId)) return;
       } else {
         const [config] = await dbTx
@@ -431,13 +425,6 @@ export async function enqueueFastResponse(
         return;
       if (await isQueuedBehindActiveIssueRun(dbTx, source))
         return;
-      if (source.agentId && isPersonalAgentChat(source)) {
-        const [agent] = await dbTx.select({ ownReplies: providesOwnChatReplies }).from(agents).where(and(
-          eq(agents.id, source.agentId),
-          eq(agents.companyId, source.companyId),
-        ));
-        if (agent?.ownReplies) return;
-      }
       await notifyDeliveryWork(dbTx, DELIVERY_QUEUES.fastResponse);
       if (source.endpointId && source.deliveryId) {
         await notifyChatResponseAvailability(dbTx, {
@@ -476,8 +463,8 @@ export async function fastResponseSourceCurrent(
   request: Request,
   env: CloudInstanceEnv = process.env,
 ) {
-  const cloudSponsored = isCloudManagedInstance(env);
-  if (cloudSponsored) {
+  const cloudManagedRuntime = isCloudManagedFastResponseRuntime(env);
+  if (cloudManagedRuntime) {
     if (request.connectionId || request.grantId) return false;
   }
   if (!request.issueId || request.expiresAt.getTime() <= Date.now())
@@ -488,7 +475,7 @@ export async function fastResponseSourceCurrent(
     .where(eq(companies.id, request.companyId));
   const [agent] = request.agentId
     ? await tx
-        .select({ status: agents.status, ownReplies: providesOwnChatReplies })
+        .select({ status: agents.status })
         .from(agents)
         .where(
           and(
@@ -500,8 +487,7 @@ export async function fastResponseSourceCurrent(
   if (
     company?.status !== "active" ||
     (request.agentId &&
-      (!agent || ["paused", "terminated"].includes(agent.status))) ||
-    (agent?.ownReplies && isPersonalAgentChat(request))
+      (!agent || ["paused", "terminated"].includes(agent.status)))
   )
     return false;
   const [issue] = await tx
@@ -610,15 +596,12 @@ export function fastResponseService(
       commentId: string,
       text: string,
     ) => Promise<boolean>;
-    cloudFastResponseKeyStore?: CloudFastResponseKeyStore;
     pluginWorkerManager?: PluginWorkerManager;
     env?: CloudInstanceEnv;
   } = {},
 ) {
   const providerCall = options.provider ?? runFastResponseProvider;
   const env = options.env ?? globalThis.process.env;
-  const cloudFastResponseKeyStore =
-    options.cloudFastResponseKeyStore ?? getDefaultCloudFastResponseKeyStore();
   const pluginWorkerManager =
     options.pluginWorkerManager ?? getRegisteredPluginWorkerManager(db);
   async function hasPluginFastResponseProvider(
@@ -634,16 +617,18 @@ export function fastResponseService(
   }
   async function settings(companyId: string): Promise<FastResponseSettings> {
     let savedPluginDefaultAllowSponsored: boolean | null = null;
-    if (isCloudManagedInstance(env)) {
+    if (isCloudManagedFastResponseRuntime(env)) {
+      const hasPlugin = await hasPluginFastResponseProvider(db, companyId);
       return {
         companyId,
-        enabled: true,
+        enabled: hasPlugin,
         connectionId: null,
         grantId: null,
-        provider: "openrouter",
-        model: cloudFastResponseKeyStore.getCachedModel(),
+        provider: null,
+        model: null,
         allowSponsored: true,
         managedByCloud: true,
+        ...(hasPlugin ? { usingPluginDefault: true } : {}),
       };
     } else {
       const [row] = await db
@@ -807,27 +792,34 @@ export function fastResponseService(
       signal?: AbortSignal;
     } = {},
   ) {
-    const usingCloudSponsored = isCloudManagedInstance(env);
+    const cloudManagedRuntime = isCloudManagedFastResponseRuntime(env);
     let config: typeof companyFastResponses.$inferSelect | undefined;
     let usingPluginRuntime = false;
     let usingCloudTrial = false;
     let cloudTrialModel: string | null = null;
     const requestedPluginKey = pluginKeyFromFastResponseProvider(request.provider);
-    if (usingCloudSponsored) {
+    if (cloudManagedRuntime) {
       if (request.connectionId || request.grantId) {
         throw forbidden("configuration_changed");
+      }
+      if (request.provider === LEGACY_CLOUD_SPONSORED_FAST_RESPONSE_PROVIDER) {
+        throw unprocessable("disabled");
       }
       if (request.sponsored && (request.responsibleUserId || !request.endpointId)) {
         throw forbidden("sponsorship_disabled");
       }
-      if (
-        requestedPluginKey !== null &&
-        !(await hasPluginFastResponseProvider(tx, request.companyId, requestedPluginKey))
-      ) {
-        throw forbidden("configuration_changed");
+      if (resolveOptions.skipPluginRuntime) {
+        throw unprocessable("disabled");
       }
+      if (!(await hasPluginFastResponseProvider(tx, request.companyId, requestedPluginKey ?? undefined))) {
+        if (requestedPluginKey !== null) {
+          throw forbidden("configuration_changed");
+        }
+        throw unprocessable("disabled");
+      }
+      usingPluginRuntime = true;
     } else {
-      if (request.provider === CLOUD_SPONSORED_FAST_RESPONSE_PROVIDER) {
+      if (request.provider === LEGACY_CLOUD_SPONSORED_FAST_RESPONSE_PROVIDER) {
         throw unprocessable("disabled");
       }
       const configQuery = tx
@@ -985,17 +977,10 @@ export function fastResponseService(
       )
         throw forbidden();
     }
-    if (usingCloudSponsored) {
-      return {
-        mode: "cloud_sponsored" as const,
-        model: request.model ?? cloudFastResponseKeyStore.getCachedModel(),
-        provider: CLOUD_SPONSORED_FAST_RESPONSE_PROVIDER,
-        issue,
-      };
-    }
     if (usingPluginRuntime) {
       return {
         mode: "plugin_runtime" as const,
+        cloudManagedRuntime,
         model: request.model ?? null,
         provider: request.provider ?? null,
         issue,
@@ -1021,7 +1006,7 @@ export function fastResponseService(
   }
   async function availability(companyId: string, userId: string) {
     try {
-      const resolved = await resolve(db, {
+      await resolve(db, {
         companyId,
         responsibleUserId: userId,
         issueId: null,
@@ -1029,13 +1014,6 @@ export function fastResponseService(
         sponsored: false,
         endpointId: null,
       });
-      if (
-        resolved.mode === "cloud_sponsored" &&
-        cloudFastResponseKeyStore.isInCooldown() &&
-        !(await hasPluginFastResponseProvider(db, companyId))
-      ) {
-        return { available: false as const, reason: "disabled" };
-      }
       return { available: true as const };
     } catch (error) {
       if (error instanceof Error && error.message === "disabled") {
@@ -1261,7 +1239,6 @@ export function fastResponseService(
       prompt: string,
       metadata: AiConnectionMetadata;
     let cloudTrial: PreparedCloudTrialFastResponse | null = null;
-    let cloudSponsored: PreparedCloudSponsoredFastResponse | null = null;
     let pluginRuntime: ResolvedPluginFastResponseRuntime | null = null;
     let pluginFetch: typeof fetch | undefined;
     let secretId: string | undefined,
@@ -1339,21 +1316,21 @@ export function fastResponseService(
               )
               .limit(5)
           : [];
-        const message = (source ? sanitizeQuarantinedCommentForHigherTrust(source).body : undefined) ??
+        const message = source?.body ??
           selected.issue?.description ?? selected.issue?.title ?? "";
         context = {
           attachments: attachments.map((a) => `${a.name} (${a.type})`),
-          agentName: agent?.name ?? "Conference Room assistant",
+          agentName: agent?.name ?? "Paperclip assistant",
           message,
           title: selected.issue?.title,
-          recent: recent.reverse().map((c) => sanitizeQuarantinedCommentForHigherTrust(c).body),
+          recent: recent.reverse().map((c) => c.body),
           queued: await fastResponseTurnQueued(db, request),
         };
       } else {
         context = { agentName: "Assistant", message: "Fix the border around the settings panel." };
       }
       prompt = fastResponsePrompt(context);
-      if (selected.mode === "cloud_sponsored" || selected.mode === "plugin_runtime") {
+      if (selected.mode === "plugin_runtime") {
         if (pluginWorkerManager) {
           const remainingMs = request.expiresAt.getTime() - Date.now();
           const pluginLookupTimeoutMs =
@@ -1397,14 +1374,9 @@ export function fastResponseService(
               return globalThis.fetch(url, { ...init, headers });
             };
           }
-        } else if (selected.mode === "cloud_sponsored") {
-          cloudSponsored = await cloudFastResponseKeyStore.prepareFastResponse();
-          if (!cloudSponsored) {
-            await skip(request, "cloud_fast_response_unavailable");
-            return { status: "unavailable", reason: "cloud_fast_response_unavailable" };
-          }
-          credential = cloudSponsored.credential;
-          metadata = cloudSponsored.metadata;
+        } else if (selected.cloudManagedRuntime) {
+          await skip(request, "plugin_fast_response_unavailable");
+          return { status: "unavailable", reason: "plugin_fast_response_unavailable" };
         } else {
           let trialSelected: Awaited<ReturnType<typeof resolve>> | null = null;
           try {
@@ -1486,17 +1458,15 @@ export function fastResponseService(
       await skip(request, reason);
       return { status: "unavailable", reason };
     }
-    // Platform-funded fast responses (either legacy cloud_sponsored or an
-    // operator-managed autoInstall plugin returning sponsored: true) bypass
-    // customer budget evaluation, budgetReservations, and
-    // withOperationAccountingTransaction. Third-party plugins are never allowed
-    // to self-declare sponsored: true.
+    // Platform-funded fast responses (an operator-managed autoInstall plugin
+    // returning sponsored: true) bypass customer budget evaluation,
+    // budgetReservations, and withOperationAccountingTransaction. Third-party
+    // plugins are never allowed to self-declare sponsored: true.
     const pluginRuntimeSponsored =
       pluginRuntime?.sponsored === true &&
       isManagedAutoInstalledPlugin(pluginRuntime.pluginKey, env);
     const bypassCustomerBudget =
-      (selected.mode === "cloud_sponsored" && (!pluginRuntime || pluginRuntimeSponsored)) ||
-      (selected.mode === "plugin_runtime" && pluginRuntimeSponsored);
+      selected.mode === "plugin_runtime" && pluginRuntimeSponsored;
     let admitted: Request | null = null;
     try {
       const runAdmission = async (tx: Db): Promise<Request | null> => {
@@ -1545,16 +1515,10 @@ export function fastResponseService(
             )
               return null;
           }
-        } else if (selected.mode === "cloud_sponsored") {
-          if (current.mode !== "cloud_sponsored") return null;
-          if (
-            pluginRuntime &&
-            !(await hasPluginFastResponseProvider(tx, request.companyId, pluginRuntime.pluginKey))
-          )
-            return null;
         } else if (selected.mode === "plugin_runtime") {
           if (
             current.mode !== "plugin_runtime" ||
+            current.cloudManagedRuntime !== selected.cloudManagedRuntime ||
             !pluginRuntime ||
             !(await hasPluginFastResponseProvider(tx, request.companyId, pluginRuntime.pluginKey))
           )
@@ -1630,9 +1594,7 @@ export function fastResponseService(
                 ? current.config.model
                 : pluginRuntime
                   ? pluginRuntime.model
-                  : current.mode === "cloud_sponsored"
-                    ? cloudSponsored!.model
-                    : current.model,
+                  : current.model,
             provider:
               current.mode === "connection"
                 ? aiConnectionCatalogSlug(
@@ -1695,11 +1657,9 @@ export function fastResponseService(
     try {
       outcome = pluginFetch
         ? await providerCall(providerInput, { fetch: pluginFetch })
-        : cloudSponsored
-          ? await providerCall(providerInput, { fetch: cloudSponsored.fetch })
-          : cloudTrial
-            ? await providerCall(providerInput, { fetch: cloudTrial.fetch })
-            : await providerCall(providerInput);
+        : cloudTrial
+          ? await providerCall(providerInput, { fetch: cloudTrial.fetch })
+          : await providerCall(providerInput);
     } catch {
       outcome = {
         errorCode: "provider_failed",
@@ -2037,7 +1997,7 @@ export function fastResponseService(
             status: r.status,
             connectionName:
               connectionName ??
-              (!r.connectionId && r.provider === CLOUD_SPONSORED_FAST_RESPONSE_PROVIDER
+              (!r.connectionId && r.provider === LEGACY_CLOUD_SPONSORED_FAST_RESPONSE_PROVIDER
                 ? "Paperclip Cloud"
                 : !r.connectionId && isPluginFastResponseProvider(r.provider)
                   ? "Managed AI"
@@ -2073,4 +2033,16 @@ export function fastResponseService(
     hasPending,
     authorize: (tx: Db, request: Request) => resolve(tx, request),
   };
+}
+
+export function registerFastResponseWork(
+  coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
+  fastResponses: Pick<ReturnType<typeof fastResponseService>, "sweepPending" | "hasPending">,
+) {
+  return coordinator.register(DELIVERY_QUEUES.fastResponse, {
+    retryMs: 100,
+    bypassConcurrencyLimit: true,
+    run: (signal) => fastResponses.sweepPending(signal),
+    hasPending: () => fastResponses.hasPending(),
+  });
 }
