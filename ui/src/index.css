@@ -1,5 +1,6 @@
 @import "./motion-tokens.css";
-@import "tailwindcss";
+@import "tailwindcss" source("./");
+@source "../index.html";
 @plugin "@tailwindcss/typography";
 
 /* offline-recovery:start */
@@ -469,13 +470,11 @@
      hardcoded ms / cubic-bezier in components (enforced by a check script).
      ──────────────────────────────────────────────────────────────────────── */
 
-  /* Shared easing and instant/fast duration primitives are in the imported
-     motion-tokens.css so JavaScript motion uses the same defaults.
+  /* Shared easing and instant/fast/base/slow duration primitives are in the
+     imported motion-tokens.css so JavaScript motion uses the same defaults.
      --motion-ease-out is declared by the decision/quicklook block below. */
 
   /* Duration primitives (tunable) */
-  --motion-duration-base: 240ms;
-  --motion-duration-slow: 360ms;
   --motion-duration-deliberate: 520ms;
 
   /* State/component-scoped — grouped for the tweak panel (tunable) */
@@ -1808,6 +1807,9 @@ html[data-fixed-task-viewport] #root {
   scrollbar-width: thin;
   scrollbar-color: transparent transparent;
 }
+:where(.scrollbar-while-scrolling > *) {
+  scrollbar-color: transparent transparent;
+}
 .scrollbar-while-scrolling::-webkit-scrollbar {
   width: var(--scrollbar-size);
   height: var(--scrollbar-size);
@@ -3052,8 +3054,13 @@ a.paperclip-mention-chip::before {
 }
 
 /* Keep the editor's Markdown label intact under the visible chip. */
+.paperclip-mdxeditor-content a.paperclip-mention-chip:has(> [data-mention-display]:not(:empty)) {
+  --mention-label-display: none;
+}
+.paperclip-mdxeditor-content a.paperclip-mention-chip > :not([data-mention-display]) {
+  display: var(--mention-label-display, inline);
+}
 .paperclip-mdxeditor-content [data-mention-display]:empty,
-.paperclip-mdxeditor-content a.paperclip-mention-chip:has(> [data-mention-display]:not(:empty)) > :not([data-mention-display]),
 .paperclip-mdxeditor-content a.paperclip-mention-chip:is([data-mention-kind="issue"], [data-mention-kind="user"])::before {
   display: none;
 }
@@ -4645,6 +4652,7 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   scrollbar-gutter: stable;
 }
 .task-chat-scroll-viewport [data-thread-anchor] { contain-intrinsic-block-size: auto none; }
+.group\/runner:has([data-work-disclosure]) .runner-turn-status { display: none; }
 .task-chat-scroll-viewport [data-offscreen-row] { content-visibility: auto; }
 
 .task-chat-loading-shell .animate-pulse {
@@ -8459,4 +8467,22 @@ html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
 
 .unified-label-dot {
   background-color: var(--ul-dot);
+}
+
+@keyframes pinned-agent-tile-settle {
+  0% { transform: scale(1); }
+  28% { transform: scale(1.07, 0.92); }
+  62% { transform: scale(0.97, 1.04); }
+  84% { transform: scale(1.02, 0.99); }
+  100% { transform: scale(1); }
+}
+
+.pinned-agent-tile-settle {
+  animation: pinned-agent-tile-settle var(--motion-duration-slow) var(--motion-ease-out-expo) var(--motion-duration-instant) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pinned-agent-tile-settle {
+    animation: none;
+  }
 }
