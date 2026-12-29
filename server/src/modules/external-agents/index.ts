@@ -18,6 +18,7 @@ export {
 } from "./admission.js";
 
 export { dotRunnerBroker, createDotRunnerMcpTools, isDotBindingUnavailableReason, type DotBindingUnavailableReason } from "./dot.js";
+export { dotDirectReadySql } from "./dot-direct-readiness.js";
 
 export { notifyExternalAgentSettlement, pendingMuseTerminalBindings, type ExternalAgentSettlementScope } from "./muse-terminal-settlement.js";
 

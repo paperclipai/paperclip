@@ -277,7 +277,7 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
     return (
       <div className="h-(--sz-60px) shrink-0 flex items-center border-b border-border px-4 md:px-6">
         {menuButton}
-        <div className={cn("min-w-0 overflow-hidden flex-1", titleAddon && "flex items-center gap-1.5 sm:gap-2.5")}>
+        <div className={cn("min-w-0 overflow-hidden flex-1", titleAddon && "flex h-full items-center gap-1.5 sm:gap-2.5")}>
           {titleAddon ? (
             <>
               <h1 className={cn("shrink-0", uiStyle("text-sm font-semibold uppercase tracking-wider", "text-section font-semibold tracking-title text-foreground"))}>

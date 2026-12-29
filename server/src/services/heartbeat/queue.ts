@@ -44,7 +44,7 @@ import { insertIssueComment } from "../issue-comment-writes.js";
 import { withExternalAdmissionGuard } from "../../modules/external-agents/index.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
 import { normalizeAgentNameKey } from "./retries.js";
-import { GROK_CHAT_FOLLOW_UP_RUN_KEY, publishActiveDotComment } from "../dot-assignment-follow-up.js";
+import { EXTERNAL_CHAT_FOLLOW_UP_RUN_KEY, publishActiveDotComment } from "../dot-assignment-follow-up.js";
 import { findReleasedMuseCorrection, MUSE_CHAT_FOLLOW_UP_RUN_KEY, publishActiveMuseComment } from "../muse-assignment-follow-up.js";
 import {
   type WakeupOptions,
@@ -3958,7 +3958,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if (payload && savedContext) payload[DEFERRED_WAKE_CONTEXT_KEY] = savedContext;
     for (const record of [payload, contextSnapshot, savedContext]) {
       if (!record) continue;
-      delete record[GROK_CHAT_FOLLOW_UP_RUN_KEY];
+      delete record[EXTERNAL_CHAT_FOLLOW_UP_RUN_KEY];
       delete record[MUSE_CHAT_FOLLOW_UP_RUN_KEY];
     }
     // Only the board queue route can record interruption authority on an
@@ -6384,7 +6384,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
             // The offer may not exist yet. Remember which execution this
             // ordinary chat send was deferred behind without consuming it.
-            const preOfferChatFollowUp = (followUpProvider === "grok_bot" || museFollowUp) && bindingId &&
+            const preOfferChatFollowUp = (followUpProvider === "grok_bot" || followUpProvider === "openai_dot" || museFollowUp) && bindingId &&
               activeExecutionRun.agentId === agentId && issue.conversationAgentId === agentId && issue.assigneeAgentId === agentId &&
               issue.conversationUserId && opts.requestedByActorType === "user" &&
               opts.requestedByActorId === issue.conversationUserId &&
@@ -6422,7 +6422,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               source,
               triggerDetail,
               payload: preOfferChatFollowUp ? { ...payload,
-                [museFollowUp ? MUSE_CHAT_FOLLOW_UP_RUN_KEY : GROK_CHAT_FOLLOW_UP_RUN_KEY]: activeExecutionRun.id } : payload,
+                [museFollowUp ? MUSE_CHAT_FOLLOW_UP_RUN_KEY : EXTERNAL_CHAT_FOLLOW_UP_RUN_KEY]: activeExecutionRun.id } : payload,
               requestedByActorType: opts.requestedByActorType ?? null,
               requestedByActorId: opts.requestedByActorId ?? null,
               idempotencyKey: opts.idempotencyKey ?? null,

@@ -5616,8 +5616,9 @@ export function issueRoutes(
       responsibleUserId?: string | null;
     },
     action: "issue:comment" | "issue:read" | "issue:mutate",
+    issueAccess = access,
   ) {
-    return access.decide({
+    return issueAccess.decide({
       actor: req.actor,
       action,
       resource: {
@@ -6409,8 +6410,9 @@ export function issueRoutes(
     actorAgentId: string,
     companyId: string,
     assigneeAgentId: string,
+    checkoutAccess = access,
   ) {
-    const decision = await access.decide({
+    const decision = await checkoutAccess.decide({
       actor: { type: "agent", agentId: actorAgentId, companyId },
       action: "tasks:manage_active_checkouts",
       resource: { type: "issue", companyId, assigneeAgentId },
@@ -16493,15 +16495,37 @@ export function issueRoutes(
     if (pendingDecision) throw forbidden("Review decisions must be made in Paperclip", { code: "MCP_REVIEW_REQUIRED" });
   }
 
-  async function assertMcpTaskParticipation(query: IssueQueueDb, issue: { id: string; companyId: string; checkoutRunId?: string | null; executionRunId?: string | null; status: string; executionState?: { status?: string } | null }) {
-    if (issue.status === "in_review" || issue.executionState?.status === "pending") {
+  function assertMcpTaskReviewAllowsChange(issue: { status: string; executionState?: unknown }) {
+    if (issue.status === "in_review" || parseObject(issue.executionState).status === "pending") {
       throw forbidden("Review decisions must be made in Paperclip", { code: "MCP_REVIEW_REQUIRED" });
     }
+  }
+
+  async function assertMcpTaskParticipation(query: IssueQueueDb, issue: { id: string; companyId: string; checkoutRunId?: string | null; executionRunId?: string | null; status: string; executionState?: { status?: string } | null }) {
+    assertMcpTaskReviewAllowsChange(issue);
     const [active] = await query.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, issue.companyId), inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
       sql`(${heartbeatRuns.id} = ${issue.checkoutRunId ?? null}::uuid or ${heartbeatRuns.id} = ${issue.executionRunId ?? null}::uuid or ${heartbeatRuns.nativeIssueId} = ${issue.id}::uuid or ${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id})`,
     )).limit(1);
     if (active) throw conflict("An agent currently owns execution. Wait for it to finish, or manage execution in Paperclip.", { code: "MCP_ACTIVE_EXECUTION" });
+  }
+
+  async function assertLockedDirectMcpTaskUpdate(query: IssueQueueDb, req: Request, issue: typeof issueRows.$inferSelect,
+    participationChange: boolean) {
+    if (req.actor.type !== "agent" || req.actor.source !== "mcp_oauth") return;
+    const lockedAccess = accessService(query as Db);
+    const decision = await decideIssueAccess(req, issue, "issue:mutate", lockedAccess);
+    if (!decision.allowed) throw forbidden("Task edit permission changed before the update.");
+    // Participation changes already passed the stricter execution and review gates under this lock.
+    if (participationChange) return;
+    assertMcpTaskReviewAllowsChange(issue);
+    await assertDirectMcpAgentApprovalGates(query, issue, undefined);
+    const assignee = issue.assigneeAgentId;
+    if (!issue.checkoutRunId && !issue.executionRunId && !(issue.status === "in_progress" && assignee)) return;
+    const actorAgentId = req.actor.agentId;
+    if (actorAgentId && assignee && actorAgentId !== assignee &&
+      await hasActiveCheckoutManagementOverride(actorAgentId, issue.companyId, assignee, lockedAccess)) return;
+    throw conflict("An agent currently owns execution. Wait for it to finish, or manage execution in Paperclip.", { code: "MCP_ACTIVE_EXECUTION" });
   }
 
   /**
@@ -18060,6 +18084,7 @@ export function issueRoutes(
               ) => {
                 assertDirectMcpAgentOrdinaryIssue(req, lockedIssue);
                 await lockAgentMcpMutation(tx, lockedIssue.companyId, req.actor, "update_task");
+                await assertLockedDirectMcpTaskUpdate(tx, req, lockedIssue, mcpParticipationChange);
                 if (lowTrustAgentWrite) {
                   await assertLowTrustTaskWriteAllowed(tx, existing.companyId, lockedIssue, req.actor);
                 }
