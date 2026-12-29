@@ -4293,6 +4293,11 @@ describe("personal Muse control plane",()=>{
     expect(pairing.setupInstruction).toContain("standing authorization");expect(pairing.setupInstruction).toContain("autonomously accept");expect(pairing.setupInstruction).toContain("native accepted lease before any task effect");
     expect(pairing.setupInstruction).toContain(`--company-id '${f.company.id}' --company-name '${f.company.name}' --agent-id '${f.agent.id}' --agent-name '${f.agent.name}'`);
     expect(pairing.setupInstruction).toContain(`/paperclip-muse-${pairing.bindingId}/SKILL.md`);
+    expect(pairing.setupInstruction).toMatch(/complete Connect once.*wait for Muse to confirm/i);
+    expect(pairing.setupInstruction).toMatch(/transport_timeout_or_permission_wait.*pending approval.*retry the same read/);
+    expect(pairing.setupInstruction).toMatch(/authenticated status.*Secure Vault authorization unavailable.*preserve.*hooks.*journals/i);
+    expect(pairing.setupInstruction).toContain(`paperclip-muse-${pairing.bindingId} in Muse Settings > Connectors > Connected`);
+    expect(pairing.setupInstruction).toMatch(/Repair connection.*fresh prompt.*never reuse/i);
   });
 
   it("redeems Muse PKCE ticket into its exact agent/operator grant and keeps pre-token polling pending",async()=>{

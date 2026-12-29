@@ -323,8 +323,18 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
   const { nativeInstructionWorkingCopy, collectStoppedInstructions, nativeInstructionReservation, releaseInstructionCopy } = input.instructions;
   const { providerTraceCapture, nativeRunnerPreparationSpans, attestedQuestionResponseAtMs, attemptStartedAtMs, environmentAcquireStartedAtMs, environmentRealizeEndedAtMs } = input.trace;
   const { executionControl, executionPhaseContext, dispatchResolvedInteractionContinuationWithAtomicGate } = input.control;
+  let prestartedInteractionDeniedResult: PromiseSettledResult<boolean> | null = null;
   const dispatchWithTiming: HeartbeatRuntimeExecutionInput["control"]["dispatchResolvedInteractionContinuationWithAtomicGate"] = async dispatch => {
-    if (await preparedRunInteractionDeliveryDenied(db, run)) {
+    let denied: boolean;
+    if (prestartedInteractionDeniedResult) {
+      const settled = prestartedInteractionDeniedResult;
+      prestartedInteractionDeniedResult = null;
+      if (settled.status === "rejected") throw settled.reason;
+      denied = settled.value;
+    } else {
+      denied = await preparedRunInteractionDeliveryDenied(db, run);
+    }
+    if (denied) {
       await input.services.cancelRunInternal(run.id, "Queued agent input is no longer permitted.", {
         errorCode: INTERACTION_DELIVERY_DENIED, suppressImmediateRecovery: true,
       });
@@ -672,7 +682,12 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
       }
       const outputSecretStore = createRunOutputSecretStore(db);
       const outputSecretSources = identityRedactor.secretSources.filter((value) => secretOutputForms([value]).length > 0);
-      const [usageRecorderResult, mcpServersResult, completedGoalControlResult, secretValuesResult, stopCleanupResult] = await Promise.allSettled([
+      const canSkipEmptyOutputSecretStore =
+        outputSecretSources.length === 0 &&
+        !Array.isArray(context.paperclipOutputSecretRedactions) &&
+        !runOptions.nativeRestartRecovery &&
+        !runOptions.nativeLeaseOwner;
+      const [usageRecorderResult, mcpServersResult, completedGoalControlResult, secretValuesResult, stopCleanupResult, interactionDeniedResult] = await Promise.allSettled([
         prepareUsageRecorder(),
         !needsLegacyGateway(nativeExecution)
           ? Promise.resolve([])
@@ -703,15 +718,19 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               sessionGoalControl.requestId,
             )
           : Promise.resolve(false),
-        measureRunPhase("execution.secret_store", () => outputSecretStore.registerAndResolveAll(
-          run.companyId,
-          run.id,
-          outputSecretSources,
-        )),
+        canSkipEmptyOutputSecretStore
+          ? Promise.resolve([] as string[])
+          : measureRunPhase("execution.secret_store", () => outputSecretStore.registerAndResolveAll(
+              run.companyId,
+              run.id,
+              outputSecretSources,
+            )),
         runOptions.nativeRestartRecovery?.kind === "reattach_remote_runner"
           ? readClaimedNativeStopRecovery(db, run, runOptions.nativeLeaseOwner)
           : Promise.resolve(false),
+        preparedRunInteractionDeliveryDenied(db, run),
       ]);
+      prestartedInteractionDeniedResult = interactionDeniedResult;
       if (usageRecorderResult.status === "rejected") throw usageRecorderResult.reason;
       const nativeUsageRecorder = usageRecorderResult.value;
       usageRecorder = nativeUsageRecorder;
@@ -816,6 +835,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               runnerInstanceId: nativeRunnerInstanceId,
               brandNewNativeSession: input.runtime.brandNewNativeSession,
               pluginTaskDescription: input.runtime.pluginTaskDescription,
+              runContextSnapshot: context,
               leaseOwner: runOptions.nativeLeaseOwner,
               restartRecovery: runOptions.nativeRestartRecovery,
               onExecutionLeaseAcquired: runOptions.onNativeExecutionLeaseAcquired,

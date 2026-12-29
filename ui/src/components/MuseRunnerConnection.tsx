@@ -65,7 +65,7 @@ export function MuseConnectionDetails({ connection, pairing, busy, error, offlin
       <dl className="space-y-2 text-xs">
         {[
           ["Last persisted public receiver contact", timestamp(b.lastReceiverContactAt)],
-          ["Authenticated worker activity", timestamp(b.lastWorkerActivityAt)],
+          ["Last authorization or worker activity", timestamp(b.lastWorkerActivityAt)],
           ["Last verified reply", timestamp(b.lastVerifiedReplyAt)],
           ["Credential status", b.credentialState],
           ["Refresh credential expires", timestamp(b.refreshExpiresAt)],
@@ -147,7 +147,7 @@ export function MuseConnectionDetails({ connection, pairing, busy, error, offlin
       <p className="text-xs text-muted-foreground">One-use setup expires {formatDateTime(pairing.expiresAt)}. Muse keeps the connection credential in its secure vault. Hostname permission applies to future requests to this Paperclip hostname.</p>
     </div>}
     <div className="flex flex-wrap items-center gap-2">
-      {live && <Button type="button" variant="outline" disabled={!configure || b.credentialState !== "active" || !b.paired || busy || testing} onClick={onTest}>{testing ? "Testing background reply…" : "Test background reply"}</Button>}
+      {live && <Button type="button" variant="outline" disabled={!configure || b.credentialState !== "active" || !b.paired || !b.receiverDetected || busy || testing} onClick={onTest}>{testing ? "Testing background reply…" : "Test background reply"}</Button>}
       <Button type="button" variant="outline" disabled={!configure || busy} onClick={onRepair}>{b?.credentialState === "expired" ? "Reconnect Muse" : live ? "Repair connection" : "Connect Muse"}</Button>
       {connection.agentStatus !== "paused" && connection.agentStatus !== "terminated" && <Button type="button" variant="outline" disabled={busy} onClick={onPause}>Pause agent</Button>}
       {live && <Button type="button" variant="outline" disabled={busy} onClick={onDisconnect}>Disconnect</Button>}

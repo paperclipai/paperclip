@@ -6,7 +6,7 @@ import { validateChatCatalogConsistency } from "../chat-catalog-consistency.js";
 import { findChatCatalogCase } from "../chat-catalog-registry.js";
 import { gradeWorkTimeline, workTimelineCases } from "./internal-work-timeline.js";
 
-function producer(status: "blocked" | "done", runId: string, decisionId: string) {
+function producer(status: "blocked" | "in_review" | "done", runId: string, decisionId: string) {
   const source = readFileSync(new URL("../../../server/src/services/native-runtime/status-decision-committer.ts", import.meta.url), "utf8");
   const marker = "const { publication } = await persistActivity(tx as unknown as Db, ";
   const anchor = source.lastIndexOf('actorId: "native-status-committer"');
@@ -44,6 +44,17 @@ it("grades the actual producer's native status events through the real owning ti
   const o = fixture();
   expect(o.timelineEvents[0]).toMatchObject({ actorType: "system", actorId: "native-status-committer", runId: "first", details: { source: "native_status_decision", toStatus: "blocked" } });
   expect(gradeWorkTimeline(o).passed).toBe(true);
+});
+// Cohort 18: the worker's pause waited on a person, so the product saved in review with the worker's request.
+it("accepts a pause saved as in review only with that run's own waiting request and its exact native event", () => {
+  const inReview = () => { const o = fixture(); const state = o.state as Record<string, any>;
+    state.blockedTask.status = "in_review"; state.firstRun.resultJson.issueStatusAfter = "in_review";
+    state.pauseRequests = [{ id: "card", issueId: "task", status: "pending", sourceRunId: "first", createdByAgentId: "morgan" }];
+    o.timelineEvents[0] = { ...producer("in_review", "first", "block-decision"), id: "blocked", createdAt: "2026-10-26T01:00:00Z" } as typeof o.timelineEvents[0]; return { o, state }; };
+  expect(gradeWorkTimeline(inReview().o).passed).toBe(true);
+  const unasked = inReview(); unasked.state.pauseRequests = []; expect(gradeWorkTimeline(unasked.o).passed).toBe(false);
+  const foreign = inReview(); foreign.state.pauseRequests[0].sourceRunId = "second"; expect(gradeWorkTimeline(foreign.o).passed).toBe(false);
+  const otherStatus = inReview(); (otherStatus.o.timelineEvents[0] as any).details.toStatus = "blocked"; expect(gradeWorkTimeline(otherStatus.o).passed).toBe(false);
 });
 it.each(["companyId", "entityId", "runId", "actorId", "actorType", "source", "toStatus", "decisionId", "assessmentId"] as const)("rejects a wrong native event %s rather than accepting any system status event", field => {
   const o = fixture(), event = o.timelineEvents[0] as Record<string, unknown>;
@@ -91,7 +102,7 @@ it("admits the selected live timeline metadata without invoking fixture callback
   const spies = callbacks.map(key => vi.spyOn(implementation, key));
   try {
     expect(await validateChatCatalogConsistency([descriptor])).toEqual({ descriptorCount: 1, fixtureCallbacksInvoked: 0 });
-    expect(descriptor.oracleVersion).toBe("paperclip.chat-catalog.work-timeline.v16");
+    expect(descriptor.oracleVersion).toBe("paperclip.chat-catalog.work-timeline.v19");
     expect(descriptor.sourceFiles).toEqual(implementation.sourceFiles);
     expect(descriptor).toMatchObject({ expectedRunCount: 3, minimumRunCount: 3, attemptTimeoutMs: 720000 });
     for (const spy of spies) expect(spy).not.toHaveBeenCalled();

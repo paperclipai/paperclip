@@ -3,6 +3,7 @@ import { AGENT_ROLES, AGENT_ROLE_LABELS } from "@paperclipai/shared";
 import type { MuseInvitationDraft } from "@/lib/muse-invitation-draft";
 import { Input } from "../ui/input";
 import { Link } from "@/lib/router";
+import { agentDetailHref } from "@/pages/agent-detail-navigation";
 import { ArrowLeft, Bot, Check, Circle, CircleAlert, Loader2 } from "lucide-react";
 import { AdapterMark } from "../AdapterMark";
 import { AgentSetupPrompt } from "../AgentSetupPrompt";
@@ -88,6 +89,7 @@ export function DotConnectionChecks({ state }: { state: DotConnectionState }) {
 
 export type MuseConnectionState = {
   paired: boolean;
+  waitingFor?: "authorization" | "client";
   receiverDetected: boolean;
   backgroundReplyVerified: boolean;
   ready: boolean;
@@ -117,7 +119,9 @@ export function MuseConnectionChecks({ state }: { state: MuseConnectionState }) 
     : checksPassed && state.ready ? "Muse is connected. Check each task to see whether Muse has accepted it."
     : checksPassed ? "All connection checks passed. Paperclip is finishing agent setup."
     : !state.paired ? "Watching for Muse to pair. Copy the setup prompt into your current Muse conversation."
-    : !state.receiverDetected ? "Muse is paired. Waiting for the first persisted receiver contact."
+    : state.waitingFor === "authorization" ? "Waiting for Muse to finish authorization. Leave the Connect window open."
+    : state.waitingFor === "client" ? "Waiting for the Muse client to check in. If Muse reports a Secure Vault error, check Settings → Connectors → Connected in Muse. If this connection is missing, use Repair connection in the agent’s runtime settings for a fresh setup prompt."
+    : !state.receiverDetected ? "Waiting for the first detector check. If setup has stopped, check the detector in Muse."
     : "Receiver detected. Waiting for Muse to reply to the background test.";
   return <section aria-label="Muse connection checks" className="space-y-4">
     <ol className="space-y-4">
@@ -142,12 +146,13 @@ export function MuseConnectionChecks({ state }: { state: MuseConnectionState }) 
 
 /** Shared presentation for the invitation flow. The caller owns invitations and watching. */
 export function ExternalAgentInviteContent({
-  preset, prompt, companyName, museAgentName, connection, onSelect, onBack, onClose, onCopied, onRetry, onNewPrompt,
+  preset, prompt, companyName, museAgentName, museAgentId, connection, onSelect, onBack, onClose, onCopied, onRetry, onNewPrompt,
   dotDisabledReason, dotResourceUrl, grokDisabledReason, busy = false, error, approvalHref, museEnabled = false, duetEnabled = false, museConnection, museDraft, onMuseDraftChange, onMuseContinue,
 }: {
   museEnabled?: boolean;
   duetEnabled?: boolean;
   museAgentName?: string;
+  museAgentId?: string;
   museConnection?: MuseConnectionState;
   museDraft?: MuseInvitationDraft;
   onMuseDraftChange?: (draft: MuseInvitationDraft) => void;
@@ -199,7 +204,8 @@ export function ExternalAgentInviteContent({
               : museAwaitingInvitation ? "Muse requires an authenticated Paperclip instance with a public HTTPS URL and a company operator account."
               : ready ? `Muse can receive assignments and work with ${companyName}.`
               : museReceiverStale ? `Muse is paired with ${companyName}. Paperclip is waiting for the background detector to check in again.`
-              : !prompt && !museConnection?.paired ? "We’re checking whether this instance can prepare Muse setup."
+              : museConnection?.paired ? `Check the connection between Muse and ${companyName}.`
+              : !prompt ? "We’re checking whether this instance can prepare Muse setup."
               : "Paste the setup prompt into your current Muse conversation. Complete Connect Paperclip if Muse asks, then approve this Paperclip hostname. Muse keeps the connection credential in its secure vault. The hostname permission applies to future requests."
               : ready ? `Your Dot can now receive assignments and work with ${companyName}.`
               : connection.problem === "agent_unavailable" ? "Your Dot is connected. This agent must be available in Paperclip before it can receive assignments."
@@ -235,6 +241,8 @@ export function ExternalAgentInviteContent({
             Reconnect {museAgentName} in {companyName} to your personal Muse. This keeps the same Paperclip agent.
           </p>}
           <MuseConnectionChecks state={museConnection} />
+          {museAgentId && !museConnection.problem && museConnection.waitingFor === "client" &&
+            <Link className="text-sm underline underline-offset-2" to={agentDetailHref(museAgentId, "runtime")} onClick={onClose}>Runtime settings</Link>}
           {museConnection.problem === "no_recent_response" && <Button variant="outline" disabled={busy} onClick={onRetry}>Test background reply</Button>}
           {museConnection.problem === "offline" && <Button variant="outline" disabled={busy} onClick={onRetry}>Refresh connection</Button>}
           {!museConnection.paired && <a href="https://muse.ai" target="_blank" rel="noopener noreferrer" className="inline-flex text-sm text-foreground underline underline-offset-4">Open Muse</a>}

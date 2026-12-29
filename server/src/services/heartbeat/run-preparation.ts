@@ -3252,6 +3252,7 @@ export function createHeartbeatRunPreparation(db: Db) {
         externalConversationState: externalConversationStateSql(),
         conversationAgentId: issues.conversationAgentId,
         conversationUserId: issues.conversationUserId,
+        conversationProjectId: issues.conversationProjectId,
         conversationState: issues.conversationState,
         conversationSessionGeneration: issues.conversationSessionGeneration,
         conversationBoundaryCommentId: issues.conversationBoundaryCommentId,

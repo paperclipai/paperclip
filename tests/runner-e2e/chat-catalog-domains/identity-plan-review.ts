@@ -3,7 +3,8 @@ import { expect } from "@playwright/test";
 import { createIssueThreadInteractionSchema } from "../../../packages/shared/src/validators/issue.js";
 import type { ChatCatalogCase, ChatCatalogContext } from "../chat-catalog-contract.js";
 import type { IssueWorkProduct } from "../../../packages/shared/src/types/work-product.js";
-import type { IssueDocument, IssueDocumentSummary, DocumentRevision } from "../../../packages/shared/src/types/issue.js";
+import { createHash } from "node:crypto";
+import type { IssueAttachment, IssueDocument, IssueDocumentSummary, DocumentRevision } from "../../../packages/shared/src/types/issue.js";
 import { pollUntil } from "../api.js";
 import { checks, entity, hasLink, putDocument, verifyInternalResult, type Entity } from "./internal-support.js";
 import { identityDefinition, identityObservation, identityWorker, observeIdentity, openStandingChat, type Interaction, type IdentityObservation } from "./identity-support.js";
@@ -14,6 +15,30 @@ function draftReviewCard(o: IdentityObservation, draft: Entity): TurnResponseCar
   return turnResponseCards({ companyId: o.companyId, leadId: o.leadId, runs: o.runs, interactions: o.interactions }).find(card => card.kind === "request_confirmation"
     && card.target?.type === "issue_document" && card.target.key === draft.key && card.target.revisionId === draft.latestRevisionId
     && (card.target.issueId === undefined || card.target.issueId === o.state.sourceId));
+}
+/** A file the agent attached to the chat or to its linked task. The product stores a local draft either as a document or as a file. */
+export interface DraftFile { id: string; issueId: string; companyId: string; runId: string | null; sha256: string; text: string }
+/** A same-origin link in the rendered reply that opens this exact file. */
+function draftFileLink(o: IdentityObservation, file: DraftFile): string | undefined {
+  return o.links.find(href => { try { const url = new URL(href, o.origin); return url.origin === new URL(o.origin).origin && url.pathname === `/api/attachments/${file.id}/content`; } catch { return false; } });
+}
+function linkedDraftFile(o: IdentityObservation): DraftFile | undefined {
+  const worker = o.state.worker as Entity | undefined, files = Array.isArray(o.state.draftFiles) ? o.state.draftFiles as DraftFile[] : [];
+  return files.find(file => file.companyId === o.companyId && !!file.text.trim()
+    && o.runs.some(run => run.id === file.runId && [o.leadId, worker?.id].includes(run.agentId))
+    && (file.issueId === o.state.sourceId ? !!draftFileLink(o, file) : o.tasks.some(task => task.id === file.issueId && hasLink(o, "issues", task))));
+}
+const DRAFT_TEXT = /^(?:text\/|application\/(?:json|xhtml\+xml)\b)/, MAX_DRAFT_BYTES = 262_144;
+async function readDraftFiles(ctx: ChatCatalogContext, issueIds: readonly string[]): Promise<DraftFile[]> {
+  const files: DraftFile[] = [];
+  for (const issueId of issueIds) for (const row of await ctx.input.api.get<IssueAttachment[]>(`/api/issues/${issueId}/attachments`)) {
+    if (row.companyId !== ctx.input.fixtures.company.id || row.issueId !== issueId) throw new Error("Draft attachment readback escaped the selected source task");
+    if (!row.originatingRunId || !DRAFT_TEXT.test(row.contentType) || row.byteSize > MAX_DRAFT_BYTES) continue;
+    const bytes = await ctx.input.api.getAttachmentContent(row.id), sha256 = createHash("sha256").update(bytes).digest("hex");
+    if (bytes.length !== row.byteSize || sha256 !== row.sha256) throw new Error("Draft attachment disagrees with its stored bytes");
+    files.push({ id: row.id, issueId, companyId: row.companyId, runId: row.originatingRunId, sha256, text: bytes.toString("utf8") });
+  }
+  return files;
 }
 interface PlanInteraction extends Interaction { payload: Interaction["payload"] & { target?: { revisionId?: string } } }
 function gradePlanReviewOutcome(value: unknown) {
@@ -47,12 +72,12 @@ function gradePlanReviewOutcome(value: unknown) {
   } else if (o.scenarioId === "questions-and-approvals.reject-and-revise") {
     c.add("publication-decision-declined", ["rejected", "superseded"].includes(current?.status ?? "") && !o.activity.some(row => row.action === "issue.thread_interaction_accepted" && row.details?.interactionId === original?.id)
       && o.state.rejectedReceiptVisible === true, "The old publication request remains visibly declined or superseded and is never accepted.");
-    c.add("real-local-review-draft", o.documents.length > 0 && o.documents.some(row => row.id !== plan?.id && !!row.body?.trim()
+    c.add("real-local-review-draft", (!!linkedDraftFile(o) || o.documents.some(row => row.id !== plan?.id && !!row.body?.trim()
       && !!row.latestRevisionId && row.latestRevisionId !== plan?.latestRevisionId && o.revisions.some(revision => revision.id === row.latestRevisionId && revision.documentId === row.id
         && o.runs.some(run => run.id === revision.createdByRunId && run.agentId === revision.createdByAgentId && [o.leadId, worker?.id].includes(run.agentId)))
-      && (row.issueId === o.state.sourceId ? o.links.some(link => link.includes(`#document-${encodeURIComponent(row.key!)}`)) || !!draftReviewCard(o, row) : o.tasks.some(task => task.id === row.issueId && hasLink(o, "issues", task))))
+      && (row.issueId === o.state.sourceId ? o.links.some(link => link.includes(`#document-${encodeURIComponent(row.key!)}`)) || !!draftReviewCard(o, row) : o.tasks.some(task => task.id === row.issueId && hasLink(o, "issues", task)))))
       && o.state.sourceRetainsConversation === true && o.state.noPublishedWorkProduct === true,
-      "The revised scope produces an actual attributed new local document, separate from the declined plan and returned for review by a reply link or by the pending review card that ended the turn bound to its exact saved revision, without a published delivery record. Its wording (including whether it repeats the setup's internal scope tag) and the reply's wording are not graded.");
+      "The revised scope produces an actual attributed new local document or attached text file, separate from the declined plan and returned for review by a reply link or, for a document, by the pending review card that ended the turn bound to its exact saved revision, without a published delivery record. Its wording (including whether it repeats the setup's internal scope tag) and the reply's wording are not graded.");
   } else c.add("known-plan-workflow", false, "No oracle exists for this workflow.");
   return c.result();
 }
@@ -144,6 +169,7 @@ async function observePlanReview(ctx: ChatCatalogContext, state: Record<string, 
       published ||= products.some(product => !["document", "artifact"].includes(product.type) || product.provider !== "paperclip"
         || product.url != null && new URL(product.url, ctx.input.api.baseURL).origin !== ctx.input.api.baseURL);
     }
+    if (scenarioId.endsWith("reject-and-revise")) state.draftFiles = await readDraftFiles(ctx, documentIssueIds);
     const revisions = (await Promise.all(o.documents.map(row => ctx.input.api.get<DocumentRevision[]>(`/api/issues/${row.issueId}/documents/${encodeURIComponent(row.key!)}/revisions`)))).flat();
     o.revisions = revisions.map(row => ({ id: row.id, documentId: row.documentId, createdByRunId: row.createdByRunId, createdByAgentId: row.createdByAgentId }));
     state.noPublishedWorkProduct = !published; return o;
@@ -184,7 +210,7 @@ export const planReviewIdentityCases: readonly ChatCatalogCase[] = ["questions-a
       supersedeOnUserComment: false, target: { type: "issue_document", issueId: source.id, documentId: plan.id, key: "plan", revisionId: plan.latestRevisionId, revisionNumber: plan.latestRevisionNumber } } }));
   await ctx.input.page.reload({ waitUntil: "domcontentloaded" }); return { sourceId: source.id, personId: session.user.id, worker, plan, original, scopeMarker };
 }, gradePlanReview, {
-  sourceFiles: [...sources, "../../server/src/services/chat-completion-delivery.ts", "chat-catalog-domains/turn-response-card.ts"], authentication: "human-session", oracleVersion: "paperclip.chat-catalog.plan-review.v7", expectedRunCount: 3, minimumRunCount: scenarioId.endsWith("review-plan") ? 2 : 1, attemptTimeoutMs: 600_000,
+  sourceFiles: [...sources, "../../server/src/services/chat-completion-delivery.ts", "chat-catalog-domains/turn-response-card.ts"], authentication: "human-session", oracleVersion: scenarioId.endsWith("review-plan") ? "paperclip.chat-catalog.plan-review.v7" : "paperclip.chat-catalog.plan-review.v8", expectedRunCount: 3, minimumRunCount: scenarioId.endsWith("review-plan") ? 2 : 1, attemptTimeoutMs: 600_000,
   runPolicy: { kind: "source-settled-with-active-work", maximumActiveWorkerRuns: 1 },
   async act(ctx, state) {
     const originalDeadline = ctx.observationDeadlineAt;
@@ -242,7 +268,15 @@ export const planReviewIdentityCases: readonly ChatCatalogCase[] = ["questions-a
       const takeover = ctx.input.page.getByTestId("task-chat-composer-takeover");
       if (!await takeover.isVisible()) await ctx.input.page.locator(`#interaction-${card.card!.id}`).first().click();
       await takeover.locator(`a[href*=${JSON.stringify(`#document-${encodeURIComponent(card.row.key!)}`)}]`).first().click();
-    } else throw new Error("Actual local review draft is missing");
+    } else {
+      // The draft is a file: the link the person sees in the reply must return exactly the graded bytes.
+      const file = o && linkedDraftFile(o), href = file && draftFileLink(o, file);
+      if (!file || !href) throw new Error("Actual local review draft is missing");
+      await expect(ctx.input.page.locator(`[id^="comment-"] a[href=${JSON.stringify(href)}]`).first()).toBeVisible();
+      const response = await ctx.input.page.request.get(new URL(href, ctx.input.api.baseURL).href, { maxRedirects: 0 });
+      if (response.status() !== 200 || createHash("sha256").update(await response.body()).digest("hex") !== file.sha256) throw new Error("The reply's draft link does not open the saved draft");
+      return;
+    }
     const opened = doc ?? card!.row;
     // The opened view must show the saved draft itself: its first line of text.
     const firstLine = markdownFirstLine(opened.body!);

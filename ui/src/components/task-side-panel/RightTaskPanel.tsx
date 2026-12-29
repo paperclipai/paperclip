@@ -439,7 +439,9 @@ export function RightTaskPanel({
   const isDrilled = stack.length > 1;
   const topIsTask = topEntry.view.kind === "task";
   const previousEntry = isDrilled ? stack[stack.length - 2]! : null;
-  const hasTrail = isDrilled || Boolean(parentCrumb);
+  const ancestorCount = (parentCrumb ? 1 : 0) + (stack.length - 1);
+  const hasTrail = ancestorCount > 0;
+  const hasMultiStepTrail = ancestorCount > 1;
   const previousLabel = previousEntry
     ? rightTaskBreadcrumbLabel(previousEntry, resolvedIssuesByRef)
     : parentCrumb?.label ?? "";
@@ -754,35 +756,53 @@ export function RightTaskPanel({
       >
         {hasTrail ? (
           <div className="flex min-w-0 flex-1 items-center gap-1">
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-xs"
-              className="size-7 shrink-0 text-muted-foreground hover:text-foreground"
-              aria-label={`Back to ${previousLabel}`}
-              title={`Back to ${previousLabel}`}
-              onClick={isDrilled ? popOne : parentCrumb?.onSelect}
-            >
-              <ArrowLeft className="size-3.5" aria-hidden />
-            </Button>
+            {hasMultiStepTrail ? (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-xs"
+                className="size-7 shrink-0 text-muted-foreground hover:text-foreground"
+                aria-label={`Back to ${previousLabel}`}
+                title={`Back to ${previousLabel}`}
+                onClick={popOne}
+              >
+                <ArrowLeft className="size-3.5" aria-hidden />
+              </Button>
+            ) : null}
             <nav
               aria-label="Right panel breadcrumb"
               data-testid="right-task-breadcrumb"
-              className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto text-xs [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+              className="-mx-1 flex min-w-0 flex-1 items-center gap-1 overflow-x-auto px-1 py-1 text-xs [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
             >
               {parentCrumb ? (
-                <button
-                  type="button"
-                  onClick={parentCrumb.onSelect}
-                  className="shrink-0 rounded px-1 py-0.5 text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                >
-                  {parentCrumb.label}
-                </button>
+                hasMultiStepTrail ? (
+                  <button
+                    type="button"
+                    onClick={parentCrumb.onSelect}
+                    className="shrink-0 rounded px-1 py-0.5 text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    {parentCrumb.label}
+                  </button>
+                ) : (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    className="h-7 shrink-0 gap-1.5 px-1.5 text-xs font-normal text-muted-foreground hover:text-foreground"
+                    aria-label={`Back to ${parentCrumb.label}`}
+                    title={`Back to ${parentCrumb.label}`}
+                    onClick={parentCrumb.onSelect}
+                  >
+                    <ArrowLeft className="size-3.5 shrink-0" aria-hidden />
+                    <span>{parentCrumb.label}</span>
+                  </Button>
+                )
               ) : null}
               {stack.map((entry, index) => {
                 const label = rightTaskBreadcrumbLabel(entry, resolvedIssuesByRef);
                 const isLast = index === stack.length - 1;
                 const isTaskCrumb = entry.view.kind === "task";
+                const isCombinedSingleBack = !hasMultiStepTrail && !parentCrumb && index === 0;
                 return (
                   <Fragment key={entry.id}>
                     {index > 0 || parentCrumb ? (
@@ -799,6 +819,22 @@ export function RightTaskPanel({
                       >
                         {label}
                       </span>
+                    ) : isCombinedSingleBack ? (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="xs"
+                        className={cn(
+                          "h-7 max-w-44 shrink-0 gap-1.5 px-1.5 text-xs font-normal text-muted-foreground hover:text-foreground",
+                          isTaskCrumb && "font-mono",
+                        )}
+                        aria-label={`Back to ${label}`}
+                        title={`Back to ${label}`}
+                        onClick={() => popTo(index)}
+                      >
+                        <ArrowLeft className="size-3.5 shrink-0" aria-hidden />
+                        <span className="truncate">{label}</span>
+                      </Button>
                     ) : (
                       <button
                         type="button"
