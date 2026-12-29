@@ -1,3 +1,5 @@
+import { accessRoutes } from "../routes/access.js";
+import { errorHandler } from "../middleware/index.js";
 import express from "express";
 import request from "supertest";
 import { afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -23,10 +25,6 @@ const stubDb = {
 } as never;
 
 async function createApp() {
-  const [{ accessRoutes }, { errorHandler }] = await Promise.all([
-    import("../routes/access.js"),
-    import("../middleware/index.js"),
-  ]);
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
