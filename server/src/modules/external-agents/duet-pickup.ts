@@ -75,13 +75,24 @@ export async function pendingDuetPickup(db: Db | ExternalAdmissionTransaction, b
     eq(mailbox.bindingGeneration, binding.generation), eq(mailbox.kind, "pickup"),
     eq(mailbox.sourceEventId, sql`${pickupPrefix}::text || ${heartbeatRuns.id}::text`),
   ));
-  const candidates = await db.select(duetRunFields).from(heartbeatRuns)
+  const taskCondition = await duetTaskCondition(db, binding);
+  const pageSize = 50;
+  // Keep PostgreSQL's microseconds so a rejected row cannot reappear at the page boundary.
+  const readPage = (after?: { cursorAt: string; id: string }) => db.select({
+    ...duetRunFields, cursorAt: sql<string>`to_char(${heartbeatRuns.createdAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
+  }).from(heartbeatRuns)
     .innerJoin(issues, eq(issues.id, sql`coalesce(${heartbeatRuns.nativeIssueId}, ${heartbeatRuns.issueId})`))
     .where(and(eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId),
       eq(heartbeatRuns.status, "queued"), isNull(heartbeatRuns.startedAt), currentIntake(binding), notExists(alreadyCollected),
-      await duetTaskCondition(db, binding)))
-    .orderBy(asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id)).limit(50);
-  return firstReadableDuetPickup(db, binding, candidates);
+      taskCondition, after ? sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (${after.cursorAt}::timestamptz, ${after.id}::uuid)` : undefined))
+    .orderBy(asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id)).limit(pageSize);
+  let page = await readPage();
+  while (page.length) {
+    const pickup = await firstReadableDuetPickup(db, binding, page);
+    if (pickup || page.length < pageSize) return pickup;
+    page = await readPage(page[page.length - 1]!);
+  }
+  return null;
 }
 
 /** The queued run itself is the replay key. A mailbox reference carries no execution authority. */

@@ -32,6 +32,7 @@ import { useSettledLegacyRunTranscriptCache } from "@/lib/issueDetailCache";
 import { useProjectCreatedItems } from "@/hooks/useProjectCreatedItems";
 import { useRecordActivityItems } from "@/hooks/useRecordActivityItems";
 import { useRoutineEditItems } from "@/hooks/useRoutineEditItems";
+import { useThrottledRefetch } from "@/hooks/useThrottledRefetch";
 import { skillCreatedItems } from "@/components/task-chat/skill-created-items";
 import { taskCreatedItems } from "@/components/task-chat/task-created-items";
 import { useCoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
@@ -2991,13 +2992,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   }, [items, coordinatorEnabled, tailRunId, reportedTasks, sourceTasks, messagedTasks]);
   const lastAgentCommentId = comments.findLast((comment) => comment.authorAgentId)?.id;
   const taskReportKey = [issueId, liveRun?.id, liveRun?.status, liveRun?.startupStage, lastAgentCommentId].join(":");
-  const refreshedTaskReportKey = useRef(taskReportKey);
-  const refetchTaskHandoffs = taskHandoffs.enabled ? taskHandoffs.refetch : null;
-  useEffect(() => {
-    if (refreshedTaskReportKey.current === taskReportKey) return;
-    refreshedTaskReportKey.current = taskReportKey;
-    void refetchTaskHandoffs?.();
-  }, [taskReportKey, refetchTaskHandoffs]);
+  useThrottledRefetch(taskReportKey, taskHandoffs.enabled ? taskHandoffs.refetch : null, taskHandoffs.dataUpdatedAt);
   const tailStartedTasks = useMemo(() => tailTaskCreationItems.flatMap((item) =>
     item.kind === "task_handoff" ? [{ ...item.handoff, animateEntry: item.animateEntry }] : []), [tailTaskCreationItems]);
   const tailMessagedTasks = tailRunId ? messagedTasks.get(tailRunId) ?? NO_LINKED_TASKS : NO_LINKED_TASKS;

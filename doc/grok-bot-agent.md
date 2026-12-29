@@ -195,6 +195,13 @@ call returns pending, check the original request ID with
 `paperclip_grok_operation_status` before starting work. Never send a second
 accept request with a new ID.
 
+During a server restart, an assignment read or operation status check can
+return `pending` with `phase: "reconnecting"`. Wait for `retryAfterMs` and
+repeat that same read with the original IDs. Paperclip keeps the assignment
+and its receipts fenced until Runner reconnects. Do not start new work,
+repeat acceptance, or retry a write while waiting. If Paperclip reports that
+authority has ended, stop.
+
 A compact direct chat offer includes the conversation context, agent
 instructions, a reply report, and the context and history schemas. When the
 offer advertises `paperclip_grok_accept_and_reply`, Grok can accept and
