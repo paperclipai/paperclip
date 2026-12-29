@@ -233,3 +233,13 @@ export async function readTaskQuestionContext(db: Db, input: {
   )).orderBy(desc(issueThreadInteractions.createdAt), desc(issueThreadInteractions.id)).limit(51);
   return { questions: rows.slice(0, 50), truncated: rows.length > 50, guidance: TASK_QUESTION_GUIDANCE };
 }
+
+/**
+ * The open questions for a task history read. An agent often reads only the
+ * history, and a question card is not a comment, so without this the agent
+ * can ask again for what an open card already asks. Empty when none is open.
+ */
+export async function taskHistoryQuestionContext(db: Db, input: Parameters<typeof readTaskQuestionContext>[1]) {
+  const taskQuestionContext = await readTaskQuestionContext(db, input);
+  return taskQuestionContext.questions.length > 0 ? { taskQuestionContext } : {};
+}

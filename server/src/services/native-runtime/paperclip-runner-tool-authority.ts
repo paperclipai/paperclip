@@ -58,7 +58,7 @@ import { TaskAttachmentReadCache, TASK_ATTACHMENT_DEFINITIONS, TASK_ATTACHMENT_S
 import { RUNNER_BRIDGE_READ_OPERATIONS, RUNNER_BRIDGE_SCHEMAS, runnerBridgeDefinitions, readAssignedSkill, executeWorkspaceTool, readWorkspaceUploadFile, openWorkspaceUploadFile, settleRunnerBridgeRead, assertRunnerWorkspacePathAllowed } from "./runner-bridge-tools.js";
 import type { NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
 import { assertCanManageIssueMonitor, eligibleIssueMonitorWait, prepareIssueMonitorUpdate, setTaskMonitorSchema, summarizeIssueMonitor } from "../issue-monitors.js";
-import { readTaskQuestionContext } from "../issue-question-context.js";
+import { readTaskQuestionContext, taskHistoryQuestionContext } from "../issue-question-context.js";
 import { isConversation } from "../agent-conversations.js";
 import { setIssueTitle } from "../issue-title.js";
 import { externalObjectService } from "../external-objects.js";
@@ -1644,13 +1644,14 @@ export class PaperclipRunnerToolAuthority {
           ))
           .orderBy(desc(issueComments.createdAt))
           .limit(limit);
-        // Recording the read and classifying arrivals touch different rows.
-        const [, arrived] = await Promise.all([
+        // Recording the read, classifying arrivals and reading open questions touch different rows.
+        const [, arrived, questionContext] = await Promise.all([
           recordTaskHistoryRead(this.db, { companyId: this.binding.companyId, agentId: this.binding.agentId,
             runId: this.binding.runId, comments }).catch(error =>
             logger.warn({ err: error, runId: this.binding.runId }, "could not record the task history a run read")),
           commentsArrivedDuringRun(this.db, { companyId: this.binding.companyId,
             runId: this.binding.runId, agentId: this.binding.agentId, comments }).catch(() => [] as string[]),
+          taskHistoryQuestionContext(this.db, { ...this.binding, conversationMode: isConversation(context.issue) }),
         ]);
         // Allocate the response-wide schemaBlocks byte budget newest-first so
         // recent comments retain full blocks and older comments report truncation
@@ -1671,7 +1672,7 @@ export class PaperclipRunnerToolAuthority {
             ...projectedBlocks,
           };
         });
-        return { comments: projectedNewestFirst.reverse(), ...taskHistoryHandlingGuidance(arrived) };
+        return { comments: projectedNewestFirst.reverse(), ...questionContext, ...taskHistoryHandlingGuidance(arrived) };
       }
       case "search_tasks": {
         const channelActor = this.#channelActor(context);
