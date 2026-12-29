@@ -138,7 +138,7 @@ vi.mock("@/components/MarkdownEditor", () => ({
       focus: () => {},
     }));
     editorCallbacks.change = onChange;
-    return <div data-testid="mock-editor">{value}</div>;
+    return <div data-testid="mock-editor" contentEditable suppressContentEditableWarning>{value}</div>;
   }),
 }));
 
@@ -428,6 +428,59 @@ it.each([true, false])("interleaves browser sessions with their requests and pre
   expect(anchors()).toEqual(['comment-2', 'browser:session-3', 'comment-4']);
   show();
   expect(anchors()).toEqual(expected);
+});
+
+it("interleaves inline timer receipts chronologically in the thread with Cancel and Reschedule actions", () => {
+  streamlinedState.enabled = true;
+  const onCancelTimer = vi.fn();
+  const onRescheduleTimer = vi.fn();
+  const comments = [0, 4].map((minute) => ({
+    id: `comment-${minute}`, companyId: "company", issueId: "issue",
+    authorType: "user" as const, authorAgentId: null, authorUserId: "board",
+    body: `Message at minute ${minute}`, presentation: null, metadata: null,
+    createdAt: new Date(`2026-09-29T12:0${minute}:00Z`), updatedAt: new Date(`2026-09-29T12:0${minute}:00Z`),
+  }));
+  const issueTimers = [
+    {
+      id: "timer-1",
+      companyId: "company",
+      issueId: "issue",
+      status: "scheduled" as const,
+      fireAt: "2026-09-29T18:00:00.000Z",
+      timezone: "America/Los_Angeles",
+      label: "Switch routine to Private",
+      prompt: "Remind me to switch the routine to Private.",
+      idempotencyKey: null,
+      createdByAgentId: "agent-1",
+      createdByUserId: null,
+      createdByRunId: null,
+      firedAt: null,
+      cancelledAt: null,
+      createdAt: "2026-09-29T12:02:00.000Z",
+      updatedAt: "2026-09-29T12:02:00.000Z",
+    },
+  ];
+  render(
+    <TaskChatThread
+      comments={comments}
+      issueTimers={issueTimers}
+      onCancelTimer={onCancelTimer}
+      onRescheduleTimer={onRescheduleTimer}
+      onAdd={async () => {}}
+    />,
+  );
+  const anchors = Array.from(container.querySelectorAll('[data-thread-anchor]')).map((el) =>
+    el.getAttribute("data-thread-anchor"),
+  );
+  expect(anchors).toEqual(["comment-0", "timer:timer-1", "comment-4"]);
+  const receipt = container.querySelector('[data-slot="issue-timer-receipt"]');
+  expect(receipt?.textContent).toContain("Switch routine to Private");
+  const cancelBtn = Array.from(receipt?.querySelectorAll("button") ?? []).find(
+    (btn) => btn.textContent?.trim() === "Cancel",
+  );
+  expect(cancelBtn).toBeDefined();
+  act(() => cancelBtn?.click());
+  expect(onCancelTimer).toHaveBeenCalledWith("timer-1");
 });
 
 it.each([true, false])("defers hidden content until history is ready and keeps it mounted through refresh (mobile=%s)", async (mobile) => {
@@ -5210,6 +5263,15 @@ describe.each([true, false])("Unanswered question history (conversationMode=%s)"
     expect(onResume).toHaveBeenCalledOnce();
   });
 
+  it("keeps the paused agent notice above the composer without an open question", () => {
+    vi.spyOn(refresh, "uiRefresh", "get").mockReturnValue(true);
+    const agent = { id: "agent", name: "Assistant", status: "paused", pauseReason: "manual" } as Agent;
+    render(<TaskChatThread {...props} comments={[]} interactions={[]} agentMap={new Map([[agent.id, agent]])}
+      currentAssigneeValue={`agent:${agent.id}`} onResumeAssignee={vi.fn()} />);
+    expect(takeover()).toBeNull();
+    expect(container.querySelector('[data-testid="task-chat-composer-dock"] [data-testid="issue-assignee-paused-notice"]')).not.toBeNull();
+  });
+
   it.each([false, true])("removes an old plan approval as soon as the newer document arrives (coordinator=%s)", coordinator => {
     const review = planReviewInteraction();
     planState.data = planDocument();
@@ -8091,6 +8153,42 @@ describe("fast-response causal ordering and queued-tray visibility", () => {
     }
   });
 
+  it("reserves reply space above the fast-response header in coordinator mode and hoists the final reply reference above the agent identity", async () => {
+    const { run, linked, prompt, receipt, answer, props } = exchange();
+    const replyAnswer = { ...answer, replyToCommentId: prompt.id };
+
+    render(
+      <CoordinatorPresentation.Provider value>
+        <TaskChatThread {...props} comments={[prompt, receipt]} activeRun={run} />
+      </CoordinatorPresentation.Provider>,
+    );
+    const receiptEl = container.querySelector("#comment-receipt");
+    const spacer = receiptEl?.querySelector('[data-testid="task-chat-reply-slot-spacer"]');
+    const identity = receiptEl?.querySelector('[data-testid="task-chat-agent-identity"]');
+    expect(spacer).not.toBeNull();
+    expect(identity).not.toBeNull();
+    expect(Boolean(spacer && identity && (spacer.compareDocumentPosition(identity) & Node.DOCUMENT_POSITION_FOLLOWING))).toBe(true);
+    // Live continuation tail must not render a second reserved spacer.
+    expect(container.querySelectorAll('[data-testid="task-chat-reply-slot-spacer"]')).toHaveLength(1);
+
+    render(
+      <CoordinatorPresentation.Provider value>
+        <TaskChatThread {...props} comments={[prompt, receipt, replyAnswer]} linkedRuns={[linked]} />
+      </CoordinatorPresentation.Provider>,
+    );
+    await settleThreadLayout();
+    const replyLines = container.querySelectorAll('[data-testid="task-chat-reply-line"]');
+    const identities = container.querySelectorAll('[data-testid="task-chat-agent-identity"]');
+    expect(replyLines).toHaveLength(1);
+    expect(identities).toHaveLength(1);
+    expect(container.querySelectorAll('[data-testid="task-chat-reply-slot-spacer"]')).toHaveLength(0);
+    expect(Boolean(replyLines[0]!.compareDocumentPosition(identities[0]!) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    const text = container.textContent!;
+    expect(text.indexOf(prompt.body, text.indexOf(prompt.body) + 1)).toBeLessThan(text.indexOf(run.agentName));
+    expect(text.indexOf(run.agentName)).toBeLessThan(text.indexOf(receipt.body));
+    expect(text.indexOf(receipt.body)).toBeLessThan(text.indexOf(replyAnswer.body));
+  });
+
   it("aligns the runner status header with the fast-reply text when the agent identity is omitted", () => {
     const { run, prompt, receipt, props } = exchange();
     render(<TaskChatThread {...props} comments={[prompt, receipt]} activeRun={run} />);
@@ -8106,7 +8204,11 @@ describe("fast-response causal ordering and queued-tray visibility", () => {
 
     render(<TaskChatThread {...props} comments={[prompt]} activeRun={run} />);
     const identityRowWithAgent = container.querySelector('[data-testid="task-chat-runner-identity-row"]');
-    expect(identityRowWithAgent?.querySelector('[data-testid="task-chat-agent-identity"]')?.className).toContain("px-1");
+    const agentIdentity = identityRowWithAgent?.querySelector('[data-testid="task-chat-agent-identity"]');
+    const agentAvatarSlot = identityRowWithAgent?.querySelector('[data-testid="task-chat-agent-avatar"]');
+    expect(agentIdentity?.className).not.toContain("px-1");
+    expect(agentAvatarSlot?.className).toContain("size-5");
+    expect(agentAvatarSlot?.className).toContain("justify-center");
     expect(identityRowWithAgent?.className).not.toContain("px-1");
   });
 

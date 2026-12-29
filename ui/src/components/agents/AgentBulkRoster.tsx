@@ -9,10 +9,12 @@ import { bindAccount } from "@/lib/account-scope";
 import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
 import { getAdapterLabel } from "@/adapters/adapter-display-registry";
 import { bulkAgentDisabledReason, bulkAgentHarness } from "@/lib/bulk-agent-settings";
-import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
+import { useHarnessPolicy } from "@/hooks/useHarnessPolicy";
 import { useAgentRosterColumnPreferences } from "@/hooks/useAgentRosterColumnPreferences";
 import { resolveAgentCreatorProfile } from "@/lib/agent-creator";
+import { buildAgentRosterModelUpgrades } from "@/lib/agent-model-upgrade";
 import { agentRosterColumns, type AgentRosterColumnId } from "@/lib/agent-roster-columns";
+import { AgentModelUpgradeButton } from "./AgentModelUpgradeButton";
 import { buildAgentRosterIndex } from "@/lib/agent-roster-filters";
 import { buildCompanyUserProfileMap } from "@/lib/company-members";
 import { companyUserDirectoryQueryOptions } from "@/lib/companyUserDirectoryQuery";
@@ -99,7 +101,7 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
   renderLastRun?: (agent: Agent) => ReactNode;
 }) {
   const client = useQueryClient();
-  const harnessPolicy = useCloudHarnessPolicy();
+  const harnessPolicy = useHarnessPolicy();
   const openingRef = useRef(false);
   const [opening, setOpening] = useState(false);
   const [openError, setOpenError] = useState("");
@@ -125,6 +127,10 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
   const directoryLoaded = userDirectory.data !== undefined;
   const visible = visibleAgents;
   const rosterIndex = useMemo(() => buildAgentRosterIndex(agents, accounts.data), [agents, accounts.data]);
+  const modelUpgradesByAgentId = useMemo(
+    () => buildAgentRosterModelUpgrades(agents, accounts.data, harnessPolicy),
+    [agents, accounts.data, harnessPolicy],
+  );
   const selectable = visible.filter(a => !bulkAgentDisabledReason(a, harnessPolicy));
   const selectedAgents = useMemo(() => agents.filter(a => selected.includes(a.id) && !bulkAgentDisabledReason(a, harnessPolicy)), [agents, selected, harnessPolicy]);
   const [lastSelection, setLastSelection] = useState<Agent[]>([]);
@@ -228,7 +234,25 @@ export function AgentBulkRoster({ companyId, agents, visibleAgents, renderAgent,
         {renderChat && <td>{renderChat(agent)}</td>}
         {visibleColumnSet.has("status") && <td>{renderStatus ? renderStatus(agent) : <AgentStatusBadge status={agent.status} />}</td>}
         {visibleColumnSet.has("harness") && <td className="whitespace-nowrap text-xs">{metadata.harness.label}</td>}
-        {visibleColumnSet.has("model") && <td className="text-xs">{metadata.model.label}</td>}
+        {visibleColumnSet.has("model") && (
+          <td className="text-xs">
+            <div className="inline-flex items-center gap-1.5">
+              {(() => {
+                const upgrade = modelUpgradesByAgentId.get(agent.id);
+                if (!upgrade) return null;
+                return (
+                  <AgentModelUpgradeButton
+                    companyId={companyId}
+                    agent={agent}
+                    upgrade={upgrade}
+                    onUpgraded={(updated) => setNotice(`Upgraded ${updated.name} to ${upgrade.recommendedModel}.`)}
+                  />
+                );
+              })()}
+              <span>{metadata.model.label}</span>
+            </div>
+          </td>
+        )}
         {visibleColumnSet.has("connection") && <td className="text-xs">{metadata.connection.label}</td>}
         {visibleColumnSet.has("environment") && (
           <td className="whitespace-nowrap text-xs text-muted-foreground">

@@ -403,11 +403,11 @@ describe("AgentConfigForm Dot workspace access draft environment", () => {
     });
     expect(errorText).not.toContain("Workspace files and commands");
 
-    // 3. Cloud deployment hides the toggle even when settings are otherwise local.
+    // 3. Managed runtime deployment hides the toggle even when settings are otherwise local.
     const cloudText = await renderForm((client) => {
       client.setQueryData(queryKeys.health, {
         status: "ok",
-        cloud: { managed: true, managedBy: "paperclip-cloud", stackSlug: "demo", cloudBaseUrl: null },
+        features: { managedRuntime: true },
       });
     });
     expect(cloudText).not.toContain("Workspace files and commands");

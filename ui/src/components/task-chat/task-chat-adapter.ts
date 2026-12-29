@@ -1,3 +1,5 @@
+import { messageExcerpt } from "@/lib/message-thread";
+import type { TaskChatReplyTarget } from "./task-chat-model";
 /**
  * Live adapter: normalize the existing IssueChatComment stream (including
  * optimistic echoes) into the redesign's TaskChatItem[] model. This is the
@@ -76,11 +78,25 @@ export function isConversationSessionStartComment(
   );
 }
 
+const REPLY_PREVIEW_LENGTH = 400;
+
+function replyTargetFor(id: string, target: IssueChatComment | undefined, ctx: TaskChatAdapterContext): TaskChatReplyTarget {
+  if (!target || target.deletedAt) return { id, authorName: "", excerpt: "Earlier message" };
+  const agentId = effectiveAgentId(target);
+  const authorName = agentId ? ctx.agentMap?.get(agentId)?.name ?? "Agent"
+    : target.authorUserId && target.authorUserId === ctx.currentUserId ? "You"
+    : (target.authorUserId && ctx.userLabelMap?.get(target.authorUserId)) || "Someone";
+  const preview = messageExcerpt(target.body, REPLY_PREVIEW_LENGTH);
+  return { id, authorName, excerpt: messageExcerpt(target.body) || "Attachment", ...(preview ? { preview } : {}) };
+}
+
 export function commentsToTaskChatItems(
   comments: IssueChatComment[],
   ctx: TaskChatAdapterContext = {},
 ): TaskChatItem[] {
   const items: TaskChatItem[] = [];
+  const byId = new Map(comments.map((comment) => [comment.id, comment]));
+  let previousMessageId: string | undefined;
   for (const comment of comments) {
     if (comment.deletedAt) continue;
     if (isConversationSessionStartComment(comment)) {
@@ -142,7 +158,12 @@ export function commentsToTaskChatItems(
       ?? comment.runId
       ?? comment.derivedCreatedByRunId
       ?? null;
+    const replyTo = comment.replyToCommentId && (kind === "human" || comment.replyToCommentId !== previousMessageId)
+      ? replyTargetFor(comment.replyToCommentId, byId.get(comment.replyToCommentId), ctx) : undefined;
+    if (kind !== "system") previousMessageId = comment.id;
     items.push({
+      ...(replyTo ? { replyTo } : {}),
+      ...(comment.reactions?.length ? { reactions: comment.reactions } : {}),
       id: comment.id || comment.clientId || `${comment.createdAt}`,
       renderKey: comment.clientId ?? comment.id,
       kind: "message",
@@ -231,15 +252,36 @@ export function groupFastReplies(
     ) continue;
 
     grouped ??= items.slice();
-    grouped[i] = { ...receipt, hasContinuation: true };
+    const receiptIndex = i;
+    let hoistedReportedTasks = receipt.reportedTasks;
+    let hoistedReportedTaskIds: Set<string> | undefined;
+    let hoistedReplyTo = receipt.replyTo;
+    grouped[receiptIndex] = { ...receipt, hasContinuation: true };
     const opening = [receipt.text];
     if (!current) tailOpening = receipt.text;
     while (current) {
       const { reply, turn } = current;
+      if (reply.reportedTasks?.length) {
+        if (!hoistedReportedTasks?.length) {
+          hoistedReportedTasks = reply.reportedTasks;
+        } else {
+          hoistedReportedTaskIds ??= new Set(hoistedReportedTasks.map((task) => task.id));
+          const added = reply.reportedTasks.filter((task) => {
+            if (hoistedReportedTaskIds!.has(task.id)) return false;
+            hoistedReportedTaskIds!.add(task.id);
+            return true;
+          });
+          if (added.length) hoistedReportedTasks = [...hoistedReportedTasks, ...added];
+        }
+      }
+      if (!hoistedReplyTo && reply.replyTo) {
+        hoistedReplyTo = reply.replyTo;
+      }
       const following = continuationAt(items[i + 2]);
       const more = following?.runId === runId && following.authorId === agentId;
+      const { reportedTasks: _droppedReported, replyTo: _droppedReplyTo, ...replyWithoutRef } = reply;
       const continuation = {
-        ...reply,
+        ...replyWithoutRef,
         fastReplyText: more ? receipt.text : opening.join("\n\n"),
         ...(more ? { hasContinuation: true } : {}),
       };
@@ -247,6 +289,14 @@ export function groupFastReplies(
       if (!more) break;
       opening.push(reply.text);
       current = following;
+    }
+    if (hoistedReportedTasks !== receipt.reportedTasks || hoistedReplyTo !== receipt.replyTo) {
+      grouped[receiptIndex] = {
+        ...receipt,
+        hasContinuation: true,
+        ...(hoistedReportedTasks?.length ? { reportedTasks: hoistedReportedTasks } : {}),
+        ...(hoistedReplyTo ? { replyTo: hoistedReplyTo } : {}),
+      };
     }
   }
   return { items: grouped ?? items, tailOpening };

@@ -131,6 +131,7 @@ import { redactRemoteUrlCredential } from "../services/remote-url-credentials.js
 import { connectionIntentDeliveryService } from "../services/connection-intent-delivery.js";
 import { createAgentGrantStore } from "../services/tool-access/connections/agent-grant.js";
 import type { heartbeatService } from "../services/heartbeat.js";
+import { requireDeletionApproval } from "../services/agent-deletion-approval.js";
 
 const COMPANY_INSTALL_DENIAL_REASON =
   "Only someone who can configure this connection can choose this.";
@@ -2271,6 +2272,7 @@ export function toolAccessRoutes(
     const existing = await getAccessibleResource(req, res, svc.getApplication(req.params.applicationId as string), "Tool application not found");
     if (!existing) return;
     assertToolAppMutationAccess(req, existing.companyId);
+    await requireDeletionApproval(db, req.actor, { companyId: existing.companyId, kind: "app", id: existing.id, name: existing.name });
     const application = await svc.deleteApplication(existing.id, connectionRequestContext(req));
     await logActivity(db, {
       companyId: application.companyId,
@@ -2923,6 +2925,10 @@ export function toolAccessRoutes(
     const applicationBefore = await svc.getApplication(existing.applicationId);
     const deleteStoredContent = req.query.deleteStoredContent === "true";
     if (deleteStoredContent) assertBoard(req);
+    await requireDeletionApproval(db, req.actor, {
+      companyId: existing.companyId, kind: "connection", id: existing.id, name: existing.name,
+      details: "Its sign-in is removed and agents lose this access. To use it again, someone has to connect it again.",
+    });
     const pluginKeyBeforeArchive = await aiProviderPlugins.readConnectionPluginKey(existing.companyId, existing.id);
     const { connection, removal } = await svc.archiveConnection(
       existing.id,
@@ -3260,6 +3266,7 @@ export function toolAccessRoutes(
     const existing = await getAccessibleResource(req, res, svc.getProfile(req.params.profileId as string), "Tool profile not found");
     if (!existing) return;
     assertToolAppMutationAccess(req, existing.companyId);
+    await requireDeletionApproval(db, req.actor, { companyId: existing.companyId, kind: "tool profile", id: existing.id, name: existing.name });
     const result = await svc.deleteProfile(existing.id, req.body, connectionRequestContext(req));
     await logActivity(db, {
       companyId: existing.companyId,
@@ -3539,6 +3546,10 @@ export function toolAccessRoutes(
   router.delete("/companies/:companyId/tools/policies/:policyId", managementGuard("connections:profiles", "DELETE /companies/:companyId/tools/policies/:policyId", { personal: true }), async (req, res) => {
     const companyId = req.params.companyId as string;
     assertToolAppMutationAccess(req, companyId);
+    await requireDeletionApproval(db, req.actor, async () => {
+      const policy = (await policySvc.listPolicies(companyId)).find((candidate) => candidate.id === req.params.policyId);
+      return policy ? { companyId, kind: "tool rule", id: policy.id, name: policy.name } : null;
+    });
     const policy = await policySvc.deletePolicy({
       companyId,
         managementContext: connectionRequestContext(req),

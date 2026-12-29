@@ -25,7 +25,7 @@ import {
   createDb,
   heartbeatRuns,
   issueAttachments,
-  issueComments,
+  issueCommentReactions, issueComments,
   issueTreeHolds,
   issueReferenceMentions,
   issueThreadInteractions,
@@ -37,6 +37,7 @@ import {
   startRecoveryPostgres,
 } from "./helpers/recovery-postgres.js";
 import { issueService } from "../services/issues.js";
+import { withReplyContext } from "../services/comment-replies.js";
 import { activityService } from "../services/activity.js";
 import { taskSessionContainsUndoneTurn } from "../services/message-undo.js";
 import { buildNativeSessionHandoff } from "../services/native-runtime/native-session-handoff.js";
@@ -307,6 +308,72 @@ import {
         enableAgentChat: true,
       });
     });
+    it("keeps replies, reactions and the update setting inside one person's chat", async () => {
+      const user = randomUUID();
+      const chat = await create(user), otherChat = await create();
+      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: user, status: "active", membershipRole: "operator" });
+      await ensureHumanRoleDefaultGrants(db, { companyId, principalId: user, membershipRole: "operator", grantedByUserId: null });
+      const [asked, answered] = await db.insert(issueComments).values([
+        { companyId, issueId: chat.id, authorType: "user", authorUserId: user, body: "Which date?" },
+        { companyId, issueId: chat.id, authorType: "agent", authorAgentId: agentId, body: "Friday works." },
+      ]).returning();
+      const [foreign] = await db.insert(issueComments).values({ companyId, issueId: otherChat.id, authorType: "user", authorUserId: otherChat.conversationUserId, body: "Elsewhere" }).returning();
+      const appAs = (actor: Record<string, unknown>) => {
+        const app = express();
+        app.use(express.json());
+        app.use((req, _res, next) => { req.actor = actor as typeof req.actor; next(); });
+        app.use("/api", issueRoutes(db, {} as never));
+        app.use(errorHandler);
+        return app;
+      };
+      const board = (userId: string, companyIds = [companyId]) => ({ type: "board", userId, source: "session", companyIds,
+        memberships: companyIds.map(id => ({ companyId: id, status: "active", membershipRole: "owner" })) });
+      const run = await runFor(chat.id, asked.id), taskRun = await runFor(otherChat.id, foreign.id);
+      const agent = (runId: string) => ({ type: "agent", agentId, companyId, source: "agent_jwt", runId });
+      const owner = appAs(board(user)), reactions = `/api/issues/${chat.id}/comment-reactions`, settings = `/api/issues/${chat.id}/chat-settings`;
+
+      expect((await request(owner).post(reactions).send({ commentId: answered.id, emoji: "👍" })).body)
+        .toMatchObject({ commentId: answered.id, reactions: [{ emoji: "👍", actors: [{ type: "user", id: user }] }] });
+      expect((await request(owner).post(reactions).send({ commentId: answered.id, emoji: "👍" })).body.reactions[0].actors).toHaveLength(1);
+      expect((await request(appAs(agent(run.id))).post(reactions).send({ emoji: "🎉" })).body).toMatchObject({ commentId: asked.id });
+      const listed = (await request(owner).get(`/api/issues/${chat.id}/comments`)).body;
+      expect(listed.find((comment: { id: string }) => comment.id === asked.id).reactions).toMatchObject([{ emoji: "🎉", actors: [{ type: "agent" }] }]);
+      expect((await request(owner).post(reactions).send({ commentId: answered.id, emoji: "👍", remove: true })).body.reactions).toEqual([]);
+      expect((await request(owner).post(reactions).send({ commentId: answered.id, emoji: "not an emoji" })).status).toBe(400);
+      expect((await request(owner).post(reactions).send({ commentId: foreign.id, emoji: "👍" })).status).toBe(422);
+      expect((await request(appAs(board(randomUUID(), []))).post(reactions).send({ commentId: answered.id, emoji: "👍" })).status).toBe(404);
+
+      const [otherTask] = await db.insert(issues).values({ companyId, title: "Other work", status: "in_progress", assigneeAgentId: agentId }).returning();
+      const [note] = await db.insert(issueComments).values({ companyId, issueId: otherTask.id, authorType: "user", authorUserId: user, body: "Thanks" }).returning();
+      const react = async (runId: string, remove: boolean) => (await request(appAs(agent(runId))).post(`/api/issues/${otherTask.id}/comment-reactions`)
+        .send({ commentId: note.id, emoji: "👍", remove })).status;
+      const statuses: number[] = [];
+      for (let turn = 0; turn < 21; turn += 1) statuses.push(await react(run.id, turn % 2 === 1));
+      expect(statuses).toEqual([...Array(20).fill(200), 429]);
+      expect(await react(randomUUID(), false)).toBeGreaterThanOrEqual(400);
+      expect(await db.select().from(issueCommentReactions).where(eq(issueCommentReactions.commentId, note.id))).toEqual([]);
+
+      expect((await request(owner).get(settings)).body).toMatchObject({ updateLevel: "results", updateNote: null });
+      expect((await request(appAs(agent(run.id))).put(settings).send({ updateLevel: "needs_me", updateNote: "only if you need me" })).body)
+        .toMatchObject({ updateLevel: "needs_me", updateNote: "only if you need me", updatedByType: "agent" });
+      expect((await request(appAs(agent(taskRun.id))).put(settings).send({ updateLevel: "results" })).status).toBe(403);
+      expect((await request(appAs(board(randomUUID(), []))).put(settings).send({ updateLevel: "results" })).status).toBe(404);
+      expect((await request(owner).get(settings)).body.updateLevel).toBe("needs_me");
+
+      const reply = await issueService(db).addComment(chat.id, "Then Friday.", { userId: user }, { replyToCommentId: answered.id });
+      expect(reply.replyToCommentId).toBe(answered.id);
+      expect((await withReplyContext(db, { companyId }, [{ id: reply.id, body: reply.body }]))[0].body).toContain('your message: "Friday works."');
+      await expect(issueService(db).addComment(chat.id, "Wrong chat", { userId: user }, { replyToCommentId: foreign.id })).rejects.toMatchObject({ status: 422 });
+
+      const [task] = await db.insert(issues).values({ companyId, title: "Book the hall", status: "backlog", createdByUserId: user }).returning();
+      const [question] = await db.insert(issueComments).values({ companyId, issueId: task.id, authorType: "agent", authorAgentId: agentId, body: "Which hall?" }).returning();
+      const update = (body: Record<string, unknown>) => request(owner).patch(`/api/issues/${task.id}`).send(body);
+      expect((await update({ comment: "The big one.", assigneeUserId: user, replyToCommentId: question.id })).body.comment).toMatchObject({ replyToCommentId: question.id });
+      expect((await update({ comment: "Lost.", title: "Changed", replyToCommentId: foreign.id })).status).toBe(422);
+      expect((await issueService(db).getById(task.id))?.title).toBe("Book the hall");
+      expect((await update({ title: "Changed", replyToCommentId: question.id })).status).toBe(400);
+    });
+
     it("deduplicates concurrent message retries and preserves recoverable delivery", async () => {
       const issue = await create();
       const clientRequestId = randomUUID();
@@ -1348,7 +1415,7 @@ describe("chat prompt policy", () => {
   });
 
   it("tells chat overviews to state their observation time from the message timestamp", () => {
-    expect(AGENT_CHAT_DIRECTIVE).toContain("say when that picture is from as a clock time in UTC, such as \"As of 15:26 UTC\"");
+    expect(AGENT_CHAT_DIRECTIVE).toContain("say when that picture is from as a clock time in the person's time zone when this prompt names it, such as \"As of 10:26 AM\", and otherwise in UTC, such as \"As of 15:26 UTC\"");
     expect(AGENT_CHAT_DIRECTIVE).toContain("Use the time of the person's latest message, which this prompt lists with each new comment");
   });
 

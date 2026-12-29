@@ -89,6 +89,7 @@ vi.mock("../../vendor/paperclip-runner/index.js", async (importOriginal) => {
 import {
   createRunnerdBackend,
   migrateRunnerdStateRootForExecution,
+  recoverPluginRunnerCheckpoint,
   scopedRunnerdStateRoot,
 } from "./native-session-executor.js";
 import { verifyPluginRunnerTaskReattachment } from "./plugin-runner-task.js";
@@ -1039,6 +1040,250 @@ databaseSuite("plugin resume and bootstrap cold fallback", () => {
     expect(transportOptions.prpIdentity).toMatchObject({
       runId: run2Id,
       environmentLeaseId: lease1Id,
+    });
+  });
+
+  it("recovers a settled same-task resumed plugin checkpoint without passing empty resumeFrom", async () => {
+    useIsolatedPaperclipHome();
+    const base = await seedBase("same-task-resumed-checkpoint");
+    const run1Id = randomUUID();
+    const run2Id = randomUUID();
+    const lease1Id = randomUUID();
+    const lease2Id = randomUUID();
+    const runnerInstanceId = randomUUID();
+    const contractId = randomUUID();
+    const now = new Date();
+    const future = new Date(now.getTime() + 600_000);
+    const controller = await currentNativeControllerIdentity();
+
+    const exec1 = makeExecution({ ...base, runId: run1Id, lifecycleMode: "warm" });
+    const exec2 = makeExecution({ ...base, runId: run2Id, lifecycleMode: "warm" });
+
+    await db.insert(completionContracts).values({
+      id: contractId,
+      companyId: base.companyId,
+      issueId: base.issueId,
+      revision: 1,
+      schemaVersion: "paperclip.completion-contract.v1",
+      policyVersion: "v1",
+      risk: "low",
+      completionAuthority: "agent",
+      incompleteCriteriaPolicy: "block",
+      contractJson: {},
+      canonicalSha256: "a".repeat(64),
+      createdByActorType: "user",
+      createdByActorId: "fixture",
+    });
+    await db.insert(heartbeatRuns).values([
+      {
+        id: run1Id,
+        companyId: base.companyId,
+        agentId: base.agentId,
+        issueId: base.issueId,
+        nativeIssueId: base.issueId,
+        nativeSessionId: base.normalizedSessionId,
+        invocationSource: "manual",
+        runtimeMode: "native",
+        status: "succeeded",
+        finishedAt: now,
+        runnerInstanceId,
+        completionContractId: contractId,
+        runnerProfileJson: { nativeExecutionInput: exec1 },
+      },
+      {
+        id: run2Id,
+        companyId: base.companyId,
+        agentId: base.agentId,
+        issueId: base.issueId,
+        nativeIssueId: base.issueId,
+        nativeSessionId: base.normalizedSessionId,
+        invocationSource: "manual",
+        runtimeMode: "native",
+        status: "running",
+        runnerInstanceId,
+        runnerProfileJson: { nativeExecutionInput: exec2 },
+      },
+    ]);
+    const [resultRow] = await db.insert(nativeRunResults).values({
+      companyId: base.companyId,
+      issueId: base.issueId,
+      runId: run1Id,
+      completionContractId: contractId,
+      serverFingerprint: "same-task-resumed-checkpoint",
+      schemaStatus: "accepted",
+      resultJson: {},
+      canonicalSha256: "b".repeat(64),
+    }).returning();
+    await db.insert(nativeRunFinalizations).values({
+      runId: run1Id,
+      companyId: base.companyId,
+      issueId: base.issueId,
+      attempt: 1,
+      phase: "committed",
+      resultId: resultRow!.id,
+      controllerPid: controller.pid,
+      controllerProcessStartedAt: controller.processStartedAt,
+      controllerBootId: controller.bootId,
+    });
+    const identity1 = {
+      runnerInstanceId,
+      environmentLeaseId: lease1Id,
+      runId: run1Id,
+      normalizedSessionId: base.normalizedSessionId,
+      turnId: `turn-${run1Id}`,
+      itemId: `item-${run1Id}`,
+    };
+    await db.insert(environmentLeases).values([
+      {
+        id: lease1Id,
+        companyId: base.companyId,
+        environmentId: base.environmentId,
+        issueId: base.issueId,
+        heartbeatRunId: run1Id,
+        provider: "plugin:fixture:tasks",
+        providerLeaseId: "same-physical-task",
+        status: "retained",
+        leasePolicy: "reuse_by_environment",
+        expiresAt: future,
+        metadata: {
+          driver: "plugin",
+          pluginId: "fixture",
+          driverKey: "tasks",
+          runnerTaskLease: true,
+          runnerTaskDispatched: true,
+          runnerTaskExecutionStopped: false,
+          runnerTaskSessionRetained: true,
+          runnerTaskIdentity: {
+            runnerId: identity1.runnerInstanceId,
+            leaseId: identity1.environmentLeaseId,
+            runId: identity1.runId,
+            sessionId: identity1.normalizedSessionId,
+            turnId: identity1.turnId,
+            itemId: identity1.itemId,
+          },
+        },
+      },
+      {
+        id: lease2Id,
+        companyId: base.companyId,
+        environmentId: base.environmentId,
+        issueId: base.issueId,
+        heartbeatRunId: run2Id,
+        provider: "plugin:fixture:tasks",
+        providerLeaseId: "same-physical-task",
+        status: "active",
+        leasePolicy: "reuse_by_environment",
+        expiresAt: future,
+        metadata: {
+          driver: "plugin",
+          pluginId: "fixture",
+          driverKey: "tasks",
+          runnerTaskLease: true,
+          runnerTaskReused: true,
+          runnerTaskPreviousLeaseId: lease1Id,
+        },
+      },
+    ]);
+
+    // Real resolver returns "" when a resumed lease still points at the predecessor's physical task.
+    await expect(
+      resolvePluginTaskResume(db, {
+        companyId: base.companyId,
+        leaseId: lease2Id,
+        priorIdentity: identity1,
+        inspectCheckpoint: true,
+        allowSameProviderTask: true,
+      }),
+    ).resolves.toBe("");
+
+    const root = scopedRunnerdStateRoot(exec2);
+    createdRunRoots.push(root);
+    ensurePrivateRoot(root, ["control-plane"]);
+    writeFileSync(
+      join(root, "control-plane", "control-plane-state.json"),
+      JSON.stringify({
+        schema: "paperclip.runner.durable.control-plane-state.v1",
+        identity: identity1,
+        commands: [{ commandId: "turn-start", controllerSeq: 1, type: "turn.start", status: "completed" }],
+        committedEvents: [{ eventType: "run.terminal", envelope: { ...identity1, payload: { reportedWorkDisposition: "done" } } }],
+      }),
+      { mode: 0o600 },
+    );
+    writeFileSync(
+      join(root, "plugin-runner-state.json"),
+      JSON.stringify({
+        schema: "paperclip.runner.durable.state.v1",
+        lifecycle: "suspended",
+        ...identity1,
+      }),
+      { mode: 0o600 },
+    );
+
+    const parsedOperations: Array<ReturnType<typeof environmentTaskOperationSchema.parse>> = [];
+    const runnerTask = vi.fn(async (rawOp: unknown) => {
+      const op = environmentTaskOperationSchema.parse(rawOp);
+      parsedOperations.push(op);
+      if (op.kind === "describe") {
+        return {
+          kind: "description",
+          taskId: "same-physical-task",
+          launchPreparationVersion: 1,
+          projectAuthCheckVersion: 1,
+          warmTaskVersion: 1,
+          runner: { version: "1.0.0", digest: `sha256:${"a".repeat(64)}` },
+        };
+      }
+      if (op.kind === "read_state") {
+        return {
+          kind: "state",
+          taskId: "same-physical-task",
+          state: {
+            schema: "paperclip.runner.durable.state.v1",
+            ...identity1,
+            lifecycle: "suspended",
+            lastControllerCommandSeq: 1,
+            ackedSourceSeq: 3,
+            nextSourceSeq: 4,
+            outbox: [],
+            processedCommands: {
+              "turn-start": { commandId: "turn-start", controllerSeq: 1, commandType: "turn.start", status: "completed" },
+            },
+            pendingTerminalDelivery: null,
+            pendingProviderCleanup: null,
+            warmTransition: null,
+          },
+        };
+      }
+      throw new Error(`Unexpected operation: ${op.kind}`);
+    });
+
+    await expect(
+      recoverPluginRunnerCheckpoint(
+        {
+          db,
+          execution: exec2,
+          allowResumedTaskRecovery: true,
+          runnerExecutionTarget: {
+            kind: "remote",
+            transport: "sandbox",
+            remoteCwd: ".",
+            leaseId: lease2Id,
+            reusableLeaseConfigured: true,
+            runnerTask: runnerTask as never,
+            sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: "same-physical-task" },
+          } as never,
+        },
+        root,
+      ),
+    ).resolves.toBeUndefined();
+
+    const readStateOp = parsedOperations.find((op) => op.kind === "read_state");
+    expect(readStateOp).toBeDefined();
+    expect(readStateOp && "resumeFrom" in readStateOp ? readStateOp.resumeFrom : undefined).toBeUndefined();
+    expect(JSON.parse(readFileSync(join(root, "plugin-runner-state.json"), "utf8"))).toEqual({
+      schema: "paperclip.runner.durable.state.v1",
+      lifecycle: "suspended",
+      ...identity1,
     });
   });
 

@@ -11,6 +11,7 @@ import { createGrokSubagentProtocolGuard } from "./grok-subagent-protocol.js";
 import { resolveClaudeEffort, createClaudeEffortAdmission } from "./claude-effort.js";
 import { CLAUDE_ASYNC_TASKS_CAPABILITY } from "./claude-background-tasks.js";
 import { ClaudeProviderCycles } from "./claude-provider-turns.js";
+import { createAcpxInlineImageTracker, type AcpxInlineImageTracker } from "./acp-inline-images.js";
 import { ANTIGRAVITY_MODEL_UNAVAILABLE, acpxProviderFailure, acpxTypedSessionFailureClientCapabilities, acpxTypedTerminalSessionFailure, type AcpxTerminalSessionFailure } from "./provider-failure.js";
 import type { QualifiedAcpxAgent } from "./qualified-profiles.js";
 import { AcpxTurnSettledError, type AcpxTurnControlMode } from "./turn-controls.js";
@@ -140,7 +141,7 @@ interface AcpxRuntimeExtensionBoundary {
   promptDispatch: { turn: AcpxRuntimeExtensionTurn; journal: AcpxTurnDispatchJournal; failure?: { error: unknown } } | null;
 }
 
-const CLAUDE_STEERING_REMINDER = "<system-reminder>The user sent this message while you work. Before your next tool call, write one short message to the user that says what you understood or changed. Then continue. If a command moved to the background, its result arrives by itself: do not start another command only to wait for it, and do not tell the user about background commands or their notices.</system-reminder>";
+const CLAUDE_STEERING_REMINDER = "<system-reminder>The user sent this message while you work. Before your next tool call, write one short message to the user that says what you understood or changed. Then continue. The person keeps only your final response of this turn; the messages before it fold away with the work. If you already answered an earlier message in this turn, put that answer into the final response again, complete. If a command moved to the background, its result arrives by itself: do not start another command only to wait for it, and do not tell the user about background commands or their notices.</system-reminder>";
 
 function activeTurnControlRequest(agent: QualifiedAcpxAgent, mode: AcpxTurnControlMode, sessionId: string, text: string): {
   method: string;
@@ -547,9 +548,11 @@ export async function openQualifiedAcpxRuntime(
   const extensionBoundary: AcpxRuntimeExtensionBoundary = {
     active: null, sessionIds: new Set(), steering: null, promptDispatch: null,
   };
+  const inlineImages = createAcpxInlineImageTracker(options.cwd);
   const providerCycles = options.profile.agent === "claude" ? new ClaudeProviderCycles({
     sessionId: () => extensionBoundary.sessionIds.values().next().value ?? null,
     promptActive: () => extensionBoundary.active !== null && extensionBoundary.active !== providerCycleTurn.active,
+    cwd: options.cwd,
   }) : null;
   const ownsExtensionTurn = (active: AcpxRuntimeExtensionTurn, params: Record<string, unknown>): boolean =>
     extensionBoundary.active === active && !active.signal.aborted
@@ -778,6 +781,7 @@ export async function openQualifiedAcpxRuntime(
       }
       permissionReplies.observe(direction, message);
       grokSteering?.observe(direction, message);
+      inlineImages.observe(direction, message);
       const active = extensionBoundary.active;
       // ACPX calls this synchronously before it writes an outbound message to
       // the provider stream, so the record is durable before the prompt leaves.
@@ -1057,6 +1061,7 @@ export async function openQualifiedAcpxRuntime(
       promptReceipts,
       providerCycles ? { cycles: providerCycles, turn: providerCycleTurn } : null,
       grokSteering,
+      inlineImages,
     );
   } catch (error) {
     const cleanupReason = "ACPX runtime identity validation failed";
@@ -1519,6 +1524,7 @@ function runtimePort(
   promptReceipts?: ReturnType<typeof createAcpxPromptReceiptCollector>,
   providerCycles?: { cycles: ClaudeProviderCycles; turn: { active: AcpxRuntimeExtensionTurn | null } } | null,
   grokSteering?: GrokLiveSteering | null,
+  inlineImages?: AcpxInlineImageTracker | null,
 ): AcpxRuntimePort {
   extensionBoundary.sessionIds = new Set([identity.backendSessionId]);
   let cycleStream: AcpxProviderCycleStream | null = null;
@@ -1946,6 +1952,7 @@ function runtimePort(
       promptUsage?.begin(input.requestId, identity.backendSessionId);
       promptReceipts?.begin(input.requestId, identity.backendSessionId);
       grokSteering?.begin(identity.backendSessionId);
+      inlineImages?.begin(identity.backendSessionId);
       // A guardian can outlive the provider while ACP awaits a callback.
       // Native exit or a typed ACP agent disconnect retires this turn; losing
       // the controller connection must preserve deliverable input instead.
@@ -2042,13 +2049,27 @@ function runtimePort(
         },
         events: (async function* () {
           const iterator = guarded.events[Symbol.asyncIterator]();
+          let yieldedTextChunkCount = 0;
           try {
             for (;;) {
               const next = await abortableExtensionResult(iterator.next(), providerDeath.signal);
               if (next.done) break;
               approval.signal.throwIfAborted();
+              if (inlineImages) {
+                for (const imageEvent of await inlineImages.drainReady(yieldedTextChunkCount)) {
+                  yield imageEvent;
+                }
+              }
               if (grokSteering) yield* grokSteering.takeReads();
               yield next.value;
+              if (next.value.type === "text_delta" && next.value.stream !== "thought") {
+                yieldedTextChunkCount += 1;
+              }
+            }
+            if (inlineImages) {
+              for (const imageEvent of await inlineImages.drainRemaining()) {
+                yield imageEvent;
+              }
             }
           } catch (error) {
             approval.signal.throwIfAborted();
