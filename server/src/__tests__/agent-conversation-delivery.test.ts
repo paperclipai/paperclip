@@ -376,13 +376,19 @@ const support = await getEmbeddedPostgresTestSupport();
   });
 
   it("reports a subtask that stops after its parent finished", async () => {
-    const f = await handedOffWithSubtask("done");
-    await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.subtask.id, kind: "stranded_assigned_issue", status: "active",
-      ownerType: "board", cause: "stranded_assigned_issue", fingerprint: f.subtask.id, evidence: {}, nextAction: "Look at it" });
+    const f = await handedOffWithSubtask("done"), other = await handedOffWithSubtask("done"), hidden = await handedOffWithSubtask("done");
+    const [owner] = await db.insert(agents).values({ companyId: hidden.companyId, name: "Private worker", adapterType: "process" }).returning();
+    await db.update(issues).set({ visibility: "private", assigneeAgentId: owner!.id, responsibleUserId: "someone-else" }).where(eq(issues.id, hidden.subtask.id));
+    await db.insert(issueRecoveryActions).values([f, other, hidden].map(({ companyId, subtask }) => ({ companyId, sourceIssueId: subtask.id,
+      kind: "stranded_assigned_issue", status: "active", ownerType: "board", cause: "stranded_assigned_issue", fingerprint: subtask.id, evidence: {},
+      nextAction: "Look at it" })));
     const service = chatCompletionDeliveryService(db, { wakeup: vi.fn(async () => null) });
     await service.sweepPending();
     await service.sweepPending();
     expect(await f.reports()).toMatchObject([{ outcome: "stopped" }]);
+    expect(await other.links()).toMatchObject([{ conversationId: other.chat.id }]);
+    expect(await other.reports()).toMatchObject([{ outcome: "stopped" }]);
+    expect(await hidden.links()).toEqual([]);
   });
 
   it("tells the report on a finished task what its open subtask waits for at that moment", async () => {

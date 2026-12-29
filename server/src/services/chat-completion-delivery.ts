@@ -138,12 +138,14 @@ async function followLateSubtasks(tx: Connection, subtasks: SQL | undefined) {
     .innerJoin(chat, and(eq(chat.id, handoffs.conversationId), eq(chat.companyId, handoffs.companyId)))
     .where(and(subtasks, isNull(issues.conversationAgentId), isNull(issues.hiddenAt),
       notExists(tx.select({ taskId: own.taskId }).from(own).where(eq(own.taskId, issues.id)))));
-  const rows: (typeof handoffs.$inferInsert)[] = [];
-  for (const { userId, ...link } of candidates) {
-    const [readable] = await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.id, link.taskId), eq(issues.companyId, link.companyId),
-      await readableInChat(tx, { ...link, userId })));
-    if (readable) rows.push({ ...link, origin: "followed" });
-  }
+  if (!candidates.length) return;
+  const readers = [...new Map(candidates.map(candidate => [`${candidate.companyId}:${candidate.agentId}:${candidate.userId}`, candidate])).values()];
+  const readable = await tx.select({ id: issues.id }).from(issues).where(or(...await Promise.all(readers.map(async reader => and(
+    eq(issues.companyId, reader.companyId), await readableInChat(tx, reader),
+    inUuidArray(issues.id, candidates.filter(candidate => candidate.companyId === reader.companyId && candidate.agentId === reader.agentId
+      && candidate.userId === reader.userId).map(candidate => candidate.taskId)))))));
+  const readableIds = new Set(readable.map(task => task.id));
+  const rows = candidates.filter(candidate => readableIds.has(candidate.taskId)).map(({ userId: _reader, ...link }) => ({ ...link, origin: "followed" as const }));
   if (rows.length) await tx.insert(handoffs).values(rows).onConflictDoNothing();
 }
 
