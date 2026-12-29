@@ -6,6 +6,7 @@ import {
   assertSameOrigin,
   HOSTED_RESERVED_LABELS_ENV,
   HOSTED_SHARED_STAGING_HOSTS_ENV,
+  HOSTED_SHARED_STAGING_HOSTS_NONE,
   HOSTED_TEST_DOMAIN_SUFFIXES_ENV,
   hostedTarget,
 } from "./hosted-guard.js";
@@ -31,8 +32,32 @@ describe("hosted target guard", () => {
     }
   });
 
-  it("fails closed when shared staging exclusions or reserved labels are malformed", () => {
-    for (const bad of [`https://${sharedStaging}`, "single-label", `*.staging.example.test`, `${sharedStaging},https://other.test`]) {
+  it("fails closed when shared staging exclusions are unset, blank, or malformed", () => {
+    for (const unset of [undefined, "", "   "]) {
+      const envWithoutShared: NodeJS.ProcessEnv = {
+        [HOSTED_TEST_DOMAIN_SUFFIXES_ENV]: "staging.example.test,test.example.test",
+        ...(unset !== undefined ? { [HOSTED_SHARED_STAGING_HOSTS_ENV]: unset } : {}),
+      };
+      expect(() => hostedTarget(`https://${sharedStaging}`, sharedStaging, envWithoutShared)).toThrow(
+        /PAPERCLIP_HOSTED_SHARED_STAGING_HOSTS/,
+      );
+      expect(() => hostedTarget(`https://${approved}`, approved, envWithoutShared)).toThrow(
+        /PAPERCLIP_HOSTED_SHARED_STAGING_HOSTS/,
+      );
+    }
+    expect(
+      hostedTarget(`https://${approved}`, approved, {
+        [HOSTED_TEST_DOMAIN_SUFFIXES_ENV]: "staging.example.test,test.example.test",
+        [HOSTED_SHARED_STAGING_HOSTS_ENV]: HOSTED_SHARED_STAGING_HOSTS_NONE,
+      }),
+    ).toEqual({ baseUrl: `https://${approved}`, host: approved });
+    for (const bad of [
+      `https://${sharedStaging}`,
+      "single-label",
+      `*.staging.example.test`,
+      `${sharedStaging},https://other.test`,
+      `${HOSTED_SHARED_STAGING_HOSTS_NONE},${sharedStaging}`,
+    ]) {
       expect(
         () => hostedTarget(`https://${sharedStaging}`, sharedStaging, {
           ...testEnv,

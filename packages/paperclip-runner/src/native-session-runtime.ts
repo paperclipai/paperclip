@@ -466,6 +466,14 @@ export interface ExecuteNativeSessionOptions {
     event: PrpEvent;
   }) => PrpStructuredRunResult | null;
   providerTurnWait?: ProviderTurnWaitOptions;
+  /**
+   * Request one bounded disposition-only recovery turn on the still-open
+   * session when a clean `turn.completed` arrives without a semantic result
+   * and `resolveMissingResult` does not settle it. Avoids quarantining warm
+   * sessions and enables disposition recovery on remote plugin sandboxes
+   * where cross-attempt checkpoint resume is unavailable.
+   */
+  inSessionDispositionRecovery?: boolean;
 }
 
 function isTurnTerminal(event: PrpEvent): boolean {
@@ -1764,8 +1772,9 @@ async function consumeTurn(
             governedResult: compactionResult,
           };
         }
-        if (semanticResultProposal === null && governedResult === null && inputTimers.size === 0 &&
-            awaitsProviderTurn(event) && providerTurnWait.begin(event)) {
+        const awaitedProviderTurn = semanticResultProposal === null && governedResult === null &&
+          inputTimers.size === 0 && awaitsProviderTurn(event);
+        if (awaitedProviderTurn && providerTurnWait.begin(event)) {
           await checkpointProviderTurn?.(appendAbort.signal, event.sourceSeq);
           appendAbort.signal.throwIfAborted();
           continue;
@@ -1778,6 +1787,7 @@ async function consumeTurn(
           eventCount,
           highestContiguousSourceSeq,
           governedResult,
+          ...(awaitedProviderTurn ? { providerTurnWaitEnded: true } : {}),
         };
       }
     }
@@ -3139,6 +3149,29 @@ export async function executeNativeSession(
         requestedCollaborationMode: "executionMode" in input ? input.executionMode : "default" as const,
       };
     };
+    const inSessionDispositionTurn = () => {
+      const envelope = buildNativeModelEnvelope(input);
+      envelope.completionContract = structuredClone(input.completionContract.contract);
+      if ("requestedSkills" in envelope) envelope.requestedSkills = [];
+      if ("foundryTurnInput" in envelope) delete envelope.foundryTurnInput;
+      envelope.task.prompt = [
+        "Paperclip semantic-result recovery for the previous completed turn.",
+        "The previous turn ended without paperclip_finish or paperclip_block, so Paperclip cannot settle this task.",
+        "Do not repeat completed work or your final answer. If you intended to wait for a background check or external event, schedule a task monitor with set_task_monitor and yield with paperclip_finish (reportedWorkDisposition: \"yielded\", continuation.kind: \"monitor\").",
+        "Otherwise, invoke exactly one paperclip_finish or paperclip_block with the accurate current disposition, and stop.",
+      ].join("\n");
+      if ("workspace" in envelope && envelope.workspace && recoveredSnapshot.workingDirectory) {
+        envelope.workspace.cwd = recoveredSnapshot.workingDirectory;
+      }
+      return {
+        message: { role: "user" as const, text: JSON.stringify(envelope) },
+        dispositionOnlyRecovery: true as const,
+        requestedCollaborationMode:
+          input.provider.kind === "cursor_cloud"
+            ? ("default" as const)
+            : ("executionMode" in input ? input.executionMode : ("default" as const)),
+      };
+    };
     let restartContinuationStarted = false;
     let ownTurnId: string | null = null;
     let providerStartedTurnId: string | null = null;
@@ -3147,7 +3180,11 @@ export async function executeNativeSession(
     let settleStartupDecision: () => void = () => undefined;
     const startupDecision = new Promise<void>(resolve => { settleStartupDecision = resolve; });
     let continuationDispositionRequested = false;
+    let inSessionDispositionRequested = false;
     let dispositionRecoveryAttempted = false;
+    let resolvedMissingResultCache:
+      | { sourceEventId: string; result: PrpStructuredRunResult | null; error?: unknown }
+      | null = null;
     // The consumer may already be running when a continuation starts, and the
     // continuation can complete before its start checkpoint settles. A
     // terminal waits for this setup so it neither misses the borrowed turn nor
@@ -3191,6 +3228,68 @@ export async function executeNativeSession(
       await checkpoint(signal);
       return true;
     };
+    const requestInSessionDisposition = async (event: PrpEvent, signal: AbortSignal) => {
+      if (
+        options.inSessionDispositionRecovery !== true ||
+        inSessionDispositionRequested ||
+        continuationDispositionRequested ||
+        dispositionRecoveryAttempted ||
+        options.sessionCompaction ||
+        options.sessionGoalControl ||
+        options.resumeSessionGoalHeartbeat ||
+        event.eventType !== "turn.completed" ||
+        event.payload?.error != null ||
+        persistedSession?.dispositionOnlyRecoveryConsumed === true ||
+        inheritedDispositionTurnId !== null
+      ) {
+        return false;
+      }
+      const snapshot = await session.snapshot();
+      signal.throwIfAborted();
+      if (
+        snapshot.semanticResult ||
+        snapshot.activeTurnId ||
+        snapshot.goal ||
+        snapshot.pendingRuntimeRequests?.length ||
+        snapshot.dispositionOnlyRecoveryConsumed === true ||
+        (await session.result()) !== null
+      ) {
+        return false;
+      }
+      signal.throwIfAborted();
+      if (options.resolveMissingResult) {
+        try {
+          const recoveredResult = await options.resolveMissingResult({
+            turnId: event.turnId ?? null,
+            terminalEvent: event,
+          });
+          signal.throwIfAborted();
+          resolvedMissingResultCache = {
+            sourceEventId: event.sourceEventId,
+            result: recoveredResult,
+          };
+          if (recoveredResult !== null) return false;
+        } catch (error) {
+          resolvedMissingResultCache = {
+            sourceEventId: event.sourceEventId,
+            result: null,
+            error,
+          };
+          return false;
+        }
+      }
+      inSessionDispositionRequested = true;
+      dispositionRecoveryAttempted = true;
+      const checkpointSnapshot = snapshot.awaitingProviderTurn
+        ? (({ awaitingProviderTurn: _cleared, ...cleared }) => cleared)(snapshot)
+        : snapshot;
+      await persistCheckpoint(checkpointSnapshot, signal);
+      signal.throwIfAborted();
+      const dispositionTurn = await session.startTurn(inSessionDispositionTurn());
+      recordedDispositionRecoveryTurnId = dispositionTurn.turnId;
+      await checkpoint(signal);
+      return true;
+    };
     const supersededByRestartContinuation = async (event: PrpEvent, signal: AbortSignal) => {
       if (!recovered || event.eventType !== "turn.failed" ||
           !isNativeRestartInterruption(event.payload.error) || !event.turnId) return false;
@@ -3205,6 +3304,7 @@ export async function executeNativeSession(
     };
     const resumeInterruptedTurn = async (event: PrpEvent, signal: AbortSignal) => {
       if (await requestContinuationDisposition(event, signal)) return true;
+      if (await requestInSessionDisposition(event, signal)) return true;
       const restoredAtStartup = recovered && options.resumeInterruptedTurn === true &&
         (event.turnId === persistedSession?.activeTurnId || event.turnId === providerStartedTurnId);
       // The task turn this execution started is its own, whether the session
@@ -3695,10 +3795,18 @@ export async function executeNativeSession(
             );
           }
           if (settledCompletion === null && options.resolveMissingResult) {
-            const recoveredResult = await options.resolveMissingResult({
-              turnId: terminalEvent.turnId ?? null,
-              terminalEvent,
-            });
+            let recoveredResult: PrpStructuredRunResult | null;
+            if (resolvedMissingResultCache?.sourceEventId === terminalEvent.sourceEventId) {
+              if ("error" in resolvedMissingResultCache && resolvedMissingResultCache.error !== undefined) {
+                throw resolvedMissingResultCache.error;
+              }
+              recoveredResult = resolvedMissingResultCache.result;
+            } else {
+              recoveredResult = await options.resolveMissingResult({
+                turnId: terminalEvent.turnId ?? null,
+                terminalEvent,
+              });
+            }
             signal.throwIfAborted();
             if (recoveredResult !== null) {
               settledCompletion = {

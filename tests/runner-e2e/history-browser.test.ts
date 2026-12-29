@@ -72,13 +72,28 @@ describe("E2E history organization", () => {
     const { campaign } = fixture(); const measured = JSON.stringify(campaign);
     await writeFile(path.join(root, "history.json"), original); await writeFile(path.join(root, "campaign.json"), measured);
     const output = path.join(root, "output");
-    const history = await refreshHistoryIndex({ history: path.join(root, "history.json"), output, publicCampaign: path.join(root, "campaign.json"), publicUrl: "https://pages.paperclip.ing/evals-qa-basics/", preset: "qa-smoke" });
+    const history = await refreshHistoryIndex({ history: path.join(root, "history.json"), output, publicCampaign: path.join(root, "campaign.json"), publicUrl: "https://pages.paperclip.ing/evals-qa-basics/", preset: "qa-smoke", env: {} });
     expect(history.campaigns[0]).toMatchObject({ campaignId: campaign.campaignId, generatedAt: campaign.generatedAt, source: campaign.source,
       suites: campaign.suites, selected: campaign.selected, passed: campaign.passed, preset: "qa-smoke" });
     expect(await readFile(path.join(root, "history.json"), "utf8")).toBe(original);
     expect(await readFile(path.join(root, "campaign.json"), "utf8")).toBe(measured);
-    expect(await readFile(path.join(output, "index.html"), "utf8")).toContain('data-index-preset-link="qa-smoke"');
+    const indexHtml = await readFile(path.join(output, "index.html"), "utf8");
+    expect(indexHtml).toContain('data-index-preset-link="qa-smoke"');
+    expect(indexHtml).toContain('href="./campaigns/chat-catalog-overview-20261029-175400z/" data-nav-catalog');
+    expect(indexHtml).not.toContain("history.example.test");
     await expect(refreshHistoryIndex({ history: path.join(output, "history.json"), output, publicCampaign: path.join(root, "campaign.json"), publicUrl: "https://pages.paperclip.ing/evals-qa-basics/" })).rejects.toThrow("already exists");
+  });
+
+  it("derives the catalog link in refreshed index.html from retained campaign URLs when origin env vars are unset", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "e2e-history-origin-")); temporary.push(root);
+    const { record } = fixture();
+    const seeded = { ...emptyRunnerHistory(), latestCampaignId: record.campaignId, campaigns: [record] };
+    await writeFile(path.join(root, "history.json"), JSON.stringify(seeded));
+    const output = path.join(root, "output");
+    await refreshHistoryIndex({ history: path.join(root, "history.json"), output, env: {} });
+    const indexHtml = await readFile(path.join(output, "index.html"), "utf8");
+    expect(indexHtml).toContain('href="https://reports.example.test/e2e/campaigns/chat-catalog-overview-20261029-175400z/" data-nav-catalog');
+    expect(indexHtml).not.toContain("history.example.test");
   });
 
   it("refuses private Cloud bundles before creating a public history", async () => {

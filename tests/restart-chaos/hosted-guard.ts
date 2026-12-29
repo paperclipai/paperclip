@@ -1,5 +1,6 @@
 export const HOSTED_TEST_DOMAIN_SUFFIXES_ENV = "PAPERCLIP_HOSTED_TEST_DOMAIN_SUFFIXES";
 export const HOSTED_SHARED_STAGING_HOSTS_ENV = "PAPERCLIP_HOSTED_SHARED_STAGING_HOSTS";
+export const HOSTED_SHARED_STAGING_HOSTS_NONE = "none";
 export const HOSTED_RESERVED_LABELS_ENV = "PAPERCLIP_HOSTED_RESERVED_LABELS";
 
 const DNS_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -45,24 +46,37 @@ export function parseAllowedTestDomainSuffixes(env: NodeJS.ProcessEnv = process.
  * Parse explicitly refused shared-staging FQDNs from
  * `PAPERCLIP_HOSTED_SHARED_STAGING_HOSTS`.
  *
- * Fail closed: any malformed entry (for example a URL with a scheme or a
- * single-label host) is reported in `invalid` so callers never drop an intended
- * exclusion silently.
+ * Fail closed:
+ * - An unset or blank variable returns `configured: false` so hosted guards
+ *   never silently drop shared-staging protection when only
+ *   `PAPERCLIP_HOSTED_TEST_DOMAIN_SUFFIXES` is configured.
+ * - Operators with no shared staging hosts under the allowed suffixes must
+ *   explicitly set `PAPERCLIP_HOSTED_SHARED_STAGING_HOSTS=none`.
+ * - Any malformed entry (for example a URL with a scheme, a single-label host,
+ *   or `none` mixed with hostnames) is reported in `invalid`.
  */
 export function parseSharedStagingHosts(env: NodeJS.ProcessEnv = process.env): {
+  configured: boolean;
   hosts: ReadonlySet<string>;
   invalid: readonly string[];
 } {
+  const entries = splitCsv(env[HOSTED_SHARED_STAGING_HOSTS_ENV]);
   const hosts = new Set<string>();
   const invalid: string[] = [];
-  for (const entry of splitCsv(env[HOSTED_SHARED_STAGING_HOSTS_ENV])) {
+  if (entries.length === 0) {
+    return { configured: false, hosts, invalid };
+  }
+  if (entries.length === 1 && entries[0] === HOSTED_SHARED_STAGING_HOSTS_NONE) {
+    return { configured: true, hosts, invalid };
+  }
+  for (const entry of entries) {
     if (!MULTI_LABEL_DNS_DOMAIN.test(entry)) {
       invalid.push(entry);
       continue;
     }
     hosts.add(entry);
   }
-  return { hosts, invalid };
+  return { configured: invalid.length === 0, hosts, invalid };
 }
 
 /**
@@ -89,18 +103,23 @@ export function parseReservedLabels(env: NodeJS.ProcessEnv = process.env): {
 }
 
 /**
- * Returns true only when `host` is a single-label `<name>.<suffix>` host under a
- * validly configured test domain suffix in `PAPERCLIP_HOSTED_TEST_DOMAIN_SUFFIXES`,
- * its leading label is not reserved, it is not listed in
- * `PAPERCLIP_HOSTED_SHARED_STAGING_HOSTS`, and none of the host-guard
- * environment variables contain malformed entries. Fails closed when
- * unconfigured or misconfigured.
+ * Returns true only when:
+ * - `PAPERCLIP_HOSTED_TEST_DOMAIN_SUFFIXES` is validly configured and non-empty,
+ * - `PAPERCLIP_HOSTED_SHARED_STAGING_HOSTS` is explicitly configured (either
+ *   valid FQDNs or `"none"`) and does not include `host`,
+ * - `PAPERCLIP_HOSTED_RESERVED_LABELS` (if set) contains no malformed labels,
+ * - `host` is a single-label `<name>.<suffix>` host whose leading label is not
+ *   reserved.
+ *
+ * Fails closed whenever unconfigured or misconfigured.
  */
 export function isAllowedTestStackHost(host: string, env: NodeJS.ProcessEnv = process.env): boolean {
   const lower = host.trim().toLowerCase();
   if (!lower) return false;
   const sharedStaging = parseSharedStagingHosts(env);
-  if (sharedStaging.invalid.length > 0 || sharedStaging.hosts.has(lower)) return false;
+  if (!sharedStaging.configured || sharedStaging.invalid.length > 0 || sharedStaging.hosts.has(lower)) {
+    return false;
+  }
   const reserved = parseReservedLabels(env);
   if (reserved.invalid.length > 0) return false;
   const { suffixes, invalid } = parseAllowedTestDomainSuffixes(env);
@@ -162,6 +181,11 @@ export function hostedTarget(
   if (suffixes.length === 0) {
     throw new HostedTargetError(
       `${host} is refused: set ${HOSTED_TEST_DOMAIN_SUFFIXES_ENV} to the allowed single-stack test domain suffix(es)`,
+    );
+  }
+  if (!sharedStaging.configured) {
+    throw new HostedTargetError(
+      `${host} is refused: set ${HOSTED_SHARED_STAGING_HOSTS_ENV} to the refused shared staging host(s) or "${HOSTED_SHARED_STAGING_HOSTS_NONE}" if none exist`,
     );
   }
   if (!isAllowedTestStackHost(host, env)) {

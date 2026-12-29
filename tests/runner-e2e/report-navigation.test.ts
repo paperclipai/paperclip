@@ -52,4 +52,21 @@ describe("evaluation report navigation", () => {
       .toBe("https://cdn.example.test/runner-e2e/");
     expect(page).toContain('class="brand-lockup report-brand" href="https://pages.paperclip.ing/evals/"');
   });
+
+  it("derives global history catalog links from retained URLs, explicit root, or relative root instead of example.test", () => {
+    const campaign = buildRunnerCampaign({ campaignId: "global-fixture", generatedAt: "2026-10-20T12:00:00Z", expected: [runnerMatrix[0]!.id], results: [] });
+    const history = mergeRunnerHistory(null, campaignHistoryRecord(campaign, "https://reports.example.test/runner-e2e"));
+
+    const fromRetained = renderRunnerHistoryIndex(history, { env: {} });
+    expect(fromRetained).toContain('href="https://reports.example.test/runner-e2e/campaigns/chat-catalog-overview-20261029-175400z/" data-nav-catalog');
+    expect(fromRetained).not.toContain("history.example.test");
+
+    const fromExplicit = renderRunnerHistoryIndex(emptyRunnerHistory(), { historyRoot: "https://cdn.example.test", env: {} });
+    expect(fromExplicit).toContain('href="https://cdn.example.test/runner-e2e/campaigns/chat-catalog-overview-20261029-175400z/" data-nav-catalog');
+    expect(fromExplicit).not.toContain("history.example.test");
+
+    const fromEmpty = renderRunnerHistoryIndex(emptyRunnerHistory(), { env: {} });
+    expect(fromEmpty).toContain('href="./campaigns/chat-catalog-overview-20261029-175400z/" data-nav-catalog');
+    expect(fromEmpty).not.toContain("history.example.test");
+  });
 });

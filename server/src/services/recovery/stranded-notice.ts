@@ -71,6 +71,7 @@ const STRANDED_RECOVERY_NOTICE_TITLES_BY_RUN_ERROR_CODE: Record<string, string> 
   claude_auth_required: "Error: not logged in to Claude",
   acpx_auth_required: "Error: agent login required",
   context_window_exhausted: "Context window full — session reset",
+  project_access_denied: "Project access required",
 };
 
 const TEMPORARY_SETUP_NEXT_ACTION = "Setting up the workspace took too long, so no agent work started. "
@@ -123,6 +124,12 @@ const SETUP_FAILURE_NOTICES: Record<string, StrandedRecoveryNoticeSeed> = {
     nextAction: "Remove that secret from the settings, allow it in the low-trust boundary, or change the trust preset, then retry the task.",
     tone: "danger",
   },
+  project_access_denied: {
+    title: "Project access required",
+    body: "This agent does not have access to this project, so the agent did not start. Running it again without granting access will fail the same way.",
+    nextAction: "Grant this agent access to the project, then press Retry.",
+    tone: "danger",
+  },
 };
 
 export const NO_RUNNING_EXECUTION_NOTICE_TITLE = "Task could not continue";
@@ -140,7 +147,8 @@ export function buildNoRunningExecutionNoticeSeed(input: {
 }): StrandedRecoveryNoticeSeed {
   const tries = input.attempts && input.attempts > 1 ? ` after ${input.attempts} tries` : "";
   const resolvedReason = workspaceProviderFailureMessage(input.workspaceProviderFailure);
-  const detail = resolvedReason ? ` ${resolvedReason.replace(/[.!?]+$/, "")}.` : "";
+  const formattedReason = resolvedReason ? `${resolvedReason.replace(/[.!?]+$/, "")}.` : null;
+  const detail = formattedReason ? ` ${formattedReason}` : "";
   return {
     body: input.status === "todo"
       ? `Paperclip tried to start this task again, but it still could not start${tries}.${detail} Press Retry to start it again.`
@@ -148,6 +156,7 @@ export function buildNoRunningExecutionNoticeSeed(input: {
         + "Press Retry to start it again from the saved work.",
     title: NO_RUNNING_EXECUTION_NOTICE_TITLE,
     tone: "danger",
+    ...(formattedReason ? { nextAction: formattedReason } : {}),
   };
 }
 
@@ -156,6 +165,28 @@ export function buildImmediateExecutionPathRecoveryNoticeSeed(input: {
   workspaceProviderFailure?: StrandedWorkspaceProviderFailureInput;
 }): StrandedRecoveryNoticeSeed {
   return buildNoRunningExecutionNoticeSeed(input);
+}
+
+export function buildNonRetryableContinuationNoticeSeed(
+  workspaceProviderFailure?: StrandedWorkspaceProviderFailureInput,
+): StrandedRecoveryNoticeSeed {
+  const resolvedReason = workspaceProviderFailureMessage(workspaceProviderFailure);
+  if (resolvedReason) {
+    const formattedReason = `${resolvedReason.replace(/[.!?]+$/, "")}.`;
+    return {
+      body: `The workspace could not be prepared, so Paperclip did not retry it. ${formattedReason}`,
+      nextAction: formattedReason,
+      title: "Workspace preparation failed",
+      tone: "danger",
+    };
+  }
+  return {
+    body:
+      "The agent's run stopped for a reason that retrying alone would not fix, so Paperclip did not retry it. " +
+      "Fix the reason shown in the details, then press Retry.",
+    title: "Continuation failed",
+    tone: "danger",
+  };
 }
 
 export function buildWorkspaceValidationRecoveryNoticeSeed(): StrandedRecoveryNoticeSeed {
@@ -574,7 +605,7 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     metadata: {
       version: 1,
       recoveryResponsibility: input.recoveryCause === "configuration_incomplete" ||
-        ["provider_quota", "claude_auth_required", "acpx_auth_required", "binding_not_allowed"].includes(input.sourceRun?.errorCode ?? "")
+        ["provider_quota", "claude_auth_required", "acpx_auth_required", "binding_not_allowed", "project_access_denied", "workspace_provider_failed"].includes(input.sourceRun?.errorCode ?? "")
         ? "user" : "system",
       sourceRunId: input.sourceRun?.id ?? null,
       sections,

@@ -1,4 +1,8 @@
-import { DEFAULT_RUNNER_E2E_HISTORY_ORIGIN, resolveRunnerE2EHistoryRoot } from "./history-origin.js";
+import {
+  DEFAULT_RUNNER_E2E_HISTORY_ORIGIN,
+  normalizeRunnerE2EHistoryBaseUrl,
+  resolveRunnerE2EHistoryRoot,
+} from "./history-origin.js";
 import { paperclipReportLogo } from "./report-brand.js";
 import type { ReportExecution } from "./report-catalog.js";
 import type { RunnerE2EHistoryIndex } from "./types.js";
@@ -9,27 +13,75 @@ export function reportHtml(value: unknown) {
   );
 }
 
+function historyRootFromCampaignUrl(url: string | undefined): string | null {
+  return url && /campaigns\/[^/]+\/(?:index\.html)?$/.test(url)
+    ? url.replace(/campaigns\/[^/]+\/(?:index\.html)?$/, "")
+    : null;
+}
+
+function normalizeExplicitHistoryRoot(raw: string | null | undefined): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed) return null;
+  if (trimmed === "./" || trimmed.startsWith("/")) {
+    return trimmed.endsWith("/") ? trimmed : `${trimmed}/`;
+  }
+  const base = normalizeRunnerE2EHistoryBaseUrl(trimmed);
+  return base.endsWith("/runner-e2e") ? `${base}/` : `${base}/runner-e2e/`;
+}
+
+function historyRootFromIndex(history: RunnerE2EHistoryIndex | undefined): string | null {
+  if (!history?.campaigns.length) return null;
+  if (history.latestCampaignId) {
+    const latest = history.campaigns.find(campaign => campaign.campaignId === history.latestCampaignId);
+    const derived = historyRootFromCampaignUrl(latest?.publicUrl);
+    if (derived) return derived;
+  }
+  for (const campaign of history.campaigns) {
+    const derived = historyRootFromCampaignUrl(campaign.publicUrl);
+    if (derived) return derived;
+  }
+  return null;
+}
+
 export function reportHistoryHref(
   history: RunnerE2EHistoryIndex | undefined,
   campaignId: string | undefined,
   env: NodeJS.ProcessEnv = process.env,
+  options: { explicitRoot?: string | null; relativeFallback?: boolean } = {},
 ) {
-  const url = history?.campaigns.find(campaign => campaign.campaignId === campaignId)?.publicUrl;
-  return url && /campaigns\/[^/]+\/(?:index\.html)?$/.test(url)
-    ? url.replace(/campaigns\/[^/]+\/(?:index\.html)?$/, "")
-    : resolveRunnerE2EHistoryRoot(env, { fallbackOrigin: DEFAULT_RUNNER_E2E_HISTORY_ORIGIN })!;
+  if (campaignId !== undefined) {
+    const matched = historyRootFromCampaignUrl(
+      history?.campaigns.find(campaign => campaign.campaignId === campaignId)?.publicUrl,
+    );
+    if (matched) return matched;
+  }
+  const explicit = normalizeExplicitHistoryRoot(options.explicitRoot);
+  if (explicit) return explicit;
+  if (campaignId === undefined) {
+    const fromHistory = historyRootFromIndex(history);
+    if (fromHistory) return fromHistory;
+  }
+  const configured = resolveRunnerE2EHistoryRoot(env);
+  if (configured) return configured;
+  if (options.relativeFallback) return "./";
+  return resolveRunnerE2EHistoryRoot(env, { fallbackOrigin: DEFAULT_RUNNER_E2E_HISTORY_ORIGIN })!;
 }
 
 export function renderReportShell(input: {
   campaignId?: string;
   catalog?: readonly ReportExecution[];
   history?: RunnerE2EHistoryIndex;
+  historyRoot?: string | null;
   historySuites?: readonly { id: string; label: string; campaignCount: number }[];
+  env?: NodeJS.ProcessEnv;
 }) {
   const h = reportHtml;
   const campaign = Boolean(input.catalog);
   const label = input.campaignId ?? "Current campaign";
-  const historyRoot = reportHistoryHref(input.history, input.campaignId);
+  const historyRoot = reportHistoryHref(input.history, input.campaignId, input.env ?? process.env, {
+    explicitRoot: input.historyRoot,
+    relativeFallback: !campaign && Boolean(input.historySuites),
+  });
   const root = campaign ? historyRoot : "./";
   const catalogOverviewHref = `${historyRoot}campaigns/chat-catalog-overview-20261029-175400z/`;
   const suites = [...new Map((input.catalog ?? []).map(row => [row.suite.id, row.suite])).values()];

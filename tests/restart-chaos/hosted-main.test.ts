@@ -20,6 +20,7 @@ const tempDir = async () => { const dir = await mkdtemp(path.join(os.tmpdir(), "
 const host = "release-proof-1.staging.example.test";
 const testEnv: NodeJS.ProcessEnv = {
   PAPERCLIP_HOSTED_TEST_DOMAIN_SUFFIXES: "staging.example.test,test.example.test",
+  PAPERCLIP_HOSTED_SHARED_STAGING_HOSTS: "none",
 };
 
 describe("hosted run control", () => {

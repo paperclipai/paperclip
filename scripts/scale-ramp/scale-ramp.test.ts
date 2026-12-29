@@ -25,6 +25,28 @@ describe("target guard", () => {
     assert.equal(classifyHost("scale1.test.example.test", {}), "production");
     assert.equal(classifyHost("scale1.test.example.test", { PAPERCLIP_HOSTED_TEST_DOMAIN_SUFFIXES: "*.example.test" }), "production");
     assert.equal(
+      classifyHost("shared.staging.example.test", { PAPERCLIP_HOSTED_TEST_DOMAIN_SUFFIXES: "staging.example.test" }),
+      "production",
+    );
+    assert.equal(
+      classifyHost("scale1.test.example.test", { PAPERCLIP_HOSTED_TEST_DOMAIN_SUFFIXES: "test.example.test" }),
+      "production",
+    );
+    assert.equal(
+      classifyHost("scale1.test.example.test", {
+        PAPERCLIP_HOSTED_TEST_DOMAIN_SUFFIXES: "test.example.test",
+        PAPERCLIP_HOSTED_SHARED_STAGING_HOSTS: "none",
+      }),
+      "test-stack",
+    );
+    assert.equal(
+      classifyHost("scale1.test.example.test", {
+        PAPERCLIP_HOSTED_TEST_DOMAIN_SUFFIXES: "test.example.test",
+        PAPERCLIP_HOSTED_SHARED_STAGING_HOSTS: "none,shared.staging.example.test",
+      }),
+      "production",
+    );
+    assert.equal(
       classifyHost("shared.staging.example.test", {
         ...GUARD_ENV,
         PAPERCLIP_HOSTED_SHARED_STAGING_HOSTS: "https://shared.staging.example.test",
@@ -59,6 +81,48 @@ describe("target guard", () => {
     assert.throws(() => resolveTarget({ ...base, baseUrl: ORIGIN, kind: undefined }), /--target-kind is required/);
     assert.throws(() => resolveTarget({ ...base, baseUrl: "https://acme.example.test", kind: "test-stack" }), /looks like a production host/);
     assert.throws(() => resolveTarget({ ...base, env: {}, baseUrl: ORIGIN, kind: "test-stack" }), /looks like a production host/);
+    assert.throws(
+      () => resolveTarget({
+        ...base,
+        env: { PAPERCLIP_HOSTED_TEST_DOMAIN_SUFFIXES: "staging.example.test,test.example.test" },
+        baseUrl: "https://shared.staging.example.test",
+        kind: "test-stack",
+      }),
+      /PAPERCLIP_HOSTED_SHARED_STAGING_HOSTS/,
+    );
+    assert.throws(
+      () => resolveTarget({
+        ...base,
+        env: { PAPERCLIP_HOSTED_TEST_DOMAIN_SUFFIXES: "staging.example.test,test.example.test" },
+        baseUrl: ORIGIN,
+        kind: "test-stack",
+      }),
+      /PAPERCLIP_HOSTED_SHARED_STAGING_HOSTS/,
+    );
+    assert.equal(
+      resolveTarget({
+        ...base,
+        env: {
+          PAPERCLIP_HOSTED_TEST_DOMAIN_SUFFIXES: "staging.example.test,test.example.test",
+          PAPERCLIP_HOSTED_SHARED_STAGING_HOSTS: "none",
+        },
+        baseUrl: ORIGIN,
+        kind: "test-stack",
+      }).kind,
+      "test-stack",
+    );
+    assert.throws(
+      () => resolveTarget({
+        ...base,
+        env: {
+          PAPERCLIP_HOSTED_TEST_DOMAIN_SUFFIXES: "staging.example.test,test.example.test",
+          PAPERCLIP_HOSTED_SHARED_STAGING_HOSTS: "none,shared.staging.example.test",
+        },
+        baseUrl: ORIGIN,
+        kind: "test-stack",
+      }),
+      /PAPERCLIP_HOSTED_SHARED_STAGING_HOSTS/,
+    );
     assert.throws(
       () => resolveTarget({
         ...base,

@@ -515,9 +515,6 @@ describe("ComposerRunSettingsPicker model caching", () => {
     await act(async () => {
       container.querySelector<HTMLButtonElement>('[aria-label="Select model and effort"]')!.click();
     });
-    await act(async () => {
-      document.querySelector<HTMLButtonElement>('[aria-label="Choose exact model"]')!.click();
-    });
     expect(optionTexts().some((t) => t.includes("Gemini 3 Pro"))).toBe(true);
     expect(document.body.textContent).not.toContain("Loading models…");
     expect(spy).toHaveBeenCalledTimes(1);
@@ -566,9 +563,6 @@ describe("ComposerRunSettingsPicker model caching", () => {
     ]);
     await act(async () => {
       container.querySelector<HTMLButtonElement>('[aria-label="Select model and effort"]')!.click();
-    });
-    await act(async () => {
-      document.querySelector<HTMLButtonElement>('[aria-label="Choose exact model"]')!.click();
     });
     await flushAsync();
     expect(optionTexts().some((t) => t.includes("GPT-5 Pro"))).toBe(true);
@@ -713,5 +707,160 @@ describe("ComposerRunSettingsPicker model caching", () => {
     });
     await flushAsync();
     expect(readCachedComposerModels("company-1", cacheScope)).toBeUndefined();
+  });
+});
+
+describe("ComposerRunSettingsPicker trigger views", () => {
+  let container: HTMLDivElement;
+  let root: Root | null = null;
+  let client: QueryClient;
+
+  beforeEach(() => {
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      },
+    );
+  });
+
+  afterEach(async () => {
+    await act(async () => {
+      root?.unmount();
+    });
+    root = null;
+    client.clear();
+    container.remove();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it("opens model selection directly from the model/effort trigger and lets Back return to settings", async () => {
+    const agent = makeAgent("ag-1", "Mayer", "paperclip_runner", {
+      provider: "acpx",
+      acpxAgent: "antigravity",
+      model: "gemini-4-neon-medium",
+    });
+    const agents = new Map([[agent.id, agent]]);
+    const options = [{ id: `agent:${agent.id}`, label: agent.name }];
+    const modelOptions: AdapterModel[] = [
+      { id: "gemini-4-neon-high", label: "Gemini Neon (High)" },
+      { id: "gemini-4-neon-medium", label: "Gemini Neon (Medium)" },
+    ];
+
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={client}>
+          <ComposerRunSettingsPicker
+            companyId="company-1"
+            assigneeValue={`agent:${agent.id}`}
+            currentAssigneeValue={`agent:${agent.id}`}
+            options={options}
+            agents={agents}
+            settings={null}
+            onSettingsChange={vi.fn()}
+            onAssigneeChange={vi.fn()}
+            modelOptionsOverride={modelOptions}
+          />
+        </QueryClientProvider>,
+      );
+    });
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[aria-label="Select model and effort"]')!.click();
+    });
+    expect(document.querySelector('[role="listbox"][aria-label="Models"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="composer-run-settings-view"]')).toBeNull();
+
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[aria-label="Back to selection"]')!.click();
+    });
+    expect(document.querySelector('[data-testid="composer-run-settings-view"]')).not.toBeNull();
+    expect(document.querySelector('[aria-label="Choose assignee"]')).not.toBeNull();
+    expect(document.querySelector('[aria-label="Choose exact model"]')).not.toBeNull();
+  });
+
+  it("opens model selection directly when assignee changes are disabled", async () => {
+    const agent = makeAgent("claude-1", "Mira", "claude_local", { model: "claude-sonnet-4-6" });
+    const agents = new Map([[agent.id, agent]]);
+    const options = [{ id: `agent:${agent.id}`, label: agent.name }];
+    const modelOptions: AdapterModel[] = [
+      { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" },
+      { id: "claude-opus-4-7", label: "Claude Opus 4.7" },
+    ];
+
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={client}>
+          <ComposerRunSettingsPicker
+            companyId="company-1"
+            assigneeValue={`agent:${agent.id}`}
+            currentAssigneeValue={`agent:${agent.id}`}
+            options={options}
+            agents={agents}
+            settings={null}
+            allowAssigneeChange={false}
+            onSettingsChange={vi.fn()}
+            onAssigneeChange={vi.fn()}
+            modelOptionsOverride={modelOptions}
+          />
+        </QueryClientProvider>,
+      );
+    });
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[aria-label="Select model and effort"]')!.click();
+    });
+    expect(document.querySelector('[role="listbox"][aria-label="Models"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="composer-run-settings-view"]')).toBeNull();
+
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[aria-label="Back to selection"]')!.click();
+    });
+    expect(document.querySelector('[data-testid="composer-run-settings-view"]')).not.toBeNull();
+    expect(document.querySelector('input[aria-label="Effort"]')).not.toBeNull();
+  });
+
+  it("opens model selection directly from the compact avatar trigger when assignee changes are disabled", async () => {
+    const agent = makeAgent("claude-1", "Mira", "claude_local", { model: "claude-sonnet-4-6" });
+    const agents = new Map([[agent.id, agent]]);
+    const options = [{ id: `agent:${agent.id}`, label: agent.name }];
+    const modelOptions: AdapterModel[] = [
+      { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" },
+    ];
+
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={client}>
+          <ComposerRunSettingsPicker
+            companyId="company-1"
+            assigneeValue={`agent:${agent.id}`}
+            currentAssigneeValue={`agent:${agent.id}`}
+            options={options}
+            agents={agents}
+            settings={null}
+            allowAssigneeChange={false}
+            compactAvatarOnly
+            onSettingsChange={vi.fn()}
+            onAssigneeChange={vi.fn()}
+            modelOptionsOverride={modelOptions}
+          />
+        </QueryClientProvider>,
+      );
+    });
+
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-model"]')!.click();
+    });
+    expect(document.querySelector('[role="listbox"][aria-label="Models"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="composer-run-settings-view"]')).toBeNull();
   });
 });

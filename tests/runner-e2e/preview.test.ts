@@ -120,4 +120,24 @@ describe("local report preview boundaries", () => {
     expect(campaignCount).toBe(1);
     expect(fetched).toEqual(["https://cdn.example.test/runner-e2e/history.json"]);
   });
+
+  it("uses --origin (publicRoot) for the global catalog link even when origin env vars are unset", async () => {
+    const cacheRoot = await cacheDirectory();
+    const download = vi.fn(async (relative: string) => {
+      if (relative === "history.json") {
+        return Buffer.from(JSON.stringify({
+          schema: "paperclip.runner-e2e.history/v1",
+          updatedAt: "2026-10-27T12:00:00Z",
+          campaigns: [],
+        }));
+      }
+      throw new Error(`Unexpected download: ${relative}`);
+    });
+    const origin = await listen({ cacheRoot, publicRoot: "https://cdn.example.test", env: {}, download });
+    const response = await fetch(origin);
+    expect(response.status).toBe(200);
+    const html = await response.text();
+    expect(html).toContain('href="https://cdn.example.test/runner-e2e/campaigns/chat-catalog-overview-20261029-175400z/" data-nav-catalog');
+    expect(html).not.toContain("history.example.test");
+  });
 });

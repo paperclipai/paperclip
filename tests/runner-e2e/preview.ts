@@ -20,18 +20,18 @@ export async function createRunnerReportPreview(options: {
 } = {}) {
   const cacheRoot = options.cacheRoot ?? path.join(repositoryRoot, "tests/runner-e2e/results/design-preview");
   const offline = options.offline ?? false;
-  const resolvePublicRoot = () => {
+  const configuredPublicRoot = (() => {
     if (options.publicRoot) {
       const base = normalizeRunnerE2EHistoryBaseUrl(options.publicRoot);
       return base.endsWith("/runner-e2e") ? `${base}/` : `${base}/runner-e2e/`;
     }
-    const configured = resolveRunnerE2EHistoryRoot(options.env ?? process.env);
-    if (!configured) {
-      throw new Error(
-        "History origin is required to download public artifacts (pass --origin or set PAPERCLIP_EVALS_HISTORY_ORIGIN or RUNNER_E2E_HISTORY_PUBLIC_BASE_URL).",
-      );
-    }
-    return configured;
+    return resolveRunnerE2EHistoryRoot(options.env ?? process.env);
+  })();
+  const resolvePublicRoot = () => {
+    if (configuredPublicRoot) return configuredPublicRoot;
+    throw new Error(
+      "History origin is required to download public artifacts (pass --origin or set PAPERCLIP_EVALS_HISTORY_ORIGIN or RUNNER_E2E_HISTORY_PUBLIC_BASE_URL).",
+    );
   };
   const downloadFile = options.download ?? (async (relative: string) => {
     const publicRoot = resolvePublicRoot();
@@ -176,7 +176,7 @@ export async function createRunnerReportPreview(options: {
       let bytes: Buffer | undefined;
       let extension = ".html";
       if (pathname === routeRoot || pathname === `${routeRoot}index.html`) {
-        html = renderRunnerHistoryIndex(localHistory);
+        html = renderRunnerHistoryIndex(localHistory, { historyRoot: configuredPublicRoot, env: options.env });
       } else if (pathname.startsWith(routeRoot)) {
         const relative = safePath(decodeURIComponent(pathname.slice(routeRoot.length)).replace(/\/$/, ""));
         const campaignMatch = /^campaigns\/([A-Za-z0-9._-]+)(?:\/(.*))?$/.exec(relative);

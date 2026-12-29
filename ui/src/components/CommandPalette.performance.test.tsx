@@ -495,4 +495,70 @@ describe("CommandPalette query bounds and search debouncing", () => {
     expect(api.getSession).not.toHaveBeenCalled();
     expect(container.textContent).toContain("Warm Cached Project");
   });
+
+  it("bounds work and rendered DOM items across repeated typing on a 500-agent roster", async () => {
+    let urlKeyReads = 0;
+    const largeRoster = Array.from({ length: 499 }, (_, idx) => {
+      const agent = {
+        id: `agent-${idx + 1}`,
+        name: `Agent ${idx + 1}`,
+        role: "engineer",
+        title: `Engineer ${idx + 1}`,
+        status: "idle",
+      };
+      Object.defineProperty(agent, "urlKey", {
+        enumerable: true,
+        get() {
+          urlKeyReads += 1;
+          return `agent-${idx + 1}`;
+        },
+      });
+      return agent;
+    });
+    const mira = {
+      id: "agent-500",
+      name: "Mira Vale",
+      role: "engineer",
+      title: "Staff Engineer",
+      status: "idle",
+    };
+    Object.defineProperty(mira, "urlKey", {
+      enumerable: true,
+      get() {
+        urlKeyReads += 1;
+        return "mira-vale-2";
+      },
+    });
+    largeRoster.push(mira);
+    api.listAgents.mockResolvedValue(largeRoster);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <CommandPalette />
+        </QueryClientProvider>,
+      );
+    });
+
+    await openPaletteWithShortcut();
+    await vi.waitFor(() => {
+      expect(container.textContent).toContain("Agent 1");
+    });
+
+    const readsAfterInitialRender = urlKeyReads;
+    for (const q of ["a", "ag", "age", "agen", "agent"]) {
+      await setPaletteQuery(q);
+      const renderedMatches = container.querySelectorAll('[data-testid="command-agent-match"]');
+      expect(renderedMatches.length).toBeLessThanOrEqual(8);
+      expect(renderedMatches.length).toBeGreaterThan(0);
+    }
+
+    await setPaletteQuery("vale-2");
+    const miraMatches = container.querySelectorAll('[data-testid="command-agent-match"]');
+    expect(miraMatches).toHaveLength(1);
+    expect(miraMatches[0]?.querySelector("a[href]")?.getAttribute("href")).toBe("/chats/mira-vale-2");
+
+    expect(api.listAgents).toHaveBeenCalledTimes(1);
+    expect(urlKeyReads - readsAfterInitialRender).toBeLessThanOrEqual(8 * 6 + 2);
+  });
 });
