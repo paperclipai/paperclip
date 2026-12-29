@@ -5,7 +5,7 @@ import { ZodError } from "zod";
 import { HttpError } from "../errors.js";
 import { trackErrorHandlerCrash } from "@paperclipai/shared/telemetry";
 import { getTelemetryClient } from "../telemetry.js";
-import { captureException } from "../sentry.js";
+import { reportServerError } from "../error-reporter.js";
 import { COMPANY_IMPORT_API_PATH } from "../routes/company-import-paths.js";
 import { logger } from "./logger.js";
 import {
@@ -20,8 +20,13 @@ import {
 import { recordResponsibleUserDenialOnActiveRun } from "../services/responsible-user-denial-run-outcomes.js";
 import { isObjectJournalBusyError } from "../services/object-byte-journal.js";
 import { isExpectedMcpConnectionFailure } from "../services/mcp-connection-failure.js";
-import { isExpectedOAuthProviderFailure } from "../services/tool-access/oauth/provider-failure-diagnostics.js";
+import {
+  isExpectedOAuthProviderFailure,
+  oauthProviderFailureReportDiagnostics,
+} from "../services/tool-access/oauth/provider-failure-diagnostics.js";
 import { isOpenRouterCatalogUnavailable } from "../services/openrouter-models.js";
+import { isBoundlessCatalogUnavailable } from "../services/boundless-models.js";
+import { readAwsSecretsManagerOutage } from "../secrets/aws-secrets-manager-provider.js";
 import { isTransientUpgradeReadinessCensusMiss } from "../services/heartbeat/upgrade-readiness-census-miss.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, readTransientSandboxCreationRefusal } from "../services/environment-provider-unavailable-error.js";
 import { isEndedDbPoolError } from "../database-retry.js";
@@ -29,6 +34,8 @@ import { isRemoteSecretProviderOutage } from "../secrets/remote-provider-outage.
 import { ToolGatewayHttpError } from "../services/tool-gateway.js";
 import { isSecretProviderClientError } from "../secrets/types.js";
 import { isStorageCredentialRejection, isStorageUnavailableError, recordedStorageFailureDiagnostics, STORAGE_TEMPORARILY_UNAVAILABLE_MESSAGE, STORAGE_UNAVAILABLE_CODE } from "../storage/storage-unavailable.js";
+
+const SECRET_PROVIDER_UNAVAILABLE_CODE = "secret_provider_unavailable";
 
 export interface ErrorContext {
   error: {
@@ -102,13 +109,20 @@ function sanitizeSecretSensitiveResponse(
 }
 
 /** Report a server-side crash to every error sink. */
-function reportCrash(error: Error, req: Request, reportToSentry = true): void {
+function reportCrash(error: Error, req: Request, reportToErrorReporter = true): void {
   const tc = getTelemetryClient();
   if (tc) trackErrorHandlerCrash(tc, { errorCode: error.name });
-  if (reportToSentry) {
+  if (reportToErrorReporter) {
+    const diagnostics = oauthProviderFailureReportDiagnostics(error);
     if (req.actor?.type === "agent" && req.actor.runId && req.actor.companyId && req.actor.agentId) {
-      captureException(error, { runId: req.actor.runId, companyId: req.actor.companyId, agentId: req.actor.agentId });
-    } else captureException(error);
+      reportServerError(error, {
+        runId: req.actor.runId,
+        companyId: req.actor.companyId,
+        agentId: req.actor.agentId,
+        ...diagnostics,
+      });
+    } else if (diagnostics) reportServerError(error, diagnostics);
+    else reportServerError(error);
   }
 }
 
@@ -247,6 +261,7 @@ export function errorHandler(
         req,
         !isExpectedMcpConnectionFailure(err)
           && !isOpenRouterCatalogUnavailable(err)
+          && !isBoundlessCatalogUnavailable(err)
           && !isRemoteSecretProviderOutage(err)
           && !isExpectedOAuthProviderFailure(err)
           && !isTransientUpgradeReadinessCensusMiss(err),
@@ -421,6 +436,21 @@ export function errorHandler(
     if (!res.headersSent) {
       res.set("Retry-After", "30");
       res.status(503).json({ error: STORAGE_TEMPORARILY_UNAVAILABLE_MESSAGE, code: STORAGE_UNAVAILABLE_CODE });
+    } else {
+      res.end();
+    }
+    return;
+  }
+
+  const secretVaultOutage = readAwsSecretsManagerOutage(rootError);
+  if (secretVaultOutage) {
+    logger.warn(
+      { method: req.method, route: req.route?.path, provider: "aws_secrets_manager", operation: secretVaultOutage.operation },
+      "Secret provider vault was unreachable for a request",
+    );
+    if (!res.headersSent) {
+      res.set("Retry-After", "30");
+      res.status(503).json({ error: secretVaultOutage.message, code: SECRET_PROVIDER_UNAVAILABLE_CODE });
     } else {
       res.end();
     }

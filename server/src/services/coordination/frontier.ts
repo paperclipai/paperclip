@@ -1,5 +1,6 @@
 import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
 import {
+  agents,
   coordinationDependencyEdges,
   documents,
   issueRelations,
@@ -24,12 +25,15 @@ import type {
   InspectWorkFrontierQueryInput,
   InspectWorkFrontierResponse,
   IssueStatus,
+  ModelCatalogEntry,
   WorkFrontierItem,
 } from "@paperclipai/shared";
+import { listAdapterModels } from "../../adapters/registry.js";
 import { notFound } from "../../errors.js";
 import { issueReadSqlCondition } from "../authorization.js";
 import { queueIssueAssignmentWakeup, type IssueAssignmentWakeupDeps } from "../issue-assignment-wakeup.js";
 import { issueService } from "../issues.js";
+import { resolveTaskAssigneeAdapterOverrides } from "../task-model-override.js";
 import {
   assertDatabasePermission,
   toAuthorizationActorForRecords,
@@ -44,6 +48,8 @@ import {
   filterReadableDatabaseIdsInTx,
   lockRecordRequirementsForDedupInTx,
 } from "./responsibility-access.js";
+import { assertLowTrustTaskCreationBatchAllowed, type LowTrustTaskCreationInput } from "../low-trust-privacy.js";
+import { loadCoordinatedTaskTrustContextInTx, resolveCoordinatedTaskCreateTrustFields } from "./task-trust.js";
 import { refreshRecordRequirementCacheInTx } from "./evaluation.js";
 
 const TERMINAL_ISSUE_STATUSES = ["done", "cancelled"] as const;
@@ -342,6 +348,8 @@ export async function inspectWorkFrontier(
 
     for (const item of evaluatedRows) {
       const { rr, req } = item;
+      const displayRecordTitle = item.recTitle;
+      const displayRecordKey = item.recKey;
       if (rr.cachedOutcome === "unmet") {
         unmetRequirements += 1;
       } else {
@@ -365,7 +373,7 @@ export async function inspectWorkFrontier(
           requirementId: req.id,
           requirementTitle: req.title,
           recordId: item.recId,
-          recordTitle: item.recTitle,
+          recordTitle: displayRecordTitle,
           databaseId: item.dbId,
           databasePath: item.dbPath,
           reviewerKind: req.reviewConfig?.reviewerKind ?? "human",
@@ -390,7 +398,7 @@ export async function inspectWorkFrontier(
 
       const horizonDepth = computeHorizonDepth(rr.id);
       if (query.depth !== "all" && horizonDepth > query.depth) {
-        deeperHorizonTitles.push(`${req.title} (${item.recTitle})`);
+        deeperHorizonTitles.push(`${req.title} (${displayRecordTitle})`);
         continue;
       }
 
@@ -402,8 +410,8 @@ export async function inspectWorkFrontier(
         kind: req.kind,
         strength: req.strength,
         recordId: item.recId,
-        recordKey: item.recKey,
-        recordTitle: item.recTitle,
+        recordKey: displayRecordKey,
+        recordTitle: displayRecordTitle,
         databaseId: item.dbId,
         databasePath: item.dbPath,
         outcome: rr.cachedOutcome,
@@ -671,6 +679,67 @@ export async function createCoordinatedTasks(
   assertBatchKeysAcyclic(input.tasks);
   const issuesSvc = issueService(db);
 
+  // Pre-resolve any per-task model/effort overrides outside the DB transaction
+  // using a single batched agent lookup so model catalog reads never hold locks.
+  const overrideAssigneeIds = [...new Set(
+    input.tasks
+      .filter((t) => t.assigneeAgentId && (t.model || t.modelTier === "frontier" || t.reasoningEffort))
+      .map((t) => t.assigneeAgentId as string),
+  )];
+  const agentById = new Map<
+    string,
+    {
+      adapterType: string;
+      adapterConfig: Record<string, unknown> | null;
+      runtimeConfig: Record<string, unknown> | null;
+    }
+  >();
+  if (overrideAssigneeIds.length > 0) {
+    const rows = await db
+      .select({
+        id: agents.id,
+        adapterType: agents.adapterType,
+        adapterConfig: agents.adapterConfig,
+        runtimeConfig: agents.runtimeConfig,
+      })
+      .from(agents)
+      .where(and(eq(agents.companyId, companyId), inArray(agents.id, overrideAssigneeIds)));
+    for (const row of rows) {
+      agentById.set(row.id, {
+        adapterType: row.adapterType,
+        adapterConfig: (row.adapterConfig as Record<string, unknown> | null) ?? null,
+        runtimeConfig: (row.runtimeConfig as Record<string, unknown> | null) ?? null,
+      });
+    }
+  }
+  const catalogPromiseByAdapter = new Map<string, Promise<ModelCatalogEntry[]>>();
+  const listModelsCached = (type: string) => {
+    let pending = catalogPromiseByAdapter.get(type);
+    if (!pending) {
+      pending = listAdapterModels(type);
+      catalogPromiseByAdapter.set(type, pending);
+    }
+    return pending;
+  };
+  const precomputedModelOverrides = await Promise.all(
+    input.tasks.map(async (item) => {
+      if (!item.assigneeAgentId) return null;
+      if (!item.model && item.modelTier !== "frontier" && !item.reasoningEffort) return null;
+      const targetAgent = agentById.get(item.assigneeAgentId) ?? null;
+      if (!targetAgent) return null;
+      const resolved = await resolveTaskAssigneeAdapterOverrides(
+        targetAgent,
+        {
+          model: item.model,
+          modelTier: item.modelTier,
+          reasoningEffort: item.reasoningEffort,
+        },
+        { listModels: listModelsCached },
+      );
+      return resolved?.assigneeAdapterOverrides ?? null;
+    }),
+  );
+
   const createdResults = await db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as Db;
     const allDedupRequirementIds = input.tasks.flatMap((t) =>
@@ -685,13 +754,35 @@ export async function createCoordinatedTasks(
 
     const keyToIssueId = new Map<string, string>();
     const dbCache = new Map();
+    const taskTrustContext = await loadCoordinatedTaskTrustContextInTx(tx, companyId, actor, input.tasks);
+    const lowTrustCreationBatch: LowTrustTaskCreationInput[] = [];
+    const precomputedTrustFields = input.tasks.map((item) => {
+      const effectiveProjectId =
+        item.projectId ??
+        (item.parentId ? (taskTrustContext?.parentProjectIdByParentId?.get(item.parentId) ?? null) : null);
+      const trustCreateFields = resolveCoordinatedTaskCreateTrustFields(taskTrustContext, effectiveProjectId);
+      if (trustCreateFields && actor?.actorType === "agent" && actor.agentId) {
+        lowTrustCreationBatch.push({
+          rawVisibility: "private",
+          assigneeAgentId: item.assigneeAgentId ?? null,
+          parentId: item.parentId ?? null,
+          projectId: effectiveProjectId,
+        });
+      }
+      return { effectiveProjectId, trustCreateFields };
+    });
+    if (lowTrustCreationBatch.length > 0) {
+      await assertLowTrustTaskCreationBatchAllowed(tx as unknown as Db, companyId, lowTrustCreationBatch);
+    }
+
     const results: Array<{
       result: CreatedCoordinatedTaskResult;
       blockedByKeys: string[];
       shouldWake: boolean;
     }> = [];
 
-    for (const item of input.tasks) {
+    for (let itemIndex = 0; itemIndex < input.tasks.length; itemIndex += 1) {
+      const item = input.tasks[itemIndex]!;
       const { effectiveProjectId } = await assertCoordinatedTaskItemAuthorizedInTx({
         tx: tx as unknown as DbOrTx,
         companyId,
@@ -775,14 +866,22 @@ export async function createCoordinatedTasks(
         }
       }
 
+      const precomputed = precomputedTrustFields[itemIndex];
+      const trustCreateFields =
+        precomputed && precomputed.effectiveProjectId === effectiveProjectId
+          ? precomputed.trustCreateFields
+          : resolveCoordinatedTaskCreateTrustFields(taskTrustContext, effectiveProjectId);
+      const precomputedOverrides = precomputedModelOverrides[itemIndex] ?? null;
       const createdIssue = await issuesSvc.create(
         companyId,
         {
+          ...(trustCreateFields ?? {}),
           title: item.title,
           description: item.description ?? null,
           status: item.status ?? "todo",
           priority: item.priority ?? "medium",
           assigneeAgentId: item.assigneeAgentId ?? null,
+          ...(precomputedOverrides ? { assigneeAdapterOverrides: precomputedOverrides } : {}),
           projectId: effectiveProjectId,
           parentId: item.parentId ?? null,
           blockedByIssueIds: item.blockedByIssueIds,

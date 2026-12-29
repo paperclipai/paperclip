@@ -10,11 +10,13 @@ import {
   type RecordDatabaseRow,
 } from "@paperclipai/db";
 import type {
+  BatchHydrateCompanyRecordsInput,
   CompanyRecordDetail,
   CreateCompanyRecordInput,
   CreateRecordColumnInput,
   CreateRecordDatabaseInput,
   CreateRecordViewInput,
+  ExportRecordDatabaseInput,
   GetRecordDatabaseQueryInput,
   IssueLinkedRecordSummary,
   LinkRecordIssueInput,
@@ -23,6 +25,8 @@ import type {
   ListRecordDocumentRevisionsQueryInput,
   ListRecordHistoryQueryInput,
   ModifyRecordRelationsInput,
+  PromoteCompanyRecordInput,
+  PutRecordDatabaseFolderPermissionsInput,
   PutRecordDatabasePermissionsInput,
   PutRecordDocumentBodyInput,
   PutRecordDocumentBodyResponse,
@@ -71,6 +75,7 @@ import {
   updateColumnOnDatabase,
   updateDatabase,
 } from "./records/databases.js";
+import { getFolderPermissions, putFolderPermissions } from "./records/namespaces.js";
 import {
   createRecord,
   findRecordWithDatabaseByIdOrThrow,
@@ -85,7 +90,10 @@ import {
   unlinkIssueFromRecordInTx,
   upsertRecordDocumentInTx,
 } from "./records/records-hydrate.js";
+import { batchHydrateRecords } from "./records/records-batch-hydrate.js";
 import { listRecords, queryRecords } from "./records/records-query.js";
+import { exportRecordDatabase, type ExportRecordDatabaseResult } from "./records/records-export.js";
+import type { StorageService } from "../storage/types.js";
 import { modifyRecordRelationsInTx } from "./records/records-relations.js";
 import {
   assertCanUploadToRecord,
@@ -114,7 +122,7 @@ async function findRecordInDatabaseByRefOrThrow(
   companyId: string,
   database: RecordDatabaseRow,
   recordRef: string,
-  opts?: { includeArchived?: boolean },
+  opts?: { includeArchived?: boolean; actor?: RecordServiceActor },
 ): Promise<CompanyRecordRow> {
   const decoded = decodeRefParam(recordRef);
   if (!decoded) {
@@ -205,6 +213,18 @@ export function recordsService(db: Db) {
       input: RenameRecordDatabaseFolderInput,
       actor?: RecordServiceActor,
     ) => renameFolder(db, companyId, input, actor),
+
+    getFolderPermissions: (
+      companyId: string,
+      prefix: string,
+      actor?: RecordServiceActor,
+    ) => getFolderPermissions(db, companyId, prefix, actor),
+
+    putFolderPermissions: (
+      companyId: string,
+      input: PutRecordDatabaseFolderPermissionsInput,
+      actor?: RecordServiceActor,
+    ) => putFolderPermissions(db, companyId, input, actor),
 
     // Live Schema Evolution & Bidirectional Relations
     addColumn: (
@@ -326,7 +346,10 @@ export function recordsService(db: Db) {
       // first so a denied caller never learns whether the record exists.
       const [permissionResult, recordResult] = await Promise.allSettled([
         loadDatabasePermissionRows(db, companyId, databaseRow.id),
-        findRecordInDatabaseByRefOrThrow(db, companyId, databaseRow, recordRef, opts),
+        findRecordInDatabaseByRefOrThrow(db, companyId, databaseRow, recordRef, {
+          ...opts,
+          actor,
+        }),
       ]);
       if (permissionResult.status === "rejected") throw permissionResult.reason;
       const permissionRows = permissionResult.value;
@@ -367,6 +390,12 @@ export function recordsService(db: Db) {
       });
     },
 
+    batchHydrateRecords: (
+      companyId: string,
+      input: BatchHydrateCompanyRecordsInput,
+      actor?: RecordServiceActor,
+    ) => batchHydrateRecords(db, companyId, input, actor),
+
     updateRecord: (
       companyId: string,
       recordId: string,
@@ -383,13 +412,14 @@ export function recordsService(db: Db) {
       const newlySatisfiedIds: string[] = [];
       const res = await db.transaction(async (rawTx) => {
         const tx = rawTx as unknown as DbOrTx;
+        const prelim = await findRecordWithDatabaseByIdOrThrow(tx, companyId, recordId);
+        await assertDatabasePermission(tx, prelim.databaseRow, actor, "update");
         const { recordRow, databaseRow } = await findRecordWithDatabaseByIdOrThrow(
           tx,
           companyId,
           recordId,
           { forUpdate: true },
         );
-        await assertDatabasePermission(tx, databaseRow, actor, "update");
 
         const activeColumns = await loadActiveColumnsForDatabase(tx, companyId, databaseRow.id);
 
@@ -763,5 +793,25 @@ export function recordsService(db: Db) {
         permissionRowsByDbId: permByDbId,
       });
     },
+
+    exportDatabase: async (
+      companyId: string,
+      dbRef: string,
+      input: ExportRecordDatabaseInput,
+      opts?: {
+        actor?: RecordServiceActor;
+        storage?: StorageService;
+        signal?: AbortSignal;
+      },
+    ): Promise<ExportRecordDatabaseResult> =>
+      exportRecordDatabase({
+        db,
+        storage: opts?.storage,
+        companyId,
+        dbRef,
+        input,
+        actor: opts?.actor,
+        signal: opts?.signal,
+      }),
   };
 }

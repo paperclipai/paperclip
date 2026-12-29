@@ -103,13 +103,17 @@ describe("Codex app-server driver with provider-started turns", () => {
     await session.close({ reason: "fixture complete" }).catch(() => undefined);
   });
 
-  it("acknowledges an interrupt during the wait without sending one to the provider", async () => {
+  it("acknowledges an interrupt during the wait without sending one to the provider and clears awaitingProviderTurn", async () => {
     const { transport, session, events } = await completedFirstTurn(true);
     await session.interrupt!({ reason: "Stop" });
     const acknowledged = await nextUntil(events, eventType => eventType === "item.completed");
     expect(acknowledged.at(-1)).toMatchObject({ payload: { kind: "interrupt_acknowledgement", status: "provider_turn_wait_ended" } });
     expect(transport.calls.some(request => request.method === "turn/interrupt")).toBe(false);
-    await session.close({ reason: "fixture complete" });
+    expect(await session.snapshot()).not.toHaveProperty("awaitingProviderTurn");
+    transport.push("turn/started", { threadId: "thread-1", turn: { id: "provider-1", status: "inProgress" }, origin: "provider" });
+    const failed = await nextUntil(events, eventType => eventType === "session.failed");
+    expect(failed.at(-1)).toMatchObject({ eventType: "session.failed", payload: { code: "turn_binding_mismatch" } });
+    await session.close({ reason: "fixture complete" }).catch(() => undefined);
   });
 
   it("never interrupts a running provider-started turn for the wait's own end", async () => {

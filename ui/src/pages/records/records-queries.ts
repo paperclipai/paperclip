@@ -116,11 +116,12 @@ export function recordMembersDirectoryQueryOptions(
   };
 }
 
-export function experimentalSettingsQueryOptions() {
+export function experimentalSettingsQueryOptions(options?: { enabled?: boolean }) {
   return {
     queryKey: queryKeys.instance.experimentalSettings,
     queryFn: ({ signal }: Pick<QueryFunctionContext, "signal">) =>
       instanceSettingsApi.getExperimental({ signal }),
+    enabled: options?.enabled ?? true,
     staleTime: EXPERIMENTAL_SETTINGS_STALE_TIME_MS,
     refetchOnWindowFocus: false as const,
   };

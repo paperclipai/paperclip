@@ -29,6 +29,40 @@ describe("plugin Runner selected credentials", () => {
     expect(transfer.writeback).toBeUndefined();
     expect(transfer.credential).toEqual({ type: "auth-file", provider: "codex", content: JSON.stringify({ OPENAI_API_KEY: "fixture-key" }) });
   });
+  it("transfers routed Codex auth.json with paperclip_routing verbatim and without writeback", async () => {
+    const routedAuth = {
+      OPENAI_API_KEY: "pcfoundry_v1.fixture-proxy-jwt",
+      paperclip_routing: {
+        base_url: "https://tenant.example/api/mcp/foundry-inference/p1/openai/v1",
+        auth: "bearer",
+        openrouter: false,
+      },
+    };
+    const directory = await home(routedAuth);
+    const transfer = await preparePluginRunnerCredentials({ provider: "codex", identity: "revision", accountIdentity: "account", home: directory, environment: {} });
+    expect(transfer.writeback).toBeUndefined();
+    expect(transfer.credential).toEqual({ type: "auth-file", provider: "codex", content: JSON.stringify(routedAuth) });
+  });
+  it("throws typed codex_auth_required without leaking host paths when codex auth.json is missing", async () => {
+    const emptyHome = await mkdtemp(join(tmpdir(), "plugin-runner-codex-empty-"));
+    homes.push(emptyHome);
+    const result = preparePluginRunnerCredentials({
+      provider: "codex",
+      identity: "revision",
+      accountIdentity: "account",
+      home: emptyHome,
+      environment: { OPENROUTER_API_KEY: "fixture-openrouter" },
+    });
+    await expect(result).rejects.toMatchObject({
+      status: 422,
+      details: { code: "codex_auth_required" },
+    });
+    await result.catch((error: Error) => {
+      expect(error.message).not.toContain("/proc/self/fd");
+      expect(error.message).not.toContain(emptyHome);
+      expect(error.message).not.toContain("ENOENT");
+    });
+  });
   it("transfers only the selected Claude authentication variable", async () => {
     const transfer = await preparePluginRunnerCredentials({ provider: "claude", identity: "revision", environment: { CLAUDE_CODE_OAUTH_TOKEN: "fixture-oauth", HOME: "/controller/private", OTHER_SECRET: "fixture-unrelated" } });
     expect(transfer.credential).toEqual({ type: "claude-env", environment: { CLAUDE_CODE_OAUTH_TOKEN: "fixture-oauth" } });
@@ -36,7 +70,10 @@ describe("plugin Runner selected credentials", () => {
   });
   it("does not read a controller credential when the provider owns the account", async () => {
     expect(await preparePluginRunnerCredentials({ provider: "codex", home: "/must/not/read", environment: {} })).toEqual({});
-    await expect(preparePluginRunnerCredentials({ provider: "cursor", identity: "revision", environment: { CURSOR_API_KEY: "fixture-key" } })).rejects.toThrow("credential provider");
+    expect(await preparePluginRunnerCredentials({ provider: "cursor", home: "/must/not/read", environment: {} })).toEqual({});
+    expect(await preparePluginRunnerCredentials({ provider: "kimi", home: "/must/not/read", environment: {} })).toEqual({});
+    expect(await preparePluginRunnerCredentials({ provider: "pi", home: "/must/not/read", environment: {} })).toEqual({});
+    await expect(preparePluginRunnerCredentials({ provider: "cursor_cloud", identity: "revision", environment: { CURSOR_API_KEY: "fixture-key" } })).rejects.toThrow("credential provider");
   });
 });
 
@@ -142,11 +179,38 @@ describe("plugin Runner provider environment credentials", () => {
     ["opencode", { GROQ_API_KEY: "fixture-groq" }],
     ["opencode", { OPENCODE_API_KEY: "fixture-opencode" }],
     ["opencode", { PAPERCLIP_AI_PROVIDER_URL: "https://gateway.example.test/v1", PAPERCLIP_AI_PROVIDER_KEY: "fixture-gateway" }],
+    ["opencode", { PAPERCLIP_AI_PROXY_BASE_URL: "https://stack.example.test/api/internal/cloud-inference/v1", PAPERCLIP_AI_PROXY_TOKEN: "pctrial_fixture" }],
     ["opencode", { PAPERCLIP_OPENROUTER_PROXY_URL: "https://stack.example.test/api/internal/cloud-inference/v1", PAPERCLIP_OPENROUTER_PROXY_TOKEN: "pctrial_fixture" }],
+    ["pi", { OPENROUTER_API_KEY: "fixture-openrouter" }],
+    ["pi", { ANTHROPIC_API_KEY: "fixture-anthropic" }],
+    ["pi", { OPENAI_API_KEY: "fixture-openai" }],
+    ["pi", { GEMINI_API_KEY: "fixture-gemini" }],
+    ["pi", { XAI_API_KEY: "fixture-xai" }],
+    ["pi", { GROQ_API_KEY: "fixture-groq" }],
+    ["pi", { AZURE_OPENAI_API_KEY: "fixture-foundry", PAPERCLIP_PI_PROVIDERS: "{\"paperclip\":{\"baseUrl\":\"https://foundry.example.test/openai/v1\"}}" }],
+    ["pi", { PAPERCLIP_PI_PROVIDERS: "{\"paperclip\":{\"baseUrl\":\"https://gateway.example.test/v1\",\"apiKey\":\"fixture-inline-key\"}}" }],
+    ["cursor", { CURSOR_API_KEY: "fixture-cursor-key" }],
+    ["cursor", { CURSOR_AUTH_TOKEN: "fixture-cursor-token" }],
+    ["kimi", { KIMI_API_KEY: "fixture-kimi-key" }],
   ] as const)("transfers only the selected %s variables", async (provider, environment) => {
     const transfer = await preparePluginRunnerCredentials({ provider, identity: "revision", accountIdentity: "account",
       environment: { ...blanks, ...environment, OPENCODE_CONFIG_CONTENT: "{\"provider\":{}}" } });
     expect(transfer).toEqual({ accountIdentity: "account", credential: { type: "provider-env", provider, environment } });
+    expect(transfer.writeback).toBeUndefined();
+  });
+  it.each([
+    ["cursor", { CURSOR_API_KEY: "fixture-cursor-env-key" }],
+    ["cursor", { CURSOR_AUTH_TOKEN: "fixture-cursor-env-token" }],
+    ["kimi", { KIMI_API_KEY: "fixture-kimi-env-key" }],
+    ["pi", { OPENROUTER_API_KEY: "fixture-pi-env-key" }],
+  ] as const)("transfers company-secret env bindings for %s even without a managed AI connection identity", async (provider, environment) => {
+    const transfer = await preparePluginRunnerCredentials({
+      provider,
+      environment: { ...blanks, ...environment, UNRELATED_SECRET: "must-not-transfer" },
+    });
+    expect(transfer.accountIdentity).toMatch(new RegExp(`^env:${provider}:[0-9a-f]{16}$`));
+    expect(transfer.accountIdentity).not.toContain("fixture");
+    expect(transfer.credential).toEqual({ type: "provider-env", provider, environment });
     expect(transfer.writeback).toBeUndefined();
   });
   it("uses the credential revision as the account when no account identity is supplied", async () => {
@@ -185,6 +249,9 @@ describe("plugin Runner provider environment credentials", () => {
     ["opencode", { PAPERCLIP_AI_PROVIDER_KEY: "fixture-gateway" }],
     ["opencode", { OPENROUTER_API_KEY: "fixture-openrouter", PAPERCLIP_AI_PROVIDER_URL: "https://gateway.example.test/v1", PAPERCLIP_AI_PROVIDER_KEY: "fixture-gateway" }],
     ["opencode", { GEMINI_API_KEY: "fixture-gemini", OPENAI_API_KEY: "fixture-openai" }],
+    ["opencode", { PAPERCLIP_AI_PROXY_BASE_URL: "https://stack.example.test/api/internal/cloud-inference/v1" }],
+    ["opencode", { PAPERCLIP_AI_PROXY_TOKEN: "pctrial_fixture" }],
+    ["opencode", { PAPERCLIP_AI_PROXY_BASE_URL: "https://a.example.test/v1", PAPERCLIP_AI_PROXY_TOKEN: "pctrial_a", PAPERCLIP_OPENROUTER_PROXY_URL: "https://b.example.test/v1", PAPERCLIP_OPENROUTER_PROXY_TOKEN: "pctrial_a" }],
     ["opencode", { PAPERCLIP_OPENROUTER_PROXY_URL: "https://stack.example.test/api/internal/cloud-inference/v1" }],
     ["opencode", { PAPERCLIP_OPENROUTER_PROXY_TOKEN: "pctrial_fixture" }],
     ["opencode", { OPENROUTER_API_KEY: "fixture-openrouter", PAPERCLIP_OPENROUTER_PROXY_URL: "https://stack.example.test/api/internal/cloud-inference/v1", PAPERCLIP_OPENROUTER_PROXY_TOKEN: "pctrial_fixture" }],
@@ -216,6 +283,51 @@ describe("plugin Runner provider environment credentials", () => {
       },
     });
     expect(transfer.writeback).toBeUndefined();
+  });
+  it("supports vendor-neutral PAPERCLIP_AI_PROXY_* standalone and preserves legacy wire shape when dual-emitted", async () => {
+    const genericOnly = await preparePluginRunnerCredentials({
+      provider: "opencode",
+      environment: {
+        ...blanks,
+        OPENROUTER_API_KEY: "",
+        PAPERCLIP_AI_PROXY_BASE_URL: "https://stack.example.test/api/internal/cloud-inference/v1",
+        PAPERCLIP_AI_PROXY_TOKEN: "pctrial_generic_token",
+      },
+    });
+    expect(genericOnly).toEqual({
+      accountIdentity: "cloud-trial",
+      credential: {
+        type: "provider-env",
+        provider: "opencode",
+        environment: {
+          PAPERCLIP_AI_PROXY_BASE_URL: "https://stack.example.test/api/internal/cloud-inference/v1",
+          PAPERCLIP_AI_PROXY_TOKEN: "pctrial_generic_token",
+        },
+      },
+    });
+
+    const dualEmit = await preparePluginRunnerCredentials({
+      provider: "opencode",
+      environment: {
+        ...blanks,
+        OPENROUTER_API_KEY: "",
+        PAPERCLIP_AI_PROXY_BASE_URL: "https://stack.example.test/api/internal/cloud-inference/v1",
+        PAPERCLIP_AI_PROXY_TOKEN: "pctrial_dual_token",
+        PAPERCLIP_OPENROUTER_PROXY_URL: "https://stack.example.test/api/internal/cloud-inference/v1",
+        PAPERCLIP_OPENROUTER_PROXY_TOKEN: "pctrial_dual_token",
+      },
+    });
+    expect(dualEmit).toEqual({
+      accountIdentity: "cloud-trial",
+      credential: {
+        type: "provider-env",
+        provider: "opencode",
+        environment: {
+          PAPERCLIP_OPENROUTER_PROXY_URL: "https://stack.example.test/api/internal/cloud-inference/v1",
+          PAPERCLIP_OPENROUTER_PROXY_TOKEN: "pctrial_dual_token",
+        },
+      },
+    });
   });
 });
 

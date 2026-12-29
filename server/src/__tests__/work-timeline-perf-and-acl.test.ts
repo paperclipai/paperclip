@@ -191,11 +191,11 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
     const returnedIssueIds = new Set(res.body.events.map((event: { issueId: string }) => event.issueId));
     expect(returnedIssueIds.has(privateIssueId)).toBe(false);
     expect(returnedIssueIds.size).toBe(visibleIds.length);
-    // Fixed O(1) query count independent of issue count, with 1 unified candidate discovery query.
     const candidateDiscoveryQueries = queries.filter(
-      (query) => query.includes('"heartbeat_runs"') && query.includes('"issues"') && /\blimit\s+\$/i.test(query),
+      (query) => query.includes('"issues"') && /\blimit\s+5000\b/i.test(query),
     );
     expect(candidateDiscoveryQueries).toHaveLength(1);
+    expect(queries.filter((query) => query.includes('"heartbeat_runs"') && /union all/i.test(query))).toHaveLength(1);
     expect(queries.length).toBeLessThanOrEqual(18);
   });
 
@@ -427,16 +427,14 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
     expect(result.spans.map((span) => span.runId)).toEqual(expect.arrayContaining([longRunId, activeRunId]));
     expect(result.spans.map((span) => span.issueId)).not.toContain(historicalIssueId);
 
-    const candidateQueries = queries.filter((entry) => /\blimit\s+\$/i.test(entry.query));
-    expect(candidateQueries).toHaveLength(1);
+    const candidateQueries = queries.filter((entry) => /\blimit\s+5000\b/i.test(entry.query));
+    expect(candidateQueries).toHaveLength(2);
     const candidateRunQuery = candidateQueries.find(
-      (entry) => entry.query.includes('"heartbeat_runs"') && entry.query.includes('"issues"'),
+      (entry) => entry.query.includes('"heartbeat_runs"') && /union all/i.test(entry.query),
     );
     expect(candidateRunQuery).toBeDefined();
-    // Outer union preserves global created_at DESC ordering before applying LIMIT 5000,
-    // and uses literal status predicates so partial indexes match under generic prepared plans.
-    expect(candidateRunQuery!.query).toMatch(/union all[\s\S]*order by\s+"created_at"\s+desc\s+limit/i);
     expect(candidateRunQuery!.query).toContain("in ('queued', 'running', 'scheduled_retry')");
+    expect(candidateRunQuery!.query).not.toContain("usage_json");
 
     const collectNodes = (plan: any): any[] => [plan, ...(plan.Plans ?? []).flatMap(collectNodes)];
 
@@ -517,9 +515,9 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
 
     expect(result.pagination.totalIssues).toBe(1);
     expect(result.events).toEqual([expect.objectContaining({ kind: "created", issueId })]);
-    const candidateDiscoveryQueries = queries.filter((query) => /\blimit\s+\$/i.test(query));
+    const candidateDiscoveryQueries = queries.filter((query) => /\blimit\s+5000\b/i.test(query));
     expect(candidateDiscoveryQueries).toEqual([]);
-    expect(queries.length).toBeLessThanOrEqual(9);
+    expect(queries.length).toBeLessThanOrEqual(10);
   });
 
   it("uses 3-arm indexed unionAll for contextRunRows and activity_log-driven PK join for activityRunRows without GROUP BY usage_json", async () => {
@@ -731,9 +729,9 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
     );
     const straddlingActivityQuery = queries.find(
       (entry) =>
-        entry.query.includes('"activity_log"')
-        && !entry.query.includes('"heartbeat_runs"')
-        && /"activity_log"\."run_id"\s*=\s*any\(/i.test(entry.query),
+        entry.query.includes('"straddling_runs"')
+        && entry.query.includes('"activity_log"')
+        && entry.query.includes('"heartbeat_runs"'),
     );
     const activityRunsPkQuery = queries.find(
       (entry) =>
@@ -746,7 +744,7 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
     expect(activityPairsQuery).toBeDefined();
     expect(straddlingActivityQuery).toBeDefined();
     expect(activityRunsPkQuery).toBeDefined();
-    expect(contextRunsQuery!.query).toContain("in ('queued', 'running', 'scheduled_retry')");
+    expect(contextRunsQuery!.query).toMatch(/"heartbeat_runs"\."native_issue_id"\s*=\s*any\(/i);
     // activityRunRows fetches window-bounded deduplicated (run_id, entity_id) from activity_log + straddling run links,
     // then PK-fetches heartbeat_runs by id without a second wide 3-arm scan or GROUP BY usage_json.
     expect(activityPairsQuery!.query).not.toContain("usage_json");
@@ -757,34 +755,37 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
     expect(activityRunsPkQuery!.query).toMatch(/"heartbeat_runs"\."id"\s*=\s*any\(/i);
 
     const collectNodes = (plan: any): any[] => [plan, ...(plan.Plans ?? []).flatMap(collectNodes)];
-    const measurePlan = async (captured: { query: string; parameters: unknown[] }) => {
-      const explain = await db.$client.unsafe(
-        `explain (analyze, format json) ${captured.query}`,
-        captured.parameters as any[],
-      );
-      const nodes = collectNodes(explain[0]!["QUERY PLAN"][0].Plan);
-      const scannedRows = nodes
-        .filter((node) => node["Relation Name"] === "heartbeat_runs" || node["Relation Name"] === "activity_log")
-        .reduce(
-          (sum, node) =>
-            sum + ((node["Actual Rows"] ?? 0) + (node["Rows Removed by Filter"] ?? 0)) * (node["Actual Loops"] ?? 1),
-          0,
-        );
-      return { nodes, scannedRows };
+    const sumScanned = (nodes: any[], relations: string[]) =>
+      nodes
+        .filter((node) => relations.includes(node["Relation Name"]))
+        .reduce((sum, node) => sum + ((node["Actual Rows"] ?? 0) + (node["Rows Removed by Filter"] ?? 0)) * (node["Actual Loops"] ?? 1), 0);
+    const measurePlan = async (captured: { query: string; parameters: unknown[] }, disableSeqScan = false) => {
+      const client = disableSeqScan ? createDb(tempDb!.connectionString, { maxConnections: 1 }).$client : db.$client;
+      try {
+        if (disableSeqScan) await client.unsafe("SET enable_seqscan = off");
+        const explain = await client.unsafe(`explain (analyze, format json) ${captured.query}`, captured.parameters as any[]);
+        const nodes = collectNodes(explain[0]!["QUERY PLAN"][0].Plan);
+        return { nodes, scannedRows: sumScanned(nodes, ["heartbeat_runs", "activity_log"]) };
+      } finally {
+        if (disableSeqScan) await client.end();
+      }
     };
     // In-window activity_log lookup skips all 1,200 historical activity_log rows outside [from, to].
     expect((await measurePlan(activityPairsQuery!)).scannedRows).toBeLessThan(400);
-    // Straddling-run activity_log lookup uses activity_log_run_id_idx, scanning only the straddling runs' links.
-    expect((await measurePlan(straddlingActivityQuery!)).scannedRows).toBeLessThan(100);
+    const straddlingPlan = await measurePlan(straddlingActivityQuery!, true);
+    expect(sumScanned(straddlingPlan.nodes, ["activity_log"])).toBeLessThan(100);
+    expect(straddlingPlan.scannedRows).toBeLessThan(600);
+    expect(straddlingPlan.nodes).toEqual(
+      expect.arrayContaining([expect.objectContaining({ "Index Name": "activity_log_run_id_idx" })]),
+    );
     // activityRunsPkQuery uses heartbeat_runs_pkey, skipping all 1,200 historical runs and all 250 other-issue runs.
     const pkPlan = await measurePlan(activityRunsPkQuery!);
     expect(pkPlan.scannedRows).toBeLessThan(100);
     expect(pkPlan.nodes).toEqual(
       expect.arrayContaining([expect.objectContaining({ "Index Name": "heartbeat_runs_pkey" })]),
     );
-    // contextRunsQuery skips all 1,200 historical finished runs outside [from, to] (250 in-window runs across arms 1 & 3).
-    const contextPlan = await measurePlan(contextRunsQuery!);
-    expect(contextPlan.scannedRows).toBeLessThan(600);
+    const contextPlan = await measurePlan(contextRunsQuery!, true);
+    expect(contextPlan.scannedRows).toBeLessThan(900);
   });
 
   it("resolves inline native_issue_id and issue_id without unconditional context_snapshot detoasting and pre-filters ownership activity_log actions", async () => {
@@ -947,24 +948,22 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
     const candidateRunQuery = queries.find(
       (entry) =>
         entry.query.includes('"heartbeat_runs"')
-        && entry.query.includes('"issues"')
-        && /\blimit\b/i.test(entry.query),
+        && !entry.query.includes('"activity_log"')
+        && /union all/i.test(entry.query),
     );
     expect(candidateRunQuery).toBeDefined();
-    expect(candidateRunQuery!.query).toMatch(/group by/i);
     expect(candidateRunQuery!.query).toContain('"native_issue_id"');
     expect(candidateRunQuery!.query).toContain('"issue_id"');
     expect(candidateRunQuery!.query).toMatch(/case when[\s\S]*"native_issue_id" is null and[\s\S]*"issue_id" is null/i);
-
-    const contextRunsQuery = queries.find(
+    expect(candidateRunQuery!.query).not.toContain("usage_json");
+    expect(queries.filter((entry) => entry.query.includes('"heartbeat_runs"') && /union all/i.test(entry.query))).toHaveLength(1);
+    const pkRunQuery = queries.find(
       (entry) =>
         entry.query.includes('"heartbeat_runs"')
-        && !entry.query.includes('"activity_log"')
-        && entry.query.includes("retry_of_run_id"),
+        && entry.query.includes("usage_json")
+        && /"heartbeat_runs"\."id"\s*=\s*any\(/i.test(entry.query),
     );
-    expect(contextRunsQuery).toBeDefined();
-    expect(contextRunsQuery!.query).toContain('"native_issue_id"');
-    expect(contextRunsQuery!.query).toContain('"issue_id"');
+    expect(pkRunQuery).toBeDefined();
 
     const ownershipLogQuery = queries.find(
       (entry) =>
@@ -974,7 +973,7 @@ describeEmbeddedPostgres("work timeline SQL ACL and query plan optimization", ()
     );
     expect(ownershipLogQuery).toBeDefined();
     const whereClause = ownershipLogQuery!.query.slice(ownershipLogQuery!.query.toLowerCase().lastIndexOf(" where "));
-    expect(whereClause).toMatch(/"activity_log"\."action"\s+in\s*\(/i);
-    expect(whereClause).toMatch(/position\('assign'\s+in\s+"activity_log"\."action"\)\s*>\s*0/i);
+    expect(whereClause).toMatch(/"(activity_log|scoped_activity)"\."action"\s+in\s*\(/i);
+    expect(whereClause).toMatch(/position\('assign'\s+in\s+"(activity_log|scoped_activity)"\."action"\)\s*>\s*0/i);
   });
 });

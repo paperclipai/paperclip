@@ -25,7 +25,7 @@ To inspect timing, open DevTools → Network and filter for `onboarding/greeting
 Run from the repository root.
 
 ```sh
-PAPERCLIP_TELEMETRY_DISABLED=1 PAPERCLIP_FIRST_CHAT_MANUAL=1   pnpm exec playwright test --config tests/e2e/playwright.config.ts   conference-room-typing-intro.spec.ts -g 'warms the welcome' --debug
+PAPERCLIP_TELEMETRY_DISABLED=1 PAPERCLIP_FIRST_CHAT_MANUAL=1   pnpm exec playwright test --config tests/e2e/playwright.config.ts   onboarding-chat-typing-intro.spec.ts -g 'warms the welcome' --debug
 ```
 
 The script starts a separate loopback app and opens a headed browser with scripted model sign-in and scripted replies after submission. It uses the actual wizard, built-in personalized greeting, saved thread, and question response handler. When Playwright pauses, use the browser to follow the steps above. All three choices have scripted replies. After choosing one, type a follow-up such as “build a website” to receive the scripted acknowledgment. Reload and check that the messages keep their order. The fixture stops when Playwright exits.

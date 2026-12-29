@@ -269,8 +269,9 @@ export async function startRunnerToolBridge(
     : [...RESERVED_TOOLS];
   const visibleTools = [...tools.filter((tool) => validators.has(tool.name)), ...reservedTools];
   if (options.preloadClaudeTaskTools) {
+    const chat = visibleTools.some((tool) => tool.name === "react_to_message");
     for (const tool of visibleTools) {
-      if (tool.name === "set_task_title" || tool.name === PRP_COMPLETION_TOOL_NAME || tool.name === PRP_BLOCK_TOOL_NAME) {
+      if ((chat && (tool.name === "react_to_message" || tool.name === "create_task")) || tool.name === "set_task_title" || tool.name === PRP_COMPLETION_TOOL_NAME || tool.name === PRP_BLOCK_TOOL_NAME) {
         tool._meta = { "anthropic/alwaysLoad": true };
       }
     }
@@ -710,7 +711,7 @@ function compileValidators(
   const schemaCacheKeys = new Map<string, string>();
   const requiredSet = new Set(required);
   for (const tool of [...offered, ...required]) {
-    const admission = admitToolInputSchema(tool.inputSchema, { omitSchema: true });
+    const admission = admitToolInputSchema(tool.inputSchema, { omitSchema: true, lazyCompile: true });
     if (admission.ok) {
       if (!RESERVED_TOOL_NAMES.has(tool.name)) {
         tool.inputSchema = admission.schema;

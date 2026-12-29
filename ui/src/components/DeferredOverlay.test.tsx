@@ -7,8 +7,8 @@ import { DeferredOverlay } from "./DeferredOverlay";
 
 const captureBrowserExceptionMock = vi.hoisted(() => vi.fn());
 
-vi.mock("../lib/sentry", () => ({
-  captureBrowserException: (...args: unknown[]) => captureBrowserExceptionMock(...args),
+vi.mock("../lib/browser-error-reporter", () => ({
+  reportBrowserException: (...args: unknown[]) => captureBrowserExceptionMock(...args),
 }));
 
 function OverlayBoom(): never {

@@ -27,6 +27,9 @@ const mockGetTelemetryClient = vi.hoisted(() => vi.fn());
 const mockAccessService = vi.hoisted(() => ({
   decide: vi.fn(),
 }));
+const mockToolAccessService = vi.hoisted(() => ({
+  listProjectRepositories: vi.fn(),
+}));
 
 vi.mock("../telemetry.js", () => ({
   getTelemetryClient: mockGetTelemetryClient,
@@ -52,6 +55,10 @@ vi.mock("../services/secrets.js", () => ({
 vi.mock("../services/workspace-runtime.js", () => ({
   startRuntimeServicesForWorkspaceControl: vi.fn(),
   stopRuntimeServicesForProjectWorkspace: vi.fn(),
+}));
+
+vi.mock("../services/tool-access.js", () => ({
+  toolAccessService: () => mockToolAccessService,
 }));
 
 function registerModuleMocks() {
@@ -89,9 +96,13 @@ function registerModuleMocks() {
     startRuntimeServicesForWorkspaceControl: vi.fn(),
     stopRuntimeServicesForProjectWorkspace: vi.fn(),
   }));
+
+  vi.doMock("../services/tool-access.js", () => ({
+    toolAccessService: () => mockToolAccessService,
+  }));
 }
 
-async function createApp() {
+async function createApp(actorOverride?: Record<string, unknown>) {
   const [{ projectRoutes }, { errorHandler }] = await Promise.all([
     vi.importActual<typeof import("../routes/projects.js")>("../routes/projects.js"),
     vi.importActual<typeof import("../middleware/index.js")>("../middleware/index.js"),
@@ -99,7 +110,7 @@ async function createApp() {
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
-    (req as any).actor = {
+    (req as any).actor = actorOverride ?? {
       type: "board",
       userId: "board-user",
       companyIds: ["company-1"],
@@ -282,5 +293,34 @@ describe("project env routes", () => {
         },
       }),
     );
+  });
+
+  it("forwards refresh=true on GET /companies/:companyId/project-repositories to listProjectRepositories", async () => {
+    mockToolAccessService.listProjectRepositories.mockResolvedValue({
+      repositories: [{ id: "1", fullName: "cryppadotta/paperclip-ceo", url: "https://github.com/cryppadotta/paperclip-ceo", connections: ["GitHub"] }],
+      connections: [{ id: "conn-1", name: "GitHub" }],
+      connectionCount: 1,
+      failedConnectionCount: 0,
+    });
+
+    const app = await createApp();
+
+    const normalRes = await request(app).get("/api/companies/company-1/project-repositories");
+    expect(normalRes.status, JSON.stringify(normalRes.body)).toBe(200);
+    expect(mockToolAccessService.listProjectRepositories).toHaveBeenLastCalledWith("company-1", "board-user", true);
+
+    const refreshRes = await request(app).get("/api/companies/company-1/project-repositories?refresh=true");
+    expect(refreshRes.status, JSON.stringify(refreshRes.body)).toBe(200);
+    expect(mockToolAccessService.listProjectRepositories).toHaveBeenLastCalledWith("company-1", "board-user", true, { refresh: true });
+
+    const agentApp = await createApp({
+      type: "agent",
+      agentId: "agent-1",
+      companyId: "company-1",
+      source: "agent_key",
+      runId: "run-1",
+    });
+    const agentRefreshRes = await request(agentApp).get("/api/companies/company-1/project-repositories?refresh=true");
+    expect(agentRefreshRes.status, JSON.stringify(agentRefreshRes.body)).toBe(403);
   });
 });

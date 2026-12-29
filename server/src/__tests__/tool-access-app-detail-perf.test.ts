@@ -378,7 +378,7 @@ describe("tool-access app detail endpoints performance and authz parity", () => 
     const res = await request(app).get(`/api/tool-connections/${row.id}/profile-configuration`);
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(res.body.profiles).toHaveLength(1);
-    expect(queriedTables.filter((table) => table === toolConnections)).toHaveLength(3);
+    expect(queriedTables.filter((table) => table === toolConnections)).toHaveLength(2);
     expect(queriedTables).not.toContain(toolConnectionInstalls);
     expect(queriedTables).not.toContain(connectionGrants);
 

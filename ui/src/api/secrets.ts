@@ -21,6 +21,10 @@ import type {
 } from "@paperclipai/shared";
 import { api, type RequestOptions } from "./client";
 
+export type UserSecretDefinitionWithCoverage = UserSecretDefinition & {
+  coverage?: UserSecretCoverageSummary;
+};
+
 export interface SecretUsageResponse {
   secretId: string;
   bindings: CompanySecretUsageBinding[];
@@ -196,8 +200,12 @@ export const secretsApi = {
 
   // --- User-specific secrets ---------------------------------------------
   // Admin: shared definitions each member fills in with their own value.
-  listUserSecretDefinitions: (companyId: string) =>
-    api.get<UserSecretDefinition[]>(`/companies/${companyId}/user-secret-definitions`),
+  listUserSecretDefinitions: (companyId: string, options?: { includeCoverage?: boolean }) =>
+    api.get<UserSecretDefinitionWithCoverage[]>(
+      options?.includeCoverage
+        ? `/companies/${companyId}/user-secret-definitions?includeCoverage=true`
+        : `/companies/${companyId}/user-secret-definitions`,
+    ),
   createUserSecretDefinition: (companyId: string, data: CreateUserSecretDefinitionInput) =>
     api.post<UserSecretDefinition>(`/companies/${companyId}/user-secret-definitions`, data),
   updateUserSecretDefinition: (

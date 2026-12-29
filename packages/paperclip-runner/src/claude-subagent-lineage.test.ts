@@ -140,4 +140,107 @@ describe("Claude subagent lineage", () => {
     });
     expect(child?.payload.parentItemId).toBeTruthy();
   });
+
+  it("tracks async launch from toolResponse metadata and suppresses launch-stub output until subagentState settles", () => {
+    const map = pipeline();
+    const started = map({
+      type: "tool_call", tag: "tool_call", toolCallId: "toolu_018iX1mKXEfQuv54QEMby6tx", title: "Task",
+      status: "pending", rawInput: {},
+      _meta: { claudeCode: { toolName: "Agent", subagent: true } },
+    });
+    expect(started[0]).toMatchObject({ eventType: "delegation.started", payload: { status: "running" } });
+
+    const launchedMeta = map({
+      type: "tool_call", tag: "tool_call_update", toolCallId: "toolu_018iX1mKXEfQuv54QEMby6tx",
+      _meta: {
+        claudeCode: {
+          toolName: "Agent",
+          toolResponse: {
+            isAsync: true,
+            status: "async_launched",
+            agentId: "a9f55d22dccc48fcc",
+            description: "Read alpha.txt",
+            resolvedModel: "claude-haiku-5-5",
+            prompt: "Read alpha.txt and report secret code word and line count.",
+          },
+        },
+      },
+    });
+    expect(launchedMeta[0]).toMatchObject({
+      eventType: "delegation.updated",
+      payload: {
+        status: "running",
+        children: [{
+          model: "claude-haiku-5-5",
+          summary: "Read alpha.txt",
+          prompt: "Read alpha.txt and report secret code word and line count.",
+          status: "running",
+          result: null,
+        }],
+      },
+    });
+
+    // Even if the launch-stub text changes away from "Async agent launched",
+    // the toolResponse async flag keeps the subagent running and suppresses stub output.
+    const launchCompleted = map({
+      type: "tool_call", tag: "tool_call_update", toolCallId: "toolu_018iX1mKXEfQuv54QEMby6tx",
+      status: "completed",
+      rawOutput: [{ type: "text", text: "Background worker queued (internal metadata)." }],
+      _meta: { claudeCode: { toolName: "Agent" } },
+    });
+    expect(launchCompleted[0]).toMatchObject({
+      eventType: "delegation.updated",
+      payload: { status: "running", children: [{ status: "running", result: null }] },
+    });
+
+    // Terminal task_updated arrives without summary, then task_notification arrives with summary.
+    const settledNoSummary = map({
+      type: "tool_call", tag: "tool_call_update", toolCallId: "toolu_018iX1mKXEfQuv54QEMby6tx",
+      _meta: { claudeCode: { subagentState: { status: "completed" } } },
+    });
+    expect(settledNoSummary[0]).toMatchObject({
+      eventType: "delegation.completed",
+      payload: { status: "completed", children: [{ status: "completed", result: null }] },
+    });
+    expect(valid(settledNoSummary[0]!).ok).toBe(true);
+
+    const settledWithSummary = map({
+      type: "tool_call", tag: "tool_call_update", toolCallId: "toolu_018iX1mKXEfQuv54QEMby6tx",
+      _meta: { claudeCode: { subagentState: { status: "completed", summary: "COBALT-FALCON-42, 5 lines." } } },
+    });
+    expect(settledWithSummary[0]).toMatchObject({
+      eventType: "delegation.completed",
+      payload: { status: "completed", children: [{ status: "completed", result: "COBALT-FALCON-42, 5 lines." }] },
+    });
+    expect(valid(settledWithSummary[0]!).ok).toBe(true);
+  });
+
+  it("falls back to subagentProgress.lastToolName when summary and description are absent", () => {
+    const map = pipeline();
+    map({
+      type: "tool_call", tag: "tool_call", toolCallId: "toolu_last_tool", status: "pending",
+      rawInput: { subagent_type: "Explore", description: "Inspect files", prompt: "Check src." },
+      _meta: { claudeCode: { toolName: "Agent" } },
+    });
+
+    const toolFallback = map({
+      type: "tool_call", tag: "tool_call_update", toolCallId: "toolu_last_tool",
+      _meta: { claudeCode: { subagentProgress: { lastToolName: "Grep" } } },
+    });
+    expect(toolFallback[0]).toMatchObject({
+      eventType: "delegation.updated",
+      payload: { children: [{ activitySummary: "Grep" }] },
+    });
+    expect(valid(toolFallback[0]!).ok).toBe(true);
+
+    // summary/description still take precedence over lastToolName.
+    const withSummary = map({
+      type: "tool_call", tag: "tool_call_update", toolCallId: "toolu_last_tool",
+      _meta: { claudeCode: { subagentProgress: { summary: "Scanning routes", lastToolName: "Grep" } } },
+    });
+    expect(withSummary[0]).toMatchObject({
+      eventType: "delegation.updated",
+      payload: { children: [{ activitySummary: "Scanning routes" }] },
+    });
+  });
 });

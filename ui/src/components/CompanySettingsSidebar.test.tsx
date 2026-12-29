@@ -3,11 +3,11 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CompanySettingsSidebar } from "./CompanySettingsSidebar";
-import { CompanySettingsSidebar as ProductionCompanySettingsSidebar } from "./CompanySettingsSidebar.production";
-import { sidebarBadgesApi } from "@/api/sidebarBadges";
+import { sidebarBadgesApi, sidebarBadgesJoinsQueryKey } from "@/api/sidebarBadges";
+import { pluginsApi } from "@/api/plugins";
 import { api } from "@/api/client";
 import { queryKeys } from "@/lib/queryKeys";
 
@@ -29,12 +29,24 @@ vi.mock("@/context/SidebarContext", () => ({
   }),
 }));
 
-vi.mock("@/hooks/useCloudInstance", () => ({
-  useCloudInstance: () => null,
+const mockUseHiddenSettings = vi.fn(() => ({
+  hidden: new Set<string>(),
+  loaded: true,
+}));
+
+const mockUseTeamsEnabled = vi.fn(() => ({
+  enabled: false,
+  loaded: true,
+  error: null,
+  retry: vi.fn(),
 }));
 
 vi.mock("@/hooks/useHiddenSettings", () => ({
-  useHiddenSettings: () => ({ hidden: new Set<string>(), loaded: true }),
+  useHiddenSettings: () => mockUseHiddenSettings(),
+}));
+
+vi.mock("@/hooks/useTeamsEnabled", () => ({
+  useTeamsEnabled: () => mockUseTeamsEnabled(),
 }));
 
 vi.mock("@/plugins/slots", () => ({
@@ -47,7 +59,7 @@ vi.mock("@/api/plugins", () => ({
   },
 }));
 
-describe("CompanySettingsSidebar joins-scoped badge query", () => {
+describe("CompanySettingsSidebar", () => {
   let container: HTMLDivElement;
   let root: Root | null = null;
 
@@ -55,6 +67,16 @@ describe("CompanySettingsSidebar joins-scoped badge query", () => {
     container = document.createElement("div");
     document.body.appendChild(container);
     vi.restoreAllMocks();
+    mockUseHiddenSettings.mockReturnValue({
+      hidden: new Set<string>(),
+      loaded: true,
+    });
+    mockUseTeamsEnabled.mockReturnValue({
+      enabled: false,
+      loaded: true,
+      error: null,
+      retry: vi.fn(),
+    });
   });
 
   afterEach(async () => {
@@ -67,10 +89,25 @@ describe("CompanySettingsSidebar joins-scoped badge query", () => {
     container.remove();
   });
 
-  it.each([
-    ["default", CompanySettingsSidebar],
-    ["production", ProductionCompanySettingsSidebar],
-  ] as const)("fetches ?scope=joins under a prefix-invalidatable query key (%s)", async (_variant, SidebarComponent) => {
+  it("links Back to app to the current company's chat", async () => {
+    vi.spyOn(api, "get").mockResolvedValue({ joinRequests: 0 });
+    const client = new QueryClient();
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/ACME/company/settings/instance/experimental"]}>
+            <CompanySettingsSidebar />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    const back = Array.from(container.querySelectorAll("a")).find(link => link.textContent?.trim() === "Back to app");
+    expect(back?.getAttribute("href")).toBe("/ACME/chats");
+  });
+
+  it("fetches ?scope=joins under a prefix-invalidatable query key", async () => {
     const apiGetSpy = vi.spyOn(api, "get").mockResolvedValue({
       inbox: 3,
       approvals: 0,
@@ -99,7 +136,7 @@ describe("CompanySettingsSidebar joins-scoped badge query", () => {
       root!.render(
         <QueryClientProvider client={queryClient}>
           <MemoryRouter initialEntries={["/ACME/company/settings"]}>
-            <SidebarComponent />
+            <CompanySettingsSidebar />
           </MemoryRouter>
         </QueryClientProvider>,
       );
@@ -131,5 +168,106 @@ describe("CompanySettingsSidebar joins-scoped badge query", () => {
       await queryClient.invalidateQueries({ queryKey: queryKeys.sidebarBadges("company-1") });
     });
     expect(apiGetSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("configures staleTime, focus-refetch suppression, and non-background polling on settings queries", async () => {
+      const apiGetSpy = vi.spyOn(api, "get").mockResolvedValue({
+        inbox: 0,
+        approvals: 0,
+        failedRuns: 0,
+        joinRequests: 1,
+        unreadIssueIds: [],
+      });
+      const pluginsListMock = vi.mocked(pluginsApi.list);
+      pluginsListMock.mockClear();
+
+      const queryClient = new QueryClient({
+        defaultOptions: {
+          queries: { retry: false },
+        },
+      });
+
+      const renderSidebar = async () => {
+        root = createRoot(container);
+        await act(async () => {
+          root!.render(
+            <QueryClientProvider client={queryClient}>
+              <MemoryRouter initialEntries={["/ACME/company/settings"]}>
+                <CompanySettingsSidebar />
+              </MemoryRouter>
+            </QueryClientProvider>,
+          );
+        });
+      };
+
+      await renderSidebar();
+
+      await vi.waitFor(() => {
+        expect(apiGetSpy).toHaveBeenCalledTimes(1);
+        expect(pluginsListMock).toHaveBeenCalledTimes(1);
+      });
+
+      const badgesQuery = queryClient.getQueryCache().find({
+        queryKey: sidebarBadgesJoinsQueryKey("company-1"),
+      });
+      const pluginsQuery = queryClient.getQueryCache().find({
+        queryKey: queryKeys.plugins.all,
+      });
+
+      expect(badgesQuery?.observers[0]?.options).toMatchObject({
+        staleTime: 15_000,
+        refetchInterval: 15_000,
+        refetchIntervalInBackground: false,
+        refetchOnWindowFocus: false,
+      });
+      expect(pluginsQuery?.observers[0]?.options).toMatchObject({
+        staleTime: 60_000,
+        refetchOnWindowFocus: false,
+      });
+
+      await act(async () => {
+        focusManager.setFocused(false);
+        focusManager.setFocused(true);
+        await Promise.resolve();
+      });
+
+      expect(apiGetSpy).toHaveBeenCalledTimes(1);
+      expect(pluginsListMock).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        root?.unmount();
+      });
+      root = null;
+
+      await renderSidebar();
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      expect(apiGetSpy).toHaveBeenCalledTimes(1);
+      expect(pluginsListMock).toHaveBeenCalledTimes(1);
+    });
+
+  it("hides the Import nav item when company.import is hidden", async () => {
+    vi.spyOn(api, "get").mockResolvedValue({ joinRequests: 0 });
+    mockUseHiddenSettings.mockReturnValue({
+      hidden: new Set(["company.import"]),
+      loaded: true,
+    });
+    const client = new QueryClient();
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={client}>
+          <MemoryRouter initialEntries={["/ACME/company/settings"]}>
+            <CompanySettingsSidebar />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+
+    const labels = Array.from(container.querySelectorAll("a")).map((link) => link.textContent?.trim());
+    expect(labels).toContain("Export");
+    expect(labels).not.toContain("Import");
   });
 });

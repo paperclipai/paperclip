@@ -326,6 +326,56 @@ it.each([
 });
 
 
+it.each([
+  { providerKind: "grok_bot", offlineAccess: false },
+  { providerKind: "grok_bot", offlineAccess: true },
+  { providerKind: "openai_dot", offlineAccess: false },
+] as const)("offers the right approval for $providerKind (ongoing access=$offlineAccess)", async ({ providerKind, offlineAccess }) => {
+  Object.assign(route, { agentConnection: true, requiresSignIn: false });
+  vi.mocked(api.get).mockResolvedValueOnce({
+    id: route.id, clientName: "Test client", redirectOrigin: "https://assistant.example.test", agentConnection: true,
+    requiresSignIn: false, companies: [{ id: "company-one", name: "Test Company", canWrite: true }],
+    offlineAccess, requestedWrite: false, requestedCompanyId: "company-one", setupUrl: null,
+  } as never);
+  const accessDuration = offlineAccess ? "Ongoing until revoked" : "15 minutes";
+  vi.mocked(api.post).mockResolvedValueOnce({
+    providerKind, authorizingPerson: "Test Operator", company: { id: "company-one", name: "Test Company" },
+    agent: { id: "agent-one", name: "Test Agent" }, permissions: "Assigned work only", accessDuration,
+    pairingExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+  } as never);
+  const page = setup(false, true);
+  const button = (name: string) => [...page.container.querySelectorAll("button")].find(button => button.textContent === name);
+  try {
+    await vi.waitFor(() => expect(page.container.querySelector("#dot-pairing-code")).not.toBeNull());
+    const input = page.container.querySelector<HTMLInputElement>("#dot-pairing-code")!;
+    const pairingCode = "x".repeat(32);
+    flushSync(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, pairingCode);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await vi.waitFor(() => expect(page.container.textContent).toContain(accessDuration));
+    const needsOngoingAccess = providerKind === "grok_bot" && !offlineAccess;
+    expect(button("Allow agent connection")?.disabled).toBe(needsOngoingAccess);
+    if (providerKind === "grok_bot") {
+      expect(button("Connect Dot agent")).toBeUndefined();
+      expect(button("Connect organization")).toBeUndefined();
+      expect(button("Cancel")?.disabled).toBe(false);
+    } else {
+      expect(button("Connect Dot agent")?.disabled).toBe(false);
+    }
+    if (needsOngoingAccess) {
+      expect(page.container.querySelector('[role="alert"]')?.textContent).toContain("offline_access");
+    }
+    flushSync(() => input.form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+    if (needsOngoingAccess) {
+      expect(page.client.isMutating()).toBe(0);
+      expect(api.post).toHaveBeenCalledTimes(1);
+    } else {
+      await vi.waitFor(() => expect(api.post).toHaveBeenCalledWith("/dot-mcp/requests/request-one/dot-pairing", { pairingCode }));
+    }
+  } finally { page.cleanup(); }
+});
+
 it("shows the fixed Grok agent and authorizing person before granting a Cursor client access", async () => {
   Object.assign(route, { agentConnection: true, requiresSignIn: true, clientName: "Cursor", clientOrigin: "https://www.cursor.com" });
   vi.mocked(api.post).mockImplementationOnce(async () => ({ providerKind: "grok_bot", authorizingPerson: "Test Operator",

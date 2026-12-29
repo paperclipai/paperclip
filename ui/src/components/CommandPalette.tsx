@@ -1,8 +1,11 @@
 import { AgentIdentity } from "@/components/AgentIdentity";
 import { useCombinedInboxTasksEnabled } from "@/hooks/useCombinedInboxTasksEnabled";
+import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { useResponsibilitiesEnabled } from "@/hooks/useResponsibilitiesEnabled";
-import { useState, useEffect, useMemo } from "react";
-import { useLocation, useNavigate } from "@/lib/router";
+import { useTeamsEnabled } from "@/hooks/useTeamsEnabled";
+import { INSTANCE_SETTINGS_PATH_PREFIX } from "@/lib/instance-settings";
+import { useState, useEffect, useMemo, type MouseEvent } from "react";
+import { Link, useLocation, useNavigate } from "@/lib/router";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCompany } from "../context/CompanyContext";
 import { useDialogActions } from "../context/DialogContext";
@@ -21,22 +24,53 @@ import {
   CommandSeparator,
 } from "@/components/ui/command";
 import {
+  BookOpen,
+  Bot,
+  Boxes,
+  Building2,
+  CircleCheck,
   CircleDot,
   Compass,
-  Bot,
-  Hexagon,
-  Target,
-  LayoutDashboard,
-  Inbox,
+  Cpu,
+  Database,
   DollarSign,
-  History,
-  SquarePen,
+  Download,
   FileCode2,
+  FlaskConical,
+  FolderGit2,
+  GanttChartSquare,
+  GitBranch,
+  Hexagon,
+  History,
+  Inbox,
+  KeyRound,
+  LayoutDashboard,
+  Link2,
+  MessageCircle,
+  MessageSquareText,
+  MonitorCog,
+  Package,
+  PencilRuler,
+  Play,
   Plus,
+  Puzzle,
+  Repeat,
+  Scale,
   Search,
+  Settings,
+  Shield,
+  ShieldCheck,
+  SquarePen,
+  Target,
+  Unplug,
+  Upload,
+  UserRoundPen,
+  Users,
+  UsersRound,
+  Wallet,
+  type LucideIcon,
 } from "lucide-react";
-import { Identity } from "./Identity";
-import { agentUrl, cn, projectUrl } from "../lib/utils";
+import { agentChatUrl, cn, projectUrl } from "../lib/utils";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import {
   SEARCH_OPERATOR_QUICK_FILTERS,
@@ -44,6 +78,7 @@ import {
   parseSearchQuery,
   type SearchQueryParserContext,
 } from "../lib/search-query-parser";
+import { companyLabelsQuery } from "@/lib/company-labels-query";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 
 const SEARCH_ALL_VALUE = "__paperclip-search-all__";
@@ -58,6 +93,8 @@ function isOnIssueDetail(pathname: string): boolean {
   return ISSUE_DETAIL_PATH_RE.test(pathname);
 }
 
+/** Max promoted agent matches kept when typing in the palette. */
+const MAX_MATCHED_AGENTS = 8;
 /** Max promoted project matches kept when typing in the palette. */
 const MAX_MATCHED_PROJECTS = 5;
 /** Task cap when projects are also promoted, so Tasks can't crowd them out. */
@@ -65,7 +102,6 @@ const TASK_LIMIT_WITH_PROJECTS = 6;
 const TASK_LIMIT = 10;
 const QUICK_SEARCH_DEBOUNCE_MS = 160;
 const PALETTE_QUERY_STALE_TIME_MS = 30_000;
-const LABELS_QUERY_STALE_TIME_MS = 60_000;
 const LABEL_OPERATOR_RE = /(?:^|\s)label:/i;
 const EMPTY_LABELS: Awaited<ReturnType<typeof issuesApi.listLabels>> = [];
 
@@ -76,6 +112,33 @@ function isSubsequence(needle: string, haystack: string): boolean {
     if (haystack[j] === needle[i]) i += 1;
   }
   return i === needle.length;
+}
+
+/**
+ * Score an agent against a lowercased query. Higher is a better match;
+ * `null` means no match. Prefers name/urlKey hits (exact > prefix > substring)
+ * over title/role hits, with fuzzy subsequence as a last resort.
+ */
+function scoreAgentMatch(
+  name: string,
+  urlKey: string,
+  title: string,
+  role: string,
+  q: string,
+): number | null {
+  if (name === q || (urlKey.length > 0 && urlKey === q)) return 1000;
+  if (name.startsWith(q)) return Math.max(700, 900 - name.length);
+  if (urlKey.length > 0 && urlKey.startsWith(q)) return Math.max(680, 880 - urlKey.length);
+  const nameIdx = name.indexOf(q);
+  if (nameIdx >= 0) return Math.max(500, 680 - nameIdx);
+  if (urlKey.length > 0) {
+    const urlKeyIdx = urlKey.indexOf(q);
+    if (urlKeyIdx >= 0) return Math.max(450, 660 - urlKeyIdx);
+  }
+  if (title.length > 0 && title.includes(q)) return 400;
+  if (role.length > 0 && role.includes(q)) return 350;
+  if (isSubsequence(q, name)) return 200;
+  return null;
 }
 
 /**
@@ -96,8 +159,21 @@ function scoreProjectMatch(name: string, description: string, q: string): number
   return null;
 }
 
-export function CommandPalette() {
-  const [open, setOpen] = useState(false);
+interface CommandPageItem {
+  label: string;
+  path: string;
+  icon: LucideIcon;
+  keywords?: string[];
+}
+
+export function CommandPalette({
+  initialOpen = false,
+  onMounted,
+}: {
+  initialOpen?: boolean;
+  onMounted?: () => void;
+} = {}) {
+  const [open, setOpen] = useState(initialOpen);
   const [query, setQuery] = useState("");
   const navigate = useNavigate();
   const location = useLocation();
@@ -110,7 +186,14 @@ export function CommandPalette() {
   const { data: experimentalSettings } = useQuery(experimentalSettingsQueryOptions);
   const { enabled: combinedInboxTasksEnabled } = useCombinedInboxTasksEnabled();
   const { enabled: responsibilitiesEnabled } = useResponsibilitiesEnabled();
+  const { enabled: teamsEnabled } = useTeamsEnabled();
+  const { hidden: hiddenSettings, loaded: hiddenSettingsLoaded } = useHiddenSettings();
   const fileViewerEnabled = experimentalSettings?.enableExperimentalFileViewer === true;
+  const isolatedWorkspacesEnabled = experimentalSettings?.enableIsolatedWorkspaces === true;
+
+  useEffect(() => {
+    onMounted?.();
+  }, [onMounted]);
 
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
@@ -146,10 +229,8 @@ export function CommandPalette() {
 
   const hasLabelOperator = LABEL_OPERATOR_RE.test(query);
   const labelsQuery = useQuery({
-    queryKey: queryKeys.issues.labels(selectedCompanyId!),
-    queryFn: () => issuesApi.listLabels(selectedCompanyId!),
+    ...companyLabelsQuery(selectedCompanyId!),
     enabled: !!selectedCompanyId && open && hasLabelOperator,
-    staleTime: LABELS_QUERY_STALE_TIME_MS,
   });
   const labels = labelsQuery.data ?? EMPTY_LABELS;
   const waitingForLabels = hasLabelOperator && labelsQuery.isLoading;
@@ -235,6 +316,19 @@ export function CommandPalette() {
     navigate(path);
   }
 
+  function handleLinkClick(event: MouseEvent<HTMLAnchorElement>) {
+    event.stopPropagation();
+    if (
+      event.button === 0 &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.shiftKey &&
+      !event.altKey
+    ) {
+      setOpen(false);
+    }
+  }
+
   function goFullSearch() {
     go(buildFullSearchPath(searchQuery, parserContext));
   }
@@ -248,6 +342,43 @@ export function CommandPalette() {
     () => (quickSearchQuery.length > 0 ? (debouncedQuickSearchQuery === quickSearchQuery ? searchedIssues : []) : issues),
     [issues, searchedIssues, quickSearchQuery, debouncedQuickSearchQuery],
   );
+
+  const activeAgents = useMemo(
+    () => agents.filter((agent) => agent.status !== "terminated"),
+    [agents],
+  );
+
+  const searchableAgents = useMemo(
+    () =>
+      activeAgents.map((agent) => ({
+        agent,
+        name: agent.name.toLowerCase(),
+        urlKey: (agent.urlKey ?? "").toLowerCase(),
+        title: (agent.title ?? "").toLowerCase(),
+        role: (agent.role ?? "").toLowerCase(),
+      })),
+    [activeAgents],
+  );
+
+  // Client-side typeahead ranking over all active agents so typing an agent's
+  // name (even beyond the first 10) promotes them and jumps straight to chat.
+  const matchedAgents = useMemo(() => {
+    if (quickSearchQuery.length === 0) return [];
+    const q = quickSearchQuery.toLowerCase();
+    const topMatches: Array<{ agent: (typeof activeAgents)[number]; score: number }> = [];
+    for (const entry of searchableAgents) {
+      const score = scoreAgentMatch(entry.name, entry.urlKey, entry.title, entry.role, q);
+      if (score === null) continue;
+      if (topMatches.length < MAX_MATCHED_AGENTS) {
+        topMatches.push({ agent: entry.agent, score });
+        topMatches.sort((a, b) => b.score - a.score);
+      } else if (score > topMatches[topMatches.length - 1]!.score) {
+        topMatches[topMatches.length - 1] = { agent: entry.agent, score };
+        topMatches.sort((a, b) => b.score - a.score);
+      }
+    }
+    return topMatches.map((entry) => entry.agent);
+  }, [searchableAgents, quickSearchQuery]);
 
   // Client-side typeahead ranking over the already-loaded projects. cmdk ranks
   // items by their `value` (which defaults to the rendered name) and would bury
@@ -270,11 +401,133 @@ export function CommandPalette() {
       .map((entry) => entry.project);
   }, [projects, quickSearchQuery]);
 
+  const pageItems = useMemo<CommandPageItem[]>(() => {
+    const items: CommandPageItem[] = [
+      // One Dashboard: the Responsibilities home while that experiment is on, the classic one otherwise.
+      responsibilitiesEnabled
+        ? { label: "Dashboard", path: "/responsibilities", icon: Compass, keywords: ["responsibilities", "home", "overview"] }
+        : { label: "Dashboard", path: "/dashboard", icon: LayoutDashboard, keywords: ["home", "overview"] },
+      { label: "Chat", path: "/chats", icon: MessageCircle, keywords: ["chats", "messages", "conversations", "agent chat"] },
+      ...(combinedInboxTasksEnabled
+        ? [
+            { label: "Inbox", path: "/decisions", icon: Inbox, keywords: ["decisions", "needs me", "what needs me", "attention"] },
+            { label: "My work", path: "/issues?view=mine", icon: CircleCheck, keywords: ["mine", "my tasks", "assigned"] },
+          ]
+        : [
+            { label: "Inbox", path: "/inbox", icon: Inbox, keywords: ["notifications", "unread"] },
+            { label: "Decisions", path: "/decisions", icon: Scale, keywords: ["needs me", "what needs me", "attention"] },
+          ]),
+      { label: "Tasks", path: "/issues", icon: CircleDot, keywords: ["issues", "tickets", "work"] },
+      { label: "Projects", path: "/projects", icon: Hexagon, keywords: ["repos", "repositories"] },
+      { label: "Routines", path: "/routines", icon: Repeat, keywords: ["schedules", "cron", "recurring", "automation"] },
+      { label: "Routines Directory", path: "/routines/directory", icon: BookOpen, keywords: ["routine templates", "templates", "catalog"] },
+      { label: "Artifacts", path: "/artifacts", icon: Package, keywords: ["files", "deliverables", "outputs"] },
+      { label: "Databases", path: "/records", icon: Database, keywords: ["records", "tables", "data"] },
+    ];
+    items.push({ label: "Goals", path: "/goals", icon: Target, keywords: ["okrs", "objectives", "mission"] });
+    if (isolatedWorkspacesEnabled) {
+      items.push({ label: "Workspaces", path: "/workspaces", icon: GitBranch, keywords: ["execution workspaces", "isolated workspaces", "worktrees"] });
+    }
+    items.push(
+      { label: "Agents", path: "/agents", icon: Bot, keywords: ["org", "organization", "workforce"] },
+      { label: "Skills", path: "/skills", icon: Boxes, keywords: ["skill library", "capabilities"] },
+      { label: "Skill Sources", path: "/skills/sources", icon: FolderGit2, keywords: ["skills", "github", "repositories"] },
+      { label: "My Skills", path: "/skills/studio", icon: PencilRuler, keywords: ["skill studio", "author skills", "custom skills"] },
+      { label: "Plugins", path: "/apps", icon: Unplug, keywords: ["apps", "integrations", "connectors", "marketplace", "tools"] },
+      { label: "Approvals", path: "/approvals/pending", icon: ShieldCheck, keywords: ["pending approvals", "reviews", "gates"] },
+      { label: "Activity", path: "/activity", icon: History, keywords: ["audit", "log", "events"] },
+      { label: "Runs", path: "/activity/runs", icon: Play, keywords: ["heartbeats", "executions", "audit"] },
+      { label: "Commentary", path: "/activity/commentary", icon: MessageSquareText, keywords: ["agent commentary", "audit"] },
+      { label: "Costs", path: "/activity/costs", icon: DollarSign, keywords: ["spend", "billing", "usage", "tokens", "audit"] },
+      { label: "Budgets", path: "/activity/budgets", icon: Wallet, keywords: ["limits", "spend", "caps", "audit"] },
+      { label: "Timeline", path: "/activity/timeline", icon: GanttChartSquare, keywords: ["schedule", "gantt", "audit"] },
+      { label: "Search", path: "/search", icon: Search, keywords: ["find", "full search"] },
+      { label: "Companies", path: "/companies", icon: Building2, keywords: ["organizations", "orgs"] },
+    );
+    return items;
+  }, [
+    combinedInboxTasksEnabled,
+    isolatedWorkspacesEnabled,
+    responsibilitiesEnabled,
+  ]);
+
+  const settingsItems = useMemo<CommandPageItem[]>(() => {
+    const showPage = (pageKey: string) => hiddenSettingsLoaded && !hiddenSettings.has(pageKey);
+    const items: CommandPageItem[] = [
+      { label: "Settings", path: "/company/settings", icon: Settings, keywords: ["company settings", "general", "preferences", "organization"] },
+    ];
+    if (showPage("instance.profile")) {
+      items.push({ label: "Profile", path: `${INSTANCE_SETTINGS_PATH_PREFIX}/profile`, icon: UserRoundPen, keywords: ["account", "me", "user", "preferences"] });
+    }
+    if (showPage("company.members")) {
+      items.push({ label: "Members", path: "/company/settings/members", icon: Users, keywords: ["people", "users", "invites", "join requests", "roles"] });
+    }
+    if (teamsEnabled) {
+      items.push({ label: "Teams", path: "/company/settings/teams", icon: UsersRound, keywords: ["groups", "departments", "org"] });
+    }
+    if (showPage("company.secrets")) {
+      items.push({ label: "Secrets", path: "/company/settings/secrets", icon: KeyRound, keywords: ["env", "api keys", "credentials", "tokens"] });
+    }
+    if (showPage("instance.environments")) {
+      items.push({ label: "Environments", path: `${INSTANCE_SETTINGS_PATH_PREFIX}/environments`, icon: MonitorCog, keywords: ["sandboxes", "runtimes", "machines"] });
+    }
+    items.push({ label: "Connections", path: "/company/settings/connections", icon: Link2, keywords: ["oauth", "credentials", "integrations"] });
+    if (showPage("instance.access")) {
+      items.push({ label: "Access", path: `${INSTANCE_SETTINGS_PATH_PREFIX}/access`, icon: Shield, keywords: ["instance access", "permissions", "security", "admins"] });
+    }
+    if (showPage("company.export")) {
+      items.push({ label: "Export", path: "/company/export", icon: Download, keywords: ["backup", "export company", "download"] });
+    }
+    if (showPage("company.import")) {
+      items.push({ label: "Import", path: "/company/import", icon: Upload, keywords: ["restore", "import company", "upload"] });
+    }
+    if (showPage("instance.experimental")) {
+      items.push({ label: "Experimental", path: `${INSTANCE_SETTINGS_PATH_PREFIX}/experimental`, icon: FlaskConical, keywords: ["feature flags", "flags", "beta", "labs"] });
+    }
+    if (showPage("instance.plugins")) {
+      items.push({ label: "System plugins", path: `${INSTANCE_SETTINGS_PATH_PREFIX}/plugins`, icon: Puzzle, keywords: ["installed plugins", "plugin manager"] });
+    }
+    if (showPage("instance.adapters")) {
+      items.push({ label: "Adapters", path: `${INSTANCE_SETTINGS_PATH_PREFIX}/adapters`, icon: Cpu, keywords: ["agent adapters", "models", "providers", "harnesses"] });
+    }
+    return items;
+  }, [hiddenSettings, hiddenSettingsLoaded, teamsEnabled]);
+
   const showSearchAll = searchQuery.length > 0;
+  const showPromotedAgents = showSearchAll && matchedAgents.length > 0;
   const showPromotedProjects = showSearchAll && matchedProjects.length > 0;
-  const taskLimit = showPromotedProjects ? TASK_LIMIT_WITH_PROJECTS : TASK_LIMIT;
-  const showEmptyHint =
-    showSearchAll && visibleIssues.length === 0 && matchedProjects.length === 0;
+  const taskLimit = showPromotedProjects || showPromotedAgents ? TASK_LIMIT_WITH_PROJECTS : TASK_LIMIT;
+
+  function renderAgentItem(agent: (typeof activeAgents)[number], options?: { promoted?: boolean }) {
+    const chatPath = agentChatUrl(agent);
+    const subtitle = agent.title || agent.role;
+    return (
+      <CommandItem
+        key={agent.id}
+        value={options?.promoted ? `${searchQuery} ${agent.name} ${agent.id}` : `${agent.name} ${agent.id}`}
+        keywords={options?.promoted ? undefined : [agent.urlKey ?? "", agent.title ?? "", agent.role ?? "", "chat"].filter(Boolean)}
+        onSelect={() => go(chatPath)}
+        className="p-0!"
+        data-testid={options?.promoted ? "command-agent-match" : undefined}
+      >
+        <Link
+          to={chatPath}
+          tabIndex={-1}
+          onClick={handleLinkClick}
+          className="flex flex-1 items-center px-2 py-3 text-inherit no-underline"
+        >
+          <Bot className="mr-2 h-4 w-4 shrink-0" />
+          <span className="min-w-0 truncate">{agent.name}</span>
+          {subtitle ? (
+            <span className="ml-2 hidden min-w-0 flex-1 truncate text-xs text-muted-foreground sm:inline">
+              {subtitle}
+            </span>
+          ) : null}
+          <span className="ml-auto shrink-0 pl-2 text-xs text-muted-foreground">Chat</span>
+        </Link>
+      </CommandItem>
+    );
+  }
 
   return (
     <CommandDialog open={open} onOpenChange={(v) => {
@@ -289,15 +542,10 @@ export function CommandPalette() {
           if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
             event.preventDefault();
             goFullSearch();
-            return;
-          }
-          if (event.key === "Enter" && showEmptyHint) {
-            event.preventDefault();
-            goFullSearch();
           }
         }}
       />
-      <CommandList>
+      <CommandList className="h-(--sz-300px) max-h-(--sz-60vh)">
         <CommandEmpty>
           {showSearchAll ? (
             <span>
@@ -309,6 +557,15 @@ export function CommandPalette() {
             "No results found."
           )}
         </CommandEmpty>
+
+        {showPromotedAgents && (
+          <>
+            <CommandGroup heading="Agents">
+              {matchedAgents.map((agent) => renderAgentItem(agent, { promoted: true }))}
+            </CommandGroup>
+            <CommandSeparator />
+          </>
+        )}
 
         {showSearchAll ? (
           <CommandGroup heading="Search">
@@ -413,46 +670,49 @@ export function CommandPalette() {
         <CommandSeparator />
 
         <CommandGroup heading="Pages">
-          {/* One Dashboard: the Responsibilities home while that experiment is on, the classic one otherwise. */}
-          {responsibilitiesEnabled ? (
-            <CommandItem onSelect={() => go("/responsibilities")}>
-              <Compass className="mr-2 h-4 w-4" />
-              Dashboard
+          {pageItems.map(({ label, path, icon: Icon, keywords }) => (
+            <CommandItem
+              key={path}
+              value={label}
+              keywords={keywords}
+              onSelect={() => go(path)}
+              className="p-0!"
+            >
+              <Link
+                to={path}
+                tabIndex={-1}
+                onClick={handleLinkClick}
+                className="flex flex-1 items-center px-2 py-3 text-inherit no-underline"
+              >
+                <Icon className="mr-2 h-4 w-4 shrink-0" />
+                {label}
+              </Link>
             </CommandItem>
-          ) : (
-            <CommandItem onSelect={() => go("/dashboard")}>
-              <LayoutDashboard className="mr-2 h-4 w-4" />
-              Dashboard
+          ))}
+        </CommandGroup>
+
+        <CommandSeparator />
+
+        <CommandGroup heading="Settings">
+          {settingsItems.map(({ label, path, icon: Icon, keywords }) => (
+            <CommandItem
+              key={path}
+              value={label}
+              keywords={keywords}
+              onSelect={() => go(path)}
+              className="p-0!"
+            >
+              <Link
+                to={path}
+                tabIndex={-1}
+                onClick={handleLinkClick}
+                className="flex flex-1 items-center px-2 py-3 text-inherit no-underline"
+              >
+                <Icon className="mr-2 h-4 w-4 shrink-0" />
+                {label}
+              </Link>
             </CommandItem>
-          )}
-          <CommandItem onSelect={() => go(combinedInboxTasksEnabled ? "/issues?view=mine" : "/inbox")}>
-            <Inbox className="mr-2 h-4 w-4" />
-            {combinedInboxTasksEnabled ? "My work" : "Inbox"}
-          </CommandItem>
-          <CommandItem onSelect={() => go("/issues")}>
-            <CircleDot className="mr-2 h-4 w-4" />
-            Tasks
-          </CommandItem>
-          <CommandItem onSelect={() => go("/projects")}>
-            <Hexagon className="mr-2 h-4 w-4" />
-            Projects
-          </CommandItem>
-          <CommandItem onSelect={() => go("/goals")}>
-            <Target className="mr-2 h-4 w-4" />
-            Goals
-          </CommandItem>
-          <CommandItem onSelect={() => go("/agents")}>
-            <Bot className="mr-2 h-4 w-4" />
-            Agents
-          </CommandItem>
-          <CommandItem onSelect={() => go("/costs")}>
-            <DollarSign className="mr-2 h-4 w-4" />
-            Costs
-          </CommandItem>
-          <CommandItem onSelect={() => go("/activity")}>
-            <History className="mr-2 h-4 w-4" />
-            Activity
-          </CommandItem>
+          ))}
         </CommandGroup>
 
         {visibleIssues.length > 0 && (
@@ -484,17 +744,11 @@ export function CommandPalette() {
           </>
         )}
 
-        {agents.length > 0 && (
+        {activeAgents.length > 0 && !showSearchAll && (
           <>
             <CommandSeparator />
             <CommandGroup heading="Agents">
-              {agents.slice(0, 10).map((agent) => (
-                <CommandItem key={agent.id} onSelect={() => go(agentUrl(agent))}>
-                  <Bot className="mr-2 h-4 w-4" />
-                  {agent.name}
-                  <span className="text-xs text-muted-foreground ml-2">{agent.role}</span>
-                </CommandItem>
-              ))}
+              {activeAgents.slice(0, 10).map((agent) => renderAgentItem(agent))}
             </CommandGroup>
           </>
         )}

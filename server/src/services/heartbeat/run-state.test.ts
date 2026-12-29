@@ -165,7 +165,7 @@ describe("heartbeat run state module", () => {
   });
 
   it("loads run read bindings without large fields or an encoding probe", async () => {
-    const binding = { id: "run", companyId: "company", scopeKind: "issue", issueId: "issue" };
+    const binding = { id: "run", companyId: "company", scopeKind: "issue", issueId: "issue", status: "succeeded" };
     const reader = readingDatabase("SQL_ASCII", [binding], []);
     const state = extracted.createHeartbeatRunState(reader.db);
     expect(await state.getRunReadAccess("run")).toEqual(binding);
@@ -176,6 +176,7 @@ describe("heartbeat run state module", () => {
       companyId: heartbeatRuns.companyId,
       scopeKind: heartbeatRuns.scopeKind,
       issueId: heartbeatRuns.issueId,
+      status: heartbeatRuns.status,
     }));
     expect(reader.scopes).toEqual([["run"], ["missing"]]);
   });
@@ -324,7 +325,7 @@ describePostgres("heartbeat run state database wiring", () => {
     try {
       const state = extracted.createHeartbeatRunState(observed);
       expect(await state.getRunWorkspaceAccess(run.id)).toEqual({
-        id: run.id, companyId, scopeKind: "issue", issueId: issue.id, executionWorkspaceId: workspaceId,
+        id: run.id, companyId, scopeKind: "issue", issueId: issue.id, status: run.status, executionWorkspaceId: workspaceId,
       });
       capture.flush();
       const summary = events.find(event => event.event === "paperclip.test_db_response_capture.summary.v1")!;

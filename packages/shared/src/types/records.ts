@@ -1,4 +1,5 @@
 import type { IssuePriority, IssueStatus } from "../constants.js";
+import type { SourceTrustMetadata } from "../trust-policy.js";
 
 export const RECORD_DATABASE_MAX_PATH_SEGMENTS = 4;
 export const RECORD_DATABASE_RESERVED_ROOT_SEGMENTS = ["item"] as const;
@@ -93,7 +94,7 @@ export type RecordSortDirection = (typeof RECORD_SORT_DIRECTIONS)[number];
 export const RECORD_DATABASE_ACCESS_MODES = ["company_open", "restricted"] as const;
 export type RecordDatabaseAccessMode = (typeof RECORD_DATABASE_ACCESS_MODES)[number];
 
-export const RECORD_PERMISSION_PRINCIPAL_TYPES = ["user", "agent", "role"] as const;
+export const RECORD_PERMISSION_PRINCIPAL_TYPES = ["user", "agent", "role", "team"] as const;
 export type RecordPermissionPrincipalType = (typeof RECORD_PERMISSION_PRINCIPAL_TYPES)[number];
 
 export const RECORD_PERMISSION_ACTIONS = [
@@ -258,6 +259,12 @@ export interface RecordDatabaseFolderNode {
   databaseCount: number;
   /** Total non-archived records summed across all databases in this folder subtree. */
   recordCount: number;
+  /** Effective access mode for this folder/namespace (explicit or inherited from an ancestor). */
+  accessMode?: RecordDatabaseAccessMode;
+  /** True when this folder has an explicit namespace access policy row. */
+  hasExplicitAccessPolicy?: boolean;
+  /** True when the current viewer can manage access for this folder/namespace. */
+  canManageAccess?: boolean;
   /** Nested child folder nodes sorted by `name`. */
   children: RecordDatabaseFolderNode[];
 }
@@ -285,6 +292,7 @@ export interface RecordDatabase {
   useTitleInNaturalKey: boolean;
   naturalKeyColumnIds: string[];
   accessMode: RecordDatabaseAccessMode;
+  ownerTeamId?: string | null;
   schemaVersion: number;
   createdByUserId: string | null;
   createdByAgentId: string | null;
@@ -359,6 +367,7 @@ export interface RecordDocumentSummary {
   body: string;
   latestRevisionId: string | null;
   latestRevisionNumber: number;
+  sourceTrust?: SourceTrustMetadata | null;
   updatedAt: string;
   updatedByUserId: string | null;
   updatedByAgentId: string | null;
@@ -398,6 +407,7 @@ export interface CompanyRecord {
   updatedByUserId: string | null;
   updatedByAgentId: string | null;
   archivedAt: string | null;
+  sourceTrust?: SourceTrustMetadata | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -544,11 +554,59 @@ export interface PutRecordDatabasePermissionsDto {
   permissions: RecordDatabasePermissionGrantDto[];
 }
 
+export interface RecordDatabaseLowTrustWriteLockWarning {
+  affectedLowTrustAgentIds: string[];
+  affectedLowTrustAgentNames: string[];
+  blockedByStandardTrustReaders: boolean;
+}
+
 export interface RecordDatabasePermissionsResponse {
   databaseId: string;
   accessMode: RecordDatabaseAccessMode;
+  ownerTeamId?: string | null;
   permissions: RecordDatabasePermission[];
   effectivePermissions?: Record<RecordPermissionAction, boolean>;
+  lowTrustWriteLockWarning?: RecordDatabaseLowTrustWriteLockWarning;
+  /** Nearest ancestor namespace access mode, if an explicit namespace policy exists. */
+  parentNamespaceAccessMode?: RecordDatabaseAccessMode | null;
+  /** Nearest ancestor namespace path (e.g. `"f500"`), if an explicit namespace policy exists. */
+  parentNamespacePath?: string | null;
+}
+
+export interface RecordDatabaseNamespacePermission {
+  id: string;
+  companyId: string;
+  namespaceId: string;
+  principalType: RecordPermissionPrincipalType;
+  principalId: string;
+  canRead: boolean;
+  canCreate: boolean;
+  canUpdate: boolean;
+  canDelete: boolean;
+  canManageSchema: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface PutRecordDatabaseFolderPermissionsDto {
+  prefix: string;
+  accessMode?: RecordDatabaseAccessMode;
+  permissions: RecordDatabasePermissionGrantDto[];
+}
+
+export interface RecordDatabaseFolderPermissionsResponse {
+  prefix: string;
+  namespaceId: string | null;
+  accessMode: RecordDatabaseAccessMode;
+  ownerTeamId?: string | null;
+  createdByUserId?: string | null;
+  permissions: RecordDatabaseNamespacePermission[];
+  canManage: boolean;
+  /** Active databases under this namespace that inherit from it (excluding nested namespaces with their own policy). */
+  managedDatabaseCount: number;
+  /** Count of managed databases whose current accessMode or grants differ from this namespace policy. */
+  customDatabaseCount: number;
+  lowTrustWriteLockWarning?: RecordDatabaseLowTrustWriteLockWarning;
 }
 
 export interface CreateCompanyRecordDto {
@@ -794,4 +852,52 @@ export interface RecordHistoryEntry {
 export interface ListRecordHistoryResponse {
   entries: RecordHistoryEntry[];
   nextCursor: string | null;
+}
+
+export interface BatchHydrateCompanyRecordsDto {
+  recordIds?: string[];
+  databaseIds?: string[];
+  includeArchived?: boolean;
+}
+
+export interface BatchHydrateCompanyRecordsResponse {
+  records: CompanyRecordDetail[];
+  redactedRecordIds: string[];
+  missingRecordIds: string[];
+  databases: RecordDatabaseDetail[];
+  redactedDatabaseIds: string[];
+  missingDatabaseIds: string[];
+}
+
+export const RECORD_DATABASE_EXPORT_FORMATS = [
+  "markdown_csv",
+  "csv",
+  "json",
+] as const;
+export type RecordDatabaseExportFormat =
+  (typeof RECORD_DATABASE_EXPORT_FORMATS)[number];
+
+export const RECORD_DATABASE_EXPORT_CONTENT_MODES = [
+  "everything",
+  "no_files",
+] as const;
+export type RecordDatabaseExportContentMode =
+  (typeof RECORD_DATABASE_EXPORT_CONTENT_MODES)[number];
+
+export const RECORD_DATABASE_EXPORT_VIEW_SCOPES = [
+  "current_view",
+  "all",
+] as const;
+export type RecordDatabaseExportViewScope =
+  (typeof RECORD_DATABASE_EXPORT_VIEW_SCOPES)[number];
+
+export interface ExportRecordDatabaseDto {
+  format?: RecordDatabaseExportFormat;
+  includeContent?: RecordDatabaseExportContentMode;
+  viewScope?: RecordDatabaseExportViewScope;
+  includeArchived?: boolean;
+  search?: string;
+  filters?: RecordFilterClause[];
+  sorts?: RecordSortClause[];
+  visibleColumnIds?: string[] | null;
 }

@@ -14,7 +14,7 @@ export const AGENT_SETUP_PROGRESS_ITEM_STATUSES = ["pending", "in_progress", "do
 export type AgentSetupProgressItemStatus = (typeof AGENT_SETUP_PROGRESS_ITEM_STATUSES)[number];
 
 /** What can be set up with progress; each page that offers agent setup adds its own. */
-export const AGENT_SETUP_PROGRESS_PURPOSES = ["aws_connection", "google_oauth_connection"] as const;
+export const AGENT_SETUP_PROGRESS_PURPOSES = ["aws_connection", "google_oauth_connection", "github_app_connection"] as const;
 export type AgentSetupProgressPurpose = (typeof AGENT_SETUP_PROGRESS_PURPOSES)[number];
 
 export const AGENT_SETUP_PROGRESS_LIMITS = {
@@ -44,6 +44,8 @@ export interface AgentSetupProgress {
   summary: string | null;
   /** True once the agent has submitted OAuth client credentials for this setup (never exposes secret values). */
   hasOAuthClient?: boolean;
+  /** True once the agent has submitted GitHub App credentials for this setup (never exposes private keys). */
+  hasGitHubApp?: boolean;
   expiresAt: string;
   createdAt: string;
   updatedAt: string;
@@ -63,6 +65,8 @@ export interface AgentSetupProgressHandoff {
     finish: string;
     /** POST: submit OAuth client credentials (clientId + optional clientSecret) for google_oauth_connection. */
     oauthClient?: string;
+    /** POST: submit GitHub App credentials (appId + optional installationId + privateKey) for github_app_connection. */
+    githubApp?: string;
   };
 }
 
@@ -110,4 +114,17 @@ export type SubmitAgentSetupOAuthClient = z.infer<typeof submitAgentSetupOAuthCl
 export interface AgentSetupOAuthClientResult {
   clientId: string;
   clientSecret: string | null;
+}
+
+export const submitAgentSetupGitHubAppSchema = z.object({
+  appId: z.string().trim().regex(/^[1-9][0-9]{0,19}$/, "App ID must be a positive integer"),
+  installationId: z.string().trim().regex(/^[1-9][0-9]{0,19}$/, "Installation ID must be a positive integer").optional(),
+  privateKey: z.string().trim().min(20).max(32_000),
+}).strict();
+export type SubmitAgentSetupGitHubApp = z.infer<typeof submitAgentSetupGitHubAppSchema>;
+
+export interface AgentSetupGitHubAppResult {
+  appId: string;
+  installationId: string | null;
+  privateKey: string;
 }

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   agents,
   agentWakeupRequests,
@@ -155,7 +155,7 @@ describe("readBoardQueuedComments fast-path", () => {
     expect(queue.entries).toEqual([]);
   });
 
-  it("skips the agents lookup for conversation issues and keeps steeringDisposition unsupported", async () => {
+  it("reads the protocol of a waiting conversation message as it does for a task", async () => {
     const comment = makeComment("comment-1");
     const { db, queriedTables } = createTrackingDb((table) => {
       if (table === "issue_comments") return [comment];
@@ -180,8 +180,8 @@ describe("readBoardQueuedComments fast-path", () => {
       },
     });
 
-    expect(queriedTables).not.toContain("agents");
-    expect(queue.steeringDisposition).toBe("unsupported");
+    expect(queriedTables).toEqual(["issue_comments", "agents"]);
+    expect(queue.protocol).toBe("paperclip_runner_v1");
     expect(queue.entries).toHaveLength(1);
     expect(queue.entries[0]?.comment.id).toBe(comment.id);
   });
@@ -257,6 +257,51 @@ describe("readBoardQueuedComments fast-path", () => {
       protocol: "paperclip_runner_v1",
       steeringDisposition: "temporarily_unavailable",
     });
+  });
+
+  it("skips resolveActiveRun when queueState is null or queued, and invokes it when deferred", async () => {
+    const comment = makeComment("comment-1");
+    const resolveEmpty = vi.fn(async () => null);
+    const { db: emptyDb } = createTrackingDb(() => []);
+    await readBoardQueuedComments({
+      executor: emptyDb,
+      issue: { id: "issue-1", companyId: "company-1", assigneeAgentId: "agent-1", conversationAgentId: null },
+      resolveActiveRun: resolveEmpty,
+      actor,
+    });
+    expect(resolveEmpty).not.toHaveBeenCalled();
+
+    const resolveQueued = vi.fn(async () => null);
+    const { db: queuedDb } = createTrackingDb((table) => (table === "issue_comments" ? [comment] : []));
+    const queued = await readBoardQueuedComments({
+      executor: queuedDb,
+      issue: { id: "issue-1", companyId: "company-1", assigneeAgentId: "agent-1", conversationAgentId: null },
+      resolveActiveRun: resolveQueued,
+      actor,
+      queueState: { wake: makeWake([comment.id], "queued"), state: "queued", queueRun: { runtimeMode: "native" } },
+    });
+    expect(resolveQueued).not.toHaveBeenCalled();
+    expect(queued).toMatchObject({ state: "queued", targetRunId: null, protocol: "paperclip_runner_v1" });
+
+    const resolveDeferred = vi.fn(async () => ({
+      id: "run-live-1",
+      status: "running",
+      runtimeMode: "native",
+      runtimeModeResolvedAt: new Date("2026-04-01T12:00:00.000Z"),
+      runnerProfileJson: null,
+      contextSnapshot: null,
+    }));
+    const { db: deferredDb } = createTrackingDb((table) => (table === "issue_comments" ? [comment] : []));
+    const deferred = await readBoardQueuedComments({
+      executor: deferredDb,
+      issue: { id: "issue-1", companyId: "company-1", assigneeAgentId: "agent-1", conversationAgentId: null },
+      resolveActiveRun: resolveDeferred,
+      actor,
+      queueState: { wake: makeWake([comment.id], "deferred_issue_execution"), state: "deferred", queueRun: null },
+      steeringDisposition: "available",
+    });
+    expect(resolveDeferred).toHaveBeenCalledTimes(1);
+    expect(deferred).toMatchObject({ state: "deferred", targetRunId: "run-live-1", steeringDisposition: "available" });
   });
 });
 

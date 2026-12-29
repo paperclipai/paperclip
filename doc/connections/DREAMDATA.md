@@ -1,9 +1,8 @@
 # Dreamdata
 
-Updated: 2026-12-10. Status: gated behind the experimental instance setting
-`enableDreamdataConnector` (off by default) while Dreamdata OAuth client
-allowlist approval (`mcp-feedback@dreamdata.io`) and staging live proof are
-pending. When enabled, `managed` (`dreamdata.mcp`, via Paperclip Cloud's
+Updated: 2026-12-23. Status: standard connector (always enabled; the retired
+`enableDreamdataConnector` experimental setting is kept only as a compatibility
+key). `managed` (`dreamdata.mcp`, via Paperclip Cloud's
 managed OAuth broker) is the preferred method whenever the Cloud broker
 advertises `dreamdata.mcp`; `mcp-oauth` is the automatic fallback when
 `dreamdata.mcp` is unavailable, combining RFC 7591 dynamic client registration

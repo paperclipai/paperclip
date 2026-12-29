@@ -366,8 +366,15 @@ Core can then send the `prepare` operation before `submit`.
 
 The requirements contain the provider, model, policy, run identity, instructions,
 and runtime context. They do not contain provider credentials or executable
-choices. Resource paths identify source locations. The plugin must resolve them
-for its execution environment.
+choices. By default, during version 1 `prepare`, Core makes each instruction
+and skill bundle readable at its `bundle.rootPath` on the plugin worker host.
+This includes the selected version's relative files and executable bits, even
+on the first call with an empty cache. Core owns the source and its storage.
+
+The plugin treats these paths as read-only. It resolves the files for its
+execution environment during preparation. It must not assume that the paths
+remain available after the call. If a source is unavailable, fail preparation
+instead of substituting a newer version or dropping the assignment.
 
 The result contains a configuration ID, requirements digest, and provider
 descriptor. The schema is `paperclip.runner.launch-requirements.v1`.
@@ -387,6 +394,81 @@ authority as submission.
 
 Core requires preparation version 1 for native plugin execution. It validates
 and saves the result before it submits its configuration ID.
+
+### Optional skill archive delivery
+
+A task driver can declare `kind: "environment_driver"`, `supportsTasks: true`
+and `runtimeSkillPackagesVersion: 2` for compact offers or `1` for full
+projected inventories. Keep the existing `launchPreparationVersion: 1`
+handshake. Check `operation.assets.version` on each `prepare`. Without
+`assets`, use the original directory contract. Update Core and the worker
+before enabling version 2.
+
+Core selects and authorizes pinned versions for this company and run.
+The SDK exports `PluginEnvironmentTaskAssets` and `environmentTaskAssetsSchema`.
+Delivery data is outside `requirements` and never changes the launch digest.
+
+- Directories and v1 package entries include the projected manifest in
+  `files`. Each file has a relative `path`, `size` in bytes, lowercase
+  hexadecimal `sha256` and numeric read/execute `mode`. Skill order matches
+  `requirements.runtimeContext.skills`.
+- A v2 package entry has only `package`. Use the projected `digest` to
+  identify an installation and `archiveSha256` to identify reusable bytes.
+  Two entrypoints can share an archive and have different projected digests.
+  If an installation is missing, rebuild it from a verified archive and
+  inventory or request the whole archive. A change never requires a delta.
+- An entry with `rootPath` is a readable directory on the worker host.
+  Instructions, inline versions and partial selections that would disclose
+  other files use directories. These can coexist with packages.
+- An entry with `package` has no guaranteed directory. Its reference binds
+  `index`, `versionId`, projected `digest`, `fileCount` and `totalBytes` to
+  the selected bundle. `archiveBytes` and `archiveSha256` identify the compressed
+  bytes. A single archive can serve several projections.
+
+On a cache hit, finish preparation and return `prepared` as usual. If any
+archives are missing, return a single request before committing preparation.
+
+```ts
+const missing = assets.skills.flatMap(skill =>
+  "package" in skill && !verified.has(skill.package.archiveSha256)
+    ? [skill.package.index] : []);
+if (missing.length && !assets.archives) {
+  return { kind: "missing_skill_packages", taskId, missing };
+}
+```
+
+Core accepts distinct positions from this offer only. It repeats `prepare`
+with the same task and requirements and an `assets.archives` array. Each
+distinct requested digest has one read-only worker-host `path` and its
+`archiveSha256`. Match by digest. A recovered slot can instead switch to a
+directory for the same pinned version. An empty array is final too.
+
+In v2 each delivered archive includes one `files` inventory shared by all
+its entrypoints. Paths are relative to the archive tree after stripping
+`files/`, before any wrapper or policy projection. Check each member against
+this inventory. Use the wrapper and policy from each offered reference.
+Retain the inventory with the verified archive if you cache it. A missing
+inventory is a cache miss. No archive inventory is sent on a hit.
+
+Both calls share the preparation deadline. Use all paths only during the
+call. Copy any bytes needed later to storage scoped to this tenant.
+On retry, inspect the new offer even if a previous reply was lost.
+Core cancels outstanding package downloads when preparation stops. If the
+driver withdraws support between selection and dispatch, Core installs the
+pinned directories before calling the worker without an offer. If that
+installation fails, Core stops before the worker call.
+
+Verify compressed size and SHA-256 before use, including after a cache read.
+A bad cached copy is a miss. Fail preparation if delivered bytes are invalid.
+Use a private staging directory in the execution environment. The v1 gzip
+tar contains regular files under `files/`. Strip that prefix. Reject links,
+duplicate or escaping paths, and content outside the admitted manifest and
+size bounds. For a repository package, put the tree under
+`.paperclip-repository/`, write `wrapper` as UTF-8 `SKILL.md`, and copy the
+optional repository-relative `policy` to `agents/openai.yaml`. Preserve the
+manifest modes and publish only the selected projection. The
+[Runner archive contract](../runner-launch-preparation.md) uses the same
+package format. Core retains all storage access.
 
 ### Stopped source fields
 
@@ -671,3 +753,12 @@ Claude uses the existing setup-token output parser. Codex and Grok save an
 allocation's command key; the result is `{ kind: "auth-file", content }`. All
 three retain the existing owner-bound credential completion and durable cleanup. A restart
 interrupts an unfinished login; it does not resume the terminal.
+
+### Optional submission evidence
+
+A provider may add `worktreeState` to an accepted submit result. Use `created`
+for a verified new Git worktree in this run, `reused` for an existing ready
+worktree, `recovery` for reconciliation or restored files, and `none` for a
+confirmed layout without a managed worktree. Omit it when uncertain or when
+the host SDK rejects the field. Never replay a previous run's creation.
+This field is only for observability and confers no workspace authority.

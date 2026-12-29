@@ -28,9 +28,9 @@ test("the shared cache restores dependencies for candidates and saves only the e
   assert.match(runner, /cache-workspace-crates: false/);
   assert.match(runner, /cache-bin: false/);
   const saveIf = runner.match(/^\s*save-if: (.+)$/m)?.[1];
-  assert.equal(saveIf, "${{ matrix.lane == 'rust' && github.repository == 'paperclipai/paperclip' && github.event_name == 'push' && github.ref == 'refs/heads/master' && inputs.ref == github.sha }}");
+  assert.equal(saveIf, "${{ matrix.lane == 'rust' && github.repository == 'paperclipai/paperclip' && github.event_name == 'push' && github.ref == 'refs/heads/master' && inputs.ref == github.sha && steps.lane_scope.outputs.run == 'true' }}");
   const cacheStep = runner.split("      - name: Cache Runner Rust dependencies")[1].split("\n      - name:")[0];
-  assert.equal(cacheStep.match(/^\s*if: (.+)$/m)?.[1], undefined);
+  assert.equal(cacheStep.match(/^\s*if: (.+)$/m)?.[1], "${{ steps.lane_scope.outputs.run == 'true' }}");
   assert.doesNotMatch(runner, /cache-on-failure: true|cache-all-crates: true/);
 });
 
@@ -67,22 +67,26 @@ test("parallel lanes cover check:all exactly once and never bypass verification"
   assert.match(verify, /set -euo pipefail/);
   assert.match(verify, /for check in \$RUNNER_CHECKS; do\s+pnpm --filter @paperclipai\/paperclip-runner "\$check"\s+done/);
   const verifyIf = verify.match(/^\s*if: \$\{\{ (.+) \}\}$/m)?.[1];
-  assert.equal(verifyIf, "!startsWith(matrix.lane, 'server-integration') && matrix.vitest_lane == ''");
+  assert.equal(verifyIf, "steps.lane_scope.outputs.run == 'true' && !startsWith(matrix.lane, 'server-integration') && matrix.vitest_lane == ''");
   const vitestStep = runner.split("      - name: Run Paperclip Runner package Vitest lane\n")[1].split("      - name:")[0];
   assert.match(vitestStep, /RUNNER_VITEST_LANE: \$\{\{ matrix.vitest_lane \}\}/);
   assert.match(vitestStep, /pnpm --filter @paperclipai\/paperclip-runner test:typescript:vitest "--package-lane=\$RUNNER_VITEST_LANE"/);
   const vitestIf = vitestStep.match(/^\s*if: \$\{\{ (.+) \}\}$/m)?.[1];
-  assert.equal(vitestIf, "matrix.vitest_lane != ''");
+  assert.equal(vitestIf, "steps.lane_scope.outputs.run == 'true' && matrix.vitest_lane != ''");
   const serverStep = runner.split("      - name: Run native server integration suites\n")[1].split("      - name:")[0];
   const serverIf = serverStep.match(/^\s*if: \$\{\{ (.+) \}\}$/m)?.[1];
   const startsWith = (value, prefix) => String(value).startsWith(prefix);
+  const activeSteps = { lane_scope: { outputs: { run: "true" } } };
+  const skippedSteps = { lane_scope: { outputs: { run: "false" } } };
   for (const matrix of matrixEntries) {
-    const runsVerify = runInNewContext(verifyIf, { matrix, startsWith });
-    const runsVitest = runInNewContext(vitestIf, { matrix, startsWith });
-    const runsServer = runInNewContext(serverIf, { matrix, startsWith });
+    const runsVerify = runInNewContext(verifyIf, { matrix, startsWith, steps: activeSteps });
+    const runsVitest = runInNewContext(vitestIf, { matrix, startsWith, steps: activeSteps });
+    const runsServer = runInNewContext(serverIf, { matrix, startsWith, steps: activeSteps });
     assert.equal([runsVerify, runsVitest, runsServer].filter(Boolean).length, 1, `lane ${matrix.lane} must match exactly one verification step`);
     assert.equal(Boolean(matrix.checks), runsVerify, `lane ${matrix.lane} checks field must match Verify Paperclip Runner condition`);
     assert.equal(Boolean(matrix.vitest_lane), runsVitest, `lane ${matrix.lane} vitest_lane field must match Vitest lane condition`);
+    assert.equal(runInNewContext(verifyIf, { matrix, startsWith, steps: skippedSteps }), false);
+    assert.equal(runInNewContext(vitestIf, { matrix, startsWith, steps: skippedSteps }), false);
   }
   assert.doesNotMatch(verify, /cache-hit/);
   assert.doesNotMatch(vitestStep, /cache-hit/);
@@ -107,9 +111,10 @@ test("only the trusted Rust lane writes, and warms both build profiles before sa
       [{ ref: "refs/heads/feature" }, sha, false],
       [{}, "b".repeat(40), false],
     ]) {
-      const context = { matrix: { lane }, github: { ...base, ...overrides }, inputs: { ref } };
-      assert.doesNotMatch(cache, /^ +if:/m);
+      const context = { matrix: { lane }, github: { ...base, ...overrides }, inputs: { ref }, steps: { lane_scope: { outputs: { run: "true" } } } };
+      assert.equal(expr(cache, "if"), "steps.lane_scope.outputs.run == 'true'");
       assert.equal(runInNewContext(expr(cache, "save-if"), context), trusted && lane === "rust");
+      assert.equal(runInNewContext(expr(cache, "save-if"), { ...context, steps: { lane_scope: { outputs: { run: "false" } } } }), false);
     }
   }
 });

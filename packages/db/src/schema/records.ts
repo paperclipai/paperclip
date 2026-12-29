@@ -10,6 +10,7 @@ import type {
   RecordPermissionPrincipalType,
   RecordSortClause,
   RecordViewLayout,
+  SourceTrustMetadata,
 } from "@paperclipai/shared";
 import { sql } from "drizzle-orm";
 import {
@@ -32,6 +33,7 @@ import { documentRevisions } from "./document_revisions.js";
 import { documents } from "./documents.js";
 import { heartbeatRuns } from "./heartbeat_runs.js";
 import { issues } from "./issues.js";
+import { teams } from "./teams.js";
 
 export const recordDatabases = pgTable(
   "record_databases",
@@ -55,6 +57,9 @@ export const recordDatabases = pgTable(
       .$type<RecordDatabaseAccessMode>()
       .notNull()
       .default("company_open"),
+    ownerTeamId: uuid("owner_team_id").references(() => teams.id, {
+      onDelete: "set null",
+    }),
     schemaVersion: integer("schema_version").notNull().default(1),
     createdByUserId: text("created_by_user_id"),
     createdByAgentId: uuid("created_by_agent_id").references(() => agents.id, {
@@ -80,6 +85,9 @@ export const recordDatabases = pgTable(
       table.companyId,
       table.updatedAt,
     ),
+    companyOwnerTeamIdx: index("record_databases_company_owner_team_idx")
+      .on(table.companyId, table.ownerTeamId)
+      .concurrently(),
   }),
 );
 
@@ -164,6 +172,7 @@ export const records = pgTable(
       onDelete: "set null",
     }),
     archivedAt: timestamp("archived_at", { withTimezone: true }),
+    sourceTrust: jsonb("source_trust").$type<SourceTrustMetadata | null>(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
@@ -373,7 +382,7 @@ export const recordDatabasePermissions = pgTable(
   (table) => ({
     principalTypeCheck: check(
       "record_database_permissions_principal_type_check",
-      sql`${table.principalType} in ('user', 'agent', 'role')`,
+      sql`${table.principalType} in ('user', 'agent', 'role', 'team')`,
     ),
     databasePrincipalUq: uniqueIndex("record_database_permissions_database_principal_uq").on(
       table.databaseId,
@@ -485,8 +494,88 @@ export const recordChanges = pgTable(
   }),
 );
 
+export const recordDatabaseNamespaces = pgTable(
+  "record_database_namespaces",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    companyId: uuid("company_id")
+      .notNull()
+      .references(() => companies.id, { onDelete: "cascade" }),
+    path: text("path").notNull(),
+    accessMode: text("access_mode")
+      .$type<RecordDatabaseAccessMode>()
+      .notNull()
+      .default("company_open"),
+    ownerTeamId: uuid("owner_team_id").references(() => teams.id, {
+      onDelete: "set null",
+    }),
+    createdByUserId: text("created_by_user_id"),
+    createdByAgentId: uuid("created_by_agent_id").references(() => agents.id, {
+      onDelete: "set null",
+    }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    accessModeCheck: check(
+      "record_database_namespaces_access_mode_check",
+      sql`${table.accessMode} in ('company_open', 'restricted')`,
+    ),
+    pathCheck: check(
+      "record_database_namespaces_path_check",
+      sql`${table.path} ~ '^[a-z0-9][a-z0-9_-]*(/[a-z0-9][a-z0-9_-]*)*$'`,
+    ),
+    companyPathUq: uniqueIndex("record_database_namespaces_company_path_uq").on(
+      table.companyId,
+      table.path,
+    ),
+  }),
+);
+
+export const recordDatabaseNamespacePermissions = pgTable(
+  "record_database_namespace_permissions",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    companyId: uuid("company_id")
+      .notNull()
+      .references(() => companies.id, { onDelete: "cascade" }),
+    namespaceId: uuid("namespace_id")
+      .notNull()
+      .references(() => recordDatabaseNamespaces.id, { onDelete: "cascade" }),
+    principalType: text("principal_type")
+      .$type<RecordPermissionPrincipalType>()
+      .notNull(),
+    principalId: text("principal_id").notNull(),
+    canRead: boolean("can_read").notNull().default(true),
+    canCreate: boolean("can_create").notNull().default(true),
+    canUpdate: boolean("can_update").notNull().default(true),
+    canDelete: boolean("can_delete").notNull().default(true),
+    canManageSchema: boolean("can_manage_schema").notNull().default(false),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => ({
+    principalTypeCheck: check(
+      "record_database_namespace_permissions_principal_type_check",
+      sql`${table.principalType} in ('user', 'agent', 'role', 'team')`,
+    ),
+    namespacePrincipalUq: uniqueIndex(
+      "record_database_namespace_permissions_ns_principal_uq",
+    ).on(table.namespaceId, table.principalType, table.principalId),
+    companyPrincipalIdx: index(
+      "record_database_namespace_permissions_company_principal_idx",
+    ).on(table.companyId, table.principalType, table.principalId),
+  }),
+);
+
 export type RecordDatabaseRow = typeof recordDatabases.$inferSelect;
 export type NewRecordDatabaseRow = typeof recordDatabases.$inferInsert;
+export type RecordDatabaseNamespaceRow = typeof recordDatabaseNamespaces.$inferSelect;
+export type NewRecordDatabaseNamespaceRow = typeof recordDatabaseNamespaces.$inferInsert;
+export type RecordDatabaseNamespacePermissionRow =
+  typeof recordDatabaseNamespacePermissions.$inferSelect;
+export type NewRecordDatabaseNamespacePermissionRow =
+  typeof recordDatabaseNamespacePermissions.$inferInsert;
 export type RecordColumnRow = typeof recordColumns.$inferSelect;
 export type NewRecordColumnRow = typeof recordColumns.$inferInsert;
 export type CompanyRecordRow = typeof records.$inferSelect;

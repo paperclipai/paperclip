@@ -5,9 +5,11 @@ import { useEffect, useMemo, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "@/lib/router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { approvalsApi } from "../api/approvals";
-import { accessApi } from "../api/access";
+import { companyUserDirectoryQueryOptions } from "@/lib/companyUserDirectoryQuery";
 import { buildCompanyUserProfileMap } from "../lib/company-members";
 import { agentsApi } from "../api/agents";
+import { companyAgentsQuery } from "../lib/company-agents-query";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { useCompany } from "../context/CompanyContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
@@ -15,6 +17,7 @@ import { StatusBadge } from "../components/StatusBadge";
 import { Identity } from "../components/Identity";
 import { approvalLabel, typeIcon, defaultTypeIcon, ApprovalPayloadRenderer } from "../components/ApprovalPayload";
 import { PageSkeleton } from "../components/PageSkeleton";
+import { isQueryViewSettled, QueryErrorState, useQueryView } from "../components/QueryView";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { CheckCircle2, ChevronRight, Sparkles } from "lucide-react";
@@ -34,37 +37,46 @@ export function ApprovalDetail() {
   const [error, setError] = useState<string | null>(null);
   const [showRawPayload, setShowRawPayload] = useState(false);
 
-  const { data: approval, isLoading } = useQuery({
+  const approvalQuery = useQuery({
     queryKey: queryKeys.approvals.detail(approvalId!),
     queryFn: () => approvalsApi.get(approvalId!),
     enabled: !!approvalId,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
+  const { data: approval } = approvalQuery;
+  const approvalView = useQueryView(approvalQuery);
   const resolvedCompanyId = approval?.companyId ?? selectedCompanyId;
 
   const { data: comments } = useQuery({
     queryKey: queryKeys.approvals.comments(approvalId!),
     queryFn: () => approvalsApi.listComments(approvalId!),
     enabled: !!approvalId,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
 
-  const { data: directory } = useQuery({
-    queryKey: queryKeys.access.companyUserDirectory(approval?.companyId ?? ""),
-    queryFn: () => accessApi.listUserDirectory(approval!.companyId),
-    enabled: !!approval?.companyId && !!comments?.some((comment) => comment.authorUserId),
-  });
+  const { data: directory } = useQuery(
+    companyUserDirectoryQueryOptions(approval?.companyId, {
+      enabled: !!comments?.some((comment) => comment.authorUserId),
+    }),
+  );
   const users = useMemo(() => buildCompanyUserProfileMap(directory?.users), [directory]);
 
   const { data: linkedIssues } = useQuery({
     queryKey: queryKeys.approvals.issues(approvalId!),
     queryFn: () => approvalsApi.listIssues(approvalId!),
     enabled: !!approvalId,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
 
   const { data: agents } = useQuery({
-    queryKey: queryKeys.agents.list(resolvedCompanyId ?? ""),
-    queryFn: () => agentsApi.list(resolvedCompanyId ?? ""),
+    ...companyAgentsQuery(resolvedCompanyId ?? ""),
     enabled: !!resolvedCompanyId,
   });
+
+  usePageContentReady(!approvalId || isQueryViewSettled(approvalView.kind));
 
   useEffect(() => {
     if (!approval?.companyId || approval.companyId === selectedCompanyId) return;
@@ -155,7 +167,22 @@ export function ApprovalDetail() {
     onError: (err) => setError(err instanceof Error ? err.message : "Delete failed"),
   });
 
-  if (isLoading) return <PageSkeleton variant="detail" />;
+  if (!approvalId) return <p className="text-sm text-muted-foreground">Approval not found.</p>;
+  if (!isQueryViewSettled(approvalView.kind)) return <PageSkeleton variant="detail" />;
+  if (approvalView.kind === "error") {
+    if (approvalView.errorKind === "not_found") {
+      return <p className="text-sm text-muted-foreground">Approval not found.</p>;
+    }
+    return (
+      <QueryErrorState
+        size="page"
+        error={approvalView.error}
+        action="load this approval"
+        onRetry={approvalView.retry}
+        retrying={approvalView.isFetching}
+      />
+    );
+  }
   if (!approval) return <p className="text-sm text-muted-foreground">Approval not found.</p>;
 
   const payload = approval.payload as Record<string, unknown>;

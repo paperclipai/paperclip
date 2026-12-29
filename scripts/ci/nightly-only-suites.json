@@ -56,6 +56,18 @@
       "measuredMs": 11921
     },
     {
+      "path": "server/src/__tests__/company-search-broad-scale-perf.test.ts",
+      "category": "integration-soak",
+      "reason": "Large-scale broad-term search TOAST/GIN benchmark (5k issues, 15k comments, 2k documents; ~17s)",
+      "measuredMs": 17018
+    },
+    {
+      "path": "server/src/__tests__/search-blazing-fast-perf.test.ts",
+      "category": "integration-soak",
+      "reason": "Large-scale /search and /issues search benchmark and EXPLAIN/statement-meter suite (4k issues, 12k comments, 1.5k documents; ~47s)",
+      "measuredMs": 46538
+    },
+    {
       "path": "server/src/__tests__/controller-instance-lease.test.ts",
       "category": "restart-lease-soak",
       "reason": "Heavy native-runtime continuation, lease, handoff, or multi-turn soak (26.8s in run 45238253588)",
@@ -404,12 +416,6 @@
       "measuredMs": 31522
     },
     {
-      "path": "server/src/__tests__/status-cards.test.ts",
-      "category": "recovery-idle-maintenance-soak",
-      "reason": "Heavy status-cards integration suite (30.7s in run 45238253588)",
-      "measuredMs": 30724
-    },
-    {
       "path": "server/src/__tests__/storage-outage-wait.test.ts",
       "category": "recovery-idle-maintenance-soak",
       "reason": "Real-clock soak, watchdog, drain, sweep, archive, or heavy lifecycle integration (20.1s in run 45238253588)",
@@ -744,6 +750,12 @@
       "category": "workspace-recovery-soak",
       "reason": "Heavy git/worktree workspace preparation, rotation, or cleanup soak (24.5s in run 45238253588)",
       "measuredMs": 24475
+    },
+    {
+      "path": "server/src/__tests__/unattended-work-stress.test.ts",
+      "category": "recovery-idle-maintenance-soak",
+      "reason": "Simulated unattended night across 13 retry loops with the real heartbeat service (125s locally); unattended-work-limit.test.ts covers the limit on every PR",
+      "measuredMs": 125000
     }
   ]
 }

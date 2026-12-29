@@ -712,7 +712,7 @@ describe("AgentConfigForm AI connection model reconciliation", () => {
     });
     await flushReact();
 
-    expect(listSpy).toHaveBeenCalledWith("company-1", editedAgentId);
+    expect(listSpy).toHaveBeenCalledWith("company-1", editedAgentId, { signal: expect.any(AbortSignal) });
     const harnessTrigger = container.querySelector<HTMLElement>('[aria-label="Harness"]');
     expect(harnessTrigger?.textContent).toContain("Scoped AI");
 

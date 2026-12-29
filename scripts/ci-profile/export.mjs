@@ -9,7 +9,35 @@ import { associatedOwnerPr, associatedProfilePr, authorizedActors, exportMode, s
 const repository = "paperclipai/paperclip";
 const repoPath = `/repos/${repository}`;
 const maxBytes = 32 * 1024 * 1024;
-const gh = (args) => execFileSync("gh", ["api", ...args], { maxBuffer: maxBytes, timeout: 60_000 });
+const transientGhPattern = /HTTP 50[0234]|HTTP 52[0-4]|Bad Gateway|Service Unavailable|Gateway Timeout|Internal Server Error|ECONNRESET|ETIMEDOUT|TLS handshake|unexpected EOF|connection reset|timed out|temporary failure/i;
+const syncSleepBuffer = new Int32Array(new SharedArrayBuffer(4));
+const defaultSyncSleep = (ms) => { Atomics.wait(syncSleepBuffer, 0, 0, Math.max(0, ms)); };
+
+export function ghWithRetry(
+  args,
+  {
+    run = (ghArgs) => execFileSync("gh", ["api", ...ghArgs], { maxBuffer: maxBytes, timeout: 60_000 }),
+    sleep = defaultSyncSleep,
+    maxRetries = 3,
+    baseDelayMs = 1000,
+  } = {},
+) {
+  let attempt = 0;
+  while (true) {
+    try {
+      return run(args);
+    } catch (error) {
+      const stderrText = `${error?.stderr?.toString?.() ?? ""}\n${error?.message ?? ""}`;
+      if (attempt >= maxRetries || error?.signal || error?.killed || !transientGhPattern.test(stderrText)) {
+        throw error;
+      }
+      attempt += 1;
+      sleep(baseDelayMs * 2 ** (attempt - 1));
+    }
+  }
+}
+
+const gh = (args) => ghWithRetry(args);
 const get = (endpoint) => JSON.parse(gh([endpoint]).toString());
 const pages = (endpoint, field) => JSON.parse(gh(["--paginate", "--slurp", endpoint]).toString())
   .flatMap((page) => field ? page[field] : page);
@@ -113,8 +141,17 @@ export function createEtagPaginatedClient({
   };
 }
 
+export function resolveHoneycombConfig(env = process.env, { dryRun = false } = {}) {
+  const dataset = env.HONEYCOMB_CI_DATASET?.trim() || "";
+  const team = env.HONEYCOMB_TEAM?.trim() || "";
+  const environment = env.HONEYCOMB_ENVIRONMENT?.trim() || "";
+  if (!dryRun && !dataset) throw new Error("HONEYCOMB_CI_DATASET is not configured");
+  return { dataset, team, environment };
+}
+
 export async function sendEvents(events, apiKey, dataset, fetcher = fetch, pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms))) {
   if (!apiKey) throw new Error("HONEYCOMB_CI_API_KEY is not configured");
+  if (!dataset) throw new Error("HONEYCOMB_CI_DATASET is not configured");
   const transient = new Set([429, 500, 502, 503, 504]);
   for (let offset = 0; offset < events.length; offset += 250) {
     let pending = events.slice(offset, offset + 250);
@@ -204,7 +241,9 @@ async function main() {
     console.log("No CODEOWNERS-authorized PR at this revision; no data exported.");
     return;
   }
-  const jobs = pages(`${repoPath}/actions/runs/${runId}/attempts/${attempt}/jobs?per_page=100`, "jobs");
+  // 50 jobs per page stays well under GitHub's 10s backend timeout when a run
+  // has ~80 jobs with full step lists (per_page=100 intermittently returns 502).
+  const jobs = pages(`${repoPath}/actions/runs/${runId}/attempts/${attempt}/jobs?per_page=50`, "jobs");
   // Sampled runs wrote no timing artifacts, so none are read.
   const artifacts = mode === "sampled" ? [] : pages(`${repoPath}/actions/runs/${runId}/artifacts?per_page=100`, "artifacts")
     .filter((artifact) => artifact.name.startsWith(`ci-profile-${attempt}-`));
@@ -244,10 +283,11 @@ async function main() {
   });
   trace.events[0].data["ci.profile_source"] = mode;
   if (pr) trace.events[0].data["ci.pr_number"] = pr.number;
-  const dataset = process.env.HONEYCOMB_CI_DATASET || "paperclip-ci";
-  const url = traceUrl(process.env.HONEYCOMB_TEAM || "paperclip", process.env.HONEYCOMB_ENVIRONMENT || "test", dataset, trace);
+  const dryRun = args.includes("--dry-run");
+  const { dataset, team, environment } = resolveHoneycombConfig(process.env, { dryRun });
+  const url = team && environment && dataset ? traceUrl(team, environment, dataset, trace) : null;
   if (arg("--output")) writeFileSync(arg("--output"), JSON.stringify(trace, null, 2));
-  if (!args.includes("--dry-run")) {
+  if (!dryRun) {
     // Publish the completed root only after every child has been accepted.
     // A failed partial export must not advertise complete coverage.
     await sendEvents(trace.events.slice(1), process.env.HONEYCOMB_CI_API_KEY, dataset);
@@ -255,8 +295,8 @@ async function main() {
   }
   const summary = [
     `### CI profile${pr ? ` for PR #${pr.number}` : " (historical job/step baseline)"}`,
-    "", `[Open the full CI waterfall in Honeycomb](${url})`, "",
-    `${trace.jobCount} jobs · ${(trace.wallMs / 1000).toFixed(1)} seconds elapsed · ${trace.events.length} spans`,
+    ...(url ? ["", `[Open the full CI waterfall in Honeycomb](${url})`] : ["", `Trace ID: \`${trace.traceId}\``]),
+    "", `${trace.jobCount} jobs · ${(trace.wallMs / 1000).toFixed(1)} seconds elapsed · ${trace.events.length} spans`,
     "", `${trace.checkCount} outside checks · ${(trace.windowMs / 1000).toFixed(1)} seconds until the last one finished`,
     ...(mode === "sampled" ? ["", `Sampled run (1 in ${sampleRate}): job and step timings, without per-test detail.`] : []),
     "", `GitHub run: ${run.html_url}/attempts/${attempt}`, "",

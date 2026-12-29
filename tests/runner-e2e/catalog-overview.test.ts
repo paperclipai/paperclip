@@ -134,7 +134,7 @@ describe("display-only catalog overview", () => {
     for (const html of [ordinary,page(data)]) {
       const dom=new JSDOM(html),link=dom.window.document.querySelector<HTMLAnchorElement>('[data-nav-catalog]')!;
       expect(link.textContent).toContain('Chat catalog · Oct 29');
-      expect(link.href).toBe('https://d1p6rlowie26tp.cloudfront.net/runner-e2e/campaigns/chat-catalog-overview-20261029-175400z/');
+      expect(link.href).toBe('https://history.example.test/runner-e2e/campaigns/chat-catalog-overview-20261029-175400z/');
       expect(dom.window.getComputedStyle(link).display).not.toBe('none');
       expect(dom.window.document.querySelectorAll('[data-nav-catalog]')).toHaveLength(1);
       dom.window.close();

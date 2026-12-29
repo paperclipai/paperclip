@@ -2,7 +2,6 @@ import { createHash } from "node:crypto";
 import { lstat, readFile, readdir, realpath } from "node:fs/promises";
 import path from "node:path";
 import pins from "./sdk-canary-build-pins.json" with { type: "json" };
-import inputs from "./source-sdk-public-inputs.json" with { type: "json" };
 import { verifySdkPublicSource } from "./source-sdk-public-type.js";
 import { verifyRetainedSourceSdk } from "./source-sdk-evidence.js";
 import { chatCatalogCaseFingerprint, normalizedChatCatalogExecution } from "./chat-catalog-fingerprint.js";
@@ -46,7 +45,7 @@ export async function captureSdkCanaryBuild(input: { repositoryRoot: string; tem
   const source = await verifySdkPublicSource(input.repositoryRoot);
   const publicInputsFileSha256 = hash(await readFile(path.join(input.repositoryRoot, "tests/runner-e2e/source-sdk-public-inputs.json")));
   const copied = [];
-  for (const [file, gitBlobSha1] of Object.entries(inputs.inputs)) {
+  for (const [file, gitBlobSha1] of Object.entries(source.inputs.inputs)) {
     const bytes = await readFile(path.join(input.repositoryRoot, file));
     copied.push({ path: file, bytes: bytes.length, sha256: hash(bytes), gitBlobSha1, restoredLockOverlay: file === "pnpm-lock.yaml" });
   }
@@ -65,7 +64,7 @@ export async function captureSdkCanaryBuild(input: { repositoryRoot: string; tem
     certificates.push({ target: expected.target, sources: certificate.sources, outputs: certificate.outputs, markerSha256: hash(marker) });
   }
   const observed: SdkCanaryBuildObservation = { sourceRevision: input.sourceRevision, inputFiles: copied.length, gitInputFiles: copied.length - 1,
-    frozenInputManifestSha256: hash(JSON.stringify({ frozenRevision: "cb31ebccf0411f3e260159b1d39e6c047a39f4e9", inputs: inputs.inputs, schema: "paperclip.sdk-diagnostic-frozen-inputs/v1" })),
+    frozenInputManifestSha256: hash(JSON.stringify({ frozenRevision: "cb31ebccf0411f3e260159b1d39e6c047a39f4e9", inputs: source.inputs.inputs, schema: "paperclip.sdk-diagnostic-frozen-inputs/v1" })),
     copiedInputManifestSha256: hash(JSON.stringify(copied)), publicInputsFileSha256,
     helperSha256: hash(await readFile(path.join(input.repositoryRoot, "scripts/ensure-plugin-build-deps.mjs"))),
     lockSha256: source.identity.lockSha256, compilerPackageSha256: source.identity.compilerPackageSha256,

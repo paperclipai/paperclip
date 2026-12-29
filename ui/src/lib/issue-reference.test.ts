@@ -63,6 +63,25 @@ describe("issue-reference", () => {
     expect(parseIssueReferenceFromHref("/issues/:id")).toBeNull();
   });
 
+  it("treats malformed percent-encoding in issue paths as a non-reference instead of throwing", () => {
+    expect(parseIssuePathIdFromPath("/issues/%E0%A4%A")).toBeNull();
+    expect(parseIssuePathIdFromPath("${PAPERCLIP_API_URL%/}/api/issues/${ISSUE_ID%/}")).toBeNull();
+    expect(parseIssueReferenceFromHref("/PAP/issues/100%")).toBeNull();
+    expect(parseIssueReferenceFromHref("issue://PAP-1%")).toBeNull();
+  });
+
+  it("leaves inline code with a malformed issue path untouched while linking the rest", () => {
+    const malformed = { type: "inlineCode", value: "$API/issues/${ISSUE_ID%/}/comments" };
+    const tree: TreeNode = {
+      type: "root",
+      children: [{ type: "paragraph", children: [malformed, { type: "text", value: " see PAP-1 and issue://PAP-2%" }] }],
+    };
+    expect(() => remarkLinkIssueReferences()(tree)).not.toThrow();
+    const children = paragraphChildren(tree);
+    expect(children[0]).toEqual(malformed);
+    expect(children.filter((node) => node.type === "link").map((node) => node.url)).toEqual(["/issues/PAP-1"]);
+  });
+
   it("normalizes bare identifiers, relative issue paths, and issue scheme links into internal links", () => {
     expect(parseIssueReferenceFromHref("pap-1271")).toEqual({
       issuePathId: "PAP-1271",

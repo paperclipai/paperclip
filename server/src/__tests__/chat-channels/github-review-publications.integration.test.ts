@@ -29,6 +29,7 @@ import { githubAutomaticReviewEvent } from "../../services/chat-github-events.js
 import { githubResponseCommentService } from "../../services/chat-github-response-comments.js";
 import { githubBotToolsForSession } from "../../services/chat-github-tools.js";
 import { formatAssignedToolGatewayError } from "../../services/native-runtime/assigned-mcp-tools.js";
+import { nativeCompletionFeedback } from "../../services/native-runtime/native-completion-feedback.js";
 import { ToolGatewayHttpError } from "../../services/tool-gateway.js";
 import { resolveRunScopedMentionedSkillKeys } from "../../services/heartbeat/run-preparation.js";
 import { heartbeatService } from "../../services/heartbeat.js";
@@ -91,7 +92,26 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
         .then(() => null, (caught: unknown) => caught as { message: string; details?: Record<string, unknown> });
       expect(error?.message).toContain(reason);
       expect(error?.message).toContain(ending);
-      if (state === "received") expect(error?.message).not.toContain("finish the task as done");
+      if (state === "received") {
+        expect(error?.message).not.toContain("finish the task as done");
+        expect(error?.message).not.toContain("Leave artifacts empty");
+      } else {
+        expect(error?.message).toContain("cite the reviewed pull request and this response in evidence");
+        expect(error?.message).toContain("Leave artifacts empty");
+        expect(error?.message).toContain("Do not register the reviewed pull request as a work product");
+        await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: f.session.issueId })
+          .where(eq(heartbeatRuns.id, f.run.id));
+        await expect(nativeCompletionFeedback(db, f.run.id, {
+          schema: "paperclip.run_result.v1",
+          reportedWorkDisposition: "done",
+          summary: "The review request was superseded.",
+          completionClaim: { contractRevision: "test", objectiveSatisfied: true, criteria: [], remainingWork: [] },
+          evidence: [{ ref: "https://github.com/paperclipai/paperclip/pull/418" }, { ref: "github_review_superseded" }],
+          verification: [],
+          attentionRequests: [],
+          artifacts: [],
+        })).resolves.toContain("Completion report accepted");
+      }
       if (requestedHead === "f") expect(error?.message).not.toContain("older pull request head");
       expect(error?.message).not.toContain("An authorized person can request");
       expect(error?.details).toMatchObject({ reasonCode: "github_review_superseded", pullRequestClosed: state === "closed",
@@ -145,8 +165,14 @@ describeEmbeddedPostgres("chat channels: github review publications", () => {
           repository: { id: 97531, full_name: "paperclipai/paperclip", name: "paperclip", owner: { id: 1357, login: "paperclipai" } },
           sender: { id: 42, login: "octocat" }, pull_request: pull } });
       expect((await f.service.handleWebhook(f.endpoint.publicId, "github", request)).status).toBe(202);
-      const readWake = async () => (await db.select().from(agentWakeupRequests)
-        .where(eq(agentWakeupRequests.agentId, f.assignedAgentId))).find(row => row.status === "deferred_issue_execution");
+      const readWake = async () => {
+        const wake = (await db.select().from(agentWakeupRequests)
+          .where(eq(agentWakeupRequests.agentId, f.assignedAgentId))).find(row => row.status === "deferred_issue_execution");
+        if (!wake) return undefined;
+        const [action] = await db.select({ status: chatActions.status }).from(chatActions)
+          .where(and(eq(chatActions.id, wake.id), eq(chatActions.kind, "inbound_wakeup")));
+        return action?.status === "processed" ? wake : undefined;
+      };
       await expect.poll(readWake, { timeout: 10_000 }).toMatchObject({ status: "deferred_issue_execution", runId: null });
       const wake = (await readWake())!;
       for (const stop of [

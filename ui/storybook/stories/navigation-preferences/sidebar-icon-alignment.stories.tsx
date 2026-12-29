@@ -5,7 +5,7 @@ import { expect, within } from "storybook/test";
 import { appearanceForPalette, type Agent } from "@paperclipai/shared";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { buildPinnedNavigationItems } from "@/components/CoordinatorSidebar";
-import { PinnedNavigationList } from "@/components/PinnedNavigationList";
+import { PinnedNavigationList } from "@/components/SortablePinnedDnd";
 import { SidebarNavItem } from "@/components/SidebarNavItem";
 import { SidebarSection } from "@/components/SidebarSection";
 import { StatusIcon } from "@/components/StatusIcon";

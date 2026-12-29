@@ -300,7 +300,7 @@ function SeededAccessStep({
     c.setQueryData(queryKeys.agents.list(COMPANY), AGENTS);
     return c;
   }, []);
-  const [grantKind, setGrantKind] = useState(initialGrantKind);
+  const [grantKind, setGrantKind] = useState<"user" | "agent" | "organization" | "team">(initialGrantKind);
   const [choice, setChoice] = useState(initialChoice);
   const [ids, setIds] = useState(initialAgentIds);
   return (

@@ -9,7 +9,8 @@ completion feedback.
 Dot supports a self-hosted instance with a local Runner controller and a stable
 public HTTPS origin, or a Cloud instance with a managed sandbox Runner and the
 tenant Dot ingress. The feature is off by default. Cloud requires the native
-Runner setting in addition to Dot.
+Runner setting in addition to Dot. See the [personal-agent playbook](PERSONAL-AGENT-PLAYBOOK.md)
+for request routing and qualification across providers.
 
 ## Enable and pair
 
@@ -52,8 +53,10 @@ The setup prompt asks Dot to handle routine text replies to your direct Papercli
 chat messages in the same chat. This includes checking task status, assignees,
 or comment counts when you ask and Dot already has access. If Dot needs to confirm
 that instruction, it can ask during setup. For an existing connection, give the
-same instruction directly in your Dot conversation. Approval requirements for
-tools and governed actions still apply.
+same instruction directly in your Dot conversation. When the pairing operator
+sends a text-only message directly in their Paperclip chat with Dot, the
+assignment's `directChatReply` field verifies the sender and reply destination.
+Approval requirements for tools and governed actions still apply.
 
 Only the operator's one-use pairing code is displayed. OAuth tokens and callback
 signing secrets stay on the server and never enter the Runner descriptor,
@@ -126,7 +129,10 @@ missing discovery document. See [OpenAI's authentication guidance](https://devel
 
 ## Assignment protocol
 
-Events contain mailbox references. Dot drains the inbox after its saved cursor,
+Events contain mailbox references. A successful webhook only records delivery.
+If an assignment still awaits acceptance 45 seconds after delivery, Paperclip
+sends one reminder with a fresh mailbox cursor for the same assignment.
+Dot drains the inbox after its saved cursor,
 reads the assignment, and explicitly accepts it before executing tools. A
 webhook `2xx` does not mean Dot accepted or started the task. Duplicate or
 out-of-order events must not create another assignment.
@@ -162,6 +168,14 @@ Mailbox writers and cursor reads serialize through the binding row so a cursor
 cannot skip a tool result whose transaction commits later. A paused Dot can
 receive fence notices and acknowledge them, but cannot read tasks or execute
 tools; those narrow inbox reads leave its task cursor unchanged.
+
+For an accepted assignment, Paperclip records each new task comment once in the
+durable mailbox and defers its wake on the existing run. Dot reads it through
+`get_task_history` and incorporates it at a safe point before completing.
+Only a successful history result with the exact comment ID consumes the wake.
+If the assignment finishes first, unread comments remain queued for the next
+turn, including after controller recovery. Fresh-session requests, interactions,
+and task admission while idle follow their usual wake policy.
 
 ## Limits and recovery
 
@@ -339,11 +353,35 @@ responses. These screenshots show preview data, not a qualified Dot account:
 ![Synthetic connected preview](screenshots/openai-dot-runner/connected.jpg)
 
 
-## Starting work from a Dot conversation
+## Using Paperclip from a Dot conversation
 
-Call `paperclip_dot_capabilities` to discover the bound agent, responsible person, permissions, prerequisites and active assignment. An idle Dot can call `paperclip_dot_request_turn` with a prompt and stable UUID. Paperclip creates one visible, agent-authored intake task and admits it through the ordinary heartbeat/Runner path. Retries reuse the task and wake receipt; the same UUID with a different prompt is rejected. Company and agent pause, grants, budgets, task assignment permissions and single-assignment ownership apply. The intake is work attributed to the Dot, not a fabricated operator message or an OAuth permission expansion.
+Call `paperclip_dot_capabilities` to discover the bound agent, responsible person, direct tools and active assignment. A paired Dot with a verified event subscription can use these tools from its own conversation.
 
-Read and accept the resulting assignment, then call its catalog through `paperclip_dot_tool`. Use `get_identity` and paginated `list_people` to identify the owner. `create_task` accepts either `assigneeActorId` for an agent or `assigneeUserId` for an active company person. `reassign_task` also accepts a person and checks the previous agent/person and status version before the ownership change. Human tasks do not wake agents.
+| User request | Tool |
+| --- | --- |
+| List this Dot’s open assigned tasks | `paperclip_dot_tasks` |
+| Find a task by title or text | `paperclip_dot_search_tasks` |
+| Read the assignee, status, recent comments or document keys | `paperclip_dot_get_task` |
+| Read a task document’s current revision | `paperclip_dot_read_document` |
+| Find a company agent, person or project | `paperclip_dot_list_agents`, `paperclip_dot_list_people`, `paperclip_dot_list_projects` |
+| Create a task, add a comment or edit a task | `paperclip_dot_create_task`, `paperclip_dot_comment_task`, `paperclip_dot_update_task` |
+
+Direct reads leave task and run counts unchanged. Direct changes act as the paired Dot under its own permissions and the current access of the person who paired it. An assignment or comment can schedule work through the ordinary rules. Paperclip checks current checkout ownership and pending approvals before applying a direct edit, including edits to task metadata. Use one stable request ID and identical arguments on retries. Reconcile an unknown result in Paperclip. New direct writes wait for managed work to finish. Independent reads can proceed during ordinary work when the current assignment also exposes the operation. Private chats and tasks outside the connection's authority remain unavailable.
+
+For delegated work on an existing assignment, call `paperclip_dot_request_work`. For new work that Dot should carry out, call `paperclip_dot_request_turn` with a prompt and stable UUID. Paperclip creates one visible, Dot-authored intake task and admits it through the ordinary heartbeat and Runner path. Retries reuse its task and wake receipt. If a direct tool is unavailable or denies the request, surface that result to the user. Starting managed work does not supply authority to repeat a denied operation.
+
+Both managed entry points use a stable UUID and the same arguments on retry.
+A paused company or agent, a changed grant, budget limits, task permissions and
+an existing assignment can affect admission.
+
+Read and accept the assignment, then use its catalog through `paperclip_dot_tool`.
+Use `get_identity` and paginated `list_people` to identify the owner. `create_task`
+accepts either `assigneeActorId` for an agent or `assigneeUserId` for an active company
+person. `reassign_task` also accepts a person and checks the previous owner and
+status version before changing the assignment. Tasks assigned to people stay
+in their task queue. For a question or approval
+handoff, follow the current catalog's `request_human_input` guidance and resume
+through Paperclip's ordinary admission when the response is available.
 
 The shared catalog adds `get_task`, `comment_on_task`, `list_task_documents`, `read_task_document`, and `write_task_document` through the existing authenticated REST authority. Company boundaries, task visibility, mode restrictions, document revisions, locks and mutation receipts still apply. `call_api` remains the discovery-based route for other authorized control-plane actions.
 
@@ -351,18 +389,22 @@ The shared catalog adds `get_task`, `comment_on_task`, `list_task_documents`, `r
 
 Enable **Workspace files and commands** on the agent to expose `workspace_list`, `workspace_read`, `workspace_write`, and `workspace_run`. The server binds these to the admitted execution workspace. File paths reject absolute paths, traversal and symlinks. Paperclip instance state under `.paperclip` is excluded from file tools, uploads, and sandbox commands. Linux commands mask existing instance directories and the workspace root instance directory with read-only empty mounts. The command protection scan fails closed above 4,096 directories. macOS supports file tools and publishing; `workspace_run` is neither advertised nor executable there because its file sandbox cannot contain detached descendants. New writes require an absent file; overwrites require its observed SHA-256. Commands have bounded output/time and an OS sandbox, use a workspace-local home, and do not inherit credentials. Linux commands run in a private PID namespace. Command completion, timeout, or live authority loss terminates its supervisor and all descendants, including children that start a new session. Register requested files with `register_deliverable` before finishing. Workspace mutation attempts are reserved durably before effects; an interrupted attempt returns an unknown outcome instead of replaying a possible effect. Inspect state before deciding another mutation.
 
-Mailbox `follow_up` entries reference new comments on an accepted assignment. Read `get_task_history` and incorporate them at a safe boundary. This supplies new input without claiming OpenAI steering support. `paperclip_dot_tasks` pages by the last task ID. Each assignment allows up to 4,000 broker operations; lower domain-specific limits still apply. A fenced assignment's control acknowledgement remains available at that limit. `hire_agent` creates a distinct unpaired Paperclip Dot teammate; the operator still pairs a separate OpenAI Dot. No existing binding or workspace permission is inherited.
+Mailbox `follow_up` entries reference new comments on an assignment. For an eligible direct chat, the reply report checks for current corrections. A `feedback_required` response includes bounded text and receipts or the IDs to retrieve with `paperclip_dot_read_feedback`. Follow `nextCursor` until you receive the final receipt for a longer correction. Incorporate the exact corrections and retry the same report with their receipts in `feedbackReceipts`. A reference or a targeted read alone leaves the correction pending. If Paperclip cannot send an exact correction in this assignment, or if it arrives after the report is accepted, the queued wake preserves it for the next turn and Paperclip withholds the superseded reply. Other assignments use `get_task_history` to incorporate new comments at a safe boundary.
+
+If a correction is saved before its chat wake is queued, the report or finish call can return `follow_up_pending`. Retry the same request after Paperclip queues the correction. A pending response leaves the correction unread.
+
+`paperclip_dot_tasks` pages by the last task ID. Each assignment allows up to 4,000 broker operations. Lower domain-specific limits still apply. A fenced assignment's control acknowledgement remains available at that limit. `hire_agent` creates a distinct unpaired Paperclip Dot teammate. The operator pairs a separate OpenAI Dot.
 
 
 ## Tool inventory
 
-The top-level MCP catalog contains these 16 transport, lifecycle, and profile tools:
+Alongside the direct tools above, the top-level MCP catalog contains these transport, lifecycle, and profile tools:
 `paperclip_dot_capabilities`, `paperclip_dot_request_turn`, `paperclip_dot_tasks`,
 `paperclip_dot_request_work`, `paperclip_dot_pair`, `paperclip_dot_inbox`,
 `paperclip_dot_read`, `paperclip_dot_accept`, `paperclip_dot_tool`,
 `paperclip_dot_progress`, `paperclip_dot_finish`, `paperclip_dot_operation_status`,
 `paperclip_dot_confirm_event`, `paperclip_dot_renew`, `paperclip_dot_control_ack`,
-`paperclip_dot_set_avatar`.
+`paperclip_dot_set_avatar`, `paperclip_dot_read_feedback`.
 
 After accepting work, use `paperclip_dot_tool` with a name from the assignment's
 actual catalog. Availability depends on work mode, permissions, assigned apps,
@@ -378,7 +420,7 @@ server-side authorization.
 | Agent instructions | `read_agent_instructions`, `update_agent_instructions`, `get_agent_instruction_history`, `restore_agent_instructions` |
 | Skills | `create_skill`, `update_skill`, `list_assigned_skills`, `read_assigned_skill` |
 | Projects | `create_project`, `list_projects`, `list_project_repositories` |
-| Apps and control-plane APIs | `connections_search`, `connection_request`, `search_api`, `call_api`, `hire_agent`; assigned gateway tools are discovered from the actual catalog, or via `paperclip_search_assigned_tools` / `paperclip_call_assigned_tool` for large catalogs |
+| Apps and control-plane APIs | `connections_search`, `connection_request`, `search_api`, `call_api`, `hire_agent`; use direct app actions or find additional actions with `paperclip_search_assigned_tools` and pass `name`, `ref` and `arguments` to `paperclip_call_assigned_tool` |
 | Workspace and output | `workspace_list`, `workspace_read`, `workspace_write`, `workspace_run`, `register_deliverable` |
 | Task attachments | `list_task_attachments`, `read_task_attachment` when **Read task attachments** is enabled |
 | Bound chat inputs | `list_chat_attachments`, `reuse_chat_attachment`; `read_chat_attachment` and `read_current_wake_comments` require verified server bindings |
@@ -424,6 +466,10 @@ The [2026-10-08 cloud Runner and invitation decision](plans/2026-10-08-cloud-dot
 
 The entry is **New Agent → Invite an external agent → Dot / Hermes / Other**. Dot receives a copyable setup prompt and live connection checks, with readiness requiring a confirmed event round trip. The same components have Storybook journeys with fixture data. Cloud assignments use the selected managed sandbox Runner; idle MCP traffic does not allocate a sandbox. Hermes continues to use the existing external-agent invitation prompt.
 
+Personal Dot chats with attachment and workspace access disabled use the managed
+sandbox to run the bridge without transferring task files. Paperclip saves the
+sandbox identity so it can verify the same Runner after a controller restart.
+
 ## Agent avatar
 
 After pairing, Dot can call `paperclip_dot_set_avatar` without an active assignment or completed event test. It changes only the Paperclip agent bound to that live connection. It requires the Dot and Assistant connections experimental flags, an active operator membership, and a non-revoked grant and binding.
@@ -432,7 +478,7 @@ Input is `{ "imageBase64": "<raw base64 image bytes>" }`. PNG, JPEG and WebP are
 
 The same capability is available to agents via `PUT /api/companies/:companyId/agents/:agentId/avatar` with the same body and normal agent bearer authentication. An agent can update only itself; board users need the same `agent_config:update` permission as other agent configuration changes. Task bridge and skill test credentials cannot change avatars. Returned `appearance.customAvatarAssetId` and `avatarUrl` propagate through existing agent views. The image is a company-scoped private asset served through authenticated `/api/assets/:assetId/content`, not a public image URL for third-party embeds. Previous assets remain available for configuration history. Company exports retain the preset character and palette and warn that uploaded avatar assets must be uploaded again after import; private asset IDs are never portable. Activity records contain asset metadata, never image bytes.
 
-The setup prompt asks Dot to upload its own current image only if it can obtain it. We have not verified a supported OpenAI avatar-export API. Avatar availability must never block pairing; Dot may call the tool later. This capability does not add workspace access or change Runner assignment execution.
+Dot setup requests a one-time import of the current Dot profile picture after readiness verification. The first successful readiness confirmation also returns the import instructions so Dot can act when it handles the test event in a separate turn. Dot uses the current image it can access through its own profile tools. When the image is unavailable, the connection stays ready with its current Paperclip avatar. Rechecking an established connection leaves avatar import out of the result.
 
 
 ### Invite from the agent picker
@@ -449,6 +495,8 @@ Reopening setup resumes the operator's unfinished invitation. Pairing codes are 
 
 Cloud instances require a managed sandbox environment and the current Runner artifact. Dot cannot fall back to a process on the control-plane host or to the legacy session backend. The control plane retains OAuth, signed events, mailbox state, and authorization. One sandbox owns an admitted assignment, including later messages and tool operations; completion and cancellation use the existing managed lease cleanup. Dot-initiated work creates a visible task and follows the same admission path.
 
+Managed task environments can host the external Runner for Dot, Grok Bot, and Muse. The environment driver must advertise the harness, and the admitted task must report the external bridge capability for its installed Runner. Each bridge uses a per-turn sandbox with no workspace mounts or provider credentials. A controller restart must recover the exact task and Runner checkpoint before the broker resumes the assignment.
+
 The first managed version does not expose Paperclip workspace tools, even when the Runner itself has a sandbox directory. Keep `dotWorkspaceAccess` off. Assigned app tools still execute through their existing control-plane gateway and scoped grants. The Runner receives no OpenAI credential.
 
 The Cloud front door must forward the dedicated `/mcp/runner` protocol endpoints, OAuth discovery/authorization/token routes, and `/dot-connect/:requestId` pairing page without requiring a browser stack session. The page uses `/api/dot-mcp/requests/:requestId` for read and one-use pairing preview/approval. These aliases reject personal assistant request IDs. Regular `/mcp-connect` consent and assistant connection management retain normal sign-in. Deploy the corresponding Cloud ingress change with the tenant app; upgrading only the UI is insufficient.
@@ -458,8 +506,6 @@ Remote startup checks `externalProviderCapabilities` for `openai_dot_mcp`, verif
 Recovery reads the checkpoint from the owning execution target and validates run/session/turn authority before retaining a controller copy. Missing state after dispatch fails closed for reconciliation. It never creates a replacement OpenAI Dot thread. See [the cloud Runner plan](plans/2026-10-08-cloud-dot-runner-and-external-invitations.md).
 
 An active managed Dot bridge allows a five-minute controller reconnect gap. Recovery must still prove the same sandbox lease, Runner process generation, durable session, and assignment; it cannot substitute a new process or Dot conversation. A verified shutdown receipt is authoritative even when the remote process monitor has no exit code. Remote process birth comes from the sandbox, never a colliding PID on the controller.
-
-A normal task comment for an accepted Dot assignment is recorded once in its durable mailbox and its wake receipt points to the existing run. The receipt stays deferred until Dot receives a successful `get_task_history` result containing that exact comment ID. A webhook or inbox reference alone does not consume it. If the assignment finishes first, normal queued admission preserves the unread comment for the next turn, including after controller recovery. Comments already read during the assignment do not execute again. Explicit fresh-session requests, interactions, and idle task admission retain their existing wake policy.
 
 ### Managed qualification
 

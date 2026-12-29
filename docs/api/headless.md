@@ -109,7 +109,7 @@ Lists headless tasks/issues (when `headless=1`, `channel`, `ready`, `after`, `as
 Claims either an explicit `issueId` or the next ready unblocked task from the pool via `FOR UPDATE SKIP LOCKED`, issuing a single-use `claimToken` (`claimTokenHash` stored at rest) and bumping `claimEpoch`. Supports long-poll `?wait` / `waitSec` on event wakeups.
 
 - **Filters**: Defaults to `status = ["todo"]` and `assignee = "unassigned"`. Callers may opt into `status` / `statuses` (`"todo" | "backlog" | "in_review"`; `in_review` automatically excludes tasks with pending `issue_thread_interactions`) and `assignee` (`"unassigned" | "me" | "any"`; `"me"`/`"any"` only ever matches the caller's own `agentId`/`userId` and never steals another principal's assigned task).
-- **Gates**: `tasks.claim` scope, non-viewer member, canonical `issueReadSqlCondition`, channel access & queue eligibility (`allowedRoles`, `allowedAgentIds`), active subtree pause holds (`409 issue_paused`), paused projects (`projects.paused_at` -> `409 project_paused`), and `sourceTrust` filtering unless `includeUntrusted: true`.
+- **Gates**: `tasks.claim` scope, non-viewer member, canonical `issueReadSqlCondition` (which also enforces private-task containment for low-trust work), channel access & queue eligibility (`allowedRoles`, `allowedAgentIds`), active subtree pause holds (`409 issue_paused`), and paused projects (`projects.paused_at` -> `409 project_paused`).
 - **Response (`200` claimed, `204` timeout on empty pool)**: `{ issue, claimToken, claimEpoch, leaseExpiresAt, cursor }`.
 
 ### Claim Lifecycle (`POST /api/issues/:id/claim/...`)

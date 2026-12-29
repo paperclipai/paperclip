@@ -146,7 +146,7 @@ ${options.brokerFile ? String.raw`
       if (/^(GH_TOKEN|GITHUB_TOKEN|GH_ENTERPRISE_TOKEN|GITHUB_ENTERPRISE_TOKEN|PAPERCLIP_GIT_TOKEN|GIT_AUTHOR_.*|GIT_COMMITTER_.*|GIT_CONFIG_.*|GIT_ASKPASS|SSH_ASKPASS|SSH_AUTH_SOCK|GIT_SSH.*)$/.test(key)) delete env[key];
     }
     Object.assign(env, {
-      GH_CONFIG_DIR: configDirectory, SSH_AUTH_SOCK: '',
+      GH_CONFIG_DIR: configDirectory, GH_PROMPT_DISABLED: '1', SSH_AUTH_SOCK: '',
       GIT_CONFIG_GLOBAL: authorReady ? path.join(configDirectory, 'gitconfig') : '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null',
       GIT_TERMINAL_PROMPT: '0',
       GIT_CONFIG_COUNT: '5', GIT_CONFIG_KEY_0: 'credential.helper', GIT_CONFIG_VALUE_0: '',
@@ -317,6 +317,7 @@ export function githubBrokerEnvironment(input: Record<string, unknown>, broker: 
   env.GIT_CONFIG_SYSTEM = "/dev/null";
   env.GIT_CONFIG_NOSYSTEM = "1";
   env.GIT_TERMINAL_PROMPT = "0";
+  env.GH_PROMPT_DISABLED = "1";
   env.GIT_ASKPASS = "";
   env.SSH_ASKPASS = "";
   env.GIT_SSH_COMMAND = "ssh -F /dev/null -o IdentityAgent=none -o IdentitiesOnly=yes -o IdentityFile=none -o BatchMode=yes";

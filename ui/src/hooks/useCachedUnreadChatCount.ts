@@ -1,23 +1,48 @@
-import { useQuery } from "@tanstack/react-query";
+import { useMemo } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Issue } from "@paperclipai/shared";
 import { agentChatsApi } from "@/api/agentChats";
-import { authApi } from "@/api/auth";
+import { accountSessionQueryOptions } from "@/api/companies-query";
+import { countVisibleUnreadChats } from "@/hooks/useAgentChatNavigation";
+import { hasUnverifiedSession } from "@/lib/cached-session";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { queryKeys } from "@/lib/queryKeys";
 
-const countUnreadChats = (chats: Issue[]) => chats.filter(chat => chat.isUnreadForMe).length;
+const countUnreadChats = (chats: readonly Issue[]) => {
+  let count = 0;
+  for (const chat of chats) {
+    if (chat.isUnreadForMe) count += 1;
+  }
+  return count;
+};
 
 export function useCachedUnreadChatCount(companyId: string | null) {
+  const queryClient = useQueryClient();
   const session = useQuery({
-    queryKey: queryKeys.auth.session,
-    queryFn: () => authApi.getSession(),
+    ...accountSessionQueryOptions,
     enabled: false,
   });
+  const invalidated =
+    session.isFetching !== undefined &&
+    Boolean(queryClient.getQueryState(queryKeys.auth.session)?.isInvalidated);
+  const sessionCurrent = session.isSuccess && !invalidated && !hasUnverifiedSession(queryClient);
   const userId = session.data?.user?.id ?? session.data?.session?.userId ?? null;
-  const chats = useQuery({
-    queryKey: queryKeys.agentChats.list(companyId, userId),
-    queryFn: () => agentChatsApi.list(companyId!),
+  const agents = useQuery({
+    ...companyAgentsQuery(companyId ?? ""),
     enabled: false,
-    select: countUnreadChats,
   });
-  return companyId && session.isSuccess ? chats.data ?? 0 : 0;
+  const chats = useQuery<Issue[]>({
+    queryKey: queryKeys.agentChats.list(companyId, userId),
+    queryFn: ({ signal }) => agentChatsApi.list(companyId!, { signal }),
+    enabled: false,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
+  });
+  return useMemo(() => {
+    if (!companyId || !sessionCurrent || !chats.data) return 0;
+    if (agents.data !== undefined) {
+      return countVisibleUnreadChats(chats.data, agents.data);
+    }
+    return countUnreadChats(chats.data);
+  }, [agents.data, chats.data, companyId, sessionCurrent]);
 }

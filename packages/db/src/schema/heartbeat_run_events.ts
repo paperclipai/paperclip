@@ -80,5 +80,9 @@ export const heartbeatRunEvents = pgTable(
       .on(table.companyId, table.createdAt)
       .where(sql`${table.eventType} = 'run.performance.span' and (${table.payload} ->> 'span') = 'tool.execute'`)
       .concurrently(),
+    runtimeActivityRunIdx: index("heartbeat_run_events_company_run_runtime_activity_idx")
+      .on(table.companyId, table.runId, table.seq)
+      .where(sql`${table.eventType} = 'runtime.activity.recorded'`)
+      .concurrently(),
   }),
 );

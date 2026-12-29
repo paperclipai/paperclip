@@ -14,6 +14,7 @@ vi.mock("../services/budgets.js", () => ({
 vi.mock("../services/authorization.js", async (original) => ({
   ...(await original<typeof import("../services/authorization.js")>()),
   authorizationService: () => ({ decide: checks.privacy }),
+  authorizationServiceWithRetainedRows: () => ({ decide: checks.privacy }),
 }));
 
 vi.mock("../services/native-runtime/native-review-participant.js", async (original) => ({

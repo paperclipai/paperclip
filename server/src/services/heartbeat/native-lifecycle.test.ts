@@ -1,5 +1,18 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { resolveHeartbeatNativeLifecyclePolicy, type NativeLifecyclePolicy } from "./native-lifecycle.js";
+
+let savedWarmIdleTimeoutEnv: string | undefined;
+beforeEach(() => {
+  savedWarmIdleTimeoutEnv = process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS;
+  delete process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS;
+});
+afterEach(() => {
+  if (savedWarmIdleTimeoutEnv === undefined) {
+    delete process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS;
+  } else {
+    process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS = savedWarmIdleTimeoutEnv;
+  }
+});
 
 type Input = Parameters<typeof resolveHeartbeatNativeLifecyclePolicy>[0];
 const warm: NativeLifecyclePolicy = { mode: "warm", idleTimeoutMs: 900_000 };
@@ -38,15 +51,16 @@ describe("admitted native lifecycle policy", () => {
 });
 
 describe("default lifecycle for an agent that never chose one", () => {
-  const defaultWarm: NativeLifecyclePolicy = { mode: "warm", idleTimeoutMs: 300_000 };
+  const defaultWarm: NativeLifecyclePolicy = { mode: "warm", idleTimeoutMs: 1_800_000 };
   const unset: Input = { ...base, agentMode: undefined, agentIdleTimeoutMs: undefined, localTarget: true };
   const reusable = { reusableLease: true };
   const ephemeral = { reusableLease: false };
   it.each<{ name: string; change: Partial<Input>; expected: NativeLifecyclePolicy }>([
     { name: "local Codex keeps a warm runner for the default idle window", change: {}, expected: defaultWarm },
     { name: "local OpenCode is warm", change: { backend: "opencode_server" }, expected: defaultWarm },
-    // ACPX relaunches its provider every follow-up turn, so warm buys Claude no TTFT.
-    { name: "local Claude stays per-turn", change: { backend: "acpx_runtime", acpxAgent: "claude" }, expected: perTurn },
+    { name: "local Claude is warm", change: { backend: "acpx_runtime", acpxAgent: "claude" }, expected: defaultWarm },
+    { name: "local Claude with a managed API key is warm", change: { backend: "acpx_runtime", acpxAgent: "claude", managedAiSelected: true, managedAiAttribution: { provider: "anthropic", method: "api_key" } }, expected: defaultWarm },
+    { name: "local Claude with a managed subscription stays per-turn", change: { backend: "acpx_runtime", acpxAgent: "claude", managedAiSelected: true, managedAiAttribution: { provider: "anthropic", method: "subscription" } }, expected: perTurn },
     { name: "an explicit per-turn choice is honored", change: { agentMode: "per_turn" }, expected: perTurn },
     { name: "an explicit warm idle window is honored", change: { agentMode: "warm", agentIdleTimeoutMs: 900_000 }, expected: warm },
     { name: "a remote target stays per-turn", change: { localTarget: false }, expected: perTurn },
@@ -69,7 +83,8 @@ describe("default lifecycle for an agent that never chose one", () => {
       remoteSandboxTarget: { reusableLease: true, idleTimeoutMs: 600_000 }, agentIdleTimeoutMs: 900_000 }, expected: warm },
     { name: "a remote-sandbox environment that pins per-turn wins", change: { localTarget: false, remoteSandboxTarget: reusable, environmentPolicy: perTurn }, expected: perTurn },
     { name: "a remote-sandbox session admitted per-turn stays per-turn", change: { localTarget: false, remoteSandboxTarget: reusable, persistedPolicy: perTurn }, expected: perTurn },
-    { name: "remote-sandbox managed Claude stays per-turn", change: { localTarget: false, remoteSandboxTarget: reusable, backend: "acpx_runtime", acpxAgent: "claude", managedAiSelected: true, managedAiAttribution: { provider: "anthropic", method: "subscription" } }, expected: perTurn },
+    { name: "remote-sandbox Claude with a managed API key is warm", change: { localTarget: false, remoteSandboxTarget: reusable, backend: "acpx_runtime", acpxAgent: "claude", managedAiSelected: true, managedAiAttribution: { provider: "anthropic", method: "api_key" } }, expected: defaultWarm },
+    { name: "remote-sandbox managed Claude subscription stays per-turn", change: { localTarget: false, remoteSandboxTarget: reusable, backend: "acpx_runtime", acpxAgent: "claude", managedAiSelected: true, managedAiAttribution: { provider: "anthropic", method: "subscription" } }, expected: perTurn },
     { name: "remote-sandbox managed Claude with mismatched credential stays per-turn", change: { localTarget: false, remoteSandboxTarget: reusable, backend: "acpx_runtime", acpxAgent: "claude", managedAiSelected: true, managedAiAttribution: { provider: "openai", method: "api_key" } }, expected: perTurn },
     { name: "remote-sandbox managed Grok stays per-turn", change: { localTarget: false, remoteSandboxTarget: reusable, backend: "acpx_runtime", acpxAgent: "grok", managedAiSelected: true, managedAiAttribution: { provider: "xai", method: "api_key" } }, expected: perTurn },
     { name: "remote-sandbox managed OpenCode stays per-turn", change: { localTarget: false, remoteSandboxTarget: reusable, backend: "opencode_server", managedAiSelected: true, managedAiAttribution: { provider: "openrouter", method: "api_key" } }, expected: perTurn },
@@ -101,5 +116,33 @@ describe("Google Antigravity lifecycle", () => {
     { name: "a mismatched managed provider attribution", change: { managedAiSelected: true, managedAiAttribution: { provider: "openai", method: "api_key" } }, expected: perTurn },
   ])("resolves $name", ({ change, expected }) => {
     expect(resolveHeartbeatNativeLifecyclePolicy({ ...antigravity, ...change })).toEqual(expected);
+  });
+});
+
+describe("PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS default override", () => {
+  it("applies the stack env default when no explicit idleTimeoutMs is set and keeps explicit values authoritative", () => {
+    const previous = process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS;
+    process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS = "600000";
+    try {
+      expect(resolveHeartbeatNativeLifecyclePolicy({
+        ...base,
+        agentMode: "warm",
+        agentIdleTimeoutMs: undefined,
+      })).toEqual({ mode: "warm", idleTimeoutMs: 600_000 });
+      expect(resolveHeartbeatNativeLifecyclePolicy({
+        ...base,
+        agentMode: undefined,
+        agentIdleTimeoutMs: undefined,
+        localTarget: true,
+      })).toEqual({ mode: "warm", idleTimeoutMs: 600_000 });
+      expect(resolveHeartbeatNativeLifecyclePolicy({
+        ...base,
+        agentMode: "warm",
+        agentIdleTimeoutMs: 120_000,
+      })).toEqual({ mode: "warm", idleTimeoutMs: 120_000 });
+    } finally {
+      if (previous === undefined) delete process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS;
+      else process.env.PAPERCLIP_RUNNER_WARM_IDLE_TIMEOUT_MS = previous;
+    }
   });
 });

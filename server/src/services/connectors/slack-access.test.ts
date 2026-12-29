@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   authorizeSlackChannel,
   authorizeSlackWrite,
+  listAuthorizedSlackChannels,
   recordSlackReadBoundary,
   slackPublicationAllowed,
 } from "./slack-access.js";
@@ -668,5 +669,207 @@ describe("Slack contracts and transport", () => {
         payload: { channelId: "G0SUPPORT1", requesterId: "U1", allowedDmChannel: "D0DM1" },
       },
     ]);
+  });
+
+  it("authorizes slack_channels concurrently with bounded concurrency, preserves order, omits 403s, and batches read boundaries", async () => {
+    const insertedBatches: unknown[] = [];
+    const dmDb = {
+      insert: () => ({
+        values: (value: unknown) => {
+          insertedBatches.push(value);
+          return { onConflictDoNothing: async () => [] };
+        },
+      }),
+    } as unknown as Db;
+    const dmAuthority = {
+      ...authority,
+      issueId: "task-1",
+      conversation: {
+        ...authority.conversation!,
+        externalConversationId: "slack:D0DM1",
+        isDirectMessage: true,
+      },
+    } as SlackTaskAuthority;
+
+    type Deferred = { promise: Promise<void>; resolve: () => void };
+    const defer = (): Deferred => {
+      let resolve!: () => void;
+      const promise = new Promise<void>((r) => {
+        resolve = r;
+      });
+      return { promise, resolve };
+    };
+
+    const gates = new Map<string, Deferred>();
+    const rawChannels = [
+      { id: "C1", is_member: true },
+      { id: "C_NOT_MEMBER", is_member: false },
+      { id: "G2", is_member: true },
+      { id: "C3_DENIED", is_member: true },
+      { id: "D4", is_im: true },
+      { id: "C5", is_member: true },
+      { id: "G6", is_member: true },
+    ];
+    for (const ch of rawChannels) gates.set(ch.id, defer());
+
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const started: string[] = [];
+
+    const api = vi.fn(async (method: string, args?: Record<string, unknown>): Promise<Record<string, unknown>> => {
+      if (method === "users.info") {
+        return { user: { id: "U1", team_id: "T1" } };
+      }
+      if (method === "conversations.members") {
+        return { members: ["U1"] };
+      }
+      if (method === "conversations.info") {
+        const id = String(args?.channel);
+        started.push(id);
+        inFlight += 1;
+        peakInFlight = Math.max(peakInFlight, inFlight);
+        try {
+          await gates.get(id)!.promise;
+        } finally {
+          inFlight -= 1;
+        }
+        if (id === "C3_DENIED") {
+          throw unprocessable("Slack rejected the lookup", { code: "slack_channel_not_found" });
+        }
+        if (id === "G2" || id === "G6") {
+          return { channel: { id, name: `priv-${id}`, is_member: true, is_private: true, is_im: false } };
+        }
+        if (id === "D4") {
+          return { channel: { id, name: "dm-u1", is_im: true, is_private: false, user: "U1" } };
+        }
+        return { channel: { id, name: `pub-${id}`, is_member: true, is_private: false, is_im: false } };
+      }
+      throw new Error(`Unexpected method ${method}`);
+    });
+
+    const listPromise = listAuthorizedSlackChannels(dmDb, dmAuthority, api, rawChannels, 3);
+    // Let the first bounded wave of 3 workers enter conversations.info.
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(started).toEqual(["C1", "G2", "C3_DENIED"]);
+    expect(peakInFlight).toBe(3);
+
+    // Resolve out of order (C3_DENIED and G2 before C1) to prove input order is preserved.
+    gates.get("C3_DENIED")!.resolve();
+    gates.get("G2")!.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    gates.get("G6")!.resolve();
+    gates.get("C5")!.resolve();
+    gates.get("D4")!.resolve();
+    gates.get("C1")!.resolve();
+
+    const channels = await listPromise;
+    expect(peakInFlight).toBe(3);
+    expect(started).not.toContain("C_NOT_MEMBER");
+    expect(channels).toEqual([
+      { id: "C1", name: "pub-C1", private: false, direct: false },
+      { id: "G2", name: "priv-G2", private: true, direct: false },
+      { id: "D4", name: "dm-u1", private: false, direct: true },
+      { id: "C5", name: "pub-C5", private: false, direct: false },
+      { id: "G6", name: "priv-G6", private: true, direct: false },
+    ]);
+    // All 3 private/IM boundaries recorded in a single batched DB insert, none for public channels.
+    expect(insertedBatches).toHaveLength(1);
+    expect(insertedBatches[0]).toMatchObject([
+      { kind: "slack_private_source", payload: { channelId: "G2", requesterId: "U1", allowedDmChannel: "D0DM1" } },
+      { kind: "slack_private_source", payload: { channelId: "D4", requesterId: "U1", allowedDmChannel: "D0DM1" } },
+      { kind: "slack_private_source", payload: { channelId: "G6", requesterId: "U1", allowedDmChannel: "D0DM1" } },
+    ]);
+  });
+
+  it("omits cross-channel private rooms in non-DM contexts and propagates non-403 errors without recording boundaries", async () => {
+    const insertedBatches: unknown[] = [];
+    const fakeInsertDb = {
+      insert: () => ({
+        values: (value: unknown) => {
+          insertedBatches.push(value);
+          return { onConflictDoNothing: async () => [] };
+        },
+      }),
+    } as unknown as Db;
+
+    // Non-DM context anchored at C1: G2 (other private) is omitted, C1 is kept.
+    const nonDmApi = vi.fn(async (method: string, args?: Record<string, unknown>): Promise<Record<string, unknown>> => {
+      if (method === "users.info") return { user: { id: "U1", team_id: "T1" } };
+      if (method === "conversations.members") return { members: ["U1"] };
+      const id = String(args?.channel);
+      if (id === "G2") return { channel: { id: "G2", name: "secret", is_member: true, is_private: true, is_im: false } };
+      return { channel: { id: "C1", name: "general", is_member: true, is_private: false, is_im: false } };
+    });
+    const nonDmChannels = await listAuthorizedSlackChannels(
+      fakeInsertDb,
+      { ...authority, issueId: "task-2" },
+      nonDmApi,
+      [{ id: "C1", is_member: true }, { id: "G2", is_member: true }],
+      4,
+    );
+    expect(nonDmChannels).toEqual([{ id: "C1", name: "general", private: false, direct: false }]);
+    expect(insertedBatches).toEqual([]);
+
+    // Non-403 provider failure (e.g. 429 rate limit) propagates and skips DB boundary writes.
+    const rateLimitError = tooManyRequests("Rate limited");
+    const failingApi = vi.fn(async (method: string, args?: Record<string, unknown>): Promise<Record<string, unknown>> => {
+      if (method === "users.info") return { user: { id: "U1", team_id: "T1" } };
+      if (method === "conversations.members") return { members: ["U1"] };
+      if (args?.channel === "C2_RATE_LIMIT") throw rateLimitError;
+      return { channel: { id: String(args?.channel), name: "priv", is_member: true, is_private: true, is_im: false } };
+    });
+    await expect(
+      listAuthorizedSlackChannels(
+        fakeInsertDb,
+        {
+          ...authority,
+          issueId: "task-3",
+          conversation: { ...authority.conversation!, externalConversationId: "slack:D0DM1", isDirectMessage: true },
+        },
+        failingApi,
+        [{ id: "G1", is_member: true }, { id: "C2_RATE_LIMIT", is_member: true }, { id: "G3", is_member: true }],
+        2,
+      ),
+    ).rejects.toBe(rateLimitError);
+    expect(insertedBatches).toEqual([]);
+  });
+
+  it("surfaces distinct error codes for channel access, external Slack Connect, archived, and disabled-response rejections", async () => {
+    const missingApi = apiFor({});
+    missingApi.mockRejectedValueOnce(unprocessable("Channel not found", { code: "slack_channel_not_found" }));
+    await expect(authorizeSlackChannel(authority, missingApi, "C1")).rejects.toMatchObject({
+      status: 403,
+      details: { code: "slack_channel_not_accessible" },
+    });
+
+    await expect(
+      authorizeSlackChannel(authority, apiFor({ is_member: false }), "C1"),
+    ).rejects.toMatchObject({
+      status: 403,
+      details: { code: "slack_bot_not_in_channel" },
+    });
+
+    await expect(
+      authorizeSlackWrite(fakeDb([]), authority, apiFor({ is_archived: true }), "C1"),
+    ).rejects.toMatchObject({
+      status: 403,
+      details: { code: "slack_channel_archived" },
+    });
+
+    await expect(
+      authorizeSlackWrite(fakeDb([]), authority, apiFor({ is_ext_shared: true }), "C1"),
+    ).rejects.toMatchObject({
+      status: 403,
+      details: { code: "slack_external_channel_not_allowed" },
+    });
+
+    await expect(
+      authorizeSlackWrite(fakeDb([]), authority, apiFor({}), "C1"),
+    ).rejects.toMatchObject({
+      status: 403,
+      details: { code: "slack_channel_responses_disabled" },
+    });
   });
 });

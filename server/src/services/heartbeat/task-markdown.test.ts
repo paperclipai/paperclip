@@ -41,7 +41,7 @@ describe("heartbeat task markdown rendering", () => {
       expect(followup).toContain('interactionKind: "suggest_tasks"');
       expect(followup).toContain("acceptance creates the task atomically");
       expect(followup).toContain("omit projectId from the suggestion");
-      expect(followup).not.toContain("Coordinator task proposals:");
+      expect(followup).not.toContain("Coordinating from this conversation:");
       expect(followup).toContain("An explicit task-creation request authorizes creating it directly");
       expect(followup).not.toContain("Welcome turn:");
     }
@@ -54,10 +54,14 @@ describe("heartbeat task markdown rendering", () => {
     expect(interview).toContain("https://example.test/team");
     expect(interview).toContain("Is that you?");
     expect(interview).toContain("Slack, Gmail, GitHub and Notion");
+    expect(interview).toContain('use “Other apps” for the custom answer and “Name any other tools” for its placeholder');
+    expect(interview).toContain("Keep the daily-apps question optional so the card shows its Skip button");
+    expect(interview).toContain("do not add a Skip choice or mention skipping in option labels, placeholders, or prefilled answers");
     expect(interview).toContain("observable definition of done");
     expect(interview).toContain('interactionKind: "suggest_tasks"');
     const resumed = buildPaperclipTaskMarkdown({ ...input, includeDescription: false });
     expect(resumed).toContain("continue from the answers already given");
+    expect(resumed).toContain("Keep the daily-apps question optional so the card shows its Skip button");
     for (const choice of ["do_task", "show_capabilities"]) {
       const other = buildPaperclipTaskMarkdown({ ...input, onboardingStartingPoint: choice });
       expect(other).not.toContain("https://example.test/team");
@@ -129,54 +133,25 @@ describe("heartbeat task markdown rendering", () => {
     expect(buildPaperclipTaskMarkdown({ issue, personTimeZone: "America/Chicago" })).not.toContain("The person's time zone is");
   });
 
-  it("shows inferred task proposals only for opted-in native conversations while preserving explicit creation", () => {
+  it("makes an agent the coordinator only in its opted-in native conversation, never in a task", () => {
     const issue = { id: "chat", identifier: null, title: "Chat", conversationAgentId: "coordinator" };
     const classic = buildPaperclipTaskMarkdown({ issue, nativeRunner: true });
-    expect(classic).not.toContain("Coordinator task proposals:");
+    expect(classic).not.toContain("Coordinating from this conversation:");
     const optedIn = buildPaperclipTaskMarkdown({ issue, nativeRunner: true, coordinatorWorkspace: true });
-    expect(optedIn).toContain('interactionKind: "suggest_tasks"');
-    expect(optedIn).toContain("acceptance creates the task atomically");
-    expect(optedIn).toContain("If the user explicitly authorized task creation, use create_task directly");
+    expect(optedIn).toContain("Coordinating from this conversation:");
+    expect(buildPaperclipTaskMarkdown({ issue: { ...issue, conversationAgentId: null }, nativeRunner: true, coordinatorWorkspace: true }))
+      .not.toContain("Coordinating from this conversation:");
     expect(buildPaperclipTaskMarkdown({ issue, nativeRunner: false, coordinatorWorkspace: true }))
-      .not.toContain("Coordinator task proposals:");
+      .not.toContain("Coordinating from this conversation:");
   });
   it("gives a standing chat real company page paths instead of a /<prefix>/ placeholder it could copy into a link", () => {
     const chat = { id: "chat", identifier: "COM-12", title: "Chat", conversationAgentId: "ceo" };
-    const markdown = buildPaperclipTaskMarkdown({ issue: chat, nativeRunner: true, conferenceRoomEnabled: true, statusCardsEnabled: true, coordinatorWorkspace: true })!;
+    const markdown = buildPaperclipTaskMarkdown({ issue: chat, nativeRunner: true, coordinatorWorkspace: true })!;
     expect(markdown).not.toContain("/<prefix>/");
     expect(markdown).toContain("profile settings at /COM/company/settings/instance/profile");
     expect(markdown).toContain("/COM/issues/<identifier>");
     // Without an identifier the prefix is unknown, so the documented placeholder stays.
     expect(buildPaperclipTaskMarkdown({ issue: { ...chat, identifier: null } })).toContain("/<prefix>/issues/<identifier>");
-  });
-  it("tells a standing chat about the Conference Room only while the experiment is enabled", () => {
-    const chat = { id: "chat", identifier: "RUN-1", title: "Chat", conversationAgentId: "ceo" };
-    const enabled = buildPaperclipTaskMarkdown({ issue: chat, nativeRunner: true, conferenceRoomEnabled: true });
-    expect(enabled).toContain("Conference Room:");
-    expect(enabled).toContain("[Open the Conference Room](/RUN/board-chat)");
-    expect(enabled).toContain("does not carry over this conversation's history");
-    expect(buildPaperclipTaskMarkdown({ issue: chat, nativeRunner: true })).not.toContain("board-chat");
-    expect(buildPaperclipTaskMarkdown({ issue: { ...chat, conversationAgentId: null }, nativeRunner: true, conferenceRoomEnabled: true }))
-      .not.toContain("board-chat");
-  });
-  it("tells a standing chat what a status card is, how to create and refresh one, and to reply now with its link, only while the experiment is enabled", () => {
-    const chat = { id: "chat", identifier: "RUN-1", title: "Chat", conversationAgentId: "ceo" };
-    const enabled = buildPaperclipTaskMarkdown({ issue: chat, nativeRunner: true, statusCardsEnabled: true })!;
-    expect(enabled).toContain("Status Cards:");
-    expect(enabled).toContain("A status card is a saved Paperclip feature, not a document or comment");
-    expect(enabled).toContain("POST /api/companies/{companyId}/status-cards");
-    expect(enabled).toContain("POST /api/status-cards/{id}/refresh");
-    expect(enabled).toContain("Do not sleep or poll the card. Report the outcome the response gives");
-    expect(enabled).toContain("enqueued false otherwise means no run started, so say why from card.state");
-    expect(enabled).toContain("[Launch blockers](/RUN/status/<cardId>)");
-    // The named pages are the board's real routes.
-    const app = readFileSync(new URL("../../../../ui/src/App.tsx", import.meta.url), "utf8");
-    expect(enabled).toContain("Status page at /RUN/status (");
-    expect(app).toMatch(/path="status"\s+element=\{<StatusCardsExperimentalGate>/);
-    expect(app).toMatch(/path="status\/:cardId"\s+element=\{<StatusCardsExperimentalGate>/);
-    expect(buildPaperclipTaskMarkdown({ issue: chat, nativeRunner: true })).not.toContain("Status Cards:");
-    expect(buildPaperclipTaskMarkdown({ issue: { ...chat, conversationAgentId: null }, nativeRunner: true, statusCardsEnabled: true }))
-      .not.toContain("Status Cards:");
   });
   it("does not present another agent's issue as the addressee's assignment", () => {
     const issue = { id: "issue-1", identifier: "PAP-18", title: "Build the core", description: "Ship it." };

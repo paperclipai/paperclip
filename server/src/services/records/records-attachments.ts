@@ -33,6 +33,10 @@ import {
 } from "./common.js";
 import { findRecordWithDatabaseByIdOrThrow } from "./records-crud.js";
 import {
+  loadBatchHydratedAttachments,
+  mapHydratedRecordAttachment,
+} from "./records-batch-hydrate-loaders.js";
+import {
   hydrateCompanyRecordDetailInTx,
   loadActiveColumnsForDatabase,
 } from "./records-hydrate.js";
@@ -49,28 +53,7 @@ function assetNamespace(objectKey: string): string {
   return (parts[1] === "assets" ? parts[2] : parts[1]) ?? "";
 }
 
-export function mapHydratedRecordAttachment(params: {
-  id: string;
-  asset: Pick<
-    AssetSelectRow,
-    "id" | "originalFilename" | "contentType" | "byteSize" | "createdAt"
-  >;
-  columnId: string | null;
-  createdAt?: Date;
-}): RecordHydratedAttachment {
-  const { id, asset, columnId } = params;
-  return {
-    id,
-    assetId: asset.id,
-    columnId,
-    filename: asset.originalFilename || asset.id,
-    contentType: asset.contentType,
-    byteSize: asset.byteSize,
-    mediaKind: classifyRecordAttachmentMediaKind(asset.contentType),
-    contentPath: `/api/assets/${asset.id}/content`,
-    createdAt: (params.createdAt ?? asset.createdAt).toISOString(),
-  };
-}
+export { mapHydratedRecordAttachment };
 
 export async function loadHydratedAttachmentsForRecordsInTx(params: {
   tx: DbOrTx;
@@ -82,137 +65,13 @@ export async function loadHydratedAttachmentsForRecordsInTx(params: {
   allAttachmentsByRecordId: Map<string, RecordHydratedAttachment[]>;
 }> {
   const { tx, companyId, recordRows, activeColumns } = params;
-  const attachmentsByRecordId = new Map<
-    string,
-    Record<string, RecordHydratedAttachment[]>
-  >();
-  const allAttachmentsByRecordId = new Map<string, RecordHydratedAttachment[]>();
-
-  for (const row of recordRows) {
-    attachmentsByRecordId.set(row.id, {});
-    allAttachmentsByRecordId.set(row.id, []);
-  }
-
-  if (recordRows.length === 0) {
-    return { attachmentsByRecordId, allAttachmentsByRecordId };
-  }
-
-  const recordIds = recordRows.map((r) => r.id);
-  const fileCols = activeColumns.filter((c) => c.kind === "files");
-
-  const boundRows = await tx
-    .select({
-      attachment: recordAttachments,
-      asset: assets,
-    })
-    .from(recordAttachments)
-    .innerJoin(
-      assets,
-      and(eq(assets.id, recordAttachments.assetId), eq(assets.companyId, companyId)),
-    )
-    .where(
-      and(
-        eq(recordAttachments.companyId, companyId),
-        inArray(recordAttachments.recordId, recordIds),
-      ),
-    )
-    .orderBy(asc(recordAttachments.position), asc(recordAttachments.createdAt));
-
-  const assetById = new Map<string, AssetSelectRow>();
-  const bindingByRecordColAsset = new Map<string, typeof recordAttachments.$inferSelect>();
-
-  for (const { attachment, asset } of boundRows) {
-    assetById.set(asset.id, asset);
-    const key = `${attachment.recordId}:${attachment.columnId ?? "__doc__"}:${asset.id}`;
-    bindingByRecordColAsset.set(key, attachment);
-  }
-
-  // Also load any asset UUIDs referenced in `values[filesCol.id]` that don't yet have a preloaded asset row
-  const missingAssetIds = new Set<string>();
-  for (const row of recordRows) {
-    const rawVals = row.values ?? {};
-    for (const col of fileCols) {
-      const raw = rawVals[col.id];
-      const ids = Array.isArray(raw)
-        ? raw.filter((v): v is string => typeof v === "string")
-        : typeof raw === "string" && raw
-          ? [raw]
-          : [];
-      for (const id of ids) {
-        if (isUuid(id) && !assetById.has(id)) {
-          missingAssetIds.add(id);
-        }
-      }
-    }
-  }
-
-  if (missingAssetIds.size > 0) {
-    const extraAssets = await tx
-      .select()
-      .from(assets)
-      .where(
-        and(
-          eq(assets.companyId, companyId),
-          inArray(assets.id, [...missingAssetIds]),
-        ),
-      );
-    for (const extra of extraAssets) {
-      assetById.set(extra.id, extra);
-    }
-  }
-
-  for (const row of recordRows) {
-    const byCol = attachmentsByRecordId.get(row.id)!;
-    const allForRec = allAttachmentsByRecordId.get(row.id)!;
-    const seenInAll = new Set<string>();
-    const rawVals = row.values ?? {};
-
-    for (const col of fileCols) {
-      const raw = rawVals[col.id];
-      const orderedIds = Array.isArray(raw)
-        ? raw.filter((v): v is string => typeof v === "string")
-        : typeof raw === "string" && raw
-          ? [raw]
-          : [];
-      const items: RecordHydratedAttachment[] = [];
-      for (const assetId of orderedIds) {
-        const asset = assetById.get(assetId);
-        if (!asset) continue;
-        const binding = bindingByRecordColAsset.get(`${row.id}:${col.id}:${asset.id}`);
-        const mapped = mapHydratedRecordAttachment({
-          id: binding?.id ?? asset.id,
-          asset,
-          columnId: col.id,
-          createdAt: binding?.createdAt ?? asset.createdAt,
-        });
-        items.push(mapped);
-        const dedupeKey = `${col.id}:${asset.id}`;
-        if (!seenInAll.has(dedupeKey)) {
-          seenInAll.add(dedupeKey);
-          allForRec.push(mapped);
-        }
-      }
-      byCol[col.id] = items;
-    }
-
-    // Append inline document/page attachments (`columnId === null`)
-    for (const { attachment, asset } of boundRows) {
-      if (attachment.recordId !== row.id || attachment.columnId !== null) continue;
-      const dedupeKey = `__doc__:${asset.id}`;
-      if (seenInAll.has(dedupeKey)) continue;
-      seenInAll.add(dedupeKey);
-      allForRec.push(
-        mapHydratedRecordAttachment({
-          id: attachment.id,
-          asset,
-          columnId: null,
-          createdAt: attachment.createdAt,
-        }),
-      );
-    }
-  }
-
-  return { attachmentsByRecordId, allAttachmentsByRecordId };
+  const databaseId = activeColumns[0]?.databaseId ?? "";
+  return loadBatchHydratedAttachments({
+    tx,
+    companyId,
+    recordRows: recordRows.map((row) => ({ id: row.id, databaseId, values: row.values })),
+    rawColsByDbId: new Map([[databaseId, activeColumns]]),
+  });
 }
 
 function validateAcceptConstraint(
@@ -511,6 +370,8 @@ export async function attachUploadedAssetToRecord(params: {
   const newlySatisfiedIds: string[] = [];
   const res = await db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as DbOrTx;
+    const prelim = await findRecordWithDatabaseByIdOrThrow(tx, companyId, recordId);
+    await assertDatabasePermission(tx, prelim.databaseRow, actor, "update");
     const { recordRow, databaseRow } = await findRecordWithDatabaseByIdOrThrow(
       tx,
       companyId,
@@ -518,7 +379,6 @@ export async function attachUploadedAssetToRecord(params: {
       { forUpdate: true },
     );
     const permissionRows = await loadDatabasePermissionRows(tx, companyId, databaseRow.id);
-    await assertDatabasePermission(tx, databaseRow, actor, "update", permissionRows);
 
     const activeColumns = await loadActiveColumnsForDatabase(
       tx,
@@ -833,6 +693,8 @@ export async function removeAttachmentFromRecord(params: {
   const newlySatisfiedIds: string[] = [];
   const res = await db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as DbOrTx;
+    const prelim = await findRecordWithDatabaseByIdOrThrow(tx, companyId, recordId);
+    await assertDatabasePermission(tx, prelim.databaseRow, actor, "update");
     const { recordRow, databaseRow } = await findRecordWithDatabaseByIdOrThrow(
       tx,
       companyId,
@@ -840,7 +702,6 @@ export async function removeAttachmentFromRecord(params: {
       { forUpdate: true },
     );
     const permissionRows = await loadDatabasePermissionRows(tx, companyId, databaseRow.id);
-    await assertDatabasePermission(tx, databaseRow, actor, "update", permissionRows);
 
     const activeColumns = await loadActiveColumnsForDatabase(
       tx,

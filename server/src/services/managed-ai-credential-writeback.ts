@@ -127,6 +127,56 @@ export function antigravityCredentialSha256(credential: string): string {
   return createHash("sha256").update(sanitizeAntigravityCredential(credential), "utf8").digest("hex");
 }
 
+type ManagedCredentialWritebackStage =
+  | "retained_cleanup"
+  | "mutation_lock"
+  | "account_read"
+  | "credential_rotate"
+  | "handoff_advance"
+  | "activity_log";
+
+function hasWritebackStage(error: unknown): boolean {
+  for (let current: unknown = error, depth = 0; current && depth < 5; depth++) {
+    if (typeof current === "object" && typeof (current as { credentialWritebackStage?: unknown }).credentialWritebackStage === "string") {
+      return true;
+    }
+    current = typeof current === "object" ? (current as { cause?: unknown }).cause : undefined;
+  }
+  return false;
+}
+
+function attachWritebackStage(error: unknown, stage: ManagedCredentialWritebackStage): unknown {
+  if (hasWritebackStage(error)) return error;
+  if (error instanceof Error) {
+    try {
+      Object.assign(error, { credentialWritebackStage: stage });
+      return error;
+    } catch {
+      return Object.assign(new Error(error.message, { cause: error }), { credentialWritebackStage: stage });
+    }
+  }
+  return Object.assign(new Error("Managed credential writeback failed", { cause: error }), { credentialWritebackStage: stage });
+}
+
+async function withWritebackStage<T>(stage: ManagedCredentialWritebackStage, fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (error) {
+    throw attachWritebackStage(error, stage);
+  }
+}
+
+function isRetryableWritebackContentionError(error: unknown): boolean {
+  for (let current: unknown = error, depth = 0; current && depth < 5; depth++) {
+    const code = typeof current === "object" ? (current as { code?: unknown }).code : undefined;
+    if (code === WORKSPACE_RESTORE_LOCK_TIMEOUT_CODE || code === "40P01" || code === "40001") {
+      return true;
+    }
+    current = typeof current === "object" ? (current as { cause?: unknown }).cause : undefined;
+  }
+  return false;
+}
+
 /** Only the selected Google generation may replace itself, and only with a proven same-account refresh. */
 export async function syncManagedAntigravityCredential(
   db: Db,
@@ -140,8 +190,7 @@ export async function syncManagedAntigravityCredential(
 ) {
   const base = managedAiCredentialWritebackBindingSchema.parse(binding).google?.credentialSha256;
   if (!base) throw new Error("Managed credential binding is not a Google sign-in");
-  await reconcileRetainedGoogleCleanup({ companyId, accountKey: binding.grantId });
-  const account = async (database: Db) => {
+  const account = async (database: Db) => withWritebackStage("account_read", async () => {
     const [grant] = await database.select().from(connectionGrants).where(and(
       eq(connectionGrants.companyId, companyId), eq(connectionGrants.id, binding.grantId),
     )).for("update");
@@ -163,11 +212,34 @@ export async function syncManagedAntigravityCredential(
     catch { return null; }
     if (createHash("sha256").update(stored, "utf8").digest("hex") !== (seeded?.expectedHash ?? base)) return null;
     return { connection, grant, stored };
+  });
+  const mutateOnce = async <T>(operation: (database: Db) => Promise<T>, defaultTxStage: ManagedCredentialWritebackStage) => {
+    let enteredLock = false;
+    try {
+      return await withAccountHomeSecretMutationLock(
+        undefined,
+        companyId,
+        async () => {
+          enteredLock = true;
+          return withWritebackStage(defaultTxStage, () =>
+            db.transaction(tx => operation(tx as unknown as Db)),
+          );
+        },
+      );
+    } catch (error) {
+      throw attachWritebackStage(error, enteredLock ? defaultTxStage : "mutation_lock");
+    }
   };
-  const mutate = <T>(operation: (database: Db) => Promise<T>) => withAccountHomeSecretMutationLock(
-    undefined, companyId, () => db.transaction(tx => operation(tx as unknown as Db)),
-  );
-  const current = await mutate(account);
+  const mutate = async <T>(operation: (database: Db) => Promise<T>, defaultTxStage: ManagedCredentialWritebackStage = "account_read") => {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await mutateOnce(operation, defaultTxStage);
+      } catch (error) {
+        if (attempt >= 2 || !isRetryableWritebackContentionError(error)) throw error;
+      }
+    }
+  };
+  const current = await mutate(account, "account_read");
   if (!current) return "binding_changed" as const;
   const credential = await fetchCredential();
   if (credential === null) return "no_credentials" as const;
@@ -183,24 +255,41 @@ export async function syncManagedAntigravityCredential(
     const previous = JSON.parse(current.stored);
     const token = JSON.parse(incoming).refresh_token;
     if (token === previous.refresh_token) return "unchanged" as const;
+    // Only settle prior local retained cleanup when this run actually rotated
+    // the refresh token. Read-only / unchanged settlements never mutate the
+    // saved grant and must not strand lease teardown behind an unrelated local cleanup.
+    await withWritebackStage("retained_cleanup", () =>
+      reconcileRetainedGoogleCleanup({ companyId, accountKey: binding.grantId }),
+    );
     const rotated = sanitizeAntigravityCredential(JSON.stringify({ ...previous, refresh_token: token }));
     return mutate(async database => {
       const selected = await account(database);
       if (!selected) return "binding_changed" as const;
-      await secretService(database).rotate(binding.secretId, { value: rotated, preserveAiSessionEpoch: true },
-        { userId: selected.grant.subjectUserId });
-      await seeded.advance(database, antigravityCredentialSha256(rotated));
-      await logActivity(database, { companyId, actorType: "system", actorId: "credential_refresh",
-        action: "ai_connection.credential_refreshed", entityType: "tool_connection", entityId: selected.connection.id,
-        details: { provider: "google", grantId: selected.grant.id } });
+      await withWritebackStage("credential_rotate", () =>
+        secretService(database).rotate(binding.secretId, { value: rotated, preserveAiSessionEpoch: true },
+          { userId: selected.grant.subjectUserId }),
+      );
+      await withWritebackStage("handoff_advance", () =>
+        seeded.advance(database, antigravityCredentialSha256(rotated)),
+      );
+      await withWritebackStage("activity_log", () =>
+        logActivity(database, { companyId, actorType: "system", actorId: "credential_refresh",
+          action: "ai_connection.credential_refreshed", entityType: "tool_connection", entityId: selected.connection.id,
+          details: { provider: "google", grantId: selected.grant.id } }),
+      );
       return "rotated" as const;
-    });
+    }, "credential_rotate");
   }
+  await withWritebackStage("retained_cleanup", () =>
+    reconcileRetainedGoogleCleanup({ companyId, accountKey: binding.grantId }),
+  );
   const accountEmail = current.grant.providerTenant?.name;
   const refuse = async (reason: string) => {
-    await mutate(database => logActivity(database, { companyId, actorType: "system", actorId: "credential_refresh",
-      action: "ai_connection.credential_refresh_refused", entityType: "tool_connection", entityId: current.connection.id,
-      details: { provider: "google", grantId: current.grant.id, reason } }));
+    await mutate(database => withWritebackStage("activity_log", () =>
+      logActivity(database, { companyId, actorType: "system", actorId: "credential_refresh",
+        action: "ai_connection.credential_refresh_refused", entityType: "tool_connection", entityId: current.connection.id,
+        details: { provider: "google", grantId: current.grant.id, reason } }),
+    ), "activity_log");
     return "account_refused" as const;
   };
   if (!accountEmail) return refuse("This Google connection has no saved account to compare the refreshed sign-in with, so it was not saved. Reconnect the Google account.");
@@ -218,19 +307,17 @@ export async function syncManagedAntigravityCredential(
       const selected = await account(database);
       if (!selected || selected.grant.providerTenant?.name?.toLowerCase() !== accountEmail.toLowerCase()) return "binding_changed" as const;
       if (verified === selected.stored) return "unchanged" as const;
-      await secretService(database).rotate(binding.secretId, { value: verified, preserveAiSessionEpoch: true }, { userId: selected.grant.subjectUserId });
-      await logActivity(database, { companyId, actorType: "system", actorId: "credential_refresh",
-        action: "ai_connection.credential_refreshed", entityType: "tool_connection", entityId: selected.connection.id,
-        details: { provider: "google", grantId: selected.grant.id } });
+      await withWritebackStage("credential_rotate", () =>
+        secretService(database).rotate(binding.secretId, { value: verified, preserveAiSessionEpoch: true }, { userId: selected.grant.subjectUserId }),
+      );
+      await withWritebackStage("activity_log", () =>
+        logActivity(database, { companyId, actorType: "system", actorId: "credential_refresh",
+          action: "ai_connection.credential_refreshed", entityType: "tool_connection", entityId: selected.connection.id,
+          details: { provider: "google", grantId: selected.grant.id } }),
+      );
       return "rotated" as const;
-    });
-    for (let attempt = 0; ; attempt++) {
-      try {
-        return await writeBack();
-      } catch (error) {
-        if (attempt >= 2 || (error as NodeJS.ErrnoException)?.code !== WORKSPACE_RESTORE_LOCK_TIMEOUT_CODE) throw error;
-      }
-    }
+    }, "credential_rotate");
+    return writeBack();
   };
   let settledOutcome: "rotated" | "unchanged" | "binding_changed" | "account_refused" | undefined;
   let accountMismatched = false;

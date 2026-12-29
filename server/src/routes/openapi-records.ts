@@ -1,13 +1,17 @@
 import { z } from "zod";
 import {
+  batchHydrateCompanyRecordsSchema,
   createCompanyRecordSchema,
   createRecordColumnSchema,
   createRecordDatabaseSchema,
   createRecordViewSchema,
+  exportRecordDatabaseSchema,
+  getRecordDatabaseFolderPermissionsQuerySchema,
   linkRecordIssueSchema,
   listRecordDocumentRevisionsQuerySchema,
   listRecordHistoryQuerySchema,
   modifyRecordRelationsSchema,
+  putRecordDatabaseFolderPermissionsSchema,
   putRecordDatabasePermissionsSchema,
   putRecordDocumentBodySchema,
   queryCompanyRecordsSchema,
@@ -31,7 +35,7 @@ import {
 } from "@paperclipai/shared";
 
 const RECORD_DB_DISAMBIGUATION =
-  "Paperclip Record Database — a structured company table of business records, not an application SQL database. Always available to agents and API clients even when the enableRecords Web UI toggle is off.";
+  "Paperclip Record Database — a structured company table of business records, not an application SQL database.";
 
 const DB_REF_GUIDANCE =
   "Path parameter dbRef accepts a database UUID (id) or slash-path (pass the database UUID id when calling nested folder paths via call_api; HTTP/SDK/CLI clients may also URL-encode slash paths like aeo%2Fcompetitors).";
@@ -143,9 +147,25 @@ export function registerRecordOpenApiRoutes(
       method: "post",
       path: "/api/companies/{companyId}/record-databases/folders/rename",
       summary: "Rename or move a record database folder prefix",
-      description: `${RECORD_DB_DISAMBIGUATION} Atomically renames all active record database paths under fromPrefix to toPrefix in one transaction without changing database UUIDs.`,
+      description: `${RECORD_DB_DISAMBIGUATION} Atomically renames all active record database paths under fromPrefix to toPrefix in one transaction without changing database UUIDs, migrating any namespace access policies and tightening open databases moved under a private namespace.`,
       statuses: [200],
       body: renameRecordDatabaseFolderSchema,
+    },
+    {
+      method: "get",
+      path: "/api/companies/{companyId}/record-databases/folders/permissions",
+      summary: "Read access mode and permission grants for a record database namespace",
+      description: `${RECORD_DB_DISAMBIGUATION} Returns the effective accessMode ('company_open' or 'restricted'), namespace permission grants, managed/custom database counts, low-trust write-lock warning, and caller canManage flag for a slash-delimited folder prefix.`,
+      statuses: [200],
+      query: getRecordDatabaseFolderPermissionsQuerySchema,
+    },
+    {
+      method: "put",
+      path: "/api/companies/{companyId}/record-databases/folders/permissions",
+      summary: "Update access mode and permission grants for a record database namespace",
+      description: `${RECORD_DB_DISAMBIGUATION} Upserts a namespace access policy for a folder prefix and atomically synchronizes accessMode and grants down to all managed active databases in that subtree (excluding subtrees with their own nested namespace policy).`,
+      statuses: [200],
+      body: putRecordDatabaseFolderPermissionsSchema,
     },
     {
       method: "get",
@@ -162,6 +182,14 @@ export function registerRecordOpenApiRoutes(
       description: `${RECORD_DB_DISAMBIGUATION} Updates database name, slash-path, instructions, natural key columns (recomputing active record naturalKeyHash values), accessMode, or archive state. ${DB_REF_GUIDANCE}`,
       statuses: [200],
       body: updateRecordDatabaseSchema,
+    },
+    {
+      method: "post",
+      path: "/api/companies/{companyId}/record-databases/{dbRef}/export",
+      summary: "Export a record database as Markdown & CSV ZIP, CSV, or JSON",
+      description: `${RECORD_DB_DISAMBIGUATION} Downloads a record database as a Notion-style Markdown & CSV ZIP archive (with optional attachments), a UTF-8 CSV file, or structured JSON, respecting database read permissions and optional current-view filters, sorts, and visible columns. ${DB_REF_GUIDANCE}`,
+      statuses: [200],
+      body: exportRecordDatabaseSchema,
     },
     {
       method: "post",
@@ -262,6 +290,14 @@ export function registerRecordOpenApiRoutes(
       summary: "Get a record by UUID or recordKey within a record database",
       description: `${RECORD_DB_DISAMBIGUATION} Resolves recordRef by record UUID or recordKey within the specified database and returns full properties, bidirectional relations, linked tasks, and markdown document body. ${DB_REF_GUIDANCE}`,
       statuses: [200],
+    },
+    {
+      method: "post",
+      path: "/api/companies/{companyId}/records/batch-hydrate",
+      summary: "Batch-hydrate company records and their databases",
+      description: `${RECORD_DB_DISAMBIGUATION} Hydrates up to 50 record UUIDs and up to 50 database UUIDs in one company-scoped request, enforcing database read ACLs identically to single-item reads. Returns readable records and active database details alongside redactedRecordIds, missingRecordIds, redactedDatabaseIds, and missingDatabaseIds.`,
+      statuses: [200],
+      body: batchHydrateCompanyRecordsSchema,
     },
     {
       method: "get",

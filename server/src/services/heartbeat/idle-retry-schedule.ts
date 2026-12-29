@@ -72,7 +72,7 @@ export async function readIdleRetrySchedule(tx: Pick<Db, "select">, now: number,
     .leftJoin(agents, eq(agents.id, heartbeatRuns.agentId))
     .leftJoin(companies, eq(companies.id, heartbeatRuns.companyId))
     .leftJoin(issues, eq(issues.id, heartbeatRuns.issueId))
-    .where(eq(heartbeatRuns.status, "scheduled_retry"))
+    .where(sql`${heartbeatRuns.status} = 'scheduled_retry'`)
     .orderBy(heartbeatRuns.id).limit(idleDeadlineRowLimit + 1);
   state.push(rows);
   if (rows.length > idleDeadlineRowLimit) return blocked();

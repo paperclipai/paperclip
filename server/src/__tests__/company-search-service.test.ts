@@ -25,7 +25,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
-import { captureClientQueries } from "./helpers/query-plan.js";
+import { captureClientQueries, captureTransactionQueries } from "./helpers/query-plan.js";
 import {
   COMPANY_SEARCH_BRANCH_FETCH_LIMIT,
   companySearchBranchFetchLimit,
@@ -1079,9 +1079,13 @@ describeEmbeddedPostgres("companySearchService", () => {
       status: "ready",
     });
 
-    const { result, queries } = await captureClientQueries(db, () =>
-      svc.search(companyId, companySearchQuerySchema.parse({ q: "fastcount needle", scope: "all", limit: 10 })),
+    const captured = await captureClientQueries(db, () =>
+      captureTransactionQueries(db, (txDb) =>
+        companySearchService(txDb).search(companyId, companySearchQuerySchema.parse({ q: "fastcount needle", scope: "all", limit: 10 })),
+      ),
     );
+    const result = captured.result.result;
+    const queries = [...captured.queries, ...captured.result.queries];
 
     expect(result.countsByType.issue).toBe(1);
     expect(result.countsByType.agent).toBe(1);
@@ -1229,9 +1233,8 @@ describeEmbeddedPostgres("companySearchService", () => {
       },
     ]);
 
-    const captured = await captureClientQueries(db, () =>
-      svc.search(companyId, companySearchQuerySchema.parse({ q: "slack", scope: "all", limit: 1 })),
-    );
+    const { queries: clientQueries, result: txCaptured } = await captureClientQueries(db, () => captureTransactionQueries(db, (txDb) => companySearchService(txDb).search(companyId, companySearchQuerySchema.parse({ q: "slack", scope: "all", limit: 1 }))));
+    const captured = { result: txCaptured.result, queries: [...clientQueries, ...txCaptured.queries] };
 
     expect(captured.result.countsByType.issue).toBe(2);
     expect(captured.result.countsByType.artifact).toBe(3);
@@ -1254,12 +1257,52 @@ describeEmbeddedPostgres("companySearchService", () => {
     expect(matchedScanCount).toBeLessThanOrEqual(4);
     expect(issueSearchSql).toContain("INNER JOIN issues issue_text");
 
-    const artifactCountQueries = captured.queries.filter(
-      (q) => q.query.includes("count(*)::int") && q.query.includes("ESCAPE"),
+    const artifactSearchQueries = captured.queries.filter(
+      (q) =>
+        q.query.includes("count(*) OVER()::int") &&
+        /\bfrom\s+"(issue_documents|issue_work_products|issue_attachments)"/i.test(q.query),
     );
-    expect(artifactCountQueries.length).toBeGreaterThanOrEqual(3);
-    for (const q of artifactCountQueries) {
+    expect(artifactSearchQueries).toHaveLength(3);
+    for (const q of artifactSearchQueries) {
       expect(q.query).not.toMatch(/coalesce\([^)]+\)\s+ILIKE/i);
+      expect(q.query).not.toMatch(/\bESCAPE\b/i);
+      expect(q.query).not.toMatch(/\blimit\s+\$\d+/i);
     }
+    const separateArtifactCountQueries = captured.queries.filter(
+      (q) =>
+        /select\s+count\(\*\)::int/i.test(q.query) &&
+        /\bfrom\s+"(issue_documents|issue_work_products|issue_attachments)"/i.test(q.query),
+    );
+    expect(separateArtifactCountQueries).toHaveLength(0);
+  });
+
+  it("preserves comment and document matches on multi-token fuzzy fallback when rare-token pruning returns empty", async () => {
+    const companyId = await createCompany("Fuzzy Context Co");
+    const issueId = await createIssue(companyId, {
+      identifier: "FUZ-1",
+      title: "Onboarding wizard",
+      description: "Initial setup flow",
+    });
+    await db.insert(issueComments).values({
+      companyId,
+      issueId,
+      body: "Follow-up notes for the wizard step",
+    });
+
+    const allScope = await svc.search(
+      companyId,
+      companySearchQuerySchema.parse({ q: "onbordng wizard", scope: "all", limit: 10 }),
+    );
+    expect(allScope.countsByType.issue).toBe(1);
+    expect(allScope.countsByType.comment).toBe(1);
+    expect(allScope.results.map((row) => row.id)).toContain(issueId);
+    expect(allScope.results.find((row) => row.id === issueId)?.matchedFields).toContain("comment");
+
+    const commentsScope = await svc.search(
+      companyId,
+      companySearchQuerySchema.parse({ q: "onbordng wizard", scope: "comments", limit: 10 }),
+    );
+    expect(commentsScope.countsByType.comment).toBe(1);
+    expect(commentsScope.results.map((row) => row.id)).toEqual([issueId]);
   });
 });

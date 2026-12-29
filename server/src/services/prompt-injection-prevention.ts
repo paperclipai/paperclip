@@ -144,11 +144,18 @@ export function promptInjectionPreventionService(db: Db, options: {
     });
     return settings(companyId);
   }
-  async function resolve(context: PromptInjectionContext, executor = db, lockAdmission = false) {
+  async function resolve(context: PromptInjectionContext, executor = db, lockAdmission = false,
+    completeContext?: () => Promise<PromptInjectionContext>) {
     const configQuery = executor.select().from(companyPromptInjectionPrevention).where(eq(companyPromptInjectionPrevention.companyId, context.companyId));
     const [config] = await (lockAdmission ? configQuery.for("share") : configQuery);
     if (!config?.connectionId || !config.grantId) throw new PromptInjectionUnavailable("not_configured");
     if (!config.enabled) throw new PromptInjectionUnavailable("disabled");
+    // Identity that needs its own reads is resolved only once prevention applies.
+    if (completeContext) {
+      const completed = await completeContext();
+      if (completed.companyId !== context.companyId) throw forbidden();
+      context = completed;
+    }
     const userId = context.responsibleUserId, agentId = context.agentId ?? null, runId = context.runId ?? null;
     const identityContextId = context.identityContextId ?? null, issueId = context.issueId ?? null;
     const [admissionAgent] = lockAdmission && agentId ? await executor.select({ status: agents.status }).from(agents).where(and(
@@ -176,7 +183,7 @@ export function promptInjectionPreventionService(db: Db, options: {
     const connection = await aiConnectionService(executor).selectPromptInjectionPrevention({ companyId: context.companyId,
       connectionId: config.connectionId, grantId: config.grantId, userId, agentId,
       sponsoredBackground: context.source === "gateway" && !userId });
-    return { config, connection, userId, agentId, runId, identityContextId, issueId, projectId, admissionAgent, actorType: context.actorType, actorId: context.actorId };
+    return { config, connection, userId, agentId, runId, identityContextId, issueId, projectId, admissionAgent, actorType: context.actorType, actorId: context.actorId, context };
   }
   async function settle(invocation: typeof promptInjectionInvocations.$inferSelect, outcome: PromptInjectionProviderOutcome) {
     await withBudgetSpan("budget.accounting.settlement", () => withOperationAccountingTransaction(db, invocation.companyId, async (tx, publications) => {
@@ -248,11 +255,17 @@ export function promptInjectionPreventionService(db: Db, options: {
       ));
     }), { "budget.accounting.owner": "classifier" });
   }
-  async function classify(context: PromptInjectionContext, content: string, signal?: AbortSignal): Promise<PromptInjectionModelOutcome & { usage?: DecisionUsage }> {
+  /**
+   * `completeContext`, when given, supplies the full context only after the
+   * company's prevention setting is found configured and enabled, so a caller
+   * can defer identity reads that a disabled setting never uses.
+   */
+  async function classify(context: PromptInjectionContext, content: string, signal?: AbortSignal,
+    options: { completeContext?: () => Promise<PromptInjectionContext> } = {}): Promise<PromptInjectionModelOutcome & { usage?: DecisionUsage }> {
     signal?.throwIfAborted();
     const prompt = promptInjectionInput(content, { name: context.toolName, type: context.toolType });
     let selected: Awaited<ReturnType<typeof resolve>>;
-    try { selected = await resolve(context); }
+    try { selected = await resolve(context, db, false, options.completeContext); context = selected.context; }
     catch (error) { const reason = unavailableReason(error); if (reason) return { status: "unavailable", reason }; throw error; }
     if (!promptInjectionRequestFits(prompt, selected.config.model)) return { status: "unavailable", reason: "input_too_large" };
     const secretId = selected.connection.grant.credentialSecretRefs.find(ref => ref.configPath === "ai.credential")?.secretId;

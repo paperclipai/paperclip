@@ -15,6 +15,8 @@ import { useCompany } from "@/context/CompanyContext";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { EmptyState } from "@/components/EmptyState";
 import { PageSkeleton } from "@/components/PageSkeleton";
+import { isQueryViewSettled, useQueryView } from "@/components/QueryView";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { Input } from "@/components/ui/input";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -31,6 +33,7 @@ import { formatDuration, TIMELINE_COLORS } from "@/lib/timeline/layout";
 import { cn } from "@/lib/utils";
 import { useLocation } from "@/lib/router";
 import { useStreamlinedUiEnabled } from "@/hooks/useStreamlinedUiEnabled";
+import { useScopedRequestSignal } from "@/lib/useScopedRequestSignal";
 
 type RangePreset = "today" | "7d" | "30d" | "custom";
 const TIMELINE_INITIAL_PAGE_LIMIT = 200;
@@ -327,15 +330,10 @@ export function Timeline({ embedded = false }: { embedded?: boolean } = {}) {
     return scopedProjectId ? { ...window, projectId: scopedProjectId } : window;
   }, [dateRange, scopedProjectId]);
 
-  const {
-    data: timelinePages,
-    isLoading,
-    error,
-    hasNextPage,
-    isFetchingNextPage,
-    isFetchNextPageError,
-    fetchNextPage,
-  } = useInfiniteQuery({
+  const timelineRequestKey = `${selectedCompanyId ?? ""}\0${dateRange.fromDate}\0${dateRange.toDate}\0${scopedProjectId ?? ""}`;
+  const getRequestSignal = useScopedRequestSignal(timelineRequestKey);
+
+  const timelineQuery = useInfiniteQuery({
     queryKey: [
       ...queryKeys.workTimeline(selectedCompanyId ?? ""),
       dateRange.fromDate,
@@ -343,7 +341,7 @@ export function Timeline({ embedded = false }: { embedded?: boolean } = {}) {
       scopedProjectId ?? null,
     ],
     initialPageParam: { offset: 0 } as TimelinePageParam,
-    queryFn: ({ pageParam, signal }) =>
+    queryFn: ({ pageParam }) =>
       workTimelineApi.get(
         selectedCompanyId!,
         {
@@ -353,7 +351,7 @@ export function Timeline({ embedded = false }: { embedded?: boolean } = {}) {
           limit: TIMELINE_INITIAL_PAGE_LIMIT,
           offset: pageParam.offset,
         },
-        { signal },
+        { signal: getRequestSignal(`${pageParam.offset}:${pageParam.from ?? ""}:${pageParam.to ?? ""}`) },
       ),
     getNextPageParam: (lastPage, allPages) => {
       if (!lastPage.pagination.hasMore) return undefined;
@@ -367,8 +365,25 @@ export function Timeline({ embedded = false }: { embedded?: boolean } = {}) {
       };
     },
     enabled: !!selectedCompanyId && !!params && (!rawProjectId || streamlinedUiLoaded !== false),
-    staleTime: 30_000,
+    staleTime: 60_000,
     refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+  });
+  const {
+    data: timelinePages,
+    isLoading,
+    error,
+    hasNextPage,
+    isFetchingNextPage,
+    isFetchNextPageError,
+    fetchNextPage,
+  } = timelineQuery;
+  const timelineView = useQueryView(timelineQuery);
+  const timelineReady = Boolean(dateRangeError) || (
+    (!rawProjectId || streamlinedUiLoaded !== false) && isQueryViewSettled(timelineView.kind)
+  );
+  usePageContentReady(timelineReady, null, {
+    enabled: Boolean(selectedCompanyId),
   });
 
   const data = useMemo(

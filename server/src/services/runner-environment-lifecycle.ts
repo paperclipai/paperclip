@@ -1,4 +1,4 @@
-import { resolvePaperclipRunnerIdleTimeoutMs } from "@paperclipai/adapter-utils";
+import { resolveDefaultPaperclipRunnerIdleTimeoutMs, resolvePaperclipRunnerIdleTimeoutMs } from "@paperclipai/adapter-utils";
 import type { Environment } from "@paperclipai/shared";
 import { REMOTE_RUNNER_RECONNECT_GRACE_MS } from "./native-runtime/native-runner-recovery-contract.js";
 import {
@@ -108,7 +108,10 @@ export function resolveRunnerEnvironmentForRun<T extends Pick<Environment, "driv
     runnerLifecycleMode: perTurnOnly
       ? "per_turn"
       : (admittedLifecycleMode ?? (managedAiCredentialIdentity && lifecycleMode !== "per_turn" ? "warm" : "per_turn")),
-    runnerIdleTimeoutMs: resolvePaperclipRunnerIdleTimeoutMs(config.runnerIdleTimeoutMs ?? adapterConfig.idleTimeoutMs),
+    runnerIdleTimeoutMs: resolvePaperclipRunnerIdleTimeoutMs(
+      config.runnerIdleTimeoutMs ?? adapterConfig.idleTimeoutMs,
+      resolveDefaultPaperclipRunnerIdleTimeoutMs(),
+    ),
   } };
   if (lifecycleMode !== "warm") {
     if (perTurnOnly && config.reuseLease === true) {
@@ -148,7 +151,10 @@ export function resolveWarmRunnerIdleTimeoutMsForRun(
   if (adapterType !== "paperclip_runner" || environment.driver !== "sandbox") return undefined;
   const config = environment.config ?? {};
   if (resolveRunnerLifecycleModeForRun(environment, adapterConfig, admittedLifecycleMode, defaultContext) !== "warm") return undefined;
-  return resolvePaperclipRunnerIdleTimeoutMs(config.runnerIdleTimeoutMs ?? adapterConfig.idleTimeoutMs);
+  return resolvePaperclipRunnerIdleTimeoutMs(
+    config.runnerIdleTimeoutMs ?? adapterConfig.idleTimeoutMs,
+    resolveDefaultPaperclipRunnerIdleTimeoutMs(),
+  );
 }
 
 /**

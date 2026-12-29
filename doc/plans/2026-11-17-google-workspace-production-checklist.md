@@ -21,15 +21,14 @@ operator handoff, never here.
 
 ## The scope contract
 
-One connection, 14 scopes; the table is in the working memory's
-[Scopes](../memory/google-connector-memory.md#scopes) section. The target is
+One connection, 14 scopes (defined in `GOOGLE_WORKSPACE_SUBMITTED_SCOPES` in
+`packages/shared/src/google-workspace-connectors.ts`). The target is
 that nothing outside it is requested, declared in the Console, or shown in the
 demo.
 
 ## 0. Decisions (Dotta)
 
-Decisions and the details behind them are kept in the
-[working memory](../memory/google-connector-memory.md).
+Decisions and the details behind them are kept in the private operator handoff.
 
 - [x] **Launch transport** (Nov 24): Google's hosted MCP servers for Gmail,
       Drive, Docs, Sheets, Slides and Calendar, because Google's Workspace AI

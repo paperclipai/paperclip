@@ -58,6 +58,7 @@ export function createOptimisticIssueComment(params: {
   authorUserId: string | null;
   clientStatus?: OptimisticIssueComment["clientStatus"];
   queueTargetRunId?: string | null;
+  replyToCommentId?: string | null;
 }): OptimisticIssueComment {
   const now = new Date();
   const clientId = createOptimisticCommentId();
@@ -70,6 +71,7 @@ export function createOptimisticIssueComment(params: {
     authorAgentId: null,
     authorUserId: params.authorUserId,
     body: params.body,
+    replyToCommentId: params.replyToCommentId ?? null,
     presentation: null,
     metadata: null,
     clientStatus: params.clientStatus ?? "pending",
@@ -292,11 +294,13 @@ export function applyOptimisticIssueFieldUpdate(
 ) {
   if (!issue) return issue;
 
+  const hasOwn = (key: string) => Object.prototype.hasOwnProperty.call(data, key);
   const nextIssue: Issue = {
     ...issue,
-    updatedAt: new Date(),
+    // Recents uses this timestamp as a server revision. A local status change
+    // must not outrank its own rollback or the next confirmed status.
+    updatedAt: hasOwn("status") ? issue.updatedAt : new Date(),
   };
-  const hasOwn = (key: string) => Object.prototype.hasOwnProperty.call(data, key);
   const assign = <K extends keyof Issue>(key: K) => {
     if (hasOwn(key)) {
       nextIssue[key] = data[key] as Issue[K];

@@ -61,6 +61,7 @@ import type {
 import { hidesCompanySection, secretRuntimeBindingPath } from "@paperclipai/shared";
 import { useCompany } from "../context/CompanyContext";
 import { useHiddenSettings } from "../hooks/useHiddenSettings";
+import { usePageContentReady } from "../hooks/usePageContentReady";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { useToastActions } from "../context/ToastContext";
 import {
@@ -69,6 +70,7 @@ import {
   type CreateSecretProviderConfigInput,
   type SecretProviderHealthResponse,
   type UpdateSecretProviderConfigInput,
+  type UserSecretDefinitionWithCoverage,
 } from "../api/secrets";
 import { ApiError } from "../api/client";
 import { accessApi, type CompanyUserDirectoryEntry } from "../api/access";
@@ -82,6 +84,11 @@ import {
   deliveryModeLabel,
 } from "../lib/secret-delivery";
 import { queryKeys } from "../lib/queryKeys";
+import {
+  companySecretsQueryOptions,
+  SECRETS_READ_QUERY_OPTIONS,
+  userSecretDefinitionsWithCoverageQueryOptions,
+} from "../lib/secrets-queries";
 import { EmptyState } from "../components/EmptyState";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
@@ -185,7 +192,7 @@ function formatSecretPathCounts(secretCount: number, folderCount: number): strin
 
 type UnifiedSecretRow =
   | { id: string; kind: "company"; secret: CompanySecret }
-  | { id: string; kind: "user"; definition: UserSecretDefinition };
+  | { id: string; kind: "user"; definition: UserSecretDefinitionWithCoverage };
 
 type ProviderVaultForm = {
   provider: SecretProvider;
@@ -221,7 +228,7 @@ type SafeProviderErrorDetails = {
 
 const EMPTY_SECRETS: CompanySecret[] = [];
 const EMPTY_AGENTS: Agent[] = [];
-const EMPTY_USER_SECRET_DEFINITIONS: UserSecretDefinition[] = [];
+const EMPTY_USER_SECRET_DEFINITIONS: UserSecretDefinitionWithCoverage[] = [];
 const EMPTY_MY_USER_SECRETS: MyUserSecretEntry[] = [];
 const EMPTY_SECRET_PROVIDERS: SecretProviderDescriptor[] = [];
 const EMPTY_PROVIDER_CONFIGS: CompanySecretProviderConfig[] = [];
@@ -726,11 +733,6 @@ export function getAwsManagedPathPreview(input: {
   return `${prefix}/${deploymentId}/${input.companyId}/${secretKey}`;
 }
 
-const SECRETS_READ_QUERY_OPTIONS = {
-  staleTime: 30_000,
-  refetchOnWindowFocus: false,
-} as const;
-
 export function Secrets() {
   const queryClient = useQueryClient();
   const { selectedCompanyId } = useCompany();
@@ -821,23 +823,9 @@ export function Secrets() {
     setBreadcrumbs([{ label: "Secrets" }]);
   }, [setBreadcrumbs]);
 
-  const secretsQuery = useQuery({
-    queryKey: selectedCompanyId
-      ? queryKeys.secrets.list(selectedCompanyId)
-      : ["secrets", "__disabled__"],
-    queryFn: () => secretsApi.list(selectedCompanyId!),
-    enabled: Boolean(selectedCompanyId),
-    ...SECRETS_READ_QUERY_OPTIONS,
-  });
+  const secretsQuery = useQuery(companySecretsQueryOptions(selectedCompanyId));
 
-  const userDefinitionsQuery = useQuery({
-    queryKey: selectedCompanyId
-      ? queryKeys.secrets.userDefinitions(selectedCompanyId)
-      : ["user-secret-definitions", "__disabled__"],
-    queryFn: () => secretsApi.listUserSecretDefinitions(selectedCompanyId!),
-    enabled: Boolean(selectedCompanyId),
-    ...SECRETS_READ_QUERY_OPTIONS,
-  });
+  const userDefinitionsQuery = useQuery(userSecretDefinitionsWithCoverageQueryOptions(selectedCompanyId));
 
   const myUserSecretsQuery = useQuery({
     queryKey: selectedCompanyId
@@ -904,6 +892,7 @@ export function Secrets() {
     userDefinitionsQuery.isPending ||
     secretsView.kind === "reconnecting" ||
     userDefinitionsView.kind === "reconnecting";
+  usePageContentReady(!selectedCompanyId || !secretsListLoading);
 
   const secrets = secretsQuery.data ?? EMPTY_SECRETS;
   const userDefinitions = userDefinitionsQuery.data ?? EMPTY_USER_SECRET_DEFINITIONS;
@@ -2137,7 +2126,7 @@ export function Secrets() {
         perUser={row.kind === "user"}
         coverage={
           row.kind === "user" ? (
-            <CoverageInline companyId={selectedCompanyId!} definitionId={row.definition.id} compact />
+            <CoverageInline companyId={selectedCompanyId!} definitionId={row.definition.id} coverage={row.definition.coverage} compact />
           ) : undefined
         }
       />
@@ -2306,21 +2295,7 @@ export function Secrets() {
 
         <TabsContent value="secrets" className="flex flex-col gap-3">
           <div data-canonical-toolbar="secrets" role="toolbar" aria-label="Secrets controls" className="flex flex-wrap items-center gap-2">
-            {uiRefresh ? (
-              <ToolbarSearch query={search} onQueryChange={setSearch} label="Search secrets" placeholder="Search all secrets" pageSearchTarget />
-            ) : (
-              <div className="relative w-full sm:w-64 md:w-80">
-                <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-                <Input
-                  value={search}
-                  onChange={(event) => setSearch(event.target.value)}
-                  placeholder="Search all secrets"
-                  className="pl-7 text-xs sm:text-sm"
-                  aria-label="Search secrets"
-                  data-page-search-target="true"
-                />
-              </div>
-            )}
+            <ToolbarSearch expandable query={search} onQueryChange={setSearch} label="Search secrets" placeholder="Search all secrets" pageSearchTarget />
             <SecretsFiltersPopover
               statusFilter={statusFilter}
               providerFilter={providerFilter}
@@ -2815,6 +2790,7 @@ export function Secrets() {
                   <UserSecretCoverageTab
                     companyId={selectedCompanyId}
                     definitionId={selectedDefinition.id}
+                    coverage={selectedDefinition.coverage}
                   />
                 </DetailSection>
                 <DetailSection title="Details">
@@ -3687,11 +3663,32 @@ function SecretsFiltersPopover({
   onProviderChange: (value: SecretProvider | "all") => void;
   onProvidedByChange: (value: ProvidedByFilter) => void;
 }) {
+  const activeFilterCount =
+    (statusFilter !== "current" ? 1 : 0) +
+    (providerFilter !== "all" ? 1 : 0) +
+    (providedByFilter !== "all" ? 1 : 0);
+
   return (
     <Popover>
       <PopoverTrigger asChild>
-        <Button variant="outline" size="sm">
-          <Filter className="mr-1 h-3.5 w-3.5" /> Filter
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          className="relative shrink-0"
+          title={activeFilterCount > 0 ? `Filters: ${activeFilterCount}` : "Filter"}
+          aria-label={activeFilterCount > 0 ? `Filter secrets (${activeFilterCount})` : "Filter secrets"}
+          data-active={activeFilterCount > 0 || undefined}
+        >
+          <Filter className="h-3.5 w-3.5" aria-hidden="true" />
+          {activeFilterCount > 0 ? (
+            <span
+              aria-hidden="true"
+              className={`absolute -right-1 -top-1 ${uiStyle("flex size-3.5 items-center justify-center rounded-full bg-primary text-(length:--text-nano) font-semibold text-primary-foreground", "count-badge count-compact count-filter")}`}
+            >
+              {activeFilterCount}
+            </span>
+          ) : null}
         </Button>
       </PopoverTrigger>
       <PopoverContent align="start" className="flex w-64 flex-col gap-4 p-3">
@@ -4497,23 +4494,26 @@ function TextField({
 function CoverageInline({
   companyId,
   definitionId,
+  coverage,
   compact = false,
 }: {
   companyId: string;
   definitionId: string;
+  coverage?: UserSecretCoverageSummary;
   compact?: boolean;
 }) {
   const coverageQuery = useQuery({
     queryKey: queryKeys.secrets.userDefinitionCoverage(companyId, definitionId),
     queryFn: () => secretsApi.userSecretDefinitionCoverage(companyId, definitionId),
-    staleTime: 30_000,
+    enabled: coverage === undefined,
+    ...SECRETS_READ_QUERY_OPTIONS,
   });
   const coverageView = useQueryView(coverageQuery);
-  const summary = coverageQuery.data;
-  if (coverageQuery.isPending || coverageView.kind === "reconnecting") {
+  const summary = coverage ?? coverageQuery.data;
+  if (!summary && (coverageQuery.isPending || coverageView.kind === "reconnecting")) {
     return compact ? null : <span className="text-muted-foreground">Loading…</span>;
   }
-  if (coverageView.kind === "error") return compact ? null : <span className="text-destructive">Coverage unavailable</span>;
+  if (!summary && coverageView.kind === "error") return compact ? null : <span className="text-destructive">Coverage unavailable</span>;
   if (compact) {
     if (!summary) return null;
     const total = summary.configuredCount + summary.missingCount + summary.inactiveCount;
@@ -4564,23 +4564,26 @@ function UserSecretDetailsTab({ definition }: { definition: UserSecretDefinition
 function UserSecretCoverageTab({
   companyId,
   definitionId,
+  coverage,
 }: {
   companyId: string;
   definitionId: string;
+  coverage?: UserSecretCoverageSummary;
 }) {
   const coverageQuery = useQuery({
     queryKey: queryKeys.secrets.userDefinitionCoverage(companyId, definitionId),
     queryFn: () => secretsApi.userSecretDefinitionCoverage(companyId, definitionId),
-    staleTime: 30_000,
+    enabled: coverage === undefined,
+    ...SECRETS_READ_QUERY_OPTIONS,
   });
   const coverageView = useQueryView(coverageQuery);
-  if (coverageQuery.isPending || coverageView.kind === "reconnecting") {
+  const summary = coverage ?? coverageQuery.data;
+  if (!summary && (coverageQuery.isPending || coverageView.kind === "reconnecting")) {
     return <p className="text-sm text-muted-foreground">Loading…</p>;
   }
-  if (coverageView.kind === "error" || !coverageQuery.data) {
+  if (!summary || (coverage === undefined && coverageView.kind === "error")) {
     return <p className="text-sm text-muted-foreground">Member counts are unavailable right now.</p>;
   }
-  const summary: UserSecretCoverageSummary = coverageQuery.data;
   const total = summary.configuredCount + summary.missingCount + summary.inactiveCount;
   return (
     <div className="flex flex-col gap-1 text-sm">

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Db } from "@paperclipai/db";
+import { findRepositoryCatalogUnavailableError } from "../services/repository-catalog-unavailable-error.js";
 
 const mocks = vi.hoisted(() => ({
   ghFetch: vi.fn(),
@@ -149,5 +150,104 @@ describe("discoverPublicProjectRepository cache and coalescing", () => {
     mocks.ghFetch.mockResolvedValueOnce(new Response(null, { status: 404 }));
     await expect(projectRepositoryIsPrivate(db, "company-1", workspace)).rejects.toThrow("visibility is unavailable");
     expect(mocks.ghFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("tags definitive 404/403 visibility rejections with non-retryable GitHub access codes while leaving 5xx transient", async () => {
+    const db = createEmptyCatalogDb();
+
+    // Fresh 404 and cached 404 both carry github_repo_not_accessible.
+    mocks.ghFetch.mockResolvedValueOnce(new Response(null, { status: 404 }));
+    const check404 = await loadProjectRepositoryVisibility(db, "company-1");
+    await expect(check404({ repoUrl: "https://github.com/acme/private-or-missing", metadata: null })).rejects.toMatchObject({
+      status: 422,
+      details: { code: "github_repo_not_accessible" },
+    });
+    const check404Cached = await loadProjectRepositoryVisibility(db, "company-1");
+    await expect(check404Cached({ repoUrl: "https://github.com/acme/private-or-missing", metadata: null })).rejects.toMatchObject({
+      status: 422,
+      details: { code: "github_repo_not_accessible" },
+    });
+
+    // 401/403 without rate-limit headers carries github_auth_required.
+    mocks.ghFetch.mockResolvedValueOnce(new Response(null, { status: 403 }));
+    const check403 = await loadProjectRepositoryVisibility(db, "company-1");
+    await expect(check403({ repoUrl: "https://github.com/acme/auth-required", metadata: null })).rejects.toMatchObject({
+      status: 422,
+      details: { code: "github_auth_required" },
+    });
+
+    // GitHub 403 rate limits stay uncoded so setup can retry.
+    mocks.ghFetch.mockResolvedValueOnce(new Response(null, { status: 403, headers: { "x-ratelimit-remaining": "0" } }));
+    const check403RateLimited = await loadProjectRepositoryVisibility(db, "company-1");
+    let caught403RateLimited: unknown;
+    try {
+      await check403RateLimited({ repoUrl: "https://github.com/acme/rate-limited", metadata: null });
+    } catch (error) {
+      caught403RateLimited = error;
+    }
+    expect(caught403RateLimited).toMatchObject({ status: 422 });
+    expect((caught403RateLimited as { details?: unknown }).details).toBeUndefined();
+
+    // Transient 503 stays uncoded so setup can retry.
+    mocks.ghFetch.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    const check503 = await loadProjectRepositoryVisibility(db, "company-1");
+    let caught503: unknown;
+    try {
+      await check503({ repoUrl: "https://github.com/acme/transient-503", metadata: null });
+    } catch (error) {
+      caught503 = error;
+    }
+    expect(caught503).toMatchObject({ status: 422 });
+    expect((caught503 as { details?: unknown }).details).toBeUndefined();
+  });
+
+  it("preserves RepositoryCatalogUnavailableError cause on rate limits and 5xx and codes non-401/403/404 4xx rejections", async () => {
+    const db = createEmptyCatalogDb();
+    const nowMs = Date.parse("2026-12-20T00:00:00.000Z");
+    vi.spyOn(Date, "now").mockImplementation(() => nowMs);
+    const resetSeconds = Math.floor((nowMs + 900_000) / 1000);
+
+    // 403 rate limit preserves RepositoryCatalogUnavailableError with retryAt as cause.
+    mocks.ghFetch.mockResolvedValueOnce(new Response(null, {
+      status: 403,
+      headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(resetSeconds) },
+    }));
+    const checkRateLimited = await loadProjectRepositoryVisibility(db, "company-1");
+    const caughtRateLimited = await checkRateLimited({ repoUrl: "https://github.com/acme/rate-limited-2", metadata: null })
+      .catch((error: unknown) => error);
+    expect(caughtRateLimited).toMatchObject({ status: 422 });
+    expect((caughtRateLimited as { details?: unknown }).details).toBeUndefined();
+    const catalogRateLimit = findRepositoryCatalogUnavailableError(caughtRateLimited);
+    expect(catalogRateLimit).not.toBeNull();
+    expect(catalogRateLimit?.retryAt).toBe(resetSeconds * 1000);
+
+    // 429 with retry-after preserves RepositoryCatalogUnavailableError with retryAt.
+    mocks.ghFetch.mockResolvedValueOnce(new Response(null, {
+      status: 429,
+      headers: { "retry-after": "120" },
+    }));
+    const check429 = await loadProjectRepositoryVisibility(db, "company-1");
+    const caught429 = await check429({ repoUrl: "https://github.com/acme/too-many-requests", metadata: null })
+      .catch((error: unknown) => error);
+    expect(caught429).toMatchObject({ status: 422 });
+    expect(findRepositoryCatalogUnavailableError(caught429)?.retryAt).toBe(nowMs + 120_000);
+
+    // 503 and unenumerated 5xx (e.g. 520) preserve RepositoryCatalogUnavailableError as cause.
+    for (const status of [503, 520]) {
+      mocks.ghFetch.mockResolvedValueOnce(new Response(null, { status }));
+      const check5xx = await loadProjectRepositoryVisibility(db, "company-1");
+      const caught5xx = await check5xx({ repoUrl: `https://github.com/acme/transient-${status}`, metadata: null })
+        .catch((error: unknown) => error);
+      expect(caught5xx).toMatchObject({ status: 422 });
+      expect(findRepositoryCatalogUnavailableError(caught5xx)).not.toBeNull();
+    }
+
+    // Permanent non-401/403/404 4xx (e.g. 410 Gone) carries github_repo_not_accessible instead of uncoded 422.
+    mocks.ghFetch.mockResolvedValueOnce(new Response(null, { status: 410 }));
+    const check410 = await loadProjectRepositoryVisibility(db, "company-1");
+    await expect(check410({ repoUrl: "https://github.com/acme/gone-repo", metadata: null })).rejects.toMatchObject({
+      status: 422,
+      details: { code: "github_repo_not_accessible" },
+    });
   });
 });

@@ -273,4 +273,57 @@ describe("adapter model refresh route", () => {
     expect(res.body).toEqual([{ id: "dynamic-opencode-model", label: "dynamic-opencode-model" }]);
     expect(mockListOpenCodeModels).toHaveBeenCalledTimes(1);
   });
+
+  it("lists and refreshes routed boundless and openrouter catalogs for paperclip_runner and opencode_local", async () => {
+    const boundless = await import("../services/boundless-models.js");
+    const openrouter = await import("../services/openrouter-models.js");
+    const boundlessCatalog = [
+      { id: "deepseek/deepseek-v4.1-flash-1017", label: "DeepSeek V4.1 Flash 1017" },
+      { id: "boundless/deepseek-v4.1-flash-1214-abliterated", label: "DeepSeek V4.1 Flash 1214 Abliterated", access: "apply" },
+    ];
+    const openrouterCatalog = [
+      { id: "openrouter/anthropic/claude-sonnet-4", label: "Claude Sonnet 4" },
+    ];
+    const listBoundless = vi.spyOn(boundless, "listBoundlessModels").mockResolvedValue(boundlessCatalog);
+    const listOpenRouter = vi.spyOn(openrouter, "listOpenRouterModels").mockResolvedValue(openrouterCatalog);
+    try {
+      const app = await createApp();
+      for (const adapterType of ["paperclip_runner", "opencode_local"]) {
+        const boundlessRes = await requestApp(app, (baseUrl) =>
+          request(baseUrl).get(`/api/companies/company-1/adapters/${adapterType}/models?provider=boundless`),
+        );
+        expect(boundlessRes.status, JSON.stringify(boundlessRes.body)).toBe(200);
+        expect(boundlessRes.body).toEqual(boundlessCatalog);
+        expect(listBoundless).toHaveBeenLastCalledWith(false);
+
+        const boundlessRefreshed = await requestApp(app, (baseUrl) =>
+          request(baseUrl).get(`/api/companies/company-1/adapters/${adapterType}/models?provider=boundless&refresh=true`),
+        );
+        expect(boundlessRefreshed.status, JSON.stringify(boundlessRefreshed.body)).toBe(200);
+        expect(boundlessRefreshed.body).toEqual(boundlessCatalog);
+        expect(listBoundless).toHaveBeenLastCalledWith(true);
+
+        const openrouterRes = await requestApp(app, (baseUrl) =>
+          request(baseUrl).get(`/api/companies/company-1/adapters/${adapterType}/models?provider=openrouter`),
+        );
+        expect(openrouterRes.status, JSON.stringify(openrouterRes.body)).toBe(200);
+        expect(openrouterRes.body).toEqual(openrouterCatalog);
+        expect(listOpenRouter).toHaveBeenLastCalledWith(false);
+
+        const openrouterRefreshed = await requestApp(app, (baseUrl) =>
+          request(baseUrl).get(`/api/companies/company-1/adapters/${adapterType}/models?provider=openrouter&refresh=1`),
+        );
+        expect(openrouterRefreshed.status, JSON.stringify(openrouterRefreshed.body)).toBe(200);
+        expect(openrouterRefreshed.body).toEqual(openrouterCatalog);
+        expect(listOpenRouter).toHaveBeenLastCalledWith(true);
+      }
+      const invalid = await requestApp(app, (baseUrl) =>
+        request(baseUrl).get("/api/companies/company-1/adapters/paperclip_runner/models?provider=acpx_codex"),
+      );
+      expect(invalid.status).toBe(422);
+    } finally {
+      listBoundless.mockRestore();
+      listOpenRouter.mockRestore();
+    }
+  });
 });

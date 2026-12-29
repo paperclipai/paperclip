@@ -2,6 +2,10 @@ import {
   slackMessageMeetsMentionRequirement,
   slackMessageMentionedBot,
 } from "../slack/messages.js";
+import {
+  teamsMessageMeetsMentionRequirement,
+  teamsMessageMentionedBot,
+} from "../microsoft-teams/messages.js";
 import { createTeamsDestinationAdmission } from "../microsoft-teams/destination-admission.js";
 import { isLeasedChatEndpoint } from "../runtime/receiver-policy.js";
 import { createTelegramDestinationAdmission } from "../telegram/destination-admission.js";
@@ -78,7 +82,7 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
   async function admitInboundMessage(input: InboundAdmissionInput, leasedReceiverState: LeasedReceiverAdmissionState) {
     const { endpoint, thread, message, trigger, runtimeContext, admittedDeliveryId, deferDrainUntilFollowup, scheduledAt, envelope } = input;
     const { providerEventId, addressed, eventKind, normalized, redactedDestinationNormalized, githubAutomatic, githubIssue } = envelope;
-    return await db.transaction(async (tx) => {
+    const result = await db.transaction(async (tx) => {
       const currentEndpoint = await tx
         .select({
           status: chatEndpoints.status,
@@ -91,7 +95,10 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
         })
         .from(chatEndpoints)
         .where(eq(chatEndpoints.id, endpoint.id))
-        .for("no key update")
+        // FOR SHARE serializes against endpoint lifecycle mutations (pause,
+        // resume, revoke, config changes use FOR UPDATE) without serializing
+        // concurrent inbound webhooks on the same endpoint.
+        .for("share")
         .then((rows) => rows[0] ?? null);
       if (!currentEndpoint) return null;
       // An SDK callback can finish parsing after a pause/resume cycle. Each
@@ -177,15 +184,23 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
         endpoint.provider === "slack"
           ? slackMessageMentionedBot(currentEndpoint, trigger, message)
           : null;
+      const teamsMentionedBot =
+        endpoint.provider === "microsoft-teams"
+          ? teamsMessageMentionedBot(currentEndpoint, trigger, message)
+          : null;
+      const providerMentionedBot = slackMentionedBot ?? teamsMentionedBot;
       const mentionRequired =
-        endpoint.provider === "slack" &&
-        !slackMessageMeetsMentionRequirement(currentEndpoint, thread, trigger, message);
+        (endpoint.provider === "slack" &&
+          !slackMessageMeetsMentionRequirement(currentEndpoint, thread, trigger, message)) ||
+        (endpoint.provider === "microsoft-teams" &&
+          destinationAccepting &&
+          !teamsMessageMeetsMentionRequirement(currentEndpoint, thread, trigger, message));
       const admittedTrigger =
-        slackMentionedBot === false && normalized.trigger === "mention"
+        providerMentionedBot === false && normalized.trigger === "mention"
           ? "unaddressed_message"
           : normalized.trigger;
       const admittedEventKind =
-        endpoint.provider === "slack"
+        endpoint.provider === "slack" || endpoint.provider === "microsoft-teams"
           ? admittedTrigger === "direct_message"
             ? "direct_message"
             : admittedTrigger === "mention"
@@ -193,14 +208,16 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
               : "message"
           : eventKind;
       const admittedNormalized =
-        endpoint.provider === "slack" && slackMentionedBot !== null
+        (endpoint.provider === "slack" ||
+          endpoint.provider === "microsoft-teams") &&
+        providerMentionedBot !== null
           ? {
               ...normalized,
               kind: admittedEventKind,
               trigger: admittedTrigger,
               message: {
                 ...normalized.message,
-                mentionedBot: slackMentionedBot,
+                mentionedBot: providerMentionedBot,
               },
             }
           : normalized;
@@ -417,19 +434,29 @@ export function createInboundAdmission(db: Db, options: InboundAdmissionOptions)
           .where(eq(chatDeliveries.id, candidate.id))
           .returning();
       }
-      if (!accepting && ignoredAt) {
-        await tx
-          .update(chatEndpoints)
-          .set({ lastEventAt: ignoredAt, updatedAt: ignoredAt })
-          .where(eq(chatEndpoints.id, endpoint.id));
-      }
       return {
         kind: "admitted" as const,
         accepting,
         candidate: candidate ?? null,
         provisionalTeamsSetupReply,
+        ignoredAt,
       };
     });
+    if (result?.kind === "admitted") {
+      const { ignoredAt, ...admitted } = result;
+      if (!admitted.accepting && ignoredAt) {
+        const ignoredAtIso = ignoredAt.toISOString();
+        await db
+          .update(chatEndpoints)
+          .set({
+            lastEventAt: sql`greatest(coalesce(${chatEndpoints.lastEventAt}, ${ignoredAtIso}::timestamptz), ${ignoredAtIso}::timestamptz)`,
+            updatedAt: ignoredAt,
+          })
+          .where(eq(chatEndpoints.id, endpoint.id));
+      }
+      return admitted;
+    }
+    return result;
   }
   return { admitInboundMessage };
 }

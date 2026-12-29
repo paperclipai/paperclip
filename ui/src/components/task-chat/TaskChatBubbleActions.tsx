@@ -1,3 +1,4 @@
+import { isUuidLike } from "@paperclipai/shared";
 import type {
   FeedbackDataSharingPreference,
   FeedbackVoteValue,
@@ -5,6 +6,9 @@ import type {
 import { useCopyAction } from "@/lib/use-copy-action";
 import { IssueChatFeedbackButtons } from "@/components/AgentBubbleActionRow";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import type { TaskChatMessageItem } from "./task-chat-model";
+import { messageExcerpt } from "@/lib/message-thread";
+import { MessageReactButton, MessageReplyButton } from "./MessageThreadControls";
 import { Check, Copy, X, Info } from "lucide-react";
 
 /** Feedback-vote wiring for an agent bubble, resolved per comment by the host. */
@@ -22,16 +26,17 @@ export interface TaskChatBubbleFeedback {
  * Compact copy · 👍 · 👎 cluster prepended to an agent bubble's footer line
  * (PAP-413), leading the "✓ Worked · …" turn summary (or the bare timestamp
  * when the reply had no run activity). It reuses the shared
- * {@link IssueChatFeedbackButtons} so the redesigned task thread speaks the
- * same feedback language as the conference room's {@link AgentBubbleActionRow};
- * the timestamp stays owned by the summary/bubble, so it is not duplicated here.
+ * {@link IssueChatFeedbackButtons}; the timestamp stays owned by the
+ * summary/bubble, so it is not duplicated here.
  */
 export function TaskChatBubbleActions({
   copyText,
+  message,
   feedback,
   fastResponse,
 }: {
   copyText: string;
+  message?: Pick<TaskChatMessageItem, "id" | "text" | "authorName" | "isCurrentUser" | "reactions">;
   fastResponse?: boolean;
   feedback?: TaskChatBubbleFeedback | null;
 }) {
@@ -40,6 +45,11 @@ export function TaskChatBubbleActions({
 
   return (
     <div className="flex items-center gap-0.5" data-testid="task-chat-bubble-actions">
+      {message && isUuidLike(message.id) ? <>
+        <MessageReplyButton target={{ id: message.id, authorName: message.isCurrentUser ? "yourself" : message.authorName ?? "Agent",
+          excerpt: messageExcerpt(message.text) || "Attachment" }} />
+        <MessageReactButton messageId={message.id} reactions={message.reactions ?? []} />
+      </> : null}
       <button
         type="button"
         className="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
@@ -57,7 +67,7 @@ export function TaskChatBubbleActions({
           <Copy className="h-3.5 w-3.5" />
         )}
       </button>
-      {fastResponse && <Popover><PopoverTrigger asChild><button type="button" aria-label="Message details" title="Message details" className="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"><Info className="h-3.5 w-3.5" /></button></PopoverTrigger><PopoverContent className="text-xs">Platform-generated acknowledgement. The agent’s substantive response follows separately.</PopoverContent></Popover>}
+      {fastResponse && <Popover><PopoverTrigger asChild><button type="button" aria-label="Message details" title="Message details" className="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"><Info className="h-3.5 w-3.5" /></button></PopoverTrigger><PopoverContent className="text-xs">Paperclip generated the opening acknowledgement while the agent prepared a reply.</PopoverContent></Popover>}
       {feedback ? (
         <IssueChatFeedbackButtons
           activeVote={feedback.activeVote}

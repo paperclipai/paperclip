@@ -80,6 +80,22 @@ Returns the signed-in board user's composite Mine inbox snapshot in a single res
 - **By-prefix lookup (`GET /api/companies/by-prefix/{companyPrefix}/inbox/mine`)**: Resolves `companyPrefix` case-insensitively (trimmed, at most 32 characters) against `companies.issuePrefix` and enforces company access. Unknown, invalid, and inaccessible prefixes all return the same `404` (`"Company not found"`) so callers cannot enumerate company prefixes. Intended for cold-load bootstrap before the client has resolved the company UUID.
 - **Caching & concurrency**: Responses set `Cache-Control: private, no-store` and `Server-Timing`. Concurrent identical in-flight reads coalesce; exceeding the per-actor concurrency limit returns `429` with `Retry-After`.
 
+## Agent Chat Early Bootstrap
+
+```
+GET /api/companies/by-prefix/{companyPrefix}/chats/{agentRef}/bootstrap
+```
+
+Read-only bootstrap endpoint for cold browser loads of `/:companyPrefix/chats/:agentRef`. Resolves the company by its URL `issuePrefix`, the target agent (by UUID or normalized URL key), the signed-in user's conversation issue (if one exists), and that conversation's chat-bootstrap payload in one round trip.
+
+- **Authentication & authorization**: Board callers only (`assertAuthenticated` + `assertBoard` with a signed-in user ID). Enforces `hasCompanyAccess` (404-safe for unknown or inaccessible company prefixes), `assertCompanyAccess` (rejecting channel/action-scoped board API keys with `403`), `agent:read`, and conversation issue read visibility.
+- **Query parameters**: Accepts no query parameters. Passing any query parameter returns `400` (`"The chat bootstrap does not accept query parameters"`).
+- **Response shape**: Returns `{ companyId, userId, agentRef, agent, chat, bootstrap }` with `Cache-Control: private, no-store`.
+  - `agent`: Restricted agent view (`adapterConfig: {}`, `runtimeConfig: {}`, with support-session error redaction and server-only verification fields omitted).
+  - `chat`: The caller's conversation issue with read-state fields (same shape as `GET /api/companies/{companyId}/chats/{agentRef}`), or `null` when the caller has not started a conversation with that agent yet.
+  - `bootstrap`: When `chat` is non-null, the single-issue chat-bootstrap payload (identical to `GET /api/issues/{ref}/chat-bootstrap`); `null` when `chat` is `null`.
+- **Error responses**: `400` on unexpected query parameters, `401` when unauthenticated, `403` for non-board or scoped board API keys, `404` when the company prefix is unknown/inaccessible, the agent is missing/unreadable, or the conversation is unreadable, and `409` when `agentRef` is ambiguous.
+
 ## Pull request work products
 
 `GET /api/companies/{companyId}/issues/pull-request-work-products?issueIds={comma-separated UUIDs}`
@@ -189,6 +205,8 @@ When submitting a review or approval stage decision (`status: "done"` to approve
 - Returns `409` with `{ code: "execution_stage_participant_mismatch", expectedExecutionStageId, expectedExecutionStageAttemptId? }` when the caller is no longer the active reviewer or approver for that stage.
 - Sending `expectedExecutionStageAttemptId` without `expectedExecutionStageId` returns `422`.
 - Neither `expectedExecutionStageId` nor `expectedExecutionStageAttemptId` may be combined with `expectedStatusVersion`, which is restricted to status-only `backlog` → `todo` promotions (`422`).
+
+**Board status changes while a native run is active:** When a board user changes a task's status out of `in_progress` (to `done`, `cancelled`, `in_review`, `todo`, `blocked`, or `backlog`) while a native run holds `executionRunId`, the route pauses any active Runner goal and cancels the native run before clearing `executionRunId`. If the native stop cannot be confirmed, `PATCH /api/issues/{issueId}` returns `409` (`runner_goal_terminalization_stop_unconfirmed` for `done`/`cancelled`, or `runner_status_change_stop_unconfirmed` for `in_review`/`todo`/`blocked`/`backlog`) and leaves the task status unchanged.
 
 ### Update Response
 
@@ -334,6 +352,28 @@ Refusals:
 GET /api/issues/{issueId}/comments
 ```
 
+Comments returned by comment-read endpoints (`GET /api/issues/{issueId}/comments`, `GET /api/issues/{issueId}/recent-comments`, `GET /api/issues/{ref}/chat-bootstrap`, `GET /api/companies/{companyId}/agent-chats/bootstrap`, and `GET /api/companies/by-prefix/{prefix}/agent-chats/{agentRef}/bootstrap`) may include an optional `referencedAttachments` array when the comment body links to `/api/attachments/{attachmentId}/content` URLs (including attachments owned by other readable tasks in the same company):
+
+```json
+{
+  "referencedAttachments": [
+    {
+      "id": "2db7d97b-23ba-4015-a714-ef6881bc9926",
+      "contentType": "image/png",
+      "byteSize": 2048,
+      "originalFilename": "dark-mode.png",
+      "contentPath": "/api/attachments/2db7d97b-23ba-4015-a714-ef6881bc9926/content",
+      "openPath": "/api/attachments/2db7d97b-23ba-4015-a714-ef6881bc9926/content",
+      "downloadPath": "/api/attachments/2db7d97b-23ba-4015-a714-ef6881bc9926/content?download=1"
+    }
+  ]
+}
+```
+
+- Entries preserve first-seen document order in the comment body and are deduplicated by attachment ID.
+- Attachments that do not exist, belong to another company, or belong to a task the caller cannot read (`issue:read`) are omitted.
+- When a comment has no readable referenced attachments, the `referencedAttachments` field is omitted.
+
 ### Add Comment
 
 ```
@@ -348,6 +388,15 @@ POST /api/issues/{issueId}/comments
 ```
 
 Optional `kvLabels` (`Record<string, string>`, max 64 keys, `paperclip.*` reserved) and `schemaBlocks` (combined and deduplicated with any fenced ```` ```json schema=<name>@<version> ```` blocks in `body`, validated against registered schemas) are stored on the created comment.
+
+#### Attach Minichat page context
+
+Board users can include an optional `pageContext` object on `POST /api/issues/{issueId}/comments` (for both standing 1:1 chats and ordinary tasks) to record the workspace page from which the message was sent:
+
+- **Authorization**: Board users only. Agent callers supplying `pageContext` receive `403`.
+- **Payload limits**: `kind` (known Minichat context kind), `kindLabel` (1–40 chars), `entityTitle` (1–160 chars), optional `entityId` (1–120 chars), `pageUrl` (1–512 chars, single-line app-relative path starting with `/` and not `//`), and `params` (at most 8 `{ label (1–40), value (1–160), mono?: boolean }` entries).
+- **Storage & response**: Persisted under `comment.metadata.pageContext` on the returned comment object (no separate table or migration).
+- **Agent delivery**: Included in wake and continuation payloads tagged with `trust: "untrusted_ui_context"` (informational navigation context only; never elevates permissions or overrides authorization).
 
 `GET /api/issues/{issueId}/heartbeat-context` also includes `channelId`, privacy-checked `channelPath` (`null` when unset or inaccessible), `kvLabels`, `resultSchemaRef`, and `schemaBlocks` on `issue`.
 
@@ -400,6 +449,46 @@ The discard removes the pending comment and its queue linkage. Removing the last
 entry also cancels its queued continuation. A changed queue or a message that is
 already being sent returns `409`; read the queue again before retrying.
 
+`{commentId}` must be the queued comment's UUID from the queue response. The
+board steer, edit and discard routes return `400` with
+`Invalid queued message reference` when it is not a UUID:
+
+```
+POST /api/issues/{issueId}/queued-comments/{commentId}/steer
+PATCH /api/issues/{issueId}/queued-comments/{commentId}
+DELETE /api/issues/{issueId}/queued-comments/{commentId}
+```
+
+The `targetRunId` body field of `POST .../queued-comments/{commentId}/steer` and
+`POST /api/issues/{issueId}/queued-comments/interrupt` must be a run UUID
+(interrupt also accepts `null`). Any other value returns `400` before the queue
+is read or changed.
+
+### Undo Your Last Message
+
+```
+POST /api/issues/{issueId}/comments/{commentId}/undo
+```
+
+Board users can undo the last message they sent on a task or in an agent chat.
+Paperclip removes the message and the agent's replies to it from the
+conversation, withdraws questions the agent asked in that turn, and returns the
+message `body` and `attachments` so they can be sent again. The agent's next run
+starts from the conversation without that turn.
+
+Undo does not revert anything else. Files, tasks, documents and other changes
+the agent made stay as they are, and its runs stay in the run history.
+
+Stop the agent first. While a run on the task is queued, running or waiting to
+retry, the request returns `409` with `code: "undo_run_active"` and the `runIds`
+to cancel. Other `409` codes are `not_last_message`, `answered_since` (you have
+answered a question since the message), `message_deleted` and
+`message_not_undoable` (a `/new` command, or a message that also went to a chat
+channel). Undoing a message twice returns `200` with a null `body`.
+
+Each undo is recorded in the task's activity as `issue.message_undone`, with the
+message, reply, run and attachment IDs.
+
 ## Issue-Thread Interactions
 
 Interactions are structured cards in the issue thread. Agents create them when a teammate needs to choose tasks, answer questions, or confirm a proposal through the UI instead of hidden markdown conventions.
@@ -449,7 +538,7 @@ Supported `kind` values:
 - `request_confirmation`: ask the user to accept or reject a proposal
 - `request_checkbox_confirmation`: ask for one accept/reject decision over selected option ids
 - `request_item_verdicts`: collect approve/reject/defer verdicts per item
-- `request_decision_view`: (experimental, requires `enableInteractiveDecisionViews`) render a sandboxed interactive HTML/JS review surface (HTML capped at 256 KiB, JSON `data` capped at 128 KiB, optional `data:image/*`-only `media` map capped at 24 entries / 256 KiB each / 1 MiB total) and collect a structured `{ value, summary }` decision via Paperclip's trusted host footer. Creating new `request_decision_view` interactions returns `404` when disabled; existing cards remain readable, resolvable, and cancellable.
+- `request_decision_view`: render a sandboxed interactive HTML/JS review surface (HTML capped at 256 KiB, JSON `data` capped at 128 KiB, optional `data:image/*`-only `media` map capped at 24 entries / 256 KiB each / 1 MiB total) and collect a structured `{ value, summary }` decision via Paperclip's trusted host footer.
 
 Create accepts optional canonical `resolverPolicy: "anyone" | "not_creator" | "human_only"`. Omit it for a normal interaction: every kind defaults to `anyone`, so any teammate with ordinary issue access may respond. Use `not_creator` when independent review is required and `human_only` on confirmations or reviews when an agent must not decide (agents cannot set `human_only` or `board_only` on `ask_user_questions`; omit `resolverPolicy` for agent questions). Deprecated `board_or_agents` and `board_only` inputs remain compatibility aliases and normalize to `anyone` and `human_only`.
 
@@ -605,6 +694,18 @@ POST /api/companies/{companyId}/issues/{issueId}/attachments
 Content-Type: multipart/form-data
 ```
 
+Multipart form fields:
+
+- `file` (required): Binary file upload streamed through a bounded disk spool to object storage. Uploads are bounded by `PAPERCLIP_ATTACHMENT_MAX_BYTES` (`1 GB` default); `image/svg+xml` sanitization is capped at `10 MB`; video uploads (`video/*`) also honor `PAPERCLIP_VIDEO_ATTACHMENT_MAX_BYTES` (defaulting to at least `PAPERCLIP_ATTACHMENT_MAX_BYTES`, `1 GB`). Missing `file` returns `400`; empty uploads (`0` bytes) return `422` (`{ "error": "Attachment is empty" }`); oversized uploads return `422`; when the shared upload spool is at capacity, the route returns `429` with `Retry-After: 5` and `{ "error": "...", "code": "upload_spool_busy" }`.
+- `issueCommentId` (optional): UUID of an existing comment on `{issueId}` to link the attachment to (`404` when the comment is missing or deleted; `422` when it belongs to another issue or company).
+
+Content-type validation and SVG sanitization:
+
+- Allowed MIME types are governed by `PAPERCLIP_ALLOWED_ATTACHMENT_TYPES` (comma-separated exact MIME types or `*` / `type/*` / `prefix.*` wildcards; defaults to `image/png`, `image/jpeg`, `image/jpg`, `image/webp`, `image/gif`, `application/pdf`, `text/plain`, `text/csv`, `application/json`, common Office/OpenDocument types, common chat audio types, and common video types including `video/mp4`, `video/webm`, `video/quicktime`, `video/x-m4v`, and `video/3gpp`), plus `image/svg+xml`.
+- Generic binary uploads (`application/octet-stream` or `binary/octet-stream`) infer known MIME types from the uploaded filename extension when that inferred type is permitted.
+- Disallowed content types return `422` (`{ "error": "Unsupported file type: <contentType>" }`).
+- `image/svg+xml` uploads are sanitized before storage (removing `<script>`, event-handler attributes, `<foreignObject>`, external references, and unsafe URLs), so stored SVG bytes and `byteSize` may differ from the raw uploaded input. Malformed or unsanitizable SVGs return `422` (`{ "error": "SVG could not be sanitized" }`).
+
 ### List
 
 ```
@@ -616,6 +717,8 @@ GET /api/issues/{issueId}/attachments
 ```
 GET /api/attachments/{attachmentId}/content
 ```
+
+Active content types (`image/svg+xml` and `text/html`) and non-inline binary types are always served with `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, and `Content-Security-Policy: sandbox; default-src 'none'`. Approved passive inline types (such as raster images, PDF, plain text, and video) default to `Content-Disposition: inline` unless `download=1` is passed.
 
 Optional query parameters:
 
@@ -654,6 +757,53 @@ Each item:
 | `done` | boolean | `true` once the call has finished. |
 
 See `doc/connections/MCP-PROGRESS.md`.
+
+## Task & Chat Timers
+
+One-shot, non-blocking future wakes scoped to an issue or agent chat. Multiple timers may be scheduled concurrently on the same task without modifying `issue.status` or `executionPolicy.monitor`.
+
+### `GET /api/issues/:id/timers`
+
+List timers for an issue or chat, ordered by `fireAt` ascending (at most 100 rows).
+
+- **Query parameters**:
+  - `includeCompleted` (`"true"` | `"false"`, default `"true"`): pass `"false"` to return only `scheduled` timers.
+- **Permissions**: Company membership + `issue:read`.
+- **Response (`200`)**: `IssueTimer[]`.
+
+### `POST /api/issues/:id/timers`
+
+Schedule a new one-shot timer.
+
+- **Body**:
+  - `fireAt` (string, required): ISO-8601 UTC timestamp in the future (unless replaying an existing `idempotencyKey`).
+  - `label` (string, required, max 200 chars): Short human-readable summary.
+  - `prompt` (string, required, max 2000 chars): Instruction delivered to the agent in `## Scheduled Timer Due` when the timer fires.
+  - `timezone` (string | null, optional, max 100 chars): Optional IANA timezone for display.
+  - `idempotencyKey` (string | null, optional, max 240 chars): Stable caller retry key scoped to `(companyId, issueId)`.
+- **Permissions**: Company membership + `issue:read` + issue mutation access (`board` or authorized agent within trust boundary).
+- **Responses**: `201` with created `IssueTimer`, `200` on exact idempotent replay, `409` on conflicting `idempotencyKey`, `422` on invalid/past `fireAt` or cancelled task.
+
+### `PATCH /api/issues/:id/timers/:timerId`
+
+Reschedule or update a `scheduled` timer (at least one of `fireAt`, `label`, `prompt`, `timezone`).
+
+- **Permissions**: Same as `POST /api/issues/:id/timers`.
+- **Responses**: `200` with updated `IssueTimer`, `404` if not found, `409` if currently dispatching, `422` if not `scheduled` or `fireAt` is not in the future.
+
+### `POST /api/issues/:id/timers/:timerId/cancel`
+
+Cancel a `scheduled` timer (idempotent if already `cancelled`).
+
+- **Permissions**: Same as `POST /api/issues/:id/timers`.
+- **Responses**: `200` with `IssueTimer`, `404` if not found, `409` if currently dispatching, `422` if already `fired`.
+
+### `POST /api/issues/:id/timers/:timerId/run-now`
+
+Trigger a `scheduled` timer immediately, enqueueing an `issue_timer_due` wake for the task's assigned agent.
+
+- **Permissions**: Same as `POST /api/issues/:id/timers`.
+- **Responses**: `200` with fired `IssueTimer`, `404` if not found, `409` if already dispatching or wake could not be admitted, `422` if not `scheduled`, task is cancelled, or task has no agent assignee.
 
 ## Issue Lifecycle
 
