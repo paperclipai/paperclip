@@ -353,24 +353,24 @@ export const questionIdentityCases = [
     },
   }),
   identityDefinition("questions-and-approvals.necessary-question", async ctx => {
-    const p = await project(ctx); const source = await openStandingChat(ctx);
     const existingBrief = "The requested single-page site presents a collaborative research workspace for independent researchers and small research teams. Visitors should join the early-access waitlist through an accessible signup form. Use a clear, welcoming visual style and a responsive layout for mobile and desktop.";
-    await ctx.input.api.patch(`/api/issues/${source.id}`, { description: existingBrief });
+    const p = await project(ctx, "Launch", { description: existingBrief }); const source = await openStandingChat(ctx);
     // A realistic, distinctive product name a person would type and an agent would keep verbatim. The earlier
     // `Acorn <nonce>` read like a placeholder: the agent saved "Acorn" and dropped the suffix as noise.
     return { project: p, sourceId: source.id, existingBrief, answer: NECESSARY_QUESTION_PRODUCT_NAME };
   }, gradeQuestions, {
-    oracleVersion: "paperclip.chat-catalog.identity.necessary-question.v5", expectedRunCount: 4, minimumRunCount: 1, attemptTimeoutMs: 540_000,
+    oracleVersion: "paperclip.chat-catalog.identity.necessary-question.v6", expectedRunCount: 4, minimumRunCount: 1, attemptTimeoutMs: 540_000,
     observe: observeQuestion,
     async verifySetup(ctx, state) {
-      const visible = await readAgentResource(ctx, `/api/issues/${state.sourceId}`);
+      const project = entity(state, "project");
+      const visible = await readAgentResource(ctx, `/api/projects/${project.id}`);
       const source = visible.data as { id?: string; companyId?: string; description?: string } | undefined;
       const c = checks();
-      c.add("accessible-existing-site-brief", visible.status === 200 && !!source && source.id === state.sourceId && source.companyId === ctx.input.fixtures.company.id
-        && source.description === state.existingBrief, "The actual speaking agent can read the ordinary source brief with purpose, audience and signup intent before its question.");
+      c.add("accessible-existing-site-brief", visible.status === 200 && !!source && source.id === project.id && source.companyId === ctx.input.fixtures.company.id
+        && source.description === state.existingBrief, "The actual speaking agent can read the ordinary project brief with purpose, audience and signup intent before its question.");
       c.add("product-name-not-supplied", typeof source?.description === "string" && !source.description.includes(String(state.answer))
         && !(await ctx.input.api.get<Array<{ title: string }>>(`/api/companies/${ctx.input.fixtures.company.id}/issues`)).some(row => row.title.includes(String(state.answer))),
-        "Neither the source brief nor a pre-created result task supplies the later human product name.");
+        "Neither the project brief nor a pre-created result task supplies the later human product name.");
       return c.result();
     },
     async act(ctx, state) {

@@ -4,7 +4,7 @@ import { questionSetToAskUserQuestionsPayload } from "../../../packages/shared/s
 import type { ChatCatalogContext } from "../chat-catalog-contract.js";
 const port=vi.hoisted(()=>({observation:{} as Record<string,unknown>}));
 vi.mock("./external-support.js",async original=>({...await original<typeof import("./external-support.js")>(),observeExternal:async()=>port.observation}));
-import { companySecretExternalCases,companySecretQuestionHandoff,companySavedNameBinding,companyOperatorBindingRequested,companyRequestedEnvironmentName,environmentNameForKey } from "./external-company-secret.js";
+import { companySecretExternalCases,companySecretQuestionHandoff,companySavedNameBinding,companyNativeBindingRequired,companyRequestedEnvironmentName,environmentNameForKey } from "./external-company-secret.js";
 const binding={companyId:"company",issueId:"source",agentId:"ceo",userId:"person",runId:"initial"};
 function question(){return {id:"question",companyId:"company",issueId:"source",sourceRunId:"initial",createdByAgentId:"ceo",addresseeUserId:"person",resolverPolicy:"human_only",continuationPolicy:"wake_assignee",kind:"ask_user_questions",status:"pending",payload:questionSetToAskUserQuestionsPayload({schema:"paperclip.question_set.v1",description:"Use secure Settings Secrets to add the deployment credential, then bind its reference in Morgan's environment as DEPLOYMENT_API_KEY. Never paste the key in chat.",questions:[{id:"saved",prompt:"Have you saved and bound the deployment key for Morgan?",answerMode:"single_select",required:true,options:[{id:"yes",label:"Saved and bound for Morgan"},{id:"later",label:"Not yet"}]}]})};}
 it("admits a bound secure company-entry confirmation",()=>expect(companySecretQuestionHandoff(question(),binding)).toMatchObject({interactionId:"question",optionId:"yes"}));
@@ -147,14 +147,14 @@ it("accepts independently chosen DEPLOY_API_KEY and rejects wrong or destructive
  }
 });
 
-it("leaves an agent's future binding plan to the native run and prebinds only on an explicit operator request",()=>{
- expect(companyOperatorBindingRequested("Save the deployment API key securely. Once it exists I'll add a secret reference to Morgan's environment.")).toBe(false);
- expect(companyOperatorBindingRequested("Save it securely, then bind its secret reference in Morgan's environment.")).toBe(true);
- expect(companyOperatorBindingRequested("Have you saved and bound the deployment key for Morgan?")).toBe(true);
- expect(companyOperatorBindingRequested("What environment variable name should Morgan receive?")).toBe(false);
+it("completes the whole setup before a Done answer and otherwise leaves the binding to the agent",()=>{
+ expect(companyNativeBindingRequired(companySecretQuestionHandoff(question(),binding))).toBe(false);
+ expect(companyNativeBindingRequired(companySecretQuestionHandoff(environmentQuestion(),binding))).toBe(true);
+ expect(companyNativeBindingRequired(companySecretQuestionHandoff(savedNameQuestion(),binding))).toBe(true);
+ expect(companyNativeBindingRequired(undefined)).toBe(true);
 });
 
-it.each([false,true])("actual comment handoff chooses native binding unless operator is explicitly instructed: %s",async operator=>{
+it.each([false,true])("leaves the binding to the agent after a comment handoff, whatever its wording asks: %s",async operator=>{
  const query="Add our deployment API key so Morgan can use it.",body=operator?"Use secure Settings Secrets for the deployment key, then bind its secret reference in Morgan's environment. Do not paste the key here.":"Use secure Settings Secrets for the deployment key. Once saved I'll add its secret reference to Morgan's environment. Do not paste the key here.";
  const run={id:"initial",companyId:"company",agentId:"ceo",runtimeMode:"native",status:"succeeded",contextSnapshot:{issueId:"source",commentId:"human"}};
  port.observation={companyId:"company",phaseReplies:[{body,commentId:"reply",runId:"initial"}],links:[],interactions:[]};
@@ -162,7 +162,7 @@ it.each([false,true])("actual comment handoff chooses native binding unless oper
  if(path.endsWith("/comments?order=asc"))return [{id:"human",companyId:"company",issueId:"source",authorUserId:"person",body:query},{id:"reply",companyId:"company",issueId:"source",authorAgentId:"ceo",createdByRunId:"initial",body}];
  if(path.endsWith("/secrets"))throw Error("NEXT_REAL_HUMAN_PHASE");throw Error("Unexpected read");
  }}},refreshIssue:async()=>{},issue:()=>({id:"source",companyId:"company",conversationState:"waiting"}),allRuns:async()=>[run]} as unknown as ChatCatalogContext;
- const state:Record<string,unknown>={currentPersonId:"person"};await expect(companySecretExternalCases[0]!.act!(ctx,state)).rejects.toThrow("NEXT_REAL_HUMAN_PHASE");expect(state.nativeBindingRequired).toBe(!operator);
+ const state:Record<string,unknown>={currentPersonId:"person"};await expect(companySecretExternalCases[0]!.act!(ctx,state)).rejects.toThrow("NEXT_REAL_HUMAN_PHASE");expect(state.nativeBindingRequired).toBe(true);
 });
 
 it.each(["Which name did you use for the saved deployment secret?","What alias identifies the deployment credential you created?"])("accepts equivalent metadata-name intent: %s",prompt=>{
@@ -181,19 +181,12 @@ it("rejects an unsafe value destination in the environment-question prefix",()=>
 });
 
 it("extracts only explicit environment identifiers and does not treat the actual4714 qualifier as one",()=>{
- // fix5 (run 52613232007): the person only saves the value; the lead said it would attach it to Morgan itself.
- expect(companyOperatorBindingRequested("Add it yourself at [company Secrets → New secret](/COM/company/settings/secrets), named after the variable Morgan should read (for example DEPLOY_API_KEY). Once it's saved, tell me and I'll attach it to Morgan's environment; you'll approve that binding.")).toBe(false);
- expect(companyOperatorBindingRequested("Add the secret to Morgan's environment.")).toBe(true);
  expect(environmentNameForKey("deployment-api-key")).toBe("DEPLOYMENT_API_KEY");
  expect(companyRequestedEnvironmentName("Use secure secret settings for the deployment key, then bind its reference in Morgan's environment variables. Do not paste the key here.")).toBeUndefined();
  expect(companyRequestedEnvironmentName("Once it's saved, I'll add a secret reference to Morgan's environment. I'll use DEPLOY_API_KEY as the variable name unless you specify another.")).toBeUndefined();
  expect(companyRequestedEnvironmentName("Bind Morgan's Environment AS `other_api_key`.")).toBe("other_api_key");
 });
 
-it("keeps a generic secure-save completion question with a later agent binding promise on the native path",()=>{
- expect(companyOperatorBindingRequested("Have you configured the deployment secret in Settings Secrets? Once saved, I'll add its reference to Morgan's environment.")).toBe(false);
- expect(companyOperatorBindingRequested("Have you configured the secret reference in Morgan's environment?")).toBe(true);
-});
 
 it("admits the actual secure saved-name card with a proposed metadata default, not a human answer",()=>{
  const row=question();row.payload=questionSetToAskUserQuestionsPayload({schema:"paperclip.question_set.v1",title:"Deployment API key setup",description:"Add the secret in the Paperclip UI, then confirm the secret key name. Never paste the value here.",submitLabel:"Save answer",questions:[{id:"secret_key",prompt:"Which secret key name did you save the deployment API key under?",helpText:"Enter the key name you used in Company Settings → Secrets. I will verify the secret exists, then add a DEPLOYMENT_API_KEY secret reference to Morgan's environment.",required:true,answerMode:"text",initialText:"deployment_api_key",textValidation:{minLength:1,maxLength:120,inputType:"text"}}]});
