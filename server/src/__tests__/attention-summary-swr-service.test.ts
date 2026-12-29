@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { beforeAll, expect, it } from "vitest";
 import { eq, sql } from "drizzle-orm";
 import { agents, approvals, heartbeatRunEvents, heartbeatRuns, type createDb } from "@paperclipai/db";
@@ -137,6 +138,10 @@ describeAttentionEmbeddedPostgres("attentionService summary SWR lifecycle", () =
       .update(agents)
       .set({ lifecycleOperation: sql`${agents.lifecycleOperation}`, updatedAt: new Date(currentNow) })
       .where(eq(agents.id, agent!.id));
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, randomUUID()));
+    await db.transaction(async (tx) => {
+      await tx.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, randomUUID())).returning();
+    });
 
     currentNow += 500;
     const warmTiming = createAttentionReadTiming();
@@ -161,6 +166,8 @@ describeAttentionEmbeddedPostgres("attentionService summary SWR lifecycle", () =
     currentNow += 100;
     const settledTiming = createAttentionReadTiming();
     await svc.summary(companyId, { userId, timing: settledTiming });
+    expect(settledTiming.header()).toContain('attention_cleared;desc="');
+    expect(settledTiming.header()).toContain("heartbeat_runs.update(status):all=1");
     expect(settledTiming.header()).toContain("attention_sources;");
   });
 });
