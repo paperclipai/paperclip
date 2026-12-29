@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { experimentalSettingsQueryOptions } from "@/api/companies-query";
+import { focusAwareExperimentalSettingsQueryOptions } from "@/api/companies-query";
 import { Inbox, Boxes, CircleCheck, Compass, Database, Folder, History, LayoutDashboard, MessageCircle, MoreHorizontal, Network, Plus, Repeat, Search, Settings, SquarePen, Target, Unplug, type LucideIcon } from "lucide-react";
 import type { Agent, Issue, IssueSummary, Project } from "@paperclipai/shared";
 import { useCoordinatorAttentionCount } from "@/hooks/useCoordinatorAttentionCount";
@@ -281,7 +281,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   // Responsibilities (experimental) is home, named Dashboard, and leads Chat,
   // Tasks and Inbox. The classic dashboard leaves More: one Dashboard at a time.
   const { enabled: responsibilitiesHome } = useResponsibilitiesEnabled();
-  const { data: experimentalSettings } = useQuery(experimentalSettingsQueryOptions);
+  const { data: experimentalSettings } = useQuery(focusAwareExperimentalSettingsQueryOptions);
   const destinations = useMemo(
     () =>
       moreDestinations.filter((item) => {
