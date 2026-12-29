@@ -3,17 +3,20 @@ import {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useRef,
   useState,
   type DragEvent,
   type KeyboardEvent,
 } from "react";
+import { flushSync } from "react-dom";
 import type {
   MarkdownEditorProps,
   MarkdownEditorRef,
   MentionOption,
 } from "./MarkdownEditor";
 import { applyTextareaListKeyDown } from "../lib/textarea-list-editing";
+import { applyTextareaPasteLink } from "../lib/paste-link";
 import { FILE_DROP_TARGET_ATTRIBUTE } from "../lib/file-drop-target";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import {
@@ -203,7 +206,10 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
     } = props;
 
     const [Editor, setEditor] = useState<MarkdownEditorComponent | null>(() => loadedEditor);
+    const [isEditorReady, setIsEditorReady] = useState(false);
+    const isEditorReadyRef = useRef(isEditorReady);
     const [uploadError, setUploadError] = useState<string | null>(null);
+    const editorContainerRef = useRef<HTMLDivElement>(null);
     const innerRef = useRef<MarkdownEditorRef>(null);
     const fallbackRef = useRef<HTMLTextAreaElement>(null);
     const focusedFallbackRef = useRef(false);
@@ -280,28 +286,35 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
       };
     }, [Editor, applyLoadedEditor, deferLoad, startLoading]);
 
-    // When the rich editor mounts after the user focused or interacted with the
-    // fallback textarea (or called ref.focus()), seamlessly transfer focus.
-    useEffect(() => {
-      if (!Editor) return;
+    const showReadyEditor = useCallback(() => {
+      if (isEditorReadyRef.current || composingRef.current) return;
+      if (!editorContainerRef.current?.querySelector("[contenteditable], textarea")) return;
+      isEditorReadyRef.current = true;
+      setIsEditorReady(true);
+    }, []);
+
+    useLayoutEffect(() => {
+      const container = editorContainerRef.current;
+      if (!Editor || isEditorReady || !container) return;
+      showReadyEditor();
+      const observer = new MutationObserver(() => flushSync(showReadyEditor));
+      observer.observe(container, { childList: true, subtree: true });
+      return () => observer.disconnect();
+    }, [Editor, isEditorReady, showReadyEditor]);
+
+    useLayoutEffect(() => {
+      if (!isEditorReady) return;
       if (!focusedFallbackRef.current && !pendingFocusRef.current) return;
       focusedFallbackRef.current = false;
       pendingFocusRef.current = false;
-      if (innerRef.current) {
-        innerRef.current.focus();
-        return;
-      }
-      const frame = requestAnimationFrame(() => {
-        innerRef.current?.focus();
-      });
-      return () => cancelAnimationFrame(frame);
-    }, [Editor]);
+      innerRef.current?.focus();
+    }, [isEditorReady]);
 
     useImperativeHandle(
       ref,
       () => ({
         focus: () => {
-          if (innerRef.current) {
+          if (isEditorReadyRef.current && innerRef.current) {
             innerRef.current.focus();
             return;
           }
@@ -311,7 +324,7 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
         },
         insertMarkdown: (markdown: string) => {
           if (latestReadOnlyRef.current) return;
-          if (innerRef.current) {
+          if (isEditorReadyRef.current && innerRef.current) {
             innerRef.current.insertMarkdown(markdown);
             return;
           }
@@ -335,7 +348,7 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
           }
         },
         clear: () => {
-          if (innerRef.current) {
+          if (isEditorReadyRef.current && innerRef.current) {
             innerRef.current.clear();
             return;
           }
@@ -373,7 +386,7 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
               const url = await imageUploadHandler(file);
               const alt = (file.name || "image").replace(/[[\]]/g, "\\$&");
               const markdown = `\n\n![${alt}](${url})\n\n`;
-              if (innerRef.current) {
+              if (isEditorReadyRef.current && innerRef.current) {
                 innerRef.current.insertMarkdown(markdown);
               } else {
                 const next = `${latestValueRef.current}${markdown}`;
@@ -428,122 +441,150 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
       </p>
     ) : null;
 
-    if (Editor) {
-      return (
-        <>
-          <Editor
-            ref={innerRef}
-            value={value}
-            onChange={onChange}
-            ariaLabel={ariaLabel}
-            placeholder={placeholder}
-            className={className}
-            contentClassName={contentClassName}
-            onBlur={onBlur}
-            imageUploadHandler={imageUploadHandler ? editorImageUploadHandler : undefined}
-            onDropFile={onDropFile ? editorDropFileHandler : undefined}
-            fileDropTarget={fileDropTarget}
-            bordered={bordered}
-            onSubmit={onSubmit}
-            submitKey={submitKey}
-            readOnly={readOnly}
-            {...restProps}
-          />
-          {uploadErrorNotice}
-        </>
-      );
-    }
+    const richEditor = Editor ? (
+      <div ref={editorContainerRef} className={isEditorReady ? "contents" : "hidden"}>
+        <Editor
+          ref={innerRef}
+          value={value}
+          onChange={(next) => {
+            if (isEditorReadyRef.current) onChange(next);
+          }}
+          ariaLabel={ariaLabel}
+          placeholder={placeholder}
+          className={className}
+          contentClassName={contentClassName}
+          onBlur={onBlur}
+          imageUploadHandler={imageUploadHandler ? editorImageUploadHandler : undefined}
+          onDropFile={onDropFile ? editorDropFileHandler : undefined}
+          fileDropTarget={fileDropTarget}
+          bordered={bordered}
+          onSubmit={onSubmit}
+          submitKey={submitKey}
+          readOnly={readOnly}
+          {...restProps}
+        />
+      </div>
+    ) : null;
 
     return (
-      <div
-        {...(canDropFile && !readOnly ? { [FILE_DROP_TARGET_ATTRIBUTE]: "" } : {})}
-        className={cn(
-          "relative paperclip-mdxeditor-scope",
-          ANALYTICS_MASK_CLASS,
-          bordered ? "rounded-md border border-border bg-transparent" : "bg-transparent",
-          className,
+      <>
+        {isEditorReady ? null : (
+          <div
+            {...(canDropFile && !readOnly ? { [FILE_DROP_TARGET_ATTRIBUTE]: "" } : {})}
+            className={cn(
+              "relative paperclip-mdxeditor-scope",
+              ANALYTICS_MASK_CLASS,
+              bordered ? "rounded-md border border-border bg-transparent" : "bg-transparent",
+              className,
+            )}
+          >
+            <textarea
+              ref={fallbackRef}
+              aria-label={ariaLabel ?? "editable markdown"}
+              data-testid="lazy-markdown-editor-fallback"
+              data-placeholder={placeholder ?? ""}
+              value={value}
+              placeholder={placeholder}
+              readOnly={readOnly}
+              rows={1}
+              onPointerDown={() => {
+                if (!readOnly) startLoading();
+              }}
+              onFocus={() => {
+                focusedFallbackRef.current = true;
+                if (!readOnly) startLoading();
+              }}
+              onBlur={() => {
+                focusedFallbackRef.current = false;
+                pendingFocusRef.current = false;
+                onBlur?.();
+              }}
+              onCompositionStart={() => {
+                composingRef.current = true;
+              }}
+              onCompositionEnd={() => {
+                composingRef.current = false;
+                if (pendingUpgradeRef.current && loadedEditor) {
+                  applyLoadedEditor(loadedEditor);
+                }
+                showReadyEditor();
+              }}
+              onChange={(event) => {
+                if (readOnly) return;
+                onChange(event.target.value);
+                startLoading();
+              }}
+              onDragOver={handleDragOver}
+              onDrop={handleDrop}
+              onPaste={(event) => {
+                if (readOnly) return;
+                const pastedText = event.clipboardData?.getData("text/plain");
+                if (!pastedText) return;
+                const textarea = event.currentTarget;
+                const next = applyTextareaPasteLink(
+                  {
+                    value,
+                    selectionStart: textarea.selectionStart ?? value.length,
+                    selectionEnd: textarea.selectionEnd ?? value.length,
+                  },
+                  pastedText,
+                );
+                if (!next) return;
+                event.preventDefault();
+                onChange(next.value);
+                startLoading();
+                requestAnimationFrame(() => {
+                  if (fallbackRef.current) {
+                    fallbackRef.current.setSelectionRange(next.selectionStart, next.selectionEnd);
+                  }
+                });
+              }}
+              onKeyDown={(event) => {
+                if (readOnly) return;
+                if (onSubmit && isSubmitKeyEvent(event, submitKey, composingRef.current)) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  onSubmit();
+                  return;
+                }
+                const textarea = event.currentTarget;
+                const next = applyTextareaListKeyDown(
+                  {
+                    value,
+                    selectionStart: textarea.selectionStart ?? value.length,
+                    selectionEnd: textarea.selectionEnd ?? value.length,
+                  },
+                  {
+                    key: event.key,
+                    shiftKey: event.shiftKey,
+                    metaKey: event.metaKey,
+                    ctrlKey: event.ctrlKey,
+                    altKey: event.altKey,
+                    isComposing: composingRef.current || event.nativeEvent.isComposing,
+                    keyCode: event.keyCode,
+                  },
+                  { submitKey },
+                );
+                if (!next) return;
+                event.preventDefault();
+                onChange(next.value);
+                requestAnimationFrame(() => {
+                  if (fallbackRef.current) {
+                    fallbackRef.current.setSelectionRange(next.selectionStart, next.selectionEnd);
+                  }
+                });
+              }}
+              className={cn(
+                "block w-full resize-none border-0 bg-transparent text-foreground placeholder:text-muted-foreground outline-none",
+                bordered ? "min-h-(--sz-12rem) px-3 py-2 text-sm" : "px-1 py-1 text-sm",
+                contentClassName,
+              )}
+            />
+          </div>
         )}
-      >
-        <textarea
-          ref={fallbackRef}
-          aria-label={ariaLabel ?? "editable markdown"}
-          data-testid="lazy-markdown-editor-fallback"
-          data-placeholder={placeholder ?? ""}
-          value={value}
-          placeholder={placeholder}
-          readOnly={readOnly}
-          rows={1}
-          onPointerDown={() => {
-            if (!readOnly) startLoading();
-          }}
-          onFocus={() => {
-            focusedFallbackRef.current = true;
-            if (!readOnly) startLoading();
-          }}
-          onBlur={() => {
-            focusedFallbackRef.current = false;
-            pendingFocusRef.current = false;
-            onBlur?.();
-          }}
-          onCompositionStart={() => {
-            composingRef.current = true;
-          }}
-          onCompositionEnd={() => {
-            composingRef.current = false;
-            if (pendingUpgradeRef.current && loadedEditor) {
-              applyLoadedEditor(loadedEditor);
-            }
-          }}
-          onChange={(event) => {
-            if (readOnly) return;
-            onChange(event.target.value);
-            startLoading();
-          }}
-          onDragOver={handleDragOver}
-          onDrop={handleDrop}
-          onKeyDown={(event) => {
-            if (readOnly) return;
-            if (onSubmit && isSubmitKeyEvent(event, submitKey, composingRef.current)) {
-              event.preventDefault();
-              event.stopPropagation();
-              onSubmit();
-              return;
-            }
-            const textarea = event.currentTarget;
-            const next = applyTextareaListKeyDown(
-              {
-                value,
-                selectionStart: textarea.selectionStart ?? value.length,
-                selectionEnd: textarea.selectionEnd ?? value.length,
-              },
-              {
-                key: event.key,
-                shiftKey: event.shiftKey,
-                metaKey: event.metaKey,
-                ctrlKey: event.ctrlKey,
-                altKey: event.altKey,
-                isComposing: composingRef.current || event.nativeEvent.isComposing,
-                keyCode: event.keyCode,
-              },
-              { submitKey },
-            );
-            if (!next) return;
-            event.preventDefault();
-            onChange(next.value);
-            requestAnimationFrame(() => {
-              if (fallbackRef.current) {
-                fallbackRef.current.setSelectionRange(next.selectionStart, next.selectionEnd);
-              }
-            });
-          }}
-          className={cn(
-            "block w-full resize-none border-0 bg-transparent text-foreground placeholder:text-muted-foreground outline-none",
-            bordered ? "min-h-(--sz-12rem) px-3 py-2 text-sm" : "px-1 py-1 text-sm",
-            contentClassName,
-          )}
-        />
+        {richEditor}
         {uploadErrorNotice}
-      </div>
+      </>
     );
   },
 );

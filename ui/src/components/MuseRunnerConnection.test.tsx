@@ -1,0 +1,127 @@
+// @vitest-environment jsdom
+
+import type { MuseConnection } from "@paperclipai/shared";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { MuseRunnerConnection } from "./MuseRunnerConnection";
+
+const { connection, attestDetectorCleanup } = vi.hoisted(() => ({ connection: vi.fn(), attestDetectorCleanup: vi.fn() }));
+vi.mock("@/api/museInvitations", () => ({ museInvitationsApi: { connection, attestDetectorCleanup } }));
+vi.mock("@/api/companies-query", () => ({ useAccountIdentity: () => ({ userId: "user", settled: true, failed: false }) }));
+
+const bindingId = "10000000-0000-4000-8000-000000000001";
+const hookScriptBase = `~/hooks/scripts/paperclip-muse-${bindingId}`;
+const observedAt = "2026-12-29T15:00:00.000Z";
+const sha256 = "a".repeat(64);
+const snapshot: MuseConnection = {
+  enabled: true, publicOrigin: "https://paperclip.example", agentStatus: "paused",
+  agentLifecycleState: "ready", canConfigureConnection: true, usage: null, cost: null,
+  binding: {
+    id: bindingId, generation: 1, revision: 2, status: "revoked", credentialState: "revoked",
+    refreshExpiresAt: null, paired: true, receiverDetected: true, backgroundReplyVerified: true,
+    pairingExpiresAt: null, challengeExpiresAt: null, lastReceiverContactAt: null, lastWorkerActivityAt: null,
+    lastVerifiedReplyAt: null, receiverContactTrust: "public_untrusted", contactPersistenceLagMs: 30_000,
+    clientVersion: "11", qualification: null, liveAssignments: 0, uncertainOperations: 0, pendingInputs: 0,
+    cleanup: { pending: true, detectorRemoved: false, workerQuiescenceReported: false, expiresAt: null,
+      attestationEligible: true, hookScript: `${hookScriptBase}.sh` },
+    stop: { status: "none", nativeEffectsUnknown: false, boundary: null, bindingRevision: null },
+  },
+};
+
+describe("Muse detector removal observation", () => {
+  let host: HTMLDivElement;
+  let root: Root;
+  let queryClient: QueryClient;
+
+  beforeEach(async () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    connection.mockReset().mockResolvedValue(snapshot);
+    attestDetectorCleanup.mockReset().mockResolvedValue(undefined);
+    host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    queryClient.setQueryData(["muse-binding", "company", "user", "agent"], snapshot);
+    await act(async () => root.render(<QueryClientProvider client={queryClient}>
+      <MuseRunnerConnection companyId="company" agentId="agent" />
+    </QueryClientProvider>));
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    queryClient.clear();
+    host.remove();
+    vi.unstubAllGlobals();
+  });
+
+  function button(text: string) {
+    return Array.from(host.querySelectorAll("button")).find(button => button.textContent === text)!;
+  }
+
+  function input(label: string) {
+    return host.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!;
+  }
+
+  function change(label: string, value: string) {
+    const element = input(label);
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(element, value);
+    element.dispatchEvent(new Event("input", { bubbles: true }));
+  }
+
+  function checkbox() {
+    return host.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+  }
+
+  async function openObservation() {
+    await act(async () => button("Record detector removal observation").click());
+    await act(async () => {
+      change("Registered Muse hook ID", "muse-test-hook");
+      change("Detector removal observation SHA-256", sha256);
+      change("Detector removal observed at (UTC)", observedAt);
+    });
+  }
+
+  it("submits the canonical path with the suffix left empty", async () => {
+    await openObservation();
+    expect(host.textContent).toContain(`${hookScriptBase}.sh`);
+    await act(async () => checkbox().click());
+    await act(async () => button("Confirm detector observation").click());
+    expect(attestDetectorCleanup).toHaveBeenCalledExactlyOnceWith("company", "agent", {
+      bindingId, generation: 1, expectedRevision: 2, qualificationId: null,
+      hookScript: `${hookScriptBase}.sh`, detectorRemoved: true,
+      observation: { method: "hooks.list", includeDisabled: true, outcome: "exact_hook_absent",
+        hookId: "muse-test-hook", observedAt, sha256 },
+    });
+  });
+
+  it("requires a new confirmation for a suffixed detector and submits the displayed path", async () => {
+    await openObservation();
+    await act(async () => checkbox().click());
+    expect(button("Confirm detector observation").disabled).toBe(false);
+    for (const value of ["../muse.sh", "0", "02", "-2", "1234567890"]) {
+      await act(async () => change("Detector script suffix", value));
+      expect(input("Detector script suffix").getAttribute("aria-invalid")).toBe("true");
+      expect(checkbox().checked).toBe(false);
+      expect(button("Confirm detector observation").disabled).toBe(true);
+    }
+    await act(async () => change("Detector script suffix", "2"));
+    expect(host.textContent).toContain(`${hookScriptBase}-2.sh`);
+    expect(button("Confirm detector observation").disabled).toBe(true);
+    await act(async () => checkbox().click());
+    await act(async () => button("Confirm detector observation").click());
+    expect(attestDetectorCleanup).toHaveBeenCalledExactlyOnceWith("company", "agent", expect.objectContaining({
+      bindingId, generation: 1, expectedRevision: 2, qualificationId: null, hookScript: `${hookScriptBase}-2.sh`,
+    }));
+  });
+
+  it("does not submit a suffixed observation after the binding revision changes", async () => {
+    await openObservation();
+    await act(async () => change("Detector script suffix", "2"));
+    await act(async () => checkbox().click());
+    connection.mockResolvedValue({ ...snapshot, binding: { ...snapshot.binding!, revision: 3 } });
+    await act(async () => button("Confirm detector observation").click());
+    await vi.waitFor(() => expect(host.textContent).not.toContain("Confirm detector observation"));
+    expect(attestDetectorCleanup).not.toHaveBeenCalled();
+  });
+});

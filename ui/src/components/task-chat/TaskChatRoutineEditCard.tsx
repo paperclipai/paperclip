@@ -40,7 +40,9 @@ import {
   ChatRecordCardShell,
   ChatRecordSemanticChip,
 } from "./ChatRecordTable";
+import { useDiffLineWrap } from "@/lib/diff-line-wrap";
 import {
+  DiffLineWrapToggle,
   TaskChatDiffCounts,
   TaskChatDiffView,
 } from "./TaskChatDiffView";
@@ -126,6 +128,7 @@ export function RoutineEditDiffCard({
 }) {
   const [showFullDiff, setShowFullDiff] = useState(false);
   const [instructionsExpanded, setInstructionsExpanded] = useState(true);
+  const { wrapLines, toggleWrapLines } = useDiffLineWrap();
   const [confirmingUndo, setConfirmingUndo] = useState(defaultConfirmUndo);
   const [restoredAsRevision, setRestoredAsRevision] = useState<number | null>(null);
   const [restoredSecretMaterials, setRestoredSecretMaterials] = useState<
@@ -351,32 +354,37 @@ export function RoutineEditDiffCard({
                 <ChevronDown className="size-3.5 text-muted-foreground" aria-hidden="true" />
               )}
             </button>
-            {instructionsExpanded && data.kind !== "created" && (diffData.hasCollapsedContext || showFullDiff) ? (
-              <div className="inline-flex items-center gap-1 rounded-md border border-border bg-muted/40 p-0.5 text-xs">
-                <button
-                  type="button"
-                  onClick={() => setShowFullDiff(false)}
-                  className={cn(
-                    "rounded px-1.5 py-0.5 transition-colors",
-                    !showFullDiff
-                      ? "bg-selected font-semibold text-foreground"
-                      : "text-muted-foreground hover:text-foreground",
-                  )}
-                >
-                  Changes
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowFullDiff(true)}
-                  className={cn(
-                    "rounded px-1.5 py-0.5 transition-colors",
-                    showFullDiff
-                      ? "bg-selected font-semibold text-foreground"
-                      : "text-muted-foreground hover:text-foreground",
-                  )}
-                >
-                  Full diff
-                </button>
+            {instructionsExpanded ? (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <DiffLineWrapToggle wrapped={wrapLines} onToggle={toggleWrapLines} />
+                {data.kind !== "created" && (diffData.hasCollapsedContext || showFullDiff) ? (
+                  <div className="inline-flex items-center gap-1 rounded-md border border-border bg-muted/40 p-0.5 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => setShowFullDiff(false)}
+                      className={cn(
+                        "rounded px-1.5 py-0.5 transition-colors",
+                        !showFullDiff
+                          ? "bg-selected font-semibold text-foreground"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      Changes
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowFullDiff(true)}
+                      className={cn(
+                        "rounded px-1.5 py-0.5 transition-colors",
+                        showFullDiff
+                          ? "bg-selected font-semibold text-foreground"
+                          : "text-muted-foreground hover:text-foreground",
+                      )}
+                    >
+                      Full diff
+                    </button>
+                  </div>
+                ) : null}
               </div>
             ) : null}
           </div>
@@ -385,6 +393,7 @@ export function RoutineEditDiffCard({
             <TaskChatDiffView
               lines={diffData.lines}
               previewLines={16}
+              showWrapToggle={false}
             />
           ) : null}
         </div>

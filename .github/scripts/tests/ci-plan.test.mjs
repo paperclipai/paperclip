@@ -50,7 +50,7 @@ test("compactHostedEntries halves ubuntu-latest fan-out while preserving 100% of
   const full = plan(["package.json"], { forceReason: "Full suite requested by label" });
   const awsJobs = Object.values(full.jobs).reduce((sum, lane) => sum + lane.total, 0);
   const hostedJobs = Object.values(full.jobs).reduce((sum, lane) => sum + (lane.hosted_total ?? lane.total), 0);
-  assert.equal(awsJobs, 72);
+  assert.equal(awsJobs, 82);
   assert.equal(hostedJobs, 33);
   assert.ok(Buffer.byteLength(JSON.stringify(full)) < 32_768, "dual-profile plan stays compact for GITHUB_OUTPUT/env");
 
@@ -105,7 +105,7 @@ test("compactHostedEntries halves ubuntu-latest fan-out while preserving 100% of
   assert.equal(futureCompact[4].shard_label, "5/5");
 
   const summary = planSummary(full);
-  assert.match(summary, /28\/28 \(hosted: 12\/12\)/);
+  assert.match(summary, /36\/36 \(hosted: 12\/12\)/);
   assert.match(summary, /16\/16 \(hosted: 4\/4\)/);
 });
 
@@ -184,7 +184,7 @@ test("canary dry run, runner support, chat, docker and test-only edits select th
     assert.equal(selected(plan([file]), "verify_runner_e2e_support"), true, `runner-e2e-support: ${file}`);
   }
   for (const file of ["server/src/services/chat-channels/github/retry.ts", "server/src/services/connectors/slack-access.ts",
-    "packages/db/src/schema/chat_channels.ts", "server/src/routes/board-chat.ts", "server/src/services/heartbeat.ts"]) {
+    "packages/db/src/schema/chat_channels.ts", "server/src/services/heartbeat.ts"]) {
     assert.equal(selectedTasks(plan([file])).has("ci:chat"), true, `chat: ${file}`);
   }
   for (const file of ["Dockerfile", ".dockerignore", "packages/paperclip-runner/src/index.ts"]) {
@@ -459,8 +459,16 @@ test("required aggregates reject omitted, failed and cancelled selected work", (
       assert.notEqual(failedGate.status, 0, `${id}: an absent routing output must not pass`);
       assert.match(failedGate.stderr, /CI routing must succeed/);
     }
-    assert.match(block, /^ {4}runs-on: ubuntu-slim$/m,
-      `${id}: the always-run summary runs on ubuntu-slim without booting a PR VM`);
+    const placement = /^ {4}runs-on: \$\{\{ (.+) \}\}$/m.exec(block)?.[1];
+    assert.ok(placement, `${id}: placement must follow the routing gate`);
+    const placed = (runner) => vm.runInNewContext(placement, {
+      needs: { gate: { outputs: { runner } } },
+      startsWith: (value, prefix) => String(value ?? "").startsWith(prefix),
+    });
+    const fleet = "runs-on/fleet=paperclip-public-pr-x64/env=public-ci";
+    assert.equal(placed(fleet), fleet, `${id}: an AWS run must not wait in the GitHub-hosted queue`);
+    assert.equal(placed("ubuntu-latest"), "ubuntu-slim");
+    assert.equal(placed(undefined), "ubuntu-slim", `${id}: a failed gate still reports a result`);
   }
 });
 
@@ -588,7 +596,7 @@ else process.exit(3);
       else {
         assert.notEqual(value, "plan=", `${JSON.stringify(overrides)}: ${result.stderr}`);
         const resultPlan = JSON.parse(value.slice("plan=".length));
-        assert.equal(resultPlan.jobs.general_tests.selected, overrides.PROFILE_CI || overrides.STACK_JSON ? 28 : 2);
+        assert.equal(resultPlan.jobs.general_tests.selected, overrides.PROFILE_CI || overrides.STACK_JSON ? 36 : 2);
         assert.equal(resultPlan.diff.base, base);
         assert.deepEqual(resultPlan.changed, ["ui/src/components/Sidebar.tsx"]);
       }

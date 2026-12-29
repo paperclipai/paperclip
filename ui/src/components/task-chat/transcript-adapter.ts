@@ -791,12 +791,12 @@ export function reconcileSegmentRuntimeRequests(
     const state = context.get(item.id);
     if (!state || (state.item.status === "pending" ? !carryPending : !owned.has(state.origin))) return [];
     retained.add(item.id);
-    return [state.item];
+    return [owned.has(state.origin) ? state.item : { ...state.item, carried: true }];
   });
   const carried: TaskChatItem[] = [];
   if (carryPending) {
     for (const { item } of context.values()) {
-      if (item.status === "pending" && !retained.has(item.id)) carried.push(item);
+      if (item.status === "pending" && !retained.has(item.id)) carried.push({ ...item, carried: true });
     }
   }
   // A carried request predates this section. Keep newer requests last so the

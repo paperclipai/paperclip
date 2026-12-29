@@ -1,29 +1,36 @@
 import { $insertDataTransferForRichText } from "@lexical/clipboard";
+import { $isLinkNode, TOGGLE_LINK_COMMAND } from "@lexical/link";
 import { createRootEditorSubscription$, realmPlugin } from "@mdxeditor/editor";
-import { $addUpdateTag, $getSelection, $isRangeSelection, $isTextNode, $isLineBreakNode, COMMAND_PRIORITY_CRITICAL, PASTE_COMMAND, PASTE_TAG } from "lexical";
+import {
+  $addUpdateTag,
+  $getSelection,
+  $isLineBreakNode,
+  $isRangeSelection,
+  $isTextNode,
+  COMMAND_PRIORITY_CRITICAL,
+  PASTE_COMMAND,
+  PASTE_TAG,
+  type LexicalNode,
+} from "lexical";
 import { looksLikeMarkdownPaste } from "./markdownPaste";
+import { parseMentionChipHref } from "./mention-chips";
 import { normalizeMarkdown } from "./normalize-markdown";
+import { extractPastedLinkUrl } from "./paste-link";
 
-function isPastedLinkTarget(text: string): boolean {
-  const trimmed = text.trim();
-  if (!trimmed || /\s/.test(trimmed)) return false;
-  if (/^(?:mailto|tel|sms):\S/i.test(trimmed)) return true;
-  if (/^[\p{L}\p{N}\p{M}.!#$%&'*+/=?^_`{|}~-]+@(?:[\p{L}\p{N}](?:[\p{L}\p{N}\p{M}-]*[\p{L}\p{N}])?\.)+[\p{L}\p{N}](?:[\p{L}\p{N}\p{M}-]*[\p{L}\p{N}])?$/iu.test(trimmed)) return true;
-  const candidate = /^www\./i.test(trimmed) ? `https://${trimmed}`
-    : trimmed.startsWith("//") ? `https:${trimmed}` : trimmed;
-  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(candidate)) return false;
-  try {
-    const hostname = new URL(candidate).hostname;
-    return hostname.length > 0 && !/^www\.?$/i.test(hostname);
-  } catch {
-    return false;
-  }
+function isMentionLinkNode(node: LexicalNode | null): boolean {
+  return $isLinkNode(node) && parseMentionChipHref(node.getURL()) !== null;
+}
+
+function isNonMentionLinkNode(node: LexicalNode): boolean {
+  return $isLinkNode(node) && parseMentionChipHref(node.getURL()) === null;
 }
 
 /**
- * MDXEditor/Lexical plugin that intercepts paste events and normalizes
- * markdown content before the editor processes it. Fixes issues with
- * extra leading spaces when pasting from terminals or consoles.
+ * MDXEditor/Lexical plugin that intercepts paste events to:
+ * 1. Apply Slack-style paste-to-link when a valid URL is pasted over selected text
+ *    (trimming surrounding whitespace, preserving inline code and mention chips).
+ * 2. Replace selected text normally when non-URL content is pasted.
+ * 3. Normalize multi-line indentation when pasting from terminals or consoles.
  */
 export const pasteNormalizationPlugin = realmPlugin({
   init(realm) {
@@ -54,16 +61,40 @@ export const pasteNormalizationPlugin = realmPlugin({
 
             const cleaned = normalizeMarkdown(text);
             const selection = $getSelection();
-            if ($isRangeSelection(selection) && !selection.isCollapsed()
-              && selection.getNodes().every(node => $isLineBreakNode(node) || ($isTextNode(node) && node.isSimpleText()))
-              && !isPastedLinkTarget(cleaned)) {
-              $addUpdateTag(PASTE_TAG);
-              // Use the native rich-paste insertion path before LinkPlugin can
-              // mistake the plain-text flavor of this payload for a link URL.
-              if (html) $insertDataTransferForRichText(clipboardData, selection, editor);
-              else selection.insertRawText(cleaned);
-              event.preventDefault();
-              return true;
+            if ($isRangeSelection(selection) && !selection.isCollapsed()) {
+              const nodes = selection.getNodes();
+              const touchesMention = nodes.some(
+                (node) => isMentionLinkNode(node) || isMentionLinkNode(node.getParent()),
+              );
+              const allSimpleOrLink = nodes.every(
+                (node) =>
+                  $isLineBreakNode(node)
+                  || ($isTextNode(node) && node.isSimpleText())
+                  || isNonMentionLinkNode(node),
+              );
+              const textNodes = nodes.filter($isTextNode);
+              const isInlineCode = textNodes.length > 0 && textNodes.every((node) => node.hasFormat("code"));
+              const pastedUrl = !isInlineCode && !touchesMention ? extractPastedLinkUrl(cleaned) : null;
+
+              if (pastedUrl && allSimpleOrLink && textNodes.length > 0) {
+                $addUpdateTag(PASTE_TAG);
+                editor.dispatchCommand(TOGGLE_LINK_COMMAND, { url: pastedUrl });
+                event.preventDefault();
+                return true;
+              }
+
+              if (
+                !pastedUrl
+                && nodes.every((node) => $isLineBreakNode(node) || ($isTextNode(node) && node.isSimpleText()))
+              ) {
+                $addUpdateTag(PASTE_TAG);
+                // Use the native rich-paste insertion path before LinkPlugin can
+                // mistake the plain-text flavor of this payload for a link URL.
+                if (html) $insertDataTransferForRichText(clipboardData, selection, editor);
+                else selection.insertRawText(cleaned);
+                event.preventDefault();
+                return true;
+              }
             }
             if (html || cleaned === text) return false;
 

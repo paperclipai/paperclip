@@ -408,7 +408,7 @@ describe("PaperclipRunnerToolAuthority", () => {
       issueId,
       runId,
     });
-    expect(authority.definitions()).toHaveLength(70);
+    expect(authority.definitions()).toHaveLength(73);
     expect(authority.definitions().map(tool => tool.name)).not.toContain("run_paperclip_script");
     await expect(
       authority.execute({
@@ -429,7 +429,7 @@ describe("PaperclipRunnerToolAuthority", () => {
       runId,
       codeModeEnabled: true,
     });
-    expect(codeModeOn.definitions()).toHaveLength(71);
+    expect(codeModeOn.definitions()).toHaveLength(74);
     expect(codeModeOn.definitions().map(tool => tool.name)).toContain("run_paperclip_script");
     expect(authority.definitions().map(tool => tool.name)).toEqual(expect.arrayContaining([
       "get_workspace", "list_workspaces", "select_workspace", "prepare_repository",
@@ -797,6 +797,25 @@ describe("PaperclipRunnerToolAuthority", () => {
     } finally {
       await db.delete(issues).where(inArray(issues.id, [...ids, foreignId]));
       await db.delete(companies).where(eq(companies.id, foreignCompanyId));
+    }
+  });
+
+  it("finds a finished task by words of its title in any order", async () => {
+    const [museum, garden] = [randomUUID(), randomUUID()];
+    await db.insert(issues).values([
+      { id: museum, companyId, title: "Write the visitor information for the pottery museum", status: "done" },
+      { id: garden, companyId, title: "Write the visitor information for the garden", description: "Besucher im Café", status: "todo" },
+    ]);
+    const authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId });
+    const search = async (query: string) => (await authority.execute({ tool: "search_tasks", callId: randomUUID(), arguments: { query } }) as
+      { tasks: { id: string }[] }).tasks.map(task => task.id).toSorted();
+    try {
+      expect(await search("museum visitor information")).toEqual([museum]);
+      expect(await search("  Information  VISITOR ")).toEqual([museum, garden].toSorted());
+      expect(await search("museum garden")).toEqual([]);
+      expect(await search("CAFÉ visitor")).toEqual([garden]);
+    } finally {
+      await db.delete(issues).where(inArray(issues.id, [museum, garden]));
     }
   });
 

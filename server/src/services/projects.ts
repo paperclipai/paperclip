@@ -1,5 +1,5 @@
 import { notifyChatInboundWakeNotices } from "./chat-inbound-wake-notice-notifications.js";
-import { withDefaultProjectStorage, type ProjectCreationEnvironment } from "./project-environments.js";
+import { resolveDefaultProjectStorage, type ProjectCreationEnvironment } from "./project-environments.js";
 import { listProjectWorkspaceProviders, resolveProjectWorkspaceProvider } from "./project-workspace-provider.js";
 import { retireRemovedPluginWorkspaceDependents } from "./plugin-workspaces.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -50,7 +50,7 @@ import { hasUnsettledProjectCharges } from "../modules/execution-admission/index
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { isDatabaseTransaction } from "./membership-read-cache.js";
 import type { AuthorizationActor } from "./authorization.js";
-import { reconcileProjectsBudgetHolds } from "./budgets.js";
+import { reconcileAgentsBudgetHolds, reconcileProjectsBudgetHolds } from "./budgets.js";
 import { teamService } from "./teams.js";
 import {
   loadArchivedProjectListData,
@@ -706,10 +706,18 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
     // Note: color is intentionally NOT auto-assigned. New projects default to
     // `color = null` (neutral gray) unless an explicit color is supplied. See PAP-68.
 
-    const existingProjects = await db
-      .select({ id: projects.id, name: projects.name })
-      .from(projects)
-      .where(eq(projects.companyId, companyId));
+    const [existingProjects, storageResolution] = await Promise.all([
+      db
+        .select({ id: projects.id, name: projects.name })
+        .from(projects)
+        .where(eq(projects.companyId, companyId)),
+      resolveDefaultProjectStorage(
+        db,
+        companyId,
+        withoutLegacyProjectEnvironment(projectData.executionWorkspacePolicy) ?? null,
+        environment,
+      ),
+    ]);
     projectData.name = resolveProjectNameForUniqueShortname(projectData.name, existingProjects);
 
     // Also write goalId to the legacy column (first goal or null)
@@ -718,8 +726,7 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
     // skipped validation whenever `goalIds: []` and `goalId` arrive
     // together (goalIds wins resolution, mirroring the update path).
     const legacyGoalId = ids?.[0] ?? null;
-    const executionWorkspacePolicy = await withDefaultProjectStorage(db, companyId,
-      withoutLegacyProjectEnvironment(projectData.executionWorkspacePolicy) ?? null, environment) as typeof projectData.executionWorkspacePolicy;
+    const executionWorkspacePolicy = storageResolution.policy as typeof projectData.executionWorkspacePolicy;
 
     return db.transaction(async (tx) => {
       const txDb = tx as unknown as Db;
@@ -732,8 +739,28 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
         await syncGoalLinks(txDb, row.id, companyId, ids);
       }
       await recordResourceCreationEvent(txDb, companyId, "project", row.id);
-      const [enriched] = await hydrateProjects(txDb, [row]);
-      return enriched!;
+      const [goalLinks, providerCatalog] = await Promise.all([
+        ids && ids.length > 0 ? loadProjectGoalLinks(txDb, companyId, [row.id]) : Promise.resolve([]),
+        storageResolution.providers !== null
+          ? Promise.resolve(storageResolution.providers)
+          : listProjectWorkspaceProviders(txDb, companyId),
+      ]);
+      const [withGoals] = buildProjectsWithGoals([row], goalLinks);
+      const [workspaceAttachment] = assembleProjectWorkspaceAttachments(
+        [{
+          id: withGoals!.id,
+          companyId: withGoals!.companyId,
+          executionWorkspacePolicy: withGoals!.executionWorkspacePolicy,
+        }],
+        providerCatalog,
+        [],
+        new Map(),
+        [],
+      );
+      return {
+        ...withGoals!,
+        ...workspaceAttachment!,
+      };
     });
   };
 
@@ -1031,6 +1058,9 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
       environment: ProjectCreationEnvironment = {},
       repositoryOptions?: { defaultRepositoryId?: string; repositoryRefs?: Record<string, string> },
     ): Promise<ProjectWithGoals> => {
+      if (repositories.length === 0) {
+        return createProject(companyId, data, environment);
+      }
       return db.transaction(async (tx) => {
         const service = projectService(tx as unknown as Db, { captureWorkspaceUpdates: false });
         const project = await service.create(companyId, data, environment);
@@ -1270,6 +1300,9 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
         await reconcileProjectsBudgetHolds(db, row.companyId, [row.id]);
         const [refreshed] = await db.select().from(projects).where(eq(projects.id, id)).limit(1);
         if (refreshed) finalRow = refreshed;
+      }
+      if (projectData.ownerTeamId !== undefined && projectData.ownerTeamId !== (existingProject.ownerTeamId ?? null)) {
+        await reconcileAgentsBudgetHolds(db, row.companyId, []);
       }
 
       if (Object.entries(projectData).some(([key, value]) => value !== undefined && key !== "archivedAt" && key !== "updatedAt") || ids !== undefined || (existingProject.archivedAt && !finalRow.archivedAt)) {

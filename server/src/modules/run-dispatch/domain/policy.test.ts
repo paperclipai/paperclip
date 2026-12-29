@@ -516,6 +516,27 @@ describe("decideQueuedRunStaleness", () => {
     });
   });
 
+  describe("completed task timer delivery", () => {
+    const timerFacts = (): QueuedRunFacts => ({
+      ...baseStalenessFacts(), issueStatus: "done", wakeReason: "issue_timer_due",
+      isAuthorizedIssueTimerWake: true,
+    });
+
+    it("allows a verified timer delivery on a done task without reopening it", () => {
+      expect(decideQueuedRunStaleness(timerFacts(), NOW)).toEqual({ stale: false });
+    });
+
+    it.each([
+      { overrides: { isAuthorizedIssueTimerWake: false }, errorCode: "issue_terminal_status" },
+      { overrides: { wakeReason: "issue_assigned" }, errorCode: "issue_terminal_status" },
+      { overrides: { issueStatus: "cancelled" }, errorCode: "issue_terminal_status" },
+      { overrides: { issueAssigneeAgentId: "agent-2" }, errorCode: "issue_assignee_changed" },
+    ])("preserves $errorCode guard with $overrides", ({ overrides, errorCode }) => {
+      expect(decideQueuedRunStaleness({ ...timerFacts(), ...overrides }, NOW))
+        .toMatchObject({ stale: true, errorCode });
+    });
+  });
+
   it("allows a non-assignee workspace-busy retry to bypass the ownership check", () => {
     const facts: QueuedRunFacts = {
       ...baseStalenessFacts(),

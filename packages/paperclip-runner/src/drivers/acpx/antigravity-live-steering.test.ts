@@ -18,7 +18,8 @@ import type { AcpxRuntimePortOpenOptions } from "./runtime-host.js";
  */
 const FAKE_AGY = `
 const readline = require('node:readline');
-const [scenario] = process.argv.slice(2);
+const { existsSync } = require('node:fs');
+const [scenario, releases] = process.argv.slice(2);
 const write = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\\n');
 const update = value => write({ method: 'session/update', params: { sessionId: 's1', update: value } });
 const say = text => update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
@@ -27,10 +28,16 @@ const tool = status => update({ sessionUpdate: 'tool_call_update', toolCallId: '
 let openPrompt = null, messages = [], waiting = false, commandDone = null;
 const end = stopReason => { write({ id: openPrompt, result: { stopReason, usage: { inputTokens: 5, outputTokens: 5, totalTokens: 10 } } }); openPrompt = null; };
 const answer = () => { say('\\n\\nSaw ' + messages.join(', ')); usage(300); end('end_turn'); };
-const runCommand = () => { tool('in_progress'); commandDone = setTimeout(() => {
-  if (scenario === 'two-calls') { say('Noted ' + messages.length); usage(200); }
-  tool('completed'); commandDone = null; setTimeout(answer, 20);
-}, 250); };
+let calling = false, answered = 1, calls = 0;
+const call = () => { calling = true; calls += 1; const seen = messages.length; const held = setInterval(() => {
+  if (!existsSync(releases + calls)) return;
+  clearInterval(held);
+  say(seen > answered ? 'Noted ' + messages.slice(answered, seen).join('+') : 'Waiting'); usage(200);
+  answered = seen; calling = false;
+  if (messages.length > answered) call(); else if (answered === 3) finishCommand();
+}, 5); };
+const finishCommand = () => { tool('completed'); commandDone = null; setTimeout(answer, 20); };
+const runCommand = () => { tool('in_progress'); if (scenario === 'calls') call(); else commandDone = setTimeout(finishCommand, 250); };
 readline.createInterface({ input: process.stdin }).on('line', line => {
   const { id, method, params = {}, result } = JSON.parse(line);
   if (method === undefined) { waiting = false; say('Answer ' + result.outcome.optionId); runCommand(); return; }
@@ -44,7 +51,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   if (waiting) return write({ id, error: { code: -32603, message: "Can't add this prompt to session s1: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again" } });
   const text = params.prompt[0].text;
   if (scenario === 'crash' && openPrompt !== null) process.exit(3);
-  if (openPrompt !== null) { write({ id: openPrompt, result: { stopReason: 'end_turn' } }); openPrompt = id; messages.push(text); return; }
+  if (openPrompt !== null) { write({ id: openPrompt, result: { stopReason: 'end_turn' } }); openPrompt = id; messages.push(text); if (scenario === 'calls' && !calling) call(); return; }
   openPrompt = id; messages.push(text);
   if (scenario === 'short') { say('ONE'); usage(100); if (messages.length === 2) say('TWO'); return end('end_turn'); }
   usage(0); usage(100);
@@ -57,11 +64,15 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
 const cleanups: Array<() => Promise<unknown>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
+let releases = "";
+const releaseCall = (call: number) => writeFile(`${releases}${call}`, "");
+
 async function open(scenario: string, overrides: Partial<AcpxRuntimePortOpenOptions> = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "paperclip-antigravity-steering-")));
   cleanups.push(() => rm(root, { recursive: true, force: true }));
   await mkdir(join(root, "state"));
   const peer = join(root, "fake-agy.cjs");
+  releases = join(root, "release-");
   await writeFile(peer, FAKE_AGY);
   const runtime = await openAntigravityAcpRuntime({
     profile: { ...QUALIFIED_ACPX_PROFILES.antigravity, reportedModelId: "gemini-4-argon-medium", qualificationModel: "gemini-4-argon-medium" },
@@ -71,7 +82,7 @@ async function open(scenario: string, overrides: Partial<AcpxRuntimePortOpenOpti
     credentialFenceFds: null, activateCredentialFenceOwner: null,
     launchEnvironment: { PATH: process.env.PATH ?? "/usr/bin:/bin" }, mcpServers: [],
     command: {
-      spawn: (_args, options) => spawn(process.execPath, [peer, scenario], { cwd: options?.cwd, env: options?.env, stdio: "pipe", detached: true }),
+      spawn: (_args, options) => spawn(process.execPath, [peer, scenario, releases], { cwd: options?.cwd, env: options?.env, stdio: "pipe", detached: true }),
       close: async () => undefined,
     } as AcpxRuntimePortOpenOptions["command"],
     retainFailedAdmissionCleanup: () => undefined,
@@ -114,13 +125,31 @@ describe("Antigravity live steering", () => {
     await expect(runtime.steerActiveTurn!("late", "r1")).rejects.toMatchObject({ code: "ACPX_TURN_SETTLED" });
   });
 
-  it("reports a correction as read only once a later model call shows output", async () => {
-    const runtime = await open("two-calls");
+  it("reports a correction as read by the model call that it starts, and the next one by the call after it", async () => {
+    const runtime = await open("calls");
+    const { log, until, finished } = run(runtime, "r1", "first");
+    await releaseCall(1);
+    await until("Waiting");
+    await runtime.steerActiveTurn!("one", "r1");
+    await runtime.steerActiveTurn!("two", "r1");
+    await releaseCall(2);
+    await until("Noted one");
+    await releaseCall(3);
+    await finished();
+    expect(log).toEqual(["read", "tool in_progress", "Waiting", "read", "Noted one", "read", "Noted two", "tool completed", "\n\nSaw first, one, two"]);
+  });
+
+  it("reports corrections that arrive right after a command starts as read by the call after the running one", async () => {
+    const runtime = await open("calls");
     const { log, until, finished } = run(runtime, "r1", "first");
     await until("tool in_progress");
     await runtime.steerActiveTurn!("one", "r1");
+    await runtime.steerActiveTurn!("two", "r1");
+    await releaseCall(1);
+    await until("Waiting");
+    await releaseCall(2);
     await finished();
-    expect(log).toEqual(["read", "tool in_progress", "Noted 2", "tool completed", "read", "\n\nSaw first, one"]);
+    expect(log).toEqual(["read", "tool in_progress", "Waiting", "read", "read", "Noted one+two", "tool completed", "\n\nSaw first, one, two"]);
   });
 
   it("holds a correction while a permission request is open and sends it after the answer", async () => {

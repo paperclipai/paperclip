@@ -2,11 +2,14 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  activityLog, agents, agentWakeupRequests, companies, createDb, environments, heartbeatRuns,
+  activityLog, agents, agentWakeupRequests, chatCompletionDeliveries, chatTaskHandoffs, companies, createDb, environments, heartbeatRuns,
   issueComments, issueRecoveryActions, issues,
 } from "@paperclipai/db";
 import { assignedWorkSweep, ASSIGNED_WORK_CONTINUED_ACTION } from "../services/recovery/assigned-work-sweep.js";
 import { AUTOMATIC_FOLLOW_UPS_PER_MINUTE, createAutomaticFollowUpPacing } from "../services/recovery/automatic-follow-up-pacing.js";
+import { chatCompletionDeliveryService } from "../services/chat-completion-delivery.js";
+import { FRESH_CONTINUATION_SCHEMA } from "../services/fresh-continuation-fallback.js";
+import { issueService } from "../services/issues.js";
 import { requestTaskRetry } from "../services/task-retry.js";
 import { CONTINUATION_CAP, STALE_BLOCK_MS } from "../services/recovery/assigned-work-invariant.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
@@ -190,6 +193,67 @@ describePostgres("assigned-work sweep refused continuations and block reverts", 
     expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold.id)))[0])
       .toMatchObject({ status: "resolved", outcome: "restored" });
   }, 60_000);
+
+  describe("a chat that handed off the blocked task", () => {
+    async function blockedHandoff(options: { limitReached: boolean }) {
+      const f = await seedCompany();
+      const now = new Date();
+      const chatId = await f.issue({ status: "in_review", conversationAgentId: f.agentId, conversationUserId: "owner", conversationState: "active" });
+      const issueId = await f.issue();
+      await f.run(issueId, { status: "failed", errorCode: options.limitReached ? "native_session_interrupted" : "controller_lease_lost",
+        livenessState: "failed", issueId, ...(options.limitReached ? { runtimeMode: "native" as const, nativeIssueId: issueId, contextSnapshot: { issueId, wakeReason: "issue_recovery_action_restored" },
+          createdAt: new Date(now.getTime() - 10 * 60_000), startedAt: new Date(now.getTime() - 10 * 60_000), finishedAt: new Date(now.getTime() - 9 * 60_000) } : {}) });
+      if (options.limitReached) await db.insert(issueRecoveryActions).values(Array.from({ length: 8 }, (_, index) => ({
+        companyId: f.companyId, sourceIssueId: issueId, kind: "active_run_watchdog" as const, status: "resolved" as const, outcome: "restored" as const,
+        ownerType: "system" as const, cause: "fresh_continuation", fingerprint: `fresh-continuation:${randomUUID()}`, nextAction: "continued",
+        evidence: { runId: randomUUID(), continuationDelivery: "delivered", freshContinuation: { schema: FRESH_CONTINUATION_SCHEMA,
+          sourceRunId: randomUUID(), recordedAt: new Date(now.getTime() - (index + 1) * 15 * 60_000).toISOString() } } })));
+      await db.insert(chatTaskHandoffs).values({ taskId: issueId, companyId: f.companyId, conversationId: chatId, agentId: f.agentId, sessionGeneration: 0 });
+      await issueService(db).update(issueId, { status: "blocked" });
+      const deliveriesOf = () => db.select().from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.taskId, issueId));
+      const [first] = await deliveriesOf();
+      expect(first).toMatchObject({ outcome: "blocked", status: "pending" });
+      const sweep = assignedWorkSweep(db, { enqueueWakeup: vi.fn(async () => null) });
+      const wakeup = vi.fn(async () => null);
+      const deliverAll = async () => {
+        const chat = chatCompletionDeliveryService(db, { wakeup });
+        await chat.sweepPending();
+        await db.update(chatCompletionDeliveries).set({ nextAttemptAt: new Date(0) }).where(eq(chatCompletionDeliveries.taskId, issueId));
+        await chat.sweepPending();
+      };
+      return { f, issueId, first: first!, deliveriesOf, wakeup, deliverAll,
+        check: () => sweep.checkIssue({ companyId: f.companyId, issueId }) };
+    }
+
+    it.each([
+      { limitReached: true, reportedAs: "blocked" as const }, { limitReached: true, reportedAs: "stopped" as const },
+      { limitReached: false, reportedAs: "blocked" as const },
+    ])("hears nothing new when a reported block is put back (limitReached=$limitReached, reportedAs=$reportedAs)", async ({ limitReached, reportedAs }) => {
+      const task = await blockedHandoff({ limitReached });
+      await db.update(chatCompletionDeliveries).set({ status: "delivered", outcome: reportedAs }).where(eq(chatCompletionDeliveries.id, task.first.id));
+      expect(await task.check()).toMatchObject({ outcome: limitReached ? "left_to_hold_owner" : "enqueue_refused" });
+      const [issue] = await db.select().from(issues).where(eq(issues.id, task.issueId));
+      expect(issue).toMatchObject({ status: "blocked", statusVersion: task.first.statusVersion + 2 });
+      await task.deliverAll();
+      expect(await task.deliveriesOf()).toMatchObject([{ id: task.first.id, status: "delivered", statusVersion: issue!.statusVersion }]);
+      expect(task.wakeup).not.toHaveBeenCalled();
+    }, 60_000);
+
+    it("still hears about a block that was put back before the chat reported it", async () => {
+      const task = await blockedHandoff({ limitReached: true });
+      expect(await task.check()).toMatchObject({ outcome: "left_to_hold_owner" });
+      expect((await task.deliveriesOf()).map(row => row.status).sort()).toEqual(["pending", "superseded"]);
+    }, 60_000);
+
+    it("hears about a new block after the task really moved on", async () => {
+      const task = await blockedHandoff({ limitReached: false });
+      await db.update(chatCompletionDeliveries).set({ status: "delivered" }).where(eq(chatCompletionDeliveries.id, task.first.id));
+      await task.check();
+      await issueService(db).update(task.issueId, { status: "in_progress" });
+      await issueService(db).update(task.issueId, { status: "blocked" });
+      expect((await task.deliveriesOf()).map(row => row.status).sort()).toEqual(["delivered", "pending"]);
+    }, 60_000);
+  });
 
   it("caps repeated refused continuations per hour even when task facts change between refusals", async () => {
     const f = await seedCompany();

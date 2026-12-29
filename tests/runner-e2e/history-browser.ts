@@ -51,8 +51,35 @@ export function historyBrowserCampaign(campaign: RunnerE2EHistoryCampaign) {
   };
 }
 
-export function historyBrowserJson(history: RunnerE2EHistoryIndex, catalog: readonly ReportExecution[]) {
-  return JSON.stringify({ suites: historySuiteCatalog(history, catalog),
+function normalizeTargetHostname(raw: string | null | undefined): string | null {
+  const trimmed = raw?.trim().toLowerCase();
+  if (!trimmed) return null;
+  if (/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(trimmed)) {
+    return trimmed;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if ((parsed.protocol === "https:" || parsed.protocol === "http:") && parsed.hostname) {
+      return parsed.hostname.toLowerCase();
+    }
+  } catch {
+    // Ignore invalid host overrides and leave target labels unprefixed.
+  }
+  return null;
+}
+
+export function historyBrowserJson(
+  history: RunnerE2EHistoryIndex,
+  catalog: readonly ReportExecution[],
+  options: { qaTargetHost?: string | null; env?: NodeJS.ProcessEnv } = {},
+) {
+  const env = options.env ?? process.env;
+  const qaTargetHost = normalizeTargetHostname(
+    options.qaTargetHost ?? env.PAPERCLIP_RUNNER_E2E_QA_TARGET_HOST,
+  );
+  return JSON.stringify({
+    suites: historySuiteCatalog(history, catalog),
+    ...(qaTargetHost ? { qaTargetHost } : {}),
     campaigns: [...history.campaigns].sort((a, b) => Date.parse(b.generatedAt) - Date.parse(a.generatedAt)).map(historyBrowserCampaign),
   }).replaceAll("<", "\\u003c").replaceAll("\u2028", "\\u2028").replaceAll("\u2029", "\\u2029");
 }
@@ -66,9 +93,10 @@ export const historyBrowserScript = String.raw`
   const names = ['suite','coverage','target','environment','provider','model','profile','runtime','preset','status','from','through','q'];
   const executionNames = ['target','environment','provider','model','profile','runtime'];
   const controls = Object.fromEntries(names.map(name => [name, document.querySelector('[data-index-filter="'+name+'"]')]));
+  const qaTargetHost = typeof data.qaTargetHost === 'string' ? data.qaTargetHost : '';
   const unknown = value => value === '__none__' ? 'Browser only' : value === '__unknown__' ? 'Not recorded' : value;
   const label = (name, value) => name === 'suite' ? suiteLabels.get(value) || value :
-    name === 'target' && value !== '__unknown__' ? (new URL(value).hostname === 'qa.test.paperclip.app' ? 'QA staging · ' : '') + value :
+    name === 'target' && value !== '__unknown__' ? (qaTargetHost && new URL(value).hostname === qaTargetHost ? 'QA staging · ' : '') + value :
     name === 'preset' && value === 'qa-smoke' ? 'QA smoke' : unknown(value);
   for (const name of [...executionNames, 'preset']) {
     const values = [...new Set(data.campaigns.flatMap(campaign => name === 'preset' ? [campaign.preset].filter(Boolean) : campaign.executions.map(execution => execution[name])))].sort();

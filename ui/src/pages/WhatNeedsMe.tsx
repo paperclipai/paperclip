@@ -507,9 +507,9 @@ function ClassicWhatNeedsMe() {
     [archivedView, closeCard],
   );
   const handleWithdraw = useCallback(
-    (item: AttentionItem, reason: string) => {
+    (item: AttentionItem) => {
       setPendingHide((prev) => new Set(prev).add(item.id));
-      closeCard({ item, mode: "withdraw", reason });
+      closeCard({ item, mode: "withdraw" });
       setExpandedId((previous) => (previous === item.id ? null : previous));
     },
     [closeCard],

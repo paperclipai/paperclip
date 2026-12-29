@@ -6,7 +6,6 @@ import { Navigate, Outlet, Route, Routes, useActiveCompanyPrefix, useLocation, u
 import { Button } from "@/components/ui/button";
 import { useTranslation } from "@/i18n";
 import { Layout } from "./components/Layout";
-import { ConferenceRoomChatGate } from "./components/ConferenceRoomChatGate";
 import { ResponsibilitiesGate } from "./components/ResponsibilitiesGate";
 import { TeamsGate } from "./components/TeamsGate";
 import { CompanyHomeRedirect } from "./components/CompanyHomeRedirect";
@@ -41,11 +40,12 @@ import { isLikelyMineRoute, saveTasksBareRouteContext, TASK_VIEW_PARAM, taskView
 import {
   isOnboardingWizardActive,
   onboardingStepForCompany,
+  resolveRouteOnboardingOptions,
   shouldRedirectCompanylessRouteToOnboarding,
 } from "./lib/onboarding-route";
 import { filterHiddenInstanceSettingsPath, normalizeRememberedInstanceSettingsPath } from "./lib/instance-settings";
-import { useCloudInstance } from "./hooks/useCloudInstance";
-import { cloudStackCreateUrl } from "./lib/cloudLinks";
+import { useDeploymentHealth } from "./hooks/useDeploymentHealth";
+import { sanitizeExternalHttpUrl } from "./lib/sign-in-redirect";
 import { navigateTopLevel } from "@/lib/browserNavigation";
 import { loadAgentChat, loadInbox, loadIssueDetail, loadIssues, preloadRouteChunkForPathname } from "./lib/route-chunk-preload";
 
@@ -84,7 +84,6 @@ const Workspaces = lazy(() => import("./pages/Workspaces").then((module) => ({ d
 const Search = lazy(() => import("./pages/Search").then((module) => ({ default: module.Search })));
 const Routines = lazy(() => import("./pages/Routines").then((module) => ({ default: module.Routines })));
 const RoutinesDirectory = lazy(() => import("./pages/RoutinesDirectory").then((module) => ({ default: module.RoutinesDirectory })));
-import { RecordsExperimentalGate } from "./components/records/RecordsExperimentalGate";
 
 const RecordDatabases = lazy(() => import("./pages/RecordDatabases").then((module) => ({ default: module.RecordDatabases })));
 const RecordDetail = lazy(() => import("./pages/RecordDatabases").then((module) => ({ default: module.RecordDetail })));
@@ -102,7 +101,6 @@ const CompanyActivity = lazy(() => import("./pages/audit/CompanyActivity").then(
 const AuditHub = lazy(() => import("./pages/audit/AuditHub").then((module) => ({ default: module.AuditHub })));
 const WhatNeedsMe = lazy(() => import("./pages/WhatNeedsMe").then((module) => ({ default: module.WhatNeedsMe })));
 const DecisionQueuePage = lazy(() => import("./pages/DecisionQueuePage").then((module) => ({ default: module.DecisionQueuePage })));
-const BoardChat = lazy(() => import("./pages/BoardChat").then((module) => ({ default: module.BoardChat })));
 const CompanySettings = lazy(() => import("./pages/CompanySettings").then((module) => ({ default: module.CompanySettings })));
 const CompanyConnections = lazy(() => import("./pages/CompanyConnections").then((module) => ({ default: module.CompanyConnections })));
 const CompanyEnvironments = lazy(() => import("./pages/CompanyEnvironments").then((module) => ({ default: module.CompanyEnvironments })));
@@ -337,22 +335,10 @@ function boardRoutes(combinedInboxTasksEnabled: boolean) {
       ) : null}
       <Route path="routines" element={<Routines />} />
       <Route path="routines/directory" element={<RoutinesDirectory />} />
-      <Route
-        path="records"
-        element={<RecordsExperimentalGate><RecordDatabases /></RecordsExperimentalGate>}
-      />
-      <Route
-        path="records/item/:recordId"
-        element={<RecordsExperimentalGate><RecordDetail /></RecordsExperimentalGate>}
-      />
-      <Route
-        path="records/*"
-        element={<RecordsExperimentalGate><RecordPathRoute /></RecordsExperimentalGate>}
-      />
-      <Route
-        path="requirements/:requirementId"
-        element={<RecordsExperimentalGate><RequirementDetail /></RecordsExperimentalGate>}
-      />
+      <Route path="records" element={<RecordDatabases />} />
+      <Route path="records/item/:recordId" element={<RecordDetail />} />
+      <Route path="records/*" element={<RecordPathRoute />} />
+      <Route path="requirements/:requirementId" element={<RequirementDetail />} />
       {/* One routine page in both shells; older section addresses redirect inside it. */}
       <Route path="routines/:routineId" element={<RoutineDetail />} />
       <Route path="routines/:routineId/:section" element={<RoutineDetail />} />
@@ -388,15 +374,7 @@ function boardRoutes(combinedInboxTasksEnabled: boolean) {
       <Route path="runs" element={<AuditCompatibilityRedirect to="/activity/runs" />} />
       <Route path="costs" element={<AuditCompatibilityRedirect to="/activity/costs" />} />
       <Route path="budgets" element={<AuditCompatibilityRedirect to="/activity/budgets" />} />
-      {/* Conference Room Chat surfaces (PAP-136/PAP-137): routes stay
-          registered but redirect to the company home while the experimental
-          flag is off. The board-level `artifacts` mount below is the new
-          conference-room one; the master-level mount above it still serves
-          `/artifacts` in both modes. */}
-      <Route element={<ConferenceRoomChatGate />}>
-        <Route path="board-chat" element={<BoardChat />} />
-        <Route path="artifacts" element={<Artifacts />} />
-      </Route>
+      <Route path="board-chat" element={<Navigate to="/chats" replace />} />
       <Route path="decisions" element={<WhatNeedsMe />} />
       <Route path="decisions/queues/:key" element={<DecisionQueuePage />} />
       {/* Combined Inbox + Task List: Inbox is a view inside Tasks. Every /inbox/* URL still
@@ -542,22 +520,53 @@ function legacyToolsRedirectTarget(tab?: string) {
 }
 
 export function OnboardingRoutePage() {
-  const { companies } = useCompany();
+  const { companies, loading: companiesLoading } = useCompany();
   const { openOnboarding } = useDialogActions();
   const { t } = useTranslation();
-  const cloudInstance = useCloudInstance();
-  const createStackUrl = cloudStackCreateUrl(cloudInstance?.cloudBaseUrl ?? null);
+  const location = useLocation();
+  const health = useDeploymentHealth();
+  const companyCreation = health?.features?.companyCreation;
+  const companyCreationMode = companyCreation?.mode ?? "local";
+  const companyCreationLocalDisabled = companyCreationMode !== "local";
+  const createCompanyUrl =
+    companyCreationMode === "external" ? sanitizeExternalHttpUrl(companyCreation?.externalUrl) : null;
+  const companyCreationUnavailable =
+    companyCreationMode === "unavailable" || (companyCreationMode === "external" && !createCompanyUrl);
   const { onboardingOpen, onboardingRouteDismissed } = useDialogState();
   const { companyPrefix } = useParams<{ companyPrefix?: string }>();
   const matchedCompany = companyPrefix
     ? companies.find((company) => company.issuePrefix.toUpperCase() === companyPrefix.toUpperCase()) ?? null
     : null;
-  // The OnboardingWizard auto-opens on this route (and can also be opened
-  // explicitly). While it is showing it covers the whole screen, so the
-  // launcher card below must not stay interactive behind it — otherwise users
-  // can tab/click through to the form behind the modal (PAP-52). The launcher
-  // only needs to render as a re-entry point once the wizard is dismissed.
-  if (isOnboardingWizardActive({ onboardingOpen, routeDismissed: onboardingRouteDismissed })) {
+  const routeOnboardingOptions =
+    companyPrefix && companiesLoading
+      ? null
+      : resolveRouteOnboardingOptions({
+          pathname: location.pathname,
+          companyPrefix,
+          companies,
+          cloudManaged: companyCreationLocalDisabled,
+        });
+  // The OnboardingWizard auto-opens on this route when routeOnboardingOptions
+  // resolves (and can also be opened explicitly). While it is showing it covers
+  // the whole screen, so the launcher card below must not stay interactive
+  // behind it — otherwise users can tab/click through to the form behind the
+  // modal (PAP-52). When local company creation is disabled and no existing
+  // company resolves (e.g. 0 organizations on an external-creation host), the
+  // wizard does not open, so render the external-creation link or unavailable
+  // message immediately instead of a blank page.
+  if (
+    isOnboardingWizardActive({
+      onboardingOpen,
+      routeDismissed: onboardingRouteDismissed,
+      routeWizardWillOpen: routeOnboardingOptions !== null,
+    })
+  ) {
+    return null;
+  }
+  if (
+    companiesLoading &&
+    (Boolean(companyPrefix) || (companyCreationLocalDisabled && companies.length === 0))
+  ) {
     return null;
   }
 
@@ -578,16 +587,17 @@ export function OnboardingRoutePage() {
         <h1 className="text-xl font-semibold">{title}</h1>
         <p className="mt-2 text-sm text-muted-foreground">{description}</p>
         <div className="mt-4">
-          {/* On a managed stack whose Cloud origin is unknown there is nowhere
-              to send this click: creation lives on Cloud, and in-app creation
-              is a 403 floor. A button that does nothing is worse than none, so
-              say why instead of rendering an inert control. */}
-          {!matchedCompany && cloudInstance && !createStackUrl ? (
+          {/* On an externally managed host whose creation URL is unknown there is
+              nowhere to send this click: in-app creation is forbidden by the host.
+              A button that does nothing is worse than none, so say why instead of
+              rendering an inert control. */}
+          {!matchedCompany && companyCreationUnavailable ? (
             <p className="text-sm text-muted-foreground">
-              {t("app.cloudCreateUnavailable", {
-                defaultValue:
-                  "Organizations are created in Paperclip Cloud. This instance can't reach it right now — try again from your Cloud portfolio.",
-              })}
+              {companyCreation?.unavailableMessage ??
+                t("app.cloudCreateUnavailable", {
+                  defaultValue:
+                    "Organizations are created externally. This instance can't reach the host right now — try again later.",
+                })}
             </p>
           ) : (
             <Button
@@ -603,8 +613,8 @@ export function OnboardingRoutePage() {
                       initialStep: onboardingStepForCompany(),
                       companyId: matchedCompany.id,
                     })
-                  : cloudInstance && createStackUrl
-                    ? navigateTopLevel(createStackUrl)
+                  : createCompanyUrl
+                    ? navigateTopLevel(createCompanyUrl)
                     : openOnboarding()
               }
             >
@@ -691,10 +701,15 @@ function UnprefixedBoardRedirect() {
 function NoCompaniesStartPage() {
   const { openOnboarding } = useDialogActions();
   const { t } = useTranslation();
-  // A managed stack with no visible companies is a loading or error state, not
-  // an invitation to create one in-app — creation lives on Cloud (403 floor).
-  const cloudInstance = useCloudInstance();
-  const createStackUrl = cloudStackCreateUrl(cloudInstance?.cloudBaseUrl ?? null);
+  // A host that owns organization creation with no visible companies is a
+  // loading or error state, not an invitation to create one in-app.
+  const health = useDeploymentHealth();
+  const companyCreation = health?.features?.companyCreation;
+  const companyCreationMode = companyCreation?.mode ?? "local";
+  const createCompanyUrl =
+    companyCreationMode === "external" ? sanitizeExternalHttpUrl(companyCreation?.externalUrl) : null;
+  const companyCreationUnavailable =
+    companyCreationMode === "unavailable" || (companyCreationMode === "external" && !createCompanyUrl);
 
   return (
     <div className="mx-auto max-w-xl py-10">
@@ -706,20 +721,21 @@ function NoCompaniesStartPage() {
           {t("app.noCompanies.description", { defaultValue: "Get started by creating an organization." })}
         </p>
         <div className="mt-4">
-          {/* Same as the onboarding route: no Cloud origin means nowhere to
-              send the click, and in-app creation is a 403 floor here. */}
-          {cloudInstance && !createStackUrl ? (
+          {/* Same as the onboarding route: no external URL means nowhere to
+              send the click, and in-app creation is forbidden by the host. */}
+          {companyCreationUnavailable ? (
             <p className="text-sm text-muted-foreground">
-              {t("app.cloudCreateUnavailable", {
-                defaultValue:
-                  "Organizations are created in Paperclip Cloud. This instance can't reach it right now — try again from your Cloud portfolio.",
-              })}
+              {companyCreation?.unavailableMessage ??
+                t("app.cloudCreateUnavailable", {
+                  defaultValue:
+                    "Organizations are created externally. This instance can't reach the host right now — try again later.",
+                })}
             </p>
           ) : (
             <Button
               onClick={() =>
-                cloudInstance && createStackUrl
-                  ? navigateTopLevel(createStackUrl)
+                createCompanyUrl
+                  ? navigateTopLevel(createCompanyUrl)
                   : openOnboarding()
               }
             >

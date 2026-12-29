@@ -23,6 +23,18 @@ import { STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from 
 import { PENDING_TASK_WORKSPACE_RECOVERY_SETTLING_CODE } from "./execution-workspace-policy.js";
 
 describe("continuation-cause dedicated wait-retry classification", () => {
+  it("excludes oversized provider input from automatic recovery", () => {
+    const run = {
+      status: "failed",
+      errorCode: "provider_input_limit_exceeded",
+      retryOfRunId: "11111111-1111-4111-8111-111111111111",
+      scheduledRetryReason: "transient_failure",
+      contextSnapshot: { wakeReason: "transient_failure_retry" },
+    };
+    expect(canContinueRecoveryRunAutomatically(run)).toBe(false);
+    expect(continuesAutomatically(run)).toBe(false);
+  });
+
   it.each([
     { code: RUNNER_REVISION_MISMATCH_CODE, retryReason: RUNNER_REVISION_WAIT_RETRY_REASON, wakeReason: "runner_revision_retry", attempt: 10 },
     { code: WORKSPACE_RUNTIME_UPDATING_CODE, retryReason: WORKSPACE_RUNTIME_UPDATING_RETRY.retryReason, wakeReason: "runtime_update_retry", attempt: 30 },
@@ -182,6 +194,7 @@ describe("continuation-cause dedicated wait-retry classification", () => {
       },
       {
         label: "provider authentication failure",
+        error: "setup failed",
         resultJson: {
           executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
           providerFailure: {
@@ -195,13 +208,30 @@ describe("continuation-cause dedicated wait-retry classification", () => {
         },
         expectSystemOwned: false,
       },
+      {
+        label: "reviewed chat execution binding denial",
+        error: "reviewed_chat_execution_binding_not_authorized",
+        resultJson: {
+          reviewedChatBinding: { denialReason: "principal_denied" },
+        },
+        expectSystemOwned: false,
+      },
+      {
+        label: "reviewed chat execution binding denial with bootstrap marker",
+        error: "reviewed_chat_execution_binding_not_authorized",
+        resultJson: {
+          executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+          reviewedChatBinding: { denialReason: "question_response_missing" },
+        },
+        expectSystemOwned: false,
+      },
     ];
 
     for (const entry of nonRetryableRuns) {
       const firstRun = {
         status: "failed",
         errorCode: "setup_failed",
-        error: "setup failed",
+        error: "error" in entry && entry.error ? entry.error : "setup failed",
         retryOfRunId: null,
         scheduledRetryReason: null,
         contextSnapshot: { wakeReason: "issue_assigned" },

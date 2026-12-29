@@ -469,12 +469,13 @@ export async function openAntigravityAcpRuntime(
     const turn = active!;
     const reads = new SteeredInputReads();
     const publishReads = () => { for (const event of reads.take()) events.push(event); };
-    let steeredText: "none" | "accepted" | "next-call" = "none";
+    let betweenModelCalls = false;
+    const toolStatuses = new Map<unknown, unknown>();
     const prompts = new AntigravityLivePrompts({
       send: text => connection.request("session/prompt", {
         sessionId, prompt: [{ type: "text", text: neutralizeOrdinaryAntigravityPrompt(text) }],
       }, null),
-      onAccepted: () => { reads.steered(); if (transcript) steeredText = "accepted"; },
+      onAccepted: () => { reads.steered(betweenModelCalls); betweenModelCalls = false; },
     });
     turn.cancel = async () => {
       cancelled = true;
@@ -506,19 +507,17 @@ export async function openAntigravityAcpRuntime(
         // Antigravity reports usage after each model call, and 0 before the first.
         if (typeof update.used === "number" && update.used > 0) {
           reads.callEnded();
-          if (steeredText === "accepted") steeredText = "next-call";
+          betweenModelCalls = true;
         }
       }
       if (event.type === "text_delta") {
         reads.output();
-        if (event.stream === "output") {
-          // Two answers of one steered turn arrive without a break between them.
-          if (steeredText === "next-call") {
-            steeredText = "none";
-            if (!/^\s/.test(event.text)) event.text = `\n\n${event.text}`;
-          }
-          transcript += event.text;
-        }
+        betweenModelCalls = false;
+        if (event.stream === "output") transcript += event.text;
+      }
+      if (event.type === "tool_call" && update.status !== undefined && toolStatuses.get(update.toolCallId) !== update.status) {
+        toolStatuses.set(update.toolCallId, update.status);
+        betweenModelCalls = false;
       }
       publishReads();
       if (subagentTail.handleSessionUpdate(update, event)) return;
@@ -706,6 +705,11 @@ export async function openAntigravityAcpRuntime(
     },
     steeringCapability() {
       return { steering: true, queuedFollowUp: false };
+    },
+    backgroundTaskState() {
+      return !closed && active === null && !connection.lost && modeDriftError === null
+        ? { live: 0 }
+        : null;
     },
     async steerActiveTurn(text: string, requestId: string): Promise<void> {
       const prompts = active?.requestId === requestId ? active.prompts : null;

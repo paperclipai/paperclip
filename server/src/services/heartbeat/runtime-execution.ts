@@ -83,6 +83,7 @@ import {
 import {
   buildNativeHeartbeatPreparationSpans,
   buildNativeWakeIngressSpan,
+  type NativeRunHistoricalSpan,
 } from "../native-runtime/native-run-trace.js";
 import { PROVIDER_TRACE_MAX_BYTES } from "../provider-trace-store.js";
 import type { AdapterExecutionResult } from "../../adapters/index.js";
@@ -295,6 +296,7 @@ export async function dispatchWithAdmissionTiming<T>(
   const providerDispatch = AsyncLocalStorage.bind<typeof dispatch>((markDispatchStarted) => {
     recordPreDispatchPhase(runId, {
       name: "execution.dispatch_admission",
+      dispatchBoundary: "callback",
       startedAtMs: admissionStartedAtMs,
       endedAtMs: Date.now(),
       outcome: "ok",
@@ -783,7 +785,8 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
         await dispatchWithTiming(
           (markDispatchStarted) => {
             const nativeDispatchAtMs = Date.now();
-            nativeRunnerPreparationSpans.push(...drainRunPreparationPhases(run.id).map(phase => ({
+            nativeRunnerPreparationSpans.push(...drainRunPreparationPhases(run.id).map<NativeRunHistoricalSpan>(phase => ({
+              preparationExport: phase.dispatchBoundary ?? "local",
               name: phase.name, startedAtMs: phase.startedAtMs, endedAtMs: phase.endedAtMs,
               ...(phase.outcome === "failed" ? { outcome: "failed" as const } : {}),
             })));
