@@ -649,6 +649,22 @@ impl ProviderToolBridge {
         Ok(())
     }
 
+    pub fn prepare_turn_with_closed_expiry(
+        &mut self,
+        expire_closed_calls: bool,
+    ) -> Result<Vec<ToolResult>, ProviderBridgeError> {
+        if expire_closed_calls && self.turn_closed && !self.pending.is_empty() {
+            let mut next = self.clone();
+            let expired = next.expire_closed_turn_calls()?;
+            next.prepare_turn()?;
+            *self = next;
+            Ok(expired)
+        } else {
+            self.prepare_turn()?;
+            Ok(Vec::new())
+        }
+    }
+
     /// Start a receipt epoch after the process that owned the previous epoch
     /// has been reaped and a replacement provider generation is established.
     /// Providers that continue in the same process must retain their durable
@@ -2706,5 +2722,26 @@ mod tests {
                 json!({}),
             )
             .expect("the fresh process generation remains live after bounded rotation");
+    }
+
+    #[test]
+    fn prepare_turn_with_closed_expiry_preserves_active_and_live_guards() {
+        let mut active = parallel_read_bridge();
+        let active_snapshot = active.clone();
+        assert!(active.prepare_turn_with_closed_expiry(true).is_err());
+        assert_eq!(active, active_snapshot);
+
+        active.settle_turn("provider_turn_terminated").unwrap();
+        let closed_snapshot = active.clone();
+        assert!(active.prepare_turn_with_closed_expiry(false).is_err());
+        assert_eq!(active, closed_snapshot);
+
+        let expired = active.prepare_turn_with_closed_expiry(true).unwrap();
+        assert_eq!(expired.len(), 2);
+        assert!(active.pending.is_empty());
+        assert!(!active.turn_closed());
+        assert_eq!(active.retained_result_bytes_for_test(), 0);
+        assert!(active.has_completed_call("4"));
+        assert!(active.has_completed_call("5"));
     }
 }

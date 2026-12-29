@@ -57,6 +57,12 @@ On each scheduled morning pass:
 
 When the person replies **"Yes"** in chat (or asks directly to automate a recurring workflow):
 
+0. **Check the vetted Installable Routines catalog first (when available):**
+   - If `search_routine_templates` is available, search the vetted catalog before drafting a bespoke routine from scratch (filter by `query`, `category`, `connection`, or `role`).
+   - Skip any template where `alreadyInstalled: true` unless the person explicitly asks for another copy.
+   - When a vetted template fits the observed loop, inspect it with `get_routine_template` to verify its `instructions`, `connections`, and `setupFields` (including auto-filled defaults).
+   - Drop a one-click inline recommendation card with `recommend_routine_template` (passing a clear one-sentence `reason`, stable `idempotencyKey`, and any tailored `title`, `schedule`, `timezone`, `setupValues`, or `customizedInstructions`). The card is non-blocking — the person can review, customize, and install or dismiss it without waking you. Fall through to the bespoke interview and skill synthesis below only when no catalog template fits.
+
 1. **Run one focused interview round (3–4 questions):**
    Look up accessible repos, connections, routines, `memories/morning-observations.md`, and `memories/user-preferences.md` first; never ask what you already know. Ask 3–4 plain-language questions in one `request_human_input` card (`interactionKind: "questions"` / `ask_user_questions`) or one concise chat message:
    - **Scope & what success means:** Which items belong in scope (for example, only tasks you created, or specific projects and repositories), and when is an item truly done?
@@ -74,5 +80,5 @@ When the person replies **"Yes"** in chat (or asks directly to automate a recurr
 
 ## API Transport
 
-- **Paperclip Runner:** Prefer advertised semantic tools (`search_tasks`, `create_task`, `list_routines`, `update_routine`, `list_responsibilities`, `file_under_responsibility`, `connections_search`, `connection_request`, `create_skill`, `send_chat_message`, `request_human_input`). Use `search_api` + `call_api` for REST operations without a dedicated create/run tool (`POST /api/companies/{companyId}/routines`, `POST /api/routines/{routineId}/run`, `GET /api/companies/{companyId}/activity`, `POST /api/agents/{agentId}/skills/sync`).
+- **Paperclip Runner:** Prefer advertised semantic tools (`search_tasks`, `create_task`, `list_routines`, `update_routine`, `search_routine_templates`, `get_routine_template`, `recommend_routine_template`, `list_responsibilities`, `file_under_responsibility`, `connections_search`, `connection_request`, `create_skill`, `send_chat_message`, `request_human_input`). Use `search_api` + `call_api` for REST operations without a dedicated create/run tool (`POST /api/companies/{companyId}/routines`, `POST /api/routines/{routineId}/run`, `GET /api/companies/{companyId}/activity`, `POST /api/agents/{agentId}/skills/sync`).
 - **HTTP / CLI adapters:** Call `$PAPERCLIP_API_URL/api/...` with `Authorization: Bearer $PAPERCLIP_API_KEY` (plus `X-Paperclip-Run-Id: $PAPERCLIP_RUN_ID` on issue mutations) or `npx paperclipai`, following the `paperclip` skill.

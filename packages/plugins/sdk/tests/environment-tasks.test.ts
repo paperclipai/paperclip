@@ -160,6 +160,35 @@ describe("Grok launch settings", () => {
 });
 
 describe("provider environment credential allowlist", () => {
+  it("supports all 9 paperclip-runner workspace harnesses across auth-file, claude-env, and provider-env", () => {
+    expect(environmentTaskCredentialSchema.safeParse({ type: "auth-file", provider: "codex", content: "{\"OPENAI_API_KEY\":\"k\"}" }).success).toBe(true);
+    expect(environmentTaskCredentialSchema.safeParse({ type: "claude-env", environment: { ANTHROPIC_API_KEY: "k" } }).success).toBe(true);
+    for (const provider of ["opencode", "grok", "copilot", "antigravity", "pi", "cursor", "kimi"] as const) {
+      expect(ENVIRONMENT_TASK_PROVIDER_CREDENTIAL_KEY_SETS).toHaveProperty(provider);
+      expect(ENVIRONMENT_TASK_PROVIDER_CREDENTIAL_KEY_SETS[provider as keyof typeof ENVIRONMENT_TASK_PROVIDER_CREDENTIAL_KEY_SETS].length).toBeGreaterThan(0);
+    }
+    expect(environmentTaskCredentialSchema.safeParse({
+      type: "provider-env",
+      provider: "pi",
+      environment: { AZURE_OPENAI_API_KEY: "foundry-key", PAPERCLIP_PI_PROVIDERS: "{\"paperclip\":{}}" },
+    }).success).toBe(true);
+    expect(environmentTaskCredentialSchema.safeParse({
+      type: "provider-env",
+      provider: "cursor",
+      environment: { CURSOR_API_KEY: "cursor-key" },
+    }).success).toBe(true);
+    expect(environmentTaskCredentialSchema.safeParse({
+      type: "provider-env",
+      provider: "cursor",
+      environment: { CURSOR_AUTH_TOKEN: "cursor-token" },
+    }).success).toBe(true);
+    expect(environmentTaskCredentialSchema.safeParse({
+      type: "provider-env",
+      provider: "kimi",
+      environment: { KIMI_API_KEY: "kimi-key" },
+    }).success).toBe(true);
+  });
+
   it("accepts every published set and nothing beyond it", () => {
     for (const [provider, sets] of Object.entries(ENVIRONMENT_TASK_PROVIDER_CREDENTIAL_KEY_SETS)) {
       for (const set of sets) {
@@ -170,4 +199,15 @@ describe("provider environment credential allowlist", () => {
       }
     }
   });
+});
+
+it("limits optional submission workspace evidence to bounded states", () => {
+  const operation = environmentTaskOperationSchema.parse(submit);
+  const legacy = {kind:"accepted", taskId:"task"};
+  expect(parseEnvironmentTaskResult(operation,"task",legacy)).toEqual(legacy);
+  for (const worktreeState of ["created","reused","recovery","none"]) {
+    const value = {...legacy,worktreeState};
+    expect(parseEnvironmentTaskResult(operation,"task",value)).toEqual(value);
+  }
+  expect(environmentTaskResultSchema.safeParse({...legacy,worktreeState:"private/path"}).success).toBe(false);
 });

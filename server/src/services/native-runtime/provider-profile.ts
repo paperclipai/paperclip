@@ -1,5 +1,11 @@
 import { resolveGrokDisableWebSearch } from "../../vendor/paperclip-runner/index.js";
 import { agentHarnessType, normalizeClaudeRunnerOptions } from "@paperclipai/shared";
+import {
+  buildAzureFoundryNativeProviderInput,
+  parseAzureFoundryProviderProfile,
+  type AzureFoundryRunnerNativeProviderInput,
+  type AzureFoundryRunnerProviderProfile,
+} from "./azure-foundry-profile.js";
 import { resolveClaudeEffort, resolveGrokEffort, resolveQualifiedAcpxProfile } from "../../vendor/paperclip-runner/index.js";
 import {
   isPaperclipRunnerProvider,
@@ -82,6 +88,7 @@ export type PaperclipRunnerProviderProfile =
       model: string | null;
       maxEstimatedSessionCostUsd: number | null;
     }
+  | AzureFoundryRunnerProviderProfile
   | {
       provider: "acpx";
       backend: "acpx_runtime";
@@ -147,6 +154,7 @@ export type PaperclipRunnerNativeProviderInput =
         timeoutSeconds: number;
       };
     }
+  | AzureFoundryRunnerNativeProviderInput
   | {
       provider: "acpx";
       model: string;
@@ -269,8 +277,10 @@ export function projectPaperclipRunnerTaskConfig(
   // The server resolves a connection's model namespace after task overrides.
   // Carry that model into durable input without allowing routing to change the harness.
   const model = optionalString(managedModel) ?? optionalString(task.model);
-  const grok = backend === "acpx_runtime" && agentHarnessType("paperclip_runner", base) === "grok_local";
-  const supportsEffort = backend === "codex_app_server" || grok || (backend === "acpx_runtime" && agentHarnessType("paperclip_runner", base) === "claude_local");
+  const harness = agentHarnessType("paperclip_runner", base);
+  const grok = backend === "acpx_runtime" && harness === "grok_local";
+  const pi = backend === "acpx_runtime" && harness === "pi_local";
+  const supportsEffort = backend === "codex_app_server" || grok || (backend === "acpx_runtime" && harness === "claude_local");
   const effortKey = supportsEffort
     ? ["modelReasoningEffort", "reasoningEffort", "effort"].find((key) => key in task)
     : undefined;
@@ -281,6 +291,9 @@ export function projectPaperclipRunnerTaskConfig(
   }
   if (model !== null) config.model = model;
   if (effortKey !== undefined) config[grok ? "reasoningEffort" : "modelReasoningEffort"] = task[effortKey];
+  if (pi && "piThinkingLevel" in task && task.piThinkingLevel !== undefined) {
+    config.piThinkingLevel = task.piThinkingLevel;
+  }
   return config;
 }
 
@@ -615,6 +628,12 @@ export function resolvePaperclipRunnerProviderProfile(
     };
   }
 
+  if (candidate === "azure_foundry") {
+    return parseAzureFoundryProviderProfile(config, (code, message) => {
+      throw new PaperclipRunnerProviderProfileError(code, message);
+    });
+  }
+
   const acpxAgent = config.acpxAgent ?? "claude";
   if (acpxAgent === "copilot" && (!model || ["auto", "default"].includes(model.toLowerCase()))) {
     throw new PaperclipRunnerProviderProfileError("paperclip_runner_acpx_model_required", "GitHub Copilot requires an explicit model ID; there is no default model.");
@@ -745,6 +764,10 @@ export function resolvePaperclipRunnerNativeProviderInput(input: {
     id: string;
     profileKey: string;
     configuration: Record<string, unknown>;
+  } | null;
+  azureFoundryConnection?: {
+    id: string;
+    projectEndpoint: string;
   } | null;
 }): PaperclipRunnerNativeProviderInput {
   const config = asRecord(input.adapterConfig);
@@ -938,29 +961,16 @@ export function resolvePaperclipRunnerNativeProviderInput(input: {
       },
       maxEstimatedSessionCostUsd,
       invocationLimits: {
-        maxIterations: boundedPositiveInteger(
-          config.maxIterations,
-          8,
-          8,
-          "paperclip_runner_aws_agentcore_max_iterations_invalid",
-          "AWS AgentCore maxIterations",
-        ),
-        maxOutputTokens: boundedPositiveInteger(
-          config.maxOutputTokens,
-          4_096,
-          4_096,
-          "paperclip_runner_aws_agentcore_max_output_tokens_invalid",
-          "AWS AgentCore maxOutputTokens",
-        ),
-        timeoutSeconds: boundedPositiveInteger(
-          config.timeoutSeconds,
-          300,
-          300,
-          "paperclip_runner_aws_agentcore_timeout_invalid",
-          "AWS AgentCore timeoutSeconds",
-        ),
+        maxIterations: boundedPositiveInteger(config.maxIterations, 8, 8, "paperclip_runner_aws_agentcore_max_iterations_invalid", "AWS AgentCore maxIterations"),
+        maxOutputTokens: boundedPositiveInteger(config.maxOutputTokens, 4_096, 4_096, "paperclip_runner_aws_agentcore_max_output_tokens_invalid", "AWS AgentCore maxOutputTokens"),
+        timeoutSeconds: boundedPositiveInteger(config.timeoutSeconds, 300, 300, "paperclip_runner_aws_agentcore_timeout_invalid", "AWS AgentCore timeoutSeconds"),
       },
     };
+  }
+  if (profile.provider === "azure_foundry") {
+    return buildAzureFoundryNativeProviderInput(profile, input.azureFoundryConnection, (code, message) => {
+      throw new PaperclipRunnerProviderProfileError(code, message);
+    });
   }
   const effort = config.modelReasoningEffort ?? config.reasoningEffort ?? config.effort;
   const allowedEfforts = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];

@@ -68,11 +68,17 @@ describe("connector authorization windows", () => {
   it("stores reauthentication state in the new window, never in a link without that state", async () => {
     const popup = windowStub();
     vi.spyOn(window, "open").mockReturnValue(popup as unknown as Window);
-    prepare.mockResolvedValue({ kind: "reauthentication", url: "/cloud/connections/reauth" });
+    const handoff = {
+      kind: "paperclip_cloud" as const,
+      session: "saved-handoff-session",
+      handoffPath: "/_plugins/connectors/oauth/handoff",
+      reauthPath: "/_plugins/connectors/oauth/reauth",
+    };
+    prepare.mockResolvedValue({ kind: "reauthentication", url: handoff.reauthPath });
     const { result } = renderHook(useAuthorizationWindow);
     act(() => result.current.reserve());
-    await act(() => result.current.open({ authorizationUrl: "", handoff: { kind: "paperclip_cloud", session: "saved-handoff-session" } }));
-    expect(save).toHaveBeenCalledWith("saved-handoff-session", popup.sessionStorage);
+    await act(() => result.current.open({ authorizationUrl: "", handoff }));
+    expect(save).toHaveBeenCalledWith(handoff, popup.sessionStorage);
     expect(result.current.fallback).toBeNull();
   });
 });

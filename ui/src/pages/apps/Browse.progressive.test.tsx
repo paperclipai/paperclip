@@ -24,18 +24,17 @@ vi.mock("@/context/CompanyContext", () => ({
   }),
 }));
 
-vi.mock("@/hooks/useCloudInstance", () => ({
-  useCloudInstance: () => ({ managed: true }),
+vi.mock("@/hooks/useDeploymentHealth", () => ({
+  useDeploymentHealth: () => ({
+    status: "ok",
+    connectorPolicy: { yieldCustomerOAuthToAggregators: true },
+  }),
 }));
 
 vi.mock("@/hooks/useChatConnectorsEnabled", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/hooks/useChatConnectorsEnabled")>();
   return { ...actual, useChatConnectorsEnabled: () => ({ enabled: true }) };
 });
-
-vi.mock("@/hooks/useMemoryConnectorsEnabled", () => ({
-  useMemoryConnectorsEnabled: () => ({ enabled: false }),
-}));
 
 vi.mock("@/hooks/useConnectorAvailability", () => ({
   useConnectorAvailability: () => ({ enabled: () => true }),

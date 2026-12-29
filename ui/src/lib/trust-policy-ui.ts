@@ -5,7 +5,6 @@ import {
   LOW_TRUST_REVIEW_RAW_OUTPUT_DISPOSITION,
   type AgentPermissions,
   type LowTrustBoundary,
-  type SourceTrustMetadata,
   type TrustAuthorizationPolicy,
   type TrustPreset,
 } from "@paperclipai/shared";
@@ -23,7 +22,7 @@ export const TRUST_PRESET_LABELS: Record<TrustPreset, string> = {
 export const TRUST_PRESET_DESCRIPTIONS: Record<TrustPreset, string> = {
   standard: "Organization-visible collaboration. This is the default for normal work.",
   low_trust_review:
-    "Contained for hostile or untrusted input. Narrow Paperclip API, quarantined output. Use for PR review and external-content triage.",
+    "Contained for hostile or untrusted input. Narrow Paperclip API, private-by-default output. Use for PR review and external-content triage.",
 };
 
 export function getTrustPreset(permissions: Partial<AgentPermissions> | null | undefined): TrustPreset {
@@ -172,10 +171,4 @@ export function summarizeLowTrustBoundaryTarget(
 
 export function lowTrustBoundaryHasScope(boundary: LowTrustBoundary | null | undefined) {
   return countBoundaryTargets(boundary) > 0;
-}
-
-export function sourceTrustLabel(sourceTrust: SourceTrustMetadata | null | undefined) {
-  if (!sourceTrust || sourceTrust.preset !== LOW_TRUST_REVIEW_PRESET) return null;
-  if (sourceTrust.disposition === "promoted") return "Promoted from low-trust";
-  return "Low-trust source";
 }

@@ -1,3 +1,4 @@
+import { GROK_CHAT_OFFER_MARKDOWN_KEY, hasGrokChatOfferMarkdown } from "../../lib/task-markdown-context.js";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { and, eq, sql } from "drizzle-orm";
@@ -21,6 +22,17 @@ type AppendRunEvent = ReturnType<typeof createHeartbeatLifecycle>["appendRunEven
 
 function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
+}
+
+function appendInstructionWorkingCopyGuidance(context: Record<string, unknown>, guidance: string): void {
+  for (const key of ["paperclipTaskMarkdown", "paperclipTaskMarkdownCompact"]) {
+    context[key] = [readNonEmptyString(context[key]), guidance].filter(Boolean).join("\n\n");
+  }
+  if (!hasGrokChatOfferMarkdown(context)) return;
+  for (const key of ["paperclipTaskMarkdownAssignment", "paperclipTaskMarkdownAssignmentCompact", GROK_CHAT_OFFER_MARKDOWN_KEY]) {
+    const existing = readNonEmptyString(context[key]);
+    if (existing) context[key] = `${existing}\n\n${guidance}`;
+  }
 }
 
 /** A failed cleanup is deferred once per run; it cannot replace the run result. */
@@ -225,9 +237,7 @@ export function createHeartbeatInstructionWorkingCopy(input: InstructionWorkingC
           message: "Persistent instruction editing is unavailable. Use an authenticated user with instruction edit access and a managed instruction bundle.",
           payload: { state: "unavailable", code: "INSTRUCTION_COPY_UNAVAILABLE" } });
         const guidance = "No editable agent instruction working copy is registered for this turn. Use authenticated agent file tools for persistent edits; do not edit a private copy named in an earlier turn or claim its changes will persist.";
-        for (const key of ["paperclipTaskMarkdown", "paperclipTaskMarkdownCompact"]) {
-          context[key] = [readNonEmptyString(context[key]), guidance].filter(Boolean).join("\n\n");
-        }
+        appendInstructionWorkingCopyGuidance(context, guidance);
       }
       if (instructionCopy) {
         const storageWarning = readNonEmptyString(instructionCopy.receipt?.storageWarning);
@@ -249,9 +259,7 @@ export function createHeartbeatInstructionWorkingCopy(input: InstructionWorkingC
           };
         }
         const guidance = instructionWorkingCopyGuidance(instructionCopy);
-        for (const key of ["paperclipTaskMarkdown", "paperclipTaskMarkdownCompact"]) {
-          context[key] = [readNonEmptyString(context[key]), guidance].filter(Boolean).join("\n\n");
-        }
+        appendInstructionWorkingCopyGuidance(context, guidance);
       }
     }
     return runtimeConfig;

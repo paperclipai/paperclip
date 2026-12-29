@@ -395,3 +395,59 @@ it.each(["after_budget", "within_budget", "interrupted_within_budget", "persiste
   },
   25_000,
 );
+
+it("settles closed-turn expired calls on same-run turn.start so late callbacks do not fail close", async () => {
+  const stateDirectory = await mkdtemp(join(tmpdir(), "runnerd-same-run-expired-call-"));
+  const bundle = createCapabilityRunnerdCodexTransport({
+    runnerBinary: defaultCapabilityRunnerdBinary(),
+    codexCommand: fakeCodex,
+    codexArgs: fakeCodexArgs(stateDirectory, "--emit-tool-call", "--finish-turn-with-pending-tool", "--durable-tool-ids"),
+    stateDirectory,
+  });
+  let releaseTurn1Tool!: () => void;
+  const turn1ToolGate = new Promise<void>(resolveGate => { releaseTurn1Tool = resolveGate; });
+  let turn1ToolStarted!: () => void;
+  const waitTurn1ToolStarted = new Promise<void>(resolveStarted => { turn1ToolStarted = resolveStarted; });
+  let callIndex = 0;
+  bundle.transport.setServerRequestHandler(async () => {
+    const current = ++callIndex;
+    if (current === 1) {
+      turn1ToolStarted();
+      await turn1ToolGate;
+    }
+    return {
+      success: true,
+      contentItems: [{ type: "inputText", text: JSON.stringify({ ok: true, task: { id: "task-1" } }) }],
+    };
+  });
+  const waitForTurnCompleted = async (iterator: AsyncIterator<{ method: string }>) => {
+    for (;;) {
+      const next = await iterator.next();
+      if (next.done) throw new Error("notifications ended before turn/completed");
+      if (next.value.method === "turn/completed") return;
+    }
+  };
+  try {
+    const taskTool = { name: "get_task_context", description: "Read current task", inputSchema: { type: "object", properties: {}, additionalProperties: false } };
+    const notifications = bundle.transport.notifications()[Symbol.asyncIterator]();
+    await bundle.transport.request("thread/start", { cwd: tmpdir(), dynamicTools: [taskTool] });
+    await bundle.transport.request("turn/start", { input: [{ type: "text", text: "Turn 1" }] });
+    await waitTurn1ToolStarted;
+    await waitForTurnCompleted(notifications);
+
+    // Same-run turn.start while Turn 1's callback is still running: runnerd expires
+    // Turn 1's closed-turn call (semantic_tool_result_expired) and starts Turn 2.
+    await bundle.transport.request("turn/start", { input: [{ type: "text", text: "Turn 2" }] });
+    await waitForTurnCompleted(notifications);
+
+    // Late Turn 1 callback finishes after Turn 2 already expired it on runnerd.
+    releaseTurn1Tool();
+    await new Promise<void>(resolveWait => setTimeout(resolveWait, 100));
+
+    await expect(bundle.transport.close()).resolves.toBeUndefined();
+  } finally {
+    releaseTurn1Tool?.();
+    await bundle.transport.close().catch(() => undefined);
+    await rm(stateDirectory, { recursive: true, force: true });
+  }
+}, 25_000);

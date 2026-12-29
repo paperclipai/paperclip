@@ -220,7 +220,9 @@ export function FolderRail({
         onClick={() => onSelect(key)}
       >
         <span className="flex h-4 w-4 items-center">{icon}</span>
-        <span className="truncate">{label}</span>
+        <span className="flex h-6 min-w-0 items-center rounded-sm border border-transparent px-1">
+          <span className="truncate">{label}</span>
+        </span>
         <span className="count-badge text-xs text-muted-foreground">{count}</span>
         <span aria-hidden="true" className="h-6 w-6" />
       </button>
@@ -337,7 +339,9 @@ export function FolderRailItem({
             autoFocus
           />
         ) : (
-          <span className="truncate">{folder.name}</span>
+          <span className="flex h-6 min-w-0 flex-1 items-center rounded-sm border border-transparent px-1">
+            <span className="truncate">{folder.name}</span>
+          </span>
         )}
       </button>
       <span className="count-badge text-xs text-muted-foreground">{folder.itemCount}</span>

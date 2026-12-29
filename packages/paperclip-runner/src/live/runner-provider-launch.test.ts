@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createRunnerProviderLaunch, preparedRunnerLaunchWorkingDirectory, runnerLaunchRequirementsDigest, runnerLaunchSettingsMatch, validatePreparedRunnerLaunch,
-  runnerProviderLaunchRequirements, type RunnerProviderLaunchEnvironment, type RunnerProviderLaunchRequirements } from "./runner-provider-launch.js";
+  runnerProviderLaunchRequirements, preparedLaunchPolicy, recoveredRunnerLaunchParams, type RunnerProviderLaunchEnvironment, type RunnerProviderLaunchRequirements } from "./runner-provider-launch.js";
 import { createSecuredCodexThreadParams } from "../drivers/codex/codex-security-config.js";
 
 const requirements: RunnerProviderLaunchRequirements = {
@@ -86,6 +86,38 @@ describe("built-in provider launch preparation", () => {
     expect(provider.args).toEqual(["-c", "project_doc_max_bytes=0", "app-server"]);
     expect(() => validatePreparedRunnerLaunch(selected, { configurationId: "probe", provider,
       requirementsDigest: runnerLaunchRequirementsDigest(selected) })).not.toThrow();
+  });
+
+  it("rebuilds an ACPX launch's requirements from its kept policy, which the descriptor does not carry", () => {
+    // A native ACPX run is a prepared conversation; its descriptor records neither that nor the collaboration flag.
+    const original = runnerProviderLaunchRequirements({ provider: "acpx", acpxAgent: "claude" }, requirements.identity,
+      { model: "claude-sonnet-5", conversationMode: "prepared", config: { include_collaboration_mode_instructions: false } },
+      null, "Follow the assigned instructions.");
+    expect(original).toMatchObject({ preparedConversation: true, includeCollaborationModeInstructions: false });
+    const descriptor = createRunnerProviderLaunch(original, environment);
+    expect(descriptor).not.toHaveProperty("conversationMode");
+    expect(descriptor).not.toHaveProperty("includeCollaborationModeInstructions");
+    const rebuild = (params: Record<string, unknown>) => runnerProviderLaunchRequirements(
+      { provider: "acpx", acpxAgent: "claude" }, requirements.identity, params, null, "Follow the assigned instructions.");
+
+    // A checkpoint saved before the policy was kept can only read the descriptor, which drifts the digest.
+    expect(runnerLaunchRequirementsDigest(rebuild(recoveredRunnerLaunchParams(descriptor))))
+      .not.toBe(runnerLaunchRequirementsDigest(original));
+    const rebuilt = rebuild(recoveredRunnerLaunchParams(descriptor, preparedLaunchPolicy(original)));
+    expect(rebuilt).toEqual(original);
+    expect(() => validatePreparedRunnerLaunch(rebuilt, { configurationId: "kept",
+      requirementsDigest: runnerLaunchRequirementsDigest(original), provider: descriptor })).not.toThrow();
+  });
+
+  it.each([
+    { readOnly: true, approvalPolicy: "on-request" as const, preparedConversation: true, includeCollaborationModeInstructions: true },
+    { readOnly: false, approvalPolicy: "never" as const, preparedConversation: false, includeCollaborationModeInstructions: false },
+  ])("rebuilds a Codex launch's requirements from its descriptor alone (%o)", policy => {
+    const original = { ...requirements, ...policy };
+    const descriptor = createRunnerProviderLaunch(original, environment);
+    const rebuilt = runnerProviderLaunchRequirements({ provider: "codex" }, requirements.identity,
+      recoveredRunnerLaunchParams(descriptor), null, requirements.instructions);
+    expect(runnerLaunchRequirementsDigest(rebuilt)).toBe(runnerLaunchRequirementsDigest(original));
   });
 
   it("names the harness state directory in an ACPX descriptor only when the environment sets one", () => {

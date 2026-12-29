@@ -385,6 +385,42 @@ suite("Google sign-in task credential writeback for plugin Runners", () => {
     }
   });
 
+  it("settles unchanged, missing, or stale-binding plugin task leases even while an unrelated local Google cleanup is pending", async () => {
+    for (const mode of ["unchanged", "no_credentials", "binding_changed"] as const) {
+      const f = await fixture(undefined, true);
+      if (mode === "no_credentials") {
+        f.exportCredential(null);
+      } else if (mode === "unchanged") {
+        f.exportCredential({
+          type: "auth-file",
+          provider: "antigravity",
+          content: signIn("fixture-original", { project_id: "fixture-project" }),
+        });
+      } else if (mode === "binding_changed") {
+        await secretService(db).rotate(f.managed.credentialWriteback!.secretId, {
+          value: signIn("fixture-rotated-elsewhere", { project_id: "fixture-project" }),
+          preserveAiSessionEpoch: true,
+        }, { userId: f.owner });
+      }
+      let resolveRetired!: () => void;
+      const retired = new Promise<void>(resolve => { resolveRetired = resolve; });
+      retainGoogleCredentialCleanup({
+        scope: { companyId: f.companyId, accountKey: f.managed.credentialWriteback!.grantId },
+        retired,
+        cleanup: async () => {},
+      });
+      try {
+        expect(await f.settle()).toBe("completed");
+        const settled = await f.lease();
+        expect(settled.metadata?.runnerTaskCredentialHandoff).toMatchObject({ state: "complete", outcome: mode });
+        expect(settled.metadata?.runnerTaskCleanupDiagnostic).toBeUndefined();
+      } finally {
+        resolveRetired();
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+    }
+  });
+
   it("retries transient Postgres deadlock errors during seeded Google credential writeback instead of stranding the lease", async () => {
     const f = await fixture(undefined, true);
     f.exportCredential({ type: "auth-file", provider: "antigravity", content: signIn("fixture-refreshed", { project_id: "fixture-project" }) });

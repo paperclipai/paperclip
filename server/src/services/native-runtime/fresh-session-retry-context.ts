@@ -1,11 +1,11 @@
+import { RENDERED_TASK_MARKDOWN_KEYS } from "../../lib/task-markdown-context.js";
 import { extractWakeCommentIds } from "../../modules/run-dispatch/index.js";
 import { boundExternalChatProvider } from "./external-chat-provider.js";
 
 const CONSUMED_WAKE_INPUT_KEYS = [
   "explicitUserContinuation", "wakeCommentId", "wakeCommentIds", "commentId",
   "commentIds", "latestCommentId", "resumeIntent", "followUpRequested",
-  "paperclipWake", "paperclipWakeComment", "paperclipTaskMarkdown", "paperclipTaskMarkdownCompact",
-  "paperclipTaskMarkdownAssignment", "paperclipTaskMarkdownAssignmentCompact", "paperclipTurnContext",
+  "paperclipWake", "paperclipWakeComment", ...RENDERED_TASK_MARKDOWN_KEYS, "paperclipTurnContext",
 ] as const;
 
 const DISPATCH_ATTESTATION_KEYS = ["paperclipHarnessCheckedOut", "paperclipExternalChatExecutionBound"] as const;

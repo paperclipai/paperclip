@@ -1,0 +1,70 @@
+import { queryOptions } from "@tanstack/react-query";
+import { chatEndpointsApi, type ChatIdentityLink } from "@/api/chatEndpoints";
+import { queryKeys } from "@/lib/queryKeys";
+
+function hasLinkedCurrentUser(
+  rows: readonly ChatIdentityLink[] | undefined,
+  currentUserId?: string | null,
+): boolean {
+  if (!currentUserId || !rows) return false;
+  return rows.some(
+    (identity) =>
+      identity.status === "linked" && identity.paperclipUserId === currentUserId,
+  );
+}
+
+export function chatEndpointSetupResumeQuery(
+  endpointId: string,
+  options?: {
+    enabled?: boolean;
+    pollUntilWebhookVerified?: boolean;
+  },
+) {
+  return queryOptions({
+    queryKey: ["chat-endpoint-setup-resume", endpointId] as const,
+    queryFn: () => chatEndpointsApi.get(endpointId),
+    enabled: options?.enabled ?? Boolean(endpointId),
+    refetchIntervalInBackground: false,
+    refetchInterval: options?.pollUntilWebhookVerified
+      ? (query) => (query.state.data?.setup?.webhookVerifiedAt ? false : 1_500)
+      : false,
+  });
+}
+
+export function chatEndpointSetupPrincipalsQuery(
+  endpointId: string,
+  options?: {
+    enabled?: boolean;
+    currentUserId?: string | null;
+    pollWhileUnlinked?: boolean;
+  },
+) {
+  return queryOptions({
+    queryKey: queryKeys.chatEndpoints.principals(endpointId),
+    queryFn: () => chatEndpointsApi.listPrincipals(endpointId),
+    enabled: options?.enabled ?? Boolean(endpointId),
+    refetchIntervalInBackground: false,
+    refetchInterval: options?.pollWhileUnlinked
+      ? (query) =>
+          hasLinkedCurrentUser(query.state.data, options.currentUserId)
+            ? false
+            : 1_500
+      : false,
+  });
+}
+
+export function chatEndpointSetupTestStatusQuery(
+  endpointId: string,
+  options?: {
+    enabled?: boolean;
+  },
+) {
+  return queryOptions({
+    queryKey: ["chat-endpoint-setup-test-status", endpointId] as const,
+    queryFn: () => chatEndpointsApi.setupTestStatus(endpointId),
+    enabled: options?.enabled ?? Boolean(endpointId),
+    refetchIntervalInBackground: false,
+    refetchInterval: (query) =>
+      query.state.data?.messageReceivedAt ? false : 2_000,
+  });
+}

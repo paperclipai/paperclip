@@ -63,6 +63,20 @@ describe("runner semantic MCP bridge", () => {
     expect(listed.result.tools.find(tool => tool.name === "documents.read")?._meta).toBeUndefined();
   });
 
+  it.each([true, false])("preloads the first tools of a chat turn only in a chat (%s)", async chat => {
+    const bridge = await startRunnerToolBridge({
+      preloadClaudeTaskTools: true,
+      tools: [tool("create_task"), ...(chat ? [tool("react_to_message")] : [])],
+      handler: async () => ({ ok: true }),
+    });
+    bridges.push(bridge);
+    const listed = await (await rpc(bridge, { id: 1, method: "tools/list" })).json() as {
+      result: { tools: Array<{ name: string; _meta?: Record<string, unknown> }> };
+    };
+    expect(listed.result.tools.filter(tool => tool._meta?.["anthropic/alwaysLoad"] === true).map(({ name }) => name))
+      .toEqual([...(chat ? ["create_task", "react_to_message"] : []), "paperclip_finish", "paperclip_block"]);
+  });
+
   it("binds to loopback, requires authentication, and exposes a closed catalog", async () => {
     const bridge = await startRunnerToolBridge({
       secret: "session-secret",

@@ -156,7 +156,7 @@ export function buildRankedActivityForIssuesSubquery(
           where company_id = ${companyId}::uuid
             and (details ->> 'sourceIssueId') = ti.issue_id
             and (details ->> 'sourceIssueId') is not null
-            and entity_type in ('project', 'company_skill', 'record')
+            and entity_type in ('project', 'company_skill', 'record', 'routine')
             and (
               (entity_type = 'project' and action = 'project.created')
               or (entity_type = 'company_skill' and action = 'company.skill_created')
@@ -170,6 +170,13 @@ export function buildRankedActivityForIssuesSubquery(
                   'record.attachment_uploaded',
                   'record.relations_linked',
                   'record.relations_unlinked'
+                )
+              )
+              or (
+                entity_type = 'routine'
+                and action in (
+                  'routine.revision_created',
+                  'routine.revision_restored'
                 )
               )
             )

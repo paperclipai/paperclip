@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { HttpError } from "../../../errors.js";
 import { logger } from "../../../middleware/logger.js";
 import { createTailscaleNetworkManager, parseTailscaleMtu, tailscaleNetworks } from "./network.js";
 
@@ -36,6 +37,7 @@ const state = path.join(dir, 'state');
 fs.appendFileSync(${JSON.stringify(path.join(dir, "calls"))}, JSON.stringify(args) + '\\n');
 if (!fs.existsSync(path.join(dir, 'pid'))) process.exit(4);
 if (args[1] === 'up') {
+  if (fs.existsSync(state) && fs.readFileSync(state, 'utf8').includes('expired-fixture-state')) process.exit(1);
   const key = args.find(a => a.startsWith('--auth-key=file:'));
   if (key) {
     const file = key.slice('--auth-key=file:'.length);
@@ -125,6 +127,42 @@ if (args[1] === 'up') {
     expect(one).not.toBe(two);
     await expect(manager.connect({ identity: "invalid", credential: "sensitive-invalid-key", persist })).rejects.toThrow("Tailscale could not connect");
     await expect(manager.connect({ identity: "invalid", credential: "tskey-auth-fixed", persist })).resolves.toContain("/paperclip-ts-");
+  });
+
+  it("reports a tailnet that rejects a new key as reauthorization, not a server fault", async () => {
+    const logWarn = vi.spyOn(logger, "warn").mockImplementation(() => undefined as never);
+    try {
+      const failure = await manager.connect({ identity: "rejected-key", credential: "sensitive-invalid-key", persist: async () => undefined })
+        .then(() => null, (error: unknown) => error);
+      expect(failure).toBeInstanceOf(HttpError);
+      expect(failure).toMatchObject({ status: 422, message: "Tailscale could not connect. Reconnect Tailscale and check its access policy.",
+        details: { code: "tailscale_reauthorization_required" } });
+      expect(JSON.stringify(logWarn.mock.calls)).not.toContain("sensitive-invalid-key");
+      expect(logWarn).toHaveBeenCalledWith({ exitCode: 3 }, "Tailscale rejected the network sign-in");
+    } finally { logWarn.mockRestore(); }
+  });
+
+  it("reports a tailnet that rejects a saved node identity as reauthorization", async () => {
+    const expired = "paperclip-tailscale-state-v1:" + Buffer.from(JSON.stringify({ MachineKey: "expired-fixture-state" })).toString("base64");
+    const logWarn = vi.spyOn(logger, "warn").mockImplementation(() => undefined as never);
+    try {
+      await expect(manager.connect({ identity: "expired-node", credential: expired, persist: async () => undefined }))
+        .rejects.toMatchObject({ status: 422, details: { code: "tailscale_reauthorization_required" } });
+    } finally { logWarn.mockRestore(); }
+  });
+
+  it("keeps daemon and state-storage failures as reportable server faults", async () => {
+    const missing = createTailscaleNetworkManager({ daemon: path.join(dir, "missing") });
+    try {
+      const startup = await missing.connect({ identity: "missing-daemon", credential: "tskey-auth-fixture", persist: async () => undefined })
+        .then(() => null, (error: unknown) => error);
+      expect(startup).toBeInstanceOf(Error);
+      expect(startup).not.toBeInstanceOf(HttpError);
+    } finally { await missing.close(); }
+    const storage = await manager.connect({ identity: "vault-down", credential: "tskey-auth-fixture",
+      persist: async () => { throw new Error("vault unavailable"); } }).then(() => null, (error: unknown) => error);
+    expect(storage).toBeInstanceOf(Error);
+    expect(storage).not.toBeInstanceOf(HttpError);
   });
 
   it.each([false, true])("keeps the current daemon when an older credential read resumes (replacement during reload=%s)", async replaceDuringReload => {

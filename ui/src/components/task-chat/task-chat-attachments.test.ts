@@ -8,6 +8,7 @@ import {
   hydrateAttachmentRefs,
   isImageAttachment,
   isImageFilename,
+  partitionMessageImageEmbeds,
   stripStandaloneImageEmbeds,
 } from "./task-chat-attachments";
 
@@ -202,5 +203,37 @@ describe("stripStandaloneImageEmbeds", () => {
     expect(
       stripStandaloneImageEmbeds("Done.\n\n![desktop Default](/api/attachments/a/content)"),
     ).toBe("Done.");
+  });
+});
+
+describe("partitionMessageImageEmbeds", () => {
+  it("keeps interleaved images inline in bodyText without promoting them to the footer", () => {
+    const body = [
+      "Before:",
+      "",
+      "![before.png](/api/attachments/a/content)",
+      "",
+      "After:",
+      "",
+      "![after.png](/api/attachments/b/content)",
+    ].join("\n");
+
+    const partitioned = partitionMessageImageEmbeds(body);
+    expect(partitioned.bodyText).toBe(body);
+    expect(partitioned.promotedImageRefs).toEqual([]);
+    expect(partitioned.inlineImageRefs).toEqual([
+      { name: "before.png", url: "/api/attachments/a/content" },
+      { name: "after.png", url: "/api/attachments/b/content" },
+    ]);
+  });
+
+  it("promotes trailing-only standalone embeds to the footer strip", () => {
+    const body = "Check this out\n\n![shot.png](/api/attachments/a/content)";
+    const partitioned = partitionMessageImageEmbeds(body);
+    expect(partitioned.bodyText).toBe("Check this out");
+    expect(partitioned.inlineImageRefs).toEqual([]);
+    expect(partitioned.promotedImageRefs).toEqual([
+      { name: "shot.png", url: "/api/attachments/a/content" },
+    ]);
   });
 });
