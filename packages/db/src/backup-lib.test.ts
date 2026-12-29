@@ -75,6 +75,45 @@ describe("runDatabaseBackup", () => {
     if (!result.supported) skip(result.reason ?? "Embedded PostgreSQL is not supported");
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
+  it("counts the JavaScript cursor snapshot while concurrent inserts continue", async () => {
+    const sourceConnectionString = await createTempDatabase();
+    const restoreConnectionString = await createSiblingDatabase(sourceConnectionString, "count_restore_target");
+    const backupDir = createTempDir("backup-concurrent-count-");
+    const source = postgres(sourceConnectionString, { max: 1, onnotice: () => {} });
+    const target = postgres(restoreConnectionString, { max: 1, onnotice: () => {} });
+    const writer = postgres(sourceConnectionString, { max: 1, onnotice: () => {} });
+    let writing = true;
+    let inserts = 0;
+    let loop: Promise<void> | undefined;
+    try {
+      await source.unsafe("CREATE TABLE sample(id bigint generated always as identity primary key, payload text not null)");
+      await source.unsafe("INSERT INTO sample(payload) SELECT repeat(md5(i::text),256) FROM generate_series(1,1000) i");
+      loop = (async () => {
+        while (writing) {
+          await writer.unsafe("INSERT INTO sample(payload) SELECT repeat(md5(random()::text),256) FROM generate_series(1,10)");
+          inserts += 10;
+          await new Promise<void>(resolve => setImmediate(resolve));
+        }
+      })();
+      const result = await runDatabaseBackup({ connectionString: sourceConnectionString, backupDir,
+        retention: { dailyDays: 7, weeklyWeeks: 1, monthlyMonths: 1 }, backupEngine: "javascript" });
+      writing = false; await loop;
+      expect(inserts).toBeGreaterThan(0);
+      const text = gunzipSync(fs.readFileSync(result.backupFile)).toString("utf8");
+      const declared = Number(text.match(/-- Data for: public\.sample \((\d+) rows\)/)?.[1]);
+      const statements = (text.match(/INSERT INTO "public"\."sample"/g) ?? []).length;
+      await runDatabaseRestore({ connectionString: restoreConnectionString, backupFile: result.backupFile });
+      const [restored] = await target.unsafe("SELECT count(*)::int n FROM sample");
+      expect(declared).toBeGreaterThanOrEqual(1000);
+      expect(declared).toBeLessThanOrEqual(1000 + inserts);
+      expect(declared).toBe(statements);
+      expect(restored!.n).toBe(declared);
+    } finally {
+      writing = false; await loop;
+      await Promise.all([source.end(), target.end(), writer.end()]);
+    }
+  }, 30_000);
+
   it("preserves a post-pg_dump verification error without falling back or pruning", async () => {
     const connectionString = await createTempDatabase();
     const backupDir = createTempDir("checkpoint-pg-dump-");
