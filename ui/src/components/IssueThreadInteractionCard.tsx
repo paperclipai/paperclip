@@ -90,6 +90,12 @@ import {
   SuggestedTaskDetailDialog,
   findSuggestedTaskTreeNode,
 } from "./SuggestedTaskDetailDialog";
+import {
+  SuggestedTaskAssigneeAvatar,
+  SuggestedTaskAssigneeInline,
+  resolveSuggestedTaskAssignee,
+} from "./SuggestedTaskAssignee";
+import type { CompanyUserProfile } from "@/lib/company-members";
 
 const OTHER_ANSWER_ID = "__paperclip_other__";
 
@@ -152,6 +158,7 @@ interface IssueThreadInteractionCardProps {
   currentUserId?: string | null;
   questionView?: QuestionView;
   userLabelMap?: ReadonlyMap<string, string> | null;
+  userProfileMap?: ReadonlyMap<string, CompanyUserProfile> | null;
   onAcceptInteraction?: (
     interaction:
       | SuggestTasksInteraction
@@ -695,6 +702,7 @@ function TaskTreeNode({
   agentMap,
   currentUserId,
   userLabelMap,
+  userProfileMap,
   depth = 0,
   selectedClientKeys,
   skippedClientKeys,
@@ -707,6 +715,7 @@ function TaskTreeNode({
   agentMap?: Map<string, Agent>;
   currentUserId?: string | null;
   userLabelMap?: ReadonlyMap<string, string> | null;
+  userProfileMap?: ReadonlyMap<string, CompanyUserProfile> | null;
   depth?: number;
   selectedClientKeys?: ReadonlySet<string>;
   skippedClientKeys?: ReadonlySet<string>;
@@ -721,18 +730,16 @@ function TaskTreeNode({
   const createdTask = createdByClientKey.get(node.task.clientKey);
   const isSelected = selectedClientKeys?.has(node.task.clientKey) ?? false;
   const isSkipped = skippedClientKeys?.has(node.task.clientKey) ?? false;
-  const assigneeLabel = resolveActorLabel({
+  const assignee = resolveSuggestedTaskAssignee({
     agentId: node.task.assigneeAgentId,
     userId: node.task.assigneeUserId,
     agentMap,
     currentUserId,
     userLabelMap,
+    userProfileMap,
   });
-  const hasExplicitAssignee = Boolean(
-    node.task.assigneeAgentId || node.task.assigneeUserId,
-  );
   const labels = node.task.labels ?? [];
-  const hasMetadata = hasExplicitAssignee
+  const hasMetadata = Boolean(assignee)
     || Boolean(node.task.billingCode)
     || Boolean(node.task.projectId)
     || labels.length > 0;
@@ -804,9 +811,16 @@ function TaskTreeNode({
         </div>
 
         {hasMetadata ? (
-          <div className="mt-2 flex flex-wrap gap-1.5">
-            {hasExplicitAssignee ? (
-              <TaskField label="Responsible" value={assigneeLabel} />
+          <div className="mt-2 flex flex-wrap items-center gap-1.5">
+            {assignee ? (
+              <Badge
+                variant="outline"
+                className="gap-1.5 py-0.5 pl-1 pr-2 font-medium"
+                data-testid="suggested-task-row-assignee"
+              >
+                <SuggestedTaskAssigneeAvatar assignee={assignee} size={16} />
+                <span className="truncate">{assignee.name}</span>
+              </Badge>
             ) : null}
             {node.task.billingCode ? (
               <TaskField label="Billing" value={node.task.billingCode} />
@@ -842,6 +856,7 @@ function TaskTreeNode({
               agentMap={agentMap}
               currentUserId={currentUserId}
               userLabelMap={userLabelMap}
+              userProfileMap={userProfileMap}
               depth={depth + 1}
               selectedClientKeys={selectedClientKeys}
               skippedClientKeys={skippedClientKeys}
@@ -863,6 +878,7 @@ function SuggestTasksCard({
   agentMap,
   currentUserId,
   userLabelMap,
+  userProfileMap,
   externalReferences,
   onAcceptInteraction,
   onRejectInteraction,
@@ -873,6 +889,7 @@ function SuggestTasksCard({
   agentMap?: Map<string, Agent>;
   currentUserId?: string | null;
   userLabelMap?: ReadonlyMap<string, string> | null;
+  userProfileMap?: ReadonlyMap<string, CompanyUserProfile> | null;
   externalReferences?: MarkdownExternalReferenceMap;
   onAcceptInteraction?: (
     interaction: SuggestTasksInteraction,
@@ -958,6 +975,7 @@ function SuggestTasksCard({
       agentMap={agentMap}
       currentUserId={currentUserId}
       userLabelMap={userLabelMap}
+      userProfileMap={userProfileMap}
       externalReferences={externalReferences}
     />
   );
@@ -1034,10 +1052,15 @@ function SuggestTasksCard({
           <div role="group" aria-label="Suggested tasks" className="flex flex-col gap-2">
             {rows.map(({ node, depth }) => {
               const task = node.task;
-              const owner = task.assigneeAgentId || task.assigneeUserId
-                ? resolveActorLabel({ agentId: task.assigneeAgentId, userId: task.assigneeUserId, agentMap, currentUserId, userLabelMap })
-                : null;
-              const meta = [owner, task.billingCode, ...(task.labels ?? [])].filter(Boolean).join(" · ");
+              const assignee = resolveSuggestedTaskAssignee({
+                agentId: task.assigneeAgentId,
+                userId: task.assigneeUserId,
+                agentMap,
+                currentUserId,
+                userLabelMap,
+                userProfileMap,
+              });
+              const extraMeta = [task.billingCode, ...(task.labels ?? [])].filter(Boolean).join(" · ");
               return (
                 <div key={task.clientKey} className="flex items-start gap-2.5" style={depth > 0 ? { paddingLeft: `calc(var(--spacing) * 6 * ${depth})` } : undefined}>
                   <Checkbox
@@ -1053,7 +1076,19 @@ function SuggestTasksCard({
                     className="-mx-1.5 -my-0.5 flex min-w-0 flex-1 cursor-pointer flex-col gap-0.5 rounded-sm px-1.5 py-0.5 text-left transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     <span className="text-(length:--text-compact) font-medium leading-5 text-foreground">{task.title}</span>
-                    {meta ? <span className="text-xs leading-4.5 text-muted-foreground">{meta}</span> : null}
+                    {assignee || extraMeta ? (
+                      <span className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs leading-4.5 text-muted-foreground">
+                        {assignee ? (
+                          <SuggestedTaskAssigneeInline
+                            assignee={assignee}
+                            size={16}
+                            testId="suggested-task-row-assignee"
+                          />
+                        ) : null}
+                        {assignee && extraMeta ? <span aria-hidden="true">·</span> : null}
+                        {extraMeta ? <span>{extraMeta}</span> : null}
+                      </span>
+                    ) : null}
                   </button>
                 </div>
               );
@@ -1097,6 +1132,7 @@ function SuggestTasksCard({
             agentMap={agentMap}
             currentUserId={currentUserId}
             userLabelMap={userLabelMap}
+            userProfileMap={userProfileMap}
             selectedClientKeys={selectedClientKeys}
             skippedClientKeys={skippedClientKeys}
             showSelection={interaction.status === "pending"}
@@ -4454,6 +4490,7 @@ export function IssueThreadInteractionCard({
   currentUserId,
   questionView = "task",
   userLabelMap,
+  userProfileMap,
   onAcceptInteraction,
   onRejectInteraction,
   onSubmitInteractionAnswers,
@@ -4588,7 +4625,7 @@ export function IssueThreadInteractionCard({
         <div className={cn("p-4 space-y-3", ANALYTICS_MASK_CLASS)}>
           {interaction.status === "pending" ? <InteractionAudienceLine audience={audience} /> : null}
           <SuggestTasksCard interaction={interaction} agentMap={agentMap} currentUserId={currentUserId}
-            userLabelMap={userLabelMap} externalReferences={externalReferences}
+            userLabelMap={userLabelMap} userProfileMap={userProfileMap} externalReferences={externalReferences}
             onAcceptInteraction={onAcceptInteraction} onRejectInteraction={onRejectInteraction} />
         </div>
       </CoordinatorTaskCommitment>
@@ -4794,6 +4831,7 @@ export function IssueThreadInteractionCard({
               agentMap={agentMap}
               currentUserId={currentUserId}
               userLabelMap={userLabelMap}
+              userProfileMap={userProfileMap}
               externalReferences={externalReferences}
               onAcceptInteraction={onAcceptInteraction}
               onRejectInteraction={onRejectInteraction}

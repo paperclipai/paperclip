@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { Agent } from "@paperclipai/shared";
+import type { CompanyUserProfile } from "@/lib/company-members";
 import { IssueThreadInteractionCard } from "./IssueThreadInteractionCard";
 import { TaskChatCompactInteractionCard } from "./task-chat/TaskChatCompactInteractionCard";
 import { ThemeProvider } from "../context/ThemeContext";
@@ -263,5 +264,153 @@ describe("Suggested task row detail modal", () => {
       includeCheckbox!.click();
     });
     expect(host.textContent).toContain("3 of 4 selected");
+  });
+
+  it("shows agent assignee avatar and name on suggested task card rows and in the detail modal", async () => {
+    coordinatorMode = true;
+    const host = render(
+      <TaskChatCompactInteractionCard
+        interaction={richSuggestedTasksInteraction}
+        agentMap={agentMap}
+        onAcceptInteraction={vi.fn()}
+        onRejectInteraction={vi.fn()}
+      />,
+    );
+
+    const rowAssignees = Array.from(
+      host.querySelectorAll('[data-testid="suggested-task-row-assignee"]'),
+    );
+    expect(rowAssignees.length).toBeGreaterThanOrEqual(2);
+    expect(rowAssignees[0]?.textContent).toContain("Codex Engineer");
+    expect(rowAssignees[0]?.querySelector('[data-slot="agent-avatar"]')).not.toBeNull();
+    expect(rowAssignees.some((el) => el.textContent?.includes("QA Verifier"))).toBe(true);
+
+    const rowButton = Array.from(host.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Prototype issue-thread interaction cards"),
+    );
+    expect(rowButton).toBeTruthy();
+
+    await act(async () => {
+      rowButton!.click();
+    });
+
+    const dialog = document.body.querySelector('[role="dialog"]');
+    expect(dialog).not.toBeNull();
+    const detailAssignee = dialog?.querySelector('[data-testid="suggested-task-detail-assignee"]');
+    expect(detailAssignee).not.toBeNull();
+    expect(detailAssignee?.textContent).toContain("Codex Engineer");
+    expect(detailAssignee?.textContent).not.toContain("Responsible:");
+    expect(detailAssignee?.querySelector('[data-slot="agent-avatar"]')).not.toBeNull();
+
+    const childAssignees = Array.from(
+      dialog?.querySelectorAll('[data-testid="suggested-task-detail-child-assignee"]') ?? [],
+    );
+    expect(childAssignees.length).toBeGreaterThanOrEqual(1);
+    expect(childAssignees[0]?.textContent).toContain("QA Verifier");
+    expect(childAssignees[0]?.querySelector('[data-slot="agent-avatar"]')).not.toBeNull();
+  });
+
+  it("shows human user assignee avatar and name on the card and detail modal, and omits unassigned rows cleanly", async () => {
+    coordinatorMode = true;
+    const userLabelMap = new Map<string, string>([
+      ["user-alice", "Alice Rivera"],
+      ["user-1", "Dotta"],
+    ]);
+    const userProfileMap = new Map<string, CompanyUserProfile>([
+      ["user-alice", { label: "Alice Rivera", image: "/api/assets/alice-avatar/content" }],
+      ["user-1", { label: "Dotta", image: null }],
+    ]);
+    const mixedAssigneeInteraction: SuggestTasksInteraction = {
+      ...pendingSuggestedTasksInteraction,
+      payload: {
+        version: 1,
+        tasks: [
+          {
+            clientKey: "human-task",
+            title: "Approve subdomain blocklist copy",
+            assigneeUserId: "user-alice",
+            description: "Review copy before rollout.",
+          },
+          {
+            clientKey: "self-task",
+            title: "Confirm DNS cutover window",
+            assigneeUserId: "user-1",
+          },
+          {
+            clientKey: "unassigned-task",
+            title: "Backfill reserved subdomain tests",
+          },
+        ],
+      },
+    };
+
+    const host = render(
+      <TaskChatCompactInteractionCard
+        interaction={mixedAssigneeInteraction}
+        agentMap={agentMap}
+        currentUserId="user-1"
+        userLabelMap={userLabelMap}
+        userProfileMap={userProfileMap}
+        onAcceptInteraction={vi.fn()}
+        onRejectInteraction={vi.fn()}
+      />,
+    );
+
+    const rowAssignees = Array.from(
+      host.querySelectorAll('[data-testid="suggested-task-row-assignee"]'),
+    );
+    expect(rowAssignees).toHaveLength(2);
+    expect(rowAssignees[0]?.textContent).toContain("Alice Rivera");
+    expect(rowAssignees[0]?.querySelector('[data-slot="avatar"]')).not.toBeNull();
+    expect(rowAssignees[1]?.textContent).toContain("You");
+    expect(rowAssignees[1]?.querySelector('[data-slot="avatar"]')).not.toBeNull();
+
+    const humanRowButton = Array.from(host.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Approve subdomain blocklist copy"),
+    );
+    expect(humanRowButton).toBeTruthy();
+
+    await act(async () => {
+      humanRowButton!.click();
+    });
+
+    const dialog = document.body.querySelector('[role="dialog"]');
+    const detailAssignee = dialog?.querySelector('[data-testid="suggested-task-detail-assignee"]');
+    expect(detailAssignee).not.toBeNull();
+    expect(detailAssignee?.textContent).toContain("Alice Rivera");
+    expect(detailAssignee?.querySelector('[data-slot="avatar"]')).not.toBeNull();
+  });
+
+  it("shows assignee avatar and name on Needs You compact and classic IssueThreadInteractionCard variants", () => {
+    const compactHost = render(
+      <IssueThreadInteractionCard
+        interaction={richSuggestedTasksInteraction}
+        presentationVariant="coordinator-decision"
+        agentMap={agentMap}
+        onAcceptInteraction={vi.fn()}
+        onRejectInteraction={vi.fn()}
+      />,
+    );
+
+    const compactAssignees = Array.from(
+      compactHost.querySelectorAll('[data-testid="suggested-task-row-assignee"]'),
+    );
+    expect(compactAssignees.length).toBeGreaterThanOrEqual(2);
+    expect(compactAssignees[0]?.textContent).toContain("Codex Engineer");
+    expect(compactAssignees[0]?.querySelector('[data-slot="agent-avatar"]')).not.toBeNull();
+
+    const classicHost = render(
+      <IssueThreadInteractionCard
+        interaction={rejectedSuggestedTasksInteraction}
+        agentMap={agentMap}
+      />,
+    );
+
+    const classicAssignees = Array.from(
+      classicHost.querySelectorAll('[data-testid="suggested-task-row-assignee"]'),
+    );
+    expect(classicAssignees.length).toBeGreaterThanOrEqual(2);
+    expect(classicAssignees[0]?.textContent).toContain("Codex Engineer");
+    expect(classicAssignees[0]?.querySelector('[data-slot="agent-avatar"]')).not.toBeNull();
   });
 });
