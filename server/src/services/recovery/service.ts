@@ -4138,6 +4138,7 @@ export function recoveryService(
     if (
       wakePolicyType !== "bounded_recovery_owner" &&
       wakePolicyType !== "bounded_owner_disposition_repair" &&
+      wakePolicyType !== "manual_retry" &&
       action.ownerType !== "board"
     ) {
       return { kind: "ignore" };
@@ -4211,11 +4212,25 @@ export function recoveryService(
       db,
       classifiedRows
         .filter((row) => row.disposition.kind === "reconcile")
-        .map(({ action, issue }) => ({
-          actionId: action.id,
-          companyId: action.companyId,
-          issueId: issue.id,
-        })),
+        .map(({ action, issue, disposition }) => {
+          const isManualRetry =
+            disposition.kind === "reconcile" && disposition.wakePolicyType === "manual_retry";
+          const latestActionTimeMs = Math.max(
+            action.createdAt.getTime(),
+            action.updatedAt.getTime(),
+            action.lastAttemptAt?.getTime() ?? 0,
+          );
+          const latestRecordedRunId = isManualRetry
+            ? readNonEmptyString(parseObject(action.evidence).latestRunId)
+            : null;
+          return {
+            actionId: action.id,
+            companyId: action.companyId,
+            issueId: issue.id,
+            succeededAfter: isManualRetry ? new Date(latestActionTimeMs) : null,
+            latestRunId: latestRecordedRunId,
+          };
+        }),
     );
 
     let sourceBlockRetryAt: number | null = null;
@@ -4363,7 +4378,7 @@ export function recoveryService(
         continue;
       }
 
-      if (action.ownerType === "board") continue;
+      if (action.ownerType === "board" || wakePolicyType === "manual_retry") continue;
 
       // Legacy takeover actions remain readable and resolvable, but recovery no
       // longer schedules another agent-owned wake for them.

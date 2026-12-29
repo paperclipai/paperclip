@@ -22,9 +22,13 @@ const ordinaryTask = {
   id: taskId, companyId, identifier: "ACME-42", title: "Check deliveries", status: "todo",
   scope: "board", assigneeAgentId: agentId, description: "Read the delivery tracker.",
 };
+const savedAttachment = {
+  companyId, issueId: taskId, originalFilename: "saved-report.pdf",
+  createdAt: "2026-12-21T12:00:00.000Z", contentType: "application/pdf", byteSize: 57,
+};
 
-function run(name: string, args: Record<string, unknown>, api: ApiDispatch) {
-  const tool = directTaskReads("paperclip_grok").find((entry) => entry.name === "paperclip_grok_" + name)!;
+function run(name: string, args: Record<string, unknown>, api: ApiDispatch, prefix = "paperclip_grok") {
+  const tool = directTaskReads(prefix).find((entry) => entry.name === `${prefix}_${name}`)!;
   return tool.run(principal, tool.schema.parse(args), api, origin);
 }
 
@@ -66,6 +70,78 @@ describe("Grok direct MCP reads", () => {
     }
   });
 
+  it.each(["paperclip_grok", "paperclip_dot"])("uses the task's attachment records for %s and returns only a bounded metadata preview", async (prefix) => {
+    const filename = "x".repeat(241);
+    const attachments = Array.from({ length: 11 }, (_, index) => ({
+      ...savedAttachment,
+      id: `11111111-1111-4111-8111-${String(index).padStart(12, "0")}`,
+      originalFilename: index === 0 ? savedAttachment.originalFilename : index === 1 ? filename : null,
+      assetId: agentId, objectKey: "private-storage-key", sha256: "a".repeat(64),
+      contentPath: "/api/attachments/private/content",
+      downloadPath: "https://storage.example/file?token=private", bytes: [1, 2, 3],
+    }));
+    const api = vi.fn<ApiDispatch>(async (actor, method, path) => {
+      expect(actor).toBe(principal);
+      expect(method).toBe("GET");
+      if (path === "/issues/ACME-42?view=core") return { ...ordinaryTask, assigneeAgentId: null };
+      if (path === `/issues/${taskId}/comments?order=desc&limit=5`) return [{ body: "mentioned-only.pdf" }];
+      if (path === `/issues/${taskId}/attachments`) return attachments;
+      throw new Error(`Unexpected path ${path}`);
+    });
+    const result = await run("get_task", { taskId: "ACME-42", includeAttachments: true }, api, prefix);
+    expect(result.attachments).toEqual({
+      status: "available",
+      items: attachments.slice(0, 10).map(({ id, contentType, byteSize, createdAt }, index) => ({
+        id, contentType, byteSize, createdAt,
+        originalFilename: index === 0 ? savedAttachment.originalFilename : index === 1 ? filename.slice(0, 240) : null,
+        ...(index === 1 ? { originalFilenameTruncated: true } : {}),
+      })),
+      truncated: true,
+    });
+  });
+
+  it.each([
+    { label: "empty list", response: [], expected: { status: "available", items: [], truncated: false } },
+    { label: "forbidden", response: new McpApiError(403), expected: { status: "unavailable" } },
+    { label: "missing", response: new McpApiError(404), expected: { status: "unavailable" } },
+    { label: "invalid response", response: { attachments: [] }, expected: { status: "unavailable" } },
+  ])("distinguishes attachment metadata availability for $label", async ({ response, expected }) => {
+    const api = vi.fn<ApiDispatch>(async (_principal, _method, path) => {
+      if (path === `/issues/${taskId}?view=core`) return { ...ordinaryTask, assigneeAgentId: null };
+      if (path === `/issues/${taskId}/comments?order=desc&limit=5`) return [];
+      if (path === `/issues/${taskId}/attachments`) {
+        if (response instanceof McpApiError) throw response;
+        return response;
+      }
+      throw new Error(`Unexpected path ${path}`);
+    });
+    expect((await run("get_task", { taskId, includeAttachments: true }, api)).attachments).toEqual(expected);
+  });
+
+  it.each([{ issueId: chatId }, { companyId: "elsewhere" }])("rejects an attachment outside task scope beyond the preview (%o)", async fields => {
+    const api = vi.fn<ApiDispatch>(async (_principal, _method, path) => {
+      if (path === `/issues/${taskId}?view=core`) return { ...ordinaryTask, assigneeAgentId: null };
+      if (path === `/issues/${taskId}/comments?order=desc&limit=5`) return [];
+      if (path === `/issues/${taskId}/attachments`) return Array.from({ length: 11 }, (_, index) => ({
+        ...savedAttachment,
+        id: `11111111-1111-4111-8111-${String(index).padStart(12, "0")}`,
+        ...(index === 10 ? fields : {}),
+      }));
+      throw new Error(`Unexpected path ${path}`);
+    });
+    expect((await run("get_task", { taskId, includeAttachments: true }, api)).attachments).toEqual({ status: "unavailable" });
+  });
+
+  it.each([429, 503])("keeps an attachment HTTP %i error visible", async status => {
+    const api = vi.fn<ApiDispatch>(async (_principal, _method, path) => {
+      if (path === `/issues/${taskId}?view=core`) return { ...ordinaryTask, assigneeAgentId: null };
+      if (path === `/issues/${taskId}/comments?order=desc&limit=5`) return [];
+      if (path === `/issues/${taskId}/attachments`) throw new McpApiError(status);
+      throw new Error(`Unexpected path ${path}`);
+    });
+    await expect(run("get_task", { taskId, includeAttachments: true }, api)).rejects.toMatchObject({ status });
+  });
+
   it("returns a blocked task with permitted ordinary blockers when assignee metadata is restricted", async () => {
     const api = vi.fn<ApiDispatch>(async (_principal, _method, path) => {
       if (path === `/issues/${taskId}?view=core`) return { ...ordinaryTask, status: "blocked" };
@@ -96,6 +172,7 @@ describe("Grok direct MCP reads", () => {
   it.each([
     { scope: "chat" },
     { conversationAgentId: agentId },
+    { conversationUserId: "user" },
     { originKind: "responsibility_dashboard" },
     { companyId: "elsewhere" },
   ])("conceals excluded tasks from direct reads and document reads (%o)", async (fields) => {
@@ -103,7 +180,7 @@ describe("Grok direct MCP reads", () => {
       if (path === `/issues/${taskId}?view=core`) return { ...ordinaryTask, ...fields };
       throw new Error(`Unexpected access to task contents at ${path}`);
     });
-    await expect(run("get_task", { taskId }, api)).rejects.toMatchObject({ status: 404 });
+    await expect(run("get_task", { taskId, includeAttachments: true }, api)).rejects.toMatchObject({ status: 404 });
     await expect(run("read_document", { taskId, key: "plan" }, api)).rejects.toMatchObject({ status: 404 });
   });
 

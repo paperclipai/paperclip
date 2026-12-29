@@ -729,3 +729,17 @@ Together the four prospective oracle leaves are Timeline v13, Personal v17,
 Skill authoring v6 and Integrator v3; every other descriptor field and sourceFiles
 array remains unchanged. The routing experiment remains unrun and its performance
 benefit is unproved. No main pass credit or release acceptance is claimed.
+
+
+OpenInference excluded from chat eval routing (2026-12-29)
+
+The DeepSeek chat cells set `PAPERCLIP_RUNNER_OPENROUTER_IGNORED_HOSTS=open-inference`
+on their server, and the runner sends it to OpenRouter as `provider.ignore`. In
+earlier cohorts, long conversations served by OpenInference failed far more often
+than those served by other hosts (odds ratio 6.4). This is a changed condition:
+report results from this point separately from earlier cohorts, whose failures
+stay as recorded. Other suites and the product default are unchanged.
+
+The `provider.sort: "throughput"` preference described above never reached
+OpenRouter. The native driver removes `OPENCODE_*` variables, so every earlier
+chat cohort ran with OpenRouter's default routing.

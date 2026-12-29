@@ -49,11 +49,11 @@ import { createHeartbeatAgentStatus } from "./heartbeat/agent-status.js";
 import { heartbeatExternalProvider, nativeRuntimeHasInstructionFilesystem } from "./heartbeat/external-provider.js";
 import { recordLegacyPreparationSettlement, recordLegacyProcessSettlement, recoverLegacyProcessSettlement } from "./heartbeat/legacy-process-settlement.js";
 import { hasStoppedLocalProcessTree, legacyAdapterNeedsLocalProcessSettlement } from "./heartbeat/process-settlement.js";
-import { dotRunnerBroker } from "./dot-runner-broker.js";
 import { attemptClass, readRunInputClass } from "./heartbeat/run-history.js";
 import { recordRunHistory, withRunExecutionTiming, measureRunPhase, measureWorkspaceSyncPhase, isWorkspaceSyncDetailPhase, drainRunPreparationPhases } from "./execution-preparation-timing.js";
+import { canStartNewExternalBotWork } from "./heartbeat/external-bot-admission.js";
 import { createHeartbeatPreparationTiming } from "./heartbeat/preparation-timing.js";
-import { beginRunStartupStages, endRunStartup, finishRunStartupStages } from "./run-startup-stage.js";
+import { beginRunStartupStages, endRunStartup, finishRunStartupStages, setRunStartupSessionResumed } from "./run-startup-stage.js";
 import { createHeartbeatInstructionCopyRelease, createHeartbeatInstructionWorkingCopy } from "./heartbeat/instruction-working-copy.js";
 import { AgentDirectoryPreparationDeferral, deferRunForBusyAgentDirectory, prepareWithAgentDirectoryDeferral, REATTACH_AGENT_DIRECTORY_WAIT_MS } from "./heartbeat/agent-directory-busy.js";
 import { preparePredecessorRetirementFallback } from "./heartbeat/predecessor-retirement-fallback.js";
@@ -321,7 +321,8 @@ import {
   NativeWorkspaceFinalizationOwnershipLostError,
 } from "./native-runtime/native-workspace-finalization-ownership.js";
 
-import { reserveRunBudget } from "./budget-reservations.js";
+import { isRunCancellationRefusal, reserveRunBudget } from "./budget-reservations.js";
+import { readRunCancellation } from "./run-cancellation.js";
 import { accountRunCost, createCostAccountingReconciler } from "./run-cost-accounting.js";
 
 import { toolActionDeliveryService } from "./tool-action-delivery.js";
@@ -856,6 +857,12 @@ export type HeartbeatEnvironmentRuntime = ReturnType<
 export interface HeartbeatServiceOptions {
   /** This server's run-start hand-over; defaults to the process's registered one. */
   runStartHandover?: Pick<RunStartHandover, "isYielding" | "refreshIfStale">;
+  /** Test seam invoked at the start of executeRunAttempt with attemptStartedAtMs, before prepare_before_environment begins. */
+  onExecuteRunAttemptStart?: (input: {
+    runId: string;
+    attemptStartedAtMs: number;
+    holdAsActiveExecution: (until: Promise<void>) => Promise<"stop_before_prepare">;
+  }) => Promise<"stop_before_prepare" | void> | "stop_before_prepare" | void;
   /** Test seam before the atomic native runtime handoff. */
   beforeNativeRuntimeSelection?: (runId: string) => Promise<void>;
   /** Test seam immediately before the durable chat-control admission check. */
@@ -1404,13 +1411,7 @@ export function heartbeatService(
     onClaimedRunPrefetch: (claimedRun, claimedAgent) => {
       claimedRunPrefetchCache.capture(claimedRun, claimedAgent);
     },
-    canStartNewExternalBotWork: async agent => {
-      if (agent.adapterType !== "paperclip_runner" || agent.adapterConfig.provider !== "grok_bot") return true;
-      const aiConnection = aiRuntimeConnectionBindingSchema.safeParse(agent.runtimeConfig?.aiConnection);
-      if (aiConnection.success && aiConnection.data.mode === "router") return true;
-      return dotRunnerBroker(db).canStartNewWork(agent.companyId, agent.id,
-        readNonEmptyString(agent.adapterConfig.externalBindingId) ?? "");
-    },
+    canStartNewExternalBotWork: (agent, runId) => canStartNewExternalBotWork(db, agent, runId),
     applyWakeQueuePostCommitEffects,
     setRunStatusFromLive,
     setWakeupStatus,
@@ -2069,6 +2070,22 @@ export function heartbeatService(
       onNativeExecutionLeaseAcquired?: () => Promise<void> },
   ) {
     const attemptStartedAtMs = Date.now();
+    if (options.onExecuteRunAttemptStart) {
+      const directive = await options.onExecuteRunAttemptStart({
+        runId,
+        attemptStartedAtMs,
+        holdAsActiveExecution: async (until) => {
+          activeRunExecutions.add(runId);
+          try {
+            await until;
+          } finally {
+            activeRunExecutions.delete(runId);
+          }
+          return "stop_before_prepare";
+        },
+      });
+      if (directive === "stop_before_prepare") return;
+    }
     const timePreparation = createHeartbeatPreparationTiming(runId);
     let attestedQuestionResponseAtMs: number | null = null;
     let legacyAdapterEntered = false;
@@ -2214,7 +2231,8 @@ export function heartbeatService(
     activeRunExecutions.add(run.id);
     try {
       beginRunStartupStages({ id: run.id, companyId: run.companyId, agentId: run.agentId,
-        issueId: run.issueId ?? (typeof run.contextSnapshot?.issueId === "string" ? run.contextSnapshot.issueId : null) });
+        issueId: run.issueId ?? (typeof run.contextSnapshot?.issueId === "string" ? run.contextSnapshot.issueId : null),
+        sessionIdBefore: run.sessionIdBefore, nativeSessionId: run.nativeSessionId, contextSnapshot: run.contextSnapshot });
     } catch (error) { logger.warn({ runId: run.id, error }, "Could not start run startup status"); }
     const executionControl = createAdapterExecutionControl();
     const unregisterPreparationAbort = registerPreparationAbortController(run.id, executionControl.controller);
@@ -3434,6 +3452,11 @@ export function heartbeatService(
         getLatestAgentConfigRevision,
       }));
       let preparedSession = await prepareSession();
+      setRunStartupSessionResumed(
+        run.id,
+        Boolean(preparedSession.taskResumeSessionId || preparedSession.previousSessionParams) ||
+          Boolean(run.nativeSessionId && !preparedSession.resetTaskSession),
+      );
       const prepareWorkspace = () => timePreparation("workspace", () => prepareHeartbeatWorkspace(db, {
         run, agent, controllerLease, nativeRunnerPreparationSpans, signal: executionControl.controller.signal,
         task: {
@@ -3507,6 +3530,11 @@ export function heartbeatService(
         if (Object.hasOwn(mergedConfig, "workspaceStrategy")) runtimeConfig.workspaceStrategy = mergedConfig.workspaceStrategy;
         else delete runtimeConfig.workspaceStrategy;
         preparedSession = await prepareSession();
+        setRunStartupSessionResumed(
+          run.id,
+          Boolean(preparedSession.taskResumeSessionId || preparedSession.previousSessionParams) ||
+            Boolean(run.nativeSessionId && !preparedSession.resetTaskSession),
+        );
         preparedWorkspace = await prepareWorkspace();
       }
       const {
@@ -3959,6 +3987,16 @@ export function heartbeatService(
         },
         evaluateSessionCompaction,
       });
+      setRunStartupSessionResumed(
+        run.id,
+        Boolean(runtimeForAdapter.sessionDisplayId ?? runtimeForAdapter.sessionId) ||
+          Boolean(
+            run.nativeSessionId &&
+              !preparedSession.resetTaskSession &&
+              !sessionCompaction.rotate &&
+              preparedSession.taskSessionCredentialCompatible,
+          ),
+      );
 
       const runOutput = createHeartbeatRunOutput(db, {
         run, runId, issueId, runLogStore, identityRedactor, secretKeys,
@@ -4092,6 +4130,7 @@ export function heartbeatService(
           enabled: true,
           museEnabled: resolvedInstanceSettings.experimental.enableMuse === true,
           grokEnabled: resolvedInstanceSettings.experimental.enableGrokBot === true,
+          duetEnabled: resolvedInstanceSettings.experimental.enableClaudeDuet === true,
           dotEnabled: resolvedInstanceSettings.experimental.enableOpenAiDot === true,
           runtimeConfig: agent.runtimeConfig,
           adapterConfig: agent.adapterConfig,
@@ -4512,6 +4551,19 @@ export function heartbeatService(
               exitedBeforeProviderTurn: err.beforeProviderTurn } },
           );
           return;
+        }
+        if (!legacyAdapterEntered && !nativeDispatchStarted && isRunCancellationRefusal(err)) {
+          const stopping = await getRun(run.id, { includeExecutionEvidence: true });
+          const requested = readRunCancellation(stopping?.resultJson);
+          const startup = parseObject(stopping?.resultJson?.startupCancellation);
+          if (stopping?.runtimeMode !== "native" && requested && !startup.budgetEnforcement) {
+            const errorCode = readNonEmptyString(startup.errorCode) ?? "cancelled";
+            await cancelRunInternal(run.id, requested.reason, {
+              expectedStatus: "running",
+              errorCode,
+              suppressImmediateRecovery: errorCode === "issue_reassigned",
+            });
+          }
         }
         if (err instanceof NativeSessionResumeScheduledError) {
           const retryMessage =
@@ -5278,6 +5330,11 @@ export function heartbeatService(
       }),
 
     wakeup: trackWakeup,
+    prefetchInteractiveCommentWake: heartbeatQueue.prefetchInteractiveCommentWake,
+    readInteractiveCommentDirectClaimWaveInTx:
+      heartbeatQueue.readInteractiveCommentDirectClaimWaveInTx,
+    buildInteractiveCommentDirectClaimWriteInTx:
+      heartbeatQueue.buildInteractiveCommentDirectClaimWriteInTx,
     resumeDeferredExecutionReceipts: heartbeatQueue.resumeDeferredExecutionReceipts,
     dispatchPendingNativeStatusWakeups,
     triggerIssueMonitor,

@@ -90,6 +90,12 @@ import {
   SuggestedTaskDetailDialog,
   findSuggestedTaskTreeNode,
 } from "./SuggestedTaskDetailDialog";
+import {
+  SuggestedTaskAssigneeAvatar,
+  SuggestedTaskAssigneeInline,
+  resolveSuggestedTaskAssignee,
+} from "./SuggestedTaskAssignee";
+import type { CompanyUserProfile } from "@/lib/company-members";
 
 const OTHER_ANSWER_ID = "__paperclip_other__";
 
@@ -152,6 +158,7 @@ interface IssueThreadInteractionCardProps {
   currentUserId?: string | null;
   questionView?: QuestionView;
   userLabelMap?: ReadonlyMap<string, string> | null;
+  userProfileMap?: ReadonlyMap<string, CompanyUserProfile> | null;
   onAcceptInteraction?: (
     interaction:
       | SuggestTasksInteraction
@@ -695,6 +702,7 @@ function TaskTreeNode({
   agentMap,
   currentUserId,
   userLabelMap,
+  userProfileMap,
   depth = 0,
   selectedClientKeys,
   skippedClientKeys,
@@ -707,6 +715,7 @@ function TaskTreeNode({
   agentMap?: Map<string, Agent>;
   currentUserId?: string | null;
   userLabelMap?: ReadonlyMap<string, string> | null;
+  userProfileMap?: ReadonlyMap<string, CompanyUserProfile> | null;
   depth?: number;
   selectedClientKeys?: ReadonlySet<string>;
   skippedClientKeys?: ReadonlySet<string>;
@@ -721,18 +730,16 @@ function TaskTreeNode({
   const createdTask = createdByClientKey.get(node.task.clientKey);
   const isSelected = selectedClientKeys?.has(node.task.clientKey) ?? false;
   const isSkipped = skippedClientKeys?.has(node.task.clientKey) ?? false;
-  const assigneeLabel = resolveActorLabel({
+  const assignee = resolveSuggestedTaskAssignee({
     agentId: node.task.assigneeAgentId,
     userId: node.task.assigneeUserId,
     agentMap,
     currentUserId,
     userLabelMap,
+    userProfileMap,
   });
-  const hasExplicitAssignee = Boolean(
-    node.task.assigneeAgentId || node.task.assigneeUserId,
-  );
   const labels = node.task.labels ?? [];
-  const hasMetadata = hasExplicitAssignee
+  const hasMetadata = Boolean(assignee)
     || Boolean(node.task.billingCode)
     || Boolean(node.task.projectId)
     || labels.length > 0;
@@ -804,9 +811,16 @@ function TaskTreeNode({
         </div>
 
         {hasMetadata ? (
-          <div className="mt-2 flex flex-wrap gap-1.5">
-            {hasExplicitAssignee ? (
-              <TaskField label="Responsible" value={assigneeLabel} />
+          <div className="mt-2 flex flex-wrap items-center gap-1.5">
+            {assignee ? (
+              <Badge
+                variant="outline"
+                className="gap-1.5 py-0.5 pl-1 pr-2 font-medium"
+                data-testid="suggested-task-row-assignee"
+              >
+                <SuggestedTaskAssigneeAvatar assignee={assignee} size={16} />
+                <span className="truncate">{assignee.name}</span>
+              </Badge>
             ) : null}
             {node.task.billingCode ? (
               <TaskField label="Billing" value={node.task.billingCode} />
@@ -842,6 +856,7 @@ function TaskTreeNode({
               agentMap={agentMap}
               currentUserId={currentUserId}
               userLabelMap={userLabelMap}
+              userProfileMap={userProfileMap}
               depth={depth + 1}
               selectedClientKeys={selectedClientKeys}
               skippedClientKeys={skippedClientKeys}
@@ -863,6 +878,7 @@ function SuggestTasksCard({
   agentMap,
   currentUserId,
   userLabelMap,
+  userProfileMap,
   externalReferences,
   onAcceptInteraction,
   onRejectInteraction,
@@ -873,6 +889,7 @@ function SuggestTasksCard({
   agentMap?: Map<string, Agent>;
   currentUserId?: string | null;
   userLabelMap?: ReadonlyMap<string, string> | null;
+  userProfileMap?: ReadonlyMap<string, CompanyUserProfile> | null;
   externalReferences?: MarkdownExternalReferenceMap;
   onAcceptInteraction?: (
     interaction: SuggestTasksInteraction,
@@ -958,6 +975,7 @@ function SuggestTasksCard({
       agentMap={agentMap}
       currentUserId={currentUserId}
       userLabelMap={userLabelMap}
+      userProfileMap={userProfileMap}
       externalReferences={externalReferences}
     />
   );
@@ -1034,10 +1052,15 @@ function SuggestTasksCard({
           <div role="group" aria-label="Suggested tasks" className="flex flex-col gap-2">
             {rows.map(({ node, depth }) => {
               const task = node.task;
-              const owner = task.assigneeAgentId || task.assigneeUserId
-                ? resolveActorLabel({ agentId: task.assigneeAgentId, userId: task.assigneeUserId, agentMap, currentUserId, userLabelMap })
-                : null;
-              const meta = [owner, task.billingCode, ...(task.labels ?? [])].filter(Boolean).join(" · ");
+              const assignee = resolveSuggestedTaskAssignee({
+                agentId: task.assigneeAgentId,
+                userId: task.assigneeUserId,
+                agentMap,
+                currentUserId,
+                userLabelMap,
+                userProfileMap,
+              });
+              const extraMeta = [task.billingCode, ...(task.labels ?? [])].filter(Boolean).join(" · ");
               return (
                 <div key={task.clientKey} className="flex items-start gap-2.5" style={depth > 0 ? { paddingLeft: `calc(var(--spacing) * 6 * ${depth})` } : undefined}>
                   <Checkbox
@@ -1053,7 +1076,19 @@ function SuggestTasksCard({
                     className="-mx-1.5 -my-0.5 flex min-w-0 flex-1 cursor-pointer flex-col gap-0.5 rounded-sm px-1.5 py-0.5 text-left transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     <span className="text-(length:--text-compact) font-medium leading-5 text-foreground">{task.title}</span>
-                    {meta ? <span className="text-xs leading-4.5 text-muted-foreground">{meta}</span> : null}
+                    {assignee || extraMeta ? (
+                      <span className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs leading-4.5 text-muted-foreground">
+                        {assignee ? (
+                          <SuggestedTaskAssigneeInline
+                            assignee={assignee}
+                            size={16}
+                            testId="suggested-task-row-assignee"
+                          />
+                        ) : null}
+                        {assignee && extraMeta ? <span aria-hidden="true">·</span> : null}
+                        {extraMeta ? <span>{extraMeta}</span> : null}
+                      </span>
+                    ) : null}
                   </button>
                 </div>
               );
@@ -1097,6 +1132,7 @@ function SuggestTasksCard({
             agentMap={agentMap}
             currentUserId={currentUserId}
             userLabelMap={userLabelMap}
+            userProfileMap={userProfileMap}
             selectedClientKeys={selectedClientKeys}
             skippedClientKeys={skippedClientKeys}
             showSelection={interaction.status === "pending"}
@@ -1283,8 +1319,10 @@ function QuestionOptionButton({
         onClick();
       }}
     >
-      {compact ? <span aria-hidden="true" className={cn("mt-0.5 flex size-4 shrink-0 items-center justify-center border", selectionMode === "single" ? "rounded-full" : "rounded-sm", selected ? uiStyle("border-foreground", "border-interactive") : uiStyle("border-muted-foreground/50", "border-input"))}>
-        {selected ? <span className={cn("size-2", uiStyle("bg-foreground", "bg-interactive"), selectionMode === "single" ? "rounded-full" : "rounded-xs")} /> : null}
+      {compact ? <span aria-hidden="true" className="flex h-5 shrink-0 items-center">
+        <span className={cn("flex size-4 items-center justify-center border", selectionMode === "single" ? "rounded-full" : "rounded-sm", selected ? uiStyle("border-foreground", "border-interactive") : uiStyle("border-muted-foreground/50", "border-input"))}>
+          {selected ? <span className={cn("size-2", uiStyle("bg-foreground", "bg-interactive"), selectionMode === "single" ? "rounded-full" : "rounded-xs")} /> : null}
+        </span>
       </span> : null}
       <div className={compact ? "min-w-0" : "contents"}>
       <div
@@ -1541,7 +1579,9 @@ function AskUserQuestionsCard({
         />
       ) : interaction.status === "pending" ? (
         <div ref={legacyPanel} className="space-y-4">
-          {compact ? <DecisionPanel>{questions.map((question, index) => (
+          {compact ? <>
+            <DecisionPanel />
+            <div className="flex min-w-0 flex-col gap-3">{questions.map((question, index) => (
             <div key={question.id} data-question-index={index} className="flex flex-col gap-1.5">
               <div className={cn("text-(length:--text-compact) leading-5", promptStated && "sr-only", uiRefresh && !promptStated && "flex flex-wrap items-baseline justify-between gap-x-2")}>
                 <div id={`${interaction.id}-${question.id}-prompt`} className="font-medium text-foreground">
@@ -1605,7 +1645,8 @@ function AskUserQuestionsCard({
               </div>
               {otherActiveQuestions[question.id] ? writtenField(question) : null}
             </div>
-          ))}</DecisionPanel> : questions.map((question, index) => {
+          ))}</div>
+          </> : questions.map((question, index) => {
             const hasFreeTextOption = question.options.some(
               (option) => option.freeText === true,
             );
@@ -1613,7 +1654,7 @@ function AskUserQuestionsCard({
             <div
               key={question.id}
               data-question-index={index}
-              className={`rounded-2xl border border-border/70 ${uiStyle("bg-background/82", "bg-card")} p-4 shadow-(--shadow-extract-9)`}
+              className={cn(index > 0 && "border-t border-border/60 pt-4")}
             >
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="min-w-0 flex-1 basis-40">
@@ -1700,7 +1741,7 @@ function AskUserQuestionsCard({
           })}
 
           <DecisionCardFooter leading={footerSlot}>
-            <div className={compact ? "flex flex-wrap items-center justify-end gap-3" : "flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border/70 bg-background/75 p-4"}>
+            <div className={compact ? "flex flex-wrap items-center justify-end gap-3" : "flex flex-wrap items-center justify-between gap-3 border-t border-border/60 pt-3"}>
               {!compact ? <div className="text-sm text-muted-foreground">
                 Submit once after you finish the full form.
               </div> : null}
@@ -1785,7 +1826,7 @@ function AskUserQuestionsCard({
           ) : null}
         </div>
       ) : (
-        <div className="space-y-3">
+        <div className="divide-y divide-border/60">
           {questions.map((question) => {
             const answer = interaction.result?.answers.find(item => item.questionId === question.id);
             const labels = answer?.optionIds.flatMap(id => question.options.find(option => option.id === id && !option.freeText)?.label ?? []) ?? [];
@@ -1793,7 +1834,7 @@ function AskUserQuestionsCard({
             return (
               <div
                 key={question.id}
-                className={uiStyle("rounded-2xl border border-border/70 bg-background/82 p-4", "rounded-2xl border border-border/70 bg-card p-4")}
+                className="py-3 first:pt-0 last:pb-0"
               >
                 <div className="text-sm font-semibold text-foreground">
                   {question.prompt}
@@ -4454,6 +4495,7 @@ export function IssueThreadInteractionCard({
   currentUserId,
   questionView = "task",
   userLabelMap,
+  userProfileMap,
   onAcceptInteraction,
   onRejectInteraction,
   onSubmitInteractionAnswers,
@@ -4588,7 +4630,7 @@ export function IssueThreadInteractionCard({
         <div className={cn("p-4 space-y-3", ANALYTICS_MASK_CLASS)}>
           {interaction.status === "pending" ? <InteractionAudienceLine audience={audience} /> : null}
           <SuggestTasksCard interaction={interaction} agentMap={agentMap} currentUserId={currentUserId}
-            userLabelMap={userLabelMap} externalReferences={externalReferences}
+            userLabelMap={userLabelMap} userProfileMap={userProfileMap} externalReferences={externalReferences}
             onAcceptInteraction={onAcceptInteraction} onRejectInteraction={onRejectInteraction} />
         </div>
       </CoordinatorTaskCommitment>
@@ -4794,6 +4836,7 @@ export function IssueThreadInteractionCard({
               agentMap={agentMap}
               currentUserId={currentUserId}
               userLabelMap={userLabelMap}
+              userProfileMap={userProfileMap}
               externalReferences={externalReferences}
               onAcceptInteraction={onAcceptInteraction}
               onRejectInteraction={onRejectInteraction}

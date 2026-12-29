@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { Board, type Row } from "./client.js";
 import { answerTo, FINISHED, handedOff, ownReactions } from "./metrics.js";
-import type { Scenario, Step, Trace, TraceTask, WaitFor } from "./types.js";
+import type { Scenario, Step, Trace, TraceCard, TraceTask, WaitFor } from "./types.js";
 
 const POLL_MS = 1_000;
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -63,6 +63,15 @@ export async function runScenario(board: Board, scenario: Scenario, options: { p
     while (step.waitFor && !reached(trace, step.waitFor) && Date.now() < deadline) { await observe(); await sleep(POLL_MS); }
     await pause((step.after ?? 0) * 1_000, observe);
     if (step.restartFirst) await restart(board, options.restart!);
+    if (step.answersTaskQuestion) {
+      const card = openTaskQuestion(trace);
+      if (!card) { console.log(`    no question to answer for ${step.key}`); continue; }
+      await answerCard(board, card, step.say);
+      trace.cards.find(entry => entry.id === card.id)!.answer = { text: step.say, at: Date.now() };
+      await observe();
+      console.log(`    ${((Date.now() - startedAt) / 1000).toFixed(0).padStart(4)} s  answered ${step.key}`);
+      continue;
+    }
     const attached = step.file ? { attachmentIds: [(await board.upload(`/companies/${company.id}/issues/${chat.id}/attachments`, step.file)).id] } : {};
     const replyTo = replyTarget(trace, step, steps);
     const sentAt = Date.now();
@@ -90,6 +99,22 @@ export async function runScenario(board: Board, scenario: Scenario, options: { p
   return trace;
 }
 
+const openTaskQuestion = (trace: Trace) => trace.cards.find(card => card.issueId !== trace.chatId && card.kind === "ask_user_questions" && card.status === "pending" && card.inChat);
+export function answersFor(questions: Row[], say: string) {
+  const chosen = new RegExp(`(^|[^\\p{L}\\p{N}-])${say.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\p{L}\\p{N}-])`, "iu");
+  const matched = questions.map(question => (question.options ?? []).filter((option: Row) => chosen.test(option.label)));
+  const anyChosen = matched.some(options => options.length === 1);
+  return questions.map((question, index) => {
+    const options = matched[index]!;
+    return options.length === 1
+      ? { questionId: question.id, optionIds: [options[0].id] }
+      : { questionId: question.id, optionIds: [], otherText: anyChosen ? "You decide." : say };
+  });
+}
+async function answerCard(board: Board, card: TraceCard, say: string) {
+  const row = (await board.get<Row[]>(`/issues/${card.issueId}/interactions`)).find(entry => entry.id === card.id)!;
+  await board.post(`/issues/${card.issueId}/interactions/${card.id}/respond`, { answers: answersFor(row.payload.questions, say) });
+}
 async function restart(board: Board, command: string) {
   console.log("    restarting the server");
   execFileSync("/bin/sh", ["-c", command], { stdio: "ignore", timeout: 180_000 });
@@ -119,6 +144,7 @@ function reached(trace: Trace, state: WaitFor): boolean {
   if (state === "task-done") {
     return trace.tasks.length === 0 ? reached(trace, "chat-idle") : trace.tasks.some(task => task.statuses.at(-1)?.status === "done");
   }
+  if (state === "task-question") return Boolean(openTaskQuestion(trace));
   if (state === "task-created") return trace.tasks.length > 0;
   if (state === "task-running") {
     const noTask = trace.tasks.length === 0 && Boolean(last) && trace.endedAt - last!.at > 45_000;
@@ -173,11 +199,11 @@ async function snapshot(board: Board, previous: Trace, scope: {
     scope.history.set(issue.id, seen);
     const earlier = previous.tasks.find(task => task.id === issue.id);
     const final = [...FINISHED, "blocked", "in_review"].includes(issue.status);
-    const [documents, taskComments, interactions] = !earlier || changed || final ? await Promise.all([
+    const [documents, taskComments] = !earlier || changed || final ? await Promise.all([
       documentsOf(board, issue.id, earlier?.documents),
-      board.get<Row[]>(`/issues/${issue.id}/comments?order=asc`), board.get<Row[]>(`/issues/${issue.id}/interactions`),
-    ]) : [null, null, null];
-    taskCards.push(...interactions ?? []);
+      board.get<Row[]>(`/issues/${issue.id}/comments?order=asc`),
+    ]) : [null, null];
+    taskCards.push(...await board.get<Row[]>(`/issues/${issue.id}/interactions`));
     tasks.push({
       id: issue.id, identifier: issue.identifier, title: issue.title, description: issue.description ?? "", createdAt: at(issue.createdAt),
       createdByRunId: issue.createdByRunId ?? null, parentId: issue.parentId ?? null, sourceMessageId: handed.get(issue.id)?.sourceCommentId ?? null, handedOff: handed.has(issue.id), ...seen,
@@ -186,12 +212,15 @@ async function snapshot(board: Board, previous: Trace, scope: {
     });
   }
   const knownCards = new Map(previous.cards.map(card => [card.id, card]));
-  for (const card of [...cards, ...taskCards]) knownCards.set(card.id, {
-    id: card.id, issueId: card.issueId, kind: card.kind, status: card.status, at: at(card.createdAt),
-    prompt: JSON.stringify({ title: card.title, summary: card.summary, payload: card.payload }).slice(0, 2_000),
-    sourceMessageIds: [...new Set<string>([card.sourceCommentId, ...(card.originCommentIds ?? [])].filter(Boolean))],
-    inChat: card.issueId === scope.chatId || shownInChat.has(card.id) || Boolean(knownCards.get(card.id)?.inChat),
-  });
+  for (const card of [...cards, ...taskCards]) {
+    const known = knownCards.get(card.id), inChat = card.issueId === scope.chatId || shownInChat.has(card.id);
+    knownCards.set(card.id, {
+      id: card.id, issueId: card.issueId, kind: card.kind, status: card.status, at: at(card.createdAt),
+      prompt: JSON.stringify({ title: card.title, summary: card.summary, payload: card.payload }).slice(0, 2_000),
+      sourceMessageIds: [...new Set<string>([card.sourceCommentId, ...(card.originCommentIds ?? [])].filter(Boolean))],
+      inChat: inChat || Boolean(known?.inChat), shownAt: known?.shownAt ?? (inChat ? now : null), answer: known?.answer,
+    });
+  }
   return {
     ...previous, endedAt: now, chatDocuments, tasks, cards: [...knownCards.values()],
     messages: comments.filter(comment => !scope.warmup.has(comment.id) && !comment.deletedAt).map(comment => ({

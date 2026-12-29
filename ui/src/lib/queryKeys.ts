@@ -881,16 +881,15 @@ export const queryKeys = {
   },
   teams: {
     all: (companyId: string) => ["teams", companyId] as const,
-    list: (companyId: string, opts?: { includeArchived?: boolean; breakGlass?: boolean }) =>
+    list: (companyId: string, opts?: { includeArchived?: boolean }) =>
       [
         "teams",
         companyId,
         "list",
         opts?.includeArchived ? "archived" : "active",
-        opts?.breakGlass ? "break-glass" : "normal",
       ] as const,
-    detail: (companyId: string, teamId: string, opts?: { breakGlass?: boolean }) =>
-      ["teams", companyId, "detail", teamId, opts?.breakGlass ? "break-glass" : "normal"] as const,
+    detail: (companyId: string, teamId: string) =>
+      ["teams", companyId, "detail", teamId] as const,
     forPrincipal: (companyId: string, subjectType: "user" | "agent", subjectId: string) =>
       ["teams", companyId, "principal", subjectType, subjectId] as const,
   },

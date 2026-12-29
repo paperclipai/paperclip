@@ -322,6 +322,8 @@ export interface NativeSession {
     turnId: string | null;
   } | null>;
   usage?(): Promise<Record<string, unknown> | null>;
+  /** Synchronously check latched integrity at completion admission. False requires the normal snapshot probe. */
+  checkProtocolIntegrityIfIdle?(): boolean;
   snapshot(
     options?: NativeSessionSnapshotOptions,
   ): Promise<PersistedNativeSession>;

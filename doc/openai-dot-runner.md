@@ -23,7 +23,8 @@ for request routing and qualification across providers.
    Approve the agent if company policy requires it. Dot uses the shared Runner
    internally; its own experimental toggle does not require enabling the general
    **Paperclip Runner** option and does not enable other Runner providers.
-3. In the agent configuration, choose **Pair Dot**, then **Set up with Dot**.
+3. Choose **Copy setup prompt** in the Dot invitation, or **Pair Dot** and
+   **Set up with Dot** in the agent’s **Harness / Runtime** settings.
    The shared setup-prompt component copies the MCP URL, one-use pairing code,
    expiry, and event instructions. Paste the prompt into your Dot so it can add
    or reuse the private plugin and finish OAuth in its own browser. Dot enters
@@ -33,13 +34,18 @@ for request routing and qualification across providers.
    previewing consumes no code and creates no grant. No operator sign-in in Dot’s browser is
    needed. The personal `/mcp/paperclip` connection
    cannot execute as Dot.
+   If Dot cannot add the plugin, expand **Set up the plugin manually** in the
+   invitation or runtime settings. Follow the ChatGPT Plugins and OAuth steps
+   there, then return to your Dot conversation to finish setup.
 4. The OAuth code approval pairs Dot atomically. Attach the connected plugin
    to the Dot conversation if ChatGPT has not exposed its action tools. Dot calls
    `paperclip_dot_inbox` to verify access, then subscribes to
    `paperclip.dot.mailbox_updated` with the setup company and inbox binding IDs.
    Its callback must pass the signed webhook verification. The prompt stays
-   only in page memory and disappears when its code expires; if you leave the
-   page or the code expires, revoke the pending connection and pair again.
+   only in page memory. An open invitation prepares a fresh prompt when the
+   code expires. After leaving the invitation, use **Create a new prompt** in
+   the same agent’s **Harness / Runtime** settings. Reuse any plugin already
+   added for that agent in ChatGPT.
 5. Choose **Test event delivery**. Dot drains `paperclip_dot_inbox` and confirms
    the readiness challenge. Readiness requires this round trip, not just an
    HTTP acknowledgement from the callback.
@@ -362,11 +368,16 @@ Call `paperclip_dot_capabilities` to discover the bound agent, responsible perso
 | List this Dot’s open assigned tasks | `paperclip_dot_tasks` |
 | Find a task by title or text | `paperclip_dot_search_tasks` |
 | Read the assignee, status, recent comments or document keys | `paperclip_dot_get_task` |
+| Verify which files are attached to a task | `paperclip_dot_get_task` with `includeAttachments: true` |
 | Read a task document’s current revision | `paperclip_dot_read_document` |
 | Find a company agent, person or project | `paperclip_dot_list_agents`, `paperclip_dot_list_people`, `paperclip_dot_list_projects` |
 | Create a task, add a comment or edit a task | `paperclip_dot_create_task`, `paperclip_dot_comment_task`, `paperclip_dot_update_task` |
 
 Direct reads leave task and run counts unchanged. Direct changes act as the paired Dot under its own permissions and the current access of the person who paired it. An assignment or comment can schedule work through the ordinary rules. Paperclip checks current checkout ownership and pending approvals before applying a direct edit, including edits to task metadata. Use one stable request ID and identical arguments on retries. Reconcile an unknown result in Paperclip. New direct writes wait for managed work to finish. Independent reads can proceed during ordinary work when the current assignment also exposes the operation. Private chats and tasks outside the connection's authority remain unavailable.
+
+The optional attachment list contains metadata for up to 10 saved files. An
+available empty list means there are no attachments. If the list is unavailable
+or truncated, tell the user that only part or none of the list could be verified.
 
 For delegated work on an existing assignment, call `paperclip_dot_request_work`. For new work that Dot should carry out, call `paperclip_dot_request_turn` with a prompt and stable UUID. Paperclip creates one visible, Dot-authored intake task and admits it through the ordinary heartbeat and Runner path. Retries reuse its task and wake receipt. If a direct tool is unavailable or denies the request, surface that result to the user. Starting managed work does not supply authority to repeat a denied operation.
 
