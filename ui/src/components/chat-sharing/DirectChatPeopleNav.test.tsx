@@ -8,9 +8,9 @@ import { DirectChatPeopleNav } from "./DirectChatPeopleNav";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const api = vi.hoisted(() => ({ list: vi.fn(), directory: vi.fn() }));
+const api = vi.hoisted(() => ({ list: vi.fn(), directory: vi.fn(), unreadCount: vi.fn() }));
 
-vi.mock("@/api/directChats", () => ({ directChatsApi: { list: api.list } }));
+vi.mock("@/api/directChats", () => ({ directChatsApi: { list: api.list, unreadCount: (...args: unknown[]) => api.unreadCount(...args) } }));
 vi.mock("@/api/access", () => ({ accessApi: { listUserDirectory: api.directory } }));
 vi.mock("@/api/auth", () => ({ authApi: { getSession: async () => ({ user: { id: "user-0" }, session: { userId: "user-0" } }) } }));
 vi.mock("@/hooks/useChatSharingEnabled", () => ({ useChatSharingEnabled: () => true }));
@@ -34,6 +34,7 @@ describe("DirectChatPeopleNav", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    api.unreadCount.mockResolvedValue({ count: 0 });
     client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     container = document.createElement("div");
     document.body.appendChild(container);
@@ -186,6 +187,21 @@ describe("DirectChatPeopleNav", () => {
     expect(container.textContent).toContain("company-2 message 0");
     expect(container.textContent).not.toContain("company-1 message");
     expect(container.textContent).toContain("Show older conversations");
+  });
+
+  it("shows a failed unread count, the number behind the Chat badge, with a retry", async () => {
+    api.directory.mockResolvedValue(people(2));
+    api.list.mockResolvedValue([]);
+    api.unreadCount.mockRejectedValueOnce(new Error("count down"));
+    await render(<DirectChatPeopleNav companyId="company-1" />);
+    expect(container.textContent).toContain("count down");
+    // The people stay listed.
+    expect(container.querySelectorAll("a").length).toBeGreaterThan(0);
+    await act(async () => {
+      [...container.querySelectorAll("button")].find((button) => /retry|try again/i.test(button.textContent ?? ""))!.click();
+    });
+    for (let turn = 0; turn < 4; turn += 1) await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+    expect(container.textContent).not.toContain("count down");
   });
 
   it("keeps the older-conversations button when a search matches nobody listed", async () => {

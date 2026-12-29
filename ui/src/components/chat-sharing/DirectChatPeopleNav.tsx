@@ -14,7 +14,7 @@ import { queryKeys } from "@/lib/queryKeys";
 import { Link, useLocation } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import { directChatPath } from "@/lib/direct-chat-path";
-import { directChatListQueryOptions } from "@/lib/directChatsQuery";
+import { directChatListQueryOptions, directChatUnreadCountQueryOptions } from "@/lib/directChatsQuery";
 
 /** The name shown for a person who is no longer in the company directory. */
 export const FORMER_TEAMMATE = "Former teammate";
@@ -83,6 +83,9 @@ export function useDirectChatPeople(companyId: string | null, search = "") {
       previousQuery?.queryKey[1] === (companyId ?? "") ? previous : undefined,
     staleTime: 30_000,
   });
+  // The count behind the Chat badge in the navigation. It is read here too,
+  // from the same cache entry, so a failure of it is shown where the badge points.
+  const countQuery = useQuery(directChatUnreadCountQueryOptions(companyId, { enabled }));
   const directory = directoryQuery.data;
   const olderPages = olderQuery.data?.pages;
   const chats = useMemo(() => {
@@ -146,7 +149,9 @@ export function useDirectChatPeople(companyId: string | null, search = "") {
       ? { error: chatsQuery.error, action: "load your conversations with people", retry: () => void chatsQuery.refetch(), retrying: chatsQuery.isFetching }
       : olderQuery.error
         ? { error: olderQuery.error, action: "load older conversations", retry: () => void olderQuery.fetchNextPage(), retrying: olderQuery.isFetching }
-        : null;
+        : countQuery.error && countQuery.data === undefined
+          ? { error: countQuery.error, action: "count your unread conversations", retry: () => void countQuery.refetch(), retrying: countQuery.isFetching }
+          : null;
   return { enabled: enabled && !!currentUserId, people, failure, older };
 }
 
