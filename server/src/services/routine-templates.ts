@@ -178,6 +178,7 @@ function resolveAutoFillValue(
   if (!connected) return undefined;
 
   if (field === "login" || field === "username" || field === "handle") {
+    if (service === "github") return connected.githubLogin ?? undefined;
     return connected.githubLogin ?? connected.accountLabel ?? undefined;
   }
   if (field === "project" || field === "project_slug") {
