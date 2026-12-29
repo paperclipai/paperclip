@@ -32,6 +32,9 @@ export async function prepareAgentHire(db: Db, companyId: string, input: CreateA
     ? { adapterType: data.adapterType ?? "process", adapterConfig: isPlainRecord(data.adapterConfig) ? data.adapterConfig : {} }
     : await resolveNewAgentRunnerForCompany(db, companyId, {
         ...data, adapterConfig: isPlainRecord(data.adapterConfig) ? data.adapterConfig : {}, runner,
+        // A built-in that still needs setup cannot run yet, so like any setup draft it may have no model.
+        setupOnly: options?.setupOnly === true
+          || (options?.allowBuiltInAgentMetadata === true && data.metadata?.paperclipBuiltInSetupRequired === true),
         defaultEnvironmentId: data.defaultEnvironmentId ?? undefined,
       });
   data.adapterType = selection.adapterType;
