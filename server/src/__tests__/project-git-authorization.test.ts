@@ -232,6 +232,9 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     });
     it.each(["cloud_tenant", "session", "board_key"] as const)("blocks %s Cloud owner elevation from silently bypassing another user's private project until explicit membership is granted", async source => {
       const f = await projectAuthorizationFixture();
+      // Save GitHub consent while the project is still open so background resolve() reaches
+      // the private-project access check rather than failing earlier on missing consent.
+      await f.service.set(f.input.companyId, f.project.id, "A", f.selected.id);
       await db.update(projects).set({ visibility: "private", privacyOwnerUserId: "B" }).where(eq(projects.id, f.project.id));
       vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "fixture-tenant-token");
       vi.stubEnv("PAPERCLIP_CLOUD_API_ORIGIN", "https://cloud.example.invalid");
@@ -255,10 +258,11 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
           companyIds: [f.input.companyId], isInstanceAdmin: true }; next(); });
         app.use("/api", projectRoutes(db)); app.use(errorHandler);
         // Even with Cloud owner elevation enabled, non-members cannot silently access or authorize another user's private project.
+        vault.resolveUserSecretValue.mockClear();
         expect((await request(app).put(`/api/projects/${f.project.id}/git-authorization`).send({ grantId: f.selected.id })).status).toBe(404);
-        await expect(authorize()).rejects.toThrow("private");
+        await expect(authorize()).rejects.toThrow("Project is private");
         const cleanup = { ...f.scope, workspaceId: f.workspace.id, operation: "remove" as const };
-        await expect(f.service.resolve(f.request, cleanup)).rejects.toThrow("private");
+        await expect(f.service.resolve(f.request, cleanup)).rejects.toThrow("Project is private");
         expect(vault.resolveUserSecretValue).not.toHaveBeenCalled();
 
         // Once explicitly granted project membership, authorization and resolution succeed even without Cloud elevation.
