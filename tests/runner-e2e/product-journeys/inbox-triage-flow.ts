@@ -20,6 +20,8 @@ export async function openPersonalInbox(context: Pick<JourneyContext, "page" | "
   await inboxStep(`inbox_${view}_view_unavailable`, async () => {
     await page.goto(`${api.origin}/${company.issuePrefix}/inbox/${view}`, { waitUntil: "domcontentloaded" });
     const search = page.getByPlaceholder(/^Search (?:inbox|tasks)(?:…|\.\.\.)$/i);
+    // ToolbarSearch keeps its input at zero width until focus expands it.
+    await search.focus(readiness);
     await expect(search).toBeVisible(readiness);
     // Global search supplements the inbox with other results whose read and
     // archive controls differ. Act on the real personal view, scoped by row ID.
