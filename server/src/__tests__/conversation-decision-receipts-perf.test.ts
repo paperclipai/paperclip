@@ -149,7 +149,7 @@ describe("conversationDecisionReceiptsService ACL deduplication and pending-ques
 
     const pgDialect = new PgDialect();
     const scopeWheres = whereConditions.slice(1);
-    expect(scopeWheres).toHaveLength(2);
+    expect(scopeWheres).toHaveLength(3);
     for (const scopeWhere of scopeWheres) {
       expect(scopeWhere.condition).toBeDefined();
       const compiled = pgDialect.sqlToQuery(scopeWhere.condition!);
@@ -328,6 +328,7 @@ describe("conversationDecisionReceiptsService ACL deduplication and pending-ques
     expect(queriedTables).toEqual([
       "issue_thread_interactions",
       "chat_task_handoffs",
+      "chat_task_handoffs",
       "issues",
     ]);
     expect(taskQuestionsMock).toHaveBeenCalledTimes(1);
@@ -366,7 +367,7 @@ describe("conversationDecisionReceiptsService ACL deduplication and pending-ques
     const taskScopeWheres = whereConditions.filter(
       (entry) => entry.table === "chat_task_handoffs" || entry.table === "issues",
     );
-    expect(taskScopeWheres).toHaveLength(2);
+    expect(taskScopeWheres).toHaveLength(3);
     for (const entry of taskScopeWheres) {
       expect(entry.condition).toBeDefined();
       const compiled = pgDialect.sqlToQuery(entry.condition!);
@@ -406,7 +407,7 @@ describe("conversationDecisionReceiptsService ACL deduplication and pending-ques
     const taskScopeWheres = whereConditions.filter(
       (entry) => entry.table === "chat_task_handoffs" || entry.table === "issues",
     );
-    expect(taskScopeWheres).toHaveLength(2);
+    expect(taskScopeWheres).toHaveLength(3);
     for (const entry of taskScopeWheres) {
       expect(entry.condition).toBeDefined();
       const compiled = pgDialect.sqlToQuery(entry.condition!);

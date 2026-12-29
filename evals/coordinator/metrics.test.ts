@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { answerTo, firstSign, measure, outcomes, passedOn, repeatedReports, universalChecks } from "./metrics.js";
+import { QUESTION_DEADLINE_MS, questionNotRepeated, questionPromoted } from "./checks.js";
 import { expectationChecks, transcript } from "./judge.js";
 import type { Trace } from "./types.js";
 
@@ -26,6 +27,24 @@ describe("coordinator metrics", () => {
     expect(outcomes(trace)[0]!.lagMs).toBe(10_000);
     trace.messages.push({ id: "a3", at: 90_000, actor: "agent", body: "Again: EV-2 is done.", step: null, runId: "r3", replyTo: [], reactions: [] });
     expect(failed(trace)).toEqual(["no-repeated-report"]);
+  });
+  it("tells a task's question in the chat from one that only shows on the task", () => {
+    const trace = base();
+    expect(questionPromoted(trace, "task")).toMatchObject({ passed: false, detail: "no task asked the person a question" });
+    const card = { id: "c", issueId: "t1", kind: "ask_user_questions", status: "pending", at: 20_000, prompt: "", inChat: false, shownAt: null };
+    trace.cards = [card];
+    expect(questionPromoted(trace, "task").passed).toBe(false);
+    trace.cards = [{ ...card, inChat: true, shownAt: 20_000 + QUESTION_DEADLINE_MS + 1 }];
+    expect(questionPromoted(trace, "task").passed).toBe(false);
+    trace.cards = [{ ...card, inChat: true, shownAt: 21_000, status: "answered", answer: { text: "gold", at: 26_000 } }];
+    expect(questionPromoted(trace, "task").passed).toBe(true);
+    expect(questionPromoted(trace, "subtask").passed).toBe(false);
+    trace.tasks[0]!.parentId = "parent";
+    expect(questionPromoted(trace, "subtask").passed).toBe(true);
+    expect(transcript(trace)).toContain("26 s  PERSON answered that card in the chat: gold");
+    expect(questionNotRepeated(trace).passed).toBe(true);
+    trace.cards.push({ ...card, id: "own", issueId: "chat" });
+    expect(questionNotRepeated(trace).passed).toBe(false);
   });
   it("counts the report of a reopened task as a new report", () => {
     const trace = base(), task = trace.tasks[0]!;
