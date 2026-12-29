@@ -25,6 +25,14 @@ export function directChatRoutes(db: Db) {
     res.json(await svc.list(companyId, userId, query.data));
   });
 
+  // Before the route with a person's id, which would otherwise take this path.
+  router.get("/companies/:companyId/direct-chats/unread-count", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    const userId = requireBoardUser(req);
+    res.json({ count: await svc.unreadCount(companyId, userId) });
+  });
+
   router.get("/companies/:companyId/direct-chats/:userId", async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);

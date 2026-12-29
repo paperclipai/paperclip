@@ -609,6 +609,29 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
     expect(chat!.lastMessageAt.getTime() - startedAt).toBeGreaterThanOrEqual(60);
   });
 
+  it("counts the conversations that hold something unread, a message or a share", async () => {
+    const ctx = await seed();
+    const chats = `/api/companies/${ctx.companyId}/direct-chats`;
+    const third = await ctx.human();
+    const fourth = await ctx.human();
+    const count = async (viewer: string) => (await ctx.as(viewer).get(`${chats}/unread-count`)).body;
+    expect(await count(ctx.recipient)).toEqual({ count: 0 });
+
+    // A message from one person, a share from another, and a conversation the viewer wrote in last.
+    await ctx.as(ctx.sender).post(`${chats}/${ctx.recipient}/messages`).send({ body: "Hello" });
+    const { issue, comment } = await ctx.task("open");
+    await ctx
+      .as(third)
+      .post(`/api/companies/${ctx.companyId}/chat-shares`)
+      .send({ issueId: issue.id, items: [{ type: "comment", id: comment.id }], recipients: [{ type: "user", id: ctx.recipient }] });
+    await ctx.as(ctx.recipient).post(`${chats}/${fourth}/messages`).send({ body: "Mine" });
+    expect(await count(ctx.recipient)).toEqual({ count: 2 });
+    // The senders have nothing unread, and a read takes a conversation off the count.
+    expect(await count(ctx.sender)).toEqual({ count: 0 });
+    await ctx.as(ctx.recipient).post(`${chats}/${ctx.sender}/read`).send({});
+    expect(await count(ctx.recipient)).toEqual({ count: 1 });
+  });
+
   it("pages through the caller's conversations, so an older one stays reachable", async () => {
     const ctx = await seed();
     const chats = `/api/companies/${ctx.companyId}/direct-chats`;

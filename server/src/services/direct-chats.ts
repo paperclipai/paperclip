@@ -72,6 +72,29 @@ export function directChatService(db: Db) {
 
   return {
     /**
+     * How many of the caller's conversations hold something unread, a message
+     * or a share. One statement over every conversation, so the count is
+     * complete however long the list is.
+     */
+    async unreadCount(companyId: string, userId: string): Promise<number> {
+      await shares.assertEnabled();
+      const myLastReadAt = sql`coalesce(case when ${directChats.userLowId} = ${userId} then ${directChats.userLowLastReadAt} else ${directChats.userHighLastReadAt} end, '-infinity'::timestamptz)`;
+      const [row] = await db
+        .select({ count: sql<number>`count(*)::int` })
+        .from(directChats)
+        .where(
+          and(
+            eq(directChats.companyId, companyId),
+            or(eq(directChats.userLowId, userId), eq(directChats.userHighId, userId)),
+            // A conversation with nothing after the read time is skipped without reading its messages.
+            sql`${directChats.lastMessageAt} > ${myLastReadAt}`,
+            sql`exists (select 1 from ${directChatMessages} where ${directChatMessages.chatId} = ${directChats.id} and ${directChatMessages.authorUserId} <> ${userId} and ${directChatMessages.createdAt} > ${myLastReadAt})`,
+          ),
+        );
+      return row?.count ?? 0;
+    },
+
+    /**
      * One page of the caller's conversations, most recently active first. A
      * page of `limit` entries or more may have older ones after it: they are
      * the page whose `before` is the `lastMessageAt` of entry number `limit`.

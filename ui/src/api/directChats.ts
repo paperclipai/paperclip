@@ -13,6 +13,8 @@ export const directChatsApi = {
    */
   list: (companyId: string, before?: string | null) =>
     api.get<DirectChatSummary[]>(`${base(companyId)}${before ? `?before=${encodeURIComponent(before)}` : ""}`),
+  /** How many conversations hold something unread, a message or a share. */
+  unreadCount: (companyId: string) => api.get<{ count: number }>(`${base(companyId)}/unread-count`),
   /** One page of the conversation with a person, oldest first. Pass the previous page's `nextBefore` for older messages. */
   getThread: (companyId: string, userId: string, before?: string | null, options?: RequestOptions) =>
     api.get<DirectChatThread>(`${withPerson(companyId, userId)}${before ? `?before=${encodeURIComponent(before)}` : ""}`, options),

@@ -6,9 +6,9 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useUnreadDirectChatCount } from "./useUnreadDirectChatCount";
 
-const state = vi.hoisted(() => ({ sharing: true, list: vi.fn() }));
+const state = vi.hoisted(() => ({ sharing: true, unreadCount: vi.fn() }));
 vi.mock("@/hooks/useChatSharingEnabled", () => ({ useChatSharingEnabled: () => state.sharing }));
-vi.mock("@/api/directChats", () => ({ directChatsApi: { list: state.list } }));
+vi.mock("@/api/directChats", () => ({ directChatsApi: { unreadCount: state.unreadCount } }));
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -24,7 +24,7 @@ describe("useUnreadDirectChatCount", () => {
     container?.remove();
     container = root = null;
     state.sharing = true;
-    state.list.mockReset();
+    state.unreadCount.mockReset();
   });
   const mount = async () => {
     container = document.createElement("div");
@@ -36,14 +36,15 @@ describe("useUnreadDirectChatCount", () => {
     return container.textContent;
   };
 
-  it("counts the conversations that hold something unread", async () => {
-    state.list.mockResolvedValue([{ id: "a", unreadCount: 3 }, { id: "b", unreadCount: 0 }, { id: "c", unreadCount: 1 }]);
+  it("shows the server's count of conversations that hold something unread", async () => {
+    state.unreadCount.mockResolvedValue({ count: 2 });
     expect(await mount()).toBe("2");
+    expect(state.unreadCount).toHaveBeenCalledWith("company-1");
   });
 
   it("is zero and requests nothing while Chat sharing is off", async () => {
     state.sharing = false;
     expect(await mount()).toBe("0");
-    expect(state.list).not.toHaveBeenCalled();
+    expect(state.unreadCount).not.toHaveBeenCalled();
   });
 });
