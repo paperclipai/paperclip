@@ -3,8 +3,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  activityLog, agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb,
-  dotRunnerAssignments, grokBotDispatches, heartbeatRuns, issueComments, issues, mcpEventSubscriptions, mcpMutationReceipts, nativeRunFinalizations, projects,
+  activityLog, agents, agentWakeupRequests, approvals, authUsers, companies, companyMemberships, createDb,
+  dotRunnerAssignments, grokBotDispatches, heartbeatRuns, issueApprovals, issueComments, issues, mcpEventSubscriptions, mcpMutationReceipts, nativeRunFinalizations, projects,
 } from "@paperclipai/db";
 import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { and, eq, sql } from "drizzle-orm";
@@ -461,6 +461,60 @@ describe("direct paired agent MCP through the task routes", () => {
     expect(await db.select({ id: issues.id, title: issues.title }).from(issues).where(eq(issues.companyId, f.companyId))).toEqual([
       { id: replay.task.id, title: inputs[winner]!.title },
     ]);
+  });
+
+  it.each(directProviders)("$provider rechecks checkout ownership and approvals under the lock for direct metadata edits", async ({ provider, prefix }) => {
+    const f = await fixture(provider);
+    const app = makeApp();
+    const [peer] = await db.insert(agents).values({ companyId: f.companyId, name: "Peer", role: "engineer" }).returning({ id: agents.id });
+    const [task] = await db.insert(issues).values({ companyId: f.companyId, title: "Original title", status: "todo" }).returning();
+    const taskId = task!.id;
+    const edit = { taskId, title: "Edited title", description: "Edited description", priority: "high" };
+    const updateTask = (fields: Record<string, unknown> = edit) =>
+      send(app, f.token, `${prefix}_update_task`, { requestId: randomUUID(), ...fields });
+
+    let checkedOutResponse: request.Response | undefined;
+    let queuedEdit: Promise<request.Response> | undefined;
+    try {
+      await db.transaction(async tx => {
+        await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, taskId)).for("update");
+        const [backend] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+        queuedEdit = updateTask().then(response => response);
+        await Promise.race([
+          vi.waitFor(async () => {
+            const [activity] = await db.execute<{ waiting: boolean }>(sql`select exists (
+              select 1 from pg_stat_activity where datname = current_database() and ${backend!.pid} = any(pg_blocking_pids(pid))
+            ) as waiting`);
+            expect(activity?.waiting).toBe(true);
+          }, { timeout: 8_000, interval: 25 }),
+          queuedEdit.then(response => { throw new Error(`Edit ended before waiting on the task lock: ${JSON.stringify(response.body.result?.structuredContent)}`); }),
+        ]);
+        const [run] = await tx.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: peer!.id,
+          issueId: taskId, nativeIssueId: taskId, status: "running", invocationSource: "assignment",
+        }).returning({ id: heartbeatRuns.id });
+        await tx.update(issues).set({ status: "in_progress", assigneeAgentId: peer!.id,
+          checkoutRunId: run!.id, executionRunId: run!.id }).where(eq(issues.id, taskId));
+      });
+    } finally {
+      checkedOutResponse = await queuedEdit;
+    }
+    expect(checkedOutResponse?.body.result.structuredContent).toMatchObject({ outcome: "rejected", status: 409, code: "MCP_ACTIVE_EXECUTION" });
+    const [checkedOut] = await db.select().from(issues).where(eq(issues.id, taskId));
+    expect(checkedOut).toMatchObject({ title: task!.title, description: task!.description, priority: task!.priority });
+
+    await db.update(agents).set({ reportsTo: f.agentId }).where(eq(agents.id, peer!.id));
+    expect((await updateTask()).body.result.structuredContent).toMatchObject({ outcome: "completed" });
+    const [managed] = await db.select().from(issues).where(eq(issues.id, taskId));
+    expect(managed).toMatchObject({ title: edit.title, description: edit.description, priority: edit.priority,
+      checkoutRunId: checkedOut!.checkoutRunId, executionRunId: checkedOut!.executionRunId });
+
+    const [approval] = await db.insert(approvals).values({ companyId: f.companyId, type: "approve_ceo_strategy", payload: {} }).returning();
+    await db.insert(issueApprovals).values({ companyId: f.companyId, issueId: taskId, approvalId: approval!.id });
+    expect((await updateTask({ taskId, priority: "low" })).body.result.structuredContent).toMatchObject({
+      outcome: "rejected", status: 403, code: "MCP_REVIEW_REQUIRED",
+    });
+    const [afterApproval] = await db.select().from(issues).where(eq(issues.id, taskId));
+    expect(afterApproval).toMatchObject({ priority: "high", executionRunId: checkedOut!.executionRunId });
   });
 
   it.each(directProviders)("$provider keeps managed admission fenced while a durable direct write reservation is pending", async ({ provider, prefix }) => {
