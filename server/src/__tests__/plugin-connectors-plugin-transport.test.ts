@@ -19,7 +19,7 @@ import { join } from "node:path";
 import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  agents, approvals, companies, companyMemberships, createDb, heartbeatRuns, issues, pluginConnectorLegacyAccess, principalPermissionGrants, toolActionRequests, toolInvocations,
+  agents, approvals, companies, companyMemberships, createDb, heartbeatRuns, issues, pluginConnectorLegacyAccess, principalPermissionGrants, toolActionRequests, toolInvocations, toolPolicies,
   plugins, toolConnectionInstalls, toolConnections, toolProfileBindings, toolProfileEntries, toolProfiles,
 } from "@paperclipai/db";
 import { pluginAppSlug, pluginManifestV1Schema, type PaperclipPluginManifestV1 } from "@paperclipai/shared";
@@ -427,5 +427,26 @@ const support = await getEmbeddedPostgresTestSupport();
     expect((await search(a)).tools).toEqual([]);
     await expect(call(a)).rejects.toThrow();
     expect(executeTool).toHaveBeenCalledTimes(3);
+
+    await finish(ids);
+    await db.insert(toolPolicies).values({ companyId: f.company.id, name: "Review previews", policyType: "require_approval", selectors: { toolName } });
+    await expect(call(a, randomUUID(), { page: "pricing" })).rejects.toMatchObject({ reasonCode: "approval_required" });
+    const [waiting] = await db.select().from(toolActionRequests).where(and(eq(toolActionRequests.companyId, f.company.id), eq(toolActionRequests.status, "pending")));
+    await finish([]);
+    expect.soft(await listed()).toEqual([]);
+    expect.soft((await search(a)).tools).toEqual([]);
+    const blocked = await call(a, randomUUID(), { page: "contact" }).catch(error => error);
+    expect.soft(blocked.reasonCode).not.toBe("approval_required");
+    await f.gateway.approveActionRequest({ companyId: f.company.id, actionRequestId: waiting!.id, actor: { userId: actor.actorId } }).catch(() => undefined);
+    expect.soft(executeTool).toHaveBeenCalledTimes(3);
+    const [refused] = await db.select().from(toolActionRequests).where(eq(toolActionRequests.id, waiting!.id));
+    expect(refused!.status).not.toBe("executed");
+
+    await db.update(toolPolicies).set({ policyType: "allow" }).where(eq(toolPolicies.name, "Review previews"));
+    expect(await listed()).toEqual([]);
+    await db.update(toolPolicies).set({ policyType: "require_approval", selectors: {} }).where(eq(toolPolicies.name, "Review previews"));
+    expect(await listed()).toEqual([]);
+    await finish(ids);
+    expect(await listed()).toHaveLength(1);
   });
 });

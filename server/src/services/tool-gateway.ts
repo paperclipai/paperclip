@@ -1883,10 +1883,10 @@ export function createToolGatewayService(
    * The implicit connector of a legacy plugin tool, when it is installed for
    * this agent: its connection and the catalog entry for this tool.
    */
-  async function legacyPluginToolBinding(companyId: string, agentId: string, toolName: string) {
+  async function legacyPluginToolBinding(companyId: string, agentId: string, toolName: string, database: Db = db) {
     const separator = toolName.indexOf(":");
     if (separator <= 0) return null;
-    const [row] = await db
+    const [row] = await database
       .select({ connectionId: toolConnections.id, applicationId: toolConnections.applicationId, catalogEntryId: toolCatalogEntries.id })
       .from(toolConnections)
       .innerJoin(toolConnectionInstalls, and(
@@ -1934,30 +1934,46 @@ export function createToolGatewayService(
     decisionOptions: Parameters<typeof decideGatewayPolicy>[1] = {},
   ): Promise<ToolAccessDecision> {
     const decision = await decideGatewayPolicy(input, decisionOptions);
+    const restricted = await decideLegacyPluginRestriction(input, decision, decisionOptions);
+    return !restricted || restricted.allowed || restricted.decision === decision.decision ? decision : restricted;
+  }
+
+  async function decideLegacyPluginRestriction(
+    input: ToolAccessDecisionInput,
+    decision: ToolAccessDecision,
+    decisionOptions: Parameters<typeof decideGatewayPolicy>[1],
+    policy?: Parameters<typeof decideGatewayPolicy>[2],
+    database: Db = db,
+  ): Promise<ToolAccessDecision | null> {
     const agentId = input.actor.agentId;
-    if (decision.decision !== "allow" || input.request.providerType !== "paperclip_plugin" || !agentId) return decision;
-    const binding = await legacyPluginToolBinding(input.companyId, agentId, input.request.toolName);
-    if (!binding) return decision;
-    const restricted = await decideGatewayPolicy({
+    if (!decision.allowed && decision.decision !== "require_approval") return null;
+    if (input.request.providerType !== "paperclip_plugin" || !agentId) return null;
+    const binding = await legacyPluginToolBinding(input.companyId, agentId, input.request.toolName, database);
+    if (!binding) return null;
+    return decideGatewayPolicy({
       ...input,
       consumeRateLimit: false,
       request: {
         ...input.request,
         toolName: `legacy-plugin-tool:${binding.catalogEntryId}`,
+        upstreamToolName: `legacy-plugin-tool:${binding.catalogEntryId}`,
         applicationId: binding.applicationId,
         connectionId: binding.connectionId,
         catalogEntryId: binding.catalogEntryId,
       },
-    }, { ...decisionOptions, cache: undefined });
-    return restricted.decision === "allow" ? decision : restricted;
+    }, { ...decisionOptions, cache: undefined, connectionRulesOnly: true }, policy, database);
   }
 
   const policyService = {
     ...basePolicyService,
     decide: decideWithLegacyPluginRules,
     admitInvocation(input: ToolAccessDecisionInput, invocationId: string, claim?: ToolApprovalClaim) {
-      return basePolicyService.admitInvocation(input, invocationId, claim, (policy, admissionInput, transaction) =>
-        decideGatewayPolicy(admissionInput, { admittedInvocationId: invocationId, requiredGatewayAction: "tools/call" }, policy, transaction));
+      return basePolicyService.admitInvocation(input, invocationId, claim, async (policy, admissionInput, transaction) => {
+        const requiredGatewayAction = "tools/call" as const;
+        const admitted = await decideGatewayPolicy(admissionInput, { admittedInvocationId: invocationId, requiredGatewayAction }, policy, transaction);
+        const restricted = await decideLegacyPluginRestriction(admissionInput, admitted, { requiredGatewayAction }, policy, transaction);
+        return restricted && !restricted.allowed && restricted.decision !== "require_approval" ? restricted : admitted;
+      });
     },
   };
 
