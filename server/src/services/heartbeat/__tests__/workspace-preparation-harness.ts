@@ -38,6 +38,7 @@ import {
 } from "../workspace-preparation.js";
 import { buildNativeExecutionInput } from "../../native-runtime/native-execution-input.js";
 import { nativeRuntimeContextFixture } from "../../native-runtime/runtime-context.test-fixture.js";
+import { resetTables } from "../../../__tests__/helpers/reset-tables.js";
 
 const execFile = promisify(execFileCallback);
 
@@ -80,7 +81,7 @@ export function useWorkspacePreparationHarness() {
       : await startEmbeddedPostgresTestDatabase("paperclip-workspace-preparation");
     db = createDb(database.connectionString);
     await db.execute(sql`set client_min_messages = warning`);
-    if (external) await db.execute(sql`truncate table environments restart identity cascade`);
+    if (external) await resetTables(db, "environments");
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   afterAll(async () => {
@@ -93,7 +94,7 @@ export function useWorkspacePreparationHarness() {
   beforeEach(async () => {
     persistenceBefore = new Map(persistenceKeys.map((key) => [key, process.env[key]]));
     vi.restoreAllMocks();
-    await db.execute(sql`truncate table companies, plugins restart identity cascade`);
+    await resetTables(db, "companies", "plugins");
     await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
   });
 

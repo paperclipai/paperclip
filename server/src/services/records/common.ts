@@ -43,7 +43,7 @@ import {
 } from "@paperclipai/shared";
 import { badRequest, forbidden, notFound, unprocessable } from "../../errors.js";
 import { authorizationService, type AuthorizationActor } from "../authorization.js";
-import { getActorTeamIds } from "../authorization-read-scope.js";
+import { getActorTeamIds, resolveActorResponsibleUserIds } from "../authorization-read-scope.js";
 import { authorizeAndAuditTeamBreakGlass, isBreakGlassRequested } from "../team-break-glass.js";
 import { teamService } from "../teams.js";
 import {
@@ -1418,21 +1418,64 @@ export async function putPermissionsForDatabase(
 
     const grantsToInsert = [...input.permissions];
     if (
-      lockedDatabase.accessMode !== "restricted" &&
       nextAccessMode === "restricted" &&
       actor?.actorType === "agent" &&
-      actor.agentId &&
-      !seenPrincipals.has(`agent:${actor.agentId}`)
+      actor.agentId
     ) {
-      grantsToInsert.push({
-        principalType: "agent",
-        principalId: actor.agentId,
-        canRead: true,
-        canCreate: true,
-        canUpdate: true,
-        canDelete: true,
-        canManageSchema: true,
-      });
+      if (!seenPrincipals.has(`agent:${actor.agentId}`)) {
+        seenPrincipals.add(`agent:${actor.agentId}`);
+        grantsToInsert.push({
+          principalType: "agent",
+          principalId: actor.agentId,
+          canRead: true,
+          canCreate: true,
+          canUpdate: true,
+          canDelete: true,
+          canManageSchema: true,
+        });
+      }
+      const responsibleUserIds = resolveActorResponsibleUserIds(
+        toAuthorizationActorForRecords(actor, lockedDatabase.companyId),
+      );
+      if (responsibleUserIds.length > 0) {
+        const manageTeamIds = grantsToInsert
+          .filter((grant) => grant.principalType === "team" && grant.canManageSchema === true)
+          .map((grant) => grant.principalId.trim());
+        const coveredUsers = new Set<string>();
+        if (manageTeamIds.length > 0) {
+          const teamMemberRows = await tx
+            .select({ subjectId: teamMembers.subjectId })
+            .from(teamMembers)
+            .where(
+              and(
+                eq(teamMembers.companyId, lockedDatabase.companyId),
+                inArray(teamMembers.teamId, manageTeamIds),
+                eq(teamMembers.subjectType, "user"),
+                inArray(teamMembers.subjectId, responsibleUserIds),
+              ),
+            );
+          for (const row of teamMemberRows) coveredUsers.add(row.subjectId);
+        }
+        for (const userId of responsibleUserIds) {
+          if (
+            userId === lockedDatabase.createdByUserId ||
+            seenPrincipals.has(`user:${userId}`) ||
+            coveredUsers.has(userId)
+          ) {
+            continue;
+          }
+          seenPrincipals.add(`user:${userId}`);
+          grantsToInsert.push({
+            principalType: "user",
+            principalId: userId,
+            canRead: true,
+            canCreate: true,
+            canUpdate: true,
+            canDelete: true,
+            canManageSchema: true,
+          });
+        }
+      }
     }
 
     let insertedRows: RecordDatabasePermissionRow[] = [];
