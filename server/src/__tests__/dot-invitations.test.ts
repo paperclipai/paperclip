@@ -387,9 +387,9 @@ it("keeps Duet opt-in, resumes one named invitation and fences stale and cross-p
     const second = await request(app).post(bindingPath).send({ replaceBindingId: first.body.bindingId }).expect(201);
     expect(second.body.bindingId).not.toBe(first.body.bindingId);
     await request(app).delete(bindingPath).send({ bindingId: first.body.bindingId }).expect(409);
-    const other = bindingPath.replace("duet-binding", "dot-binding");
-    await request(app).get(other).expect(404);
-    await request(app).delete(other).expect(404);
+    const dotPath = bindingPath.replace("duet-binding", "dot-binding");
+    await request(app).get(dotPath).expect(404);
+    await request(app).delete(dotPath).expect(404);
     const connection = await request(app).get(bindingPath).expect(200);
     expect(connection.body).toMatchObject({ enabled: true, resourceUrl: resource, canConfigureConnection: true,
       binding: { id: second.body.bindingId, providerKind: "claude_duet", wakeVerified: false, status: "pairing" } });
