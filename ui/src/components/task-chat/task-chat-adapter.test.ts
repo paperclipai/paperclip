@@ -507,4 +507,27 @@ describe("groupFastReplies", () => {
       expect(groupedTurn.finalResponse).not.toHaveProperty("reportedTasks");
     }
   });
+
+  it("merges reportedTasks by task ID across multiple continuation replies in the same run", () => {
+    const prompt = { kind: "message" as const, id: "user-1", author: "human" as const, text: "check both tasks" };
+    const taskA = { id: "h1", issueId: "t1", identifier: "PAP-1", title: "Fix monitor loop", status: "done" as const };
+    const taskB = { id: "h2", issueId: "t2", identifier: "PAP-2", title: "Fix reply header", status: "done" as const };
+    const taskC = { id: "h3", issueId: "t3", identifier: "PAP-3", title: "Add browser check", status: "in_progress" as const };
+    const comments = new Map<string, IssueChatComment>([
+      ["user-1", { consumedByRunId: "run" } as IssueChatComment],
+      [receipt.id, { fastResponseSourceCommentId: "user-1" } as IssueChatComment],
+    ]);
+
+    const firstReply = { ...answer, id: "answer-1", text: "First update.", reportedTasks: [taskA, taskB] };
+    const secondReply = { ...answer, id: "answer-2", text: "Second update.", reportedTasks: [taskB, taskC] };
+    const { items } = groupFastReplies([prompt, receipt, firstReply, secondReply], comments);
+
+    expect(items[1]).toMatchObject({
+      id: receipt.id,
+      hasContinuation: true,
+      reportedTasks: [taskA, taskB, taskC],
+    });
+    expect(items[2]).not.toHaveProperty("reportedTasks");
+    expect(items[3]).not.toHaveProperty("reportedTasks");
+  });
 });

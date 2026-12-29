@@ -254,14 +254,25 @@ export function groupFastReplies(
     grouped ??= items.slice();
     const receiptIndex = i;
     let hoistedReportedTasks = receipt.reportedTasks;
+    let hoistedReportedTaskIds: Set<string> | undefined;
     let hoistedReplyTo = receipt.replyTo;
     grouped[receiptIndex] = { ...receipt, hasContinuation: true };
     const opening = [receipt.text];
     if (!current) tailOpening = receipt.text;
     while (current) {
       const { reply, turn } = current;
-      if (!hoistedReportedTasks?.length && reply.reportedTasks?.length) {
-        hoistedReportedTasks = reply.reportedTasks;
+      if (reply.reportedTasks?.length) {
+        if (!hoistedReportedTasks?.length) {
+          hoistedReportedTasks = reply.reportedTasks;
+        } else {
+          hoistedReportedTaskIds ??= new Set(hoistedReportedTasks.map((task) => task.id));
+          const added = reply.reportedTasks.filter((task) => {
+            if (hoistedReportedTaskIds!.has(task.id)) return false;
+            hoistedReportedTaskIds!.add(task.id);
+            return true;
+          });
+          if (added.length) hoistedReportedTasks = [...hoistedReportedTasks, ...added];
+        }
       }
       if (!hoistedReplyTo && reply.replyTo) {
         hoistedReplyTo = reply.replyTo;

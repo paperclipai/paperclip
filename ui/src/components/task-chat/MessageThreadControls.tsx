@@ -220,7 +220,7 @@ export function MessageReplyLine({ target, side = "left" }: { target: TaskChatRe
   const anchor = `#comment-${target.id}`;
   const props = {
     "data-testid": "task-chat-reply-line",
-    className: "flex min-h-7 min-w-0 items-center gap-1.5 rounded-sm text-sm text-muted-foreground no-underline transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+    className: "flex h-7 min-w-0 items-center gap-1.5 rounded-sm text-sm text-muted-foreground no-underline transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
     onClick: (event: MouseEvent<HTMLAnchorElement>) => {
       const message = document.getElementById(`comment-${target.id}`);
       if (!message) return;
@@ -230,7 +230,7 @@ export function MessageReplyLine({ target, side = "left" }: { target: TaskChatRe
   };
   const content = (
     <>
-      {target.authorName ? <span className="shrink-0 font-medium">{target.authorName}</span> : null}
+      {target.authorName ? <span className="shrink-0 whitespace-nowrap font-medium">{target.authorName}</span> : null}
       <span className={cn("truncate", ANALYTICS_WORK_CONTENT_CLASS)}>{target.excerpt}</span>
     </>
   );
