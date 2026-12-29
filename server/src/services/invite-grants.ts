@@ -1,12 +1,7 @@
-import { PERMISSION_KEYS } from "@paperclipai/shared";
+import { PERMISSION_KEYS, isInstanceAdminOnlyPermissionKey } from "@paperclipai/shared";
 import type { HumanCompanyMembershipRole } from "@paperclipai/shared";
 import { NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS, newStandardAgentGrantScope } from "../lib/agent-permissions.js";
 import { grantsForHumanRole } from "./company-member-roles.js";
-
-// An instance admin turns plugins:install on for each agent by name, from the
-// agent's own permission switch. An invite must not carry it: join approval
-// would save it with the approving user as grantor.
-const KEYS_INVITES_NEVER_GRANT: ReadonlySet<string> = new Set(["plugins:install"]);
 
 export function grantsFromDefaults(
   defaultsPayload: Record<string, unknown> | null | undefined,
@@ -30,7 +25,8 @@ export function grantsFromDefaults(
     const record = item as Record<string, unknown>;
     if (typeof record.permissionKey !== "string") continue;
     if (!validPermissionKeys.has(record.permissionKey)) continue;
-    if (KEYS_INVITES_NEVER_GRANT.has(record.permissionKey)) continue;
+    // Join approval would save it with the approving user as grantor.
+    if (isInstanceAdminOnlyPermissionKey(record.permissionKey)) continue;
     result.push({
       permissionKey: record.permissionKey as (typeof PERMISSION_KEYS)[number],
       scope:

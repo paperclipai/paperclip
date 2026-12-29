@@ -3,7 +3,7 @@ import express from "express";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, agents, authUsers, companies, companyMemberships, createDb,
+import { activityLog, agents, authUsers, companies, companyMemberships, createDb, instanceUserRoles,
   principalPermissionGrants, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
 import { agentPermissionGrantRoutes } from "../routes/agent-permission-grants.js";
 import { agentCommentaryRoutes } from "../routes/agent-commentary.js";
@@ -107,6 +107,16 @@ describe("Board agent permission grants", () => {
     await db.delete(companyMemberships).where(and(
       eq(companyMemberships.companyId, f.companyId), eq(companyMemberships.principalId, f.agentId)));
     expect((await request(api).patch(path(f)).send(grant)).status).toBe(409);
+  });
+
+  it("refuses plugins:install from a company-scoped key owned by an instance admin", async () => {
+    const f = await seed();
+    await db.insert(instanceUserRoles).values({ userId: f.userId, role: "instance_admin" });
+    const companyKey = app({ type: "board", source: "board_key", userId: f.userId, companyIds: [f.companyId],
+      isInstanceAdmin: false, ignoreInstanceAdmin: true,
+      memberships: [{ companyId: f.companyId, membershipRole: "owner", status: "active" }] });
+    expect((await request(companyKey).patch(path(f)).send({ permissionKey: "plugins:install", enabled: true })).status).toBe(400);
+    expect(await grants(f)).toEqual([]);
   });
 
   it("serializes concurrent additions of the same grant", async () => {
