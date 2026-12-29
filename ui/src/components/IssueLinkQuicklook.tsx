@@ -27,7 +27,6 @@ import { TASK_PANEL_PEEK_SHORTCUT, takeTaskPanelPeekClick, useTaskPanelPeek } fr
 /*  Single-flight quicklook store                                      */
 /*                                                                     */
 /*  Every issue link renders its own Radix Popover. In a dense list    */
-/*  (e.g. the Conference Room agent feed) independent per-card open     */
 /*  state lets popovers overlap, linger, and stack — two flyouts at    */
 /*  once, sometimes showing the wrong card. This module-level store    */
 /*  enforces exactly one open quicklook across the whole tree: opening  */
@@ -259,6 +258,10 @@ export function IssueQuicklookCard({
 
 export { ISSUE_HISTORY_HOVER_PREFETCH_DELAY_MS };
 
+function linksToPartOfTask(to: RouterDom.To) {
+  return typeof to === "string" ? to.includes("#") : Boolean(to.hash);
+}
+
 export const IssueLinkQuicklook = React.forwardRef<
   HTMLAnchorElement,
   React.ComponentProps<typeof RouterDom.Link> & {
@@ -450,7 +453,7 @@ export const IssueLinkQuicklook = React.forwardRef<
       }}
       onClick={(event) => {
         close();
-        if (peekable && takeTaskPanelPeekClick(event, peek, { taskRef: peekRef, title: peekTitle })) return;
+        if (peekable && (event.altKey || !linksToPartOfTask(to)) && takeTaskPanelPeekClick(event, peek, { taskRef: peekRef, title: peekTitle })) return;
         onClick?.(event);
       }}
       {...props}
@@ -498,7 +501,7 @@ export const IssueLinkQuicklook = React.forwardRef<
             linkTo={detailPath}
             linkState={prefetchedState}
             compact
-            sidePanelAction={peek && peekable ? {
+            sidePanelAction={peek && peekable && !peek.opensOnClick ? {
               shown: peek.isOpen(peekRef),
               onSelect: () => {
                 close();

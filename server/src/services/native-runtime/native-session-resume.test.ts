@@ -3937,7 +3937,10 @@ describe("buildNativeExecutionInput wake projection", () => {
     ["a task comment", { conversationMode: false }, false],
     ["another chat wake", { wakePayload: { reason: "issue_children_completed" } }, false],
     ["a chat plan turn", { issue: { id: issueId, identifier: "DOT-146", title: "Chat", description: null, workMode: "planning" }, planningContext: { documentId: null, baseRevisionId: null, baseRevisionNumber: 0, markdown: "", sha256: `sha256:${"b".repeat(64)}`, reviewContext: {} } }, false],
-    ["another provider", { provider: "opencode", model: "openrouter/z-ai/glm-5.2" }, false],
+    ["an OpenCode chat message", { provider: "opencode", model: "openrouter/z-ai/glm-5.2" }, true],
+    ["a Grok chat message", { provider: "acpx", acpxAgent: "grok", model: "grok-4.7" }, true],
+    ["an Antigravity chat message", { provider: "acpx", acpxAgent: "antigravity", model: "gemini-3.1-pro-low" }, true],
+    ["another provider", { provider: "acpx", acpxAgent: "pi", model: "openrouter/z-ai/glm-5.2" }, false],
   ] as const)("allows a direct reply without a report for %s only when it is safe", (_name, overrides, expected) => {
     const input = buildNativeExecutionInput({
       companyId,

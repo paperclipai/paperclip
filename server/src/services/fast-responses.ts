@@ -1337,7 +1337,7 @@ export function fastResponseService(
           selected.issue?.description ?? selected.issue?.title ?? "";
         context = {
           attachments: attachments.map((a) => `${a.name} (${a.type})`),
-          agentName: agent?.name ?? "Conference Room assistant",
+          agentName: agent?.name ?? "Paperclip assistant",
           message,
           title: selected.issue?.title,
           recent: recent.reverse().map((c) => c.body),

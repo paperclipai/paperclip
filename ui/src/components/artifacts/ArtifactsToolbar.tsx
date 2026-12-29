@@ -9,11 +9,14 @@ import { cn } from "@/lib/utils";
 
 export const ARTIFACT_KIND_FILTERS: { value: ArtifactKindFilter; label: string }[] = [
   { value: "all", label: "All" },
+  { value: "pull_request", label: "Pull requests" },
+  { value: "preview", label: "Previews" },
   { value: "image", label: "Images" },
   { value: "video", label: "Videos" },
   { value: "document", label: "Documents" },
   { value: "text", label: "Text" },
   { value: "file", label: "Files" },
+  { value: "upload", label: "Uploads" },
 ];
 
 export const ARTIFACT_GROUP_OPTIONS: { value: ArtifactGroupBy; label: string }[] = [
@@ -67,9 +70,9 @@ export interface ArtifactsToolbarProps {
 export function ArtifactsToolbar({ query: draftQuery, onQueryChange: setDraftQuery, groupBy, onGroupByChange: selectGroupBy, kind, onKindChange: selectKind, filters, viewControls }: ArtifactsToolbarProps) {
   const grouping = groupBy !== "none";
   return (
-    <div data-canonical-toolbar="artifacts" role="toolbar" aria-label="Artifacts controls" className="flex flex-col items-start gap-4">
+    <div data-canonical-toolbar="artifacts" role="toolbar" aria-label="Library controls" className="flex flex-col items-start gap-4">
       <div className="design-toolbar-controls flex w-full flex-wrap items-center gap-4">
-        <ToolbarSearch expandable query={draftQuery} onQueryChange={setDraftQuery} label="Search artifacts" placeholder="Search artifacts…" clearLabel="Clear artifact search" />
+        <ToolbarSearch expandable query={draftQuery} onQueryChange={setDraftQuery} label="Search library" placeholder="Search library…" clearLabel="Clear library search" />
 
         {viewControls ?? <DropdownMenu>
           <DropdownMenuTrigger asChild>

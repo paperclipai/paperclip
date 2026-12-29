@@ -49,7 +49,7 @@ export interface HeartbeatTaskContextInput {
   policy: {
     recovering?: boolean;
     trustPreset: Pick<TrustPresetResolution, "kind">;
-    experimentalInstanceSettings: { enableSimplifiedEnglishInteractions?: boolean; enableConferenceRoomChat?: boolean; enableResponsibilities?: boolean; enableInstallableRoutines?: boolean; enableCodeMode?: boolean; enableInteractiveDecisionViews?: boolean };
+    experimentalInstanceSettings: { enableSimplifiedEnglishInteractions?: boolean; enableResponsibilities?: boolean; enableInstallableRoutines?: boolean; enableCodeMode?: boolean; enableInteractiveDecisionViews?: boolean };
   };
   services: {
     issuesSvc: Pick<ReturnType<typeof issueService>, "getAncestors">;
@@ -522,7 +522,6 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
     companyPrefix: chatCompany?.issuePrefix,
     coordinatorWorkspace: Boolean(coordinatorWorkspace),
     personTimeZone,
-    conferenceRoomEnabled: experimentalInstanceSettings.enableConferenceRoomChat === true,
     responsibilitiesEnabled: experimentalInstanceSettings.enableResponsibilities === true,
     codeModeEnabled: experimentalInstanceSettings.enableCodeMode === true,
     codeModeToolAvailable,

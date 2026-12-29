@@ -281,12 +281,11 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableAgentChat: true,
       enableCombinedInboxTasks: parsed.data.enableCombinedInboxTasks ?? false,
       enableArtifactsV1: parsed.data.enableArtifactsV1 ?? true,
-      enableConferenceRoomChat: parsed.data.enableConferenceRoomChat ?? false,
       enableClassicTaskInterface: parsed.data.enableClassicTaskInterface ?? false,
       enableLegacyComposerSubmit: parsed.data.enableLegacyComposerSubmit ?? false,
       enableIssuePlanDecompositions: parsed.data.enableIssuePlanDecompositions ?? false,
       enableExperimentalFileViewer: parsed.data.enableExperimentalFileViewer ?? false,
-      enableDottasRightTask: parsed.data.enableDottasRightTask ?? false,
+      enableDottasRightTask: true,
       // External Objects graduated from Experimental; ignore historical off values.
       enableExternalObjects: true,
       enableBuiltInAgents: parsed.data.enableBuiltInAgents ?? false,
@@ -355,12 +354,11 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableAgentChat: true,
     enableCombinedInboxTasks: false,
     enableArtifactsV1: true,
-    enableConferenceRoomChat: false,
     enableClassicTaskInterface: false,
     enableLegacyComposerSubmit: false,
     enableIssuePlanDecompositions: false,
     enableExperimentalFileViewer: false,
-    enableDottasRightTask: false,
+    enableDottasRightTask: true,
     enableExternalObjects: true,
     enableBuiltInAgents: false,
     enableBetaSkills: false,
@@ -432,6 +430,7 @@ export function applyManagedExperimentalOverlay(
       || key === "enableRecords"
       || key === "enableFastResponses"
       || key === "enableInteractiveDecisionViews"
+      || key === "enableDottasRightTask"
       || key === "enableStatusCards"
       || key === "enableStreamlinedUi"
     ) continue;
@@ -733,6 +732,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
           || key === "enableRecords"
           || key === "enableFastResponses"
           || key === "enableInteractiveDecisionViews"
+          || key === "enableDottasRightTask"
           || key === "enableStatusCards"
           || key === "enableStreamlinedUi"
         ) continue;
