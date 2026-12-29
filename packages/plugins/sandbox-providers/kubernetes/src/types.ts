@@ -3,16 +3,42 @@ import { adapterRegistrySchema } from "./adapter-registry.js";
 import { KNOWN_ADAPTER_TYPES } from "./adapter-defaults.js";
 
 const cidrRegex = /^(\d{1,3}\.){3}\d{1,3}\/\d{1,2}$/;
+const slugRegex = /^[a-z0-9-]{1,32}$/;
+const registryPathRegex = /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:\d{1,5})?(\/[a-z0-9]+([._-]+[a-z0-9]+)*)*$/i;
+
+const blankToUndefined = (value: unknown) =>
+  typeof value === "string" && value.trim() === "" ? undefined : value;
 
 export const kubernetesProviderConfigSchema = z
   .object({
     inCluster: z.boolean().default(false),
     kubeconfig: z.string().optional(),
 
-    namespacePrefix: z.string().regex(/^[a-z0-9-]{1,32}$/).default("paperclip-"),
-    companySlug: z.string().regex(/^[a-z0-9-]{1,32}$/).optional(),
+    namespacePrefix: z.preprocess(
+      blankToUndefined,
+      z
+        .string()
+        .regex(slugRegex, "namespacePrefix must match /^[a-z0-9-]{1,32}$/")
+        .default("paperclip-"),
+    ),
+    companySlug: z.preprocess(
+      blankToUndefined,
+      z
+        .string()
+        .regex(slugRegex, "companySlug must match /^[a-z0-9-]{1,32}$/")
+        .optional(),
+    ),
 
-    imageRegistry: z.string().url().optional(),
+    imageRegistry: z.preprocess(
+      blankToUndefined,
+      z
+        .string()
+        .regex(
+          registryPathRegex,
+          "imageRegistry must be a registry path such as ghcr.io/org or registry.example.com:5000/team (host[:port][/path], no scheme)",
+        )
+        .optional(),
+    ),
     imageAllowList: z.array(z.string()).default([]),
     imagePullSecrets: z.array(z.string()).default([]),
 

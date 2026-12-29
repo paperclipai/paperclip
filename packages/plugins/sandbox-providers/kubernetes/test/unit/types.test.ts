@@ -37,3 +37,34 @@ describe("kubernetesProviderConfigSchema", () => {
     ).toThrow(/CIDR/i);
   });
 });
+
+describe("kubernetesProviderConfigSchema blank optional strings and imageRegistry", () => {
+  it("treats blank namespacePrefix and companySlug as unset", () => {
+    const parsed = parseKubernetesProviderConfig({ inCluster: true, namespacePrefix: "", companySlug: "  " });
+    expect(parsed.namespacePrefix).toBe("paperclip-");
+    expect(parsed.companySlug).toBeUndefined();
+  });
+
+  it("names the field when namespacePrefix or companySlug is invalid", () => {
+    expect(() => parseKubernetesProviderConfig({ inCluster: true, namespacePrefix: "Bad_Prefix" })).toThrow(/namespacePrefix must match/);
+    expect(() => parseKubernetesProviderConfig({ inCluster: true, companySlug: "Bad Slug" })).toThrow(/companySlug must match/);
+  });
+
+  it.each(["ghcr.io/org", "ghcr.io:443/org", "registry.example.com:5000/team/sub", "localhost:5000", "ghcr.io/my_org/x-y.z"])(
+    "accepts registry path %s",
+    (imageRegistry) => {
+      expect(parseKubernetesProviderConfig({ inCluster: true, imageRegistry }).imageRegistry).toBe(imageRegistry);
+    },
+  );
+
+  it("treats blank imageRegistry as unset", () => {
+    expect(parseKubernetesProviderConfig({ inCluster: true, imageRegistry: "" }).imageRegistry).toBeUndefined();
+  });
+
+  it.each(["https://ghcr.io/org", "ghcr.io/org/", "ghcr.io//org", "ghcr.io/org name", "/org"])(
+    "rejects %s with a field-named message",
+    (imageRegistry) => {
+      expect(() => parseKubernetesProviderConfig({ inCluster: true, imageRegistry })).toThrow(/imageRegistry must be a registry path/);
+    },
+  );
+});
