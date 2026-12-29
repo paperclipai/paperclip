@@ -51,7 +51,7 @@ export function readDotFeedbackPage(assignmentId: string, feedback: Feedback, cu
   };
 }
 
-export function dotFeedbackRequired(assignmentId: string, feedback: Feedback[]) {
+export function dotFeedbackRequired(assignmentId: string, feedback: Feedback[], provider = "openai_dot") {
   const comments = feedback.length <= inlineLimit
     && feedback.every(comment => Buffer.byteLength(comment.body) <= 4 * 1024 && canReadDotFeedback(comment))
     ? feedback.map(comment => ({ id: comment.id, body: comment.body, updatedAt: comment.updatedAt.toISOString(),
@@ -60,5 +60,5 @@ export function dotFeedbackRequired(assignmentId: string, feedback: Feedback[]) 
     return { status: "feedback_required", comments, message: "Incorporate these corrections, then retry the same report request with their receipts in feedbackReceipts. No history read is needed." };
   }
   return { status: "feedback_required", commentIds: feedback.slice(0, dotFeedbackReceiptLimit).map(comment => comment.id),
-    message: "Use paperclip_dot_read_feedback for the listed comments. Follow each nextCursor until you receive the final receipt. Incorporate each complete correction, then retry the same report with their receipts." };
+    message: `Use ${provider === "claude_duet" ? "paperclip_duet" : "paperclip_dot"}_read_feedback for the listed comments. Follow each nextCursor until you receive the final receipt. Incorporate each complete correction, then retry the same report with their receipts.` };
 }

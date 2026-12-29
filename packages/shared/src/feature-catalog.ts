@@ -132,6 +132,13 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
+  enableClaudeDuet: {
+    title: "Claude Duet",
+    description: "Connect an existing Claude Duet to a named Paperclip agent. Requires an authenticated public HTTPS instance. Claude manages the model and does not report spending.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enableGrokBot: {
     title: "Grok Bot",
     description: "Connect an existing Grok Bot as a Paperclip agent. Requires Paperclip Runner and an authenticated public HTTPS instance. Provider spending is not reported.",

@@ -96,6 +96,7 @@ missing, use the task's normal sharing controls in Paperclip.
 | Request in Grok | Direct tool |
 | --- | --- |
 | Get status, assignee and recent comments on ACME-42 | `paperclip_grok_get_task` with `{"taskId":"ACME-42"}` |
+| Verify which files are attached to ACME-42 | `paperclip_grok_get_task` with `{"taskId":"ACME-42","includeAttachments":true}` |
 | Find a task by title, project, status or assignee | `paperclip_grok_search_tasks` |
 | Read a saved task document | `paperclip_grok_read_document` |
 | Find assignees or projects | `paperclip_grok_list_agents`, `paperclip_grok_list_people`, `paperclip_grok_list_projects` |
@@ -105,6 +106,12 @@ missing, use the task's normal sharing controls in Paperclip.
 
 A lookup returns current task data without creating a task or run. A direct
 write uses the regular task API and records the change under the paired agent.
+Use the attachment list to confirm a saved file. A filename in a comment
+alone does not confirm an attachment. The list contains metadata for up to
+10 files. An available empty list means there are no attachments.
+If the list is unavailable or truncated, explain that you could not verify
+the full list.
+
 For “Save this for later and assign the launch agent,” set the assignee and
 `status: "backlog"` to save it without scheduling work. Omit `status` to
 create it in `todo`.
