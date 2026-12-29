@@ -1,12 +1,6 @@
 import { and, asc, desc, eq, gt, isNotNull, notExists, sql } from "drizzle-orm";
 import { agents, environments, executionWorkspaces, type Db } from "@paperclipai/db";
 
-/** Core writes a runnerTaskWorkspaceOwner binding only while a
- * paperclip_runner agent prepares a task directory in a plugin environment, so
- * the bound environment's storage holds the files. The agent's current adapter
- * does not move them: an agent switched to headless or another adapter after
- * the run still leaves its task directories with the provider. The binding is
- * proven against a same-company agent and the matching plugin environment. */
 export function localWorkspaceDependencyWhere(db: Pick<Db, "select">) {
   const taskOwner = sql`${executionWorkspaces.metadata}->'runnerTaskWorkspaceOwner'`;
   const pluginTaskWorkspace = db.select({ id: agents.id }).from(agents).innerJoin(environments,
@@ -53,8 +47,6 @@ export async function listLocalWorkspaces(db: Pick<Db, "select">, input: { after
 
 const nonEmptyString = (value: unknown): value is string => typeof value === "string" && value.trim() !== "";
 
-/** Why one workspace counts as a local disk dependency, in words that name
- * only the failed check. It never includes the directory path. */
 export async function describeLocalWorkspaceDependency(db: Pick<Db, "select">, workspace: {
   companyId: string; providerType: string; metadata: Record<string, unknown> | null;
 }): Promise<string> {

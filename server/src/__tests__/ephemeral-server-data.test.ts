@@ -122,12 +122,6 @@ it("recognizes a Runner workspace owned by its selected plugin environment", asy
   }
 });
 
-// Production, 2026-12-29: a volume-free stack ran for three days, then every
-// redeploy of the same image refused with workspaces_require_migration. Core
-// writes a Runner owner binding only while the agent runs paperclip_runner in a
-// plugin environment, so the files are in that environment's storage. An
-// agent that later switches adapter, for example to headless, leaves those
-// files where they are. The workspace must stay provider-owned.
 it("keeps a Runner task workspace provider-owned after its agent changes adapter", async () => {
   vi.stubEnv("PAPERCLIP_EPHEMERAL_SERVER", "true"); vi.stubEnv("PAPERCLIP_DURABLE_AGENT_FILES", "true");
   const companyId = randomUUID(), agentId = randomUUID(), environmentId = randomUUID();

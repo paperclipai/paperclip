@@ -250,8 +250,6 @@ export async function readEphemeralServerDataEligibility(db: Db, options: { purp
       providerType: executionWorkspaces.providerType, metadata: executionWorkspaces.metadata }).from(executionWorkspaces)
       .where(localWorkspaceDependencyWhere(db)).orderBy(executionWorkspaces.id).limit(1);
     if (!localWorkspace) return false;
-    // Name the first refused row so an operator can act on it. The reason is
-    // only a hint: it never decides eligibility and a lookup failure keeps the refusal.
     const reason = await describeLocalWorkspaceDependency(db, localWorkspace).catch(() => "owner check unavailable");
     found.workspace = { id: localWorkspace.id, reason };
     return true;
