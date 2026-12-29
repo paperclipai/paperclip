@@ -60,7 +60,7 @@ import { listIssueStatusBlockerAttention } from "../services/issue-status-presen
 import { assertHandedOffRunTaskOwnership } from "../run-task-ownership.js";
 import { recordNativeHumanSelfHandoff } from "../services/native-runtime/native-human-self-handoff.js";
 import { recordChildTaskRead, recordChildTaskReads } from "../services/native-runtime/native-child-completion-delivery.js";
-import { recordCompletedHandoffRead, recordCompletedHandoffReads } from "../services/chat-completion-delivery.js";
+import { followTaskFromChat, recordCompletedHandoffRead, recordCompletedHandoffReads } from "../services/chat-completion-delivery.js";
 import { recordDeclinedInteractionRead } from "../services/chat-interaction-outcome-report.js";
 import { runRetainsIssueIdentity } from "../services/task-repository-acquisition.js";
 import {
@@ -22663,8 +22663,6 @@ export function issueRoutes(
             action: "issue.comment_added", entityType: "issue", entityId: issue.id,
             details: { commentId: saved.id, identifier: issue.identifier },
           }, publications);
-          if (!existing) await enqueueFastResponse(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId: issue.conversationAgentId,
-            responsibleUserId: userId, sourceCommentId: saved.id, sourceKey: `comment:${saved.id}`, acceptedAt: new Date(saved.createdAt), sessionGeneration: issue.conversationSessionGeneration });
           return saved;
         });
         for (const publication of publications) publishActivity(publication);
@@ -23289,8 +23287,10 @@ export function issueRoutes(
             dbOrTx,
           );
         const needsFastResponse = actor.actorType === "user" && currentIssue.assigneeAgentId && !["done", "cancelled", "backlog"].includes(currentIssue.status);
-        comment = needsFastResponse || swarmRequested ? await db.transaction(async tx => {
+        const followsTask = resumeRequested && actor.actorType === "agent";
+        comment = needsFastResponse || swarmRequested || followsTask ? await db.transaction(async tx => {
           const saved = await add(tx as unknown as Db);
+          if (followsTask) await followTaskFromChat(tx, currentIssue, actor);
           // The swarm request commits with its comment or not at all.
           if (swarmRequested && actor.actorType === "user") {
             await recordAntigravitySwarmRequest(tx as unknown as Db, {

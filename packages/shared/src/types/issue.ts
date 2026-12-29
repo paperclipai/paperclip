@@ -1470,7 +1470,10 @@ export interface ConversationTaskHandoff {
    * settled that completion delivery; null while it is still owed. */
   completionReportCommentId?: string | null;
   reportCommentIds?: string[];
+  checkInCommentIds?: string[];
   reportingRunId?: string | null;
+  origin?: "created" | "followed";
+  sentMessages?: { commentId: string; runId: string }[];
   sourceCommentId?: string | null;
   group?: TaskGroup;
   groupReason?: string;

@@ -93,6 +93,33 @@ export function clearDraft(draftKey: string, attemptId?: string) {
   }
 }
 
+export interface DraftReplyTarget { id: string; authorName: string; excerpt: string; preview?: string }
+
+export function saveDraftReplyTarget(draftKey: string, target: DraftReplyTarget | null) {
+  try {
+    const key = `${draftKey}:reply:v1`;
+    if (target) draftStorage(draftKey).setItem(key, JSON.stringify(target));
+    else draftStorage(draftKey).removeItem(key);
+  } catch {
+    return;
+  }
+}
+
+export function loadDraftReplyTarget(draftKey: string): DraftReplyTarget | null {
+  try {
+    if (!loadDraft(draftKey).trim() && !loadDraftAttachments(draftKey).length) {
+      saveDraftReplyTarget(draftKey, null);
+      return null;
+    }
+    const value = JSON.parse(draftStorage(draftKey).getItem(`${draftKey}:reply:v1`) ?? "null");
+    const valid = value && [value.id, value.authorName, value.excerpt].every((entry) => typeof entry === "string")
+      && (value.preview === undefined || typeof value.preview === "string");
+    return valid ? { id: value.id, authorName: value.authorName, excerpt: value.excerpt, ...(value.preview ? { preview: value.preview } : {}) } : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The exact comment request, kept so a send that failed transiently or lost
  * its receipt can be resent with the same `attemptId`. The server dedupes by

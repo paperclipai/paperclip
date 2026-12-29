@@ -29,6 +29,8 @@ All environment variables that Paperclip uses for server configuration.
 | `PAPERCLIP_HIDDEN_SETTINGS` | (unset) | Comma-separated settings surfaces to hide from the UI and floor at the API, for operators hosting Paperclip for others (managed cloud, internal shared server). See [Hiding settings surfaces](#hiding-settings-surfaces). |
 | `PAPERCLIP_VISIBLE_EXPERIMENTAL_SETTINGS` | (unset) | Comma-separated experimental feature keys to expose even when `instance.experimental` or `instance.experimental.*` is hidden, and whose `false` defaults in `PAPERCLIP_MANAGED_CONFIG` remain editable by instance admins. |
 | `PAPERCLIP_SETTING_DEFAULTS` | (unset) | JSON object replacing the schema default of selected instance settings, for hosting operators. See [Operator setting defaults](#operator-setting-defaults). |
+| `PAPERCLIP_HOST_HEALTH_CONFIG` | (unset) | JSON object configuring host-neutral `/api/health` contracts (`auth`, `features`, `connectorPolicy`) for externally managed or multi-tenant deployments. See [Host health contracts](#host-health-contracts). |
+| `PAPERCLIP_EXTERNAL_SIGN_OUT_URL` | (unset) | Optional standalone override for `health.auth.externalSignOutUrl` (a same-origin relative `/` path or `http:`/`https:` URL). Takes effect when `auth.externalSignOutUrl` is not explicitly set in `PAPERCLIP_HOST_HEALTH_CONFIG`. |
 | `PAPERCLIP_DEBUG_WORK_SIGNALS` | (unset) | Diagnostic only. Comma-separated allowlist of work-signal topics, each optionally followed by `:N` (for example `stranded-assignments:10,run-dispatch`). For each listed topic the server writes JSON lines to stderr: every work signal (topic and hint), with the caller stack on one signal in N (default 20); remote and reconnect notifications; direct settled publishes; and the recovery queues' loads, checks and direct wakes (direct wakes always carry the caller stack). Logged values are internal ids only (company, issue, run), never secrets or user identifiers. Stack frames keep their raw file and line positions, so bundled builds map them offline with that build's source map. Each topic and event pair is capped at 10 lines per second; a `suppressed` line names the dropped event and its count. The value is read once at startup, so enabling or changing it requires a restart. Unset or empty disables it completely. |
 | `PAPERCLIP_MANAGED_CONFIG` | (unset) | Trusted deployment configuration for managed features, plugins and environments. See [Managed sandbox reconciliation](#managed-sandbox-reconciliation). |
 
@@ -183,6 +185,68 @@ also hides the control and floors value-changing writes.
 Unknown field names are logged and ignored (mixed-version fleet safe).
 Malformed JSON or an invalid value for a known field refuses startup — policy
 configuration fails closed.
+
+### Host health contracts
+
+`PAPERCLIP_HOST_HEALTH_CONFIG` takes a JSON object that lets any hosting
+deployment configure the host-neutral `GET /api/health` contracts consumed by
+the board UI without vendor-specific code in Core:
+
+- `auth`:
+  - `externalSignInUrl`: `http:`/`https:` sign-in handoff URL (the UI appends
+    `?returnTo=...`), or `null` to require external auth without a reachable URL
+    (fails closed instead of showing the local email/password form).
+  - `externalSignOutUrl`: same-origin relative `/` path or `http:`/`https:` URL
+    for top-level host sign-out navigation, or `null`.
+  - `providerLabel`: optional display name shown on external sign-in prompts.
+- `features`:
+  - `companyCreation`: `{ "mode": "local" | "external" | "unavailable", "externalUrl"?: string | null, "unavailableMessage"?: string | null }`.
+  - `organizationPortfolioUrl`: optional `http:`/`https:` URL to navigate to
+    after archiving the last active organization, or `null`.
+  - `companyRenameRenumbersPrefix`: boolean indicating whether renaming an
+    organization renumbers existing task ID prefixes.
+  - `managedByLabel`: optional operator display name for locked experimental
+    setting badges (defaults to `"Managed by deployment"` when omitted).
+  - `managedRuntime`, `managedOAuthBroker`, `trialInferenceAvailable`: optional
+    booleans advertising hosted runtime, managed OAuth broker, and starter
+    trial inference capabilities.
+- `connectorPolicy`:
+  - `yieldCustomerOAuthToAggregators`: boolean controlling whether native
+    connectors that require customer-owned OAuth apps yield to MCP aggregators.
+  - `yieldOverrides`: map of connector slug to `"native"` or `"yield"`.
+
+Example:
+
+```sh
+PAPERCLIP_HOST_HEALTH_CONFIG='{
+  "auth": {
+    "externalSignInUrl": "https://auth.example.com/sign-in",
+    "externalSignOutUrl": "/host/logout",
+    "providerLabel": "Acme Workspace"
+  },
+  "features": {
+    "companyCreation": {
+      "mode": "external",
+      "externalUrl": "https://portal.example.com/orgs/new"
+    },
+    "organizationPortfolioUrl": "https://portal.example.com/orgs",
+    "managedByLabel": "Acme Workspace",
+    "managedRuntime": true
+  },
+  "connectorPolicy": {
+    "yieldCustomerOAuthToAggregators": true
+  }
+}'
+```
+
+Unsafe URLs (such as `javascript:`, `file:`, or protocol-relative `//...`
+values) are rejected and logged without printing the raw config value:
+an unsafe `auth.externalSignInUrl` fails closed to `null`, an unsafe
+`features.companyCreation.externalUrl` downgrades `mode` to `"unavailable"`,
+and other unsafe URLs are ignored. When `PAPERCLIP_HOST_HEALTH_CONFIG` is
+unset, self-hosted `/api/health` responses remain byte-identical. Explicit
+fields in `PAPERCLIP_HOST_HEALTH_CONFIG` always take precedence over legacy
+compatibility defaults.
 
 ### Managed sandbox reconciliation
 

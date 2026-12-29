@@ -304,7 +304,16 @@ export async function openSavedHireResult(page: Page, origin: string, issuePrefi
       const atTask = (url: URL) => hireResultLinkMatches({ origin, issuePrefix }, task, url.href);
       let failure = "hire_result_click_failed";
       try {
-        await reply.locator(`a[href=${JSON.stringify(href)}]`).first().click({ timeout: timeout() });
+        const link = reply.locator(`a[href=${JSON.stringify(href)}]`).first();
+        const opensPanel = await link.getAttribute("data-side-panel-click", { timeout: timeout() }) !== null;
+        await link.click({ timeout: timeout() });
+        if (opensPanel) {
+          failure = "hire_result_panel_navigation_failed";
+          // The panel can still show the previous task while the new one loads.
+          const targets = [task.id, task.identifier].filter(Boolean)
+            .map(id => `a[href=${JSON.stringify(`/${issuePrefix}/issues/${id}`)}]`).join(", ");
+          await page.getByTestId("right-task-open-full").and(page.locator(targets)).click({ timeout: timeout() });
+        }
         failure = "hire_result_navigation_failed";
         await expect(page).toHaveURL(atTask, { timeout: timeout() });
         failure = "hire_result_reload_failed";

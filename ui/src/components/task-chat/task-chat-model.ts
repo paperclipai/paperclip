@@ -140,6 +140,7 @@ export type TaskChatLinkedTask = Pick<ConversationTaskHandoff, "id" | "issueId" 
 
 export interface TaskChatMessageItem {
   startedTasks?: readonly TaskChatLinkedTask[];
+  messagedTasks?: readonly TaskChatLinkedTask[];
   reportedTasks?: readonly TaskChatLinkedTask[];
   sourceTask?: TaskChatLinkedTask;
   replyTo?: TaskChatReplyTarget;
@@ -550,6 +551,7 @@ export interface TaskChatRuntimeRequestItem {
   id: string;
   kind: "protocol";
   surface: "runtime_request";
+  carried?: boolean;
   runId: string;
   requestId: string;
   requestKind:

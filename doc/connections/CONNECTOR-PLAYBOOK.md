@@ -4,6 +4,10 @@ Audience: agents and engineers researching, designing, implementing, testing, an
 
 Status: canonical router and universal contract for all Paperclip connectors (Apps v2 tool connections, reviewed REST adapters, managed OAuth suites, connector-provided skills, and chat channels).
 
+If the user wants to hire their existing Dot, Grok Bot or Muse to act as a
+named Paperclip agent, start with the [personal agent playbook](../PERSONAL-AGENT-PLAYBOOK.md).
+Use the tracks below when an app supplies capabilities to Paperclip agents.
+
 > **How to use this playbook:** Start with **Phase 0 (Research-First, Then Interview)** to establish what users actually expect and choose the right **Track** before writing any code. Then load **only** the track guide(s) that match your connector.
 >
 > For one-command agent execution, invoke the [`create-connector`](../../.agents/skills/create-connector/SKILL.md) skill.
