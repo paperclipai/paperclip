@@ -4,7 +4,9 @@ import { execFileSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { parseArguments, PLUGIN_SDK_BUILD_MARKERS, pluginSdkBuildStep, preflight } from "../agent-preflight.mjs";
+import {
+  FUSE_SUPER_MAGIC, parseArguments, PLUGIN_SDK_BUILD_MARKERS, pluginSdkBuildStep, preflight, shouldAttemptDiskLease,
+} from "../agent-preflight.mjs";
 
 // A worktree with the real ensure-plugin-build-deps script and a stand-in
 // compiler that emits dist/index.js next to the tsconfig it is given.
@@ -238,6 +240,42 @@ esac`);
   );
   assert.equal(readFileSync(pnpmCalls, "utf8").trim().split("\n").length, 1,
     "expected failed leased pnpm install not to retry a second time without a lease");
+});
+
+test("shouldAttemptDiskLease checks Linux FUSE statfs magic when PAPERCLIP_DISK_LEASE_SOCKET is unset", () => {
+  const socketPresent = p => p === "/run/paperclip-disk/socket";
+  assert.equal(
+    shouldAttemptDiskLease("/workspaces/task", {}, {
+      platform: "linux",
+      exists: socketPresent,
+      statfs: () => ({ type: FUSE_SUPER_MAGIC }),
+    }),
+    true,
+  );
+  assert.equal(
+    shouldAttemptDiskLease("/tmp/work", {}, {
+      platform: "linux",
+      exists: socketPresent,
+      statfs: () => ({ type: 0x01021994 }), // tmpfs
+    }),
+    false,
+  );
+  assert.equal(
+    shouldAttemptDiskLease("/workspaces/task", {}, {
+      platform: "linux",
+      exists: socketPresent,
+      statfs: () => { throw new Error("ENOENT"); },
+    }),
+    false,
+  );
+  assert.equal(
+    shouldAttemptDiskLease("/workspaces/task", {}, {
+      platform: "linux",
+      exists: () => false,
+      statfs: () => ({ type: FUSE_SUPER_MAGIC }),
+    }),
+    false,
+  );
 });
 
 test("resolvePnpm falls back to npm install -g when mise install fails transiently and prepends npm global bin ahead of broken shims", { skip: process.platform === "win32" }, t => {

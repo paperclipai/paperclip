@@ -65,16 +65,20 @@ function exec(command, args, cwd, env = process.env) {
 }
 
 const DEFAULT_DISK_LEASE_SOCKET = "/run/paperclip-disk/socket";
-const FUSE_SUPER_MAGIC = 0x65735546;
+export const FUSE_SUPER_MAGIC = 0x65735546;
 
-function shouldAttemptDiskLease(cwd, env) {
-  if (process.platform === "win32") return false;
+export function shouldAttemptDiskLease(cwd, env = process.env, {
+  platform = process.platform,
+  exists = existsSync,
+  statfs = statfsSync,
+} = {}) {
+  if (platform === "win32") return false;
   const explicitSocket = env.PAPERCLIP_DISK_LEASE_SOCKET;
   const socketPath = explicitSocket ?? DEFAULT_DISK_LEASE_SOCKET;
-  if (!socketPath || !existsSync(socketPath)) return false;
-  if (explicitSocket === undefined && process.platform === "linux") {
+  if (!socketPath || !exists(socketPath)) return false;
+  if (explicitSocket === undefined && platform === "linux") {
     try {
-      if (statfsSync(cwd).type !== FUSE_SUPER_MAGIC) return false;
+      if (statfs(cwd).type !== FUSE_SUPER_MAGIC) return false;
     } catch {
       return false;
     }
