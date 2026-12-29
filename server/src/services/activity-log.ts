@@ -5,7 +5,7 @@ import { beginRunPhase } from "./execution-preparation-timing.js";
 import { parentRows, writeOwnedWithParentLocks, type ParentRow } from "./parent-locked-write.js";
 import type { ActivityPublication } from "../types/activity-publication.js";
 export type { ActivityPublication } from "../types/activity-publication.js";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 
@@ -300,6 +300,19 @@ function buildActivityLogRow(
   receipt?: { id: string },
 ) {
   const { input, redactedDetails, responsibleUserId } = prepared;
+  let details = redactedDetails;
+  if (details && input.entityType === "issue" && input.action === "issue.updated" && input.actorType === "user") {
+    const previous = input.details?._previous;
+    const description = input.details?.description;
+    if (previous && typeof previous === "object" && "description" in previous) {
+      // Compare the original values. Distinct paths can have identical masked text.
+      // Keep the revision on the stored row, out of live and plugin payloads.
+      const revision = typeof description === "string" && description !== previous.description
+        ? createHash("sha256").update(description).digest("hex")
+        : null;
+      details = { ...details, _descriptionRevision: revision };
+    }
+  }
   return {
     ...(receipt ? { id: receipt.id } : {}),
     companyId: input.companyId,
@@ -311,7 +324,7 @@ function buildActivityLogRow(
     agentId: input.agentId ?? null,
     runId: input.runId ?? null,
     responsibleUserId,
-    details: redactedDetails,
+    details,
   };
 }
 

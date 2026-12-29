@@ -36,6 +36,8 @@ import { ConfigurationIncompleteFailure } from "./run-preparation.js";
 import { resolveRunnerEnvironmentForRun, resolveWarmRunnerIdleTimeoutMsForRun } from "../runner-environment-lifecycle.js";
 import { ensureNativeCompletionContract, nativeCompletionSource } from "../native-runtime/completion-contracts.js";
 import { buildExecutionContinuation } from "../execution-continuation.js";
+import { persistActivity } from "../activity-log.js";
+import { instanceSettingsService } from "../instance-settings.js";
 import { reserveRunBudget } from "../budget-reservations.js";
 import { legacyControllerClaim } from "../legacy-controller-lease.js";
 import { agentInstructionWorkingCopyService } from "../agent-instruction-working-copies.js";
@@ -712,6 +714,38 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     expect(await coordinators(run.id)).toHaveLength(1);
     expect(prepareNativeWorkspaceSync).not.toHaveBeenCalled();
     expect(buildNativeRuntimeContext).not.toHaveBeenCalled();
+  });
+
+  it("recognizes the current board edit when activity logging masks the home path", async () => {
+    const { issue, agent } = await fixture();
+    const scope = { companyId: issue.companyId, issueId: issue.id };
+    const body = "Check the previous request.";
+    await db.insert(issueComments).values({
+      ...scope, authorType: "user", authorUserId: "board", body, createdAt: new Date(1000), updatedAt: new Date(1000),
+    });
+    const settings = instanceSettingsService(db);
+    const { censorUsernameInLogs } = await settings.getGeneral();
+    vi.stubEnv("HOME", "/home/brief-fixture");
+    await settings.updateGeneral({ censorUsernameInLogs: true });
+    try {
+      const description = "Review /home/brief-fixture/deliveries.";
+      await db.update(issues).set({ description }).where(eq(issues.id, issue.id));
+      const { activity } = await persistActivity(db, {
+        companyId: issue.companyId, actorType: "user", actorId: "board", entityType: "issue", entityId: issue.id,
+        action: "issue.updated", details: { description, _previous: { description: issue.description } },
+      });
+      const [stored] = await db.select().from(activityLog).where(eq(activityLog.id, activity!.id));
+      expect(stored!.details?.description).not.toContain("brief-fixture");
+      const monitor = () => buildExecutionContinuation({
+        db, ...scope, agentId: agent.id, context: { wakeReason: "issue_monitor_due" }, summary: null, exposeLowTrustRaw: false,
+      });
+      expect((await monitor()).objective).toBe(description);
+      // An older edit must not authorize a different current description.
+      await db.update(issues).set({ description: "Review the other files." }).where(eq(issues.id, issue.id));
+      expect((await monitor()).objective).toBe(body);
+    } finally {
+      await settings.updateGeneral({ censorUsernameInLogs });
+    }
   });
 
   it.each(["issue_status_changed", "issue_tree_resumed"])("binds a revised board brief on %s", async (wakeReason) => {

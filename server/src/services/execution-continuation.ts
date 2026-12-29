@@ -319,8 +319,11 @@ async function boardRevisedBrief(db: Db, issue: typeof issues.$inferSelect, afte
     matches: sql<boolean>`
       ${activityLog.actorType} = 'user' and ${activityLog.agentId} is null and ${activityLog.runId} is null
       and ${activityLog.details}->>'source' is distinct from 'comment'
-      and ${activityLog.details}#>>'{_previous,description}' is distinct from ${activityLog.details}->>'description'
-      and ${activityLog.details}->>'description' = ${issue.description}`,
+      and case when ${activityLog.details} ? '_descriptionRevision'
+        then ${activityLog.details}->>'_descriptionRevision' = ${createHash("sha256").update(issue.description ?? "").digest("hex")}
+        else ${activityLog.details}#>>'{_previous,description}' is distinct from ${activityLog.details}->>'description'
+          and ${activityLog.details}->>'description' = ${issue.description}
+      end`,
   }).from(activityLog).where(and(
     eq(activityLog.companyId, issue.companyId),
     // Keep the partial index predicate literal for prepared statements.
