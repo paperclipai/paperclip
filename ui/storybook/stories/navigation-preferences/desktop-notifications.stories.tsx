@@ -16,8 +16,17 @@ const meta = {
       notes: "Production Profile desktop-notifications control. Permission and Notification API states are simulated only in Vitest; this story renders the live browser permission.",
     },
   },
+  // Runs before each story's own beforeEach, so this cleanup covers all of them.
   beforeEach: () => {
+    const previous = window.localStorage.getItem(DESKTOP_NOTIFICATION_STORAGE_KEY);
     window.localStorage.setItem(DESKTOP_NOTIFICATION_STORAGE_KEY, "off");
+    return () => {
+      if (previous === null) {
+        window.localStorage.removeItem(DESKTOP_NOTIFICATION_STORAGE_KEY);
+      } else {
+        window.localStorage.setItem(DESKTOP_NOTIFICATION_STORAGE_KEY, previous);
+      }
+    };
   },
   decorators: [
     (Story) => (
