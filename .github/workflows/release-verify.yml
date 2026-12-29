@@ -170,10 +170,13 @@ jobs:
         if: ${{ github.repository == 'paperclipai/paperclip' && github.event_name == 'push' && github.ref == 'refs/heads/master' && inputs.ref == github.sha && steps.typecheck_incremental.outputs.cache-hit != 'true' }}
         run: |
           if [ ! -d server/node_modules/.cache/paperclip-typecheck ]; then
-            node server/scripts/typecheck-layers.mjs --checkers 4
+            # 4 checkers measure ~9.2 GiB peak (verified completing under this cap);
+            # the wrapper's 4 GiB default would kill the run.
+            PAPERCLIP_TSC_MAX_RSS_BYTES=12884901888 node server/scripts/typecheck-layers.mjs --checkers 4
           fi
           node scripts/storybook-catalog.mjs
-          node scripts/run-tsc.mjs -p ui/tsconfig.json --incremental --tsBuildInfoFile ui/node_modules/.cache/paperclip-ui.tsbuildinfo
+          # The UI program measures ~4.4 GiB, above the wrapper's 4 GiB default cap.
+          PAPERCLIP_TSC_MAX_RSS_BYTES=6442450944 node scripts/run-tsc.mjs -p ui/tsconfig.json --incremental --tsBuildInfoFile ui/node_modules/.cache/paperclip-ui.tsbuildinfo
 
       - name: Save incremental typecheck cache for PR typecheck
         if: ${{ github.repository == 'paperclipai/paperclip' && github.event_name == 'push' && github.ref == 'refs/heads/master' && inputs.ref == github.sha && steps.typecheck_incremental.outputs.cache-hit != 'true' }}

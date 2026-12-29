@@ -14,10 +14,12 @@ import {
   runLane,
   selectBuildGapPackages,
   SERIAL_BUILD_GAPS,
+  serverTscBudgetBytes,
   shouldRunReleaseRegistryTests,
   shouldRunRunnerRustTypecheck,
   typecheckUiIncremental,
 } from "../ci-typecheck-lane.mjs";
+import { MAX_RSS_VARIABLE } from "../run-tsc.mjs";
 import { PROJECTS, orderProjectsLpt, selectTestProjects } from "../typecheck-test-projects.mjs";
 
 const plan = () =>
@@ -27,7 +29,57 @@ const plan = () =>
   });
 
 const quietReporter = (lines = []) => createReporter({ write: (text) => lines.push(text), github: false });
-const node = (name, source, needs) => ({ name, command: process.execPath, args: ["-e", source], needs });
+const node = (name, source, needs, env) => ({ name, command: process.execPath, args: ["-e", source], needs, env });
+
+test("an explicit PAPERCLIP_TSC_MAX_RSS_BYTES in the lane environment wins over task budgets", async () => {
+  const lines = [];
+  const source = `process.stdout.write(String(process.env[${JSON.stringify(MAX_RSS_VARIABLE)}] ?? "unset"));`;
+  const status = await runLane({
+    prepare: [],
+    tasks: [
+      node("budgeted", source, undefined, { [MAX_RSS_VARIABLE]: "123" }),
+      node("plain", source),
+    ],
+    concurrency: 2,
+    env: { [MAX_RSS_VARIABLE]: "456" },
+    reporter: quietReporter(lines),
+  });
+  assert.equal(status, 0);
+  const output = lines.join("");
+  assert.match(output, /budgeted[\s\S]*456/);
+  assert.match(output, /plain[\s\S]*456/);
+  assert.doesNotMatch(output, /123/);
+});
+
+test("an empty or invalid override keeps the task budgets", async () => {
+  for (const override of ["", "nope"]) {
+    const lines = [];
+    const source = `process.stdout.write(String(process.env[${JSON.stringify(MAX_RSS_VARIABLE)}] ?? "unset"));`;
+    const status = await runLane({
+      prepare: [],
+      tasks: [node("budgeted", source, undefined, { [MAX_RSS_VARIABLE]: "123" })],
+      concurrency: 2,
+      env: { [MAX_RSS_VARIABLE]: override },
+      reporter: quietReporter(lines),
+    });
+    assert.equal(status, 0);
+    assert.match(lines.join(""), /123/);
+  }
+});
+
+test("lane task budgets apply when the lane environment has no explicit cap", async () => {
+  const lines = [];
+  const source = `process.stdout.write(String(process.env[${JSON.stringify(MAX_RSS_VARIABLE)}] ?? "unset"));`;
+  const status = await runLane({
+    prepare: [],
+    tasks: [node("budgeted", source, undefined, { [MAX_RSS_VARIABLE]: "123" })],
+    concurrency: 2,
+    env: {},
+    reporter: quietReporter(lines),
+  });
+  assert.equal(status, 0);
+  assert.match(lines.join(""), /123/);
+});
 
 test("the shared outputs are written before dependent checks start, while emit-only server build overlaps", () => {
   const { prepare, tasks } = plan();
@@ -76,10 +128,15 @@ test("every check of the sequential job is planned with exact DAG dependencies",
     "2",
   ]);
   assert.deepEqual(byName.get("server declarations").needs, [PREPARE_RUNNER_VENDOR]);
+  assert.deepEqual(
+    byName.get("server declarations").env,
+    { PAPERCLIP_TSC_MAX_RSS_BYTES: String(serverTscBudgetBytes(2)) },
+  );
   for (const layer of ["tests", "test-tree-0"]) {
     const task = byName.get(`server layer ${layer}`);
     assert.deepEqual(task.args, ["server/scripts/typecheck-layers.mjs", "--layer", layer, "--checkers", "1"]);
     assert.deepEqual(task.needs, ["server declarations"]);
+    assert.deepEqual(task.env, { PAPERCLIP_TSC_MAX_RSS_BYTES: String(serverTscBudgetBytes(1)) });
   }
   for (const project of PROJECTS) {
     const task = byName.get(`test project ${project}`);
@@ -157,6 +214,11 @@ test("computeResourceProfile scales concurrency, checkers, and UI GOMAXPROCS acr
   });
   const byName = new Map(tasks.map((t) => [t.name, t]));
   assert.deepEqual(byName.get("server declarations").args.slice(-2), ["--checkers", "3"]);
+  assert.deepEqual(
+    byName.get("server declarations").env,
+    // 16 GiB profile: 3 declaration checkers measure ~6.5 GiB -> ~9.3 GiB budget.
+    { PAPERCLIP_TSC_MAX_RSS_BYTES: String(serverTscBudgetBytes(3)) },
+  );
   assert.deepEqual(byName.get("typecheck @paperclipai/ui").env, { GOMAXPROCS: "4" });
   assert.ok(byName.get("typecheck test programs").args.join(" ").includes("--concurrency 4"));
 });
@@ -485,7 +547,7 @@ test("typecheckUiIncremental runs storybook catalog then incremental tsc with a 
       "node_modules/.cache/paperclip-ui.tsbuildinfo",
     ]);
     assert.equal(calls[1].cwd, path.join(tmpRoot, "ui"));
-    assert.deepEqual(calls[1].env, { GOMAXPROCS: "2" });
+    assert.deepEqual(calls[1].env, { GOMAXPROCS: "2", PAPERCLIP_TSC_MAX_RSS_BYTES: String(6 * 1024 ** 3) });
 
     // Catalog failure stops before tsc.
     const failedCalls = [];

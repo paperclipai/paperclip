@@ -17,7 +17,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { LOW_MEMORY_VARIABLE, runTsc } from "./run-tsc.mjs";
+import { isValidMaxRssBytes, LOW_MEMORY_VARIABLE, MAX_RSS_VARIABLE, runTsc, tscBudgetBytesForCheckers } from "./run-tsc.mjs";
 import { runPnpm } from "./typecheck-low-memory.mjs";
 import { isTestFile, typecheckLayers } from "../server/scripts/typecheck-layers.mjs";
 
@@ -398,6 +398,10 @@ export function typecheckTestProjects({
   logError = console.error,
 }) {
   const serverRoot = path.join(root, "server");
+  const effectiveCheckers = env[LOW_MEMORY_VARIABLE] === "1" ? 1 : (Number.isInteger(checkers) && checkers >= 1 ? checkers : 1);
+  const budgetArgs = isValidMaxRssBytes(env[MAX_RSS_VARIABLE])
+    ? []
+    : ["--max-rss-bytes", String(tscBudgetBytesForCheckers(effectiveCheckers))];
   if (!reuseDeclarations) {
     for (const args of PREPARE_STEPS) {
       const status = pnpm(args, { cwd: root, env });
@@ -407,20 +411,21 @@ export function typecheckTestProjects({
     const layers = typecheckLayers({
       serverRoot,
       declarationsOnly: true,
-      checkers,
-      run: (args, options) => run(args, { ...options, env }),
+      checkers: effectiveCheckers,
+      run,
+      env,
       log,
     });
     // Report the server's own errors first. They would repeat in each project.
     if (layers !== 0) return layers;
   }
 
-  const checkerArgs = Number.isInteger(checkers) && checkers >= 1 ? ["--checkers", String(checkers)] : [];
+  const checkerArgs = ["--checkers", String(effectiveCheckers)];
   let exitCode = 0;
   for (const project of projects) {
     log(`typecheck:test-projects: ${project}`);
     const config = path.posix.join(project, "tsconfig.layers.json");
-    const { status, signal } = run(["-p", config, ...checkerArgs], { cwd: root, env });
+    const { status, signal } = run([...budgetArgs, "-p", config, ...checkerArgs], { cwd: root, env });
     if (signal) return status || 1;
     if (status !== 0) exitCode = status;
 

@@ -6,7 +6,7 @@ import { availableParallelism, setPriority, totalmem } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { listLayers } from "../server/scripts/typecheck-layers.mjs";
-import { LOW_MEMORY_VARIABLE, EMIT_ONLY_VARIABLE, runTsc } from "./run-tsc.mjs";
+import { isValidMaxRssBytes, LOW_MEMORY_VARIABLE, EMIT_ONLY_VARIABLE, MAX_RSS_VARIABLE, runTsc, tscBudgetBytesForCheckers } from "./run-tsc.mjs";
 import { selectTestPrograms } from "./typecheck-test-programs.mjs";
 import { PROJECTS, orderProjectsLpt, selectTestProjects } from "./typecheck-test-projects.mjs";
 
@@ -20,6 +20,8 @@ export const BUILD_SERVER_EMIT_ONLY = "build server without type checks";
 const SERVER_DECLARATIONS = "server declarations";
 export const CLI_GUIDANCE_SAFETY = "CLI guidance safety";
 export const UI_TSBUILDINFO = "ui/node_modules/.cache/paperclip-ui.tsbuildinfo";
+export const UI_TSC_MAX_RSS_BYTES = 6 * 1024 ** 3;
+export const serverTscBudgetBytes = tscBudgetBytesForCheckers;
 const lowMemory = { [LOW_MEMORY_VARIABLE]: "1" };
 
 /**
@@ -239,7 +241,7 @@ export function typecheckUiIncremental({
   const relTsBuildInfo = path.relative(uiDir, tsBuildInfoPath).split(path.sep).join(path.posix.sep);
   return runTscImpl(["-p", "tsconfig.json", "--incremental", "--tsBuildInfoFile", relTsBuildInfo], {
     cwd: uiDir,
-    env,
+    env: isValidMaxRssBytes(env[MAX_RSS_VARIABLE]) ? env : { ...env, [MAX_RSS_VARIABLE]: String(UI_TSC_MAX_RSS_BYTES) },
   }).status;
 }
 
@@ -393,6 +395,9 @@ export function planLane({
           "--checkers",
           String(resources.serverDeclCheckers),
         ],
+        env: {
+          [MAX_RSS_VARIABLE]: String(serverTscBudgetBytes(resources.serverDeclCheckers)),
+        },
         needs: needsRunnerVendor,
       },
     );
@@ -477,6 +482,9 @@ export function planLane({
           "--checkers",
           String(resources.serverLayerCheckers),
         ],
+        env: {
+          [MAX_RSS_VARIABLE]: String(serverTscBudgetBytes(resources.serverLayerCheckers)),
+        },
         needs: needsDeclarations,
       })),
       ...lighterProjects.map(makeProjectTask),
@@ -514,9 +522,14 @@ export function planLane({
 const seconds = (ms) => `${(ms / 1000).toFixed(1)}s`;
 
 function spawnTask(task, { cwd, env, stdio }) {
+  const overridesCap = env[MAX_RSS_VARIABLE] !== undefined && isValidMaxRssBytes(env[MAX_RSS_VARIABLE]);
+  const taskEnv =
+    task.env && overridesCap
+      ? Object.fromEntries(Object.entries(task.env).filter(([key]) => key !== MAX_RSS_VARIABLE))
+      : task.env;
   return spawn(task.command, task.args, {
     cwd,
-    env: { ...env, ...task.env },
+    env: { ...env, ...taskEnv },
     stdio,
     shell: process.platform === "win32",
   });

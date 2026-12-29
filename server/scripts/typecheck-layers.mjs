@@ -32,7 +32,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { crc32 } from "node:zlib";
-import { runTsc } from "../../scripts/run-tsc.mjs";
+import { runTsc, tscBudgetBytesForCheckers } from "../../scripts/run-tsc.mjs";
 
 const IMPORT_SPECIFIER = /(?:from\s+|import\s*\(\s*|import\s+)["'](\.[^"']+)["']/g;
 const OUTPUT_DIRECTORY = path.join("node_modules", ".cache", "paperclip-typecheck");
@@ -277,14 +277,24 @@ function checkerTscArgs(checkers) {
   return Number.isInteger(checkers) && checkers >= 1 ? ["--checkers", String(checkers)] : [];
 }
 
-function checkOneLayer({ serverRoot, name, checkers, run, log, logError }) {
+function capBytesFor(checkers, maxRssBytes) {
+  if (Number.isInteger(maxRssBytes) && maxRssBytes > 0) return maxRssBytes;
+  const effectiveCheckers = Number.isInteger(checkers) && checkers >= 1 ? checkers : 1;
+  return tscBudgetBytesForCheckers(effectiveCheckers);
+}
+
+function checkOneLayer({ serverRoot, name, checkers, maxRssBytes, run, log, logError, env }) {
   const config = path.join(OUTPUT_DIRECTORY, `tsconfig.${name}.json`);
   if (!existsSync(path.join(serverRoot, config))) {
     logError(`typecheck:layers: ${config} does not exist. Run typecheck-layers.mjs --declarations-only first.`);
     return 2;
   }
   log(`typecheck:layers: ${name}`);
-  const { status, signal } = run(["-p", config, ...checkerTscArgs(checkers)], { cwd: serverRoot });
+  const { status, signal } = run(["-p", config, ...checkerTscArgs(checkers)], {
+    cwd: serverRoot,
+    env,
+    maxRssBytes: capBytesFor(checkers, maxRssBytes),
+  });
   if (signal) {
     logError(`typecheck:layers: ${name}: compiler terminated by ${signal} (tsc -p ${config}, cwd: ${serverRoot})`);
     return status || 1;
@@ -428,12 +438,14 @@ export function typecheckLayers({
   declarationsOnly = false,
   layer: only,
   checkers,
+  maxRssBytes,
   clean = false,
   run = runTsc,
+  env,
   log = console.log,
   logError = console.error,
 }) {
-  if (only) return checkOneLayer({ serverRoot, name: only, checkers, run, log, logError });
+  if (only) return checkOneLayer({ serverRoot, name: only, checkers, maxRssBytes, run, log, logError, env });
   const layers = planServerLayers(serverRoot);
   const planned = new Set(layers.map((layer) => layer.name));
   const emptyLayers = new Set(["below", "cycle", "above", "tests"].filter((name) => !planned.has(name)));
@@ -441,13 +453,14 @@ export function typecheckLayers({
   const outputRoot = path.join(serverRoot, OUTPUT_DIRECTORY);
   syncOutputDirectory({ serverRoot, outputRoot, layers, emptyLayers, clean });
 
-  const extraArgs = checkerTscArgs(checkers);
+  const extraArgs = [...checkerTscArgs(checkers)];
+  const capBytes = capBytesFor(checkers, maxRssBytes);
   let exitCode = 0;
   for (const layer of layers) {
     if (declarationsOnly && !emitsDeclarations(layer)) continue;
     log(`typecheck:layers: ${layer.name} (${layer.sourceFiles.length} files)`);
     const config = path.join(OUTPUT_DIRECTORY, `tsconfig.${layer.name}.json`);
-    const { status, signal } = run(["-p", config, ...extraArgs], { cwd: serverRoot });
+    const { status, signal } = run(["-p", config, ...extraArgs], { cwd: serverRoot, env, maxRssBytes: capBytes });
     // A killed process leaves no declarations, so later layers would only add noise.
     if (signal) {
       logError(`typecheck:layers: ${layer.name}: compiler terminated by ${signal} (tsc -p ${config}, cwd: ${serverRoot})`);
@@ -466,6 +479,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   let clean = false;
   let layer;
   let checkers;
+  let maxRssBytes;
   let valid = true;
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
@@ -479,20 +493,27 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     } else if (arg === "--checkers") {
       checkers = Number(args[++i]);
       if (!Number.isInteger(checkers) || checkers < 1) valid = false;
+    } else if (arg === "--max-rss-bytes") {
+      maxRssBytes = Number(args[++i]);
+      if (!Number.isInteger(maxRssBytes) || maxRssBytes < 1) valid = false;
     } else {
       valid = false;
     }
   }
   if (declarationsOnly && layer) valid = false;
   if (!valid) {
-    console.error("Usage: node scripts/typecheck-layers.mjs [--declarations-only | --layer <name>] [--checkers <n>] [--clean]");
+    console.error(
+      "Usage: node scripts/typecheck-layers.mjs [--declarations-only | --layer <name>] [--checkers <n>] [--max-rss-bytes <n>] [--clean]",
+    );
     process.exitCode = 2;
   } else {
+    const effectiveCheckers = Number.isInteger(checkers) && checkers >= 1 ? checkers : 1;
     process.exitCode = typecheckLayers({
       serverRoot: path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."),
       declarationsOnly,
       layer,
-      checkers,
+      checkers: effectiveCheckers,
+      maxRssBytes,
       clean,
     });
   }
