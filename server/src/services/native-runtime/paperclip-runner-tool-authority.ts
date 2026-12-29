@@ -1,5 +1,6 @@
 import { RENDERED_TASK_MARKDOWN_KEYS } from "../../lib/task-markdown-context.js";
 import { assertAgentInteraction } from "../agent-interaction-policy.js";
+import { canActorReadPrivateAgent, filterReadableAgentsForPrivacy } from "../agent-privacy.js";
 import { authorizationDeniedDetails } from "../authorization.js";
 import { loadAuthorizedTaskProjectContext } from "../project-context.js";
 import { budgetServiceInTransaction } from "../budgets.js";
@@ -368,6 +369,7 @@ type Binding = {
   runAttachReservedBytes?: number;
   apiToolsEnabled?: boolean;
   workMode?: "standard" | "planning" | "ask" | "skill_test";
+  conversation?: boolean;
   /** Instance `enableResponsibilities`, pinned when the turn opens; the routes still enforce it. */
   responsibilitiesEnabled?: boolean;
   /** Instance `enableInstallableRoutines`, pinned when the turn opens; execution and routes also enforce it. */
@@ -487,15 +489,19 @@ const TASK_API_PATHS: Readonly<Record<string, readonly [string, string]>> = {
   list_task_documents: ["GET", "/api/issues/{id}/documents"],
   read_task_document: ["GET", "/api/issues/{id}/documents/{key}"],
   write_task_document: ["PUT", "/api/issues/{id}/documents/{key}"],
+  react_to_message: ["POST", "/api/issues/{id}/comment-reactions"],
+  set_chat_updates: ["PUT", "/api/issues/{id}/chat-settings"],
 };
 
-export function taskBridgeApiRequest(tool: string, input: Record<string, any>): RunnerApiCall {
+export function taskBridgeApiRequest(tool: string, input: Record<string, any>, currentTaskId: string): RunnerApiCall {
   const [method, path] = TASK_API_PATHS[tool]!;
   const operation = runnerApiCatalog().find(operation => operation.method === method && operation.path === path);
   if (!operation) throw new Error("runner_task_api_operation_unavailable");
   const body = tool === "comment_on_task" ? { body: input.body, ...(input.resume === true ? { resume: true } : {}) } : tool === "write_task_document"
-    ? { title: input.title, format: "markdown", body: input.body, baseRevisionId: input.baseRevisionId } : undefined;
-  return { operationId: operation.operationId, pathParams: { id: input.taskId, ...(input.key ? { key: input.key } : {}) }, ...(body ? { body } : {}) };
+    ? { title: input.title, format: "markdown", body: input.body, baseRevisionId: input.baseRevisionId }
+    : tool === "react_to_message" ? { emoji: input.emoji, ...(input.commentId ? { commentId: input.commentId } : {}), ...(input.remove === true ? { remove: true } : {}) }
+    : tool === "set_chat_updates" ? { updateLevel: input.level, ...(input.note === undefined ? {} : { updateNote: input.note }) } : undefined;
+  return { operationId: operation.operationId, pathParams: { id: input.taskId ?? currentTaskId, ...(input.key ? { key: input.key } : {}) }, ...(body ? { body } : {}) };
 }
 
 function hireAgentApiRequest(input: Record<string, unknown>, binding: Pick<Binding, "companyId" | "agentId" | "issueId">): RunnerApiCall {
@@ -506,6 +512,8 @@ function hireAgentApiRequest(input: Record<string, unknown>, binding: Pick<Bindi
   if (input.role !== undefined) body.role = input.role;
   if (input.title !== undefined) body.title = input.title;
   if (input.capabilities !== undefined) body.capabilities = input.capabilities;
+  if (input.visibility !== undefined) body.visibility = input.visibility;
+  if (input.accessMembers !== undefined) body.accessMembers = input.accessMembers;
   if (typeof input.instructions === "string" && input.instructions.trim()) {
     body.instructionsBundle = { entryFile: "AGENTS.md", files: { "AGENTS.md": input.instructions } };
   }
@@ -527,6 +535,8 @@ type ContextAccessSource = {
   actor: { name: string; role: string };
   run: { responsibleUserId: string | null; contextSnapshot?: unknown };
 };
+
+const REQUEST_WORDING = "The person sees only the card, often in another conversation, and not your progress messages. When work cannot go on, the first sentence says what is missing and that the work waits for it. When you ask which one they mean, offer the ones you found as options.";
 
 export class PaperclipRunnerToolAuthority {
   #taskAttachmentCache = new TaskAttachmentReadCache();
@@ -718,6 +728,7 @@ export class PaperclipRunnerToolAuthority {
         let descriptor = rawDescriptor;
         if (rawDescriptor.operationId === "request_human_input") {
           descriptor = withInteractiveDecisionViewRequestHumanInput(rawDescriptor, true);
+          descriptor = { ...descriptor, description: `${descriptor.description} ${REQUEST_WORDING}` };
           if (this.binding.museRuntime) descriptor = withMuseQuestionGuidance(descriptor);
         }
         return {
@@ -768,7 +779,7 @@ export class PaperclipRunnerToolAuthority {
     definitions.push(READ_CHAT_ATTACHMENT_TOOL_DEFINITION);
     if (this.binding.taskAttachmentRead) definitions.push(...TASK_ATTACHMENT_DEFINITIONS);
     definitions.push(...SKILL_LIBRARY_TOOL_DEFINITIONS);
-    definitions.push(...runnerBridgeDefinitions({ workspace: !this.binding.firstPartyOnly && !!this.binding.workspaceRoot && this.binding.workspaceBridge === true, skills: !!this.binding.runtimeContext, api: runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled), mode: workMode }));
+    definitions.push(...runnerBridgeDefinitions({ workspace: !this.binding.firstPartyOnly && !!this.binding.workspaceRoot && this.binding.workspaceBridge === true, skills: !!this.binding.runtimeContext, api: runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled), mode: workMode, conversation: this.binding.conversation === true }));
     // Budget API guidance before selecting optional connector tools.
     const scriptDefinition = this.binding.codeModeEnabled === true
       ? scriptDefinitionWithTools(definitions, false)
@@ -878,7 +889,7 @@ export class PaperclipRunnerToolAuthority {
         if (!this.#hasDefinition(call.tool)) return null;
         const parsed = RUNNER_BRIDGE_SCHEMAS.get(call.tool)!.safeParse(call.arguments);
         if (!parsed.success) return null;
-        request = taskBridgeApiRequest(call.tool, parsed.data as Record<string, any>);
+        request = taskBridgeApiRequest(call.tool, parsed.data as Record<string, any>, this.binding.issueId);
       } else if (call.tool === "hire_agent") request = hireAgentApiRequest(input, this.binding);
       let validated: ReturnType<typeof validateRunnerApiCall>;
       try {
@@ -904,9 +915,21 @@ export class PaperclipRunnerToolAuthority {
     return null;
   }
 
-  async #agentNotFound(actorId: string): Promise<Error> {
-    const actors = await this.db.select({ id: agents.id, name: agents.name }).from(agents)
+  async #agentNotFound(actorId: string, privacyActor?: Parameters<typeof filterReadableAgentsForPrivacy>[2]): Promise<Error> {
+    const rawActors = await this.db
+      .select({
+        id: agents.id,
+        companyId: agents.companyId,
+        name: agents.name,
+        visibility: agents.visibility,
+        privacyOwnerUserId: agents.privacyOwnerUserId,
+        ownerTeamId: agents.ownerTeamId,
+      })
+      .from(agents)
       .where(and(eq(agents.companyId, this.binding.companyId), sql`${agents.status} <> 'terminated'`));
+    const actors = privacyActor
+      ? await filterReadableAgentsForPrivacy(this.db, this.binding.companyId, privacyActor, rawActors)
+      : rawActors.filter((actor) => actor.visibility !== "private");
     const closest = actors.map(actor => ({ actor, score: idSimilarity(actorId, actor.id) }))
       .filter(candidate => candidate.score >= 8)
       .sort((left, right) => right.score - left.score).slice(0, 3)
@@ -1129,7 +1152,7 @@ export class PaperclipRunnerToolAuthority {
         // read-only options; the shared client still enforces GET-only export.
         return apiToolResult(await this.#callApi(call.callId, { ...input, saveResponse: true } as RunnerApiCall, bound));
       }
-      return apiToolResult(await this.#withWorkspacePageHref(await this.#callApi(call.callId, taskBridgeApiRequest(call.tool, input), bound), bound.companyPrefix));
+      return apiToolResult(await this.#withWorkspacePageHref(await this.#callApi(call.callId, taskBridgeApiRequest(call.tool, input, this.binding.issueId), bound), bound.companyPrefix));
     }
     if (this.binding.firstPartyOnly && (call.tool === READ_TOOL_RESULT || this.binding.assignedMcpTools?.has(call.tool) || isConnectorTool(call.tool)
       || RUNTIME_CONNECTION_TOOL_DEFINITIONS.some(tool => tool.name === call.tool))) throw forbidden("This Grok Bot connection exposes first-party Paperclip operations. Use your own provider apps under their existing permissions.");
@@ -1689,12 +1712,27 @@ export class PaperclipRunnerToolAuthority {
         return boundedDocumentRead(call.tool, { revisions });
       }
       case "write_document": return this.#writeDocument(input);
-      case "list_agents":
-        return { actors: (await agentService(this.db).list(this.binding.companyId)).map(redactedActor) };
+      case "list_agents": {
+        const listed = await agentService(this.db).list(this.binding.companyId);
+        const readable = await filterReadableAgentsForPrivacy(
+          this.db,
+          this.binding.companyId,
+          this.#privacyActor(context.run),
+          listed,
+        );
+        return { actors: readable.map(redactedActor) };
+      }
       case "get_agent": {
         const actorId = requiredString(input.actorId);
+        const privacyActor = this.#privacyActor(context.run);
         const actor = await agentService(this.db).getById(actorId);
-        if (!actor || actor.companyId !== this.binding.companyId) throw await this.#agentNotFound(actorId);
+        if (
+          !actor ||
+          actor.companyId !== this.binding.companyId ||
+          !(await canActorReadPrivateAgent(this.db, privacyActor, actor))
+        ) {
+          throw await this.#agentNotFound(actorId, privacyActor);
+        }
         return { actor: redactedActor(actor) };
       }
       case "list_approvals":

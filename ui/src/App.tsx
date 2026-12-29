@@ -6,7 +6,6 @@ import { Navigate, Outlet, Route, Routes, useActiveCompanyPrefix, useLocation, u
 import { Button } from "@/components/ui/button";
 import { useTranslation } from "@/i18n";
 import { Layout } from "./components/Layout";
-import { ConferenceRoomChatGate } from "./components/ConferenceRoomChatGate";
 import { ResponsibilitiesGate } from "./components/ResponsibilitiesGate";
 import { TeamsGate } from "./components/TeamsGate";
 import { CompanyHomeRedirect } from "./components/CompanyHomeRedirect";
@@ -84,7 +83,6 @@ const Workspaces = lazy(() => import("./pages/Workspaces").then((module) => ({ d
 const Search = lazy(() => import("./pages/Search").then((module) => ({ default: module.Search })));
 const Routines = lazy(() => import("./pages/Routines").then((module) => ({ default: module.Routines })));
 const RoutinesDirectory = lazy(() => import("./pages/RoutinesDirectory").then((module) => ({ default: module.RoutinesDirectory })));
-import { RecordsExperimentalGate } from "./components/records/RecordsExperimentalGate";
 
 const RecordDatabases = lazy(() => import("./pages/RecordDatabases").then((module) => ({ default: module.RecordDatabases })));
 const RecordDetail = lazy(() => import("./pages/RecordDatabases").then((module) => ({ default: module.RecordDetail })));
@@ -102,7 +100,6 @@ const CompanyActivity = lazy(() => import("./pages/audit/CompanyActivity").then(
 const AuditHub = lazy(() => import("./pages/audit/AuditHub").then((module) => ({ default: module.AuditHub })));
 const WhatNeedsMe = lazy(() => import("./pages/WhatNeedsMe").then((module) => ({ default: module.WhatNeedsMe })));
 const DecisionQueuePage = lazy(() => import("./pages/DecisionQueuePage").then((module) => ({ default: module.DecisionQueuePage })));
-const BoardChat = lazy(() => import("./pages/BoardChat").then((module) => ({ default: module.BoardChat })));
 const CompanySettings = lazy(() => import("./pages/CompanySettings").then((module) => ({ default: module.CompanySettings })));
 const CompanyConnections = lazy(() => import("./pages/CompanyConnections").then((module) => ({ default: module.CompanyConnections })));
 const CompanyEnvironments = lazy(() => import("./pages/CompanyEnvironments").then((module) => ({ default: module.CompanyEnvironments })));
@@ -337,22 +334,10 @@ function boardRoutes(combinedInboxTasksEnabled: boolean) {
       ) : null}
       <Route path="routines" element={<Routines />} />
       <Route path="routines/directory" element={<RoutinesDirectory />} />
-      <Route
-        path="records"
-        element={<RecordsExperimentalGate><RecordDatabases /></RecordsExperimentalGate>}
-      />
-      <Route
-        path="records/item/:recordId"
-        element={<RecordsExperimentalGate><RecordDetail /></RecordsExperimentalGate>}
-      />
-      <Route
-        path="records/*"
-        element={<RecordsExperimentalGate><RecordPathRoute /></RecordsExperimentalGate>}
-      />
-      <Route
-        path="requirements/:requirementId"
-        element={<RecordsExperimentalGate><RequirementDetail /></RecordsExperimentalGate>}
-      />
+      <Route path="records" element={<RecordDatabases />} />
+      <Route path="records/item/:recordId" element={<RecordDetail />} />
+      <Route path="records/*" element={<RecordPathRoute />} />
+      <Route path="requirements/:requirementId" element={<RequirementDetail />} />
       {/* One routine page in both shells; older section addresses redirect inside it. */}
       <Route path="routines/:routineId" element={<RoutineDetail />} />
       <Route path="routines/:routineId/:section" element={<RoutineDetail />} />
@@ -388,15 +373,7 @@ function boardRoutes(combinedInboxTasksEnabled: boolean) {
       <Route path="runs" element={<AuditCompatibilityRedirect to="/activity/runs" />} />
       <Route path="costs" element={<AuditCompatibilityRedirect to="/activity/costs" />} />
       <Route path="budgets" element={<AuditCompatibilityRedirect to="/activity/budgets" />} />
-      {/* Conference Room Chat surfaces (PAP-136/PAP-137): routes stay
-          registered but redirect to the company home while the experimental
-          flag is off. The board-level `artifacts` mount below is the new
-          conference-room one; the master-level mount above it still serves
-          `/artifacts` in both modes. */}
-      <Route element={<ConferenceRoomChatGate />}>
-        <Route path="board-chat" element={<BoardChat />} />
-        <Route path="artifacts" element={<Artifacts />} />
-      </Route>
+      <Route path="board-chat" element={<Navigate to="/chats" replace />} />
       <Route path="decisions" element={<WhatNeedsMe />} />
       <Route path="decisions/queues/:key" element={<DecisionQueuePage />} />
       {/* Combined Inbox + Task List: Inbox is a view inside Tasks. Every /inbox/* URL still

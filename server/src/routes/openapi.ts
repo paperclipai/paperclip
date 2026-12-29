@@ -91,7 +91,9 @@ import {
   updateAgentPermissionGrantSchema,
   updateAgentInteractionPermissionsSchema,
   agentInteractionPermissionsSchema,
+  addAgentAccessMemberSchema,
   addAgentProjectAccessSchema,
+  setAgentAccessMembersSchema,
   updateAgentInstructionsPathSchema,
   updateAgentInstructionsBundleSchema,
   upsertAgentInstructionsFileSchema,
@@ -113,6 +115,8 @@ import {
   createIssueLabelSchema,
   updateIssueLabelSchema,
   addIssueCommentSchema,
+  changeCommentReactionSchema,
+  updateChatSettingsSchema,
   checkoutIssueSchema,
   linkIssueApprovalSchema,
   createIssueWorkProductSchema,
@@ -1625,7 +1629,6 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "PUT /api/companies/{companyId}/resource-memberships/me/agents/{agentId}",
   "PUT /api/companies/{companyId}/resource-memberships/me/documents/{documentId}",
   "PUT /api/companies/{companyId}/resource-memberships/me/projects/{projectId}",
-  "POST /api/projects/{id}/access-members",
   "DELETE /api/projects/{id}/access-members/{memberId}",
   "POST /api/routines/{id}/access-members",
   "DELETE /api/routines/{id}/access-members/{memberId}",
@@ -4202,6 +4205,68 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: "get",
+  path: "/api/agents/{id}/access-members",
+  tags: ["agents"],
+  summary: "List private agent access members",
+  request: { params: z.object({ id: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/agents/{id}/access-members",
+  tags: ["agents"],
+  summary: "Add an access member to an agent",
+  request: {
+    params: z.object({ id: z.string() }),
+    body: jsonBody(addAgentAccessMemberSchema),
+  },
+  responses: {
+    201: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    422: r.unprocessable,
+  },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/agents/{id}/access-members",
+  tags: ["agents"],
+  summary: "Atomically set agent visibility and access members without self-lockout",
+  request: {
+    params: z.object({ id: z.string() }),
+    body: jsonBody(setAgentAccessMembersSchema),
+  },
+  responses: {
+    200: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    422: r.unprocessable,
+  },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/api/agents/{id}/access-members/{memberId}",
+  tags: ["agents"],
+  summary: "Remove an access member from an agent",
+  request: { params: z.object({ id: z.string(), memberId: z.string() }) },
+  responses: {
+    200: r.ok(),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    422: r.unprocessable,
+  },
+});
+
+registry.registerPath({
   method: "patch",
   path: "/api/agents/{id}/instructions-path",
   tags: ["agents"],
@@ -5328,6 +5393,36 @@ registry.registerPath({
   summary: "Delete an issue comment",
   request: { params: z.object({ id: z.string(), commentId: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/issues/{id}/comment-reactions",
+  tags: ["issues"],
+  summary: "Add or remove your emoji reaction on a message",
+  description: "Adds one emoji to a message of this task or chat, or removes it with remove: true. An agent may leave out commentId to react to the message its current turn answers. A reaction wakes nobody.",
+  request: { params: z.object({ id: z.string() }), body: jsonBody(changeCommentReactionSchema) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/issues/{id}/chat-settings",
+  tags: ["issues"],
+  summary: "Read how much this chat reports about handed-off tasks",
+  description: "For the owner of the chat and its agent.",
+  request: { params: z.object({ id: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/issues/{id}/chat-settings",
+  tags: ["issues"],
+  summary: "Set how much this chat reports about handed-off tasks",
+  description: "For the owner of the chat, and for its agent from a turn in that chat. Questions, approvals and failures are always reported.",
+  request: { params: z.object({ id: z.string() }), body: jsonBody(updateChatSettingsSchema) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
 
 registry.registerPath({
@@ -6917,6 +7012,16 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/budgets/agents/{agentId}/unpriced-usage",
+  tags: ["costs"],
+  summary: "Get the unpriced usage that pauses an agent",
+  description: "Lists the models with no known price and the company or team budget policies that block them.",
+  request: { params: z.object({ companyId: z.string(), agentId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
   method: "patch",
   path: "/api/companies/{companyId}/budgets",
   tags: ["costs"],
@@ -8275,31 +8380,6 @@ registry.registerPath({
   responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
 
-// ─── Board chat (Conference Room Chat, experimental) ──────────────────────────
-
-registry.registerPath({
-  method: "post",
-  path: "/api/board/chat/stream",
-  tags: ["instance"],
-  summary:
-    "Stream a board-level chat response (requires enableConferenceRoomChat)",
-  request: {
-    body: jsonBody(
-      z.object({
-        companyId: z.string(),
-        message: z.string(),
-        taskId: z.string().optional(),
-      }),
-    ),
-  },
-  responses: {
-    200: r.ok(),
-    400: r.badRequest,
-    401: r.unauthorized,
-    403: r.forbidden,
-  },
-});
-
 // ─── Access / invites / members ───────────────────────────────────────────────
 
 registry.registerPath({
@@ -9380,7 +9460,7 @@ registry.registerPath({
   tags: ["issues"],
   summary: "List pending task questions for your conversation",
   description:
-    "Requires a user who owns and can read the conversation. Returns AttentionItem[] containing canonical pending ask_user_questions from readable tasks handed off in the current session, plus ordinary tasks created by this user and currently assigned to this conversation's agent. Ordinary-task questions remain current obligations across chat resets. Tasks linked to any chat handoff never enter through the ordinary-task scope. Excludes the conversation's own questions. Uses the same audience, dismissal, snooze and archive rules as Needs You. Accepts no query parameters. Reads one complete authorized company attention snapshot and filters it to these tasks, so cost scales with company attention; it retains existing attention queue/retention bookkeeping and creates no copied questions or agent turns. This endpoint is intended for event-driven refresh, not polling.",
+    "Requires a user who owns and can read the conversation. Returns AttentionItem[] containing every pending request to this user (questions, confirmations, approvals and other open cards) from readable tasks handed off from this conversation in any session, plus ordinary tasks created by this user and currently assigned to this conversation's agent. Ordinary-task questions remain current obligations across chat resets. Tasks linked to any chat handoff never enter through the ordinary-task scope. Excludes the conversation's own questions. Uses the same audience, dismissal, snooze and archive rules as Needs You. Accepts no query parameters. Reads one complete authorized company attention snapshot and filters it to these tasks, so cost scales with company attention; it retains existing attention queue/retention bookkeeping and creates no copied questions or agent turns. This endpoint is intended for event-driven refresh, not polling.",
   request: { params: z.object({ id: z.string() }) },
   responses: { 200: r.ok(z.array(conversationPendingQuestionSchema)), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
@@ -9414,7 +9494,7 @@ registry.registerPath({
   tags: ["issues"],
   summary: "List tasks created from your conversation",
   description:
-    "Requires a user who owns the conversation and has current issue read access. Returns a ConversationTaskHandoffPage for the current conversation session, newest first, omitting tasks the user can no longer read. Accepts only cursor and limit; the default page size is 40. This read does not create tasks or wake agents.",
+    "Requires a user who owns the conversation and has current issue read access. Returns a ConversationTaskHandoffPage of the tasks handed off from this conversation in any session, newest first, omitting tasks the user can no longer read. Accepts only cursor and limit; the default page size is 40. This read does not create tasks or wake agents.",
   request: {
     params: z.object({ id: z.string() }),
     query: z.object({

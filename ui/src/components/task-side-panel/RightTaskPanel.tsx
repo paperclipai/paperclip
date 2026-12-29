@@ -78,6 +78,8 @@ export interface RightTaskPanelProps {
   centerTaskRefs?: readonly string[];
   /** Close this right-panel task tab (for example, when the root embedded task is hidden). */
   onClose?: () => void;
+  parentCrumb?: { label: string; onSelect: () => void };
+  opensTasksOnClick?: boolean;
 }
 
 function EmbeddedTaskArtifactsView({
@@ -130,6 +132,7 @@ function EmbeddedTaskSlot({
   onClosePluginPanel,
   onTaskHidden,
   onSubPanelContextChange,
+  opensTasksOnClick,
 }: {
   taskRef: string;
   active: boolean;
@@ -138,6 +141,7 @@ function EmbeddedTaskSlot({
   onClosePluginPanel: (ownerTaskRef: string, panelId: string) => void;
   onTaskHidden: (taskRef: string) => void;
   onSubPanelContextChange: (taskRef: string, context: EmbeddedTaskSubPanelContext | null) => void;
+  opensTasksOnClick: boolean;
 }) {
   const handleOpen = useCallback(
     (view: RightTaskSubView) => onOpenPanelView(taskRef, view),
@@ -163,8 +167,9 @@ function EmbeddedTaskSlot({
       activePluginPanelId,
       onClosePluginPanel: handleClosePlugin,
       onTaskHidden: handleTaskHidden,
+      opensTasksOnClick,
     }),
-    [taskRef, handleOpen, handleContext, activePluginPanelId, handleClosePlugin, handleTaskHidden],
+    [taskRef, handleOpen, handleContext, activePluginPanelId, handleClosePlugin, handleTaskHidden, opensTasksOnClick],
   );
 
   return (
@@ -186,7 +191,7 @@ function EmbeddedTaskSlot({
 }
 
 /**
- * Dotta's Right Task: renders an interactive task in the right side panel using
+ * Renders an interactive task in the right side panel using
  * the real TaskDetailSurface (matching the center pane's header, conversation,
  * and bottom-aligned composer) plus an Open task link up top and a breadcrumb
  * stack whenever anything in that task needs a right-panel view.
@@ -198,6 +203,8 @@ export function RightTaskPanel({
   onStackChange,
   centerTaskRefs = [],
   onClose,
+  parentCrumb,
+  opensTasksOnClick = false,
 }: RightTaskPanelProps) {
   const handleScroll = useScrollbarWhileScrolling();
   const [stack, setStack] = useState<RightTaskStackEntry[]>(() =>
@@ -432,7 +439,10 @@ export function RightTaskPanel({
   const isDrilled = stack.length > 1;
   const topIsTask = topEntry.view.kind === "task";
   const previousEntry = isDrilled ? stack[stack.length - 2]! : null;
-  const previousLabel = previousEntry ? rightTaskBreadcrumbLabel(previousEntry, resolvedIssuesByRef) : "";
+  const hasTrail = isDrilled || Boolean(parentCrumb);
+  const previousLabel = previousEntry
+    ? rightTaskBreadcrumbLabel(previousEntry, resolvedIssuesByRef)
+    : parentCrumb?.label ?? "";
 
   const subViewTaskPeek = useMemo<TaskPanelPeek>(() => {
     const activeAliases = knownTaskAliases.get(activeOwner.taskRef) ?? [activeOwner.taskRef];
@@ -445,8 +455,9 @@ export function RightTaskPanel({
           entry.view.taskRef === ref || (knownTaskAliases.get(entry.view.taskRef)?.includes(ref) ?? false)
         )),
       currentTaskRefs: [...new Set([...centerTaskRefs, ...activeAliases])],
+      opensOnClick: opensTasksOnClick,
     };
-  }, [activeOwner.taskRef, centerTaskRefs, knownTaskAliases, pushView, stack]);
+  }, [activeOwner.taskRef, centerTaskRefs, knownTaskAliases, opensTasksOnClick, pushView, stack]);
 
   const openQuickSubView = useCallback(
     (kind: "properties" | "subtasks" | "artifacts" | "plan" | "files") => {
@@ -731,6 +742,7 @@ export function RightTaskPanel({
   const activeMode = subViewContentMode(topEntry.view);
 
   return (
+    <TaskPanelPeekContext.Provider value={null}>
     <div
       data-right-task-panel="true"
       data-right-task-ref={activeOwner.taskRef}
@@ -740,7 +752,7 @@ export function RightTaskPanel({
         data-testid="right-task-topbar"
         className="@container flex h-10 shrink-0 items-center justify-between gap-2 border-b border-border/60 px-4 md:px-6"
       >
-        {isDrilled ? (
+        {hasTrail ? (
           <div className="flex min-w-0 flex-1 items-center gap-1">
             <Button
               type="button"
@@ -749,7 +761,7 @@ export function RightTaskPanel({
               className="size-7 shrink-0 text-muted-foreground hover:text-foreground"
               aria-label={`Back to ${previousLabel}`}
               title={`Back to ${previousLabel}`}
-              onClick={popOne}
+              onClick={isDrilled ? popOne : parentCrumb?.onSelect}
             >
               <ArrowLeft className="size-3.5" aria-hidden />
             </Button>
@@ -758,13 +770,22 @@ export function RightTaskPanel({
               data-testid="right-task-breadcrumb"
               className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto text-xs [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
             >
+              {parentCrumb ? (
+                <button
+                  type="button"
+                  onClick={parentCrumb.onSelect}
+                  className="shrink-0 rounded px-1 py-0.5 text-muted-foreground transition-colors hover:bg-accent/50 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  {parentCrumb.label}
+                </button>
+              ) : null}
               {stack.map((entry, index) => {
                 const label = rightTaskBreadcrumbLabel(entry, resolvedIssuesByRef);
                 const isLast = index === stack.length - 1;
                 const isTaskCrumb = entry.view.kind === "task";
                 return (
                   <Fragment key={entry.id}>
-                    {index > 0 ? (
+                    {index > 0 || parentCrumb ? (
                       <ChevronRight className="size-3 shrink-0 text-muted-foreground/70" aria-hidden />
                     ) : null}
                     {isLast ? (
@@ -772,8 +793,8 @@ export function RightTaskPanel({
                         aria-current="page"
                         title={label}
                         className={cn(
-                          "min-w-0 truncate px-1 font-medium text-foreground",
-                          isTaskCrumb && "font-mono",
+                          "truncate px-1 font-medium text-foreground",
+                          isTaskCrumb ? "shrink-0 font-mono" : "min-w-0",
                         )}
                       >
                         {label}
@@ -828,7 +849,7 @@ export function RightTaskPanel({
         )}
 
         <div className="flex shrink-0 items-center gap-1">
-          {isDrilled && topIsTask ? (
+          {hasTrail && topIsTask ? (
             <div className="flex items-center gap-0.5" role="toolbar" aria-label="Task panel views">
               {taskSubPanelActions.map((action) => (
                 <Tooltip key={action.id}>
@@ -861,7 +882,7 @@ export function RightTaskPanel({
               state={activeTaskIssue ? withIssueDetailHeaderSeed(null, activeTaskIssue) : undefined}
               disableIssueQuicklook
             >
-              Open task
+              <span className="sr-only @lg:not-sr-only">Open task</span>
               <ArrowUpRight className="size-3.5" aria-hidden />
             </Link>
           </Button>
@@ -885,6 +906,7 @@ export function RightTaskPanel({
               onClosePluginPanel={handleClosePluginPanel}
               onTaskHidden={handleTaskHidden}
               onSubPanelContextChange={handleSubPanelContextChange}
+              opensTasksOnClick={opensTasksOnClick}
             />
           );
         })}
@@ -934,5 +956,6 @@ export function RightTaskPanel({
         ) : null}
       </div>
     </div>
+    </TaskPanelPeekContext.Provider>
   );
 }
