@@ -16887,6 +16887,12 @@ async function executePaperclipNativeSessionAttempt(
     },
   );
   let controlPlane = createControlPlanePort();
+  const rebindRunnerInstance = () => {
+    controlPlaneInstanceId = `${effectiveRunnerInstanceId}:control`;
+    liveQuestions.close();
+    liveQuestions = createLiveQuestionsBridge();
+    controlPlane = createControlPlanePort();
+  };
   let native: Awaited<ReturnType<typeof executeNativeSession>>;
   let acceptedOutcome: NativeAcceptedOutcome | null = null;
   let releaseGoalController: (() => void) | null = null;
@@ -17039,7 +17045,9 @@ async function executePaperclipNativeSessionAttempt(
       }
       if (syncPreDescribeIncompatible || syncPostDescribeIncompatible || liveAppsIncompatible) {
         if (usedCachedEntryDescription) pluginTaskDescription = undefined;
+        const previousRunnerInstanceId = effectiveRunnerInstanceId;
         await timeController("retire_warm_entry", () => retireWarmEntry(warmSessionId, entry));
+        if (effectiveRunnerInstanceId !== previousRunnerInstanceId) rebindRunnerInstance();
       } else {
         if (entry.busy && entry.instructionPreparationRunId !== input.execution.binding.runId) throw new Error("native_session_supervisor_busy");
         if (entry.instructionWorkingCopy?.runId && entry.instructionPreparationRunId !== input.execution.binding.runId) {
@@ -17404,10 +17412,7 @@ async function executePaperclipNativeSessionAttempt(
                 eq(heartbeatRuns.agentId, input.execution.binding.agentId),
               ),
             );
-          controlPlaneInstanceId = `${effectiveRunnerInstanceId}:control`;
-          liveQuestions.close();
-          liveQuestions = createLiveQuestionsBridge();
-          controlPlane = createControlPlanePort();
+          rebindRunnerInstance();
           producerUsage = await initProducerUsage();
         }
         remoteWarmRecovery = undefined;
