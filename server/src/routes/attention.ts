@@ -33,6 +33,7 @@ import { validate } from "../middleware/validate.js";
 import { z } from "zod";
 import { badRequest, HttpError } from "../errors.js";
 import { assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
+import { resolveUserInboxReadContext } from "./user-inbox-read-authz.js";
 import { cancelApprovalAndNotify } from "./approvals.js";
 import { withdrawIssueThreadInteractionAndNotify } from "./issues.js";
 
@@ -79,35 +80,46 @@ export function attentionRoutes(
 
   router.get("/companies/:companyId/attention/summary", async (req, res) => {
     const companyId = req.params.companyId as string;
-    assertCompanyAccess(req, companyId);
-    assertBoard(req);
-    if (!req.actor.userId) { res.status(403).json({ error: "User context required" }); return; }
+    const requestedUserId = optionalQueryString(req.query.userId, "userId");
+    const ctx = await resolveUserInboxReadContext(db, req, companyId, { requestedUserId });
     const timing = createAttentionReadTiming();
-    const summary = await svc.summary(companyId, { userId: req.actor.userId, actor: req.actor, timing });
+    const excludeSources: readonly AttentionSourceKind[] | undefined = ctx.canReadJoinRequests ? undefined : ["join_request"];
+    const summary = await svc.summary(companyId, { userId: ctx.userId, actor: req.actor, excludeSources, timing });
     res.setHeader("Server-Timing", timing.header());
     res.json(summary);
   });
 
   router.get("/companies/:companyId/attention/tasks", async (req, res) => {
     const companyId = req.params.companyId as string;
-    assertCompanyAccess(req, companyId);
-    assertBoard(req);
-    if (!req.actor.userId) { res.status(403).json({ error: "User context required" }); return; }
+    const requestedUserId = optionalQueryString(req.query.userId, "userId");
+    const ctx = await resolveUserInboxReadContext(db, req, companyId, { requestedUserId });
     const timing = createAttentionReadTiming();
-    const taskIndex = await svc.taskIndex(companyId, { userId: req.actor.userId, actor: req.actor, timing });
+    const excludeSources: readonly AttentionSourceKind[] | undefined = ctx.canReadJoinRequests ? undefined : ["join_request"];
+    const taskIndex = await svc.taskIndex(companyId, { userId: ctx.userId, actor: req.actor, excludeSources, timing });
     res.setHeader("Server-Timing", timing.header());
     res.json(taskIndex);
   });
 
+  router.get("/companies/:companyId/attention/prioritization", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    const requestedUserId = optionalQueryString(req.query.userId, "userId");
+    const ctx = await resolveUserInboxReadContext(db, req, companyId, { requestedUserId });
+    res.json(await prioritization.getUserProfile(companyId, ctx.userId));
+  });
+
   router.get("/companies/:companyId/attention/run-history", async (req, res) => {
     const companyId = req.params.companyId as string;
-    assertCompanyAccess(req, companyId);
-    assertBoard(req);
-    if (!req.actor.userId) { res.status(403).json({ error: "User context required" }); return; }
+    const requestedUserId = optionalQueryString(req.query.userId, "userId");
+    const ctx = await resolveUserInboxReadContext(db, req, companyId, { requestedUserId });
+    const { userId: _ignoredUserId, ...cursorQuery } = req.query;
     const cursor = z.object({ at: z.string().datetime(), id: z.string().uuid() }).strict();
-    const before = Object.keys(req.query).length ? cursor.safeParse(req.query) : null;
+    const before = Object.keys(cursorQuery).length ? cursor.safeParse(cursorQuery) : null;
     if (before && !before.success) throw badRequest("Invalid run history cursor");
-    const rate = runHistoryRateLimiter.consume({ companyId, actorType: "board", actorId: req.actor.userId });
+    const rate = runHistoryRateLimiter.consume({
+      companyId,
+      actorType: ctx.isAgent ? "agent" : "board",
+      actorId: ctx.isAgent ? (req.actor.agentId ?? ctx.userId) : ctx.userId,
+    });
     res.setHeader("X-RateLimit-Limit", String(rate.limit));
     res.setHeader("X-RateLimit-Remaining", String(rate.remaining));
     if (!rate.allowed) {
@@ -120,9 +132,6 @@ export function attentionRoutes(
 
   router.get("/companies/:companyId/attention/history", async (req, res) => {
     const companyId = req.params.companyId as string;
-    assertCompanyAccess(req, companyId);
-    assertBoard(req);
-    if (!req.actor.userId) { res.status(403).json({ error: "User context required" }); return; }
     const query = z.object({
       cursor: z.string().max(1000).optional(), limit: z.coerce.number().int().min(1).max(100).optional(),
       search: z.string().trim().max(200).optional(), outcome: z.string().max(40).optional(),
@@ -132,15 +141,17 @@ export function attentionRoutes(
       handledForMe: z.enum(["true", "false"]).optional(),
       // "Handled by me or for me", or everyone's history (PAP-768).
       scope: z.enum(DECISION_HISTORY_SCOPES).optional(),
+      userId: z.string().trim().min(1).max(200).optional(),
     }).strict().safeParse(req.query);
     if (!query.success) throw badRequest("Invalid decision history filters");
-    const { handledForMe, ...filters } = query.data;
+    const { handledForMe, userId: requestedUserId, ...filters } = query.data;
+    const ctx = await resolveUserInboxReadContext(db, req, companyId, { requestedUserId });
     const timing = createAttentionHistoryTiming();
     const history = await decisionHistoryService(db).list(companyId, {
       ...filters,
       handledForMe: handledForMe === "true",
       actor: req.actor,
-      userId: req.actor.userId,
+      userId: ctx.userId,
       timing,
     });
     res.setHeader("Server-Timing", timing.header());
@@ -149,12 +160,8 @@ export function attentionRoutes(
 
   router.get("/companies/:companyId/attention", async (req, res) => {
     const companyId = req.params.companyId as string;
-    assertCompanyAccess(req, companyId);
-    assertBoard(req);
-    if (!req.actor.userId) {
-      res.status(403).json({ error: "User context required" });
-      return;
-    }
+    const requestedUserId = optionalQueryString(req.query.userId, "userId");
+    const ctx = await resolveUserInboxReadContext(db, req, companyId, { requestedUserId });
 
     const includeDismissed = req.query.includeDismissed === "true";
     const archived = req.query.archived === "true";
@@ -176,7 +183,8 @@ export function attentionRoutes(
     const limit = limitValue === undefined ? undefined : Number(limitValue);
     if (limit !== undefined && !Number.isInteger(limit)) throw badRequest("limit must be an integer");
     const timing = createAttentionReadTiming();
-    const userId = req.actor.userId;
+    const userId = ctx.userId;
+    const excludeSources: readonly AttentionSourceKind[] | undefined = ctx.canReadJoinRequests ? undefined : ["join_request"];
     const feed = await timing.run(
       { "attention.read.mode": "feed", "attention.read.all": all },
       async () => {
@@ -188,6 +196,7 @@ export function attentionRoutes(
           view,
           all,
           allowUnscopedAll: all,
+          excludeSources,
           activitySince,
           activityUntil,
           queue,

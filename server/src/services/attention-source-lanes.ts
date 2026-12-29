@@ -112,6 +112,7 @@ export type AttentionSourceLaneOptions = {
   cacheDb?: Db;
   companyId: string;
   readCondition: SQL<boolean>;
+  approvalReadCondition?: SQL<boolean>;
   dismissals: ReadonlyMap<string, unknown>;
   timing: AttentionReadTiming;
   summaryOnly: boolean;
@@ -131,7 +132,7 @@ async function loadApprovalLane(
   options: AttentionSourceLaneOptions,
   idleExternalChatIssueIdsPromise: Promise<readonly string[]>,
 ) {
-  const { readDb, companyId, summaryOnly, dismissals, includeApprovals, timing } = options;
+  const { readDb, companyId, approvalReadCondition, summaryOnly, dismissals, includeApprovals, timing } = options;
   if (!includeApprovals) return [];
   const idleExternalChatIssueIds = await idleExternalChatIssueIdsPromise;
   return timing.time("lane_approvals", () =>
@@ -159,6 +160,7 @@ async function loadApprovalLane(
         eq(approvals.companyId, companyId),
         eq(approvals.status, "pending"),
         scopedApprovalAttentionIssueCondition(idleExternalChatIssueIds),
+        approvalReadCondition,
       ))
       .orderBy(desc(approvals.updatedAt), desc(approvals.id)),
   );

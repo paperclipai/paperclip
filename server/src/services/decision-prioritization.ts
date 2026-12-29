@@ -1598,8 +1598,47 @@ export function decisionPrioritizationService(
     return { distilled, nextWakeAt };
   }
 
+  async function getUserProfile(companyId: string, userId: string) {
+    const [prioritizationStatus, row] = await Promise.all([
+      status(companyId),
+      db
+        .select({
+          profileText: userDecisionProfiles.profileText,
+          profileSource: userDecisionProfiles.profileSource,
+          profileVersion: userDecisionProfiles.profileVersion,
+          sourceActionCount: userDecisionProfiles.sourceActionCount,
+          distilledAt: userDecisionProfiles.distilledAt,
+          updatedAt: userDecisionProfiles.updatedAt,
+        })
+        .from(userDecisionProfiles)
+        .where(
+          and(
+            eq(userDecisionProfiles.companyId, companyId),
+            eq(userDecisionProfiles.userId, userId),
+          ),
+        )
+        .limit(1)
+        .then((rows) => rows[0] ?? null),
+    ]);
+    return {
+      userId,
+      status: prioritizationStatus,
+      profile: row
+        ? {
+            profileText: row.profileText,
+            profileSource: row.profileSource,
+            profileVersion: row.profileVersion,
+            sourceActionCount: row.sourceActionCount,
+            distilledAt: row.distilledAt?.toISOString() ?? null,
+            updatedAt: row.updatedAt.toISOString(),
+          }
+        : null,
+    };
+  }
+
   return {
     status,
+    getUserProfile,
     attachCachedScoresForRead,
     enqueueUnscoredForRead,
     attachAndEnqueueForRead,
