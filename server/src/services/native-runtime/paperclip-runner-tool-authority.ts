@@ -52,7 +52,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notificati
 import { skillAccessService } from "../skill-access.js";
 import { SKILL_LIBRARY_SCHEMAS, SKILL_LIBRARY_TOOL_DEFINITIONS, SkillLibraryReadCache, executeSkillLibraryTool } from "./native-skill-library-tools.js";
 import { emitSkillUsed } from "../skill-telemetry.js";
-import { withExternalExecutionAdmission, withMuseQuestionGuidance, type ExternalAdmissionTransaction } from "../../modules/external-agents/index.js";
+import { assertDuetQuestion, withDuetQuestionGuidance, withExternalExecutionAdmission, withMuseQuestionGuidance, type ExternalAdmissionTransaction } from "../../modules/external-agents/index.js";
 import { apiResultMayHaveWorkspace, callTaskWorkspaceTool, pendingTaskRepositoryContinuation, withWorkspacePageHref } from "../task-workspace-tools.js";
 import { TaskAttachmentReadCache, TASK_ATTACHMENT_DEFINITIONS, TASK_ATTACHMENT_SCHEMAS, listTaskAttachments, readTaskAttachment } from "./runner-task-attachments.js";
 import { RUNNER_BRIDGE_READ_OPERATIONS, RUNNER_BRIDGE_SCHEMAS, runnerBridgeDefinitions, readAssignedSkill, executeWorkspaceTool, readWorkspaceUploadFile, openWorkspaceUploadFile, settleRunnerBridgeRead, assertRunnerWorkspacePathAllowed } from "./runner-bridge-tools.js";
@@ -255,9 +255,10 @@ export const MUSE_NATIVE_OPERATIONS = new Set<string>([
   "list_agents", "get_agent", "list_approvals", "get_approval", "get_approval_context", "read_current_wake_comments", "resolve_review",
 ]);
 
-/** Duet can save work on the current task, with no runtime questions or general API access. */
+/** Durable task questions are distinct from a live provider input session. */
 const DUET_NATIVE_OPERATIONS = new Set([
   "get_identity", "list_people", "get_task_context", "get_task_history", "search_tasks", "report_progress",
+  "request_human_input",
   "list_documents", "read_document", "list_document_revisions", "write_document",
   "list_agents", "get_agent", "list_approvals", "get_approval", "get_approval_context", "read_current_wake_comments", "resolve_review",
 ]);
@@ -762,7 +763,8 @@ export class PaperclipRunnerToolAuthority {
           } } };
         }
         if (rawDescriptor.operationId === "request_human_input") {
-          descriptor = withInteractiveDecisionViewRequestHumanInput(rawDescriptor, true);
+          descriptor = this.binding.duetRuntime ? withDuetQuestionGuidance(rawDescriptor)
+            : withInteractiveDecisionViewRequestHumanInput(rawDescriptor, true);
           descriptor = { ...descriptor, description: `${descriptor.description} ${REQUEST_WORDING}` };
           if (this.binding.museRuntime) descriptor = withMuseQuestionGuidance(descriptor);
         }
@@ -838,7 +840,7 @@ export class PaperclipRunnerToolAuthority {
   }
 
   async recover(call: Parameters<PaperclipRunnerToolAuthority["execute"]>[0]): Promise<{ result: unknown; isError?: boolean } | null> {
-    await this.#assertToolScope(call.tool);
+    await this.#assertToolScope(call.tool, call.arguments);
     if (!this.#restrictedExternal) await this.binding.assertBridgeAuthority?.();
     const context = await this.#boundContext({ tool: call.tool, includeResultJson: true });
     const { run } = context;
@@ -1042,15 +1044,16 @@ export class PaperclipRunnerToolAuthority {
     return nativeToolTelemetryOperation(tool, { assignedMcpTool: Boolean(this.binding.assignedMcpTools?.has(tool)) });
   }
 
-  #assertToolScope(tool: string): Promise<void> {
-    return measureToolPhase("authorize", () => this.#assertToolScopeUntimed(tool));
+  #assertToolScope(tool: string, input: unknown): Promise<void> {
+    return measureToolPhase("authorize", () => this.#assertToolScopeUntimed(tool, input));
   }
 
-  async #assertToolScopeUntimed(tool: string): Promise<void> {
+  async #assertToolScopeUntimed(tool: string, input: unknown): Promise<void> {
     const externalOperations = this.#externalOperations;
     if (externalOperations) {
       await this.binding.assertBridgeAuthority?.();
       if (!externalOperations.has(tool)) throw forbidden(`This operation is outside the ${this.#externalName} first-party runtime profile`);
+      if (this.binding.duetRuntime && tool === "request_human_input") assertDuetQuestion(record(input));
     }
     if (this.binding.firstPartyOnly && (EXTERNAL_WORKSPACE_OPERATIONS.has(tool) || tool.startsWith("workspace_"))) throw forbidden("Paperclip workspace access is unavailable to this Grok Bot session.");
     if (this.binding.nativeReview && tool !== "resolve_review" && !NATIVE_REVIEW_READ_TOOLS.has(tool)) {
@@ -1089,7 +1092,7 @@ export class PaperclipRunnerToolAuthority {
       const variantError = toolInputVariantError(call.tool, call.arguments);
       if (variantError) throw unprocessable(variantError);
     }
-    await this.#assertToolScope(call.tool);
+    await this.#assertToolScope(call.tool, call.arguments);
     if (this.binding.nativeReview && call.tool === "resolve_review") return this.#resolveReview(call.arguments);
     if (call.tool === RUN_PAPERCLIP_SCRIPT) {
       return this.#runPaperclipScript(call, { forceReadOnly: options?.forceScriptReadOnly });

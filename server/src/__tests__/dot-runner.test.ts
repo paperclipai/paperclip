@@ -2107,6 +2107,57 @@ describe("durable Dot Runner integration", () => {
     } finally { await close(); }
   }, 70_000);
 
+  it("saves one answerable Duet question through Runner and finishes waiting for the response", async () => {
+    const { f, heartbeat, issueId, assignment, assignmentId, call, status, work, close } =
+      await startExternalChatAssignment("claude_duet", "Ask which release path to take before proceeding.", "task");
+    try {
+      expect(work.tools).toContainEqual(expect.objectContaining({ operationId: "request_human_input" }));
+      const invoke = async (command: { requestId: string; name: string; arguments: Record<string, unknown> }) => {
+        const receipt = await call("paperclip_duet_tool", { assignmentId, ...command });
+        if (receipt.status !== "pending") return receipt;
+        return vi.waitFor(async () => {
+          const saved = await status(command.requestId);
+          expect(saved.status).toBe("completed");
+          return saved;
+        }, { timeout: 10_000 });
+      };
+      const question = {
+        id: "path", prompt: "Which release path should I take?", answerMode: "single_select", required: true,
+        options: [{ id: "upgrade", label: "Upgrade" }, { id: "defer", label: "Defer" }],
+      };
+      const request = { requestId: randomUUID(), name: "request_human_input", arguments: {
+        idempotencyKey: randomUUID(), interactionKind: "questions", continuationPolicy: "wake_assignee",
+        title: "Choose the release path", prompt: "Upgrade now or defer the release.",
+        payload: { version: 1, questionSet: { schema: "paperclip.question_set.v1", questions: [question] } },
+      } };
+      const saved = await invoke(request);
+      expect(saved).toMatchObject({ status: "completed", isError: false, result: { disposition: "applied",
+        interaction: { id: expect.any(String), issueId, kind: "ask_user_questions", status: "pending" } } });
+      expect(await invoke(request)).toEqual(saved);
+      const interactionId = saved.result.interaction.id;
+      const report = await invoke({ requestId: randomUUID(), name: "paperclip_block", arguments: {
+        reportedWorkDisposition: "blocked", summary: "Waiting for the release decision.",
+        completionClaim: { contractRevision: work.completionContract.revision, objectiveSatisfied: false,
+          criteria: work.completionContract.criterionIds.map((criterionId: string) => ({ criterionId, status: "not_satisfied", evidenceRefs: [] })),
+          remainingWork: [{ description: "Proceed with the selected release path.", blocksCompletion: true }] },
+        blocker: { reasonCode: "product_decision_required", owner: { kind: "user", name: f.userId },
+          scope: "task_wide", unblockAction: "Choose upgrade or defer." },
+        evidence: [{ ref: `interaction:${interactionId}` }], verification: [],
+      } });
+      expect(report).toMatchObject({ status: "completed", isError: false, result: { completionReport: { reportedWorkDisposition: "blocked" } } });
+      await call("paperclip_duet_finish", { assignmentId, requestId: randomUUID(), result: report.result.completionReport });
+      await heartbeat.waitForRunExecutionDrain(assignment.runId, { timeoutMs: 8_000 });
+      expect(await db.select().from(issueThreadInteractions).where(and(
+        eq(issueThreadInteractions.companyId, f.company.id), eq(issueThreadInteractions.issueId, issueId),
+      ))).toMatchObject([{ id: interactionId, sourceRunId: assignment.runId, createdByAgentId: f.agent.id,
+        status: "pending", continuationPolicy: "wake_assignee", dismissedAt: null,
+        payload: { questions: [{ id: question.id, prompt: question.prompt, options: question.options }] } }]);
+      expect(await issueService(db).getById(issueId)).toMatchObject({ status: "in_review", assigneeAgentId: f.agent.id });
+      const projections = await executionProjectionsForRuns(db, f.company.id, [assignment.runId]);
+      expect(projections.get(assignment.runId)).toMatchObject({ phase: "waiting_for_answer" });
+    } finally { await close(); }
+  }, 70_000);
+
   it.each(["task", "duet"] as const)("saves a Duet report through one Rust Runner and a replayable request (%s)", async origin => {
     const { f, heartbeat, issueId, assignment, assignmentId, call, work, close, status, recordTiming } =
       await startExternalChatAssignment("claude_duet", "Save 17 + 25 = 42 as a task document.", origin, undefined, false, true, 25_000);

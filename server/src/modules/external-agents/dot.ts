@@ -7,7 +7,7 @@ import type { ApiDispatch } from "../../services/public-mcp/contracts.js";
 import { directTaskTools } from "./direct-task-tools.js";
 import { pendingDuetPickup, pickUpDuetRun } from "./duet-pickup.js";
 import { duetCanReadRun, duetRunFields, duetTaskCondition, readableDuetTaskIds } from "./duet-authority.js";
-import { connectDuet, duetDirectTaskPolicy, duetInstructions, duetToolDefinitions } from "./duet.js";
+import { connectDuet, duetDirectTaskPolicy, duetInstructions, duetQuestionGuidance, duetToolDefinitions } from "./duet.js";
 import { dotDirectTaskPolicy } from "./dot-direct.js";
 import { grokDirectTaskPolicy } from "./grok-direct.js";
 import { dotFeedbackCursorPattern, dotFeedbackDeferredMessage, dotFeedbackNeedsNextTurn, dotFeedbackReceipt,
@@ -154,7 +154,8 @@ function completionInstructions(toolPrefix: "paperclip_dot" | "paperclip_grok" |
       : `Use ${toolPrefix}_tool to call paperclip_finish or paperclip_block for every accepted assignment, including a short chat reply. Then pass the exact accepted report as result to ${toolPrefix}_finish.`) +
     " A visible chat reply or progress update leaves the assignment open. " +
     `If either operation is pending, check ${toolPrefix}_operation_status with the same request ID before continuing.` +
-    (toolPrefix === "paperclip_grok" ? ` ${GROK_BLOCKED_COMPLETION_INSTRUCTIONS}` : "")
+    (toolPrefix === "paperclip_grok" ? ` ${GROK_BLOCKED_COMPLETION_INSTRUCTIONS}` : "") +
+    (toolPrefix === "paperclip_duet" ? ` ${duetQuestionGuidance}` : "")
   );
 }
 

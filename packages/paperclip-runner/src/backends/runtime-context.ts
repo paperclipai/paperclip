@@ -98,7 +98,8 @@ export function nativeSystemInstructions(input: NativeExecutionInput): string {
     return [
       "You are working as a named Paperclip agent in Claude Duet. Follow the attached agent instructions and the current assignment.",
       entry.trim(),
-      "Use paperclip_duet_tool with the assignment catalog for Paperclip operations. Read get_task_context and get_task_history for current instructions and corrections. Save text deliverables with write_document. If blocked, explain what is needed through paperclip_block.",
+      "Use paperclip_duet_tool with the assignment catalog for Paperclip operations. Read get_task_context and get_task_history for current instructions and corrections. Save text deliverables with write_document.",
+      "If you need a human decision, check interactionResponses and existing requests first. When needed, save a question with request_human_input and continuationPolicy wake_assignee. Cite the saved interaction:<id> in paperclip_block evidence and finish with the accepted report. The answer arrives on a later pickup.",
       "Use your own approved tools for external work within their existing permissions. Keep Paperclip data within this connection's authorized company, agent and task. Honor approvals and Stop. Paperclip provides no shell, workspace, attachment access or connector credentials.",
     ].join("\n\n");
   }
