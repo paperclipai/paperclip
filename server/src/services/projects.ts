@@ -50,7 +50,7 @@ import { hasUnsettledProjectCharges } from "../modules/execution-admission/index
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { isDatabaseTransaction } from "./membership-read-cache.js";
 import type { AuthorizationActor } from "./authorization.js";
-import { reconcileProjectsBudgetHolds } from "./budgets.js";
+import { reconcileAgentsBudgetHolds, reconcileProjectsBudgetHolds } from "./budgets.js";
 import { teamService } from "./teams.js";
 import {
   loadArchivedProjectListData,
@@ -1300,6 +1300,9 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
         await reconcileProjectsBudgetHolds(db, row.companyId, [row.id]);
         const [refreshed] = await db.select().from(projects).where(eq(projects.id, id)).limit(1);
         if (refreshed) finalRow = refreshed;
+      }
+      if (projectData.ownerTeamId !== undefined && projectData.ownerTeamId !== (existingProject.ownerTeamId ?? null)) {
+        await reconcileAgentsBudgetHolds(db, row.companyId, []);
       }
 
       if (Object.entries(projectData).some(([key, value]) => value !== undefined && key !== "archivedAt" && key !== "updatedAt") || ids !== undefined || (existingProject.archivedAt && !finalRow.archivedAt)) {

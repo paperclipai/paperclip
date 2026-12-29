@@ -745,16 +745,15 @@ for (const execution of executions) {
       if (execution.suite.id === "chat-features" && execution.task.id === "agent-chat.chat-disabled"
         && boundaryScreenshotResources.companyId && boundaryScreenshotResources.agentId
         && findChatCatalogCase(execution.task.id)?.journeyKind === "browser-boundary") {
-        const [company, agent, session, settings] = await Promise.all([
+        const [company, agent, session] = await Promise.all([
           api.get<{ id: string; issuePrefix: string }>(`/api/companies/${boundaryScreenshotResources.companyId}`),
           api.get<{ id: string; companyId: string }>(`/api/agents/${boundaryScreenshotResources.agentId}`),
           api.get<{ user: { id: string } }>("/api/auth/get-session"),
-          api.get<{ enableConferenceRoomChat: boolean }>("/api/instance/settings/experimental"),
         ]);
         reviewedBoundary = company.id === boundaryScreenshotResources.companyId && agent.id === boundaryScreenshotResources.agentId
           && isConferenceRoomOffBoundaryScreenshotRoute(page.url(), { scenarioId: execution.task.id, origin: api.baseURL,
             companyId: company.id, agentCompanyId: agent.companyId, issuePrefix: company.issuePrefix,
-            agentId: agent.id, authenticatedPersonId: session.user.id, conferenceRoomEnabled: settings.enableConferenceRoomChat });
+            agentId: agent.id, authenticatedPersonId: session.user.id });
       }
       if (!isReviewedFixtureScreenshotRoute() && !reviewedBoundary) {
         throw new Error(

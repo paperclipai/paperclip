@@ -1,3 +1,4 @@
+import { personRequestKindCondition } from "./task-groups.js";
 import { and, asc, desc, eq, inArray, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -227,7 +228,7 @@ export async function loadInteractionLane(
         eq(issueThreadInteractions.companyId, companyId),
         sql`${issueThreadInteractions.status} = 'pending'`,
         questionIssueIds ? inUuidArray(issueThreadInteractions.issueId, [...questionIssueIds]) : undefined,
-        questionIssueIds ? eq(issueThreadInteractions.kind, "ask_user_questions") : undefined,
+        questionIssueIds ? personRequestKindCondition() : undefined,
         questionIssueIds ? activeIssueInteractionCondition() : undefined,
       ))
       .orderBy(desc(issueThreadInteractions.updatedAt), desc(issueThreadInteractions.id)),
