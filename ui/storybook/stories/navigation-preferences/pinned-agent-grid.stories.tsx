@@ -215,9 +215,9 @@ export const ThreePinnedDark: Story = {
     await expect(within(grid).getByRole("link", { name: /Codie/ })).toHaveAttribute("aria-current", "page");
     await expect(within(grid).getByLabelText("3 unread messages from Codie")).toHaveTextContent("3");
     await expect(within(grid).getByLabelText("Unread messages from Mayer")).toBeVisible();
-    // Nova, Quinn, and Iris auto-surface because they have unread messages.
+    // Nova, Quinn, and Iris auto-surface because they have unread messages (6 total = 2 full rows).
     await expect(within(grid).getByRole("link", { name: /Nova/ })).toBeVisible();
-    await expect(within(grid).getByRole("button", { name: "Pin agent" })).toBeVisible();
+    await expect(within(grid).queryByRole("button", { name: "Pin agent" })).toBeNull();
   },
 };
 
@@ -252,12 +252,14 @@ export const TenPinnedScrollable: Story = {
 
 export const PinAgentFlyoutOpen: Story = {
   name: "05 · Pin agent picker open",
-  args: { pinnedCount: 3 },
+  args: { pinnedCount: 4 },
   globals: { theme: "dark" },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     const page = within(canvasElement.ownerDocument.body);
-    const addButton = await canvas.findByRole("button", { name: "Pin agent" });
+    const grid = await canvas.findByRole("region", { name: "Pinned agents" });
+    await userEvent.hover(grid);
+    const addButton = await within(grid).findByRole("button", { name: "Pin agent" });
     await userEvent.click(addButton);
     await expect(await page.findByPlaceholderText("Filter agents…")).toBeVisible();
   },
@@ -270,9 +272,10 @@ export const DefaultPrimaryAndUnread: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     const grid = await canvas.findByRole("region", { name: "Pinned agents" });
-    // First agent (Codie) always shows, plus unread agents (Mayer, Nova, Quinn, Iris).
+    // Unread agents (Codie, Mayer, Nova, Quinn, Iris = 5 tiles, leaving spot 3 for Add).
     await expect(within(grid).getByRole("link", { name: /Codie/ })).toBeVisible();
     await expect(within(grid).getByRole("link", { name: /Nova/ })).toBeVisible();
+    await userEvent.hover(grid);
     await expect(within(grid).getByRole("button", { name: "Pin agent" })).toBeVisible();
   },
 };
