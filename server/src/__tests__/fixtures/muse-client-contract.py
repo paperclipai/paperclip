@@ -1791,6 +1791,31 @@ class TaskAccessClient(unittest.TestCase):
     run_detector = ClientContract.run_detector
     assert_public_request = ClientContract.assert_public_request
 
+    def test_feedback_acknowledgement_uses_only_the_exact_saved_history_receipt(self):
+        key = "history:active-corrections"
+        revision = "2026-12-24T10:00:00.123Z"
+        refs = [{"commentId": BINDING, "commentUpdatedAt": revision}]
+        history = {"command": "tool", "name": "get_task_history", "assignmentId": ASSIGNMENT,
+                   "arguments": {"commentIds": [BINDING]}}
+        result = {"status": "completed", "result": {"comments": [{"id": BINDING, "body": "Use this correction", "updatedAt": revision}]}}
+        ack = {"status": "consumed", "comments": refs, "superseded": []}
+        with patch.object(client_module, "http", side_effect=[result, RuntimeError("lost acknowledgement"), ack, ack]) as transport:
+            self.client.command(key, history)
+            with self.assertRaisesRegex(RuntimeError, "did not deliver these correction revisions"):
+                self.client.consume_feedback(ASSIGNMENT, key, [{**refs[0], "commentUpdatedAt": "2026-12-24T10:00:00.456Z"}])
+            with self.assertRaisesRegex(RuntimeError, "lost acknowledgement"):
+                self.client.consume_feedback(ASSIGNMENT, key, refs)
+            self.client.close()
+            self.client = client_module.Client(BINDING)
+            self.assertEqual(self.client.consume_feedback(ASSIGNMENT, key, refs), ack)
+            self.assertEqual(self.client.consume_feedback(ASSIGNMENT, key, refs), ack)
+        sent = [call.args[1] for call in transport.call_args_list]
+        self.assertEqual(sent[1:], [sent[1]] * 3)
+        self.assertEqual(sent[1]["historyRequestId"], sent[0]["requestId"])
+        self.assertEqual(sent[1]["comments"], refs)
+        self.assertTrue(sent[1]["continuationPersisted"])
+        self.assertNotEqual(sent[1]["requestId"], sent[0]["requestId"])
+
     def cli(self, args, body, transport):
         stdout = io.StringIO()
         with (patch.object(sys, "argv", ["client.py", "--binding", BINDING, *args]),

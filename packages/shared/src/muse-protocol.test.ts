@@ -5,6 +5,18 @@ import { paperclipQuestionSetPayloadSchema } from "./validators/issue.js";
 const assignmentId = "00000000-0000-4000-8000-000000000001";
 const requestId = "00000000-0000-4000-8000-000000000002";
 const operation = { version: 1, assignmentId, requestId };
+it("requires a persisted continuation and one exact revision per correction acknowledgement", () => {
+  const comment = { commentId: assignmentId, commentUpdatedAt: "2026-12-24T10:00:00.123Z" };
+  const command = { ...operation, command: "feedback.consume", historyRequestId: assignmentId,
+    continuationPersisted: true, comments: [comment] };
+  expect(museCommandSchema.parse(command)).toEqual(command);
+  for (const change of [{ continuationPersisted: false }, { comments: [] }, { comments: [comment, comment] },
+    { comments: [{ ...comment, commentUpdatedAt: "2026-12-24T10:00:00Z" }] },
+    { comments: [{ ...comment, body: "Do not send the correction body back." }] }]) {
+    expect(museCommandSchema.safeParse({ ...command, ...change }).success).toBe(false);
+  }
+});
+
 it("keeps Muse directory queries and direct task changes narrow and unambiguous", () => {
   for (const query of ["agent.list", "person.list", "project.list"]) {
     const value = { version: 1, query, queryText: "Dev", limit: 10 };

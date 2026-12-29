@@ -112,6 +112,10 @@ const progressText = z.string().trim().min(1).max(12000).refine(
 );
 const envelope = { version: z.literal(MUSE_PROTOCOL_VERSION) };
 const operation = { ...envelope, assignmentId: id, requestId: id };
+const feedbackReference = z.object({
+  commentId: id,
+  commentUpdatedAt: z.iso.datetime({ precision: 3 }),
+}).strict();
 const directory = {
   ...envelope, queryText: z.string().trim().min(1).max(200).optional(),
   limit: z.int().min(1).max(50).optional(),
@@ -140,6 +144,10 @@ export const museCommandSchema = z.discriminatedUnion("command", [
   z.object({ ...envelope, command: z.literal("task.comment"), requestId: id, issueId: id, body: z.string().trim().min(1).max(16000) }).strict(),
   z.object({ ...operation, command: z.literal("accept") }).strict(),
   z.object({ ...operation, command: z.literal("tool"), name: boundedId, arguments: z.record(z.string(), z.unknown()) }).strict(),
+  z.object({ ...operation, command: z.literal("feedback.consume"), historyRequestId: id,
+    continuationPersisted: z.literal(true), comments: z.array(feedbackReference).min(1).max(50),
+  }).strict().refine(value => new Set(value.comments.map(comment => comment.commentId)).size === value.comments.length,
+    "Specify one revision per correction."),
   z.object({ ...operation, command: z.literal("progress"), text: progressText }).strict(),
   z.object({ ...operation, command: z.literal("finish"), result: z.record(z.string(), z.unknown()) }).strict(),
   z.object({ ...operation, command: z.literal("renew"), expiresAtUnixMs: z.number().int().positive() }).strict(),

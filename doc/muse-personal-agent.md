@@ -70,9 +70,11 @@ is a failure. If admission is uncertain, reconcile that request before doing
 anything else. Never use a new turn to repeat a denied or uncertain change.
 
 For corrections, use the assignment's `get_task_history` with the pending
-`commentIds`. Incorporate the returned text before reporting. Paperclip
-checks the ID, body and current revision of each comment individually.
-Reading a mailbox reference alone leaves the correction pending.
+`commentIds`. Save the returned text in the current continuation before
+reporting. With v11, send `feedback.consume` with the history request ID
+and the exact comment IDs and revisions you saved. Paperclip checks the
+body and current revision of each comment. A lost history response leaves
+the correction pending. Earlier clients retain their original receipt behavior.
 
 ### Testing the v11 candidate
 

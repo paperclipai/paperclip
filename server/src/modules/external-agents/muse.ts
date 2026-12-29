@@ -26,12 +26,11 @@ import { authorizationService, canActorReadIssuePrivacy, issueReadSqlCondition, 
 import { logActivity, publishActivity, type ActivityPublication } from "../../services/activity-log.js";
 import { issueService, executeIssuePostCommitActions, type IssuePostCommitAction } from "../../services/issues.js";
 import type { MuseDirectWake } from "./muse-direct.js";
-import { assertMuseDirectRead, assertMuseDirectWrite, readPendingMuseWake, requireTaskClient } from "./muse-direct-access.js";
+import { assertMuseBudget, assertMuseDirectRead, assertMuseDirectWrite, readPendingMuseWake, requireTaskClient } from "./muse-direct-access.js";
 import { assertLowTrustTaskWriteAllowed } from "../../services/low-trust-privacy.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "../../services/native-runtime/native-review-participant.js";
 import { withExternalAdmissionGuard, type ExternalAdmissionTransaction } from "./admission.js";
 import { createNativeExternalBroker } from "./native-broker.js";
-import { consumeMuseHistoryReceipt } from "../../services/muse-assignment-follow-up.js";
 import type { heartbeatService } from "../../services/heartbeat.js";
 import { buildMuseSetupInstruction, musePublicOrigin } from "../../services/muse-setup.js";
 import type { LiveOrigin } from "../../services/live-origin.js";
@@ -286,7 +285,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
         ...(direct ? [DIRECT_CHAT_INSTRUCTIONS,
           "For a short answer put the exact reply in the paperclip_finish summary. Finish with the accepted completionReport. Do not send a separate comment or progress message for that answer."] : []),
         "Observe native acceptance before any task effect. Check the mailbox for corrections before completing work.",
-        "Use one get_task_history read with commentIds under the same active lease for outstanding follow_up items. Match each commentId and its current updatedAt revision, then save the complete correction in your continuation before finishing. A reference alone grants no authority.",
+        "Use one get_task_history read under the same active lease for outstanding follow_up items. Match each commentId and its current updatedAt revision, then save the complete correction in your continuation. If you are using the v11 client, acknowledge those ingested revisions through its feedback-consume helper before finishing.",
       ].join("\n\n"),
       accounting: {usage:null,cost:null},
     };
@@ -652,6 +651,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
       }
       if(c.command==="task.create"||c.command==="task.comment"||c.command==="task.update")return idleMutation(s,c);
       if(c.command==="work.request"||c.command==="turn.request")return requestWork(s,c);
+      if(c.command==="feedback.consume") return nativeBroker.feedbackConsume(s,c);
       const input=c.command==="accept"?{}:c.command==="tool"?{name:c.name,arguments:c.arguments}:c.command==="progress"?{text:c.text}:c.command==="finish"?{result:c.result}:c.command==="renew"?{expiresAtUnixMs:c.expiresAtUnixMs}:c.command==="request_user_input"?{requestId:c.nativeRequestId,questionSet:c.questionSet}:{requestId:c.nativeRequestId,inputDigest:c.inputDigest};
       return operation(s,c.assignmentId,c.requestId,c.command,input,c.command==="consume_input"?{continuationReceiptId:c.continuationReceiptId,continuationPersisted:c.continuationPersisted}:undefined);
     },
@@ -863,20 +863,25 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
     if (action === "issue:comment") await assertLowTrustTaskWriteAllowed(tx as unknown as Db, s.companyId, issue, agentActor(s));
   }
 
-  async function authorizeWake(tx: ExternalAdmissionTransaction, s: AgentConnectionSubject, wake: MuseDirectWake) {
+  async function authorizeQueuedTask(tx: ExternalAdmissionTransaction, s: AgentConnectionSubject, issueId: string) {
     // The queue already holds the recipient task lock. A pending intent is
     // not permission to enqueue after disconnect, reassignment or a grant loss.
     const [current] = await tx.select().from(bindings).where(and(eq(bindings.companyId, s.companyId),
       eq(bindings.agentId, s.agentId), eq(bindings.id, s.bindingId), eq(bindings.generation, s.generation),
-      isNull(bindings.revokedAt)));
+      isNull(bindings.revokedAt))).for("share");
     if (!current || !await identity.enabled(tx)) throw forbidden("Muse connection authority is unavailable.");
     await assertMuseSubjectCredential(tx, s, s.credentialSource === "oauth" ? connectionResource() : undefined);
     const agent = await assertMuseCurrentAuthority(tx, current);
-    const issue = await directTask(s, wake.issue.id, tx);
+    const issue = await directTask(s, issueId, tx);
     if (!agent.noLifecycleHolds || agent.lifecycleState !== "ready" ||
         await budgetServiceInTransaction(tx as unknown as Db).getInvocationBlock(s.companyId, s.agentId, { projectId: issue.projectId })) {
       throw forbidden("Muse cannot schedule work while paused or over budget.");
     }
+    return issue;
+  }
+
+  async function authorizeWake(tx: ExternalAdmissionTransaction, s: AgentConnectionSubject, wake: MuseDirectWake) {
+    const issue = await authorizeQueuedTask(tx, s, wake.issue.id);
     await authorizeTaskEffect(tx, s, issue, wake.mutation === "comment" ? "issue:comment" : "tasks:assign");
     if (wake.mutation === "update") await authorizeTaskEffect(tx, s, issue, "issue:mutate");
   }
@@ -929,6 +934,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
         if(c.command==="task.comment") {
           const issue=await directTask(s,c.issueId,tx);
           await authorizeTaskEffect(tx, s, issue, "issue:comment");
+          await assertMuseBudget(tx, s, issue.projectId);
           const comment=await issueService(db).addComment(c.issueId,c.body,{agentId:s.agentId,onBehalfOfUserId:s.authorizingUserId},undefined,tx);
           outcome={status:"commented",issueId:c.issueId,commentId:comment.id,url:taskUrl(agent.companyPrefix, issue)};
           wake = museDirectCommentWake(s, issue, c.requestId, comment.id);
@@ -943,7 +949,11 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
         }
         const stored = wake ? { ...outcome, _pendingWake: { version: 1, wake } } : outcome;
         await tx.insert(idleReceipts).values({companyId:s.companyId,bindingId:b.id,bindingGeneration:b.generation,requestId:c.requestId,digest,outcome:stored});
-        await logActivity(tx as unknown as Db,{companyId:s.companyId,actorType:"agent",actorId:s.agentId,action:`muse.${c.command}`,entityType:"issue",entityId:String(outcome.issueId),details:{authorizingUserId:s.authorizingUserId,requestId:c.requestId}},publications);
+        await logActivity(tx as unknown as Db, {
+          companyId: s.companyId, actorType: "agent", actorId: s.agentId, agentId: s.agentId,
+          responsibleUserIdOverride: s.authorizingUserId, action: `muse.${c.command}`, entityType: "issue",
+          entityId: String(outcome.issueId), details: { authorizingUserId: s.authorizingUserId, requestId: c.requestId },
+        }, publications);
         return { outcome, wake };
       });
     });
@@ -1004,7 +1014,12 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
       // The existing wake receipt PK reserves identity in the same transaction
       // as its queued run, including requests competing under different issues.
       await(await heartbeat()).wakeup(s.agentId,{source:"assignment",triggerDetail:"system",reason:"issue_assigned",payload:{issueId,museRequestId:c.requestId,museBindingId:b.id,museBindingGeneration:b.generation,museRequestDigest:requestDigest},contextSnapshot:{issueId},idempotencyKey:requestKey,requestedByActorType:"agent",requestedByActorId:s.agentId,allowRunCoalescing:false,
-        durableMuseRequest:{id:receiptId,companyId:s.companyId,agentId:s.agentId,issueId,requestId:c.requestId,idempotencyKey:requestKey,requestedAt:new Date(),bindingId:b.id,bindingGeneration:b.generation,requestDigest}});
+        durableMuseRequest: {
+          id: receiptId, companyId: s.companyId, agentId: s.agentId, issueId, requestId: c.requestId,
+          idempotencyKey: requestKey, requestedAt: new Date(), bindingId: b.id, bindingGeneration: b.generation, requestDigest,
+          authorize: async tx => assertWorkTarget(s, await authorizeQueuedTask(tx, s, issueId)),
+        },
+      });
       const reserved = await receipt();
       if (reserved) return replay(reserved);
       throw new HttpError(503, "Muse admission is unresolved. Retry with the same request ID.", {

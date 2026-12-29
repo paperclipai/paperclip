@@ -894,6 +894,8 @@ export interface WakeupOptions {
     bindingId: string;
     bindingGeneration: number;
     requestDigest: string;
+    /** Recheck the current grant and assignment after the queue locks the issue. */
+    authorize(tx: Parameters<Parameters<Db["transaction"]>[0]>[0]): Promise<void>;
   };
   /** Server-owned admission receipt for the wake from a committed task change. */
   durableIssueWake?: DurableIssueWake & {

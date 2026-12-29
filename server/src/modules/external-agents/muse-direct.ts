@@ -26,6 +26,7 @@ import { agentTaskWorkspaceHoldRefusesStart } from "../../services/remote-worksp
 import { isPersonalDashboardConversation } from "../../services/responsibility-privacy.js";
 import { resolveCoreTrustPreset } from "../../services/trust-preset-resolver.js";
 import type { ExternalAdmissionTransaction } from "./admission.js";
+import { assertMuseBudget } from "./muse-direct-access.js";
 
 type Issue = typeof issues.$inferSelect;
 type DirectoryQuery = Extract<MuseQuery, { query: "agent.list" | "person.list" | "project.list" }>;
@@ -312,7 +313,8 @@ export async function applyMuseDirectTaskChange(
     const privacy = await assertLowTrustTaskCreationAllowed(tx, companyId, {
       assigneeAgentId, projectId, parentId: parent?.id, executionPolicy,
     }, actors[0]);
-    issue = await svc.create(companyId, {
+    await assertMuseBudget(tx, subject, projectId);
+    const created = await svc.create(companyId, {
       title: command.title, description: command.description, parentId: parent?.id, projectId,
       expectedParentId: parent?.id, status: command.status ?? "todo", priority: command.priority,
       assigneeAgentId, assigneeUserId, createdByAgentId: subject.agentId, responsibleUserId: subject.authorizingUserId,
@@ -320,6 +322,10 @@ export async function applyMuseDirectTaskChange(
       ...(privacy ?? (trust.kind === "low_trust_review" ? { visibility: "private" as const } : {})),
       ...(executionPolicy ? { executionPolicy } : {}),
     }, tx);
+    // Private tasks may default to a personal project during creation. Check
+    // the actual project while the task and its receipt can still roll back.
+    if (created.projectId !== projectId) await assertMuseBudget(tx, subject, created.projectId);
+    issue = created;
     shouldWake = !options.assignToSelf && issue.status === "todo";
   } else {
     const existing = await ordinaryTask(command.issueId);
@@ -345,6 +351,7 @@ export async function applyMuseDirectTaskChange(
       }
     }
     const { title, description, priority } = command;
+    await assertMuseBudget(tx, subject, existing.projectId);
     const updated = await svc.update(existing.id, {
       ...(title === undefined ? {} : { title }),
       ...(description === undefined ? {} : { description }),

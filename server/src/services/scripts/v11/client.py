@@ -823,7 +823,7 @@ class Client:
             save(path, journal)
         if journal.get("receipt", {}).get("status") in ("unknown", "rejected"):
             raise RuntimeError("Operation is unresolved or rejected; inspect its original receipt without replay")
-        if (journal["command"]["command"] not in DIRECT_REQUESTS and "receipt" in journal
+        if (journal["command"]["command"] not in DIRECT_REQUESTS | {"feedback.consume"} and "receipt" in journal
                 and journal["receipt"].get("status") not in UNSETTLED):
             return journal["receipt"]
         # Persist dispatch intent before issuing the stable command. A lost ACK
@@ -832,6 +832,30 @@ class Client:
         result = http(self.config["origin"] + "/api/muse/v1/commands", journal["command"], self.credential_name())
         journal["receipt"] = result; journal["state"] = "received"; save(path, journal)
         return result
+    def consume_feedback(self, assignment, history_key, comments):
+        comments = feedback_references(comments)
+        if not input_uuid(assignment) or not comments:
+            raise RuntimeError("Supply the assignment and the exact saved correction revisions")
+        path = self.journal_path(history_key)
+        if not path.exists():
+            raise RuntimeError("No successful task-history receipt for that key")
+        history = json.loads(path.read_text())
+        command, receipt = history["command"], history.get("receipt", {})
+        if (command.get("command") != "tool" or command.get("name") != "get_task_history"
+                or command.get("assignmentId") != assignment or not input_uuid(command.get("requestId"))
+                or receipt.get("status") != "completed" or receipt.get("isError") is True
+                or not isinstance(receipt.get("result"), dict) or not isinstance(receipt["result"].get("comments"), list)):
+            raise RuntimeError("No successful task-history receipt for that key")
+        delivered = {(row.get("id"), row.get("updatedAt")) for row in receipt["result"]["comments"]
+                     if isinstance(row, dict) and input_uuid(row.get("id"))
+                     and isinstance(row.get("updatedAt"), str) and isinstance(row.get("body"), str)}
+        if any((row["commentId"], row["commentUpdatedAt"]) not in delivered for row in comments):
+            raise RuntimeError("The saved task-history receipt did not deliver these correction revisions")
+        history_request = command["requestId"]
+        return self.command("feedback-consume:" + assignment + ":" + history_request, {
+            "command": "feedback.consume", "assignmentId": assignment, "historyRequestId": history_request,
+            "continuationPersisted": True, "comments": comments,
+        })
     def detector_cleanup(self, removed):
         # Invoke only after an explicit runtime removal request/confirmation.
         generation = self.generation()
@@ -1050,6 +1074,8 @@ def main():
     command = sub.add_parser("command"); command.add_argument("--key", required=True)
     for name in ("answer", "consume-input"):
         child = sub.add_parser(name); child.add_argument("assignment"); child.add_argument("request")
+    feedback = sub.add_parser("feedback-consume", help="Acknowledge exact correction revisions already saved in the continuation")
+    feedback.add_argument("assignment"); feedback.add_argument("--history-key", required=True)
     cleanup = sub.add_parser("cleanup"); cleanup_mode = cleanup.add_mutually_exclusive_group()
     cleanup_mode.add_argument("--inspect", action="store_true")
     cleanup_mode.add_argument("--detector-removed", action="store_true", help="Report only an independently runtime-confirmed exact hook removal")
@@ -1076,6 +1102,7 @@ def main():
         elif args.mode == "command": result = client.command(args.key, json.load(sys.stdin))
         elif args.mode == "answer": result = client.answer(args.assignment, args.request)
         elif args.mode == "consume-input": result = client.consume(args.assignment, args.request)
+        elif args.mode == "feedback-consume": result = client.consume_feedback(args.assignment, args.history_key, json.load(sys.stdin))
         elif args.mode == "cleanup" and (args.detector_removed or args.detector_removal_requested):
             result = client.detector_cleanup(args.detector_removed)
         elif args.mode == "cleanup":

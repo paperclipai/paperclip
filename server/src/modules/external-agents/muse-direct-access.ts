@@ -93,11 +93,12 @@ export async function assertMuseDirectRead(
     throw conflict("Independent task access is unavailable until Muse accepts its assignment or resolves pending work.",
       { code: "external_agent_overlap" });
   }
-  await assertBudget(db, subject);
+  await assertMuseBudget(db, subject);
 }
 
-async function assertBudget(db: Db | ExternalAdmissionTransaction, subject: AgentConnectionSubject) {
-  if (await budgetServiceInTransaction(db as Db).getInvocationBlock(subject.companyId, subject.agentId)) {
+export async function assertMuseBudget(db: Db | ExternalAdmissionTransaction, subject: AgentConnectionSubject,
+  projectId?: string | null) {
+  if (await budgetServiceInTransaction(db as Db).getInvocationBlock(subject.companyId, subject.agentId, { projectId })) {
     throw forbidden("Check the Muse agent's budget in Paperclip before retrying.");
   }
 }
@@ -108,7 +109,6 @@ export async function assertMuseDirectWrite(tx: ExternalAdmissionTransaction, su
   assertReady(agent);
   const { companyId, agentId } = subject;
   await assertNoExternalOverlap(tx, companyId, agentId);
-  await assertBudget(tx, subject);
   const recent = await tx.select({ id: activityLog.id }).from(activityLog).where(and(
     eq(activityLog.companyId, companyId), eq(activityLog.actorType, "agent"), eq(activityLog.actorId, agentId),
     inArray(activityLog.action, ["muse.task.create", "muse.task.update", "muse.task.comment"]),

@@ -4890,9 +4890,24 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         activeRunExecutions.size === 0,
       );
 
+      // A recipient can be another agent. Finish taking the issue, wake, run
+      // and recipient locks before the originator locks its grant. A denial
+      // rolls back both the run and its receipt before any dispatch.
+      type Evaluate = Parameters<typeof wakeQueue.admitIssueWake>[1];
+      const checkOriginator = (evaluate: Evaluate): Evaluate => {
+        const request = issueWake ?? museRequest;
+        if (!request) return evaluate;
+        return async (tx, admission) => {
+          const outcome = await evaluate(tx, admission);
+          if (outcome.kind === "queued" || outcome.kind === "coalesced" || outcome.kind === "deferred") {
+            await request.authorize(tx);
+          }
+          return outcome;
+        };
+      };
       return recheckUsageWaitOnReply(await wakeQueue.admitIssueWake(
         { companyId: agent.companyId, issueId, durableChatRequest: durableRequest },
-        async (tx, { lockedIssue, lockIssue, prepareRecovery }) => {
+        checkOriginator(async (tx, { lockedIssue, lockIssue, prepareRecovery }) => {
           if (executionWaitRequestId) {
             const [pending] = await tx.select().from(agentWakeupRequests).where(and(
               eq(agentWakeupRequests.id, executionWaitRequestId), eq(agentWakeupRequests.companyId, agent.companyId),
@@ -5255,7 +5270,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             });
             return { kind: "skipped" as const };
           }
-          if (issueWake) await issueWake.authorize(tx);
 
           if (opts.failedRunId) {
             // The issue lock makes double-clicks and network retries adopt the
@@ -6801,7 +6815,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           }
 
           return { kind: "queued" as const, run: newRun };
-        },
+        }),
         {
           saved: () => admission?.saved(),
           publishIssueActivity() {

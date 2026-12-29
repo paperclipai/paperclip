@@ -1,6 +1,10 @@
-import { withExternalAdmissionGuard, withExternalExecutionAdmission } from "../modules/external-agents/admission.js";
-import { and, asc, eq, gt, gte, inArray, isNull, or, sql } from "drizzle-orm";
+import { createHash } from "node:crypto";
+import { withExternalAdmissionGuard, withExternalExecutionAdmission, type ExternalAdmissionTransaction } from "../modules/external-agents/admission.js";
+import { and, asc, eq, getTableColumns, gt, gte, inArray, isNull, or, sql } from "drizzle-orm";
 import { museAgentBindings, museMailboxItems, museRunnerAssignments, museRunnerOperations, agentWakeupRequests, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
+import { MUSE_TASK_ACCESS_CLIENT_VERSION, type MuseCommand } from "@paperclipai/shared";
+import { conflict, forbidden } from "../errors.js";
+import { externalOperationDigest } from "../vendor/paperclip-runner/index.js";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
 
 export const MUSE_CHAT_FOLLOW_UP_RUN_KEY = "museChatFollowUpRunId";
@@ -21,7 +25,9 @@ export async function publishActiveMuseComment(db: Db, input: {
     eq(museAgentBindings.agentId, input.agentId), eq(museAgentBindings.status, "ready"),
     isNull(museAgentBindings.revokedAt))).for("update");
   if (!binding) return false;
-  const [assignment] = await db.select({ id: museRunnerAssignments.id, updatedAt: issueComments.updatedAt }).from(museRunnerAssignments)
+  const [assignment] = await db.select({ id: museRunnerAssignments.id, updatedAt: issueComments.updatedAt,
+    bodyDigest: sql<string>`encode(sha256(convert_to(${issueComments.body}, 'UTF8')), 'hex')`,
+  }).from(museRunnerAssignments)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, museRunnerAssignments.runId),
       eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
       eq(heartbeatRuns.nativeIssueId, input.issueId), eq(heartbeatRuns.status, "running"),
@@ -48,7 +54,9 @@ export async function publishActiveMuseComment(db: Db, input: {
     eq(museMailboxItems.sourceEventId, `muse-follow-up:${assignment.id}:${input.commentId}`)));
   const revision = item?.references.consumedCommentUpdatedAt;
   // Older workers left comment IDs as their durable consumption evidence.
-  const consumed = revision === undefined ? item?.references.consumed === true : revision === assignment.updatedAt.toISOString();
+  const digest = item?.references.consumedCommentBodySha256;
+  const consumed = revision === undefined ? item?.references.consumed === true
+    : revision === assignment.updatedAt.toISOString() && (digest === undefined || digest === assignment.bodyDigest);
   return { assignmentId: assignment.id, consumed };
 }
 
@@ -111,6 +119,8 @@ export async function unreadMuseFeedback(db: Pick<Db, "select">, assignment: Pic
       eq(museMailboxItems.kind, "follow_up"),
       sql`case when ${museMailboxItems.references}->>'consumedCommentUpdatedAt' is not null
         then (${museMailboxItems.references}->>'consumedCommentUpdatedAt')::timestamptz is distinct from date_trunc('milliseconds', ${issueComments.updatedAt})
+          or (${museMailboxItems.references}->>'consumedCommentBodySha256' is not null
+            and ${museMailboxItems.references}->>'consumedCommentBodySha256' <> encode(sha256(convert_to(${issueComments.body}, 'UTF8')), 'hex'))
         else ${museMailboxItems.references}->>'consumed' is distinct from 'true' end`))
     .orderBy(asc(museMailboxItems.id)).limit(MUSE_FEEDBACK_BATCH_LIMIT);
   return rows.map(({ commentId, updatedAt }) => ({ commentId, commentUpdatedAt: updatedAt.toISOString() }));
@@ -132,88 +142,156 @@ export async function assertMuseReportFeedbackRead(db: Db, scope: {
   }));
 }
 
-/** A successful history receipt exposes exact comment IDs to Muse. Merely
- * writing a mailbox item, delivering its webhook, or reading its reference
- * does not consume a comment. Keep its wake deferred until this boundary.
- */
-export async function consumeMuseHistoryReceipt(db: Db, operation: typeof museRunnerOperations.$inferSelect): Promise<void> {
-  const input = operation.command.input as Record<string, unknown> | undefined;
-  const result = operation.outcome?.result as { comments?: Array<{ id?: unknown; body?: unknown; updatedAt?: unknown }> } | undefined;
-  if (operation.status !== "settled" || operation.command.action !== "tool" || input?.name !== "get_task_history"
-      || operation.outcome?.status !== "completed" || operation.outcome?.isError === true || !Array.isArray(result?.comments)) return;
-  const delivered = new Map(result.comments.flatMap(comment => typeof comment?.id === "string" &&
-    /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu.test(comment.id) && typeof comment.body === "string" &&
-    typeof comment.updatedAt === "string" ? [[comment.id, comment] as const] : []));
-  const ids = [...delivered.keys()];
-  if (!ids.length) return;
-  await db.transaction(async tx => {
-    const [source] = await tx.select({ id: museRunnerAssignments.id, runId: museRunnerAssignments.runId,
-      companyId: museRunnerAssignments.companyId, agentId: museRunnerAssignments.agentId,
-      bindingId: museRunnerAssignments.bindingId, bindingGeneration: museRunnerAssignments.bindingGeneration,
-    }).from(museRunnerAssignments).where(and(
-      eq(museRunnerAssignments.id, operation.assignmentId), eq(museRunnerAssignments.companyId, operation.companyId)));
-    if (!source) return;
-    const [run] = await tx.select({issueId:heartbeatRuns.nativeIssueId}).from(heartbeatRuns).where(eq(heartbeatRuns.id,source.runId));
+type FeedbackScope = Pick<typeof museRunnerAssignments.$inferSelect,
+  "id" | "companyId" | "agentId" | "bindingId" | "bindingGeneration" | "runId">;
+type FeedbackConfirmation = Extract<MuseCommand, { command: "feedback.consume" }>;
+type FeedbackReference = FeedbackConfirmation["comments"][number];
+type FeedbackState = {
+  binding: typeof museAgentBindings.$inferSelect;
+  assignment: Omit<typeof museRunnerAssignments.$inferSelect, "projection">;
+  issueId: string;
+  wakes: Array<Pick<typeof agentWakeupRequests.$inferSelect, "id" | "payload">>;
+};
+
+async function withFeedbackState<T>(db: Db, source: FeedbackScope,
+  handle: (tx: ExternalAdmissionTransaction, state: FeedbackState) => Promise<T>): Promise<T | undefined> {
+  return db.transaction(async tx => {
+    const runScope = and(eq(heartbeatRuns.id, source.runId), eq(heartbeatRuns.companyId, source.companyId),
+      eq(heartbeatRuns.agentId, source.agentId));
+    const [run] = await tx.select({ issueId: heartbeatRuns.nativeIssueId }).from(heartbeatRuns).where(runScope);
     if (!run?.issueId) return;
-    // Match queue ownership order before touching any binding or deferred wake.
+    const issueId = run.issueId;
+    // Match queue ownership order before touching the binding or deferred wakes.
     const [issue] = await tx.select({ executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId })
-      .from(issues).where(and(eq(issues.id, run.issueId), eq(issues.companyId, source.companyId),
+      .from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, source.companyId),
         eq(issues.assigneeAgentId, source.agentId))).for("update");
     if (!issue || ![issue.executionRunId, issue.checkoutRunId].includes(source.runId)) return;
     const wakes = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, source.companyId), eq(agentWakeupRequests.agentId, source.agentId),
       isNull(agentWakeupRequests.runId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
-      sql`${agentWakeupRequests.payload}->>'museAssignmentFollowUp' = ${source.id}`)).orderBy(agentWakeupRequests.createdAt,agentWakeupRequests.id).for("update");
-    await tx.select({id:heartbeatRuns.id}).from(heartbeatRuns).where(eq(heartbeatRuns.id,source.runId)).for("update");
+      sql`${agentWakeupRequests.payload}->>'museAssignmentFollowUp' = ${source.id}`))
+      .orderBy(agentWakeupRequests.createdAt, agentWakeupRequests.id).for("update");
+    const [locked] = await tx.select({ issueId: heartbeatRuns.nativeIssueId, sessionId: heartbeatRuns.nativeSessionId })
+      .from(heartbeatRuns).where(and(runScope, eq(heartbeatRuns.status, "running"), eq(heartbeatRuns.runtimeMode, "native"))).for("update");
+    if (locked?.issueId !== issueId) return;
     return withExternalAdmissionGuard(tx, source.companyId, source.agentId, async () => {
       const [binding] = await tx.select().from(museAgentBindings).where(and(
         eq(museAgentBindings.id, source.bindingId), eq(museAgentBindings.companyId, source.companyId),
         eq(museAgentBindings.agentId, source.agentId), eq(museAgentBindings.generation, source.bindingGeneration),
         eq(museAgentBindings.status, "ready"), isNull(museAgentBindings.revokedAt))).for("update");
-      if (!binding) return;
-      const [current] = await tx.select({ issueId: heartbeatRuns.nativeIssueId })
-        .from(museRunnerAssignments).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, museRunnerAssignments.runId),
-          eq(heartbeatRuns.companyId, source.companyId), eq(heartbeatRuns.agentId, source.agentId),
-          eq(heartbeatRuns.status, "running"), eq(heartbeatRuns.runtimeMode, "native"),
-          sql`${heartbeatRuns.nativeSessionId}::text = ${museRunnerAssignments.normalizedSessionId}`))
-        .where(and(eq(museRunnerAssignments.id, source.id), eq(museRunnerAssignments.status, "accepted"),
-          gt(museRunnerAssignments.expiresAt, new Date())));
-      if (!current?.issueId) return; // A receipt read after completion cannot eat queued work.
-      const rows = await tx.select({ id: issueComments.id, body: issueComments.body, updatedAt: issueComments.updatedAt }).from(issueComments)
-        .innerJoin(museMailboxItems, and(eq(museMailboxItems.assignmentId, source.id), eq(museMailboxItems.companyId, source.companyId),
-          eq(museMailboxItems.bindingId, binding.id), eq(museMailboxItems.bindingGeneration, binding.generation),
-          eq(museMailboxItems.kind, "follow_up"), sql`${museMailboxItems.references}->>'commentId' = ${issueComments.id}::text`))
-        .where(and(
-        eq(issueComments.companyId, source.companyId), eq(issueComments.issueId, current.issueId),
-        inArray(issueComments.id, ids), isNull(issueComments.deletedAt),
-        sql`(${issueComments.authorAgentId} is null or ${issueComments.authorAgentId} <> ${source.agentId})`));
-      const comments = rows.filter(({ id, body, updatedAt }) => {
-        const read = delivered.get(id);
-        return read?.body === body && read.updatedAt === updatedAt.toISOString();
-      });
-      if (!comments.length) return;
-      // A plain history read can include unrelated comments. Only discharge inputs
-      // that have a durable follow-up notification for this assignment.
-      await tx.insert(museMailboxItems).values(comments.map(comment => ({
-        companyId: source.companyId, bindingId: binding.id, bindingGeneration: binding.generation,
-        assignmentId: source.id, kind: "follow_up" as const, sourceEventId: `muse-follow-up:${source.id}:${comment.id}`,
-        references: { assignmentId: source.id, commentId: comment.id, commentUpdatedAt: comment.updatedAt.toISOString(),
-          consumed: true, consumedCommentUpdatedAt: comment.updatedAt.toISOString() },
-      }))).onConflictDoUpdate({ target: [museMailboxItems.bindingId, museMailboxItems.bindingGeneration, museMailboxItems.sourceEventId],
-        set: { references: sql`${museMailboxItems.references} || excluded."references"` } });
-      const now = new Date();
-      const consumed = new Set(comments.map(comment => comment.id));
-      for (const wake of wakes) {
-        const queued = queuedCommentIdsFromWakePayload(wake.payload);
-        const remaining = queued.filter(id => !consumed.has(id));
-        if (!queued.length || remaining.length === queued.length) continue;
-        await tx.update(agentWakeupRequests).set({
-          ...(remaining.length ? { payload: withQueuedCommentIdsInWakePayload(wake.payload, remaining) }
-            : { status: "coalesced", runId: source.runId, finishedAt: now }),
-          updatedAt: now,
-        }).where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, source.companyId),
-          eq(agentWakeupRequests.status, "deferred_issue_execution")));
-      }
+      if (!binding || !locked.sessionId) return;
+      const { projection: _projection, ...assignmentColumns } = getTableColumns(museRunnerAssignments);
+      const [assignment] = await tx.select(assignmentColumns).from(museRunnerAssignments)
+        .where(and(eq(museRunnerAssignments.id, source.id), eq(museRunnerAssignments.companyId, binding.companyId),
+          eq(museRunnerAssignments.agentId, binding.agentId), eq(museRunnerAssignments.bindingId, binding.id),
+          eq(museRunnerAssignments.bindingGeneration, binding.generation), eq(museRunnerAssignments.runId, source.runId),
+          eq(museRunnerAssignments.normalizedSessionId, locked.sessionId), eq(museRunnerAssignments.status, "accepted"),
+          gt(museRunnerAssignments.expiresAt, new Date()))).for("update");
+      if (assignment) return handle(tx, { binding, assignment, issueId, wakes });
     });
   });
+}
+
+function deliveredComments(operation: typeof museRunnerOperations.$inferSelect) {
+  const input = operation.command.input as Record<string, unknown> | undefined;
+  const result = operation.outcome?.result as { comments?: Array<{ id?: unknown; body?: unknown; updatedAt?: unknown }> } | undefined;
+  if (operation.status !== "settled" || operation.command.action !== "tool" || input?.name !== "get_task_history"
+      || operation.outcome?.status !== "completed" || operation.outcome?.isError === true || !Array.isArray(result?.comments)) return;
+  return new Map(result.comments.flatMap(comment => typeof comment?.id === "string" &&
+    /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/iu.test(comment.id) && typeof comment.body === "string" &&
+    typeof comment.updatedAt === "string" ? [[comment.id, { body: comment.body, updatedAt: comment.updatedAt }] as const] : []));
+}
+
+async function applyFeedbackConsumption(tx: ExternalAdmissionTransaction, { binding, assignment, issueId, wakes }: FeedbackState,
+  delivered: NonNullable<ReturnType<typeof deliveredComments>>) {
+  const ids = [...delivered.keys()];
+  if (!ids.length) return { comments: [], superseded: [] };
+  const rows = await tx.select({ id: issueComments.id, body: issueComments.body, updatedAt: issueComments.updatedAt }).from(issueComments)
+    .innerJoin(museMailboxItems, and(eq(museMailboxItems.assignmentId, assignment.id), eq(museMailboxItems.companyId, assignment.companyId),
+      eq(museMailboxItems.bindingId, binding.id), eq(museMailboxItems.bindingGeneration, binding.generation),
+      eq(museMailboxItems.kind, "follow_up"), sql`${museMailboxItems.references}->>'commentId' = ${issueComments.id}::text`))
+    .where(and(eq(issueComments.companyId, assignment.companyId), eq(issueComments.issueId, issueId),
+      inArray(issueComments.id, ids), isNull(issueComments.deletedAt),
+      sql`(${issueComments.authorAgentId} is null or ${issueComments.authorAgentId} <> ${assignment.agentId})`))
+    .for("update", { of: issueComments });
+  const comments = rows.filter(({ id, body, updatedAt }) => {
+    const read = delivered.get(id);
+    return read?.body === body && read.updatedAt === updatedAt.toISOString();
+  });
+  const consumed = new Set(comments.map(comment => comment.id));
+  const reference = ({ id, updatedAt }: typeof rows[number]): FeedbackReference => ({
+    commentId: id, commentUpdatedAt: updatedAt.toISOString(),
+  });
+  if (comments.length) {
+    await tx.insert(museMailboxItems).values(comments.map(comment => ({
+      companyId: assignment.companyId, bindingId: binding.id, bindingGeneration: binding.generation,
+      assignmentId: assignment.id, kind: "follow_up" as const, sourceEventId: `muse-follow-up:${assignment.id}:${comment.id}`,
+      references: { assignmentId: assignment.id, ...reference(comment),
+        consumed: true, consumedCommentUpdatedAt: comment.updatedAt.toISOString(),
+        consumedCommentBodySha256: createHash("sha256").update(comment.body).digest("hex") },
+    }))).onConflictDoUpdate({ target: [museMailboxItems.bindingId, museMailboxItems.bindingGeneration, museMailboxItems.sourceEventId],
+      set: { references: sql`${museMailboxItems.references} || excluded."references"` } });
+    const now = new Date();
+    for (const wake of wakes) {
+      const queued = queuedCommentIdsFromWakePayload(wake.payload);
+      const remaining = queued.filter(id => !consumed.has(id));
+      if (remaining.length === queued.length) continue;
+      await tx.update(agentWakeupRequests).set({
+        ...(remaining.length ? { payload: withQueuedCommentIdsInWakePayload(wake.payload, remaining) }
+          : { status: "coalesced", runId: assignment.runId, finishedAt: now }),
+        updatedAt: now,
+      }).where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, assignment.companyId),
+        eq(agentWakeupRequests.status, "deferred_issue_execution")));
+    }
+  }
+  return { comments: comments.map(reference), superseded: rows.filter(row => !consumed.has(row.id)).map(reference) };
+}
+
+/** Installed legacy clients treat native history delivery as consumption.
+ * v11 requires an authenticated acknowledgement after continuation ingestion.
+ */
+export async function consumeMuseHistoryReceipt(db: Db, operation: typeof museRunnerOperations.$inferSelect): Promise<void> {
+  const delivered = deliveredComments(operation);
+  if (!delivered?.size) return;
+  const [source] = await db.select({
+    id: museRunnerAssignments.id, runId: museRunnerAssignments.runId, companyId: museRunnerAssignments.companyId,
+    agentId: museRunnerAssignments.agentId, bindingId: museRunnerAssignments.bindingId, bindingGeneration: museRunnerAssignments.bindingGeneration,
+  }).from(museRunnerAssignments).where(and(eq(museRunnerAssignments.id, operation.assignmentId),
+    eq(museRunnerAssignments.companyId, operation.companyId)));
+  if (!source) return;
+  await withFeedbackState(db, source, async (tx, state) => {
+    if (state.binding.clientVersion !== MUSE_TASK_ACCESS_CLIENT_VERSION) await applyFeedbackConsumption(tx, state, delivered);
+  });
+}
+
+/** Paperclip owns this receipt and never dispatches it to Runner. The consumed
+ * revisions and the response commit together under the live assignment locks.
+ */
+export async function acknowledgeMuseFeedback(db: Db, source: FeedbackScope, command: FeedbackConfirmation,
+  authorize: (tx: ExternalAdmissionTransaction, state: FeedbackState) => Promise<void>) {
+  const result = await withFeedbackState(db, source, async (tx, state) => {
+    if (state.binding.clientVersion !== MUSE_TASK_ACCESS_CLIENT_VERSION) throw forbidden("Muse v11 registration is required for correction acknowledgement.");
+    await authorize(tx, state);
+    const { requestId, ...input } = command;
+    const digest = externalOperationDigest("tool", input);
+    const scope = and(eq(museRunnerOperations.companyId, source.companyId), eq(museRunnerOperations.assignmentId, source.id));
+    const [existing] = await tx.select({ digest: museRunnerOperations.digest, outcome: museRunnerOperations.outcome })
+      .from(museRunnerOperations).where(and(scope, eq(museRunnerOperations.requestId, requestId)));
+    if (existing) {
+      if (existing.digest !== digest || !existing.outcome) throw conflict("requestId was reused with different arguments.");
+      return existing.outcome;
+    }
+    const [history] = await tx.select().from(museRunnerOperations).where(and(scope, eq(museRunnerOperations.requestId, command.historyRequestId)));
+    const delivered = history && deliveredComments(history);
+    if (!delivered || command.comments.some(comment => delivered.get(comment.commentId)?.updatedAt !== comment.commentUpdatedAt)) {
+      throw conflict("The named history receipt did not deliver these exact revisions.");
+    }
+    const confirmed = new Map(command.comments.map(comment => [comment.commentId, delivered.get(comment.commentId)!]));
+    const outcome = { status: "consumed", ...await applyFeedbackConsumption(tx, state, confirmed) };
+    await tx.insert(museRunnerOperations).values({ companyId: source.companyId, assignmentId: source.id, requestId,
+      digest, command: { action: command.command, input }, status: "settled", outcome });
+    return outcome;
+  });
+  if (!result) throw forbidden("The current Muse assignment cannot consume corrections.");
+  return result;
 }
