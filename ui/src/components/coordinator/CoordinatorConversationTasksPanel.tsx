@@ -28,8 +28,13 @@ interface TaskSnapshot {
   group: TaskGroup;
   status: string;
   title: string;
+  identifier: string | null;
   updatedAt: string;
   createdAtMs: number;
+}
+
+function matchesTaskSearch(task: Pick<TaskSnapshot, "identifier" | "title">, needle: string): boolean {
+  return !needle || `${task.identifier ?? ""} ${task.title}`.toLocaleLowerCase().includes(needle);
 }
 
 interface ActiveTaskCue {
@@ -124,11 +129,18 @@ function AnimatedGroupCount({
   return (
     <motion.span
       animate={popControls}
-      data-count-flash={countEvent && countEvent.delta > 0 ? countEvent.tone : undefined}
       className="chat-tasks-count-pill inline-flex items-center font-normal tabular-nums leading-5"
     >
+      {countEvent && countEvent.delta > 0 ? (
+        <span
+          key={`flash-${countEvent.nonce}`}
+          className="chat-tasks-count-pill-flash"
+          data-count-flash={countEvent.tone}
+          aria-hidden="true"
+        />
+      ) : null}
       <span
-        className="relative inline-grid overflow-hidden leading-5"
+        className="relative z-10 inline-grid overflow-hidden leading-5"
         data-animated-count="true"
       >
         <AnimatePresence initial={false} mode="popLayout" custom={direction}>
@@ -513,7 +525,7 @@ export function CoordinatorConversationTasksPanel({ conversationIssueId }: { con
 
   const groups = useMemo(() => {
     const visible = tasks.handoffs
-      .filter(task => !needle || `${task.identifier ?? ""} ${task.title}`.toLocaleLowerCase().includes(needle))
+      .filter(task => matchesTaskSearch({ identifier: task.identifier ?? null, title: task.title }, needle))
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
     return TASK_GROUPS.map(group => ({ group, tasks: visible.filter(task => (task.group ?? "working") === group) })).filter(entry => entry.tasks.length);
   }, [tasks.handoffs, needle]);
@@ -605,6 +617,7 @@ export function CoordinatorConversationTasksPanel({ conversationIssueId }: { con
         group,
         status: task.status,
         title: task.title,
+        identifier: task.identifier ?? null,
         updatedAt: task.updatedAt ?? task.createdAt,
         createdAtMs,
       });
@@ -613,24 +626,40 @@ export function CoordinatorConversationTasksPanel({ conversationIssueId }: { con
     if (tracker.initialized && !reducedMotion) {
       const newCues: Array<[string, TaskTransitionCue]> = [];
       const liveGroupDeltas: Partial<Record<TaskGroup, number>> = {};
+      const visibleGroupDeltas: Partial<Record<TaskGroup, number>> = {};
 
       for (const [id, next] of nextById.entries()) {
         const prev = tracker.byId.get(id);
+        const nextMatches = matchesTaskSearch(next, needle);
         if (!prev) {
           // Only treat unseen IDs newer than our observed watermark as live arrivals;
           // older IDs belong to historical pages fetched via pagination.
           if (next.createdAtMs > tracker.newestCreatedAtMs) {
             newCues.push([id, next.group === "waiting_on_you" ? "needs_you" : next.group === "resolved" ? "resolved" : "arrived"]);
             liveGroupDeltas[next.group] = (liveGroupDeltas[next.group] ?? 0) + 1;
+            if (nextMatches) {
+              visibleGroupDeltas[next.group] = (visibleGroupDeltas[next.group] ?? 0) + 1;
+            }
           }
         } else if (prev.group !== next.group) {
+          const prevMatches = matchesTaskSearch(prev, needle);
           liveGroupDeltas[prev.group] = (liveGroupDeltas[prev.group] ?? 0) - 1;
           liveGroupDeltas[next.group] = (liveGroupDeltas[next.group] ?? 0) + 1;
+          if (prevMatches) {
+            visibleGroupDeltas[prev.group] = (visibleGroupDeltas[prev.group] ?? 0) - 1;
+          }
+          if (nextMatches) {
+            visibleGroupDeltas[next.group] = (visibleGroupDeltas[next.group] ?? 0) + 1;
+          }
           if (next.group === "waiting_on_you") newCues.push([id, "needs_you"]);
           else if (next.group === "resolved") newCues.push([id, "resolved"]);
           else if (next.group === "working") newCues.push([id, "working"]);
           else newCues.push([id, "updated"]);
         } else if (prev.status !== next.status || prev.title !== next.title || prev.updatedAt !== next.updatedAt) {
+          const prevMatches = matchesTaskSearch(prev, needle);
+          if (prevMatches !== nextMatches) {
+            visibleGroupDeltas[next.group] = (visibleGroupDeltas[next.group] ?? 0) + (nextMatches ? 1 : -1);
+          }
           newCues.push([id, next.status === "done" && prev.status !== "done" ? "resolved" : "updated"]);
         }
       }
@@ -639,6 +668,9 @@ export function CoordinatorConversationTasksPanel({ conversationIssueId }: { con
       for (const [id, prev] of tracker.byId.entries()) {
         if (!nextById.has(id)) {
           liveGroupDeltas[prev.group] = (liveGroupDeltas[prev.group] ?? 0) - 1;
+          if (matchesTaskSearch(prev, needle)) {
+            visibleGroupDeltas[prev.group] = (visibleGroupDeltas[prev.group] ?? 0) - 1;
+          }
         }
       }
 
@@ -670,15 +702,17 @@ export function CoordinatorConversationTasksPanel({ conversationIssueId }: { con
         });
       }
 
-      // Pulse collapsed section headers and emit live count pop events only for live changes.
+      // Pulse collapsed section headers and emit live count pop events only when
+      // the displayed count actually changes.
       const newPulses: Array<[TaskGroup, GroupPulseKind]> = [];
       const newCountEvents: Array<[TaskGroup, number]> = [];
       for (const group of TASK_GROUPS) {
-        const delta = liveGroupDeltas[group] ?? 0;
-        if (delta !== 0) {
-          newCountEvents.push([group, delta]);
+        const visibleDelta = visibleGroupDeltas[group] ?? 0;
+        const liveDelta = liveGroupDeltas[group] ?? 0;
+        if (visibleDelta !== 0) {
+          newCountEvents.push([group, visibleDelta]);
         }
-        if (delta > 0 && !openGroups[group] && !needle) {
+        if (liveDelta > 0 && !openGroups[group] && !needle) {
           const kind: GroupPulseKind =
             group === "resolved" ? "resolved" : group === "waiting_on_you" ? "needs_you" : "added";
           newPulses.push([group, kind]);

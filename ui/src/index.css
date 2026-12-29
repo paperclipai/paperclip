@@ -7179,15 +7179,21 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
   position: relative;
   border-radius: 9999px;
   padding-inline: calc(var(--spacing) * 1.25);
-  transition: background-color calc(var(--chat-tasks-motion-count, 260ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo), color calc(var(--chat-tasks-motion-count, 260ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo);
+  transition: color calc(var(--chat-tasks-motion-count, 260ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo);
 }
-.chat-tasks-count-pill[data-count-flash="resolved"] {
+.chat-tasks-count-pill-flash {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+}
+.chat-tasks-count-pill-flash[data-count-flash="resolved"] {
   animation: chat-tasks-count-flash-resolved calc(var(--chat-tasks-motion-group-pulse, 680ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
 }
-.chat-tasks-count-pill[data-count-flash="needs_you"] {
+.chat-tasks-count-pill-flash[data-count-flash="needs_you"] {
   animation: chat-tasks-count-flash-needs-you calc(var(--chat-tasks-motion-group-pulse, 680ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
 }
-.chat-tasks-count-pill[data-count-flash="working"] {
+.chat-tasks-count-pill-flash[data-count-flash="working"] {
   animation: chat-tasks-count-flash-working calc(var(--chat-tasks-motion-group-pulse, 680ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
 }
 .chat-tasks-count-delta {
@@ -7300,7 +7306,7 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
 [data-reduced-motion="true"] .chat-tasks-done-spark,
 [data-reduced-motion="true"] .chat-tasks-group-pulse,
 [data-reduced-motion="true"] .chat-tasks-group-pulse::before,
-[data-reduced-motion="true"] .chat-tasks-count-pill,
+[data-reduced-motion="true"] .chat-tasks-count-pill-flash,
 [data-reduced-motion="true"] .chat-tasks-count-delta,
 [data-reduced-motion="true"] .chat-tasks-detail-enter,
 [data-reduced-motion="true"] .chat-tasks-list-return { animation: none; }
@@ -7323,7 +7329,7 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
   .chat-tasks-done-spark,
   .chat-tasks-group-pulse,
   .chat-tasks-group-pulse::before,
-  .chat-tasks-count-pill,
+  .chat-tasks-count-pill-flash,
   .chat-tasks-count-delta,
   .chat-tasks-detail-enter,
   .chat-tasks-list-return { animation: none; }

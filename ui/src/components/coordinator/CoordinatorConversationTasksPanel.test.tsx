@@ -461,6 +461,26 @@ describe("CoordinatorConversationTasksPanel", () => {
 
       const countContainerAfter = container.querySelector('[data-testid="conversation-tasks-working"] [data-animated-count="true"]');
       expect(countContainerAfter).toBe(countContainerBefore);
+      const firstFlashLayer = container.querySelector('[data-testid="conversation-tasks-working"] .chat-tasks-count-pill-flash');
+      expect(firstFlashLayer).not.toBeNull();
+
+      // A second rapid arrival before the first flash clears must remount only the decorative flash layer.
+      const secondArrival: ConversationTaskHandoff = {
+        ...arrivedTask,
+        id: "task-focus-check-2",
+        issueId: "task-focus-check-2",
+        identifier: "PAP-200",
+        title: "Second rapid live task",
+        createdAt: "2026-12-28T14:01:00.000Z",
+        updatedAt: "2026-12-28T14:01:00.000Z",
+      };
+      currentHandoffs = [secondArrival, arrivedTask, ...defaultMockHandoffs];
+      await render(<CoordinatorConversationTasksPanel conversationIssueId="chat-1" />);
+
+      const secondFlashLayer = container.querySelector('[data-testid="conversation-tasks-working"] .chat-tasks-count-pill-flash');
+      expect(secondFlashLayer).not.toBeNull();
+      expect(secondFlashLayer).not.toBe(firstFlashLayer);
+      expect(container.querySelector('[data-testid="conversation-tasks-working"] [data-animated-count="true"]')).toBe(countContainerBefore);
 
       const link = container.querySelector<HTMLAnchorElement>('a[href="/PAP/issues/PAP-199"]')!;
       expect(link).not.toBeNull();
@@ -476,6 +496,31 @@ describe("CoordinatorConversationTasksPanel", () => {
       expect(container.querySelector('[data-task-row-id="task-focus-check"]')?.getAttribute("data-task-cue")).toBeNull();
       expect(container.querySelector('a[href="/PAP/issues/PAP-199"]')).toBe(link);
       expect(document.activeElement).toBe(link);
+
+      // While searching, a live arrival that does not match the search must NOT flash the unchanged filtered count.
+      const searchTrigger = container.querySelector<HTMLButtonElement>("[data-toolbar-search-trigger]")!;
+      await act(async () => {
+        searchTrigger.click();
+        await Promise.resolve();
+      });
+      const input = container.querySelector<HTMLInputElement>('input[aria-label="Search conversation tasks"]')!;
+      const setInputValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+      await act(async () => {
+        setInputValue.call(input, "billing");
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      const nonMatchingArrival: ConversationTaskHandoff = {
+        ...arrivedTask,
+        id: "task-unmatched-search",
+        issueId: "task-unmatched-search",
+        identifier: "PAP-201",
+        title: "Unrelated sidebar polish",
+        createdAt: "2026-12-28T14:02:00.000Z",
+        updatedAt: "2026-12-28T14:02:00.000Z",
+      };
+      currentHandoffs = [nonMatchingArrival, secondArrival, arrivedTask, ...defaultMockHandoffs];
+      await render(<CoordinatorConversationTasksPanel conversationIssueId="chat-1" />);
+      expect(container.querySelector('[data-testid="conversation-tasks-working"] .chat-tasks-count-pill-flash')).toBeNull();
     } finally {
       vi.useRealTimers();
     }
