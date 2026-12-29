@@ -1931,3 +1931,10 @@ describe("GET /api/openapi.json deployment-mode authentication", () => {
     expect(unavailableProps).toHaveProperty("runtimeIdentity");
   });
 });
+
+it("tells agents to name the webhook key control the routine page shows", () => {
+  // RoutineWebhookDialog.test.tsx proves that the dialog of a saved webhook shows this button.
+  const description = buildOpenApiSpec().paths["/api/routines/{id}/triggers"].post.description as string;
+  expect(description).toContain("then choose Replace key.");
+  expect(description).not.toMatch(/Edit webhook|Generate new key|triggerSetup/);
+});
