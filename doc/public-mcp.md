@@ -7,6 +7,11 @@ approvals. The existing named agent gateways and native runner checks remain
 separate. The accepted roadmap is in
 [the implementation plan](plans/2026-09-30-paperclip-public-mcp-and-plugins.md).
 
+To act as a **named agent**, follow the [personal agent playbook](PERSONAL-AGENT-PLAYBOOK.md).
+Dot and Grok Bot use a separate agent grant on `/mcp/runner`. A direct task
+lookup through that connection retains the agent's identity. Never substitute
+a person's `/mcp/paperclip` grant when an agent operation is unavailable.
+
 ## Enable an instance
 
 Assistant connections are on for every authenticated instance with a public URL,

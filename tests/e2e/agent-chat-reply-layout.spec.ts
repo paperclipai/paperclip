@@ -219,6 +219,14 @@ for (const viewport of VIEWPORTS) {
     expect(replyLineBox).toBeTruthy();
     expect(replyLineBox!.y + replyLineBox!.height).toBeLessThanOrEqual(replyLineMetrics.headerBox.y + 1);
     expect(Math.abs(replyLineMetrics.offsetFromPrevMessage - baseline.offsetFromPrevMessage)).toBeLessThanOrEqual(1);
+    const replyAvatarBox = await page.getByTestId("task-chat-agent-avatar").first().boundingBox();
+    const replyConnectorBox = await page.getByTestId("message-connector").first().boundingBox();
+    expect(replyAvatarBox).toBeTruthy();
+    expect(replyConnectorBox).toBeTruthy();
+    // Vertical breathing room between connector stem bottom and avatar container top (pb-1.5 = 6px).
+    expect(replyAvatarBox!.y - (replyConnectorBox!.y + replyConnectorBox!.height)).toBeGreaterThanOrEqual(5);
+    // Horizontal centering: vertical stem sits at x=2 inside the 16px SVG, centered over the 20px avatar slot.
+    expect(Math.abs((replyConnectorBox!.x + 2) - (replyAvatarBox!.x + replyAvatarBox!.width / 2))).toBeLessThanOrEqual(1.5);
 
     // 3. Single reported task (ReportedTaskRows) replaces spacer with 0px shift.
     mockComments = [userComment1, userComment2, baseAgentComment];
