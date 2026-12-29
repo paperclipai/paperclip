@@ -3,9 +3,10 @@ import { and, eq, isNull, sql, type SQLWrapper } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { z } from "zod";
 import { logActivity } from "../../services/activity-log.js";
-import { scheduleAgentLifecycle } from "../../services/agent-lifecycle.js";
+import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-work-notifications.js";
 import { authorizeExternalBotBinding } from "../../services/external-bot-authority.js";
 import { McpOAuthError, type McpPrincipal } from "../../services/public-mcp/oauth.js";
+import { requestAgentLifecycleRecheckInTransaction } from "../agent-lifecycle/index.js";
 import type { DirectTaskPolicy } from "./direct-task-tools.js";
 
 const binding = alias(dotAgentBindings, "direct_duet_binding");
@@ -67,7 +68,7 @@ export function duetToolDefinitions(managed: Array<{ name: string; description: 
 }
 
 export async function connectDuet(db: Db, principal: McpPrincipal, expected: { companyId: string; agentId: string }) {
-  const connected = await db.transaction(async tx => {
+  return db.transaction(async tx => {
     const b = await authorizeExternalBotBinding(tx as unknown as Db, principal, { provider: "claude_duet", requireReady: false });
     const { companyId, agentId } = b;
     if (companyId !== expected.companyId || agentId !== expected.agentId) {
@@ -83,6 +84,10 @@ export async function connectDuet(db: Db, principal: McpPrincipal, expected: { c
     if (!current || !["connected", "ready"].includes(current.status)) {
       throw new McpOAuthError("access_denied", "Reconnect this Claude agent in Paperclip.", 409);
     }
+    // A repeat check can restore verification after operator access returns.
+    // A verifier still holding its lease must see the signal even if it parks later.
+    await requestAgentLifecycleRecheckInTransaction(tx, { companyId, agentId },
+      () => notifyDeliveryWork(tx, DELIVERY_QUEUES.agentLifecycle));
     if (current.status === "connected") {
       const now = new Date();
       await tx.update(dotAgentBindings).set({ status: "ready", readyAt: now, updatedAt: now }).where(eq(dotAgentBindings.id, b.id));
@@ -91,6 +96,4 @@ export async function connectDuet(db: Db, principal: McpPrincipal, expected: { c
     }
     return { companyId, agentId, company: current.company, agentName: current.name, connectorVerified: true, wakeVerified: false, instructions: duetInstructions };
   });
-  scheduleAgentLifecycle(db, connected.agentId);
-  return connected;
 }

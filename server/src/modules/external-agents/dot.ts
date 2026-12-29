@@ -47,7 +47,7 @@ import { deferRecordedGrokOutboxReply } from "../../services/grok-bot/outbox.js"
 import { conversationDeliveryHold } from "../../services/agent-conversations.js";
 import { deriveCommentId } from "../run-dispatch/index.js";
 import { getStorageService } from "../../storage/index.js";
-import { agents, companies, heartbeatRuns, issues, agentWakeupRequests, nativeRunFinalizations, mcpOauthGrants,
+import { agents, companies, heartbeatRuns, issues, projects, agentWakeupRequests, nativeRunFinalizations, mcpOauthGrants,
   mcpEventSubscriptions, dotAgentBindings as bindings, dotRunnerAssignments as assignments,
   dotRunnerOperations as operations, dotMailboxItems as mailbox, grokBotRoutines, type Db } from "@paperclipai/db";
 import {
@@ -1081,10 +1081,19 @@ function createBroker(db: Db) {
         const [agent] = await tx.select().from(agents).where(eq(agents.id, b.agentId));
         if (company?.status !== "active" || !agent || ["paused", "terminated", "pending_approval"].includes(agent.status)
           || await budgetServiceInTransaction(tx as unknown as Db).getInvocationBlock(b.companyId, b.agentId, { projectId })) throw fail("Company, agent, or budget authority is unavailable.");
-        const decision = await authorizationService(tx as unknown as Db).decide({
-          actor: { type: "agent", source: "agent_jwt", companyId: b.companyId, agentId: b.agentId, onBehalfOfUserId: b.operatorId,
-            ...(b.providerKind === "claude_duet" ? { authorizingUserId: b.operatorId } : {}) },
-          action: "tasks:assign", resource: { type: "issue", companyId: b.companyId, assigneeAgentId: b.agentId, assigneeUserId: null, projectId: projectId ?? null, parentIssueId: null },
+        const access = authorizationService(tx as unknown as Db);
+        const actor = { type: "agent", source: "agent_jwt", companyId: b.companyId, agentId: b.agentId, onBehalfOfUserId: b.operatorId,
+          ...(b.providerKind === "claude_duet" ? { authorizingUserId: b.operatorId } : {}) } as const;
+        // Task assignment does not establish visibility of a caller-supplied project.
+        if (projectId) {
+          const [target] = await tx.select({ id: projects.id }).from(projects)
+            .where(and(eq(projects.companyId, b.companyId), eq(projects.id, projectId))).for("share");
+          if (!target || !(await access.decide({
+            actor, action: "project:read", resource: { type: "project", companyId: b.companyId, projectId },
+          })).allowed) throw fail("Project not found");
+        }
+        const decision = await access.decide({
+          actor, action: "tasks:assign", resource: { type: "issue", companyId: b.companyId, assigneeAgentId: b.agentId, assigneeUserId: null, projectId: projectId ?? null, parentIssueId: null },
         });
         if (!decision.allowed) throw fail(decision.explanation);
         const [old] = await tx.select().from(issues).where(and(eq(issues.companyId, b.companyId), eq(issues.originId, originId)));

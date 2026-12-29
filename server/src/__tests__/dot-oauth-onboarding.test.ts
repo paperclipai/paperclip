@@ -22,7 +22,7 @@ import { MANAGED_CONFIG_ENV_KEY } from "../services/managed-config.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { registerDbPluginWorkerManager, unregisterDbPluginWorkerManager } from "../services/plugin-worker-registry.js";
 import { mcpClientMirrorGeneration } from "../services/public-mcp/client-mirror-contract.js";
-import { dotRunnerBroker } from "../services/dot-runner-broker.js";
+import { createDotRunnerMcpTools, dotRunnerBroker } from "../services/dot-runner-broker.js";
 import { publicMcpManagementRoutes, publicMcpIngressRoutes } from "../routes/public-mcp.js";
 import { createPublicMcpEvents } from "../services/public-mcp/events.js";
 import { createPublicMcpExecutor, type ApiDispatch } from "../services/public-mcp/capabilities.js";
@@ -140,6 +140,26 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
     await expect(f.oauth.authenticate(tokens.access_token)).rejects.toMatchObject({ code: "invalid_token" });
   });
 
+  it("parks unfinished Duet verification until a connector check signals the lifecycle worker", async () => {
+    const f = await fixture(undefined, "verifying", "claude_duet");
+    const companyId = f.company.id, agentId = f.agent.id;
+    const principal = await f.oauth.authenticate((await connect(f)).access_token);
+    const harness = agentHarnessVerificationService(db, {} as PluginWorkerManager);
+    const tools = createDotRunnerMcpTools(db);
+    for (const initial of ["waiting", "complete"]) {
+      const [parked] = await db.update(agents).set({ lifecycleState: "verifying", status: "paused",
+        lifecycleOperation: { id: randomUUID(), hostComplete: false, completedPluginIds: [], attempts: 1, waitingForSignal: true },
+      }).where(eq(agents.id, agentId)).returning();
+      expect(await harness.verify(parked!)).toBe(initial);
+      await tools.callTool(principal, "paperclip_duet_connect", { companyId, agentId });
+      const [signaled] = await db.select().from(agents).where(eq(agents.id, agentId));
+      expect(signaled?.lifecycleOperation?.waitingForSignal).toBeUndefined();
+      expect(signaled?.lifecycleOperation?.retryAt).toBeUndefined();
+      expect(signaled?.status).toBe("paused");
+      expect(await harness.verify(signaled!)).toBe("complete");
+    }
+  });
+
   it("offers the next readable Duet run past a full page of collected runs still queued for dispatch", async () => {
     const f = await fixture(undefined, "ready", "claude_duet");
     const companyId = f.company.id, agentId = f.agent.id, bindingId = f.pairing.bindingId;
@@ -195,6 +215,30 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
     }
   });
 
+  it("offers Duet the first visible run after 50 denied by their responsible person's membership", async () => {
+    const f = await fixture(undefined, "ready", "claude_duet");
+    const companyId = f.company.id, agentId = f.agent.id;
+    const principal = await f.oauth.authenticate((await connect(f)).access_token);
+    await db.update(dotAgentBindings).set({ status: "ready", readyAt: new Date() })
+      .where(eq(dotAgentBindings.id, f.pairing.bindingId));
+    const formerMember = randomUUID();
+    await db.insert(authUsers).values({ id: formerMember, name: "Former member", email: formerMember + "@example.test",
+      createdAt: new Date(), updatedAt: new Date() });
+    // All tasks are visible to the operator. Only the last run acts for a current member.
+    const ids = Array.from({ length: 51 }, () => randomUUID()).sort();
+    const runs = ids.map(id => ({ id, issueId: randomUUID() }));
+    await db.insert(issues).values(runs.map(({ issueId }) => ({
+      id: issueId, companyId, title: "Synthetic pickup", status: "todo", assigneeAgentId: agentId,
+    })));
+    await db.insert(heartbeatRuns).values(runs.map(run => ({
+      ...run, companyId, agentId, scopeKind: "issue" as const, status: "queued",
+      responsibleUserId: run.id === ids[50] ? f.userId : formerMember,
+      // A tied, sub-millisecond timestamp requires the complete database cursor.
+      createdAt: sql`'2026-10-30T12:00:00.123456Z'::timestamptz`,
+    })));
+    expect(await dotRunnerBroker(db).mailbox(principal)).toMatchObject({ pendingPickup: { runId: ids[50] } });
+  });
+
   it("parks uncollected Duet runs across restart and starts dispatch and I7 deadlines on pickup", async () => {
     const f = await fixture(undefined, "ready", "claude_duet");
     await connect(f);
@@ -226,12 +270,12 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
       expect(await overdue()).toEqual([]);
       expect(await harness.verify(snapshot!)).toBe("complete");
       await instanceSettingsService(db).updateExperimental({ enableClaudeDuet: false });
-      expect(await harness.verify(snapshot!)).toBe("pending");
+      expect(await harness.verify(snapshot!)).toBe("waiting");
       expect(await read()).toMatchObject([{ runId: run!.id }]);
       expect(await overdue()).toHaveLength(1);
       await instanceSettingsService(db).updateExperimental({ enableClaudeDuet: true });
       await accessService(db).setPrincipalPermission(companyId, "user", f.userId, "agents:create", false, f.userId);
-      expect(await harness.verify(snapshot!)).toBe("pending");
+      expect(await harness.verify(snapshot!)).toBe("waiting");
       expect(await read()).toMatchObject([{ runId: run!.id }]);
       expect(await overdue()).toHaveLength(1);
       await accessService(db).setPrincipalPermission(companyId, "user", f.userId, "agents:create", true, f.userId);

@@ -668,6 +668,22 @@ describe("direct paired agent MCP through the task routes", () => {
     expect(await db.select({ id: issues.id }).from(issues).where(eq(issues.companyId, f.companyId))).toEqual([{ id: taskId }]);
   });
 
+  it("denies Duet intake into unreadable projects before creating a task or run", async () => {
+    const f = await fixture("claude_duet", "member");
+    const ownerId = await addPerson(f.companyId);
+    const [foreignCompany] = await db.insert(companies).values({ name: "Other team", issuePrefix: uniqueIssuePrefix("OT") }).returning();
+    const targets = await db.insert(projects).values([
+      { companyId: f.companyId, name: "Private", visibility: "private", privacyOwnerUserId: ownerId },
+      { companyId: foreignCompany!.id, name: "Other company" },
+    ]).returning();
+    for (const { id } of targets) {
+      await expect(f.broker.requestTurn(f.principal, "Draft an update", randomUUID(), id))
+        .rejects.toThrow("Project not found");
+    }
+    expect(await db.select({ id: issues.id }).from(issues).where(eq(issues.companyId, f.companyId))).toEqual([]);
+    expect(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agentId))).toEqual([]);
+  });
+
   it("rejects cross-company and private tasks, caller-selected authorities and resources, and stale bindings", async () => {
     const f = await fixture("grok_bot", "member");
     const other = await fixture();

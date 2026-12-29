@@ -100,11 +100,12 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
     if (!agent) return "pending";
     if (agent.adapterType === "paperclip_runner" && ["openai_dot", "grok_bot", "claude_duet"].includes(String(agent.adapterConfig.provider))) {
       const broker = dotRunnerBroker(db);
-      if (agent.adapterConfig.provider === "claude_duet" && !await broker.enabled("claude_duet")) return "pending";
+      if (agent.adapterConfig.provider === "claude_duet" && !await broker.enabled("claude_duet")) return "waiting";
       const binding = await broker.bindingForAgent(agent.companyId, agent.id);
       if (agent.adapterConfig.provider === "claude_duet") {
+        // A connector check requests verification in the same transaction that records readiness.
         return binding?.providerKind === "claude_duet" && binding.connected && binding.status === "ready" && binding.readyAt &&
-          binding.id === agent.adapterConfig.externalBindingId ? "complete" : "pending";
+          binding.id === agent.adapterConfig.externalBindingId ? "complete" : "waiting";
       }
       return binding?.status === "ready" && binding.wakeVerified && binding.id === agent.adapterConfig[agent.adapterConfig.provider === "grok_bot" ? "externalBindingId" : "dotBindingId"] ? "complete" : "pending";
     }
