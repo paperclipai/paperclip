@@ -3,7 +3,7 @@ import { environmentTaskResultSchema, type PluginEnvironmentTaskResult } from "@
 
 const DEFAULT_RETIRE_STATUS_POLL_BACKOFF_MS = [50, 100, 200, 350, 500] as const;
 const DEFAULT_RETIRE_STOP_TIMEOUT_MS = 15_000;
-const SAME_TASK_RETIREMENT_OPERATIONS = new Set<string>(["stop", "status", "complete"]);
+const SAME_TASK_RETIREMENT_OPERATIONS = new Set<string>(["stop", "status", "read_state", "credentials", "complete"]);
 
 export type PluginRunnerTaskTransport = (
   operation: unknown,

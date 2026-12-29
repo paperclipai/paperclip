@@ -40,6 +40,7 @@ import {
   cursorCondition,
   dedupeWorkProductNotExistsCondition,
   escapeLikePattern,
+  hasUsableTrigramLiteral,
   runWithArtifactSearchPlanCost,
   type ArtifactCursor,
   type DocumentArtifactSearchResolver,
@@ -1301,9 +1302,18 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
           : Promise.resolve(null);
 
       let documentSearchCondition: SQL<boolean> | undefined;
+      let isBroadDocMatch = false;
       if (resolveDocumentSearchCondition && includeDocuments) {
-        documentSearchCondition = await timePhase(timing, "search_probe", () => resolveDocumentSearchCondition());
+        [documentSearchCondition, isBroadDocMatch] = await timePhase(timing, "search_probe", () =>
+          Promise.all([
+            resolveDocumentSearchCondition(),
+            resolveDocumentSearchCondition.isBroadMatch
+              ? resolveDocumentSearchCondition.isBroadMatch()
+              : Promise.resolve(false),
+          ]),
+        );
       }
+      const preferDocumentTrigramIndex = Boolean(q && hasUsableTrigramLiteral(q) && !isBroadDocMatch);
 
       let company: { id: string; issuePrefix: string } | null;
       let selectedTaskIssue: IssueGroupingRow | null;
@@ -1317,28 +1327,58 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
           Promise.all([
             selectCompany(),
             selectSelectedTaskIssue(),
-            runWithArtifactSearchPlanCost(db, true, async (execDb) => {
-              const [docs, wps, atts] = await Promise.all([
-                fetchDocumentRows(sourceFetchLimit, undefined, execDb),
-                fetchWorkProductRows(sourceFetchLimit, undefined, execDb),
-                fetchAttachmentRows(sourceFetchLimit, undefined, execDb),
-              ]);
-              if (useAdaptiveTaskFirstPage && sourceFetchLimit < GROUPED_ARTIFACT_FETCH_LIMIT) {
-                return resolveAdaptiveFirstPageTaskSources({
-                  limit: query.limit,
-                  sourceFetchLimit,
-                  includeDocuments,
-                  includeNonDocuments,
-                  documentRows: docs,
-                  workProductRows: wps,
-                  attachmentRows: atts,
-                  fetchDocumentRows: (l, ids) => fetchDocumentRows(l, ids, execDb),
-                  fetchWorkProductRows: (l, ids) => fetchWorkProductRows(l, ids, execDb),
-                  fetchAttachmentRows: (l, ids) => fetchAttachmentRows(l, ids, execDb),
-                });
-              }
-              return { documentRows: docs, workProductRows: wps, attachmentRows: atts };
-            }),
+            useAdaptiveTaskFirstPage
+              ? runWithArtifactSearchPlanCost(
+                  db,
+                  true,
+                  async (execDb) => {
+                    const [docs, wps, atts] = await Promise.all([
+                      fetchDocumentRows(sourceFetchLimit, undefined, execDb),
+                      fetchWorkProductRows(sourceFetchLimit, undefined, execDb),
+                      fetchAttachmentRows(sourceFetchLimit, undefined, execDb),
+                    ]);
+                    if (sourceFetchLimit < GROUPED_ARTIFACT_FETCH_LIMIT) {
+                      return resolveAdaptiveFirstPageTaskSources({
+                        limit: query.limit,
+                        sourceFetchLimit,
+                        includeDocuments,
+                        includeNonDocuments,
+                        documentRows: docs,
+                        workProductRows: wps,
+                        attachmentRows: atts,
+                        fetchDocumentRows: (l, ids) => fetchDocumentRows(l, ids, execDb),
+                        fetchWorkProductRows: (l, ids) => fetchWorkProductRows(l, ids, execDb),
+                        fetchAttachmentRows: (l, ids) => fetchAttachmentRows(l, ids, execDb),
+                      });
+                    }
+                    return { documentRows: docs, workProductRows: wps, attachmentRows: atts };
+                  },
+                  { preferTrigramIndex: preferDocumentTrigramIndex },
+                )
+              : (async () => {
+                  // Overlap document reads with the non-document reads on the pool,
+                  // while keeping work products and attachments on one REPEATABLE READ
+                  // snapshot so attachment deduplication against work products cannot
+                  // drop a file when a linked work product is deleted concurrently.
+                  const [docs, nonDocRows] = await Promise.all([
+                    includeDocuments
+                      ? runWithArtifactSearchPlanCost(
+                          db,
+                          true,
+                          (execDb) => fetchDocumentRows(sourceFetchLimit, undefined, execDb),
+                          { preferTrigramIndex: preferDocumentTrigramIndex },
+                        )
+                      : Promise.resolve([]),
+                    includeNonDocuments
+                      ? runWithArtifactSearchPlanCost(db, true, async (execDb) => {
+                          const wps = await fetchWorkProductRows(sourceFetchLimit, undefined, execDb);
+                          const atts = await fetchAttachmentRows(sourceFetchLimit, undefined, execDb);
+                          return { wps, atts };
+                        })
+                      : Promise.resolve({ wps: [], atts: [] }),
+                  ]);
+                  return { documentRows: docs, workProductRows: nonDocRows.wps, attachmentRows: nonDocRows.atts };
+                })(),
           ]),
         );
         company = resolvedCompany;
