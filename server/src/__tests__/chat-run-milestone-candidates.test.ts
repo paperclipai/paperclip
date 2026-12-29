@@ -5,6 +5,11 @@ import {
   agents, chatConversations, chatEndpoints, chatPublications, companies, createDb, heartbeatRuns,
   issues, toolApplications, toolConnections,
 } from "@paperclipai/db";
+import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
+import { notifyChatRunMilestones } from "../services/chat-run-milestone-notifications.js";
+import { chatRunMilestoneWork } from "../services/chat-run-milestone-work.js";
+import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { chatRunAutomaticMilestoneSource, chatRunMilestoneSource } from "../services/chat-run-milestone-candidates.js";
 import { boundRunIssueIdSql } from "../services/run-task-binding.js";
@@ -21,6 +26,47 @@ const support = await getEmbeddedPostgresTestSupport();
   afterAll(async () => {
     await db?.$client.end({ timeout: 0 });
     await database?.cleanup();
+  });
+
+  it("keeps a run-only hint scoped to its bound task without scanning conversations", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
+    const runId = randomUUID(), unboundId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Run hints", issuePrefix: "RHNT" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Chat agent" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Bound task" });
+    await db.insert(heartbeatRuns).values([
+      { id: runId, companyId, agentId, scopeKind: "issue", issueId, contextSnapshot: { issueId }, status: "succeeded" },
+      { id: unboundId, companyId, agentId, scopeKind: "company", status: "succeeded" },
+    ]);
+
+    const hints: string[] = [];
+    const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.chatRunMilestones, (event, values) => {
+      if (event === "settled" && values) hints.push(...values);
+    });
+    try {
+      await db.transaction(tx => notifyChatRunMilestones(tx, { companyId, runId }));
+      expect(hints.map(hint => JSON.parse(hint))).toEqual([{ companyId, runId }]);
+    } finally {
+      unsubscribe();
+    }
+
+    const reader = createDb(database.connectionString);
+    const meter = meterDatabaseStatements(reader, database.connectionString);
+    try {
+      const work = chatRunMilestoneWork(reader);
+      meter.startLog();
+      const direct = await work.load({ companyId, issueId });
+      expect(direct).toMatchObject([{ companyId, issueId }]);
+      expect(await work.load({ companyId, runId })).toEqual(direct);
+      expect(await work.load({ companyId, runId: unboundId })).toEqual([]);
+      expect(await work.load({ companyId: randomUUID(), runId })).toEqual([]);
+      const queries = meter.stopLog();
+      expect(queries).toHaveLength(3);
+      for (const query of queries) expect(query.sql).not.toContain("chat_conversations");
+    } finally {
+      meter.uninstall();
+      await reader.$client.end({ timeout: 0 });
+    }
   });
 
   it("does not fetch run result TOAST blocks for already published milestones", async () => {
