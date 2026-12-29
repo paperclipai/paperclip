@@ -86,8 +86,9 @@ export function directChatService(db: Db) {
           and(
             eq(directChats.companyId, companyId),
             or(eq(directChats.userLowId, userId), eq(directChats.userHighId, userId)),
-            // A conversation with nothing after the read time is skipped without reading its messages.
-            sql`${directChats.lastMessageAt} > ${myLastReadAt}`,
+            // The messages themselves decide. The conversation's own time is not
+            // used as a shortcut: it is stored just before the message is, so it
+            // can be earlier than a message that is still unread.
             sql`exists (select 1 from ${directChatMessages} where ${directChatMessages.chatId} = ${directChats.id} and ${directChatMessages.authorUserId} <> ${userId} and ${directChatMessages.createdAt} > ${myLastReadAt})`,
           ),
         );

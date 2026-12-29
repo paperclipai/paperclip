@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import express from "express";
-import { eq, inArray, sql } from "drizzle-orm";
+import { eq, inArray, or, sql } from "drizzle-orm";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
@@ -648,6 +648,14 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
     expect(await count(ctx.sender)).toEqual({ count: 0 });
     await ctx.as(ctx.recipient).post(`${chats}/${ctx.sender}/read`).send({});
     expect(await count(ctx.recipient)).toEqual({ count: 1 });
+
+    // A read that landed between a send's two writes: the conversation's time
+    // is not after the read time, but its message is. It still counts.
+    const [chat] = await db.select().from(directChats).where(or(eq(directChats.userLowId, ctx.sender), eq(directChats.userHighId, ctx.sender)));
+    const [message] = await db.select().from(directChatMessages).where(eq(directChatMessages.chatId, chat!.id));
+    const before = new Date(message!.createdAt.getTime() - 1000);
+    await db.update(directChats).set({ lastMessageAt: before, userLowLastReadAt: before, userHighLastReadAt: before }).where(eq(directChats.id, chat!.id));
+    expect(await count(ctx.recipient)).toEqual({ count: 2 });
   });
 
   it("pages through the caller's conversations, so an older one stays reachable", async () => {
