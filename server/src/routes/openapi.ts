@@ -2072,12 +2072,62 @@ registry.registerPath({
   responses: {
     200: r.ok(
       z.object({
-        status: z.enum(["ok", "unhealthy"]),
+        status: z.enum(["ok", "starting", "unhealthy"]),
         version: z.string().optional(),
         // Running build commit (full git SHA), or null when git metadata is
         // unavailable. Present on every response shape, including redacted ones.
         commit: z.string().nullable(),
         deploymentMode: z.string().optional(),
+        availableHarnesses: z.array(z.string()).optional(),
+        runtimeIdentity: z
+          .object({
+            canonicalOrigin: z.string(),
+            stackSlug: z.string(),
+          })
+          .strict()
+          .optional(),
+        auth: z
+          .object({
+            externalSignInUrl: z
+              .string()
+              .nullable()
+              .optional()
+              .describe(
+                "External sign-in handoff URL. Omitted for local sign-in; null when external sign-in is required by the host but currently unavailable (fail closed).",
+              ),
+            externalSignOutUrl: z.string().nullable().optional(),
+            providerLabel: z.string().nullable().optional(),
+          })
+          .strict()
+          .optional(),
+        features: z
+          .object({
+            companyDeletionEnabled: z.boolean().optional(),
+            interactiveDecisionViewsEnabled: z.boolean().optional(),
+            companyCreation: z
+              .object({
+                mode: z.enum(["local", "external", "unavailable"]),
+                externalUrl: z.string().nullable().optional(),
+                unavailableMessage: z.string().nullable().optional(),
+              })
+              .strict()
+              .optional(),
+            organizationPortfolioUrl: z.string().nullable().optional(),
+            companyRenameRenumbersPrefix: z.boolean().optional(),
+            managedByLabel: z.string().nullable().optional(),
+            managedRuntime: z.boolean().optional(),
+            managedOAuthBroker: z.boolean().optional(),
+            trialInferenceAvailable: z.boolean().optional(),
+          })
+          .strict()
+          .optional(),
+        connectorPolicy: z
+          .object({
+            yieldCustomerOAuthToAggregators: z.boolean().optional(),
+            yieldOverrides: z.record(z.string(), z.enum(["native", "yield"])).optional(),
+          })
+          .strict()
+          .optional(),
         cloud: z
           .object({
             managed: z.literal(true),
@@ -2085,6 +2135,15 @@ registry.registerPath({
             stackSlug: z.string().nullable(),
             stackDisplayName: z.string().optional(),
             cloudBaseUrl: z.string().nullable(),
+            availableHarnesses: z.array(z.string()).optional(),
+            nativeConnectorYieldOverrides: z.record(z.string(), z.enum(["native", "yield"])).optional(),
+            runtimeIdentity: z
+              .object({
+                canonicalOrigin: z.string(),
+                stackSlug: z.string(),
+              })
+              .strict()
+              .optional(),
           })
           .strict()
           .optional(),
@@ -2154,6 +2213,13 @@ registry.registerPath({
             serverVersion: z.string().optional(),
             commit: z.string().nullable(),
             error: z.literal("database_unreachable"),
+            runtimeIdentity: z
+              .object({
+                canonicalOrigin: z.string(),
+                stackSlug: z.string(),
+              })
+              .strict()
+              .optional(),
             serverInfo: healthServerInfoSchema.optional(),
             processRole: z.enum(["all", "web", "worker"]).optional(),
             bootId: z.string().optional(),
