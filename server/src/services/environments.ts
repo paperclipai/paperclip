@@ -89,7 +89,7 @@ export const KEPT_SANDBOX_LEASE_POLICIES = ["reuse_by_environment", "retain_on_f
  * `attach` must therefore only write through `tx`.
  */
 export async function attachSandboxCreation(db: Db, id: string, scope: { companyId: string; environmentId: string; heartbeatRunId?: string | null },
-  attach: (tx: Db) => Promise<EnvironmentLease>): Promise<EnvironmentLease> {
+  attach: (tx: Db, operation: typeof sandboxCreationOperations.$inferSelect) => Promise<EnvironmentLease>): Promise<EnvironmentLease> {
   return retryTransientLockContention(() => db.transaction(async tx => {
     await assertEnvironmentCompanyBinding(tx as unknown as Db, scope.environmentId, scope.companyId);
     const [operation] = await tx.select().from(sandboxCreationOperations)
@@ -106,7 +106,7 @@ export async function attachSandboxCreation(db: Db, id: string, scope: { company
       if (existing?.status === "active") return existing;
     }
     if (!operation || operation.state !== "pending") throw new Error("Sandbox creation ownership has already transferred");
-    const lease = await attach(tx as unknown as Db);
+    const lease = await attach(tx as unknown as Db, operation);
     await notifyEnvironmentCleanup(tx, { companyId: scope.companyId, runId: operation.runId });
     await tx.update(sandboxCreationOperations).set({ state: "attached", leaseId: lease.id, updatedAt: new Date() })
       .where(eq(sandboxCreationOperations.id, id));
@@ -1969,8 +1969,35 @@ export function environmentService(db: Db) {
     }): Promise<EnvironmentLease> => {
       if (input.creationOperationId) {
         const { creationOperationId, ...leaseInput } = input;
-        return attachSandboxCreation(db, creationOperationId, { companyId: input.companyId, environmentId: input.environmentId, heartbeatRunId: input.heartbeatRunId },
-          tx => environmentService(tx).acquireLease({ ...leaseInput, assertCompanyBinding: true }));
+        return attachSandboxCreation(
+          db,
+          creationOperationId,
+          { companyId: input.companyId, environmentId: input.environmentId, heartbeatRunId: input.heartbeatRunId },
+          (tx, operation) => {
+            let metadata = leaseInput.metadata;
+            if (
+              metadata &&
+              metadata.sandboxProviderPlugin === true &&
+              operation.pluginId &&
+              metadata.pluginId !== operation.pluginId
+            ) {
+              const handedOverKey =
+                typeof operation.metadata?.pluginKey === "string" && operation.metadata.pluginKey.trim()
+                  ? operation.metadata.pluginKey
+                  : metadata.pluginKey;
+              metadata = {
+                ...metadata,
+                pluginId: operation.pluginId,
+                ...(handedOverKey ? { pluginKey: handedOverKey } : {}),
+              };
+            }
+            return environmentService(tx).acquireLease({
+              ...leaseInput,
+              metadata,
+              assertCompanyBinding: true,
+            });
+          },
+        );
       }
       const now = new Date();
       const replacementLeaseId = input.replacesReusableLeaseId ? randomUUID() : null;

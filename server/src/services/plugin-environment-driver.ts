@@ -45,6 +45,7 @@ import {
   canonicalizeSchemaSecretRefBindings,
 } from "./json-schema-secret-refs.js";
 import { pluginManifestRevision } from "./plugin-manifest-revision.js";
+import { RETIRED_BUNDLED_PLUGIN_ALIASES } from "./bundled-plugins.js";
 import { pluginRegistryService } from "./plugin-registry.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 
@@ -390,7 +391,7 @@ export async function resolvePluginSandboxProviderConfigSchema(input: {
     from ${plugins}
     where ${plugins.status} <> 'uninstalled'
       and ${plugins.manifestJson} @> ${JSON.stringify({ environmentDrivers: [{ driverKey, kind: "sandbox_provider" }] })}::jsonb
-    order by (${plugins.status} = 'ready') desc, ${plugins.installOrder} asc limit 1
+    order by ${plugins.installOrder} asc limit 1
   ), versioned_provider as materialized (
     select plugin_id, schema_value,
       encode(sha256(convert_to(coalesce(schema_value::text, 'null'), 'UTF8')), 'hex') as revision
@@ -438,15 +439,8 @@ export async function resolvePluginSandboxProviderDriverByKey(input: {
 }): Promise<{ plugin: Awaited<ReturnType<ReturnType<typeof pluginRegistryService>["list"]>>[number]; driver: PluginEnvironmentDriverDeclaration } | null> {
   const pluginRegistry = pluginRegistryService(input.db);
   const plugins = await pluginRegistry.list({ sandboxProviderDriverKey: input.driverKey });
-  const installedPlugins = plugins
-    .filter((plugin) => plugin.status !== "uninstalled")
-    .sort((left, right) => {
-      const leftReady = left.status === "ready" ? 0 : 1;
-      const rightReady = right.status === "ready" ? 0 : 1;
-      if (leftReady !== rightReady) return leftReady - rightReady;
-      return (left.installOrder ?? Number.MAX_SAFE_INTEGER) - (right.installOrder ?? Number.MAX_SAFE_INTEGER);
-    });
-  for (const plugin of installedPlugins) {
+  for (const plugin of plugins) {
+    if (plugin.status === "uninstalled") continue;
     const driver = plugin.manifestJson.environmentDrivers?.find(
       (candidate) => candidate.driverKey === input.driverKey && candidate.kind === "sandbox_provider",
     ) as PluginEnvironmentDriverDeclaration | undefined;
@@ -480,8 +474,17 @@ export async function resolvePluginSandboxProviderDriverById(input: {
   driverKey: string;
 }): Promise<{ plugin: Awaited<ReturnType<ReturnType<typeof pluginRegistryService>["getById"]>>; driver: PluginEnvironmentDriverDeclaration } | null> {
   const pluginRegistry = pluginRegistryService(input.db);
-  const plugin = await pluginRegistry.getById(input.pluginId);
+  let plugin = await pluginRegistry.getById(input.pluginId);
   if (!plugin) return null;
+  if (plugin.status === "uninstalled") {
+    const alias = Object.values(RETIRED_BUNDLED_PLUGIN_ALIASES).find(
+      (entry) => entry.retiredPluginKey === plugin!.pluginKey && entry.driverKey === input.driverKey,
+    );
+    if (!alias) return null;
+    const replacement = await pluginRegistry.getByKey(alias.replacementPluginKey);
+    if (!replacement || replacement.status === "uninstalled") return null;
+    plugin = replacement;
+  }
   const driver = plugin.manifestJson.environmentDrivers?.find(
     (candidate) => candidate.driverKey === input.driverKey && candidate.kind === "sandbox_provider",
   ) as PluginEnvironmentDriverDeclaration | undefined;

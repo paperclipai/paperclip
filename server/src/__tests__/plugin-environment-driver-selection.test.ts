@@ -2,9 +2,10 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
-import { createDb, companies, environmentLeases, plugins, sandboxCreationOperations } from "@paperclipai/db";
+import { createDb, companies, environmentLeases, environments, plugins, sandboxCreationOperations } from "@paperclipai/db";
 import type { PaperclipPluginManifestV1, PluginEnvironmentDriverDeclaration } from "@paperclipai/shared";
 import { handoverSupersededSandboxProviderState } from "../services/bundled-plugins.js";
+import { environmentService } from "../services/environments.js";
 import { pluginRegistryService } from "../services/plugin-registry.js";
 import {
   resolvePluginSandboxProviderConfigSchema,
@@ -59,14 +60,14 @@ describePostgres("sandbox-provider plugin selection", () => {
     expect(await registry.list({ sandboxProviderDriverKey: "unknown-provider" })).toEqual([]);
   });
 
-  it("filters the actual resolver query before large unrelated manifests cross the DB boundary and prefers ready rows", async () => {
+  it("filters the actual resolver query before large unrelated manifests cross the DB boundary", async () => {
     const statements: string[] = [];
     const recorded = drizzle(db.$client, {
       schema: db._.fullSchema,
       logger: { logQuery: query => statements.push(query) },
     }) as typeof db;
     const selected = await resolvePluginSandboxProviderDriverByKey({ db: recorded, driverKey: key });
-    expect(selected?.plugin.id).toBe(ids[2]);
+    expect(selected?.plugin.id).toBe(ids[1]);
     expect(statements).toHaveLength(1);
     expect(statements[0]).toContain('where "plugins"."manifest_json" @>');
     expect(statements[0]).toContain('order by "plugins"."install_order" asc');
@@ -98,98 +99,125 @@ describePostgres("sandbox-provider plugin selection", () => {
     expect((await resolvePluginSandboxProviderDriverByKey({ db, driverKey: unusual }))?.plugin.id).toBe(ids[4]);
   });
 
-  it("skips retired uninstalled rows, invalidates schema cache immediately on status switch, and hands over saved leases", async () => {
+  it("skips retired uninstalled rows in lockstep across driver and schema lookups and hands over saved and in-flight leases", async () => {
     const registry = pluginRegistryService(db);
     await db.update(plugins).set({
-      manifestJson: manifest(ids[2], [{
-        ...driver(key),
-        configSchema: { type: "object", properties: { firstSecret: { type: "string", format: "secret-ref" } } },
-      }]),
-    }).where(eq(plugins.id, ids[2]));
+      pluginKey: "paperclip.azure-foundry-sandbox-provider",
+      manifestJson: {
+        ...manifest(ids[1], [{
+          ...driver("azure-foundry"),
+          configSchema: { type: "object", properties: { legacySecret: { type: "string", format: "secret-ref" } } },
+        }]),
+        id: "paperclip.azure-foundry-sandbox-provider",
+      },
+    }).where(eq(plugins.id, ids[1]));
     await db.update(plugins).set({
-      manifestJson: manifest(ids[3], [{
-        ...driver(key),
-        configSchema: { type: "object", properties: { secondSecret: { type: "string", format: "secret-ref" } } },
-      }]),
-    }).where(eq(plugins.id, ids[3]));
-    await registry.updateStatus(ids[2], { status: "ready", lastError: null });
+      pluginKey: "paperclip-cloud.plugin-byoc",
+      manifestJson: {
+        ...manifest(ids[2], [{
+          ...driver("azure-foundry"),
+          configSchema: { type: "object", properties: { byocSecret: { type: "string", format: "secret-ref" } } },
+        }]),
+        id: "paperclip-cloud.plugin-byoc",
+      },
+    }).where(eq(plugins.id, ids[2]));
 
-    // Prime the 5s schema cache with ids[2] ("ready").
-    expect(await resolvePluginSandboxProviderConfigSchema({ db, driverKey: key })).toEqual({
+    // Prime the 5s schema cache while legacy ids[1] is still installed.
+    expect(await resolvePluginSandboxProviderConfigSchema({ db, driverKey: "azure-foundry" })).toEqual({
       type: "object",
-      properties: { firstSecret: { type: "string", format: "secret-ref" } },
+      properties: { legacySecret: { type: "string", format: "secret-ref" } },
     });
-    expect((await resolvePluginSandboxProviderDriverByKey({ db, driverKey: key }))?.plugin.id).toBe(ids[2]);
+    expect((await resolvePluginSandboxProviderDriverByKey({ db, driverKey: "azure-foundry" }))?.plugin.id).toBe(ids[1]);
 
-    // Switching ids[2] to "disabled" within the 5s reuse window invalidates the cached schema immediately.
-    await registry.updateStatus(ids[2], { status: "disabled", lastError: null });
-    expect((await resolvePluginSandboxProviderDriverByKey({ db, driverKey: key }))?.plugin.id).toBe(ids[3]);
-    expect(await resolvePluginSandboxProviderConfigSchema({ db, driverKey: key })).toEqual({
-      type: "object",
-      properties: { secondSecret: { type: "string", format: "secret-ref" } },
-    });
-
-    // Hand over an existing saved lease and pending creation operation from retired ids[1] to active ids[3] before retiring ids[1].
     const companyId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Handover Co", issuePrefix: "HND" });
-    const leaseId = randomUUID();
+    const [env] = await db.insert(environments).values({
+      name: "Azure Foundry Computer",
+      driver: "sandbox",
+      status: "active",
+      config: { provider: "azure-foundry", mode: "computer" },
+    }).returning();
+
+    // 1. Existing saved lease acquired before rolling upgrade.
+    const savedLeaseId = randomUUID();
     await db.insert(environmentLeases).values({
-      id: leaseId,
+      id: savedLeaseId,
       companyId,
+      environmentId: env!.id,
       status: "active",
       leasePolicy: "reuse_by_environment",
-      provider: key,
-      providerLeaseId: "pc-agent-handover",
+      provider: "azure-foundry",
+      providerLeaseId: "pc-agent-saved",
       metadata: {
         driver: "sandbox",
-        provider: key,
+        provider: "azure-foundry",
         pluginId: ids[1],
-        pluginKey: `test.selection.${ids[1]}`,
+        pluginKey: "paperclip.azure-foundry-sandbox-provider",
         sandboxProviderPlugin: true,
       },
     });
+
+    // 2. In-flight creation operation started on an old replica before handover, finishing acquireLease AFTER handover.
     const opId = randomUUID();
     await db.insert(sandboxCreationOperations).values({
       id: opId,
       companyId,
-      originalEnvironmentId: randomUUID(),
+      environmentId: env!.id,
+      originalEnvironmentId: env!.id,
       runId: randomUUID(),
-      provider: key,
+      provider: "azure-foundry",
       pluginId: ids[1],
-      driverKey: key,
+      driverKey: "azure-foundry",
       state: "pending",
-      config: {},
-      metadata: { pluginId: ids[1], pluginKey: `test.selection.${ids[1]}` },
+      config: { provider: "azure-foundry" },
+      metadata: { pluginId: ids[1], pluginKey: "paperclip.azure-foundry-sandbox-provider", sandboxProviderPlugin: true },
       nextAttemptAt: new Date(),
     });
 
     const handover = await handoverSupersededSandboxProviderState(db, {
-      driverKey: key,
+      driverKey: "azure-foundry",
       fromPluginId: ids[1],
-      fromPluginKey: `test.selection.${ids[1]}`,
-      toPluginId: ids[3],
-      toPluginKey: `test.selection.${ids[3]}`,
+      fromPluginKey: "paperclip.azure-foundry-sandbox-provider",
+      toPluginId: ids[2],
+      toPluginKey: "paperclip-cloud.plugin-byoc",
     });
     expect(handover).toEqual({ leasesUpdated: 1, creationOperationsUpdated: 1 });
     await registry.updateStatus(ids[1], { status: "uninstalled", lastError: null });
-    await registry.updateStatus(ids[3], { status: "disabled", lastError: null });
 
-    // Even when all remaining installed rows (ids[2], ids[3]) are disabled, uninstalled ids[1] is skipped.
-    expect((await resolvePluginSandboxProviderDriverByKey({ db, driverKey: key }))?.plugin.id).toBe(ids[2]);
-
-    // Saved lease now resolves cleanly to the active replacement plugin via resolvePluginSandboxProviderDriverById.
-    await registry.updateStatus(ids[3], { status: "ready", lastError: null });
-    const [updatedLease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId));
-    expect(updatedLease?.metadata).toMatchObject({
-      pluginId: ids[3],
-      pluginKey: `test.selection.${ids[3]}`,
+    // Within the 5s reuse window, retiring ids[1] invalidates the schema cache immediately so both driver & schema pick ids[2].
+    expect((await resolvePluginSandboxProviderDriverByKey({ db, driverKey: "azure-foundry" }))?.plugin.id).toBe(ids[2]);
+    expect(await resolvePluginSandboxProviderConfigSchema({ db, driverKey: "azure-foundry" })).toEqual({
+      type: "object",
+      properties: { byocSecret: { type: "string", format: "secret-ref" } },
     });
-    const pinned = await resolvePluginSandboxProviderDriverById({
+
+    // In-flight acquisition finishing AFTER handover writes the handed-over replacement pluginId onto the new lease.
+    const postHandoverLease = await environmentService(db).acquireLease({
+      companyId,
+      environmentId: env!.id,
+      creationOperationId: opId,
+      provider: "azure-foundry",
+      providerLeaseId: "pc-agent-inflight",
+      metadata: {
+        driver: "sandbox",
+        provider: "azure-foundry",
+        pluginId: ids[1],
+        pluginKey: "paperclip.azure-foundry-sandbox-provider",
+        sandboxProviderPlugin: true,
+      },
+    });
+    expect(postHandoverLease.metadata).toMatchObject({
+      pluginId: ids[2],
+      pluginKey: "paperclip-cloud.plugin-byoc",
+    });
+
+    // Even if a legacy lease still carried the retired pluginId, resolvePluginSandboxProviderDriverById resolves to the active replacement.
+    const resolvedFromRetiredId = await resolvePluginSandboxProviderDriverById({
       db,
-      pluginId: String(updatedLease?.metadata?.pluginId),
-      driverKey: key,
+      pluginId: ids[1],
+      driverKey: "azure-foundry",
     });
-    expect(pinned?.plugin?.id).toBe(ids[3]);
-    expect(pinned?.plugin?.status).toBe("ready");
+    expect(resolvedFromRetiredId?.plugin?.id).toBe(ids[2]);
+    expect(resolvedFromRetiredId?.plugin?.status).toBe("ready");
   });
 });

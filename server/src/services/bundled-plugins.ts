@@ -184,12 +184,21 @@ function isInsideRoot(candidate: string, root: string): boolean {
  * startup does not attempt to load a removed built-in bundle.
  */
 export const RETIRED_BUNDLED_PLUGIN_ALIASES: Readonly<
-  Record<string, { driverKey: string; distributionKey: string; retiredPluginKey: string }>
+  Record<
+    string,
+    {
+      driverKey: string;
+      distributionKey: string;
+      retiredPluginKey: string;
+      replacementPluginKey: string;
+    }
+  >
 > = {
   "azure-foundry": {
     driverKey: "azure-foundry",
     distributionKey: "byoc",
     retiredPluginKey: "paperclip.azure-foundry-sandbox-provider",
+    replacementPluginKey: "paperclip-cloud.plugin-byoc",
   },
 };
 
