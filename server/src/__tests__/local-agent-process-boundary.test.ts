@@ -1,5 +1,5 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { open, readdir } from "node:fs/promises";
+import { open, readdir, type FileHandle } from "node:fs/promises";
 import http from "node:http";
 import net, { type AddressInfo } from "node:net";
 import type { Server } from "node:http";
@@ -341,13 +341,10 @@ describe("process lookups under connection bursts", () => {
 
 describe.skipIf(process.platform !== "linux")("process lookups on a busy server", () => {
   it("does not wait one event loop turn for each open file", async () => {
-    const files = await Promise.all(Array.from({ length: 600 }, () => open("/dev/null")));
+    const files: FileHandle[] = [];
     const server = net.createServer();
-    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const { port } = server.address() as AddressInfo;
-    const accepted = new Promise<net.Socket>((resolve) => server.once("connection", resolve));
-    const client = net.connect(port, "127.0.0.1");
-    const socket = await accepted;
+    let client: net.Socket | undefined;
+    let socket: net.Socket | undefined;
     let turns = 0;
     let busy = true;
     const occupy = () => {
@@ -358,6 +355,11 @@ describe.skipIf(process.platform !== "linux")("process lookups on a busy server"
       setImmediate(occupy);
     };
     try {
+      while (files.length < 600) files.push(await open("/dev/null"));
+      await new Promise<void>((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
+      const accepted = new Promise<net.Socket>((resolve) => server.once("connection", resolve));
+      client = net.connect((server.address() as AddressInfo).port, "127.0.0.1");
+      socket = await accepted;
       setImmediate(occupy);
       const owners = await defaultLocalProcessInspector()!.findPeerPids([{
         remoteAddress: socket.remoteAddress!, remotePort: socket.remotePort!,
@@ -368,9 +370,9 @@ describe.skipIf(process.platform !== "linux")("process lookups on a busy server"
       expect(turns).toBeLessThan(300);
     } finally {
       busy = false;
-      client.destroy();
-      socket.destroy();
-      await new Promise((resolve) => server.close(resolve));
+      client?.destroy();
+      socket?.destroy();
+      if (server.listening) await new Promise((resolve) => server.close(resolve));
       await Promise.all(files.map((file) => file.close()));
     }
   });
