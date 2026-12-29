@@ -29,6 +29,7 @@ import { directChatRoutes } from "../routes/direct-chats.js";
 import { chatShareService } from "../services/chat-shares.js";
 import { loadUnreadSidebarDirectChats } from "../services/sidebar-badges.js";
 import { postShareToDirectChats } from "../services/direct-chat-writes.js";
+import { directChatService } from "../services/direct-chats.js";
 import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { activityService } from "../services/activity.js";
 import { agentActionAuditService } from "../services/agent-action-audit.js";
@@ -572,6 +573,22 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
     const logged = await db.select().from(activityLog).where(eq(activityLog.action, "direct_chat.message_created"));
     expect(logged).toHaveLength(3);
     expect(JSON.stringify(logged.map((row) => row.details))).not.toContain("Lunch");
+  });
+
+  it("saves a message and its activity entry together, so a retry after a failed entry still records and announces it", async () => {
+    const ctx = await seed();
+    const svc = directChatService(db);
+    const input = { body: "Lunch?", clientRequestId: "r-activity" };
+    await expect(
+      svc.send(ctx.companyId, ctx.sender, ctx.recipient, input, async () => { throw new Error("activity down"); }),
+    ).rejects.toThrow("activity down");
+    expect(await db.select().from(directChatMessages)).toHaveLength(0);
+
+    const retried = await ctx.as(ctx.sender).post(`/api/companies/${ctx.companyId}/direct-chats/${ctx.recipient}/messages`).send(input);
+    expect(retried.status).toBe(201);
+    const logged = await db.select().from(activityLog).where(eq(activityLog.action, "direct_chat.message_created"));
+    expect(logged).toHaveLength(1);
+    expect(logged[0]!.details).toMatchObject({ messageId: retried.body.id, recipientUserIds: [ctx.recipient] });
   });
 
   it("does not move a conversation's times back when a send lands after a newer write", async () => {
