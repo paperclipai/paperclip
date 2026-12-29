@@ -892,6 +892,51 @@ describeEmbeddedPostgres("budget guardrails: attempted-run cap, emergency stop, 
         status: 422,
         details: { code: AI_BILLING_POLICY_SUBSCRIPTION_ONLY_ERROR_CODE },
       });
+      // Cursor, Kimi, Z.AI, and MiniMax API keys are blocked in run env
+      for (const [key, value] of [
+        ["CURSOR_API_KEY", "cur-live"],
+        ["CURSOR_AUTH_TOKEN", "cur-tok"],
+        ["KIMI_MODEL_API_KEY", "kimi-live"],
+        ["KIMI_API_KEY", "kimi-live"],
+        ["ZAI_API_KEY", "zai-live"],
+        ["MINIMAX_API_KEY", "mm-live"],
+      ] as const) {
+        await expect(
+          assertCompanyAiBillingPolicyAllowsRunEnv(db, companyId, { [key]: value }),
+        ).rejects.toMatchObject({
+          status: 422,
+          details: { code: AI_BILLING_POLICY_SUBSCRIPTION_ONLY_ERROR_CODE },
+        });
+      }
+      // Local host-env fallback covers all local adapters and paperclip_runner
+      for (const [adapterType, key] of [
+        ["cursor_local", "CURSOR_API_KEY"],
+        ["grok_local", "XAI_API_KEY"],
+        ["gemini_local", "GEMINI_API_KEY"],
+        ["kimi_local", "KIMI_MODEL_API_KEY"],
+        ["opencode_local", "OPENROUTER_API_KEY"],
+        ["paperclip_runner", "CURSOR_API_KEY"],
+      ] as const) {
+        await expect(
+          assertCompanyAiBillingPolicyAllowsRunEnv(
+            db,
+            companyId,
+            {},
+            { hostEnv: { [key]: "host-secret" }, adapterType },
+          ),
+        ).rejects.toMatchObject({
+          status: 422,
+          details: { code: AI_BILLING_POLICY_SUBSCRIPTION_ONLY_ERROR_CODE },
+        });
+        await expect(
+          assertCompanyAiBillingPolicyAllowsRunEnv(
+            db,
+            companyId,
+            { [key]: "" },
+            { hostEnv: { [key]: "host-secret" }, adapterType },
+          ),
+        ).resolves.toBeUndefined();
+      }
       await expect(
         assertCompanyAiBillingPolicyAllowsRunEnv(
           db,
