@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  classifyRelatedTaskGroup,
   groupTasksByRecency,
   readTaskPanelBrowseState,
   resetTaskPanelBrowseForTests,
@@ -110,5 +111,26 @@ describe("task panel browse", () => {
     writeTaskPanelBrowseState("company-a", { allOpen: true, query: "billing", statuses: ["todo"] });
     expect(readTaskPanelBrowseState("company-a")).toEqual({ allOpen: true, query: "billing", statuses: ["todo"] });
     expect(readTaskPanelBrowseState("company-b").allOpen).toBe(false);
+  });
+
+  it("classifies related issues into Coordinator Chat status groups", () => {
+    const base = {
+      displayStatus: undefined,
+      executionRunId: null,
+      checkoutRunId: null,
+      assigneeAgentId: "ada",
+      assigneeUserId: null,
+      blockedBy: undefined,
+      blockerAttention: undefined,
+      startedAt: null,
+    };
+    expect(classifyRelatedTaskGroup({ ...base, status: "done" })).toBe("resolved");
+    expect(classifyRelatedTaskGroup({ ...base, status: "cancelled" })).toBe("resolved");
+    expect(classifyRelatedTaskGroup({ ...base, status: "blocked" })).toBe("waiting_on_you");
+    expect(classifyRelatedTaskGroup({ ...base, status: "in_review" })).toBe("waiting_on_you");
+    expect(classifyRelatedTaskGroup({ ...base, status: "in_progress" })).toBe("working");
+    expect(classifyRelatedTaskGroup({ ...base, status: "in_progress", displayStatus: "monitoring" })).toBe("working");
+    expect(classifyRelatedTaskGroup({ ...base, status: "todo" })).toBe("not_started");
+    expect(classifyRelatedTaskGroup({ ...base, status: "backlog" })).toBe("not_started");
   });
 });

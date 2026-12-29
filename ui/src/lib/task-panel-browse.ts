@@ -1,4 +1,4 @@
-import type { Issue } from "@paperclipai/shared";
+import { deriveTaskGroup, type Issue, type TaskGroup } from "@paperclipai/shared";
 
 export type TaskPanelBrowseTask = Pick<
   Issue,
@@ -11,6 +11,49 @@ export type TaskPanelBrowseTask = Pick<
   projectId?: string | null;
   project?: Issue["project"];
 };
+
+export function classifyRelatedTaskGroup(
+  task: Pick<
+    Issue,
+    | "status"
+    | "displayStatus"
+    | "executionRunId"
+    | "checkoutRunId"
+    | "assigneeAgentId"
+    | "assigneeUserId"
+    | "blockedBy"
+    | "blockerAttention"
+    | "startedAt"
+  >,
+): TaskGroup {
+  const openBlockers = (task.blockedBy ?? [])
+    .filter((blocker) => blocker.status !== "done")
+    .map((blocker) => ({
+      identifier: blocker.identifier ?? null,
+      cancelled: blocker.status === "cancelled",
+    }));
+  const isMonitoring = task.status === "in_progress" && task.displayStatus === "monitoring";
+  const isRunning = Boolean(task.executionRunId || task.checkoutRunId || task.status === "in_progress");
+  const assignee = task.assigneeAgentId ? "agent" : task.assigneeUserId ? "viewer" : null;
+  const { group } = deriveTaskGroup({
+    status: task.status,
+    request: task.blockerAttention ? "decision" : null,
+    run: isRunning && !isMonitoring ? "running" : null,
+    stopped: false,
+    retrying: false,
+    nextCheckAt: isMonitoring ? "monitoring" : null,
+    agentReview: false,
+    openBlockers,
+    assignee,
+    everRan: Boolean(
+      task.startedAt ||
+        task.status === "in_progress" ||
+        task.status === "in_review" ||
+        task.status === "blocked",
+    ),
+  });
+  return group;
+}
 
 export const TASK_PANEL_STATUS_ORDER = [
   "in_progress",

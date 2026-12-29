@@ -4704,7 +4704,6 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
         ...createdTasks,
       ].map((task) => task.id)).size,
       hasError,
-      browsable: true,
       content: (
         <Suspense fallback={null}>
         <LazyTaskPanelIndex
