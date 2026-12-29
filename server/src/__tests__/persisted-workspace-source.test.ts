@@ -110,7 +110,7 @@ describe("persisted Git workspace source", () => {
     });
 
   it.each([
-    ["https://example.invalid:8443/original.git", "https://example.invalid:8443/original"],
+    ["https://example.invalid:8443/original.git", "https://example.invalid:8443/original.git/"],
     ["https://github.com:443/acme/original.git", "git@github.com:acme/original.git"],
     ["ssh://git@github.com:22/acme/original.git", "https://github.com/acme/original"],
     ["ssh://git@example.invalid/srv/original.git", "git@example.invalid:/srv/original.git"],
@@ -128,6 +128,8 @@ describe("persisted Git workspace source", () => {
     ["ssh://git@example.invalid/srv/original.git", "git@example.invalid:srv/original.git"],
     ["git@example.invalid:original.git", "alice@example.invalid:original.git"],
     ["https://example.invalid/original.git", "git@example.invalid:original.git"],
+    ["git@example.invalid:/srv/original", "git@example.invalid:/srv/original.git"],
+    ["https://example.invalid:8443/original.git", "https://example.invalid:8443/original"],
   ])("rejects saved %s when the checkout's origin %s may name another repository", async (saved, origin) => {
     const { original, input } = await fixture();
     await exec("git", ["-C", original, "remote", "set-url", "origin", origin]);

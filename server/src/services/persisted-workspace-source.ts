@@ -97,9 +97,13 @@ function repositoryIdentity(value: string): RepositoryIdentity | null {
     } catch { return null; }
     location = parsed.protocol === "ssh:" && pathname.startsWith("/~") ? splitHome(pathname.slice(1), user) : { home: null, path: pathname };
   }
-  const normalizedPath = location.path.replace(/\/+$/g, "").replace(/\.git$/, "");
-  if (!host || !normalizedPath.replace(/^\/+/, "")) return null;
-  return { protocol, host: host.toLowerCase(), port, user, home: location.home, path: normalizedPath };
+  const trimmedPath = location.path.replace(/\/+$/, "");
+  if (!host || !trimmedPath.replace(/^\/+/, "")) return null;
+  return { protocol, host: host.toLowerCase(), port, user, home: location.home, path: trimmedPath };
+}
+
+function forgeRepositoryPath(value: string): string {
+  return value.replace(/^\/+/, "").replace(/\.git$/, "");
 }
 
 function isSameRepository(origin: string | null, savedRepoUrl: string): boolean {
@@ -109,7 +113,7 @@ function isSameRepository(origin: string | null, savedRepoUrl: string): boolean 
   const saved = repositoryIdentity(savedRepoUrl);
   if (!actual || !saved || actual.host !== saved.host) return false;
   if (PATH_MAPPED_GIT_HOSTS.has(actual.host)) {
-    if (actual.path.replace(/^\/+/, "") !== saved.path.replace(/^\/+/, "")) return false;
+    if (forgeRepositoryPath(actual.path) !== forgeRepositoryPath(saved.path)) return false;
     if (actual.port === null && saved.port === null) return true;
     return actual.protocol === saved.protocol && actual.port === saved.port;
   }
