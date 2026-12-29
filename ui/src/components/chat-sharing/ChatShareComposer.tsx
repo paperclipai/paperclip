@@ -200,12 +200,13 @@ export function ChatShareComposer({
     <form
       aria-label={`Share ${summary}`}
       data-testid="chat-share-composer"
-      className={cn(taskChatComposerSurfaceClasses(mobile, streamlined), "flex flex-col gap-3")}
+      className={cn(taskChatComposerSurfaceClasses(mobile, streamlined), "flex max-h-(--sz-85dvh) flex-col gap-3")}
       onSubmit={(event) => {
         event.preventDefault();
         if (canSend) send.mutate();
       }}
     >
+      <div data-testid="chat-share-composer-fields" className="flex min-h-0 flex-col gap-3 overflow-y-auto scrollbar-auto-hide">
       <div className="flex flex-wrap items-center gap-1.5">
         <span className="pr-1 text-label text-muted-foreground">To</span>
         {recipients.map((person) => {
@@ -348,7 +349,8 @@ export function ChatShareComposer({
           {describeError(send.error).body}
         </p>
       ) : null}
-      <div className="flex items-center justify-between gap-3">
+      </div>
+      <div className="flex shrink-0 items-center justify-between gap-3">
         <Button type="button" variant="ghost" size="sm" onClick={() => selection.setStage("selecting")}>
           Back
         </Button>
