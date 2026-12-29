@@ -33,7 +33,7 @@ type Provider=keyof typeof STORES;
 type Database=Db|ExternalAdmissionTransaction;
 export const GROK_CONNECTED_RECEIPT_WAIT_MS = 12_000;
 export type NativeOperationOptions = {
-  deadline: number;
+  deadline?: number;
   beforeReserve?: (tx: ExternalAdmissionTransaction) => Promise<void>;
 };
 interface Binding extends Record<string,unknown> {id:string;companyId:string;agentId:string;generation:number;operatorId:string;status:string;revokedAt:Date|null;grantId:string|null;providerKind:"openai_dot"|"grok_bot"|null}
@@ -297,7 +297,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
     const localMuseWait = provider === "muse" && localController;
     const runnerConnected = () => ports.get(a.runId)?.isRunnerConnected?.() === true;
     const grokWait = provider === "openai_dot" && b.providerKind === "grok_bot" &&
-      (action === "accept" || action === "tool" || (action === "finish" && options !== undefined)) && runnerConnected();
+      (action === "accept" || action === "tool" || (action === "finish" && options?.deadline !== undefined)) && runnerConnected();
     const waitStartedAt = performance.now();
     const deadline = Math.min(waitStartedAt + (grokWait ? GROK_CONNECTED_RECEIPT_WAIT_MS : crossReplicaMuseWait ? 2_500 : 1_500),
       options?.deadline ?? Infinity);

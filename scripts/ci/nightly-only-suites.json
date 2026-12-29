@@ -752,6 +752,12 @@
       "measuredMs": 24475
     },
     {
+      "path": "server/src/__tests__/perf/warm-turn-staging-rtt.perf.test.ts",
+      "category": "integration-soak",
+      "reason": "Real-clock staging-RTT 4-turn warm runner E2E benchmark (dbRttMs=50, pluginRpcRttMs=80; ~139s on unoptimized master)",
+      "measuredMs": 139325
+    },
+    {
       "path": "server/src/__tests__/unattended-work-stress.test.ts",
       "category": "recovery-idle-maintenance-soak",
       "reason": "Simulated unattended night across 13 retry loops with the real heartbeat service (125s locally); unattended-work-limit.test.ts covers the limit on every PR",

@@ -53,7 +53,7 @@ import { dotRunnerBroker } from "./dot-runner-broker.js";
 import { attemptClass, readRunInputClass } from "./heartbeat/run-history.js";
 import { recordRunHistory, withRunExecutionTiming, measureRunPhase, measureWorkspaceSyncPhase, isWorkspaceSyncDetailPhase, drainRunPreparationPhases } from "./execution-preparation-timing.js";
 import { createHeartbeatPreparationTiming } from "./heartbeat/preparation-timing.js";
-import { beginRunStartupStages, endRunStartup, finishRunStartupStages } from "./run-startup-stage.js";
+import { beginRunStartupStages, endRunStartup, finishRunStartupStages, setRunStartupSessionResumed } from "./run-startup-stage.js";
 import { createHeartbeatInstructionCopyRelease, createHeartbeatInstructionWorkingCopy } from "./heartbeat/instruction-working-copy.js";
 import { AgentDirectoryPreparationDeferral, deferRunForBusyAgentDirectory, prepareWithAgentDirectoryDeferral, REATTACH_AGENT_DIRECTORY_WAIT_MS } from "./heartbeat/agent-directory-busy.js";
 import { preparePredecessorRetirementFallback } from "./heartbeat/predecessor-retirement-fallback.js";
@@ -321,7 +321,8 @@ import {
   NativeWorkspaceFinalizationOwnershipLostError,
 } from "./native-runtime/native-workspace-finalization-ownership.js";
 
-import { reserveRunBudget } from "./budget-reservations.js";
+import { isRunCancellationRefusal, reserveRunBudget } from "./budget-reservations.js";
+import { readRunCancellation } from "./run-cancellation.js";
 import { accountRunCost, createCostAccountingReconciler } from "./run-cost-accounting.js";
 
 import { toolActionDeliveryService } from "./tool-action-delivery.js";
@@ -2214,7 +2215,8 @@ export function heartbeatService(
     activeRunExecutions.add(run.id);
     try {
       beginRunStartupStages({ id: run.id, companyId: run.companyId, agentId: run.agentId,
-        issueId: run.issueId ?? (typeof run.contextSnapshot?.issueId === "string" ? run.contextSnapshot.issueId : null) });
+        issueId: run.issueId ?? (typeof run.contextSnapshot?.issueId === "string" ? run.contextSnapshot.issueId : null),
+        sessionIdBefore: run.sessionIdBefore, nativeSessionId: run.nativeSessionId, contextSnapshot: run.contextSnapshot });
     } catch (error) { logger.warn({ runId: run.id, error }, "Could not start run startup status"); }
     const executionControl = createAdapterExecutionControl();
     const unregisterPreparationAbort = registerPreparationAbortController(run.id, executionControl.controller);
@@ -3434,6 +3436,11 @@ export function heartbeatService(
         getLatestAgentConfigRevision,
       }));
       let preparedSession = await prepareSession();
+      setRunStartupSessionResumed(
+        run.id,
+        Boolean(preparedSession.taskResumeSessionId || preparedSession.previousSessionParams) ||
+          Boolean(run.nativeSessionId && !preparedSession.resetTaskSession),
+      );
       const prepareWorkspace = () => timePreparation("workspace", () => prepareHeartbeatWorkspace(db, {
         run, agent, controllerLease, nativeRunnerPreparationSpans, signal: executionControl.controller.signal,
         task: {
@@ -3507,6 +3514,11 @@ export function heartbeatService(
         if (Object.hasOwn(mergedConfig, "workspaceStrategy")) runtimeConfig.workspaceStrategy = mergedConfig.workspaceStrategy;
         else delete runtimeConfig.workspaceStrategy;
         preparedSession = await prepareSession();
+        setRunStartupSessionResumed(
+          run.id,
+          Boolean(preparedSession.taskResumeSessionId || preparedSession.previousSessionParams) ||
+            Boolean(run.nativeSessionId && !preparedSession.resetTaskSession),
+        );
         preparedWorkspace = await prepareWorkspace();
       }
       const {
@@ -3959,6 +3971,16 @@ export function heartbeatService(
         },
         evaluateSessionCompaction,
       });
+      setRunStartupSessionResumed(
+        run.id,
+        Boolean(runtimeForAdapter.sessionDisplayId ?? runtimeForAdapter.sessionId) ||
+          Boolean(
+            run.nativeSessionId &&
+              !preparedSession.resetTaskSession &&
+              !sessionCompaction.rotate &&
+              preparedSession.taskSessionCredentialCompatible,
+          ),
+      );
 
       const runOutput = createHeartbeatRunOutput(db, {
         run, runId, issueId, runLogStore, identityRedactor, secretKeys,
@@ -4512,6 +4534,19 @@ export function heartbeatService(
               exitedBeforeProviderTurn: err.beforeProviderTurn } },
           );
           return;
+        }
+        if (!legacyAdapterEntered && !nativeDispatchStarted && isRunCancellationRefusal(err)) {
+          const stopping = await getRun(run.id, { includeExecutionEvidence: true });
+          const requested = readRunCancellation(stopping?.resultJson);
+          const startup = parseObject(stopping?.resultJson?.startupCancellation);
+          if (stopping?.runtimeMode !== "native" && requested && !startup.budgetEnforcement) {
+            const errorCode = readNonEmptyString(startup.errorCode) ?? "cancelled";
+            await cancelRunInternal(run.id, requested.reason, {
+              expectedStatus: "running",
+              errorCode,
+              suppressImmediateRecovery: errorCode === "issue_reassigned",
+            });
+          }
         }
         if (err instanceof NativeSessionResumeScheduledError) {
           const retryMessage =

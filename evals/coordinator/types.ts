@@ -34,6 +34,8 @@ export interface TraceCard {
   prompt: string;
   sourceMessageIds?: string[];
   inChat: boolean;
+  shownAt?: number | null;
+  answer?: { text: string; at: number };
 }
 export interface TraceRun {
   id: string;
@@ -65,12 +67,13 @@ export interface Check {
   passed: boolean;
   detail: string;
 }
-export type WaitFor = "reply" | "task-created" | "task-running" | "task-done" | "tasks-settled" | "chat-idle";
+export type WaitFor = "reply" | "task-created" | "task-running" | "task-done" | "tasks-settled" | "chat-idle" | "task-question";
 export interface Step {
   key: string;
   say: string;
   waitFor?: WaitFor;
   after?: number;
+  answersTaskQuestion?: boolean;
   replyTo?: string;
   replyToAnswerOf?: string;
   file?: { name: string; text: string };

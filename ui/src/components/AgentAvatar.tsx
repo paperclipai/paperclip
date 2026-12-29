@@ -35,7 +35,7 @@ export function AgentAvatar({ agent, appearance, size = 24, name, label, pose = 
     <span data-slot="agent-avatar" className={cn("relative inline-flex shrink-0 items-center justify-center align-middle", avatarSizeClasses[size], className)}
       role={label ? "img" : undefined} aria-label={label} aria-hidden={label ? undefined : true}>
       {failedUrl === src ? <span className="text-xs text-muted-foreground">{initials}</span> :
-        <img src={src} srcSet={srcSet} alt="" width={size} height={size}
+        <img src={src} srcSet={srcSet} alt="" width={size} height={size} draggable={false}
           decoding={identity.customAvatarAssetId ? "async" : "sync"} loading={loadedPresetUrls.has(src) ? "eager" : "lazy"}
           onLoad={identity.customAvatarAssetId ? undefined : () => { loadedPresetUrls.add(src); }}
           style={transform ? { transform } : undefined}

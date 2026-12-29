@@ -131,6 +131,7 @@ export interface TaskChatTokenUsage {
 export interface TaskChatReplyTarget {
   id: string;
   authorName: string;
+  isCurrentUser?: boolean;
   excerpt: string;
   preview?: string;
 }
