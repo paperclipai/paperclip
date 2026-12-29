@@ -125,6 +125,20 @@ describe("chat share composer", () => {
     expect(container.querySelector("[data-testid=chat-share-excerpt]")).toBeNull();
   });
 
+  it("scrolls the fields inside a capped form and keeps Send outside the scrolling part", async () => {
+    await mount("open");
+    const form = container.querySelector('[data-testid="chat-share-composer"]')!;
+    const fields = container.querySelector('[data-testid="chat-share-composer-fields"]')!;
+    const sendButton = container.querySelector('button[aria-label="Send"]')!;
+    expect(form.className).toContain("max-h-(--sz-85dvh)");
+    expect(fields.className).toContain("overflow-y-auto");
+    expect(fields.className).toContain("min-h-0");
+    expect(fields.contains(container.querySelector('input[aria-label="Add a person or agent"]'))).toBe(true);
+    expect(fields.contains(container.querySelector('textarea[aria-label="Note"]'))).toBe(true);
+    expect(fields.contains(sendButton)).toBe(false);
+    expect(sendButton.parentElement!.className).toContain("shrink-0");
+  });
+
   it("warns and holds back a person the server says cannot open the task", async () => {
     api.checkRecipients.mockResolvedValue({ blocked: [{ type: "user", id: "maya", reason: "no_access" }] });
     await mount("open");
