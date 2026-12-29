@@ -3,6 +3,7 @@ import { isContextCompactionRun } from "./context-compaction.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
+import { readGrokOutboxCarryover } from "./grok-bot/outbox.js";
 import { FAST_RESPONSE_AGENT_GUIDANCE, fastResponseHistoryBody, ONBOARDING_CHAT_ORIGIN_KIND } from "@paperclipai/shared";
 import {
   persistActivity,
@@ -759,12 +760,17 @@ export async function deliverConversationComments(
           eq(agents.id, issue.conversationAgentId!), eq(agents.companyId, issue.companyId),
         )),
       ]);
+      const carryoverByComment = prefetchedAgent?.adapterConfig?.provider === "grok_bot"
+        ? await readGrokOutboxCarryover(tx, issue, prefetchedAgent.id,
+            undelivered.filter(comment => !isConversationReset(comment.body)).map(comment => comment.id))
+        : undefined;
       for (let i = 0; i < undelivered.length; i += 1) {
         const comment = undelivered[i]!;
         if (!(await canDeliver(tx as unknown as Db, i === 0 ? prefetchedAgent : undefined)).invokable) {
           return "deferred" as const;
         }
         await resumeConversationForReset(db, comment);
+        const carryover = carryoverByComment?.get(comment.id) ?? [];
         try {
           await enqueue(issue.conversationAgentId!, {
             source: "on_demand",
@@ -780,7 +786,7 @@ export async function deliverConversationComments(
               taskKey: issue.id,
               commentId: comment.id,
               wakeCommentId: comment.id,
-              wakeCommentIds: [comment.id],
+              wakeCommentIds: [...carryover.filter(id => id !== comment.id), comment.id],
               source: "issue.comment",
             },
           });

@@ -338,6 +338,13 @@ impl AcpxProviderDescriptor {
                 .is_some_and(|profile| !profile.qualification_pending)
     }
 
+    pub(super) fn supports_warm_continuation(&self) -> bool {
+        self.mode.as_deref() != Some("swarm")
+            && self.names_qualified_release()
+            && crate::acpx_candidate_admission::release_profile(&self.agent)
+                .is_some_and(|profile| !profile.qualification_pending)
+    }
+
     fn validate_session(
         &self,
         context: &AcpxEventProjectionContext,
@@ -2176,7 +2183,9 @@ impl AcpxCommandExecutor {
             .with_classification(PROVIDER_STATE_INCOMPATIBLE));
         }
         let different_run = state.descriptor.run_id != attachment_context.run_id;
-        if !self.rebind_prepared_session(&descriptor, &tool_set, next_candidate.is_some()) {
+        let rebound_warm =
+            self.rebind_prepared_session(&descriptor, &tool_set, next_candidate.is_some());
+        if !rebound_warm {
             if let Some(session) = self.session.as_mut() {
                 session
                     .shutdown("run authority rotation")
@@ -2200,7 +2209,7 @@ impl AcpxCommandExecutor {
             .as_ref()
             .expect("ACPX state remains available while attaching a run")
             .clone();
-        state.launch_profile_digest = launch_profile_digest;
+        state.launch_profile_digest = launch_profile_digest.clone();
         state.descriptor = descriptor;
         state.tool_set = tool_set;
         state.semantic_result = None;
@@ -2228,6 +2237,15 @@ impl AcpxCommandExecutor {
             Ok(())
         } else if cold_candidate_attachment {
             self.commit_staged_state(state)
+        } else if rebound_warm && ended_wait.is_none() {
+            // Warm rebind already owns a verified live session; open_session()
+            // immediately transitions lifecycle to "session_open" and persists
+            // the authoritative state once via accept_goal_projection, avoiding
+            // a redundant intermediate fsync pair on the warm attach path.
+            self.ensure_persistence_healthy()?;
+            state.validate(&self.context, &launch_profile_digest)?;
+            self.state = Some(state);
+            Ok(())
         } else {
             self.state = Some(state);
             self.save_state()
@@ -3729,17 +3747,27 @@ impl CommandExecutor for AcpxCommandExecutor {
             "run.prepare" => self.prepare(&command.payload),
             "run.attach" => {
                 let mut previous = None;
+                let mut staged_warm_attach = false;
                 if self.state.is_none() && command.payload.get("provider").is_some() {
                     self.prepare(&command.payload)?;
                 } else {
                     previous = self.attachment_rollback();
                     self.attach_run(&command.payload)?;
+                    staged_warm_attach = self.session.is_some();
                 }
                 let mut execution = match self.open_session() {
                     Ok(execution) => execution,
                     Err(error) => {
                         if let Some(previous) = previous {
                             self.abandon_attachment(previous);
+                        }
+                        if staged_warm_attach
+                            && self
+                                .state
+                                .as_ref()
+                                .is_some_and(|state| state.lifecycle == "suspended")
+                        {
+                            let _ = self.save_state();
                         }
                         return Err(error);
                     }
