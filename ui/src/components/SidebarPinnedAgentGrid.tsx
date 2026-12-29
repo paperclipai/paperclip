@@ -29,6 +29,7 @@ import type { Sample } from "@paperclipai/shared/cliplab/model";
 import { NavLink } from "@/lib/router";
 import { useSidebar } from "@/context/SidebarContext";
 import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
+import { motionTokenMs } from "@/components/task-chat/motion-tokens";
 import {
   DragInertiaTracker,
   applyDragInertiaToSample,
@@ -48,22 +49,32 @@ import { useScrollbarWhileScrolling } from "./side-panel/use-scrollbar-while-scr
 export const PIN_PICKER_PAGE_SIZE = 24;
 export const PINNED_AGENT_GRID_PAGE_SIZE = 24;
 
-const SORTABLE_TILE_TRANSITION = {
-  duration: 220,
-  easing: "cubic-bezier(0.22, 1, 0.36, 1)",
-};
+interface GridMotionTiming {
+  baseMs: number;
+  settleTotalMs: number;
+  easeOutExpo: string;
+}
 
-const DROP_ANIMATION: DropAnimation = {
-  duration: 220,
-  easing: "cubic-bezier(0.22, 1, 0.36, 1)",
-  sideEffects: defaultDropAnimationSideEffects({
-    styles: {
-      active: {
-        opacity: "0.35",
-      },
+function readGridMotionTiming(): GridMotionTiming {
+  if (typeof document === "undefined" || typeof getComputedStyle !== "function") {
+    return { baseMs: 240, settleTotalMs: 480, easeOutExpo: "cubic-bezier(0.16, 1, 0.3, 1)" };
+  }
+  const baseMs = motionTokenMs("--motion-duration-base") || 240;
+  const slowMs = motionTokenMs("--motion-duration-slow") || 360;
+  const instantMs = motionTokenMs("--motion-duration-instant") || 120;
+  const easeOutExpo =
+    getComputedStyle(document.documentElement).getPropertyValue("--motion-ease-out-expo").trim() ||
+    "cubic-bezier(0.16, 1, 0.3, 1)";
+  return { baseMs, settleTotalMs: instantMs + slowMs, easeOutExpo };
+}
+
+const DROP_ANIMATION_SIDE_EFFECTS = defaultDropAnimationSideEffects({
+  styles: {
+    active: {
+      opacity: "0.35",
     },
-  }),
-};
+  },
+});
 
 export interface SidebarPinnedAgentItem {
   key: string;
@@ -311,6 +322,7 @@ function SortableAgentGridTile({
   isAnyDragging,
   justDropped,
   prefersReducedMotion,
+  sortableTransition,
   shouldSuppressClick,
   onPin,
   onUnpin,
@@ -321,6 +333,7 @@ function SortableAgentGridTile({
   isAnyDragging: boolean;
   justDropped: boolean;
   prefersReducedMotion: boolean;
+  sortableTransition: { duration: number; easing: string } | null;
   shouldSuppressClick: () => boolean;
   onPin: (key: string) => void;
   onUnpin: (key: string) => void;
@@ -331,7 +344,7 @@ function SortableAgentGridTile({
   const sortable = useSortable({
     id: item.key,
     disabled: !canDrag,
-    transition: prefersReducedMotion ? null : SORTABLE_TILE_TRANSITION,
+    transition: sortableTransition,
   });
   const unreadLabel =
     item.unreadCount > 0
@@ -586,6 +599,22 @@ export function SidebarPinnedAgentGrid({
 }) {
   const { isMobile, setSidebarOpen } = useSidebar();
   const prefersReducedMotion = usePrefersReducedMotion();
+  const motionTiming = useMemo(() => readGridMotionTiming(), []);
+  const sortableTransition = useMemo(
+    () => (prefersReducedMotion ? null : { duration: motionTiming.baseMs, easing: motionTiming.easeOutExpo }),
+    [prefersReducedMotion, motionTiming.baseMs, motionTiming.easeOutExpo],
+  );
+  const dropAnimation = useMemo<DropAnimation | null>(
+    () =>
+      prefersReducedMotion
+        ? null
+        : {
+            duration: motionTiming.baseMs,
+            easing: motionTiming.easeOutExpo,
+            sideEffects: DROP_ANIMATION_SIDE_EFFECTS,
+          },
+    [prefersReducedMotion, motionTiming.baseMs, motionTiming.easeOutExpo],
+  );
   const handleScroll = useScrollbarWhileScrolling();
   const sensors = useSensors(
     useSensor(MouseSensor, { activationConstraint: { distance: 6 } }),
@@ -704,7 +733,7 @@ export function SidebarPinnedAgentGrid({
         dropSettleTimerRef.current = window.setTimeout(() => {
           setJustDroppedKey(null);
           dropSettleTimerRef.current = null;
-        }, 500);
+        }, motionTiming.settleTotalMs);
       }
     }
   }
@@ -767,6 +796,7 @@ export function SidebarPinnedAgentGrid({
                   isAnyDragging={isAnyDragging}
                   justDropped={justDroppedKey === item.key}
                   prefersReducedMotion={prefersReducedMotion}
+                  sortableTransition={sortableTransition}
                   shouldSuppressClick={shouldSuppressClick}
                   onPin={onPin}
                   onUnpin={onUnpin}
@@ -802,7 +832,7 @@ export function SidebarPinnedAgentGrid({
             ? createPortal(
                 <DragOverlay
                   adjustScale={false}
-                  dropAnimation={prefersReducedMotion ? null : DROP_ANIMATION}
+                  dropAnimation={dropAnimation}
                   className="pointer-events-none z-50"
                 >
                   {activeDragItem ? (

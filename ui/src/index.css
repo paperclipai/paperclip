@@ -8434,7 +8434,7 @@ html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
 }
 
 .pinned-agent-tile-settle {
-  animation: pinned-agent-tile-settle 340ms cubic-bezier(0.22, 1, 0.36, 1) 120ms both;
+  animation: pinned-agent-tile-settle var(--motion-duration-slow) var(--motion-ease-out-expo) var(--motion-duration-instant) both;
 }
 
 @media (prefers-reduced-motion: reduce) {

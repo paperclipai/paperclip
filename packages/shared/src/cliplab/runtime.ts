@@ -26,27 +26,27 @@ export function createCharacter(target: HTMLElement, definition: Definition, opt
   const canRun = () => !destroyed && visible && !document.hidden && !reduced.matches
   let transition: { from: Sample; seconds: number } | undefined
   let sampleModifier = options.sampleModifier
-  function currentSample(): Sample {
+  function baseSample(): Sample {
     const next = sampleDefinition(definition, animation, elapsed)
-    let resolved: Sample
-    if (!transition) {
-      resolved = next
-    } else if (elapsed >= transition.seconds || reduced.matches) {
+    if (!transition) return next
+    if (elapsed >= transition.seconds || reduced.matches) {
       transition = undefined
-      resolved = next
-    } else {
-      const { from, seconds } = transition
-      const progress = elapsed / seconds
-      const t = progress * progress * (3 - 2 * progress)
-      resolved = {
-        ...next,
-        pose: mixPose(from.pose, next.pose, t),
-        faceLayers: mixFaceLayers(from.faceLayers ?? faceLayers(from.pose), next.faceLayers ?? faceLayers(next.pose), t),
-        blink: from.blink + (next.blink - from.blink) * t,
-        bob: from.bob + (next.bob - from.bob) * t,
-        breathe: from.breathe + (next.breathe - from.breathe) * t,
-      }
+      return next
     }
+    const { from, seconds } = transition
+    const progress = elapsed / seconds
+    const t = progress * progress * (3 - 2 * progress)
+    return {
+      ...next,
+      pose: mixPose(from.pose, next.pose, t),
+      faceLayers: mixFaceLayers(from.faceLayers ?? faceLayers(from.pose), next.faceLayers ?? faceLayers(next.pose), t),
+      blink: from.blink + (next.blink - from.blink) * t,
+      bob: from.bob + (next.bob - from.bob) * t,
+      breathe: from.breathe + (next.breathe - from.breathe) * t,
+    }
+  }
+  function currentSample(): Sample {
+    const resolved = baseSample()
     return sampleModifier && !reduced.matches ? sampleModifier(resolved, elapsed) : resolved
   }
   const render = () => renderer.render({ ...definition.character, followCursor: options.followCursor !== false, followRotation: options.followRotation !== false }, currentSample(), { cursor: gaze, reducedMotion: reduced.matches }, gaze)
@@ -105,7 +105,7 @@ export function createCharacter(target: HTMLElement, definition: Definition, opt
     setAnimation(id: string, transitionSeconds = 0) {
       if (animation === id) return
       transition = transitionSeconds > 0 && playing && canRun()
-        ? { from: currentSample(), seconds: transitionSeconds }
+        ? { from: baseSample(), seconds: transitionSeconds }
         : undefined
       animation = id; elapsed = 0; renderSafely()
     },
