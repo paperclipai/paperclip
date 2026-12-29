@@ -25,6 +25,7 @@ it("keeps the controller's settings by default", () => {
 });
 
 it("passes the operator's ignored OpenRouter hosts to the runner without showing them to the agent", () => {
+  vi.stubEnv(OPENROUTER_IGNORED_HOSTS_ENV, undefined);
   expect(createSanitizedOpenCodeRunnerEnvironment({})).not.toHaveProperty(OPENROUTER_IGNORED_HOSTS_ENV);
   vi.stubEnv(OPENROUTER_IGNORED_HOSTS_ENV, "open-inference");
   expect(createSanitizedOpenCodeRunnerEnvironment({})[OPENROUTER_IGNORED_HOSTS_ENV]).toBe("open-inference");
