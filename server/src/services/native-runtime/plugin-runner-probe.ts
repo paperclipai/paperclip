@@ -4,10 +4,11 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AdapterEnvironmentTestContext, AdapterEnvironmentTestResult } from "@paperclipai/adapter-utils";
-import { resolvePaperclipRunnerPiThinkingLevel } from "@paperclipai/adapter-utils";
+import { resolvePaperclipRunnerCursorMode, resolvePaperclipRunnerPiThinkingLevel } from "@paperclipai/adapter-utils";
 import { environmentTaskResultSchema } from "@paperclipai/plugin-sdk";
 import { NativeEnvironmentProbeCleanupError, configuredEnvironmentProjection, probeNativeRunnerEnvironment, resolveClaudeEffort, resolveGrokEffort } from "../../vendor/paperclip-runner/index.js";
 import { AI_AUTH_ENV_KEYS } from "../ai-connection-runtime.js";
+import { hasEnvBoundPluginRunnerCredential } from "../plugin-runner-ai-connection.js";
 import { pluginTaskConfiguredEnvironment } from "./plugin-configured-environment.js";
 import { preparePluginRunnerCredentials } from "./plugin-runner-credentials.js";
 import { createPluginRunnerTaskOwner } from "./plugin-runner-task.js";
@@ -56,7 +57,10 @@ export async function probePluginRunnerEnvironment(context: AdapterEnvironmentTe
     probeProvider = profile.provider === "acpx" ? (profile.acpxAgent ?? profile.provider) : profile.provider;
     probeModel = profile.model;
     if (profile.provider !== "codex" && profile.provider !== "opencode" && profile.provider !== "acpx") throw new Error("Plugin Runner setup requires a workspace harness");
-    if (!managed && (isAntigravityConfig || context.config.managedAiConnection || Object.values(environment).some(value => Boolean(value)))) {
+    const allowsEnvBoundCredential = !managed && hasEnvBoundPluginRunnerCredential({
+      adapterConfig: context.config,
+    });
+    if (!managed && !allowsEnvBoundCredential && (isAntigravityConfig || context.config.managedAiConnection || Object.values(environment).some(value => Boolean(value)))) {
       return { adapterType: "paperclip_runner", status: "fail", testedAt,
         checks: [{ code: "runner_account_selection_required", level: "error",
           message: "Select a saved AI account, or remove local environment overrides to test the installed account." }] };
@@ -117,9 +121,10 @@ export async function probePluginRunnerEnvironment(context: AdapterEnvironmentTe
         ...(profile.provider === "opencode" ? { opencodePermissionMode: "deny" } : {}),
         ...(profile.provider === "acpx" ? { acpxAgent: profile.acpxAgent, acpxPermissionMode: "deny-all", acpxPermissionModePinned: true,
           ...(profile.acpxAgent === "pi" ? { piThinkingLevel: resolvePaperclipRunnerPiThinkingLevel("acpx", "pi", context.config.piThinkingLevel) } : {}),
+          ...(profile.acpxAgent === "cursor" ? { acpxMode: resolvePaperclipRunnerCursorMode("acpx", "cursor", context.config.acpxSessionMode) } : {}),
           ...(profile.acpxAgent === "claude" ? { claudeEffort: resolveClaudeEffort("claude", context.config.modelReasoningEffort ?? context.config.reasoningEffort ?? context.config.effort) } : {}),
           ...(profile.acpxAgent === "grok" ? { grokEffort: resolveGrokEffort("grok", context.config.modelReasoningEffort ?? context.config.reasoningEffort ?? context.config.effort), grokDisableWebSearch: resolveGrokDisableWebSearch("grok", context.config.disableWebSearch) } : {}),
-          acpxCandidateProfile: profile.acpxAgent === "pi" ? undefined : resolveAcpxQualification({ kind: "acpx", agent: profile.acpxAgent, model: profile.model }, process.env) } : {}),
+          acpxCandidateProfile: profile.acpxAgent === "pi" || profile.acpxAgent === "cursor" || profile.acpxAgent === "kimi" ? undefined : resolveAcpxQualification({ kind: "acpx", agent: profile.acpxAgent, model: profile.model }, process.env) } : {}),
         prpIdentity: { runnerInstanceId: runnerId, environmentLeaseId: target.leaseId, runId: binding.runId,
           normalizedSessionId: binding.sessionId, turnId: `turn-${binding.runId}`, itemId: `item-${binding.runId}` },
       },

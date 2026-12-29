@@ -1024,8 +1024,20 @@ export const CLASS3_STATIC_LEASE_ALLOWLIST = [
 ] as const;
 export type Class3StaticLeaseAllowlistKey = (typeof CLASS3_STATIC_LEASE_ALLOWLIST)[number]["key"];
 
-export const STORAGE_PROVIDERS = ["local_disk", "s3"] as const;
+export const INSTANCE_STORAGE_PROVIDERS = ["local_disk", "s3"] as const;
+export type InstanceStorageProvider = (typeof INSTANCE_STORAGE_PROVIDERS)[number];
+
+export const COMPANY_STORAGE_PROVIDERS = ["s3", "azure_blob"] as const;
+export type CompanyStorageProvider = (typeof COMPANY_STORAGE_PROVIDERS)[number];
+
+export const STORAGE_PROVIDERS = ["local_disk", "s3", "azure_blob"] as const;
 export type StorageProvider = (typeof STORAGE_PROVIDERS)[number];
+
+export const COMPANY_STORAGE_BACKEND_STATUSES = ["active", "disabled"] as const;
+export type CompanyStorageBackendStatus = (typeof COMPANY_STORAGE_BACKEND_STATUSES)[number];
+
+export const COMPANY_STORAGE_AZURE_AUTH_MODES = ["shared_key", "entra_service_principal"] as const;
+export type CompanyStorageAzureAuthMode = (typeof COMPANY_STORAGE_AZURE_AUTH_MODES)[number];
 
 export const BILLING_TYPES = [
   "metered_api",
@@ -1684,6 +1696,7 @@ export const PLUGIN_CAPABILITIES = [
   "api.routes.register",
   "http.outbound",
   "secrets.read-ref",
+  "storage.backends.provide",
   "environment.drivers.register",
   "local.folders",
   "plugin.availability.notify",
