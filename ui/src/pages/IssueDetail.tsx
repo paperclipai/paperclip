@@ -4325,6 +4325,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
   const {
     data: rawChildIssuesData,
     isLoading: childIssuesLoading,
+    isPending: childIssuesPending,
     isError: childIssuesError,
     refetch: refetchChildIssues,
   } = useQuery({
@@ -4338,6 +4339,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
         {
           descendantOf: issue!.id,
           includeBlockedBy: true,
+          includeTaskGroup: true,
         },
         { signal },
       ),
@@ -4359,6 +4361,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
         {
           createdFromIssueId: issue!.id,
           includeRoutineExecutions: true,
+          includeTaskGroup: true,
         },
         { signal },
       ),
@@ -4696,6 +4699,8 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     if (!streamlinedTaskDetailEnabled || !issue) return undefined;
     const createdTasks = createdTasksQuery.data ?? EMPTY_ISSUES;
     const hasError = createdTasksQuery.isError || childIssuesError;
+    const isPendingRelated = !issue.id.startsWith("chat:")
+      && (childIssuesPending || (!conversation && !issue.conversationAgentId && createdTasksQuery.isPending));
     return {
       count: new Set([
         ...(issue?.createdFrom ? [issue.createdFrom.issue] : []),
@@ -4704,7 +4709,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
         ...createdTasks,
       ].map((task) => task.id)).size,
       hasError,
-      browsable: true,
+      isLoading: isPendingRelated,
       content: (
         <Suspense fallback={null}>
         <LazyTaskPanelIndex
@@ -4715,6 +4720,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
           subtasks={childIssues}
           createdTasks={createdTasks}
           projects={projects}
+          viewerUserId={currentUserId}
           isLoading={createdTasksQuery.isLoading || childIssuesLoading}
           hasError={hasError}
           onRetry={() => {
@@ -4732,17 +4738,22 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     issue?.companyId,
     issue?.ancestors,
     issue?.createdFrom,
+    issue?.conversationAgentId,
+    conversation,
+    currentUserId,
     resolvedIssueDetailState,
     location.state,
     streamlinedTaskDetailEnabled,
     childIssues,
     childIssuesLoading,
+    childIssuesPending,
     childIssuesError,
     refetchChildIssues,
     projects,
     createdTasksQuery.data,
     createdTasksQuery.isError,
     createdTasksQuery.isLoading,
+    createdTasksQuery.isPending,
     createdTasksQuery.refetch,
   ]);
   const liveIssueIds = useMemo(

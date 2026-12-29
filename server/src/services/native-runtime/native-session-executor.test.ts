@@ -7051,6 +7051,13 @@ describe("remote runner build metadata", () => {
     ).not.toThrow();
   });
 
+  it("requires an explicit Claude Duet capability from a remote Runner", () => {
+    const existing = { ...current, externalProviderCapabilities: ["openai_dot_mcp", "grok_bot_mcp"] };
+    expect(() => assertRemoteRunnerBuildMetadata(existing, "listen_ws", "claude_duet_mcp")).toThrow("runner_remote_duet_capability_missing");
+    expect(() => assertRemoteRunnerBuildMetadata({ ...current, externalProviderCapabilities: ["claude_duet_mcp"] },
+      "listen_ws", "claude_duet_mcp")).not.toThrow();
+  });
+
   it("requires the versioned Muse artifact capability and does not accept Dot capability as proof", () => {
     expect(() => assertRemoteRunnerBuildMetadata(current, "listen_ws", "muse_external_v1")).toThrow("runner_remote_muse_capability_missing");
     expect(() => assertRemoteRunnerBuildMetadata({ ...current, externalProviderCapabilities: ["openai_dot_mcp"] }, "listen_ws", "muse_external_v1")).toThrow("runner_remote_muse_capability_missing");
@@ -16388,6 +16395,42 @@ describe("native warm session supervision", () => {
       },
     );
 
+    it.each(["reaped", "unproven", "unsettled-tool"] as const)(
+      "continues a local session whose previous Runner did not suspend only once that Runner is proven stopped (%s)", async mode => {
+        const { base } = fixture(`local-reaped-${mode}`);
+        const failure = new NativeSessionCloseUnrecoverableError({ runnerSuspended: false,
+          localRunnerReaped: mode !== "unproven" }, mode !== "unsettled-tool");
+        const close = vi.fn(async (): Promise<void> => { throw failure; });
+        const collectStopped = vi.fn(async () => {});
+        const retirementFailed = vi.fn(async () => {});
+        state.execute.mockReset().mockImplementationOnce(async options => {
+          await options.onSession?.({ close }); return result;
+        }).mockImplementationOnce(async options => {
+          expect(options.existingSession).toBeUndefined();
+          expect(collectStopped).toHaveBeenCalledOnce();
+          return result;
+        });
+        try {
+          await executePaperclipNativeSession({ db: leaseDb(base), execution: base, runnerInstanceId: "runner",
+            instructionWorkingCopy: { hasChanges: async () => false, collectStopped, retirementFailed } });
+          const followUp = { ...base, binding: { ...base.binding, runId: `${base.binding.runId}-follow-up` } };
+          const attempt = executePaperclipNativeSession({ db: leaseDb(followUp), execution: followUp,
+            runnerInstanceId: "runner", refreshTools: true });
+          if (mode === "reaped") {
+            await attempt;
+            expect(retirementFailed).not.toHaveBeenCalled();
+          } else {
+            await expect(attempt).rejects.toThrow(failure.message);
+            expect(collectStopped).not.toHaveBeenCalled();
+          }
+          expect(state.execute).toHaveBeenCalledTimes(mode === "reaped" ? 2 : 1);
+        } finally {
+          close.mockResolvedValue(undefined);
+          await closeIdleWarmNativeSessionsForRestart();
+        }
+      },
+    );
+
     it.each(["contained", "handoff-unconfirmed"] as const)(
       "stops an idle warm owner whose close cannot settle when its environment is deleted (%s)", async mode => {
         const { base } = fixture(`idle-unsettled-${mode}`);
@@ -22831,6 +22874,23 @@ describe("runnerd provider runtime wiring", () => {
     await expect(access(authPath)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
+  it.each([["isolated", false], ["preconfigured", true]] as const)("removes an API key login without a managed account from an %s home when the session closes", async (homeMode, kept) => {
+    const run = { ...scopedNativeExecution(`unmanaged-login-${homeMode}`), ...(kept ? { homeMode } : {}) } as NativeExecutionInput;
+    state.createBackend.mockReturnValueOnce({ kind: "test", openSession: async () => ({ close: vi.fn(async () => undefined) }) } as never);
+    const backend = await createRunnerdBackend({ db: leaseDb(run), execution: run, runnerInstanceId: `runner-unmanaged-login-${homeMode}` });
+    state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+    const home = join(state.createTransport.mock.calls.at(-1)![0].stateDirectory!, "codex-home");
+    await mkdir(home, { recursive: true });
+    await writeFile(join(home, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "synthetic-fixture" }));
+    await writeFile(join(home, "history.jsonl"), "kept");
+    const session = await backend.openSession({} as never);
+    await expect(access(join(home, "auth.json"))).resolves.toBeUndefined();
+    await session.close({ reason: "warm native session idle timeout" });
+    if (kept) await expect(access(join(home, "auth.json"))).resolves.toBeUndefined();
+    else await expect(access(join(home, "auth.json"))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(access(join(home, "history.jsonl"))).resolves.toBeUndefined();
+  });
+
   it("binds attachment staging to the remote lease before provider startup", async () => {
     const stagedExecution = scopedNativeExecution("remote-attachment-staging");
     const execute = vi.fn();
@@ -28656,7 +28716,7 @@ describe("runnerd provider runtime wiring", () => {
     },
   );
 
-  it.each(["runner-stopped", "runner-abandoned", "runner-abandoned-with-thread", "runner-abandoned-with-stuck-provider", "runner-abandoned-with-late-diagnostic", "runner-abandoned-with-unsent-output", "runner-of-other-start", "runner-alive"] as const)(
+  it.each(["runner-stopped", "runner-stopped-during-attach", "runner-stopped-during-turn-start", "runner-alive-during-attach", "runner-abandoned", "runner-abandoned-with-thread", "runner-abandoned-with-stuck-provider", "runner-abandoned-with-late-diagnostic", "runner-abandoned-with-unsent-output", "runner-of-other-start", "runner-alive"] as const)(
     "starts the next local turn after a killed controller left a finished warm owner only once its Runner is stopped: %s",
     async mode => {
       const stuckProvider = mode === "runner-abandoned-with-stuck-provider";
@@ -28708,7 +28768,9 @@ describe("runnerd provider runtime wiring", () => {
       await mkdir(join(scoped, "runner"), { recursive: true });
       await writeFile(join(scoped, "control-plane/control-plane-state.json"), JSON.stringify({
         ...durableControlPlaneState(identity),
-        commands: [{ type: "turn.start", status: "completed" }],
+        commands: [{ type: "turn.start", status: "completed" },
+          ...(mode.endsWith("-during-attach") ? [{ type: "run.attach", status: "pending" }, { type: "runner.drain", status: "pending" }] : []),
+          ...(mode === "runner-stopped-during-turn-start" ? [{ type: "turn.start", status: "pending" }] : [])],
         committedEvents: [{ eventType: "run.terminal", envelope: { ...identity, payload: { reportedWorkDisposition: "done" } } }],
       }));
       const runnerState = {
@@ -28729,7 +28791,7 @@ describe("runnerd provider runtime wiring", () => {
       } } : {}) };
       const { currentNativeControllerIdentity } = await import("./native-restart-recovery.js");
       const controller = await currentNativeControllerIdentity();
-      const processPid = abandoned?.pid ?? (mode === "runner-alive" ? process.pid : 2_000_000_031);
+      const processPid = abandoned?.pid ?? (mode.startsWith("runner-alive") ? process.pid : 2_000_000_031);
       const abandonedStart = abandoned ? new Date((await observedProcessStartedAt(abandoned.pid!))!) : null;
       if (mode === "runner-of-other-start") abandonedStart!.setMilliseconds(abandonedStart!.getMilliseconds() + 300);
       const committedPrior = {
@@ -28780,7 +28842,7 @@ describe("runnerd provider runtime wiring", () => {
         expect(existsSync(join(scoped, "continuity-breaks"))).toBe(false);
         expect(JSON.parse(await readFile(join(scoped, "runner/runner-state.json"), "utf8"))).toMatchObject({ lifecycle: "suspended", outbox: [] });
         expect(JSON.parse(await readFile(join(scoped, "runner/codex-provider-state.json"), "utf8"))).toMatchObject({ threadId: "warm-thread" });
-      } else if (mode === "runner-stopped" || mode === "runner-abandoned" || unsentOutput) {
+      } else if (mode === "runner-stopped" || mode === "runner-stopped-during-attach" || mode === "runner-abandoned" || unsentOutput) {
         await expect(launch).resolves.toBeDefined();
         if (abandoned) expect(abandoned.signalCode).toBe("SIGTERM");
         expect(state.createBackend).toHaveBeenCalledOnce();
@@ -28789,12 +28851,85 @@ describe("runnerd provider runtime wiring", () => {
           .toMatchObject({ runId: identity.runId, lifecycle: "ready" });
       } else {
         await expect(launch).rejects.toThrow(`prior_owner_terminal_state_indeterminate; retirement_refused=${
-          abandoned ? "runner_process_identity_unverifiable" : "runner_process_alive"}`);
+          mode === "runner-stopped-during-turn-start" ? "journal_commands_unsettled(turn.start.pending)"
+            : abandoned ? "runner_process_identity_unverifiable" : "runner_process_alive"}`);
         if (abandoned) expect(abandoned.signalCode).toBeNull();
         expect(state.createBackend).not.toHaveBeenCalled();
       }
     },
   );
+
+  it("binds a follow-up to its own Runner after it replaces a warm local Runner that was stopped by force", async () => {
+    const scope = "warm-local-force-stopped";
+    const result = { result: { summary: "completed" }, terminal: { runTerminalState: "succeeded" }, turnId: "turn",
+      normalizedSessionId: scope, providerSessionId: "provider", driverKind: "test", driverVersion: "1", nativeEventCount: 1,
+      highestContiguousSourceSeq: 1, usage: null };
+    const first = {
+      ...scopedNativeExecution(scope),
+      schema: "paperclip.native-execution-input.v5", executionMode: "default", planningContext: null, runtimeContext: nativeRuntimeContextFixture(),
+      provider: { kind: "codex", model: null, approvalPolicy: "never" },
+      session: { ...execution.session, driverKind: "codex_app_server", normalizedSessionId: scope,
+        lifecyclePolicy: { mode: "warm", idleTimeoutMs: 300_000 } },
+    } as NativeExecutionInput;
+    const next = { ...first, binding: { ...first.binding, runId: `${first.binding.runId}-followup` } };
+    const identity = { runId: first.binding.runId, normalizedSessionId: scope, runnerInstanceId: "local-runner",
+      environmentLeaseId: "old-lease", turnId: "old-turn", itemId: "old-item" };
+    const scoped = await initializeScopedRunnerRoot(first, identity.runnerInstanceId);
+    const { currentNativeControllerIdentity } = await import("./native-restart-recovery.js");
+    const controller = await currentNativeControllerIdentity();
+    const committedPrior = {
+      run: { id: first.binding.runId, companyId: first.binding.companyId, agentId: first.binding.agentId,
+        nativeIssueId: first.binding.issueId, runtimeMode: "native", status: "succeeded", resultJson: null,
+        runnerProfileJson: { nativeExecutionInput: first }, processPid: 2_000_000_031, processGroupId: 2_000_000_031,
+        processStartedAt: controller.processStartedAt, processHostHash: controller.hostHash },
+      owner: { runId: first.binding.runId, companyId: first.binding.companyId, issueId: first.binding.issueId,
+        phase: "committed", resultId: "result-1", failureCode: null, leaseOwner: null, recoveryState: null,
+        controllerPid: controller.pid, controllerProcessStartedAt: controller.processStartedAt, controllerBootId: controller.bootId },
+    };
+    const db = leaseDb(next);
+    const ordinarySelect = db.select.bind(db);
+    db.select = ((fields?: Record<string, unknown>) => {
+      if (fields?.status === heartbeatRuns.status && fields?.runnerProfileJson === heartbeatRuns.runnerProfileJson) {
+        return priorNativeRunDb(first, "succeeded").select(fields as never);
+      }
+      if (fields && "run" in fields && "owner" in fields) {
+        return { from: () => ({ innerJoin: () => ({ where: () => ({ limit: async () => [committedPrior] }) }) }) };
+      }
+      return ordinarySelect(fields as never);
+    }) as Db["select"];
+    const close = vi.fn(async (): Promise<void> => {
+      throw new NativeSessionCloseUnrecoverableError({ runnerSuspended: false, localRunnerReaped: true }, true);
+    });
+    const admissions: unknown[] = [];
+    state.execute.mockReset().mockImplementationOnce(async options => {
+      await options.onSession?.({ close });
+      return result;
+    }).mockImplementationOnce(async options => {
+      expect(options.existingSession).toBeUndefined();
+      admissions.push(options.runnerInstanceId, await options.controlPlane.openRun({ backendKind: "runner", sourceInstanceId: options.runnerInstanceId,
+        identity: { companyId: next.binding.companyId, issueId: next.binding.issueId, agentId: next.binding.agentId,
+          runId: next.binding.runId, sessionId: scope } } as never).then(() => null, (error: Error) => error.message));
+      return result;
+    });
+    await rm(scoped, { recursive: true, force: true });
+    try {
+      await executePaperclipNativeSession({ db: leaseDb(first), execution: first, runnerInstanceId: "local-runner", useRunnerd: true });
+      await mkdir(join(scoped, "control-plane"), { recursive: true });
+      await mkdir(join(scoped, "runner"), { recursive: true });
+      await writeFile(join(scoped, "control-plane/control-plane-state.json"), JSON.stringify({ ...durableControlPlaneState(identity),
+        commands: [{ type: "turn.start", status: "completed" }, { type: "runner.suspend", status: "pending" }],
+        committedEvents: [{ eventType: "run.terminal", envelope: { ...identity, payload: { reportedWorkDisposition: "done" } } }] }));
+      await writeFile(join(scoped, "runner/runner-state.json"), JSON.stringify(durableRunnerState(identity, "ready")));
+      await executePaperclipNativeSession({ db, execution: next, runnerInstanceId: "runner", useRunnerd: true, refreshTools: true });
+      expect(close).toHaveBeenCalledOnce();
+      expect(admissions[0]).toBe("runner");
+      expect(admissions[1]).not.toBe("native_open_run_binding_mismatch");
+      expect(await readdir(join(scoped, "continuity-breaks"))).toHaveLength(1);
+    } finally {
+      close.mockResolvedValue(undefined);
+      await closeIdleWarmNativeSessionsForRestart();
+    }
+  });
 
   it.each([
     "retired-continuity-break",

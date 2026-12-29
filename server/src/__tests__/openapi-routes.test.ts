@@ -473,12 +473,11 @@ describe("openapi routes", () => {
     expect(spec.paths["/api/companies/{companyId}/mcp-skills/{skillId}/approve"].post["x-paperclip-authorization"]).toEqual({ actor: "board" });
   });
 
-  it.each(["summary", "tasks"])("documents the board-only compact attention %s contract", projection => {
+  it.each(["summary", "tasks"])("documents the compact attention %s contract for board and permitted agent reads", projection => {
     const spec = buildOpenApiSpec() as any;
     const operation = spec.paths[`/api/companies/{companyId}/attention/${projection}`].get;
-    expect(operation.security).toEqual([{ BoardSessionAuth: [] }, { BoardApiKeyAuth: [] }]);
-    expect(operation["x-paperclip-authorization"]).toEqual({ actor: "board" });
-    expect(operation.parameters.filter((parameter: { in: string }) => parameter.in === "query")).toEqual([]);
+    expect(operation["x-paperclip-authorization"]).toEqual({ actor: "board_or_agent" });
+    expect(operation.parameters.filter((parameter: { in: string }) => parameter.in === "query").map((parameter: { name: string }) => parameter.name)).toEqual(["userId"]);
     const response = operation.responses["200"].content["application/json"].schema;
     expect(response.properties.totalCount).toMatchObject({ type: "integer", minimum: 0 });
     expect(response.properties.generatedAt).toMatchObject({ format: "date-time" });
@@ -592,14 +591,19 @@ describe("openapi routes", () => {
       "/api/companies/{companyId}/attention/history",
     ]) {
       const operation = spec.paths[path].get;
-      expect(operation.security).toEqual(boardSecurity);
-      expect(operation["x-paperclip-authorization"]).toEqual({ actor: "board" });
+      if (path.endsWith("/history")) {
+        expect(operation["x-paperclip-authorization"]).toEqual({ actor: "board_or_agent" });
+      } else {
+        expect(operation.security).toEqual(boardSecurity);
+        expect(operation["x-paperclip-authorization"]).toEqual({ actor: "board" });
+      }
       const query = Object.fromEntries(operation.parameters
         .filter((parameter: { in: string }) => parameter.in === "query")
         .map((parameter: { name: string; schema: unknown }) => [parameter.name, parameter.schema]));
       expect(query.cursor).toMatchObject({ type: "string", maxLength: 1000 });
       expect(query.limit).toMatchObject({ type: "integer", minimum: 1, maximum: 100 });
       if (path.endsWith("/history")) {
+        expect(query.userId).toMatchObject({ type: "string" });
         expect(query.search).toMatchObject({ maxLength: 200 });
         expect(query.outcome).toMatchObject({ maxLength: 40 });
         expect(query.agentId).toMatchObject({ format: "uuid" });
@@ -1928,11 +1932,9 @@ describe("GET /api/openapi.json deployment-mode authentication", () => {
   });
 });
 
-it("tells agents to name webhook key controls the routine page really has", () => {
+it("tells agents to name the webhook key control the routine page shows", () => {
+  // RoutineWebhookDialog.test.tsx proves that the dialog of a saved webhook shows this button.
   const description = buildOpenApiSpec().paths["/api/routines/{id}/triggers"].post.description as string;
-  const instruction = /then choose ([A-Z][\w ]+?)\./.exec(description)?.[1];
-  const dialog = fs.readFileSync(path.resolve(__dirname, "../../../ui/src/components/routine-page/RoutineWebhookDialog.tsx"), "utf8");
-  expect(instruction).toBe("Replace key");
-  expect(dialog).toContain(`>${instruction}</Button>`);
+  expect(description).toContain("then choose Replace key.");
   expect(description).not.toMatch(/Edit webhook|Generate new key|triggerSetup/);
 });

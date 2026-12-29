@@ -89,6 +89,7 @@ import {
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
 import { isProspectiveBlockedTransition } from "./routable-blocked.js";
 import {
+  approvalReadSqlCondition,
   authorizationService,
   canActorReadApproval,
   issueReadSqlCondition,
@@ -138,6 +139,7 @@ import {
   type BlockedAttentionIssue,
   type InteractionLaneRow,
 } from "./attention-source-lanes.js";
+import { redactUnreadablePrivateAgentsOnAttentionItems } from "./attention-agent-budget-lanes.js";
 import {
   ATTENTION_STALE_AFTER_DAYS,
   ATTENTION_UNOWNED_ESCALATE_AFTER_DAYS,
@@ -1590,7 +1592,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
 
       // Wave 0: actor read condition, company config, and viewer dismissals are
       // independent; fetch in one wave before fanning out the source lanes.
-      const [readCondition, companyConfig, dismissals] = await timing.time(
+      const [readCondition, approvalReadCondition, companyConfig, dismissals] = await timing.time(
         "bootstrap",
         () =>
           Promise.all([
@@ -1599,6 +1601,9 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
               : options.actor
                 ? issueReadSqlCondition(readDb, options.actor)
                 : Promise.resolve(sql<boolean>`true`),
+            options.actor && !options.excludeSources?.includes("approval")
+              ? approvalReadSqlCondition(readDb, options.actor)
+              : Promise.resolve(undefined),
             loadCompanyAttentionConfig(readDb, companyId),
             dismissalByKey(readDb, companyId, options.userId),
           ]),
@@ -1668,7 +1673,9 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         readDb,
         cacheDb: db,
         companyId,
+        actor: options.actor,
         readCondition,
+        approvalReadCondition,
         dismissals,
         timing,
         summaryOnly,
@@ -2711,9 +2718,12 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           readMetadataAgentId,
           readMetadataRequesterUserId,
         });
+        if (options.actor) {
+          await redactUnreadablePrivateAgentsOnAttentionItems(readDb, companyId, options.actor, items);
+        }
       }
 
-      if (prioritizationSvc && attachedPrioritization && options.userId && items.length > 0) {
+      if (prioritizationSvc && attachedPrioritization && options.userId && items.length > 0 && options.actor?.type !== "agent") {
         prioritization = await timing.time("prioritization", () =>
           prioritizationSvc.enqueueUnscoredForRead(companyId, options.userId!, items, attachedPrioritization),
         );
@@ -2764,7 +2774,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           issueImages,
         },
       ),
-    summary: async (companyId: string, options: Pick<AttentionListOptions, "userId" | "actor" | "timing"> = {}): Promise<AttentionSummary> => {
+    summary: async (companyId: string, options: Pick<AttentionListOptions, "userId" | "actor" | "timing" | "excludeSources"> = {}): Promise<AttentionSummary> => {
       const loadColdSummary = async ({ background }: { background: boolean }): Promise<AttentionSummary> => {
         const { items: _items, nextCursor: _cursor, ...summary } = await list(companyId, {
           ...options,
@@ -2805,7 +2815,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         },
       );
     },
-    taskIndex: async (companyId: string, options: Pick<AttentionListOptions, "userId" | "actor" | "timing"> = {}): Promise<AttentionTaskIndex> => {
+    taskIndex: async (companyId: string, options: Pick<AttentionListOptions, "userId" | "actor" | "timing" | "excludeSources"> = {}): Promise<AttentionTaskIndex> => {
       const { items, nextCursor: _cursor, ...summary } = await list(companyId, {
         ...options, all: true, allowUnscopedAll: true, summaryOnly: true,
       });

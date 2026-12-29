@@ -1069,6 +1069,8 @@ export interface Issue {
   blockerAttention?: IssueBlockerAttention;
   reviewAttention?: IssueReviewAttention;
   blockedInboxAttention?: IssueBlockedInboxAttention | null;
+  taskGroup?: TaskGroup;
+  taskGroupReason?: string;
   unblockDescriptor?: IssueUnblockDescriptor | null;
   blockedTransitionAt?: Date | null;
   blockedOwnerNotifiedAt?: Date | null;
@@ -1161,6 +1163,8 @@ export type CompactIssue = Pick<
   blockerAttention?: IssueBlockerAttention;
   reviewAttention?: IssueReviewAttention;
   blockedInboxAttention?: IssueBlockedInboxAttention | null;
+  taskGroup?: TaskGroup;
+  taskGroupReason?: string;
   scheduledRetry?: IssueScheduledRetry | null;
   liveDescendantCount?: number;
   /** Descendants whose run started; excludes runs still waiting for an agent slot. */
