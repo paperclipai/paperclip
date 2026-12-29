@@ -46,7 +46,10 @@ export async function assertNativeHumanBlockerRequest(db: Db, binding: {
       eq(approvals.id, issueApprovals.approvalId), eq(approvals.companyId, binding.companyId),
     )).where(and(
       eq(issueApprovals.companyId, binding.companyId), eq(issueApprovals.issueId, binding.issueId),
-      inArray(approvals.id, approvalIds), eq(approvals.requestedByAgentId, binding.agentId),
+      inArray(approvals.id, approvalIds),
+      binding.conversationMode
+        ? or(eq(approvals.requestedByAgentId, binding.agentId), and(isNull(approvals.requestedByAgentId), eq(approvals.type, "budget_override_required")))
+        : eq(approvals.requestedByAgentId, binding.agentId),
       inArray(approvals.status, ["pending", "revision_requested"]),
     )).limit(1);
     if (request) return;
@@ -60,5 +63,8 @@ export async function assertNativeHumanBlockerRequest(db: Db, binding: {
     )).limit(1);
     if (request) return;
   }
-  throw new Error("A human-owned blocker requires a saved, answerable request. Call request_human_input with the exact question or choices, continuationPolicy:wake_assignee, and a stable idempotencyKey (omit resolverPolicy for questions; use resolverPolicy:human_only for confirmations or reviews). Cite interaction:<id> from its saved receipt in evidence, then report the wait. Reuse an existing active request instead of creating a duplicate. A linked pending approval:<id> or open decision:<id> with automatic continuation also qualifies. A blocker description or attentionRequests entry alone does not ask the user. If the request was answered or dismissed, read that outcome and reassess; do not repeat the request.");
+  const budgetGuidance = binding.conversationMode
+    ? " In a chat, the pending budget approval that Paperclip filed for a budget stop also qualifies after you link it with POST /api/issues/{id}/approvals; do not ask for a budget amount that you cannot apply."
+    : "";
+  throw new Error(`A human-owned blocker requires a saved, answerable request. Call request_human_input with the exact question or choices, continuationPolicy:wake_assignee, and a stable idempotencyKey (omit resolverPolicy for questions; use resolverPolicy:human_only for confirmations or reviews). Cite interaction:<id> from its saved receipt in evidence, then report the wait. Reuse an existing active request instead of creating a duplicate. A linked pending approval:<id> or open decision:<id> with automatic continuation also qualifies.${budgetGuidance} A blocker description or attentionRequests entry alone does not ask the user. If the request was answered or dismissed, read that outcome and reassess; do not repeat the request.`);
 }
