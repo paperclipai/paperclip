@@ -6,7 +6,7 @@ import { logger } from "../../middleware/logger.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON } from "../../modules/run-dispatch/index.js";
 import { aiRuntimeConnectionBindingSchema } from "@paperclipai/shared";
 import {
-  agentHasProviderLimitEvidence, agentProviderLimitCooldown, runProviderLimitCredential, runProviderQuotaScope, type ProviderLimitCredential,
+  agentHasProviderLimitEvidence, agentProviderLimitCooldown, runProviderCredentialFingerprint, runProviderLimitCredential, runProviderQuotaScope, type ProviderLimitCredential,
 } from "../native-runtime/native-startup-retry.js";
 
 /** Plain words for the work a scoped quota serves. */
@@ -92,9 +92,14 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
         : deps.sshAuthentication ? await deps.sshAuthentication(agent, run) : null;
       // Dispatch checks again once the environment, and so the account, is known.
       if (ssh === "undecided") return null;
+      const baseCredential = await agentProviderLimitCredential(db, agent, run.responsibleUserId, ssh);
+      const fingerprint = runProviderCredentialFingerprint(run.contextSnapshot);
+      const credential = baseCredential.kind === "host" && fingerprint
+        ? { kind: "host" as const, fingerprint }
+        : baseCredential;
       return agentProviderLimitCooldown(db, {
         companyId: run.companyId, agentId: run.agentId, runId: run.id, now,
-        credential: await agentProviderLimitCredential(db, agent, run.responsibleUserId, ssh),
+        credential,
         quotaScope,
       });
     }).catch((err: unknown) => {

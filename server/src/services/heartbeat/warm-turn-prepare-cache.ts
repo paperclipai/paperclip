@@ -94,6 +94,7 @@ export interface WarmTurnExecutionConfigurationSnapshot {
   shadowedSkills: Array<{ key: string; shadowedBy: string }>;
   identityRedactorValues: string[];
   hasAiBinding: boolean;
+  providerCredentialFingerprint?: string | null;
 }
 
 interface CacheEntry {
