@@ -2579,6 +2579,9 @@ function createSandboxEnvironmentDriver(
             reusableLease?.heartbeatRunId !== input.heartbeatRunId
               ? reusableLease?.id
               : null,
+          ...(providerLease && reusableLease && reusableLease.heartbeatRunId !== input.heartbeatRunId
+            ? { replacesReusableLeasePreviousRunId: reusableLease.heartbeatRunId }
+            : {}),
         }));
         // Retire the unresumable sandbox only once its replacement, which
         // carries the harness backup, is recorded. A failed creation or a
@@ -2779,6 +2782,11 @@ function createSandboxEnvironmentDriver(
           reusableLease.heartbeatRunId !== input.heartbeatRunId
             ? reusableLease.id
             : null,
+        ...(reusableLease &&
+        providerLease.providerLeaseId === reusableLease.providerLeaseId &&
+        reusableLease.heartbeatRunId !== input.heartbeatRunId
+          ? { replacesReusableLeasePreviousRunId: reusableLease.heartbeatRunId }
+          : {}),
       });
     },
 
@@ -4573,7 +4581,7 @@ function createPluginEnvironmentDriver(
       } as PluginEnvironmentAcquireLeaseParams, ...timeoutOverride)));
 
       try {
-        return await measureRunPhase("environment.acquire.db_record", () => environmentsSvc.acquireLease({
+        const acquired = await measureRunPhase("environment.acquire.db_record", () => environmentsSvc.acquireLease({
           creationOperationId: resumed || claimedStandby ? undefined : providerLease.metadata?.creationOperationId as string | undefined,
           assertCompanyBinding: claimedStandby ? true : input.assertCompanyBinding,
           companyId: input.companyId,
@@ -4582,7 +4590,12 @@ function createPluginEnvironmentDriver(
           issueId: input.issueId,
           heartbeatRunId: input.heartbeatRunId,
           leasePolicy: warm ? "reuse_by_environment" : "ephemeral",
-          ...(resumed && previous ? { replacesReusableLeaseId: previous.id } : {}),
+          ...(resumed && previous
+            ? {
+                replacesReusableLeaseId: previous.id,
+                replacesReusableLeasePreviousRunId: previous.heartbeatRunId,
+              }
+            : {}),
           provider: `plugin:${parsed.config.pluginKey}:${parsed.config.driverKey}`,
           providerLeaseId: providerLease.providerLeaseId,
           expiresAt: providerAttestedLeaseExpiry(input.requestedExpiresAt, parseExpiresAt(providerLease.expiresAt)),
@@ -4607,6 +4620,14 @@ function createPluginEnvironmentDriver(
             driverKey: parsed.config.driverKey,
           },
         }));
+        if (
+          driver.supportsTasks === true &&
+          plugin.status === "ready" &&
+          plugin.manifestJson.capabilities.includes("environment.drivers.register")
+        ) {
+          rememberVerifiedTaskSupportLease(db, acquired.id);
+        }
+        return acquired;
       } catch (err) {
         if (claimedStandby?.providerLease.providerLeaseId) {
           defaultPrewarmStandbyLeaseRegistry.recordPersistFailed(claimedStandby);
@@ -4809,6 +4830,57 @@ function createPluginEnvironmentDriver(
   return driverApi;
 }
 
+const MAX_VERIFIED_TASK_SUPPORT_LEASES = 512;
+const verifiedTaskSupportLeasesByDb = new WeakMap<object, Set<string>>();
+const allVerifiedTaskSupportLeaseSets = new Set<Set<string>>();
+const verifiedTaskSupportHookedDbs = new WeakSet<object>();
+const VERIFIED_TASK_SUPPORT_WATCHED_TABLES: ReadonlySet<unknown> = new Set([plugins]);
+
+cacheInvalidationBus.subscribe("plugins", () => {
+  for (const set of allVerifiedTaskSupportLeaseSets) {
+    set.clear();
+  }
+});
+
+function ensureVerifiedTaskSupportInvalidationHooks(db: Db): void {
+  if (!db || typeof db !== "object") return;
+  installDrizzleTableSettlementHooks(db, {
+    hookedDbs: verifiedTaskSupportHookedDbs,
+    watchedTables: VERIFIED_TASK_SUPPORT_WATCHED_TABLES,
+    onSettled: ({ companyId, reason }) => {
+      verifiedTaskSupportLeasesByDb.get(db)?.clear();
+      publishCacheInvalidation(
+        {
+          scope: "plugins",
+          ...(companyId ? { companyId } : {}),
+          ...(reason ? { reason } : {}),
+        },
+        { skipLocalSubscribers: true },
+      );
+    },
+  });
+}
+
+function rememberVerifiedTaskSupportLease(db: Db, leaseId: string): void {
+  if (!db || typeof db !== "object" || !leaseId) return;
+  ensureVerifiedTaskSupportInvalidationHooks(db);
+  let set = verifiedTaskSupportLeasesByDb.get(db);
+  if (!set) {
+    set = new Set();
+    verifiedTaskSupportLeasesByDb.set(db, set);
+    allVerifiedTaskSupportLeaseSets.add(set);
+  }
+  set.delete(leaseId);
+  while (set.size >= MAX_VERIFIED_TASK_SUPPORT_LEASES) {
+    set.delete(set.values().next().value!);
+  }
+  set.add(leaseId);
+}
+
+function hasVerifiedTaskSupportLease(db: Db, leaseId: string): boolean {
+  return Boolean(db && typeof db === "object" && verifiedTaskSupportLeasesByDb.get(db)?.has(leaseId));
+}
+
 export function environmentRuntimeService(
   db: Db,
   options: {
@@ -4988,8 +5060,19 @@ export function environmentRuntimeService(
     },
 
     async supportsTasks(input: { lease: EnvironmentLease }) {
-      return pluginWorkerManager
-        ? pluginEnvironmentSupportsTasks(db, pluginWorkerManager, input.lease) : false;
+      if (!pluginWorkerManager) return false;
+      const meta = input.lease.metadata ?? {};
+      if (
+        input.lease.id &&
+        hasVerifiedTaskSupportLease(db, input.lease.id) &&
+        meta.driver === "plugin" &&
+        typeof meta.pluginId === "string" &&
+        typeof meta.driverKey === "string"
+      ) {
+        const methods = pluginWorkerManager.getWorker(meta.pluginId)?.supportedMethods ?? [];
+        return methods.includes("environmentTask");
+      }
+      return pluginEnvironmentSupportsTasks(db, pluginWorkerManager, input.lease);
     },
 
     /** Dispatch plugin-provided Runner execution, including resource preparation and task lifecycle. */
