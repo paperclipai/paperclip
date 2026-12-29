@@ -2,6 +2,9 @@ import { describe, expect, it } from "vitest";
 import { LIVE_EVENT_TYPES, type LiveEventType } from "@paperclipai/shared";
 import {
   ATTENTION_NEUTRAL_LIVE_EVENT_TYPES,
+  attentionSummaryClearCauseForLiveEvent,
+  attentionSummaryClearCauseForMutation,
+  mutationChangedNoRows,
   shouldInvalidateAttentionSummaryForAgentUpdate,
   shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert,
   shouldInvalidateAttentionSummaryForHeartbeatRunUpdate,
@@ -137,5 +140,29 @@ describe("shouldInvalidateAttentionSummaryForAgentUpdate", () => {
     for (const payload of [null, undefined, {}, { updatedAt }, [], new Map()]) {
       expect(shouldInvalidateAttentionSummaryForAgentUpdate(payload)).toBe(true);
     }
+  });
+});
+
+describe("attention summary clear causes", () => {
+  it("names the table, method, and columns without values", () => {
+    expect(attentionSummaryClearCauseForMutation("issues", "insert", { title: "secret" })).toBe("issues.insert");
+    expect(attentionSummaryClearCauseForMutation("issues", "update", { status: "secret", updatedAt: 1, title: undefined })).toBe("issues.update(status)");
+    expect(attentionSummaryClearCauseForMutation("issues", "update", { a: 1, b: 1, c: 1, d: 1, e: 1 })).toBe("issues.update(a+b+c+d+more)");
+  });
+
+  it("names live events and drops names that are not plain identifiers", () => {
+    expect(attentionSummaryClearCauseForLiveEvent({ type: "activity.logged", payload: { action: "issue.updated" } })).toBe("event.activity.logged(issue.updated)");
+    expect(attentionSummaryClearCauseForLiveEvent({ type: "agent.status", payload: {} })).toBe("event.agent.status");
+    expect(attentionSummaryClearCauseForLiveEvent({ type: 'x", y', payload: { action: "a b" } })).toBe("event.unknown(unknown)");
+  });
+});
+
+describe("mutationChangedNoRows", () => {
+  it("is true only when the result proves that no row changed", () => {
+    expect(mutationChangedNoRows(Object.assign([], { count: 0 }), false)).toBe(true);
+    expect(mutationChangedNoRows(Object.assign([], { count: 2 }), false)).toBe(false);
+    expect(mutationChangedNoRows([], true)).toBe(true);
+    expect(mutationChangedNoRows([{}], true)).toBe(false);
+    for (const unknown of [[], undefined, null, {}]) expect(mutationChangedNoRows(unknown, false)).toBe(false);
   });
 });
