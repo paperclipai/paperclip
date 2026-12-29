@@ -252,15 +252,36 @@ export function groupFastReplies(
     ) continue;
 
     grouped ??= items.slice();
-    grouped[i] = { ...receipt, hasContinuation: true };
+    const receiptIndex = i;
+    let hoistedReportedTasks = receipt.reportedTasks;
+    let hoistedReportedTaskIds: Set<string> | undefined;
+    let hoistedReplyTo = receipt.replyTo;
+    grouped[receiptIndex] = { ...receipt, hasContinuation: true };
     const opening = [receipt.text];
     if (!current) tailOpening = receipt.text;
     while (current) {
       const { reply, turn } = current;
+      if (reply.reportedTasks?.length) {
+        if (!hoistedReportedTasks?.length) {
+          hoistedReportedTasks = reply.reportedTasks;
+        } else {
+          hoistedReportedTaskIds ??= new Set(hoistedReportedTasks.map((task) => task.id));
+          const added = reply.reportedTasks.filter((task) => {
+            if (hoistedReportedTaskIds!.has(task.id)) return false;
+            hoistedReportedTaskIds!.add(task.id);
+            return true;
+          });
+          if (added.length) hoistedReportedTasks = [...hoistedReportedTasks, ...added];
+        }
+      }
+      if (!hoistedReplyTo && reply.replyTo) {
+        hoistedReplyTo = reply.replyTo;
+      }
       const following = continuationAt(items[i + 2]);
       const more = following?.runId === runId && following.authorId === agentId;
+      const { reportedTasks: _droppedReported, replyTo: _droppedReplyTo, ...replyWithoutRef } = reply;
       const continuation = {
-        ...reply,
+        ...replyWithoutRef,
         fastReplyText: more ? receipt.text : opening.join("\n\n"),
         ...(more ? { hasContinuation: true } : {}),
       };
@@ -268,6 +289,14 @@ export function groupFastReplies(
       if (!more) break;
       opening.push(reply.text);
       current = following;
+    }
+    if (hoistedReportedTasks !== receipt.reportedTasks || hoistedReplyTo !== receipt.replyTo) {
+      grouped[receiptIndex] = {
+        ...receipt,
+        hasContinuation: true,
+        ...(hoistedReportedTasks?.length ? { reportedTasks: hoistedReportedTasks } : {}),
+        ...(hoistedReplyTo ? { replyTo: hoistedReplyTo } : {}),
+      };
     }
   }
   return { items: grouped ?? items, tailOpening };

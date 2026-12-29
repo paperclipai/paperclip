@@ -103,6 +103,23 @@ describe("isOnboardingWizardActive", () => {
       isOnboardingWizardActive({ onboardingOpen: true, routeDismissed: true }),
     ).toBe(true);
   });
+
+  it("stays inactive when the route wizard cannot open and onboarding was not explicitly opened", () => {
+    expect(
+      isOnboardingWizardActive({
+        onboardingOpen: false,
+        routeDismissed: false,
+        routeWizardWillOpen: false,
+      }),
+    ).toBe(false);
+    expect(
+      isOnboardingWizardActive({
+        onboardingOpen: true,
+        routeDismissed: false,
+        routeWizardWillOpen: false,
+      }),
+    ).toBe(true);
+  });
 });
 
 describe("isOnboardingOverlayVisible", () => {

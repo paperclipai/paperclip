@@ -4,21 +4,21 @@ import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { CloudInstanceHealthStatus, HealthStatus } from "@/api/health";
+import type { HealthStatus } from "@/api/health";
 import { queryKeys } from "@/lib/queryKeys";
-import { useCloudInstance } from "./useCloudInstance";
+import { useDeploymentHealth } from "./useDeploymentHealth";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
-let captured: CloudInstanceHealthStatus | null = null;
+let captured: HealthStatus | null = null;
 
 function Harness() {
-  captured = useCloudInstance();
+  captured = useDeploymentHealth();
   return null;
 }
 
-describe("useCloudInstance", () => {
+describe("useDeploymentHealth", () => {
   let container: HTMLDivElement;
   let queryClient: QueryClient;
 
@@ -38,13 +38,19 @@ describe("useCloudInstance", () => {
   it("reactively reads the existing health cache without making another request", async () => {
     const fetch = vi.fn();
     vi.stubGlobal("fetch", fetch);
-    const cloud: CloudInstanceHealthStatus = {
-      managed: true,
-      managedBy: "paperclip-cloud",
-      stackSlug: "acme",
-      cloudBaseUrl: "https://app.paperclip.app",
+    const managedHealth: HealthStatus = {
+      status: "ok",
+      auth: {
+        externalSignInUrl: "https://app.paperclip.app/v1/stacks/acme/entry-redirect",
+        externalSignOutUrl: "/cloud/logout",
+        providerLabel: "Paperclip Cloud",
+      },
+      features: {
+        managedRuntime: true,
+        companyCreation: { mode: "external", externalUrl: "https://app.paperclip.app/stacks/new" },
+      },
     };
-    queryClient.setQueryData<HealthStatus>(queryKeys.health, { status: "ok", cloud });
+    queryClient.setQueryData<HealthStatus>(queryKeys.health, managedHealth);
     const root = createRoot(container);
 
     flushSync(() => {
@@ -55,11 +61,11 @@ describe("useCloudInstance", () => {
       );
     });
 
-    expect(captured).toEqual(cloud);
+    expect(captured).toEqual(managedHealth);
     expect(fetch).not.toHaveBeenCalled();
 
     queryClient.setQueryData<HealthStatus>(queryKeys.health, { status: "ok" });
-    await vi.waitFor(() => expect(captured).toBeNull());
+    await vi.waitFor(() => expect(captured).toEqual({ status: "ok" }));
     expect(fetch).not.toHaveBeenCalled();
 
     flushSync(() => root.unmount());

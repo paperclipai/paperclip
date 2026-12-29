@@ -89,8 +89,15 @@ vi.mock("../adapters/use-adapter-capabilities", () => ({
   useAdapterCapabilities: () => () => ({}),
 }));
 
-vi.mock("../hooks/useCloudInstance", () => ({
-  useCloudInstance: () => ({ stackId: "stack-1" }),
+vi.mock("../hooks/useDeploymentHealth", () => ({
+  useDeploymentHealth: () => ({
+    status: "ok",
+    features: {
+      companyCreation: { mode: "external", externalUrl: "https://app.paperclip.app/stacks/new" },
+      managedRuntime: true,
+      trialInferenceAvailable: true,
+    },
+  }),
 }));
 
 vi.mock("./ai-connections/useLocalAiLogin", () => ({
