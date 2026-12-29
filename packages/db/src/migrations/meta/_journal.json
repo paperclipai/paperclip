@@ -4191,15 +4191,22 @@
     {
       "idx": 600,
       "version": "7",
-      "when": 1798555660002,
-      "tag": "0600_last_red_hulk",
+      "when": 1798557549977,
+      "tag": "0600_useful_shiver_man",
       "breakpoints": true
     },
     {
       "idx": 601,
       "version": "7",
-      "when": 1798555698783,
-      "tag": "0601_whole_sinister_six",
+      "when": 1798563756589,
+      "tag": "0601_acoustic_ultron",
+      "breakpoints": true
+    },
+    {
+      "idx": 602,
+      "version": "7",
+      "when": 1798563779192,
+      "tag": "0602_polite_omega_sentinel",
       "breakpoints": true
     }
   ]

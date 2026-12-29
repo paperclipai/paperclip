@@ -76,6 +76,17 @@ export async function loadRunningTaskIds(db: Connection, companyId: string, task
   return new Set(rows.map(row => row.id));
 }
 
+const wakeWaitsCondition = (task: { id: SQL; companyId: SQL }) => sql`exists (select 1 from agent_wakeup_requests wake
+  where wake.company_id = ${task.companyId} and wake.status in ('queued', 'deferred_issue_execution') and wake.payload ->> 'issueId' = ${task.id}::text)`;
+const TASK_WAITS_FOR_RUN = wakeWaitsCondition({ id: sql`task.id`, companyId: sql`task.company_id` });
+
+export async function loadTaskIdsWithWaitingWake(db: Connection, companyId: string, taskIds: readonly string[]) {
+  if (!taskIds.length) return new Set<string>();
+  const rows = Array.from(await db.execute(sql`select task.id from issues task where task.company_id = ${companyId}
+    and task.id = any(${uuidArrayParam(taskIds)}) and ${TASK_WAITS_FOR_RUN}`) as unknown as Iterable<{ id: string }>);
+  return new Set(rows.map(row => row.id));
+}
+
 export async function isHandedOffRun(db: Connection, runId: string) {
   const [row] = Array.from(await db.execute(sql`
     select exists (select 1 from heartbeat_runs run
@@ -97,12 +108,12 @@ export async function loadChatPace(db: Connection, chat: { id: string; companyId
           and reply.deleted_at is null and reply.created_at > message.created_at) as replied_at,
       (select presence.last_active_at from user_presence presence
         where presence.company_id = ${chat.companyId} and presence.user_id = ${chat.conversationUserId}::text) as last_active_at,
-      (select json_agg(json_build_object('askedIn', handoff.source_comment_id))
+      (select json_agg(json_build_object('askedIn', coalesce(handoff.latest_source_comment_id, handoff.source_comment_id)))
         from chat_task_handoffs handoff join issues task on task.id = handoff.task_id and task.company_id = handoff.company_id
         where handoff.company_id = ${chat.companyId} and handoff.conversation_id = ${chat.id}
           and task.status not in ('done', 'cancelled') and task.hidden_at is null
           and task.id <> all(${uuidArrayParam(reportedTaskIds)})
-          and ${TASK_RUNS}) as other_running
+          and (${TASK_RUNS} or (handoff.latest_source_comment_id = message.id and ${TASK_WAITS_FOR_RUN}))) as other_running
     from (select 1) one
     left join lateral (select comment.id, comment.created_at from issue_comments comment
       where comment.company_id = ${chat.companyId} and comment.issue_id = ${chat.id}
