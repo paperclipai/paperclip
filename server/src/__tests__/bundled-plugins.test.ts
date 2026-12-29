@@ -950,7 +950,20 @@ describe("ensureBundledPlugins", () => {
       ...kubernetes,
       id: "paperclip-cloud.plugin-byoc",
       version: "0.1.0",
+      environmentDrivers: [
+        {
+          driverKey: "azure-foundry",
+          kind: "sandbox_provider" as const,
+          displayName: "Azure Foundry (Hosted Agents & BYO AKS)",
+          configSchema: { type: "object" },
+        },
+      ],
     };
+    const handoverSandboxProviderState = vi.fn().mockResolvedValue({
+      leasesUpdated: 1,
+      creationOperationsUpdated: 0,
+    });
+    const callOrder: string[] = [];
     const { deps } = makeDeps({
       rows: {
         "paperclip.azure-foundry-sandbox-provider": {
@@ -968,6 +981,15 @@ describe("ensureBundledPlugins", () => {
         },
       },
     });
+    deps.handoverSandboxProviderState = vi.fn(async (input) => {
+      callOrder.push("handover");
+      return await handoverSandboxProviderState(input);
+    });
+    const origUpdateStatus = deps.registry.updateStatus;
+    deps.registry.updateStatus = vi.fn(async (id, input) => {
+      callOrder.push(`updateStatus:${id}:${input.status}`);
+      return await origUpdateStatus(id, input);
+    });
     (deps.loader.loadManifest as ReturnType<typeof vi.fn>).mockResolvedValue(byocManifest);
 
     await ensureBundledPlugins(
@@ -983,9 +1005,18 @@ describe("ensureBundledPlugins", () => {
       { reinstallUninstalled: true },
     );
 
+    expect(handoverSandboxProviderState).toHaveBeenCalledWith({
+      driverKey: "azure-foundry",
+      fromPluginId: "legacy-foundry-id",
+      fromPluginKey: "paperclip.azure-foundry-sandbox-provider",
+      toPluginId: "byoc-id",
+      toPluginKey: "paperclip-cloud.plugin-byoc",
+    });
     expect(deps.registry.updateStatus).toHaveBeenCalledWith("legacy-foundry-id", {
       status: "uninstalled",
       lastError: null,
     });
+    // Lease handover executes strictly before marking the superseded plugin uninstalled.
+    expect(callOrder).toEqual(["handover", "updateStatus:legacy-foundry-id:uninstalled"]);
   });
 });

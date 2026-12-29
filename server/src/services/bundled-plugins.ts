@@ -1,6 +1,8 @@
 import path from "node:path";
 import fs from "node:fs";
 import { isDeepStrictEqual } from "node:util";
+import { and, eq, ne, sql } from "drizzle-orm";
+import { environmentLeases, sandboxCreationOperations, type Db } from "@paperclipai/db";
 import { isCloudManagedInstance } from "./cloud-instance.js";
 import { pluginManifestJson } from "./bundled-plugin-package.js";
 import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
@@ -182,13 +184,64 @@ function isInsideRoot(candidate: string, root: string): boolean {
  * startup does not attempt to load a removed built-in bundle.
  */
 export const RETIRED_BUNDLED_PLUGIN_ALIASES: Readonly<
-  Record<string, { distributionKey: string; retiredPluginKey: string }>
+  Record<string, { driverKey: string; distributionKey: string; retiredPluginKey: string }>
 > = {
   "azure-foundry": {
+    driverKey: "azure-foundry",
     distributionKey: "byoc",
     retiredPluginKey: "paperclip.azure-foundry-sandbox-provider",
   },
 };
+
+export interface SupersededSandboxProviderHandoverInput {
+  driverKey: string;
+  fromPluginId: string;
+  fromPluginKey: string;
+  toPluginId: string;
+  toPluginKey: string;
+}
+
+export async function handoverSupersededSandboxProviderState(
+  db: Db,
+  input: SupersededSandboxProviderHandoverInput,
+): Promise<{ leasesUpdated: number; creationOperationsUpdated: number }> {
+  return db.transaction(async (tx) => {
+    const updatedLeases = await tx
+      .update(environmentLeases)
+      .set({
+        metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || jsonb_build_object('pluginId', ${input.toPluginId}::text, 'pluginKey', ${input.toPluginKey}::text)`,
+        updatedAt: new Date(),
+      })
+      .where(
+        and(
+          sql`coalesce(${environmentLeases.provider}, ${environmentLeases.metadata}->>'provider') = ${input.driverKey}`,
+          sql`(${environmentLeases.metadata}->>'pluginId' = ${input.fromPluginId} or ${environmentLeases.metadata}->>'pluginKey' = ${input.fromPluginKey})`,
+        ),
+      )
+      .returning({ id: environmentLeases.id });
+
+    const updatedOperations = await tx
+      .update(sandboxCreationOperations)
+      .set({
+        pluginId: input.toPluginId,
+        metadata: sql`case when coalesce(${sandboxCreationOperations.metadata}, '{}'::jsonb) ? 'pluginId' or coalesce(${sandboxCreationOperations.metadata}, '{}'::jsonb) ? 'pluginKey' then coalesce(${sandboxCreationOperations.metadata}, '{}'::jsonb) || jsonb_build_object('pluginId', ${input.toPluginId}::text, 'pluginKey', ${input.toPluginKey}::text) else ${sandboxCreationOperations.metadata} end`,
+        updatedAt: new Date(),
+      })
+      .where(
+        and(
+          eq(sandboxCreationOperations.driverKey, input.driverKey),
+          ne(sandboxCreationOperations.state, "resolved"),
+          sql`(${sandboxCreationOperations.pluginId} = ${input.fromPluginId}::uuid or ${sandboxCreationOperations.metadata}->>'pluginId' = ${input.fromPluginId} or ${sandboxCreationOperations.metadata}->>'pluginKey' = ${input.fromPluginKey})`,
+        ),
+      )
+      .returning({ id: sandboxCreationOperations.id });
+
+    return {
+      leasesUpdated: updatedLeases.length,
+      creationOperationsUpdated: updatedOperations.length,
+    };
+  });
+}
 
 export function resolveBundledPluginInstalls(
   keys: readonly string[],
@@ -288,6 +341,15 @@ export interface BundledPluginProvisionerDeps {
   };
   /** Overridable for tests; defaults to checking `dist/manifest.js`. */
   bundleManifestExists?: (localPath: string) => boolean;
+  /**
+   * Optional transactional handover hook that transfers saved sandbox leases
+   * and in-flight creation operations pinned to a superseded built-in plugin
+   * (`metadata.pluginId` / `plugin_id`) over to the active replacement plugin
+   * strictly before retiring the superseded row.
+   */
+  handoverSandboxProviderState?: (
+    input: SupersededSandboxProviderHandoverInput,
+  ) => Promise<{ leasesUpdated: number; creationOperationsUpdated: number }>;
 }
 
 function defaultBundleManifestExists(localPath: string): boolean {
@@ -414,7 +476,7 @@ async function reenableErroredBundledPlugin(
   existing: RegistryPluginRow,
   install: ResolvedBundledPlugin,
   deps: BundledPluginProvisionerDeps,
-): Promise<void> {
+): Promise<boolean> {
   deps.logger.warn(
     {
       pluginId: existing.id,
@@ -429,11 +491,13 @@ async function reenableErroredBundledPlugin(
       { pluginId: existing.id, pluginKey: install.pluginKey },
       "bundled plugin reset to ready; the startup loader will activate it",
     );
+    return true;
   } catch (err) {
     deps.logger.error(
       { err, pluginId: existing.id, pluginKey: install.pluginKey },
       "Failed to re-enable errored bundled plugin; continuing boot (degraded: plugin unavailable)",
     );
+    return false;
   }
 }
 
@@ -441,21 +505,21 @@ async function approvePendingDistributionPlugin(
   existing: RegistryPluginRow,
   install: ResolvedBundledPlugin,
   deps: BundledPluginProvisionerDeps,
-): Promise<void> {
+): Promise<boolean> {
   try {
     if (!deps.registry.wasOperatorDisabled) {
       deps.logger.warn(
         { pluginId: existing.id, pluginKey: install.pluginKey },
         "operator disable history lookup is unavailable; leaving managed distribution plugin upgrade_pending",
       );
-      return;
+      return false;
     }
     if (await deps.registry.wasOperatorDisabled(existing.id)) {
       deps.logger.info(
         { pluginId: existing.id, pluginKey: install.pluginKey },
         "managed distribution plugin was previously disabled by an operator; leaving upgrade_pending",
       );
-      return;
+      return false;
     }
     deps.logger.info(
       {
@@ -470,11 +534,13 @@ async function approvePendingDistributionPlugin(
       { pluginId: existing.id, pluginKey: install.pluginKey },
       "managed distribution plugin promoted to ready; the startup loader will activate it",
     );
+    return true;
   } catch (err) {
     deps.logger.error(
       { err, pluginId: existing.id, pluginKey: install.pluginKey },
       "Failed to auto-approve managed distribution plugin; continuing boot (degraded: plugin unavailable)",
     );
+    return false;
   }
 }
 
@@ -502,22 +568,38 @@ async function approvePendingDistributionPlugin(
  */
 async function retireSupersededBundledPluginsForInstall(
   install: ResolvedBundledPlugin,
+  replacement: { id: string; manifest: PaperclipPluginManifestV1 | undefined },
   deps: BundledPluginProvisionerDeps,
 ): Promise<void> {
   if (!install.distribution) return;
   for (const alias of Object.values(RETIRED_BUNDLED_PLUGIN_ALIASES)) {
     if (alias.distributionKey !== install.key) continue;
+    const declaresReplacementDriver = replacement.manifest?.environmentDrivers?.some(
+      (driver) => driver.driverKey === alias.driverKey && driver.kind === "sandbox_provider",
+    );
+    if (!declaresReplacementDriver) continue;
     try {
       const legacy = await deps.registry.getByKey(alias.retiredPluginKey);
-      if (!legacy || legacy.status === "uninstalled") continue;
+      if (!legacy) continue;
+      if (deps.handoverSandboxProviderState) {
+        await deps.handoverSandboxProviderState({
+          driverKey: alias.driverKey,
+          fromPluginId: legacy.id,
+          fromPluginKey: alias.retiredPluginKey,
+          toPluginId: replacement.id,
+          toPluginKey: install.pluginKey,
+        });
+      }
+      if (legacy.status === "uninstalled") continue;
       await deps.registry.updateStatus(legacy.id, { status: "uninstalled", lastError: null });
       deps.logger.info(
         {
           retiredPluginId: legacy.id,
           retiredPluginKey: alias.retiredPluginKey,
+          supersededByPluginId: replacement.id,
           supersededByPluginKey: install.pluginKey,
         },
-        "retired superseded built-in plugin after distribution replacement provisioning",
+        "retired superseded built-in plugin after handing over saved leases to distribution replacement",
       );
     } catch (err) {
       deps.logger.error(
@@ -568,9 +650,16 @@ export async function ensureBundledPlugins(
           opts.autoApproveDistributionCapabilities,
         );
         if (reconciledStatus === "upgrade_pending" || reconciledStatus === "failed") continue;
+        const replacementManifest = verifiedManifest ?? existing.manifestJson;
         if (existing.status === "error") {
-          await reenableErroredBundledPlugin(existing, install, deps);
-          await retireSupersededBundledPluginsForInstall(install, deps);
+          const reenabled = await reenableErroredBundledPlugin(existing, install, deps);
+          if (reenabled) {
+            await retireSupersededBundledPluginsForInstall(
+              install,
+              { id: existing.id, manifest: replacementManifest },
+              deps,
+            );
+          }
           continue;
         }
         if (
@@ -579,11 +668,23 @@ export async function ensureBundledPlugins(
           install.distribution &&
           existing.status === "upgrade_pending"
         ) {
-          await approvePendingDistributionPlugin(existing, install, deps);
-          await retireSupersededBundledPluginsForInstall(install, deps);
+          const approved = await approvePendingDistributionPlugin(existing, install, deps);
+          if (approved) {
+            await retireSupersededBundledPluginsForInstall(
+              install,
+              { id: existing.id, manifest: replacementManifest },
+              deps,
+            );
+          }
           continue;
         }
-        await retireSupersededBundledPluginsForInstall(install, deps);
+        if (existing.status === "ready") {
+          await retireSupersededBundledPluginsForInstall(
+            install,
+            { id: existing.id, manifest: replacementManifest },
+            deps,
+          );
+        }
         deps.logger.info(
           { pluginKey: install.pluginKey, status: existing.status },
           "bundled plugin already present; skipping auto-install",
@@ -619,7 +720,11 @@ export async function ensureBundledPlugins(
       const installed = await deps.registry.getByKey(discovered.manifest.id);
       if (installed) {
         await deps.lifecycle.load(installed.id);
-        await retireSupersededBundledPluginsForInstall(install, deps);
+        await retireSupersededBundledPluginsForInstall(
+          install,
+          { id: installed.id, manifest: verifiedManifest ?? installed.manifestJson },
+          deps,
+        );
         deps.logger.info(
           { pluginId: installed.id, pluginKey: installed.pluginKey },
           "bundled plugin auto-installed and loaded",
