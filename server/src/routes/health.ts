@@ -17,6 +17,7 @@ import {
 } from "../dev-server-status.js";
 import { logger } from "../middleware/logger.js";
 import { getServerInfoSnapshot, type ServerInfoSnapshot } from "../server-info.js";
+import { displayHomePathsInValue } from "../display-home-path.js";
 import {
   getCloudStackContext,
   isCloudManagedInstance,
@@ -266,6 +267,8 @@ export function healthRoutes(
   });
 
   router.get("/", observeCloudBootstrapHealth(async (req, res) => {
+    const sendJson = res.json.bind(res);
+    res.json = (body?: unknown) => sendJson(displayHomePathsInValue(body));
     const actorType = "actor" in req ? req.actor?.type : null;
     const exposeFullDetails = shouldExposeFullHealthDetails(
       actorType,
