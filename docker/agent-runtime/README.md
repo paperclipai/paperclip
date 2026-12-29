@@ -40,7 +40,7 @@ exec path sources `nvm`. For the full exec-path contract, see
 
 ## Building Locally
 
-All targets build `linux/amd64` by default (see `buildx-bake.hcl`). Derived images chain off the `base` target through bake `contexts`, so the literal registry in each `FROM` line is overridden at build time and the whole family builds in one pass without pushing intermediates.
+All targets build `linux/amd64` and `linux/arm64` by default (see `buildx-bake.hcl`). `--load` can only load one platform into the local image store, so add `--set "*.platform=linux/arm64"` (or `linux/amd64`) to load a single platform. Building the non-native platform needs QEMU emulation (`docker run --privileged --rm tonistiigi/binfmt --install arm64`). Derived images chain off the `base` target through bake `contexts`, so the literal registry in each `FROM` line is overridden at build time and the whole family builds in one pass without pushing intermediates.
 
 ```bash
 docker buildx bake -f docker/agent-runtime/buildx-bake.hcl --load
