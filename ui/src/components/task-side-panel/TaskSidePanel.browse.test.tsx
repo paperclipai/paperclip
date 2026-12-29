@@ -65,7 +65,15 @@ let root: Root, container: HTMLDivElement, client: QueryClient;
 
 function PeekProbe() {
   const peek = useTaskPanelPeek();
-  return <button type="button" onClick={() => peek?.open({ taskRef: "TASK-2", title: "Other task" })}>{peek ? "probe" : "no peek"}</button>;
+  return (
+    <button
+      type="button"
+      data-opens-on-click={peek?.opensOnClick ? "true" : "false"}
+      onClick={() => peek?.open({ taskRef: "TASK-2", title: "Other task" })}
+    >
+      {peek ? "probe" : "no peek"}
+    </button>
+  );
 }
 
 async function render(props: Partial<TaskSidePanelProps> = {}) {
@@ -138,6 +146,7 @@ it("lets the panel's own task lists open a task beside them, once per task", asy
   await act(async () => (launcherTasks as HTMLElement).click());
   expect(tabs()).toEqual(["Properties", "Tasks*"]);
   const probe = () => [...container.querySelectorAll<HTMLButtonElement>("button")].find((element) => element.textContent === "probe")!;
+  expect(probe().getAttribute("data-opens-on-click")).toBe("true");
   await act(async () => probe().click());
   expect(tabs()).toEqual(["Properties", "Tasks", "TASK-2*"]);
   await act(async () => [...container.querySelectorAll<HTMLButtonElement>('[role="tab"]')].find((tab) => tab.textContent === "Tasks")!.click());
