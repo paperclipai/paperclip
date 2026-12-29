@@ -829,8 +829,21 @@ return (rawBridge, toolsJson, argsJson, maxBufferBytes) => {
     let text = "";
     for (;;) {
       const page = await callTool("call_api", { ...request, responseText: { offsetBytes } });
-      if (!page.ok) throw new _TypeError("API GET failed (" + page.status + ")" + (page.error ? ": " + page.error : ""));
       const window = page.responseText;
+      if (!page.ok) {
+        let detail = page.error;
+        if (!detail && page.status === 400 && window?.offsetBytes === 0 &&
+            window.nextOffsetBytes === null && typeof page.data === "string" &&
+            page.contentType?.startsWith("application/json")) {
+          try {
+            const message = _JSONParse(page.data)?.error;
+            if (typeof message === "string") detail = message.slice(0, 512);
+          } catch {
+            detail = undefined;
+          }
+        }
+        throw new _TypeError("API GET failed (" + page.status + ")" + (detail ? ": " + detail : ""));
+      }
       if (offsetBytes === 0) pagination = page.pagination;
       totalBytes ??= window?.totalBytes;
       if (typeof page.data !== "string" || window?.offsetBytes !== offsetBytes ||

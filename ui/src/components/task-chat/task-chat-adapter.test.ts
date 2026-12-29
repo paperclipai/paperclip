@@ -471,4 +471,99 @@ describe("groupFastReplies", () => {
     expect(grouped.filter(item => item.kind === "message" && item.fastReplyText)).toHaveLength(500);
     expect(items[1]).not.toHaveProperty("hasContinuation");
   });
+
+  it("hoists replyTo and reportedTasks from continuations onto the opening fast_response receipt", () => {
+    const prompt = { kind: "message" as const, id: "user-1", author: "human" as const, text: "can we fix the root cause please" };
+    const replyTo = { id: "user-1", authorName: "You", excerpt: "can we fix the root cause please" };
+    const reportedTasks = [{ id: "h1", issueId: "t1", identifier: "PAP-1", title: "Fix monitor loop", status: "done" as const }];
+    const comments = new Map<string, IssueChatComment>([
+      ["user-1", { consumedByRunId: "run" } as IssueChatComment],
+      [receipt.id, { fastResponseSourceCommentId: "user-1" } as IssueChatComment],
+    ]);
+
+    const { items: withReplyTo } = groupFastReplies([prompt, receipt, { ...answer, replyTo }], comments);
+    expect(withReplyTo[1]).toMatchObject({ id: receipt.id, hasContinuation: true, replyTo });
+    expect(withReplyTo[2]).toMatchObject({ id: answer.id, fastReplyText: receipt.text });
+    expect(withReplyTo[2]).not.toHaveProperty("replyTo");
+
+    const turn = {
+      id: "turn-1",
+      kind: "turn" as const,
+      sourceRunId: "run",
+      standaloneHeader: true,
+      settled: true,
+      agent,
+      items: [],
+      summary: { toolCount: 1, added: 0, removed: 0 },
+      finalResponse: { ...answer, replyTo, reportedTasks },
+    };
+    const { items: withTurn } = groupFastReplies([prompt, receipt, turn], comments);
+    expect(withTurn[1]).toMatchObject({ id: receipt.id, hasContinuation: true, replyTo, reportedTasks });
+    const groupedTurn = withTurn[2];
+    expect(groupedTurn?.kind).toBe("turn");
+    if (groupedTurn?.kind === "turn") {
+      expect(groupedTurn.finalResponse).toMatchObject({ id: answer.id, fastReplyText: receipt.text });
+      expect(groupedTurn.finalResponse).not.toHaveProperty("replyTo");
+      expect(groupedTurn.finalResponse).not.toHaveProperty("reportedTasks");
+    }
+  });
+
+  it("merges reportedTasks by task ID across multiple continuation replies in the same run", () => {
+    const prompt = { kind: "message" as const, id: "user-1", author: "human" as const, text: "check both tasks" };
+    const taskA = { id: "h1", issueId: "t1", identifier: "PAP-1", title: "Fix monitor loop", status: "done" as const };
+    const taskB = { id: "h2", issueId: "t2", identifier: "PAP-2", title: "Fix reply header", status: "done" as const };
+    const taskC = { id: "h3", issueId: "t3", identifier: "PAP-3", title: "Add browser check", status: "in_progress" as const };
+    const comments = new Map<string, IssueChatComment>([
+      ["user-1", { consumedByRunId: "run" } as IssueChatComment],
+      [receipt.id, { fastResponseSourceCommentId: "user-1" } as IssueChatComment],
+    ]);
+
+    const firstReply = { ...answer, id: "answer-1", text: "First update.", reportedTasks: [taskA, taskB] };
+    const secondReply = { ...answer, id: "answer-2", text: "Second update.", reportedTasks: [taskB, taskC] };
+    const { items } = groupFastReplies([prompt, receipt, firstReply, secondReply], comments);
+
+    expect(items[1]).toMatchObject({
+      id: receipt.id,
+      hasContinuation: true,
+      reportedTasks: [taskA, taskB, taskC],
+    });
+    expect(items[2]).not.toHaveProperty("reportedTasks");
+    expect(items[3]).not.toHaveProperty("reportedTasks");
+  });
+
+  it("carries referencedAttachments from comments onto TaskChatMessageItem", () => {
+    const referencedAttachments = [
+      {
+        id: "2db7d97b-23ba-4015-a714-ef6881bc9926",
+        contentType: "image/png",
+        byteSize: 2048,
+        originalFilename: "dark-mode.png",
+        contentPath: "/api/attachments/2db7d97b-23ba-4015-a714-ef6881bc9926/content",
+        openPath: "/api/attachments/2db7d97b-23ba-4015-a714-ef6881bc9926/content",
+        downloadPath: "/api/attachments/2db7d97b-23ba-4015-a714-ef6881bc9926/content?download=1",
+      },
+    ];
+    const items = commentsToTaskChatItems([
+      {
+        id: "c-ref",
+        companyId: "co-1",
+        issueId: "chat-1",
+        authorType: "agent",
+        authorAgentId: "agent-1",
+        authorUserId: null,
+        body: "See [dark mode](/api/attachments/2db7d97b-23ba-4015-a714-ef6881bc9926/content)",
+        presentation: null,
+        metadata: null,
+        referencedAttachments,
+        createdAt: new Date("2026-12-29T12:00:00Z"),
+        updatedAt: new Date("2026-12-29T12:00:00Z"),
+      },
+    ]);
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({
+      kind: "message",
+      id: "c-ref",
+      referencedAttachments,
+    });
+  });
 });

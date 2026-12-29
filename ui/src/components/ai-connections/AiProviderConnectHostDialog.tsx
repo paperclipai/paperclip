@@ -20,7 +20,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
+import { useHarnessPolicy } from "@/hooks/useHarnessPolicy";
 import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
 import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
@@ -290,7 +290,7 @@ function Step2ConnectModelContent({
     context: { antigravityCandidateModel?: string },
   ) => void;
 }) {
-  const harnessPolicy = useCloudHarnessPolicy();
+  const harnessPolicy = useHarnessPolicy();
 
   const targetAgentIds = agentIds ?? [];
   const primaryAgentId = targetAgentIds[0];

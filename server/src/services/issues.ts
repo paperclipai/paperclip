@@ -69,6 +69,7 @@ import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
 import { requestRestorePointDeletion } from "./git-restore-point-ledger.js";
 import { requestIssueConnectionContentDeletion } from "./tool-access/connections/issue-content-deletion.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { searchWords } from "./search-words.js";
 import { recordChatHandoff, recordAcceptedChatHandoff, lockAcceptedChatHandoffSource, recordChatCompletion, existingChatCompletionReply, acknowledgeChatCompletionReply } from "./chat-completion-delivery.js";
 import { mirrorSlackBoardComment, slackBoardReplyBindings } from "./slack-board-messages.js";
 import { compileSqlTemplate, executeUnsafeSql, getUnsafeSqlClient, preparedStatement, preparedStatements, type CompiledSqlTemplate } from "./prepared-statements.js";
@@ -10065,7 +10066,8 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       });
       // PostgreSQL's C collation can fold ASCII. Keep non-ASCII rows as
       // candidates so the caller can apply the existing JavaScript case fold.
-      const asciiQuery = /^[\x01-\x7f]+$/.test(filters.query);
+      const words = searchWords(filters.query).slice(0, 20);
+      const asciiQuery = words.length > 0 && /^[\x01-\x7f]+$/.test(filters.query);
       const text = sql`(coalesce(${issues.identifier}, 'null') || ' ' || ${issues.title} || ' ' ||
         coalesce(left(${issues.description}, ${ISSUE_LIST_DESCRIPTION_MAX_CHARS}), ''))`;
       const rows = await db.select(nativeSearchTaskSelect).from(issues).where(and(
@@ -10073,7 +10075,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         // Native status inputs are exact values. List query strings support commas and trimming.
         filters.statuses.length ? inArray(issues.status, filters.statuses) : undefined,
         asciiQuery ? sql`(octet_length(convert_to(${text}, 'UTF8')) <> char_length(${text})
-          OR strpos(lower(${text} COLLATE "C"), ${filters.query}) > 0)` : undefined,
+          OR (${sql.join(words.map(word => sql`strpos(lower(${text} COLLATE "C"), ${word}) > 0`), sql` AND `)}))` : undefined,
       )).orderBy(asc(issues.id)).limit(filters.limit);
       return rows.map(row => ({
         ...row,

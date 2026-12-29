@@ -143,7 +143,7 @@ import {
 import {
   describePriorSandboxLeaseStatuses, describeUnansweredToolInputs, isToolInputEvent, toolInputCallId,
 } from "./native-unanswered-tool-inputs.js";
-import { createRunPreparationTiming } from "../execution-preparation-timing.js";
+import { createRunPreparationTiming, withControllerOperation } from "../execution-preparation-timing.js";
 import { endRunStartup, noteRunStartupSessionResumed } from "../run-startup-stage.js";
 import { CONFIGURED_ENVIRONMENT_KEYS, configuredEnvironment, PROVIDER_CREDENTIAL_ENVIRONMENT_KEYS } from "../../vendor/paperclip-runner/index.js";
 import { pluginTaskConfiguredEnvironment } from "./plugin-configured-environment.js";
@@ -175,7 +175,7 @@ import { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
 import { redactNativeFailureError } from "./native-failure-redaction.js";
 import { parseCodexCliVersion } from "./codex-runtime-compatibility.js";
 import { createNativeToolTrace, type NativeToolTrace } from "./native-tool-trace.js";
-import { createNativeProviderFailureObservation, nativeAttemptProviderFailure, nativeProviderUsageLimitFromEvent, type NativeTurnFailureDiagnostic } from "./native-provider-failure.js";
+import { ACPX_STALLED_TOOL_ERROR_CODE, createNativeProviderFailureObservation, nativeAttemptProviderFailure, nativeProviderUsageLimitFromEvent, type NativeTurnFailureDiagnostic } from "./native-provider-failure.js";
 import { explainNativeTurnFailure } from "./native-run-failure-explanation.js";
 import { nativeStartupRetryExhaustedAction, nativeStartupRetryWait, planNativeStartupRetry } from "./native-startup-retry.js";
 import { nativeToolCatalogFallbackMode, openWithNativeToolCatalog, type NativeToolCatalogStartup } from "./native-tool-catalog-fallback.js";
@@ -12272,6 +12272,7 @@ export function nativeSessionFailureDisposition(
     sourceFailureCode === "runner_remote_artifact_verification_failed" ||
     sourceFailureCode === "runner_remote_provider_verification_unavailable" && !options.freshBootstrap ||
     sourceFailureCode === "native_provider_terminal_failed" ||
+    sourceFailureCode === ACPX_STALLED_TOOL_ERROR_CODE ||
     sourceFailureCode === NATIVE_PROVIDER_STATE_INCOMPATIBLE ||
     sourceFailureCode === NATIVE_PROVIDER_SIDE_EFFECT_PENDING ||
     sourceFailureCode === NATIVE_CURRENT_WAKE_COMMENTS_UNREAD ||
@@ -12765,6 +12766,7 @@ function classifyNativeSessionFailure(
   | "native_permission_declined"
   | typeof NATIVE_RUN_PAYLOAD_TOO_LARGE
   | "native_provider_terminal_failed"
+  | typeof ACPX_STALLED_TOOL_ERROR_CODE
   | "native_governed_wait_settlement_pending"
   | typeof NATIVE_PROVIDER_STATE_INCOMPATIBLE
   | typeof NATIVE_PROVIDER_SIDE_EFFECT_PENDING
@@ -12841,6 +12843,7 @@ function classifyNativeSessionFailure(
   if (error instanceof NativeProviderSideEffectPendingError) return NATIVE_PROVIDER_SIDE_EFFECT_PENDING;
   if (error instanceof NativeProviderTerminalFailure) {
     if (error.providerCode === "approval_required") return "native_provider_approval_required";
+    if (error.providerCode === ACPX_STALLED_TOOL_ERROR_CODE) return ACPX_STALLED_TOOL_ERROR_CODE;
     // A /swarm turn the swarm route failed by its own closed code (no result,
     // helpers timed out, a blocked escape): each automatic attempt is a full,
     // billed swarm, so the person decides whether to retry it. Interruptions
@@ -15090,7 +15093,9 @@ async function executePaperclipNativeSessionAttempt(
       let outcome: "ok" | "failed" = "failed";
       let attributes: Record<string, string | number | boolean> | undefined;
       try {
-        const result = await rawTimeController(phase, work);
+        const result = await (scope && activeControllerTrace
+          ? activeControllerTrace.run(scope, () => withControllerOperation(phase, work))
+          : rawTimeController(phase, work));
         outcome = "ok";
         if (phase === "assigned_mcp" && result && typeof result === "object" && "cacheMeta" in result) {
           const meta = (
@@ -15286,7 +15291,7 @@ async function executePaperclipNativeSessionAttempt(
       await trace.end(environmentScope, { endedAtMs: environmentEndedAtMs, deferRunLog: true });
     }
     for (const span of pendingControllerSpans.splice(0)) {
-      await trace.record(span, { deferRunLog: true });
+      await trace.record({ ...span, preparationExport: "local" }, { deferRunLog: true });
     }
   });
   let retainedTransition: VerifiedWarmTransitionBinding | undefined;
@@ -19252,7 +19257,7 @@ async function executePaperclipNativeSessionAttempt(
                     ? NATIVE_SANDBOX_DISK_FULL_ACTION
                   : sourceFailureCode === NATIVE_RUN_PAYLOAD_TOO_LARGE
                     ? NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION
-                  : sourceFailureCode === "native_provider_terminal_failed"
+                  : sourceFailureCode === "native_provider_terminal_failed" || sourceFailureCode === ACPX_STALLED_TOOL_ERROR_CODE
                     ? "The provider session is permanently unusable. Verify stopped execution, completed actions, and task context before starting a linked continuation."
                   : sourceFailureCode === "native_governed_wait_settlement_pending"
                     ? "The work and waiting state are saved. Confirm shutdown of the retained execution and settle that same handoff without repeating provider work."
@@ -19573,7 +19578,7 @@ async function executePaperclipNativeSessionAttempt(
                 ? NATIVE_SANDBOX_DISK_FULL_ACTION
               : sourceFailureCode === NATIVE_RUN_PAYLOAD_TOO_LARGE
                 ? NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION
-              : sourceFailureCode === "native_provider_terminal_failed"
+              : sourceFailureCode === "native_provider_terminal_failed" || sourceFailureCode === ACPX_STALLED_TOOL_ERROR_CODE
                 ? "Verify that the failed provider stopped and reconcile its action outcomes. A linked continuation can proceed only after these checks succeed."
               : sourceFailureCode === "native_provider_model_rejected" && !recoveryEvidence.providerSessionEstablished
                 ? NATIVE_STARTUP_MODEL_REJECTED_ACTION

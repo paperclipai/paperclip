@@ -1193,10 +1193,26 @@ export type IssueCommentDerivedAuthorSource =
   | "run_id"
   | "run_log_comment_post";
 
+export interface IssueCommentReferencedAttachment {
+  id: string;
+  contentType: string;
+  byteSize: number;
+  originalFilename: string | null;
+  contentPath: string;
+  openPath: string;
+  downloadPath: string;
+}
+
 export interface IssueComment {
   clientRequestId?: string | null;
   replyToCommentId?: string | null;
   reactions?: CommentReaction[];
+  /**
+   * Server-resolved metadata for `/api/attachments/<id>/content` links inside
+   * `body` that the requesting actor is authorized to read (including
+   * attachments owned by handed-off or linked tasks).
+   */
+  referencedAttachments?: IssueCommentReferencedAttachment[];
   conversationSessionGeneration?: number | null;
   id: string;
   companyId: string;
@@ -1468,7 +1484,10 @@ export interface ConversationTaskHandoff {
    * settled that completion delivery; null while it is still owed. */
   completionReportCommentId?: string | null;
   reportCommentIds?: string[];
+  checkInCommentIds?: string[];
   reportingRunId?: string | null;
+  origin?: "created" | "followed";
+  sentMessages?: { commentId: string; runId: string }[];
   sourceCommentId?: string | null;
   group?: TaskGroup;
   groupReason?: string;

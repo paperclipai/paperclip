@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { Board, type Row } from "./client.js";
-import { answerTo, FINISHED, handedOff } from "./metrics.js";
+import { answerTo, FINISHED, handedOff, ownReactions } from "./metrics.js";
 import type { Scenario, Step, Trace, TraceTask, WaitFor } from "./types.js";
 
 const POLL_MS = 1_000;
@@ -58,6 +58,7 @@ export async function runScenario(board: Board, scenario: Scenario, options: { p
   let trace = empty(scenario, options, startedAt, chat.id);
   const observe = async () => { trace = await snapshot(board, trace, { companyId: company.id, chatId: chat.id, warmup, steps, steered, history }); };
   if (scenario.task) await board.post(`/companies/${company.id}/issues`, { ...scenario.task, status: "todo", assigneeAgentId: agent.id });
+  if (scenario.taskFirst) while (!trace.tasks.some(task => task.statuses.at(-1)?.status === "done") && Date.now() < deadline) { await observe(); await sleep(POLL_MS); }
   for (const step of scenario.steps) {
     while (step.waitFor && !reached(trace, step.waitFor) && Date.now() < deadline) { await observe(); await sleep(POLL_MS); }
     await pause((step.after ?? 0) * 1_000, observe);
@@ -72,6 +73,7 @@ export async function runScenario(board: Board, scenario: Scenario, options: { p
       });
     steps.set((comment.comment ?? comment).id, step.key);
     void steer(board, chat.id, (comment.comment ?? comment).id, steered);
+    await observe();
     console.log(`    ${((sentAt - startedAt) / 1000).toFixed(0).padStart(4)} s  sent ${step.key}`);
   }
   let quietSince: number | null = null;
@@ -124,7 +126,7 @@ function reached(trace: Trace, state: WaitFor): boolean {
   }
   const settled = trace.tasks.every(task => [...FINISHED, "blocked", "in_review", "backlog"].includes(task.statuses.at(-1)?.status ?? ""));
   if (!sent.length) return trace.tasks.length > 0 && !trace.runs.some(active) && settled;
-  return Boolean(last) && !trace.runs.some(active) && (reached(trace, "reply") || trace.cards.length > 0 || last!.reactions.length > 0) && settled;
+  return Boolean(last) && !trace.runs.some(active) && (reached(trace, "reply") || trace.cards.length > 0 || ownReactions(last!).length > 0) && settled;
 }
 function replyTarget(trace: Trace, step: Step, steps: Map<string, string>) {
   if (step.replyTo) return [...steps].find(([, key]) => key === step.replyTo)?.[0];
@@ -180,7 +182,7 @@ async function snapshot(board: Board, previous: Trace, scope: {
       id: issue.id, identifier: issue.identifier, title: issue.title, description: issue.description ?? "", createdAt: at(issue.createdAt),
       createdByRunId: issue.createdByRunId ?? null, parentId: issue.parentId ?? null, sourceMessageId: handed.get(issue.id)?.sourceCommentId ?? null, handedOff: handed.has(issue.id), ...seen,
       documents: documents ?? earlier!.documents,
-      comments: taskComments?.map(row => ({ actor: row.authorAgentId ? "agent" as const : "person" as const, body: row.body, at: at(row.createdAt) })) ?? earlier!.comments,
+      comments: taskComments?.map(row => ({ actor: row.authorAgentId ? "agent" as const : "person" as const, body: row.body, at: at(row.createdAt), runId: row.createdByRunId ?? null })) ?? earlier!.comments,
     });
   }
   const knownCards = new Map(previous.cards.map(card => [card.id, card]));
