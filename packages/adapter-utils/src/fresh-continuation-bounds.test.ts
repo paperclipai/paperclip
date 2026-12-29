@@ -65,6 +65,35 @@ describe("fresh task history rendering", () => {
     expect(history).toContain("WAKE REQUEST");
   });
 
+  it("bounds a fresh comment wake even when it already carries a bounded summary", () => {
+    // Shape replayed from a fresh production comment wake: full coverage, a
+    // bounded summary and two pending comments. Content remains synthetic.
+    const base = fixture();
+    const messages = base.executionContinuation.messages.slice(0, 583);
+    messages[100] = { ...messages[100]!, authorType: "agent", body: "Older agent comment" };
+    messages[576] = { ...messages[576]!, authorType: "user", body: "LATEST LIVE HUMAN REQUEST " + "h".repeat(1_006) };
+    const pending = [580, 581].map((index) => ({ ...messages[index]!, body: `PENDING COMMENT ${index} ` + "p".repeat(800) }));
+    for (let index = 0; index < pending.length; index++) messages[580 + index] = pending[index]!;
+    const summary = "s".repeat(2_406);
+    const wake = { ...base, reason: "issue_commented", comments: pending,
+      commentIds: pending.map(({ id }) => id), latestCommentId: pending[1]!.id,
+      commentWindow: { requestedCount: 2, includedCount: 2, missingCount: 0 },
+      continuationSummary: { body: summary, bodyTruncated: false },
+      executionContinuation: { ...base.executionContinuation, messages, completedWork: summary,
+        originCommentIds: pending.map(({ id }) => id),
+        coverage: { ...base.executionContinuation.coverage, throughCommentId: "comment-582" } },
+    };
+    const prompt = renderPaperclipWakePrompt(wake);
+    const history = section(prompt);
+    expect(Buffer.byteLength(history)).toBeLessThan(60_000);
+    expect(history).toContain("LATEST LIVE HUMAN REQUEST");
+    expect(history).toContain("PENDING COMMENT 580");
+    expect(history).toContain("PENDING COMMENT 581");
+    expect(history).not.toContain("History is complete");
+    expect(wake.executionContinuation.coverage.kind).toBe("full_task_history");
+    expect(wake.executionContinuation.messages).toHaveLength(583);
+  });
+
   it("leaves small fresh histories and resume deltas intact", () => {
     const wake = createPromptContextFixture().paperclipWake;
     const fresh = section(renderPaperclipWakePrompt(wake));
