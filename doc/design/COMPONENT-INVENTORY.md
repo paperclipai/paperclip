@@ -217,7 +217,7 @@ Grouped by rough domain area. One line each; variants column is props-based wher
 |---|---|
 | `OnboardingWizard.tsx` / `OnboardingWizardVariant.tsx` | Onboarding flow + an alternate variant — worth a human check on whether the variant is still live or leftover from an A/B (see 3.5) |
 | `FrontDoor.tsx` | Landing/entry gate component |
-| `CloudAccessGate.tsx` / `ConferenceRoomChatGate.tsx` / `PipelinesExperimentalGate.tsx` | Three separate feature-flag/access gate wrappers — same pattern (children-if-enabled), each hand-rolled per feature; candidate for a shared `FeatureGate` primitive (flagged, not built here) |
+| `CloudAccessGate.tsx` / `PipelinesExperimentalGate.tsx` | Two separate feature-flag/access gate wrappers — same pattern (children-if-enabled), each hand-rolled per feature; candidate for a shared `FeatureGate` primitive (flagged, not built here) |
 | `Identity.tsx` | Avatar + name identity chip (`deriveInitials` helper) |
 | `MembershipAction.tsx` | Membership accept/decline action row |
 | `access/` (2 files) | Access-request related components |
@@ -310,7 +310,7 @@ Grouped by area; one line each.
 | `SystemNoticeUxLab.tsx` | System-notice showcase |
 | `IssueChatUxLab.tsx` / `RunTranscriptUxLab.tsx` | Chat + transcript showcases |
 | `DesignGuide.tsx` | Design-system showcase/reference page |
-| `BoardChat.tsx` / `BoardClaim.tsx` | Board (concierge) chat + claim flow |
+| `BoardClaim.tsx` | Board claim flow |
 | `NotFound.tsx` | 404 page |
 | `CliAuth.tsx` | CLI auth handoff page |
 | `JoinRequestQueue.tsx` | Join-request queue |
@@ -381,7 +381,7 @@ All of the below are **leads for human review**, not verdicts, per KNOWN-DUPLICA
 
 ### 5.5 Feature-gate wrapper pattern (not a duplicate, but a repeated pattern)
 
-`CloudAccessGate.tsx`, `ConferenceRoomChatGate.tsx`, `PipelinesExperimentalGate.tsx` each independently implement the same "render children only if flag X is enabled, else render fallback" shape. Not byte-identical (each checks a different flag/hook), so not a strict duplicate, but a strong candidate for a shared `FeatureGate`/`ExperimentalGate` primitive that takes a flag-check function as a prop. Flagged as a recommendation, not built here.
+`CloudAccessGate.tsx`, `PipelinesExperimentalGate.tsx` each independently implement the same "render children only if flag X is enabled, else render fallback" shape. Not byte-identical (each checks a different flag/hook), so not a strict duplicate, but a strong candidate for a shared `FeatureGate`/`ExperimentalGate` primitive that takes a flag-check function as a prop. Flagged as a recommendation, not built here.
 
 ---
 

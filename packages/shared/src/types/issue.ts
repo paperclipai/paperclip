@@ -1,3 +1,4 @@
+import type { CommentReaction, TaskGroup } from "../chat-coordination.js";
 import type { ChatProvider } from "./chat-channels.js";
 import type { SuggestRoutinePayload, SuggestRoutineResult } from "../routine-suggestions.js";
 import type { RecommendRoutineTemplatePayload, RecommendRoutineTemplateResult } from "./routine-templates.js";
@@ -1194,6 +1195,8 @@ export type IssueCommentDerivedAuthorSource =
 
 export interface IssueComment {
   clientRequestId?: string | null;
+  replyToCommentId?: string | null;
+  reactions?: CommentReaction[];
   conversationSessionGeneration?: number | null;
   id: string;
   companyId: string;
@@ -1464,6 +1467,9 @@ export interface ConversationTaskHandoff {
   /** The conversation reply that reported this task's latest completion, once the server
    * settled that completion delivery; null while it is still owed. */
   completionReportCommentId?: string | null;
+  sourceCommentId?: string | null;
+  group?: TaskGroup;
+  groupReason?: string;
 }
 
 export interface ConversationTaskHandoffPage {
