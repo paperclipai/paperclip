@@ -1963,6 +1963,21 @@ describe("verifyPluginRunnerTaskReattachment", () => {
     }).success).toBe(false);
   });
 
+  it("keeps the plugin task status and provider error code when long saved Runner diagnostics fill the bound", () => {
+    const longDiagnostics = ["a", "b", "c", "d"].map(letter => letter.repeat(500));
+    const diagnostic = formatStoppedPluginTaskCompletionDiagnostic({
+      status: { phase: "failed", exitCode: 1, sessionStateAvailable: true, errorCode: "task_root_checkin_failed" },
+      exitedDiagnostics: { runnerLifecycle: "ready", runnerDiagnostics: longDiagnostics },
+      durableState: "read",
+      redact: text => text,
+    });
+    expect(diagnostic.length).toBeLessThanOrEqual(1_000);
+    expect(diagnostic.startsWith(
+      "plugin task phase=failed exitCode=1 sessionStateAvailable=true providerErrorCode=task_root_checkin_failed lifecycle=ready diagnostics=",
+    )).toBe(true);
+    expect(diagnostic.endsWith("d".repeat(500))).toBe(true);
+  });
+
   it("still throws process_not_running when best-effort read_state fails or mismatches identity", async () => {
     const failingTask = vi.fn(async (operation: any): Promise<unknown> => {
       if (operation.kind === "status") {

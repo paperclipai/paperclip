@@ -511,6 +511,8 @@ export async function readStoppedPluginTaskDiagnostics(input: {
   }
 }
 
+const STOPPED_PLUGIN_TASK_COMPLETION_DIAGNOSTIC_MAX_CHARS = 1_000;
+
 export function formatStoppedPluginTaskCompletionDiagnostic(input: {
   status: StoppedPluginTaskStatusSummary;
   exitedDiagnostics: Partial<RemoteRunnerRecoveryDiagnostic>;
@@ -528,10 +530,17 @@ export function formatStoppedPluginTaskCompletionDiagnostic(input: {
   }
   if (input.exitedDiagnostics.runnerLifecycle) parts.push(`lifecycle=${input.exitedDiagnostics.runnerLifecycle}`);
   if (input.exitedDiagnostics.runnerRecoverableFailure) parts.push(`recoverableFailure=${input.exitedDiagnostics.runnerRecoverableFailure}`);
-  if (input.exitedDiagnostics.runnerDiagnostics?.length) {
-    parts.push(`diagnostics=${input.exitedDiagnostics.runnerDiagnostics.join(" | ")}`);
-  }
-  return input.redact(parts.join(" ")).slice(-1_000);
+  // Keep the status fields and provider error code intact; only the saved
+  // Runner messages give way (keeping their newest end) when the bound is hit.
+  const head = input.redact(parts.join(" "));
+  const savedMessages = input.exitedDiagnostics.runnerDiagnostics?.length
+    ? input.redact(input.exitedDiagnostics.runnerDiagnostics.join(" | "))
+    : "";
+  if (!savedMessages) return head.slice(-STOPPED_PLUGIN_TASK_COMPLETION_DIAGNOSTIC_MAX_CHARS);
+  const prefix = `${head} diagnostics=`;
+  const room = STOPPED_PLUGIN_TASK_COMPLETION_DIAGNOSTIC_MAX_CHARS - prefix.length;
+  if (room <= 0) return head.slice(-STOPPED_PLUGIN_TASK_COMPLETION_DIAGNOSTIC_MAX_CHARS);
+  return prefix + savedMessages.slice(-room);
 }
 
 export async function readStoppedPluginTaskCompletionDiagnostic(
