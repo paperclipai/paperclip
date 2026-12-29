@@ -206,7 +206,10 @@ export default defineConfig({
   reporter: [
     ["list"], ["html", { open: "never", outputFolder: "./playwright-report" }],
     ...(process.env.GITHUB_ACTIONS === "true"
-      ? [[path.resolve(import.meta.dirname, "../../scripts/ci/oversized-test-files-playwright.mjs")] as [string]]
+      ? [
+          [path.resolve(import.meta.dirname, "../../scripts/ci/oversized-test-files-playwright.mjs")] as [string],
+          [path.resolve(import.meta.dirname, "../../scripts/ci/e2e-timing-reporter.mjs")] as [string],
+        ]
       : []),
     ...(process.env.PAPERCLIP_CI_PROFILE === "true"
       ? [[path.resolve(import.meta.dirname, "../../scripts/ci-profile/playwright-reporter.mjs")] as [string]]

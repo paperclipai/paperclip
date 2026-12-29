@@ -4360,6 +4360,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                                   />}
                                   {renderRunnerTurn ? (
                                     <TaskChatRunnerTurn
+                                      attachments={attachments}
                                       showHeader={Boolean(tailOpening)}
                                       fastReplyText={tailOpening}
                                       turnId={tailTimelineAnchors.length ? `${tailRunId}:turn:${tailTimelineAnchors.length}` : undefined}
