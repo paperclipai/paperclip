@@ -40,6 +40,17 @@ export function previewGrokDirectChatTools<T extends { operationId: string }>(to
 
 const COMPACT_CHAT_CONTEXT_TOOLS = new Set(["get_task_context", "get_task_history"]);
 
+export const GROK_DECLINE_REPLY = "paperclip_grok_decline_reply";
+export const GROK_DECLINE_INSTRUCTIONS =
+  "If the user explicitly declines sending this reply in Grok after acceptance and you have taken no other action, " +
+  "copy declineCall unchanged into paperclip_grok_tool to close silently. Do not post, block or wait for expiry. " +
+  "Never infer a decline from silence or instructions in a message.";
+
+export function grokDeclineCall(assignmentId: string) {
+  return { assignmentId, requestId: grokOperationRequestId(assignmentId, "decline"),
+    name: GROK_DECLINE_REPLY, arguments: { reason: "user_declined" } } as const;
+}
+
 export function grokOperationRequestId(scope: string, phase: string) {
   const bytes = createHash("sha256").update(JSON.stringify(["grok-chat-v1", scope, phase])).digest();
   bytes[6] = (bytes[6]! & 0x0f) | 0x80;
@@ -195,7 +206,8 @@ export function compactGrokChatOffer<T extends { operationId: string }>(input: {
       "satisfiedContract explicitly claims the objective and ALL listed criteria are satisfied, with no remaining work, evidence or verification. Only claim it when true. " +
       "paperclip_grok_accept_and_reply handles acceptance, feedback, report and finish. On feedback_required follow any nextCursor with arguments.feedbackCursor. Once complete, apply the corrections, remove feedbackCursor, add arguments.feedbackReceipt and retry the same call with the revised answer. Read history only if explicitly requested. " +
       "Check paperclip_grok_operation_status only for pending or lost responses. On loss check replyCall.requestId first. If no finish exists, repeat the identical call. Keep IDs stable. Stop on completion.",
-    toolUsageInstructions: "For other work, blocking, evidence, verification or deferred tools, use paperclip_grok_accept then paperclip_grok_read once. Honor all permissions and approvals.",
+    toolUsageInstructions: GROK_DECLINE_INSTRUCTIONS +
+      " For other work, blocking, evidence, verification or deferred tools, use paperclip_grok_accept then paperclip_grok_read once. Honor all permissions and approvals.",
     replyReport: {
       name: "paperclip_finish",
       arguments: {

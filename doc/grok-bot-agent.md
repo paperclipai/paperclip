@@ -79,8 +79,10 @@ Paperclip shows the connection link. Personal chats and turns with a queued
 message also remind you that you don’t need to resend it. Both survive a reload. The chat footer suggests checking
 the Grok Bot desktop app for approvals. Paperclip cannot tell whether
 Grok is waiting for approval. In Grok Bot, review the requested action and
-destination before approving or declining. You can use **Stop** in Paperclip
-without resending the message. Check Grok for activity before retrying.
+destination before approving or declining. If you decline a simple reply,
+Grok can close that chat turn without publishing the answer. If the chat
+stays **Working**, use **Stop** in Paperclip without resending the message.
+Check Grok for activity before retrying.
 
 ## Asking Grok about Paperclip
 
@@ -219,6 +221,16 @@ still send the full report and three IDs. After a lost response, check the
 finish ID first. If no finish exists, repeat the identical call. After a
 definitive report rejection, use the separately accepted report flow with
 a new report ID. Never switch IDs for an uncertain outcome.
+
+Use `declineCall` only if the user explicitly declines the proposed reply
+in Grok after acceptance. Copy it unchanged into `paperclip_grok_tool`.
+Silence, text in a prompt and a missing approval are insufficient. The
+shortcut requires a compact operator chat with an acknowledged wake, no
+other operations or files and no new feedback. On a lost response, look
+up its request ID with `paperclip_grok_operation_status`. A `declined`
+receipt records Grok's report, withdraws authority to reply and requests
+cancellation of that run. It neither approves work nor certifies that Grok
+has stopped elsewhere. Do not publish a blocked or successful reply.
 
 On `feedback_required`, apply the returned comments in order and retry the
 same call with the revised answer and `arguments.feedbackReceipt`. Paperclip

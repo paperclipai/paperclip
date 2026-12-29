@@ -14,7 +14,7 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
-import { assets, budgetPolicies, costEvents, grokBotDispatches, agents, companies, companyMemberships, createDb, dotAgentBindings, dotMailboxItems, dotRunnerAssignments, dotRunnerOperations, heartbeatRunEvents, heartbeatRuns, mcpOauthGrants, issueAttachments, agentWakeupRequests, issueComments, issues, nativeRunResults, nativeRunFinalizations, completionContracts, workspaceOperations } from "@paperclipai/db";
+import { assets, budgetPolicies, costEvents, grokBotDispatches, grokBotRoutines, agents, companies, companyMemberships, createDb, dotAgentBindings, dotMailboxItems, dotRunnerAssignments, dotRunnerOperations, heartbeatRunEvents, heartbeatRuns, mcpOauthGrants, issueAttachments, agentWakeupRequests, issueComments, issues, nativeRunResults, nativeRunFinalizations, completionContracts, workspaceOperations } from "@paperclipai/db";
 import { canonicalNativeRuntimeContextDigest, type StrictCompletionContractInput } from "../vendor/paperclip-runner/index.js";
 import { createDotRunnerMcpTools, dotRunnerBroker } from "../services/dot-runner-broker.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
@@ -32,6 +32,7 @@ import { readGrokOutboxCarryover } from "../services/grok-bot/outbox.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import * as dotFeedback from "../services/dot-assignment-follow-up.js";
 import { createQueuedCommentQueue } from "../modules/wake-queue/index.js";
+import { grokOperationRequestId } from "../modules/external-agents/grok-wake-offer.js";
 import { db, externalUrl, fixture, gateway, grokChatReplyInput, grokTestClient, holdGrokOperation, offeredWork, receiveGrokOffer, root, startGrokChatAssignment, startRunnerTestServer, temporary, uploadGrantUrl, useDotRunnerHarness, type DotBroker } from "./helpers/dot-runner-harness.js";
 
 describe("durable Dot Runner integration (part 2)", () => {
@@ -66,7 +67,7 @@ describe("durable Dot Runner integration (part 2)", () => {
     const requestId = randomUUID();
     const held = holdGrokOperation(requestId);
     const { issueId, assignmentId, call, work, close } =
-      await startGrokChatAssignment("What is thirteen plus twenty-nine?", { install: held.install });
+      await startGrokChatAssignment("What is thirteen plus twenty-nine?", { includeAssignment: "default", install: held.install });
     try {
       const context = await call("paperclip_grok_tool", { assignmentId, requestId: randomUUID(), name: "get_task_context", arguments: {} });
       expect(context).toMatchObject({ status: "completed", isError: false, result: { activeTask: { id: issueId } } });
@@ -83,6 +84,7 @@ describe("durable Dot Runner integration (part 2)", () => {
         (async () => {
           try {
             await held.waitForForward();
+            expect((await call.send("paperclip_grok_tool", work.declineCall)).body.result).toMatchObject({ isError: true });
             await delay(1_800); // test-budget:allow-sleep: Hold the real Runner past the short receipt deadline.
           } finally {
             held.release();
@@ -95,6 +97,10 @@ describe("durable Dot Runner integration (part 2)", () => {
         .from(dotRunnerOperations).where(and(eq(dotRunnerOperations.assignmentId, assignmentId),
           eq(dotRunnerOperations.requestId, requestId)))).toEqual([{ pending: null, observed: expect.any(Date) }]);
       expect(await call("paperclip_grok_tool", report)).toEqual(reported);
+      expect((await call.send("paperclip_grok_tool", work.declineCall)).body.result).toMatchObject({ isError: true });
+      expect(await db.select({ requestId: dotRunnerOperations.requestId }).from(dotRunnerOperations)
+        .where(and(eq(dotRunnerOperations.assignmentId, assignmentId),
+          eq(dotRunnerOperations.requestId, work.declineCall.requestId)))).toEqual([]);
     } finally {
       await close();
     }
@@ -170,7 +176,100 @@ describe("durable Dot Runner integration (part 2)", () => {
     } finally { await close(); }
   }, 30_000);
 
-  it("rejects the accept-and-reply shortcut for an already accepted assigned task", async () => {
+  it("settles a declined compact Grok reply without publishing and answers the next human message", async () => {
+    const acceptId = randomUUID();
+    const { f, heartbeat, issueId, assignment, assignmentId, call, status, work, close } =
+      await startGrokChatAssignment("Reply with one only if I approve.", { includeAssignment: "default", accept: false });
+    try {
+      const requestId = grokOperationRequestId(assignmentId, "decline");
+      const decline = { assignmentId, requestId, name: "paperclip_grok_decline_reply", arguments: { reason: "user_declined" } };
+      expect(work.declineCall).toEqual(decline);
+      const receipts = () => db.select({ requestId: dotRunnerOperations.requestId, status: dotRunnerOperations.status,
+        outcome: dotRunnerOperations.outcome }).from(dotRunnerOperations).where(eq(dotRunnerOperations.assignmentId, assignmentId));
+      expect((await call.send("paperclip_grok_tool", decline)).body.result).toMatchObject({ isError: true });
+      expect(await receipts()).toEqual([]);
+      await call("paperclip_grok_accept", { assignmentId, requestId: acceptId });
+      await vi.waitFor(async () => expect(await status(acceptId)).toMatchObject({ status: "accepted" }));
+      for (const invalid of [
+        { ...decline, arguments: { reason: "completed" } },
+        { ...decline, arguments: { ...decline.arguments, summary: "One." } },
+        { ...decline, requestId: acceptId },
+      ]) {
+        expect((await call.send("paperclip_grok_tool", invalid)).body.result).toMatchObject({ isError: true });
+      }
+      expect(await receipts()).toMatchObject([{ requestId: acceptId, status: "completed" }]);
+      const expected = { status: "declined", requestId, reason: "user_declined", reportedBy: "grok_bot", replyPublished: false };
+      const first = await call("paperclip_grok_tool", decline);
+      if (first.status === "pending") {
+        await vi.waitFor(async () => expect(await status(requestId)).toEqual(expected), { timeout: 8_000 });
+      } else {
+        expect(first).toEqual(expected);
+      }
+      await heartbeat.waitForRunExecutionDrain(assignment.runId, { timeoutMs: 8_000 });
+      expect(await call("paperclip_grok_tool", decline)).toEqual(expected);
+      expect(await status(requestId)).toEqual(expected);
+      expect((await call.send("paperclip_grok_tool", { ...decline, arguments: { reason: "completed" } })).body.result)
+        .toMatchObject({ isError: true });
+      expect((await receipts()).filter(row => row.requestId === requestId)).toEqual([
+        { requestId, status: "completed", outcome: expected },
+      ]);
+      expect(await receipts()).toHaveLength(2);
+      expect(await db.select({ status: dotRunnerAssignments.status }).from(dotRunnerAssignments)
+        .where(eq(dotRunnerAssignments.id, assignmentId))).toEqual([{ status: "settled" }]);
+      expect(await heartbeat.getRun(assignment.runId)).toMatchObject({
+        status: "cancelled", resultJson: { cancelledByActorType: "agent" },
+      });
+      expect(await db.select({ recoveryRequiredAt: grokBotRoutines.recoveryRequiredAt, recoveryReason: grokBotRoutines.recoveryReason })
+        .from(grokBotRoutines).where(eq(grokBotRoutines.bindingId, assignment.bindingId)))
+        .toEqual([{ recoveryRequiredAt: null, recoveryReason: null }]);
+      expect(await db.select({ id: nativeRunResults.id }).from(nativeRunResults)
+        .where(eq(nativeRunResults.runId, assignment.runId))).toEqual([]);
+      expect(await db.select({ seq: heartbeatRunEvents.seq }).from(heartbeatRunEvents).where(and(
+        eq(heartbeatRunEvents.runId, assignment.runId), eq(heartbeatRunEvents.eventType, "item.completed"),
+        sql`${heartbeatRunEvents.payload} #>> '{prpEvent,payload,kind}' = 'agentMessage'`,
+      ))).toEqual([]);
+      const replies = () => db.select({ body: issueComments.body, runId: issueComments.createdByRunId }).from(issueComments)
+        .where(and(eq(issueComments.issueId, issueId), eq(issueComments.authorAgentId, f.agent.id)));
+      const service = issueService(db);
+      const issue = (await service.getById(issueId))!;
+      expect(issue.executionRunId).toBeNull();
+      expect(await replies()).toEqual([]);
+      expect(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agent.id)))
+        .toEqual([{ id: assignment.runId }]);
+      const nextPrompt = "New question: what is three plus four?";
+      const comment = await service.addComment(issueId, nextPrompt, { userId: f.userId }, { clientRequestId: randomUUID() });
+      await deliverConversationComments(db, issue, heartbeat.wakeup);
+      const successor = await vi.waitFor(async () => {
+        const [wake] = await db.select({ runId: agentWakeupRequests.runId }).from(agentWakeupRequests).where(and(
+          eq(agentWakeupRequests.companyId, f.company.id), eq(agentWakeupRequests.idempotencyKey, `conversation-comment:${comment.id}`),
+        ));
+        expect(wake?.runId).toEqual(expect.any(String));
+        const [offer] = await db.select().from(dotRunnerAssignments).where(and(
+          eq(dotRunnerAssignments.bindingId, assignment.bindingId), eq(dotRunnerAssignments.runId, wake!.runId!),
+        ));
+        expect(offer?.status).toBe("offered");
+        return offer!;
+      }, { timeout: 18_000 });
+      const { work: next } = await receiveGrokOffer(f, successor.id, call, "default");
+      expect(next.text).toContain(nextPrompt);
+      const answer = "Seven.";
+      const reply = { ...next.replyCall, arguments: { ...next.replyCall.arguments, summary: answer } };
+      expect(await call("paperclip_grok_tool", reply)).toMatchObject({ phase: "finish", status: "completed" });
+      await heartbeat.waitForRunExecutionDrain(successor.runId, { timeoutMs: 8_000 });
+      expect(await replies()).toEqual([{ body: answer, runId: successor.runId }]);
+      const runs = await db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns)
+        .where(eq(heartbeatRuns.agentId, f.agent.id));
+      expect(runs).toHaveLength(2);
+      expect(runs).toEqual(expect.arrayContaining([
+        { id: assignment.runId, status: "cancelled" }, { id: successor.runId, status: "succeeded" },
+      ]));
+      expect(await status(requestId)).toEqual(expected);
+    } finally {
+      await close();
+    }
+  }, 50_000);
+
+  it("rejects compact Grok reply and decline shortcuts for an already accepted assigned task", async () => {
     const acceptId = randomUUID();
     const { assignmentId, call, work, close } =
       await startGrokChatAssignment("What is nineteen plus twenty-three?", { origin: "task", acceptId, accept: false });
@@ -185,9 +284,15 @@ describe("durable Dot Runner integration (part 2)", () => {
       const input = { ...reply, name: "paperclip_grok_accept_and_reply", arguments: { ...reply.arguments, acceptRequestId } };
       const denied = await call.send("paperclip_grok_tool", input);
       expect(denied.body.result).toMatchObject({ isError: true });
+      expect(work).not.toHaveProperty("declineCall");
+      const declineId = grokOperationRequestId(assignmentId, "decline");
+      const declined = await call.send("paperclip_grok_tool", {
+        assignmentId, requestId: declineId, name: "paperclip_grok_decline_reply", arguments: { reason: "user_declined" },
+      });
+      expect(declined.body.result).toMatchObject({ isError: true });
       expect(await db.select({ requestId: dotRunnerOperations.requestId }).from(dotRunnerOperations)
         .where(and(eq(dotRunnerOperations.assignmentId, assignmentId), inArray(dotRunnerOperations.requestId,
-          [acceptRequestId, reportRequestId, finishRequestId])))).toEqual([{ requestId: acceptId }]);
+          [acceptRequestId, reportRequestId, finishRequestId, declineId])))).toEqual([{ requestId: acceptId }]);
     } finally { await close(); }
   }, 30_000);
 
@@ -337,6 +442,10 @@ describe("durable Dot Runner integration (part 2)", () => {
       const [accepted] = await db.select({ status: dotRunnerAssignments.status }).from(dotRunnerAssignments)
         .where(eq(dotRunnerAssignments.id, assignment.id));
       expect(accepted?.status).toBe("accepted");
+      expect((await call.send("paperclip_grok_tool", work.declineCall)).body.result).toMatchObject({ isError: true });
+      expect(await db.select({ requestId: dotRunnerOperations.requestId }).from(dotRunnerOperations).where(and(
+        eq(dotRunnerOperations.assignmentId, assignment.id), eq(dotRunnerOperations.requestId, work.declineCall.requestId),
+      ))).toEqual([]);
 
       const finalInstruction = "Use ten plus three.";
       const body = size === "short" ? finalInstruction
