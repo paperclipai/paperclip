@@ -340,12 +340,16 @@ mod tests {
         let output = std::process::Command::new("perl")
             .args([
                 "-e",
-                "use POSIX (); $| = 1; exit 0 if fork(); POSIX::setsid() or die; my $job = fork(); if ($job) { print $job; exit 0 } open(STDOUT, '>', '/dev/null'); sleep 5",
+                "use POSIX (); $| = 1; exit 0 if fork(); POSIX::setsid() or die; my $job = fork(); if ($job) { print $job; exit 0 } open(STDOUT, '>', '/dev/null'); open(STDERR, '>', '/dev/null'); sleep 60",
             ])
             .output()
             .unwrap();
         let job: i32 = String::from_utf8(output.stdout).unwrap().parse().unwrap();
-        assert_eq!(coalition(job), Some(mine));
+        let detached = coalition(job);
+        let _ = std::process::Command::new("kill")
+            .arg(job.to_string())
+            .status();
+        assert_eq!(detached, Some(mine));
         assert_ne!(coalition(1), Some(mine));
         assert_eq!(coalition(0), None);
     }
