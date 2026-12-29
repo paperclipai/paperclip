@@ -34,6 +34,34 @@ function ids(run: Run): string[] {
   return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : [];
 }
 
+/**
+ * Returns true when the chat completion outbox still owns a pending retry for
+ * this failed run (either it has not processed the failure yet and still has
+ * attempts remaining, or it already re-queued/dispatched a successor run).
+ */
+export async function hasPendingChatCompletionOutboxRetry(
+  db: Db,
+  run: Pick<Run, "id" | "companyId" | "contextSnapshot">,
+): Promise<boolean> {
+  const deliveryIds = ids(run as Run);
+  if (deliveryIds.length === 0) return false;
+  const rows = await db
+    .select({
+      status: deliveries.status,
+      attempts: deliveries.attempts,
+      targetRunId: deliveries.targetRunId,
+    })
+    .from(deliveries)
+    .where(and(
+      eq(deliveries.companyId, run.companyId),
+      inUuidArray(deliveries.id, deliveryIds),
+    ));
+  return rows.some((row) =>
+    (row.status === "queued" && row.targetRunId === run.id && row.attempts + 1 < MAX_ATTEMPTS)
+    || ((row.status === "pending" || row.status === "queued") && row.targetRunId !== run.id),
+  );
+}
+
 export class ChatCompletionSupersededError extends Error {
   readonly code = "chat_completion_superseded";
   constructor() {

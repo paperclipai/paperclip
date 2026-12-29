@@ -4138,6 +4138,7 @@ export function recoveryService(
     if (
       wakePolicyType !== "bounded_recovery_owner" &&
       wakePolicyType !== "bounded_owner_disposition_repair" &&
+      wakePolicyType !== "manual_retry" &&
       action.ownerType !== "board"
     ) {
       return { kind: "ignore" };
@@ -4211,10 +4212,14 @@ export function recoveryService(
       db,
       classifiedRows
         .filter((row) => row.disposition.kind === "reconcile")
-        .map(({ action, issue }) => ({
+        .map(({ action, issue, disposition }) => ({
           actionId: action.id,
           companyId: action.companyId,
           issueId: issue.id,
+          succeededAfter:
+            disposition.kind === "reconcile" && disposition.wakePolicyType === "manual_retry"
+              ? action.createdAt
+              : null,
         })),
     );
 
@@ -4363,7 +4368,7 @@ export function recoveryService(
         continue;
       }
 
-      if (action.ownerType === "board") continue;
+      if (action.ownerType === "board" || wakePolicyType === "manual_retry") continue;
 
       // Legacy takeover actions remain readable and resolvable, but recovery no
       // longer schedules another agent-owned wake for them.
