@@ -100,13 +100,16 @@ export async function runScenario(board: Board, scenario: Scenario, options: { p
 }
 
 const openTaskQuestion = (trace: Trace) => trace.cards.find(card => card.issueId !== trace.chatId && card.kind === "ask_user_questions" && card.status === "pending" && card.inChat);
+export function answersFor(questions: Row[], say: string) {
+  const chosen = new RegExp(`(^|[^\\p{L}\\p{N}-])${say.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\p{L}\\p{N}-])`, "iu");
+  return questions.map(question => {
+    const matches = (question.options ?? []).filter((option: Row) => chosen.test(option.label));
+    return { questionId: question.id, optionIds: matches.length === 1 ? [matches[0].id] : [], ...(matches.length === 1 ? {} : { otherText: say }) };
+  });
+}
 async function answerCard(board: Board, card: TraceCard, say: string) {
   const row = (await board.get<Row[]>(`/issues/${card.issueId}/interactions`)).find(entry => entry.id === card.id)!;
-  const answers = (row.payload.questions as Row[]).map(question => {
-    const option = question.options?.find((entry: Row) => entry.label.toLowerCase().includes(say.toLowerCase()));
-    return { questionId: question.id, optionIds: option ? [option.id] : [], ...(option ? {} : { otherText: say }) };
-  });
-  await board.post(`/issues/${card.issueId}/interactions/${card.id}/respond`, { answers });
+  await board.post(`/issues/${card.issueId}/interactions/${card.id}/respond`, { answers: answersFor(row.payload.questions, say) });
 }
 async function restart(board: Board, command: string) {
   console.log("    restarting the server");

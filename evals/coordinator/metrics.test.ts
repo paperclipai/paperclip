@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { answerTo, firstSign, measure, outcomes, passedOn, repeatedReports, universalChecks } from "./metrics.js";
-import { QUESTION_DEADLINE_MS, questionNotRepeated, questionPromoted } from "./checks.js";
+import { allDone, askersDone, QUESTION_DEADLINE_MS, questionNotRepeated, questionPromoted } from "./checks.js";
+import { answersFor } from "./driver.js";
 import { expectationChecks, transcript } from "./judge.js";
 import type { Trace } from "./types.js";
 
@@ -45,6 +46,22 @@ describe("coordinator metrics", () => {
     expect(questionNotRepeated(trace).passed).toBe(true);
     trace.cards.push({ ...card, id: "own", issueId: "chat" });
     expect(questionNotRepeated(trace).passed).toBe(false);
+  });
+  it("fails a subtask that asked and did not finish, although its parent did", () => {
+    const trace = base();
+    trace.tasks.push({ ...trace.tasks[0]!, id: "t2", identifier: "EV-3", parentId: "t1", handedOff: false, statuses: [{ status: "in_review", at: 20_000 }] });
+    trace.cards = [{ id: "c", issueId: "t2", kind: "ask_user_questions", status: "answered", at: 20_000, prompt: "", inChat: true, shownAt: 21_000 }];
+    expect(allDone(trace).passed).toBe(true);
+    expect(askersDone(trace)).toMatchObject({ passed: false, detail: "EV-3 in_review" });
+    trace.tasks[1]!.statuses.push({ status: "done", at: 50_000 });
+    expect(askersDone(trace).passed).toBe(true);
+  });
+  it("answers a question card only with an option that clearly matches", () => {
+    const options = (...labels: string[]) => [{ id: "q", options: labels.map((label, index) => ({ id: `o${index}`, label })) }];
+    expect(answersFor(options("Non-vegetarian", "Vegetarian"), "vegetarian")).toEqual([{ questionId: "q", optionIds: ["o1"] }]);
+    expect(answersFor(options("Gold tier (recommended)", "Silver tier"), "gold")).toEqual([{ questionId: "q", optionIds: ["o0"] }]);
+    expect(answersFor(options("Vegetarian", "Mixed, half vegetarian"), "vegetarian")).toEqual([{ questionId: "q", optionIds: [], otherText: "vegetarian" }]);
+    expect(answersFor([{ id: "q" }], "gold")).toEqual([{ questionId: "q", optionIds: [], otherText: "gold" }]);
   });
   it("counts the report of a reopened task as a new report", () => {
     const trace = base(), task = trace.tasks[0]!;

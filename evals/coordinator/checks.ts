@@ -25,6 +25,11 @@ export const questionPromoted = (trace: Trace, from: "task" | "subtask") => {
     !questions.length ? `no ${from} asked the person a question` : hidden.length ? `${hidden.length} of ${questions.length} questions did not reach the chat within ${QUESTION_DEADLINE_MS / 1000} s`
       : `shown after ${Math.round(Math.max(...questions.map(card => card.shownAt! - card.at)) / 1000)} s`);
 };
+export const askersDone = (trace: Trace) => {
+  const askers = trace.tasks.filter(task => trace.cards.some(card => card.issueId === task.id && card.kind === "ask_user_questions"));
+  return check("asker-finished", askers.length > 0 && askers.every(task => finalStatus(task) === "done"),
+    askers.map(task => `${task.identifier} ${finalStatus(task)}`).join(", ") || "no task asked a question");
+};
 export const questionNotRepeated = (trace: Trace) => {
   const own = trace.cards.filter(card => card.issueId === trace.chatId && card.kind === "ask_user_questions");
   return check("asked-once", own.length === 0, own.length ? `the chat asked ${own.length} questions of its own` : "only the task asked");
