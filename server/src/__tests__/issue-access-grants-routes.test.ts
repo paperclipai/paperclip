@@ -358,44 +358,25 @@ describeEmbeddedPostgres("issue access grant and locked edge routes", { concurre
     expect(await db.select().from(activityLog).where(eq(activityLog.action, "issue.break_glass_read"))).toEqual([]);
   });
 
-  it("requires explicit owner/admin break-glass and records both audit evidence and an owner-visible notice", async () => {
+  it("denies owner/admin ?breakGlass=true reads on private issues without creating audit rows or system notices", async () => {
     const fixture = await seedFixture();
     const adminApp = await createApp(db, boardActor(fixture.companyId, fixture.adminId));
     const memberApp = await createApp(db, boardActor(fixture.companyId, fixture.memberId));
 
     await request(adminApp).get(`/api/issues/${fixture.privateIssueId}`).expect(404);
     await request(memberApp).get(`/api/issues/${fixture.privateIssueId}?breakGlass=true`).expect(404);
+    await request(adminApp).get(`/api/issues/${fixture.privateIssueId}?breakGlass=true`).expect(404);
 
-    const accessed = await request(adminApp)
-      .get(`/api/issues/${fixture.privateIssueId}?breakGlass=true`);
-    expect(accessed.status, JSON.stringify(accessed.body)).toBe(200);
-    expect(accessed.body.id).toBe(fixture.privateIssueId);
-
-    const auditRows = await db.select().from(activityLog);
-    expect(auditRows).toEqual(expect.arrayContaining([
-      expect.objectContaining({
-        action: "issue.break_glass_read",
-        actorType: "user",
-        actorId: fixture.adminId,
-        entityType: "issue",
-        entityId: fixture.privateIssueId,
-      }),
-    ]));
+    const auditRows = await db
+      .select()
+      .from(activityLog)
+      .where(eq(activityLog.action, "issue.break_glass_read"));
+    expect(auditRows).toEqual([]);
     const notices = await db.select().from(issueComments);
-    expect(notices).toEqual([
-      expect.objectContaining({
-        issueId: fixture.privateIssueId,
-        authorType: "system",
-        presentation: expect.objectContaining({
-          kind: "system_notice",
-          title: "Break-glass access used",
-          tone: "warning",
-        }),
-      }),
-    ]);
+    expect(notices).toEqual([]);
   }, 20_000);
 
-  it("blocks silent bypass for cloud_tenant owners with isInstanceAdmin while preserving audited break-glass", async () => {
+  it("blocks both silent and ?breakGlass=true bypass for cloud_tenant owners with isInstanceAdmin", async () => {
     const fixture = await seedFixture();
     const cloudOwnerAdminApp = await createApp(db, {
       type: "board",
@@ -405,9 +386,11 @@ describeEmbeddedPostgres("issue access grant and locked edge routes", { concurre
       isInstanceAdmin: true,
     });
 
-    // Private issue and private project are hidden without explicit break-glass.
+    // Private issue and private project are hidden both with and without ?breakGlass=true.
     await request(cloudOwnerAdminApp).get(`/api/issues/${fixture.privateIssueId}`).expect(404);
+    await request(cloudOwnerAdminApp).get(`/api/issues/${fixture.privateIssueId}?breakGlass=true`).expect(404);
     await request(cloudOwnerAdminApp).get(`/api/projects/${fixture.privateProject.id}`).expect(404);
+    await request(cloudOwnerAdminApp).get(`/api/projects/${fixture.privateProject.id}?breakGlass=true`).expect(404);
     const listedIssues = await request(cloudOwnerAdminApp)
       .get(`/api/companies/${fixture.companyId}/issues`)
       .expect(200);
@@ -417,22 +400,11 @@ describeEmbeddedPostgres("issue access grant and locked edge routes", { concurre
       .expect(200);
     expect(listedProjects.body.map((project: { id: string }) => project.id)).not.toContain(fixture.privateProject.id);
 
-    // Explicit break-glass still works for company owners/admins and writes audit + notice.
-    const accessed = await request(cloudOwnerAdminApp)
-      .get(`/api/issues/${fixture.privateIssueId}?breakGlass=true`);
-    expect(accessed.status, JSON.stringify(accessed.body)).toBe(200);
-    expect(accessed.body.id).toBe(fixture.privateIssueId);
-
-    const auditRows = await db.select().from(activityLog);
-    expect(auditRows).toEqual(expect.arrayContaining([
-      expect.objectContaining({
-        action: "issue.break_glass_read",
-        actorType: "user",
-        actorId: fixture.adminId,
-        entityType: "issue",
-        entityId: fixture.privateIssueId,
-      }),
-    ]));
+    const auditRows = await db
+      .select()
+      .from(activityLog)
+      .where(eq(activityLog.action, "issue.break_glass_read"));
+    expect(auditRows).toEqual([]);
   }, 20_000);
 
   it("auto-grants child-subtree access on assignment and keeps it sticky until revoke", async () => {

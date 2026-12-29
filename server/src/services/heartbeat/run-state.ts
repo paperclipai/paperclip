@@ -11,7 +11,8 @@ import {
   lateralRedactionColumn,
   lateralSummaryResultColumns,
 } from "./run-list-lateral.js";
-import { deriveTaskKey } from "./run-preparation.js";
+import { deriveTaskKey, EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON, shouldResetTaskSessionForWake } from "./task-session-reset.js";
+export { EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON, shouldResetTaskSessionForWake };
 import { isCanonicalUuid, sqlPositiveIntLiteral } from "../../database-id-filter.js";
 import { retryIdempotentDatabaseOperation } from "../../database-retry.js";
 import { isConversation } from "../agent-conversations.js";
@@ -92,8 +93,6 @@ function supportsMaterializedDerivedPaging(db: Db): boolean {
   return typeof db.$with === "function" && typeof db.with === "function";
 }
 
-export const EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON =
-  "execution_review_participant_recovery";
 
 // Task keys of plugin agent sessions: `plugin:<pluginKey>:session:<uuid>`
 // (see `agentSessions.create` in plugin-host-services.ts).
@@ -1087,27 +1086,6 @@ export function deriveTaskKeyWithHeartbeatFallback(
   if (wakeSource === "timer") return HEARTBEAT_TASK_KEY;
 
   return null;
-}
-
-export function shouldResetTaskSessionForWake(
-  contextSnapshot: Record<string, unknown> | null | undefined,
-) {
-  if (contextSnapshot?.forceFreshSession === true) return true;
-
-  const wakeReason = readNonEmptyString(contextSnapshot?.wakeReason);
-  if (
-    wakeReason === "issue_assigned" ||
-    wakeReason === EXECUTION_REVIEW_PARTICIPANT_RECOVERY_WAKE_REASON ||
-    wakeReason === "execution_approval_requested" ||
-    // PF-4: unscoped timer wakes are exploratory ("any new work?") and should
-    // not accumulate low-value inbox scans. Issue-scoped timer wakes are
-    // continuation work, so reuse their task session to avoid paying the full
-    // session-start and re-orientation cost on every heartbeat.
-    (wakeReason === "heartbeat_timer" && !deriveTaskKey(contextSnapshot, null))
-  ) {
-    return true;
-  }
-  return false;
 }
 
 export function describeSessionResetReason(

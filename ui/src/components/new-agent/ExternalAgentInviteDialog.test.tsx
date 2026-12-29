@@ -13,6 +13,9 @@ import { Dialog } from "../ui/dialog";
 
 const mocks = vi.hoisted(() => ({
   getExperimental: vi.fn(),
+  createDotInvite: vi.fn(),
+  getDotConnection: vi.fn(),
+  pairDot: vi.fn(),
 }));
 
 vi.mock("@/context/CompanyContext", () => ({
@@ -27,9 +30,9 @@ vi.mock("@/api/instanceSettings", () => ({
 
 vi.mock("@/api/dotInvitations", () => ({
   dotInvitationsApi: {
-    create: vi.fn(),
-    connection: vi.fn(),
-    pair: vi.fn(),
+    create: mocks.createDotInvite,
+    connection: mocks.getDotConnection,
+    pair: mocks.pairDot,
     retry: vi.fn(),
   },
 }));
@@ -110,7 +113,42 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
       );
     });
     await flushReact();
+    return client;
   }
+
+  it("gives a new Dot user the manual plugin path next to the setup prompt", async () => {
+    const resourceUrl = "https://paperclip.example/mcp/runner";
+    mocks.createDotInvite.mockResolvedValue({ agent: { id: "agent-1" } });
+    mocks.getDotConnection.mockResolvedValueOnce({ enabled: true, resourceUrl, canConfigureConnection: true, binding: null });
+    mocks.getDotConnection.mockResolvedValue({ enabled: true, resourceUrl, canConfigureConnection: true, binding: { id: "pending-1", status: "pairing" } });
+    mocks.pairDot.mockResolvedValue({ bindingId: "pending-1", pairingCode: "fake-code", expiresAt: new Date(Date.now() + 300_000).toISOString() });
+    const client = await renderDialog({ experimental: { enableOpenAiDot: true } });
+    Array.from(document.querySelectorAll("button")).find(button => button.textContent?.includes("Your Dot in ChatGPT"))!.click();
+    await flushReact();
+
+    expect(document.querySelector('button[aria-label="Copy setup prompt"]')).not.toBeNull();
+    const guide = document.querySelector<HTMLDetailsElement>("[role=dialog] details");
+    expect(guide?.querySelector("summary")?.textContent).toBe("Set up the plugin manually");
+    expect(guide?.querySelector("a")?.href).toBe("https://chatgpt.com/plugins");
+    expect(guide?.textContent).toContain("Add custom MCP server");
+    expect(guide?.textContent).toContain(resourceUrl);
+    expect(guide?.textContent).toContain("OAuth");
+    expect(guide?.textContent).toContain("CIMD");
+    expect(guide?.textContent).toContain("reuse it");
+    expect(guide?.textContent).not.toContain("fake-code");
+
+    guide!.open = true;
+    mocks.getDotConnection.mockResolvedValue({ enabled: true, resourceUrl, canConfigureConnection: true,
+      binding: { id: "pending-1", status: "connected", connected: true } });
+    await client.invalidateQueries({ queryKey: ["dot-binding", "company-1", "agent-1"] });
+    await flushReact();
+
+    const finishingGuide = document.querySelector<HTMLDetailsElement>("[role=dialog] details");
+    expect(finishingGuide?.open).toBe(true);
+    expect(finishingGuide?.textContent).toContain("attach the plugin if needed");
+    expect(finishingGuide?.textContent).not.toContain("Enter the one-use code");
+    expect(document.querySelector('button[aria-label="Copy setup prompt"]')).toBeNull();
+  });
 
   it("shows operator-managed copy for OpenAI Dot when instance.experimental.enableOpenAiDot is hidden", async () => {
     await renderDialog({
@@ -232,5 +270,20 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
 
     expect(document.body.textContent).toContain("Reconnect Maia in Acme to your personal Muse. This keeps the same Paperclip agent.");
     expect(Array.from(document.body.querySelectorAll("button")).some(button => button.textContent === "Reconnect Muse")).toBe(true);
+  });
+
+  it("shows receiver recovery in an otherwise completed Muse invitation", () => {
+    root = createRoot(host);
+    flushSync(() => root!.render(<Dialog open onOpenChange={vi.fn()}>
+      <ExternalAgentInviteContent preset="muse" prompt="" companyName="Acme"
+        museConnection={{ paired: true, receiverDetected: true, backgroundReplyVerified: true, ready: true, receiverContactStale: true }}
+        connection={{ phase: "waiting" }} onSelect={vi.fn()} onBack={vi.fn()} onClose={vi.fn()}
+        onCopied={vi.fn()} onRetry={vi.fn()} onNewPrompt={vi.fn()} />
+    </Dialog>));
+
+    expect(document.body.textContent).toContain("Check your Muse connection");
+    expect(document.body.textContent).not.toContain("Muse is connected");
+    expect(document.body.textContent).not.toContain("Paste the setup prompt");
+    expect(document.querySelector('a[href="https://muse.ai"]')?.textContent).toBe("Open Muse");
   });
 });

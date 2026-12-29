@@ -24,6 +24,7 @@ export const IGNORED_SPECS = ["in-feed-native/**", "multi-user.spec.ts", "multi-
 // with `SERIAL_SPECS` in tests/e2e/playwright.config.ts —
 // `scripts/__tests__/e2e-shard.test.mjs` fails if the two ever drift.
 export const SERIAL_SPECS = [
+  "agent-chat-projects-handoff-part-2.spec.ts",
   "agent-chat-projects-handoff.spec.ts",
   "agent-chat-projects.spec.ts",
   "agent-chat-sessions-navigation.spec.ts",

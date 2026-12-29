@@ -4187,6 +4187,13 @@
       "when": 1798553010527,
       "tag": "0599_clear_seen_reactions",
       "breakpoints": true
+    },
+    {
+      "idx": 600,
+      "version": "7",
+      "when": 1798557549977,
+      "tag": "0600_useful_shiver_man",
+      "breakpoints": true
     }
   ]
 }

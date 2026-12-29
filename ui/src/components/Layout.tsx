@@ -184,7 +184,14 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     isMobile,
   } = useSidebar();
   const { openNewIssue, openOnboarding } = useDialogActions();
-  const { panelContent, panelVisible, panelShowsArtifact, togglePanelVisible, setPanelVisible } = usePanel();
+  const {
+    panelContent,
+    panelVisible,
+    panelShowsArtifact,
+    togglePanelVisible,
+    setPanelVisible,
+    resetCoordinatorPanel,
+  } = usePanel();
   // Optional: Layout also renders in harnesses without a ToastProvider.
   const pushToast = useOptionalToastActions()?.pushToast ?? null;
   const {
@@ -222,12 +229,14 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
     shellRoute.builtInContextualSurface === "project-settings"
       ? (projectId ?? companyPathSegments[1] ?? null)
       : null;
-  useLayoutEffect(() => {
-    if (coordinatorWorkspaceEnabled) setPanelVisible(false);
-  }, [coordinatorWorkspaceEnabled, location.pathname, setPanelVisible]);
   const { enabled: agentChatEnabled } = useAgentChatEnabled();
   const experimentalDecChatLayout = useExperimentalDecChatLayout();
   const isAgentChatRoute = agentChatEnabled && companyPathSegments[0]?.toLowerCase() === "chats";
+  useLayoutEffect(() => {
+    if (!coordinatorWorkspaceEnabled) return;
+    if (resetCoordinatorPanel) resetCoordinatorPanel();
+    else if (!isAgentChatRoute) setPanelVisible(false);
+  }, [coordinatorWorkspaceEnabled, isAgentChatRoute, location.pathname, resetCoordinatorPanel, setPanelVisible]);
   const desktopAgentChat = !isMobile && isAgentChatRoute;
   const useDecChatTopNav = desktopAgentChat && experimentalDecChatLayout;
   const showDesktopAgentChatSidebar = desktopAgentChat && !experimentalDecChatLayout;
