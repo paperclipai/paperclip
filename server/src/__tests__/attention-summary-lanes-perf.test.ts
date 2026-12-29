@@ -720,7 +720,6 @@ describeAttentionEmbeddedPostgres("attention summary lanes: review_liveness TOAS
       },
     ]);
 
-    // Seed 3,000 blocked tasks + 1,500 child todo/in_progress tasks + 500 historical completed wakes.
     await db.execute(sql`
       INSERT INTO ${issues} (id, company_id, identifier, title, status, assignee_agent_id)
       SELECT
@@ -771,7 +770,6 @@ describeAttentionEmbeddedPostgres("attention summary lanes: review_liveness TOAS
       return Number(plan["Shared Hit Blocks"] ?? 0) + Number(plan["Shared Read Blocks"] ?? 0);
     };
 
-    // 1. Zero active wakes: must not scan 4,500+ issues or execute 4,500+ lateral index probes.
     const { result: emptyResult, queries: emptyQueries } = await captureClientQueries(db, () =>
       loadSharedAttentionLivenessFacts(db, companyId, {
         loadActiveChatEndpoints: false,
@@ -784,8 +782,6 @@ describeAttentionEmbeddedPostgres("attention summary lanes: review_liveness TOAS
     expect(emptyAutoBuffers).toBeLessThan(40);
     expect(emptyGenericBuffers).toBeLessThan(40);
 
-    // 2. Sparse active wakes (<= 32): resolves candidate eligibility directly by PK without scanning 4,500+ issues,
-    // while preserving exact exclusion of settled done blockers and malformed non-UUID issueId strings.
     const toastBlob = Array.from(
       { length: 4_500 },
       (_, i) => ((i * 2654435761) >>> 0).toString(16).padStart(8, "0"),
@@ -864,7 +860,6 @@ describeAttentionEmbeddedPostgres("attention summary lanes: review_liveness TOAS
       recoveryActionId: null,
     });
 
-    // Unguarded candidate-issue scan control proves the <40 and <250 buffer bounds are non-vacuous.
     const unguardedCandidateScanBuffers = await measureBuffers(
       `SELECT count(*)
        FROM (
