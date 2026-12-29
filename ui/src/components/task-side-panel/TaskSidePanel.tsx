@@ -1,5 +1,8 @@
 import { uiRefresh } from "@/lib/ui-refresh";
-import { CoordinatorConversationTasksPanel } from "@/components/coordinator/CoordinatorConversationTasksPanel";
+import {
+  CoordinatorConversationTasksPanel,
+  CoordinatorProjectTasksPanel,
+} from "@/components/coordinator/CoordinatorConversationTasksPanel";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { TextAttachmentContext } from "@/context/TextAttachmentContext";
 import { TaskAttachmentPanel } from "./TaskAttachmentPanel";
@@ -120,6 +123,8 @@ import { TaskSkillPanel } from "./TaskSkillPanel";
 
 export interface TaskSidePanelProps {
   issue: Issue;
+  /** Optional project scope for project-based chats. */
+  projectId?: string | null;
   documentEditor?: TaskDocumentEditorOptions;
   pluginPanels?: TaskPluginPanel[];
   pluginPanelsLoading?: boolean;
@@ -299,7 +304,7 @@ export function TaskSidePanel(props: TaskSidePanelProps) {
   // Restoration happens once in the stateful host. A preference/account
   // change must replace that host before its persistence callback can write
   // the previous scope's tabs under the new scope's storage key.
-  return <TaskSidePanelForScope key={JSON.stringify([props.accountScope, props.issue.companyId, props.issue.id])} {...props} />;
+  return <TaskSidePanelForScope key={JSON.stringify([props.accountScope, props.issue.companyId, props.issue.id, props.projectId ?? null])} {...props} />;
 }
 
 function TaskSidePanelForScope({
@@ -316,6 +321,7 @@ function TaskSidePanelForScope({
   openBrowserId,
   onBrowserOpened,
   issue,
+  projectId,
   documentEditor,
   accountScope,
   childIssues = [],
@@ -852,7 +858,13 @@ function TaskSidePanelForScope({
 
   const launcherSections = useMemo<SidePanelLauncherSection[]>(() => {
     const primary: SidePanelLauncherItem[] = conversationAgentId ? [
-      { id: "agent-tasks", label: "Tasks", description: "Tasks this agent worked on", icon: <ListChecks />, alreadyOpen: controller.tabs.some((tab) => tab.id === "agent-tasks") },
+      {
+        id: "agent-tasks",
+        label: "Tasks",
+        description: projectId ? "Tasks in this project" : "Tasks this agent worked on",
+        icon: <ListChecks />,
+        alreadyOpen: controller.tabs.some((tab) => tab.id === "agent-tasks"),
+      },
       { id: "artifacts", label: "Artifacts", description: "Files this agent produced", icon: <Box />, alreadyOpen: controller.tabs.some((tab) => tab.id === "artifacts") },
       { id: "properties", label: "Properties", icon: <SlidersHorizontal />, alreadyOpen: controller.tabs.some((tab) => tab.id === "properties") },
     ] : [
@@ -1049,7 +1061,18 @@ function TaskSidePanelForScope({
       coordinatorWorkspaceEnabled
         ? <>
             <div hidden={activeChatTask !== null}>
-              <CoordinatorConversationTasksPanel conversationIssueId={issue.id} />
+              {projectId ? (
+                <CoordinatorProjectTasksPanel
+                  companyId={issue.companyId}
+                  projectId={projectId}
+                  conversationIssueId={issue.id}
+                />
+              ) : (
+                <CoordinatorConversationTasksPanel
+                  companyId={issue.companyId}
+                  conversationIssueId={issue.id}
+                />
+              )}
             </div>
             {activeChatTask ? (
               <RightTaskPanel
@@ -1067,7 +1090,14 @@ function TaskSidePanelForScope({
               />
             ) : null}
           </>
-        : <AgentTasksPanel companyId={issue.companyId} agentId={conversationAgentId} excludeIssueId={issue.id} />
+        : (
+            <AgentTasksPanel
+              companyId={issue.companyId}
+              agentId={conversationAgentId}
+              projectId={projectId}
+              excludeIssueId={issue.id}
+            />
+          )
     ) : null;
   } else if (activeTab.payload.kind === "artifacts" && conversationAgentId) {
     content = (

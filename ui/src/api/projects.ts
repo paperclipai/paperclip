@@ -1,6 +1,7 @@
 import type {
   Project,
   ProjectAccessMember,
+  ProjectChatTaskPage,
   ProjectContextInput,
   ProjectContextItem,
   ProjectContextUploadResponse,
@@ -122,6 +123,22 @@ export const projectsApi = {
       `/companies/${encodeURIComponent(companyId)}/project-context/uploads`,
       form,
     );
+  },
+  listChatTasks: (
+    projectId: string,
+    params?: { companyId?: string; cursor?: string | null; limit?: number; q?: string },
+    options?: RequestOptions,
+  ) => {
+    const search = new URLSearchParams();
+    if (params?.companyId) search.set("companyId", params.companyId);
+    if (params?.cursor) search.set("cursor", params.cursor);
+    if (params?.limit != null) search.set("limit", String(params.limit));
+    if (params?.q) search.set("q", params.q);
+    const qs = search.toString();
+    const path = `/projects/${encodeURIComponent(projectId)}/chat-tasks${qs ? `?${qs}` : ""}`;
+    return options
+      ? api.get<ProjectChatTaskPage>(path, options)
+      : api.get<ProjectChatTaskPage>(path);
   },
   listContext: (projectId: string, companyId?: string, options?: RequestOptions) =>
     options

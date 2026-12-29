@@ -72,10 +72,14 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
   const coordinatorEnabled = useCoordinatorPresentation();
   const {
     breadcrumbs,
+    breadcrumbTitleAddon,
     breadcrumbToolbar,
+    breadcrumbToolbarAction,
     breadcrumbPanelControl,
     mobileToolbar,
   } = useBreadcrumbs();
+  const resolvedTitleAddon = titleAddon ?? breadcrumbTitleAddon;
+  const resolvedToolbarAction = toolbarAction ?? breadcrumbToolbarAction;
   const { toggleSidebar, isMobile } = useSidebar();
   const { panelVisible, togglePanelVisible } = usePanel();
   const { selectedCompanyId, selectedCompany } = useCompany();
@@ -106,7 +110,7 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
   const globalToolbarSlots = (
     <GlobalToolbar
       context={globalToolbarSlotContext}
-      pageToolbar={isMobile ? null : <>{breadcrumbToolbar}{toolbarAction}</>}
+      pageToolbar={isMobile ? null : <>{breadcrumbToolbar}{resolvedToolbarAction}</>}
     />
   );
 
@@ -281,14 +285,21 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
     return (
       <div className="h-(--sz-60px) shrink-0 flex items-center border-b border-border px-4 md:px-6">
         {menuButton}
-        <div className={cn("min-w-0 overflow-hidden flex-1", titleAddon && "flex h-full items-center gap-1.5 sm:gap-2.5")}>
-          {titleAddon ? (
+        <div className={cn("min-w-0 overflow-hidden flex-1", resolvedTitleAddon && "flex h-full items-center gap-1.5 sm:gap-2.5")}>
+          {resolvedTitleAddon ? (
             <>
-              <h1 className={cn("shrink-0", uiStyle("text-sm font-semibold uppercase tracking-wider", "text-section font-semibold tracking-title text-foreground"))}>
-                {breadcrumbs[0].label}
+              <h1 className={cn(
+                "shrink-0",
+                breadcrumbs[0].leading && "flex min-w-0 max-w-(--breadcrumb-parent-max-width) items-center gap-2",
+                uiStyle("text-sm font-semibold uppercase tracking-wider", "text-section font-semibold tracking-title text-foreground"),
+              )}>
+                {breadcrumbs[0].leading && (
+                  <span className="flex shrink-0 items-center self-center">{breadcrumbs[0].leading}</span>
+                )}
+                <span className={breadcrumbs[0].leading ? "truncate" : undefined}>{breadcrumbs[0].label}</span>
               </h1>
               <ChevronRight aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-              <div className="min-w-0 flex-1">{titleAddon}</div>
+              <div className="min-w-0 flex-1">{resolvedTitleAddon}</div>
             </>
           ) : breadcrumbs[0].control ? (
             <h1 className={uiStyle("min-w-0 text-sm font-semibold uppercase tracking-wider", "min-w-0 text-section font-semibold tracking-title")}>{breadcrumbs[0].control}</h1>
