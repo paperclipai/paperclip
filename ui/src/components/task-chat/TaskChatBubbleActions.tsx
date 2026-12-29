@@ -1,3 +1,4 @@
+import { isUuidLike } from "@paperclipai/shared";
 import type {
   FeedbackDataSharingPreference,
   FeedbackVoteValue,
@@ -5,6 +6,9 @@ import type {
 import { useCopyAction } from "@/lib/use-copy-action";
 import { IssueChatFeedbackButtons } from "@/components/AgentBubbleActionRow";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import type { TaskChatMessageItem } from "./task-chat-model";
+import { messageExcerpt } from "@/lib/message-thread";
+import { MessageReactButton, MessageReplyButton } from "./MessageThreadControls";
 import { Check, Copy, X, Info } from "lucide-react";
 import { ChatShareMessageButton } from "../chat-sharing/ChatShareMessageButton";
 
@@ -23,17 +27,18 @@ export interface TaskChatBubbleFeedback {
  * Compact copy · 👍 · 👎 cluster prepended to an agent bubble's footer line
  * (PAP-413), leading the "✓ Worked · …" turn summary (or the bare timestamp
  * when the reply had no run activity). It reuses the shared
- * {@link IssueChatFeedbackButtons} so the redesigned task thread speaks the
- * same feedback language as the conference room's {@link AgentBubbleActionRow};
- * the timestamp stays owned by the summary/bubble, so it is not duplicated here.
+ * {@link IssueChatFeedbackButtons}; the timestamp stays owned by the
+ * summary/bubble, so it is not duplicated here.
  */
 export function TaskChatBubbleActions({
   copyText,
+  message,
   feedback,
   fastResponse,
   shareItemId,
 }: {
   copyText: string;
+  message?: Pick<TaskChatMessageItem, "id" | "text" | "authorName" | "isCurrentUser" | "reactions">;
   /** Thread row this cluster belongs to; adds the share icon when Chat sharing is on. */
   shareItemId?: string;
   fastResponse?: boolean;
@@ -44,6 +49,11 @@ export function TaskChatBubbleActions({
 
   return (
     <div className="flex items-center gap-0.5" data-testid="task-chat-bubble-actions">
+      {message && isUuidLike(message.id) ? <>
+        <MessageReplyButton target={{ id: message.id, authorName: message.isCurrentUser ? "yourself" : message.authorName ?? "Agent",
+          excerpt: messageExcerpt(message.text) || "Attachment" }} />
+        <MessageReactButton messageId={message.id} reactions={message.reactions ?? []} />
+      </> : null}
       {shareItemId ? <ChatShareMessageButton itemId={shareItemId} /> : null}
       <button
         type="button"

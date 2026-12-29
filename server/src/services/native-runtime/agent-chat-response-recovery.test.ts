@@ -258,14 +258,21 @@ describe.skipIf(!support.supported)("committed Agent Chat reply recovery", () =>
     },
   );
 
-  it.each(["reset-source", "reopened-task"])("keeps %s delivery supersession", async fault => {
+  it("reports a finished task in the new session after the chat was reset", async () => {
     const f = await fixture(), outbox = await completion(f);
-    if (fault === "reset-source") await db.update(issues).set({ conversationSessionGeneration: 1 }).where(eq(issues.id, f.issueId));
-    else {
-      await issueService(db).update(outbox.taskId, { status: "todo" });
-      await issueService(db).update(outbox.taskId, { status: "done" });
-      expect(await issue(outbox.taskId)).toMatchObject({ status: "done", statusVersion: 4 });
-    }
+    await db.update(issues).set({ conversationSessionGeneration: 1 }).where(eq(issues.id, f.issueId));
+    await outbox.service.deliver(outbox.deliveryId);
+    expect(await outbox.delivery()).toMatchObject({ status: "pending", attempts: 1, responseCommentId: null });
+    expect(outbox.wakeup).toHaveBeenCalledExactlyOnceWith(f.agentId, expect.objectContaining({
+      contextSnapshot: expect.objectContaining({ issueId: f.issueId, conversationSessionGeneration: 1 }) }));
+    expect(await comments(f.runId)).toEqual([]);
+  });
+
+  it("keeps reopened-task delivery supersession", async () => {
+    const f = await fixture(), outbox = await completion(f);
+    await issueService(db).update(outbox.taskId, { status: "todo" });
+    await issueService(db).update(outbox.taskId, { status: "done" });
+    expect(await issue(outbox.taskId)).toMatchObject({ status: "done", statusVersion: 4 });
     await outbox.service.deliver(outbox.deliveryId);
     expect(await outbox.delivery()).toMatchObject({ status: "superseded", attempts: 0, responseCommentId: null });
     expect(outbox.wakeup).not.toHaveBeenCalled();

@@ -242,14 +242,13 @@ describe("CommandPalette", () => {
     }
   });
 
-  it("respects feature flags for Teams, Workspaces, Conference Room, Responsibilities, and combined Inbox", async () => {
+  it("respects feature flags for Teams, Workspaces, Responsibilities, and combined Inbox", async () => {
     client.setQueryData(queryKeys.health, { status: "ok", hiddenSettings: [] });
     mocks.teamsEnabled = true;
     mocks.responsibilitiesEnabled = true;
     mocks.combinedInboxTasksEnabled = true;
     mocks.getExperimental.mockResolvedValue({
       enableIsolatedWorkspaces: true,
-      enableConferenceRoomChat: true,
     });
 
     await act(async () => {
@@ -272,7 +271,6 @@ describe("CommandPalette", () => {
       ["Teams", "/company/settings/teams"],
       ["Databases", "/records"],
       ["Workspaces", "/workspaces"],
-      ["Conference Room", "/board-chat"],
     ];
 
     for (const [label, expectedPath] of gatedPages) {
@@ -342,7 +340,6 @@ describe("CommandPalette", () => {
 
     expect(findItemByExactLabel("Teams")).toBeUndefined();
     expect(findItemByExactLabel("Workspaces")).toBeUndefined();
-    expect(findItemByExactLabel("Conference Room")).toBeUndefined();
 
     expect(findItemByExactLabel("Secrets")).toBeUndefined();
     expect(findItemByExactLabel("System plugins")).toBeUndefined();
