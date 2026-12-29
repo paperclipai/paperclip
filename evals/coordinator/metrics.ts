@@ -3,6 +3,7 @@ import type { Check, Trace, TraceMessage, TraceTask } from "./types.js";
 export const FINISHED = new Set(["done", "cancelled"]);
 const REPORTABLE = new Set(["done", "blocked", "in_review"]);
 export const REPORT_DEADLINE_MS = 90_000;
+export const COMBINE_MS = 600_000;
 export const RESPONSE_DEADLINE_MS = 60_000;
 
 export function percentile(values: number[], share: number): number | null {
@@ -47,8 +48,18 @@ export function outcomes(trace: Trace) {
       !(message.runId && message.runId === task.createdByRunId));
     const card = last.status === "done" ? undefined : trace.cards.find(entry => entry.issueId === task.id && entry.inChat);
     const toldAt = Math.min(report?.at ?? Infinity, card?.at ?? Infinity);
-    return [{ task, status: last.status, at: last.at, lagMs: toldAt === Infinity ? null : Math.max(0, toldAt - last.at) }];
+    const dueAt = last.status === "done" ? combinedUntil(trace, task, last.at) : last.at;
+    const lagMs = toldAt === Infinity ? null : Math.max(0, toldAt - last.at);
+    return [{ task, status: last.status, at: last.at, lagMs, reported: toldAt - dueAt <= REPORT_DEADLINE_MS }];
   });
+}
+
+function combinedUntil(trace: Trace, task: TraceTask, doneAt: number) {
+  const openUntil = handedOff(trace).filter(other => other !== task && other.createdAt <= doneAt).map(other => {
+    const last = other.statuses.at(-1);
+    return last && (FINISHED.has(last.status) || REPORTABLE.has(last.status)) ? last.at : trace.endedAt;
+  });
+  return Math.min(doneAt + COMBINE_MS, Math.max(doneAt, ...openUntil));
 }
 
 export function repeatedReports(trace: Trace) {
@@ -76,7 +87,7 @@ export function measure(trace: Trace, startWithoutAsking: boolean) {
     longestChatTurnMs: turns.length ? Math.max(...turns) : 0,
     chatBusyShare: turns.reduce((sum, value) => sum + value, 0) / Math.max(1, trace.endedAt - trace.startedAt),
     outcomes: results.length,
-    silentOutcomes: results.filter(result => result.lagMs === null || result.lagMs > REPORT_DEADLINE_MS).length,
+    silentOutcomes: results.filter(result => !result.reported).length,
     reportLagMedianMs: percentile(results.flatMap(result => result.lagMs === null ? [] : [result.lagMs]), 0.5),
     needlessCards: startWithoutAsking
       ? trace.cards.filter(card => card.issueId === trace.chatId && ["suggest_tasks", "request_confirmation"].includes(card.kind)).length : 0,
@@ -92,7 +103,7 @@ export type Metrics = ReturnType<typeof measure>;
 
 export function universalChecks(trace: Trace, startWithoutAsking: boolean, reportsWithheld = false): Check[] {
   const metrics = measure(trace, startWithoutAsking);
-  const silent = outcomes(trace).filter(result => !(reportsWithheld && result.status === "done")).filter(result => result.lagMs === null || result.lagMs > REPORT_DEADLINE_MS);
+  const silent = outcomes(trace).filter(result => !(reportsWithheld && result.status === "done")).filter(result => !result.reported);
   return [
     { id: "every-message-noticed", passed: metrics.unansweredMessages === 0, detail: `${metrics.unansweredMessages} messages had no visible sign within ${RESPONSE_DEADLINE_MS / 1000} s` },
     { id: "every-outcome-reported", passed: silent.length === 0, detail: silent.map(result => `${result.task.identifier} became ${result.status} and the chat said nothing in time`).join("; ") || `${metrics.outcomes} outcomes reported` },

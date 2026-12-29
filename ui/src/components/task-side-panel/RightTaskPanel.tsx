@@ -204,7 +204,7 @@ export function RightTaskPanel({
   centerTaskRefs = [],
   onClose,
   parentCrumb,
-  opensTasksOnClick = false,
+  opensTasksOnClick = true,
 }: RightTaskPanelProps) {
   const handleScroll = useScrollbarWhileScrolling();
   const [stack, setStack] = useState<RightTaskStackEntry[]>(() =>

@@ -783,7 +783,7 @@ function TaskSidePanelForScope({
   function carryTabsToOpenedTask(event: ReactMouseEvent<HTMLElement>) {
     if (!taskPeekEnabled || coordinatorChat || event.button !== 0 || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
     const anchor = event.target instanceof Element ? event.target.closest("a[href]") : null;
-    if (!anchor || anchor.getAttribute("target") === "_blank") return;
+    if (!anchor || anchor.getAttribute("target") === "_blank" || anchor.hasAttribute("data-side-panel-click")) return;
     const taskRef = parseIssuePathIdFromPath(anchor.getAttribute("href"));
     if (!taskRef || taskRef === issue.id || taskRef === issue.identifier) return;
     carryTaskPanelStateTo(taskRef, { tabs: controller.tabs, activeTabId: controller.activeTabId }, issue);
@@ -812,8 +812,8 @@ function TaskSidePanelForScope({
     open: (target) => openTaskInPanelRef.current(target),
     isOpen: (taskRef) => controller.tabs.some((tab) => tab.id === `task:${taskRef}`),
     currentTaskRefs: [issue.id, ...(issue.identifier ? [issue.identifier] : [])],
-    opensOnClick: coordinatorChat,
-  } : null, [taskPeekEnabled, controller.tabs, issue.id, issue.identifier, coordinatorChat]);
+    opensOnClick: true,
+  } : null, [taskPeekEnabled, controller.tabs, issue.id, issue.identifier]);
 
   function openDocument(document: Pick<IssueDocument, "key" | "title">) {
     markInteracted();
