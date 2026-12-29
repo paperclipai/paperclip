@@ -28,12 +28,15 @@ const EMPTY_DRAFT: ChatShareDraft = { recipients: [], note: "" };
  * of the same message. `messages` holds, for each recorded agent, the message
  * as it was when the record was saved: a retry sends that text, so the agent
  * reads the note the record shows, whatever the sender has typed since.
+ * `shareRequestId` names a save that has not been answered yet. A retry sends
+ * it again, so the server returns the share that save made, if it made one.
  */
 export interface ChatShareDelivery {
   recorded: Set<string>;
   agents: Set<string>;
   requestIds: Map<string, string>;
   messages: Map<string, string>;
+  shareRequestId: string | null;
 }
 
 const newDelivery = (): ChatShareDelivery => ({
@@ -41,6 +44,7 @@ const newDelivery = (): ChatShareDelivery => ({
   agents: new Set(),
   requestIds: new Map(),
   messages: new Map(),
+  shareRequestId: null,
 });
 
 export type ChatShareStage = "rest" | "selecting" | "share";

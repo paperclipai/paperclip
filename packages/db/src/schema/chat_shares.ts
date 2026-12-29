@@ -16,9 +16,14 @@ export const chatShares = pgTable(
       .references(() => issues.id, { onDelete: "cascade" }),
     note: text("note"),
     createdByUserId: text("created_by_user_id").notNull(),
+    /** Names the request that made the share, so a repeat of it makes no second share. */
+    clientRequestId: text("client_request_id"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => ({
+    creatorRequestUq: uniqueIndex("chat_shares_creator_request_uq")
+      .on(table.companyId, table.createdByUserId, table.clientRequestId)
+      .where(sql`${table.clientRequestId} is not null`),
     companyIssueIdx: index("chat_shares_company_issue_idx").on(table.companyId, table.issueId),
     companyCreatorIdx: index("chat_shares_company_creator_idx").on(table.companyId, table.createdByUserId, table.createdAt),
   }),

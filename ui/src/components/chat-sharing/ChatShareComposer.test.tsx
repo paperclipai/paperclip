@@ -94,7 +94,8 @@ describe("chat share composer", () => {
   beforeEach(() => {
     Object.values(api).forEach((mock) => mock.mockReset());
     api.checkRecipients.mockResolvedValue({ blocked: [] });
-    api.create.mockResolvedValue({ id: "s1" });
+    // The server answers with the share, which names its recipients.
+    api.create.mockImplementation(async (_companyId: string, input: { recipients: unknown[] }) => ({ id: "s1", recipients: input.recipients }));
     api.ensure.mockResolvedValue({ id: "chat-1" });
     api.addComment.mockResolvedValue({ id: "c-new" });
     api.agents.mockResolvedValue([{ id: "buyer", name: "Print Buyer", status: "idle" }]);
@@ -117,6 +118,7 @@ describe("chat share composer", () => {
       // One record names the person and the agent; the agent still gets the excerpt in its chat.
       recipients: [{ type: "user", id: "maya" }, { type: "agent", id: "buyer" }],
       note: null,
+      clientRequestId: expect.any(String),
     });
     expect(api.ensure).toHaveBeenCalledWith("c1", "buyer");
     expect(api.addComment.mock.calls[0]![0]).toBe("chat-1");
@@ -178,7 +180,7 @@ describe("chat share composer", () => {
       );
     }
     api.issue.mockResolvedValue({ id: "i1", identifier: "ACM-3", title: "Brand deck", visibility: "open" });
-    let finishFirstSend: (value: { id: string }) => void = () => {};
+    let finishFirstSend: (value: { id: string; recipients: unknown[] }) => void = () => {};
     api.create.mockReturnValueOnce(new Promise((resolve) => { finishFirstSend = resolve; }));
     container = document.createElement("div");
     document.body.appendChild(container);
@@ -207,7 +209,7 @@ describe("chat share composer", () => {
       note()!.dispatchEvent(new Event("input", { bubbles: true }));
     });
 
-    await act(async () => { finishFirstSend({ id: "s1" }); });
+    await act(async () => { finishFirstSend({ id: "s1", recipients: [{ type: "user", id: "maya" }] }); });
     await settle();
     expect(api.pushToast).toHaveBeenCalledWith(expect.objectContaining({ title: "Sent to Maya Okafor" }));
     expect(note()?.value).toBe("Second share");
@@ -397,6 +399,41 @@ describe("chat share composer", () => {
     expect(api.create).toHaveBeenCalledTimes(1);
     expect(api.addComment).toHaveBeenCalledTimes(2);
     expect(api.addComment.mock.calls[1]![5]).toBe(api.addComment.mock.calls[0]![5]);
+    expect(api.pushToast).toHaveBeenCalledTimes(1);
+  });
+
+  it("sends the same request id again when the first save got no answer", async () => {
+    api.create.mockRejectedValueOnce(new Error("network down"));
+    await mount("open");
+    await add("may", "Maya Okafor");
+    await click(container.querySelector('button[aria-label="Send"]'));
+    expect(container.querySelector("[role=alert]")?.textContent).toContain("network down");
+    await click(container.querySelector('button[aria-label="Send"]'));
+
+    expect(api.create).toHaveBeenCalledTimes(2);
+    const [first, second] = api.create.mock.calls.map((call) => call[1].clientRequestId);
+    expect(first).toEqual(expect.any(String));
+    expect(second).toBe(first);
+    expect(api.pushToast).toHaveBeenCalledTimes(1);
+  });
+
+  it("saves a recipient added before a retry, when the first save had reached the server", async () => {
+    // The first save reached the server and its answer was lost. The retry
+    // gets that share back: it names Maya only.
+    api.create.mockRejectedValueOnce(new Error("network down"));
+    api.create.mockResolvedValueOnce({ id: "s1", recipients: [{ type: "user", id: "maya" }] });
+    await mount("open");
+    await add("may", "Maya Okafor");
+    await click(container.querySelector('button[aria-label="Send"]'));
+    await add("print", "Print Buyer");
+    await click(container.querySelector('button[aria-label="Send"]'));
+
+    expect(api.create).toHaveBeenCalledTimes(3);
+    const calls = api.create.mock.calls.map((call) => call[1]);
+    expect(calls[1].clientRequestId).toBe(calls[0].clientRequestId);
+    expect(calls[2].clientRequestId).not.toBe(calls[0].clientRequestId);
+    expect(calls[2].recipients).toEqual([{ type: "agent", id: "buyer" }]);
+    expect(api.addComment).toHaveBeenCalledTimes(1);
     expect(api.pushToast).toHaveBeenCalledTimes(1);
   });
 

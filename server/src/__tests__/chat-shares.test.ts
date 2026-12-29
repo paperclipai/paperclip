@@ -593,6 +593,46 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
     expect(JSON.stringify(logged.map((row) => row.details))).not.toContain("Lunch");
   });
 
+  it("drops a repeat of a share that carries the same request id", async () => {
+    const ctx = await seed();
+    const { issue, comment } = await ctx.task("open");
+    const body = { issueId: issue.id, items: [{ type: "comment", id: comment.id }], recipients: [{ type: "user", id: ctx.recipient }], clientRequestId: "share-r1" };
+    const path = `/api/companies/${ctx.companyId}/chat-shares`;
+    const first = await ctx.as(ctx.sender).post(path).send(body);
+    expect(first.status).toBe(201);
+    const repeat = await ctx.as(ctx.sender).post(path).send(body);
+    expect(repeat.status).toBe(200);
+    expect(repeat.body.id).toBe(first.body.id);
+    expect(await db.select().from(chatShares)).toHaveLength(1);
+    expect(await db.select().from(directChatMessages)).toHaveLength(1);
+    expect(await db.select().from(activityLog).where(eq(activityLog.action, "chat_share.created"))).toHaveLength(1);
+
+    // Another request id, and no request id, each make a share of their own.
+    expect((await ctx.as(ctx.sender).post(path).send({ ...body, clientRequestId: "share-r2" })).status).toBe(201);
+    expect((await ctx.as(ctx.sender).post(path).send({ ...body, clientRequestId: undefined })).status).toBe(201);
+    expect((await ctx.as(ctx.sender).post(path).send({ ...body, clientRequestId: undefined })).status).toBe(201);
+    // The id belongs to its sender: the same text from another person is another share.
+    const other = await ctx.as(ctx.recipient).post(path).send({ ...body, recipients: [{ type: "user", id: ctx.sender }] });
+    expect(other.status).toBe(201);
+    expect(other.body.id).not.toBe(first.body.id);
+    expect(await db.select().from(chatShares)).toHaveLength(5);
+  });
+
+  it("saves a share and its activity entry together, so a repeat after a failed entry still records it", async () => {
+    const ctx = await seed();
+    const { issue, comment } = await ctx.task("open");
+    const input = { issueId: issue.id, items: [{ type: "comment" as const, id: comment.id }], recipients: [{ type: "user" as const, id: ctx.recipient }], clientRequestId: "share-activity" };
+    const svc = chatShareService(db);
+    await expect(
+      svc.create(ctx.companyId, boardActor(ctx.companyId, ctx.sender), ctx.sender, input, async () => { throw new Error("activity down"); }),
+    ).rejects.toThrow("activity down");
+    expect(await db.select().from(chatShares)).toHaveLength(0);
+
+    const retried = await ctx.as(ctx.sender).post(`/api/companies/${ctx.companyId}/chat-shares`).send(input);
+    expect(retried.status).toBe(201);
+    expect(await db.select().from(activityLog).where(eq(activityLog.action, "chat_share.created"))).toHaveLength(1);
+  });
+
   it("saves a message and its activity entry together, so a retry after a failed entry still records and announces it", async () => {
     const ctx = await seed();
     const svc = directChatService(db);

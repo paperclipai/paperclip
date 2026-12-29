@@ -36,5 +36,10 @@ export const createChatShareSchema = z.object({
   items: z.array(chatShareItemRefSchema).min(1).max(CHAT_SHARE_MAX_ITEMS),
   recipients: recipientsSchema,
   note: z.string().trim().max(CHAT_SHARE_MAX_NOTE_LENGTH).nullable().optional(),
+  /**
+   * Names this request. A repeat with the same id from the same sender
+   * returns the share the first one made, and makes no second share.
+   */
+  clientRequestId: z.string().trim().min(1).max(200).optional(),
 });
 export type CreateChatShareInput = z.infer<typeof createChatShareSchema>;

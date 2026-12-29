@@ -37,7 +37,8 @@ POST /api/companies/{companyId}/chat-shares
   "issueId": "<task id>",
   "items": [{ "type": "comment", "id": "<comment id>" }],
   "recipients": [{ "type": "user", "id": "<user id>" }],
-  "note": "Worth a read before Thursday."
+  "note": "Worth a read before Thursday.",
+  "clientRequestId": "<an id the caller makes for this request>"
 }
 ```
 
@@ -47,8 +48,9 @@ POST /api/companies/{companyId}/chat-shares
 | `items` | 1 to 100 items. `type` is `comment`, `document`, `work_product` or `attachment`. |
 | `recipients` | 1 to 25 recipients. `type` is `user` or `agent`. An agent is recorded on the share and has no read state; the caller posts the excerpt to the agent's chat as a separate message. |
 | `note` | Optional. Up to 4000 characters. |
+| `clientRequestId` | Optional. Up to 200 characters. Names this request, so that a repeat makes no second share. Send the same id again when a request got no answer. |
 
-Returns `201` with the share, its items and its recipients. Returns `422` with code `chat_share_recipients_blocked` and the blocked recipients when a recipient cannot open the task, and `422` when an item is no longer in the task.
+Returns `201` with the share, its items and its recipients. A repeat with a `clientRequestId` that the same sender already used returns `200` with the share the first request made. The body of the repeat is not read, so the share keeps its first items, recipients and note. Returns `422` with code `chat_share_recipients_blocked` and the blocked recipients when a recipient cannot open the task, and `422` when an item is no longer in the task.
 
 ## List Received Shares
 

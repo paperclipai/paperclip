@@ -199,17 +199,30 @@ export function ChatShareComposer({
         .map((line) => (line ? `> ${line}` : ">"))
         .join("\n");
       const body = [note.trim(), `Shared from ${taskLabel || "a task"}:`, quoted].filter(Boolean).join("\n\n");
-      if (toRecord.length) {
-        await chatSharesApi.create(companyId, {
+      let owed = toRecord;
+      while (owed.length) {
+        // A save that got no answer keeps its request id. If it reached the
+        // server, the retry gets that share back and makes no second one.
+        const clientRequestId = (done.shareRequestId ??= crypto.randomUUID());
+        const saved = await chatSharesApi.create(companyId, {
           issueId,
           items: refs,
-          recipients: toRecord.map((person) => ({ type: person.kind, id: person.id })),
+          recipients: owed.map((person) => ({ type: person.kind, id: person.id })),
           note: note.trim() || null,
+          clientRequestId,
         });
-        for (const person of toRecord) {
+        done.shareRequestId = null;
+        // The share names who it was saved for. After a retry that can be
+        // fewer people than were asked for now: the rest get a share of their own.
+        const named = new Set(saved.recipients.map((recipient) => recipient.id));
+        const rest = owed.filter((person) => !named.has(person.id));
+        if (rest.length === owed.length) throw new Error("The share was not saved for these recipients. Try again.");
+        for (const person of owed) {
+          if (!named.has(person.id)) continue;
           done.recorded.add(person.id);
           if (person.kind === "agent") done.messages.set(person.id, body);
         }
+        owed = rest;
       }
       for (const agent of toAgents) {
         const requestId = done.requestIds.get(agent.id) ?? crypto.randomUUID();

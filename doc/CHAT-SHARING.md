@@ -49,7 +49,7 @@ Routes, all under `/api/companies/:companyId/chat-shares` and for signed-in peop
 | Route | Purpose |
 | --- | --- |
 | `POST /check-recipients` | Says which recipients cannot be sent a task's messages, and why |
-| `POST /` | Creates a share for people |
+| `POST /` | Creates a share. With a `clientRequestId`, a repeat from the same sender returns the first share with status 200 and makes no second one |
 | `GET /received` | One page of the caller's received shares, without the shared content |
 | `GET /sent` | One page of the shares the caller sent, with each recipient's read state |
 | `GET /:shareId` | One share with its items, for its sender or a recipient |
