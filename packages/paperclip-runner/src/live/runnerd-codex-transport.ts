@@ -8,7 +8,7 @@ import { resolveGrokDisableWebSearch, admittedGrokWebSearchPolicy } from "../dri
 import { PRP_COMPLETION_TOOL_NAME, PRP_COMPLETION_RESULT_BRIDGE_INPUT_SCHEMA } from "../contracts/completion-result.js";
 import { RunnerLaunchPreparationStore } from "./runner-launch-preparation-store.js";
 import type { PreparedRunnerProviderLaunch, RunnerProviderLaunchRequirements } from "./runner-provider-launch.js";
-import { preparedRunnerLaunchWorkingDirectory, validatePreparedRunnerLaunch, runnerLaunchPreparationDigest, runnerLaunchRequirementsDigest, runnerLaunchSettingsMatch, runnerProviderLaunchRequirements, preparedLaunchPolicy, recoveredRunnerLaunchParams, createRunnerProviderLaunch, createRunnerdCodexAppServerArgs, codexRuntimeContextReadOnlyRoots, trustedRuntimeReadOnlyRoots } from "./runner-provider-launch.js";
+import { preparedRunnerLaunchWorkingDirectory, retargetPreparedRunnerProviderLaunch, validatePreparedRunnerLaunch, runnerLaunchPreparationDigest, runnerLaunchRequirementsDigest, runnerLaunchSettingsMatch, runnerProviderLaunchRequirements, preparedLaunchPolicy, recoveredRunnerLaunchParams, createRunnerProviderLaunch, createRunnerdCodexAppServerArgs, codexRuntimeContextReadOnlyRoots, trustedRuntimeReadOnlyRoots } from "./runner-provider-launch.js";
 export { createRunnerdCodexAppServerArgs, resolveRunnerdAcpxPermissionMode, trustedRuntimeReadOnlyRoots, withCodexCollaborationRuntimeInstructions } from "./runner-provider-launch.js";
 import { applyProviderObservabilityEnvironment, redactObservabilityDiagnostic } from "../drivers/agent-observability.js";
 import { redactProviderDiagnostic } from "../drivers/diagnostic-redaction.js";
@@ -5888,25 +5888,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     if (!cached || cached.cacheKey !== this.#livePreparedLaunchCacheKey(requirements)) {
       return null;
     }
-    const provider = structuredClone(cached.prepared.provider);
-    if (requirements.provider === "acpx") {
-      provider.runId = requirements.identity.runId;
-    }
-    if (requirements.runtimeContext !== null && typeof provider.runtimeContext === "object" && provider.runtimeContext !== null) {
-      provider.runtimeContext = {
-        ...(provider.runtimeContext as Record<string, unknown>),
-        mcp: structuredClone(requirements.runtimeContext.mcp),
-        aggregateDigest: requirements.runtimeContext.aggregateDigest,
-      };
-    }
-    const retargeted: PreparedRunnerProviderLaunch = {
-      configurationId: cached.prepared.configurationId,
-      requirementsDigest: runnerLaunchRequirementsDigest(requirements),
-      provider,
-    };
     try {
-      validatePreparedRunnerLaunch(requirements, retargeted);
-      return retargeted;
+      return retargetPreparedRunnerProviderLaunch(cached.prepared, requirements);
     } catch {
       return null;
     }
@@ -6045,14 +6028,13 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       ? this.#retargetCachedPreparedLaunch(attachLaunchRequirements)
       : null;
     // Host task-adoption owners (`authorizeRunnerAdoption !== undefined`) rely
-    // on `prepareLaunch` to advance host task identity before close/file RPCs;
-    // pipeline their `prepareLaunch` concurrently with `run.attach` while using
-    // the retargeted cached descriptor immediately. Standard owners skip the
-    // redundant remote preparation RPC completely on an exact fingerprint hit.
+    // on `prepareLaunch` to advance host task identity before close/file RPCs
+    // and must durably commit `desired`'s configurationId before `run.attach`
+    // rotates `runnerd`; overlap their `prepareLaunch` with `registration` and
+    // commit before queueing `run.attach`. Standard owners skip the redundant
+    // remote preparation RPC completely on an exact fingerprint hit.
     const needsHostIdentityPrepare = Boolean(this.options.authorizeRunnerAdoption);
     const skipRemotePrepareLaunch = cachedPreparedLaunch !== null && !needsHostIdentityPrepare;
-    const pipelineHostIdentityPrepare =
-      cachedPreparedLaunch !== null && needsHostIdentityPrepare && !this.options.adoptExistingRunner;
 
     let prefetchedEndpointStarted = overlappedRegistration !== null;
     const registerAndPrefetch = async (): Promise<ControlPlaneRegistration> => {
@@ -6066,20 +6048,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
 
     let registration: ControlPlaneRegistration | null = overlappedRegistration;
     let preparedLaunchResult: PromiseSettledResult<PreparedRunnerProviderLaunch> | undefined;
-    let pipelinedHostPreparePromise: Promise<PreparedRunnerProviderLaunch> | null = null;
     let usedCachedStoreBinding = false;
 
     if (skipRemotePrepareLaunch && attachLaunchRequirements && cachedPreparedLaunch) {
       preparedLaunchResult = { status: "fulfilled", value: cachedPreparedLaunch };
       usedCachedStoreBinding = true;
-      if (registration === null && this.options.controlPlaneRegistration) {
-        registration = await registerAndPrefetch();
-      }
-    } else if (pipelineHostIdentityPrepare && attachLaunchRequirements && cachedPreparedLaunch) {
-      pipelinedHostPreparePromise = measureAttachStep("runner.attach.prepare_provider", () =>
-        this.#prepareOwnedProviderLaunch(attachLaunchRequirements!),
-      );
-      void pipelinedHostPreparePromise.catch(() => undefined);
       if (registration === null && this.options.controlPlaneRegistration) {
         registration = await registerAndPrefetch();
       }
@@ -6109,35 +6082,30 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     try {
       this.#assertStartupOpen();
       if (attachLaunchRequirements) {
-        if (pipelineHostIdentityPrepare && cachedPreparedLaunch) {
-          this.#recordPreparedWorkingDirectory(cachedPreparedLaunch);
-          runAttachTemplate.provider = cachedPreparedLaunch.provider;
-        } else {
-          if (preparedLaunchResult?.status === "rejected") {
-            throw preparedLaunchResult.reason;
-          }
-          if (preparedLaunchResult?.status === "fulfilled") {
-            if (usedCachedStoreBinding) {
-              this.#recordPreparedWorkingDirectory(preparedLaunchResult.value);
-              runAttachTemplate.provider = preparedLaunchResult.value.provider;
-              const sourceLaunch = this.options.recoveryLaunch
-                && recoveryIdentityMatches(desired, this.options.recoveryLaunch.requirements.identity);
-              if (!sourceLaunch) {
-                core.persistPreparedLaunchConfiguration(
-                  desired,
-                  preparedLaunchResult.value.configurationId,
-                  preparedLaunchPolicy(attachLaunchRequirements),
-                );
-              }
-              this.#cacheLivePreparedLaunch(attachLaunchRequirements, preparedLaunchResult.value);
-            } else {
-              await this.#commitPreparedOwnedProvider(
-                runAttachTemplate,
+        if (preparedLaunchResult?.status === "rejected") {
+          throw preparedLaunchResult.reason;
+        }
+        if (preparedLaunchResult?.status === "fulfilled") {
+          if (usedCachedStoreBinding) {
+            this.#recordPreparedWorkingDirectory(preparedLaunchResult.value);
+            runAttachTemplate.provider = preparedLaunchResult.value.provider;
+            const sourceLaunch = this.options.recoveryLaunch
+              && recoveryIdentityMatches(desired, this.options.recoveryLaunch.requirements.identity);
+            if (!sourceLaunch) {
+              core.persistPreparedLaunchConfiguration(
                 desired,
-                attachLaunchRequirements,
-                preparedLaunchResult.value,
+                preparedLaunchResult.value.configurationId,
+                preparedLaunchPolicy(attachLaunchRequirements),
               );
             }
+            this.#cacheLivePreparedLaunch(attachLaunchRequirements, preparedLaunchResult.value);
+          } else {
+            await this.#commitPreparedOwnedProvider(
+              runAttachTemplate,
+              desired,
+              attachLaunchRequirements,
+              preparedLaunchResult.value,
+            );
           }
         }
       }
@@ -6314,16 +6282,6 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         this.#assertStartupOpen();
         if (retainingSource) await core.flushCheckpoint();
       });
-      if (pipelinedHostPreparePromise && attachLaunchRequirements) {
-        const hostPrepared = await pipelinedHostPreparePromise;
-        pipelinedHostPreparePromise = null;
-        await this.#commitPreparedOwnedProvider(
-          runAttachTemplate,
-          desired,
-          attachLaunchRequirements,
-          hostPrepared,
-        );
-      }
       this.#eventIdentity = structuredClone(desired);
       this.#retainedSourceIdentity = null;
       this.#eventSourceSeq = 0;
@@ -6346,10 +6304,6 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         this.#recoverPendingSemanticInputsWhenReady();
       }
     } catch (error) {
-      if (pipelinedHostPreparePromise) {
-        await pipelinedHostPreparePromise.catch(() => undefined);
-        pipelinedHostPreparePromise = null;
-      }
       const failure = error instanceof Error ? error : new Error(String(error));
       // The future route is ours from registration onward, including failures
       // in template construction, capability admission, and result waiting.

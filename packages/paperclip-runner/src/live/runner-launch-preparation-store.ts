@@ -2,7 +2,7 @@ import { resolve } from "node:path";
 import type { DurableRecoveryIdentity } from "../contracts/durable-recovery.js";
 import { readPrivateFile, durableRecoveryInternals } from "../control-plane/durable-prp-control-plane.js";
 import { atomicPrivateWrite, atomicPrivateWriteAsync } from "../control-plane/staged-private-write.js";
-import { runnerLaunchRequirementsDigest, validatePreparedRunnerLaunch,
+import { retargetPreparedRunnerProviderLaunch, runnerLaunchRequirementsDigest, validatePreparedRunnerLaunch,
   type PreparedRunnerProviderLaunch, type RunnerProviderLaunchRequirements } from "./runner-provider-launch.js";
 
 interface LaunchPreparation {
@@ -54,12 +54,7 @@ export class RunnerLaunchPreparationStore {
       ...compatible.requirements,
       identity: structuredClone(identity),
     };
-    const prepared: PreparedRunnerProviderLaunch = {
-      ...compatible.prepared,
-      requirementsDigest: runnerLaunchRequirementsDigest(requirements),
-      provider: structuredClone(compatible.prepared.provider),
-    };
-    validatePreparedRunnerLaunch(requirements, prepared);
+    const prepared = retargetPreparedRunnerProviderLaunch(compatible.prepared, requirements);
     return { requirements, prepared };
   }
 
