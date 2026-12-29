@@ -1562,7 +1562,13 @@ export function TaskChatComposer({
       const nextDraft = draftText();
       const waiting = heldText();
       const resendable = Boolean(attemptId && request && classifySendFailure(error) === "pending");
-      if (!resendable) replyDraft?.restore(replyTo);
+      const draftTarget = replyDraft?.get() ?? null;
+      const plainMessage = !submittedAttachments.length && !swarmCommand && !submittedRunSettings &&
+        !hasReassignment && sendMode === workMode;
+      const keepApart = !resendable && (held !== undefined
+        ? Boolean(nextDraft || (draftTarget && draftTarget.id !== replyTo?.id))
+        : plainMessage && draftTarget !== null && draftTarget.id !== replyTo?.id);
+      if (!resendable && !keepApart) replyDraft?.restore(replyTo);
       // Not delivered, or not known to be: keep it and resend with the same
       // ID when the connection allows. The server dedupes by that ID.
       if (attemptId && request && classifySendFailure(error) === "pending") {
@@ -1584,6 +1590,12 @@ export function TaskChatComposer({
       const status = errorStatus(error);
       if (status !== null && status >= 400 && status < 500 && classifySendFailure(error) === "rejected") {
         setActionError(describeError(error).body);
+      }
+      if (keepApart) {
+        updateHeldMessages([held ?? { body: submittedBody, replyTo }, ...heldMessagesRef.current]);
+        holdBehindFailure("");
+        if (draftKey) saveDraft(draftKey, unsentText(), attemptId ?? undefined);
+        return;
       }
       // Restore the failed message for retry without discarding a next draft
       // that was entered while the request was pending.

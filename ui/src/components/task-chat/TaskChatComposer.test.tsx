@@ -945,7 +945,7 @@ beforeEach(() => {
       await flushAsync();
       await flushAsync();
     };
-    async function failFirst(error: Error) {
+    async function failFirst(error: Error, nextTarget?: string) {
       const draft = createReplyDraft();
       const sent: { body: unknown; id: unknown; to: string | undefined }[] = [];
       const settle: Array<{ resolve: () => void; reject: (error: Error) => void }> = [];
@@ -963,6 +963,7 @@ beforeEach(() => {
         act(() => draft.set({ id, authorName: "Agent", excerpt: id }));
         await send(`To ${id}`);
       }
+      if (nextTarget) act(() => draft.set({ id: nextTarget, authorName: "Agent", excerpt: nextTarget }));
       typeText("Next");
       settle[0]!.reject(error);
       await flushAsync();
@@ -999,6 +1000,43 @@ beforeEach(() => {
       expect(sent.slice(1).map(({ body, to }) => [body, to])).toEqual([["To two", "two"], ["To three", "three"]]);
       expect(editable().textContent).toContain("To one");
       expect(localStorage.getItem(key)).toBe("To one\n\nNext");
+    });
+
+    it("keeps a second refused reply apart from the first one", async () => {
+      const { draft, sent, settle } = await failFirst(new ApiError("Refused", 422, {}));
+      await press("Send now");
+      settle[1]!.reject(new ApiError("Refused", 422, {}));
+      await flushAsync();
+      await flushAsync();
+      expect(draft.get()?.id).toBe("one");
+      expect(editable().textContent).not.toContain("To two");
+      expect(heldList()?.textContent).toContain("To twoTo three");
+      expect(localStorage.getItem(key)).toBe("To two\n\nTo three\n\nTo one\n\nNext");
+      await send("To one, fixed");
+      for (const index of [2, 3, 4]) {
+        settle[index]!.resolve();
+        await flushAsync();
+        await flushAsync();
+      }
+      expect(sent.slice(2).map(({ body, to }) => [body, to])).toEqual([
+        ["To one, fixed", "one"], ["To two", "two"], ["To three", "three"],
+      ]);
+    });
+
+    it("keeps the refused reply apart from a next draft that answers another message", async () => {
+      const { draft, sent, settle } = await failFirst(new ApiError("Refused", 422, {}), "next");
+      expect(draft.get()?.id).toBe("next");
+      expect(editable().textContent).toBe("Next");
+      await press("Send now");
+      for (const index of [1, 2, 3]) {
+        settle[index]!.resolve();
+        await flushAsync();
+        await flushAsync();
+      }
+      expect(sent.slice(1).map(({ body, to }) => [body, to])).toEqual([
+        ["To one", "one"], ["To two", "two"], ["To three", "three"],
+      ]);
+      expect(localStorage.getItem(key)).toBe("Next");
     });
 
     it("moves them to the draft on request", async () => {
