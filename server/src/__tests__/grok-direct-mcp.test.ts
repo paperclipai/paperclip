@@ -466,6 +466,7 @@ describe("direct paired agent MCP through the task routes", () => {
     const update = { taskId, status: "done", requestId: randomUUID() };
     const updated = await direct(original, f.token, `${prefix}_update_task`, update);
     expect(updated.task.status).toBe("done");
+    expect(updated.url).toBe(created.url);
     expect(await direct(app, f.token, `${prefix}_update_task`, update)).toEqual(updated);
 
     const conflict = await send(app, f.token, `${prefix}_create_task`, { ...input, title: "Conflicting title" });
@@ -476,9 +477,11 @@ describe("direct paired agent MCP through the task routes", () => {
       id: taskId, title: input.title, description: input.description, status: "done",
       createdByAgentId: f.agentId, createdByUserId: null, assigneeAgentId: null, executionRunId: null, originKind: "manual",
     });
-    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, taskId))).toMatchObject([
+    const savedComments = await db.select().from(issueComments).where(eq(issueComments.issueId, taskId));
+    expect(savedComments).toMatchObject([
       { body: comment.body, authorAgentId: f.agentId, authorUserId: null },
     ]);
+    expect(replayedComment.url).toBe(`${origin}/${f.issuePrefix}/issues/${taskId}#comment-${savedComments[0]!.id}`);
     const history = await db.select().from(activityLog).where(and(eq(activityLog.companyId, f.companyId), eq(activityLog.entityId, taskId)));
     for (const action of ["issue.created", "issue.comment_added", "issue.updated"]) {
       expect(history.filter(entry => entry.action === action)).toMatchObject([{ actorType: "agent", actorId: f.agentId, runId: null }]);

@@ -12,6 +12,11 @@ Dot, Grok Bot and Claude Duet use a separate agent grant on `/mcp/runner`. A dir
 lookup through that connection retains the agent's identity. Never substitute
 a person's `/mcp/paperclip` grant when an agent operation is unavailable.
 
+Successful direct task creates, edits and comments return a `url` in the
+result. A comment link opens the task at the saved comment. Retry with
+the same request ID and arguments to receive the original receipt. If an
+older receipt has no link, read the task to get its URL.
+
 ## Connect an existing Claude Duet
 
 Ask your administrator to enable **Claude Duet** in experimental settings.
