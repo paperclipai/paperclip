@@ -19,6 +19,7 @@ import { TaskChatComposer } from "./TaskChatComposer";
 const mockControl = vi.hoisted(() => ({
   mounts: 0,
   focusCalls: 0,
+  inputDelayMs: 0,
 }));
 
 vi.mock("@/components/MarkdownEditor", async () => {
@@ -33,14 +34,20 @@ vi.mock("@/components/MarkdownEditor", async () => {
       onSubmit?: () => void;
     }
   >(function MockLazyMarkdownEditor({ value, onChange, placeholder, readOnly, onSubmit }, ref) {
+    const inputRef = React.useRef<HTMLTextAreaElement>(null);
+    const [hasInput, setHasInput] = React.useState(mockControl.inputDelayMs === 0);
     useEffect(() => {
       mockControl.mounts += 1;
-    }, []);
+      if (hasInput) return;
+      const timer = setTimeout(() => setHasInput(true), mockControl.inputDelayMs);
+      return () => clearTimeout(timer);
+    }, [hasInput]);
     useImperativeHandle(
       ref,
       () => ({
         focus: () => {
           mockControl.focusCalls += 1;
+          inputRef.current?.focus();
         },
         insertMarkdown: (md: string) => {
           onChange(`${value}${md}`);
@@ -51,8 +58,10 @@ vi.mock("@/components/MarkdownEditor", async () => {
       }),
       [onChange, value],
     );
+    if (!hasInput) return null;
     return (
       <textarea
+        ref={inputRef}
         data-testid="upgraded-markdown-editor"
         value={value}
         placeholder={placeholder}
@@ -87,6 +96,7 @@ describe("TaskChatComposer lazy MarkdownEditor shell", () => {
     window.history.replaceState({}, "", "/");
     mockControl.mounts = 0;
     mockControl.focusCalls = 0;
+    mockControl.inputDelayMs = 0;
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
@@ -147,6 +157,29 @@ describe("TaskChatComposer lazy MarkdownEditor shell", () => {
     expect(upgraded?.placeholder).toBe("Work with Helper");
     expect(mockControl.mounts).toBe(1);
     expect(mockControl.focusCalls).toBeGreaterThanOrEqual(1);
+  });
+
+  it("keeps the focused textarea until the rich editor can take input", async () => {
+    mockControl.inputDelayMs = 200;
+    const onAdd = vi.fn();
+    await act(async () => {
+      root.render(<ThemeProvider><TaskChatComposer onAdd={onAdd} workMode="standard" /></ThemeProvider>);
+    });
+    const fallback = container.querySelector<HTMLTextAreaElement>('[data-testid="lazy-markdown-editor-fallback"]')!;
+    await act(async () => { fallback.focus(); });
+    await act(async () => { await loadMarkdownEditor(); });
+    expect(mockControl.mounts).toBe(1);
+    expect(container.querySelector('[data-testid="upgraded-markdown-editor"]')).toBeNull();
+    expect(document.activeElement).toBe(fallback);
+    await act(async () => { setTextareaValue(fallback, "Typed while the editor starts"); });
+    expect(document.activeElement).toBe(fallback);
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(200); });
+    const editor = container.querySelector<HTMLTextAreaElement>('[data-testid="upgraded-markdown-editor"]')!;
+    expect(editor.value).toBe("Typed while the editor starts");
+    expect(document.activeElement).toBe(editor);
+    expect(container.querySelector('[data-testid="lazy-markdown-editor-fallback"]')).toBeNull();
+    expect(container.querySelector<HTMLButtonElement>('[aria-label="Send"]')!.disabled).toBe(false);
   });
 
   it("submits via Enter directly from the fallback textarea before the rich editor chunk resolves", async () => {
