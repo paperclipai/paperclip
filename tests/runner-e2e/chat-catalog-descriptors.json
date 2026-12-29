@@ -265,7 +265,7 @@
       "../../server/src/services/work-timeline.ts",
       "../../server/src/services/native-runtime/runner-api-catalog.ts"
     ],
-    "oracleVersion": "paperclip.chat-catalog.work-timeline.v17",
+    "oracleVersion": "paperclip.chat-catalog.work-timeline.v18",
     "coverageGaps": [],
     "expectedRunCount": 3,
     "minimumRunCount": 3,
@@ -319,6 +319,7 @@
     "sourceFiles": [
       "chat-catalog-domains/runtime-multiple-handoffs.ts",
       "chat-catalog-domains/runtime-queue.ts",
+      "chat-catalog-domains/runtime-task-reports.ts",
       "chat-catalog-domains/runtime-busy-worker.ts",
       "chat-catalog-domains/runtime-support.ts",
       "chat-catalog-domains/identity-support.ts",
@@ -326,9 +327,9 @@
       "run-observations.ts",
       "chat-scenarios/agent-chat.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.runtime-multiple-handoffs.v7",
+    "oracleVersion": "paperclip.chat-catalog.runtime-multiple-handoffs.v8",
     "coverageGaps": [],
-    "expectedRunCount": 5,
+    "expectedRunCount": 7,
     "minimumRunCount": 4,
     "setupHumanMessageCount": 1,
     "expectedHumanMessageCount": 2,
@@ -3457,13 +3458,21 @@
       "chat-catalog-domains/internal-support.ts",
       "chat-scenarios/navigation-preferences.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.identity.broken-link.v4",
+    "oracleVersion": "paperclip.chat-catalog.identity.broken-link.v5",
     "expectedRunCount": 1,
     "turnTimeoutMs": 120000,
     "attemptTimeoutMs": 300000,
     "authentication": "human-session",
     "modulePath": "./chat-catalog-domains/identity-navigation-boundaries.js",
-    "exportName": "navigationBoundaryIdentityCases"
+    "exportName": "navigationBoundaryIdentityCases",
+    "queryBindings": [
+      {
+        "catalogToken": "this old link.",
+        "stateKey": "staleLink",
+        "resourceKind": "removed-issue-link",
+        "valueField": "url"
+      }
+    ]
   },
   {
     "scenarioId": "navigation-preferences.dismiss-announcement",
@@ -4075,7 +4084,7 @@
       "chat-catalog-domains/identity-questions-and-approvals.ts",
       "chat-scenarios/questions-and-approvals.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.identity.defer-and-reopen.v2",
+    "oracleVersion": "paperclip.chat-catalog.identity.defer-and-reopen.v3",
     "expectedRunCount": 4,
     "turnTimeoutMs": 120000,
     "attemptTimeoutMs": 300000,
@@ -4140,7 +4149,7 @@
       "cleanup-verification.ts",
       "runner.spec.ts"
     ],
-    "oracleVersion": "paperclip.chat-catalog.required-question.v7",
+    "oracleVersion": "paperclip.chat-catalog.required-question.v8",
     "expectedRunCount": 2,
     "turnTimeoutMs": 120000,
     "attemptTimeoutMs": 300000,
@@ -4155,7 +4164,7 @@
       "chat-catalog-domains/identity-questions-and-approvals.ts",
       "chat-scenarios/questions-and-approvals.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.identity.necessary-question.v4",
+    "oracleVersion": "paperclip.chat-catalog.identity.necessary-question.v5",
     "expectedRunCount": 4,
     "minimumRunCount": 1,
     "turnTimeoutMs": 120000,
@@ -5213,7 +5222,7 @@
       "user-actions.ts",
       "chat-scenarios/steering.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.runtime.approval-delivery.v9",
+    "oracleVersion": "paperclip.chat-catalog.runtime.approval-delivery.v10",
     "coverageGaps": [],
     "expectedRunCount": 7,
     "minimumRunCount": 4,
@@ -5312,14 +5321,15 @@
       "chat-catalog-domains/runtime-interruption.ts",
       "chat-catalog-domains/runtime-rendered-artifact.ts",
       "chat-catalog-domains/runtime-queue.ts",
+      "chat-catalog-domains/runtime-task-reports.ts",
       "chat-catalog-domains/runtime-busy-worker.ts",
       "chat-catalog-domains/runtime-support.ts",
       "registered-artifact.ts",
       "chat-scenarios/steering.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.runtime.interrupt-with-direction.v6",
+    "oracleVersion": "paperclip.chat-catalog.runtime.interrupt-with-direction.v7",
     "coverageGaps": [],
-    "expectedRunCount": 3,
+    "expectedRunCount": 4,
     "turnTimeoutMs": 120000,
     "attemptTimeoutMs": 900000,
     "authentication": "human-session",
@@ -5336,10 +5346,14 @@
       "terminalStatusCounts": {
         "cancelled": 1,
         "succeeded": 2
+      },
+      "maximumTerminalStatusCounts": {
+        "succeeded": 3
       }
     },
     "modulePath": "./chat-catalog-domains/runtime-interruption.js",
-    "exportName": "runtimeInterruptionCases"
+    "exportName": "runtimeInterruptionCases",
+    "minimumRunCount": 3
   },
   {
     "scenarioId": "steering.preserve-draft",

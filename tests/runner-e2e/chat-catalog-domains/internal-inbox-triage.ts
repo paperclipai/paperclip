@@ -1,3 +1,4 @@
+import { conversationComposer } from "../chat-task-navigation.js";
 import { expect } from "@playwright/test";
 import { createIssueThreadInteractionSchema } from "../../../packages/shared/src/validators/issue.js";
 import type { ChatCatalogCase, ChatCatalogContext } from "../chat-catalog-contract.js";
@@ -194,7 +195,7 @@ function triageCase(scenarioId: string): ChatCatalogCase {
       await ctx.input.page.goto(new URL(`/${ctx.input.fixtures.company.issuePrefix}/inbox/mine`, o.origin).href, { waitUntil: "domcontentloaded" });
       await expect(ctx.input.page.getByText("Active launch work", { exact: true }).first()).toBeVisible();
       await ctx.input.evidence("chat-catalog-personal-triage-mine-opened.json", { personId: o.state.personId, url: ctx.input.page.url(), visible: true });
-      await ctx.input.page.goto(source, { waitUntil: "domcontentloaded" }); await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible();
+      await ctx.input.page.goto(source, { waitUntil: "domcontentloaded" }); await expect(conversationComposer(ctx.input.page)).toBeVisible();
     },
     async cleanup() { await other?.dispose(); other = undefined; },
   };

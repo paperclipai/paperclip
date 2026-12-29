@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { expect } from "@playwright/test";
 import { parseIssueReferenceFromHref } from "../../../ui/src/lib/issue-reference.js";
 import type { ChatCatalogCase, ChatCatalogContext } from "../chat-catalog-contract.js";
-import { settleOpenedTask } from "../chat-task-navigation.js";
+import { conversationComposer, settleOpenedTask } from "../chat-task-navigation.js";
 import { pollUntil } from "../api.js";
 import { internalResultLink, entity, hasLink, observeInternal, type Entity, type InternalObservation } from "./internal-support.js";
 
@@ -104,7 +104,7 @@ export function withRenderedCommentReference(base: ChatCatalogCase): ChatCatalog
         state.savedCommentReference = { commentId: added[0]!.id, taskId: target.id, designId: design.id, bodySha256: digest(added[0]!.body ?? ""), href,
           visible: true, destinationMatched: true, publicReadMatched: actual.id === design.id && actual.companyId === o.companyId } satisfies ReferenceProof;
         await ctx.input.evidence("chat-saved-comment-reference.json", state.savedCommentReference);
-      } finally { await page.goto(source, { waitUntil: "domcontentloaded" }); await expect(page.getByTestId("task-chat-composer-input")).toBeVisible(); }
+      } finally { await page.goto(source, { waitUntil: "domcontentloaded" }); await expect(conversationComposer(page)).toBeVisible(); }
     },
   };
 }

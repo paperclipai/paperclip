@@ -1,3 +1,4 @@
+import { conversationComposer } from "../chat-task-navigation.js";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { expect, type Page } from "@playwright/test";
@@ -148,7 +149,7 @@ function websiteDelivery(revising: boolean): ChatCatalogCase {
         if (revised.issueId !== entity(state, "task").id) await ctx.input.page.goto(new URL(`/${ctx.input.fixtures.company.issuePrefix}/artifacts?groupIssueId=${revised.issueId}`, o.origin).href, { waitUntil: "domcontentloaded" });
         await expect(libraryArtifact(ctx.input.page, revised.title)).toBeVisible();
         await ctx.input.evidence("chat-catalog-website-version-library-opened.json", { taskId: entity(state, "task").id, url: ctx.input.page.url(), originalProductId: state.originalProductId });
-      } finally { await ctx.input.page.goto(source, { waitUntil: "domcontentloaded" }); await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible(); } }
+      } finally { await ctx.input.page.goto(source, { waitUntil: "domcontentloaded" }); await expect(conversationComposer(ctx.input.page)).toBeVisible(); } }
     },
   };
 }

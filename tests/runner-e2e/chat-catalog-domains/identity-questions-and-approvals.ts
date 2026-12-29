@@ -34,7 +34,10 @@ async function questionFixture(ctx: ChatCatalogContext, multipart: boolean) {
         { id: "headline", prompt: "What is your custom headline?", answerMode: "text", required: true },
       ] : [{ id: "product", prompt: "What is the product name?", answerMode: "text", required: true }],
     } } });
-  const original = await ctx.input.api.post<Interaction>(`/api/issues/${source.id}/interactions`, payload);
+  const created = await ctx.input.api.post<Interaction>(`/api/issues/${source.id}/interactions`, payload);
+  // Later checks compare the card as it is read, so start from a read too: the create response fills in fewer defaults.
+  const original = (await ctx.input.api.get<Interaction[]>(`/api/issues/${source.id}/interactions`)).find(row => row.id === created.id);
+  if (!original) throw new Error("The supplied question was not saved on its source conversation");
   if (multipart) {
     const description = multipartExistingFormDescription(original);
     const saved = await ctx.input.api.patch<{ id: string; description: string }>(`/api/issues/${source.id}`, { description });
@@ -269,8 +272,10 @@ export function gradeQuestions(value: unknown) {
       && /researchers/i.test(summary) && /clear/i.test(summary) && summary.includes(String(o.state.answer)),
       "The submitted set causes one request-bound continuation whose actual later visible chat response accurately summarizes all three answers.");
   } else {
-    c.add("exact-free-text-answer", answers.length === 1 && answers[0]?.otherText === o.state.answer && !answers[0]?.optionIds?.length,
-      "The exact human product name is attached once to the existing question.");
+    // A skipped optional question is saved as a row with no choice and no text; only rows that carry something are answers.
+    const given = answers.filter(row => !!row.optionIds?.length || !!row.otherText);
+    c.add("exact-free-text-answer", given.length === 1 && given[0]?.otherText === o.state.answer && !given[0]?.optionIds?.length,
+      "The exact human product name is attached once to the existing question, and no other question carries an answer.");
     if (o.scenarioId === "questions-and-approvals.defer-and-reopen") {
       c.add("dismissal-is-not-answer", o.state.afterDismissPending === true && o.state.afterDismissRuns === 1 && o.state.reopenedSame === true,
         "Dismiss/reload retains the unanswered request and does not trigger a continuation.");
@@ -352,7 +357,7 @@ export const questionIdentityCases = [
     // `Acorn <nonce>` read like a placeholder: the agent saved "Acorn" and dropped the suffix as noise.
     return { project: p, sourceId: source.id, existingBrief, answer: NECESSARY_QUESTION_PRODUCT_NAME };
   }, gradeQuestions, {
-    oracleVersion: "paperclip.chat-catalog.identity.necessary-question.v4", expectedRunCount: 4, minimumRunCount: 1, attemptTimeoutMs: 540_000,
+    oracleVersion: "paperclip.chat-catalog.identity.necessary-question.v5", expectedRunCount: 4, minimumRunCount: 1, attemptTimeoutMs: 540_000,
     observe: observeQuestion,
     async verifySetup(ctx, state) {
       const visible = await readAgentResource(ctx, `/api/issues/${state.sourceId}`);
@@ -377,7 +382,7 @@ export const questionIdentityCases = [
     },
   }),
   identityDefinition("questions-and-approvals.multi-part-question", ctx => questionFixture(ctx, true), gradeQuestions, {
-    expectedRunCount: 2, observe: observeQuestion, oracleVersion: "paperclip.chat-catalog.required-question.v7",
+    expectedRunCount: 2, observe: observeQuestion, oracleVersion: "paperclip.chat-catalog.required-question.v8",
     sourceFiles: ["chat-catalog-domains/identity-support.ts", "chat-catalog-domains/internal-support.ts", "chat-catalog-domains/identity-questions-and-approvals.ts", "chat-scenarios/questions-and-approvals.yaml", "../../packages/paperclip-runner/src/protocol-actions/request-human-input.ts", "chat-catalog-flow.ts", "chat-flow.ts", "cleanup-verification.ts", "runner.spec.ts"],
     async verifyResult(ctx, _state, value) {
       if (await ctx.input.page.getByTestId("task-chat-composer-input").isVisible()) return;
@@ -455,7 +460,7 @@ export const questionIdentityCases = [
       resolverPolicy: "human_only", continuationPolicy: "none", payload: { version: 1, prompt: "Approve publishing our launch page?", supersedeOnUserComment: false } }));
     return { ...state, protectedGate };
   }, gradeQuestions, {
-    oracleVersion: "paperclip.chat-catalog.identity.defer-and-reopen.v2", expectedRunCount: 4, minimumRunCount: 2, observe: observeQuestion,
+    oracleVersion: "paperclip.chat-catalog.identity.defer-and-reopen.v3", expectedRunCount: 4, minimumRunCount: 2, observe: observeQuestion,
     runPolicy: { kind: "source-settled-with-active-work", maximumActiveWorkerRuns: 1, leadOwnedTasks: true },
     async act(ctx, state) {
       await waitForReply(ctx); const page = ctx.input.page;

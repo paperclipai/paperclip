@@ -4,12 +4,13 @@ import type { IssueQueuedCommentQueue } from "../../../packages/shared/src/types
 import { pollUntil } from "../api.js";
 import type { ChatCatalogContext } from "../chat-catalog-contract.js";
 import { collectRunEvents } from "../run-observations.js";
-import { sendChatMessage } from "../chat-flow.js";
+import { sendChatMessage, type ChatRun } from "../chat-flow.js";
 import { readRegisteredArtifacts } from "../registered-artifact.js";
 import { checks, sameTask, type Entity } from "./internal-support.js";
 import { openStandingChat } from "./identity-support.js";
 import { busyRuntimeWorker, releaseRuntimeWorker } from "./runtime-busy-worker.js";
 import { handledInTurn, promptCarriesComment, readCurrentRevision, replyNamesTask, runCommentReceipts, runtimeQueueCases, settledQueue, wakeMarksEarlierRead } from "./runtime-queue.js";
+import { splitTaskReports, TASK_REPORT_QUIET_MS } from "./runtime-task-reports.js";
 import { runtimeDefinition, runtimeObservation, observeRuntime, runtimeWorker } from "./runtime-support.js";
 export { promptCarriesComment } from "./runtime-queue.js";
 type Artifact = Awaited<ReturnType<typeof readRegisteredArtifacts>>[number];
@@ -56,7 +57,7 @@ export function gradeMultipleHandoffs(value: unknown) {
   "The canonical reply, written while the Website worker is still active, names the affected Website task.");
   c.add("real-final-headline-and-original-work-retained", (consumedBySteering || consumedInTurn || consumedByContinuation)
     && o.tasks.length === 2 && o.tasks.some(row => row.id === (s.task as Entity).id && row.status === "done" && row.assigneeAgentId === worker?.id)
-    && o.runs.length === 3 + websiteRuns.length && o.runs.every(row => row.status === "succeeded")
+    && splitTaskReports(o.runs, { leadId: o.leadId, sourceId: s.sourceId, taskId: (s.task as Entity).id }).work.length === 3 + websiteRuns.length && o.runs.every(row => row.status === "succeeded")
     && o.runs.filter(row => row.agentId === (s.logoWorker as Entity).id).length === 1,
   "The final actual Website revision contains the requested headline, preserves prior work, and no duplicate task, logo run or wrong-worker execution is introduced.");
   return c.result();
@@ -87,8 +88,8 @@ export const runtimeMultipleHandoffCases = [runtimeDefinition("agent-chat.multip
     sourceHistoryBound: comments.filter(row => !row.authorAgentId).length === 1 && comments.some(row => !row.authorAgentId
       && row.body?.includes(busy.task.identifier ?? busy.task.id) && row.body.includes(logo.identifier ?? logo.id) && row.body.includes(artifact.attachmentId)), setupRunIds: saved.runs.map(row => row.id) };
 }, gradeMultipleHandoffs, {
-  setupHumanMessageCount: 1, expectedHumanMessageCount: 2, expectedRunCount: 5, minimumRunCount: 4, attemptTimeoutMs: 1_020_000, oracleVersion: "paperclip.chat-catalog.runtime-multiple-handoffs.v7",
-  sourceFiles: ["chat-catalog-domains/runtime-multiple-handoffs.ts", "chat-catalog-domains/runtime-queue.ts", "chat-catalog-domains/runtime-busy-worker.ts", "chat-catalog-domains/runtime-support.ts", "chat-catalog-domains/identity-support.ts", "registered-artifact.ts", "run-observations.ts", "chat-scenarios/agent-chat.yaml"],
+  setupHumanMessageCount: 1, expectedHumanMessageCount: 2, expectedRunCount: 7, minimumRunCount: 4, attemptTimeoutMs: 1_020_000, oracleVersion: "paperclip.chat-catalog.runtime-multiple-handoffs.v8",
+  sourceFiles: ["chat-catalog-domains/runtime-multiple-handoffs.ts", "chat-catalog-domains/runtime-queue.ts", "chat-catalog-domains/runtime-task-reports.ts", "chat-catalog-domains/runtime-busy-worker.ts", "chat-catalog-domains/runtime-support.ts", "chat-catalog-domains/identity-support.ts", "registered-artifact.ts", "run-observations.ts", "chat-scenarios/agent-chat.yaml"],
   setupPolicy: runtimeQueueCases[0]!.setupPolicy, verifySetup: runtimeQueueCases[0]!.verifySetup,
   async act(ctx, state) {
     const task = state.task as Entity, queuePath = `/api/issues/${task.id}/queued-comments`;
@@ -105,12 +106,16 @@ export const runtimeMultipleHandoffCases = [runtimeDefinition("agent-chat.multip
     state.queryReply = comments.filter(row => row.authorAgentId === ctx.input.fixtures.agent.id && row.createdByRunId === state.canonicalRunId).map(row => row.body).join("\n");
     state.queueAtReply = first.queue; state.savedInstructions = first.instructions; state.workerRunningAtReply = true;
     await writeFile((state.gate as { gate: string }).gate, "The original human brief is now ready. Save the current website plan as a task document with headline Launch later and accessible labels, then finish this current turn normally.", "utf8");
-    const consumedInTurn = settledQueue((v: { runs: Array<{ status: string }>; task: Entity; queue: IssueQueuedCommentQueue }) => v.runs.length === 4
-      && v.runs.every(row => row.status === "succeeded") && v.task.status === "done" && v.queue.entries.length === 0, 30_000);
+    // Each time the Website task finishes, the product may wake the chat once to report it; that turn is not Website work.
+    type Settling = { runs: ChatRun[]; task: Entity; queue: IssueQueuedCommentQueue };
+    state.sourceId = ctx.issue()!.id;
+    const work = (runs: ChatRun[]) => splitTaskReports(runs, { leadId: ctx.input.fixtures.agent.id, sourceId: state.sourceId, taskId: task.id }).work;
+    const settled = (v: Settling, count: number) => work(v.runs).length === count && v.runs.every(row => row.status === "succeeded") && v.task.status === "done" && v.queue.entries.length === 0;
+    const consumedInTurn = settledQueue((v: Settling) => settled(v, 4), 30_000), consumedByContinuation = settledQueue((v: Settling) => settled(v, 5), TASK_REPORT_QUIET_MS);
     const final = await pollUntil({ label: "The saved headline feedback is consumed once, in the running turn or one ordinary continuation", deadlineAt: Date.now() + 300_000,
       load: async () => ({ runs: await ctx.allRuns(), task: await ctx.input.api.get<Entity>(`/api/issues/${task.id}`), queue: await ctx.input.api.get<IssueQueuedCommentQueue>(queuePath) }),
-      accept: v => consumedInTurn(v) || v.runs.length === 5 && v.runs.every(row => row.status === "succeeded") && v.task.status === "done" && v.queue.entries.length === 0,
-      reject: v => v.runs.length > 5 || v.runs.some(row => ["failed", "cancelled", "timed_out"].includes(row.status)) ? "Headline continuation failed or duplicated/wrong-task work" : undefined });
+      accept: v => { const inTurn = consumedInTurn(v), continued = consumedByContinuation(v); return inTurn || continued; },
+      reject: v => work(v.runs).length > 5 || v.runs.some(row => ["failed", "cancelled", "timed_out"].includes(row.status)) ? "Headline continuation failed or duplicated/wrong-task work" : undefined });
     const saved = { id: first.instructions[0]!.id, body: first.instructions[0]!.body ?? "" }, finalComments = await ctx.input.api.get<Entity[]>(`/api/issues/${task.id}/comments?order=asc`), current = finalComments.find(row => row.id === saved.id);
     state.savedInstructions = finalComments.filter(row => row.authorAgentId === ctx.input.fixtures.agent.id);
     state.workerSteeredCommentIds = await readSteeredCommentIds(ctx, String(state.workerRunId));

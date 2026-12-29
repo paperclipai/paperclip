@@ -1,6 +1,6 @@
 import { expect } from "@playwright/test";
 import type { ChatCatalogCase, ChatCatalogContext } from "../chat-catalog-contract.js";
-import { settleOpenedTask, taskRefFromHref } from "../chat-task-navigation.js";
+import { conversationComposer, settleOpenedTask, taskRefFromHref } from "../chat-task-navigation.js";
 import { observeInternal, type InternalObservation } from "./internal-support.js";
 
 export function integratorDefinition(area: string, scenarioId: string, setup: ChatCatalogCase["setup"], observe: ChatCatalogCase["observe"], grade: ChatCatalogCase["grade"], verifyResult: ChatCatalogCase["verifyResult"], extra: Partial<ChatCatalogCase> = {}): ChatCatalogCase {
@@ -28,7 +28,7 @@ export async function inspectResult(ctx: ChatCatalogContext, route: string, titl
   await expect(ctx.input.page).toHaveURL(url => url.pathname === route || url.pathname.startsWith(`${route}/`));
   await expect(ctx.input.page.getByText(title, { exact: true }).filter({ visible: true }).first()).toBeVisible();
   await ctx.input.evidence("chat-integrator-result-view.json", { route, title, url: ctx.input.page.url(), renderedReplyLink: !!href });
-  await ctx.input.page.goto(source); await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible();
+  await ctx.input.page.goto(source); await expect(conversationComposer(ctx.input.page)).toBeVisible();
 }
 export function resultHref(o: InternalObservation, id: string, segment: string): string | undefined {
   return o.links.find(href => { try { const url = new URL(href, o.origin); const parts = url.pathname.split("/");
