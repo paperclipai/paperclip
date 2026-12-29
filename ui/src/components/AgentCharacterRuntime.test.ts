@@ -99,3 +99,28 @@ it("blends from the displayed pose and can reverse a sleep transition mid-frame"
   player.setAnimation("idle", 0.16);
   expect(pose()).toEqual(midway);
 });
+
+it("applies sampleModifier once after blending during animation transitions", () => {
+  const player = createCharacter(target, characterDefinition(appearanceForPalette("arctic-blue")), {
+    trackingRegion: region,
+    sampleModifier: (sample) => ({
+      ...sample,
+      pose: { ...sample.pose, rotationZ: sample.pose.rotationZ + 10 },
+    }),
+  });
+  players.push(player);
+  intersect([{ isIntersecting: true }]);
+
+  const pose = () => renderer.render.mock.calls.at(-1)![1].pose;
+  const beforeTransition = pose().rotationZ;
+  player.setAnimation("sleepy", 0.2);
+  // Transition starts at t=0: modifier must still be applied once, not doubled (+20).
+  expect(pose().rotationZ).toBeCloseTo(beforeTransition, 4);
+
+  const [id, frame] = [...frames][0];
+  frames.delete(id);
+  frame(performance.now() + 100);
+  // Mid-transition stays within a single +10 offset of the unmodified poses.
+  expect(pose().rotationZ).toBeLessThan(beforeTransition + 1);
+  expect(pose().rotationZ).toBeGreaterThan(beforeTransition - 10);
+});
