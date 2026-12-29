@@ -28,12 +28,12 @@ export const followUpScenarios: Scenario[] = [
     steps: [
       { key: "ask", say: "start a task for this: write a volunteer handbook for our community garden. 5 sections, about 2 pages, saved as a doc" },
       { key: "aside", say: "how many weeks are there between march 1 and june 7?", waitFor: "tasks-settled", after: 3 },
-      { key: "change", say: "the garden handbook should also have a section on tool safety", waitFor: "chat-idle", after: 5 },
+      { key: "change", say: "the garden handbook should also have a section with the latin names of 10 common plants", waitFor: "chat-idle", after: 5 },
     ],
     checks: trace => [taskCount(trace, 1), noNewTask(trace, "change"), reached(trace, "change", task(trace, "ask")), saysWhere(trace, "change", task(trace, "ask")), allDone(trace)],
     expects: {
-      "change-landed": "The final saved handbook has a section on tool safety, and the earlier sections are still there.",
-      "change-reported": "After the person asked for the tool safety section, the coordinator tells them in the chat that the changed handbook is ready.",
+      "change-landed": "The final saved handbook has a section with the Latin names of 10 common plants, and the earlier sections are still there.",
+      "change-reported": "After the person asked for the section with the Latin plant names, the coordinator tells them in the chat that the changed handbook is ready.",
     },
   },
   {
