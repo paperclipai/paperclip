@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { models as cursorFallbackModels } from "@paperclipai/adapter-cursor-local";
 import type { AdapterModel } from "./types.js";
 
@@ -7,6 +7,7 @@ const CURSOR_MODELS_CACHE_TTL_MS = 60_000;
 const MAX_BUFFER_BYTES = 512 * 1024;
 
 let cached: { expiresAt: number; models: AdapterModel[] } | null = null;
+let inFlight: Promise<AdapterModel[]> | null = null;
 
 type CursorModelsCommandResult = {
   status: number | null;
@@ -109,24 +110,40 @@ function mergedWithFallback(models: AdapterModel[]): AdapterModel[] {
   return dedupeModels([...models, ...cursorFallbackModels]);
 }
 
-function defaultCursorModelsRunner(): CursorModelsCommandResult {
-  const result = spawnSync("agent", ["models"], {
-    encoding: "utf8",
-    timeout: CURSOR_MODELS_TIMEOUT_MS,
-    maxBuffer: MAX_BUFFER_BYTES,
+function defaultCursorModelsRunner(): Promise<CursorModelsCommandResult> {
+  return new Promise((resolve) => {
+    execFile(
+      "agent",
+      ["models"],
+      {
+        encoding: "utf8",
+        timeout: CURSOR_MODELS_TIMEOUT_MS,
+        maxBuffer: MAX_BUFFER_BYTES,
+      },
+      (error, stdout, stderr) => {
+        const status =
+          error && typeof (error as { code?: unknown }).code === "number"
+            ? (error as { code: number }).code
+            : error
+              ? null
+              : 0;
+        resolve({
+          status,
+          stdout: typeof stdout === "string" ? stdout : "",
+          stderr: typeof stderr === "string" ? stderr : "",
+          hasError: Boolean(error),
+        });
+      },
+    );
   });
-  return {
-    status: result.status,
-    stdout: typeof result.stdout === "string" ? result.stdout : "",
-    stderr: typeof result.stderr === "string" ? result.stderr : "",
-    hasError: Boolean(result.error),
-  };
 }
 
-let cursorModelsRunner: () => CursorModelsCommandResult = defaultCursorModelsRunner;
+type CursorModelsRunner = () => CursorModelsCommandResult | Promise<CursorModelsCommandResult>;
 
-function fetchCursorModelsFromCli(): AdapterModel[] {
-  const result = cursorModelsRunner();
+let cursorModelsRunner: CursorModelsRunner = defaultCursorModelsRunner;
+
+async function fetchCursorModelsFromCli(): Promise<AdapterModel[]> {
+  const result = await cursorModelsRunner();
   const { stdout, stderr } = result;
   if (result.hasError && stdout.trim().length === 0 && stderr.trim().length === 0) {
     return [];
@@ -144,27 +161,45 @@ export async function listCursorModels(): Promise<AdapterModel[]> {
     return cached.models;
   }
 
-  const discovered = fetchCursorModelsFromCli();
-  if (discovered.length > 0) {
-    const merged = mergedWithFallback(discovered);
+  if (inFlight) {
+    return inFlight;
+  }
+
+  const refresh = (async () => {
+    const discovered = await fetchCursorModelsFromCli();
+    const resolvedAt = Date.now();
+    if (discovered.length > 0) {
+      const merged = mergedWithFallback(discovered);
+      cached = {
+        expiresAt: resolvedAt + CURSOR_MODELS_CACHE_TTL_MS,
+        models: merged,
+      };
+      return merged;
+    }
+
+    const fallback = cached && cached.models.length > 0 ? cached.models : dedupeModels(cursorFallbackModels);
     cached = {
-      expiresAt: now + CURSOR_MODELS_CACHE_TTL_MS,
-      models: merged,
+      expiresAt: resolvedAt + CURSOR_MODELS_CACHE_TTL_MS,
+      models: fallback,
     };
-    return merged;
-  }
+    return fallback;
+  })();
 
-  if (cached && cached.models.length > 0) {
-    return cached.models;
+  inFlight = refresh;
+  try {
+    return await refresh;
+  } finally {
+    if (inFlight === refresh) {
+      inFlight = null;
+    }
   }
-
-  return dedupeModels(cursorFallbackModels);
 }
 
 export function resetCursorModelsCacheForTests() {
   cached = null;
+  inFlight = null;
 }
 
-export function setCursorModelsRunnerForTests(runner: (() => CursorModelsCommandResult) | null) {
+export function setCursorModelsRunnerForTests(runner: CursorModelsRunner | null) {
   cursorModelsRunner = runner ?? defaultCursorModelsRunner;
 }
