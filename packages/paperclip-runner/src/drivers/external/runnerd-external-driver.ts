@@ -4,7 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import type { HarnessRuntimeRequest, HarnessRuntimeRequestHandoff, HarnessRuntimeRequestResolution, HarnessDriver, HarnessDriverDescriptor, HarnessSession, OpenHarnessSessionInput, PersistedHarnessSession } from "../../contracts/harness-driver.js";
 import type { NativeExecutionInputV6, NativeExecutionInputV8 } from "../../contracts/native-execution.js";
-import type { ExternalProviderPort } from "../../contracts/external-provider.js";
+import { DUET_BRIDGE_REVISION, type ExternalProviderPort, type ExternalBotProviderKind } from "../../contracts/external-provider.js";
 import type { PrpEvent } from "../../protocol/replay-contract.js";
 import { validatePrpStructuredRunResult } from "../../protocol/replay-contract.js";
 import { DurablePrpControlPlane, spawnRunner, type RunnerProcessHandle, type DurablePrpControlPlaneOptions } from "../../control-plane/durable-prp-control-plane.js";
@@ -37,10 +37,10 @@ export interface RunnerdExternalDriverOptions {
 }
 
 export interface ExternalProviderCodec {
-  provider: "openai_dot" | "grok_bot" | "muse";
-  driverKind: "openai_dot_mcp" | "grok_bot_mcp" | "muse_external";
+  provider: ExternalBotProviderKind | "muse";
+  driverKind: `${ExternalBotProviderKind}_mcp` | "muse_external";
   displayName: string;
-  revision: "dot-mcp-v1" | "grok-bot-mcp-v1" | "muse-v1";
+  revision: "dot-mcp-v1" | "grok-bot-mcp-v1" | typeof DUET_BRIDGE_REVISION | "muse-v1";
   checkpointFile: string;
   checkpointSchema: string;
   commandPrefix: "dot" | "muse";
@@ -58,6 +58,11 @@ export const GROK_EXTERNAL_CODEC: ExternalProviderCodec = {
   checkpointFile: "dot-provider-state.json", checkpointSchema: "paperclip.runner.dot-provider-state.v1", commandPrefix: "dot",
   completionGuidance: "paperclip_grok_finish", runtimeRequestResolution: false,
   acceptedReportInstructions: "Before replying, call paperclip_grok_finish. Set reportRequestId to the accepted report tool requestId when supported, or pass the exact completionReport as result. Use one stable finish requestId distinct from the report requestId. If you already sent the finish, check paperclip_grok_operation_status with that finish requestId before retrying.",
+};
+export const DUET_EXTERNAL_CODEC: ExternalProviderCodec = {
+  provider: "claude_duet", driverKind: "claude_duet_mcp", displayName: "Claude Duet", revision: DUET_BRIDGE_REVISION,
+  checkpointFile: "dot-provider-state.json", checkpointSchema: "paperclip.runner.dot-provider-state.v1", commandPrefix: "dot",
+  completionGuidance: "paperclip_duet_finish", runtimeRequestResolution: false,
 };
 export const MUSE_EXTERNAL_CODEC: ExternalProviderCodec = {
   provider: "muse", driverKind: "muse_external", displayName: "Muse", revision: "muse-v1",

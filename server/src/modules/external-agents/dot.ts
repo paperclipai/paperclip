@@ -5,6 +5,9 @@ import { fenceTerminalDotAssignments } from "./dot-assignment-fencing.js";
 import { createNativeExternalBroker, GROK_CONNECTED_RECEIPT_WAIT_MS, type NativeOperationOptions } from "./native-broker.js";
 import type { ApiDispatch } from "../../services/public-mcp/contracts.js";
 import { directTaskTools } from "./direct-task-tools.js";
+import { pendingDuetPickup, pickUpDuetRun } from "./duet-pickup.js";
+import { duetCanReadRun, duetRunFields, duetTaskCondition, readableDuetTaskIds } from "./duet-authority.js";
+import { connectDuet, duetDirectTaskPolicy, duetInstructions, duetToolDefinitions } from "./duet.js";
 import { dotDirectTaskPolicy } from "./dot-direct.js";
 import { grokDirectTaskPolicy } from "./grok-direct.js";
 import { dotFeedbackCursorPattern, dotFeedbackDeferredMessage, dotFeedbackNeedsNextTurn, dotFeedbackReceipt,
@@ -64,7 +67,7 @@ import { isConversation } from "../../lib/conversation-wake-policy.js";
 import { columnPlaceholder, preparedStatement } from "../../services/prepared-statements.js";
 
 const dotActiveBindingStatement = preparedStatement((db) =>
-  db.select({ binding: bindings, connected: sql<boolean>`case when ${bindings.providerKind} = 'grok_bot' then exists (
+  db.select({ binding: bindings, connected: sql<boolean>`case when ${bindings.providerKind} in ('grok_bot', 'claude_duet') then exists (
     select 1 from ${mcpOauthGrants}
     where ${mcpOauthGrants.id} = ${bindings.grantId}
       and ${mcpOauthGrants.companyId} = ${bindings.companyId}
@@ -73,7 +76,9 @@ const dotActiveBindingStatement = preparedStatement((db) =>
       and ${mcpOauthGrants.purpose} = 'agent'
       and ${mcpOauthGrants.scopes} @> '["paperclip:agent"]'::jsonb
       and ${mcpOauthGrants.revokedAt} is null
-      and ${grokGrantAccessIsCurrent}
+      and (case when ${bindings.providerKind} = 'claude_duet'
+        then ${mcpOauthGrants.scopes} @> '["offline_access"]'::jsonb
+        else ${grokGrantAccessIsCurrent} end)
   ) else ${bindings.grantId} is not null end` }).from(bindings)
     .where(and(
       eq(bindings.companyId, sql.placeholder("companyId")),
@@ -135,7 +140,7 @@ const GROK_BLOCKED_COMPLETION_INSTRUCTIONS =
   "If you cannot fulfill a required deliverable, report it with paperclip_block. " +
   "Finish with the accepted blocked report before returning your final reply.";
 
-function completionInstructions(toolPrefix: "paperclip_dot" | "paperclip_grok") {
+function completionInstructions(toolPrefix: "paperclip_dot" | "paperclip_grok" | "paperclip_duet") {
   return (
     (toolPrefix === "paperclip_grok"
       ? GROK_FINISH_INSTRUCTIONS
@@ -239,7 +244,7 @@ export function isDotBindingUnavailableReason(reason: unknown): reason is DotBin
 }
 const failUnavailable = (reason: DotBindingUnavailableReason, message: string) =>
   new McpOAuthError("access_denied", message, 409, reason);
-type DotHeartbeat = Pick<ReturnType<typeof heartbeatService>, "wakeup" | "cancelRun">;
+type DotHeartbeat = Pick<ReturnType<typeof heartbeatService>, "wakeup" | "cancelRun"> & Partial<Pick<ReturnType<typeof heartbeatService>, "resumeQueuedRunsForAgent">>;
 const instances = new WeakMap<Db, ReturnType<typeof createBroker>>();
 const heartbeatContexts = new WeakMap<Db, DotHeartbeat>();
 async function admissionHeartbeat(db: Db): Promise<DotHeartbeat> {
@@ -255,8 +260,15 @@ export function dotRunnerBroker(db: Db, options?: { heartbeat?: DotHeartbeat }) 
   return service;
 }
 
+function canAdmit(state: {
+  status: string; connected: boolean; readyAt: Date | null; wakeVerified: boolean; providerKind: string;
+} | null) {
+  return state?.status === "ready" && (state.providerKind === "claude_duet"
+    ? state.connected && !!state.readyAt : state.wakeVerified);
+}
+
 function createBroker(db: Db) {
-  async function enabled(provider: "openai_dot" | "grok_bot" = "openai_dot") {
+  async function enabled(provider: typeof bindings.$inferSelect.providerKind = "openai_dot") {
     return externalBotEnabled(db, provider);
   }
   async function principalBinding(principal: McpPrincipal, requireReady = true, allowPaused = false, queryDb: Db = db) {
@@ -267,12 +279,21 @@ function createBroker(db: Db) {
     const binding = await principalBinding(principal, true, false, queryDb);
     const [a] = await queryDb.select().from(assignments).where(and(eq(assignments.id, assignmentId), eq(assignments.companyId, binding.companyId),
       eq(assignments.bindingId, binding.id), eq(assignments.agentId, binding.agentId), eq(assignments.bindingGeneration, binding.generation)));
-    if (!a || a.expiresAt <= new Date() || a.status === "fenced" || (!allowSettled && a.status === "settled")) throw fail("Assignment authority expired or was revoked.");
+    if (!a || a.expiresAt <= new Date() || a.status === "fenced" || (!allowSettled && a.status === "settled")
+        || (binding.providerKind === "claude_duet" && a.status === "offered" && a.acceptBy <= new Date())) {
+      throw fail("Assignment authority expired or was revoked.");
+    }
     // Settled receipts are readable only under current company/agent/grant authority.
     // They never authorize replaying a mutation.
     if (a.status === "settled" && allowSettled) {
       const [company] = await queryDb.select().from(companies).where(eq(companies.id, a.companyId));
       if (company?.status !== "active") throw fail("Company authority is unavailable.");
+      if (binding.providerKind === "claude_duet") {
+        const [run] = await queryDb.select(duetRunFields).from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.id, a.runId), eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId),
+        ));
+        if (!run || !await duetCanReadRun(queryDb, binding, run)) throw fail("This task is no longer available.");
+      }
       return { binding, assignment: a };
     }
     const [snapshot] = await queryDb.select({
@@ -297,6 +318,7 @@ function createBroker(db: Db) {
       : issue.assigneeAgentId === a.agentId && [issue.checkoutRunId, issue.executionRunId].includes(run.id));
     if (run.status !== "running" || run.runtimeMode !== "native" || run.nativeSessionId !== a.normalizedSessionId
         || !ownsTask
+        || (binding.providerKind === "claude_duet" && !await duetCanReadRun(queryDb, binding, run))
         || controllerGeneration !== a.controllerGeneration || !leaseExpiresAt || leaseExpiresAt <= new Date()
         || ["terminal_failure", "turn_stopping", "turn_stopped"].includes(run.nativePhase ?? "")
         || companyStatus !== "active" || ["paused", "terminated", "pending_approval"].includes(agentStatus)
@@ -339,14 +361,14 @@ function createBroker(db: Db) {
   }
 
   async function canDeliverDotChatFeedback({ binding, assignment, issue, run }: Awaited<ReturnType<typeof authorizeAssignment>>, queryDb = db) {
-    return binding.providerKind === "openai_dot" && hasHistoryTool(assignment) &&
-      isStandardLowRiskAssignment(issue, run) && run?.driverKind === "openai_dot_mcp" &&
+    return binding.providerKind !== "grok_bot" && hasHistoryTool(assignment) &&
+      isStandardLowRiskAssignment(issue, run) && run?.driverKind === `${binding.providerKind}_mcp` &&
       await isDirectOperatorChatMessage(queryDb, binding, issue, run) &&
       !await isActorLowTrustReview(queryDb, binding.companyId, { type: "agent", agentId: binding.agentId, runId: run.id }, { issue });
   }
 
   async function publishDotChatFeedback(principal: McpPrincipal, binding: typeof bindings.$inferSelect, assignmentId: string) {
-    await publishDeferredChatFeedback(db, binding, "openai_dot", async (database, id) => {
+    await publishDeferredChatFeedback(db, binding, binding.providerKind, async (database, id) => {
       try {
         return await canDeliverDotChatFeedback(await authorizeAssignment(principal, id, false, database), database);
       } catch (error) {
@@ -360,10 +382,10 @@ function createBroker(db: Db) {
 
   return {
     enabled,
-    async createPairing(input: { companyId: string; agentId: string; operatorId: string; provider?: "openai_dot" | "grok_bot"; dotUrl?: string; replaceBindingId?: string }) {
+    async createPairing(input: { companyId: string; agentId: string; operatorId: string; provider?: typeof bindings.$inferSelect.providerKind; dotUrl?: string; replaceBindingId?: string }) {
       const provider = input.provider ?? "openai_dot";
       if (!await enabled(provider)) throw fail("Enable the external provider in experimental settings.");
-      if (provider === "grok_bot") await authorizeExternalBotOperator(db, input.companyId, input.operatorId);
+      if (provider !== "openai_dot") await authorizeExternalBotOperator(db, input.companyId, input.operatorId);
       if (input.dotUrl && !/^https:\/\/chatgpt\.com\/dots\/[A-Za-z0-9-]+$/.test(input.dotUrl)) throw fail("Use the Dot's ChatGPT URL.");
       const code = randomBytes(24).toString("base64url");
       const binding = await db.transaction(tx => withExternalAdmissionGuard(tx, input.companyId, input.agentId, async () => {
@@ -371,7 +393,7 @@ function createBroker(db: Db) {
         if (!agent || agent.adapterType !== "paperclip_runner" || agent.adapterConfig.provider !== provider || !canConfigureAgentConnection(agent)) throw fail("Choose an approved Paperclip Runner agent.");
         const [existing] = await tx.select().from(bindings).where(and(eq(bindings.companyId, input.companyId), eq(bindings.agentId, input.agentId), isNull(bindings.revokedAt)));
         if (existing) {
-          if (existing.id !== input.replaceBindingId || existing.status !== "pairing" || existing.operatorId !== input.operatorId) {
+          if (existing.providerKind !== provider || existing.id !== input.replaceBindingId || existing.status !== "pairing" || existing.operatorId !== input.operatorId) {
             throw fail("This invitation changed. Refresh before creating a new prompt.");
           }
           // Consume only the pending binding named by the caller. An OAuth race
@@ -386,7 +408,7 @@ function createBroker(db: Db) {
         return created!;
       }));
       return { bindingId: binding.id, pairingCode: code, expiresAt: binding.pairingExpiresAt,
-        instructions: provider === "grok_bot" ? "Connect the Grok custom remote MCP plugin at /mcp/runner and enter this one-use code only on the Paperclip authorization page. Configure the webhook-only routine and verify its authenticated challenge before assignments." + "\n\n" + GROK_BOT_AGENT_TOOL_GUIDANCE : "Connect the private Paperclip Dot plugin at /mcp/runner, approve agent access, then call paperclip_dot_pair with this code. Subscribe to paperclip.dot.mailbox_updated for the returned binding. Paperclip sends the event test automatically before work can be assigned." + "\n\n" + DOT_AGENT_TOOL_GUIDANCE };
+        instructions: provider === "claude_duet" ? "Enter the one-use code on the Paperclip consent page, then call paperclip_duet_connect in Claude Duet." : provider === "grok_bot" ? "Connect the Grok custom remote MCP plugin at /mcp/runner and enter this one-use code only on the Paperclip authorization page. Configure the webhook-only routine and verify its authenticated challenge before assignments." + "\n\n" + GROK_BOT_AGENT_TOOL_GUIDANCE : "Connect the private Paperclip Dot plugin at /mcp/runner, approve agent access, then call paperclip_dot_pair with this code. Subscribe to paperclip.dot.mailbox_updated for the returned binding. Paperclip sends the event test automatically before work can be assigned." + "\n\n" + DOT_AGENT_TOOL_GUIDANCE };
     },
     async pair(principal: McpPrincipal, code: string) {
       if (principal.grant.purpose !== "agent" || !principal.grant.scopes.includes("paperclip:agent")) throw fail("A dedicated Dot agent grant is required.");
@@ -395,11 +417,12 @@ function createBroker(db: Db) {
       return db.transaction(tx => withExternalAdmissionGuard(tx, candidate.companyId, candidate.agentId, async () => {
         const [b] = await tx.select().from(bindings).where(and(eq(bindings.pairingCodeHash, hash(code)),
           eq(bindings.companyId, principal.grant.companyId), eq(bindings.operatorId, principal.grant.userId), isNull(bindings.revokedAt))).for("update");
-        if (!b || !await externalBotEnabled(db, b.providerKind, tx) || b.status !== "pairing" || !b.pairingExpiresAt || b.pairingExpiresAt <= new Date()) throw fail("Pairing code expired or was consumed.");
+        if (!b || b.providerKind === "claude_duet" || !await externalBotEnabled(db, b.providerKind, tx) || b.status !== "pairing" || !b.pairingExpiresAt || b.pairingExpiresAt <= new Date()) throw fail("Pairing code expired or was consumed.");
         if (b.providerKind === "grok_bot") await authorizeExternalBotOperator(tx as unknown as Db, b.companyId, b.operatorId);
         const [agent] = await tx.select().from(agents).where(and(eq(agents.id, b.agentId), eq(agents.companyId, b.companyId))).for("update");
         const [grant] = await tx.select().from(mcpOauthGrants).where(and(eq(mcpOauthGrants.id, principal.grant.id), isNull(mcpOauthGrants.revokedAt))).for("update");
-        if (!grant || grant.agentId || !agent || !canConfigureAgentConnection(agent)) throw fail("Pairing authority is unavailable.");
+        if (!grant || grant.agentId || !agent || agent.adapterType !== "paperclip_runner" ||
+            agent.adapterConfig.provider !== b.providerKind || !canConfigureAgentConnection(agent)) throw fail("Pairing authority is unavailable.");
         if (b.providerKind === "grok_bot") requireGrokRefreshScope(grant.scopes);
         await tx.update(bindings).set({ grantId: grant.id, status: "connected", pairingCodeHash: null, pairingExpiresAt: null, updatedAt: new Date() }).where(eq(bindings.id, b.id));
         await tx.update(mcpOauthGrants).set({ agentId: b.agentId }).where(eq(mcpOauthGrants.id, grant.id));
@@ -416,7 +439,17 @@ function createBroker(db: Db) {
     async bindingForAgent(companyId: string, agentId: string) {
       const [row] = await dotActiveBindingStatement(db).execute({ companyId, agentId });
       if (!row) return null;
-      const { binding: b, connected } = row;
+      const { binding: b } = row;
+      let connected = row.connected;
+      if (connected && b.providerKind === "claude_duet") {
+        try {
+          await authorizeExternalBotOperator(db, b.companyId, b.operatorId);
+        } catch (error) {
+          if (!(error instanceof McpOAuthError)) throw error;
+          // A different operator can still revoke this connection from the board.
+          connected = false;
+        }
+      }
       const now = new Date();
       const [activeSubscriptions, [active], routineState] = await Promise.all([
         b.providerKind === "openai_dot" && b.grantId
@@ -434,7 +467,7 @@ function createBroker(db: Db) {
         // Event subscriptions last at most 24 hours. A ready binding keeps its
         // pairing; the Dot only needs to subscribe again.
         subscriptionExpired: b.providerKind === "openai_dot" && b.status === "ready" && !!b.readyAt && !!b.grantId && activeSubscriptions.length === 0,
-        wakeVerified: b.providerKind === "grok_bot" ? connected && routine?.verified === true && !routine.recoveryNeeded : activeSubscriptions.length > 0 && !!b.readyAt, routine,
+        wakeVerified: b.providerKind === "grok_bot" ? connected && routine?.verified === true && !routine.recoveryNeeded : b.providerKind === "openai_dot" && activeSubscriptions.length > 0 && !!b.readyAt, routine,
         hasPendingChallenge: !!b.challengeHash && !!b.challengeExpiresAt && b.challengeExpiresAt.getTime() > nowMs,
         assignment: active ? { ...active, attentionRequired: active.status === "accepted" && active.lastActivityAt.getTime() < nowMs - 15 * 60_000 } : null };
     },
@@ -442,16 +475,16 @@ function createBroker(db: Db) {
       await db.transaction(tx => withExternalAdmissionGuard(tx, companyId, agentId,
         () => fenceTerminalDotAssignments(tx, { companyId, agentId, bindingId })));
     },
-    async canStartNewWork(companyId: string, agentId: string, bindingId: string): Promise<boolean> {
+    async canStartNewWork(companyId: string, agentId: string, bindingId: string, provider: "grok_bot" | "claude_duet" = "grok_bot"): Promise<boolean> {
       try {
-        await this.snapshot(companyId, agentId, bindingId);
+        await this.snapshot(companyId, agentId, bindingId, provider);
         return true;
       } catch (error) {
         if (error instanceof McpOAuthError) return false;
         throw error;
       }
     },
-    async snapshot(companyId: string, agentId: string, bindingId: string, providerKind: "openai_dot" | "grok_bot" = "openai_dot"): Promise<DotBindingSnapshot> {
+    async snapshot(companyId: string, agentId: string, bindingId: string, providerKind: typeof bindings.$inferSelect.providerKind = "openai_dot"): Promise<DotBindingSnapshot> {
       const state = await this.bindingForAgent(companyId, agentId);
       if (!state) {
         if (!await enabled(providerKind)) {
@@ -459,6 +492,7 @@ function createBroker(db: Db) {
             ? failUnavailable("dot_disabled", "External provider is disabled for new work.")
             : fail("External provider is disabled for new work.");
         }
+        if (providerKind === "claude_duet") throw fail("Connect Claude Duet and check its Paperclip tools first.");
         if (providerKind === "grok_bot") {
           throw fail("Grok Bot requires a verified routine round trip and no unresolved recovery hold.");
         }
@@ -472,7 +506,11 @@ function createBroker(db: Db) {
       if (state.id === bindingId && state.subscriptionExpired) {
         throw failUnavailable("dot_subscription_expired", "Dot's event subscription expired. Ask the Dot to subscribe to paperclip.dot.mailbox_updated again; it does not need a new pairing.");
       }
-      if (state.id !== bindingId || state.status !== "ready" || !state.wakeVerified) {
+      if (state.providerKind === "claude_duet" || providerKind === "claude_duet") {
+        if (state.providerKind !== providerKind || state.id !== bindingId || !canAdmit(state)) {
+          throw fail("Connect Claude Duet and check its Paperclip tools first.");
+        }
+      } else if (state.id !== bindingId || state.status !== "ready" || !state.wakeVerified) {
         if (state.providerKind === "grok_bot") throw fail("Grok Bot requires a verified routine round trip and no unresolved recovery hold.");
         throw failUnavailable("dot_pairing_required", "Dot must be paired with a verified event subscription and a completed event test.");
       }
@@ -535,7 +573,7 @@ function createBroker(db: Db) {
       const [active] = await dotActiveAssignmentStatement(db).execute({ bindingId });
       if (!active) return false;
       const { binding, assignment, issue, run } = await authorizeAssignment(principal, active.id);
-      const driver = binding.providerKind === "grok_bot" ? "grok_bot_mcp" : "openai_dot_mcp";
+      const driver = `${binding.providerKind}_mcp`;
       if (binding.id !== bindingId || !isStandardLowRiskAssignment(issue, run)
         || run?.driverKind !== driver
         || (assignment.status === "offered" && assignment.acceptBy <= new Date())) return false;
@@ -567,6 +605,14 @@ function createBroker(db: Db) {
       if (b.providerKind !== "openai_dot" || b.companyId !== companyId || b.id !== bindingId) throw fail("MCP Events require the bound Dot connection.");
       return b;
     },
+    async collectDuetWork(principal: McpPrincipal, runId: string) {
+      const { newlyCollected, ...receipt } = await pickUpDuetRun(db, principal, runId);
+      if (newlyCollected) {
+        const heartbeat = await admissionHeartbeat(db);
+        await heartbeat.resumeQueuedRunsForAgent?.(principal.grant.companyId, principal.grant.agentId!);
+      }
+      return receipt;
+    },
     async mailbox(principal: McpPrincipal, after = 0) {
       const binding = await principalBinding(principal, false, true);
       if (binding.providerKind === "grok_bot" && binding.status === "ready") {
@@ -585,7 +631,9 @@ function createBroker(db: Db) {
         const items = await tx.select().from(mailbox).where(and(eq(mailbox.companyId, b.companyId), eq(mailbox.bindingId, b.id),
           eq(mailbox.bindingGeneration, b.generation), gt(mailbox.id, after), paused ? inArray(mailbox.kind, visibleKinds) : undefined)).orderBy(asc(mailbox.id)).limit(50);
         // Setup reads expose challenges and fences without consuming hidden work.
-        return { bindingId: b.id, generation: b.generation, items, nextCursor: paused ? after : items.at(-1)?.id ?? after };
+        const pickup = b.providerKind === "claude_duet" && b.status === "ready" && !paused
+          ? { pendingPickup: await pendingDuetPickup(tx, b) } : {};
+        return { bindingId: b.id, generation: b.generation, items, nextCursor: paused ? after : items.at(-1)?.id ?? after, ...pickup };
       });
     },
     async read(principal: McpPrincipal, assignmentId: string, options: {
@@ -594,7 +642,8 @@ function createBroker(db: Db) {
     } = {}) {
       const { binding, assignment, issue, run } = await authorizeAssignment(principal, assignmentId);
       const grok = binding.providerKind === "grok_bot";
-      const toolPrefix = grok ? "paperclip_grok" : "paperclip_dot";
+      const duet = binding.providerKind === "claude_duet";
+      const toolPrefix = duet ? "paperclip_duet" : grok ? "paperclip_grok" : "paperclip_dot";
       const fromBotConversation = grok
         ? isGrokProactiveRequest(run?.contextSnapshot, binding)
         : issue?.originId?.startsWith(dotIntakeOriginPrefix(binding)) === true;
@@ -644,11 +693,11 @@ function createBroker(db: Db) {
       return { assignmentId, revision: assignment.revision, status: assignment.status,
         expiresAt: assignment.expiresAt, ...assignment.projection, ...(grokTools ? { tools: grokTools } : {}), ...toolPreview,
         ...(assignmentInboxAfter !== undefined ? { assignmentInboxAfter } : {}),
-        requestOrigin: fromBotConversation ? (grok ? "grok_conversation" : "dot_conversation") : "paperclip",
+        requestOrigin: fromBotConversation ? (duet ? "duet_conversation" : grok ? "grok_conversation" : "dot_conversation") : "paperclip",
         assignmentInstructions: (fromBotConversation
-          ? `This assignment carries a request from your ${grok ? "Grok Bot" : "Dot"} conversation. Use the current request and its assignment tools to complete it.`
+          ? `This assignment carries a request from your ${duet ? "Claude Duet" : grok ? "Grok Bot" : "Dot"} conversation. Use the current request and its assignment tools to complete it.`
           : directChatReply ? DIRECT_CHAT_INSTRUCTIONS + (grok ? ` ${GROK_DIRECT_CHAT_INSTRUCTIONS}` :
-            " For a short reply, submit paperclip_finish through paperclip_dot_tool. If it returns feedback_required, incorporate those corrections and retry the same report with feedbackReceipts. For longer work, check for input at normal checkpoints.")
+            ` For a short reply, submit paperclip_finish through ${toolPrefix}_tool. If it returns feedback_required, incorporate those corrections and retry the same report with feedbackReceipts. For longer work, check for input at normal checkpoints.`)
             : PAPERCLIP_ASSIGNMENT_INSTRUCTIONS + (ordinaryGrokTask ? ` ${GROK_SINGLE_TASK_COMMENT_INSTRUCTIONS}` : "")) +
           assignmentInboxInstructions,
         ...(directChatReply ? { directChatReply: { sender: "pairing_operator", destination: "same_paperclip_chat" } } : {}),
@@ -845,7 +894,7 @@ function createBroker(db: Db) {
         if (!feedback.length) return accepted;
         return { ...accepted, feedback: dotFeedbackNeedsNextTurn(feedback)
           ? { status: "follow_up_pending", message: dotFeedbackDeferredMessage }
-          : dotFeedbackRequired(assignmentId, feedback) };
+          : dotFeedbackRequired(assignmentId, feedback, current.binding.providerKind) };
       }
 
       class UnreadFeedback extends Error {
@@ -879,7 +928,7 @@ function createBroker(db: Db) {
               return;
             }
             if (unread.some(comment => !feedbackReceipts.includes(dotFeedbackReceipt(assignmentId, comment)))) {
-              throw new UnreadFeedback(dotFeedbackRequired(assignmentId, unread));
+              throw new UnreadFeedback(dotFeedbackRequired(assignmentId, unread, live.binding.providerKind));
             }
             await acknowledgeExternalChatFeedback(tx, live.binding, live.assignment, unread.map(comment => comment.id));
           },
@@ -892,8 +941,12 @@ function createBroker(db: Db) {
     },
     async tasks(principal: McpPrincipal, after: string | null = null) {
       const b = await principalBinding(principal);
-      return db.select({ id: issues.id, identifier: issues.identifier, title: issues.title, status: issues.status }).from(issues)
-        .where(and(eq(issues.companyId, b.companyId), eq(issues.assigneeAgentId, b.agentId), inArray(issues.status, ["todo", "in_progress", "blocked"]), after ? gt(issues.id, after) : undefined)).orderBy(asc(issues.id)).limit(50);
+      const scope = b.providerKind === "claude_duet" ? await duetTaskCondition(db, b) : eq(issues.companyId, b.companyId);
+      const candidates = await db.select({ id: issues.id, identifier: issues.identifier, title: issues.title, status: issues.status }).from(issues)
+        .where(and(scope, eq(issues.assigneeAgentId, b.agentId), inArray(issues.status, ["todo", "in_progress", "blocked"]), after ? gt(issues.id, after) : undefined)).orderBy(asc(issues.id)).limit(50);
+      if (b.providerKind !== "claude_duet") return candidates;
+      const readable = await readableDuetTaskIds(db, b, candidates.map(task => task.id));
+      return candidates.filter(task => readable.has(task.id));
     },
     async setAvatar(principal: McpPrincipal, input: SetAgentAvatarInput) {
       const b = await principalBinding(principal, false);
@@ -906,6 +959,17 @@ function createBroker(db: Db) {
       const state = await this.bindingForAgent(b.companyId, b.agentId);
       const access = await boardAuthService(db).resolveBoardAccess(b.operatorId);
       const grok = b.providerKind === "grok_bot";
+      if (b.providerKind === "claude_duet") {
+        return {
+          provider: b.providerKind, companyId: b.companyId, agentId: b.agentId, agentName: agent!.name,
+          responsibleUser: access.user ? { id: access.user.id, name: access.user.name } : null,
+          ready: agent!.lifecycleState === "ready" && canAdmit(state), wakeVerified: false,
+          assignment: state?.assignment ?? null, permissions: agent!.permissions, toolUsageInstructions: duetInstructions,
+          idle: { read: ["paperclip_duet_capabilities", "paperclip_duet_tasks", "paperclip_duet_inbox"], start: "paperclip_duet_request_turn", instruction: duetInstructions },
+          runtime: { workspace: "disabled", taskAttachments: "disabled", mcp: "first_party", leaseRenewal: "paperclip_duet_renew" },
+          limitations: ["Manual pickup only", "Provider cost unavailable", "Stop revokes Paperclip access to the run. Claude may still be working."],
+        };
+      }
       const tool = (suffix: string) => `paperclip_${grok ? "grok" : "dot"}_${suffix}`;
       return { provider: b.providerKind, companyId: b.companyId, agentId: b.agentId, agentName: agent!.name,
         responsibleUser: access.user ? { id: access.user.id, name: access.user.name } : null,
@@ -927,7 +991,7 @@ function createBroker(db: Db) {
       const requestStartedAt = performance.now();
       const b = await principalBinding(principal);
       if (!z.uuid().safeParse(requestId).success || !prompt.trim() || prompt.length > 20_000) throw fail("Provide a bounded prompt and stable UUID requestId.");
-      if (!await enabled(b.providerKind) || !(await this.bindingForAgent(b.companyId, b.agentId))?.wakeVerified) throw fail("External agent admission is unavailable.");
+      if (!await enabled(b.providerKind) || !canAdmit(await this.bindingForAgent(b.companyId, b.agentId))) throw fail("External agent admission is unavailable.");
       const originId = dotIntakeOriginPrefix(b) + requestId;
       if (projectId && !z.uuid().safeParse(projectId).success) throw fail("Use a valid project ID.");
       const fingerprint = projectId ? hash(JSON.stringify({ prompt, projectId })) : hash(prompt);
@@ -940,14 +1004,15 @@ function createBroker(db: Db) {
         if (company?.status !== "active" || !agent || ["paused", "terminated", "pending_approval"].includes(agent.status)
           || await budgetServiceInTransaction(tx as unknown as Db).getInvocationBlock(b.companyId, b.agentId, { projectId })) throw fail("Company, agent, or budget authority is unavailable.");
         const decision = await authorizationService(tx as unknown as Db).decide({
-          actor: { type: "agent", source: "agent_jwt", companyId: b.companyId, agentId: b.agentId, onBehalfOfUserId: b.operatorId },
+          actor: { type: "agent", source: "agent_jwt", companyId: b.companyId, agentId: b.agentId, onBehalfOfUserId: b.operatorId,
+            ...(b.providerKind === "claude_duet" ? { authorizingUserId: b.operatorId } : {}) },
           action: "tasks:assign", resource: { type: "issue", companyId: b.companyId, assigneeAgentId: b.agentId, assigneeUserId: null, projectId: projectId ?? null, parentIssueId: null },
         });
         if (!decision.allowed) throw fail(decision.explanation);
         const [old] = await tx.select().from(issues).where(and(eq(issues.companyId, b.companyId), eq(issues.originId, originId)));
         if (old) { if (old.originFingerprint !== fingerprint) throw fail("requestId was reused with a different prompt."); return old; }
         const issue = await issueService(tx as unknown as Db).create(b.companyId, {
-          title: `${b.providerKind === "grok_bot" ? "Grok Bot" : "Dot"} request: ${prompt.trim().split("\n")[0]!.slice(0, 120)}`, description: prompt,
+          title: `${b.providerKind === "claude_duet" ? "Claude Duet" : b.providerKind === "grok_bot" ? "Grok Bot" : "Dot"} request: ${prompt.trim().split("\n")[0]!.slice(0, 120)}`, description: prompt,
           status: "todo", projectId: projectId ?? null, assigneeAgentId: b.agentId, responsibleUserId: b.operatorId, trustExplicitResponsibleUserId: true,
           createdByAgentId: b.agentId, originKind: "manual", originId, originFingerprint: fingerprint,
         });
@@ -956,7 +1021,7 @@ function createBroker(db: Db) {
         return issue;
       });
       const wake = await this.requestWork(principal, task.id, requestId, requestStartedAt);
-      if (b.providerKind === "grok_bot") {
+      if (b.providerKind !== "openai_dot") {
         return { ...wake, issueId: task.id, identifier: task.identifier, assignment: wake.assignment ?? null, instruction: wake.message };
       }
       const deadline = Date.now() + 1500;
@@ -974,9 +1039,12 @@ function createBroker(db: Db) {
       const b = await principalBinding(principal);
       if (!z.uuid().safeParse(requestId).success) throw fail("Use a stable UUID requestId.");
       const state = await enabled(b.providerKind) && await this.bindingForAgent(b.companyId, b.agentId);
-      if (!state || state.id !== b.id || state.generation !== b.generation || !state.wakeVerified) throw fail("External agent admission is unavailable.");
+      if (!state || state.id !== b.id || state.generation !== b.generation || !canAdmit(state)) throw fail("External agent admission is unavailable.");
+      if (b.providerKind === "claude_duet" && !(await readableDuetTaskIds(db, b, [issueId])).has(issueId)) {
+        throw fail("This task is unavailable to the Claude Duet connection.");
+      }
       const key = `dot-work:${b.id}:${b.generation}:${requestId}`;
-      const grok = b.providerKind === "grok_bot";
+      const waitForOffer = b.providerKind !== "openai_dot";
       const admissionMessage = "Normal admission determines when this task can run. Read the mailbox after its event.";
       const failureMessage = "The previous admission ended without an active assignment. Inspect the task's run and use normal task recovery after resolving the failure. This request ID retains its original receipt.";
       const receipt = async () => (await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, b.companyId), eq(agentWakeupRequests.agentId, b.agentId), eq(agentWakeupRequests.idempotencyKey, key))).limit(1))[0];
@@ -990,7 +1058,7 @@ function createBroker(db: Db) {
         return run;
       };
       const readReceipt = async (row: typeof agentWakeupRequests.$inferSelect | undefined, runId: string | null, run: Awaited<ReturnType<typeof readRun>>) => {
-        if (grok) {
+        if (waitForOffer) {
           const admissionStatus = run?.status ?? row?.status ?? "not_admitted";
           if (admissionStatus === "succeeded" || admissionStatus === "completed") {
             return { status: "admission_completed", runId, admissionStatus, assignment: null,
@@ -1009,7 +1077,7 @@ function createBroker(db: Db) {
             )).limit(1) : [];
           return { status: "requested", runId, admissionStatus, assignment: assignment ?? null,
             message: assignment ? "Read the returned assignment ID and accept the assignment if it is offered. Continue the same request in this conversation."
-              : "Normal admission determines when this task can run. Keep checking the original request with the same request ID and arguments. Queued admission does not start another Grok routine." };
+              : "Normal admission determines when this task can run. Keep checking the original request with the same request ID and arguments. Stay in this conversation until the assignment is available." };
         }
         if (run && ["failed", "cancelled", "timed_out"].includes(run.status)) {
           return { status: "admission_failed", runId, admissionStatus: run.status,
@@ -1020,7 +1088,10 @@ function createBroker(db: Db) {
       const replay = async (row: typeof agentWakeupRequests.$inferSelect | undefined, fallbackRunId: string | null = null) => {
         if (row && row.payload?.issueId !== issueId) throw fail("requestId was reused for another task.");
         const runId = row?.runId ?? fallbackRunId;
-        const observer = grok && !state.assignment && runId ? grokIntakeOfferSignals(db).observe(runId) : null;
+        if (b.providerKind === "claude_duet" && runId && (await readRun(runId))?.status === "queued") {
+          await this.collectDuetWork(principal, runId);
+        }
+        const observer = waitForOffer && !state.assignment && runId ? grokIntakeOfferSignals(db).observe(runId) : null;
         const nextWait = createGrokIntakeOfferWait(issueId, requestStartedAt);
         let waited = false;
         const checkCurrentBinding = async () => {
@@ -1039,7 +1110,7 @@ function createBroker(db: Db) {
             run = await readRun(runId);
             result = await readReceipt(row, runId, run);
           }
-          if (!waited) return result;
+          if (!waited && (b.providerKind !== "claude_duet" || !result.assignment)) return result;
           if (!result.assignment) {
             await checkCurrentBinding();
             return result;
@@ -1066,7 +1137,7 @@ function createBroker(db: Db) {
           payload: { issueId, dotRequestId: requestId }, contextSnapshot: { issueId, ...(b.providerKind === "grok_bot" ? { grokProactiveRequest: { requestId, bindingId: b.id, bindingGeneration: b.generation } } : {}) }, idempotencyKey: key, requestedByActorType: "agent", requestedByActorId: b.agentId,
           allowRunCoalescing: false, durableDotRequest: { id: receiptId, companyId: b.companyId, agentId: b.agentId, issueId, requestId, idempotencyKey: key, requestedAt: new Date() } });
         const reserved = await receipt();
-        return reserved || grok ? replay(reserved, run?.id ?? null) : { status: "requested", runId: run?.id ?? null, message: admissionMessage };
+        return reserved || waitForOffer ? replay(reserved, run?.id ?? null) : { status: "requested", runId: run?.id ?? null, message: admissionMessage };
       } catch (error) {
         // A concurrent reservation can lose the PK race on a different task.
         // Replay only that durable receipt; do not mask unrelated failures.
@@ -1195,10 +1266,10 @@ function createBroker(db: Db) {
       }));
       return { stopped: true, remoteTerminationConfirmed: false };
     },
-    async revoke(companyId: string, agentId: string, operatorId: string, grantId?: string, expectedBindingId?: string) {
+    async revoke(companyId: string, agentId: string, operatorId: string, grantId?: string, expectedBindingId?: string, expectedProvider?: typeof bindings.$inferSelect.providerKind) {
       const runs = await db.transaction(tx => withExternalAdmissionGuard(tx, companyId, agentId, async () => {
         const [b] = await tx.select().from(bindings).where(and(eq(bindings.companyId, companyId), eq(bindings.agentId, agentId), isNull(bindings.revokedAt), grantId ? eq(bindings.grantId, grantId) : undefined)).for("update");
-        if (expectedBindingId && b?.id !== expectedBindingId) throw fail("The Grok connection changed. Check its current status before disconnecting.");
+        if ((expectedProvider && b && b.providerKind !== expectedProvider) || (expectedBindingId && b?.id !== expectedBindingId)) throw fail("The connection changed. Check its current status before disconnecting.");
         if (!b) return [];
         const active = await tx.select({ runId: assignments.runId }).from(assignments).where(and(eq(assignments.bindingId, b.id), inArray(assignments.status, ["offered", "accepted"])));
         if (b.providerKind === "grok_bot" && active.length) await tx.update(grokBotRoutines).set({ recoveryRequiredAt: new Date(), recoveryReason: "work_session", updatedAt: new Date() }).where(eq(grokBotRoutines.bindingId, b.id));
@@ -1206,7 +1277,7 @@ function createBroker(db: Db) {
         if (b.grantId) await tx.update(mcpOauthGrants).set({ revokedAt: new Date() }).where(and(eq(mcpOauthGrants.id, b.grantId),
           eq(mcpOauthGrants.companyId, b.companyId), eq(mcpOauthGrants.agentId, b.agentId), eq(mcpOauthGrants.userId, b.operatorId), isNull(mcpOauthGrants.revokedAt)));
         const [agent] = await tx.select().from(agents).where(and(eq(agents.id, agentId), eq(agents.companyId, companyId))).for("update");
-        const bindingKey = b.providerKind === "grok_bot" ? "externalBindingId" : "dotBindingId";
+        const bindingKey = b.providerKind === "openai_dot" ? "dotBindingId" : "externalBindingId";
         if (agent?.adapterConfig[bindingKey] === b.id) {
           const { [bindingKey]: _removed, ...adapterConfig } = agent.adapterConfig;
           await updateAgentConfigurationInTransaction(tx as unknown as Db, agentId, { adapterConfig },
@@ -1214,15 +1285,34 @@ function createBroker(db: Db) {
         }
         await tx.update(assignments).set({ status: "fenced" }).where(and(eq(assignments.bindingId, b.id), inArray(assignments.status, ["offered", "accepted"])));
         await logActivity(tx as unknown as Db, { companyId, actorType: "user", actorId: operatorId,
-          action: "dot.binding_revoked", entityType: "agent", entityId: agentId, details: { bindingId: b.id, externalStopConfirmed: false } });
+          action: b.providerKind === "claude_duet" ? "duet.binding_revoked" : "dot.binding_revoked",
+          entityType: "agent", entityId: agentId, details: { bindingId: b.id, externalStopConfirmed: false } });
+        // Manual pickup may still be queued or preparing, before any offer exists.
+        // Capture those run IDs under the old binding before allowing reconnect.
+        if (b.providerKind === "claude_duet") {
+          const waiting = await tx.select({ runId: heartbeatRuns.id }).from(heartbeatRuns)
+            .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
+              inArray(heartbeatRuns.status, ["scheduled_retry", "queued", "running"])));
+          return [...new Map([...active, ...waiting].map(row => [row.runId, row])).values()];
+        }
         return active;
       }));
       await Promise.all(runs.map(async ({ runId }) => {
         await nativeBroker.revokeRun(runId);
-        await (await admissionHeartbeat(db)).cancelRun(runId, "Dot connection revoked");
+        await (await admissionHeartbeat(db)).cancelRun(runId, "External agent connection revoked");
       }));
     },
-    async assertRunAuthority(execution: { binding: { runId: string }; provider: { kind?: "openai_dot" | "grok_bot"; binding: DotBindingSnapshot } }) {
+    async authorizingUserIdForBinding(snapshot: DotBindingSnapshot): Promise<string> {
+      const [binding] = await db.select({ operatorId: bindings.operatorId }).from(bindings).where(and(
+        eq(bindings.id, snapshot.bindingId), eq(bindings.generation, snapshot.bindingGeneration),
+        eq(bindings.companyId, snapshot.companyId), eq(bindings.agentId, snapshot.agentId),
+        eq(bindings.providerKind, "claude_duet"), eq(bindings.status, "ready"), isNull(bindings.revokedAt),
+      ));
+      if (!binding) throw fail("The Duet connection changed before admission.");
+      await authorizeExternalBotOperator(db, snapshot.companyId, binding.operatorId);
+      return binding.operatorId;
+    },
+    async assertRunAuthority(execution: { binding: { runId: string }; provider: { kind?: typeof bindings.$inferSelect.providerKind; binding: DotBindingSnapshot } }) {
       const snapshot = execution.provider.binding;
       const [b] = await db.select().from(bindings).where(and(eq(bindings.id, snapshot.bindingId), eq(bindings.companyId, snapshot.companyId), eq(bindings.agentId, snapshot.agentId), eq(bindings.generation, snapshot.bindingGeneration), isNull(bindings.revokedAt)));
       const [grant] = b?.grantId ? await db.select().from(mcpOauthGrants).where(eq(mcpOauthGrants.id, b.grantId)) : [];
@@ -1241,6 +1331,7 @@ export function createDotRunnerMcpTools(
 ): PublicMcpToolExtension {
   const broker = dotRunnerBroker(db, { heartbeat });
   const directTools = {
+    claude_duet: dispatch ? directTaskTools(db, dispatch, origin, duetDirectTaskPolicy, broker.permitsConcurrentRead) : [],
     grok_bot: dispatch ? directTaskTools(db, dispatch, origin, grokDirectTaskPolicy, broker.permitsConcurrentRead) : [],
     openai_dot: dispatch ? directTaskTools(db, dispatch, origin, dotDirectTaskPolicy, broker.permitsConcurrentRead) : [],
   };
@@ -1289,6 +1380,7 @@ export function createDotRunnerMcpTools(
     description: "Read one exact correction referenced by feedback_required on your accepted direct chat. Follow each nextCursor until you get the receipt. Incorporate the complete text and echo the receipt on the corrected report. Reading does not consume the correction.",
     schema: z.object({ assignmentId: z.uuid(), commentId: z.uuid(), cursor: z.string().regex(dotFeedbackCursorPattern).optional() }).strict(),
   });
+  const duetTools = duetToolDefinitions(dotTools);
   async function connectionFor(principal: McpPrincipal) {
     if (principal.grant.purpose !== "agent") return null;
     const [binding] = await db.select({ provider: bindings.providerKind }).from(bindings).where(and(
@@ -1337,7 +1429,7 @@ export function createDotRunnerMcpTools(
     const { provider, direct } = connection;
     const idle = direct.find(t => t.name === requestedName);
     if (idle) return (raw: unknown) => withAgentMcpSpan("call", () => idle.call(principal, raw), principal.grant.agentId, idle.name);
-    const available = provider === "grok_bot" ? grokTools : dotTools;
+    const available = provider === "claude_duet" ? duetTools : provider === "grok_bot" ? grokTools : dotTools;
     const definition = available.find(d => d.name === requestedName);
     if (!definition) return null;
     return (raw: unknown) => withAgentMcpSpan("call", async () => {
@@ -1385,7 +1477,17 @@ export function createDotRunnerMcpTools(
         return { outcome: "completed", result: await transfers!.getUploadUrl(principal, { ...upload, companyId: principal.grant.companyId }, String(assignmentId)) };
       }
       if (name === "paperclip_grok_get_download_url") return { outcome: "completed", result: await transfers!.getDownloadUrl(principal, String(input.attachmentId), String(input.assignmentId)) };
-      name = name.replace("paperclip_grok_", "paperclip_dot_");
+      if (name === "paperclip_duet_connect") return { outcome: "completed", result: await connectDuet(db, principal, {
+        companyId: String(input.companyId), agentId: String(input.agentId),
+      }) };
+      if (name === "paperclip_duet_pick_up") {
+        const receipt = await broker.collectDuetWork(principal, String(input.runId));
+        return { outcome: "completed", result: { ...receipt,
+          instruction: receipt.assignment ? "Read this assignment and accept it if offered."
+            : ["running", "queued"].includes(receipt.status) ? "Check this same runId again for the offer. Do not start another turn."
+            : "The run is terminal. Check the saved task result." } };
+      }
+      name = name.replace(/^paperclip_(grok|duet)_/, "paperclip_dot_");
       let result: unknown;
       if (name === "paperclip_dot_set_avatar") result = await broker.setAvatar(principal, setAgentAvatarSchema.parse(input));
       else if (name === "paperclip_dot_capabilities") {
@@ -1396,7 +1498,7 @@ export function createDotRunnerMcpTools(
             ...capabilities.idle,
             read: [...capabilities.idle.read, ...direct.filter(t => t.annotations.readOnlyHint).map(t => t.name)],
             write: direct.filter(t => !t.annotations.readOnlyHint).map(t => t.name),
-            instruction: provider === "grok_bot"
+            instruction: provider === "claude_duet" ? duetInstructions : provider === "grok_bot"
               ? "Use direct tools for lookups and ordinary task changes. Only request a turn to perform managed work yourself."
               : "Use direct tools for lookups and ordinary task changes. Use paperclip_dot_request_work for existing work assigned to you or paperclip_dot_request_turn for new delegated work. If a direct tool is unavailable or denies a request, report that without starting a turn.",
           },
@@ -1424,7 +1526,7 @@ export function createDotRunnerMcpTools(
       else {
         const { assignmentId, requestId, ...args } = input;
         const action = name.replace("paperclip_dot_", "") as ExternalProviderOperation["action"];
-        if (provider === "openai_dot" && (action === "tool" || action === "finish" || action === "accept")) {
+        if (provider !== "grok_bot" && (action === "tool" || action === "finish" || action === "accept")) {
           const { feedbackReceipts, ...payload } = args;
           result = await broker.dotFeedbackAwareOperation(principal, String(assignmentId), String(requestId), action, payload,
             (feedbackReceipts as string[] | undefined) ?? []);
@@ -1439,11 +1541,11 @@ export function createDotRunnerMcpTools(
       const connection = await connectionFor(principal);
       if (!connection) return [];
       const { provider, direct } = connection;
-      const available = provider === "grok_bot" ? grokTools : dotTools;
+      const available = provider === "claude_duet" ? duetTools : provider === "grok_bot" ? grokTools : dotTools;
       const managed = available.map(d => ({
         name: d.name, description: d.description,
         inputSchema: z.toJSONSchema(d.schema) as { type: "object"; properties: Record<string, unknown> },
-        annotations: { readOnlyHint: ["paperclip_dot_capabilities", "paperclip_dot_tasks", "paperclip_dot_inbox", "paperclip_dot_read", "paperclip_dot_read_feedback", "paperclip_dot_operation_status"].includes(d.name.replace("paperclip_grok_", "paperclip_dot_")), destructiveHint: false, idempotentHint: true, openWorldHint: true },
+        annotations: { readOnlyHint: ["paperclip_dot_capabilities", "paperclip_dot_tasks", "paperclip_dot_inbox", "paperclip_dot_read", "paperclip_dot_read_feedback", "paperclip_dot_operation_status"].includes(d.name.replace(/^paperclip_(grok|duet)_/, "paperclip_dot_")), destructiveHint: false, idempotentHint: true, openWorldHint: true },
       }));
       return [...direct.map(({ call: _call, ...tool }) => tool), ...managed];
     },

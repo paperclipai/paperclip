@@ -1104,7 +1104,7 @@ export function computeWarmAssignedMcpKey(input: {
   const assignedMcpToken = input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_TOKEN ?? "";
   const assignedMcpName = input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_NAME ?? "";
   const hasAssignedMcp = Boolean(assignedMcpName || assignedMcpUrl || assignedMcpToken);
-  const firstPartyOnly = input.providerKind === "grok_bot";
+  const firstPartyOnly = input.providerKind === "grok_bot" || input.providerKind === "claude_duet";
   const museRuntime = input.providerKind === "muse";
   const delivery = input.providerKind === "opencode" ? "on_demand" : "default";
   const presentation = input.providerKind === "acpx" && input.providerAgent === "claude" ? "claude" : "default";
@@ -3553,6 +3553,7 @@ export function nativeSessionWorkspaceScope(execution: { binding: Pick<NativeExe
 function nativeProviderSessionScope(execution: NativeExecutionInput) {
   switch (execution.provider.kind) {
     case "muse":
+    case "claude_duet":
     case "grok_bot":
     case "openai_dot": return { kind: execution.provider.kind, bindingId: execution.provider.binding.bindingId, generation: execution.provider.binding.bindingGeneration };
     case "claude_managed":
@@ -11045,6 +11046,7 @@ export const nativeSessionCanonicalJson = canonicalJson;
 function runnerProviderStateFilename(execution: NativeExecutionInput): string {
   switch (execution.provider.kind) {
     case "muse": return "muse-provider-state.json";
+    case "claude_duet":
     case "grok_bot":
     case "openai_dot":
       return "dot-provider-state.json";
@@ -11083,6 +11085,7 @@ export function providerSessionIdentityFromDurableProviderState(input: {
   });
   switch (input.execution.provider.kind) {
     case "muse":
+    case "claude_duet":
     case "grok_bot":
     case "openai_dot":
       // External checkpoints recover the bridge only; there is no native provider thread.
@@ -16582,7 +16585,7 @@ async function executePaperclipNativeSessionAttempt(
             }),
           );
         }
-        const externalBotAssignmentOffered = (input.execution.provider.kind === "openai_dot" || input.execution.provider.kind === "grok_bot")
+        const externalBotAssignmentOffered = input.execution.schema === "paperclip.native-execution-input.v6"
           && event.eventType === "external_provider.dispatch_requested"
           && event.payload.kind !== "authority_revoked";
         if ((event.eventType === "turn.submitted" || externalBotAssignmentOffered) && turnSubmittedAtMs === null) {
@@ -17524,7 +17527,7 @@ async function executePaperclipNativeSessionAttempt(
       const assignedMcpToken = input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_TOKEN;
       const assignedMcpName = input.runnerEnvironment?.PAPERCLIP_NATIVE_MCP_NAME;
       const hasAssignedMcp = Boolean(assignedMcpName || assignedMcpUrl || assignedMcpToken);
-      const firstPartyOnly = input.execution.provider.kind === "grok_bot";
+      const firstPartyOnly = input.execution.provider.kind === "grok_bot" || input.execution.provider.kind === "claude_duet";
       const museRuntime = input.execution.provider.kind === "muse";
       const currentAssignedMcpTokenDigest = assignedMcpToken ? nativeSha256(assignedMcpToken) : null;
       const needsAssignedMcpRebind =
@@ -20087,7 +20090,7 @@ export function resolveNativeTerminalFailureOutcome(input: {
  * Unknown authentication remains unknown; a provider name does not prove billing mode. */
 export function resolveNativeBilling(provider: NativeExecutionInput["provider"], env: NodeJS.ProcessEnv = {}, identity?: Pick<AdapterExecutionResult, "provider" | "biller" | "billingType">): Pick<AdapterExecutionResult, "provider" | "biller" | "billingType"> {
   if (provider.kind === "cursor_cloud") return { provider: "cursor", biller: "cursor", billingType: "unknown" };
-  if (provider.kind === "grok_bot") return { provider: "grok_bot", biller: "unknown", billingType: "unknown" };
+  if (provider.kind === "grok_bot" || provider.kind === "claude_duet") return { provider: provider.kind, biller: "unknown", billingType: "unknown" };
   if (identity) return identity.provider === "openai" && identity.billingType === "metered_api"
     ? { ...identity, biller: inferOpenAiCompatibleBiller(env, identity.biller ?? "unknown") }
     : identity;
@@ -20464,7 +20467,7 @@ function* providerPackIdentityChecks(
 export function assertRemoteRunnerBuildMetadata(
   value: unknown,
   requiredMode: RemoteRunnerTransportMode,
-  requiredExternalProvider?: "openai_dot_mcp" | "grok_bot_mcp" | "muse_external_v1",
+  requiredExternalProvider?: "openai_dot_mcp" | "grok_bot_mcp" | "claude_duet_mcp" | "muse_external_v1",
 ): void {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error("runner_remote_artifact_metadata_invalid");
@@ -20483,7 +20486,9 @@ export function assertRemoteRunnerBuildMetadata(
   // Reject them before launch so preparation stages the bundled runner instead.
   if (requiredExternalProvider && (!Array.isArray(metadata.externalProviderCapabilities)
       || !metadata.externalProviderCapabilities.includes(requiredExternalProvider))) {
-    throw new Error(requiredExternalProvider === "muse_external_v1" ? "runner_remote_muse_capability_missing: install the current Paperclip Runner artifact" : "runner_remote_dot_capability_missing: install the current Paperclip Runner artifact");
+    const provider = requiredExternalProvider === "muse_external_v1" ? "muse"
+      : requiredExternalProvider === "claude_duet_mcp" ? "duet" : "dot";
+    throw new Error(`runner_remote_${provider}_capability_missing: install the current Paperclip Runner artifact`);
   }
   const sessionCapabilities = Array.isArray(metadata.durableSessionCapabilities)
     ? metadata.durableSessionCapabilities
@@ -21780,7 +21785,7 @@ export async function verifyRemoteRunnerReattachment(input: {
         ...describeExitedRemoteRunner(runnerState),
         // Why the Runner exited, from its own durable state and sandbox-local files, so the run log names it.
         ...describeExitedRemoteRunnerReason(runnerState, redactSensitiveText),
-        // A session Runner logs beside its state; external (Dot, Muse, grok_bot) Runners log in the shared runtime root.
+        // A session Runner logs beside its state; external provider Runners log in the shared runtime root.
         ...await readRemoteRunnerExitEvidence(runner, [posix.join(posix.dirname(stateDirectory), "diagnostics"),
           posix.join(target.remoteCwd, ".paperclip-runtime", "paperclip-runner", "diagnostics")],
           Math.min(input.recoveryDeadline ?? Number.POSITIVE_INFINITY, Date.now() + 10_000)),
@@ -22870,7 +22875,9 @@ async function prepareRemoteExternalRunner({ input, target, runner, root, identi
   const artifact = input.controllerPersistence?.runnerArtifact ?? readRunnerdArtifactBinding(runnerBinary);
   const prepare = () => prepareRemoteExternalRunnerArtifact({
     target, runner, runnerBinary, remoteBinary, requiredMode,
-    requiredProvider: muse ? "muse_external_v1" : input.execution.provider.kind === "grok_bot" ? "grok_bot_mcp" : "openai_dot_mcp",
+    requiredProvider: muse ? "muse_external_v1"
+      : input.execution.provider.kind === "claude_duet" ? "claude_duet_mcp"
+      : input.execution.provider.kind === "grok_bot" ? "grok_bot_mcp" : "openai_dot_mcp",
     expectedDigest: artifact.digest,
     explicitRunnerBinary: Boolean(input.runnerRemoteBinaryPath?.trim()),
     trace: input.trace,
@@ -23010,7 +23017,7 @@ async function createRunnerdBackendWithinSessionClaim(
   if (hasAssignedMcp && !assignedGatewayPublicId) {
     throw new Error("assigned native MCP gateway path is invalid");
   }
-  const firstPartyOnly = input.execution.provider.kind === "grok_bot";
+  const firstPartyOnly = input.execution.provider.kind === "grok_bot" || input.execution.provider.kind === "claude_duet";
   const museRuntime = input.execution.provider.kind === "muse";
   let durableState: ReturnType<typeof readDurableState> | undefined;
   let pluginTaskOwner: ReturnType<typeof preparePluginTaskOwner> | undefined;
@@ -23210,7 +23217,7 @@ async function createRunnerdBackendWithinSessionClaim(
     preparedReviewRun,
     preparedAssignedMcp,
     preparedDotAttachmentActor,
-    preparedMuseAuthorizingUserId,
+    preparedExternalAuthorizingUserId,
   ] = await Promise.allSettled([
     instructionRehydrate,
     input.preResolvedWakeComments
@@ -23257,14 +23264,16 @@ async function createRunnerdBackendWithinSessionClaim(
         }),
       ))
       : undefined),
-    input.execution.schema === "paperclip.native-execution-input.v6"
+    input.execution.provider.kind === "openai_dot"
       ? input.db.select({ config: agents.adapterConfig }).from(agents).where(and(
           eq(agents.id, input.execution.binding.agentId), eq(agents.companyId, input.execution.binding.companyId),
         )).limit(1).then(rows => rows[0])
       : Promise.resolve(undefined),
     input.execution.provider.kind === "muse"
       ? museRunnerBroker(input.db).authorizingUserIdForBinding(input.execution.provider.binding)
-      : Promise.resolve(undefined),
+      : input.execution.provider.kind === "claude_duet"
+        ? dotRunnerBroker(input.db).authorizingUserIdForBinding(input.execution.provider.binding)
+        : Promise.resolve(undefined),
   ]);
   const releaseUnusedAssignedMcp = () => {
     if (preparedAssignedMcp.status === "fulfilled") preparedAssignedMcp.value?.close?.();
@@ -23290,16 +23299,16 @@ async function createRunnerdBackendWithinSessionClaim(
     releaseUnusedAssignedMcp();
     throw await resolveIndependentPrecedenceError(preparedDotAttachmentActor.reason, true);
   }
-  if (preparedMuseAuthorizingUserId.status === "rejected") {
+  if (preparedExternalAuthorizingUserId.status === "rejected") {
     releaseUnusedAssignedMcp();
-    throw await resolveIndependentPrecedenceError(preparedMuseAuthorizingUserId.reason, true);
+    throw await resolveIndependentPrecedenceError(preparedExternalAuthorizingUserId.reason, true);
   }
   const assignedMcpTools = nativeReview ? undefined : (preparedAssignedMcp.status === "fulfilled" ? preparedAssignedMcp.value : undefined);
   if (input.toolCatalogStartup?.mode === "deferred") assignedMcpTools?.deferDirectTools?.();
   const assignedMcpHandle = createTransferableAssignedMcpHandle(assignedMcpTools);
   const assignedMcpTokenDigest = assignedMcpToken ? nativeSha256(assignedMcpToken) : null;
   const dotAttachmentActor = preparedDotAttachmentActor.value;
-  const museAuthorizingUserId = preparedMuseAuthorizingUserId.value;
+  const externalAuthorizingUserId = preparedExternalAuthorizingUserId.value;
   if (input.executionContext?.signal.aborted) {
     releaseUnusedAssignedMcp();
     throw await resolveIndependentPrecedenceError(input.executionContext.signal.reason ?? new Error("native_session_cancelled"), true);
@@ -23331,14 +23340,15 @@ async function createRunnerdBackendWithinSessionClaim(
     workMode: input.execution.task.workMode,
     conversation: reviewRun?.contextSnapshot?.conversationMode === true,
     runtimeContext: "runtimeContext" in input.execution ? input.execution.runtimeContext : undefined,
-    workspaceBridge: input.execution.schema === "paperclip.native-execution-input.v6" && !!input.dotWorkspaceRoot,
+    workspaceBridge: input.execution.provider.kind === "openai_dot" && !!input.dotWorkspaceRoot,
     taskAttachmentRead: dotAttachmentActor?.config.dotAttachmentAccess === true,
     dotRuntime: input.execution.schema === "paperclip.native-execution-input.v6",
     firstPartyOnly,
     museRuntime,
-    externalAuthorizingUserId: museAuthorizingUserId,
+    duetRuntime: input.execution.provider.kind === "claude_duet",
+    externalAuthorizingUserId,
     assertBridgeAuthority: input.execution.schema === "paperclip.native-execution-input.v6" || input.execution.schema === "paperclip.native-execution-input.v8" ? (database = input.db) => assertExternalNativeRunAuthority(input.db, input.execution, database) : undefined,
-    workspaceRoot: cloudArtifactRoot ?? input.dotWorkspaceRoot ?? remoteTarget?.remoteCwd ?? input.execution.workspace.cwd ?? undefined,
+    workspaceRoot: firstPartyOnly ? undefined : cloudArtifactRoot ?? input.dotWorkspaceRoot ?? remoteTarget?.remoteCwd ?? input.execution.workspace.cwd ?? undefined,
     executionTargetKind: target.kind,
     installRemoteArtifact: remoteWorkspaceBindings?.installRemoteArtifact,
     extractRemoteGitPatch: remoteWorkspaceBindings?.extractRemoteGitPatch,

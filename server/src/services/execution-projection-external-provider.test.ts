@@ -2,11 +2,13 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  agents, companies, createDb, dotAgentBindings, dotRunnerAssignments, dotRunnerOperations, heartbeatRuns,
-  issues, museAgentBindings, museRunnerAssignments, museRunnerOperations, nativeRunFinalizations,
+  agents, companies, companyMemberships, createDb, dotAgentBindings, dotMailboxItems, dotRunnerAssignments, dotRunnerOperations, heartbeatRuns,
+  authUsers, issues, mcpOauthClients, mcpOauthGrants, museAgentBindings, museRunnerAssignments, museRunnerOperations, nativeRunFinalizations,
 } from "@paperclipai/db";
 import { EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
+import { instanceSettingsService } from "./instance-settings.js";
+import { accessService } from "./access.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const now = new Date("2026-10-13T18:36:00Z");
@@ -20,17 +22,18 @@ const now = new Date("2026-10-13T18:36:00Z");
   }, 60_000);
   afterAll(async () => { await database?.cleanup(); }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
-  async function fixture(provider: "muse" | "openai_dot" | "grok_bot", options: {
+  async function fixture(provider: "muse" | "openai_dot" | "grok_bot" | "claude_duet", options: {
     companyId?: string; generation?: number; revoked?: boolean;
     claimed?: boolean; nativeAccepted?: boolean; assignmentCompanyId?: string; offeredAt?: Date; coordinator?: boolean;
   } = {}) {
     const companyId = options.companyId ?? randomUUID(), agentId = randomUUID();
     const issueId = randomUUID(), runId = randomUUID(), bindingId = randomUUID(), assignmentId = randomUUID();
     if (!options.companyId) await db.insert(companies).values({ id: companyId, name: "Projection test", issuePrefix: `W${companyId.slice(0, 8)}` });
-    await db.insert(agents).values({ id: agentId, companyId, name: "External agent", adapterType: "paperclip_runner" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "External agent", adapterType: "paperclip_runner",
+      ...(provider === "claude_duet" ? { adapterConfig: { provider, externalBindingId: bindingId } } : {}) });
     await db.insert(issues).values({ id: issueId, companyId, title: "Assigned work", assigneeAgentId: agentId });
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId,
-      runtimeMode: "native", status: "running", driverKind: provider === "muse" ? "muse_external" : provider === "grok_bot" ? "grok_bot_mcp" : "openai_dot_mcp", startedAt: now });
+      runtimeMode: "native", status: "running", driverKind: provider === "muse" ? "muse_external" : `${provider}_mcp`, startedAt: now });
     if (options.coordinator !== false) await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "observed",
       leaseExpiresAt: new Date(now.getTime() + 60_000), controllerGeneration: 1 });
     const binding = { id: bindingId, companyId, agentId, operatorId: "projection-operator", generation: 1,
@@ -50,8 +53,54 @@ const now = new Date("2026-10-13T18:36:00Z");
       await db.insert(dotAgentBindings).values({ ...binding, providerKind: provider });
       await db.insert(dotRunnerAssignments).values({ ...assignment, status: "offered", acceptedAt: options.nativeAccepted ? now : null });
     }
-    return { companyId, runId, assignmentId, project: () => executionProjectionsForRuns(db, companyId, [runId], now) };
+    return { companyId, agentId, bindingId, runId, assignmentId, project: () => executionProjectionsForRuns(db, companyId, [runId], now) };
   }
+
+  it("distinguishes a Duet offer and two uncollected runs after reload, including the busy agent's queue", async () => {
+    const { agentId, companyId, bindingId, runId } = await fixture("claude_duet");
+    const userId = randomUUID(), clientId = randomUUID(), grantId = randomUUID();
+    await db.insert(authUsers).values({ id: userId, name: "Operator", email: userId + "@example.test", createdAt: now, updatedAt: now });
+    await db.insert(companyMemberships).values({ companyId, principalId: userId, principalType: "user", membershipRole: "owner", status: "active" });
+    const permission = (allowed: boolean) => accessService(db).setPrincipalPermission(companyId, "user", userId, "agents:create", allowed, userId);
+    await permission(true);
+    await db.insert(mcpOauthClients).values({ id: clientId, name: "Test connector", redirectUris: ["https://claude.ai/api/mcp/auth_callback"] });
+    await db.insert(mcpOauthGrants).values({ id: grantId, clientId, userId, companyId, agentId,
+      purpose: "agent", scopes: ["paperclip:agent", "offline_access"], resource: "https://example.test/mcp/runner" });
+    await db.update(dotAgentBindings).set({ operatorId: userId, grantId, readyAt: now }).where(eq(dotAgentBindings.id, bindingId));
+    const queue = [randomUUID(), randomUUID()];
+    for (const [i, id] of queue.entries()) {
+      const issueId = randomUUID();
+      await db.insert(issues).values({ id: issueId, companyId, title: "Waiting for Duet", assigneeAgentId: agentId, status: "in_progress" });
+      await db.insert(heartbeatRuns).values({ id, companyId, agentId, issueId, status: "queued",
+        contextSnapshot: { issueId }, createdAt: new Date(now.getTime() - 2000 + i) });
+    }
+    const project = () => executionProjectionsForRuns(db, companyId, [runId, ...queue], now);
+    const expectUnavailable = async () => {
+      const projected = await project();
+      for (const id of [runId, ...queue]) {
+        expect(projected.get(id)?.manualPickup).toBeUndefined();
+        expect(projected.get(id)).toMatchObject({ phase: "recovery_needed", label: "Claude Duet connection unavailable",
+          recoveryOwner: "board", nextAction: expect.stringContaining("reconnect") });
+      }
+    };
+    await instanceSettingsService(db).updateExperimental({ enableClaudeDuet: false });
+    await expectUnavailable();
+    await instanceSettingsService(db).updateExperimental({ enableClaudeDuet: true });
+    await permission(false);
+    await expectUnavailable();
+    await permission(true);
+    const first = await project();
+    expect(first.get(runId)).toMatchObject({ phase: "waiting_for_provider", manualPickup: "claude_duet" });
+    for (const [i, id] of queue.entries()) {
+      expect(first.get(id)).toMatchObject({ phase: "queued", manualPickup: "claude_duet", cause: "agent_at_capacity",
+        agentQueue: { position: i + 1, queuedCount: 2 }, nextAction: expect.stringContaining("ask Claude Duet") });
+    }
+    await db.insert(dotMailboxItems).values({ bindingId, bindingGeneration: 1, companyId,
+      kind: "pickup", sourceEventId: `duet-pickup:${queue[1]}`, references: { runId: queue[1] } });
+    const updated = await project();
+    expect(updated.get(queue[0]!)?.manualPickup).toBe("claude_duet");
+    expect(updated.get(queue[1]!)?.manualPickup).toBeUndefined();
+  });
 
   it("batches Muse offered/claimed, Dot offered, and Grok Bot offered runs without calling them working", async () => {
     const offeredAt = new Date(now.getTime() + 15_000);

@@ -282,6 +282,23 @@ describe("PaperclipRunnerToolAuthority", () => {
       .rejects.toThrow("This connector is no longer assigned or authorized");
   });
 
+  it("keeps Claude Duet limited to first-party task operations on dispatch and recovery", async () => {
+    const authority = new PaperclipRunnerToolAuthority(db, {
+      companyId, agentId, issueId, runId, duetRuntime: true, dotRuntime: true, firstPartyOnly: true,
+      workspaceRoot: "/private", workspaceBridge: true, taskAttachmentRead: true, apiToolsEnabled: true, codeModeEnabled: true,
+    });
+    const names = authority.definitions().map(tool => tool.name);
+    expect(names).toEqual(expect.arrayContaining(["get_task_history", "write_document"]));
+    for (const tool of ["workspace_read", "request_human_input", "call_api", "read_task_attachment", "attach_record_file", "run_paperclip_script"]) {
+      expect(names).not.toContain(tool);
+      const call = { tool, callId: randomUUID(), arguments: {} };
+      await expect(authority.execute(call)).rejects.toThrow(/Claude Duet/);
+      await expect(authority.recover(call)).rejects.toThrow(/Claude Duet/);
+    }
+    await expect(authority.execute({ tool: "get_task_history", callId: randomUUID(), arguments: {} }))
+      .rejects.toThrow("Claude Duet authorizer is unavailable");
+  });
+
   it("blocks attach_record_file for firstPartyOnly Grok sessions while keeping metadata record tools available", async () => {
     const authority = new PaperclipRunnerToolAuthority(db, {
       companyId,

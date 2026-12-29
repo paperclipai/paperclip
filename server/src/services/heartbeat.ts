@@ -49,6 +49,7 @@ import { createHeartbeatAgentStatus } from "./heartbeat/agent-status.js";
 import { heartbeatExternalProvider, nativeRuntimeHasInstructionFilesystem } from "./heartbeat/external-provider.js";
 import { recordLegacyPreparationSettlement, recordLegacyProcessSettlement, recoverLegacyProcessSettlement } from "./heartbeat/legacy-process-settlement.js";
 import { hasStoppedLocalProcessTree, legacyAdapterNeedsLocalProcessSettlement } from "./heartbeat/process-settlement.js";
+import { collectedDuetRuns } from "../modules/external-agents/index.js";
 import { dotRunnerBroker } from "./dot-runner-broker.js";
 import { attemptClass, readRunInputClass } from "./heartbeat/run-history.js";
 import { recordRunHistory, withRunExecutionTiming, measureRunPhase, measureWorkspaceSyncPhase, isWorkspaceSyncDetailPhase, drainRunPreparationPhases } from "./execution-preparation-timing.js";
@@ -1405,7 +1406,12 @@ export function heartbeatService(
     onClaimedRunPrefetch: (claimedRun, claimedAgent) => {
       claimedRunPrefetchCache.capture(claimedRun, claimedAgent);
     },
-    canStartNewExternalBotWork: async agent => {
+    canStartNewExternalBotWork: async (agent, runId) => {
+      if (agent.adapterType === "paperclip_runner" && agent.adapterConfig.provider === "claude_duet") {
+        const bindingId = readNonEmptyString(agent.adapterConfig.externalBindingId);
+        if (!runId || !bindingId || !(await collectedDuetRuns(db, agent.companyId, agent.id, bindingId, [runId])).has(runId)) return false;
+        return dotRunnerBroker(db).canStartNewWork(agent.companyId, agent.id, bindingId, "claude_duet");
+      }
       if (agent.adapterType !== "paperclip_runner" || agent.adapterConfig.provider !== "grok_bot") return true;
       const aiConnection = aiRuntimeConnectionBindingSchema.safeParse(agent.runtimeConfig?.aiConnection);
       if (aiConnection.success && aiConnection.data.mode === "router") return true;
@@ -4114,6 +4120,7 @@ export function heartbeatService(
           enabled: true,
           museEnabled: resolvedInstanceSettings.experimental.enableMuse === true,
           grokEnabled: resolvedInstanceSettings.experimental.enableGrokBot === true,
+          duetEnabled: resolvedInstanceSettings.experimental.enableClaudeDuet === true,
           dotEnabled: resolvedInstanceSettings.experimental.enableOpenAiDot === true,
           runtimeConfig: agent.runtimeConfig,
           adapterConfig: agent.adapterConfig,

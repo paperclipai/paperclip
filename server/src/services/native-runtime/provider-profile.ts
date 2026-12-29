@@ -1,5 +1,5 @@
 import { resolveGrokDisableWebSearch } from "../../vendor/paperclip-runner/index.js";
-import { agentHarnessType, normalizeClaudeRunnerOptions } from "@paperclipai/shared";
+import { agentHarnessType, isUuidLike, normalizeClaudeRunnerOptions } from "@paperclipai/shared";
 import {
   buildAzureFoundryNativeProviderInput,
   parseAzureFoundryProviderProfile,
@@ -62,6 +62,7 @@ type AdmittedPaperclipRunnerAcpxAgent = QualifiedPaperclipRunnerAcpxAgent | Acpx
 export type PaperclipRunnerProviderProfile =
   | { provider: "cursor_cloud"; backend: "cursor_cloud_api"; model: string }
   | { provider: "muse"; backend: "muse_external"; model: null; museBindingId: string }
+  | { provider: "claude_duet"; backend: "claude_duet_mcp"; model: null; externalBindingId: string }
   | { provider: "grok_bot"; backend: "grok_bot_mcp"; model: null; externalBindingId: string }
   | { provider: "openai_dot"; backend: "openai_dot_mcp"; model: null; dotBindingId: string }
   | {
@@ -99,6 +100,7 @@ export type PaperclipRunnerProviderProfile =
 export type PaperclipRunnerNativeProviderInput =
   | { provider: "cursor_cloud"; model: string; cursorCloud: NativeCursorCloudConfig }
   | { provider: "muse"; model: null; museBinding: import("../../vendor/paperclip-runner/index.js").MuseBindingSnapshot }
+  | { provider: "claude_duet"; model: null; dotBinding: import("../../vendor/paperclip-runner/index.js").DotBindingSnapshot }
   | { provider: "grok_bot"; model: null; dotBinding: import("../../vendor/paperclip-runner/index.js").DotBindingSnapshot }
   | { provider: "openai_dot"; model: null; dotBinding: import("../../vendor/paperclip-runner/index.js").DotBindingSnapshot }
   | {
@@ -249,6 +251,20 @@ export function validatePaperclipRunnerMuseConfig(config: Record<string, unknown
       || config.allowUnmeteredProvider !== true || (config.lifecycleMode && config.lifecycleMode !== "per_turn")
       || optionalString(config.model) || config.dotWorkspaceAccess === true || config.dotAttachmentAccess === true) {
     throw new PaperclipRunnerProviderProfileError("paperclip_runner_muse_config_invalid", "Muse requires a paired personal-agent binding, per-turn lifecycle and unavailable-usage acknowledgement.");
+  }
+  return bindingId;
+}
+
+export function validatePaperclipRunnerDuetConfig(config: Record<string, unknown>, requireBinding = true): string | null {
+  const bindingId = optionalString(config.externalBindingId);
+  if ((requireBinding && !bindingId) || (config.externalBindingId != null && !isUuidLike(bindingId))
+      || config.allowUnmeteredProvider !== true || (config.lifecycleMode && config.lifecycleMode !== "per_turn")
+      || optionalString(config.model) || config.dotWorkspaceAccess === true || config.dotAttachmentAccess === true
+      || optionalString(config.cwd) || optionalString(config.command) || config.dotBindingId || config.museBindingId) {
+    throw new PaperclipRunnerProviderProfileError(
+      "paperclip_runner_duet_config_invalid",
+      "Claude Duet requires a paired per-turn session and acknowledgment of unreported provider spending. Workspace, shell and attachment access are unavailable.",
+    );
   }
   return bindingId;
 }
@@ -505,6 +521,9 @@ export function resolvePaperclipRunnerProviderProfile(
   if (candidate === "muse") {
     const bindingId = validatePaperclipRunnerMuseConfig(config)!;
     return { provider: "muse", backend: "muse_external", model: null, museBindingId: bindingId };
+  }
+  if (candidate === "claude_duet") {
+    return { provider: "claude_duet", backend: "claude_duet_mcp", model: null, externalBindingId: validatePaperclipRunnerDuetConfig(config)! };
   }
   if (candidate === "grok_bot") {
     return { provider: "grok_bot", backend: "grok_bot_mcp", model: null, externalBindingId: validatePaperclipRunnerGrokConfig(config)! };
@@ -797,6 +816,12 @@ export function resolvePaperclipRunnerNativeProviderInput(input: {
   if (profile.provider === "muse") {
     if (!input.museBinding || input.museBinding.bindingId !== profile.museBindingId) throw new PaperclipRunnerProviderProfileError("paperclip_runner_muse_binding_unavailable", "Muse binding must be resolved by the server after normal admission.");
     return { provider: "muse", model: null, museBinding: input.museBinding };
+  }
+  if (profile.provider === "claude_duet") {
+    if (!input.dotBinding || input.dotBinding.bindingId !== profile.externalBindingId) {
+      throw new PaperclipRunnerProviderProfileError("paperclip_runner_duet_binding_unavailable", "The Claude Duet binding must be resolved by the server after normal admission.");
+    }
+    return { provider: "claude_duet", model: null, dotBinding: input.dotBinding };
   }
   if (profile.provider === "grok_bot") {
     if (!input.dotBinding || input.dotBinding.bindingId !== profile.externalBindingId) throw new PaperclipRunnerProviderProfileError("paperclip_runner_grok_binding_unavailable", "The Grok binding must be resolved by the server after normal admission.");

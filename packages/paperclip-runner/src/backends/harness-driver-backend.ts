@@ -399,7 +399,7 @@ function assertProviderSessionIdentity(
   stage: "session.open" | "session.recover",
 ): void {
   const ids = session.ids();
-  const external = provider === "openai_dot_mcp" || provider === "grok_bot_mcp" || provider === "muse_external";
+  const external = provider === "openai_dot_mcp" || provider === "grok_bot_mcp" || provider === "claude_duet_mcp" || provider === "muse_external";
   if (
     typeof ids.driverSessionId !== "string" ||
     ids.driverSessionId.trim().length === 0 ||

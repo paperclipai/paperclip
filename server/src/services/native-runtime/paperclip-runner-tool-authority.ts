@@ -255,6 +255,13 @@ export const MUSE_NATIVE_OPERATIONS = new Set<string>([
   "list_agents", "get_agent", "list_approvals", "get_approval", "get_approval_context", "read_current_wake_comments", "resolve_review",
 ]);
 
+/** Duet can save work on the current task, with no runtime questions or general API access. */
+const DUET_NATIVE_OPERATIONS = new Set([
+  "get_identity", "list_people", "get_task_context", "get_task_history", "search_tasks", "report_progress",
+  "list_documents", "read_document", "list_document_revisions", "write_document",
+  "list_agents", "get_agent", "list_approvals", "get_approval", "get_approval_context", "read_current_wake_comments", "resolve_review",
+]);
+
 const NATIVE_REVIEW_READ_TOOLS = new Set([
   "get_task_context", "get_task_history", "list_documents", "read_document", "list_document_revisions",
 ]);
@@ -385,8 +392,9 @@ type Binding = {
   /** Pinned provider identity; configuration edits cannot remove API file guards. */
   dotRuntime?: boolean;
   museRuntime?: boolean;
+  duetRuntime?: boolean;
   externalAuthorizingUserId?: string;
-  /** Grok retains its provider apps; this release exposes first-party Paperclip tools only. */
+  /** The external provider only receives first-party Paperclip tools. */
   firstPartyOnly?: boolean;
   /** Operator-approved Dot attachment access, pinned when the turn opens. */
   taskAttachmentRead?: boolean;
@@ -592,6 +600,20 @@ export class PaperclipRunnerToolAuthority {
 
   constructor(readonly db: Db, readonly binding: Binding) {}
 
+  get #externalOperations(): ReadonlySet<string> | undefined {
+    if (this.binding.duetRuntime) return DUET_NATIVE_OPERATIONS;
+    if (this.binding.museRuntime) return MUSE_NATIVE_OPERATIONS;
+    return undefined;
+  }
+
+  get #restrictedExternal() {
+    return this.#externalOperations !== undefined;
+  }
+
+  get #externalName() {
+    return this.binding.duetRuntime ? "Claude Duet" : "Muse";
+  }
+
   #invalidateDefinitionsCache() {
     this.#definitionsCache = null;
   }
@@ -661,7 +683,7 @@ export class PaperclipRunnerToolAuthority {
 
   /** Reserve the final first-party and discovery definitions before selecting app tools. */
   async prepareDirectTools() {
-    if (this.binding.firstPartyOnly || this.binding.museRuntime || this.binding.nativeReview || this.binding.workMode === "skill_test") return;
+    if (this.binding.firstPartyOnly || this.#restrictedExternal || this.binding.nativeReview || this.binding.workMode === "skill_test") return;
     this.#invalidateDefinitionsCache();
     const existingDirect = new Set(this.binding.assignedMcpTools?.directToolNames ?? []);
     // Reserve only the base description so the preview cannot displace an app tool.
@@ -688,12 +710,13 @@ export class PaperclipRunnerToolAuthority {
   }
 
   #computeDefinitions({ scriptPreview = true }: { scriptPreview?: boolean } = {}): Array<Record<string, unknown>> {
+    const externalOperations = this.#externalOperations;
     if (this.binding.nativeReview) {
       // Scope Paperclip control-plane actions. Provider file and shell access
       // still follow the configured agent/environment policy, including tests.
       return [
         ...CAPABILITY_SEMANTIC_TOOL_CATALOG
-          .filter((tool) => NATIVE_REVIEW_READ_TOOLS.has(tool.operationId))
+          .filter((tool) => NATIVE_REVIEW_READ_TOOLS.has(tool.operationId) && (!externalOperations || externalOperations.has(tool.operationId)))
           .map((tool) => ({ name: tool.operationId, description: tool.description, inputSchema: tool.inputSchema })),
         {
           name: "resolve_review",
@@ -770,7 +793,7 @@ export class PaperclipRunnerToolAuthority {
     // and truncated external-chat turns: Codex thread/resume cannot add tools,
     // so a reader missing at thread/start stays missing. Execution still fails
     // closed unless this exact run carries the server-verified binding/scope.
-    if (!this.binding.firstPartyOnly && !this.binding.museRuntime && !this.binding.dotRuntime && workMode === "standard"
+    if (!this.binding.firstPartyOnly && !this.#restrictedExternal && !this.binding.dotRuntime && workMode === "standard"
       && this.binding.workspaceRoot && runnerApiToolsEnabled(this.binding.companyId, this.binding.apiToolsEnabled)
       && (this.binding.executionTargetKind === "remote" ? this.binding.installRemoteArtifact : process.platform === "linux")) definitions.push(DOWNLOAD_ARTIFACT_DEFINITION);
     if (this.#imageGenerationAdvertised(workMode)) definitions.push(GENERATE_IMAGE_DEFINITION);
@@ -794,7 +817,7 @@ export class PaperclipRunnerToolAuthority {
       runnerCodexDynamicToolsFit([...connectionTools, ...tools, ...definitions], this.binding.runAttachReservedBytes ?? 0)) ?? [];
     const all = [...connectionTools, ...assignedTools, ...definitions]
       .filter(tool => workMode !== "skill_test" || nativeSkillTestToolAllowed(String(tool.name)));
-    const visible = this.binding.museRuntime ? all.filter(definition => MUSE_NATIVE_OPERATIONS.has(String(definition.name))) : all;
+    const visible = externalOperations ? all.filter(definition => externalOperations.has(String(definition.name))) : all;
     if (!scriptPreview || this.binding.assignedMcpTools?.hasCustomByteBudget) return visible;
     // Keep the original catalog when a preview would displace a tool or exceed the attach budget.
     if (scriptDefinition && visible.includes(scriptDefinition)) {
@@ -806,7 +829,7 @@ export class PaperclipRunnerToolAuthority {
 
   async recover(call: Parameters<PaperclipRunnerToolAuthority["execute"]>[0]): Promise<{ result: unknown; isError?: boolean } | null> {
     await this.#assertToolScope(call.tool);
-    if (!this.binding.museRuntime) await this.binding.assertBridgeAuthority?.();
+    if (!this.#restrictedExternal) await this.binding.assertBridgeAuthority?.();
     const context = await this.#boundContext({ tool: call.tool, includeResultJson: true });
     const { run } = context;
     if (call.tool === GENERATE_IMAGE) {
@@ -1010,9 +1033,10 @@ export class PaperclipRunnerToolAuthority {
   }
 
   async #assertToolScopeUntimed(tool: string): Promise<void> {
-    if (this.binding.museRuntime) {
+    const externalOperations = this.#externalOperations;
+    if (externalOperations) {
       await this.binding.assertBridgeAuthority?.();
-      if (!MUSE_NATIVE_OPERATIONS.has(tool)) throw forbidden("This operation is outside the Muse first-party runtime profile");
+      if (!externalOperations.has(tool)) throw forbidden(`This operation is outside the ${this.#externalName} first-party runtime profile`);
     }
     if (this.binding.firstPartyOnly && (EXTERNAL_WORKSPACE_OPERATIONS.has(tool) || tool.startsWith("workspace_"))) throw forbidden("Paperclip workspace access is unavailable to this Grok Bot session.");
     if (this.binding.nativeReview && tool !== "resolve_review" && !NATIVE_REVIEW_READ_TOOLS.has(tool)) {
@@ -1491,8 +1515,8 @@ export class PaperclipRunnerToolAuthority {
             ))
             .orderBy(desc(issues.createdAt), desc(issues.id))
             .limit(101);
-          const readableChildren = this.binding.museRuntime
-            ? await this.#readableMuseTaskIds(context.run, childTasks.map(task => task.id)) : null;
+          const readableChildren = this.#restrictedExternal
+            ? await this.#readableExternalTaskIds(context.run, childTasks.map(task => task.id)) : null;
           const visibleChildTasks = readableChildren ? childTasks.filter(task => readableChildren.has(task.id)) : childTasks;
           const channels = await resolveAccessibleTaskChannelPaths(
             this.db,
@@ -1607,7 +1631,7 @@ export class PaperclipRunnerToolAuthority {
         // recent comments retain full blocks and older comments report truncation
         // before reversing into chronological order.
         const historyBlocksBudget = createSchemaBlocksResponseBudget();
-        const includeCommentRevision = this.binding.dotRuntime && context.actor.adapterConfig.provider === "grok_bot";
+        const includeCommentRevision = this.binding.duetRuntime || (this.binding.dotRuntime && context.actor.adapterConfig.provider === "grok_bot");
         const projectedNewestFirst = comments.map(({ updatedAt, ...comment }) => {
           const projectedBlocks = projectBoundedSchemaBlocks(comment.schemaBlocks, {
             responseBudget: historyBlocksBudget,
@@ -1667,8 +1691,8 @@ export class PaperclipRunnerToolAuthority {
             const text = `${task.identifier} ${task.title} ${task.description ?? ""}`.toLowerCase();
             return words.every(word => text.includes(word));
           });
-          const readable = this.binding.museRuntime
-            ? await this.#readableMuseTaskIds(context.run, matching.map(task => task.id))
+          const readable = this.#restrictedExternal
+            ? await this.#readableExternalTaskIds(context.run, matching.map(task => task.id))
             : null;
           const newChannelIds = matching.flatMap(({ channelId }) =>
             channelId && !checkedChannelIds.has(channelId) ? [channelId] : []);
@@ -1756,7 +1780,7 @@ export class PaperclipRunnerToolAuthority {
             eq(issues.companyId, this.binding.companyId),
             await issueReadSqlCondition(this.db, this.#privacyActor(context.run)),
           ));
-        const readable = this.binding.museRuntime ? await this.#readableMuseTaskIds(context.run, tasks.map(row => row.issue.id)) : null;
+        const readable = this.#restrictedExternal ? await this.#readableExternalTaskIds(context.run, tasks.map(row => row.issue.id)) : null;
         return { approval, tasks: tasks.filter(row => !readable || readable.has(row.issue.id)).map(row => row.issue) };
       }
       case "report_progress": return this.#reportProgress(input);
@@ -1998,13 +2022,13 @@ export class PaperclipRunnerToolAuthority {
   }
 
   #imageGenerationAdvertised(workMode: string) {
-    return Boolean(this.binding.imageGeneration) && !this.binding.firstPartyOnly && !this.binding.museRuntime && !this.binding.dotRuntime
+    return Boolean(this.binding.imageGeneration) && !this.binding.firstPartyOnly && !this.#restrictedExternal && !this.binding.dotRuntime
       && !this.binding.nativeReview && workMode === "standard" && Boolean(this.binding.workspaceRoot)
       && (this.binding.executionTargetKind !== "remote" || Boolean(this.binding.installRemoteArtifact));
   }
 
   #proposePullRequestAdvertised(workMode: string) {
-    return !this.binding.firstPartyOnly && !this.binding.museRuntime && !this.binding.dotRuntime
+    return !this.binding.firstPartyOnly && !this.#restrictedExternal && !this.binding.dotRuntime
       && !this.binding.nativeReview && workMode === "standard" && Boolean(this.binding.workspaceRoot)
       && (this.binding.executionTargetKind !== "remote" || Boolean(this.binding.extractRemoteGitPatch));
   }
@@ -2997,7 +3021,7 @@ export class PaperclipRunnerToolAuthority {
     return approval;
   }
 
-  async #readableMuseTaskIds(run: { responsibleUserId: string | null }, taskIds: string[]): Promise<Set<string>> {
+  async #readableExternalTaskIds(run: { responsibleUserId: string | null }, taskIds: string[]): Promise<Set<string>> {
     const ids = [...new Set(taskIds)];
     if (!ids.length) return new Set();
     const decisions = await authorizationService(this.db).decideReads(this.#privacyActor(run),
@@ -3016,7 +3040,7 @@ export class PaperclipRunnerToolAuthority {
     return { type: "agent", agentId: this.binding.agentId, companyId: this.binding.companyId,
       runId: this.binding.runId, source: "agent_jwt", onBehalfOfUserId: run.responsibleUserId,
       keyScope: nativeRunKeyScope({ ...this.binding, contextSnapshot: run.contextSnapshot }),
-      ...(this.binding.museRuntime ? { authorizingUserId: this.binding.externalAuthorizingUserId } : {}) };
+      ...(this.#restrictedExternal ? { authorizingUserId: this.binding.externalAuthorizingUserId } : {}) };
   }
 
   #channelActor(context: {
@@ -3029,7 +3053,7 @@ export class PaperclipRunnerToolAuthority {
       agentName: context.actor.name,
       agentRole: context.actor.role,
       responsibleUserId: context.run.responsibleUserId,
-      museRuntime: this.binding.museRuntime,
+      useAuthorizingUser: this.#restrictedExternal,
       externalAuthorizingUserId: this.binding.externalAuthorizingUserId,
     });
   }
@@ -3046,7 +3070,7 @@ export class PaperclipRunnerToolAuthority {
 
   #contextAccess(context: ContextAccessSource) {
     return { companyId: this.binding.companyId, actor: this.#privacyActor(context.run),
-      channelActor: this.#channelActor(context), requireReadDecision: this.binding.museRuntime };
+      channelActor: this.#channelActor(context), requireReadDecision: this.#restrictedExternal };
   }
 
   async #authorizeContextSnapshot(
@@ -3165,7 +3189,7 @@ export class PaperclipRunnerToolAuthority {
   #boundResponsibleUserId: string | null | undefined;
 
   async #boundContextUntimed(options: { includeChatWake?: boolean; tool?: string; omitTaskText?: boolean; includeResultJson?: boolean } = {}) {
-    if (this.binding.museRuntime && !this.binding.externalAuthorizingUserId) throw forbidden("Muse authorizer is unavailable");
+    if (this.#restrictedExternal && !this.binding.externalAuthorizingUserId) throw forbidden(`${this.#externalName} authorizer is unavailable`);
     // Task privacy depends on the run's responsible user, which this read
     // returns. Authorization supplies a privacy column for the responsible
     // user the previous bind saw, and uses its value only if the actor it
@@ -3596,10 +3620,10 @@ export class PaperclipRunnerToolAuthority {
         explicitProjectId ??
         parentProjectId ??
         channelDefaultProjectId;
-      if (this.binding.museRuntime && projectId) {
+      if (this.#restrictedExternal && projectId) {
         const access = await authorizationService(tx).decide({ actor: this.#privacyActor(context.run), action: "project:read",
           resource: { type: "project", companyId: this.binding.companyId, projectId } });
-        if (!access.allowed) throw forbidden("Project is unavailable to this Muse run");
+        if (!access.allowed) throw forbidden(`Project is unavailable to this ${this.#externalName} run`);
       }
       const scope = { projectId, parentIssueId: placedParentId, assigneeAgentId, assigneeUserId };
       const decision = await authorizationService(tx).decide({
@@ -3915,12 +3939,12 @@ export class PaperclipRunnerToolAuthority {
       return record(prior.details?.receipt);
     };
     const authorize = async (tx: Db, run: typeof heartbeatRuns.$inferSelect) => {
-      // Muse idle comments lock this target before admission. Never wait for
+      // External agent idle comments lock this target before admission. Never wait for
       // their target while holding the caller's admission lock.
       const [target] = await tx.select().from(issues).where(and(
         eq(issues.id, taskId), eq(issues.companyId, this.binding.companyId),
-      )).for("update", this.binding.museRuntime ? { noWait: true } : undefined).catch((error: unknown) => {
-        if (this.binding.museRuntime && (record(error).code === "55P03" || record(record(error).cause).code === "55P03")) {
+      )).for("update", this.#restrictedExternal ? { noWait: true } : undefined).catch((error: unknown) => {
+        if (this.#restrictedExternal && (record(error).code === "55P03" || record(record(error).cause).code === "55P03")) {
           throw new HttpError(409, "paperclip_runner_reassignment_conflict: target is busy; retry after current work settles");
         }
         throw error;
@@ -4436,7 +4460,7 @@ export class PaperclipRunnerToolAuthority {
     }
     const blockedByIssueIds = input.blockedByTaskIds.map(requiredString);
     return this.#withMutationReceipt("set_dependencies", idempotencyKey, input, async (tx, context) => {
-      if (this.binding.museRuntime) for (const issueId of blockedByIssueIds) {
+      if (this.#restrictedExternal) for (const issueId of blockedByIssueIds) {
         const decision = await authorizationService(tx).decide({ actor: this.#privacyActor(context.run), action: "issue:read",
           resource: { type: "issue", companyId: this.binding.companyId, issueId } });
         if (!decision.allowed) throw forbidden("Dependency task is unavailable");
@@ -5060,7 +5084,7 @@ export class PaperclipRunnerToolAuthority {
     issue: typeof issues.$inferSelect;
     actor: typeof agents.$inferSelect;
   }> {
-    if (this.binding.museRuntime) {
+    if (this.#restrictedExternal) {
       await withExternalExecutionAdmission(tx as unknown as ExternalAdmissionTransaction,
         this.binding.companyId, this.binding.agentId, this.binding.runId, async () => {});
     }
@@ -5105,7 +5129,7 @@ export class PaperclipRunnerToolAuthority {
     ) {
       throw new Error("paperclip_runner_tool_binding_not_authorized");
     }
-    if (this.binding.museRuntime) {
+    if (this.#restrictedExternal) {
       const decision = await authorizationService(tx).decide({
         actor: this.#privacyActor(context.run), action: "issue:mutate",
         resource: { type: "issue", companyId: this.binding.companyId, issueId: context.issue.id,

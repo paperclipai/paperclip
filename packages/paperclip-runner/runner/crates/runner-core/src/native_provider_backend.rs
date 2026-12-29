@@ -383,6 +383,11 @@ impl NativeProviderCommandExecutor {
                 &self.state_dir,
                 &self.config,
             )),
+            "claude_duet" => SelectedExecutor::Dot(ExternalCommandExecutor::with_codec(
+                &self.state_dir,
+                &self.config,
+                ExternalProviderCodec::Duet,
+            )),
             "grok_bot" => SelectedExecutor::Dot(ExternalCommandExecutor::with_codec(
                 &self.state_dir,
                 &self.config,

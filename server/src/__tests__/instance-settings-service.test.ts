@@ -112,6 +112,13 @@ describe("instance settings service", () => {
     });
     expect(applyExperimentalSettingsPatch(enabled, { enableOpenAiDot: false }).enableOpenAiDot).toBe(false);
   });
+  it("keeps Claude Duet independent of existing agent settings", () => {
+    const legacy = { enableOpenAiDot: true, enableGrokBot: true };
+    expect(normalizeExperimentalSettings(legacy).enableClaudeDuet).toBe(false);
+    const enabled = applyExperimentalSettingsPatch(legacy, { enableClaudeDuet: true });
+    expect(normalizeExperimentalSettings(JSON.parse(JSON.stringify(enabled))).enableClaudeDuet).toBe(true);
+    expect(applyExperimentalSettingsPatch(enabled, { enableClaudeDuet: false })).toMatchObject({ ...legacy, enableClaudeDuet: false });
+  });
   it("keeps chat connectors opt-in across legacy storage and patches without disabling Apps", () => {
     for (const stored of [undefined, {}, { enableApps: true }]) {
       expect(normalizeExperimentalSettings(stored).enableChatConnectors).toBe(false);
@@ -172,6 +179,7 @@ describe("instance settings service", () => {
       enableOpenAiDot: false,
       enableMuse: false,
       enableGrokBot: false,
+      enableClaudeDuet: false,
       enableCombinedInboxTasks: false,
       enableArtifactsV1: true,
       enableChatConnectors: false,

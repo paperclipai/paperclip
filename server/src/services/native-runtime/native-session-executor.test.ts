@@ -7118,6 +7118,13 @@ describe("remote runner build metadata", () => {
     ).not.toThrow();
   });
 
+  it("requires an explicit Claude Duet capability from a remote Runner", () => {
+    const existing = { ...current, externalProviderCapabilities: ["openai_dot_mcp", "grok_bot_mcp"] };
+    expect(() => assertRemoteRunnerBuildMetadata(existing, "listen_ws", "claude_duet_mcp")).toThrow("runner_remote_duet_capability_missing");
+    expect(() => assertRemoteRunnerBuildMetadata({ ...current, externalProviderCapabilities: ["claude_duet_mcp"] },
+      "listen_ws", "claude_duet_mcp")).not.toThrow();
+  });
+
   it("requires the versioned Muse artifact capability and does not accept Dot capability as proof", () => {
     expect(() => assertRemoteRunnerBuildMetadata(current, "listen_ws", "muse_external_v1")).toThrow("runner_remote_muse_capability_missing");
     expect(() => assertRemoteRunnerBuildMetadata({ ...current, externalProviderCapabilities: ["openai_dot_mcp"] }, "listen_ws", "muse_external_v1")).toThrow("runner_remote_muse_capability_missing");

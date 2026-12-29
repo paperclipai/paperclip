@@ -6,7 +6,7 @@ import express from "express";
 import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { createDb, authUsers, companies, companyMemberships, agents, dotAgentBindings, dotMailboxItems, instanceSettings, mcpEventSubscriptions, mcpOauthClientMirrorState, mcpOauthDeviceRequests, mcpOauthGrants, mcpOauthRequests, mcpOauthTokens, plugins } from "@paperclipai/db";
+import { createDb, authUsers, companies, companyMemberships, agents, dotAgentBindings, dotMailboxItems, heartbeatRuns, instanceSettings, issues, mcpEventSubscriptions, mcpOauthClientMirrorState, mcpOauthDeviceRequests, mcpOauthGrants, mcpOauthRequests, mcpOauthTokens, plugins } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { createPublicMcpOAuth, publicMcpConfig, hashMcpSecret, DEVICE_GRANT } from "../services/public-mcp/oauth.js";
@@ -24,11 +24,19 @@ import { registerDbPluginWorkerManager, unregisterDbPluginWorkerManager } from "
 import { mcpClientMirrorGeneration } from "../services/public-mcp/client-mirror-contract.js";
 import { dotRunnerBroker } from "../services/dot-runner-broker.js";
 import { publicMcpManagementRoutes, publicMcpIngressRoutes } from "../routes/public-mcp.js";
+import { createPublicMcpEvents } from "../services/public-mcp/events.js";
+import { createPublicMcpExecutor, type ApiDispatch } from "../services/public-mcp/capabilities.js";
 import { accessService } from "../services/access.js";
 import { grokRoutineService } from "../services/grok-bot/routine.js";
+import { uncollectedDuetRunSql } from "../modules/external-agents/index.js";
+import { availableDuetBindings } from "../services/external-bot-authority.js";
+import { agentHarnessVerificationService } from "../services/agent-harness-verification.js";
+import { createQueuedRunRedriveSchedule, listUndispatchedQueuedRuns, QUEUED_RUN_NOT_DISPATCHED } from "../services/queued-run-dispatch-liveness.js";
+import { createOwnershipReportState, runOwnershipReconciliationPass } from "../services/recovery/ownership-invariant-report.js";
 
 const config = { origin: "https://paperclip.example", resource: "https://paperclip.example/mcp/runner" };
 const callback = "https://chatgpt.com/connector_platform_oauth_redirect";
+const duetCallback = "https://claude.ai/api/mcp/auth_callback";
 describe("Dot onboarding with an operator-issued pairing capability", () => {
   let temp: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: ReturnType<typeof createDb>;
@@ -36,24 +44,26 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
     temp = await startEmbeddedPostgresTestDatabase("paperclip-dot-onboarding-");
     db = createDb(temp.connectionString);
   }, 120000);
-  beforeEach(async () => { await instanceSettingsService(db).updateExperimental({ enablePublicMcp: true, enableOpenAiDot: true, enableGrokBot: false, enableNativeRunner: false }); });
+  beforeEach(async () => { await instanceSettingsService(db).updateExperimental({ enablePublicMcp: true, enableOpenAiDot: true, enableGrokBot: false, enableClaudeDuet: false, enableNativeRunner: false }); });
   afterAll(async () => { await db?.$client.end({ timeout: 1 }); await temp?.cleanup(); });
   async function fixture(authorizationOrigin?: string, lifecycleState: NonNullable<typeof agents.$inferInsert["lifecycleState"]> = "ready",
-    provider: "openai_dot" | "grok_bot" = "openai_dot") {
+    provider: "openai_dot" | "grok_bot" | "claude_duet" = "openai_dot",
+    redirectUri = provider === "claude_duet" ? duetCallback : callback) {
     if (provider === "grok_bot") await instanceSettingsService(db).updateExperimental({ enableGrokBot: true, enableNativeRunner: true });
+    if (provider === "claude_duet") await instanceSettingsService(db).updateExperimental({ enableClaudeDuet: true, enableOpenAiDot: false, enableNativeRunner: true });
     const userId = randomUUID();
     await db.insert(authUsers).values({ id: userId, name: "Operator", email: userId + "@example.test", createdAt: new Date(), updatedAt: new Date() });
     const [company] = await db.insert(companies).values({ name: "Dot onboarding", issuePrefix: "DO" + randomBytes(3).toString("hex") }).returning();
     await db.insert(companyMemberships).values({ companyId: company!.id, principalType: "user", principalId: userId, membershipRole: "owner", status: "active" });
-    if (provider === "grok_bot") await accessService(db).setPrincipalPermission(company!.id, "user", userId, "agents:create", true, userId);
-    const [agent] = await db.insert(agents).values({ companyId: company!.id, name: provider === "grok_bot" ? "Grok Bot" : "Dot",
-      adapterType: "paperclip_runner", adapterConfig: { provider, ...(provider === "grok_bot" ? { allowUnmeteredProvider: true } : {}) },
+    if (provider !== "openai_dot") await accessService(db).setPrincipalPermission(company!.id, "user", userId, "agents:create", true, userId);
+    const [agent] = await db.insert(agents).values({ companyId: company!.id, name: provider === "grok_bot" ? "Grok Bot" : provider === "claude_duet" ? "My Duet" : "Dot",
+      adapterType: "paperclip_runner", adapterConfig: { provider, ...(provider !== "openai_dot" ? { allowUnmeteredProvider: true } : {}) },
       lifecycleState, status: lifecycleState === "ready" ? "active" : "paused" }).returning();
     const oauth = createPublicMcpOAuth(db, { ...config, ...(authorizationOrigin ? { authorizationOrigin } : {}) });
     const source = randomUUID();
-    const client = await oauth.register({ client_name: "Dot", redirect_uris: [callback], grant_types: ["authorization_code", "refresh_token", DEVICE_GRANT] }, source);
+    const client = await oauth.register({ client_name: "Dot", redirect_uris: [redirectUri], grant_types: ["authorization_code", "refresh_token", DEVICE_GRANT] }, source);
     const verifier = randomBytes(32).toString("base64url");
-    const input = { client_id: client.client_id, redirect_uri: callback, response_type: "code", resource: config.resource,
+    const input = { client_id: client.client_id, redirect_uri: redirectUri, response_type: "code", resource: config.resource,
       scope: "paperclip:agent offline_access", code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256" };
     const begin = async (extra = {}) => (await oauth.authorize({ ...input, ...extra }, source)).split("/").at(-1)!;
     const pairing = await dotRunnerBroker(db).createPairing({ companyId: company!.id, agentId: agent!.id, operatorId: userId, provider });
@@ -62,11 +72,170 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
   }
   function exchange(f: Awaited<ReturnType<typeof fixture>>, consent: { redirectUrl: string }) {
     return f.oauth.token({ grant_type: "authorization_code", client_id: f.client.client_id,
-      redirect_uri: callback, resource: config.resource, code: new URL(consent.redirectUrl).searchParams.get("code"), code_verifier: f.verifier });
+      redirect_uri: f.input.redirect_uri, resource: config.resource, code: new URL(consent.redirectUrl).searchParams.get("code"), code_verifier: f.verifier });
   }
   async function connect(f: Awaited<ReturnType<typeof fixture>>) {
     return exchange(f, await f.oauth.consentDotPairing(f.id, f.pairing.pairingCode));
   }
+
+  it("pairs Duet only through renewable Claude browser consent and keeps wake unverified", async () => {
+    const f = await fixture(undefined, "ready", "claude_duet");
+    const short = await f.begin({ scope: "paperclip:agent" });
+    await expect(f.oauth.describeDotPairing(short, f.pairing.pairingCode)).resolves.toMatchObject({
+      providerKind: "claude_duet", accessDuration: expect.stringContaining("offline_access"),
+    });
+    await expect(f.oauth.consentDotPairing(short, f.pairing.pairingCode)).rejects.toMatchObject({ code: "invalid_scope" });
+    await expect(f.oauth.consent(f.id, { type: "board", source: "session", userId: f.userId },
+      { decision: "approve", companyId: f.company.id, allowWrites: false })).rejects.toMatchObject({ code: "access_denied" });
+    const preview = await f.oauth.describeDotPairing(f.id, f.pairing.pairingCode);
+    expect(preview).toMatchObject({ providerKind: "claude_duet", agent: { id: f.agent.id, name: "My Duet" },
+      company: { id: f.company.id }, authorizingPerson: "Operator" });
+    const tokens = await connect(f);
+    expect(Boolean(tokens.refresh_token)).toBe(true);
+    const principal = await f.oauth.authenticate(tokens.access_token);
+    expect(principal.actor).toMatchObject({ type: "agent", companyId: f.company.id, agentId: f.agent.id });
+    expect(principal.grant).toMatchObject({ purpose: "agent", userId: f.userId, scopes: ["paperclip:agent", "offline_access"] });
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agent.id));
+    expect(agent?.adapterConfig).toMatchObject({ provider: "claude_duet", externalBindingId: f.pairing.bindingId });
+    const broker = dotRunnerBroker(db);
+    expect(await broker.bindingForAgent(f.company.id, f.agent.id)).toMatchObject({
+      providerKind: "claude_duet", connected: true, status: "connected", wakeVerified: false, subscriptionVerified: false,
+    });
+    await expect(broker.authorizeBinding(principal, f.company.id, f.pairing.bindingId)).rejects.toMatchObject({ code: "access_denied" });
+    await expect(f.oauth.consentDotPairing(await f.begin(), f.pairing.pairingCode)).rejects.toMatchObject({ code: "invalid_grant" });
+    // A different enabled provider keeps the issuer alive. It cannot keep a
+    // disabled Duet grant alive, including during refresh or discovery.
+    await instanceSettingsService(db).updateExperimental({ enableClaudeDuet: false, enableOpenAiDot: true });
+    await expect(f.oauth.authenticate(tokens.access_token)).rejects.toMatchObject({ code: "invalid_token" });
+    const refresh = () => f.oauth.token({ client_id: f.client.client_id, grant_type: "refresh_token",
+      refresh_token: tokens.refresh_token, resource: config.resource });
+    await expect(refresh()).rejects.toMatchObject({ code: "invalid_grant" });
+    await instanceSettingsService(db).updateExperimental({ enableClaudeDuet: true });
+    await accessService(db).setPrincipalPermission(f.company.id, "user", f.userId, "agents:create", false, f.userId);
+    expect(await broker.bindingForAgent(f.company.id, f.agent.id)).toMatchObject({ connected: false, wakeVerified: false });
+    await expect(f.oauth.authenticate(tokens.access_token)).rejects.toMatchObject({ code: "invalid_token" });
+    await expect(refresh()).rejects.toMatchObject({ code: "invalid_grant" });
+    await accessService(db).setPrincipalPermission(f.company.id, "user", f.userId, "agents:create", true, f.userId);
+    await expect(f.oauth.authenticate(tokens.access_token)).resolves.toMatchObject({ actor: { agentId: f.agent.id } });
+    await broker.revoke(f.company.id, f.agent.id, f.userId, undefined, f.pairing.bindingId);
+    await expect(f.oauth.authenticate(tokens.access_token)).rejects.toMatchObject({ code: "invalid_token" });
+  });
+
+  it("parks uncollected Duet runs across restart and starts dispatch and I7 deadlines on pickup", async () => {
+    const f = await fixture(undefined, "ready", "claude_duet");
+    await connect(f);
+    const companyId = f.company.id, agentId = f.agent.id, bindingId = f.pairing.bindingId;
+    const [binding] = await db.update(dotAgentBindings).set({ status: "ready", readyAt: new Date() })
+      .where(eq(dotAgentBindings.id, bindingId)).returning();
+    const [issue] = await db.insert(issues).values({ companyId, title: "Synthetic pickup", assigneeAgentId: agentId }).returning();
+    let now = Date.now();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: issue!.id, status: "queued",
+      createdAt: new Date(now - 10 * 60_000) }).returning();
+    const receipt = { companyId, bindingId, kind: "pickup" as const, sourceEventId: `duet-pickup:${run!.id}`, references: { runId: run!.id } };
+    await db.insert(dotMailboxItems).values({ ...receipt, bindingGeneration: binding!.generation - 1 });
+    const pending = async () => {
+      const available = await availableDuetBindings(db, companyId, [agentId]);
+      return db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, companyId), uncollectedDuetRunSql([...available.values()])));
+    };
+    const [snapshot] = await db.select().from(agents).where(eq(agents.id, agentId));
+    const harness = agentHarnessVerificationService(db, {} as PluginWorkerManager);
+    const read = () => listUndispatchedQueuedRuns(db, { companyId, pageSize: 1 });
+    const redrive = createQueuedRunRedriveSchedule(() => now);
+    const overdue = async () => (await runOwnershipReconciliationPass(db, {
+      state: createOwnershipReportState(), kinds: [], now: new Date(now), record: false,
+    })).violations.filter(v => v.reason === QUEUED_RUN_NOT_DISPATCHED && v.recordId === run!.id);
+    vi.stubEnv("PAPERCLIP_IN_WORKTREE", "false");
+    try {
+      expect(redrive.refresh("all", await read())).toEqual({ companyIds: [], nextAt: null });
+      expect(await pending()).toEqual([{ id: run!.id }]);
+      expect(await overdue()).toEqual([]);
+      expect(await harness.verify(snapshot!)).toBe("complete");
+      await instanceSettingsService(db).updateExperimental({ enableClaudeDuet: false });
+      expect(await harness.verify(snapshot!)).toBe("pending");
+      expect(await read()).toMatchObject([{ runId: run!.id }]);
+      expect(await overdue()).toHaveLength(1);
+      await instanceSettingsService(db).updateExperimental({ enableClaudeDuet: true });
+      await accessService(db).setPrincipalPermission(companyId, "user", f.userId, "agents:create", false, f.userId);
+      expect(await harness.verify(snapshot!)).toBe("pending");
+      expect(await read()).toMatchObject([{ runId: run!.id }]);
+      expect(await overdue()).toHaveLength(1);
+      await accessService(db).setPrincipalPermission(companyId, "user", f.userId, "agents:create", true, f.userId);
+      expect(await read()).toEqual([]);
+      expect(await harness.verify(snapshot!)).toBe("complete");
+      await db.insert(dotMailboxItems).values({ ...receipt, bindingGeneration: binding!.generation, createdAt: new Date(now) });
+      expect(await pending()).toEqual([]);
+      expect(redrive.refresh("all", await read())).toEqual({ companyIds: [], nextAt: now + 60_000 });
+      expect(await overdue()).toEqual([]);
+      now += 5 * 60_000 + 1;
+      expect(createQueuedRunRedriveSchedule(() => now).refresh("all", await read()).companyIds).toEqual([companyId]);
+      expect(await overdue()).toHaveLength(1);
+      const [waiting] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: issue!.id, status: "queued" }).returning();
+      expect(await pending()).toEqual([{ id: waiting!.id }]);
+      await db.update(dotAgentBindings).set({ revokedAt: new Date(), status: "revoked" }).where(eq(dotAgentBindings.id, bindingId));
+      expect(await pending()).toEqual([]);
+      expect(await read()).toMatchObject([{ runId: run!.id }, { runId: waiting!.id }]);
+    } finally { vi.unstubAllEnvs(); }
+  });
+
+  it.each([callback, duetCallback + "?extra=1", "https://claude.ai.example/api/mcp/auth_callback"])(
+    "refuses a Duet code on an unrelated redirect %s, including compatibility pairing", async redirect => {
+      const f = await fixture(undefined, "ready", "claude_duet", redirect);
+      await expect(f.oauth.describeDotPairing(f.id, f.pairing.pairingCode)).rejects.toMatchObject({ code: "invalid_grant" });
+      await expect(f.oauth.consentDotPairing(f.id, f.pairing.pairingCode)).rejects.toMatchObject({ code: "invalid_grant" });
+      const consent = f.oauth.consent(f.id, { type: "board", source: "session", userId: f.userId },
+        { decision: "approve", companyId: f.company.id, allowWrites: false });
+      if (new URL(redirect).origin === "https://claude.ai") {
+        await expect(consent).rejects.toMatchObject({ code: "access_denied" });
+      } else {
+        const tokens = await exchange(f, await consent);
+        const principal = await f.oauth.authenticate(tokens.access_token);
+        await expect(dotRunnerBroker(db).pair(principal, f.pairing.pairingCode)).rejects.toMatchObject({ code: "access_denied" });
+      }
+      expect(await dotRunnerBroker(db).bindingForAgent(f.company.id, f.agent.id)).toMatchObject({ connected: false, status: "pairing" });
+    },
+  );
+
+  it("rejects a different metadata origin and a different provider on the Claude callback", async () => {
+    const f = await fixture(undefined, "ready", "claude_duet");
+    const oneShot = await f.oauth.register({ client_name: "Claude", redirect_uris: [duetCallback],
+      grant_types: ["authorization_code"] }, randomUUID());
+    await expect(f.begin({ client_id: oneShot.client_id })).rejects.toMatchObject({ code: "invalid_request" });
+    const oauth = createPublicMcpOAuth(db, config, { metadataFetch: async url => Response.json({
+      client_id: url.href, client_name: "Claude", redirect_uris: [duetCallback], grant_types: ["authorization_code", "refresh_token"],
+    }) });
+    const foreign = await oauth.authorize({ ...f.input, client_id: "https://assistant.example/metadata.json" }, randomUUID());
+    await expect(oauth.consentDotPairing(foreign.split("/").at(-1)!, f.pairing.pairingCode)).rejects.toMatchObject({ code: "invalid_grant" });
+    await instanceSettingsService(db).updateExperimental({ enableOpenAiDot: true });
+    const dot = await fixture(undefined, "ready", "openai_dot", duetCallback);
+    await expect(dot.oauth.consentDotPairing(dot.id, dot.pairing.pairingCode)).rejects.toMatchObject({ code: "invalid_grant" });
+  });
+
+  it.each(["claude_duet", "openai_dot"] as const)("advertises only the event catalog available to %s", async provider => {
+    const f = await fixture(undefined, "ready", provider);
+    const tokens = await connect(f);
+    const dispatch: ApiDispatch = async () => { throw new Error("Discovery cannot dispatch task tools"); };
+    const events = createPublicMcpEvents(db, f.oauth, dispatch, { enableDotRunner: true });
+    const app = express();
+    app.use(express.json());
+    app.use(publicMcpIngressRoutes(f.oauth, createPublicMcpExecutor(db, f.oauth, dispatch), events));
+    const version = "2026-07-28";
+    const rpc = (method: string) => request(app).post("/mcp/runner")
+      .set({ Authorization: `Bearer ${tokens.access_token}`, "MCP-Protocol-Version": version, "Mcp-Method": method })
+      .send({ jsonrpc: "2.0", id: 1, method, params: { _meta: {
+        "io.modelcontextprotocol/protocolVersion": version, "io.modelcontextprotocol/clientCapabilities": {},
+      } } });
+    const discovery = await rpc("server/discover").expect(200);
+    if (provider === "claude_duet") {
+      expect(discovery.body.result.capabilities).toEqual({ tools: {} });
+      for (const method of ["events/list", "events/subscribe", "events/unsubscribe"]) {
+        expect((await rpc(method).expect(404)).body.error.code).toBe(-32601);
+      }
+    } else {
+      expect(discovery.body.result.capabilities).toHaveProperty("events");
+      expect((await rpc("events/list").expect(200)).body.result.events).toMatchObject([{ name: "paperclip.dot.mailbox_updated" }]);
+    }
+  });
 
   it("requires renewable access for a new Grok pairing through browser consent and the compatibility tool", async () => {
     const f = await fixture(undefined, "ready", "grok_bot");

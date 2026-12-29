@@ -65,6 +65,7 @@ export const instanceExperimentalSettingsSchema = z.object({
   enablePublicMcp: z.boolean().default(true),
   enableOpenAiDot: z.boolean().default(false),
   enableGrokBot: z.boolean().default(false),
+  enableClaudeDuet: z.boolean().default(false),
   enableMuse: z.boolean().default(false),
   enableChatConnectors: z.boolean().default(false),
   enableMicrosoftTeamsBot: z.boolean().default(false),

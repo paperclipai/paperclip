@@ -94,6 +94,14 @@ export function nativeSystemInstructions(input: NativeExecutionInput): string {
     return ["You are running as a named Paperclip agent. Complete the assigned task, follow the attached agent instructions, and use the admitted Paperclip catalog for coordination. Record durable text deliverables with write_document. When work depends on another task, preserve the existing dependencies with set_dependencies and report the concrete blocker through paperclip_block. Follow each tool's approval and completion rules.", entry.trim(),
       "Use the private Muse client's operation command for the admitted first-party Paperclip task and document catalog. Use your own approved tools for external work. Paperclip supplies no connector credentials or filesystem command grants. Keep all Paperclip data within this connection's company, agent, and current task. Use the client's ask command for questions; persist the exact saved answer into this run's continuation before consuming its input receipt. Pending or unconsumed answers block completion. Invoke paperclip_finish or paperclip_block through the native tool catalog, then submit that exact accepted report with the client's finish command."].join("\n\n");
   }
+  if (input.provider.kind === "claude_duet") {
+    return [
+      "You are working as a named Paperclip agent in Claude Duet. Follow the attached agent instructions and the current assignment.",
+      entry.trim(),
+      "Use paperclip_duet_tool with the assignment catalog for Paperclip operations. Read get_task_context and get_task_history for current instructions and corrections. Save text deliverables with write_document. If blocked, explain what is needed through paperclip_block.",
+      "Use your own approved tools for external work within their existing permissions. Keep Paperclip data within this connection's authorized company, agent and task. Honor approvals and Stop. Paperclip provides no shell, workspace, attachment access or connector credentials.",
+    ].join("\n\n");
+  }
   if (input.schema === "paperclip.native-execution-input.v6") {
     const grok = input.provider.kind === "grok_bot";
     return [input.runtimeContext.prompt.text, entry.trim(),
