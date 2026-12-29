@@ -15,6 +15,11 @@ export function directChatPair(a: string, b: string): { userLowId: string; userH
  * true for a message written in the conversation, false for a share sent
  * from a task, whose sender may not have seen what waits for them there.
  * One statement however many people are named. Returns chat id by peer.
+ *
+ * The statement locks each conversation's row for the rest of the
+ * transaction. A message written after it must take its time from
+ * clock_timestamp(), so that it is later than every read time and message
+ * time stored by a writer that held the lock before.
  */
 export async function touchDirectChats(
   tx: Db | DbTransaction,
@@ -32,21 +37,24 @@ export async function touchDirectChats(
         return {
           companyId: input.companyId,
           ...pair,
-          userLowLastReadAt: readNow && pair.userLowId === input.authorUserId ? sql`now()` : null,
-          userHighLastReadAt: readNow && pair.userHighId === input.authorUserId ? sql`now()` : null,
+          lastMessageAt: sql`clock_timestamp()`,
+          userLowLastReadAt: readNow && pair.userLowId === input.authorUserId ? sql`clock_timestamp()` : null,
+          userHighLastReadAt: readNow && pair.userHighId === input.authorUserId ? sql`clock_timestamp()` : null,
         };
       }),
     )
     .onConflictDoUpdate({
       target: [directChats.companyId, directChats.userLowId, directChats.userHighId],
-      // now() is the time this transaction started. A request that waited
-      // behind a newer one must not move a time back, so each keeps the later
-      // of the stored value and now(). greatest() ignores a null.
+      // The times come from clock_timestamp(), read after this statement holds
+      // the conversation's row lock, not from now(), which is the time the
+      // transaction started. Writes to one conversation are therefore stamped
+      // in the order they take the lock. greatest() also keeps a time from
+      // moving back, and ignores a null.
       set: {
-        lastMessageAt: sql`greatest(${directChats.lastMessageAt}, now())`,
+        lastMessageAt: sql`greatest(${directChats.lastMessageAt}, clock_timestamp())`,
         ...(readNow ? {
-          userLowLastReadAt: sql`case when ${directChats.userLowId} = ${input.authorUserId} then greatest(${directChats.userLowLastReadAt}, now()) else ${directChats.userLowLastReadAt} end`,
-          userHighLastReadAt: sql`case when ${directChats.userHighId} = ${input.authorUserId} then greatest(${directChats.userHighLastReadAt}, now()) else ${directChats.userHighLastReadAt} end`,
+          userLowLastReadAt: sql`case when ${directChats.userLowId} = ${input.authorUserId} then greatest(${directChats.userLowLastReadAt}, clock_timestamp()) else ${directChats.userLowLastReadAt} end`,
+          userHighLastReadAt: sql`case when ${directChats.userHighId} = ${input.authorUserId} then greatest(${directChats.userHighLastReadAt}, clock_timestamp()) else ${directChats.userHighLastReadAt} end`,
         } : {}),
       },
     })
@@ -76,6 +84,8 @@ export async function postShareToDirectChats(
       chatId,
       authorUserId: input.senderUserId,
       chatShareId: input.shareId,
+      // After the lock taken above, so it is later than any read time stored before it.
+      createdAt: sql`clock_timestamp()`,
     })),
   );
 }

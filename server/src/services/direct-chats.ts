@@ -288,7 +288,8 @@ export function directChatService(db: Db) {
         const chatId = (await touchDirectChats(tx, { companyId, authorUserId: userId, peerUserIds: [otherUserId], authorIsReading: true })).get(otherUserId)!;
         const [inserted] = await tx
           .insert(directChatMessages)
-          .values({ companyId, chatId, authorUserId: userId, body: input.body, clientRequestId })
+          // Stamped after the conversation lock: see touchDirectChats.
+          .values({ companyId, chatId, authorUserId: userId, body: input.body, clientRequestId, createdAt: sql`clock_timestamp()` })
           .onConflictDoNothing({
             target: [directChatMessages.chatId, directChatMessages.authorUserId, directChatMessages.clientRequestId],
             where: sql`${directChatMessages.clientRequestId} is not null`,
