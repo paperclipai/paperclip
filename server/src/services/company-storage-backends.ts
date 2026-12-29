@@ -2,6 +2,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import {
+  companies,
   companySecrets,
   companyStorageBackends,
   type CompanyStorageBackendRow,
@@ -544,6 +545,13 @@ export function companyStorageBackendsService(
       defaultProviderId: StorageProviderId,
     ): Promise<CompanyStorageBackendStatusResponse> {
       await assertByocStorageEnabled();
+      const [companyRow] = await db
+        .select({ id: companies.id })
+        .from(companies)
+        .where(eq(companies.id, companyId));
+      if (!companyRow) {
+        throw notFound("Company not found");
+      }
       const existing = await getRow(companyId);
 
       // Validate and preflight-probe BEFORE creating/mutating DB state so broken buckets fail closed!
@@ -688,34 +696,54 @@ export function companyStorageBackendsService(
       }
 
       const now = new Date();
-      await db
-        .insert(companyStorageBackends)
-        .values({
-          companyId,
-          provider: input.provider,
-          status: input.status,
-          config: normalizedConfig,
-          secretRefs,
-          fallbackReadDefault: input.fallbackReadDefault,
-          lastProbedAt: probedAt,
-          createdByUserId: actor.userId ?? null,
-          updatedByUserId: actor.userId ?? null,
-          createdAt: now,
-          updatedAt: now,
-        })
-        .onConflictDoUpdate({
-          target: [companyStorageBackends.companyId],
-          set: {
+      await db.transaction(async (tx) => {
+        // Serialize backend publication with deleteCompany (which locks companies
+        // FOR NO KEY UPDATE before snapshotting deletion credentials) and reject
+        // saves once company deletion has started or committed.
+        const [liveCompany] = await tx
+          .select({ id: companies.id })
+          .from(companies)
+          .where(eq(companies.id, companyId))
+          .for("no key update");
+        if (!liveCompany) {
+          throw notFound("Company not found");
+        }
+        const upserted = await tx
+          .insert(companyStorageBackends)
+          .values({
+            companyId,
             provider: input.provider,
             status: input.status,
             config: normalizedConfig,
             secretRefs,
+            deletionSecretMaterials: null,
+            pendingCompanyDeletionAt: null,
             fallbackReadDefault: input.fallbackReadDefault,
             lastProbedAt: probedAt,
+            createdByUserId: actor.userId ?? null,
             updatedByUserId: actor.userId ?? null,
+            createdAt: now,
             updatedAt: now,
-          },
-        });
+          })
+          .onConflictDoUpdate({
+            target: [companyStorageBackends.companyId],
+            set: {
+              provider: input.provider,
+              status: input.status,
+              config: normalizedConfig,
+              secretRefs,
+              fallbackReadDefault: input.fallbackReadDefault,
+              lastProbedAt: probedAt,
+              updatedByUserId: actor.userId ?? null,
+              updatedAt: now,
+            },
+            setWhere: isNull(companyStorageBackends.pendingCompanyDeletionAt),
+          })
+          .returning({ id: companyStorageBackends.id });
+        if (upserted.length === 0) {
+          throw notFound("Company is being deleted");
+        }
+      });
 
       invalidateCompanyStorageRouterCache(companyId);
       return this.getStatus(companyId, defaultProviderId);
@@ -723,35 +751,48 @@ export function companyStorageBackendsService(
 
     async remove(companyId: string): Promise<{ deleted: boolean }> {
       await assertByocStorageEnabled();
-      const deletedRows = await db
-        .delete(companyStorageBackends)
-        .where(
-          and(
-            eq(companyStorageBackends.companyId, companyId),
-            isNull(companyStorageBackends.pendingCompanyDeletionAt),
-          ),
-        )
-        .returning({ id: companyStorageBackends.id });
+      const deletedRows = await db.transaction(async (tx) => {
+        const [liveCompany] = await tx
+          .select({ id: companies.id })
+          .from(companies)
+          .where(eq(companies.id, companyId))
+          .for("no key update");
+        if (!liveCompany) {
+          throw notFound("Company not found");
+        }
+        return tx
+          .delete(companyStorageBackends)
+          .where(
+            and(
+              eq(companyStorageBackends.companyId, companyId),
+              isNull(companyStorageBackends.pendingCompanyDeletionAt),
+            ),
+          )
+          .returning({ id: companyStorageBackends.id });
+      });
       invalidateCompanyStorageRouterCache(companyId);
       return { deleted: deletedRows.length > 0 };
     },
 
     async loadActiveProviderGenerationsForCompanies(
       companyIds: readonly string[],
+      loadOptions?: { includeTombstonedWhenDisabled?: boolean },
     ): Promise<Map<string, CompanyStorageBackendGenerationDescriptor | null>> {
       const uniqueCompanyIds = [...new Set(companyIds.filter(Boolean))];
       const result = new Map<string, CompanyStorageBackendGenerationDescriptor | null>();
       for (const cid of uniqueCompanyIds) result.set(cid, null);
       if (uniqueCompanyIds.length === 0) return result;
 
-      const [experimental, rows] = await Promise.all([
-        instanceSettings.getExperimental(),
-        db
-          .select()
-          .from(companyStorageBackends)
-          .where(inArray(companyStorageBackends.companyId, uniqueCompanyIds)),
-      ]);
+      const experimental = await instanceSettings.getExperimental();
       const byocEnabled = experimental.enableByocStorage === true;
+      if (!byocEnabled && loadOptions?.includeTombstonedWhenDisabled !== true) {
+        return result;
+      }
+
+      const rows = await db
+        .select()
+        .from(companyStorageBackends)
+        .where(inArray(companyStorageBackends.companyId, uniqueCompanyIds));
       const eligibleRows = rows.filter(
         (row) =>
           row.pendingCompanyDeletionAt !== null ||

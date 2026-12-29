@@ -127,6 +127,9 @@ export function createPublicMcpTransfers(db: Db, oauth: PublicMcpOAuth, api: Api
           if (targetsByCompany) {
             const target = targetsByCompany.get(upload.companyId);
             if (!target) continue;
+            if ("error" in target) {
+              throw target.error;
+            }
             const matches =
               upload.storageProvider === target.effectiveProvider ||
               upload.storageProvider === storage.provider;

@@ -13,6 +13,7 @@ import { chatCompanyDeletion } from "./chat-channels/company-deletion.js";
 import { createTailscaleCompanyDeletion } from "./connectors/tailscale/deletion.js";
 import { notifyToolConnectionHealth } from "./tool-connection-health-notifications.js";
 import { invalidateMembershipReadCache, invalidatePermissionGrantReadCache } from "./membership-read-cache.js";
+import { invalidateCompanyStorageRouterCache } from "../storage/company-storage-router.js";
 import { notifyCompanyRetentionWork } from "./retention-work-notifications.js";
 import { notifyToolReviewChange } from "./tool-review-work-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -240,6 +241,7 @@ export async function deleteCompany(db: Db, id: string, actorUserId?: string | n
       }));
   invalidateMembershipReadCache(db, { companyId: id });
   invalidatePermissionGrantReadCache(db, { companyId: id });
+  invalidateCompanyStorageRouterCache(id);
   await tailscaleDeletion.stopNetworks();
   return deleted;
 }

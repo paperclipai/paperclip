@@ -481,8 +481,41 @@ describe("computer file uploads with CompanyStorageRouter", () => {
       COMPANY_B,
     ]);
     expect(batchCalls).toBe(1);
-    expect(batchTargets.get(COMPANY_A)?.effectiveProvider).toBe("azure_blob");
-    expect(batchTargets.get(COMPANY_B)?.effectiveProvider).toBe("s3");
+    const targetA = batchTargets.get(COMPANY_A)!;
+    const targetB = batchTargets.get(COMPANY_B)!;
+    expect("error" in targetA).toBe(false);
+    expect("error" in targetB).toBe(false);
+    if (!("error" in targetA) && !("error" in targetB)) {
+      expect(targetA.effectiveProvider).toBe("azure_blob");
+      expect(targetB.effectiveProvider).toBe("s3");
+    }
+
+    // Broken BYO provider build on Company A isolates its error to Company A without rejecting Company B!
+    const isolatedBatchRouter = createCompanyStorageRouter({
+      defaultStorage: createStorageService(defaultS3.provider),
+      loadCompanyBackendGenerations: async (cids) =>
+        new Map(
+          cids.map((cid) => [
+            cid,
+            cid === COMPANY_A
+              ? {
+                  generationKey: "gen-broken-secret",
+                  providerId: "azure_blob" as const,
+                  fallbackReadDefault: false,
+                  buildProvider: async () => {
+                    throw new Error("inactive_company_secret");
+                  },
+                }
+              : null,
+          ]),
+        ),
+    });
+    const isolatedTargets = await isolatedBatchRouter.resolveCleanupTargetsForCompanies([
+      COMPANY_A,
+      COMPANY_B,
+    ]);
+    expect("error" in isolatedTargets.get(COMPANY_A)!).toBe(true);
+    expect("error" in isolatedTargets.get(COMPANY_B)!).toBe(false);
 
     await strictRouter.deleteObject(COMPANY_A, historicalKey);
     expect(defaultS3.objects.has(historicalKey)).toBe(false);

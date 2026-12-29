@@ -1,8 +1,13 @@
 import { asc, eq, lte, sql } from "drizzle-orm";
 import { assets, heartbeatRuns, runnerApiResponseReservations, storedObjectDeletions, type Db } from "@paperclipai/db";
 import { isRunLogStoreType, type RunLogStore } from "../../run-log-store.js";
-import { settleDeletedCompanyStorageBackend } from "../../company-storage-deletion.js";
+import {
+  deleteTombstonedCompanyObjectWhenFeatureDisabled,
+  deleteTombstonedCompanyRunLogWhenFeatureDisabled,
+  settleDeletedCompanyStorageBackend,
+} from "../../company-storage-deletion.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
+import { invalidateCompanyStorageRouterCache } from "../../../storage/company-storage-router.js";
 import type { StorageService } from "../../../storage/types.js";
 
 const OBJECT_BATCH_SIZE = 50;
@@ -43,20 +48,34 @@ export function createStoredObjectDeletion(db: Db, deps: {
       .orderBy(asc(storedObjectDeletions.notBefore), asc(storedObjectDeletions.id))
       .limit(OBJECT_BATCH_SIZE);
     let failure: unknown = null;
-    const touchedCompanyIds = new Set<string>();
     for (const row of rows) {
       if (signal.aborted) break;
       try {
         if (row.kind === "run_log") {
           if (!isRunLogStoreType(row.logStore)) throw new Error("run_log_store_unrecognised");
+          await deleteTombstonedCompanyRunLogWhenFeatureDisabled(
+            db,
+            row.companyId,
+            { store: row.logStore, logRef: row.objectKey },
+            signal,
+          );
           const store = deps.runLogStore();
           if (!store.remove) throw new Error("run_log_removal_unavailable");
           await store.remove({ store: row.logStore, logRef: row.objectKey }, signal);
         } else {
+          await deleteTombstonedCompanyObjectWhenFeatureDisabled(db, row.companyId, row.objectKey, {
+            signal,
+            allVersions: true,
+          });
           await deps.storage().deleteObject(row.companyId, row.objectKey, { signal, allVersions: true });
         }
-        await db.delete(storedObjectDeletions).where(eq(storedObjectDeletions.id, row.id));
-        touchedCompanyIds.add(row.companyId);
+        const settled = await db.transaction(async (tx) => {
+          await tx.delete(storedObjectDeletions).where(eq(storedObjectDeletions.id, row.id));
+          return settleDeletedCompanyStorageBackend(tx as unknown as Db, row.companyId);
+        });
+        if (settled) {
+          invalidateCompanyStorageRouterCache(row.companyId);
+        }
       } catch (error) {
         failure ??= error;
         await db
@@ -68,9 +87,6 @@ export function createStoredObjectDeletion(db: Db, deps: {
           })
           .where(eq(storedObjectDeletions.id, row.id));
       }
-    }
-    for (const cid of touchedCompanyIds) {
-      await settleDeletedCompanyStorageBackend(db, cid).catch(() => {});
     }
     if (failure) throw failure;
   }

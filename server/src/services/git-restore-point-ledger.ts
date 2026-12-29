@@ -1,7 +1,11 @@
 import { and, asc, eq, inArray, isNull, lt, lte, or, sql } from "drizzle-orm";
 import { executionWorkspaceRestorePoints, type Db } from "@paperclipai/db";
 import type { StorageService } from "../storage/types.js";
-import { settleDeletedCompanyStorageBackend } from "./company-storage-deletion.js";
+import { invalidateCompanyStorageRouterCache } from "../storage/company-storage-router.js";
+import {
+  deleteTombstonedCompanyObjectWhenFeatureDisabled,
+  settleDeletedCompanyStorageBackend,
+} from "./company-storage-deletion.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 
@@ -154,15 +158,21 @@ export function gitRestorePointRetentionService(db: Db, options: GitRestorePoint
     const doomed = await db.select().from(executionWorkspaceRestorePoints)
       .where(retryable(["superseded", "delete_requested"], at))
       .orderBy(asc(executionWorkspaceRestorePoints.updatedAt), asc(executionWorkspaceRestorePoints.id)).limit(batchSize);
-    const touchedCompanyIds = new Set<string>();
     for (const row of doomed) {
       try {
+        await deleteTombstonedCompanyObjectWhenFeatureDisabled(db, row.companyId, row.objectKey);
         await options.storage.deleteObject(row.companyId, row.objectKey);
         if ((await options.storage.headObject(row.companyId, row.objectKey)).exists) throw new Error("restore_point_object_still_present");
-        await db.update(executionWorkspaceRestorePoints)
-          .set({ status: "deleted", deletedAt: at, lastError: null, updatedAt: at })
-          .where(eq(executionWorkspaceRestorePoints.id, row.id));
-        touchedCompanyIds.add(row.companyId);
+        const settled = await db.transaction(async (tx) => {
+          await tx
+            .update(executionWorkspaceRestorePoints)
+            .set({ status: "deleted", deletedAt: at, lastError: null, updatedAt: at })
+            .where(eq(executionWorkspaceRestorePoints.id, row.id));
+          return settleDeletedCompanyStorageBackend(tx as unknown as Db, row.companyId);
+        });
+        if (settled) {
+          invalidateCompanyStorageRouterCache(row.companyId);
+        }
         result.deleted += 1;
       } catch (error) {
         await db.update(executionWorkspaceRestorePoints)
@@ -170,9 +180,6 @@ export function gitRestorePointRetentionService(db: Db, options: GitRestorePoint
           .where(eq(executionWorkspaceRestorePoints.id, row.id));
         result.failed += 1;
       }
-    }
-    for (const cid of touchedCompanyIds) {
-      await settleDeletedCompanyStorageBackend(db, cid).catch(() => {});
     }
     result.truncated = abandoned.length === batchSize || due.length === batchSize
       || expiring.length === batchSize || doomed.length === batchSize;

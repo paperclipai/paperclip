@@ -786,6 +786,35 @@ describeEmbeddedPostgres("company BYO storage backend routes & plugin storage.ba
         "SECRET_DELETE_TEST_PLAINTEXT_NEVER_IN_DB",
       );
 
+      // A racing save after deleteCompany commits must fail closed with 404 without redirecting cleanup!
+      await expect(
+        companyStorageBackendsService(db, { allowInsecureLoopbackForTest: true }).upsert(
+          delCompanyId,
+          {
+            provider: "s3",
+            status: "active",
+            fallbackReadDefault: true,
+            config: {
+              bucket: "company-a-del-bucket",
+              region: "us-west-2",
+              endpoint: s3Endpoint,
+              forcePathStyle: true,
+              keyPrefix: "hijacked-prefix",
+            },
+            credentials: {
+              accessKeyId: "AKIA_DELETE_TEST",
+              secretAccessKey: "SECRET_DELETE_TEST_PLAINTEXT_NEVER_IN_DB",
+            },
+          },
+          { userId: adminUserId },
+          "local_disk",
+        ),
+      ).rejects.toMatchObject({ status: 404 });
+
+      // Even if enableByocStorage is turned OFF after deleteCompany, queued cleanup still
+      // purges the deleted company's BYO bucket and atomically settles the tombstoned row!
+      await instanceSettingsService(db).updateExperimental({ enableByocStorage: false });
+
       // 4. Drain queued stored_object_deletions -> deletes the file from delCompanyId's BYO S3 bucket
       // and then automatically settles/removes the tombstoned company_storage_backends row!
       const cleaner = createStoredObjectDeletion(db, {

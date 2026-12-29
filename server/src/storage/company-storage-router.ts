@@ -37,6 +37,10 @@ export interface ResolvedCompanyCleanupTarget {
   fallbackReadDefault: boolean;
 }
 
+export type ResolvedCompanyCleanupTargetResult =
+  | ResolvedCompanyCleanupTarget
+  | { error: unknown };
+
 export interface CompanyStorageRouter extends StorageService {
   readonly [ROUTER_BRAND]: true;
   invalidateCompany(companyId?: string): void;
@@ -44,7 +48,7 @@ export interface CompanyStorageRouter extends StorageService {
   resolveServiceForCompany(companyId: string): Promise<StorageService>;
   resolveCleanupTargetsForCompanies(
     companyIds: readonly string[],
-  ): Promise<Map<string, ResolvedCompanyCleanupTarget>>;
+  ): Promise<Map<string, ResolvedCompanyCleanupTargetResult>>;
   effectiveProviderIdForCompany(companyId: string): Promise<StorageProviderId>;
   effectiveDestinationNamespaceForCompany(companyId: string): Promise<string>;
 }
@@ -349,9 +353,9 @@ export function createCompanyStorageRouter(
 
     async resolveCleanupTargetsForCompanies(
       companyIds: readonly string[],
-    ): Promise<Map<string, ResolvedCompanyCleanupTarget>> {
+    ): Promise<Map<string, ResolvedCompanyCleanupTargetResult>> {
       const uniqueIds = [...new Set(companyIds.filter(Boolean))];
-      const out = new Map<string, ResolvedCompanyCleanupTarget>();
+      const out = new Map<string, ResolvedCompanyCleanupTargetResult>();
       if (uniqueIds.length === 0) return out;
 
       if (options.loadCompanyBackendGenerations) {
@@ -369,17 +373,21 @@ export function createCompanyStorageRouter(
               });
               return;
             }
-            const resolved = await instantiateFromDescriptor(
-              cid,
-              descriptor,
-              epochsBefore.get(cid)!,
-            );
-            out.set(cid, {
-              effectiveProvider: resolved.provider.id,
-              primaryService: resolved.service,
-              defaultService: defaultStorage,
-              fallbackReadDefault: resolved.fallbackReadDefault,
-            });
+            try {
+              const resolved = await instantiateFromDescriptor(
+                cid,
+                descriptor,
+                epochsBefore.get(cid)!,
+              );
+              out.set(cid, {
+                effectiveProvider: resolved.provider.id,
+                primaryService: resolved.service,
+                defaultService: defaultStorage,
+                fallbackReadDefault: resolved.fallbackReadDefault,
+              });
+            } catch (error) {
+              out.set(cid, { error });
+            }
           }),
         );
         return out;
@@ -387,23 +395,27 @@ export function createCompanyStorageRouter(
 
       await Promise.all(
         uniqueIds.map(async (cid) => {
-          const entry = await resolveForCompany(cid);
-          out.set(
-            cid,
-            entry
-              ? {
-                  effectiveProvider: entry.provider.id,
-                  primaryService: entry.service,
-                  defaultService: defaultStorage,
-                  fallbackReadDefault: entry.fallbackReadDefault,
-                }
-              : {
-                  effectiveProvider: defaultStorage.provider,
-                  primaryService: defaultStorage,
-                  defaultService: null,
-                  fallbackReadDefault: false,
-                },
-          );
+          try {
+            const entry = await resolveForCompany(cid);
+            out.set(
+              cid,
+              entry
+                ? {
+                    effectiveProvider: entry.provider.id,
+                    primaryService: entry.service,
+                    defaultService: defaultStorage,
+                    fallbackReadDefault: entry.fallbackReadDefault,
+                  }
+                : {
+                    effectiveProvider: defaultStorage.provider,
+                    primaryService: defaultStorage,
+                    defaultService: null,
+                    fallbackReadDefault: false,
+                  },
+            );
+          } catch (error) {
+            out.set(cid, { error });
+          }
         }),
       );
       return out;

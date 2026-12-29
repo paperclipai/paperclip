@@ -14,7 +14,12 @@ import type {
   CompanyStorageS3SecretRefs,
 } from "@paperclipai/shared";
 import { localEncryptedProvider } from "../secrets/local-encrypted-provider.js";
-import { invalidateCompanyStorageRouterCache } from "../storage/company-storage-router.js";
+import { createStorageService } from "../storage/service.js";
+import type { DeleteObjectInput, StorageProvider } from "../storage/types.js";
+import { companyStorageBackendsService } from "./company-storage-backends.js";
+import { instanceSettingsService } from "./instance-settings.js";
+import { createObjectByteJournal } from "./object-byte-journal.js";
+import { runLogBaseRef, type RunLogHandle } from "./run-log-store.js";
 import { secretService } from "./secrets.js";
 
 export function extractCompanyStorageReferencedSecretIds(
@@ -184,11 +189,78 @@ export async function settleDeletedCompanyStorageBackend(
       )
     returning id
   `);
-  if (deleted.length > 0) {
-    invalidateCompanyStorageRouterCache(companyId);
-    return true;
+  return deleted.length > 0;
+}
+
+async function resolveTombstonedBackendProviderWhenFeatureDisabled(
+  db: Db,
+  companyId: string,
+): Promise<StorageProvider | null> {
+  const experimental = await instanceSettingsService(db).getExperimental();
+  if (experimental.enableByocStorage === true) {
+    // Active router already resolves tombstoned backends when enableByocStorage is true.
+    return null;
   }
-  return false;
+  const descriptors = await companyStorageBackendsService(db, {
+    allowInsecureLoopbackForTest:
+      process.env.NODE_ENV === "test" || Boolean(process.env.VITEST),
+  }).loadActiveProviderGenerationsForCompanies([companyId], {
+    includeTombstonedWhenDisabled: true,
+  });
+  const descriptor = descriptors.get(companyId) ?? null;
+  return descriptor ? descriptor.buildProvider() : null;
+}
+
+export async function deleteTombstonedCompanyObjectWhenFeatureDisabled(
+  db: Db,
+  companyId: string,
+  objectKey: string,
+  deleteOptions?: Pick<DeleteObjectInput, "signal" | "allVersions">,
+): Promise<void> {
+  const provider = await resolveTombstonedBackendProviderWhenFeatureDisabled(db, companyId);
+  if (!provider) return;
+  const svc = createStorageService(provider);
+  await svc.deleteObject(companyId, objectKey, deleteOptions);
+  if (!deleteOptions?.allVersions) {
+    const head = await svc.headObject(companyId, objectKey, { signal: deleteOptions?.signal });
+    if (head.exists) {
+      throw new Error("tombstoned_byo_object_still_present");
+    }
+  }
+}
+
+export async function deleteTombstonedCompanyRunLogWhenFeatureDisabled(
+  db: Db,
+  companyId: string,
+  handle: RunLogHandle,
+  signal?: AbortSignal,
+): Promise<void> {
+  const provider = await resolveTombstonedBackendProviderWhenFeatureDisabled(db, companyId);
+  if (!provider) return;
+  const base = runLogBaseRef(handle);
+  const slash = base.indexOf("/");
+  const tail = slash > 0 ? base.slice(slash + 1) : base;
+  const prefix = process.env.RUN_LOG_S3_PREFIX?.trim() || "run-logs";
+  await provider
+    .deleteObject({ objectKey: `${companyId}/${prefix}/${tail}.ndjson`, signal })
+    .catch((err: unknown) => {
+      const status = (err as { status?: number; statusCode?: number; code?: string; name?: string }) ?? {};
+      if (status.status === 404 || status.statusCode === 404 || status.code === "NoSuchKey" || status.name === "NoSuchKey") {
+        return;
+      }
+      throw err;
+    });
+  if (provider.putObjectConditional && provider.listObjects) {
+    for (const ref of [base, `${base}.archive`]) {
+      const journal = createObjectByteJournal({
+        provider,
+        prefix: `${companyId}/${prefix}/segments-v1/${ref}`,
+      });
+      if ((await journal.head(signal)) !== null) {
+        await journal.remove(signal);
+      }
+    }
+  }
 }
 
 export async function resolveTombstonedCompanyStorageSecret(
