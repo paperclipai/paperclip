@@ -15,6 +15,7 @@ import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import { isConversation } from "../lib/conversation-wake-policy.js";
 import { deriveCommentId } from "../modules/run-dispatch/index.js";
 import { hasConversationContinuationPolicy } from "./conversation-continuation.js";
+import { issueDescriptionRevision } from "./issue-description-revision.js";
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
 import { queuedInteractionId } from "./queued-interaction-response.js";
 import { childReviewOutcomes } from "./native-runtime/child-review-outcomes.js";
@@ -316,14 +317,14 @@ async function requeuedWakeReason(db: Db, input: {
 // latest actual edit can show that a person supplied a newer task brief.
 async function boardRevisedBrief(db: Db, issue: typeof issues.$inferSelect, after: string) {
   const [edit] = await db.select({
-    matches: sql<boolean>`
+    boardEdit: sql<boolean>`
       ${activityLog.actorType} = 'user' and ${activityLog.agentId} is null and ${activityLog.runId} is null
-      and ${activityLog.details}->>'source' is distinct from 'comment'
-      and case when ${activityLog.details} ? '_descriptionRevision'
-        then ${activityLog.details}->>'_descriptionRevision' = ${createHash("sha256").update(issue.description ?? "").digest("hex")}
-        else ${activityLog.details}#>>'{_previous,description}' is distinct from ${activityLog.details}->>'description'
-          and ${activityLog.details}->>'description' = ${issue.description}
-      end`,
+      and ${activityLog.details}->>'source' is distinct from 'comment'`,
+    revision: sql<string | null>`${activityLog.details}->>'_descriptionRevision'`,
+    legacyDescription: sql<string | null>`
+      case when not (${activityLog.details} ? '_descriptionRevision')
+        and ${activityLog.details}#>>'{_previous,description}' is distinct from ${activityLog.details}->>'description'
+        then ${activityLog.details}->>'description' end`,
   }).from(activityLog).where(and(
     eq(activityLog.companyId, issue.companyId),
     // Keep the partial index predicate literal for prepared statements.
@@ -332,7 +333,10 @@ async function boardRevisedBrief(db: Db, issue: typeof issues.$inferSelect, afte
     eq(activityLog.entityId, issue.id),
     gt(activityLog.createdAt, new Date(after)),
   )).orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(1);
-  return edit?.matches === true;
+  if (!edit?.boardEdit || !issue.description) return false;
+  // Never fall back to visible text when a marker is null, stale or signed by a previous key.
+  if (edit.revision === null) return edit.legacyDescription === issue.description;
+  return edit.revision === issueDescriptionRevision(issue.companyId, issue.id, issue.description);
 }
 
 export async function buildExecutionContinuation(input: {

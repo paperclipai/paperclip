@@ -5,7 +5,8 @@ import { beginRunPhase } from "./execution-preparation-timing.js";
 import { parentRows, writeOwnedWithParentLocks, type ParentRow } from "./parent-locked-write.js";
 import type { ActivityPublication } from "../types/activity-publication.js";
 export type { ActivityPublication } from "../types/activity-publication.js";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
+import { issueDescriptionRevision } from "./issue-description-revision.js";
 import { and, eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 
@@ -308,7 +309,7 @@ function buildActivityLogRow(
       // Compare the original values. Distinct paths can have identical masked text.
       // Keep the revision on the stored row, out of live and plugin payloads.
       const revision = typeof description === "string" && description !== previous.description
-        ? createHash("sha256").update(description).digest("hex")
+        ? issueDescriptionRevision(input.companyId, input.entityId, description)
         : null;
       details = { ...details, _descriptionRevision: revision };
     }
