@@ -1,5 +1,6 @@
 import type { ConversationTaskHandoff } from "@paperclipai/shared";
 import { describe, expect, it } from "vitest";
+import { resolveTaskStatusPresentation, type TaskStatusPresentationInput } from "@/lib/task-status-presentation";
 import { linkTasksToMessages, messagedTasksByRun, reportedTasksByComment } from "./link-tasks-to-messages";
 import type { TaskChatItem, TaskChatMessageItem } from "./task-chat-model";
 
@@ -43,6 +44,17 @@ describe("linkTasksToMessages", () => {
     const reports = reportedTasksByComment([handoff("one", { reportCommentIds: ["a", "b"] }), handoff("two", { reportCommentIds: ["b"] })]);
     const linked = linkTasksToMessages([reply("a"), reply("b"), reply("c")], reports, NONE) as TaskChatMessageItem[];
     expect(linked.map((item) => item.reportedTasks?.map((task) => task.issueId))).toEqual([["one"], ["one", "two"], undefined]);
+  });
+
+  it("keeps an ended task in progress on the message that said it was still running", () => {
+    const statusOn = (status: ConversationTaskHandoff["status"]) => {
+      const loaded = { ...handoff("one", { status, group: "resolved", reportCommentIds: ["a", "b"], checkInCommentIds: ["a"] }), displayStatus: status };
+      const reports = reportedTasksByComment([loaded]);
+      return ["a", "b"].map((id) => resolveTaskStatusPresentation(reports.get(id)![0] as TaskStatusPresentationInput).glyphStatus);
+    };
+    expect(statusOn("done")).toEqual(["in_progress", "done"]);
+    expect(statusOn("cancelled")).toEqual(["in_progress", "cancelled"]);
+    expect(statusOn("blocked")).toEqual(["blocked", "blocked"]);
   });
 
   it("shows under a reply which existing tasks its turn sent a message to", () => {

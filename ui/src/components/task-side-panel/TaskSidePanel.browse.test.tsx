@@ -232,3 +232,14 @@ it("opens a chat's tasks inside its Tasks tab and returns to the list", async ()
   expect(tabs()).toEqual(["Tasks*"]);
   expect(panel()?.textContent).toContain("RightTaskPanel:TASK-2");
 });
+
+it("renders a bottom separator line on the standalone tab header when mounted without a header slot", async () => {
+  seed();
+  await render();
+  const viewport = container.querySelector('[data-side-panel-content-viewport="true"]');
+  const header = viewport?.previousElementSibling;
+  expect(header).not.toBeNull();
+  expect(header?.className).toContain("h-(--side-panel-header-height)");
+  expect(header?.className).toContain("border-b");
+  expect(header?.className).toContain("border-border");
+});

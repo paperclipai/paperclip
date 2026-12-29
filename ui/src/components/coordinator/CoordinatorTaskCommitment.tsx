@@ -124,24 +124,46 @@ export function CoordinatorTaskMotion({
 /** A server-confirmed task identity as a card row or compact list item. An
  * accepted suggestion settles into the card variant, and the conversation's
  * Tasks tab lists the compact borderless variant. */
-export function CoordinatorCreatedTaskLink({ task, createdAt, variant = "card" }: {
+export function CoordinatorCreatedTaskLink({ task, createdAt, updatedAt, variant = "card" }: {
   createdAt?: Date | string | null;
+  updatedAt?: Date | string | null;
   variant?: "card" | "list";
-  task: Pick<ConversationTaskHandoff, "issueId" | "identifier" | "title"> & { status?: ConversationTaskHandoff["status"]; groupReason?: string }
-    & Partial<Pick<IssueSummary, "displayStatus" | "externalConversationState" | "blockerAttention">>;
+  task: Pick<ConversationTaskHandoff, "issueId" | "identifier" | "title"> & {
+    status?: ConversationTaskHandoff["status"];
+    groupReason?: string;
+    createdAt?: string;
+    updatedAt?: string;
+  } & Partial<Pick<IssueSummary, "displayStatus" | "externalConversationState" | "blockerAttention">>;
 }) {
   const OpenIcon = useTaskPanelPeek()?.opensOnClick ? ChevronRight : ArrowUpRight;
+  const isList = variant === "list";
+  const listTimestamp = updatedAt ?? task.updatedAt ?? createdAt ?? task.createdAt ?? null;
   return <Link
     to={`/issues/${task.identifier ?? task.issueId}`}
-    className={cn("coordinator-created-task", variant === "list" && "coordinator-created-task-list")}
+    className={cn("coordinator-created-task", isList && "coordinator-created-task-list")}
   >
-    {task.status ? <StatusIcon {...taskStatusIconProps({ ...task, status: task.status })} size="lg" /> : <FileCheck2 className="size-5 shrink-0 text-muted-foreground" aria-label="Task created" />}
+    {isList ? (
+      <span className="inline-flex h-5 shrink-0 items-center" data-status-icon-slot="true">
+        {task.status ? <StatusIcon {...taskStatusIconProps({ ...task, status: task.status })} size="md" /> : <FileCheck2 className="size-4 shrink-0 text-muted-foreground" aria-label="Task created" />}
+      </span>
+    ) : (
+      task.status ? <StatusIcon {...taskStatusIconProps({ ...task, status: task.status })} size="lg" /> : <FileCheck2 className="size-5 shrink-0 text-muted-foreground" aria-label="Task created" />
+    )}
     <span className="min-w-0 flex-1">
-      <span className={cn("block truncate text-sm font-medium", ANALYTICS_WORK_CONTENT_CLASS)}>{task.title}</span>
-      <span className="block truncate text-xs text-muted-foreground"><span className="font-mono">{task.identifier ?? task.issueId}</span> · {task.groupReason ?? "Created"}</span>
+      <span className={cn("block truncate text-sm font-medium", isList && "leading-5", ANALYTICS_WORK_CONTENT_CLASS)}>{task.title}</span>
+      <span className="block truncate text-xs text-muted-foreground">
+        <span className="font-mono">{task.identifier ?? task.issueId}</span>
+        {isList ? null : <> · {task.groupReason ?? "Created"}</>}
+      </span>
     </span>
-    {createdAt ? <CoordinatorRelativeTime value={createdAt} className="shrink-0 text-xs text-muted-foreground" /> : null}
-    <OpenIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+    {isList ? (
+      listTimestamp ? <CoordinatorRelativeTime value={listTimestamp} compact focusable={false} className="shrink-0 text-xs leading-5 text-muted-foreground tabular-nums" /> : null
+    ) : (
+      <>
+        {createdAt ? <CoordinatorRelativeTime value={createdAt} className="shrink-0 text-xs text-muted-foreground" /> : null}
+        <OpenIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+      </>
+    )}
   </Link>;
 }
 
