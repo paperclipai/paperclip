@@ -66,11 +66,6 @@ export interface BundledPluginCatalogEntry {
  */
 export const BUNDLED_PLUGIN_CATALOG: readonly BundledPluginCatalogEntry[] = [
   {
-    key: "azure-foundry",
-    pluginKey: "paperclip.azure-foundry-sandbox-provider",
-    relativePath: "sandbox-providers/azure-foundry",
-  },
-  {
     key: "boxd",
     pluginKey: "paperclip.boxd-sandbox-provider",
     relativePath: "sandbox-providers/boxd",
@@ -178,6 +173,23 @@ function isInsideRoot(candidate: string, root: string): boolean {
  * and `false` for the self-hosted built-in list, where the legacy
  * kubernetes path override may point anywhere (unchanged behavior).
  */
+/**
+ * Retired built-in auto-install keys that migrated into image-owned
+ * distribution plugins. During rolling fleet upgrades, older managed configs
+ * that still list a retired key automatically resolve to its superseding
+ * distribution plugin when present (or skip cleanly if that distribution
+ * bundle is absent), and provisioning soft-retires the legacy built-in row so
+ * startup does not attempt to load a removed built-in bundle.
+ */
+export const RETIRED_BUNDLED_PLUGIN_ALIASES: Readonly<
+  Record<string, { distributionKey: string; retiredPluginKey: string }>
+> = {
+  "azure-foundry": {
+    distributionKey: "byoc",
+    retiredPluginKey: "paperclip.azure-foundry-sandbox-provider",
+  },
+};
+
 export function resolveBundledPluginInstalls(
   keys: readonly string[],
   opts: {
@@ -199,6 +211,24 @@ export function resolveBundledPluginInstalls(
       const distribution = distributionPlugins.find((candidate) => candidate.key === key);
       if (distribution) {
         resolved.push({ key, pluginKey: distribution.pluginKey, localPath: distribution.localPath, distribution });
+        continue;
+      }
+      const retiredAlias = Object.prototype.hasOwnProperty.call(RETIRED_BUNDLED_PLUGIN_ALIASES, key)
+        ? RETIRED_BUNDLED_PLUGIN_ALIASES[key]
+        : undefined;
+      if (retiredAlias) {
+        const replacement = distributionPlugins.find(
+          (candidate) => candidate.key === retiredAlias.distributionKey,
+        );
+        if (replacement && !seen.has(replacement.key)) {
+          seen.add(replacement.key);
+          resolved.push({
+            key: replacement.key,
+            pluginKey: replacement.pluginKey,
+            localPath: replacement.localPath,
+            distribution: replacement,
+          });
+        }
         continue;
       }
       const known = BUNDLED_PLUGIN_CATALOG.map((candidate) => candidate.key).join(", ");
@@ -239,7 +269,7 @@ export interface BundledPluginProvisionerDeps {
       id: string,
       data: { version?: string; manifest?: PaperclipPluginManifestV1; packagePath?: string; status?: "upgrade_pending" },
     ): Promise<unknown>;
-    updateStatus(id: string, input: { status: "ready"; lastError: string | null }): Promise<unknown>;
+    updateStatus(id: string, input: { status: "ready" | "uninstalled"; lastError: string | null }): Promise<unknown>;
     wasOperatorDisabled?: (pluginId: string) => Promise<boolean>;
   };
   loader: {
@@ -470,6 +500,34 @@ async function approvePendingDistributionPlugin(
  *   owns provisioning). Self-hosted keeps the pre-refactor behavior of
  *   leaving an operator's uninstall alone.
  */
+async function retireSupersededBundledPluginsForInstall(
+  install: ResolvedBundledPlugin,
+  deps: BundledPluginProvisionerDeps,
+): Promise<void> {
+  if (!install.distribution) return;
+  for (const alias of Object.values(RETIRED_BUNDLED_PLUGIN_ALIASES)) {
+    if (alias.distributionKey !== install.key) continue;
+    try {
+      const legacy = await deps.registry.getByKey(alias.retiredPluginKey);
+      if (!legacy || legacy.status === "uninstalled") continue;
+      await deps.registry.updateStatus(legacy.id, { status: "uninstalled", lastError: null });
+      deps.logger.info(
+        {
+          retiredPluginId: legacy.id,
+          retiredPluginKey: alias.retiredPluginKey,
+          supersededByPluginKey: install.pluginKey,
+        },
+        "retired superseded built-in plugin after distribution replacement provisioning",
+      );
+    } catch (err) {
+      deps.logger.error(
+        { err, retiredPluginKey: alias.retiredPluginKey, supersededByPluginKey: install.pluginKey },
+        "Failed to retire superseded built-in plugin; continuing boot",
+      );
+    }
+  }
+}
+
 export async function ensureBundledPlugins(
   installs: readonly ResolvedBundledPlugin[],
   deps: BundledPluginProvisionerDeps,
@@ -512,6 +570,7 @@ export async function ensureBundledPlugins(
         if (reconciledStatus === "upgrade_pending" || reconciledStatus === "failed") continue;
         if (existing.status === "error") {
           await reenableErroredBundledPlugin(existing, install, deps);
+          await retireSupersededBundledPluginsForInstall(install, deps);
           continue;
         }
         if (
@@ -521,8 +580,10 @@ export async function ensureBundledPlugins(
           existing.status === "upgrade_pending"
         ) {
           await approvePendingDistributionPlugin(existing, install, deps);
+          await retireSupersededBundledPluginsForInstall(install, deps);
           continue;
         }
+        await retireSupersededBundledPluginsForInstall(install, deps);
         deps.logger.info(
           { pluginKey: install.pluginKey, status: existing.status },
           "bundled plugin already present; skipping auto-install",
@@ -558,6 +619,7 @@ export async function ensureBundledPlugins(
       const installed = await deps.registry.getByKey(discovered.manifest.id);
       if (installed) {
         await deps.lifecycle.load(installed.id);
+        await retireSupersededBundledPluginsForInstall(install, deps);
         deps.logger.info(
           { pluginId: installed.id, pluginKey: installed.pluginKey },
           "bundled plugin auto-installed and loaded",

@@ -388,8 +388,9 @@ export async function resolvePluginSandboxProviderConfigSchema(input: {
       order by declaration.position limit 1
     ) as schema_value
     from ${plugins}
-    where ${plugins.manifestJson} @> ${JSON.stringify({ environmentDrivers: [{ driverKey, kind: "sandbox_provider" }] })}::jsonb
-    order by ${plugins.installOrder} limit 1
+    where ${plugins.status} <> 'uninstalled'
+      and ${plugins.manifestJson} @> ${JSON.stringify({ environmentDrivers: [{ driverKey, kind: "sandbox_provider" }] })}::jsonb
+    order by (${plugins.status} = 'ready') desc, ${plugins.installOrder} asc limit 1
   ), versioned_provider as materialized (
     select plugin_id, schema_value,
       encode(sha256(convert_to(coalesce(schema_value::text, 'null'), 'UTF8')), 'hex') as revision
@@ -437,7 +438,15 @@ export async function resolvePluginSandboxProviderDriverByKey(input: {
 }): Promise<{ plugin: Awaited<ReturnType<ReturnType<typeof pluginRegistryService>["list"]>>[number]; driver: PluginEnvironmentDriverDeclaration } | null> {
   const pluginRegistry = pluginRegistryService(input.db);
   const plugins = await pluginRegistry.list({ sandboxProviderDriverKey: input.driverKey });
-  for (const plugin of plugins) {
+  const installedPlugins = plugins
+    .filter((plugin) => plugin.status !== "uninstalled")
+    .sort((left, right) => {
+      const leftReady = left.status === "ready" ? 0 : 1;
+      const rightReady = right.status === "ready" ? 0 : 1;
+      if (leftReady !== rightReady) return leftReady - rightReady;
+      return (left.installOrder ?? Number.MAX_SAFE_INTEGER) - (right.installOrder ?? Number.MAX_SAFE_INTEGER);
+    });
+  for (const plugin of installedPlugins) {
     const driver = plugin.manifestJson.environmentDrivers?.find(
       (candidate) => candidate.driverKey === input.driverKey && candidate.kind === "sandbox_provider",
     ) as PluginEnvironmentDriverDeclaration | undefined;

@@ -909,4 +909,83 @@ describe("ensureBundledPlugins", () => {
     await ensureBundledPlugins([install], deps, { reinstallUninstalled: true });
     expect(installPlugin).toHaveBeenCalledOnce();
   });
+
+  it("aliases retired azure-foundry auto-install keys to distribution byoc and retires the legacy built-in row", async () => {
+    const byocDistribution = {
+      key: "byoc",
+      pluginKey: "paperclip-cloud.plugin-byoc",
+      version: "0.1.0",
+      directory: "byoc",
+      digest: `sha256:${"a".repeat(64)}`,
+      localPath: path.join(CATALOG_ROOT, "distribution/byoc"),
+      entrypoints: { worker: "dist/worker.js" },
+    };
+    expect(
+      resolveBundledPluginInstalls(["azure-foundry", "byoc"], {
+        catalogRoot: CATALOG_ROOT,
+        env: {},
+        enforceCatalogRoot: true,
+        distributionPlugins: [byocDistribution],
+      }),
+    ).toEqual([
+      {
+        key: "byoc",
+        pluginKey: "paperclip-cloud.plugin-byoc",
+        localPath: byocDistribution.localPath,
+        distribution: byocDistribution,
+      },
+    ]);
+
+    // When an image has no `byoc` distribution bundle, retired `azure-foundry` skips cleanly without crashing boot.
+    expect(
+      resolveBundledPluginInstalls(["azure-foundry"], {
+        catalogRoot: CATALOG_ROOT,
+        env: {},
+        enforceCatalogRoot: true,
+        distributionPlugins: [],
+      }),
+    ).toEqual([]);
+
+    const byocManifest = {
+      ...kubernetes,
+      id: "paperclip-cloud.plugin-byoc",
+      version: "0.1.0",
+    };
+    const { deps } = makeDeps({
+      rows: {
+        "paperclip.azure-foundry-sandbox-provider": {
+          id: "legacy-foundry-id",
+          pluginKey: "paperclip.azure-foundry-sandbox-provider",
+          status: "ready",
+        },
+        "paperclip-cloud.plugin-byoc": {
+          id: "byoc-id",
+          pluginKey: "paperclip-cloud.plugin-byoc",
+          status: "ready",
+          version: "0.1.0",
+          manifestJson: byocManifest,
+          packagePath: byocDistribution.localPath,
+        },
+      },
+    });
+    (deps.loader.loadManifest as ReturnType<typeof vi.fn>).mockResolvedValue(byocManifest);
+
+    await ensureBundledPlugins(
+      [
+        {
+          key: "byoc",
+          pluginKey: "paperclip-cloud.plugin-byoc",
+          localPath: byocDistribution.localPath,
+          distribution: byocDistribution,
+        },
+      ],
+      deps,
+      { reinstallUninstalled: true },
+    );
+
+    expect(deps.registry.updateStatus).toHaveBeenCalledWith("legacy-foundry-id", {
+      status: "uninstalled",
+      lastError: null,
+    });
+  });
 });
