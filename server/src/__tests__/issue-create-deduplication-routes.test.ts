@@ -10,6 +10,7 @@ import {
   createDb,
   heartbeatRuns,
   issueCreateIdempotencyKeys,
+  issueRelations,
   issues,
 } from "@paperclipai/db";
 import {
@@ -429,6 +430,54 @@ describeEmbeddedPostgres("issue create deduplication routes", () => {
         deduplicated: true,
         deduplicationReason: "idempotency_key",
       });
+    });
+
+    it.each([
+      { scenario: "adds a blocker on title reuse", block: true, repeat: false, keyed: false },
+      { scenario: "keeps the same blocker on repeat", block: true, repeat: true, keyed: false },
+      { scenario: "omits the blocking flag", block: false, repeat: false, keyed: false },
+      { scenario: "ignores a new blocking flag on keyed replay", block: true, repeat: false, keyed: true },
+    ])("parent blocker activity when a request $scenario", async ({ block, repeat, keyed }) => {
+      const companyId = await seedCompany();
+      const parent = await seedParent(companyId);
+      const app = createApp();
+      const url = `/api/issues/${parent.id}/children`;
+      const body = { title: "Prepare release", ...(keyed ? { idempotencyKey: "release:prepare" } : {}) };
+      const first = await request(app).post(url).send(body).expect(201);
+      const reuse = () => request(app).post(url).send({
+        ...body,
+        ...(block ? { blockParentUntilDone: true } : {}),
+      }).expect(200);
+      const blockers = () => db.select().from(issueRelations).where(eq(issueRelations.relatedIssueId, parent.id));
+      const parentActivity = () => db.select().from(activityLog).where(eq(activityLog.entityId, parent.id));
+
+      const duplicate = await reuse();
+      expect(duplicate.body).toMatchObject({
+        id: first.body.id,
+        deduplicationReason: keyed ? "idempotency_key" : "recent_open_title",
+      });
+      const rows = await blockers();
+      const events = await parentActivity();
+      if (block && !keyed) {
+        expect(rows).toMatchObject([{ issueId: first.body.id, type: "blocks" }]);
+        expect(events).toMatchObject([{
+          companyId,
+          actorType: "user",
+          actorId: "local-board",
+          action: "issue.blockers_updated",
+          entityType: "issue",
+          details: { addedBlockedByIssueIds: [first.body.id], removedBlockedByIssueIds: [] },
+        }]);
+      } else {
+        expect(rows).toEqual([]);
+        expect(events).toEqual([]);
+      }
+      if (repeat) {
+        await reuse();
+        expect(await blockers()).toEqual(rows);
+        expect(await parentActivity()).toEqual(events);
+      }
+      expect(await db.select().from(activityLog).where(eq(activityLog.action, "issue.child_created"))).toHaveLength(1);
     });
 
     it("returns a recent open sibling with the same normalized title", async () => {

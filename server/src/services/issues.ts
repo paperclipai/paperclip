@@ -12579,8 +12579,13 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
                   issueData.executionWorkspaceSettings as Record<string, unknown>,
                 )
               : null;
+      let replayedByKey = false;
       let child = await issueService(childDb).create(parent.companyId, {
         ...issueData,
+        onDeduplicated: (reason) => {
+          replayedByKey = reason === "idempotency_key";
+          issueData.onDeduplicated?.(reason);
+        },
         ...(storageCompatibilityChecked ? { storageCompatibilityChecked: true } : {}),
         ...(detachIncompatibleInheritedProjectWorkspace
           ? {
@@ -12651,8 +12656,10 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         skipExecutionWorkspaceInheritance: true,
       });
 
-      if (blockParentUntilDone) {
-        await childDb.transaction(async tx => {
+      let parentBlockerAdded = false;
+      // A key claimed during create must replay just like the early lookup above.
+      if (blockParentUntilDone && !replayedByKey) {
+        parentBlockerAdded = await childDb.transaction(async tx => {
           await tx.select({ id: issues.id }).from(issues).where(and(
             eq(issues.companyId, parent.companyId), eq(issues.id, parent.id))).for("update");
           await assertAgentInteraction(tx, { companyId: parent.companyId, actorAgentId: actorAgentId ?? issueData.createdByAgentId,
@@ -12667,19 +12674,19 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
                 eq(issueRelations.type, "blocks"),
               ),
             );
+          const blockerIds = existingBlockers.map((row) => row.blockerIssueId);
+          if (blockerIds.includes(child.id)) return false;
           await syncBlockedByIssueIds(
             parent.id,
             parent.companyId,
-            [
-              ...new Set([
-                ...existingBlockers.map((row) => row.blockerIssueId),
-                child.id,
-              ]),
-            ],
+            [...blockerIds, child.id],
             { agentId: actorAgentId ?? null, userId: actorUserId ?? null },
             tx,
           );
+          return true;
         });
+      }
+      if (parentBlockerAdded) {
         const parentAdjusted = child.parentAdjusted;
         [child] = await withIssueRelationSummaries(
           parent.companyId,
@@ -12691,7 +12698,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
 
       return {
         issue: child,
-        parentBlockerAdded: Boolean(blockParentUntilDone),
+        parentBlockerAdded,
       };
     }),
 

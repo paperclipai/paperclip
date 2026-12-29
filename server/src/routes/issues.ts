@@ -15490,6 +15490,26 @@ export function issueRoutes(
         publishActivity(pub);
       }
       if (childDeduplicationReason) {
+        if (parentBlockerAdded) {
+          await logActivity(db, {
+            companyId: parent.companyId,
+            actorType: actor.actorType,
+            actorId: actor.actorId,
+            agentId: actor.agentId,
+            runId: actor.runId,
+            agentApiKeyId: actor.agentApiKeyId,
+            action: "issue.blockers_updated",
+            entityType: "issue",
+            entityId: parent.id,
+            details: {
+              identifier: parent.identifier,
+              addedBlockedByIssueIds: [issue.id],
+              removedBlockedByIssueIds: [],
+              addedBlockedByIssues: [summarizeIssueRelationForActivity(issue)],
+              removedBlockedByIssues: [],
+            },
+          });
+        }
         res.status(200).json({
           ...stripIssueClaimTokenHash(issue),
           channelPath: await resolveVisibleChannelPathForIssue(req, issue),
