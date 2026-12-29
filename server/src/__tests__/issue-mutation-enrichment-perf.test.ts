@@ -536,7 +536,6 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
       expect(runsAfterFault).toHaveLength(runsBeforeFault.length);
     } finally {
       meter.uninstall();
-      // The response can precede the comment wakeup and its run teardown.
       try {
         await drainHeartbeatRunsToQuiescence(freshDb, heartbeatService(freshDb));
       } finally {
