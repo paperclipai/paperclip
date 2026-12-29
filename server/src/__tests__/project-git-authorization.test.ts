@@ -230,7 +230,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
       await expect(f.service.resolve(f.request, f.scope)).rejects.toThrow("private");
       expect(vault.resolveUserSecretValue).not.toHaveBeenCalled();
     });
-    it.each(["cloud_tenant", "session", "board_key"] as const)("rechecks %s Cloud owner elevation for consent on another user's private project", async source => {
+    it.each(["cloud_tenant", "session", "board_key"] as const)("blocks %s Cloud owner elevation from silently bypassing another user's private project until explicit membership is granted", async source => {
       const f = await projectAuthorizationFixture();
       await db.update(projects).set({ visibility: "private", privacyOwnerUserId: "B" }).where(eq(projects.id, f.project.id));
       vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "fixture-tenant-token");
@@ -254,26 +254,16 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
         app.use((req, _res, next) => { req.actor = { type: "board", source, userId: "A",
           companyIds: [f.input.companyId], isInstanceAdmin: true }; next(); });
         app.use("/api", projectRoutes(db)); app.use(errorHandler);
-        expect((await request(app).put(`/api/projects/${f.project.id}/git-authorization`).send({ grantId: f.selected.id })).status).toBe(200);
-        expect(await f.service.resolve(f.request, f.scope)).toBe("test-token-A");
-        await authorize();
+        // Even with Cloud owner elevation enabled, non-members cannot silently access or authorize another user's private project.
+        expect((await request(app).put(`/api/projects/${f.project.id}/git-authorization`).send({ grantId: f.selected.id })).status).toBe(404);
+        await expect(authorize()).rejects.toThrow("private");
         const cleanup = { ...f.scope, workspaceId: f.workspace.id, operation: "remove" as const };
-        expect(await f.service.resolve(f.request, cleanup)).toBe("test-token-A");
-        expect(fetch).toHaveBeenCalledWith(new URL("https://cloud.example.invalid/v1/tenant/portfolio"), expect.objectContaining({
-          headers: expect.objectContaining({ "x-paperclip-cloud-user-id": "A", "x-paperclip-cloud-stack-id": "fixture-stack" }),
-        }));
-        // Stale local roles must never replace current Cloud authority.
-        await db.insert(instanceUserRoles).values({ userId: "A", role: "instance_admin" });
-        for (const denied of ["role", "setting", "unavailable", "stack"] as const) {
-          managed(denied !== "setting");
-          fetch.mockImplementation(async () => denied === "unavailable" ? new Response(null, { status: 503 })
-            : portfolio(denied === "role" ? "admin" : "owner", denied === "stack" ? "different-stack" : "fixture-stack"));
-          vault.resolveUserSecretValue.mockClear();
-          await expect(f.service.resolve(f.request, cleanup)).rejects.toThrow("private");
-          await expect(authorize()).rejects.toThrow("private");
-          expect(vault.resolveUserSecretValue).not.toHaveBeenCalled();
-        }
+        await expect(f.service.resolve(f.request, cleanup)).rejects.toThrow("private");
+        expect(vault.resolveUserSecretValue).not.toHaveBeenCalled();
+
+        // Once explicitly granted project membership, authorization and resolution succeed even without Cloud elevation.
         await db.insert(projectAccessMembers).values({ companyId: f.input.companyId, projectId: f.project.id, subjectType: "user", subjectId: "A" });
+        expect((await request(app).put(`/api/projects/${f.project.id}/git-authorization`).send({ grantId: f.selected.id })).status).toBe(200);
         fetch.mockImplementation(async () => new Response(null, { status: 503 }));
         expect(await f.service.resolve(f.request, cleanup)).toBe("test-token-A");
       } finally {

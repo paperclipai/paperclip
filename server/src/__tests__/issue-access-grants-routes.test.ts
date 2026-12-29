@@ -407,7 +407,7 @@ describeEmbeddedPostgres("issue access grant and locked edge routes", { concurre
 
     // Private issue and private project are hidden without explicit break-glass.
     await request(cloudOwnerAdminApp).get(`/api/issues/${fixture.privateIssueId}`).expect(404);
-    await request(cloudOwnerAdminApp).get(`/api/projects/${fixture.privateProjectId}`).expect(404);
+    await request(cloudOwnerAdminApp).get(`/api/projects/${fixture.privateProject.id}`).expect(404);
     const listedIssues = await request(cloudOwnerAdminApp)
       .get(`/api/companies/${fixture.companyId}/issues`)
       .expect(200);
@@ -415,7 +415,7 @@ describeEmbeddedPostgres("issue access grant and locked edge routes", { concurre
     const listedProjects = await request(cloudOwnerAdminApp)
       .get(`/api/companies/${fixture.companyId}/projects`)
       .expect(200);
-    expect(listedProjects.body.map((project: { id: string }) => project.id)).not.toContain(fixture.privateProjectId);
+    expect(listedProjects.body.map((project: { id: string }) => project.id)).not.toContain(fixture.privateProject.id);
 
     // Explicit break-glass still works for company owners/admins and writes audit + notice.
     const accessed = await request(cloudOwnerAdminApp)
