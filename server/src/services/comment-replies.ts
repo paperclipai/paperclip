@@ -64,7 +64,7 @@ export async function agentReplyTarget(db: Connection, scope: { companyId: strin
   const reported = context?.chatCompletionDeliveryIds;
   const deliveryIds = Array.isArray(reported) ? reported.filter((id): id is string => typeof id === "string" && isUuidLike(id)) : [];
   if (deliveryIds.length) {
-    const sources = await db.selectDistinct({ id: chatTaskHandoffs.sourceCommentId }).from(chatCompletionDeliveries)
+    const sources = await db.selectDistinct({ id: sql<string | null>`coalesce(${chatTaskHandoffs.latestSourceCommentId}, ${chatTaskHandoffs.sourceCommentId})` }).from(chatCompletionDeliveries)
       .innerJoin(chatTaskHandoffs, eq(chatTaskHandoffs.taskId, chatCompletionDeliveries.taskId))
       .where(and(eq(chatCompletionDeliveries.companyId, scope.companyId), inArray(chatCompletionDeliveries.id, deliveryIds)));
     return sources.length === 1 ? findLiveComment(db, scope, sources[0]!.id) : null;

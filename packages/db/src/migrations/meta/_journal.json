@@ -4180,6 +4180,13 @@
       "when": 1798523018423,
       "tag": "0598_petite_black_knight",
       "breakpoints": true
+    },
+    {
+      "idx": 599,
+      "version": "7",
+      "when": 1798552717820,
+      "tag": "0599_familiar_zombie",
+      "breakpoints": true
     }
   ]
 }

@@ -1,0 +1,3 @@
+-- paperclip:migration-compat online_compatible: It adds one nullable column and its foreign key. No row is rewritten and the previous release keeps reading and writing the table without the column.
+ALTER TABLE "chat_task_handoffs" ADD COLUMN "latest_source_comment_id" uuid;--> statement-breakpoint
+ALTER TABLE "chat_task_handoffs" ADD CONSTRAINT "chat_task_handoffs_latest_source_comment_id_issue_comments_id_fk" FOREIGN KEY ("latest_source_comment_id") REFERENCES "public"."issue_comments"("id") ON DELETE set null ON UPDATE no action;

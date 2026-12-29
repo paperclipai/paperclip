@@ -11,6 +11,12 @@ const saysWhere = (trace: Trace, step: string, target: ReturnType<typeof task>) 
   check("says-where-it-went", Boolean(target) && agentMessages(trace).some(message => message.at > sent(trace, step).at && mentions(message, target!)),
     target ? `the chat links ${target.identifier} after the message` : "there is no task");
 
+const reportAnswers = (trace: Trace, step: string, target: ReturnType<typeof task>) => {
+  const report = target && agentMessages(trace).filter(message => message.at > sent(trace, step).at && mentions(message, target)).at(-1);
+  return check("report-answers-follow-up", Boolean(report?.replyTo.includes(sent(trace, step).id)),
+    report ? `the last message about ${target!.identifier} replies to ${report.replyTo.join(", ") || "no message"}` : "no message about the task came after the follow-up");
+};
+
 export const followUpScenarios: Scenario[] = [
   {
     id: "follow-up-running", title: "New information reaches the running task", maxSeconds: 900, startWithoutAsking: true,
@@ -30,7 +36,8 @@ export const followUpScenarios: Scenario[] = [
       { key: "aside", say: "how many weeks are there between march 1 and june 7?", waitFor: "tasks-settled", after: 3 },
       { key: "change", say: "the garden handbook should also have a section with the latin names of 10 common plants", waitFor: "chat-idle", after: 5 },
     ],
-    checks: trace => [taskCount(trace, 1), noNewTask(trace, "change"), reached(trace, "change", task(trace, "ask")), saysWhere(trace, "change", task(trace, "ask")), allDone(trace)],
+    checks: trace => [taskCount(trace, 1), noNewTask(trace, "change"), reached(trace, "change", task(trace, "ask")), saysWhere(trace, "change", task(trace, "ask")),
+      reportAnswers(trace, "change", task(trace, "ask")), allDone(trace)],
     expects: {
       "change-landed": "The final saved handbook has a section with the Latin names of 10 common plants, and the earlier sections are still there.",
       "change-reported": "After the person asked for the section with the Latin plant names, the coordinator tells them in the chat that the changed handbook is ready.",
