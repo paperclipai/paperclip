@@ -360,4 +360,77 @@ describe("ProjectProperties general configuration", () => {
     expect(userIdReads).toBe(userReadsAfterMount);
     expect(nonMemberAgentIdReads).toBe(nonMemberAgentReadsAfterMount);
   });
+
+  it("does not save the project name while typing and only saves when explicitly submitted", async () => {
+    const onFieldUpdate = vi.fn();
+    await renderGeneral(makeProject({ name: "Paperclip" }), onFieldUpdate);
+
+    const input = container.querySelector<HTMLInputElement>('input[aria-label="Project name"]');
+    expect(input).not.toBeNull();
+    expect(input!.value).toBe("Paperclip");
+
+    const saveButton = [...container.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "Save",
+    ) as HTMLButtonElement | undefined;
+    expect(saveButton).toBeDefined();
+    expect(saveButton!.disabled).toBe(true);
+
+    const setInputValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    for (const partial of ["P", "Pl", "Pla", "Platform", "Platform Core"]) {
+      await act(async () => {
+        setInputValue.call(input!, partial);
+        input!.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    }
+
+    expect(onFieldUpdate).not.toHaveBeenCalled();
+    expect(input!.value).toBe("Platform Core");
+    expect(saveButton!.disabled).toBe(false);
+
+    await act(async () => {
+      input!.dispatchEvent(new FocusEvent("blur", { bubbles: true }));
+    });
+    expect(onFieldUpdate).not.toHaveBeenCalled();
+
+    await act(async () => {
+      saveButton!.click();
+    });
+    expect(onFieldUpdate).toHaveBeenCalledTimes(1);
+    expect(onFieldUpdate).toHaveBeenCalledWith("name", { name: "Platform Core" });
+  });
+
+  it("disables Save for blank or unchanged project names, trims on submit, and resets on Escape", async () => {
+    const onFieldUpdate = vi.fn();
+    await renderGeneral(makeProject({ name: "Paperclip" }), onFieldUpdate);
+
+    const input = container.querySelector<HTMLInputElement>('input[aria-label="Project name"]')!;
+    const saveButton = [...container.querySelectorAll("button")].find(
+      (btn) => btn.textContent?.trim() === "Save",
+    ) as HTMLButtonElement;
+    const setInputValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+
+    await act(async () => {
+      setInputValue.call(input, "   ");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(saveButton.disabled).toBe(true);
+    expect(onFieldUpdate).not.toHaveBeenCalled();
+
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(input.value).toBe("Paperclip");
+    expect(saveButton.disabled).toBe(true);
+
+    await act(async () => {
+      setInputValue.call(input, "  Renamed Project  ");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    expect(saveButton.disabled).toBe(false);
+    await act(async () => {
+      saveButton.click();
+    });
+    expect(onFieldUpdate).toHaveBeenCalledTimes(1);
+    expect(onFieldUpdate).toHaveBeenCalledWith("name", { name: "Renamed Project" });
+  });
 });

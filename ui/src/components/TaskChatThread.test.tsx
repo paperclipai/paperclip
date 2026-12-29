@@ -138,7 +138,7 @@ vi.mock("@/components/MarkdownEditor", () => ({
       focus: () => {},
     }));
     editorCallbacks.change = onChange;
-    return <div data-testid="mock-editor">{value}</div>;
+    return <div data-testid="mock-editor" contentEditable suppressContentEditableWarning>{value}</div>;
   }),
 }));
 
@@ -8151,6 +8151,42 @@ describe("fast-response causal ordering and queued-tray visibility", () => {
       const text = container.textContent!;
       expect(text.indexOf(answer.body)).toBeLessThan(text.indexOf(progress.text));
     }
+  });
+
+  it("reserves reply space above the fast-response header in coordinator mode and hoists the final reply reference above the agent identity", async () => {
+    const { run, linked, prompt, receipt, answer, props } = exchange();
+    const replyAnswer = { ...answer, replyToCommentId: prompt.id };
+
+    render(
+      <CoordinatorPresentation.Provider value>
+        <TaskChatThread {...props} comments={[prompt, receipt]} activeRun={run} />
+      </CoordinatorPresentation.Provider>,
+    );
+    const receiptEl = container.querySelector("#comment-receipt");
+    const spacer = receiptEl?.querySelector('[data-testid="task-chat-reply-slot-spacer"]');
+    const identity = receiptEl?.querySelector('[data-testid="task-chat-agent-identity"]');
+    expect(spacer).not.toBeNull();
+    expect(identity).not.toBeNull();
+    expect(Boolean(spacer && identity && (spacer.compareDocumentPosition(identity) & Node.DOCUMENT_POSITION_FOLLOWING))).toBe(true);
+    // Live continuation tail must not render a second reserved spacer.
+    expect(container.querySelectorAll('[data-testid="task-chat-reply-slot-spacer"]')).toHaveLength(1);
+
+    render(
+      <CoordinatorPresentation.Provider value>
+        <TaskChatThread {...props} comments={[prompt, receipt, replyAnswer]} linkedRuns={[linked]} />
+      </CoordinatorPresentation.Provider>,
+    );
+    await settleThreadLayout();
+    const replyLines = container.querySelectorAll('[data-testid="task-chat-reply-line"]');
+    const identities = container.querySelectorAll('[data-testid="task-chat-agent-identity"]');
+    expect(replyLines).toHaveLength(1);
+    expect(identities).toHaveLength(1);
+    expect(container.querySelectorAll('[data-testid="task-chat-reply-slot-spacer"]')).toHaveLength(0);
+    expect(Boolean(replyLines[0]!.compareDocumentPosition(identities[0]!) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    const text = container.textContent!;
+    expect(text.indexOf(prompt.body, text.indexOf(prompt.body) + 1)).toBeLessThan(text.indexOf(run.agentName));
+    expect(text.indexOf(run.agentName)).toBeLessThan(text.indexOf(receipt.body));
+    expect(text.indexOf(receipt.body)).toBeLessThan(text.indexOf(replyAnswer.body));
   });
 
   it("aligns the runner status header with the fast-reply text when the agent identity is omitted", () => {

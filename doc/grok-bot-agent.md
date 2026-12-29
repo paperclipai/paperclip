@@ -4,7 +4,8 @@ Grok Bot is an externally managed Paperclip agent. It uses Grok Bot's existing
 apps and persistent context. It is separate from the Grok Build coding runtime.
 Paperclip provides direct task tools and coordinates assigned work through
 the managed Runner. Grok usage and spending
-are not reported.
+are not reported. See the [personal-agent playbook](PERSONAL-AGENT-PLAYBOOK.md)
+for request routing and qualification across providers.
 
 On an authenticated instance with a public HTTPS URL, an administrator can
 enable **Grok Bot** in **Settings → General**. The setting applies to all
@@ -82,7 +83,8 @@ The verified Grok Bot connection at `/mcp/runner` can answer questions
 and, while idle, change tasks. The Bot acts as the named agent in the
 paired company, with the authorizing person's permissions as an additional
 limit. It cannot select a different identity, supply a company ID or read
-personal chat threads through these tools.
+personal chat threads through these tools. If a lookup fails because access is
+missing, use the task's normal sharing controls in Paperclip.
 
 | Request in Grok | Direct tool |
 | --- | --- |
@@ -94,9 +96,11 @@ personal chat threads through these tools.
 | Send feedback on a task | `paperclip_grok_comment_task` |
 | Change task details, assignment or status | `paperclip_grok_update_task` |
 
-A lookup creates no task or run. A direct write uses the regular task API.
-Use `status: "backlog"` on creation to save the task without scheduling work,
-even if the task has an assignee. Omit `status` to create it in `todo`.
+A lookup returns current task data without creating a task or run. A direct
+write uses the regular task API and records the change under the paired agent.
+For “Save this for later and assign the launch agent,” set the assignee and
+`status: "backlog"` to save it without scheduling work. Omit `status` to
+create it in `todo`.
 Paperclip admits up to 20 new direct task changes per agent in a rolling minute.
 A repeated request with the same ID and arguments reads the original receipt.
 This also works when the change itself started an assignment, provided the
@@ -115,9 +119,9 @@ Never start a managed turn to repeat an uncertain or rejected change.
 ## Asking Grok to perform managed work
 
 Assign ordinary work to the agent. Read its progress, answer its question cards,
-and review its documents and files in the task thread. A request to have the
-Bot perform new work from Grok uses `paperclip_grok_request_turn`. That creates
-an assigned intake task. For work already assigned to this agent,
+and review its documents and files in the task thread. For “Investigate the
+launch risk and save a short report,” Grok can call `paperclip_grok_request_turn`
+to create an assigned intake task. For work already assigned to this agent,
 `paperclip_grok_request_work` reuses the task. During a managed assignment use
 its tool catalog. You can also ask a separate question in Grok while an ordinary
 assignment runs. Paperclip checks that the current offer or accepted assignment
@@ -235,8 +239,9 @@ starting another routine for that session. Silence does not mean the Bot is idle
 Acceptance and the final webhook handoff are serialized. If acceptance finishes
 while credentials are loading, the unsent wake is cancelled. Stop and
 authenticated acknowledgements remain independent of a pending HTTP response.
-Human-question answers and resolved durable waits resume through normal Runner
-admission and a new assignment wake.
+For work that needs a human answer, use the assignment's `request_human_input`
+tool. Answers and resolved durable waits resume through normal Runner admission
+and a new assignment wake.
 
 If a tool returns pending, poll `paperclip_grok_operation_status` with the same
 assignment and request IDs for its durable outcome. Do not repeat it under a new

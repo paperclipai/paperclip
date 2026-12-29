@@ -15,12 +15,12 @@ import { TaskChatComposer } from "./TaskChatComposer";
 const cloudInstanceMock = vi.hoisted(() => ({ value: false }));
 const cloudHarnessAllowedMock = vi.hoisted(() => ({ value: true }));
 
-vi.mock("@/hooks/useCloudInstance", () => ({
-  useCloudInstance: () => cloudInstanceMock.value,
+vi.mock("@/hooks/useDeploymentHealth", () => ({
+  useDeploymentHealth: () => (cloudInstanceMock.value ? { status: "ok", features: { managedRuntime: true } } : null),
 }));
 
-vi.mock("@/hooks/useCloudHarnessPolicy", () => ({
-  useCloudHarnessPolicy: () => ({
+vi.mock("@/hooks/useHarnessPolicy", () => ({
+  useHarnessPolicy: () => ({
     isCloudHarnessAllowed: () => cloudHarnessAllowedMock.value,
   }),
 }));

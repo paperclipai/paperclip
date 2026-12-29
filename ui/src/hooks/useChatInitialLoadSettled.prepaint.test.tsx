@@ -123,8 +123,8 @@ vi.mock("@/context/ToastContext", () => ({
   useToastActions: () => ({ pushToast: vi.fn() }),
 }));
 
-vi.mock("@/hooks/useCloudInstance", () => ({
-  useCloudInstance: () => true,
+vi.mock("@/hooks/useDeploymentHealth", () => ({
+  useDeploymentHealth: () => ({ status: "ok", features: { trialInferenceAvailable: true } }),
 }));
 
 vi.mock("@/hooks/useSharedPolling", () => ({
