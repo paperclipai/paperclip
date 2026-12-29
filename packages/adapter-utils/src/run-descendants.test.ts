@@ -465,6 +465,33 @@ linuxOnly("run descendant teardown", () => {
       });
     });
 
+    it("keeps a child seen only through its parent before a scan refresh", async () => {
+      await withFixture(async (procRoot) => {
+        const lineage = new RunProcessLineage(randomUUID());
+        const parent = { ...leader, pid: 4_000_002, startTime: 1_100 };
+        const child = { pid: 4_000_003, ppid: parent.pid, pgid: 4_000_003, sid: 4_000_003, startTime: 1_200 };
+        await writeFixtureProcess(procRoot, leader);
+        lineage.addRoot(leader.pid, { procRoot });
+        await writeFixtureProcess(procRoot, parent);
+        lineage.addRoot(parent.pid, { procRoot });
+        await writeFixtureProcess(procRoot, child);
+
+        // The leader vanished during the first scan. The child has its own
+        // session, and loses its only link to the run before the refresh.
+        await fs.rm(path.join(procRoot, String(leader.pid)), { recursive: true });
+        const first = { ...readRunProcessTable({ procRoot }), missingPids: new Set([leader.pid]) };
+        await fs.rm(path.join(procRoot, String(parent.pid)), { recursive: true });
+        await writeFixtureProcess(procRoot, { ...child, ppid: 1 });
+        const late = { ...leader, pid: 4_000_004, ppid: 1, startTime: 1_300 };
+        await writeFixtureProcess(procRoot, late);
+        const excluded = { ...late, pid: 4_000_005 };
+        await writeFixtureProcess(procRoot, excluded);
+
+        const live = await lineage.sampleAsync(first, { excludePids: [excluded.pid].values() });
+        expect(live.map((entry) => entry.pid).sort()).toEqual([child.pid, late.pid]);
+      });
+    });
+
     it("owns an unmarked member of a dead leader's session that started before the leader was seen gone", async () => {
       await withFixture(async (procRoot) => {
         const runId = newRunId();

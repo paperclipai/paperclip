@@ -475,15 +475,26 @@ export class RunProcessLineage {
 
   /** {@link sample} with the environment reads done asynchronously first. */
   async sampleAsync(table: RunProcessTable, opts: RunDescendantScanOptions = {}) {
-    // A leader can fork and exit between readdir and stat. Its child is then
-    // missing from the listing too. Refresh once before dropping the leader
-    // or bounding its session by an incomplete set of members.
+    // A leader can fork and exit between readdir and stat. Defer pruning
+    // that leader or bounding its session until we have a fresh listing.
     if (table.missingPids?.size) {
+      const pendingLeaders = new Set<string>();
       for (const [key, entry] of this.recorded) {
         if (entry.leader && entry.memberStartLimit === undefined && this.seenLive.has(key) && table.missingPids.has(entry.pid)) {
-          table = await readRunProcessTableAsync({ procRoot: table.procRoot });
-          break;
+          pendingLeaders.add(key);
         }
+      }
+      if (pendingLeaders.size) {
+        // Record children before they can lose their parent link. Both
+        // passes must honor the same exclusions, even for one-shot iterators.
+        opts = {
+          ...opts,
+          excludePids: [...(opts.excludePids ?? [])],
+          excludeProcessGroupIds: [...(opts.excludeProcessGroupIds ?? [])],
+        };
+        await this.loadMarkers(table);
+        this.sampleTable(table, opts, pendingLeaders);
+        table = await readRunProcessTableAsync({ procRoot: table.procRoot });
       }
     }
     await this.loadMarkers(table);
@@ -495,6 +506,10 @@ export class RunProcessLineage {
    * this process, its ancestors and the caller's exclusions.
    */
   sample(table: RunProcessTable, opts: RunDescendantScanOptions = {}): RunProcessIdentity[] {
+    return this.sampleTable(table, opts);
+  }
+
+  private sampleTable(table: RunProcessTable, opts: RunDescendantScanOptions, pendingLeaders?: ReadonlySet<string>): RunProcessIdentity[] {
     if (!isSupported() || !isValidRunId(this.runId)) return [];
     const { entries } = table;
 
@@ -535,6 +550,7 @@ export class RunProcessLineage {
       noteMember(entry.pgid, Number(entry.startTime));
     }
     if (!stale) for (const [key, entry] of this.recorded) {
+      if (pendingLeaders?.has(key)) continue;
       const live = entries.get(entry.pid);
       if (live && live.startTime === entry.startTime) {
         this.seenLive.add(key);
