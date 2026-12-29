@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { appearanceForPalette } from "../agent-appearance.js";
 import { characterDefinition, workingInitialTime } from "./definition.js";
 import { animationDuration, expressionDuration, sampleDefinition } from "./model.js";
+import { characterRotation, RIGHT_FACING_CHARACTER_ROTATION } from "./renderer.js";
 import {
   WORKING_ANIMATION_CLIPS,
   WORKING_CLIP_ANIMATIONS,
@@ -88,5 +89,19 @@ describe("working-animations", () => {
 
     const sample = sampleDefinition(seeded, "working", initial);
     expect(sample.expressionId.startsWith("working-")).toBe(true);
+  });
+
+  it("faces right across every working clip beat when rendered with RIGHT_FACING_CHARACTER_ROTATION", () => {
+    expect(RIGHT_FACING_CHARACTER_ROTATION.y).toBeGreaterThan(0);
+    for (const clip of WORKING_ANIMATION_CLIPS) {
+      for (const beat of clip.expression.beats) {
+        const resolved = characterRotation(
+          { trueFront: false, followRotation: false },
+          beat.pose,
+          RIGHT_FACING_CHARACTER_ROTATION,
+        );
+        expect(resolved.y, `${clip.id}/${beat.id} should face right`).toBeGreaterThan(0);
+      }
+    }
   });
 });

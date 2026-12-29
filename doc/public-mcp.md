@@ -8,9 +8,72 @@ separate. The accepted roadmap is in
 [the implementation plan](plans/2026-09-30-paperclip-public-mcp-and-plugins.md).
 
 To act as a **named agent**, follow the [personal agent playbook](PERSONAL-AGENT-PLAYBOOK.md).
-Dot and Grok Bot use a separate agent grant on `/mcp/runner`. A direct task
+Dot, Grok Bot and Claude Duet use a separate agent grant on `/mcp/runner`. A direct task
 lookup through that connection retains the agent's identity. Never substitute
 a person's `/mcp/paperclip` grant when an agent operation is unavailable.
+
+Successful direct task creates, edits and comments return a `url` in the
+result. A comment link opens the task at the saved comment. Retry with
+the same request ID and arguments to receive the original receipt. If an
+older receipt has no link, read the task to get its URL.
+
+## Connect an existing Claude Duet
+
+Ask your administrator to enable **Claude Duet** in experimental settings.
+Use an authenticated public HTTPS address on port 443. You need permission
+to add a custom connector in Claude and to hire and configure agents in
+Paperclip. For a private agent, you also need access to that agent.
+
+Check [Claude Connectors](https://claude.ai/customize/connectors) before
+inviting an agent. Claude allows one connector per server URL. If another
+agent uses this instance's `/mcp/runner` URL, leave it connected and use a
+separate Claude account. The name you choose identifies the agent in
+Paperclip. Any Claude conversation with access to the connector can act
+as that agent within the selected company.
+
+On [Claude Team or Enterprise](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp),
+adding a custom connector can make its name and server URL visible to
+other members. Ask an owner to add it if needed. Each member signs in
+separately with OAuth. Never add shared credentials or put a pairing
+code in the connector settings.
+
+1. In **Agents**, choose **New Agent** and then **Invite an external agent**
+   before entering a name. Select **Claude Duet**, give it a name and
+   complete any required hiring approval.
+2. Use your organization's listing for the server URL if available.
+   Otherwise, add a custom connector with that URL. Choose **OAuth** and
+   **Claude’s OAuth client (CIMD)**. In Claude Connectors, choose **Connect**.
+   Only reconnect an existing connection if it belongs to this agent.
+3. On Paperclip's consent page, paste the one-use code from the invitation.
+   Check the company, agent and permissions before approving. Keep the code
+   out of chat. If it expires, use **Create new code**.
+4. Copy the verification prompt into [Claude Duet](https://claude.ai/duet).
+   It checks the company and agent IDs with `paperclip_duet_capabilities`
+   before calling `paperclip_duet_connect` with both `companyId` and
+   `agentId`. Check that the returned names match the invitation. If a tool
+   is missing, make sure the connector is enabled in Claude and try again.
+5. After **Connector verified**, try asking who owns a visible task or ask
+   Duet to add a comment. For a saved deliverable, ask Duet to work on a
+   specific task assigned to it and save the result as a task document.
+
+**Pickup is manual.** When you send a message or assign work in Paperclip,
+use **Copy pickup prompt** on that chat, task or run. Send it in Duet and
+review any tool approvals there. If Duet is busy, wait for its current work
+to finish and use the same prompt. Check the reply or document in Paperclip.
+Stop withdraws Paperclip access to that run. Check Claude for any activity
+that may still be running outside Paperclip.
+
+If Duet needs a decision, answer the saved question or review on the
+Paperclip task. Use **Copy pickup prompt** for the follow-up run and send
+it in Duet so it can read your answer and continue. Reusing the earlier
+prompt only checks the earlier run.
+
+If authorization failed, access cannot renew or the agent IDs differ, stop
+and open **Runtime settings** from the invitation. Confirm **Revoke access**
+for the agent you're setting up. Choose **Reconnect Claude Duet** and repeat
+consent and verification on the intended Claude account with ongoing access.
+See [the provider limits](PERSONAL-AGENT-PLAYBOOK.md#claude-duet)
+for details on identity, permissions, costs and pickup.
 
 ## Enable an instance
 

@@ -18,6 +18,8 @@ import {
 } from "react";
 import { useVisibleWelcomeEntry } from "@/lib/onboarding-chat";
 import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
+import { ProjectChatRecipientPicker } from "@/components/project-chat/ProjectChatRecipientPicker";
+import { projectChatQuote, useProjectChatRecipient, type ProjectChatComposerHandle } from "@/components/project-chat/project-chat-room";
 import { cn } from "@/lib/utils";
 import { taskChatComposerSurfaceClasses } from "./composer-surface";
 import { useComposerStop } from "@/hooks/useComposerStop";
@@ -123,6 +125,8 @@ export interface TaskChatComposerTakeover {
   /** The composer owns the deep link while the mobile timeline omits its duplicate. */
   anchoredInteractionId?: string;
   id: string;
+  /** Changes each time the person asks to open this request, so a folded card unfolds even when it is already current. */
+  openRequest?: number;
   label: string;
   pendingCount: number;
   /** 0-based index of the active item in the pending batch, when applicable. */
@@ -167,7 +171,9 @@ interface TaskChatComposerProps {
     onChange: (value: string) => void;
     onSubmit: (body: string, mode: IssueWorkMode, settings: ComposerRunSettings | null) => Promise<void>;
     submitLabel: string;
+    errorAction?: string;
     canSubmitWithoutBody?: boolean;
+    awaitingConfirmation?: boolean;
     header?: ReactNode;
     details?: ReactNode;
     contextBar?: ReactNode;
@@ -431,6 +437,8 @@ function ComposerEditor({ draft, value, companyId, assigneeAgentId, prewarmEnabl
   return <LazyMarkdownEditor {...props} value={body} />;
 }
 
+const RECIPIENT_WAITS_FOR_CONFIRMATION = "The recipient changes as soon as your last message is confirmed.";
+
 export function TaskChatComposer({
   onAdd,
   creation,
@@ -560,6 +568,7 @@ export function TaskChatComposer({
   }
   const submittingRef = useRef(submitting);
   submittingRef.current = submitting;
+  const sendDeliveredRef = useRef(false);
   const pendingAssigneeRef = useRef(pendingAssignee);
   pendingAssigneeRef.current = pendingAssignee;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -797,6 +806,52 @@ export function TaskChatComposer({
       window.removeEventListener("pagehide", flushDraft);
     };
   }, [draftKey]);
+
+  const projectRecipient = useProjectChatRecipient();
+  const awaitingConfirmation = Boolean(creation?.awaitingConfirmation) || Boolean(replayableRequest(uncertainSubmission, draftOwner));
+  const projectChatHandle: ProjectChatComposerHandle = {
+    blockedReason() {
+      if (queuedEdit) return "Finish editing your message before you change who it goes to.";
+      if (uncertainSubmission && !awaitingConfirmation) return "Your last message isn't confirmed yet. Send it again or discard it before you change who it goes to.";
+      if (heldBehindFailure && heldMessagesRef.current.length) return "Send your waiting messages before you change who they go to.";
+      if (attachmentsRef.current.some((item) => !sendingAttachmentIds?.has(item.id)))
+        return "Remove the attached files before you change who the message goes to.";
+      return null;
+    },
+    sending: () => submittingRef.current || heldMessagesRef.current.length > 0 || awaitingConfirmation,
+    announceWait() {
+      if (awaitingConfirmation) setActionError(RECIPIENT_WAITS_FOR_CONFIRMATION);
+    },
+    refuse: setActionError,
+    takeText() {
+      const target = replyDraft?.take();
+      const text = creation ? creation.value : unsentText();
+      if (draftTimer.current) clearTimeout(draftTimer.current);
+      draftTimer.current = null;
+      changeBody("");
+      editorRef.current?.clear();
+      if (draftKey) saveDraft(draftKey, "");
+      return target ? `${projectChatQuote(target.authorName, target.excerpt)}${text}` : text;
+    },
+    addText(text) {
+      changeBody([bodyRef.current.trimEnd(), text].filter(Boolean).join("\n\n"));
+      requestAnimationFrame(() => editorRef.current?.focus());
+    },
+    focus() {
+      editorRef.current?.focus();
+      return inputWrapRef.current?.contains(document.activeElement) ?? false;
+    },
+  };
+  const projectChatHandleRef = useRef(projectChatHandle);
+  projectChatHandleRef.current = projectChatHandle;
+  const registerProjectComposer = projectRecipient?.registerComposer;
+  useEffect(() => registerProjectComposer?.(projectChatHandleRef), [registerProjectComposer]);
+  const composerSettled = !submitting && heldMessages.length === 0 && !awaitingConfirmation;
+  const lastSendRefused = Boolean(actionError) && actionError !== RECIPIENT_WAITS_FOR_CONFIRMATION;
+  const flushProjectRecipient = projectRecipient?.flush;
+  useEffect(() => {
+    if (composerSettled) flushProjectRecipient?.(!lastSendRefused);
+  }, [composerSettled, flushProjectRecipient, lastSendRefused]);
 
   const acceptRestoredDraft = useRef((_draft: RestoredDraft) => {});
   acceptRestoredDraft.current = (restored) => {
@@ -1136,6 +1191,14 @@ export function TaskChatComposer({
     headerRef: takeoverHeaderRef,
     bodyRef: takeoverBodyRef,
   });
+  const previousOpenRequestRef = useRef(takeover?.openRequest);
+  useLayoutEffect(() => {
+    if (previousOpenRequestRef.current === takeover?.openRequest) return;
+    previousOpenRequestRef.current = takeover?.openRequest;
+    if (takeover?.openRequest === undefined) return;
+    setTakeoverCollapsed(false);
+    expandFromScrub();
+  }, [takeover?.openRequest, expandFromScrub]);
   useLayoutEffect(() => {
     if (revealChoices && reducedMotion) onWelcomeChoicesRevealed?.();
   }, [revealChoices, reducedMotion, onWelcomeChoicesRevealed]);
@@ -1245,7 +1308,7 @@ export function TaskChatComposer({
   function canHoldMessage() {
     return submitting && !creation && !queuedEdit && !uncertainSubmission && Boolean(onAdd) &&
       Boolean(bodyRef.current.trim()) &&
-      (!draftKey || pendingDraftRef.current?.draftKey === draftKey) &&
+      (!draftKey || sendDeliveredRef.current || pendingDraftRef.current?.draftKey === draftKey) &&
       !bodyRef.current.trimStart().startsWith("/") &&
       !startsComposerCommand(bodyRef.current) &&
       attachmentsRef.current.every((item) => sendingAttachmentIds?.has(item.id)) &&
@@ -1258,7 +1321,7 @@ export function TaskChatComposer({
     if (disabled || (pause && !canResetPausedConversation)) return;
     if (creation) {
       // A swarm is started from a comment on an existing task; never create an ordinary task from it.
-      if (parseSwarmCommand(bodyRef.current)) {
+      if (!creation.errorAction && parseSwarmCommand(bodyRef.current)) {
         setActionError("Create the task first, then send /swarm in a comment on it.");
         return;
       }
@@ -1279,7 +1342,7 @@ export function TaskChatComposer({
       try {
         await creation.onSubmit(plan.kind === "send" ? plan.text : bodyRef.current, plan.kind === "send" ? "planning" : pendingMode, runSettings);
       } catch (error) {
-        setActionError(describeError(error, { action: "create the task" }).body);
+        setActionError(describeError(error, { action: creation.errorAction ?? "create the task" }).body);
       } finally {
         submittingRef.current = false;
         setSubmitting(false);
@@ -1451,6 +1514,7 @@ export function TaskChatComposer({
       sentRunSettings.current = runSettings;
     }
     setSendingAttachmentIds(new Set(submittedAttachments.map(item => item.id)));
+    sendDeliveredRef.current = false;
     setSubmitting(true);
     // A new send replaces the previous refusal.
     setActionError(null);
@@ -1534,6 +1598,7 @@ export function TaskChatComposer({
       if (draftKey) settleDraftSubmission(draftKey, attemptId,
         mountedTaskKey.current === draftKey ? unsentText() : undefined);
       if (mountedTaskKey.current !== draftKey) return;
+      sendDeliveredRef.current = true;
       settleSentMode(attemptId);
       const submittedIds = new Set(submittedAttachments.map((item) => item.id));
       setDraftFiles((current) =>
@@ -2259,7 +2324,10 @@ export function TaskChatComposer({
 
             <div ref={rightSlotRef} className={isCompact ? "order-3 flex shrink-0 items-center gap-1.5" : cn("ml-auto flex min-w-0 max-w-full items-center gap-2", mobile && !queuedEdit && "flex-1 justify-end")}>
 
-            {(showAssignee || showConversationModel) && !queuedEdit && companyId && modelAgents ? (
+            {projectRecipient && !queuedEdit ? (
+              <ProjectChatRecipientPicker compact={isCompact} onOpenChange={handleOverlayOpenChange} />
+            ) : null}
+            {(showAssignee || (showConversationModel && !(isCompact && projectRecipient))) && !queuedEdit && companyId && modelAgents ? (
               <ComposerRunSettingsPicker
                 companyId={companyId}
                 assigneeValue={assigneeValue}
@@ -2355,7 +2423,7 @@ export function TaskChatComposer({
                   );
                 }}
               />
-            ) : isCompact && conversationMode && !queuedEdit && assigneeValue ? (
+            ) : isCompact && conversationMode && !projectRecipient && !queuedEdit && assigneeValue ? (
               <span
                 data-testid="task-chat-composer-assignee"
                 title={assigneeLabel}

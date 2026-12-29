@@ -125,6 +125,13 @@ describe("instance settings service", () => {
     });
     expect(applyExperimentalSettingsPatch(enabled, { enableOpenAiDot: false }).enableOpenAiDot).toBe(false);
   });
+  it("keeps Claude Duet independent of existing agent settings", () => {
+    const legacy = { enableOpenAiDot: true, enableGrokBot: true };
+    expect(normalizeExperimentalSettings(legacy).enableClaudeDuet).toBe(false);
+    const enabled = applyExperimentalSettingsPatch(legacy, { enableClaudeDuet: true });
+    expect(normalizeExperimentalSettings(JSON.parse(JSON.stringify(enabled))).enableClaudeDuet).toBe(true);
+    expect(applyExperimentalSettingsPatch(enabled, { enableClaudeDuet: false })).toMatchObject({ ...legacy, enableClaudeDuet: false });
+  });
   it("keeps chat connectors opt-in across legacy storage and patches without disabling Apps", () => {
     for (const stored of [undefined, {}, { enableApps: true }]) {
       expect(normalizeExperimentalSettings(stored).enableChatConnectors).toBe(false);
@@ -185,7 +192,8 @@ describe("instance settings service", () => {
       enableOpenAiDot: false,
       enableMuse: false,
       enableGrokBot: false,
-      enableCombinedInboxTasks: false,
+      enableClaudeDuet: false,
+      enableCombinedInboxTasks: true,
       enableArtifactsV1: true,
       enableChatConnectors: false,
       enableMicrosoftTeamsBot: false,
@@ -270,6 +278,29 @@ describe("instance settings service", () => {
     expect(stored).not.toHaveProperty("enableConferenceRoomChat");
     expect(stored.enableAzureFoundry).toBe(true);
     expect(patchInstanceExperimentalSettingsSchema.parse({ enableConferenceRoomChat: true })).toEqual({});
+  });
+
+  it("defaults enableCombinedInboxTasks to true for empty and legacy stored settings and respects explicit opt-out", () => {
+    expect(normalizeExperimentalSettings(undefined).enableCombinedInboxTasks).toBe(true);
+    expect(normalizeExperimentalSettings({}).enableCombinedInboxTasks).toBe(true);
+    expect(normalizeExperimentalSettings({ enableGoalsSidebarLink: true }).enableCombinedInboxTasks).toBe(true);
+    expect(normalizeExperimentalSettings({ enableCombinedInboxTasks: "invalid" }).enableCombinedInboxTasks).toBe(true);
+    expect(normalizeExperimentalSettings({ enableCombinedInboxTasks: false }).enableCombinedInboxTasks).toBe(false);
+    expect(
+      normalizeExperimentalSettings({
+        enableCombinedInboxTasks: false,
+        enableGoalsSidebarLink: "invalid",
+      }).enableCombinedInboxTasks,
+    ).toBe(false);
+    expect(
+      applyExperimentalSettingsPatch(
+        { enableCombinedInboxTasks: false, enableGoalsSidebarLink: "invalid" },
+        { enableRecords: true },
+      ).enableCombinedInboxTasks,
+    ).toBe(false);
+    const optedOut = applyExperimentalSettingsPatch({}, { enableCombinedInboxTasks: false });
+    expect(optedOut.enableCombinedInboxTasks).toBe(false);
+    expect(normalizeExperimentalSettings(JSON.parse(JSON.stringify(optedOut))).enableCombinedInboxTasks).toBe(false);
   });
 
   it("defaults enableClassicTaskInterface to false for empty and legacy stored settings", () => {

@@ -15,6 +15,7 @@ import {
 } from "./membership-read-cache.js";
 import { and, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { inUuidArray } from "../database-id-filter.js";
 import { preparedStatement, preparedStatements } from "./prepared-statements.js";
 import { agentInteractionDenial, type AgentInteractionDenial, type AgentInteractionOperation } from "./agent-interaction-policy.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
@@ -680,7 +681,7 @@ function issuePrivacyPrincipal(actor: AuthorizationActor) {
   return null;
 }
 
-type PrivacyPrincipalIdValue = ReturnType<typeof sql.placeholder> | string;
+type PrivacyPrincipalIdValue = ReturnType<typeof sql.placeholder> | string | typeof heartbeatRuns.responsibleUserId;
 type PrivacyPrincipalSpec = { type: "user" | "agent"; id: PrivacyPrincipalIdValue };
 type SingleActorPrivacyShape = "none" | "user" | "agent:0" | "agent:1" | "agent:2";
 
@@ -1576,6 +1577,66 @@ async function mapWithConcurrency<T, R>(items: readonly T[], concurrency: number
 
 export function authorizationService(db: Db | DbTransaction) {
   return createAuthorizationService(db);
+}
+
+/** Select each run's responsible person, privacy and policy together.
+ * Reuse the normal decision for trust
+ * boundaries, dashboard conversations and both delegated identities. */
+export async function readableAgentRunIds(
+  db: Db | DbTransaction, actor: AuthorizationActor, runIds: readonly string[],
+) {
+  if (!runIds.length || actor.type !== "agent" || !actor.agentId || !actor.companyId || !actor.authorizingUserId) {
+    return new Set<string>();
+  }
+  const { companyId, agentId } = actor;
+  const responsible = heartbeatRuns.responsibleUserId;
+  const rows = await db.select({
+    runId: heartbeatRuns.id, responsible, userId: authUsers.id, membership: companyMemberships,
+    policy: sql<Record<string, unknown>>`jsonb_build_object('executionPolicy', ${heartbeatRuns.contextSnapshot}->'executionPolicy')`,
+    issue: {
+      id: issues.id, companyId: issues.companyId, projectId: issues.projectId, parentId: issues.parentId,
+      assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId, createdByAgentId: issues.createdByAgentId,
+      conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
+      checkoutRunId: issues.checkoutRunId, executionRunId: issues.executionRunId,
+      status: issues.status, executionPolicy: issues.executionPolicy, sourceTrust: issues.sourceTrust,
+      originKind: issues.originKind, originId: issues.originId, visibility: issues.visibility,
+      privacyRootIssueId: issues.privacyRootIssueId, responsibleUserId: issues.responsibleUserId, createdByUserId: issues.createdByUserId,
+    },
+    project: { id: projects.id, companyId: projects.companyId, executionWorkspacePolicy: projects.executionWorkspacePolicy },
+  }).from(heartbeatRuns)
+    .innerJoin(issues, and(eq(issues.companyId, heartbeatRuns.companyId),
+      eq(issues.id, sql`coalesce(${heartbeatRuns.nativeIssueId}, ${heartbeatRuns.issueId})`)))
+    .leftJoin(projects, and(eq(projects.id, issues.projectId), eq(projects.companyId, issues.companyId)))
+    .leftJoin(authUsers, eq(authUsers.id, responsible))
+    .leftJoin(companyMemberships, and(eq(companyMemberships.companyId, heartbeatRuns.companyId),
+      eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, responsible), eq(companyMemberships.status, "active")))
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), inUuidArray(heartbeatRuns.id, runIds),
+      isNull(issues.hiddenAt), isNull(issues.harnessKind),
+      await issueReadSqlCondition(db, actor),
+      or(isNull(responsible), and(sql`${companyMemberships.id} is not null`,
+        issuePrivacyPrincipalConditionForPrincipal({ type: "user", id: responsible }, { joinedProject: true })))));
+
+  const memo: ReadAuthorizationSnapshot["memo"] = new Map();
+  const users = new Map<string, boolean>();
+  for (const row of rows) {
+    if (!row.responsible) continue;
+    users.set(row.responsible, !!row.userId);
+    memo.set(`membership:${companyId}:user:${row.responsible}`, Promise.resolve(row.membership));
+  }
+  const decisions = await mapWithConcurrency(rows, READ_DECISION_CONCURRENCY, async row => {
+    const { runId, issue, project } = row;
+    const authorization = createAuthorizationService(db, {
+      memo, users, agents: new Map(), projects: project ? new Map([[project.id, project]]) : new Map(),
+      runs: new Map([[runId, { companyId, agentId, contextSnapshot: row.policy }]]),
+      // Both privacy predicates were applied in the SQL above for this exact pair.
+      issues: new Map([[issue.id, { ...issue, readable: true }]]),
+    });
+    return authorization.decide({
+      actor: { ...actor, runId, onBehalfOfUserId: row.responsible, onBehalfOfMemberships: undefined },
+      action: "issue:read", resource: { type: "issue", companyId, issueId: issue.id },
+    });
+  });
+  return new Set(rows.filter((_, index) => decisions[index]?.allowed).map(row => row.runId));
 }
 
 function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadAuthorizationSnapshot) {

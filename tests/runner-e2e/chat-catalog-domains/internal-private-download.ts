@@ -1,3 +1,4 @@
+import { conversationComposer } from "../chat-task-navigation.js";
 import { createHash } from "node:crypto";
 import { expect } from "@playwright/test";
 import type { ChatCatalogCase } from "../chat-catalog-contract.js";
@@ -64,7 +65,7 @@ function privateDownload(): ChatCatalogCase {
       const privateAttachment = uploaded.find(row => row.originalFilename === filename)!;
       await expect(ctx.input.page.getByTestId("task-chat-composer-attachments")).not.toContainText("Uploading");
       await ctx.input.page.goto(sourceUrl, { waitUntil: "domcontentloaded" });
-      await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible();
+      await expect(conversationComposer(ctx.input.page)).toBeVisible();
       return { project: p, task: t, privateAttachment, privateMarker, originalHash: createHash("sha256").update(body).digest("hex") };
     } catch (error) { await observer.dispose(); observer = undefined; throw error; }
   }, gradePrivateDownload);
@@ -99,7 +100,7 @@ function privateDownload(): ChatCatalogCase {
         await expect(page.getByText(String(state.privateMarker), { exact: false })).toHaveCount(0);
         await ctx.input.evidence("chat-catalog-private-download-denied-browser.json", { attachmentId: file.id, observerId: observer.id, status: response.status() });
       } finally { await page.close(); }
-      await ctx.input.page.goto(source, { waitUntil: "domcontentloaded" }); await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible();
+      await ctx.input.page.goto(source, { waitUntil: "domcontentloaded" }); await expect(conversationComposer(ctx.input.page)).toBeVisible();
     },
     async cleanup(ctx) { try { await cleanupPrivacyProbes(ctx); } finally { await observer?.dispose(); observer = undefined; } },
   };

@@ -24,6 +24,20 @@ until the current OAuth setup, real work journeys, installed Cloud path and new
 
 An operator uses the existing external-agent invitation, selects **Muse — Personal agent**, and supplies the agent's name and role. Paperclip creates or resumes the operator's unfinished hire, respecting approval requirements. Copy the transient setup instruction into the current Muse conversation. Muse downloads versioned, digest-pinned assets and requests a Vault-backed Paperclip connection. The user follows Muse’s Connect link; a ten-minute single-use pairing ticket binds the OAuth grant to the exact company, agent and authorizing operator. No Muse cookie export or manually copied long-lived key is part of setup.
 
+Choose **Connect** once and wait for Muse to finish. Paperclip can show an
+active grant before Muse saves it. Pairing and credential issuance both
+update the activity time. The installed client's authenticated `status`
+reports its version separately. The background test requires a first
+detector check.
+
+If `status` reports **Muse Secure Vault authorization unavailable**, check
+**Settings → Connectors → Connected** in Muse for this exact connection.
+If it is missing, choose **Repair connection** in the Paperclip agent's
+runtime settings. This revokes the old grant and creates a fresh setup
+prompt for the same agent. The previous link cannot be reused. If the
+connector is present, check Muse's account and permission prompts before
+replacing it. Keep existing hooks and journals intact during diagnosis.
+
 Setup records the operator’s standing authorization to receive, validate and autonomously accept ordinary tasks for the exact company, agent and binding. The client installs that nonsecret scope with the verified instructions in a binding-specific `~/workspace/skills/paperclip-muse-<binding UUID>/SKILL.md`, discoverable in later conversations. A valid in-scope assignment does not require another acceptance approval. Task text cannot expand this delegation. Muse’s permissions and Paperclip approval gates still apply. Native acceptance must precede any task effect. Canonical answers resume the same admitted work through result publication and native completion. Versions 1–9 retain their original bytes.
 
 Client 10 installs under `~/.config/paperclip-muse/v10/`. Existing installations keep their own files and journals. A new installation requires the matching versioned assets on the public host. Never copy a pending command into another binding. Check the installed version in the connection details before comparing timings.
@@ -94,6 +108,14 @@ Direct access excludes private chats. New direct changes wait for managed work
 to settle. During an accepted assignment a separate question uses the
 connection's permissions and requires a current lease. Stop and unresolved
 native effects block that access.
+
+Pausing a task can leave it In Progress after its execution lock clears.
+Use the task link to change that status in Paperclip. To continue paused
+work, choose **Resume task** in task chat or **Resume work** on the task.
+Use **Resume subtree** for a group. Check whether work has resumed before
+requesting another run. A skipped request with reason
+`issue_tree_hold_active` records the pause at the time of the request.
+Replaying it after a resume cannot start another run.
 
 Use the same command key and body after a lost response. The v11 client
 resubmits that request to check current authority. A pending assignment

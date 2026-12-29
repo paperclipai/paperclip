@@ -24,10 +24,10 @@ import {
   useSortable,
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { Pin, Plus, Search, X } from "lucide-react";
+import { MoreVertical, Pin, PinOff, Plus, Search, Settings, User } from "lucide-react";
 import type { Agent, Issue } from "@paperclipai/shared";
 import type { Sample } from "@paperclipai/shared/cliplab/model";
-import { NavLink } from "@/lib/router";
+import { Link, NavLink } from "@/lib/router";
 import { useSidebar } from "@/context/SidebarContext";
 import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
 import { motionCssValue, motionEase, motionMilliseconds, motionNumber } from "@/lib/onboarding-motion-tokens";
@@ -38,15 +38,20 @@ import {
   type DragInertiaMood,
   type DragInertiaSnapshot,
 } from "@/lib/agent-drag-inertia";
-import { agentRouteRef, cn } from "@/lib/utils";
+import { agentRouteRef, agentUrl, cn } from "@/lib/utils";
 import { uiRefresh } from "@/lib/ui-refresh";
 import { AgentAvatar } from "./AgentAvatar";
 import { AgentCharacter } from "./AgentCharacter";
 import { agentChatPinKey } from "./AgentChatPin";
 import { CliptoonAddSilhouette } from "./CliptoonAddSilhouette";
-import { Badge } from "./ui/badge";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "./ui/dropdown-menu";
 import { Flyout, FlyoutContent, FlyoutTrigger } from "./ui/flyout";
-import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
 import { useScrollbarWhileScrolling } from "./side-panel/use-scrollbar-while-scrolling";
 
 export const PIN_PICKER_PAGE_SIZE = 24;
@@ -244,52 +249,52 @@ export function mergeReorderedAgentPinKeys(
   });
 }
 
-function tileTooltipSummary(item: SidebarPinnedAgentItem): string {
-  const parts: string[] = [item.agent.name];
-  if (item.agent.title) parts.push(item.agent.title);
-  if (item.isRunning) parts.push("Working");
-  else if (item.hasError) parts.push("Needs attention");
-  else if (item.isPaused) parts.push("Paused");
+function tileUnreadLabel(item: SidebarPinnedAgentItem): string | undefined {
   if (item.unreadCount > 0) {
-    parts.push(`${item.unreadCount} unread`);
-  } else if (item.isUnread) {
-    parts.push("Unread");
+    return `${item.unreadCount} unread ${item.unreadCount === 1 ? "message" : "messages"} from ${item.agent.name}`;
   }
-  return parts.join(" · ");
+  if (item.isUnread) {
+    return `Unread messages from ${item.agent.name}`;
+  }
+  return undefined;
 }
 
 function AgentTileStatusDot({ item }: { item: SidebarPinnedAgentItem }) {
-  if (item.isRunning) {
-    return (
-      <span
-        data-slot="pinned-agent-status"
-        aria-label={`${item.agent.name} is working`}
-        className="pointer-events-none absolute -right-0.5 bottom-0 flex size-2.5 items-center justify-center"
-      >
-        <span className="absolute inline-flex size-full animate-pulse rounded-full bg-interactive opacity-75" />
-        <span className="relative inline-flex size-2 rounded-full bg-interactive ring-2 ring-sidebar" />
-      </span>
-    );
-  }
-  if (item.hasError) {
-    return (
-      <span
-        data-slot="pinned-agent-status"
-        aria-label={`${item.agent.name} needs attention`}
-        className="pointer-events-none absolute -right-0.5 bottom-0 inline-flex size-2 rounded-full bg-destructive ring-2 ring-sidebar"
-      />
-    );
-  }
-  if (item.isPaused) {
-    return (
-      <span
-        data-slot="pinned-agent-status"
-        aria-label={`${item.agent.name} is paused`}
-        className="pointer-events-none absolute -right-0.5 bottom-0 inline-flex size-2 rounded-full bg-warning ring-2 ring-sidebar"
-      />
-    );
-  }
-  return null;
+  const statusDot = item.hasError ? (
+    <span
+      data-slot="pinned-agent-status"
+      aria-label={`${item.agent.name} needs attention`}
+      className={cn(
+        "pointer-events-none absolute bottom-0 inline-flex size-2 rounded-full bg-destructive ring-2 ring-sidebar",
+        item.isUnread ? "-left-0.5" : "-right-0.5",
+      )}
+    />
+  ) : item.isPaused ? (
+    <span
+      data-slot="pinned-agent-status"
+      aria-label={`${item.agent.name} is paused`}
+      className={cn(
+        "pointer-events-none absolute bottom-0 inline-flex size-2 rounded-full bg-warning ring-2 ring-sidebar",
+        item.isUnread ? "-left-0.5" : "-right-0.5",
+      )}
+    />
+  ) : null;
+
+  const unreadDot = item.isUnread ? (
+    <span
+      data-slot="pinned-agent-unread"
+      aria-label={tileUnreadLabel(item)}
+      className="pointer-events-none absolute -right-0.5 bottom-0 inline-flex size-2 rounded-full bg-interactive ring-2 ring-sidebar"
+    />
+  ) : null;
+
+  if (!statusDot && !unreadDot) return null;
+  return (
+    <>
+      {statusDot}
+      {unreadDot}
+    </>
+  );
 }
 
 function DraggedAgentTileOverlay({
@@ -335,6 +340,7 @@ function DraggedAgentTileOverlay({
             size={48}
             state="idle"
             animationGroup="drag-overlay"
+            facing="right"
             followCursor={false}
             followRotation={false}
             sampleModifier={sampleModifier}
@@ -388,7 +394,7 @@ function SortableAgentGridTile({
 }) {
   const isPresent = useIsPresent();
   const canDrag = canPin && item.isPinned && isPresent;
-  const [tooltipOpen, setTooltipOpen] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
   const [prevRunning, setPrevRunning] = useState(item.isRunning);
   const [settlingToIdle, setSettlingToIdle] = useState(false);
   const sortable = useSortable({
@@ -434,12 +440,6 @@ function SortableAgentGridTile({
     },
     [sortable.setNodeRef, ref],
   );
-  const unreadLabel =
-    item.unreadCount > 0
-      ? `${item.unreadCount} unread ${item.unreadCount === 1 ? "message" : "messages"} from ${item.agent.name}`
-      : item.isUnread
-        ? `Unread messages from ${item.agent.name}`
-        : undefined;
 
   const sortableTransform = CSS.Transform.toString(sortable.transform);
   const style: CSSProperties | undefined =
@@ -487,89 +487,119 @@ function SortableAgentGridTile({
           sortable.isDragging && "rounded-lg bg-sidebar-accent/40 opacity-25",
         )}
       >
-      <Tooltip
-        open={isAnyDragging || !isPresent ? false : tooltipOpen}
-        onOpenChange={(next) => setTooltipOpen(isAnyDragging || !isPresent ? false : next)}
-      >
-        <TooltipTrigger asChild>
-          <NavLink
-            to={item.to}
-            draggable={false}
-            onClick={(event) => {
-              if (!isPresent || shouldSuppressClick()) {
-                event.preventDefault();
-                return;
-              }
-              onNavigate();
-            }}
-            data-slot={isPresent ? "pinned-agent-tile" : "pinned-agent-tile-exiting"}
-            data-agent-id={item.agent.id}
-            className={cn(
-              "flex w-full min-w-0 flex-col items-center gap-1 rounded-lg px-1 pt-2 pb-1.5 text-center text-muted-foreground transition-colors outline-none hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-ring aria-[current=page]:bg-sidebar-accent aria-[current=page]:text-sidebar-accent-foreground aria-[current=page]:ring-1 aria-[current=page]:ring-border",
-              canDrag && isAnyDragging && "cursor-grabbing",
-            )}
-          >
-            <span
-              className="relative inline-flex items-center justify-center"
-              data-working-animated={useLiveWorkingCharacter ? "true" : undefined}
-            >
-              {useLiveWorkingCharacter ? (
-                <AgentCharacter
-                  agent={item.agent}
-                  size={48}
-                  state={item.isRunning ? "working" : "idle"}
-                  workingSeed={item.agent.id}
-                  animationGroup="sidebar-grid"
-                  transitionStates={true}
-                  followCursor={false}
-                  followRotation={false}
-                />
-              ) : (
-                <AgentAvatar agent={item.agent} size={48} />
-              )}
-              <AgentTileStatusDot item={item} />
-            </span>
-            <span className="w-full truncate text-(length:--text-micro) font-medium leading-tight">
-              {item.agent.name}
-            </span>
-          </NavLink>
-        </TooltipTrigger>
-        <TooltipContent side="bottom" sideOffset={4}>
-          {tileTooltipSummary(item)}
-        </TooltipContent>
-      </Tooltip>
-
-      {item.unreadCount > 0 ? (
-        <Badge
-          variant="default"
-          aria-label={unreadLabel}
-          className="count-badge count-compact count-unread pointer-events-none absolute right-0.5 top-0.5"
-        >
-          {item.unreadCount > 99 ? "99+" : item.unreadCount}
-        </Badge>
-      ) : item.isUnread ? (
-        <span
-          aria-label={unreadLabel}
-          className="pointer-events-none absolute right-1.5 top-1.5 size-2 rounded-full bg-interactive ring-2 ring-sidebar"
-        />
-      ) : null}
-
-      {canPin && item.isPinned && !isAnyDragging && isPresent && (
-        <button
-          type="button"
-          aria-label={`Unpin ${item.agent.name}`}
-          title={`Unpin ${item.agent.name}`}
-          onPointerDown={(event) => event.stopPropagation()}
-          onMouseDown={(event) => event.stopPropagation()}
+        <NavLink
+          to={item.to}
+          draggable={false}
           onClick={(event) => {
-            event.preventDefault();
-            event.stopPropagation();
-            onUnpin(item.key);
+            if (!isPresent || shouldSuppressClick()) {
+              event.preventDefault();
+              return;
+            }
+            onNavigate();
           }}
-          className="absolute left-0.5 top-0.5 flex size-5 items-center justify-center rounded-full bg-sidebar/90 text-muted-foreground opacity-0 transition-opacity hover:bg-sidebar-accent hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring group-hover/agent-tile:opacity-100 group-focus-within/agent-tile:opacity-100 pointer-coarse:opacity-100"
+          data-slot={isPresent ? "pinned-agent-tile" : "pinned-agent-tile-exiting"}
+          data-agent-id={item.agent.id}
+          data-working={item.isRunning ? "true" : undefined}
+          className={cn(
+            "relative flex w-full min-w-0 flex-col items-center gap-1 rounded-lg px-1 pt-2 pb-1.5 text-center text-muted-foreground transition-colors outline-none hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-ring aria-[current=page]:bg-sidebar-accent aria-[current=page]:text-sidebar-accent-foreground aria-[current=page]:ring-1 aria-[current=page]:ring-border",
+            item.isRunning && "pinned-agent-tile-working",
+            canDrag && isAnyDragging && "cursor-grabbing",
+          )}
         >
-          <X aria-hidden className="size-3" />
-        </button>
+          <span
+            className="relative inline-flex items-center justify-center"
+            data-working-animated={useLiveWorkingCharacter ? "true" : undefined}
+          >
+            {item.isRunning && (
+              <span
+                data-slot="pinned-agent-working-glow"
+                aria-hidden
+                className="pinned-agent-working-aura pointer-events-none absolute -inset-1 rounded-full"
+              />
+            )}
+            {useLiveWorkingCharacter ? (
+              <AgentCharacter
+                agent={item.agent}
+                size={48}
+                state={item.isRunning ? "working" : "idle"}
+                workingSeed={item.agent.id}
+                animationGroup="sidebar-grid"
+                facing="right"
+                transitionStates={true}
+                followCursor={false}
+                followRotation={false}
+              />
+            ) : (
+              <AgentAvatar agent={item.agent} size={48} />
+            )}
+            <AgentTileStatusDot item={item} />
+          </span>
+          <span className="w-full truncate text-(length:--text-micro) font-medium leading-tight">
+            {item.agent.name}
+          </span>
+        </NavLink>
+
+      {!isAnyDragging && isPresent && (
+        <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
+          <DropdownMenuTrigger asChild>
+            <button
+              type="button"
+              data-slot="pinned-agent-tile-menu-trigger"
+              aria-label={`Open actions for ${item.agent.name}`}
+              title={`Actions for ${item.agent.name}`}
+              onPointerDown={(event) => event.stopPropagation()}
+              onMouseDown={(event) => event.stopPropagation()}
+              onClick={(event) => event.stopPropagation()}
+              className="absolute right-0.5 top-0.5 flex size-5 items-center justify-center rounded-full bg-sidebar/90 text-muted-foreground opacity-0 transition-opacity hover:bg-sidebar-accent hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring data-[state=open]:opacity-100 group-hover/agent-tile:opacity-100 group-focus-within/agent-tile:opacity-100 pointer-coarse:opacity-100"
+            >
+              <MoreVertical aria-hidden className="size-3" />
+            </button>
+          </DropdownMenuTrigger>
+          <DropdownMenuContent
+            align="end"
+            side="bottom"
+            className="w-44"
+            onPointerDown={(event) => event.stopPropagation()}
+            onMouseDown={(event) => event.stopPropagation()}
+          >
+            <DropdownMenuItem asChild>
+              <Link to={agentUrl(item.agent)} onClick={onNavigate}>
+                <User className="size-4" />
+                <span>Agent profile</span>
+              </Link>
+            </DropdownMenuItem>
+            <DropdownMenuItem asChild>
+              <Link to={`${agentUrl(item.agent)}/configuration`} onClick={onNavigate}>
+                <Settings className="size-4" />
+                <span>Agent settings</span>
+              </Link>
+            </DropdownMenuItem>
+            {canPin && (
+              <>
+                <DropdownMenuSeparator />
+                {item.isPinned ? (
+                  <DropdownMenuItem
+                    onSelect={() => {
+                      onUnpin(item.key);
+                    }}
+                  >
+                    <PinOff className="size-4" />
+                    <span>Unpin</span>
+                  </DropdownMenuItem>
+                ) : (
+                  <DropdownMenuItem
+                    onSelect={() => {
+                      onPin(item.key);
+                    }}
+                  >
+                    <Pin className="size-4" />
+                    <span>Pin</span>
+                  </DropdownMenuItem>
+                )}
+              </>
+            )}
+          </DropdownMenuContent>
+        </DropdownMenu>
       )}
 
       {canPin && !item.isPinned && !isAnyDragging && isPresent && (
