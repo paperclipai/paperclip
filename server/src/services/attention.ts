@@ -474,6 +474,8 @@ function hookExecutableSummaryMutation(
       writable: true,
       value(this: unknown, ...prepArgs: unknown[]) {
         const prepared = origPrepare.apply(this, prepArgs);
+        const config = (this as { config?: { set?: unknown; returningFields?: unknown } })?.config;
+        const cause = attentionSummaryClearCauseForMutation(tableName, method, config?.set);
         if (
           prepared &&
           typeof prepared === "object" &&
@@ -493,15 +495,14 @@ function hookExecutableSummaryMutation(
                   ? unwrapDrizzleScalarString((params as Record<string, unknown>).companyId)
                   : null;
               const ids = cid ? [cid] : null;
-              notify(ids, `${attentionSummaryClearCauseForMutation(tableName, method)}.prepared`);
               return Promise.resolve(origPrepExecute.apply(this, execArgs)).then(
-                (res) => {
-                  notify(ids, `${attentionSummaryClearCauseForMutation(tableName, method)}.prepared`);
-                  return res;
+                (result) => {
+                  if (!mutationChangedNoRows(result, Boolean(config?.returningFields))) notify(ids, cause);
+                  return result;
                 },
-                (err) => {
-                  notify(ids, `${attentionSummaryClearCauseForMutation(tableName, method)}.prepared`);
-                  throw err;
+                (error) => {
+                  notify(ids, cause);
+                  throw error;
                 },
               );
             },

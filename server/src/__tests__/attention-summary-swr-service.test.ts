@@ -139,6 +139,12 @@ describeAttentionEmbeddedPostgres("attentionService summary SWR lifecycle", () =
       .set({ lifecycleOperation: sql`${agents.lifecycleOperation}`, updatedAt: new Date(currentNow) })
       .where(eq(agents.id, agent!.id));
     await db.update(agents).set({ status: "paused" }).where(eq(agents.id, randomUUID()));
+    await db
+      .update(agents)
+      .set({ status: "paused" })
+      .where(eq(agents.id, sql.placeholder("id")))
+      .prepare("attention_summary_empty_write")
+      .execute({ id: randomUUID() });
     await db.transaction(async (tx) => {
       await tx.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, randomUUID())).returning();
     });
