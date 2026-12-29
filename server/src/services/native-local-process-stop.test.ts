@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
@@ -113,8 +113,8 @@ const support = await getEmbeddedPostgresTestSupport();
   ] as const)("needs proof that a reused runner's tools stopped: %s", async (_label, input, expected) => {
     const base = await mkdtemp(join(tmpdir(), "reused-runner-lineage-"));
     try {
-      const binary = join(base, "runnerd");
-      await writeFile(binary, `#!/bin/sh\necho '${JSON.stringify({
+      const binary = join(base, "runnerd"), calls = join(base, "calls");
+      await writeFile(binary, `#!/bin/sh\necho call >> '${calls}'\necho '${JSON.stringify({
         schema: "paperclip.runner.process-lineage-reap.v1", verified: input.verified,
         reason: input.verified ? null : "unattributed_orphan", journals: 1, signalled: 0, remaining: input.verified ? [] : [4242],
       })}'\n`);
@@ -144,6 +144,11 @@ const support = await getEmbeddedPostgresTestSupport();
       const stopped = await provenStoppedOwnNativeSession(db, { ...run, runnerProfileJson: { nativeExecutionInput: execution } });
       expect(stopped).toEqual(expected ? { processPid: deadPid, processGroupId: deadPid, providerPids: [] } : null);
       expect(existsSync(receipt)).toBe(expected || input.receipt !== null);
+      if (!expected) {
+        const again = await provenStoppedOwnNativeSession(db, { ...run, runnerProfileJson: { nativeExecutionInput: execution } });
+        expect(again).toBeNull();
+        expect((await readFile(calls, "utf8")).trim().split("\n")).toHaveLength(1);
+      }
     } finally {
       vi.unstubAllEnvs();
       await rm(base, { recursive: true, force: true });

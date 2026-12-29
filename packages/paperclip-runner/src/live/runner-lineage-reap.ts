@@ -81,7 +81,11 @@ export async function exitedRunnerLineageStopped(input: {
   runnerStartedAt: Date;
   timeoutMs: number;
 }): Promise<boolean> {
-  if ((await reapExitedRunnerLineage(input))?.verified) return true;
+  if (await hasReapReceipt(input)) return true;
+  return (await reapExitedRunnerLineage(input))?.verified === true;
+}
+
+async function hasReapReceipt(input: { stateDirectory: string; runnerPid: number; runnerStartedAt: Date }): Promise<boolean> {
   try {
     const receipt = JSON.parse(await readFile(reapReceiptPath(input.stateDirectory), "utf8")) as Record<string, unknown>;
     return receipt.schema === RUNNER_LINEAGE_REAP_SCHEMA && receipt.runnerPid === input.runnerPid

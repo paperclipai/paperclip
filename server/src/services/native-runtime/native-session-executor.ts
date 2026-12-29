@@ -5084,15 +5084,35 @@ export async function verifyStoppedNativeSessionForAutomaticReplacement(
   return verifyStoppedNativeSessionForContinuation(db, run);
 }
 
+const REFUSED_LINEAGE_RECHECK_MS = 10_000;
+const lineageStopChecks = new Map<string, { stopped: Promise<boolean>; expiresAt: number }>();
+
+function runnerLineageStopped(input: Omit<Parameters<typeof exitedRunnerLineageStopped>[0], "runnerBinaryPath">): Promise<boolean> {
+  const now = Date.now();
+  for (const [key, check] of lineageStopChecks) if (check.expiresAt <= now) lineageStopChecks.delete(key);
+  const key = JSON.stringify([input.stateDirectory, input.runnerPid, input.runnerStartedAt.getTime()]);
+  const existing = lineageStopChecks.get(key);
+  if (existing) return existing.stopped;
+  const check = { expiresAt: Number.POSITIVE_INFINITY, stopped: (async () => {
+    try {
+      return await exitedRunnerLineageStopped({ ...input, runnerBinaryPath: await resolvePaperclipRunnerBinaryAsync() });
+    } catch {
+      return false;
+    }
+  })() };
+  lineageStopChecks.set(key, check);
+  void check.stopped.then(() => { check.expiresAt = Date.now() + REFUSED_LINEAGE_RECHECK_MS; });
+  return check.stopped;
+}
+
 export async function exitedLocalRunnerLineageStopped(
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "processPid" | "processStartedAt" | "runnerProfileJson">,
 ): Promise<boolean> {
   try {
     const execution = parseNativeExecutionInput(record(run.runnerProfileJson).nativeExecutionInput);
     if (!run.processPid || !run.processStartedAt || !await noLocalRunnerProcessForRun(run.id)) return false;
-    return await exitedRunnerLineageStopped({ runnerBinaryPath: await resolvePaperclipRunnerBinaryAsync(),
-      stateDirectory: resolve(scopedRunnerdStateRoot(execution), "runner"), runnerPid: run.processPid,
-      runnerStartedAt: run.processStartedAt, timeoutMs: 5_000 });
+    return await runnerLineageStopped({ stateDirectory: resolve(scopedRunnerdStateRoot(execution), "runner"),
+      runnerPid: run.processPid, runnerStartedAt: run.processStartedAt, timeoutMs: 5_000 });
   } catch {
     return false;
   }

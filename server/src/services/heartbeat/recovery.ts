@@ -42,6 +42,7 @@ import {
   settleStopOnlyCleanup,
 } from "../sandbox-stop-and-retain.js";
 import { discoverSettledNativeRunProcesses, inheritedLocalExecutionsStopped, inspectSettledNativeRunProcess, PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, recordNativeLocalProcessStopInTransaction, retryPendingSettledNativeRunProcesses } from "../native-local-process-stop.js";
+import { checkReusedRunnerStops } from "./reused-runner-stop-checks.js";
 import { portableTaskPreparationLeaseId } from "../plugin-task-ownership.js";
 import { retireInheritedRemoteRunnerIdentity } from "../native-runtime/native-inherited-runner-retry.js";
 import {
@@ -2367,6 +2368,10 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         const profile = parseObject(run.runnerProfileJson);
         return !isNativeRunnerOwnershipHeld(run) && profile.nativeWorkspaceSync == null && profile.remoteWorkspace == null;
       }));
+    const reusedRunnerStops = await checkReusedRunnerStops(retryableNativeProcesses
+      .filter(({ run, nextAttemptAt }) => inheritedStops.has(run.id) && !(nextAttemptAt && nextAttemptAt > now) &&
+        !activeRunExecutions.has(run.id) && !runningProcesses.has(run.id))
+      .map(({ run }) => run));
     for (const { run, nextAttemptAt } of retryableNativeProcesses) {
       if (isNativeRunnerOwnershipHeld(run)) continue;
       if (!run.processPid && !run.processGroupId) {
@@ -2410,9 +2415,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         continue;
       }
       if (inheritedStop) {
-        const { exitedLocalRunnerLineageStopped } = await import("../native-runtime/native-session-executor.js");
-        if (!await exitedLocalRunnerLineageStopped(run)) {
-          scope.onDeferredDeadline?.(Date.now() + 30_000);
+        if (!reusedRunnerStops.stopped.has(run.id)) {
+          scope.onDeferredDeadline?.(reusedRunnerStops.recheckAt.get(run.id) ?? Date.now() + 30_000);
           continue;
         }
       }
