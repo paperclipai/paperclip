@@ -1,9 +1,9 @@
-import { and, eq, inArray, notInArray, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
+import { and, eq, inArray, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { agentWakeupRequests, agents, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import type { AttentionItem, AttentionProviderLimit, AttentionRunHistoryEntry } from "@paperclipai/shared";
 import { alias } from "drizzle-orm/pg-core";
 import { createHash } from "node:crypto";
-import { sqlPositiveIntLiteral, textAsUuid } from "../database-id-filter.js";
+import { inUuidArray, sqlPositiveIntLiteral, textAsUuid } from "../database-id-filter.js";
 import { listUnreadablePrivateAgentIds } from "./attention-agent-budget-lanes.js";
 import type { AuthorizationActor } from "./authorization.js";
 import { attentionIssueCondition } from "./issue-visibility.js";
@@ -253,7 +253,9 @@ export function attentionRunHistoryQuery(
       .where(and(
         eq(heartbeatRuns.companyId, companyId),
         sql`(${heartbeatRuns.status} in ('failed', 'timed_out') or ${heartbeatRuns.errorCode} = 'provider_limit_wait')`,
-        excludeAgentIds && excludeAgentIds.length > 0 ? notInArray(heartbeatRuns.agentId, [...excludeAgentIds]) : undefined,
+        excludeAgentIds && excludeAgentIds.length > 0
+          ? sql`not (${inUuidArray(heartbeatRuns.agentId, [...excludeAgentIds])})`
+          : undefined,
         before ? sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) < (${before.at}::timestamptz, ${before.id}::uuid)` : undefined,
       ))
       .orderBy(sql`${heartbeatRuns.createdAt} desc nulls last`, sql`${heartbeatRuns.id} desc nulls last`)

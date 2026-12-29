@@ -38,6 +38,7 @@ import { aiConnectionService } from "./ai-connections.js";
 import {
   filterReadableAgentIdsForAttention,
   filterReadableBudgetIncidentsForAttention,
+  listUnreadablePrivateAgents,
 } from "./attention-agent-budget-lanes.js";
 import { readRunIssueId } from "./attention-source-eligibility.js";
 import { approvalReadSqlCondition, issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
@@ -1919,16 +1920,28 @@ export function decisionPrioritizationService(
       return { userId, status: prioritizationStatus, profile: null };
     }
 
+    const unreadablePrivateAgents = await listUnreadablePrivateAgents(db, companyId, options.actor);
+    const unreadableAgentNames = new Set(
+      unreadablePrivateAgents.map((agent) => agent.name.trim().toLowerCase()).filter(Boolean),
+    );
+    const sanitizedEvents = unreadableAgentNames.size > 0
+      ? permittedEvents.map((event) =>
+          event.requesterLabel && unreadableAgentNames.has(event.requesterLabel.trim().toLowerCase())
+            ? { ...event, requesterLabel: null }
+            : event,
+        )
+      : permittedEvents;
+
     return {
       userId,
       status: prioritizationStatus,
       profile: {
-        profileText: buildDeterministicProfileDigest(permittedEvents),
+        profileText: buildDeterministicProfileDigest(sanitizedEvents),
         profileSource: "scoped",
         profileVersion: row?.profileVersion ?? 0,
-        sourceActionCount: permittedEvents.length,
+        sourceActionCount: sanitizedEvents.length,
         distilledAt: row?.distilledAt?.toISOString() ?? null,
-        updatedAt: (row?.updatedAt ?? permittedEvents[0]!.createdAt).toISOString(),
+        updatedAt: (row?.updatedAt ?? sanitizedEvents[0]!.createdAt).toISOString(),
       },
     };
   }

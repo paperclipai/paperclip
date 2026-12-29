@@ -20,15 +20,16 @@ export type AgentBudgetLaneOptions = {
   timing: AttentionReadTiming;
 };
 
-export async function listUnreadablePrivateAgentIds(
+export async function listUnreadablePrivateAgents(
   readDb: Pick<Db, "select">,
   companyId: string,
   actor: AuthorizationActor,
-): Promise<string[]> {
+): Promise<Array<{ id: string; name: string }>> {
   const privateAgents = await readDb
     .select({
       id: agents.id,
       companyId: agents.companyId,
+      name: agents.name,
       visibility: agents.visibility,
       privacyOwnerUserId: agents.privacyOwnerUserId,
       ownerTeamId: agents.ownerTeamId,
@@ -40,7 +41,18 @@ export async function listUnreadablePrivateAgentIds(
   if (privateAgents.length === 0) return [];
   const readable = await filterReadableAgentsForPrivacy(readDb, companyId, actor, privateAgents);
   const readableIds = new Set(readable.map((agent) => agent.id));
-  return privateAgents.filter((agent) => !readableIds.has(agent.id)).map((agent) => agent.id);
+  return privateAgents
+    .filter((agent) => !readableIds.has(agent.id))
+    .map((agent) => ({ id: agent.id, name: agent.name }));
+}
+
+export async function listUnreadablePrivateAgentIds(
+  readDb: Pick<Db, "select">,
+  companyId: string,
+  actor: AuthorizationActor,
+): Promise<string[]> {
+  const unreadable = await listUnreadablePrivateAgents(readDb, companyId, actor);
+  return unreadable.map((agent) => agent.id);
 }
 
 export async function redactUnreadablePrivateAgentsOnAttentionItems(
