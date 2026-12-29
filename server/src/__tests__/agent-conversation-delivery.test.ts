@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, agentWakeupRequests, chatCompletionDeliveries, chatTaskHandoffs, companies, createDb, heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issues, userPresence } from "@paperclipai/db";
+import { agents, agentWakeupRequests, chatCompletionDeliveries, chatTaskHandoffs, companies, createDb, heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issues, issueThreadInteractions, userPresence } from "@paperclipai/db";
 import { conflict } from "../errors.js";
 import { saveChatSettings } from "../services/chat-settings.js";
 import { deliverConversationComments, heldConversationComments, undeliveredConversationComments } from "../services/agent-conversations.js";
 import { conversationDecisionReceiptsService } from "../services/conversation-decision-receipts.js";
-import { chatCompletionDeliveryService, followTaskFromChat, prepareChatCompletionTurn } from "../services/chat-completion-delivery.js";
+import { chatCompletionDeliveryService, chatCompletionInstruction, followTaskFromChat, prepareChatCompletionTurn, recordChatCompletion } from "../services/chat-completion-delivery.js";
 import { agentReplyTarget } from "../services/comment-replies.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -309,6 +309,124 @@ const support = await getEmbeddedPostgresTestSupport();
     expect((await list(second!)).items).toMatchObject([{ issueId: task!.id, origin: "followed", sentMessages: sent(turns[1]!) }]);
     await issueService(db).update(task!.id, { status: "done" });
     expect(await db.select().from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.taskId, task!.id))).toHaveLength(1);
+  });
+
+  async function handedOffWithSubtask(parentStatus: string) {
+    const f = await fixture("idle");
+    const [task] = await db.insert(issues).values({ companyId: f.companyId, title: "Open day plan", identifier: `${f.companyId.slice(0, 8)}-1`,
+      status: parentStatus, assigneeAgentId: f.agentId }).returning();
+    await db.insert(chatTaskHandoffs).values({ companyId: f.companyId, taskId: task!.id, conversationId: f.chat.id, agentId: f.agentId,
+      sessionGeneration: 0, sourceCommentId: f.comment.id });
+    const [subtask] = await db.insert(issues).values({ companyId: f.companyId, title: "Snack menu", identifier: `${f.companyId.slice(0, 8)}-2`,
+      parentId: task!.id, status: "todo", assigneeAgentId: f.agentId }).returning();
+    const reports = () => db.select().from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.taskId, subtask!.id));
+    const links = () => db.select().from(chatTaskHandoffs).where(eq(chatTaskHandoffs.taskId, subtask!.id));
+    return { ...f, task: task!, subtask: subtask!, reports, links };
+  }
+
+  it("reports a subtask that finishes after its parent in the chat that started the parent", async () => {
+    const f = await handedOffWithSubtask("done");
+    await issueService(db).update(f.subtask.id, { status: "done" });
+    expect(await f.links()).toMatchObject([{ conversationId: f.chat.id, agentId: f.agentId, sourceCommentId: f.comment.id, origin: "followed" }]);
+    const [report] = await f.reports();
+    expect(report).toMatchObject({ outcome: "done", status: "pending" });
+    const wakeup = vi.fn(async () => null);
+    await chatCompletionDeliveryService(db, { wakeup }).deliver(report!.id);
+    expect(wakeup).toHaveBeenCalledExactlyOnceWith(f.agentId, expect.objectContaining({
+      payload: { issueId: f.chat.id, chatCompletionDeliveryIds: [report!.id] } }));
+  });
+
+  it("leaves a subtask to its parent's report while the parent is open or was cancelled", async () => {
+    for (const status of ["in_progress", "cancelled"]) {
+      const f = await handedOffWithSubtask(status);
+      await issueService(db).update(f.subtask.id, { status: "done" });
+      expect(await f.links()).toEqual([]);
+      expect(await f.reports()).toEqual([]);
+    }
+  });
+
+  it("keeps a private subtask out of the chat's reports", async () => {
+    const f = await handedOffWithSubtask("in_progress");
+    const [owner] = await db.insert(agents).values({ companyId: f.companyId, name: "Private worker", adapterType: "process" }).returning();
+    await db.update(issues).set({ visibility: "private", assigneeAgentId: owner!.id, responsibleUserId: "someone-else" }).where(eq(issues.id, f.subtask.id));
+    await issueService(db).update(f.task.id, { status: "done" });
+    const [report] = await db.select().from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.taskId, f.task.id));
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "queued", contextSnapshot: { issueId: f.chat.id,
+      wakeReason: "chat_task_completed", chatCompletionDeliveryIds: [report!.id], conversationSessionGeneration: 0 } }).returning();
+    const { contextSnapshot } = await prepareChatCompletionTurn(db, run!);
+    expect(JSON.stringify(contextSnapshot)).toContain(f.task.identifier!);
+    expect(JSON.stringify(contextSnapshot)).not.toContain(f.subtask.identifier!);
+    await issueService(db).update(f.subtask.id, { status: "done" });
+    expect(await f.links()).toEqual([]);
+    expect(await f.reports()).toEqual([]);
+  });
+
+  it("lists an open subtask in the onboarding report only when the person can read it", async () => {
+    const f = await handedOffWithSubtask("done");
+    const [source] = await db.insert(issues).values({ companyId: f.companyId, title: "First task", status: "in_progress", originKind: "onboarding_first_task",
+      assigneeAgentId: f.agentId, responsibleUserId: "local-board" }).returning();
+    await db.update(issues).set({ parentId: source!.id }).where(eq(issues.id, f.task.id));
+    const report = async () => {
+      const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "queued",
+        contextSnapshot: { issueId: source!.id, wakeReason: "issue_children_completed" } }).returning();
+      return JSON.stringify((await prepareChatCompletionTurn(db, run!)).contextSnapshot);
+    };
+    expect(await report()).toContain(f.subtask.identifier!);
+    await db.update(issues).set({ visibility: "private", responsibleUserId: "someone-else" }).where(eq(issues.id, f.subtask.id));
+    expect(await report()).toContain(f.task.identifier!);
+    expect(await report()).not.toContain(f.subtask.identifier!);
+  });
+
+  it("reports a subtask that finishes while its parent's completion is being saved", async () => {
+    const f = await handedOffWithSubtask("in_progress");
+    let subtaskDone: Promise<unknown> = Promise.resolve();
+    await db.transaction(async tx => {
+      const [done] = await tx.update(issues).set({ status: "done" }).where(eq(issues.id, f.task.id)).returning();
+      await recordChatCompletion(tx, f.task, done!);
+      subtaskDone = issueService(db).update(f.subtask.id, { status: "done" });
+      await vi.waitFor(async () => expect(Array.from(await db.execute(
+        sql`select 1 from pg_locks where locktype = 'advisory' and not granted`))).toHaveLength(1), { timeout: 5_000 });
+    });
+    await subtaskDone;
+    expect(await f.reports()).toMatchObject([{ outcome: "done", status: "pending" }]);
+  });
+
+  it("reports a subtask that stops after its parent finished", async () => {
+    const f = await handedOffWithSubtask("done"), other = await handedOffWithSubtask("done"), hidden = await handedOffWithSubtask("done");
+    const [owner] = await db.insert(agents).values({ companyId: hidden.companyId, name: "Private worker", adapterType: "process" }).returning();
+    await db.update(issues).set({ visibility: "private", assigneeAgentId: owner!.id, responsibleUserId: "someone-else" }).where(eq(issues.id, hidden.subtask.id));
+    await db.insert(issueRecoveryActions).values([f, other, hidden].map(({ companyId, subtask }) => ({ companyId, sourceIssueId: subtask.id,
+      kind: "stranded_assigned_issue", status: "active", ownerType: "board", cause: "stranded_assigned_issue", fingerprint: subtask.id, evidence: {},
+      nextAction: "Look at it" })));
+    const service = chatCompletionDeliveryService(db, { wakeup: vi.fn(async () => null) });
+    await service.sweepPending();
+    await service.sweepPending();
+    expect(await f.reports()).toMatchObject([{ outcome: "stopped" }]);
+    expect(await other.links()).toMatchObject([{ conversationId: other.chat.id }]);
+    expect(await other.reports()).toMatchObject([{ outcome: "stopped" }]);
+    expect(await hidden.links()).toEqual([]);
+  });
+
+  it("tells the report on a finished task what its open subtask waits for at that moment", async () => {
+    const f = await handedOffWithSubtask("in_progress");
+    await issueService(db).update(f.task.id, { status: "done" });
+    const [report] = await db.select().from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.taskId, f.task.id));
+    const [question] = await db.insert(issueThreadInteractions).values({ companyId: f.companyId, issueId: f.subtask.id, createdByAgentId: f.agentId,
+      kind: "ask_user_questions", status: "pending", payload: { version: 1, questions: [{ id: "q", prompt: "Which snacks?", selectionMode: "single",
+        options: [{ id: "a", label: "Vegetarian" }] }] } }).returning();
+    const subtaskFacts = async () => {
+      const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "queued", contextSnapshot: { issueId: f.chat.id,
+        wakeReason: "chat_task_completed", chatCompletionDeliveryIds: [report!.id], conversationSessionGeneration: 0 } }).returning();
+      const { contextSnapshot } = await prepareChatCompletionTurn(db, run!);
+      expect(chatCompletionInstruction(contextSnapshot!)).toContain("openSubtasks: parts of a finished task that are still open.");
+      await db.update(chatCompletionDeliveries).set({ status: "pending", targetRunId: null }).where(eq(chatCompletionDeliveries.id, report!.id));
+      return (contextSnapshot!.chatCompletionUpdates as { openSubtasks: unknown }[])[0]!.openSubtasks;
+    };
+    const open = { identifier: f.subtask.identifier, status: "todo", url: expect.stringContaining(`/issues/${f.subtask.identifier}`) };
+    expect(await subtaskFacts()).toEqual([{ ...open, waitingRequest: "question" }]);
+    await db.update(issueThreadInteractions).set({ status: "answered", resolvedByUserId: "local-board", resolvedAt: new Date() })
+      .where(eq(issueThreadInteractions.id, question!.id));
+    expect(await subtaskFacts()).toEqual([{ ...open, waitingRequest: null }]);
   });
 
   it("records every stopped task once, however long ago it stopped", async () => {
