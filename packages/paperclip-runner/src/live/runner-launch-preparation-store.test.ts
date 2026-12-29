@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { RunnerLaunchPreparationStore } from "./runner-launch-preparation-store.js";
 import { createRunnerProviderLaunch, runnerLaunchRequirementsDigest, runnerProviderLaunchRequirements, validatePreparedRunnerLaunch } from "./runner-provider-launch.js";
+import { canonicalNativeRuntimeContextDigest } from "../contracts/runtime-context.js";
+import { assignedRuntimeContext } from "../../test/support/runnerd-transport.js";
 
 function preparation(runId: string) {
   const requirements = runnerProviderLaunchRequirements({ provider: "codex" },
@@ -167,6 +169,47 @@ it("retargets a compatible same-session entry when expectedConfigurationId match
       expect(preservedB?.prepared.configurationId).toBe(acpxPrime.prepared.configurationId);
       expect(preservedB?.prepared.provider.runId).toBe("run-4");
       expect(acpxStore.load(runC.requirements.identity)?.prepared.configurationId).toBe(runC.prepared.configurationId);
+
+      // Loading with a newer recordedRuntimeContext (e.g. after an MCP-only cached attach) retargets MCP binding cleanly!
+      const mcpRoot = mkdtempSync(join(tmpdir(), "runner-preparation-retarget-mcp-"));
+      try {
+        const mcpStore = new RunnerLaunchPreparationStore(mcpRoot);
+        const ctx1 = assignedRuntimeContext("/guest/skills", "/guest/instructions");
+        const mcpReqs1 = runnerProviderLaunchRequirements(
+          { provider: "acpx", acpxAgent: "claude" },
+          acpxPrime.requirements.identity,
+          { model: "selected" },
+          ctx1,
+          "Core instructions",
+        );
+        const mcpPrep1 = {
+          configurationId: "cfg-mcp-1",
+          requirementsDigest: runnerLaunchRequirementsDigest(mcpReqs1),
+          provider: createRunnerProviderLaunch(mcpReqs1, {
+            options: {},
+            root: "/guest/state",
+            cwd: "/guest/work",
+            codexHome: "/guest/.codex",
+            codexCommand: "",
+            providerNodeCommand: "/guest/node",
+            opencodeProxyPath: "",
+            acpxSidecarPath: "/guest/acpx.cjs",
+          }),
+        };
+        mcpStore.save(mcpReqs1, mcpPrep1, mcpReqs1.identity);
+        const { aggregateDigest: _oldAgg, ...ctxBase } = ctx1;
+        const nextMcpBase = {
+          ...ctxBase,
+          mcp: { assignmentSetId: "assigned-2", digest: "1".repeat(64), bindingId: "binding-2" },
+        };
+        const ctx2 = { ...nextMcpBase, aggregateDigest: canonicalNativeRuntimeContextDigest(nextMcpBase) };
+        const retargetedMcp = mcpStore.load(nextIdentity, "cfg-mcp-1", ctx2);
+        expect(retargetedMcp?.requirements.runtimeContext?.mcp.bindingId).toBe("binding-2");
+        expect((retargetedMcp?.prepared.provider.runtimeContext as { mcp: { bindingId: string } }).mcp.bindingId).toBe("binding-2");
+        expect(() => validatePreparedRunnerLaunch(retargetedMcp!.requirements, retargetedMcp!.prepared)).not.toThrow();
+      } finally {
+        rmSync(mcpRoot, { recursive: true, force: true });
+      }
     } finally {
       rmSync(acpxRoot, { recursive: true, force: true });
     }

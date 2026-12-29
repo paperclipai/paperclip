@@ -12,6 +12,7 @@ import type { ControlPlanePort } from "../contracts/control-plane-port.js";
 import type { DurableRecoveryIdentity } from "../contracts/durable-recovery.js";
 import type { NativeExecutionInput } from "../contracts/native-execution.js";
 import type { NativeSession, PersistedNativeSession } from "../contracts/native-session-backend.js";
+import { canonicalNativeRuntimeContextDigest, type NativeRuntimeContextSnapshot } from "../contracts/runtime-context.js";
 import {
   DurablePrpControlPlane,
   type DurablePrpCheckpoint,
@@ -47,7 +48,12 @@ import {
   readRunnerdArtifactBinding,
   type CapabilityRunnerdCodexTransportOptions,
 } from "./runnerd-codex-transport.js";
-import { defaultCapabilityRunnerdBinary, fakeCodex, fakeCodexArgs } from "../../test/support/runnerd-transport.js";
+import {
+  assignedRuntimeContext,
+  defaultCapabilityRunnerdBinary,
+  fakeCodex,
+  fakeCodexArgs,
+} from "../../test/support/runnerd-transport.js";
 
 const REMOTE_RPC_RTT_MS = 80;
 const PERSIST_CALLBACK_RTT_MS = 50;
@@ -1751,21 +1757,38 @@ describe("warm runner attach -> turn.submit under simulated 80ms remote RPC + 50
       await recoveredAdoptedBundle.transport.close();
       recoveredAdoptedBundle = null;
 
-      // 2. Standard ACPX owner (without authorizeRunnerAdoption): skips prepareLaunch + disk rewrite on
-      // unchanged warm attach, preserves B's active recovery record if C's changed-config attach fails,
-      // and cleanly retargets provider.runId from launch-preparation.json on controller restart!
+      // 2. Standard ACPX owner (without authorizeRunnerAdoption): skips prepareLaunch on an MCP-only
+      // cached warm attach while persisting the updated MCP binding for restart recovery, preserves B's
+      // active recovery record if C's changed-config attach fails, and cleanly retargets provider.runId!
       let standardAcpxPrepareCalls = 0;
       let failNextStandardRunAttach = false;
       const recoveredDescriptors: PreparedRunnerProviderLaunch[] = [];
       const stdAcpxStateDir = join(root, "state-acpx-restart");
+      const skillRoot = join(root, "skills");
+      const instructionRoot = join(root, "instructions");
+      await mkdir(skillRoot, { recursive: true, mode: 0o700 });
+      await mkdir(instructionRoot, { recursive: true, mode: 0o700 });
+      await writeFile(join(instructionRoot, "AGENTS.md"), "# Agent\n", { mode: 0o600 });
+      const initialMcpContext = assignedRuntimeContext(skillRoot, instructionRoot);
+      const { aggregateDigest: _initialAgg, ...mcpContextBase } = initialMcpContext;
+      const rotatedMcpBase = {
+        ...mcpContextBase,
+        mcp: { assignmentSetId: "assigned-rotated", digest: "2".repeat(64), bindingId: "binding-rotated-run2" },
+      };
+      const rotatedMcpContext: NativeRuntimeContextSnapshot = {
+        ...rotatedMcpBase,
+        aggregateDigest: canonicalNativeRuntimeContextDigest(rotatedMcpBase),
+      };
       const createStandardAcpx = (options?: {
         identity?: DurableRecoveryIdentity;
+        runtimeContext?: NativeRuntimeContextSnapshot | null;
       }) =>
         createCapabilityRunnerdCodexTransport({
           provider: "acpx",
           acpxAgent: "claude",
           runnerArtifact: { version: TEST_RUNNER_VERSION, digest: TEST_RUNNER_DIGEST },
           stateDirectory: stdAcpxStateDir,
+          runtimeContext: options?.runtimeContext !== undefined ? options.runtimeContext : initialMcpContext,
           prpIdentity: options?.identity ?? {
             runnerInstanceId: "runner-acpx-std",
             environmentLeaseId: "lease-acpx-std",
@@ -1842,20 +1865,22 @@ describe("warm runner attach -> turn.submit under simulated 80ms remote RPC + 50
       await doneStdTurn1;
       expect(standardAcpxPrepareCalls).toBe(1);
 
-      // Warm attach to run-2 skips remote prepareLaunch AND skips rewriting launch-preparation.json!
+      // MCP-only warm attach to run-2 STILL hits the preparation cache (skips remote prepareLaunch!)
+      // while persisting the rotated MCP binding so controller restart recovers cleanly!
       await standardAcpxBundle.transport.attachRun!({
         runId: "run-2",
         turnId: "turn-2",
         itemId: "item-2",
-        currentRunGrant: { runtimeContext: null, instructions: "Standard ACPX instructions." },
+        currentRunGrant: { runtimeContext: rotatedMcpContext, instructions: "Standard ACPX instructions." },
       });
       expect(standardAcpxPrepareCalls).toBe(1);
 
-      // Suspend and simulate controller restart while attached to run-2; fresh controller loads
-      // launch-preparation.json (saved under run-1) and recovers run-2 with cfg-acpx-std-1 and provider.runId === "run-2"!
+      // Suspend and simulate controller restart while attached to run-2 after the MCP-only cached attach;
+      // fresh controller recovers run-2 with cfg-acpx-std-1, provider.runId === "run-2", and rotated MCP binding!
       await standardAcpxBundle.transport.close();
       standardAcpxBundle = null;
       recoveredStandardAcpxBundle = createStandardAcpx({
+        runtimeContext: rotatedMcpContext,
         identity: {
           runnerInstanceId: "runner-acpx-std",
           environmentLeaseId: "lease-acpx-std",
@@ -1871,8 +1896,11 @@ describe("warm runner attach -> turn.submit under simulated 80ms remote RPC + 50
       expect(recoveredDescriptors).toHaveLength(1);
       expect(recoveredDescriptors[0]?.configurationId).toBe("cfg-acpx-std-1");
       expect(recoveredDescriptors[0]?.provider.runId).toBe("run-2");
+      expect(
+        (recoveredDescriptors[0]?.provider.runtimeContext as { mcp: { bindingId: string } }).mcp.bindingId,
+      ).toBe("binding-rotated-run2");
 
-      // Complete a turn on run-2, cached-attach to run-3 (reusing cfg-acpx-std-1 without disk rewrite),
+      // Complete a turn on run-2, cached-attach to run-3 with UNCHANGED MCP (reusing cfg-acpx-std-1 without disk rewrite),
       // then prepare run-4 with CHANGED instructions (cfg-acpx-std-3) whose run.attach fails:
       // run-3's active recovery record MUST survive in launch-preparation.json!
       const doneRecTurn2 = (async () => {
@@ -1888,7 +1916,7 @@ describe("warm runner attach -> turn.submit under simulated 80ms remote RPC + 50
         runId: "run-3",
         turnId: "turn-3",
         itemId: "item-3",
-        currentRunGrant: { runtimeContext: null, instructions: "Standard ACPX instructions." },
+        currentRunGrant: { runtimeContext: rotatedMcpContext, instructions: "Standard ACPX instructions." },
       });
       expect(standardAcpxPrepareCalls).toBe(2);
       failNextStandardRunAttach = true;
@@ -1897,7 +1925,7 @@ describe("warm runner attach -> turn.submit under simulated 80ms remote RPC + 50
           runId: "run-4-failed",
           turnId: "turn-4-failed",
           itemId: "item-4-failed",
-          currentRunGrant: { runtimeContext: null, instructions: "Changed instructions for run-4!" },
+          currentRunGrant: { runtimeContext: rotatedMcpContext, instructions: "Changed instructions for run-4!" },
         }),
       ).rejects.toThrow();
       failNextStandardRunAttach = false;

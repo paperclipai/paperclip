@@ -6048,11 +6048,30 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
 
     let registration: ControlPlaneRegistration | null = overlappedRegistration;
     let preparedLaunchResult: PromiseSettledResult<PreparedRunnerProviderLaunch> | undefined;
+    let cachedStoreSavePromise: Promise<void> | undefined;
     let usedCachedStoreBinding = false;
 
     if (skipRemotePrepareLaunch && attachLaunchRequirements && cachedPreparedLaunch) {
       preparedLaunchResult = { status: "fulfilled", value: cachedPreparedLaunch };
-      usedCachedStoreBinding = true;
+      const cachedRuntimeContextChanged =
+        durableRecoveryInternals.canonicalJson(this.#cachedLivePreparedLaunch?.requirements.runtimeContext ?? null) !==
+        durableRecoveryInternals.canonicalJson(attachLaunchRequirements.runtimeContext);
+      usedCachedStoreBinding = !cachedRuntimeContextChanged;
+      if (cachedRuntimeContextChanged) {
+        const sourceLaunch =
+          this.options.recoveryLaunch &&
+          recoveryIdentityMatches(desired, this.options.recoveryLaunch.requirements.identity);
+        if (!sourceLaunch) {
+          const currentActiveIdentity = core.store.state.identity;
+          cachedStoreSavePromise = new RunnerLaunchPreparationStore(this.#root).saveAsync(
+            attachLaunchRequirements,
+            cachedPreparedLaunch,
+            currentActiveIdentity,
+            { activeConfigurationId: core.preparedLaunchConfigurationId?.(currentActiveIdentity) },
+          );
+          void cachedStoreSavePromise.catch(() => undefined);
+        }
+      }
       if (registration === null && this.options.controlPlaneRegistration) {
         registration = await registerAndPrefetch();
       }
@@ -6105,6 +6124,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
               desired,
               attachLaunchRequirements,
               preparedLaunchResult.value,
+              cachedStoreSavePromise,
             );
           }
         }
@@ -8338,9 +8358,14 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
                 .find((entry) => recoveryIdentityMatches(record(entry.identity), priorRotationIdentity))
                 ?.configurationId
             : undefined;
+          const priorTemplateProvider = record(record(rotationSource.runAttachTemplate).provider);
+          const priorRecordedContext = "runtimeContext" in priorTemplateProvider
+            ? ((priorTemplateProvider.runtimeContext as NativeRuntimeContextSnapshot | null) ?? null)
+            : undefined;
           const previous = preparations.load(
             priorRotationIdentity,
             typeof priorConfigId === "string" ? priorConfigId : undefined,
+            priorRecordedContext,
           );
           const template = rotatedRunAttachPayload(
             rotationSource,
@@ -8599,15 +8624,6 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         this.#runAttachTemplate = structuredClone(prefetched.template);
       } else {
       const preparations = new RunnerLaunchPreparationStore(this.#root);
-      const saved = preparations.load(
-        desiredIdentity,
-        core.preparedLaunchConfigurationId(desiredIdentity),
-      );
-      const previousControlPlaneIdentity = controlPlaneIdentity(controlPlaneState!);
-      const previous = preparations.load(
-        previousControlPlaneIdentity,
-        core.preparedLaunchConfigurationId(previousControlPlaneIdentity),
-      );
       const { paperclipNextAuthority: _authority, ...savedAttachment } =
         warmRecovery ? core.getCommand(warmRecovery.commandId)!.payload : {};
       const template = warmRecovery ? structuredClone(savedAttachment)
@@ -8616,6 +8632,27 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       const recordedProvider = warmRecovery
         ? core.getCommand(warmRecovery.commandId)?.payload.provider
         : exactAuthority ? record(controlPlaneState!.runAttachTemplate).provider : undefined;
+      const recordedRuntimeContext =
+        recordedProvider && typeof recordedProvider === "object" && "runtimeContext" in recordedProvider
+          ? ((record(recordedProvider).runtimeContext as NativeRuntimeContextSnapshot | null) ?? null)
+          : undefined;
+      const saved = preparations.load(
+        desiredIdentity,
+        core.preparedLaunchConfigurationId(desiredIdentity),
+        recordedRuntimeContext,
+      );
+      const previousControlPlaneIdentity = controlPlaneIdentity(controlPlaneState!);
+      const previousTemplateProvider = controlPlaneState
+        ? record(record(controlPlaneState.runAttachTemplate).provider)
+        : {};
+      const previousRecordedContext = "runtimeContext" in previousTemplateProvider
+        ? ((previousTemplateProvider.runtimeContext as NativeRuntimeContextSnapshot | null) ?? null)
+        : undefined;
+      const previous = preparations.load(
+        previousControlPlaneIdentity,
+        core.preparedLaunchConfigurationId(previousControlPlaneIdentity),
+        previousRecordedContext,
+      );
       const preparedContext = this.options.runtimeContext === undefined
         ? previous?.requirements.runtimeContext
           ?? ((exactAuthority || warmRecovery !== null)

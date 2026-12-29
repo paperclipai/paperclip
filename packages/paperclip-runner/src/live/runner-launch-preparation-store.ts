@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
 import type { DurableRecoveryIdentity } from "../contracts/durable-recovery.js";
+import { parseNativeRuntimeContext, type NativeRuntimeContextSnapshot } from "../contracts/runtime-context.js";
 import { readPrivateFile, durableRecoveryInternals } from "../control-plane/durable-prp-control-plane.js";
 import { atomicPrivateWrite, atomicPrivateWriteAsync } from "../control-plane/staged-private-write.js";
 import { retargetPreparedRunnerProviderLaunch, runnerLaunchRequirementsDigest, validatePreparedRunnerLaunch,
@@ -39,7 +40,11 @@ export class RunnerLaunchPreparationStore {
     return value.entries;
   }
 
-  load(identity: DurableRecoveryIdentity, expectedConfigurationId?: string): LaunchPreparation | undefined {
+  load(
+    identity: DurableRecoveryIdentity,
+    expectedConfigurationId?: string,
+    recordedRuntimeContext?: NativeRuntimeContextSnapshot | null,
+  ): LaunchPreparation | undefined {
     const entries = this.#read();
     const exact = entries.find(entry => sameIdentity(entry.requirements.identity, identity));
     if (exact) return exact;
@@ -50,9 +55,23 @@ export class RunnerLaunchPreparationStore {
         entry.prepared.configurationId === expectedConfigurationId,
     );
     if (!compatible) return undefined;
+    let runtimeContext = compatible.requirements.runtimeContext;
+    if (
+      recordedRuntimeContext !== undefined &&
+      runtimeContext !== null &&
+      recordedRuntimeContext !== null
+    ) {
+      const parsedRecorded = parseNativeRuntimeContext(recordedRuntimeContext);
+      runtimeContext = {
+        ...runtimeContext,
+        mcp: structuredClone(parsedRecorded.mcp),
+        aggregateDigest: parsedRecorded.aggregateDigest,
+      };
+    }
     const requirements: RunnerProviderLaunchRequirements = {
       ...compatible.requirements,
       identity: structuredClone(identity),
+      runtimeContext,
     };
     const prepared = retargetPreparedRunnerProviderLaunch(compatible.prepared, requirements);
     return { requirements, prepared };
