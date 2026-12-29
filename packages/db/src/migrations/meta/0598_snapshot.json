@@ -1,5 +1,5 @@
 {
-  "id": "dd2ccda1-02c7-4b96-929e-ce61ade31ee6",
+  "id": "a423d194-32f2-4a49-a9f4-1b68a8b34d36",
   "prevId": "30cd33bf-f770-4fb0-91ce-94d4196ec987",
   "version": "7",
   "dialect": "postgresql",
@@ -15854,6 +15854,152 @@
         }
       },
       "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.chat_task_follows": {
+      "name": "chat_task_follows",
+      "schema": "",
+      "columns": {
+        "task_id": {
+          "name": "task_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "conversation_id": {
+          "name": "conversation_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "agent_id": {
+          "name": "agent_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "source_comment_id": {
+          "name": "source_comment_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "chat_task_follows_source_idx": {
+          "name": "chat_task_follows_source_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "conversation_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "chat_task_follows_task_id_issues_id_fk": {
+          "name": "chat_task_follows_task_id_issues_id_fk",
+          "tableFrom": "chat_task_follows",
+          "tableTo": "issues",
+          "columnsFrom": [
+            "task_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "chat_task_follows_conversation_id_issues_id_fk": {
+          "name": "chat_task_follows_conversation_id_issues_id_fk",
+          "tableFrom": "chat_task_follows",
+          "tableTo": "issues",
+          "columnsFrom": [
+            "conversation_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "chat_task_follows_company_id_companies_id_fk": {
+          "name": "chat_task_follows_company_id_companies_id_fk",
+          "tableFrom": "chat_task_follows",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "chat_task_follows_agent_id_agents_id_fk": {
+          "name": "chat_task_follows_agent_id_agents_id_fk",
+          "tableFrom": "chat_task_follows",
+          "tableTo": "agents",
+          "columnsFrom": [
+            "agent_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "chat_task_follows_source_comment_id_issue_comments_id_fk": {
+          "name": "chat_task_follows_source_comment_id_issue_comments_id_fk",
+          "tableFrom": "chat_task_follows",
+          "tableTo": "issue_comments",
+          "columnsFrom": [
+            "source_comment_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "set null",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {
+        "chat_task_follows_task_id_conversation_id_pk": {
+          "name": "chat_task_follows_task_id_conversation_id_pk",
+          "columns": [
+            "task_id",
+            "conversation_id"
+          ]
+        }
+      },
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},

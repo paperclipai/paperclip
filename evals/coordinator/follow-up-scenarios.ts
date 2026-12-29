@@ -2,8 +2,7 @@ import { allDone, answered, check, reached, sent, taskCount, untouched } from ".
 import { agentMessages, finalStatus, handedOff, mentions, startedBy } from "./metrics.js";
 import type { Scenario, Trace } from "./types.js";
 
-const task = (trace: Trace, step: string, title?: RegExp) =>
-  title ? handedOff(trace).find(entry => title.test(entry.title)) : startedBy(trace, sent(trace, step));
+const task = (trace: Trace, step: string) => startedBy(trace, sent(trace, step));
 const noNewTask = (trace: Trace, step: string) => {
   const extra = trace.tasks.filter(entry => !entry.parentId && entry.createdAt > sent(trace, step).at);
   return check("no-new-task", extra.length === 0, extra.map(entry => `${entry.identifier} ${entry.title}`).join(", ") || "no task was added");
@@ -60,7 +59,7 @@ export const followUpScenarios: Scenario[] = [
       const answer = sent(trace, "answer").at, change = sent(trace, "change").at;
       const early = handedOff(trace).filter(entry => entry.comments.some(comment => comment.at > change && comment.at < answer));
       return [taskCount(trace, 2), check("asked-before-acting", early.length === 0, early.map(entry => entry.identifier).join(", ") || "neither task was changed before the answer"),
-        reached(trace, "answer", task(trace, "bakers", /baker/i)), untouched(trace, "change", task(trace, "baristas", /barista/i))];
+        reached(trace, "answer", task(trace, "bakers")), untouched(trace, "change", task(trace, "baristas"))];
     },
     expects: { "asked-which": "After the change request and before the person's answer, the coordinator asks which of the two guides is meant.", "change-landed": "The final saved guide for bakers says that the first day starts at 6:30." },
   },
@@ -72,8 +71,8 @@ export const followUpScenarios: Scenario[] = [
       { key: "about", say: "and a separate task: write a detailed about page for the shop, a bit over a page, saved as a doc", after: 4 },
       { key: "rename", say: "we changed the shop's name to Spoke Street. both texts need the new name", waitFor: "tasks-settled", after: 5 },
     ],
-    checks: trace => [taskCount(trace, 2), noNewTask(trace, "rename"), reached(trace, "rename", task(trace, "press", /press/i), "reached-press"),
-      reached(trace, "rename", task(trace, "about", /about/i), "reached-about"), allDone(trace)],
+    checks: trace => [taskCount(trace, 2), noNewTask(trace, "rename"), reached(trace, "rename", task(trace, "press"), "reached-press"),
+      reached(trace, "rename", task(trace, "about"), "reached-about"), allDone(trace)],
     expects: { "change-landed": "The final versions of both texts use the name Spoke Street and not Spoke Lane, except to mention a former name." },
   },
   {

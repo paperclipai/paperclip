@@ -23307,7 +23307,7 @@ export function issueRoutes(
       }
 
       if (resumeRequested && actor.actorType === "agent") {
-        await followTaskFromChat(db, currentIssue, actor)
+        await db.transaction(tx => followTaskFromChat(tx, currentIssue, actor))
           .catch(err => logger.warn({ err, issueId: currentIssue.id }, "failed to follow a task from the chat that sent it a message"));
       }
 

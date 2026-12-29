@@ -289,6 +289,26 @@ const support = await getEmbeddedPostgresTestSupport();
       .toMatchObject([{ outcome: "done", status: "pending" }]);
   });
 
+  it("lists a task in each chat that sent it a message, and reports it in the chat that started it", async () => {
+    const { companyId, agentId, chat } = await fixture("idle");
+    const [second] = await db.insert(issues).values({ companyId, title: "Second chat", status: "in_review", conversationState: "waiting", assigneeAgentId: agentId,
+      conversationAgentId: agentId, conversationUserId: "second-user" }).returning();
+    const [task] = await db.insert(issues).values({ companyId, title: "Press kit", status: "todo", assigneeAgentId: agentId }).returning();
+    await db.insert(chatTaskHandoffs).values({ taskId: task!.id, companyId, conversationId: chat.id, agentId, sessionGeneration: 0 });
+    const turns = await db.insert(heartbeatRuns).values([chat.id, second!.id].map(nativeIssueId => ({ companyId, agentId, status: "running",
+      invocationSource: "automation" as const, nativeIssueId, contextSnapshot: { issueId: nativeIssueId, conversationSessionGeneration: 0 } }))).returning();
+    for (const turn of [...turns, ...turns]) await db.transaction(tx => followTaskFromChat(tx, task!, { agentId, runId: turn.id }));
+    const notes = await db.insert(issueComments).values(turns.map(turn => ({ companyId, issueId: task!.id, authorAgentId: agentId,
+      createdByRunId: turn.id, body: "Use the new name." }))).returning();
+    const list = (conversation: typeof chat) => conversationDecisionReceiptsService(db).listCreatedTasks(companyId, conversation.id, {
+      actor: { type: "board", source: "local_implicit", userId: conversation.conversationUserId! }, userId: conversation.conversationUserId! });
+    const sent = (turn: (typeof turns)[number]) => [{ commentId: notes.find(note => note.createdByRunId === turn.id)!.id, runId: turn.id }];
+    expect((await list(chat)).items).toMatchObject([{ issueId: task!.id, origin: "created", sentMessages: sent(turns[0]!) }]);
+    expect((await list(second!)).items).toMatchObject([{ issueId: task!.id, origin: "followed", sentMessages: sent(turns[1]!) }]);
+    await issueService(db).update(task!.id, { status: "done" });
+    expect(await db.select().from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.taskId, task!.id))).toHaveLength(1);
+  });
+
   it("records every stopped task once, however long ago it stopped", async () => {
     const { companyId, agentId, chat } = await fixture("idle");
     const tasks = await db.insert(issues).values(Array.from({ length: 60 }, (_, index) => ({ companyId, title: `Task ${index}`, status: "in_progress", assigneeAgentId: agentId }))).returning();

@@ -3,7 +3,7 @@ import { notifyNativeResponsePresentation } from "./native-response-presentation
 import { readNativeResponsePresentationCandidates } from "./native-runtime/native-response-presentation-query.js";
 import { alias } from "drizzle-orm/pg-core";
 import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lte, min, ne, notExists, notInArray, or, sql } from "drizzle-orm";
-import { agents, agentWakeupRequests, chatCompletionDeliveries as deliveries, chatTaskHandoffs as handoffs,
+import { agents, agentWakeupRequests, chatCompletionDeliveries as deliveries, chatTaskFollows, chatTaskHandoffs as handoffs,
   chatUpdatePreferences, companies, heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issueRecoveryActions, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { chatUpdateIsDue, DEFAULT_CHAT_UPDATE_LEVEL, extractIssueReferenceMatches, isUuidLike, type ChatTaskOutcome, type TaskGroupFacts } from "@paperclipai/shared";
 import { appendHeartbeatRunEventBatch } from "./heartbeat-run-events.js";
@@ -90,10 +90,14 @@ export async function followTaskFromChat(tx: Connection, task: Pick<Issue, "id" 
   if (!turn) return false;
   const { run, source } = turn;
   const sourceCommentId = await handoffSourceMessage(tx, { companyId: source.companyId, issueId: source.id }, run, task);
-  const added = await tx.insert(handoffs).values({ taskId: task.id, companyId: task.companyId, conversationId: source.id,
-    agentId: actor.agentId, sessionGeneration: source.conversationSessionGeneration, sourceCommentId, origin: "followed" })
+  const link = { taskId: task.id, companyId: task.companyId, conversationId: source.id, agentId: actor.agentId, sourceCommentId };
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatCompletion);
+  const added = await tx.insert(handoffs).values({ ...link, sessionGeneration: source.conversationSessionGeneration, origin: "followed" })
     .onConflictDoNothing().returning({ taskId: handoffs.taskId });
-  return added.length > 0;
+  if (added.length) return true;
+  const [handoff] = await tx.select({ conversationId: handoffs.conversationId }).from(handoffs).where(eq(handoffs.taskId, task.id));
+  if (handoff && handoff.conversationId !== source.id) await tx.insert(chatTaskFollows).values(link).onConflictDoNothing();
+  return false;
 }
 
 export async function recordChatHandoff(tx: Connection, task: Issue, actorRunId: string | null | undefined) {
