@@ -1,7 +1,7 @@
 import { and, desc, eq, getTableName, isNotNull, isNull, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { loadTaskGroups, personRequestKindCondition } from "./task-groups.js";
-import { approvals, chatCompletionDeliveries, chatTaskHandoffs, decisions, issueApprovals, issueComments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
+import { approvals, chatCompletionDeliveries, chatTaskHandoffs, decisions, heartbeatRuns, issueApprovals, issueComments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { isUuidLike, normalizeIssueIdentifier, type AttentionItem, type ConversationTaskHandoff, type ConversationTaskHandoffPage, type DecisionHistoryPage, type DecisionHistoryQuery } from "@paperclipai/shared";
 import { inUuidArray } from "../database-id-filter.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
@@ -13,10 +13,25 @@ import { badRequest, notFound } from "../errors.js";
 import { z } from "zod";
 
 const handoffCursorIdSchema = z.uuid();
+const SENT_MESSAGE_LIMIT = 500;
 const PENDING_QUESTION_FAST_PATH_LIMIT = 500;
 const OUTER_ISSUE_ID = sql`${sql.identifier(getTableName(issues))}.${sql.identifier(issues.id.name)}`;
 const _assertSinglePendingInteractionStatus: readonly ["pending"] = PENDING_INTERACTION_STATUSES;
 void _assertSinglePendingInteractionStatus;
+
+async function loadMessagesFromChat(db: Db, input: { companyId: string; conversationId: string; agentId: string; taskIds: string[] }) {
+  const byTask = new Map<string, { commentId: string; runId: string }[]>();
+  if (!input.taskIds.length) return byTask;
+  const rows = await db.select({ taskId: issueComments.issueId, commentId: issueComments.id, runId: heartbeatRuns.id }).from(issueComments)
+    .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, issueComments.createdByRunId))
+    .where(and(eq(issueComments.companyId, input.companyId), inUuidArray(issueComments.issueId, input.taskIds),
+      eq(issueComments.authorAgentId, input.agentId), isNull(issueComments.deletedAt),
+      eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
+      sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId') = ${input.conversationId}`))
+    .orderBy(desc(issueComments.createdAt), desc(issueComments.id)).limit(SENT_MESSAGE_LIMIT);
+  for (const { taskId, ...message } of rows.reverse()) byTask.set(taskId, [...byTask.get(taskId) ?? [], message]);
+  return byTask;
+}
 
 /** Read the same canonical decisions as Needs You, without copying content into
  * comments or scheduling an agent turn. Stable source IDs are timeline identity.
@@ -312,7 +327,7 @@ export function conversationDecisionReceiptsService(db: Db) {
         } catch { throw badRequest("Invalid chat handoff cursor"); }
       }
       const rows = await db.select({ issueId: issues.id, identifier: issues.identifier, title: issues.title,
-        status: issues.status, createdAt: chatTaskHandoffs.createdAt, sourceCommentId: chatTaskHandoffs.sourceCommentId, sourceRunId: issues.originRunId,
+        status: issues.status, createdAt: chatTaskHandoffs.createdAt, sourceCommentId: chatTaskHandoffs.sourceCommentId, origin: chatTaskHandoffs.origin, sourceRunId: issues.originRunId,
         createdAtCursor: sql<string>`${chatTaskHandoffs.createdAt}::text`,
         suggestionInteractionId: sql<string | null>`(select ${issueThreadInteractions.id} from ${issueThreadInteractions}
           where ${issueThreadInteractions.companyId} = ${companyId} and ${issueThreadInteractions.issueId} = ${conversationId}
@@ -339,10 +354,14 @@ export function conversationDecisionReceiptsService(db: Db) {
         .orderBy(desc(chatTaskHandoffs.createdAt), desc(issues.id)).limit(limit + 1);
       const page = rows.slice(0, limit);
       const last = page.at(-1);
-      const groups = await loadTaskGroups(db, { companyId, taskIds: page.map(row => row.issueId), viewerUserId: options.userId, readable });
+      const taskIds = page.map(row => row.issueId);
+      const [groups, sentMessages] = await Promise.all([
+        loadTaskGroups(db, { companyId, taskIds, viewerUserId: options.userId, readable }),
+        loadMessagesFromChat(db, { companyId, conversationId, agentId: conversation.conversationAgentId!, taskIds }),
+      ]);
       return {
         items: page.map(({ createdAtCursor: _cursor, ...row }) => ({ ...row,
-          group: groups.get(row.issueId)?.group, groupReason: groups.get(row.issueId)?.reason, id: `chat_handoff:${row.issueId}`, status: row.status as ConversationTaskHandoff["status"], createdAt: row.createdAt.toISOString() })),
+          group: groups.get(row.issueId)?.group, groupReason: groups.get(row.issueId)?.reason, sentMessages: sentMessages.get(row.issueId) ?? [], id: `chat_handoff:${row.issueId}`, status: row.status as ConversationTaskHandoff["status"], createdAt: row.createdAt.toISOString() })),
         nextCursor: rows.length > limit && last
           ? Buffer.from(JSON.stringify({ at: last.createdAtCursor, id: last.issueId })).toString("base64url") : null,
       };

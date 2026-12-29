@@ -20,12 +20,10 @@ export const agentMessages = (trace: Trace) => trace.messages.filter(message => 
 export const personMessages = (trace: Trace) => trace.messages.filter(message => message.actor === "person");
 export const chatRuns = (trace: Trace) => trace.runs.filter(run => run.issueId === trace.chatId && run.startedAt !== null);
 
-/** What the coordinator sent to a task after this message. The task's own runs also comment there, so the run decides. */
 export const passedOn = (trace: Trace, task: TraceTask, asked: TraceMessage) => {
   const chat = new Set(trace.runs.filter(run => run.issueId === trace.chatId).map(run => run.id));
   return task.comments.filter(comment => comment.runId && chat.has(comment.runId) && comment.at > asked.at);
 };
-/** The task that this message started. */
 export const startedBy = (trace: Trace, asked: TraceMessage) => trace.tasks.find(task => task.sourceMessageId === asked.id && !task.parentId);
 
 function answers(trace: Trace, asked: TraceMessage, sign: { at: number; sources?: readonly (string | null | undefined)[]; runId?: string | null }) {

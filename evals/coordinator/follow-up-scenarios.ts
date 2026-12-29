@@ -11,7 +11,6 @@ const saysWhere = (trace: Trace, step: string, target: ReturnType<typeof task>) 
   check("says-where-it-went", Boolean(target) && agentMessages(trace).some(message => message.at > sent(trace, step).at && mentions(message, target!)),
     target ? `the chat links ${target.identifier} after the message` : "there is no task");
 
-/** Does a message about existing work reach that work, and only that work? */
 export const followUpScenarios: Scenario[] = [
   {
     id: "follow-up-running", title: "New information reaches the running task", maxSeconds: 900, startWithoutAsking: true,

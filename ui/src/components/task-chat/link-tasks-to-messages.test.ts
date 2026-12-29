@@ -1,6 +1,6 @@
 import type { ConversationTaskHandoff } from "@paperclipai/shared";
 import { describe, expect, it } from "vitest";
-import { linkTasksToMessages, reportedTasksByComment } from "./link-tasks-to-messages";
+import { linkTasksToMessages, messagedTasksByRun, reportedTasksByComment } from "./link-tasks-to-messages";
 import type { TaskChatItem, TaskChatMessageItem } from "./task-chat-model";
 
 const NONE = new Map();
@@ -43,6 +43,15 @@ describe("linkTasksToMessages", () => {
     const reports = reportedTasksByComment([handoff("one", { reportCommentIds: ["a", "b"] }), handoff("two", { reportCommentIds: ["b"] })]);
     const linked = linkTasksToMessages([reply("a"), reply("b"), reply("c")], reports, NONE) as TaskChatMessageItem[];
     expect(linked.map((item) => item.reportedTasks?.map((task) => task.issueId))).toEqual([["one"], ["one", "two"], undefined]);
+  });
+
+  it("shows under a reply which existing tasks its turn sent a message to", () => {
+    const sent = (runId: string) => ({ sentMessages: [{ commentId: `note-${runId}`, runId }] });
+    const messaged = messagedTasksByRun([handoff("own", sent("run-1")), handoff("earlier", sent("run-2")),
+      handoff("elsewhere", { origin: "followed", sourceRunId: "run-2", ...sent("run-2") })]);
+    const linked = linkTasksToMessages([reply("a"), reply("b", { sourceRunId: "run-2" }), reply("c", { sourceRunId: "run-2" })],
+      NONE, NONE, messaged) as TaskChatMessageItem[];
+    expect(linked.map((item) => item.messagedTasks?.map((task) => task.issueId))).toEqual([undefined, undefined, ["earlier", "elsewhere"]]);
   });
 
   it("names the task that sent a message from elsewhere", () => {

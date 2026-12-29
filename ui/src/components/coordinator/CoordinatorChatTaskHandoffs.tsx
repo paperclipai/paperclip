@@ -66,7 +66,7 @@ export function useCoordinatorChatTaskHandoffs(issueId: string | null, conversat
 
 export function standaloneChatHandoffs(handoffs: ConversationTaskHandoff[], interactions: IssueThreadInteraction[]) {
   const renderedSuggestions = new Set(interactions.filter(item => item.kind === "suggest_tasks" && item.status === "accepted").map(item => item.id));
-  return handoffs.filter(item => !item.suggestionInteractionId || !renderedSuggestions.has(item.suggestionInteractionId));
+  return handoffs.filter(item => item.origin !== "followed").filter(item => !item.suggestionInteractionId || !renderedSuggestions.has(item.suggestionInteractionId));
 }
 
 /** First load and loading older pages are historical, not new task events. */

@@ -119,6 +119,7 @@ import type {
   TaskChatRuntimeRequestDecision,
   TaskChatRuntimeRequestItem,
   TaskChatTurnItem,
+  TaskChatLinkedTask,
 } from "@/components/task-chat/task-chat-model";
 import {
   latestPendingRuntimeRequest,
@@ -154,7 +155,7 @@ import {
   isOutdatedPlanConfirmation,
   isSuppressedThreadInteraction,
 } from "@/components/task-chat/interaction-thread-order";
-import { linkTasksToMessages, reportedTasksByComment } from "@/components/task-chat/link-tasks-to-messages";
+import { linkTasksToMessages, messagedTasksByRun, reportedTasksByComment } from "@/components/task-chat/link-tasks-to-messages";
 import { KnownTasksProvider } from "@/context/KnownTasksContext";
 import { FromTaskLines, StartedTaskRows } from "@/components/task-chat/TaskLinkRows";
 import { useChatTaskSummaries } from "@/components/task-chat/useChatTaskSummaries";
@@ -244,6 +245,7 @@ import { isRunStopConfirmed } from "@/lib/wait-for-stopped-runs";
 import { safeNavigableUrl } from "@/lib/safe-url";
 
 const EMPTY_BROWSERS: TaskBrowser[] = [];
+const NO_LINKED_TASKS: readonly TaskChatLinkedTask[] = [];
 const EMPTY_TIMERS: IssueTimer[] = [];
 const EMPTY_DOCUMENTS: NonNullable<TaskChatThreadProps["documents"]> = [];
 const EMPTY_WORK_PRODUCTS: NonNullable<TaskChatThreadProps["workProducts"]> = [];
@@ -906,6 +908,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const liveHandoffIds = useLiveChatHandoffIds(`${currentUserId}:${issueId}`, taskHandoffs.handoffs, taskHandoffs.isSuccess);
   const { tasks: sourceTasks, handoffs: linkedHandoffs } = useChatTaskSummaries(companyId, comments, taskHandoffs.handoffs);
   const reportedTasks = useMemo(() => reportedTasksByComment(linkedHandoffs), [linkedHandoffs]);
+  const messagedTasks = useMemo(() => messagedTasksByRun(linkedHandoffs), [linkedHandoffs]);
   const knownTasks = useMemo(() => [...sourceTasks.values(), ...linkedHandoffs], [linkedHandoffs, sourceTasks]);
   const createdProjectItems = useProjectCreatedItems(props.creationActivity ?? [], companyId);
   const createdSkillItems = useMemo(() => skillCreatedItems(props.creationActivity ?? []), [props.creationActivity]);
@@ -2943,18 +2946,18 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // A running (or still settling) turn lives outside the chronological body.
   // Its task cards follow that same tail until the complete turn takes over.
   const [threadItems, tailTaskCreationItems] = useMemo<[TaskChatItem[], TaskChatItem[]]>(() => {
-    if (!coordinatorEnabled || !tailRunId) return [linkTasksToMessages(items, reportedTasks, sourceTasks), []];
+    if (!coordinatorEnabled || !tailRunId) return [linkTasksToMessages(items, reportedTasks, sourceTasks, messagedTasks), []];
     const body: TaskChatItem[] = [];
     const tail: TaskChatItem[] = [];
     for (const item of items) {
       (taskCreationSourceRunId(item) === tailRunId ? tail : body).push(item);
     }
-    return [linkTasksToMessages(body, reportedTasks, sourceTasks), tail];
-  }, [items, coordinatorEnabled, tailRunId, reportedTasks, sourceTasks]);
+    return [linkTasksToMessages(body, reportedTasks, sourceTasks, messagedTasks), tail];
+  }, [items, coordinatorEnabled, tailRunId, reportedTasks, sourceTasks, messagedTasks]);
   const lastAgentCommentId = comments.findLast((comment) => comment.authorAgentId)?.id;
   const taskReportKey = [issueId, liveRun?.id, liveRun?.status, liveRun?.startupStage, lastAgentCommentId].join(":");
   const refreshedTaskReportKey = useRef(taskReportKey);
-  const refetchTaskHandoffs = taskHandoffs.handoffs.length > 0 ? taskHandoffs.refetch : null;
+  const refetchTaskHandoffs = taskHandoffs.enabled ? taskHandoffs.refetch : null;
   useEffect(() => {
     if (refreshedTaskReportKey.current === taskReportKey) return;
     refreshedTaskReportKey.current = taskReportKey;
@@ -2962,6 +2965,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   }, [taskReportKey, refetchTaskHandoffs]);
   const tailStartedTasks = useMemo(() => tailTaskCreationItems.flatMap((item) =>
     item.kind === "task_handoff" ? [{ ...item.handoff, animateEntry: item.animateEntry }] : []), [tailTaskCreationItems]);
+  const tailMessagedTasks = tailRunId ? messagedTasks.get(tailRunId) ?? NO_LINKED_TASKS : NO_LINKED_TASKS;
   const reportingTasks = useMemo(
     () => tailRunId ? linkedHandoffs.filter((handoff) => handoff.reportingRunId === tailRunId) : [],
     [linkedHandoffs, tailRunId],
@@ -4407,7 +4411,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                   </TaskChatShimmerScope>
                                 </div>
                               ) : null}
-                              {tailStartedTasks.length ? <StartedTaskRows tasks={tailStartedTasks} /> : null}
+                              {tailStartedTasks.length || tailMessagedTasks.length
+                                ? <StartedTaskRows tasks={tailStartedTasks} messaged={tailMessagedTasks} /> : null}
                               {tailTaskCreationItems.map(item => item.kind === "interaction" ? (
                                 <div key={item.id} data-thread-anchor={item.id} data-thread-item-kind={item.kind} className="mt-4">
                                   {renderInteraction(item)}

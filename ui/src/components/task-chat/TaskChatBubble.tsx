@@ -357,7 +357,8 @@ function TaskChatBubbleContent({
     lightboxSrc === null
       ? -1
       : Math.max(0, mediaRefs.findIndex((ref) => ref.url === lightboxSrc));
-  const startedTasks = item.startedTasks?.length ? <StartedTaskRows tasks={item.startedTasks} /> : null;
+  const startedTasks = item.startedTasks?.length || item.messagedTasks?.length
+    ? <StartedTaskRows tasks={item.startedTasks ?? []} messaged={item.messagedTasks} /> : null;
   return (
     <div
       data-conversation-message={isHuman ? "human" : "agent"}
