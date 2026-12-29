@@ -19243,6 +19243,10 @@ export function issueRoutes(
         existing.status === "backlog" &&
         issue.status !== "backlog" &&
         req.body.status !== undefined;
+      const statusChangedFromInProgressToTodo =
+        existing.status === "in_progress" &&
+        issue.status === "todo" &&
+        req.body.status !== undefined;
       const statusChangedFromClosedToTodo =
         isClosedIssueStatus(existing.status) &&
         issue.status === "todo" &&
@@ -19401,6 +19405,7 @@ export function issueRoutes(
         if (
           !assigneeChanged &&
           (statusChangedFromBacklog ||
+            statusChangedFromInProgressToTodo ||
             statusChangedFromBlockedToTodo ||
             statusChangedFromClosedToTodo ||
             userResumedFromReviewToTodo) &&
