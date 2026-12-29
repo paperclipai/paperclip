@@ -110,7 +110,7 @@ function HeldUpMore({ issueId, issueLabel, moreCount, behindCount }: { issueId: 
   );
 }
 
-export function UnblockAskNotice({ item, detail, askedBy }: { item: AttentionItem; detail: BlockerDetail; askedBy: string | null }) {
+export function UnblockAskNotice({ item, detail, assignee }: { item: AttentionItem; detail: BlockerDetail; assignee: string | null }) {
   const task = {
     id: item.subject.id,
     identifier: item.subject.identifier ?? null,
@@ -133,8 +133,8 @@ export function UnblockAskNotice({ item, detail, askedBy }: { item: AttentionIte
         </div>
       </div>
       <p data-unblock-ask-context className="border-t border-destructive/15 bg-background py-2 pl-10 pr-3.5 text-xs leading-6 text-muted-foreground">
-        {askedBy ? `Asked by ${askedBy} in ` : "Asked in "}
-        <IssueReferencePill issue={task} />
+        Asked in <IssueReferencePill issue={task} />
+        {assignee ? ` · assigned to ${assignee}` : null}
         {heldUp.length > 0 ? <> · holds up {inSentence(heldUp)}</> : null}
         {heldUp.length > 0 && behindCount > 0 ? ` · ${behindCount} more waiting behind ${(detail.heldUpDirectCount ?? 0) === 1 ? "it" : "those"}` : null}
       </p>

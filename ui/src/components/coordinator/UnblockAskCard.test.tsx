@@ -53,7 +53,7 @@ describe("human unblock card", () => {
     const card = await renderCard({ heldUpTasks: [heldUpTask(4), heldUpTask(8)], heldUpDirectCount: 2, heldUpTotalCount: 2 });
     expect(card.querySelector("[data-unblock-ask]")?.textContent).toBe("Needed from you: Merge the prep branch, or say to build on it");
     const context = card.querySelector<HTMLElement>("[data-unblock-ask-context]")!;
-    expect(visibleText(context)).toBe("Asked by Engineer in PAP-3 · holds up PAP-4 and PAP-8");
+    expect(visibleText(context)).toBe("Asked in PAP-3 · assigned to Engineer · holds up PAP-4 and PAP-8");
     expect([...context.querySelectorAll("a")].map((link) => [visibleText(link), link.getAttribute("href"), link.getAttribute("title")])).toEqual([
       ["PAP-3", "/issues/PAP-3", "Second stage"],
       ["PAP-4", "/issues/PAP-4", "Follow-up 4"],
@@ -74,7 +74,7 @@ describe("human unblock card", () => {
   it("names two held-up tasks and a count when there are more, and counts the work waiting behind them", async () => {
     const card = await renderCard({ heldUpTasks: [heldUpTask(4), heldUpTask(8), heldUpTask(9)], heldUpDirectCount: 10, heldUpTotalCount: 48 });
     expect(visibleText(card.querySelector("[data-unblock-ask-context]")))
-      .toBe("Asked by Engineer in PAP-3 · holds up PAP-4, PAP-8 and 8 more · 38 more waiting behind those");
+      .toBe("Asked in PAP-3 · assigned to Engineer · holds up PAP-4, PAP-8 and 8 more · 38 more waiting behind those");
     expect(card.querySelector("[data-unblock-held-up-more]")?.textContent).toBe("8 more");
   });
 

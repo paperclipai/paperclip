@@ -93,7 +93,7 @@ function UnblockAskCardBody({ item, agentMap, userLabelMap, leading, footerConte
   const blockingHref = blocking?.identifier || blocking?.id ? `${prefix}/issues/${blocking.identifier ?? blocking.id}` : null;
   const href = blockingHref ?? item.subject.href;
   return <>
-    <UnblockAskNotice item={item} detail={detail} askedBy={assigneeName(item, agentMap, userLabelMap)} />
+    <UnblockAskNotice item={item} detail={detail} assignee={assigneeName(item, agentMap, userLabelMap)} />
     {blocking?.id ? (
       <div data-unblock-waiting-on className={cn("flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-muted-foreground", ANALYTICS_MASK_CLASS)}>
         <span>Waiting on</span>
