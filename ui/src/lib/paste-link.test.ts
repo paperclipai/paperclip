@@ -45,6 +45,74 @@ describe("applyTextareaPasteLink", () => {
     });
   });
 
+  it("normalizes bare domains, protocol-relative URLs, and email addresses", () => {
+    expect(
+      applyTextareaPasteLink(
+        { value: "Read docs", selectionStart: 5, selectionEnd: 9 },
+        "www.example.com/guide",
+      )?.value,
+    ).toBe("Read [docs](https://www.example.com/guide)");
+    expect(
+      applyTextareaPasteLink(
+        { value: "Read docs", selectionStart: 5, selectionEnd: 9 },
+        "//cdn.example.com/guide",
+      )?.value,
+    ).toBe("Read [docs](https://cdn.example.com/guide)");
+    expect(
+      applyTextareaPasteLink(
+        { value: "Email support", selectionStart: 6, selectionEnd: 13 },
+        "help@example.com",
+      )?.value,
+    ).toBe("Email [support](mailto:help@example.com)");
+  });
+
+  it("encodes parentheses in pasted URL destinations", () => {
+    const result = applyTextareaPasteLink(
+      { value: "Read docs", selectionStart: 5, selectionEnd: 9 },
+      "https://en.wikipedia.org/wiki/Markdown_(markup)",
+    );
+    expect(result?.value).toBe("Read [docs](https://en.wikipedia.org/wiki/Markdown_%28markup%29)");
+  });
+
+  it("updates an existing Markdown link destination when its full label is selected", () => {
+    const result = applyTextareaPasteLink(
+      { value: "See [docs](https://old.example.com) now", selectionStart: 5, selectionEnd: 9 },
+      "https://new.example.com",
+    );
+    expect(result).toEqual({
+      value: "See [docs](https://new.example.com) now",
+      selectionStart: 35,
+      selectionEnd: 35,
+    });
+  });
+
+  it("returns null inside inline code, fenced code blocks, or partial link/image spans", () => {
+    expect(
+      applyTextareaPasteLink(
+        { value: "Run `snippet` here", selectionStart: 5, selectionEnd: 12 },
+        "https://example.com",
+      ),
+    ).toBeNull();
+    expect(
+      applyTextareaPasteLink(
+        { value: "```ts\nconst x = 1;\n```", selectionStart: 6, selectionEnd: 11 },
+        "https://example.com",
+      ),
+    ).toBeNull();
+    expect(
+      applyTextareaPasteLink(
+        { value: "See [my docs](https://old.example.com)", selectionStart: 8, selectionEnd: 12 },
+        "https://new.example.com",
+      ),
+    ).toBeNull();
+    expect(
+      applyTextareaPasteLink(
+        { value: "![alt](https://example.com/a.png)", selectionStart: 2, selectionEnd: 5 },
+        "https://example.com/b.png",
+      ),
+    ).toBeNull();
+  });
+
   it("escapes brackets in selected text", () => {
     const result = applyTextareaPasteLink(
       { value: "See [ref] here", selectionStart: 4, selectionEnd: 9 },
