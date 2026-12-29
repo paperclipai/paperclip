@@ -276,6 +276,7 @@ describe("cost routes", () => {
     const res = await request(app).get("/api/issues/pc1a2-1/cost-summary");
 
     expect(res.status).toBe(200);
+    expect(res.headers["server-timing"]).toContain("paperclip_cost_summary");
     expect(mockIssueService.getByIdentifier).toHaveBeenCalledWith("PC1A2-1");
     expect(mockCostService.issueTreeSummary).toHaveBeenCalledWith("company-1", "issue-1", {
       excludeRoot: false,
@@ -2918,6 +2919,377 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
       expect(planNodes.some((n) => n.type === "Limit")).toBe(false);
       expect(planNodes.some((n) => n.type === "Subquery Scan")).toBe(false);
       expect(planNodes.some((n) => n.type === "Hash Join" || n.type === "Merge Join")).toBe(true);
+    } finally {
+      await planDb.$client.end();
+    }
+  });
+
+  it("uses indexed issue-tree and run-link plans without company-wide heartbeat_runs scans under auto and generic plans", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const rootIssueId = randomUUID();
+    const childIssueId = randomUUID();
+    const grandchildIssueId = randomUUID();
+    const hiddenChildId = randomUUID();
+    const harnessChildId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Tree Plan Co",
+      issuePrefix: `P${companyId.replace(/-/g, "").slice(0, 5).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Tree Plan Agent",
+      role: "engineer",
+      status: "active",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+
+    await db.insert(issues).values([
+      {
+        id: rootIssueId,
+        companyId,
+        title: "Root task",
+        status: "in_progress",
+        priority: "medium",
+        issueNumber: 1,
+        identifier: "TPC-1",
+      },
+      {
+        id: childIssueId,
+        companyId,
+        parentId: rootIssueId,
+        title: "Child task",
+        status: "in_progress",
+        priority: "medium",
+        issueNumber: 2,
+        identifier: "TPC-2",
+      },
+      {
+        id: grandchildIssueId,
+        companyId,
+        parentId: childIssueId,
+        title: "Grandchild task",
+        status: "done",
+        priority: "medium",
+        issueNumber: 3,
+        identifier: "TPC-3",
+      },
+      {
+        id: hiddenChildId,
+        companyId,
+        parentId: rootIssueId,
+        title: "Hidden child",
+        status: "done",
+        priority: "low",
+        hiddenAt: new Date("2026-06-01T00:00:00.000Z"),
+        issueNumber: 4,
+        identifier: "TPC-4",
+      },
+      {
+        id: harnessChildId,
+        companyId,
+        parentId: rootIssueId,
+        title: "Harness child",
+        status: "done",
+        priority: "low",
+        workMode: "skill_test",
+        harnessKind: "skill_test",
+        issueNumber: 5,
+        identifier: "TPC-5",
+      },
+    ]);
+
+    // Seed realistic multi-page company background data so PostgreSQL cost
+    // estimates reflect hosted table geometry rather than tiny single-page heaps.
+    await db.execute(sql`
+      with bg_issues as (
+        insert into issues (id, company_id, title, description, status, priority, issue_number, identifier)
+        select
+          gen_random_uuid(),
+          ${companyId}::uuid,
+          'Background ' || g,
+          repeat(md5(g::text), 12),
+          'done',
+          'low',
+          100 + g,
+          'TPC-BG-' || g
+        from generate_series(1, 1500) as g
+        returning id
+      ),
+      numbered_issues as (
+        select id, row_number() over () as rn from bg_issues
+      ),
+      bg_runs as (
+        insert into heartbeat_runs (
+          id, company_id, agent_id, invocation_source, status, started_at, finished_at, stdout_excerpt, context_snapshot
+        )
+        select
+          gen_random_uuid(),
+          ${companyId}::uuid,
+          ${agentId}::uuid,
+          'on_demand',
+          'succeeded',
+          timestamptz '2026-06-01T00:00:00Z' + (g || ' seconds')::interval,
+          timestamptz '2026-06-01T00:00:10Z' + (g || ' seconds')::interval,
+          repeat(md5(g::text), 16),
+          jsonb_build_object(
+            'issueId', ni.id::text,
+            'paddedPrompt', repeat(md5((g * 17)::text), 512)
+          )
+        from generate_series(1, 1500) as g
+        join numbered_issues ni on ni.rn = ((g - 1) % 1500) + 1
+        returning id, (context_snapshot ->> 'issueId') as issue_id_text
+      )
+      insert into activity_log (company_id, run_id, actor_type, actor_id, agent_id, action, entity_type, entity_id, details)
+      select
+        ${companyId}::uuid,
+        br.id,
+        'agent',
+        ${agentId},
+        ${agentId}::uuid,
+        'issue.updated',
+        'issue',
+        br.issue_id_text,
+        jsonb_build_object('digest', repeat(md5(br.id::text), 8))
+      from bg_runs br
+    `);
+
+    const rootRunId = randomUUID();
+    const childActivityOnlyRunId = randomUUID();
+    const childDualRunId = randomUUID();
+    const grandchildRunId = randomUUID();
+    const hiddenRunId = randomUUID();
+    const harnessRunId = randomUUID();
+
+    await db.insert(heartbeatRuns).values([
+      {
+        id: rootRunId,
+        companyId,
+        agentId,
+        status: "succeeded",
+        startedAt: new Date("2026-06-10T00:00:00.000Z"),
+        finishedAt: new Date("2026-06-10T00:01:00.000Z"), // 60_000 ms
+        contextSnapshot: { issueId: rootIssueId, padded: "y".repeat(18_000) },
+      },
+      {
+        id: childActivityOnlyRunId,
+        companyId,
+        agentId,
+        status: "succeeded",
+        startedAt: new Date("2026-06-10T00:02:00.000Z"),
+        finishedAt: new Date("2026-06-10T00:04:00.000Z"), // 120_000 ms
+        contextSnapshot: { padded: "y".repeat(18_000) },
+      },
+      {
+        id: childDualRunId,
+        companyId,
+        agentId,
+        status: "succeeded",
+        startedAt: new Date("2026-06-10T00:05:00.000Z"),
+        finishedAt: new Date("2026-06-10T00:05:45.000Z"), // 45_000 ms (must count once!)
+        contextSnapshot: { issueId: childIssueId, padded: "y".repeat(18_000) },
+      },
+      {
+        id: grandchildRunId,
+        companyId,
+        agentId,
+        status: "succeeded",
+        startedAt: new Date("2026-06-10T00:06:00.000Z"),
+        finishedAt: new Date("2026-06-10T00:06:30.000Z"), // 30_000 ms
+        contextSnapshot: { issueId: grandchildIssueId, padded: "y".repeat(18_000) },
+      },
+      {
+        id: hiddenRunId,
+        companyId,
+        agentId,
+        status: "succeeded",
+        startedAt: new Date("2026-06-10T00:07:00.000Z"),
+        finishedAt: new Date("2026-06-10T00:08:00.000Z"),
+        contextSnapshot: { issueId: hiddenChildId },
+      },
+      {
+        id: harnessRunId,
+        companyId,
+        agentId,
+        status: "succeeded",
+        startedAt: new Date("2026-06-10T00:09:00.000Z"),
+        finishedAt: new Date("2026-06-10T00:10:00.000Z"),
+        contextSnapshot: { issueId: harnessChildId },
+      },
+    ]);
+
+    await db.insert(activityLog).values([
+      {
+        companyId,
+        runId: childActivityOnlyRunId,
+        actorType: "agent",
+        actorId: agentId,
+        agentId,
+        action: "issue.checked_out",
+        entityType: "issue",
+        entityId: childIssueId,
+        details: {},
+      },
+      {
+        companyId,
+        runId: childDualRunId,
+        actorType: "agent",
+        actorId: agentId,
+        agentId,
+        action: "issue.comment_added",
+        entityType: "issue",
+        entityId: childIssueId,
+        details: {},
+      },
+    ]);
+
+    await db.insert(costEvents).values([
+      {
+        companyId,
+        agentId,
+        issueId: rootIssueId,
+        heartbeatRunId: rootRunId,
+        provider: "openai",
+        biller: "openai",
+        billingType: "metered_api",
+        model: "gpt-5",
+        inputTokens: 100,
+        cachedInputTokens: 20,
+        outputTokens: 30,
+        costCents: 50,
+        occurredAt: new Date("2026-06-10T00:01:00.000Z"),
+      },
+      {
+        companyId,
+        agentId,
+        issueId: childIssueId,
+        heartbeatRunId: childDualRunId,
+        provider: "anthropic",
+        biller: "anthropic",
+        billingType: "metered_api",
+        model: "claude-sonnet-4-5",
+        inputTokens: 200,
+        cachedInputTokens: 50,
+        outputTokens: 40,
+        costCents: 125.5,
+        receiptHash: "receipt-child",
+        occurredAt: new Date("2026-06-10T00:05:45.000Z"),
+      },
+      {
+        companyId,
+        agentId,
+        issueId: hiddenChildId,
+        heartbeatRunId: hiddenRunId,
+        provider: "openai",
+        biller: "openai",
+        billingType: "metered_api",
+        model: "gpt-5",
+        inputTokens: 999,
+        cachedInputTokens: 0,
+        outputTokens: 999,
+        costCents: 999,
+        occurredAt: new Date("2026-06-10T00:08:00.000Z"),
+      },
+    ]);
+
+    await db.execute(sql`analyze companies, issues, heartbeat_runs, activity_log, cost_events`);
+
+    const planDb = createDb(tempDb!.connectionString, { maxConnections: 1 });
+    try {
+      const fullCapture = await captureClientQueries(planDb, () =>
+        costService(planDb).issueTreeSummary(companyId, rootIssueId),
+      );
+      expect(fullCapture.result).toEqual({
+        issueId: rootIssueId,
+        issueCount: 3,
+        includeDescendants: true,
+        costCents: 175.5,
+        costCentsExact: "175.5000000",
+        // Pre-receipt openai root row subtracts cachedInputTokens (100 - 20 = 80); receipted child keeps 200.
+        inputTokens: 280,
+        cachedInputTokens: 70,
+        outputTokens: 70,
+        runCount: 4,
+        runtimeMs: 255_000,
+      });
+
+      const descendantsOnly = await costService(planDb).issueTreeSummary(companyId, rootIssueId, {
+        excludeRoot: true,
+      });
+      expect(descendantsOnly).toEqual({
+        issueId: rootIssueId,
+        issueCount: 2,
+        includeDescendants: true,
+        costCents: 125.5,
+        costCentsExact: "125.5000000",
+        inputTokens: 200,
+        cachedInputTokens: 50,
+        outputTokens: 40,
+        runCount: 3,
+        runtimeMs: 195_000,
+      });
+
+      const treeQuery = fullCapture.queries.find((q) => q.query.includes("issue_tree"));
+      const runQuery = fullCapture.queries.find((q) => q.query.includes("heartbeat_runs"));
+      expect(treeQuery).toBeDefined();
+      expect(runQuery).toBeDefined();
+
+      // Verify recursive issue_tree CTE uses issues_company_parent_idx under generic plan
+      const treeNodes = await explainGenericPlan(planDb, treeQuery!);
+      const treeSummary = `treeNodes: ${JSON.stringify(treeNodes)}`;
+      expect(treeNodes.some((n) => n.index === "issues_company_parent_idx"), treeSummary).toBe(true);
+
+      // Verify generic plan (SET plan_cache_mode = force_generic_plan) avoids full-company heartbeat_runs scans
+      const genericNodes = await explainGenericPlan(planDb, runQuery!);
+      const genericSummary = `genericNodes: ${JSON.stringify(genericNodes)}`;
+      expect(genericNodes.some((n) => n.index === "heartbeat_runs_company_ctx_issue_created_idx"), genericSummary).toBe(true);
+      expect(
+        genericNodes.some(
+          (n) =>
+            n.index === "activity_log_entity_type_id_idx" ||
+            n.index === "activity_log_company_entity_created_idx",
+        ),
+        genericSummary,
+      ).toBe(true);
+      expect(genericNodes.some((n) => n.type === "Seq Scan" && n.relation === "heartbeat_runs"), genericSummary).toBe(false);
+      expect(genericNodes.some((n) => n.type === "Seq Scan" && n.relation === "activity_log"), genericSummary).toBe(false);
+      const hrRemovedGeneric = genericNodes
+        .filter((n) => n.relation === "heartbeat_runs" || n.index?.startsWith("heartbeat_runs"))
+        .reduce((acc, n) => acc + n.removed, 0);
+      expect(hrRemovedGeneric).toBeLessThan(20);
+
+      // Also verify auto plan (plan_cache_mode = auto)
+      const [autoExplained] = await planDb.$client.unsafe(
+        `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${runQuery!.query}`,
+        runQuery!.params as never[],
+      );
+      const autoRoot = (autoExplained["QUERY PLAN"] as Array<{ Plan: Record<string, unknown>; "Execution Time"?: number }>)[0]!;
+      const flattenAuto = (node: Record<string, unknown>, out: Array<Record<string, unknown>> = []): Array<Record<string, unknown>> => {
+        out.push(node);
+        if (Array.isArray(node.Plans)) {
+          for (const child of node.Plans) flattenAuto(child as Record<string, unknown>, out);
+        }
+        return out;
+      };
+      const rawAutoNodes = flattenAuto(autoRoot.Plan);
+      expect(rawAutoNodes.some((n) => n["Index Name"] === "heartbeat_runs_company_ctx_issue_created_idx")).toBe(true);
+      expect(
+        rawAutoNodes.some(
+          (n) =>
+            n["Index Name"] === "activity_log_entity_type_id_idx" ||
+            n["Index Name"] === "activity_log_company_entity_created_idx",
+        ),
+      ).toBe(true);
+      expect(
+        rawAutoNodes.some((n) => n["Node Type"] === "Seq Scan" && n["Relation Name"] === "heartbeat_runs"),
+      ).toBe(false);
     } finally {
       await planDb.$client.end();
     }
