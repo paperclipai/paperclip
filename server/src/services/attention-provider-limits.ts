@@ -1,10 +1,10 @@
-import { and, eq, inArray, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
+import { and, eq, inArray, notInArray, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { agentWakeupRequests, agents, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import type { AttentionItem, AttentionProviderLimit, AttentionRunHistoryEntry } from "@paperclipai/shared";
 import { alias } from "drizzle-orm/pg-core";
 import { createHash } from "node:crypto";
 import { sqlPositiveIntLiteral, textAsUuid } from "../database-id-filter.js";
-import { filterReadableAgentIdsForAttention } from "./attention-agent-budget-lanes.js";
+import { listUnreadablePrivateAgentIds } from "./attention-agent-budget-lanes.js";
 import type { AuthorizationActor } from "./authorization.js";
 import { attentionIssueCondition } from "./issue-visibility.js";
 
@@ -210,7 +210,13 @@ export function groupProviderLimits(items: AttentionItem[], legacyDismissals?: R
 }
 
 /** Only load diagnostic history when opened. Every run must join a task the board actor may read. */
-export function attentionRunHistoryQuery(db: Db, companyId: string, readCondition: SQL, before?: { at: string; id: string }) {
+export function attentionRunHistoryQuery(
+  db: Db,
+  companyId: string,
+  readCondition: SQL,
+  before?: { at: string; id: string },
+  excludeAgentIds?: readonly string[],
+) {
   const resolvedRunIssue = sql`lateral (
     select ${taskIdUuid} as "resolved_issue_id"
     offset 0
@@ -247,6 +253,7 @@ export function attentionRunHistoryQuery(db: Db, companyId: string, readConditio
       .where(and(
         eq(heartbeatRuns.companyId, companyId),
         sql`(${heartbeatRuns.status} in ('failed', 'timed_out') or ${heartbeatRuns.errorCode} = 'provider_limit_wait')`,
+        excludeAgentIds && excludeAgentIds.length > 0 ? notInArray(heartbeatRuns.agentId, [...excludeAgentIds]) : undefined,
         before ? sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) < (${before.at}::timestamptz, ${before.id}::uuid)` : undefined,
       ))
       .orderBy(sql`${heartbeatRuns.createdAt} desc nulls last`, sql`${heartbeatRuns.id} desc nulls last`)
@@ -287,17 +294,10 @@ export async function attentionRunHistory(
   before?: { at: string; id: string },
   actor?: AuthorizationActor,
 ): Promise<AttentionRunHistoryEntry[]> {
-  const rawRows = await attentionRunHistoryQuery(db, companyId, readCondition, before);
-  let rows = rawRows;
-  if (actor && rawRows.length > 0) {
-    const readableAgentIds = await filterReadableAgentIdsForAttention(
-      db,
-      companyId,
-      actor,
-      rawRows.map((row) => row.agentId),
-    );
-    rows = rawRows.filter((row) => readableAgentIds.has(row.agentId));
-  }
+  const excludeAgentIds = actor
+    ? await listUnreadablePrivateAgentIds(db, companyId, actor)
+    : undefined;
+  const rows = await attentionRunHistoryQuery(db, companyId, readCondition, before, excludeAgentIds);
   return rows.map(({ status, holdStatus, recordedAt, code, resumed, ...row }) => ({ ...row, recordedAt,
     reason: ["native_provider_usage_limit", "provider_limit_wait"].includes(code ?? "") ? "Provider usage limit" : "Failed run",
     outcome: status === "done" ? "Task completed" : status === "cancelled" ? "Task cancelled" : resumed ? "Work resumed"

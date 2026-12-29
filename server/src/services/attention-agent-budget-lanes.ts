@@ -1,6 +1,7 @@
 import { and, desc, eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agentRuntimeState, agents, budgetIncidents, projects } from "@paperclipai/db";
+import type { AttentionItem } from "@paperclipai/shared";
 import { inUuidArray } from "../database-id-filter.js";
 import { filterReadableAgentsForPrivacy } from "./agent-privacy.js";
 import type { AttentionReadTiming } from "./attention-read-timing.js";
@@ -18,6 +19,88 @@ export type AgentBudgetLaneOptions = {
   includeAllSources: boolean;
   timing: AttentionReadTiming;
 };
+
+export async function listUnreadablePrivateAgentIds(
+  readDb: Pick<Db, "select">,
+  companyId: string,
+  actor: AuthorizationActor,
+): Promise<string[]> {
+  const privateAgents = await readDb
+    .select({
+      id: agents.id,
+      companyId: agents.companyId,
+      visibility: agents.visibility,
+      privacyOwnerUserId: agents.privacyOwnerUserId,
+      ownerTeamId: agents.ownerTeamId,
+      createdByUserId: agents.createdByUserId,
+      reportsTo: agents.reportsTo,
+    })
+    .from(agents)
+    .where(and(eq(agents.companyId, companyId), eq(agents.visibility, "private")));
+  if (privateAgents.length === 0) return [];
+  const readable = await filterReadableAgentsForPrivacy(readDb, companyId, actor, privateAgents);
+  const readableIds = new Set(readable.map((agent) => agent.id));
+  return privateAgents.filter((agent) => !readableIds.has(agent.id)).map((agent) => agent.id);
+}
+
+export async function redactUnreadablePrivateAgentsOnAttentionItems(
+  readDb: Pick<Db, "select">,
+  companyId: string,
+  actor: AuthorizationActor,
+  items: AttentionItem[],
+): Promise<void> {
+  if (items.length === 0) return;
+  const unreadableIds = await listUnreadablePrivateAgentIds(readDb, companyId, actor);
+  if (unreadableIds.length === 0) return;
+  const unreadable = new Set(unreadableIds);
+
+  for (const item of items) {
+    let redactedOrigin = false;
+    if (item.requester?.kind === "agent" && unreadable.has(item.requester.id)) {
+      item.requester = null;
+      redactedOrigin = true;
+    }
+    if (item.resolverAudience) {
+      if (item.resolverAudience.addresseeAgentId && unreadable.has(item.resolverAudience.addresseeAgentId)) {
+        item.resolverAudience.addresseeAgentId = null;
+        item.resolverAudience.addresseeName = null;
+      }
+      if (item.resolverAudience.createdByAgentId && unreadable.has(item.resolverAudience.createdByAgentId)) {
+        item.resolverAudience.createdByAgentId = null;
+        item.resolverAudience.createdByAgentName = null;
+        redactedOrigin = true;
+      }
+    }
+    if (item.decideByAttribution?.agentId && unreadable.has(item.decideByAttribution.agentId)) {
+      item.decideByAttribution.agentId = null;
+      item.decideByAttribution.agentName = null;
+    }
+    if (item.interaction) {
+      if (item.interaction.addresseeAgentId && unreadable.has(item.interaction.addresseeAgentId)) {
+        item.interaction.addresseeAgentId = null;
+      }
+      if (item.interaction.createdByAgentId && unreadable.has(item.interaction.createdByAgentId)) {
+        item.interaction.createdByAgentId = null;
+        redactedOrigin = true;
+      }
+    }
+    const meta = item.subject.metadata as Record<string, unknown> | undefined;
+    if (meta) {
+      for (const key of ["agentId", "originAgentId", "requestedByAgentId", "createdByAgentId", "addresseeAgentId"]) {
+        const value = meta[key];
+        if (typeof value === "string" && unreadable.has(value)) {
+          delete meta[key];
+          if (key === "originAgentId" || key === "agentId" || key === "requestedByAgentId") {
+            redactedOrigin = true;
+          }
+        }
+      }
+    }
+    if (redactedOrigin) {
+      item.originAgentName = null;
+    }
+  }
+}
 
 export async function filterReadableAgentIdsForAttention(
   readDb: Pick<Db, "select">,

@@ -139,6 +139,7 @@ import {
   type BlockedAttentionIssue,
   type InteractionLaneRow,
 } from "./attention-source-lanes.js";
+import { redactUnreadablePrivateAgentsOnAttentionItems } from "./attention-agent-budget-lanes.js";
 import {
   ATTENTION_STALE_AFTER_DAYS,
   ATTENTION_UNOWNED_ESCALATE_AFTER_DAYS,
@@ -2716,6 +2717,9 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           readMetadataAgentId,
           readMetadataRequesterUserId,
         });
+        if (options.actor) {
+          await redactUnreadablePrivateAgentsOnAttentionItems(readDb, companyId, options.actor, items);
+        }
       }
 
       if (prioritizationSvc && attachedPrioritization && options.userId && items.length > 0 && options.actor?.type !== "agent") {
