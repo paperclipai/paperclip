@@ -516,4 +516,267 @@ describe("Antigravity swarm helper multi-turn lifecycle", () => {
       },
     });
   });
+
+  it("defers settling a stopped swarm helper until all pending transcript batches are read and preserves the final answer", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "paperclip-ag-swarm-multibatch-ok-")));
+    roots.push(root);
+    const workspace = join(root, "ws");
+    const stateDir = join(root, "gemini-dir");
+    const sessionId = "coord-multibatch-ok-1";
+    const childUuid = "33333333-4444-4555-8666-777777777773";
+    const swarmDir = join(stateDir, "antigravity-cli", "brain", sessionId, ".system_generated", "swarm");
+    const childLogs = join(stateDir, "antigravity-cli", "brain", childUuid, ".system_generated", "logs");
+    await mkdir(workspace, { recursive: true });
+    await mkdir(swarmDir, { recursive: true });
+    await mkdir(childLogs, { recursive: true });
+
+    await writeFile(
+      join(swarmDir, "members.json"),
+      JSON.stringify({
+        members: {
+          researcher: { conversation_id: childUuid, wake_mode: "mentions", killed: true },
+        },
+      }),
+    );
+
+    const transcriptLines = [
+      JSON.stringify({
+        PLANNER_RESPONSE: { response: "Turn 1 preliminary answer" },
+        type: "turn_complete",
+        status: "completed",
+      }),
+      ...Array.from({ length: 515 }, (_, index) =>
+        JSON.stringify({ type: "progress", step: index + 1 }),
+      ),
+      JSON.stringify({
+        PLANNER_RESPONSE: { response: "Turn 2 final answer" },
+        type: "turn_complete",
+        status: "completed",
+      }),
+    ];
+    await writeFile(join(childLogs, "transcript.jsonl"), `${transcriptLines.join("\n")}\n`);
+
+    const emitted: AcpRuntimeEvent[] = [];
+    const tail = createAntigravitySubagentTail({
+      sessionId,
+      stateDirectory: stateDir,
+      workspace,
+      pushEvent: (event) => emitted.push(event),
+      enableWatch: false,
+      initialPollMs: 25,
+    });
+    const map = createProjectionPipeline(workspace);
+
+    const swarmAdd = {
+      sessionUpdate: "tool_call",
+      toolCallId: "call_swarm_multibatch_ok_1",
+      name: "swarm",
+      args: { action: "add", name: "researcher", brief: "Analyze multi-batch logs" },
+      rawInput: { action: "add", name: "researcher", brief: "Analyze multi-batch logs" },
+      status: "in_progress",
+      kind: "other",
+      title: "Run swarm",
+    };
+    const swarmEvent = antigravitySwarmEvent(swarmAdd, workspace)!;
+    tail.handleSessionUpdate(swarmAdd, swarmEvent);
+    const canonical = [...map(swarmEvent)];
+
+    await tail.refreshNow();
+    expect(tail.activeCount()).toBe(1);
+    const afterFirstBatchRaw = emitted.splice(0);
+    for (const evt of afterFirstBatchRaw) canonical.push(...map(evt));
+    const afterFirstBatch = canonical.filter((evt) => evt.payload.schema === "paperclip.delegation.v1");
+    expect(afterFirstBatch.some((evt) => evt.eventType === "delegation.completed")).toBe(false);
+    expect(afterFirstBatch.at(-1)).toMatchObject({
+      eventType: "delegation.updated",
+      payload: {
+        delegationId: "call_swarm_multibatch_ok_1",
+        status: "waiting",
+        children: [{ status: "waiting", result: null }],
+      },
+    });
+
+    await waitForCondition(() => tail.activeCount() === 0);
+    await tail.drain();
+
+    for (const evt of emitted.splice(0)) canonical.push(...map(evt));
+    for (const evt of canonical) expect(validateCanonical(evt).ok).toBe(true);
+
+    const delegations = canonical.filter((evt) => evt.payload.schema === "paperclip.delegation.v1");
+    expect(delegations.at(-1)).toMatchObject({
+      eventType: "delegation.completed",
+      payload: {
+        delegationId: "call_swarm_multibatch_ok_1",
+        status: "completed",
+        children: [{ status: "completed", result: "Turn 2 final answer" }],
+      },
+    });
+  });
+
+  it("preserves failed terminal state from a later transcript batch when a swarm helper is already killed", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "paperclip-ag-swarm-multibatch-fail-")));
+    roots.push(root);
+    const workspace = join(root, "ws");
+    const stateDir = join(root, "gemini-dir");
+    const sessionId = "coord-multibatch-fail-1";
+    const childUuid = "44444444-5555-4666-8777-888888888884";
+    const swarmDir = join(stateDir, "antigravity-cli", "brain", sessionId, ".system_generated", "swarm");
+    const childLogs = join(stateDir, "antigravity-cli", "brain", childUuid, ".system_generated", "logs");
+    await mkdir(workspace, { recursive: true });
+    await mkdir(swarmDir, { recursive: true });
+    await mkdir(childLogs, { recursive: true });
+
+    await writeFile(
+      join(swarmDir, "members.json"),
+      JSON.stringify({
+        members: {
+          crasher: { conversation_id: childUuid, wake_mode: "mentions", killed: true },
+        },
+      }),
+    );
+
+    const transcriptLines = [
+      JSON.stringify({
+        PLANNER_RESPONSE: { response: "Turn 1 partial output" },
+        type: "turn_complete",
+        status: "completed",
+      }),
+      ...Array.from({ length: 280 }, (_, index) =>
+        JSON.stringify({ type: "progress", step: index + 1 }),
+      ),
+      JSON.stringify({
+        PLANNER_RESPONSE: { response: "Batch 2 fatal crash" },
+        type: "turn_failed",
+        status: "failed",
+      }),
+    ];
+    await writeFile(join(childLogs, "transcript.jsonl"), `${transcriptLines.join("\n")}\n`);
+
+    const emitted: AcpRuntimeEvent[] = [];
+    const tail = createAntigravitySubagentTail({
+      sessionId,
+      stateDirectory: stateDir,
+      workspace,
+      pushEvent: (event) => emitted.push(event),
+      enableWatch: false,
+      initialPollMs: 5_000,
+    });
+    const map = createProjectionPipeline(workspace);
+
+    const swarmAdd = {
+      sessionUpdate: "tool_call",
+      toolCallId: "call_swarm_multibatch_fail_1",
+      name: "swarm",
+      args: { action: "add", name: "crasher", brief: "Run multi-batch failing build" },
+      rawInput: { action: "add", name: "crasher", brief: "Run multi-batch failing build" },
+      status: "in_progress",
+      kind: "other",
+      title: "Run swarm",
+    };
+    const swarmEvent = antigravitySwarmEvent(swarmAdd, workspace)!;
+    tail.handleSessionUpdate(swarmAdd, swarmEvent);
+    const canonical = [...map(swarmEvent)];
+
+    await tail.refreshNow();
+    expect(tail.activeCount()).toBe(1);
+
+    await tail.drain();
+    expect(tail.activeCount()).toBe(0);
+
+    for (const evt of emitted.splice(0)) canonical.push(...map(evt));
+    for (const evt of canonical) expect(validateCanonical(evt).ok).toBe(true);
+
+    const delegations = canonical.filter((evt) => evt.payload.schema === "paperclip.delegation.v1");
+    expect(delegations.at(-1)).toMatchObject({
+      eventType: "delegation.completed",
+      payload: {
+        delegationId: "call_swarm_multibatch_fail_1",
+        status: "failed",
+        children: [{ status: "failed", result: "Batch 2 fatal crash" }],
+      },
+    });
+  });
+
+  it("defers settling a stopped swarm helper until pending swarm board batches finish", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "paperclip-ag-swarm-multibatch-board-")));
+    roots.push(root);
+    const workspace = join(root, "ws");
+    const stateDir = join(root, "gemini-dir");
+    const sessionId = "coord-multibatch-board-1";
+    const childUuid = "55555555-6666-4777-8888-999999999995";
+    const swarmDir = join(stateDir, "antigravity-cli", "brain", sessionId, ".system_generated", "swarm");
+    await mkdir(workspace, { recursive: true });
+    await mkdir(swarmDir, { recursive: true });
+
+    await writeFile(
+      join(swarmDir, "members.json"),
+      JSON.stringify({
+        members: {
+          poster: { conversation_id: childUuid, wake_mode: "mentions", killed: true },
+        },
+      }),
+    );
+
+    const boardLines = [
+      ...Array.from({ length: 260 }, (_, index) =>
+        JSON.stringify({
+          seq: index + 1,
+          agent: "poster",
+          text: `[update] Board step ${index + 1}`,
+          kind: "post",
+        }),
+      ),
+      JSON.stringify({
+        seq: 261,
+        agent: "poster",
+        text: "[done] Final board summary",
+        kind: "post",
+      }),
+    ];
+    await writeFile(join(swarmDir, "board.jsonl"), `${boardLines.join("\n")}\n`);
+
+    const emitted: AcpRuntimeEvent[] = [];
+    const tail = createAntigravitySubagentTail({
+      sessionId,
+      stateDirectory: stateDir,
+      workspace,
+      pushEvent: (event) => emitted.push(event),
+      enableWatch: false,
+      initialPollMs: 5_000,
+    });
+    const map = createProjectionPipeline(workspace);
+
+    const swarmAdd = {
+      sessionUpdate: "tool_call",
+      toolCallId: "call_swarm_multibatch_board_1",
+      name: "swarm",
+      args: { action: "add", name: "poster", brief: "Post board updates" },
+      rawInput: { action: "add", name: "poster", brief: "Post board updates" },
+      status: "in_progress",
+      kind: "other",
+      title: "Run swarm",
+    };
+    const swarmEvent = antigravitySwarmEvent(swarmAdd, workspace)!;
+    tail.handleSessionUpdate(swarmAdd, swarmEvent);
+    const canonical = [...map(swarmEvent)];
+
+    await tail.refreshNow();
+    expect(tail.activeCount()).toBe(1);
+
+    await tail.drain();
+    expect(tail.activeCount()).toBe(0);
+
+    for (const evt of emitted.splice(0)) canonical.push(...map(evt));
+    for (const evt of canonical) expect(validateCanonical(evt).ok).toBe(true);
+
+    const delegations = canonical.filter((evt) => evt.payload.schema === "paperclip.delegation.v1");
+    expect(delegations.at(-1)).toMatchObject({
+      eventType: "delegation.completed",
+      payload: {
+        delegationId: "call_swarm_multibatch_board_1",
+        status: "completed",
+        children: [{ status: "completed", result: "Final board summary" }],
+      },
+    });
+  });
 });

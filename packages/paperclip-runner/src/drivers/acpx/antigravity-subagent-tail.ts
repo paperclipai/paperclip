@@ -514,6 +514,7 @@ export function createAntigravitySubagentTail(
       }
     }
 
+    const pendingTranscriptDelegations = new Set<string>();
     for (const delegation of delegations.values()) {
       if (isCancelled()) return { changed, hasMore: false };
       const childConvId = delegation.childConversationId;
@@ -530,7 +531,10 @@ export function createAntigravitySubagentTail(
       if (isCancelled()) return { changed, hasMore: false };
       if (compactDelta) {
         transcriptOffsets.set(childConvId, compactDelta.nextOffset);
-        if (compactDelta.hasMore) hasMore = true;
+        if (compactDelta.hasMore) {
+          hasMore = true;
+          pendingTranscriptDelegations.add(delegation.delegationId);
+        }
         if (
           applyTranscriptDelta(
             delegation,
@@ -557,7 +561,10 @@ export function createAntigravitySubagentTail(
       if (isCancelled()) return { changed, hasMore: false };
       if (fullDelta) {
         transcriptFullOffsets.set(childConvId, fullDelta.nextOffset);
-        if (fullDelta.hasMore) hasMore = true;
+        if (fullDelta.hasMore) {
+          hasMore = true;
+          pendingTranscriptDelegations.add(delegation.delegationId);
+        }
         if (
           applyTranscriptDelta(
             delegation,
@@ -611,6 +618,7 @@ export function createAntigravitySubagentTail(
       signal,
     );
     if (isCancelled()) return { changed, hasMore: false };
+    const boardHasMore = boardRead?.hasMore ?? false;
     if (boardRead) {
       boardOffset = boardRead.nextOffset;
       if (boardRead.hasMore) hasMore = true;
@@ -627,6 +635,9 @@ export function createAntigravitySubagentTail(
     }
 
     for (const { delegation, member } of stoppedMembers) {
+      if (pendingTranscriptDelegations.has(delegation.delegationId) || boardHasMore) {
+        continue;
+      }
       if (applySwarmMemberSnapshot(delegation, member)) {
         changed = true;
       }
