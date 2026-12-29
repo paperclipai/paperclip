@@ -915,7 +915,14 @@ describeEmbeddedPostgres("budget guardrails: attempted-run cap, emergency stop, 
         ["gemini_local", "GEMINI_API_KEY"],
         ["kimi_local", "KIMI_MODEL_API_KEY"],
         ["opencode_local", "OPENROUTER_API_KEY"],
+        ["pi_local", "FIREWORKS_API_KEY"],
+        ["pi_local", "TOGETHER_API_KEY"],
+        ["pi_local", "ZAI_API_KEY"],
+        ["pi_local", "MINIMAX_API_KEY"],
+        ["pi_local", "CEREBRAS_API_KEY"],
+        ["pi_local", "AWS_BEARER_TOKEN_BEDROCK"],
         ["paperclip_runner", "CURSOR_API_KEY"],
+        ["paperclip_runner", "FIREWORKS_API_KEY"],
       ] as const) {
         await expect(
           assertCompanyAiBillingPolicyAllowsRunEnv(
