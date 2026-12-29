@@ -29,9 +29,11 @@ import {
   heartbeatRuns,
   instanceSettings,
   issues,
+  plugins,
   projects,
   teams,
 } from "@paperclipai/db";
+import { RETIRED_BUNDLED_PLUGIN_ALIASES } from "./bundled-plugins.js";
 import {
   ENVIRONMENT_DRIVERS,
   ENVIRONMENT_LEASE_CLEANUP_STATUSES,
@@ -89,7 +91,7 @@ export const KEPT_SANDBOX_LEASE_POLICIES = ["reuse_by_environment", "retain_on_f
  * `attach` must therefore only write through `tx`.
  */
 export async function attachSandboxCreation(db: Db, id: string, scope: { companyId: string; environmentId: string; heartbeatRunId?: string | null },
-  attach: (tx: Db) => Promise<EnvironmentLease>): Promise<EnvironmentLease> {
+  attach: (tx: Db, operation: typeof sandboxCreationOperations.$inferSelect) => Promise<EnvironmentLease>): Promise<EnvironmentLease> {
   return retryTransientLockContention(() => db.transaction(async tx => {
     await assertEnvironmentCompanyBinding(tx as unknown as Db, scope.environmentId, scope.companyId);
     const [operation] = await tx.select().from(sandboxCreationOperations)
@@ -106,7 +108,7 @@ export async function attachSandboxCreation(db: Db, id: string, scope: { company
       if (existing?.status === "active") return existing;
     }
     if (!operation || operation.state !== "pending") throw new Error("Sandbox creation ownership has already transferred");
-    const lease = await attach(tx as unknown as Db);
+    const lease = await attach(tx as unknown as Db, operation);
     await notifyEnvironmentCleanup(tx, { companyId: scope.companyId, runId: operation.runId });
     await tx.update(sandboxCreationOperations).set({ state: "attached", leaseId: lease.id, updatedAt: new Date() })
       .where(eq(sandboxCreationOperations.id, id));
@@ -1969,8 +1971,85 @@ export function environmentService(db: Db) {
     }): Promise<EnvironmentLease> => {
       if (input.creationOperationId) {
         const { creationOperationId, ...leaseInput } = input;
-        return attachSandboxCreation(db, creationOperationId, { companyId: input.companyId, environmentId: input.environmentId, heartbeatRunId: input.heartbeatRunId },
-          tx => environmentService(tx).acquireLease({ ...leaseInput, assertCompanyBinding: true }));
+        return attachSandboxCreation(
+          db,
+          creationOperationId,
+          { companyId: input.companyId, environmentId: input.environmentId, heartbeatRunId: input.heartbeatRunId },
+          (tx, operation) => {
+            let metadata = leaseInput.metadata;
+            if (
+              metadata &&
+              metadata.sandboxProviderPlugin === true &&
+              operation.pluginId &&
+              metadata.pluginId !== operation.pluginId
+            ) {
+              const handedOverKey =
+                typeof operation.metadata?.pluginKey === "string" && operation.metadata.pluginKey.trim()
+                  ? operation.metadata.pluginKey
+                  : metadata.pluginKey;
+              metadata = {
+                ...metadata,
+                pluginId: operation.pluginId,
+                ...(handedOverKey ? { pluginKey: handedOverKey } : {}),
+              };
+            }
+            return environmentService(tx).acquireLease({
+              ...leaseInput,
+              metadata,
+              assertCompanyBinding: true,
+            });
+          },
+        );
+      }
+      let normalizedInputMetadata = input.metadata;
+      if (
+        normalizedInputMetadata &&
+        normalizedInputMetadata.sandboxProviderPlugin === true &&
+        typeof db.select === "function"
+      ) {
+        const providerKey =
+          typeof input.provider === "string" && input.provider.trim()
+            ? input.provider.trim()
+            : typeof normalizedInputMetadata.provider === "string"
+              ? normalizedInputMetadata.provider.trim()
+              : "";
+        const alias = Object.values(RETIRED_BUNDLED_PLUGIN_ALIASES).find(
+          (entry) =>
+            entry.driverKey === providerKey ||
+            entry.retiredPluginKey === normalizedInputMetadata?.pluginKey,
+        );
+        if (alias && normalizedInputMetadata.pluginKey !== alias.replacementPluginKey) {
+          const candidateRows = await db
+            .select({
+              id: plugins.id,
+              pluginKey: plugins.pluginKey,
+              status: plugins.status,
+              manifestJson: plugins.manifestJson,
+            })
+            .from(plugins)
+            .where(inArray(plugins.pluginKey, [alias.retiredPluginKey, alias.replacementPluginKey]));
+          const retiredRow = candidateRows.find((row) => row.pluginKey === alias.retiredPluginKey);
+          const replacementRow = candidateRows.find(
+            (row) =>
+              row.pluginKey === alias.replacementPluginKey &&
+              row.status === "ready" &&
+              row.manifestJson?.environmentDrivers?.some(
+                (driver) => driver.driverKey === alias.driverKey && driver.kind === "sandbox_provider",
+              ),
+          );
+          if (
+            replacementRow &&
+            (!retiredRow || retiredRow.status === "uninstalled") &&
+            (normalizedInputMetadata.pluginKey === alias.retiredPluginKey ||
+              (retiredRow && normalizedInputMetadata.pluginId === retiredRow.id))
+          ) {
+            normalizedInputMetadata = {
+              ...normalizedInputMetadata,
+              pluginId: replacementRow.id,
+              pluginKey: replacementRow.pluginKey,
+            };
+          }
+        }
       }
       const now = new Date();
       const replacementLeaseId = input.replacesReusableLeaseId ? randomUUID() : null;
@@ -1992,7 +2071,7 @@ export function environmentService(db: Db) {
         failureReason: null,
         cleanupStatus: null,
         // The holder stamp is written with the row that makes the lease active.
-        metadata: withEnvironmentLeaseController(withoutReusableLeaseHandoff(withoutCleanupVerification(input.metadata))),
+        metadata: withEnvironmentLeaseController(withoutReusableLeaseHandoff(withoutCleanupVerification(normalizedInputMetadata))),
         createdAt: now,
         updatedAt: now,
       };
