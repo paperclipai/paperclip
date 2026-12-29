@@ -16,6 +16,7 @@ const api = vi.hoisted(() => ({
   markRead: vi.fn(),
   experimentalSettings: vi.fn(),
   directory: vi.fn(),
+  focusShare: { id: "share-1" },
 }));
 
 vi.mock("@/api/directChats", () => ({ directChatsApi: { getThread: api.getThread, send: api.send, markRead: api.markRead } }));
@@ -28,7 +29,7 @@ vi.mock("@/context/BreadcrumbContext", () => ({ useBreadcrumbs: () => ({ setBrea
 vi.mock("@/hooks/usePageContentReady", () => ({ usePageContentReady: () => {} }));
 vi.mock("@/lib/router", () => ({
   useParams: () => ({ userId: "user-2" }),
-  useSearchParams: () => [new URLSearchParams("share=share-1")],
+  useSearchParams: () => [new URLSearchParams(`share=${api.focusShare.id}`)],
   Link: ({ children, to }: { children: ReactNode; to: string }) => <a href={to}>{children}</a>,
 }));
 vi.mock("@/components/MarkdownBody", () => ({
@@ -57,6 +58,7 @@ describe("DirectChat", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    api.focusShare.id = "share-1";
     Element.prototype.scrollIntoView = vi.fn();
     api.experimentalSettings.mockResolvedValue({ enableChatSharing: true });
     api.markRead.mockResolvedValue({ changed: true });
@@ -103,6 +105,21 @@ describe("DirectChat", () => {
     await render();
     const notice = container.querySelector('[data-testid="direct-chat-missing-share"]')!;
     expect(notice.querySelector("a")!.getAttribute("href")).toBe("/shares/share-1");
+  });
+
+  it("drops the missing-share notice when the link changes to a share the conversation holds", async () => {
+    api.focusShare.id = "share-gone";
+    api.getThread.mockResolvedValue(thread([shareMessage]));
+    await render();
+    expect(container.querySelector('[data-testid="direct-chat-missing-share"] a')!.getAttribute("href")).toBe("/shares/share-gone");
+
+    api.focusShare.id = "share-1";
+    await render();
+    expect(container.querySelector('[data-testid="direct-chat-missing-share"]')).toBeNull();
+
+    api.focusShare.id = "share-gone";
+    await render();
+    expect(container.querySelector('[data-testid="direct-chat-missing-share"] a')!.getAttribute("href")).toBe("/shares/share-gone");
   });
 
   it("does not read a conversation opened in a background tab until the reader comes to it", async () => {
