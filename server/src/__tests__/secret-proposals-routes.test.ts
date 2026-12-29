@@ -428,6 +428,17 @@ describeEmbeddedPostgres("secret proposal routes", () => {
       expect(await proposals.expiryDeadlines()).toEqual([]);
     });
 
+    it("expires the secret first when its binding shares the deadline at the sweep limit", async () => {
+      const secret = await create();
+      const binding = await bind(secret.id);
+      await db.update(companySecretProposals).set({ expiresAt: binding.expiresAt })
+        .where(eq(companySecretProposals.id, secret.id));
+
+      await proposals.sweepExpired(binding.expiresAt, 1, undefined, fixture.companyId);
+      expect(await proposals.getById(fixture.companyId, binding.id)).toMatchObject({ status: "rejected" });
+      expect(await proposals.getById(fixture.companyId, secret.id)).toMatchObject({ status: "expired" });
+    });
+
     it("stays quiet until the real proposal deadline, scrubs ciphertext, and leaves terminal history quiet", async () => {
       await start(); await quiet();
       const secret = await create();
