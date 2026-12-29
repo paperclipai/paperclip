@@ -11,15 +11,15 @@ const readbackWaitMs = 3_500;
 
 const waitForTaskFinalization: NonNullable<DirectTaskPolicy["waitForTaskFinalization"]> = async (db, binding, taskId) => {
   const { companyId, agentId, id: bindingId, generation } = binding;
-  const terminal = Promise.withResolvers<void>();
   const observedTerminal = new Set<string>();
   let runId: string | undefined;
+  let wake: (() => void) | undefined;
   let timeout: ReturnType<typeof setTimeout> | undefined;
   const unsubscribe = subscribeCompanyLiveEvents(companyId, event => {
     const { agentId: eventAgent, runId: eventRun, status } = event.payload;
     if (event.type !== "heartbeat.run.status" || eventAgent !== agentId || typeof eventRun !== "string" ||
         typeof status !== "string" || !terminalRunStatuses.includes(status)) return;
-    if (runId === eventRun) terminal.resolve();
+    if (runId === eventRun) wake?.();
     if (!runId) observedTerminal.add(eventRun);
   });
   try {
@@ -41,8 +41,10 @@ const waitForTaskFinalization: NonNullable<DirectTaskPolicy["waitForTaskFinaliza
     if (!match) return false;
     runId = match.id;
     if (match.status === "running" && !observedTerminal.has(runId)) {
-      timeout = setTimeout(terminal.resolve, readbackWaitMs);
-      await terminal.promise;
+      await new Promise<void>(resolve => {
+        wake = resolve;
+        timeout = setTimeout(resolve, readbackWaitMs);
+      });
     }
     return true;
   } finally {
