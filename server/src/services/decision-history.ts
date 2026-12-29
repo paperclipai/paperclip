@@ -698,6 +698,7 @@ export function decisionHistoryService(db: Db) {
                 issueTitle: issues.title,
                 agentId: agents.id,
                 agentName: agents.name,
+                agentVisibility: agents.visibility,
                 projectId: projects.id,
                 projectName: projects.name,
                 title: issueThreadInteractions.title,
@@ -746,6 +747,7 @@ export function decisionHistoryService(db: Db) {
                 issueTitle: issues.title,
                 agentId: agents.id,
                 agentName: agents.name,
+                agentVisibility: agents.visibility,
                 projectId: projects.id,
                 projectName: projects.name,
                 title: decisions.title,
@@ -819,6 +821,7 @@ export function decisionHistoryService(db: Db) {
                   issueTitle: issues.title,
                   agentId: agents.id,
                   agentName: agents.name,
+                  agentVisibility: agents.visibility,
                   projectId: projects.id,
                   projectName: projects.name,
                   type: approvals.type,
@@ -857,7 +860,9 @@ export function decisionHistoryService(db: Db) {
                 .limit(limit + 1),
             );
 
-        const interactionItems: DecisionHistoryItem[] = interactionRows.map(({ kind, payloadTarget, result, ...row }) => {
+        const privateAgentIds = new Set<string>();
+        const interactionItems: DecisionHistoryItem[] = interactionRows.map(({ kind, payloadTarget, result, agentVisibility, ...row }) => {
+          if (row.agentId && agentVisibility === "private") privateAgentIds.add(row.agentId);
           const target = decisionHistoryTarget({ target: payloadTarget });
           return { ...row, title: row.title ?? row.issueTitle, resolvedAt: new Date(row.resolvedAt!).toISOString(),
             id: `issue_thread_interaction:${row.sourceId}`, sourceKind: "issue_thread_interaction",
@@ -867,7 +872,8 @@ export function decisionHistoryService(db: Db) {
             reason: interactionHistoryReason(result), target,
             href: decisionHistoryHref(resolvedCompany.prefix, row.issueIdentifier ?? row.issueId, "issue_thread_interaction", row.sourceId, target) };
         });
-        const decisionItems: DecisionHistoryItem[] = decisionRows.map(({ chosenOptionId, options: choices, cancelReason, ...row }) => {
+        const decisionItems: DecisionHistoryItem[] = decisionRows.map(({ chosenOptionId, options: choices, cancelReason, agentVisibility, ...row }) => {
+          if (row.agentId && agentVisibility === "private") privateAgentIds.add(row.agentId);
           const chosenLabel = choices.find((choice) => choice.id === chosenOptionId)?.label ?? null;
           return {
             ...row, id: `decision:${row.sourceId}`, sourceKind: "decision", resolvedByAgentId: null,
@@ -880,7 +886,8 @@ export function decisionHistoryService(db: Db) {
             href: decisionHistoryHref(resolvedCompany.prefix, row.issueIdentifier ?? row.issueId, "decision", row.sourceId, null),
           };
         });
-        const approvalItems: DecisionHistoryItem[] = approvalRows.map(({ type, payload, decisionNote, ...row }) => {
+        const approvalItems: DecisionHistoryItem[] = approvalRows.map(({ type, payload, decisionNote, agentVisibility, ...row }) => {
+          if (row.agentId && agentVisibility === "private") privateAgentIds.add(row.agentId);
           const withdrawn = row.outcome === "cancelled" && row.resolvedByUserId != null;
           return {
             ...row, id: `approval:${row.sourceId}`, sourceKind: "approval", resolvedByAgentId: null,
@@ -896,9 +903,14 @@ export function decisionHistoryService(db: Db) {
         });
         const page = pageDecisionHistory([...interactionItems, ...decisionItems, ...approvalItems], limit, sort);
         if (options.actor && page.items.length > 0) {
-          const candidateAgentIds = page.items.flatMap((item) =>
-            [item.agentId, item.resolvedByAgentId].filter((id): id is string => Boolean(id)),
-          );
+          const candidateAgentIds = [
+            ...new Set(
+              page.items.flatMap((item) => [
+                ...(item.agentId && privateAgentIds.has(item.agentId) ? [item.agentId] : []),
+                ...(item.resolvedByAgentId ? [item.resolvedByAgentId] : []),
+              ]),
+            ),
+          ];
           if (candidateAgentIds.length > 0) {
             const readableAgentIds = await filterReadableAgentIdsForAttention(
               db,
@@ -907,7 +919,7 @@ export function decisionHistoryService(db: Db) {
               candidateAgentIds,
             );
             for (const item of page.items) {
-              if (item.agentId && !readableAgentIds.has(item.agentId)) {
+              if (item.agentId && privateAgentIds.has(item.agentId) && !readableAgentIds.has(item.agentId)) {
                 item.agentId = null;
                 item.agentName = null;
               }
