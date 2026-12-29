@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   activityLog, agents, agentWakeupRequests, approvals, authUsers, companies, companyMemberships, createDb,
-  dotRunnerAssignments, grokBotDispatches, heartbeatRuns, issueApprovals, issueComments, issues, mcpEventSubscriptions, mcpMutationReceipts, nativeRunFinalizations, projects,
+  dotRunnerAssignments, dotRunnerOperations, grokBotDispatches, heartbeatRuns, issueApprovals, issueComments, issues, mcpEventSubscriptions, mcpMutationReceipts, nativeRunFinalizations, projects,
 } from "@paperclipai/db";
 import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { and, eq, sql } from "drizzle-orm";
@@ -26,6 +26,7 @@ import { grokRoutineService } from "../services/grok-bot/routine.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { assertNoExternalOverlapAndRunSlotFree } from "../services/heartbeat/run-slot-admission.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
+import { publishLiveEvent } from "../services/live-events.js";
 import { createMcpApiDispatch, createPublicMcpExecutor, type ApiDispatch } from "../services/public-mcp/capabilities.js";
 import { createPublicMcpEvents } from "../services/public-mcp/events.js";
 import { createPublicMcpTransfers } from "../services/public-mcp/file-transfers.js";
@@ -466,6 +467,7 @@ describe("direct paired agent MCP through the task routes", () => {
     const update = { taskId, status: "done", requestId: randomUUID() };
     const updated = await direct(original, f.token, `${prefix}_update_task`, update);
     expect(updated.task.status).toBe("done");
+    expect(updated.url).toBe(created.url);
     expect(await direct(app, f.token, `${prefix}_update_task`, update)).toEqual(updated);
 
     const conflict = await send(app, f.token, `${prefix}_create_task`, { ...input, title: "Conflicting title" });
@@ -476,9 +478,11 @@ describe("direct paired agent MCP through the task routes", () => {
       id: taskId, title: input.title, description: input.description, status: "done",
       createdByAgentId: f.agentId, createdByUserId: null, assigneeAgentId: null, executionRunId: null, originKind: "manual",
     });
-    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, taskId))).toMatchObject([
+    const savedComments = await db.select().from(issueComments).where(eq(issueComments.issueId, taskId));
+    expect(savedComments).toMatchObject([
       { body: comment.body, authorAgentId: f.agentId, authorUserId: null },
     ]);
+    expect(replayedComment.url).toBe(`${origin}/${f.issuePrefix}/issues/${taskId}#comment-${savedComments[0]!.id}`);
     const history = await db.select().from(activityLog).where(and(eq(activityLog.companyId, f.companyId), eq(activityLog.entityId, taskId)));
     for (const action of ["issue.created", "issue.comment_added", "issue.updated"]) {
       expect(history.filter(entry => entry.action === action)).toMatchObject([{ actorType: "agent", actorId: f.agentId, runId: null }]);
@@ -839,6 +843,59 @@ describe("direct paired agent MCP through the task routes", () => {
     await denied();
     await db.update(dotRunnerAssignments).set({ projection, bindingGeneration: offer.bindingGeneration + 1 }).where(eq(dotRunnerAssignments.id, offer.id));
     await denied();
+  });
+
+  it("waits for Grok task read-back after a recorded finish and still requires fresh admission", async () => {
+    const f = await fixture();
+    const { run, offer } = await offerManagedWork(f);
+    const [task, unrelated] = await db.insert(issues).values([
+      { companyId: f.companyId, title: "Finished work", identifier: `${f.issuePrefix}-91`, status: "done", assigneeAgentId: f.agentId },
+      { companyId: f.companyId, title: "Unrelated lookup", status: "done" },
+    ]).returning();
+    await db.update(heartbeatRuns).set({ status: "running", driverKind: "grok_bot_mcp", runtimeMode: "native",
+      nativeIssueId: task!.id, nativeSessionId: offer.normalizedSessionId }).where(eq(heartbeatRuns.id, run.id));
+    await db.update(dotRunnerAssignments).set({ status: "settled", acceptedAt: new Date(), settledAt: new Date() })
+      .where(eq(dotRunnerAssignments.id, offer.id));
+    const app = makeApp();
+    const checkTask = (taskId = task!.identifier!) => send(app, f.token, "paperclip_grok_get_task", { taskId });
+    const expectBusy = (response: request.Response) => expect(response.body.result).toMatchObject({
+      isError: true, content: [{ text: expect.stringContaining("A managed assignment is active.") }],
+    });
+    expectBusy(await checkTask());
+    await db.insert(dotRunnerOperations).values({
+      companyId: f.companyId, assignmentId: offer.id, requestId: randomUUID(), digest: "finish", command: { action: "finish" },
+      status: "completed", outcome: { status: "completed" },
+    });
+    expectBusy(await checkTask(unrelated!.id));
+    expect((await send(app, f.token, "paperclip_grok_update_task", {
+      taskId: task!.id, title: "Forbidden update", requestId: randomUUID(),
+    })).body.result.isError).toBe(true);
+
+    const signal = () => publishLiveEvent({ companyId: f.companyId, type: "heartbeat.run.status",
+      payload: { agentId: f.agentId, runId: run.id, status: "succeeded" },
+    });
+    const timer = vi.spyOn(globalThis, "setTimeout");
+    const waitForRead = () => vi.waitFor(() => expect(timer.mock.calls.some(([, ms]) => ms === 3_500)).toBe(true), { timeout: 3_000 });
+    try {
+      const stillRunning = Promise.resolve(checkTask(task!.id));
+      await waitForRead();
+      signal();
+      expect((await stillRunning).body.result).toMatchObject({ isError: true,
+        content: [{ text: expect.stringContaining("Its work may still be finalizing.") }],
+      });
+
+      timer.mockClear();
+      const settling = Promise.resolve(checkTask());
+      await waitForRead();
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, run.id));
+      signal();
+      expect((await settling).body.result).toMatchObject({ isError: false,
+        structuredContent: { outcome: "completed", result: { task: { id: task!.id, title: "Finished work", status: "done" } } },
+      });
+    } finally {
+      timer.mockRestore();
+    }
+    expect(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agentId))).toEqual([{ id: run.id }]);
   });
 
   it("fences direct reads and writes during an unresolved offer and its recovery hold", async () => {

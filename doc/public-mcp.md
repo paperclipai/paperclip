@@ -12,6 +12,11 @@ Dot, Grok Bot and Claude Duet use a separate agent grant on `/mcp/runner`. A dir
 lookup through that connection retains the agent's identity. Never substitute
 a person's `/mcp/paperclip` grant when an agent operation is unavailable.
 
+Successful direct task creates, edits and comments return a `url` in the
+result. A comment link opens the task at the saved comment. Retry with
+the same request ID and arguments to receive the original receipt. If an
+older receipt has no link, read the task to get its URL.
+
 ## Connect an existing Claude Duet
 
 Ask your administrator to enable **Claude Duet** in experimental settings.
@@ -26,11 +31,19 @@ separate Claude account. The name you choose identifies the agent in
 Paperclip. Any Claude conversation with access to the connector can act
 as that agent within the selected company.
 
-1. Choose **Claude Duet** when inviting an existing agent. Give it a name
-   and complete any required hiring approval.
-2. Copy the server URL into a new custom connector in Claude. Use OAuth
-   with automatic registration. Only reconnect an existing connector if it
-   belongs to this agent.
+On [Claude Team or Enterprise](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp),
+adding a custom connector can make its name and server URL visible to
+other members. Ask an owner to add it if needed. Each member signs in
+separately with OAuth. Never add shared credentials or put a pairing
+code in the connector settings.
+
+1. In **Agents**, choose **New Agent** and then **Invite an external agent**
+   before entering a name. Select **Claude Duet**, give it a name and
+   complete any required hiring approval.
+2. Use your organization's listing for the server URL if available.
+   Otherwise, add a custom connector with that URL. Choose **OAuth** and
+   **Claude’s OAuth client (CIMD)**. In Claude Connectors, choose **Connect**.
+   Only reconnect an existing connection if it belongs to this agent.
 3. On Paperclip's consent page, paste the one-use code from the invitation.
    Check the company, agent and permissions before approving. Keep the code
    out of chat. If it expires, use **Create new code**.

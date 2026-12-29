@@ -52,7 +52,6 @@ import {
   DropdownMenuTrigger,
 } from "./ui/dropdown-menu";
 import { Flyout, FlyoutContent, FlyoutTrigger } from "./ui/flyout";
-import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
 import { useScrollbarWhileScrolling } from "./side-panel/use-scrollbar-while-scrolling";
 
 export const PIN_PICKER_PAGE_SIZE = 24;
@@ -250,20 +249,6 @@ export function mergeReorderedAgentPinKeys(
   });
 }
 
-function tileTooltipSummary(item: SidebarPinnedAgentItem): string {
-  const parts: string[] = [item.agent.name];
-  if (item.agent.title) parts.push(item.agent.title);
-  if (item.isRunning) parts.push("Working");
-  else if (item.hasError) parts.push("Needs attention");
-  else if (item.isPaused) parts.push("Paused");
-  if (item.unreadCount > 0) {
-    parts.push(`${item.unreadCount} unread`);
-  } else if (item.isUnread) {
-    parts.push("Unread");
-  }
-  return parts.join(" · ");
-}
-
 function tileUnreadLabel(item: SidebarPinnedAgentItem): string | undefined {
   if (item.unreadCount > 0) {
     return `${item.unreadCount} unread ${item.unreadCount === 1 ? "message" : "messages"} from ${item.agent.name}`;
@@ -409,7 +394,6 @@ function SortableAgentGridTile({
 }) {
   const isPresent = useIsPresent();
   const canDrag = canPin && item.isPinned && isPresent;
-  const [tooltipOpen, setTooltipOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [prevRunning, setPrevRunning] = useState(item.isRunning);
   const [settlingToIdle, setSettlingToIdle] = useState(false);
@@ -503,41 +487,35 @@ function SortableAgentGridTile({
           sortable.isDragging && "rounded-lg bg-sidebar-accent/40 opacity-25",
         )}
       >
-      <Tooltip
-        open={isAnyDragging || !isPresent || menuOpen ? false : tooltipOpen}
-        onOpenChange={(next) => setTooltipOpen(isAnyDragging || !isPresent || menuOpen ? false : next)}
-      >
-        <TooltipTrigger asChild>
-          <NavLink
-            to={item.to}
-            draggable={false}
-            onClick={(event) => {
-              if (!isPresent || shouldSuppressClick()) {
-                event.preventDefault();
-                return;
-              }
-              onNavigate();
-            }}
-            data-slot={isPresent ? "pinned-agent-tile" : "pinned-agent-tile-exiting"}
-            data-agent-id={item.agent.id}
-            data-working={item.isRunning ? "true" : undefined}
-            className={cn(
-              "relative flex w-full min-w-0 flex-col items-center gap-1 rounded-lg px-1 pt-2 pb-1.5 text-center text-muted-foreground transition-colors outline-none hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-ring aria-[current=page]:bg-sidebar-accent aria-[current=page]:text-sidebar-accent-foreground aria-[current=page]:ring-1 aria-[current=page]:ring-border",
-              item.isRunning && "pinned-agent-tile-working",
-              canDrag && isAnyDragging && "cursor-grabbing",
-            )}
+        <NavLink
+          to={item.to}
+          draggable={false}
+          onClick={(event) => {
+            if (!isPresent || shouldSuppressClick()) {
+              event.preventDefault();
+              return;
+            }
+            onNavigate();
+          }}
+          data-slot={isPresent ? "pinned-agent-tile" : "pinned-agent-tile-exiting"}
+          data-agent-id={item.agent.id}
+          data-working={item.isRunning ? "true" : undefined}
+          className={cn(
+            "relative flex w-full min-w-0 flex-col items-center gap-1 rounded-lg px-1 pt-2 pb-1.5 text-center text-muted-foreground transition-colors outline-none hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-ring aria-[current=page]:bg-sidebar-accent aria-[current=page]:text-sidebar-accent-foreground aria-[current=page]:ring-1 aria-[current=page]:ring-border",
+            canDrag && isAnyDragging && "cursor-grabbing",
+          )}
+        >
+          <span
+            className="relative inline-flex items-center justify-center"
+            data-working-animated={useLiveWorkingCharacter ? "true" : undefined}
           >
             <span
-              className="relative inline-flex items-center justify-center"
-              data-working-animated={useLiveWorkingCharacter ? "true" : undefined}
-            >
-              {item.isRunning && (
-                <span
-                  data-slot="pinned-agent-working-glow"
-                  aria-hidden
-                  className="pinned-agent-working-aura pointer-events-none absolute -inset-1 rounded-full"
-                />
+              data-slot={item.isRunning ? "pinned-agent-working-glow" : undefined}
+              className={cn(
+                "inline-flex items-center justify-center",
+                item.isRunning && "pinned-agent-working-character",
               )}
+            >
               {useLiveWorkingCharacter ? (
                 <AgentCharacter
                   agent={item.agent}
@@ -553,17 +531,13 @@ function SortableAgentGridTile({
               ) : (
                 <AgentAvatar agent={item.agent} size={48} />
               )}
-              <AgentTileStatusDot item={item} />
             </span>
-            <span className="w-full truncate text-(length:--text-micro) font-medium leading-tight">
-              {item.agent.name}
-            </span>
-          </NavLink>
-        </TooltipTrigger>
-        <TooltipContent side="bottom" sideOffset={4}>
-          {tileTooltipSummary(item)}
-        </TooltipContent>
-      </Tooltip>
+            <AgentTileStatusDot item={item} />
+          </span>
+          <span className="w-full truncate text-(length:--text-micro) font-medium leading-tight">
+            {item.agent.name}
+          </span>
+        </NavLink>
 
       {!isAnyDragging && isPresent && (
         <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>

@@ -50,11 +50,16 @@ the original request.
 
 If a connected Bot still shows older Paperclip tools after an upgrade, select
 **Copy tool refresh prompt** in Runtime and paste it into that Bot’s chat.
-Grok checks the saved tools and task creation status options, then uses
-`RestartMcpServers` once if it needs to refresh them.
-This briefly reconnects all installed MCP servers. The saved Paperclip
-connection, credentials, permissions, app settings, and routine stay in place.
-Grok checks that the direct task tools are available without calling them.
+Grok checks the saved tools, the `backlog` and `todo` creation statuses,
+`includeAttachments` on `paperclip_grok_get_task`, and `receiptOnly` on
+`paperclip_grok_request_work`. If a check fails, Grok uses
+`RestartMcpServers` once only after confirming the restart scope and that
+every affected connection and Bot is idle. It then repeats all checks.
+If scope or idleness is uncertain, or other work is active, Grok stops.
+The restart briefly reconnects all installed MCP servers and may affect
+other Bots. It keeps the saved Paperclip connection, credentials,
+permissions, app settings, and routine.
+Grok inspects the task tool schemas without calling them.
 
 If Runtime shows **Agent access ended**, inspect and stop any open work, then
 use **Disconnect agent access** to remove the old pairing. Select **Reconnect
@@ -111,6 +116,11 @@ alone does not confirm an attachment. The list contains metadata for up to
 10 files. An available empty list means there are no attachments.
 If the list is unavailable or truncated, explain that you could not verify
 the full list.
+
+After a completed managed finish, `paperclip_grok_get_task` can briefly wait
+for that same task's run to settle. If Paperclip says the work may still be
+finalizing, check the saved task in Paperclip or retry the read. Avoid repeating
+the write or starting another turn to verify it.
 
 For “Save this for later and assign the launch agent,” set the assignee and
 `status: "backlog"` to save it without scheduling work. Omit `status` to

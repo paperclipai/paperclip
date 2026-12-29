@@ -137,18 +137,48 @@ a correction arrives too late. Unread corrections stay queued for follow-up.
 Invitations continue to install v10. Before testing v11, verify the exact manifest, client,
 detector and instructions hashes through tenant ingress. The unversioned
 `identify` response must include `"11"` in `supportedClientVersions`.
-Use the [v11 instructions](../server/src/services/scripts/v11/instructions.md)
-for a fresh installation or an explicit upgrade of an idle, verified v10
-binding. An upgrade keeps that binding's v10 state directory, lock and
-journal. List hooks including disabled registrations and pass the exact
-enabled script path to `upgrade --hook-script`, including any numeric suffix.
-Stop if there is no unique match. Keep the registration ID and cadence,
-and leave unrelated hooks alone. The installer publishes the skill and
-wrapper and blocks stale v10 workers before registering v11. If interrupted,
-keep the binding idle and repeat the upgrade with the same path. Use a new
-binding for a rollback to v10. Check that the installed client reports
-the same script path. Verify the expanded catalog and confirm a separate
-autonomous wake actually executes v11 pickup and saves its result.
+An upgrade keeps the existing v10 state directory, lock and journal. First
+check that work, questions and uncertain operations have settled. Keep the
+binding idle until both the installed client and the actual registration
+agree. List hooks including disabled definitions and require one matching
+hook, enabled every five seconds with no arguments. Retain its ID and
+absolute path for cleanup. Leave all other hooks alone.
+
+**File registration.** When Muse runs the client-owned private executable,
+follow the [v11 instructions](../server/src/services/scripts/v11/instructions.md).
+Pass the exact registered path to `upgrade --hook-script`, including any
+numeric suffix. Check the returned `detectorScriptPath` against that path.
+If interrupted, resume on that same path.
+
+**Inline registration.** Some Muse installations take a `script` value and
+save their own numbered copy with mode 0660. The client rejects this file as
+an upgrade target. Keep its permissions intact. With an approved checkout,
+generate the instruction for that specific connection on the operator's computer.
+
+```sh
+node scripts/muse-managed-upgrade.mjs <https-origin> <binding-uuid> <generation> <company-uuid> <agent-uuid>
+```
+
+The generator reads local release files and prints a prompt. Compare the
+IDs with the paired scope and paste the prompt in personal Muse. Keep the
+following two paths separate.
+
+1. Muse owns the registered copy. Update it through `hooks.update` on the
+   same ID with the exact two-line public v11 wrapper. Verify the listed
+   copy's path, ownership, mode, hash and schedule before proceeding. An
+   uncertain response requires a fresh listing. Never add a second hook.
+2. The installed client owns the original 0700 source. Only after verifying
+   the registered v11 copy, run the supplied upgrade on that private source.
+   Check `detectorScriptPath` against the source. Both files must now have
+   the same v11 hash. Record the actual registered path for removal.
+
+If the update succeeds and local activation fails, a v11 wake can arrive
+before the worker can pick up work. Keep the binding idle. Resume the same
+procedure from the observed file pair. Stop on any discrepancy. A rollback
+to v10 requires a new binding after outstanding effects are reconciled.
+For either registration method, check the expanded catalog, end the setup
+turn and verify that a new assignment wakes v11 independently and produces
+the requested durable result.
 
 After a verified background response, the agent can still be finishing setup. Wait for the agent to show ready. If an idle create or comment arrives during that transition, Paperclip allows up to one second for setup to finish before returning a retryable 503. Reuse the original request ID and payload. Paused or revoked agents cannot use this wait to regain access.
 

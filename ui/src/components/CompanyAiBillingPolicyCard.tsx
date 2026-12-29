@@ -21,7 +21,7 @@ export function CompanyAiBillingPolicyCard({
   onChangePolicy,
   isSaving = false,
   error = null,
-  subscriptionSummary = "Connected ChatGPT / Claude / Gemini subscriptions",
+  subscriptionSummary = "Connected ChatGPT, Claude, Grok, and Antigravity (paid credits off) subscriptions",
 }: CompanyAiBillingPolicyCardProps) {
   const [confirmRelax, setConfirmRelax] = useState(false);
   const isLocked = policy === "subscription_only";
@@ -78,7 +78,7 @@ export function CompanyAiBillingPolicyCard({
               {isLocked && <Badge variant="secondary">Active</Badge>}
             </div>
             <p className="mt-1.5 text-xs text-muted-foreground">
-              Agents may only run on connected ChatGPT / Claude subscriptions. Paid API keys, provider credits, and hosted starter/managed credits are blocked. If the subscription hits a limit, runs fail closed with zero overages.
+              Agents may only run on connected ChatGPT, Claude, Grok, or Google Antigravity (paid credits off) subscriptions. Metered API keys, cloud routing, and hosted starter/managed credits are blocked fail-closed.
             </p>
           </button>
 
@@ -145,7 +145,7 @@ export function CompanyAiBillingPolicyCard({
             </Badge>
           </div>
           <div className="flex items-center justify-between px-4 py-2.5">
-            <span className="text-muted-foreground">Metered API keys (OpenAI, Anthropic, Gemini, xAI, DeepSeek)</span>
+            <span className="text-muted-foreground">Metered API keys &amp; cloud routing (OpenAI, Anthropic, Google, xAI, Cursor, OpenRouter, Kimi, Copilot, Bedrock/Vertex/Foundry)</span>
             <Badge variant="outline" className={cn(isLocked && "border-destructive/40 bg-destructive/10 text-destructive")}>
               {isLocked ? "Blocked by policy" : "Allowed"}
             </Badge>
@@ -157,6 +157,10 @@ export function CompanyAiBillingPolicyCard({
             </Badge>
           </div>
         </div>
+
+        <p className="text-xs text-muted-foreground">
+          External gateways and bots (for example Dot, Muse, Hermes, or OpenClaw gateways) and overage billing enabled inside a provider&apos;s own account settings are controlled outside Paperclip.
+        </p>
 
         {error && (
           <div role="alert" className="flex items-start gap-2.5 rounded-xl border border-destructive/40 bg-destructive/10 px-4 py-3 text-xs">

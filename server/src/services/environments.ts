@@ -1336,6 +1336,29 @@ export function environmentService(db: Db) {
      * an existing row is returned untouched.
      */
     ensureLocalEnvironment: async (_companyId?: string): Promise<Environment> => {
+      const existingFirst = await db
+        .select()
+        .from(environments)
+        .where(eq(environments.driver, "local"))
+        .limit(1)
+        .then((rows) => rows[0] ?? null);
+      if (existingFirst) {
+        const existingMetadata = (existingFirst.metadata ?? {}) as Record<string, unknown>;
+        if (!isCloudManagedInstance() || existingMetadata.managedByPaperclip === true) {
+          return toEnvironment(existingFirst);
+        }
+        const adopted = await db
+          .update(environments)
+          .set({
+            metadata: { ...existingMetadata, managedByPaperclip: true },
+            updatedAt: new Date(),
+          })
+          .where(eq(environments.id, existingFirst.id))
+          .returning()
+          .then((rows) => rows[0] ?? existingFirst);
+        return toEnvironment(adopted);
+      }
+
       const now = new Date();
       const insert = () =>
         db

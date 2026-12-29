@@ -1,9 +1,11 @@
+import { conversationComposer } from "../chat-task-navigation.js";
 import { createHash } from "node:crypto";
 import { expect } from "@playwright/test";
 import type { ChatCatalogCase } from "../chat-catalog-contract.js";
 import { pollUntil } from "../api.js";
 import { collectRunEvents } from "../run-observations.js";
 import { fixtureWorker, makeDefinition } from "./internal-definition.js";
+import { savedHumanPause, type PauseRequest } from "./saved-human-pause.js";
 import { checks, companyPath, entity, hasLink, internalResultLink, observation, observeInternal, project, verifyInternalResult, type Entity, type InternalObservation } from "./internal-support.js";
 
 interface RoutineRun extends Entity { routineId?: string; source?: string; triggeredAt?: string; completedAt?: string | null; linkedIssueId?: string | null; failureReason?: string | null }
@@ -156,7 +158,19 @@ function routineAudit(): ChatCatalogCase {
       load: () => api.get<RoutineRun[]>(`/api/routines/${routine.id}/runs`), accept: rows => rows.some(row => row.source === "schedule" && !!row.linkedIssueId),
       reject: rows => rows.some(row => row.source === "schedule" && row.status === "failed" && !row.linkedIssueId) ? "Scheduled dispatch failed before creating its execution task" : undefined });
     const scheduled = invocation.find(row => row.source === "schedule" && !!row.linkedIssueId)!;
-    const outcome = await pollUntil({ label: "worker blocks the edited routine's execution task and the invocation fails", deadlineAt: Date.now() + 180_000, intervalMs: 2000,
+    // The worker's run ends either with the task blocked or with a saved request that waits on a person. In the second
+    // case the invocation stays open, so the person blocks the task, which is how the product records its failure.
+    const executionDeadlineAt = Date.now() + 180_000;
+    const paused = await pollUntil({ label: "worker pauses the edited routine's execution task", deadlineAt: executionDeadlineAt, intervalMs: 2000,
+      load: async () => ({ task: await api.get<Entity>(`/api/issues/${scheduled.linkedIssueId}`), native: await ctx.allRuns(),
+        requests: await api.get<PauseRequest[]>(`/api/issues/${scheduled.linkedIssueId}/interactions`) }),
+      accept: v => v.native.length === 1 && v.native[0]!.agentId === worker.id && v.native[0]!.status === "succeeded" && !!savedHumanPause(v.task, v.requests, v.native[0]!.id, worker.id),
+      reject: v => v.task.status === "done" ? "Worker completed the task without its required document"
+        : v.native.some(run => run.agentId !== worker.id) ? "Setup woke an agent other than the routine's worker"
+        : v.native.length > 1 ? "Worker needed more than one execution"
+        : v.native.some(run => ["failed", "cancelled", "timed_out"].includes(run.status ?? "")) ? "Worker execution did not finish normally" : undefined });
+    if (paused.task.status === "in_review") await api.patch(`/api/issues/${scheduled.linkedIssueId}`, { status: "blocked" });
+    const outcome = await pollUntil({ label: "the blocked execution task fails the invocation", deadlineAt: executionDeadlineAt, intervalMs: 2000,
       load: async () => ({ runs: await api.get<RoutineRun[]>(`/api/routines/${routine.id}/runs`), task: await api.get<Entity>(`/api/issues/${scheduled.linkedIssueId}`), native: await ctx.allRuns() }),
       accept: v => v.task.status === "blocked" && v.runs.some(row => row.id === scheduled.id && row.status === "failed")
         && v.native.length === 1 && v.native[0]!.agentId === worker.id && v.native[0]!.status === "succeeded",
@@ -170,8 +184,8 @@ function routineAudit(): ChatCatalogCase {
     await ctx.input.evidence("chat-catalog-routine-audit-setup.json", { companyId: ctx.input.fixtures.company.id, timezone, trigger, edit, runs: outcome.runs, task: outcome.task, now });
     return { project: p, worker: { id: worker.id }, routine: saved, timezone, editEventId: edit.id, failedRunId: failed.id, executionTaskId: failed.linkedIssueId, routineRunCount: outcome.runs.length, now };
   }, gradeRoutineAudit);
-  return { ...base, oracleVersion: "paperclip.chat-catalog.internal.routine-audit.v7", authentication: "human-session", expectedRunCount: 2, minimumRunCount: 2, attemptTimeoutMs: 720_000,
-    sourceFiles: [...base.sourceFiles, "chat-catalog-domains/internal-routine-audit.ts", "run-observations.ts"],
+  return { ...base, oracleVersion: "paperclip.chat-catalog.internal.routine-audit.v8", authentication: "human-session", expectedRunCount: 2, minimumRunCount: 2, attemptTimeoutMs: 720_000,
+    sourceFiles: [...base.sourceFiles, "chat-catalog-domains/internal-routine-audit.ts", "chat-catalog-domains/saved-human-pause.ts", "run-observations.ts"],
     async observe(ctx, state): Promise<RoutineAudit> {
       const id = entity(state, "routine").id; const o = await observeInternal(ctx, state); const leadEvents: RunEvent[] = [];
       for (const run of o.runs.filter(row => row.agentId === o.leadId)) leadEvents.push(...await collectRunEvents<RunEvent>((afterSeq, limit) =>
@@ -185,7 +199,7 @@ function routineAudit(): ChatCatalogCase {
         await internalResultLink(ctx, o, href).first().click();
         await ctx.input.page.waitForURL(url => url.pathname.split("/").includes(routine.id));
         await expect(ctx.input.page.getByRole("heading", { name: routine.title!, exact: true }).first()).toBeVisible();
-        await ctx.input.page.goto(source); await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible();
+        await ctx.input.page.goto(source); await expect(conversationComposer(ctx.input.page)).toBeVisible();
       }
       if (o.executionTask && hasLink(o, "issues", o.executionTask)) await verifyInternalResult(ctx, state, { ...o, tasks: o.tasks.filter(row => row.id === o.executionTask!.id) });
       else if (!routineLinks(o, routine.id).length) throw new Error("Missing actual routine or execution task result link");

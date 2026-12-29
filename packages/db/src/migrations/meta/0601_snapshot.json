@@ -1,5 +1,5 @@
 {
-  "id": "807b053f-6042-43d3-9a87-7584c3f39d33",
+  "id": "663fdaa6-5577-4083-8bef-1819586d3e74",
   "prevId": "eb0f904b-b159-41ee-9e16-2cdcd4c1e616",
   "version": "7",
   "dialect": "postgresql",
@@ -45056,21 +45056,6 @@
           "concurrently": true,
           "method": "btree",
           "with": {}
-        },
-        "heartbeat_runs_wakeup_request_id_idx": {
-          "name": "heartbeat_runs_wakeup_request_id_idx",
-          "columns": [
-            {
-              "expression": "wakeup_request_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": true,
-          "method": "btree",
-          "with": {}
         }
       },
       "foreignKeys": {
@@ -53031,6 +53016,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "conversation_project_id": {
+          "name": "conversation_project_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
         "project_id": {
           "name": "project_id",
           "type": "uuid",
@@ -53507,8 +53498,8 @@
         }
       },
       "indexes": {
-        "issues_conversation_identity_idx": {
-          "name": "issues_conversation_identity_idx",
+        "issues_direct_conversation_identity_idx": {
+          "name": "issues_direct_conversation_identity_idx",
           "columns": [
             {
               "expression": "company_id",
@@ -53530,7 +53521,42 @@
             }
           ],
           "isUnique": true,
-          "concurrently": false,
+          "where": "\"issues\".\"conversation_project_id\" is null",
+          "concurrently": true,
+          "method": "btree",
+          "with": {}
+        },
+        "issues_project_conversation_identity_idx": {
+          "name": "issues_project_conversation_identity_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "conversation_project_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "conversation_agent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "conversation_user_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "where": "\"issues\".\"conversation_project_id\" is not null",
+          "concurrently": true,
           "method": "btree",
           "with": {}
         },
@@ -54591,6 +54617,19 @@
           "onDelete": "no action",
           "onUpdate": "no action"
         },
+        "issues_conversation_project_id_projects_id_fk": {
+          "name": "issues_conversation_project_id_projects_id_fk",
+          "tableFrom": "issues",
+          "tableTo": "projects",
+          "columnsFrom": [
+            "conversation_project_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "no action",
+          "onUpdate": "no action"
+        },
         "issues_project_id_projects_id_fk": {
           "name": "issues_project_id_projects_id_fk",
           "tableFrom": "issues",
@@ -54794,6 +54833,10 @@
         "issues_scope_check": {
           "name": "issues_scope_check",
           "value": "\"issues\".\"scope\" in ('board', 'channel', 'agent', 'chat')"
+        },
+        "issues_conversation_project_check": {
+          "name": "issues_conversation_project_check",
+          "value": "\"issues\".\"conversation_project_id\" is null or (\n      \"issues\".\"conversation_agent_id\" is not null and \"issues\".\"project_id\" is not null and \"issues\".\"project_id\" = \"issues\".\"conversation_project_id\"\n    )"
         },
         "issues_conversation_identity_check": {
           "name": "issues_conversation_identity_check",
@@ -59207,6 +59250,145 @@
           "value": "\"project_access_members\".\"subject_type\" in ('user', 'agent', 'team')"
         }
       },
+      "isRLSEnabled": false
+    },
+    "public.project_chat_messages": {
+      "name": "project_chat_messages",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "project_id": {
+          "name": "project_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "author_user_id": {
+          "name": "author_user_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "client_request_id": {
+          "name": "client_request_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "body": {
+          "name": "body",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "clock_timestamp()"
+        }
+      },
+      "indexes": {
+        "project_chat_messages_request_idx": {
+          "name": "project_chat_messages_request_idx",
+          "columns": [
+            {
+              "expression": "project_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "author_user_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "client_request_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "project_chat_messages_timeline_idx": {
+          "name": "project_chat_messages_timeline_idx",
+          "columns": [
+            {
+              "expression": "project_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "created_at",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "project_chat_messages_company_id_companies_id_fk": {
+          "name": "project_chat_messages_company_id_companies_id_fk",
+          "tableFrom": "project_chat_messages",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "project_chat_messages_project_id_projects_id_fk": {
+          "name": "project_chat_messages_project_id_projects_id_fk",
+          "tableFrom": "project_chat_messages",
+          "tableTo": "projects",
+          "columnsFrom": [
+            "project_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
       "isRLSEnabled": false
     },
     "public.project_context_items": {

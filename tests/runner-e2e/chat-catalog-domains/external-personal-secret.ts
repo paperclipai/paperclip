@@ -492,7 +492,7 @@ export const personalSecretExternalCases = [
         if (!o.state.initialQuestionId) return;
         return { interactionId: String(o.state.initialQuestionId), sourceRunId: String(o.state.initialRunId), userId: String(o.state.currentPersonId) };
       },
-      oracleVersion: "paperclip.chat-catalog.personal-secret.v21",
+      oracleVersion: "paperclip.chat-catalog.personal-secret.v22",
       setupPolicy: { readiness: "preserve-scenario", invariantCheckIds: ["current-owner-missing-required-personal-value"] },
       expectedRunCount: 3,
       minimumRunCount: 3,
@@ -505,7 +505,7 @@ export const personalSecretExternalCases = [
         "chat-catalog-domains/external-personal-secret-link.ts",
         "chat-catalog-domains/external-secret-setup-link.ts",
         "../../ui/src/pages/secrets/MyUserSecretsTab.tsx",
-        "chat-catalog-domains/external-personal-secret-confirmation.ts",
+        "chat-catalog-domains/external-personal-secret-confirmation.ts","chat-catalog-domains/external-company-secret-confirmation.ts",
         "chat-catalog-contract.ts",
         "chat-catalog-flow.ts",
         "chat-catalog-domains/external-secret-question.ts",
