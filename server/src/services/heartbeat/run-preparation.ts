@@ -1,3 +1,5 @@
+import { deriveTaskKey } from "./task-session-reset.js";
+export { deriveTaskKey };
 import type { DurableIssueWake } from "../durable-issue-wakeup.js";
 import { withReplyContext } from "../comment-replies.js";
 import { ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
@@ -1706,21 +1708,6 @@ export async function createManagedMcpRunConfig(input: {
     managedMcpOnly: true,
     gateways: managedGateways,
   };
-}
-
-export function deriveTaskKey(
-  contextSnapshot: Record<string, unknown> | null | undefined,
-  payload: Record<string, unknown> | null | undefined,
-) {
-  return (
-    readNonEmptyString(contextSnapshot?.taskKey) ??
-    readNonEmptyString(contextSnapshot?.taskId) ??
-    readNonEmptyString(contextSnapshot?.issueId) ??
-    readNonEmptyString(payload?.taskKey) ??
-    readNonEmptyString(payload?.taskId) ??
-    readNonEmptyString(payload?.issueId) ??
-    null
-  );
 }
 
 function mergeWakeCommentIds(...values: Array<unknown>): string[] {

@@ -509,7 +509,7 @@ export async function executionProjectionsForRuns(
     const { runId, provider, offeredAt, offered, matchingGrokSession, controllerGeneration, phase } = assignment;
     if (dotJournalProviderByRun.get(runId) !== provider) continue;
     if (offered) {
-      waitingByRun.set(runId, provider === "openai_dot" ? { provider } : { provider, offeredAt });
+      waitingByRun.set(runId, { provider, offeredAt });
       if (provider === "claude_duet") duetBindingByRun.set(runId, assignment.bindingId);
     }
     const coordinator = coordinatorByRun.get(runId);
