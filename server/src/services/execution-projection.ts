@@ -1,4 +1,4 @@
-import { and, desc, eq, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, gt, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { inUuidArray, textAsUuid } from "../database-id-filter.js";
 import {
   agents,
@@ -24,6 +24,8 @@ import { pendingRunCleanupRunIds } from "./execution-blocker.js";
 import { nativeSessionCleanupBlock } from "../vendor/paperclip-runner/index.js";
 import { isAgentAwaitingSetup } from "../modules/agent-lifecycle/index.js";
 import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./native-runtime/status-arbiter.js";
+import { isExternalRunnerControllerHandoff } from "./native-runtime/native-runner-recovery-contract.js";
+import { activeNativeReviewRunIds, readNativeReviewAssignmentContext } from "./native-runtime/native-review-participant.js";
 import { agentQueueLinesForRuns } from "./heartbeat/queued-run-line.js";
 import { isAcknowledgedLegacyUserStop } from "./run-cancellation.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
@@ -117,10 +119,9 @@ const externalProviderLabels = {
   openai_dot: "Dot",
   grok_bot: "Grok Bot",
 } as const;
-type WaitingExternalProvider = {
-  provider: keyof typeof externalProviderLabels;
-  offeredAt?: Date;
-};
+type ExternalProviderWait =
+  | { provider: keyof typeof externalProviderLabels; offeredAt?: Date; reconnecting?: false }
+  | { provider: "grok_bot"; reconnecting: true };
 type Recovery = Pick<
   typeof issueRecoveryActions.$inferSelect,
   "cause" | "nextAction"
@@ -206,6 +207,13 @@ export async function executionProjectionsForRuns(
   const dotJournalProviderByRun = new Map<string, typeof dotAgentBindings.$inferSelect.providerKind>();
   for (const id of externalRunIds("openai_dot_mcp")) dotJournalProviderByRun.set(id, "openai_dot");
   for (const id of externalRunIds("grok_bot_mcp")) dotJournalProviderByRun.set(id, "grok_bot");
+  const dotAssignmentOffered = and(eq(dotRunnerAssignments.status, "offered"), isNull(dotRunnerAssignments.acceptedAt));
+  const liveGrokAssignment = and(
+    eq(dotAgentBindings.providerKind, "grok_bot"), eq(dotAgentBindings.status, "ready"),
+    gt(dotRunnerAssignments.expiresAt, now),
+    or(and(dotAssignmentOffered, gt(dotRunnerAssignments.acceptBy, now)),
+      and(eq(dotRunnerAssignments.status, "accepted"), isNotNull(dotRunnerAssignments.acceptedAt))),
+  );
   const queuedRuns = runs.filter((run) => run.status === "queued");
   const unstartedQueuedRuns = queuedRuns.filter((run) => !run.startedAt);
   const unstartedAgentIds = [...new Set(unstartedQueuedRuns.map((run) => run.agentId))];
@@ -233,7 +241,7 @@ export async function executionProjectionsForRuns(
     pending,
     recovery,
     museOffered,
-    dotJournalOffered,
+    dotJournalAssignments,
     unstartedAgentRows,
     runningAgentRows,
     routineHolders,
@@ -319,6 +327,18 @@ export async function executionProjectionsForRuns(
           runId: dotRunnerAssignments.runId,
           provider: dotAgentBindings.providerKind,
           offeredAt: dotRunnerAssignments.createdAt,
+          offered: sql<boolean>`(${dotAssignmentOffered})`,
+          assignmentControllerGeneration: dotRunnerAssignments.controllerGeneration,
+          controllerGeneration: nativeRunFinalizations.controllerGeneration,
+          recoveryState: nativeRunFinalizations.recoveryState,
+          leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt,
+          phase: nativeRunFinalizations.phase,
+          lastRecoveryDisposition: sql<string | null>`${nativeRunFinalizations.recoveryHistory} -> -1 ->> 'disposition'`,
+          lastRecoveryAt: sql<string | null>`${nativeRunFinalizations.recoveryHistory} -> -1 ->> 'at'`,
+          matchingGrokSession: sql<boolean>`${heartbeatRuns.id} is not null`,
+          ownsTask: sql<boolean>`${issues.id} is not null`,
+          nativeReviewInteractionId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'nativeReviewInteractionId'`,
+          nativeReviewDecisionId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'nativeReviewDecisionId'`,
         })
         .from(dotRunnerAssignments)
         .innerJoin(dotAgentBindings, and(
@@ -328,11 +348,33 @@ export async function executionProjectionsForRuns(
           eq(dotAgentBindings.generation, dotRunnerAssignments.bindingGeneration),
           isNull(dotAgentBindings.revokedAt),
         ))
+        .leftJoin(nativeRunFinalizations, and(
+          liveGrokAssignment,
+          eq(nativeRunFinalizations.runId, dotRunnerAssignments.runId),
+          eq(nativeRunFinalizations.companyId, dotRunnerAssignments.companyId),
+          eq(nativeRunFinalizations.recoveryState, "awaiting_runner_reattach"),
+          eq(nativeRunFinalizations.phase, "observed"),
+          isNull(nativeRunFinalizations.resultId),
+          isNull(nativeRunFinalizations.failureCode),
+        ))
+        .leftJoin(heartbeatRuns, and(
+          eq(heartbeatRuns.id, nativeRunFinalizations.runId),
+          eq(heartbeatRuns.nativeIssueId, nativeRunFinalizations.issueId),
+          eq(heartbeatRuns.companyId, dotRunnerAssignments.companyId),
+          eq(heartbeatRuns.agentId, dotRunnerAssignments.agentId),
+          eq(heartbeatRuns.nativeSessionId, textAsUuid(dotRunnerAssignments.normalizedSessionId)),
+          sql`coalesce(${heartbeatRuns.nativePhase}, '') not in ('terminal_failure', 'turn_stopping', 'turn_stopped')`,
+          isNull(heartbeatRuns.errorCode),
+        ))
+        .leftJoin(issues, and(
+          eq(issues.id, heartbeatRuns.nativeIssueId), eq(issues.companyId, heartbeatRuns.companyId),
+          eq(issues.assigneeAgentId, heartbeatRuns.agentId),
+          or(eq(issues.checkoutRunId, heartbeatRuns.id), eq(issues.executionRunId, heartbeatRuns.id)),
+        ))
         .where(and(
           eq(dotRunnerAssignments.companyId, companyId),
           inUuidArray(dotRunnerAssignments.runId, [...dotJournalProviderByRun.keys()]),
-          sql`${dotRunnerAssignments.status} = 'offered'`,
-          isNull(dotRunnerAssignments.acceptedAt),
+          or(dotAssignmentOffered, isNotNull(heartbeatRuns.id)),
         )))
       : Promise.resolve([]),
     unstartedAgentIds.length
@@ -453,12 +495,25 @@ export async function executionProjectionsForRuns(
       : Promise.resolve([]),
   ]));
 
-  const waitingByRun = new Map<string, WaitingExternalProvider>();
+  const coordinatorByRun = new Map(coordinators.map(row => [row.runId, row]));
+  const waitingByRun = new Map<string, ExternalProviderWait>();
   for (const { runId, offeredAt } of museOffered) waitingByRun.set(runId, { provider: "muse", offeredAt });
-  for (const { runId, provider, offeredAt } of dotJournalOffered) {
-    if (dotJournalProviderByRun.get(runId) === provider) {
-      waitingByRun.set(runId, provider === "grok_bot" ? { provider, offeredAt } : { provider });
+  const reviewHandoffs: string[] = [];
+  for (const assignment of dotJournalAssignments) {
+    const { runId, provider, offeredAt, offered, matchingGrokSession, controllerGeneration, phase } = assignment;
+    if (dotJournalProviderByRun.get(runId) !== provider) continue;
+    if (offered) waitingByRun.set(runId, provider === "grok_bot" ? { provider, offeredAt } : { provider });
+    const coordinator = coordinatorByRun.get(runId);
+    if (provider === "grok_bot" && matchingGrokSession && controllerGeneration !== null && phase && coordinator &&
+        !coordinator.resultId && !coordinator.failureCode &&
+        isExternalRunnerControllerHandoff({ ...assignment, controllerGeneration, phase, now })) {
+      if (readNativeReviewAssignmentContext(assignment)) reviewHandoffs.push(runId);
+      else if (assignment.ownsTask) waitingByRun.set(runId, { provider, reconnecting: true });
     }
+  }
+  if (reviewHandoffs.length) {
+    const valid = await read(() => activeNativeReviewRunIds(db, companyId, reviewHandoffs));
+    for (const runId of valid) waitingByRun.set(runId, { provider: "grok_bot", reconnecting: true });
   }
 
   const setupByAgent = new Map(unstartedAgentRows.map((agent) => {
@@ -491,7 +546,6 @@ export async function executionProjectionsForRuns(
     ].filter((id): id is string => !!id && id !== run.id))]);
   }
   const distinctPredecessors = [...new Set([...candidatesByRun.values()].flat())];
-  const coordinatorByRun = new Map(coordinators.map((row) => [row.runId, row]));
   const revisionWaitParentRuns = runs.filter((run) => {
     if (run.status !== "failed") return false;
     const coordinator = coordinatorByRun.get(run.id);
@@ -615,7 +669,7 @@ export function projectExecution(
   pending: Array<{ kind: string }>,
   recoveryAction: Recovery | undefined,
   now = new Date(),
-  waitingForProvider?: WaitingExternalProvider,
+  waitingForProvider?: ExternalProviderWait,
   waitingForPredecessor = false,
   setupAgent?: { lifecycleState: string; lifecycleHolds: readonly string[]; retryRequired?: boolean },
   responseWaitCurrent = false,
@@ -843,6 +897,7 @@ export function projectExecution(
         /* No execution confirmation. */
       }
     }
+    if (waitingForProvider?.reconnecting) return set("reconnecting", "Reconnecting");
     if (waitingForProvider && (leaseConfirmed || (waitingForProvider.provider === "muse" && !coordinator))) {
       projection.nextAction = waitingForProvider.provider === "muse"
         ? "Muse has not accepted this assignment yet."
