@@ -30,7 +30,7 @@ import type { Sample } from "@paperclipai/shared/cliplab/model";
 import { NavLink } from "@/lib/router";
 import { useSidebar } from "@/context/SidebarContext";
 import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
-import { motionCssValue, motionEase, motionMilliseconds } from "@/lib/onboarding-motion-tokens";
+import { motionCssValue, motionEase, motionMilliseconds, motionNumber } from "@/lib/onboarding-motion-tokens";
 import {
   DragInertiaTracker,
   applyDragInertiaToSample,
@@ -56,6 +56,7 @@ interface GridMotionTiming {
   fastMs: number;
   baseMs: number;
   settleTotalMs: number;
+  tileScale: number;
   easeOutExpo: string;
   easeOutExpoTuple: [number, number, number, number] | "linear";
   easeStandardTuple: [number, number, number, number] | "linear";
@@ -66,6 +67,7 @@ function readGridMotionTiming(): GridMotionTiming {
   const baseMs = motionMilliseconds("--motion-duration-base");
   const slowMs = motionMilliseconds("--motion-duration-slow");
   const instantMs = motionMilliseconds("--motion-duration-instant");
+  const tileScale = motionNumber("--sidebar-agent-tile-motion-scale");
   const easeOutExpo = motionCssValue("--motion-ease-out-expo");
   const easeOutExpoTuple = motionEase("--motion-ease-out-expo");
   const easeStandardTuple = motionEase("--motion-ease-standard");
@@ -73,6 +75,7 @@ function readGridMotionTiming(): GridMotionTiming {
     fastMs,
     baseMs,
     settleTotalMs: instantMs + slowMs,
+    tileScale,
     easeOutExpo,
     easeOutExpoTuple,
     easeStandardTuple,
@@ -341,6 +344,7 @@ function SortableAgentGridTile({
   justDropped,
   prefersReducedMotion,
   idleSettleMs,
+  tileScale,
   sortableTransition,
   tileTransition,
   exitTransition,
@@ -357,6 +361,7 @@ function SortableAgentGridTile({
   justDropped: boolean;
   prefersReducedMotion: boolean;
   idleSettleMs: number;
+  tileScale: number;
   sortableTransition: { duration: number; easing: string } | null;
   tileTransition: Transition;
   exitTransition: Transition;
@@ -433,12 +438,12 @@ function SortableAgentGridTile({
     <motion.div
       ref={setWrapperRef}
       layout={disableLayoutAnimation ? false : "position"}
-      initial={prefersReducedMotion ? false : { opacity: 0, scale: 0.92 }}
+      initial={prefersReducedMotion ? false : { opacity: 0, scale: tileScale }}
       animate={{ opacity: 1, scale: 1 }}
       exit={
         prefersReducedMotion
           ? { opacity: 0, transition: { duration: 0 } }
-          : { opacity: 0, scale: 0.92, transition: exitTransition }
+          : { opacity: 0, scale: tileScale, transition: exitTransition }
       }
       transition={tileTransition}
       style={style}
@@ -456,10 +461,16 @@ function SortableAgentGridTile({
         "group/agent-tile relative min-w-0",
         canDrag && "select-none",
         !isPresent && "pointer-events-none",
-        sortable.isDragging && "rounded-lg bg-sidebar-accent/40 opacity-25",
         justDropped && !prefersReducedMotion && "pinned-agent-tile-settle",
       )}
     >
+      <div
+        data-slot="pinned-agent-tile-surface"
+        className={cn(
+          "relative",
+          sortable.isDragging && "rounded-lg bg-sidebar-accent/40 opacity-25",
+        )}
+      >
       <Tooltip
         open={isAnyDragging || !isPresent ? false : tooltipOpen}
         onOpenChange={(next) => setTooltipOpen(isAnyDragging || !isPresent ? false : next)}
@@ -562,6 +573,7 @@ function SortableAgentGridTile({
           <Pin aria-hidden className="size-3" />
         </button>
       )}
+      </div>
     </motion.div>
   );
 }
@@ -684,6 +696,70 @@ function PinAgentFlyout({
   );
 }
 
+function PinAgentGridAddTile({
+  ref,
+  availableAgents,
+  onPin,
+  isMobile,
+  disableLayoutAnimation,
+  prefersReducedMotion,
+  tileScale,
+  tileTransition,
+  exitTransition,
+}: {
+  ref?: Ref<HTMLDivElement>;
+  availableAgents: readonly Agent[];
+  onPin: (agentKey: string) => void;
+  isMobile: boolean;
+  disableLayoutAnimation: boolean;
+  prefersReducedMotion: boolean;
+  tileScale: number;
+  tileTransition: Transition;
+  exitTransition: Transition;
+}) {
+  const isPresent = useIsPresent();
+  return (
+    <motion.div
+      ref={ref}
+      layout={disableLayoutAnimation ? false : "position"}
+      initial={prefersReducedMotion ? false : { opacity: 0, scale: tileScale }}
+      animate={{ opacity: 1, scale: 1 }}
+      exit={
+        prefersReducedMotion
+          ? { opacity: 0, transition: { duration: 0 } }
+          : { opacity: 0, scale: tileScale, transition: exitTransition }
+      }
+      transition={tileTransition}
+      data-slot="pin-agent-tile"
+      data-exiting={isPresent ? undefined : "true"}
+      aria-hidden={isPresent ? undefined : true}
+      inert={!isPresent || undefined}
+      className={cn("min-w-0", !isPresent && "pointer-events-none")}
+    >
+      <PinAgentFlyout
+        availableAgents={availableAgents}
+        onPin={onPin}
+        isMobile={isMobile}
+        trigger={
+          <button
+            type="button"
+            aria-label="Pin agent"
+            title="Pin agent"
+            className="flex w-full min-w-0 flex-col items-center gap-1 rounded-lg px-1 pt-2 pb-1.5 text-center text-muted-foreground transition-colors outline-none hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <span className="inline-flex size-12 items-center justify-center rounded-xl border border-dashed border-border bg-sidebar-accent/30">
+              <Plus aria-hidden className="size-4" />
+            </span>
+            <span className="w-full truncate text-(length:--text-micro) font-medium leading-tight">
+              Add
+            </span>
+          </button>
+        }
+      />
+    </motion.div>
+  );
+}
+
 export function SidebarPinnedAgentGrid({
   items,
   availableAgents,
@@ -740,18 +816,6 @@ export function SidebarPinnedAgentGrid({
             ease: motionTiming.easeStandardTuple,
           },
     [prefersReducedMotion, motionTiming.fastMs, motionTiming.easeStandardTuple],
-  );
-  const layoutTransition = useMemo<Transition>(
-    () =>
-      prefersReducedMotion
-        ? { duration: 0 }
-        : {
-            layout: {
-              duration: motionTiming.baseMs / 1000,
-              ease: motionTiming.easeOutExpoTuple,
-            },
-          },
-    [prefersReducedMotion, motionTiming.baseMs, motionTiming.easeOutExpoTuple],
   );
   const [wasNonEmpty, setWasNonEmpty] = useState(items.length > 0);
   if (items.length > 0 && !wasNonEmpty) {
@@ -982,6 +1046,7 @@ export function SidebarPinnedAgentGrid({
                       justDropped={justDroppedKey === item.key}
                       prefersReducedMotion={prefersReducedMotion}
                       idleSettleMs={motionTiming.fastMs}
+                      tileScale={motionTiming.tileScale}
                       sortableTransition={sortableTransition}
                       tileTransition={tileTransition}
                       exitTransition={exitTransition}
@@ -991,37 +1056,20 @@ export function SidebarPinnedAgentGrid({
                       onNavigate={handleNavigate}
                     />
                   ))}
-                </AnimatePresence>
-                {canPin && availableAgents.length > 0 && (
-                  <motion.div
-                    key="pin-agent-tile"
-                    layout={disableLayoutAnimation ? false : "position"}
-                    transition={layoutTransition}
-                    data-slot="pin-agent-tile"
-                    className="min-w-0"
-                  >
-                    <PinAgentFlyout
+                  {canPin && availableAgents.length > 0 && (
+                    <PinAgentGridAddTile
+                      key="pin-agent-tile"
                       availableAgents={availableAgents}
                       onPin={onPin}
                       isMobile={isMobile}
-                      trigger={
-                        <button
-                          type="button"
-                          aria-label="Pin agent"
-                          title="Pin agent"
-                          className="flex w-full min-w-0 flex-col items-center gap-1 rounded-lg px-1 pt-2 pb-1.5 text-center text-muted-foreground transition-colors outline-none hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-ring"
-                        >
-                          <span className="inline-flex size-12 items-center justify-center rounded-xl border border-dashed border-border bg-sidebar-accent/30">
-                            <Plus aria-hidden className="size-4" />
-                          </span>
-                          <span className="w-full truncate text-(length:--text-micro) font-medium leading-tight">
-                            Add
-                          </span>
-                        </button>
-                      }
+                      disableLayoutAnimation={disableLayoutAnimation}
+                      prefersReducedMotion={prefersReducedMotion}
+                      tileScale={motionTiming.tileScale}
+                      tileTransition={tileTransition}
+                      exitTransition={exitTransition}
                     />
-                  </motion.div>
-                )}
+                  )}
+                </AnimatePresence>
               </div>
             </LayoutGroup>
           </SortableContext>

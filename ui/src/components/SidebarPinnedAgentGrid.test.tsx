@@ -373,11 +373,14 @@ describe("SidebarPinnedAgentGrid", () => {
       act(() => {
         document.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX: 180, clientY: 36 }));
       });
-      // DragOverlay mounts in document.body with inertia mood tracking.
+      // DragOverlay mounts in document.body with inertia mood tracking, and the inner tile surface dims without Motion inline opacity override.
       const overlay = document.body.querySelector<HTMLElement>('[data-slot="pinned-agent-drag-overlay"]');
       expect(overlay).not.toBeNull();
       expect(overlay?.getAttribute("data-agent-id")).toBe("agent-speko");
       expect(overlay?.getAttribute("data-inertia-mood")).toBeTruthy();
+      const draggedSurface = wrappers[2]?.querySelector<HTMLElement>('[data-slot="pinned-agent-tile-surface"]');
+      expect(draggedSurface?.className).toContain("opacity-25");
+      expect(draggedSurface?.style.opacity).toBe("");
 
       act(() => {
         document.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX: 36, clientY: 36 }));
@@ -1030,5 +1033,56 @@ describe("SidebarPinnedAgentGrid", () => {
         value: originalMatchMedia,
       });
     }
+  });
+
+  it("animates the + Add tile out when no available agents remain and back in when an agent becomes available", () => {
+    const items = buildPinnedAgentGridItems(
+      [agentChatPinKey(COMPANY_ID, "agent-mayer")],
+      agents,
+      [],
+    );
+    root = createRoot(container);
+    act(() => {
+      root!.render(
+        <MemoryRouter initialEntries={["/PAP/issues"]}>
+          <TooltipProvider>
+            <SidebarPinnedAgentGrid
+              items={items}
+              availableAgents={[agents[1]!]}
+              canPin={true}
+              onPin={vi.fn()}
+              onUnpin={vi.fn()}
+              onReorder={vi.fn()}
+            />
+          </TooltipProvider>
+        </MemoryRouter>,
+      );
+    });
+
+    const addTile = container.querySelector<HTMLElement>('[data-slot="pin-agent-tile"]');
+    expect(addTile).not.toBeNull();
+    expect(addTile?.getAttribute("data-exiting")).toBeNull();
+
+    // When all agents are pinned (availableAgents becomes empty), + Add fades out via AnimatePresence.
+    act(() => {
+      root!.render(
+        <MemoryRouter initialEntries={["/PAP/issues"]}>
+          <TooltipProvider>
+            <SidebarPinnedAgentGrid
+              items={items}
+              availableAgents={[]}
+              canPin={true}
+              onPin={vi.fn()}
+              onUnpin={vi.fn()}
+              onReorder={vi.fn()}
+            />
+          </TooltipProvider>
+        </MemoryRouter>,
+      );
+    });
+
+    const exitingAddTile = container.querySelector<HTMLElement>('[data-slot="pin-agent-tile"][data-exiting="true"]');
+    expect(exitingAddTile).not.toBeNull();
+    expect(exitingAddTile?.getAttribute("aria-hidden")).toBe("true");
   });
 });
