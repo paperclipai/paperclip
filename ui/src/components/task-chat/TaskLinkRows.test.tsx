@@ -9,8 +9,12 @@ import { MessageReplyLine } from "./MessageThreadControls";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { ThemeProvider } from "@/context/ThemeContext";
 import { KnownTasksProvider } from "@/context/KnownTasksContext";
+import { CoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
+import { TaskChatBubble } from "./TaskChatBubble";
+import { TaskChatRunnerHeader } from "./TaskChatRunnerTurn";
+import { TaskChatThreadView } from "./TaskChatThreadView";
 import { FromTaskLine, FromTaskLines, ReportedTaskRows, StartedTaskRows } from "./TaskLinkRows";
-import type { TaskChatLinkedTask } from "./task-chat-model";
+import type { TaskChatItem, TaskChatLinkedTask, TaskChatMessageItem } from "./task-chat-model";
 
 vi.mock("@/context/CompanyContext", () => ({
   useCompany: () => ({ selectedCompany: null }),
@@ -55,6 +59,12 @@ it("draws started tasks under the reply, with dots only while one runs", () => {
   expect(all("message-connector").map((line) => line.dataset.direction)).toEqual(["up", "up", "up"]);
 });
 
+it("names existing tasks that got the message after the tasks it started", () => {
+  show(<StartedTaskRows tasks={[task("PAP-1")]} messaged={[task("PAP-2", { status: "done" })]} />);
+  expect(all("task-link-row").map((row) => row.textContent?.startsWith("Sent to"))).toEqual([false, true]);
+  expect(all("message-connector")).toHaveLength(2);
+});
+
 it("leaves the line out when no reply owns the task", () => {
   show(<StartedTaskRows attached={false} tasks={[task("PAP-1")]} />);
   expect(all("message-connector")).toEqual([]);
@@ -94,4 +104,135 @@ it("gives a task link in the text its status icon without loading the task", () 
   show(<ThemeProvider><KnownTasksProvider tasks={[task("PAP-1", { status: "done" })]}><MarkdownBody linkIssueReferences>{text}</MarkdownBody></KnownTasksProvider></ThemeProvider>);
   const links = [...container.querySelectorAll('[data-mention-kind="issue"]')];
   expect(links.map((link) => !!link.querySelector("svg"))).toEqual([true, false]);
+});
+
+function isBefore(first: Element | null | undefined, second: Element | null | undefined) {
+  return Boolean(first && second && (first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING));
+}
+
+it("places reply references above the agent avatar and name in bubbles and turns with tool activity", () => {
+  const agentMsg: TaskChatMessageItem = {
+    id: "m-reply",
+    kind: "message",
+    author: "agent",
+    authorName: "Mayer",
+    agent: { id: "agent-mayer", name: "Mayer" },
+    text: "Started PAP-15552.",
+    replyTo: { id: "u1", authorName: "You", excerpt: "can we fix the root cause please" },
+  };
+  show(<ThemeProvider><TaskChatBubble item={agentMsg} /></ThemeProvider>);
+  expect(isBefore(all("task-chat-reply-line")[0], all("task-chat-agent-identity")[0])).toBe(true);
+
+  const reported = task("PAP-15552", { status: "done", title: "Fix root cause of task monitors" });
+  const turnItems: TaskChatItem[] = [
+    {
+      id: "m-report",
+      kind: "message",
+      author: "agent",
+      authorName: "Mayer",
+      agent: { id: "agent-mayer", name: "Mayer" },
+      text: "As of 9:19 PM CST, PAP-15552 is done.",
+      reportedTasks: [reported],
+      attachedTurn: {
+        id: "turn-1",
+        kind: "turn",
+        settled: true,
+        historical: true,
+        standaloneHeader: true,
+        agentName: "Mayer",
+        agent: { id: "agent-mayer", name: "Mayer" },
+        items: [
+          {
+            id: "phase-1",
+            kind: "activity_phase",
+            summary: "Ran two commands",
+            active: false,
+            items: [
+              { id: "tool-1", kind: "tool", name: "Bash", rawName: "Bash", status: "completed", target: "pnpm test" },
+              { id: "tool-2", kind: "tool", name: "Bash", rawName: "Bash", status: "completed", target: "git status" },
+            ],
+          },
+        ],
+        summary: { durationLabel: "8s", toolCount: 2, added: 0, removed: 0 },
+      },
+    },
+  ];
+  show(<ThemeProvider><TaskChatThreadView items={turnItems} scroll={false} /></ThemeProvider>);
+  const reportedRows = all("reported-task-rows");
+  const identities = all("task-chat-agent-identity");
+  const bodies = all("task-chat-agent-bubble");
+  expect(reportedRows).toHaveLength(1);
+  expect(identities).toHaveLength(1);
+  expect(isBefore(reportedRows[0], identities[0])).toBe(true);
+  expect(isBefore(identities[0], bodies[0])).toBe(true);
+  expect(container.textContent!.indexOf("Fix root cause of task monitors")).toBeLessThan(container.textContent!.indexOf("Mayer"));
+  expect(container.textContent!.indexOf("Mayer")).toBeLessThan(container.textContent!.indexOf("Ran two commands"));
+  expect(container.textContent!.indexOf("Ran two commands")).toBeLessThan(container.textContent!.indexOf("As of 9:19 PM CST"));
+});
+
+it("reserves vertical reply space above agent identity in coordinator mode and swaps in references without a duplicate slot", () => {
+  const baseMessage: TaskChatMessageItem = {
+    id: "m-coord",
+    kind: "message",
+    author: "agent",
+    authorName: "Mayer",
+    agent: { id: "agent-mayer", name: "Mayer" },
+    text: "I will investigate the monitor failure.",
+  };
+
+  // Non-coordinator mode: no reserved spacer when there is no reply reference.
+  show(
+    <ThemeProvider>
+      <CoordinatorPresentation.Provider value={false}>
+        <TaskChatBubble item={baseMessage} />
+      </CoordinatorPresentation.Provider>
+    </ThemeProvider>,
+  );
+  expect(all("task-chat-reply-slot-spacer")).toHaveLength(0);
+
+  // Coordinator mode: reserves h-7 spacer above agent identity before a reply reference arrives.
+  show(
+    <ThemeProvider>
+      <CoordinatorPresentation.Provider value>
+        <TaskChatBubble item={baseMessage} />
+      </CoordinatorPresentation.Provider>
+    </ThemeProvider>,
+  );
+  expect(all("task-chat-reply-slot-spacer")).toHaveLength(1);
+  expect(all("task-chat-reply-slot-spacer")[0]!.className).toContain("h-7");
+  expect(isBefore(all("task-chat-reply-slot-spacer")[0], all("task-chat-agent-identity")[0])).toBe(true);
+
+  // Coordinator mode: once a reply reference arrives, it fills the slot above agent identity and removes the spacer.
+  show(
+    <ThemeProvider>
+      <CoordinatorPresentation.Provider value>
+        <TaskChatBubble item={{ ...baseMessage, replyTo: { id: "u1", authorName: "You", excerpt: "can we fix the root cause please" } }} />
+      </CoordinatorPresentation.Provider>
+    </ThemeProvider>,
+  );
+  expect(all("task-chat-reply-slot-spacer")).toHaveLength(0);
+  expect(all("task-chat-reply-line")).toHaveLength(1);
+  expect(isBefore(all("task-chat-reply-line")[0], all("task-chat-agent-identity")[0])).toBe(true);
+
+  // Live runner header in coordinator mode reserves space above the identity row and swaps in fromTasks.
+  show(
+    <ThemeProvider>
+      <CoordinatorPresentation.Provider value>
+        <TaskChatRunnerHeader agentName="Mayer" status="running" startedAtMs={Date.now()} />
+      </CoordinatorPresentation.Provider>
+    </ThemeProvider>,
+  );
+  expect(all("task-chat-reply-slot-spacer")).toHaveLength(1);
+  expect(isBefore(all("task-chat-reply-slot-spacer")[0], all("task-chat-runner-identity-row")[0])).toBe(true);
+
+  show(
+    <ThemeProvider>
+      <CoordinatorPresentation.Provider value>
+        <TaskChatRunnerHeader agentName="Mayer" status="running" startedAtMs={Date.now()} fromTasks={[task("PAP-15552")]} />
+      </CoordinatorPresentation.Provider>
+    </ThemeProvider>,
+  );
+  expect(all("task-chat-reply-slot-spacer")).toHaveLength(0);
+  expect(all("from-task-line")).toHaveLength(1);
+  expect(isBefore(all("from-task-line")[0], all("task-chat-runner-identity-row")[0])).toBe(true);
 });

@@ -3,7 +3,7 @@ import { notifyNativeResponsePresentation } from "./native-response-presentation
 import { readNativeResponsePresentationCandidates } from "./native-runtime/native-response-presentation-query.js";
 import { alias } from "drizzle-orm/pg-core";
 import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lte, min, ne, notExists, notInArray, or, sql } from "drizzle-orm";
-import { agents, agentWakeupRequests, chatCompletionDeliveries as deliveries, chatTaskHandoffs as handoffs,
+import { agents, agentWakeupRequests, chatCompletionDeliveries as deliveries, chatTaskFollows, chatTaskHandoffs as handoffs,
   chatUpdatePreferences, companies, heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issueRecoveryActions, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { chatUpdateIsDue, DEFAULT_CHAT_UPDATE_LEVEL, extractIssueReferenceMatches, isUuidLike, type ChatTaskOutcome, type TaskGroupFacts } from "@paperclipai/shared";
 import { appendHeartbeatRunEventBatch } from "./heartbeat-run-events.js";
@@ -72,15 +72,39 @@ export async function recordAcceptedChatHandoff(tx: Connection, task: Issue, sou
 }
 
 
+async function turnConversation(tx: Connection, companyId: string, agentId: string, runId: string) {
+  const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId),
+    eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)));
+  const sourceId = run?.nativeIssueId ?? run?.contextSnapshot?.issueId;
+  if (typeof sourceId !== "string") return null;
+  const [source] = await tx.select().from(issues).where(and(eq(issues.id, sourceId), eq(issues.companyId, companyId)));
+  if (!source?.conversationAgentId || source.conversationAgentId !== run.agentId ||
+    source.conversationSessionGeneration !== run.contextSnapshot?.conversationSessionGeneration) return null;
+  return { run, source };
+}
+
+export async function followTaskFromChat(tx: Connection, task: Pick<Issue, "id" | "companyId" | "conversationAgentId" | "title" | "description">,
+  actor: { agentId: string | null | undefined; runId: string | null | undefined }) {
+  if (!actor.agentId || !actor.runId || task.conversationAgentId) return false;
+  const turn = await turnConversation(tx, task.companyId, actor.agentId, actor.runId);
+  if (!turn) return false;
+  const { run, source } = turn;
+  const sourceCommentId = await handoffSourceMessage(tx, { companyId: source.companyId, issueId: source.id }, run, task);
+  const link = { taskId: task.id, companyId: task.companyId, conversationId: source.id, agentId: actor.agentId, sourceCommentId };
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatCompletion);
+  const added = await tx.insert(handoffs).values({ ...link, sessionGeneration: source.conversationSessionGeneration, origin: "followed" })
+    .onConflictDoNothing().returning({ taskId: handoffs.taskId });
+  if (added.length) return true;
+  const [handoff] = await tx.select({ conversationId: handoffs.conversationId }).from(handoffs).where(eq(handoffs.taskId, task.id));
+  if (handoff && handoff.conversationId !== source.id) await tx.insert(chatTaskFollows).values(link).onConflictDoNothing();
+  return false;
+}
+
 export async function recordChatHandoff(tx: Connection, task: Issue, actorRunId: string | null | undefined) {
   if (!actorRunId || task.conversationAgentId || !task.createdByAgentId) return;
-  const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, actorRunId),
-    eq(heartbeatRuns.companyId, task.companyId), eq(heartbeatRuns.agentId, task.createdByAgentId)));
-  const sourceId = run?.nativeIssueId ?? run?.contextSnapshot?.issueId;
-  if (typeof sourceId !== "string" || sourceId === task.id) return;
-  const [source] = await tx.select().from(issues).where(and(eq(issues.id, sourceId), eq(issues.companyId, task.companyId)));
-  if (!source?.conversationAgentId || source.conversationAgentId !== run.agentId ||
-    source.conversationSessionGeneration !== run.contextSnapshot?.conversationSessionGeneration) return;
+  const turn = await turnConversation(tx, task.companyId, task.createdByAgentId, actorRunId);
+  if (!turn || turn.source.id === task.id) return;
+  const { run, source } = turn;
   await recordAcceptedChatHandoff(tx, task, source,
     await handoffSourceMessage(tx, { companyId: source.companyId, issueId: source.id }, run, task));
 }
