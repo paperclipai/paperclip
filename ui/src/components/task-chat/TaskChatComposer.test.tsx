@@ -721,6 +721,29 @@ beforeEach(() => {
     expect(localStorage.getItem("rapid")).toBe("Still writing");
   });
 
+  it("sends a message submitted between the last delivery and the next render", async () => {
+    const settle: Array<() => void> = [];
+    const onAdd = vi.fn((..._args: unknown[]) => new Promise<void>(resolve => { settle.push(resolve); }));
+    render(<TaskChatComposer onAdd={onAdd} workMode="standard" draftKey="between-renders" />);
+    typeText("First");
+    pressKey("Enter", { metaKey: true });
+    await flushAsync();
+    typeText("Second");
+    await act(async () => {
+      settle[0]!();
+      for (let tick = 0; tick < 10; tick += 1) await Promise.resolve();
+      expect(localStorage.getItem("between-renders")).toBe("Second");
+      pressKey("Enter", { metaKey: true });
+    });
+    await flushAsync();
+    expect(onAdd.mock.calls.map(call => call[0])).toEqual(["First", "Second"]);
+    expect(editable().textContent).toBe("");
+    settle[1]!();
+    await flushAsync();
+    expect(onAdd).toHaveBeenCalledTimes(2);
+    expect(localStorage.getItem("between-renders")).toBeNull();
+  });
+
   it("keeps a waiting message while the task is paused, and sends it once work resumes", async () => {
     let resolveSend!: () => void;
     const onAdd = vi.fn((..._args: unknown[]) => new Promise<void>(resolve => { resolveSend = resolve; }));

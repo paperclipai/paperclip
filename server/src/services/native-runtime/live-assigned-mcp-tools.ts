@@ -36,7 +36,7 @@ const wrappers = [
 
 export async function liveAppsForExecution(db: Db, execution: NativeExecutionInput) {
   if (!usesLiveApps(execution) || !("runtimeContext" in execution) ||
-      execution.provider.kind === "grok_bot" || execution.provider.kind === "muse" ||
+      execution.provider.kind === "grok_bot" || execution.provider.kind === "claude_duet" || execution.provider.kind === "muse" ||
       execution.task.workMode === "skill_test" || ("homeMode" in execution && execution.homeMode === "preconfigured")) return;
   const { capabilities } = await describeRunnerdNativeSessionBackend(execution);
   const { companyId, agentId, issueId, runId } = execution.binding;

@@ -2,6 +2,7 @@ import { RESPONSIBILITIES_OFF_GUIDANCE } from "./responsibilities-disabled.js";
 import { isContextCompactionRun } from "./context-compaction.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { tryPrepareConversationTurnFast } from "./agent-conversation-turn-fastpath.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
 import { readGrokOutboxCarryover } from "./grok-bot/outbox.js";
 import { FAST_RESPONSE_AGENT_GUIDANCE, fastResponseHistoryBody, ONBOARDING_CHAT_ORIGIN_KIND } from "@paperclipai/shared";
@@ -185,10 +186,46 @@ export function currentConversationCommentCondition() {
 export async function prepareConversationTurn(
   db: Db,
   run: typeof heartbeatRuns.$inferSelect,
-) {
+  options?: {
+    /**
+     * When set (after caller verified assignable agent, no active pause hold, and dependency
+     * readiness), atomically adopts `checkout_run_id` / `execution_run_id` onto the already
+     * `in_progress` conversation issue in the same single-statement CTE round-trip.
+     */
+    adoptCheckoutForAgentId?: string | null;
+  },
+): Promise<{
+  context: Record<string, unknown>;
+  reset: boolean;
+  conversation: boolean;
+  adoptedCheckout?: boolean;
+}> {
   const context = { ...(run.contextSnapshot ?? {}) };
   const issueId = typeof context.issueId === "string" ? context.issueId : null;
   if (!issueId) return { context, reset: false, conversation: false };
+
+  const commentId =
+    typeof context.wakeCommentId === "string"
+      ? context.wakeCommentId
+      : typeof context.commentId === "string"
+        ? context.commentId
+        : null;
+  const needsHistoricalQuestionBoundary =
+    context.interactionKind === "ask_user_questions" &&
+    context.interactionStatus === "answered" &&
+    typeof context.interactionId === "string" &&
+    typeof context.conversationReplyBoundaryCommentId !== "string";
+
+  const fastResult = await tryPrepareConversationTurnFast(db, {
+    run,
+    context,
+    issueId,
+    commentId,
+    needsHistoricalQuestionBoundary,
+    adoptCheckoutForAgentId: options?.adoptCheckoutForAgentId,
+  });
+  if (fastResult) return fastResult;
+
   let publication: ActivityPublication | null = null;
   const result = await db.transaction(async (tx) => {
     const [issue] = await tx

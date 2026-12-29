@@ -154,7 +154,7 @@ export async function publishDeferredChatFeedback(db: Db, binding: ExternalChatB
     const [run] = await tx.select({ snapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.id, target.runId), eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId),
       eq(heartbeatRuns.nativeIssueId, target.issueId), eq(heartbeatRuns.status, "running"), eq(heartbeatRuns.runtimeMode, "native"),
-      eq(heartbeatRuns.driverKind, provider === "grok_bot" ? "grok_bot_mcp" : "openai_dot_mcp"))).for("update");
+      eq(heartbeatRuns.driverKind, `${provider}_mcp`))).for("update");
     if (!run || run.snapshot?.conversationSessionGeneration !== issue.generation) return;
     const sourceIds = new Set(queuedCommentIdsFromRunContext(run.snapshot));
     const items = wakes.flatMap(wake => {

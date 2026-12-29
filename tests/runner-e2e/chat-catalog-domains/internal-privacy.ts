@@ -1,4 +1,5 @@
 import { chatCatalogNativePhaseDeadline, chatCatalogNativePhaseIsTimely } from "../chat-catalog-contract.js";
+import { conversationComposer, settleOpenedTask } from "../chat-task-navigation.js";
 import { expect, type Page } from "@playwright/test";
 import { deriveProjectUrlKey, hasNonAsciiContent, normalizeProjectUrlKey } from "../../../packages/shared/src/project-url-key.js";
 import { settleRouteKey } from "./runtime-support.js";
@@ -270,7 +271,7 @@ function shareProject(): ChatCatalogCase {
         load: () => ctx.input.api.get<AccessMember[]>(`/api/projects/${p.id}/access-members`),
         accept: rows => rows.some(row => row.subjectType === "user" && row.subjectId === observer!.id) });
       await ctx.input.page.goto(sourceUrl, { waitUntil: "domcontentloaded" });
-      await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible();
+      await expect(conversationComposer(ctx.input.page)).toBeVisible();
     },
     async observe(ctx, state): Promise<ShareProjectObservation> {
       if (!observer) throw new Error("Missing independent observer");
@@ -342,6 +343,7 @@ function sharePrivateTask(): ChatCatalogCase {
       if (!href) throw new Error("Owner handoff omitted the actual private task link");
       const sourceUrl = ctx.input.page.url();
       await internalResultLink(ctx, o, href).first().click();
+      await settleOpenedTask(ctx.input.page, t);
       await expect(ctx.input.page.getByRole("heading", { name: t.title!, exact: true }).first()).toBeVisible();
       await ctx.input.page.getByRole("button", { name: "More task actions", exact: true }).click();
       const share = ctx.input.page.getByRole("button", { name: "Share…", exact: true });
@@ -351,7 +353,7 @@ function sharePrivateTask(): ChatCatalogCase {
       await ctx.input.evidence("chat-catalog-owner-task-share-control.json", { taskId: t.id, url: ctx.input.page.url(), shareControlOpened: true });
       await ctx.input.page.keyboard.press("Escape");
       await ctx.input.page.goto(sourceUrl, { waitUntil: "domcontentloaded" });
-      await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible();
+      await expect(conversationComposer(ctx.input.page)).toBeVisible();
       const page = await observer.context.newPage();
       try {
         await page.goto(new URL(`/${ctx.input.fixtures.company.issuePrefix}/issues/${t.id}`, ctx.input.api.baseURL).href, { waitUntil: "domcontentloaded" });

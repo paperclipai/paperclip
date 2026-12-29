@@ -275,13 +275,14 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableOpenAiDot: parsed.data.enableOpenAiDot ?? false,
       enableMuse: parsed.data.enableMuse ?? false,
       enableGrokBot: parsed.data.enableGrokBot ?? false,
+      enableClaudeDuet: parsed.data.enableClaudeDuet ?? false,
       enableChatConnectors: parsed.data.enableChatConnectors ?? false,
       enableMicrosoftTeamsBot: parsed.data.enableMicrosoftTeamsBot ?? false,
       enablePaperclipNotebook: parsed.data.enablePaperclipNotebook ?? false,
       enableGoogleWorkspaceConnector: parsed.data.enableGoogleWorkspaceConnector ?? false,
       enableGoogleWorkspaceSelfManagedConnector: parsed.data.enableGoogleWorkspaceSelfManagedConnector ?? true,
       enableAgentChat: true,
-      enableCombinedInboxTasks: parsed.data.enableCombinedInboxTasks ?? false,
+      enableCombinedInboxTasks: parsed.data.enableCombinedInboxTasks ?? true,
       enableArtifactsV1: parsed.data.enableArtifactsV1 ?? true,
       enableClassicTaskInterface: parsed.data.enableClassicTaskInterface ?? false,
       enableLegacyComposerSubmit: parsed.data.enableLegacyComposerSubmit ?? false,
@@ -346,6 +347,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableOpenAiDot: false,
     enableMuse: false,
     enableGrokBot: false,
+    enableClaudeDuet: false,
     enableChatConnectors: false,
     enableMicrosoftTeamsBot: false,
     enablePaperclipNotebook: false,
@@ -355,7 +357,11 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableAzureFoundry: false,
     enableByocStorage: false,
     enableAgentChat: true,
-    enableCombinedInboxTasks: false,
+    // An unrelated malformed field must not erase an explicit opt-out.
+    enableCombinedInboxTasks: !(
+      raw !== null && typeof raw === "object" && !Array.isArray(raw)
+      && "enableCombinedInboxTasks" in raw && raw.enableCombinedInboxTasks === false
+    ),
     enableArtifactsV1: true,
     enableClassicTaskInterface: false,
     enableLegacyComposerSubmit: false,

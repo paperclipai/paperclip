@@ -32,6 +32,9 @@ export async function prepareAgentHire(db: Db, companyId: string, input: CreateA
     ? { adapterType: data.adapterType ?? "process", adapterConfig: isPlainRecord(data.adapterConfig) ? data.adapterConfig : {} }
     : await resolveNewAgentRunnerForCompany(db, companyId, {
         ...data, adapterConfig: isPlainRecord(data.adapterConfig) ? data.adapterConfig : {}, runner,
+        // A built-in that still needs setup cannot run yet, so like any setup draft it may have no model.
+        setupOnly: options?.setupOnly === true
+          || (options?.allowBuiltInAgentMetadata === true && data.metadata?.paperclipBuiltInSetupRequired === true),
         defaultEnvironmentId: data.defaultEnvironmentId ?? undefined,
       });
   data.adapterType = selection.adapterType;
@@ -66,7 +69,7 @@ export async function prepareAgentHire(db: Db, companyId: string, input: CreateA
   const providerApiDraft = options?.setupOnly === true && isProviderApiSetupDraft(profile);
   const providerApi = providerApiDraft ? null : resolveProviderApiPlacement({ agent: profile });
   if (providerApi) assertProviderApiPlacementPolicy(await instanceSettingsService(db).getGeneral(), providerApi.provider);
-  const taskDriver = !providerApiDraft && !providerApi && adapterType === "paperclip_runner" && !["openai_dot", "grok_bot", "muse"].includes(String(adapterConfig.provider))
+  const taskDriver = !providerApiDraft && !providerApi && adapterType === "paperclip_runner" && !["openai_dot", "grok_bot", "claude_duet", "muse"].includes(String(adapterConfig.provider))
     ? await resolveAgentRunnerTaskDriverForCompany(db, companyId, data.defaultEnvironmentId) : undefined;
   const runtimeConfig = normalizeRuntimeConfigForNewAgent(data.runtimeConfig, taskDriver?.defaultMaxConcurrentRuns);
   if (data.status !== "terminated") {

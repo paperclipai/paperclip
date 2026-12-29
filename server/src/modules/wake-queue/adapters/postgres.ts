@@ -12,6 +12,7 @@ import { notifyChatInboundWakeNotices } from "../../../services/chat-inbound-wak
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../../services/delivery-work-notifications.js";
 import { isAcknowledgedNativeReassignmentStop, isAcknowledgedNativeStop } from "../../../services/acknowledged-native-stop.js";
+import { hasAcknowledgedExternalReplyDecline } from "../../external-agents/index.js";
 import { isVerifiedPreDispatchTaskWaitRun } from "../../../services/heartbeat/run-failure-cause.js";
 import { readRunCancellation } from "../../../services/run-cancellation.js";
 import { withRunRedactionHistory } from "../../../services/run-secret-redaction.js";
@@ -943,6 +944,7 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
     issue.assigneeAgentId === run.agentId &&
     !["done", "cancelled"].includes(issue.status);
   if (!applies || isAcknowledgedNativeStop(run) || isAcknowledgedNativeReassignmentStop(run)) return false;
+  if (run.status === "cancelled" && run.nativeIssueId === issue.id && await hasAcknowledgedExternalReplyDecline(tx, run)) return false;
   // A zero-provider-work pre-dispatch failure whose retry was intentionally
   // suppressed by an active task-level wait (pending response/approval, pause,
   // dependencies, or review) has no work to reconcile and must not overwrite

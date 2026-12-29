@@ -1,10 +1,13 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { createCharacter } from "@paperclipai/shared/cliplab/runtime";
+import { createCharacter, RIGHT_FACING_CHARACTER_ROTATION } from "@paperclipai/shared/cliplab/runtime";
 import { characterDefinition } from "@paperclipai/shared/cliplab/definition";
 import { appearanceForPalette } from "@paperclipai/shared";
 const renderer = vi.hoisted(() => ({ render: vi.fn(), resize: vi.fn(), dispose: vi.fn() }));
-vi.mock("@paperclipai/shared/cliplab/renderer", () => ({ CharacterRenderer: class { render = renderer.render; resize = renderer.resize; dispose = renderer.dispose; } }));
+vi.mock("@paperclipai/shared/cliplab/renderer", () => ({
+  RIGHT_FACING_CHARACTER_ROTATION: { x: -5.9, y: 24.2, z: 0 },
+  CharacterRenderer: class { render = renderer.render; resize = renderer.resize; dispose = renderer.dispose; },
+}));
 let intersect: (entries: any[]) => void;
 let hidden = false;
 let frames: Map<number, FrameRequestCallback>;
@@ -146,4 +149,17 @@ it("respects initialTime and blends smoothly when transitioning into an animatio
   frame(performance.now() + 100);
   const midway = pose();
   expect(midway).not.toEqual(before);
+});
+
+it("forwards explicit right-facing rotation to the renderer", () => {
+  const player = createCharacter(target, characterDefinition(appearanceForPalette("arctic-blue")), {
+    trackingRegion: region,
+    followCursor: false,
+    followRotation: false,
+    rotation: RIGHT_FACING_CHARACTER_ROTATION,
+  });
+  players.push(player);
+  const renderOptions = renderer.render.mock.calls.at(-1)?.[2];
+  expect(renderOptions?.rotation).toEqual(RIGHT_FACING_CHARACTER_ROTATION);
+  expect(renderOptions?.rotation?.y).toBeGreaterThan(0);
 });

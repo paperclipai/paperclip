@@ -69,6 +69,7 @@ export function startWarmPrepareSpeculation(params: {
   responsibleUserId: string | null;
   adapterType: string;
   aiBinding: AiConnectionBinding | undefined;
+  isRemoteTarget?: boolean;
   pluginWorkerManager: PluginWorkerManager | undefined;
   unsupportedObservability: "unsupported_harness" | "unsupported_home_mode" | undefined;
   time: <T>(phase: "configuration_ai_runtime", work: () => Promise<T>) => Promise<T>;
@@ -114,6 +115,8 @@ export function startWarmPrepareSpeculation(params: {
         adapterType: params.adapterType,
         binding: aiBinding,
         pluginWorkerManager: params.pluginWorkerManager,
+        runId: params.runId,
+        isRemoteTarget: Boolean(params.isRemoteTarget),
         config: { ...peeked.resolvedConfig },
       }),
     );
@@ -446,6 +449,7 @@ export function prefetchHeartbeatWarmExecutionConfiguration(
     responsibleUserId,
     adapterType: agent.adapterType,
     aiBinding,
+    isRemoteTarget: Boolean(selectedEnvironmentForConfig && selectedEnvironmentForConfig.driver !== "local"),
     pluginWorkerManager: input.pluginWorkerManager,
     unsupportedObservability,
     time: createHeartbeatPreparationTiming(run.id),

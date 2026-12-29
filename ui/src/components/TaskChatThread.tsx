@@ -1,4 +1,13 @@
+import { ProjectChatActivity } from "@/components/project-chat/ProjectChatEntry";
+import { ProjectChatPeopleComposer } from "@/components/project-chat/ProjectChatPeopleComposer";
+import {
+  PROJECT_CHAT_PEOPLE,
+  projectChatWindowStart,
+  useProjectChatRecipient,
+  useProjectChatTimeline,
+} from "@/components/project-chat/project-chat-room";
 import { isReplyResult } from "@/lib/reply-result";
+import { DuetRunPickup } from "./DuetRunPickup";
 import { compactWorkLabel } from "./task-chat/TaskChatRunnerTimeline";
 import {
   hasIndexedVisibleRunAnswer,
@@ -919,11 +928,14 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   const decisionReceipts = useCoordinatorChatDecisionReceipts(issueId, conversationMode);
   const pendingQuestions = useCoordinatorChatPendingQuestions(issueId, conversationMode);
   const taskHandoffs = useCoordinatorChatTaskHandoffs(issueId, conversationMode === true);
+  const projectTimeline = useProjectChatTimeline();
+  const projectRecipient = useProjectChatRecipient();
   const scrollingHistory: ScrollingHistory | undefined = props.scrollingHistory ? {
-    hasMore: props.scrollingHistory.hasMore || !!decisionReceipts.hasNextPage || !!taskHandoffs.hasNextPage,
-    loading: props.scrollingHistory.loading || decisionReceipts.isFetchingNextPage || taskHandoffs.isFetchingNextPage,
-    error: props.scrollingHistory.error,
+    hasMore: !!projectTimeline?.hasOlder || props.scrollingHistory.hasMore || !!decisionReceipts.hasNextPage || !!taskHandoffs.hasNextPage,
+    loading: !!projectTimeline?.loadingOlder || props.scrollingHistory.loading || decisionReceipts.isFetchingNextPage || taskHandoffs.isFetchingNextPage,
+    error: props.scrollingHistory.error || projectTimeline?.olderError,
     load: () => Promise.all([
+      projectTimeline?.hasOlder ? projectTimeline.loadOlder() : undefined,
       props.scrollingHistory?.hasMore ? props.scrollingHistory.load() : undefined,
       decisionReceipts.status !== "error" && decisionReceipts.hasNextPage ? decisionReceipts.fetchNextPage() : undefined,
       taskHandoffs.status !== "error" && taskHandoffs.hasNextPage ? taskHandoffs.fetchNextPage() : undefined,
@@ -931,6 +943,8 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   } : undefined;
   const conversationWindowStart = props.scrollingHistory?.hasMore && comments.length
     ? Math.min(...comments.map(comment => toMs(comment.createdAt))) : -Infinity;
+  const projectWindowStart = projectChatWindowStart(conversationWindowStart, projectTimeline);
+  const projectEntries = projectTimeline?.entries;
   const liveHandoffIds = useLiveChatHandoffIds(`${currentUserId}:${issueId}`, taskHandoffs.handoffs, taskHandoffs.isSuccess);
   const { tasks: sourceTasks, handoffs: linkedHandoffs } = useChatTaskSummaries(companyId, comments, taskHandoffs.handoffs);
   const reportedTasks = useMemo(() => reportedTasksByComment(linkedHandoffs), [linkedHandoffs]);
@@ -2819,13 +2833,20 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     // (stopped runs, or a reply not yet fetched) interleave chronologically at
     // their run's start time instead of piling up under the newest message
     // (PAP-367).
-    entriesWithFailures.sort(
+    for (const entry of projectEntries ?? []) {
+      const id = `project-chat:${entry.id}`;
+      entriesWithFailures.push({ id, ms: toMs(entry.createdAt), order: 4, item: { id, kind: "project_chat_entry", entry } });
+    }
+    const visibleEntries = projectEntries
+      ? entriesWithFailures.filter((entry) => entry.item.kind === "pending_question" || !(entry.ms < projectWindowStart))
+      : entriesWithFailures;
+    visibleEntries.sort(
       (a, b) => a.ms - b.ms || a.order - b.order || a.id.localeCompare(b.id),
     );
     const out = assembleThreadItems(
-      entriesWithFailures,
+      visibleEntries,
       turnsByAnchor,
-      unanchored,
+      projectEntries ? unanchored.filter(({ startMs }) => !(startMs < projectWindowStart)) : unanchored,
     );
 
     // PAP-362: two runs replying back-to-back (same agent, nothing but the
@@ -2863,6 +2884,8 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     hydratedLogRunIds,
     coordinatorEnabled,
     conversationWindowStart,
+    projectEntries,
+    projectWindowStart,
     decisionReceipts.receipts,
     pendingQuestions.questions,
     linkedHandoffs,
@@ -3606,12 +3629,14 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     [composerPause, interruptingQueuedRunId, onInterruptQueued],
   );
 
+  const [takeoverOpenRequest, setTakeoverOpenRequest] = useState(0);
   const reopenToolReview = useCallback((interactionId: string) => {
     inputSelectionVersionRef.current += 1;
     const key = pendingComposerInputs.find(input => input.kind === "durable" && input.interaction.id === interactionId)?.key ?? `interaction:${interactionId}`;
     explicitlyOpenedInputRef.current = key;
     setSelectedPendingKey(key);
     setTakeoverMode("open");
+    setTakeoverOpenRequest(count => count + 1);
   }, [pendingComposerInputs]);
 
   const { isMobile } = useSidebar();
@@ -3774,6 +3799,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     takeoverMode === "open" && selectedPendingInput && takeoverContent
       ? {
           id: selectedPendingInput.key,
+          openRequest: takeoverOpenRequest,
           anchoredInteractionId: mobileComposerInteractionId ?? undefined,
           label: selectedPendingInput.label,
           hideLabel:
@@ -4274,7 +4300,9 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                           </div>
                         ) : null}
                         <div role={historyPending ? "status" : undefined} className="px-3 py-10 text-center text-sm text-muted-foreground">
-                          {historyPending ? "Loading task history…" : emptyMessage}
+                          {historyPending ? "Loading task history…" : projectRecipient
+                            ? "Everyone in this project can read this chat. Pick who each message goes to."
+                            : emptyMessage}
                         </div>
                         {bottomBlockerLinks ? (
                           <div
@@ -4428,6 +4456,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                                   </TaskChatShimmerScope>
                                 </div>
                               ) : null}
+                              {liveRun && <DuetRunPickup activeRun={liveRun} liveRuns={liveRuns} agentMap={agentMap} />}
                               {tailStartedTasks.length || tailMessagedTasks.length
                                 ? <StartedTaskRows tasks={tailStartedTasks} messaged={tailMessagedTasks} /> : null}
                               {tailTaskCreationItems.map(item => item.kind === "interaction" ? (
@@ -4475,9 +4504,10 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                     >
                       {noticeInDock && assigneeNotice}
                       {!conversationMode ? queuedMessages : null}
-                      <ComposerReplyTarget />
+                      {projectRecipient ? <ProjectChatActivity /> : null}
+                      {projectRecipient?.value === PROJECT_CHAT_PEOPLE ? null : <ComposerReplyTarget />}
                       <div className="relative z-10">
-                        <ThreadComposer
+                        {projectRecipient?.value === PROJECT_CHAT_PEOPLE ? <ProjectChatPeopleComposer key={projectRecipient.draftKey} mobile={isMobile} /> : <ThreadComposer
                           currentIssueId={issueId}
                           onAdd={handleThreadAdd}
                           confirmedSubmissionIds={confirmedSubmissionIds}
@@ -4528,7 +4558,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                                 }
                               : null
                           }
-                        />
+                        />}
                       </div>
                     </div>
                     {footer}

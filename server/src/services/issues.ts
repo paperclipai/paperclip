@@ -6591,6 +6591,7 @@ const issueListSelect = {
   externalConversationState: externalConversationStateSql(),
   conversationAgentId: issues.conversationAgentId,
   conversationUserId: issues.conversationUserId,
+  conversationProjectId: issues.conversationProjectId,
   conversationState: issues.conversationState,
   conversationSessionGeneration: issues.conversationSessionGeneration,
   conversationBoundaryCommentId: issues.conversationBoundaryCommentId,
@@ -12708,10 +12709,12 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
 
     listConversations: async (companyId: string, userId: string) => db.select().from(issues).where(and(
       eq(issues.companyId, companyId), eq(issues.conversationUserId, userId), isNotNull(issues.conversationAgentId),
+      isNull(issues.conversationProjectId),
     )).orderBy(desc(issues.updatedAt), asc(issues.id)),
 
-    getConversation: async (companyId: string, agentId: string, userId: string) => db.select().from(issues).where(and(
+    getConversation: async (companyId: string, agentId: string, userId: string, projectId: string | null = null) => db.select().from(issues).where(and(
       eq(issues.companyId, companyId), eq(issues.conversationAgentId, agentId), eq(issues.conversationUserId, userId),
+      projectId ? eq(issues.conversationProjectId, projectId) : isNull(issues.conversationProjectId),
     )).then((rows) => rows[0] ?? null),
 
     create: async (
@@ -12779,6 +12782,10 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       if (data.assigneeAgentId && data.assigneeUserId) {
         throw unprocessable("Issue can only have one assignee");
       }
+      if (issueData.conversationProjectId && (!issueData.conversationAgentId || !issueData.conversationUserId
+        || issueData.projectId !== issueData.conversationProjectId)) {
+        throw unprocessable("A project conversation needs an agent, a person and the same project");
+      }
       if (issueData.conversationAgentId != null && issueData.scope !== undefined && issueData.scope !== null && issueData.scope !== "chat") {
         throw unprocessable("Conversation issues must have scope 'chat'");
       }
@@ -12836,10 +12843,12 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         await assertParentInCompany(tx, companyId, issueData.parentId);
         await assertExecutionTaskParent(tx as unknown as Db, companyId, issueData.parentId);
         if (issueData.conversationAgentId && issueData.conversationUserId) {
-          const identity = `conversation:${companyId}:${issueData.conversationAgentId}:${issueData.conversationUserId}`;
+          const conversationProjectId = issueData.conversationProjectId ?? null;
+          const identity = `conversation:${companyId}:${issueData.conversationAgentId}:${issueData.conversationUserId}${conversationProjectId ? `:${conversationProjectId}` : ""}`;
           await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${identity}, 0))`);
           const [existing] = await tx.select().from(issues).where(and(eq(issues.companyId, companyId),
-            eq(issues.conversationAgentId, issueData.conversationAgentId), eq(issues.conversationUserId, issueData.conversationUserId)));
+            eq(issues.conversationAgentId, issueData.conversationAgentId), eq(issues.conversationUserId, issueData.conversationUserId),
+            conversationProjectId ? eq(issues.conversationProjectId, conversationProjectId) : isNull(issues.conversationProjectId)));
           if (existing) {
             const [enriched] = await withIssueLabels(tx, [existing]);
             const [withRelations] = await withIssueRelationSummaries(companyId, [enriched], tx);
@@ -13145,6 +13154,9 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           return projectPolicyCached;
         };
 
+        if (issueData.conversationProjectId) {
+          executionWorkspaceSettings = { mode: "agent_default" };
+        }
         if (
           executionWorkspaceSettings == null &&
           executionWorkspaceId == null &&
@@ -13158,7 +13170,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
               ),
             ) as Record<string, unknown> | null;
         }
-        if (!executionWorkspaceId && !projectWorkspaceId && issueData.projectId && workspaceIntent?.selection.kind !== "task_directory") {
+        if (!issueData.conversationProjectId && !executionWorkspaceId && !projectWorkspaceId && issueData.projectId && workspaceIntent?.selection.kind !== "task_directory") {
           const derived = await deriveProjectDefaultWorkspaceBinding(tx, {
             companyId,
             projectId: issueData.projectId,
@@ -14036,6 +14048,8 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         }
         if ((data.assigneeAgentId !== undefined && data.assigneeAgentId !== existing.conversationAgentId)
           || data.assigneeUserId || data.conversationAgentId !== undefined || data.conversationUserId !== undefined
+          || data.conversationProjectId !== undefined
+          || (existing.conversationProjectId && data.projectId !== undefined && data.projectId !== existing.conversationProjectId)
           || data.conversationState !== undefined || data.conversationSessionGeneration !== undefined
           || data.conversationBoundaryCommentId !== undefined || data.status === "done" || data.status === "cancelled") {
           throw unprocessable("Conversation identity is fixed; finish the reply instead of completing or reassigning the conversation");
