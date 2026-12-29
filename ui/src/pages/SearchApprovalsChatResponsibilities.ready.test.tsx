@@ -83,7 +83,7 @@ vi.mock("../context/DialogContext", () => ({
   useDialogState: () => ({ onboardingOpen: false }),
 }));
 vi.mock("../context/SidebarContext", () => ({ useSidebar: () => ({ isMobile: false }) }));
-vi.mock("../hooks/useCloudInstance", () => ({ useCloudInstance: () => null }));
+vi.mock("../hooks/useDeploymentHealth", () => ({ useDeploymentHealth: () => null }));
 vi.mock("../hooks/useCompanyLifecycleAccess", () => ({
   useCompanyLifecycleAccess: () => ({ accessFor: () => ({ canArchive: false, canDelete: false }) }),
 }));

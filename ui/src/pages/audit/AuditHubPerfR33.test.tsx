@@ -63,8 +63,8 @@ vi.mock("@/context/SidebarContext", () => ({
   useSidebar: () => ({ isMobile: false }),
 }));
 
-vi.mock("@/hooks/useCloudInstance", () => ({
-  useCloudInstance: () => ({ managed: false }),
+vi.mock("@/hooks/useDeploymentHealth", () => ({
+  useDeploymentHealth: () => ({ status: "ok" }),
 }));
 
 vi.mock("@/hooks/useHiddenSettings", () => ({
