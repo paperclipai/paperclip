@@ -1,3 +1,4 @@
+import { issueService } from "../services/issues.js";
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
@@ -94,6 +95,7 @@ async function createIssue(
     assigneeAgentId?: string | null;
     assigneeUserId?: string | null;
     createdByUserId?: string | null;
+    createdByAgentId?: string | null;
     responsibleUserId?: string | null;
     visibility?: "open" | "private";
     privacyRootIssueId?: string | null;
@@ -115,6 +117,7 @@ async function createIssue(
       assigneeAgentId: input.assigneeAgentId ?? null,
       assigneeUserId: input.assigneeUserId ?? null,
       createdByUserId: input.createdByUserId ?? null,
+      createdByAgentId: input.createdByAgentId ?? null,
       responsibleUserId: input.responsibleUserId ?? null,
       visibility: input.visibility ?? "open",
       privacyRootIssueId: input.privacyRootIssueId ?? null,
@@ -3367,5 +3370,53 @@ describeEmbeddedPostgres("authorization service", () => {
     } finally {
       await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, routineRun.id));
     }
+  });
+
+  it("lets a task bridge key read linked documents only through links someone else made", async () => {
+    const company = await createCompany(db, "LINKDOC");
+    const project = await createProject(db, company.id, "Shared project");
+    const reader = await createAgent(db, company.id);
+    const lead = await createAgent(db, company.id);
+    const own = await createIssue(db, company.id, { projectId: project.id, assigneeAgentId: reader.id });
+    const evidence = await createIssue(db, company.id, { projectId: project.id });
+    const authz = authorizationService(db);
+    const issuesSvc = issueService(db);
+    const actor = {
+      type: "agent" as const, agentId: reader.id, companyId: company.id, source: "agent_key" as const,
+      keyId: randomUUID(), keyScope: { kind: "task_bridge" as const, projectId: project.id },
+    };
+    const canRead = async (issueId: string) => (await authz.decide({
+      actor, action: "issue_document:read", resource: { type: "issue", companyId: company.id, issueId },
+    })).allowed;
+
+    expect(await canRead(evidence.id)).toBe(false);
+    // The reader names the issue as its own blocker.
+    await issuesSvc.update(own.id, { blockedByIssueIds: [evidence.id], actorAgentId: reader.id });
+    expect(await canRead(evidence.id)).toBe(false);
+
+    // The lead makes the same link.
+    await issuesSvc.update(own.id, { blockedByIssueIds: [], actorAgentId: reader.id });
+    await issuesSvc.update(own.id, { blockedByIssueIds: [evidence.id], actorAgentId: lead.id });
+    expect(await canRead(evidence.id)).toBe(true);
+
+    // The reader adds another blocker. The lead's link keeps working and the new one opens nothing.
+    const other = await createIssue(db, company.id, { projectId: project.id });
+    await issuesSvc.update(own.id, { blockedByIssueIds: [evidence.id, other.id], actorAgentId: reader.id });
+    expect(await canRead(evidence.id)).toBe(true);
+    expect(await canRead(other.id)).toBe(false);
+
+    // A child the reader creates below an issue does not open that issue or its other children.
+    const parent = await createIssue(db, company.id, { projectId: project.id });
+    const sibling = await createIssue(db, company.id, { projectId: project.id, parentId: parent.id });
+    await createIssue(db, company.id, {
+      projectId: project.id, parentId: parent.id, assigneeAgentId: reader.id, createdByAgentId: reader.id,
+    });
+    expect(await canRead(parent.id)).toBe(false);
+    expect(await canRead(sibling.id)).toBe(false);
+    await createIssue(db, company.id, {
+      projectId: project.id, parentId: parent.id, assigneeAgentId: reader.id, createdByAgentId: lead.id,
+    });
+    expect(await canRead(parent.id)).toBe(true);
+    expect(await canRead(sibling.id)).toBe(true);
   });
 });

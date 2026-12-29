@@ -45,6 +45,7 @@ const mockIssueThreadInteractionService = vi.hoisted(() => ({
   expireRequestConfirmationsSupersededByComment: vi.fn(async () => []),
   expireStaleRequestConfirmationsForIssueDocument: vi.fn(async (): Promise<Array<{ id: string; kind: string; status: string }>> => []),
 }));
+const deniedActions = vi.hoisted(() => new Set<string | undefined>());
 const mockLogActivity = vi.hoisted(() => vi.fn(async () => undefined));
 
 const documentPayload = {
@@ -118,7 +119,7 @@ function registerModuleMocks() {
     accessService: () => ({
       canUser: vi.fn(),
       decide: vi.fn(async (input: { action?: string }) => ({
-        allowed: true,
+        allowed: !deniedActions.has(input.action),
         action: input.action,
         reason: "allow_test",
         explanation: "Allowed by test mock.",
@@ -194,6 +195,7 @@ describe("document annotation routes", () => {
     vi.doUnmock("../middleware/index.js");
     registerModuleMocks();
     vi.clearAllMocks();
+    deniedActions.clear();
     mockIssueService.getById.mockResolvedValue({
       id: issueId,
       companyId,
@@ -272,6 +274,17 @@ describe("document annotation routes", () => {
       includeComments: true,
       viewer: { actorType: "agent", actorId: "77777777-7777-4777-8777-777777777777" },
     });
+  });
+
+  it("returns a document without its annotations to a key that may read only the document", async () => {
+    deniedActions.add("issue:read");
+    const res = await request(await createApp("agent"))
+      .get(`/api/issues/${issueId}/documents/plan?includeAnnotationComments=true`)
+      .expect(200);
+
+    expect(res.body.body).toBe(documentPayload.body);
+    expect(res.body).not.toHaveProperty("annotations");
+    expect(mockAnnotationService.listThreadsForIssueDocument).not.toHaveBeenCalled();
   });
 
   it("updates issue documents without waking the assignee through the issue-comment path", async () => {
