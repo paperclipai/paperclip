@@ -785,7 +785,6 @@ export async function blockingIssueMap(
       eq(issueRelations.type, "blocks"),
       inUuidArray(issueRelations.relatedIssueId, ids),
       isNull(issues.hiddenAt),
-      // A finished blocker is not what the task waits on, so a card never names it.
       notInArray(issues.status, ["done", "cancelled"]),
       readCondition,
     ))

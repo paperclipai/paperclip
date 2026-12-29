@@ -1136,11 +1136,6 @@ function heldUpPriorityRank(priority: string | null) {
   return index === -1 ? ISSUE_PRIORITIES.length : index;
 }
 
-/**
- * The open tasks each blocked task holds up directly: a count and the first
- * few, highest priority first and then the longest waiting. A card names
- * these; the full list stays on the task's own page.
- */
 async function heldUpTaskMap(
   db: Db,
   companyId: string,
@@ -1198,7 +1193,6 @@ async function blockedWorkCountMap(
   db: Db,
   companyId: string,
   blockerIssueIds: string[],
-  // Tasks the viewer cannot read are neither counted nor walked through.
   readCondition: SQL<boolean> = sql<boolean>`true`,
 ) {
   const rootIds = [...new Set(blockerIssueIds)];

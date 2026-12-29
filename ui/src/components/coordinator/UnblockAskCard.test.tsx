@@ -18,7 +18,6 @@ vi.mock("@/context/CompanyContext", () => {
   return { useCompany: () => company, useOptionalCompany: () => company };
 });
 
-/** The "Unblock a task" card when the assignee asked a person for something. */
 describe("human unblock card", () => {
   let root: Root;
   let container: HTMLDivElement;
@@ -27,7 +26,6 @@ describe("human unblock card", () => {
 
   const agentMap: ReadonlyMap<string, Agent> = new Map([["agent-eng", { id: "agent-eng", name: "Engineer" } as Agent]]);
   const heldUpTask = (n: number) => ({ id: `task-${n}`, identifier: `PAP-${n}`, title: `Follow-up ${n}`, status: "blocked" });
-  /** What a sighted reader sees: the text without screen-reader labels or icon tooltips. */
   const visibleText = (element: Element | null) => {
     if (!element) return null;
     const copy = element.cloneNode(true) as Element;
@@ -55,7 +53,6 @@ describe("human unblock card", () => {
     expect(card.querySelector("[data-unblock-ask]")?.textContent).toBe("Needed from you: Merge the prep branch, or say to build on it");
     const context = card.querySelector<HTMLElement>("[data-unblock-ask-context]")!;
     expect(visibleText(context)).toBe("Asked by Engineer in PAP-3 · holds up PAP-4 and PAP-8");
-    // The app's task chip: status icon and ID, the title on hover, a link to the task.
     expect([...context.querySelectorAll("a")].map((link) => [visibleText(link), link.getAttribute("href"), link.getAttribute("title")])).toEqual([
       ["PAP-3", "/issues/PAP-3", "Second stage"],
       ["PAP-4", "/issues/PAP-4", "Follow-up 4"],
@@ -95,7 +92,6 @@ describe("human unblock card", () => {
     await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
     const list = document.body.querySelector<HTMLElement>("[data-unblock-held-up-list]")!;
     expect(list, "held-up list").toBeTruthy();
-    // The cached rows stay, and the failed refresh is shown next to them.
     expect([...list.querySelectorAll("[data-unblock-held-up-row]")].map((row) => visibleText(row))).toEqual(["PAP-8Follow-up 8", "PAP-4Follow-up 4"]);
     expect(list.querySelector('[role="alert"]')?.textContent).toMatch(/^Couldn't refresh this list, so it may be out of date\. /);
   });
@@ -130,7 +126,6 @@ describe("human unblock card", () => {
     let priorityReads = 0;
     const blocks = Array.from({ length: size }, (_, n) => {
       const entry = { ...heldUpTask(n + 10), status: n % 5 === 0 ? "done" : "todo" };
-      // Only the sort reads priority; fail at once if a re-render sorts the list again.
       Object.defineProperty(entry, "priority", { get: () => { priorityReads += 1; if (priorityReads > size) throw new Error(`sorted again: ${priorityReads} priority reads`); return "medium"; } });
       return entry;
     });

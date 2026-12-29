@@ -13,7 +13,6 @@ describe("openHeldUpTasks", () => {
   });
 
   it("orders equal priorities by creation date, as the card does, even when task numbers disagree", () => {
-    // An import numbers tasks in bundle order but keeps their creation dates.
     const sorted = openHeldUpTasks([task("PAP-1", "high", "todo", 20), task("PAP-2", "high", "todo", 3), task("PAP-3", "high", "todo", 11)]);
     expect(sorted.map((entry) => entry.identifier)).toEqual(["PAP-2", "PAP-3", "PAP-1"]);
   });
@@ -37,7 +36,6 @@ describe("openHeldUpTasks", () => {
   it("reads each task's sort keys once, even for hundreds of held-up tasks", () => {
     const size = 600;
     let reads = 0;
-    // Counts reads of the sort keys and fails at once if sorting re-reads them per comparison.
     const counted = (n: number) => {
       const entry = { id: `task-${n}`, title: `Task ${n}`, status: n % 10 === 0 ? "done" : "todo" } as IssueRelationIssueSummary;
       const count = <T,>(value: T) => () => { reads += 1; if (reads > 2 * size) throw new Error(`sort keys read ${reads} times for ${size} tasks`); return value; };
@@ -49,7 +47,6 @@ describe("openHeldUpTasks", () => {
     expect(listed).toHaveLength(size - size / 10);
     expect(reads).toBeLessThanOrEqual(2 * size);
     reads = 0;
-    // The oldest open critical tasks: n = 596 (created on day 4), then n = 592 (day 8).
     expect(listed.slice(0, 2).map((entry) => entry.id)).toEqual(["task-596", "task-592"]);
   });
 });

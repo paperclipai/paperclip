@@ -85,11 +85,6 @@ export function ReviewTaskCardBody({ item, companyId, agentMap, userLabelMap, le
 
 const statusLabel = (status: string) => `${status[0]!.toUpperCase()}${status.slice(1).replaceAll("_", " ")}`;
 
-/**
- * A blocked task whose assignee asked a person for something: the ask leads,
- * and the main action opens the task where the reply goes. An open blocker is
- * shown as what the task waits on, and then the action opens that blocker.
- */
 function UnblockAskCardBody({ item, agentMap, userLabelMap, leading, footerContext, onOpen }: NeedsYouCardBodyProps) {
   const detail = item.detail?.kind === "blocker" ? item.detail : null;
   if (!detail) return null;
@@ -122,7 +117,6 @@ function UnblockAskCardBody({ item, agentMap, userLabelMap, leading, footerConte
  * 13 "Unblock a task": the task that is in the way (the blocker, or the
  * stalled review itself) and what it blocks. A stalled review is answered here
  * with its review verbs; any other blocker opens the task that is in the way.
- * When the assignee asked a person for something, that ask leads the card.
  */
 export function BlockedTaskCardBody(props: NeedsYouCardBodyProps) {
   const { item } = props;

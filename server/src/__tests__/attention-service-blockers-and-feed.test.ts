@@ -106,15 +106,12 @@ describeAttentionEmbeddedPostgres("attention service: blockers and feed", () => 
 
     expect(card?.detail).toMatchObject({
       kind: "blocker",
-      // A finished blocker is not what the card waits on.
       blockingIssue: null,
       unblockAction: "Merge the prep branch, or say to build on it",
-      // Four open dependents directly; with the subtask and the further blocked task, six.
       heldUpDirectCount: 4,
       heldUpTotalCount: 6,
     });
     const heldUp = card?.detail?.kind === "blocker" ? card.detail.heldUpTasks : undefined;
-    // Highest priority first, then the longest waiting; at most three.
     expect(heldUp?.map((task) => task.identifier)).toEqual(["ATH-4", "ATH-5", "ATH-6"]);
     expect(heldUp?.[0]).toMatchObject({ id: criticalId, title: "Critical follow-up", status: "blocked" });
   });

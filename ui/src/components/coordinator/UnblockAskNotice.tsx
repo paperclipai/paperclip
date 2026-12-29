@@ -15,7 +15,6 @@ import { queryKeys } from "@/lib/queryKeys";
 
 type BlockerDetail = Extract<NonNullable<AttentionItem["detail"]>, { kind: "blocker" }>;
 
-/** "A", "A and B", "A, B and C": the shape of a short list in a sentence. */
 function inSentence(parts: ReactNode[]): ReactNode {
   return parts.map((part, index) => (
     <Fragment key={index}>
@@ -31,21 +30,11 @@ const priorityRank = (priority: string | null | undefined) => {
   const index = (ISSUE_PRIORITIES as readonly string[]).indexOf(priority ?? "");
   return index === -1 ? ISSUE_PRIORITIES.length : index;
 };
-/** Milliseconds since the epoch; JSON carries the date as a string. A missing date sorts last. */
 const createdTime = (createdAt: Date | string | null | undefined) => {
   const time = createdAt ? new Date(createdAt).getTime() : Number.NaN;
   return Number.isNaN(time) ? Number.MAX_SAFE_INTEGER : time;
 };
 
-/**
- * The held-up tasks to list: open ones the viewer can read, in the card's
- * order (highest priority first, then the oldest task, then by ID), so opening
- * the list keeps the tasks the card named first.
- * A private task comes back as a locked reference with no status, and a
- * hidden task comes back marked hidden; both are left out, as the card's own
- * count leaves them out. Each task's sort keys are
- * read once, before sorting, so a task holding up hundreds stays cheap.
- */
 export function openHeldUpTasks(tasks: ReadonlyArray<IssueRelationIssueSummary | IssueLockedStub>): IssueRelationIssueSummary[] {
   const keyed: Array<{ task: IssueRelationIssueSummary; rank: number; created: number }> = [];
   for (const entry of tasks) {
@@ -56,16 +45,10 @@ export function openHeldUpTasks(tasks: ReadonlyArray<IssueRelationIssueSummary |
   return keyed.map((entry) => entry.task);
 }
 
-/**
- * Every open task the blocked task holds up, loaded when the list opens. The
- * card names only the first few; the same list lives in the task's
- * Properties under Blocking.
- */
 function HeldUpMore({ issueId, issueLabel, moreCount, behindCount }: { issueId: string; issueLabel: string; moreCount: number; behindCount: number }) {
   const [open, setOpen] = useState(false);
   const issue = useQuery({ queryKey: queryKeys.issues.detail(issueId), queryFn: () => issuesApi.get(issueId), enabled: open });
   const loadedBlocks = issue.data?.blocks;
-  // Query data is structurally shared, so this sorts again only when the list changes.
   const blocks = useMemo(() => openHeldUpTasks(loadedBlocks ?? []), [loadedBlocks]);
   const heldUpCount = issue.data ? blocks.length : moreCount;
   return (
@@ -113,11 +96,6 @@ function HeldUpMore({ issueId, issueLabel, moreCount, behindCount }: { issueId: 
   );
 }
 
-/**
- * The ask on a human unblock card: what the assignee needs from a person, in a
- * destructive-tinted notice (DESIGN.md's notice recipe), with who asked, in
- * which task, and what the task holds up in a strip attached below it.
- */
 export function UnblockAskNotice({ item, detail, askedBy }: { item: AttentionItem; detail: BlockerDetail; askedBy: string | null }) {
   const task = {
     id: item.subject.id,
@@ -132,7 +110,6 @@ export function UnblockAskNotice({ item, detail, askedBy }: { item: AttentionIte
     heldUp.push(<HeldUpMore key="more" issueId={task.id} issueLabel={taskLabel} moreCount={moreCount} behindCount={behindCount} />);
   }
   return (
-    // The ask and task titles are customer text: keep them out of session replay.
     <div className={cn("overflow-hidden rounded-md border border-destructive/20", ANALYTICS_MASK_CLASS)}>
       <div className="flex gap-2.5 bg-destructive/10 px-3.5 py-3 text-sm text-foreground">
         <CircleAlert className="mt-0.5 h-4 w-4 shrink-0 text-destructive" aria-hidden="true" />

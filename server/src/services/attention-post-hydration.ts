@@ -343,8 +343,6 @@ export async function loadAttentionPresentationBundle(params: {
     pageBlockedOwnerIssueIds.length > 0
       ? blockingIssueMap(readDb, companyId, pageBlockedOwnerIssueIds, readCondition)
       : Promise.resolve(new Map<string, BlockingIssueSummary>()),
-    // What each human unblock card holds up: the first few tasks by name
-    // and how much open work waits behind them. Both are card text.
     pageBlockedOwnerIssueIds.length > 0 && loadHeldUp
       ? loadHeldUp(pageBlockedOwnerIssueIds)
       : Promise.resolve(EMPTY_HELD_UP),
