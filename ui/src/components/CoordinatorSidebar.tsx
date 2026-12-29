@@ -4,6 +4,7 @@ import { Inbox, Boxes, CircleCheck, Compass, Database, Folder, History, LayoutDa
 import type { Agent, Issue, IssueSummary, Project } from "@paperclipai/shared";
 import { queryKeys } from "@/lib/queryKeys";
 import { useCoordinatorAttentionCount } from "@/hooks/useCoordinatorAttentionCount";
+import { useUnreadDirectChatCount } from "@/hooks/useUnreadDirectChatCount";
 import { useChatInitialLoadSettled } from "@/hooks/useChatInitialLoadSettled";
 import { useInboxMinePrefetchHandlers } from "@/hooks/useInboxMineIssues";
 import { countVisibleUnreadChats, useAgentChatNavigation } from "@/hooks/useAgentChatNavigation";
@@ -204,10 +205,13 @@ function SidebarNavigationScrollRegion({
  * or task just because someone visits or switches agents. */
 export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   const { companyId, userId, agents, chats, session } = useAgentChatNavigation();
-  const unreadChatCount = useMemo(
+  const unreadAgentChatCount = useMemo(
     () => countVisibleUnreadChats(chats.data, agents.data),
     [chats.data, agents.data],
   );
+  // Conversations with people are in Chat too, so their unread ones count on
+  // the same badge: a message is not missed when its toast is.
+  const unreadChatCount = unreadAgentChatCount + useUnreadDirectChatCount(companyId);
   const pinnedNavigation = usePinnedNavigation(companyId, userId);
   const pinnedTaskIds = useMemo(() => {
     if (!companyId || !session.isSuccess) return [];
