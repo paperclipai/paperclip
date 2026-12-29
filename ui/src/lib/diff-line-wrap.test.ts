@@ -64,4 +64,24 @@ describe("diff-line-wrap preference store", () => {
     expect(() => saveDiffLineWrap(true)).not.toThrow();
     expect(readDiffLineWrap()).toBe(true);
   });
+
+  it("uses in-memory state when only setItem throws (e.g. full storage)", () => {
+    window.localStorage.setItem(DEVICE_STORAGE_KEYS.diffLineWrap, "false");
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("Quota exceeded", "QuotaExceededError");
+    });
+
+    const listener = vi.fn();
+    const unsubscribe = subscribeDiffLineWrap(listener);
+
+    expect(() => saveDiffLineWrap(true)).not.toThrow();
+    expect(readDiffLineWrap()).toBe(true);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    expect(() => saveDiffLineWrap(false)).not.toThrow();
+    expect(readDiffLineWrap()).toBe(false);
+    expect(listener).toHaveBeenCalledTimes(2);
+
+    unsubscribe();
+  });
 });
