@@ -37,7 +37,7 @@ import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.j
 import { uniqueIssuePrefix } from "./helpers/issue-prefix.js";
 
 const origin = "https://paperclip.example";
-const redirectUri = "https://client.example/callback";
+const testRedirect = "https://client.example/callback";
 const grokTools = [
   "paperclip_grok_get_task",
   "paperclip_grok_create_task",
@@ -47,6 +47,7 @@ const grokTools = [
 
 const directProviders = [
   { provider: "grok_bot", prefix: "paperclip_grok", driver: "grok_bot_mcp" },
+  { provider: "claude_duet", prefix: "paperclip_duet", driver: "claude_duet_mcp" },
   { provider: "openai_dot", prefix: "paperclip_dot", driver: "openai_dot_mcp" },
 ] as const;
 
@@ -62,7 +63,7 @@ describe("direct paired agent MCP through the task routes", () => {
     db = createDb(database.connectionString);
     storageDir = await mkdtemp(join(tmpdir(), "paperclip-grok-direct-files-"));
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", randomBytes(32).toString("base64"));
-    await instanceSettingsService(db).updateExperimental({ enableGrokBot: true, enableOpenAiDot: true, enableNativeRunner: true });
+    await instanceSettingsService(db).updateExperimental({ enableGrokBot: true, enableClaudeDuet: true, enableOpenAiDot: true, enableNativeRunner: true });
     runnerOAuth = createPublicMcpOAuth(db, { origin, resource: origin + "/mcp/runner" });
     personalOAuth = createPublicMcpOAuth(db, { origin, resource: origin + "/mcp/paperclip" });
   }, 90_000);
@@ -118,6 +119,7 @@ describe("direct paired agent MCP through the task routes", () => {
   async function connect(
     oauth: ReturnType<typeof createPublicMcpOAuth>, scope: string,
     approve: (requestId: string) => Promise<{ redirectUrl: string }>,
+    redirectUri = testRedirect,
   ) {
     const client = await oauth.register({ client_name: "MCP test client", redirect_uris: [redirectUri] }, randomUUID());
     const verifier = randomBytes(32).toString("base64url");
@@ -144,10 +146,11 @@ describe("direct paired agent MCP through the task routes", () => {
     return wake.bindingGeneration;
   }
 
-  async function fixture(provider: "grok_bot" | "openai_dot" = "grok_bot", membershipRole: "owner" | "member" = "owner") {
+  async function fixture(provider: typeof directProviders[number]["provider"] = "grok_bot", membershipRole: "owner" | "member" = "owner") {
     const [company] = await db.insert(companies).values({ name: "MCP team", issuePrefix: uniqueIssuePrefix("GM") }).returning();
     const companyId = company!.id;
     const userId = await addPerson(companyId, membershipRole);
+    if (provider === "claude_duet") await accessService(db).setPrincipalPermission(companyId, "user", userId, "agents:configure", true, userId);
     const [agent] = await db.insert(agents).values({
       companyId, name: provider, adapterType: "paperclip_runner", status: "active", adapterConfig: { provider, allowUnmeteredProvider: true },
     }).returning();
@@ -155,9 +158,29 @@ describe("direct paired agent MCP through the task routes", () => {
     const broker = dotRunnerBroker(db);
     const { bindingId, pairingCode } = await broker.createPairing({ companyId, agentId, operatorId: userId, provider });
     const { token, principal } = await connect(runnerOAuth, "paperclip:agent offline_access",
-      (id) => runnerOAuth.consentDotPairing(id, pairingCode));
+      (id) => runnerOAuth.consentDotPairing(id, pairingCode),
+      provider === "claude_duet" ? "https://claude.ai/api/mcp/auth_callback" : testRedirect);
     expect(principal.actor).toMatchObject({ type: "agent", companyId, agentId });
     const f = { companyId, issuePrefix: company!.issuePrefix, agentId, userId, bindingId, token, principal, broker };
+    if (provider === "claude_duet") {
+      const app = makeApp();
+      expect(await broker.bindingForAgent(companyId, agentId)).toMatchObject({ status: "connected", wakeVerified: false });
+      const initial = await rpc(app, token, "tools/list");
+      expect(initial.body.result.tools.map((tool: { name: string }) => tool.name)).toContain("paperclip_duet_connect");
+      expect((await send(app, token, "paperclip_duet_search_tasks", { query: "sample" })).body.result.isError).toBe(true);
+      const expected = { companyId, agentId };
+      expect(await direct(app, token, "paperclip_duet_capabilities", {})).toMatchObject({ ...expected, ready: false });
+      for (const wrong of [{ companyId: randomUUID(), agentId }, { companyId, agentId: randomUUID() }]) {
+        expect((await send(app, token, "paperclip_duet_connect", wrong)).body.result.isError).toBe(true);
+        expect(await broker.bindingForAgent(companyId, agentId)).toMatchObject({ status: "connected" });
+      }
+      const probe = await direct(app, token, "paperclip_duet_connect", expected);
+      expect(probe).toMatchObject({ companyId, agentId, wakeVerified: false });
+      expect(await direct(app, token, "paperclip_duet_connect", expected)).toEqual(probe);
+      const state = await broker.bindingForAgent(companyId, agentId);
+      expect(state).toMatchObject({ status: "ready", subscriptionVerified: false, wakeVerified: false });
+      return { ...f, bindingGeneration: state!.generation };
+    }
     if (provider === "grok_bot") {
       const routines = grokRoutineService(db, async () => ({ delivery: "accepted", httpStatus: 200 }));
       await routines.configure({ companyId, agentId, bindingId, operatorId: userId,
@@ -296,28 +319,28 @@ describe("direct paired agent MCP through the task routes", () => {
     expect((await db.select().from(grokBotDispatches).where(eq(grokBotDispatches.companyId, f.companyId))).map(row => row.kind)).toEqual(["verify"]);
   });
 
-  it("answers a current task question through a paired Dot without creating work", async () => {
-    const dot = await fixture("openai_dot");
+  it.each(directProviders)("$provider answers a current task question without creating work", async ({ provider, prefix }) => {
+    const paired = await fixture(provider);
     const app = makeApp();
-    const response = await rpc(app, dot.token, "tools/list");
+    const response = await rpc(app, paired.token, "tools/list");
     expect(response.status).toBe(200);
     expect(response.body.result.tools).toContainEqual(expect.objectContaining({
-      name: "paperclip_dot_get_task", annotations: expect.objectContaining({ readOnlyHint: true }),
+      name: `${prefix}_get_task`, annotations: expect.objectContaining({ readOnlyHint: true }),
     }));
     const [task] = await db.insert(issues).values({
-      companyId: dot.companyId, title: "Confirm shipping address", identifier: `${dot.issuePrefix}-42`,
-      status: "todo", assigneeAgentId: dot.agentId,
+      companyId: paired.companyId, title: "Confirm shipping address", identifier: `${paired.issuePrefix}-42`,
+      status: "todo", assigneeAgentId: paired.agentId,
     }).returning();
-    await db.insert(issueComments).values({ companyId: dot.companyId, issueId: task!.id, authorUserId: dot.userId, body: "Use the address on the revised invoice." });
-    expect(await direct(app, dot.token, "paperclip_dot_get_task", { taskId: task!.identifier })).toMatchObject({
-      task: { id: task!.id, status: "todo", assigneeName: "openai_dot" },
-      url: `${origin}/${dot.issuePrefix}/issues/${task!.identifier}`,
+    await db.insert(issueComments).values({ companyId: paired.companyId, issueId: task!.id, authorUserId: paired.userId, body: "Use the address on the revised invoice." });
+    expect(await direct(app, paired.token, `${prefix}_get_task`, { taskId: task!.identifier })).toMatchObject({
+      task: { id: task!.id, status: "todo", assigneeName: provider },
+      url: `${origin}/${paired.issuePrefix}/issues/${task!.identifier}`,
       comments: [{ body: "Use the address on the revised invoice." }],
     });
-    expect(await db.select({ id: issues.id }).from(issues).where(eq(issues.companyId, dot.companyId))).toEqual([{ id: task!.id }]);
-    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, dot.companyId))).toHaveLength(0);
-    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, dot.companyId))).toHaveLength(0);
-    expect(await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.companyId, dot.companyId))).toHaveLength(0);
+    expect(await db.select({ id: issues.id }).from(issues).where(eq(issues.companyId, paired.companyId))).toEqual([{ id: task!.id }]);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, paired.companyId))).toHaveLength(0);
+    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, paired.companyId))).toHaveLength(0);
+    expect(await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.companyId, paired.companyId))).toHaveLength(0);
   });
 
   it("reads the current document, project and people directory and can file a task for one human", async () => {
@@ -700,6 +723,22 @@ describe("direct paired agent MCP through the task routes", () => {
     expect(hiddenReplay.body.result.isError).toBe(true);
     expect(JSON.stringify(hiddenReplay.body.result)).not.toContain(taskId);
     expect(await db.select({ id: issues.id }).from(issues).where(eq(issues.companyId, f.companyId))).toEqual([{ id: taskId }]);
+  });
+
+  it("denies Duet intake into unreadable projects before creating a task or run", async () => {
+    const f = await fixture("claude_duet", "member");
+    const ownerId = await addPerson(f.companyId);
+    const [foreignCompany] = await db.insert(companies).values({ name: "Other team", issuePrefix: uniqueIssuePrefix("OT") }).returning();
+    const targets = await db.insert(projects).values([
+      { companyId: f.companyId, name: "Private", visibility: "private", privacyOwnerUserId: ownerId },
+      { companyId: foreignCompany!.id, name: "Other company" },
+    ]).returning();
+    for (const { id } of targets) {
+      await expect(f.broker.requestTurn(f.principal, "Draft an update", randomUUID(), id))
+        .rejects.toThrow("Project not found");
+    }
+    expect(await db.select({ id: issues.id }).from(issues).where(eq(issues.companyId, f.companyId))).toEqual([]);
+    expect(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agentId))).toEqual([]);
   });
 
   it("rejects cross-company and private tasks, caller-selected authorities and resources, and stale bindings", async () => {

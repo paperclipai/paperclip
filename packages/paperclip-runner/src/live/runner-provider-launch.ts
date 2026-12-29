@@ -10,7 +10,7 @@ import { resolveAcpxProviderMode } from "../drivers/acpx/provider-mode.js";
 import type { DurableRecoveryIdentity } from "../contracts/durable-recovery.js";
 import type { NativeRuntimeContextSnapshot } from "../contracts/runtime-context.js";
 import type { CapabilityRunnerdCodexTransportOptions } from "./runnerd-codex-transport.js";
-import type { ExternalBotProviderKind } from "../contracts/external-provider.js";
+import { isExternalBotProvider, type ExternalBotProviderKind } from "../contracts/external-provider.js";
 import type { PreparedLaunchPolicy } from "../control-plane/durable-prp-control-plane.js";
 
 // Environment plugins may advertise managed GitHub commands only with the
@@ -195,7 +195,7 @@ export function validatePreparedRunnerLaunch(
     || prepared.requirementsDigest !== runnerLaunchRequirementsDigest(requirements)
     || !prepared.provider || typeof prepared.provider !== "object") reject();
   const descriptor = prepared.provider;
-  if (requirements.provider === "openai_dot" || requirements.provider === "grok_bot" || requirements.provider === "muse") {
+  if (isExternalBotProvider(requirements.provider) || requirements.provider === "muse") {
     if (descriptor.kind !== requirements.provider || descriptor.model !== null || Object.keys(descriptor).length !== 2
       || requirements.model !== null || requirements.runtimeContext !== null || requirements.instructions !== ""
       || requirements.approvalPolicy !== "never" || !requirements.readOnly || Object.keys(requirements.settings).length) reject();
@@ -315,7 +315,7 @@ export function createRunnerProviderLaunch(
   input: RunnerProviderLaunchEnvironment,
 ): Record<string, unknown> {
   const { identity, instructions: baseInstructions, runtimeContext, settings, provider } = requirements;
-  if (provider === "openai_dot" || provider === "grok_bot" || provider === "muse") return { kind: provider, model: null };
+  if (isExternalBotProvider(provider) || provider === "muse") return { kind: provider, model: null };
   if (provider === "cursor_cloud") {
     if (input.options.runnerFilesystemRoot || !requirements.model || requirements.readOnly) {
       throw new Error("cursor_cloud_local_controller_required: experimental Cursor Cloud supports standard tasks with a local controller");
