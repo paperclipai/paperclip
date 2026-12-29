@@ -208,8 +208,8 @@ vi.mock("@/hooks/useArtifactsV1Enabled", () => ({
   useArtifactsV1Enabled: () => ({ enabled: false }),
 }));
 
-vi.mock("@/hooks/useCloudInstance", () => ({
-  useCloudInstance: () => false,
+vi.mock("@/hooks/useDeploymentHealth", () => ({
+  useDeploymentHealth: () => null,
 }));
 
 vi.mock("@/hooks/useHiddenSettings", () => ({
@@ -474,7 +474,7 @@ describe("Core pages content readiness gates", () => {
       await req.promise;
     });
     await vi.waitFor(() => {
-      expect(container.textContent).toContain("No artifact stacks yet.");
+      expect(container.textContent).toContain("Nothing here yet.");
       expect(readPageContentGates()).toMatchObject({ contentCount: 1, pendingContentCount: 0 });
     });
 

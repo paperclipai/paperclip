@@ -4003,6 +4003,20 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       typeof opts.idempotencyKey === "string" &&
       opts.idempotencyKey.startsWith("issue-timer:"),
     );
+    const isVerifiedIssueMonitorWake = () => Boolean(
+      opts.issueStateGuard?.monitorNextCheckAt &&
+      opts.issueStateGuard.monitorWakeRequestedAt &&
+      typeof opts.idempotencyKey === "string" &&
+      (
+        (reason === "issue_monitor_due" &&
+          enrichedContextSnapshot.source === "issue.monitor" &&
+          readNonEmptyString(enrichedContextSnapshot.nextCheckAt) === opts.issueStateGuard.monitorNextCheckAt &&
+          opts.idempotencyKey.startsWith("issue-monitor:")) ||
+        (reason === "issue_monitor_recovery" &&
+          enrichedContextSnapshot.source === "issue.monitor.recovery" &&
+          opts.idempotencyKey.startsWith("issue-monitor-recovery:"))
+      ),
+    );
     const hasIndependentConversationWakeCause = () => Boolean(
       wakeCommentId || opts.taskRetryRequestId ||
       (reason === "onboarding_chat_greeting" && opts.manualUserWake === true
@@ -4010,7 +4024,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       hasInteractionContinuationWakeContext(enrichedContextSnapshot) ||
       reason === CHAT_COMPLETION_WAKE_REASON || isManualContextCompactionWake() ||
       isHumanAnnotationQuestionWake() ||
-      isVerifiedIssueTimerWake(),
+      isVerifiedIssueTimerWake() ||
+      isVerifiedIssueMonitorWake(),
     );
     // Keep each request's own server-derived origin, including coalesced wakes.
     // A run's merged context cannot establish which caller authored one receipt.
@@ -6222,7 +6237,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             if (followUp) {
               if (!followUp.consumed) await notifyDeferredExecutionWork(tx, { companyId: agent.companyId });
               const assignmentId = followUp.assignmentId;
-              const pending = followUp.consumed ? undefined : pendingFollowUps.find(wake =>
+              const needsOwnChatOutboxReceipt = isConversation(issue) &&
+                opts.idempotencyKey === `${CONVERSATION_COMMENT_KEY_PREFIX}${wakeCommentId}`;
+              const pending = followUp.consumed || needsOwnChatOutboxReceipt ? undefined : pendingFollowUps.find(wake =>
                 wake.payload?.[followUpPayloadKey] === assignmentId &&
                 wake.requestedByActorType === (opts.requestedByActorType ?? null) &&
                 wake.requestedByActorId === (opts.requestedByActorId ?? null));

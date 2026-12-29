@@ -1553,4 +1553,116 @@ describeEmbeddedPostgres("issue monitor scheduler", () => {
       await meteredDb.$client.end({ timeout: 1 });
     }
   });
+
+  it("dispatches due monitors and wake_owner recovery on waiting persistent chat conversations without deferring", async () => {
+    const { companyId, issueId, agentId } = await seedFixture({
+      issueStatus: "in_review",
+      monitor: { recoveryPolicy: "wake_owner" },
+    });
+    await db
+      .update(issues)
+      .set({
+        conversationAgentId: agentId,
+        conversationUserId: "chat-owner",
+        conversationState: "waiting",
+        scope: "chat",
+      })
+      .where(eq(issues.id, issueId));
+
+    const heartbeat = heartbeatService(db);
+    const dueNow = new Date("2026-04-11T12:31:00.000Z");
+
+    // 1. An unguarded/forged issue_monitor_due wake must still be skipped on a waiting conversation.
+    const forgedWake = await heartbeat.wakeup(agentId, {
+      source: "automation",
+      triggerDetail: "system",
+      reason: "issue_monitor_due",
+      idempotencyKey: `issue-monitor:${issueId}:2026-04-11T12:30:00.000Z`,
+      payload: { issueId, nextCheckAt: "2026-04-11T12:30:00.000Z" },
+      requestedByActorType: "system",
+      requestedByActorId: "forged-caller",
+      contextSnapshot: {
+        issueId,
+        source: "issue.monitor",
+        wakeReason: "issue_monitor_due",
+        nextCheckAt: "2026-04-11T12:30:00.000Z",
+      },
+    });
+    expect(forgedWake).toBeNull();
+
+    // 2. Scheduled monitor tick dispatches the due monitor instead of looping in monitor_dispatch_deferred.
+    const tick = await heartbeat.tickTimers(dueNow);
+    expect(tick).toMatchObject({ enqueued: 1, skipped: 0 });
+    await waitForHeartbeatIdle();
+
+    const [afterDue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(afterDue.monitorNextCheckAt).toBeNull();
+    expect(afterDue.monitorWakeRequestedAt).toBeNull();
+    expect(afterDue.monitorAttemptCount).toBe(1);
+    expect((afterDue.executionState as Record<string, unknown> | null)?.monitorDeferral).toBeUndefined();
+    expect(parseIssueExecutionState(afterDue.executionState)?.monitor?.status).toBe("triggered");
+    expect(
+      (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId)))
+        .filter((wake) => wake.reason === "issue_monitor_due" && wake.status !== "skipped"),
+    ).toHaveLength(1);
+    expect(
+      (await db.select().from(activityLog).where(eq(activityLog.entityId, issueId)))
+        .filter((event) => event.action === "issue.monitor_deferred"),
+    ).toHaveLength(0);
+
+    // 3. Expired monitor with recoveryPolicy=wake_owner on a waiting conversation also dispatches and clears.
+    const expiredNextCheckAt = new Date("2026-04-11T13:00:00.000Z");
+    const expiredTimeoutAt = new Date("2026-04-11T13:05:00.000Z");
+    await db
+      .update(issues)
+      .set({
+        status: "in_review",
+        conversationState: "waiting",
+        monitorNextCheckAt: expiredNextCheckAt,
+        monitorWakeRequestedAt: null,
+        executionPolicy: {
+          monitor: {
+            nextCheckAt: expiredNextCheckAt.toISOString(),
+            timeoutAt: expiredTimeoutAt.toISOString(),
+            notes: "Timed-out chat monitor",
+            recoveryPolicy: "wake_owner",
+            scheduledBy: "assignee",
+          },
+        },
+        executionState: {
+          ...(afterDue.executionState as Record<string, unknown>),
+          monitor: {
+            status: "scheduled",
+            nextCheckAt: expiredNextCheckAt.toISOString(),
+            timeoutAt: expiredTimeoutAt.toISOString(),
+            notes: "Timed-out chat monitor",
+            recoveryPolicy: "wake_owner",
+            scheduledBy: "assignee",
+            attemptCount: 1,
+          },
+        },
+      })
+      .where(eq(issues.id, issueId));
+
+    const recoveryTick = await heartbeat.tickTimers(new Date("2026-04-11T13:06:00.000Z"));
+    expect(recoveryTick).toMatchObject({ checked: 1, enqueued: 0, skipped: 1 });
+    await waitForHeartbeatIdle();
+
+    const [afterRecovery] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(afterRecovery.monitorNextCheckAt).toBeNull();
+    expect(afterRecovery.monitorWakeRequestedAt).toBeNull();
+    expect((afterRecovery.executionState as Record<string, unknown> | null)?.monitorDeferral).toBeUndefined();
+    expect(parseIssueExecutionState(afterRecovery.executionState)?.monitor).toMatchObject({
+      status: "cleared",
+      clearReason: "timeout_exceeded",
+    });
+    expect(
+      (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId)))
+        .filter((wake) => wake.reason === "issue_monitor_recovery" && wake.status !== "skipped"),
+    ).toHaveLength(1);
+    expect(
+      (await db.select().from(activityLog).where(eq(activityLog.entityId, issueId)))
+        .filter((event) => event.action === "issue.monitor_deferred"),
+    ).toHaveLength(0);
+  });
 });
