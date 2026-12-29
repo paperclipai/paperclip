@@ -12,7 +12,7 @@ import {
 import { createGitHubGrantContinuity } from "../services/tool-access/github-grant-continuity.js";
 import { createVercelCredentialService } from "../services/tool-access/vercel-credentials.js";
 import { createOAuthGrantRefresh } from "../services/tool-access/oauth/grant-refresh.js";
-import { PaperclipCloudConnectorError, type PaperclipCloudConnector } from "../services/paperclip-cloud-connector.js";
+import { PaperclipCloudConnectorError, type PaperclipCloudConnector } from "../services/oauth-broker-types.js";
 import { VercelConnectClientError, type VercelConnectClient } from "../services/vercel-connect.js";
 
 const dialect = new PgDialect();
