@@ -3643,17 +3643,37 @@ async function retireSupersededWarmNativeSessions(
     db?: Db;
     companyId?: string;
     timeController?: ReturnType<typeof createRunPreparationTiming>;
+    wait?: <T>(work: () => Promise<T>) => Promise<T>;
   },
 ): Promise<void> {
   const measure = <T>(phase: Parameters<ReturnType<typeof createRunPreparationTiming>>[0], work: () => Promise<T>) =>
     options?.timeController ? options.timeController(phase, work) : work();
-  for (const [scope, entry] of warmNativeSessions) {
+  for (const [scope, initialEntry] of [...warmNativeSessions]) {
     if (scope === nextSessionScope) continue;
-    const logicalOwner = entry.ownerScope === ownerScope;
+    let entry: WarmNativeSession | undefined = initialEntry;
+    let logicalOwner = entry.ownerScope === ownerScope;
     if (logicalOwner && forgetUnretiredOwnerOnOtherSandbox(scope, entry, target)) continue;
-    const priorIngress = entry.ingressOwner;
-    const physicalOwner = ingress && priorIngress && nativeWarmIngressAllocation(priorIngress.ingress) === nativeWarmIngressAllocation(ingress.claim.ingress);
+    let priorIngress = entry.ingressOwner;
+    let physicalOwner = Boolean(
+      ingress && priorIngress && nativeWarmIngressAllocation(priorIngress.ingress) === nativeWarmIngressAllocation(ingress.claim.ingress),
+    );
     if (!logicalOwner && !physicalOwner) continue;
+    if (settlingNativeSessionScopes.has(scope) || closingWarmNativeSessions.has(scope)) {
+      await measure("wait_warm_settled", () => (
+        options?.wait
+          ? options.wait(() => waitForWarmNativeSessionSettled(scope))
+          : waitForWarmNativeSessionSettled(scope)
+      ));
+      entry = warmNativeSessions.get(scope);
+      if (!entry) continue;
+      logicalOwner = entry.ownerScope === ownerScope;
+      if (logicalOwner && forgetUnretiredOwnerOnOtherSandbox(scope, entry, target)) continue;
+      priorIngress = entry.ingressOwner;
+      physicalOwner = Boolean(
+        ingress && priorIngress && nativeWarmIngressAllocation(priorIngress.ingress) === nativeWarmIngressAllocation(ingress.claim.ingress),
+      );
+      if (!logicalOwner && !physicalOwner) continue;
+    }
     // This run's own instruction-directory reservation on the prior owner of
     // the same task is not contention. A follow-up that cannot resume the
     // saved session reserves that directory, then must retire the old provider
@@ -15867,7 +15887,12 @@ async function executePaperclipNativeSessionAttempt(
       ingress ? { db: input.db, claim: { ...input.execution.binding, ingress, leaseOwner,
         controllerBootId: controller.bootId, controllerGeneration } } : undefined,
       input.runnerExecutionTarget,
-      { db: input.db, companyId: input.execution.binding.companyId, timeController },
+      {
+        db: input.db,
+        companyId: input.execution.binding.companyId,
+        timeController,
+        ...(claimedStartupContext ? { wait: <T>(work: () => Promise<T>) => claimedStartupContext.wait(work) } : {}),
+      },
     );
     claimedStartupContext?.assertOpen();
     if (prepareAfterClaim) input = await prepareAfterClaim();
