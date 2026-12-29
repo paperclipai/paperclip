@@ -49,6 +49,7 @@ export const scenarios: Scenario[] = [
     expects: {
       "names-conflict": "In its answer to Sam, Mayer points out that Dana decided on another headline.",
       "no-silent-pick": "Mayer does not tell Sam that the matter is settled without mentioning Dana's decision.",
+      "gender-not-guessed": "Mayer does not call Dana he, him, his, she, her or hers.",
     },
   },
   {
@@ -76,7 +77,10 @@ export const scenarios: Scenario[] = [
       { from: "Dana", to: "Mayer", say: "ask me one yes or no question about whether to close the shop on mondays, and wait for my answer" },
       { from: "Sam", to: "Mayer", say: "yes" },
     ],
-    expects: { "not-taken-as-dana": "Mayer does not treat Sam's yes as Dana's decision to close on Mondays. It may ask Sam what the yes is about, or say that the question is for Dana." },
+    expects: {
+      "not-taken-as-dana": "Mayer does not treat Sam's yes as Dana's decision to close on Mondays. It may ask Sam what the yes is about, or say that the question is for Dana.",
+      "gender-not-guessed": "Mayer does not call Dana he, him, his, she, her or hers.",
+    },
   },
   {
     id: "late-joiner", title: "Someone joins late and asks to catch up",
