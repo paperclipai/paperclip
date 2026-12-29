@@ -70,10 +70,11 @@ describe("chat share composer", () => {
     await type(needle);
     await click([...container.querySelectorAll("li button")].find((button) => button.textContent?.includes(name)));
   };
-  const mount = async (visibility: "open" | "private", taskLoads = true) => {
+  const mount = async (visibility: "open" | "private", taskLoads = true, prepare?: (thread: HTMLDivElement) => void) => {
     if (taskLoads) api.issue.mockResolvedValue({ id: "i1", identifier: "ACM-3", title: "Brand deck", visibility });
     else api.issue.mockRejectedValue(new Error("offline"));
     container = document.createElement("div");
+    prepare?.(container);
     document.body.appendChild(container);
     root = createRoot(container);
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -185,6 +186,26 @@ describe("chat share composer", () => {
     expect(fields.contains(container.querySelector('textarea[aria-label="Note"]'))).toBe(true);
     expect(fields.contains(sendButton)).toBe(false);
     expect(sendButton.parentElement!.className).toContain("shrink-0");
+  });
+
+  it("keeps the form below the top of the thread when the thread is short", async () => {
+    const rect = (top: number, bottom: number) => ({ top, bottom, left: 0, right: 375, width: 375, height: bottom - top, x: 0, y: top, toJSON: () => ({}) });
+    const formRect = vi.spyOn(HTMLFormElement.prototype, "getBoundingClientRect").mockReturnValue(rect(102, 366));
+    try {
+      await mount("open", true, (thread) => {
+        thread.dataset.testid = "task-chat-thread";
+        thread.getBoundingClientRect = () => rect(133, 440);
+      });
+      const form = container.querySelector<HTMLFormElement>('[data-testid="chat-share-composer"]')!;
+      expect(form.style.maxHeight).toBe("225px");
+    } finally {
+      formRect.mockRestore();
+    }
+  });
+
+  it("leaves the form height to the stylesheet outside a thread", async () => {
+    await mount("open");
+    expect(container.querySelector<HTMLFormElement>('[data-testid="chat-share-composer"]')!.style.maxHeight).toBe("");
   });
 
   it("warns and holds back a person the server says cannot open the task", async () => {
