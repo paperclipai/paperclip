@@ -40,7 +40,7 @@ import { buildNativeExecutionInput } from "../services/native-runtime/native-exe
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
 import { executePaperclipNativeSession } from "../services/native-runtime/native-session-executor.js";
 import { registerAssignedMcpGateway } from "../services/native-runtime/assigned-mcp-tools.js";
-import type { ToolGatewayService } from "../services/tool-gateway.js";
+import { createToolGatewayService, type ToolGatewayService } from "../services/tool-gateway.js";
 import { documentService } from "../services/documents.js";
 import { setupRunnerPrpWebSocketServer } from "../realtime/runner-prp-ws.js";
 import { explicitlyRequestsFileOutput } from "../services/native-runtime/native-deliverable-feedback.js";
@@ -2016,9 +2016,7 @@ describe("durable Dot Runner integration", () => {
     const f = await fixture({ provider });
     const prefix = provider === "grok_bot" ? "paperclip_grok" : "paperclip_dot";
     if (provider === "openai_dot") {
-      registerAssignedMcpGateway(db, { listToolsForNamedGateway: async () => [], executeTool: async () => {
-        throw new Error("No connected app is assigned in this chat fixture.");
-      } } as unknown as ToolGatewayService);
+      registerAssignedMcpGateway(db, createToolGatewayService(db));
     }
     const heartbeat = heartbeatService(db);
     dotRunnerBroker(db, { heartbeat });
