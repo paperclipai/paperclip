@@ -86,6 +86,25 @@ describe("historical task questions", () => {
       .toEqual([expect.objectContaining({ status: "pending", result: null, resolvedAt: null, payload: f.question.payload })]);
   });
 
+  it.each([false, true])("shows an unanswered question to an agent that reads only the history (chat=%s)", async conversationMode => {
+    const f = await fixture(conversationMode);
+    const read = async () => {
+      const authority = new PaperclipRunnerToolAuthority(db, f);
+      const live = await authority.execute({ tool: "get_task_history", callId: randomUUID(), arguments: {} }) as Record<string, unknown>;
+      authority.close();
+      const semantic = await new PaperclipRunnerSemanticAuthority(db, f).dispatch({ callId: randomUUID(), operationId: "get_task_history",
+        input: {}, correlation: { runId: f.runId, normalizedSessionId: randomUUID(), turnId: "turn", itemId: "item" } });
+      return [live, (semantic as { value: Record<string, unknown> }).value];
+    };
+    for (const history of await read()) {
+      expect(history).toMatchObject({ comments: [], taskQuestionContext: {
+        questions: [{ id: f.question.id, title: "Enable configuration", kind: "ask_user_questions" }], truncated: false } });
+    }
+    await db.update(issueThreadInteractions).set({ status: "answered", resolvedAt: new Date() })
+      .where(eq(issueThreadInteractions.id, f.question.id));
+    for (const history of await read()) expect(history).not.toHaveProperty("taskQuestionContext");
+  });
+
   it.each(["ask_user_questions", "request_confirmation", "request_checkbox_confirmation", "request_item_verdicts", "suggest_tasks"])("defers a human-dismissed %s without resolving it or waking the agent", async kind => {
     const f = await fixture();
     const payload = kind === "ask_user_questions" ? f.question.payload

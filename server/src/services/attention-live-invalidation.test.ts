@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { LIVE_EVENT_TYPES, type LiveEventType } from "@paperclipai/shared";
 import {
   ATTENTION_NEUTRAL_LIVE_EVENT_TYPES,
+  shouldInvalidateAttentionSummaryForAgentUpdate,
   shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert,
   shouldInvalidateAttentionSummaryForHeartbeatRunUpdate,
   shouldInvalidateAttentionSummaryForLiveEvent,
@@ -104,12 +105,37 @@ describe("shouldInvalidateAttentionSummaryForHeartbeatRunUpdate", () => {
     expect(shouldInvalidateAttentionSummaryForHeartbeatRunUpdate({ nextEventSeq: 7, status: undefined, updatedAt })).toBe(false);
   });
 
+  it("skips invalidation for lease renewals, process and log references, and usage accounting", () => {
+    expect(shouldInvalidateAttentionSummaryForHeartbeatRunUpdate({ controllerLeaseExpiresAt: updatedAt, updatedAt })).toBe(false);
+    expect(shouldInvalidateAttentionSummaryForHeartbeatRunUpdate({ processPid: 1, processGroupId: 1, legacyProcessSettlement: null, nextEventSeq: 2, updatedAt })).toBe(false);
+    expect(shouldInvalidateAttentionSummaryForHeartbeatRunUpdate({ logStore: "local", logRef: "a", updatedAt })).toBe(false);
+    expect(shouldInvalidateAttentionSummaryForHeartbeatRunUpdate({ usageJson: {} })).toBe(false);
+  });
+
   it("invalidates when any other column changes and fails closed on unknown shapes", () => {
     for (const column of ["status", "error", "errorCode", "resultJson", "contextSnapshot", "finishedAt", "nativeIssueId", "futureColumn"]) {
       expect(shouldInvalidateAttentionSummaryForHeartbeatRunUpdate({ nextEventSeq: 7, [column]: "x", updatedAt }), column).toBe(true);
     }
     for (const payload of [null, undefined, {}, { updatedAt }, [], new Map()]) {
       expect(shouldInvalidateAttentionSummaryForHeartbeatRunUpdate(payload)).toBe(true);
+    }
+  });
+});
+
+describe("shouldInvalidateAttentionSummaryForAgentUpdate", () => {
+  const updatedAt = new Date(0);
+
+  it("skips invalidation for the setup lease and error note that background verification writes", () => {
+    expect(shouldInvalidateAttentionSummaryForAgentUpdate({ lifecycleOperation: {} })).toBe(false);
+    expect(shouldInvalidateAttentionSummaryForAgentUpdate({ lifecycleError: null, lifecycleOperation: {}, updatedAt })).toBe(false);
+  });
+
+  it("invalidates when any other column changes and fails closed on unknown shapes", () => {
+    for (const column of ["status", "lifecycleState", "errorReason", "visibility", "reportsTo", "name", "futureColumn"]) {
+      expect(shouldInvalidateAttentionSummaryForAgentUpdate({ lifecycleOperation: {}, [column]: "x", updatedAt }), column).toBe(true);
+    }
+    for (const payload of [null, undefined, {}, { updatedAt }, [], new Map()]) {
+      expect(shouldInvalidateAttentionSummaryForAgentUpdate(payload)).toBe(true);
     }
   });
 });

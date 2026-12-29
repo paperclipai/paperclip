@@ -1349,8 +1349,13 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
           code: "project_execution_admission_pending",
         });
       }
-      const [retainedTask] = await tx.select({ id: issues.id }).from(issues)
-        .where(eq(issues.projectId, id)).limit(1);
+      const [retainedTask] = await tx.select({ id: issues.id, conversationProjectId: issues.conversationProjectId }).from(issues)
+        .where(eq(issues.projectId, id)).orderBy(sql`${issues.conversationProjectId} is not null`).limit(1);
+      if (retainedTask?.conversationProjectId) {
+        throw conflict("This project has a chat with history. Archive the project to keep the conversations.", {
+          code: "project_chat_history_retained",
+        });
+      }
       if (retainedTask) throw conflict("This project still has tasks. Move or delete its tasks before deleting the project.", {
         code: "project_tasks_pending",
       });

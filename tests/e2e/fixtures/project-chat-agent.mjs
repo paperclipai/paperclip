@@ -1,0 +1,20 @@
+const base = process.env.PAPERCLIP_API_URL;
+const headers = { Authorization: `Bearer ${process.env.PAPERCLIP_API_KEY}`, "Content-Type": "application/json" };
+async function api(path, method = "GET", body) {
+  const response = await fetch(`${base}/api${path}`, { method, headers, ...(body ? { body: JSON.stringify(body) } : {}) });
+  const text = await response.text();
+  if (!response.ok) throw new Error(`${method} ${path}: ${response.status} ${text}`);
+  return JSON.parse(text);
+}
+const run = await api(`/heartbeat-runs/${process.env.PAPERCLIP_RUN_ID}`);
+const task = await api(`/issues/${run.contextSnapshot.issueId}`);
+if (!task.conversationAgentId) process.exit(0);
+const me = await api("/agents/me");
+const comments = await api(`/issues/${task.id}/comments?order=asc&limit=500`);
+const answered = comments.filter((comment) => comment.authorAgentId).map((comment) => comment.body).join("\n");
+const waiting = comments.filter((comment) => comment.authorUserId && !answered.includes(comment.id));
+if (waiting.length) {
+  await api(`/issues/${task.id}/comments`, "POST", {
+    body: waiting.map((comment) => `${me.name} answers ${comment.body} [${comment.id}]`).join("\n\n"),
+  });
+}

@@ -84,7 +84,11 @@ function DuetInvitationForm({ companyId, companyName, userId, name, setName, onB
           If another agent uses this Paperclip server’s /mcp/runner URL, keep that connection and use a separate Claude account.
         </p>
         <p className="text-sm leading-relaxed text-muted-foreground">
-          You’ll need permission to add a custom connector. Messages and assignments wait until you ask Duet to check Paperclip.
+          On Claude Team or Enterprise, other members can see the connector when you add it to the organization.
+          Each member signs in separately with OAuth. Ask an owner to add it if needed.
+        </p>
+        <p className="text-sm leading-relaxed text-muted-foreground">
+          Messages and assignments wait until you ask Duet to check Paperclip.
           Claude manages its own usage and does not report costs to Paperclip.
         </p>
       </form>}

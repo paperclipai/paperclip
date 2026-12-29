@@ -72,7 +72,11 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notificati
 import { writeExecutionControl } from "../execution-control-notifications.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { createRunUsageRecorder } from "../usage-receipts.js";
-import { syncPluginTaskCredentialHandoff, registerPluginTaskCredentialHandoff } from "../plugin-task-credential-writeback.js";
+import {
+  hasMatchingPendingPluginTaskCredentialHandoff,
+  registerPluginTaskCredentialHandoff,
+  syncPluginTaskCredentialHandoff,
+} from "../plugin-task-credential-writeback.js";
 import { classifyPluginTaskResumeRefusal } from "../plugin-task-resume.js";
 import {
   isNonRetryablePluginTaskError,
@@ -150,6 +154,7 @@ import { pluginTaskConfiguredEnvironment } from "./plugin-configured-environment
 export { pluginTaskConfiguredEnvironment } from "./plugin-configured-environment.js";
 import { parseProviderPerformanceSpans } from "../../vendor/paperclip-runner/index.js";
 import { apiKeyBillingType } from "@paperclipai/adapter-utils/api-billing-type";
+import type { EnvironmentLease } from "@paperclipai/shared";
 import { agents } from "@paperclipai/db";
 import { isCloudManagedInstance } from "../cloud-instance.js";
 import { dotRunnerBroker } from "../dot-runner-broker.js";
@@ -621,6 +626,53 @@ export function hasIdleWarmPluginTaskSession(taskId: string): boolean {
 
 export function clearPrefetchedPluginTaskDescriptionForRun(runId: string): void {
   prefetchedPluginTaskDescriptions.delete(runId);
+}
+
+function inlineProducerUsageBindingSql(runId: string, runnerInstanceId: string) {
+  const hex = createHash("sha256").update(`${runId}:${runnerInstanceId}`).digest("hex");
+  const sourceId = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-5${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+  return sql`
+    coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb) || '{"accountingReceiptOwner":"native_producer"}'::jsonb ||
+    case when ${heartbeatRuns.usageJson}->>'accountingReceiptSourceId' = ${sourceId}
+      then '{}'::jsonb else
+        case when jsonb_typeof(${heartbeatRuns.usageJson}->'accountingReceiptSourceId') = 'string'
+          then jsonb_build_object('accountingReceiptSourceFences',
+            coalesce(${heartbeatRuns.usageJson}->'accountingReceiptSourceFences', '{}'::jsonb)
+            || jsonb_build_object(${heartbeatRuns.usageJson}->>'accountingReceiptSourceId',
+              coalesce(${heartbeatRuns.usageJson}->'accountingReceiptSequence', '0'::jsonb)))
+          else '{}'::jsonb end
+        || ${JSON.stringify({ accountingReceiptSourceId: sourceId, accountingReceiptSequence: 0, accountingReceiptReady: false })}::jsonb end`;
+}
+
+const MAX_PREFETCHED_ACTIVE_LEASES = 512;
+const PREFETCHED_ACTIVE_LEASE_TTL_MS = 60_000;
+const prefetchedActiveEnvironmentLeases = new Map<
+  string,
+  { lease: EnvironmentLease; recordedAtMs: number }
+>();
+
+export function rememberActiveEnvironmentLeaseForRun(
+  runId: string,
+  lease: EnvironmentLease | null | undefined,
+): void {
+  if (!runId || !lease?.id) return;
+  prefetchedActiveEnvironmentLeases.delete(runId);
+  while (prefetchedActiveEnvironmentLeases.size >= MAX_PREFETCHED_ACTIVE_LEASES) {
+    prefetchedActiveEnvironmentLeases.delete(prefetchedActiveEnvironmentLeases.keys().next().value!);
+  }
+  prefetchedActiveEnvironmentLeases.set(runId, { lease, recordedAtMs: Date.now() });
+}
+
+function takeActiveEnvironmentLeaseForRun(
+  runId: string,
+  expectedLeaseId: string | undefined,
+): EnvironmentLease | undefined {
+  const entry = prefetchedActiveEnvironmentLeases.get(runId);
+  if (!entry) return undefined;
+  prefetchedActiveEnvironmentLeases.delete(runId);
+  if (Date.now() - entry.recordedAtMs > PREFETCHED_ACTIVE_LEASE_TTL_MS) return undefined;
+  if (!expectedLeaseId || entry.lease.id !== expectedLeaseId) return undefined;
+  return entry.lease;
 }
 
 function takePrefetchedPluginTaskDescriptionForRun(
@@ -1818,7 +1870,7 @@ registerAttachedTaskRunnerProbe(pluginTaskId => [...warmNativeSessions.values()]
 
 export const WARM_HANDOFF_CLOSE_DELAY_MS = 1_000;
 
-export const WARM_RUNNER_PARK_DELAY_DEFAULT_MS = 300_000;
+export const WARM_RUNNER_PARK_DELAY_DEFAULT_MS = 900_000;
 
 export function warmRunnerParkDelayMs(idleTimeoutMs: number, configured = process.env.PAPERCLIP_WARM_RUNNER_PARK_DELAY_MS): number {
   const delay = configured?.trim() ? Number(configured) : WARM_RUNNER_PARK_DELAY_DEFAULT_MS;
@@ -10093,6 +10145,17 @@ function idleWarmNativeSessionOwnerRunId(input: {
     : undefined;
 }
 
+function hasUnreleasedIdleWarmNativeSessionOwner(input: {
+  execution: NativeExecutionInput;
+  runnerExecutionTarget?: AdapterExecutionTarget | null;
+  ignoreWarmOwner?: boolean;
+}): boolean {
+  const ownerRunId = idleWarmNativeSessionOwnerRunId(input);
+  if (!ownerRunId) return false;
+  const entry = warmNativeSessions.get(nativeSessionScopeKey(input.execution));
+  return Boolean(entry && !entry.released && entry.runId === ownerRunId);
+}
+
 function neverOpenedRunnerdOwner(root: string, execution: NativeExecutionInput): UnconnectedAuthorityIdentity | null {
   if (!isSafeNativeStateDirectory(root)) return null;
   const journaled = readRunnerdDurableIdentity(root);
@@ -14439,6 +14502,8 @@ export async function executePaperclipNativeSession(input: {
   billingIdentity?: Pick<AdapterExecutionResult, "provider" | "biller" | "billingType">;
   onTaskDispatched?: () => Promise<void> | void;
   pluginTaskDescription?: PluginTaskDescription;
+  activeEnvironmentLease?: EnvironmentLease | null;
+  runContextSnapshot?: Record<string, unknown>;
   runnerExecutionTarget?: AdapterExecutionTarget | null;
   /** Resolved per-run authorization; not an independent instance setting. */
   runnerIngressAuthorized?: boolean;
@@ -14720,6 +14785,9 @@ export async function executePaperclipNativeSession(input: {
       }
       return preparedInput;
     };
+    if (usesLiveApps(input.execution) && !input.restartRecovery && !prefetchedLiveAppsByRun.has(runId)) {
+      prefetchLiveAppsForRun(runId, input.db, input.execution);
+    }
     const stageAttachments = () => createRunPreparationTiming(runId, "native.controller")("attachment_staging", prepareAttachments);
     return needsWarmRetirement
       ? await executePaperclipNativeSessionWithinScope(input, stageAttachments, false, ownDiagnosticLease)
@@ -15194,11 +15262,27 @@ async function executePaperclipNativeSessionAttempt(
   const companyId = input.execution.binding.companyId;
   const portablePreparationLeaseId = input.restartRecovery?.kind === "bootstrap_incomplete"
     ? input.restartRecovery.portablePreparationLeaseId : undefined;
-  const targetLease = portableTarget?.leaseId ? (await input.db.select({
-    provider: environmentLeases.provider,
-    metadata: environmentLeases.metadata, providerLeaseId: environmentLeases.providerLeaseId,
-    ...(portablePreparationLeaseId ? { unlaunchedPortable: unlaunchedPortableTaskLease() } : {}),
-  }).from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.id, portableTarget.leaseId))))[0] : undefined;
+  const expectedActiveLeaseId = target?.kind === "remote" ? target.leaseId : undefined;
+  const preloadedActiveLease =
+    input.activeEnvironmentLease ??
+    (expectedActiveLeaseId ? takeActiveEnvironmentLeaseForRun(input.execution.binding.runId, expectedActiveLeaseId) : undefined);
+  const targetLease = portableTarget?.leaseId
+    ? (!portablePreparationLeaseId &&
+        preloadedActiveLease &&
+        preloadedActiveLease.id === portableTarget.leaseId &&
+        preloadedActiveLease.companyId === companyId
+          ? {
+              provider: preloadedActiveLease.provider,
+              metadata: preloadedActiveLease.metadata,
+              providerLeaseId: preloadedActiveLease.providerLeaseId,
+              unlaunchedPortable: undefined,
+            }
+          : (await input.db.select({
+              provider: environmentLeases.provider,
+              metadata: environmentLeases.metadata, providerLeaseId: environmentLeases.providerLeaseId,
+              ...(portablePreparationLeaseId ? { unlaunchedPortable: unlaunchedPortableTaskLease() } : {}),
+            }).from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.id, portableTarget.leaseId))))[0])
+    : undefined;
   if (portablePreparationLeaseId && (portableTarget?.leaseId !== portablePreparationLeaseId || targetLease?.unlaunchedPortable !== true)) {
     throw remoteRecoveryLeaseMismatch("runner_verification", "plugin_task");
   }
@@ -15290,10 +15374,48 @@ async function executePaperclipNativeSessionAttempt(
     },
   });
   nativeRunRecoveryFlushers.set(traceRunId, flushRecovery);
-  await emitStartupReuse(input.onEvent, "environment", environmentStartupReuse(input.runnerExecutionTarget,
-    { reattachedRetainedLease: input.restartRecovery?.kind === "reattach_remote_runner" }));
-  if (!input.runnerExecutionTarget || input.runnerExecutionTarget.kind === "local") {
-    await emitStartupReuse(input.onEvent, "workspace", { state: "not_applicable", reason: "not_applicable" });
+  const deferStartupReuseEvents = (
+    entries: ReadonlyArray<readonly [Parameters<typeof emitStartupReuse>[1], Parameters<typeof emitStartupReuse>[2]]>,
+  ) => {
+    if (!input.onEvent && !input.onEventBatch) return;
+    trace.defer(async () => {
+      if (input.onEventBatch) {
+        const batch: AdapterRuntimeEvent[] = [];
+        for (const [resource, detail] of entries) {
+          await emitStartupReuse(async (ev) => {
+            batch.push(ev);
+          }, resource, detail);
+        }
+        if (batch.length > 0) await input.onEventBatch(batch);
+      } else {
+        for (const [resource, detail] of entries) {
+          await emitStartupReuse(input.onEvent, resource, detail);
+        }
+      }
+    });
+  };
+  const deferInitialStartupReuse =
+    Boolean(input.onEventBatch) &&
+    !input.restartRecovery &&
+    hasUnreleasedIdleWarmNativeSessionOwner(input);
+  if (deferInitialStartupReuse) {
+    deferStartupReuseEvents([
+      [
+        "environment",
+        environmentStartupReuse(input.runnerExecutionTarget, {
+          reattachedRetainedLease: false,
+        }),
+      ],
+      ...(!input.runnerExecutionTarget || input.runnerExecutionTarget.kind === "local"
+        ? [["workspace", { state: "not_applicable", reason: "not_applicable" }] as const]
+        : []),
+    ]);
+  } else {
+    await emitStartupReuse(input.onEvent, "environment", environmentStartupReuse(input.runnerExecutionTarget,
+      { reattachedRetainedLease: input.restartRecovery?.kind === "reattach_remote_runner" }));
+    if (!input.runnerExecutionTarget || input.runnerExecutionTarget.kind === "local") {
+      await emitStartupReuse(input.onEvent, "workspace", { state: "not_applicable", reason: "not_applicable" });
+    }
   }
   const toolTrace = createNativeToolTrace(trace, Date.now, {
     classifyOperation: nativeToolTelemetryOperation, logger,
@@ -15574,27 +15696,33 @@ async function executePaperclipNativeSessionAttempt(
   if (input.useRunnerd) {
     let migration: Awaited<ReturnType<typeof migrateRunnerdStateRootForExecution>>;
     try {
-      migration = await timeController("state_migration", () => migrateRunnerdStateRootForExecution({
-        db: input.db,
-        execution: input.execution,
-        preparedExecutionAdmission: input.preparedExecutionAdmission,
-        allowVerifiedBackup: input.runnerExecutionTarget?.kind === "remote",
-        retainedWarmOwnerRunId: idleWarmNativeSessionOwnerRunId({ ...input, ignoreWarmOwner: otherSandboxPredecessorEnded }) ?? remoteWarmRecovery?.identity.runId,
-        allowLocalRecovery: input.runnerExecutionTarget?.kind !== "remote",
-        installableRoutinesEnabled: input.installableRoutinesEnabled === true,
-        codeModeEnabled: input.codeModeEnabled === true,
-        interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled === true,
-        onLog: input.onLog,
-        restartRecovery: input.restartRecovery,
-        runnerExecutionTarget: input.runnerExecutionTarget,
-        bootstrapRetryLeaseOwner: input.leaseOwner,
-        pluginCheckpointUnavailableConfirmed,
-        skipWarmRestore: true,
-        pluginCheckpointRecoveryAttempted,
-        pluginTaskDescribed: pluginTaskDescription !== undefined,
-        currentPluginTaskId: pluginTaskDescription?.taskId,
-        onPluginTaskDescribed: description => { pluginTaskDescription = description; },
-      }));
+      migration = await timeController("state_migration", () =>
+        migrateRunnerdStateRootForExecution({
+          db: input.db,
+          execution: input.execution,
+          preparedExecutionAdmission: input.preparedExecutionAdmission,
+          allowVerifiedBackup: input.runnerExecutionTarget?.kind === "remote",
+          retainedWarmOwnerRunId:
+            idleWarmNativeSessionOwnerRunId({ ...input, ignoreWarmOwner: otherSandboxPredecessorEnded }) ??
+            remoteWarmRecovery?.identity.runId,
+          allowLocalRecovery: input.runnerExecutionTarget?.kind !== "remote",
+          installableRoutinesEnabled: input.installableRoutinesEnabled === true,
+          codeModeEnabled: input.codeModeEnabled === true,
+          interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled === true,
+          onLog: input.onLog,
+          restartRecovery: input.restartRecovery,
+          runnerExecutionTarget: input.runnerExecutionTarget,
+          bootstrapRetryLeaseOwner: input.leaseOwner,
+          pluginCheckpointUnavailableConfirmed,
+          skipWarmRestore: true,
+          pluginCheckpointRecoveryAttempted,
+          pluginTaskDescribed: pluginTaskDescription !== undefined,
+          currentPluginTaskId: pluginTaskDescription?.taskId,
+          onPluginTaskDescribed: (description) => {
+            pluginTaskDescription = description;
+          },
+        }),
+      );
     } catch (error) {
       await settlePreExecutionTerminalFailure(
         input.db,
@@ -15628,6 +15756,12 @@ async function executePaperclipNativeSessionAttempt(
   let claimedStartupContext: NativeExecutionContext | undefined;
   let freshClaimAttempt: number | undefined;
   let scheduledResumeContinuation = false;
+  let preboundProducerUsageRunnerInstanceId: string | undefined;
+  const producerOwnsUsageForClaim = usesNativeUsageDelivery({
+    runnerd: input.useRunnerd === true,
+    remote: input.runnerExecutionTarget?.kind === "remote",
+    provider: input.execution.provider,
+  });
   const startupContextBeforeClaim = nativeSessionStartups.get(input.execution.binding.runId)?.executionContext;
   try {
     attempt = await trace.measure(
@@ -15677,6 +15811,7 @@ async function executePaperclipNativeSessionAttempt(
                 resultJson: heartbeatRuns.resultJson,
                 runtimeMode: heartbeatRuns.runtimeMode,
                 status: heartbeatRuns.status,
+                costAccountedAt: heartbeatRuns.costAccountedAt,
                 runnerProfileJson: heartbeatRuns.runnerProfileJson,
               })
               .from(heartbeatRuns)
@@ -15838,6 +15973,12 @@ async function executePaperclipNativeSessionAttempt(
             ? nativeToolCatalogFallbackMode(boundRun.runnerProfileJson, coordinator.runId)
             : toolCatalogMode;
           const providerPackAdmission = prepareNativeProviderPackAdmission(coordinator.runId, boundRun.runnerProfileJson, providerPackAdmissionEpoch);
+          const prebindProducerUsageInClaim =
+            producerOwnsUsageForClaim &&
+            !recovering &&
+            !stopRecovery &&
+            nextAttempt === 1 &&
+            boundRun.costAccountedAt === null;
           const [claimed] = await Promise.all([
             tx
               .update(nativeRunFinalizations)
@@ -15882,6 +16023,14 @@ async function executePaperclipNativeSessionAttempt(
                 ...(effectiveRunnerInstanceId !== input.runnerInstanceId
                   ? { runnerInstanceId: effectiveRunnerInstanceId }
                   : {}),
+                ...(prebindProducerUsageInClaim
+                  ? {
+                      usageJson: inlineProducerUsageBindingSql(
+                        coordinator.runId,
+                        effectiveRunnerInstanceId,
+                      ),
+                    }
+                  : {}),
                 runnerProfileJson: sql`coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb) || ${JSON.stringify({ ...providerPackAdmission.patch,
                   ...(claimedStartupContext ? { nativeStartupContext: { schema: "paperclip.native-startup-context.v1",
                     companyId: input.execution.binding.companyId, agentId: input.execution.binding.agentId, runId: input.execution.binding.runId,
@@ -15893,6 +16042,9 @@ async function executePaperclipNativeSessionAttempt(
               .where(eq(heartbeatRuns.id, coordinator.runId)),
           ]);
           if (!claimed) throw new Error("native_session_lease_lost");
+          preboundProducerUsageRunnerInstanceId = prebindProducerUsageInClaim
+            ? effectiveRunnerInstanceId
+            : undefined;
           toolCatalogMode = nextToolCatalogMode;
           providerPackAdmissionSource = providerPackAdmission.source;
           controllerGeneration = nextControllerGeneration;
@@ -15954,7 +16106,7 @@ async function executePaperclipNativeSessionAttempt(
     claimedStartupContext?.assertOpen();
     if (prepareAfterClaim) input = await prepareAfterClaim();
     claimedStartupContext?.assertOpen();
-    await trace.end(taskPrepareScope);
+    await trace.end(taskPrepareScope, { deferRunLog: true });
   } catch (error) {
     await trace.end(taskPrepareScope, { outcome: "failed" });
     await trace.finish("failed");
@@ -16391,7 +16543,11 @@ async function executePaperclipNativeSessionAttempt(
   // OpenCode and ACPX report their current turn; Codex reports a cumulative run delta.
   // Rebuild per-turn state from the durable event log when a controller resumes.
   const turnAccounting = ["opencode", "acpx"].includes(input.execution.provider.kind) ? createNativeTurnAccounting(input.execution.provider) : null;
-  if (turnAccounting || cursorCloudAccounting) {
+  const canSkipWarmAttemptOneAccountingHistory =
+    !input.restartRecovery &&
+    attempt === 1 &&
+    hasUnreleasedIdleWarmNativeSessionOwner({ ...input, ignoreWarmOwner: otherSandboxPredecessorEnded });
+  if ((turnAccounting || cursorCloudAccounting) && !canSkipWarmAttemptOneAccountingHistory) {
     const history = await timeController("accounting_history", () => input.db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents).where(and(
       eq(heartbeatRunEvents.companyId, input.execution.binding.companyId), eq(heartbeatRunEvents.runId, input.execution.binding.runId),
       or(sql`${heartbeatRunEvents.payload}->'prpEvent'->'payload'->>'kind' = 'usage'`,
@@ -16912,9 +17068,12 @@ async function executePaperclipNativeSessionAttempt(
   using warmApps = warmAppCatalog();
   const leaseRenewal = nativeSessionStartups.get(input.execution.binding.runId)?.executionLeaseRenewal;
   if (!leaseRenewal) throw new Error("native_session_renewal_owner_missing");
+  const canSkipWakeBindingFromSnapshot =
+    input.runContextSnapshot !== undefined &&
+    record(input.runContextSnapshot.paperclipWake).fallbackFetchNeeded !== true;
   let prestartedWakePromise: Promise<Awaited<ReturnType<typeof resolveCurrentWakeCommentsBinding>>> | undefined;
   const prestartWakeBinding = () => {
-    if (prestartedWakePromise) return;
+    if (prestartedWakePromise || canSkipWakeBindingFromSnapshot) return;
     prestartedWakePromise = timeController("wake_binding", () => resolveCurrentWakeCommentsBinding(input.db, input.execution.binding));
     void prestartedWakePromise.catch(() => undefined);
   };
@@ -17110,10 +17269,18 @@ async function executePaperclipNativeSessionAttempt(
           }
         }
         const emitReuse = () => timeController("startup_reuse_emit", async () => {
-          await emitStartupReuse(input.onEvent, "runner", relaunchReleased
-            ? { state: "fresh", reason: "replacement" } : { state: "reused", reason: "verified_reuse" });
-          executionContext?.assertOpen();
-          await emitStartupReuse(input.onEvent, "provider_session", { state: "reused", reason: "verified_reuse" });
+          if (input.onEventBatch) {
+            executionContext?.assertOpen();
+            deferStartupReuseEvents([
+              ["runner", relaunchReleased ? { state: "fresh", reason: "replacement" } : { state: "reused", reason: "verified_reuse" }],
+              ["provider_session", { state: "reused", reason: "verified_reuse" }],
+            ]);
+          } else {
+            await emitStartupReuse(input.onEvent, "runner", relaunchReleased
+              ? { state: "fresh", reason: "replacement" } : { state: "reused", reason: "verified_reuse" });
+            executionContext?.assertOpen();
+            await emitStartupReuse(input.onEvent, "provider_session", { state: "reused", reason: "verified_reuse" });
+          }
           trace.setBudgetStart("warm");
         });
         try {
@@ -17295,6 +17462,7 @@ async function executePaperclipNativeSessionAttempt(
       && input.execution.schema !== "paperclip.native-execution-input.v6"
       && input.execution.schema !== "paperclip.native-execution-input.v8";
     const resolveWake = () => {
+      if (canSkipWakeBindingFromSnapshot) return Promise.resolve(null);
       if (prestartedWakePromise) {
         const pending = prestartedWakePromise;
         prestartedWakePromise = undefined;
@@ -17303,11 +17471,18 @@ async function executePaperclipNativeSessionAttempt(
       return timeController("wake_binding", () => resolveCurrentWakeCommentsBinding(input.db, input.execution.binding));
     };
     const initProducerUsage = () => producerOwnsUsage
-      ? timeController("usage_delivery", () => createNativeUsageDelivery(input.db, {
-          companyId: input.execution.binding.companyId, runId: input.execution.binding.runId,
-          runnerInstanceId: effectiveRunnerInstanceId, provider: input.execution.provider,
-          billing: resolveNativeBilling(input.execution.provider, input.runnerEnvironment, input.billingIdentity),
-        }))
+      ? preboundProducerUsageRunnerInstanceId === effectiveRunnerInstanceId
+        ? createNativeUsageDelivery(input.db, {
+            companyId: input.execution.binding.companyId, runId: input.execution.binding.runId,
+            runnerInstanceId: effectiveRunnerInstanceId, provider: input.execution.provider,
+            billing: resolveNativeBilling(input.execution.provider, input.runnerEnvironment, input.billingIdentity),
+            preboundInClaim: true,
+          })
+        : timeController("usage_delivery", () => createNativeUsageDelivery(input.db, {
+            companyId: input.execution.binding.companyId, runId: input.execution.binding.runId,
+            runnerInstanceId: effectiveRunnerInstanceId, provider: input.execution.provider,
+            billing: resolveNativeBilling(input.execution.provider, input.runnerEnvironment, input.billingIdentity),
+          }))
       : Promise.resolve(undefined);
     let expectedCurrentWakeComments: Awaited<ReturnType<typeof resolveCurrentWakeCommentsBinding>>;
     if (!overlapGitHubPreparation) {
@@ -17606,16 +17781,18 @@ async function executePaperclipNativeSessionAttempt(
         return missFastPath("assigned_mcp_digest_missing");
       }
       const [[reviewRun], reboundAssignedMcp, remoteBackupOwner] = await Promise.all([
-        input.db
-          .select({ contextSnapshot: heartbeatRuns.contextSnapshot })
-          .from(heartbeatRuns)
-          .where(
-            and(
-              eq(heartbeatRuns.id, input.execution.binding.runId),
-              eq(heartbeatRuns.companyId, input.execution.binding.companyId),
-            ),
-          )
-          .limit(1),
+        input.runContextSnapshot !== undefined
+          ? Promise.resolve([{ contextSnapshot: input.runContextSnapshot }])
+          : input.db
+              .select({ contextSnapshot: heartbeatRuns.contextSnapshot })
+              .from(heartbeatRuns)
+              .where(
+                and(
+                  eq(heartbeatRuns.id, input.execution.binding.runId),
+                  eq(heartbeatRuns.companyId, input.execution.binding.companyId),
+                ),
+              )
+              .limit(1),
         usesLiveApps(input.execution) ? Promise.resolve(null) : needsAssignedMcpRebind
           ? timeController("assigned_mcp", () =>
               warmState.assignedMcpHandle.borrowForRun({
@@ -17663,17 +17840,37 @@ async function executePaperclipNativeSessionAttempt(
           remoteTarget.leaseId !== warmState.pluginTaskLeaseId
         ) {
           if (!remoteTarget.leaseId) throw new Error("Plugin Runner credential lease unavailable");
-          await timeController("plugin_task_credential_handoff", () =>
-            registerPluginTaskCredentialHandoff(
-              input.db,
-              { companyId: input.execution.binding.companyId, leaseId: remoteTarget.leaseId! },
-              warmState.pluginTaskOwnerInputBase!.accountIdentity!,
-              input.managedAiCredentialWriteback!,
-              warmState.pluginTaskOwnerInputBase!.credential?.type === "auth-file"
-                ? warmState.pluginTaskOwnerInputBase!.credential.provider
-                : undefined,
-            ),
+          const credentialProvider =
+            warmState.pluginTaskOwnerInputBase.credential?.type === "auth-file"
+              ? warmState.pluginTaskOwnerInputBase.credential.provider
+              : "codex";
+          const alreadyRegisteredOnActiveLease = Boolean(
+            preloadedActiveLease &&
+              preloadedActiveLease.id === remoteTarget.leaseId &&
+              preloadedActiveLease.companyId === input.execution.binding.companyId &&
+              preloadedActiveLease.status === "active" &&
+              preloadedActiveLease.metadata?.runnerTaskLease === true &&
+              preloadedActiveLease.metadata.runnerTaskRetiring !== true &&
+              hasMatchingPendingPluginTaskCredentialHandoff(
+                preloadedActiveLease.metadata,
+                warmState.pluginTaskOwnerInputBase.accountIdentity,
+                input.managedAiCredentialWriteback,
+                credentialProvider,
+              ),
           );
+          if (!alreadyRegisteredOnActiveLease) {
+            await timeController("plugin_task_credential_handoff", () =>
+              registerPluginTaskCredentialHandoff(
+                input.db,
+                { companyId: input.execution.binding.companyId, leaseId: remoteTarget.leaseId! },
+                warmState.pluginTaskOwnerInputBase!.accountIdentity!,
+                input.managedAiCredentialWriteback!,
+                warmState.pluginTaskOwnerInputBase!.credential?.type === "auth-file"
+                  ? warmState.pluginTaskOwnerInputBase!.credential.provider
+                  : undefined,
+              ),
+            );
+          }
           warmState.pluginTaskLeaseId = remoteTarget.leaseId;
         }
         const harness = input.execution.provider.kind === "acpx" ? input.execution.provider.agent : input.execution.provider.kind;
@@ -18164,7 +18361,13 @@ async function executePaperclipNativeSessionAttempt(
       input.runnerExecutionTarget.transport === "sandbox" &&
       input.runnerExecutionTarget.leaseId === portableTarget.leaseId
         ? { provider: targetLease.provider, providerLeaseId: targetLease.providerLeaseId }
-        : cachedRemoteCleanupLease ?? (await readRemoteCleanupLease());
+        : preloadedActiveLease &&
+            input.runnerExecutionTarget?.kind === "remote" &&
+            input.runnerExecutionTarget.transport === "sandbox" &&
+            input.runnerExecutionTarget.leaseId === preloadedActiveLease.id &&
+            preloadedActiveLease.companyId === input.execution.binding.companyId
+          ? { provider: preloadedActiveLease.provider, providerLeaseId: preloadedActiveLease.providerLeaseId }
+          : cachedRemoteCleanupLease ?? (await readRemoteCleanupLease());
     const continueAfterUnavailableReuse = async (error: unknown, recovering = false) => {
       const target = input.runnerExecutionTarget;
       const releasedRecovery = recovering && remoteWarmRecovery?.releasedSource ? remoteWarmRecovery : undefined;
@@ -18238,7 +18441,10 @@ async function executePaperclipNativeSessionAttempt(
         });
         trace.activate(runnerSessionStartupScope);
         const providerTurnWait = nativeProviderStartedTurns(input.execution.provider)
-          ? await nativeProviderTurnWaitOptions(input.db, input.execution.binding) : undefined;
+          ? await nativeProviderTurnWaitOptions(input.db, input.execution.binding, {
+              skipPriorEventLookup: Boolean(existingWarmSession) && !input.restartRecovery && attempt === 1,
+            })
+          : undefined;
         const runExecution = async () => {
           const stateLossCheckpoint = priorOwnerRetired && !existingWarmSession
             ? (persistedWarmSession ?? await controlPlane.loadSessionCheckpoint())
