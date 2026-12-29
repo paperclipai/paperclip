@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { CHAT_SHARE_MAX_ITEMS, CHAT_SHARE_MAX_NOTE_LENGTH, CHAT_SHARE_MAX_RECIPIENTS, type ChatShareBlockReason } from "@paperclipai/shared";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { ArrowUp, ChevronDown, MessageSquareQuote, TriangleAlert, X } from "lucide-react";
@@ -63,6 +63,42 @@ export function ChatShareStack({ count }: { count: number }) {
   );
 }
 
+const THREAD_TOP_GAP = 8;
+const VIEWPORT_SHARE = 0.85;
+
+/**
+ * Caps the form to the space between the top of its thread and its own bottom
+ * edge. The dock holds the form's bottom edge in place, so the form grows
+ * upward; a share of the viewport alone does not count the page header, the
+ * tabs or the navigation bar, and on a short screen the form's top would go
+ * under them.
+ */
+function useFitInsideThread() {
+  const ref = useRef<HTMLFormElement>(null);
+  useLayoutEffect(() => {
+    const form = ref.current;
+    const thread = form?.closest<HTMLElement>('[data-testid="task-chat-thread"]');
+    if (!form || !thread) return;
+    const fit = () => {
+      const room = form.getBoundingClientRect().bottom - thread.getBoundingClientRect().top - THREAD_TOP_GAP;
+      form.style.maxHeight = `${Math.max(0, Math.min(room, window.innerHeight * VIEWPORT_SHARE))}px`;
+    };
+    fit();
+    window.addEventListener("resize", fit);
+    window.visualViewport?.addEventListener("resize", fit);
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(fit);
+    observer?.observe(thread);
+    observer?.observe(form);
+    return () => {
+      window.removeEventListener("resize", fit);
+      window.visualViewport?.removeEventListener("resize", fit);
+      observer?.disconnect();
+      form.style.maxHeight = "";
+    };
+  }, []);
+  return ref;
+}
+
 export function ChatShareComposer({
   companyId,
   issueId,
@@ -91,6 +127,7 @@ export function ChatShareComposer({
   const setNote = (next: string) => setDraft((current) => ({ ...current, note: next }));
   const [query, setQuery] = useState("");
   const [previewOpen, setPreviewOpen] = useState(false);
+  const formRef = useFitInsideThread();
 
   const directory = useQuery(companyUserDirectoryQueryOptions(companyId));
   const issue = useQuery(issueDetailQueryOptions(issueId));
@@ -195,9 +232,10 @@ export function ChatShareComposer({
 
   return (
     <form
+      ref={formRef}
       aria-label={`Share ${summary}`}
       data-testid="chat-share-composer"
-      className={cn(taskChatComposerSurfaceClasses(mobile, streamlined), "flex max-h-(--sz-85dvh) flex-col gap-3")}
+      className={cn(taskChatComposerSurfaceClasses(mobile, streamlined), "flex max-h-(--sz-85dvh) min-h-0 flex-col gap-3")}
       onSubmit={(event) => {
         event.preventDefault();
         if (canSend) send.mutate();
