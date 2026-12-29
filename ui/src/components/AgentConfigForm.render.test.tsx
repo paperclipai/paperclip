@@ -569,7 +569,10 @@ describe("AgentConfigForm session replay masking", () => {
     { cloud: true, refreshable: false, catalog: "copilot", refreshVisible: true },
   ])("offers the right model refresh for $catalog (Cloud $cloud, adapter discovery $refreshable)", async ({ cloud, refreshable, catalog, refreshVisible }) => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
-    client.setQueryData(queryKeys.health, { status: "ok", cloud: cloud ? { managed: true } : null });
+    client.setQueryData(queryKeys.health, {
+      status: "ok",
+      features: cloud ? { managedRuntime: true } : undefined,
+    });
     client.setQueryData(queryKeys.adapters.availability("company-1", null), [
       { type: "claude_local", modelCatalogRefreshable: refreshable },
     ]);

@@ -24,6 +24,20 @@ test.describe("Chat launch after onboarding wizard", () => {
     await page.route("**/api/health", async route => {
       const response = await route.fetch();
       await route.fulfill({ response, json: { ...await response.json(), deploymentMode: "authenticated",
+        auth: {
+          externalSignInUrl: "https://cloud.example.test/v1/stacks/welcome/entry-redirect",
+          externalSignOutUrl: "/cloud/logout",
+          providerLabel: "Paperclip Cloud",
+        },
+        features: {
+          companyCreation: { mode: "external", externalUrl: "https://cloud.example.test/stacks/new" },
+          organizationPortfolioUrl: "https://cloud.example.test/orgs?manage=1",
+          companyRenameRenumbersPrefix: true,
+          managedByLabel: "Paperclip Cloud",
+          managedRuntime: true,
+          managedOAuthBroker: true,
+          trialInferenceAvailable: true,
+        },
         cloud: { managed: true, managedBy: "paperclip-cloud", cloudBaseUrl: "https://cloud.example.test", stackSlug: "welcome" } } });
     });
     await page.route("**/api/instance/settings/experimental", async route => {

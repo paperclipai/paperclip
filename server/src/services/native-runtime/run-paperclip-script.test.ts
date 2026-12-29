@@ -91,6 +91,79 @@ describe("run_paperclip_script sandbox runtime", () => {
     expect(dispatchToolCall).toHaveBeenCalledTimes(2);
   }, SANDBOX_TEST_TIMEOUT_MS);
 
+  it.each([
+    ["malformed JSON", "{", null, undefined, ""],
+    ["non-string error", '{"error":42}', null, undefined, ""],
+    ["incomplete window", '{"error":"prefix"}', 18, undefined, ""],
+    ["existing error", '{"error":"body"}', null, "original", ": original"],
+    ["long message", JSON.stringify({ error: "x".repeat(513) }), null, undefined, ": " + "x".repeat(512)],
+  ] as const)("handles a 400 response with %s", async (_, data, nextOffsetBytes, error, suffix) => {
+    const envelope = await executePaperclipScript({
+      tools: [{ name: "call_api", description: "API", readOnly: true }],
+      input: {
+        readOnly: true,
+        args: {},
+        timeoutMs: 10000,
+        code: `
+          try { await paperclip.getApiJson({ operationId: "GET /api/issues" }); }
+          catch (error) { return error.message; }
+        `,
+      },
+      dispatchToolCall: async () => ({
+        ok: false, status: 400, contentType: "application/json", data, error,
+        responseText: { offsetBytes: 0, nextOffsetBytes, totalBytes: data.length + (nextOffsetBytes ? 1 : 0) },
+      }),
+    });
+    expect(envelope.result).toBe("API GET failed (400)" + suffix);
+  }, SANDBOX_TEST_TIMEOUT_MS);
+
+  it("reports task sort validation and accepts the documented creation sort", async () => {
+    const message = "sortField must be 'updated', 'created', or 'id' when provided";
+    const server = createServer((req, res) => {
+      res.setHeader("Content-Type", "application/json");
+      if (req.url === "/api/companies/company/issues?sortField=createdAt") {
+        res.writeHead(400).end(JSON.stringify({ error: message }));
+      } else if (req.url === "/api/companies/company/issues?sortField=created") {
+        res.end('[{"id":"first"}]');
+      } else {
+        res.writeHead(403).end('{"error":"private"}');
+      }
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") throw Error("Missing test port");
+      const tools = [{ name: "call_api", description: "API", readOnly: true }];
+      const envelope = await executePaperclipScript({
+        tools,
+        input: { readOnly: true, args: {}, timeoutMs: 10000, code: `
+          const results = [];
+          for (const sortField of ["createdAt", "created", "denied"]) {
+            try {
+              const { data } = await paperclip.getApiJson({
+                operationId: "GET /api/companies/{companyId}/issues",
+                pathParams: { companyId: "company" }, query: { sortField }
+              });
+              results.push(data[0].id);
+            } catch (error) { results.push(error.message); }
+          }
+          return results;
+        ` },
+        dispatchToolCall: async ({ arguments: input }) => executeRunnerApi(runnerApiCallSchema.parse(input), {
+          companyId: "company", issueId: "issue", runId: "run", workMode: "standard",
+        }, {
+          apiUrl: `http://127.0.0.1:${address.port}`, token: "test",
+          readFile: async () => { throw Error("Unexpected upload"); },
+          saveResponse: async () => { throw Error("Unexpected snapshot"); },
+        }),
+      });
+      expect(envelope.result).toEqual([`API GET failed (400): ${message}`, "first", "API GET failed (403)"]);
+      expect(scriptDefinitionWithTools(tools).description).toContain('sortField: "created"');
+    } finally {
+      server.close();
+    }
+  }, SANDBOX_TEST_TIMEOUT_MS);
+
   it("reads JSON from one stable snapshot while retaining other issue results", async () => {
     const requests: string[] = [];
     let saved = Buffer.alloc(0);

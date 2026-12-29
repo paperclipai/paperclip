@@ -368,6 +368,8 @@ function renderItem(
         <TaskChatTurn
           item={attachedTurnItem}
           hideHeader={Boolean(item.fastReplyText)}
+          reportedTasks={item.reportedTasks}
+          replyTo={item.replyTo}
           timestampPrefix={
             attachedTurnItem.standaloneHeader ? undefined : item.timestamp
           }
