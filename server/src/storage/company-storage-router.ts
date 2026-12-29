@@ -34,6 +34,7 @@ export interface CompanyStorageRouter extends StorageService {
   readonly [ROUTER_BRAND]: true;
   invalidateCompany(companyId?: string): void;
   resolveProviderForCompany(companyId: string): Promise<ResolvedCompanyStorageBackend | null>;
+  resolveServiceForCompany(companyId: string): Promise<StorageService>;
   effectiveProviderIdForCompany(companyId: string): Promise<StorageProviderId>;
   effectiveDestinationNamespaceForCompany(companyId: string): Promise<string>;
 }
@@ -91,6 +92,15 @@ export async function resolveEffectiveStorageProvider(
   return isCompanyStorageRouter(service)
     ? service.effectiveProviderIdForCompany(companyId)
     : service.provider;
+}
+
+export async function resolveStorageServiceForCompany(
+  service: StorageService,
+  companyId: string,
+): Promise<StorageService> {
+  return isCompanyStorageRouter(service)
+    ? service.resolveServiceForCompany(companyId)
+    : service;
 }
 
 export async function resolveEffectiveStorageDestinationNamespace(
@@ -312,6 +322,11 @@ export function createCompanyStorageRouter(
         : null;
     },
 
+    async resolveServiceForCompany(companyId: string): Promise<StorageService> {
+      const entry = await resolveForCompany(companyId);
+      return entry ? entry.service : defaultStorage;
+    },
+
     async effectiveProviderIdForCompany(companyId: string): Promise<StorageProviderId> {
       if (options.loadCompanyBackendGeneration) {
         const descriptor = await options.loadCompanyBackendGeneration(companyId);
@@ -441,11 +456,30 @@ export function createCompanyStorageRouter(
     ): Promise<PresignedUrlResult> {
       ensureCompanyPrefix(companyId, objectKey);
       const custom = await resolveForCompany(companyId);
-      const target = custom ? custom.service : defaultStorage;
-      if (!target.presignGetObject) {
-        throw unprocessable(`Storage provider "${target.provider}" does not support presigned GET`);
+      if (!custom) {
+        if (!defaultStorage.presignGetObject) {
+          throw unprocessable(`Storage provider "${defaultStorage.provider}" does not support presigned GET`);
+        }
+        return defaultStorage.presignGetObject(companyId, objectKey, presignOptions);
       }
-      return target.presignGetObject(companyId, objectKey, presignOptions);
+      if (custom.fallbackReadDefault) {
+        const primary = await custom.service.headObject(companyId, objectKey);
+        if (!primary.exists) {
+          const fallbackHead = await defaultStorage.headObject(companyId, objectKey);
+          if (fallbackHead.exists) {
+            if (!defaultStorage.presignGetObject) {
+              throw unprocessable(
+                `Storage provider "${defaultStorage.provider}" does not support presigned GET`,
+              );
+            }
+            return defaultStorage.presignGetObject(companyId, objectKey, presignOptions);
+          }
+        }
+      }
+      if (!custom.service.presignGetObject) {
+        throw unprocessable(`Storage provider "${custom.service.provider}" does not support presigned GET`);
+      }
+      return custom.service.presignGetObject(companyId, objectKey, presignOptions);
     },
   };
 

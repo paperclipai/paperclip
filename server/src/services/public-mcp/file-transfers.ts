@@ -12,6 +12,10 @@ import { MAX_ATTACHMENT_BYTES, isAllowedContentType } from "../../attachment-typ
 import { HttpError } from "../../errors.js";
 import { pipelineToResponse } from "../../http/response-pipeline.js";
 import { logger } from "../../middleware/logger.js";
+import {
+  isCompanyStorageRouter,
+  resolveEffectiveStorageProvider,
+} from "../../storage/company-storage-router.js";
 import type { StorageService } from "../../storage/types.js";
 import { authorizationService } from "../authorization.js";
 import { issueService } from "../issues.js";
@@ -105,8 +109,9 @@ export function createPublicMcpTransfers(db: Db, oauth: PublicMcpOAuth, api: Api
     // Serialize cleanup against completion/reissue. Requalify old optimistic
     // cleanup and orphaned removed attachments, never a still-linked file.
     cleanupAfterId = await db.transaction(async tx => {
+      const routerMode = isCompanyStorageRouter(storage);
       const abandoned = await tx.select().from(mcpAttachmentUploads).where(and(
-        eq(mcpAttachmentUploads.storageProvider, storage.provider),
+        routerMode ? undefined : eq(mcpAttachmentUploads.storageProvider, storage.provider),
         isNull(mcpAttachmentUploads.cleanupVerifiedAt), lt(mcpAttachmentUploads.expiresAt, new Date()),
         cleanupAfterId ? gt(mcpAttachmentUploads.id, cleanupAfterId) : undefined,
         sql`(${mcpAttachmentUploads.attachmentId} IS NULL OR NOT EXISTS (
@@ -114,6 +119,14 @@ export function createPublicMcpTransfers(db: Db, oauth: PublicMcpOAuth, api: Api
       )).orderBy(asc(mcpAttachmentUploads.id)).limit(20).for("update", { skipLocked: true });
       for (const upload of abandoned) {
         try {
+          if (routerMode) {
+            const effectiveProvider = await resolveEffectiveStorageProvider(storage, upload.companyId);
+            const custom = await storage.resolveProviderForCompany(upload.companyId);
+            const matches =
+              upload.storageProvider === effectiveProvider ||
+              Boolean(custom?.fallbackReadDefault && upload.storageProvider === storage.provider);
+            if (!matches) continue;
+          }
           await storage.deleteObject(upload.companyId, upload.objectKey);
           if ((await storage.headObject(upload.companyId, upload.objectKey)).exists !== false) {
             throw new Error("MCP upload storage cleanup could not be confirmed");
@@ -221,9 +234,13 @@ export function createPublicMcpTransfers(db: Db, oauth: PublicMcpOAuth, api: Api
 
       const { row, principal } = await authorize(req.query.ticket, true);
       const { byteSize, sha256: digest, path: spoolPath } = spooled;
+      const effectiveProvider = await resolveEffectiveStorageProvider(
+        storage,
+        principal.grant.companyId,
+      );
       const published = await db.transaction(async tx => {
         const [upload] = await tx.select().from(mcpAttachmentUploads).where(eq(mcpAttachmentUploads.id, row.uploadId!)).for("update");
-        if (!upload || upload.companyId !== principal.grant.companyId || upload.userId !== principal.grant.userId || upload.workSessionId !== row.workSessionId || upload.grantId && upload.grantId !== row.grantId || upload.storageProvider !== storage.provider) throw unavailable();
+        if (!upload || upload.companyId !== principal.grant.companyId || upload.userId !== principal.grant.userId || upload.workSessionId !== row.workSessionId || upload.grantId && upload.grantId !== row.grantId || upload.storageProvider !== effectiveProvider) throw unavailable();
         if (upload.expiresAt <= new Date() || upload.cleanedAt || upload.cleanupVerifiedAt) throw unavailable();
         if (upload.sha256 !== digest || upload.byteSize !== byteSize || req.get("Content-Type")?.split(";")[0]?.trim().toLowerCase() !== upload.contentType) throw new McpCapabilityError("Upload bytes, size or Content-Type do not match the requested file.");
         await taskAccess(principal, upload.taskId, principal.grant.purpose !== "agent", tx as unknown as Db, row.workSessionId ?? undefined);
@@ -284,6 +301,7 @@ export function createPublicMcpTransfers(db: Db, oauth: PublicMcpOAuth, api: Api
       const a = uploadSchema.parse(input);
       await taskAccess(p, a.taskId, true, undefined, sessionId);
       await sweep();
+      const effectiveProvider = await resolveEffectiveStorageProvider(storage, p.grant.companyId);
       const hash = hashMcpSecret(stable(sessionId ? { ...a, sessionId, grantId: p.grant.id } : a));
       const id = randomUUID();
       const upload = await db.transaction(async tx => {
@@ -295,7 +313,7 @@ export function createPublicMcpTransfers(db: Db, oauth: PublicMcpOAuth, api: Api
           if (count.n >= 100) throw new McpCapabilityError("Too many pending uploads. Wait for earlier uploads to expire.");
           [found] = await tx.insert(mcpAttachmentUploads).values({ id, companyId: p.grant.companyId, userId: p.grant.userId, grantId: sessionId ? p.grant.id : null, workSessionId: sessionId, requestId: a.requestId, taskId: a.taskId, argumentsHash: hash,
             originalFilename: a.filename, contentType: a.contentType, byteSize: a.byteSize, sha256: a.sha256,
-            objectKey: `${p.grant.companyId}/mcp-transfers/${id}`, storageProvider: storage.provider, expiresAt: new Date(Date.now() + lifetime) }).returning();
+            objectKey: `${p.grant.companyId}/mcp-transfers/${id}`, storageProvider: effectiveProvider, expiresAt: new Date(Date.now() + lifetime) }).returning();
         }
         if (!found || found.argumentsHash !== hash) throw new McpCapabilityError("requestId was already used for a different upload.");
         // A committed identity is immutable, including after user deletion.
@@ -322,7 +340,7 @@ export function createPublicMcpTransfers(db: Db, oauth: PublicMcpOAuth, api: Api
           if (!current || current.companyId !== p.grant.companyId || current.userId !== p.grant.userId
             || current.argumentsHash !== hash || current.workSessionId !== sessionId
             || current.grantId && current.grantId !== p.grant.id
-            || current.attachmentId !== attachment.id || current.storageProvider !== storage.provider
+            || current.attachmentId !== attachment.id || current.storageProvider !== effectiveProvider
             || current.cleanedAt || current.cleanupVerifiedAt) throw unavailable();
           const owner = await workSession(p, sessionId, current.taskId, true, tx as unknown as Db);
           const live = await attachmentAccess(p, attachment.id, tx as unknown as Db, sessionId);
