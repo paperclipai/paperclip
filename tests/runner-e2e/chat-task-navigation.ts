@@ -34,7 +34,11 @@ export async function settleOpenedTask(page: Page, task: { id: string; identifie
       await openTask.click({ timeout: remaining });
       await page.waitForURL(url => names(url.href), { timeout: Math.max(1, deadline - Date.now()) });
       // The address changes just before the page does. Until the panel is gone its own title and menu still answer.
-      await opened?.waitForElementState("hidden", { timeout: Math.max(1, deadline - Date.now()) });
+      // A full page load takes the old document with it, so a control that can no longer be read is gone too.
+      while (await opened?.evaluate(element => element.isConnected).catch(() => false)) {
+        if (Date.now() >= deadline) throw new Error(`The side panel stayed open after ${task.identifier ?? task.id} opened`);
+        await page.waitForTimeout(50);
+      }
       return;
     }
     await page.waitForTimeout(Math.min(100, remaining));
