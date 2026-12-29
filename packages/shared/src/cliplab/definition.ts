@@ -10,11 +10,6 @@ import {
 } from "./working-animations.js";
 
 export interface CharacterDefinitionOptions {
-  /**
-   * Optional per-agent seed (e.g. agent ID). When supplied, replaces the default
-   * `working` animation with a deterministic, varied multi-clip working sequence
-   * so multiple working agents never move in synchronized lockstep.
-   */
   workingSeed?: string;
 }
 
@@ -43,7 +38,6 @@ export function characterDefinition(
   return definition;
 }
 
-/** Deterministic starting playback offset (seconds) for a seeded working cycle. */
 export function workingInitialTime(seed: string): number {
   return workingPhaseOffset(seed, buildWorkingAnimationForSeed(seed));
 }

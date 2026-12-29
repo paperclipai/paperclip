@@ -139,7 +139,6 @@ it("respects initialTime and blends smoothly when transitioning into an animatio
   const before = pose();
 
   player.setAnimation("working", 0.2, 24.5);
-  // At transition t=0, blended pose must match the prior pose rather than snapping.
   expect(pose()).toEqual(before);
 
   const [id, frame] = [...frames][0];

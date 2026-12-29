@@ -19,10 +19,6 @@ export interface WorkingAnimationClip {
   expression: Expression;
 }
 
-/**
- * Matches PAPERCLIP_CHARACTER's idle-1 baseline faceScale and mouth stroke so
- * transitions between idle and working clips never pop visually.
- */
 const WORKING_BASE_POSE: Pose = {
   ...BASE_POSE,
   faceScale: 0.74,
@@ -38,13 +34,7 @@ function beat(id: string, name: string, duration: number, overrides: Partial<Pos
   return { id, name, duration, pose: pose(overrides) };
 }
 
-/**
- * Calm, varied ClipLab working clips designed for persistent peripheral-vision
- * display in the sidebar agent grid: mostly thoughtful concentration and steady
- * focus, punctuated by quiet breathers and occasional happy payoff beats.
- */
 export const WORKING_ANIMATION_CLIPS: readonly WorkingAnimationClip[] = [
-  // --- Thinking & Pondering ---
   {
     id: "working-deep-think",
     name: "Deep Think",
@@ -220,8 +210,6 @@ export const WORKING_ANIMATION_CLIPS: readonly WorkingAnimationClip[] = [
       ],
     },
   },
-
-  // --- Active Focus & Rhythm ---
   {
     id: "working-line-scan",
     name: "Reading & Scanning",
@@ -421,8 +409,6 @@ export const WORKING_ANIMATION_CLIPS: readonly WorkingAnimationClip[] = [
       ],
     },
   },
-
-  // --- Payoff Beats & Calm Breathers ---
   {
     id: "working-aha-spark",
     name: "Aha! Spark",
@@ -613,7 +599,6 @@ export const WORKING_CLIP_ANIMATIONS: readonly Animation[] = WORKING_ANIMATION_C
   ],
 }));
 
-/** Deterministic FNV-1a 32-bit hash for per-agent seeding. */
 export function hashWorkingSeed(seed: string): number {
   let hash = 0x811c9dc5;
   for (let i = 0; i < seed.length; i += 1) {
@@ -650,18 +635,10 @@ const THINKING_AND_FOCUS_CLIPS = WORKING_ANIMATION_CLIPS.filter(
 const PAYOFF_CLIPS = WORKING_ANIMATION_CLIPS.filter((clip) => clip.category === "payoff");
 const PAUSE_CLIP = WORKING_ANIMATION_CLIPS.find((clip) => clip.category === "pause")!;
 
-/**
- * Builds a deterministic, naturally paced looping `working` animation for a
- * specific agent seed. Mostly thinking & focused clips, interleaved with quiet
- * contemplation breathers and occasional happy payoff beats.
- */
 export function buildWorkingAnimationForSeed(seed: string): Animation {
   const rng = mulberry32(hashWorkingSeed(seed));
   const workOrder = shuffleWithRng(THINKING_AND_FOCUS_CLIPS, rng);
   const payoffOrder = shuffleWithRng(PAYOFF_CLIPS, rng);
-
-  // Interleave: 2 work clips -> calm pause -> 2 work clips -> payoff -> calm pause
-  // -> 2 work clips -> payoff -> 2 work clips -> calm pause -> payoff.
   const sequence: WorkingAnimationClip[] = [
     workOrder[0]!,
     workOrder[1]!,
@@ -693,14 +670,9 @@ export function buildWorkingAnimationForSeed(seed: string): Animation {
   };
 }
 
-/**
- * Deterministic initial playback offset (in seconds) within an animation's
- * cycle so multiple working agents never move in synchronized lockstep.
- */
 export function workingPhaseOffset(seed: string, animation: Animation): number {
   const total = animationDuration(animation);
   if (!Number.isFinite(total) || total <= 0) return 0;
-  // Mix with a second salt so phase is independent of the shuffle's first draw.
   const hash = hashWorkingSeed(`${seed}:phase`);
   return (hash / 4294967296) * total;
 }

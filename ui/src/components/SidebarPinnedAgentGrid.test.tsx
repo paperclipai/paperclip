@@ -733,21 +733,24 @@ describe("SidebarPinnedAgentGrid", () => {
 
       const codieTile = container.querySelector('[data-agent-id="agent-codie"]')!;
       const mayerTile = container.querySelector('[data-agent-id="agent-mayer"]')!;
-      expect(codieTile.querySelector('[data-working-animated="true"]')).not.toBeNull();
+      const animatedWrapper = codieTile.querySelector('[data-working-animated="true"]')!;
+      expect(animatedWrapper).not.toBeNull();
       expect(mayerTile.querySelector('[data-working-animated="true"]')).toBeNull();
+      const characterRootBeforeIdle = animatedWrapper.firstElementChild;
+      expect(characterRootBeforeIdle).not.toBeNull();
 
-      // Transition from working -> idle keeps the character mounted briefly to ease out, then releases.
       act(() => {
         root!.render(<StatusToggleGrid codieStatus="idle" />);
       });
-      expect(codieTile.querySelector('[data-working-animated="true"]')).not.toBeNull();
+      const animatedWrapperWhileSettling = codieTile.querySelector('[data-working-animated="true"]')!;
+      expect(animatedWrapperWhileSettling).not.toBeNull();
+      expect(animatedWrapperWhileSettling.firstElementChild).toBe(characterRootBeforeIdle);
 
       act(() => {
-        vi.advanceTimersByTime(300);
+        vi.advanceTimersByTime(220);
       });
       expect(codieTile.querySelector('[data-working-animated="true"]')).toBeNull();
 
-      // Under prefers-reduced-motion, even a working agent stays static.
       reducedMatches = true;
       act(() => {
         root!.unmount();

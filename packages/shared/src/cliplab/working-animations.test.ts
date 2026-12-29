@@ -27,7 +27,6 @@ describe("working-animations", () => {
       expect(expressionDuration(clip.expression)).toBeGreaterThanOrEqual(4.5);
 
       for (const beat of clip.expression.beats) {
-        // Keep every beat unhurried and non-distracting in peripheral vision.
         expect(beat.duration).toBeGreaterThanOrEqual(1.0);
         expect(Math.abs(beat.pose.rotationX)).toBeLessThanOrEqual(10);
         expect(Math.abs(beat.pose.rotationY)).toBeLessThanOrEqual(10);
@@ -56,7 +55,6 @@ describe("working-animations", () => {
       counts[clip!.category] += 1;
     }
 
-    // Mostly thinking + focus, with calm pauses and occasional payoffs.
     expect(counts.thinking + counts.focus).toBeGreaterThan(counts.payoff + counts.pause);
     expect(counts.payoff).toBeGreaterThanOrEqual(2);
     expect(counts.pause).toBeGreaterThanOrEqual(2);

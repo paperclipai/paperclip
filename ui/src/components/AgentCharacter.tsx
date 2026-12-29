@@ -23,9 +23,7 @@ export interface AgentCharacterProps extends Omit<AgentAvatarProps, "pose"> {
   trackingScope?: "region" | "page";
   followCursor?: boolean;
   followRotation?: boolean;
-  /** Optional per-agent seed for varied, phase-staggered working animations. */
   workingSeed?: string;
-  /** Org leadership cards and working sidebar grid tiles may animate together within bounded canvas budgets. */
   animationGroup?: "hero" | "org-chart" | "sidebar-grid" | "drag-overlay";
   /** Optional live-only pose/expression modifier applied each frame (skipped under reduced motion). */
   sampleModifier?: (sample: Sample, elapsed: number) => Sample;
