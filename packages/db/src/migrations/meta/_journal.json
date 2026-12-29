@@ -4156,15 +4156,22 @@
     {
       "idx": 595,
       "version": "7",
-      "when": 1798505493679,
-      "tag": "0595_fresh_captain_universe",
+      "when": 1798505169327,
+      "tag": "0595_quiet_manta",
       "breakpoints": true
     },
     {
       "idx": 596,
       "version": "7",
-      "when": 1798505725656,
-      "tag": "0596_happy_chimera",
+      "when": 1798508325438,
+      "tag": "0596_tearful_squadron_sinister",
+      "breakpoints": true
+    },
+    {
+      "idx": 597,
+      "version": "7",
+      "when": 1798508339429,
+      "tag": "0597_wonderful_jean_grey",
       "breakpoints": true
     }
   ]

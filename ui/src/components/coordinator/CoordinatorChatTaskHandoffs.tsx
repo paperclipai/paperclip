@@ -5,7 +5,6 @@ import { api, detachInflightGet } from "@/api/client";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { resolveCanonicalIssueId } from "@/lib/issue-chat-bootstrap";
 import { Button } from "@/components/ui/button";
-import { CoordinatorCreatedTaskLine, CoordinatorTaskMotion } from "./CoordinatorTaskCommitment";
 
 export const COORDINATOR_CHAT_PROJECTION_STALE_TIME_MS = 30_000;
 const inflightViewerByPath = new Map<string, { userId: string; count: number }>();
@@ -85,13 +84,6 @@ export function useLiveChatHandoffIds(scope: string, handoffs: ConversationTaskH
     state.initialized = true;
     return new Set(state.live);
   }, [scope, handoffs, fetched]);
-}
-
-export function CoordinatorChatTaskHandoff({ handoff, animateEntry = false }: { handoff: ConversationTaskHandoff; animateEntry?: boolean }) {
-  // The motion shell still plays the entry light for a live creation, but draws no card.
-  return <CoordinatorTaskMotion eventId={handoff.id} phase="created" createdAt={handoff.createdAt} animateCreatedEntry={animateEntry} className="coordinator-task-commitment-line">
-    <CoordinatorCreatedTaskLine task={handoff} createdAt={handoff.createdAt} />
-  </CoordinatorTaskMotion>;
 }
 
 export function CoordinatorChatHandoffStatus({ query, scroll = false }: { scroll?: boolean; query: ReturnType<typeof useCoordinatorChatTaskHandoffs> }) {

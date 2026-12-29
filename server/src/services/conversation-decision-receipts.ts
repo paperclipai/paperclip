@@ -324,6 +324,14 @@ export function conversationDecisionReceiptsService(db: Db) {
           then ${chatCompletionDeliveries.responseCommentId} end from ${chatCompletionDeliveries}
           where ${chatCompletionDeliveries.companyId} = ${companyId} and ${chatCompletionDeliveries.taskId} = ${issues.id}
           order by ${chatCompletionDeliveries.statusVersion} desc limit 1)`,
+        reportCommentIds: sql<string[]>`(select coalesce(jsonb_agg(distinct ${chatCompletionDeliveries.responseCommentId}), '[]'::jsonb)
+          from ${chatCompletionDeliveries} where ${chatCompletionDeliveries.companyId} = ${companyId}
+          and ${chatCompletionDeliveries.taskId} = ${issues.id} and ${chatCompletionDeliveries.status} = 'delivered'
+          and ${chatCompletionDeliveries.responseCommentId} is not null)`,
+        reportingRunId: sql<string | null>`(select ${chatCompletionDeliveries.targetRunId} from ${chatCompletionDeliveries}
+          where ${chatCompletionDeliveries.companyId} = ${companyId} and ${chatCompletionDeliveries.taskId} = ${issues.id}
+          and ${chatCompletionDeliveries.status} = 'queued'
+          order by ${chatCompletionDeliveries.statusVersion} desc limit 1)`,
       }).from(chatTaskHandoffs).innerJoin(issues, and(eq(issues.id, chatTaskHandoffs.taskId), eq(issues.companyId, companyId)))
         .where(and(eq(chatTaskHandoffs.companyId, companyId), eq(chatTaskHandoffs.conversationId, conversationId),
           eq(chatTaskHandoffs.agentId, conversation.conversationAgentId!), readable,

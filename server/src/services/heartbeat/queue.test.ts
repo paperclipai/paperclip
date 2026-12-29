@@ -635,7 +635,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
       status: "succeeded", finishedAt: new Date(), contextSnapshot: { issueId: f.issue.id, conversationSessionGeneration: 0 } }).returning();
     const [task] = await db.insert(issues).values({ companyId: f.company.id, title: "Handed-off task",
       status: "in_progress", createdByAgentId: f.agent.id }).returning();
-    await recordChatHandoff(db, task, source.id);
+    await db.transaction(tx => recordChatHandoff(tx, task, source.id));
     const recorded = await db.transaction(async tx => {
       const [done] = await tx.update(issues).set({ status: "done" }).where(eq(issues.id, task.id)).returning();
       return recordChatCompletion(tx, task, done);
@@ -658,7 +658,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
       finishedAt: new Date(), contextSnapshot: { issueId: f.issue.id, wakeCommentId: asked.id, conversationSessionGeneration: 0 } }).returning();
     const [task] = await db.insert(issues).values({ companyId: f.company.id, title: "Handed-off task", status,
       createdByAgentId: f.agent.id, assigneeAgentId: f.agent.id }).returning();
-    await recordChatHandoff(db, task, source.id);
+    await db.transaction(tx => recordChatHandoff(tx, task, source.id));
     const move = (next: "blocked" | "in_review" | "cancelled" | "done", actor = {}) => db.transaction(async tx => {
       const [after] = await tx.update(issues).set({ status: next }).where(eq(issues.id, task.id)).returning();
       return recordChatCompletion(tx, task, after, actor);
@@ -699,7 +699,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
       resultJson: { queuedSteeringAcknowledgements: { [aside.id]: { status: "acknowledged" } } } }).returning();
     const sourceOf = async (title: string) => {
       const [task] = await db.insert(issues).values({ companyId: f.company.id, title, status: "todo", createdByAgentId: f.agent.id }).returning();
-      await recordChatHandoff(db, task, turn.id);
+      await db.transaction(tx => recordChatHandoff(tx, task, turn.id));
       return (await db.select().from(chatTaskHandoffs).where(eq(chatTaskHandoffs.taskId, task.id)))[0].sourceCommentId;
     };
     expect(await sourceOf("Prepare the launch note")).toBe(f.asked.id);

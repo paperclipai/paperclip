@@ -371,14 +371,11 @@ fn verified_turn_controls(
     };
     let controls: AcpxTurnControlCapabilities = serde_json::from_value(value.clone())
         .map_err(|_| LocalRunnerError::invalid("ACPX negotiated turn controls are malformed"))?;
-    if (controls.steering && !GENERATED_ACPX_STEERING_AGENTS.contains(&agent))
-        || (controls.queued_follow_up && !GENERATED_ACPX_QUEUED_FOLLOW_UP_AGENTS.contains(&agent))
-    {
-        return Err(LocalRunnerError::invalid(
-            "ACPX profile cannot advertise these turn controls",
-        ));
-    }
-    Ok(controls)
+    Ok(AcpxTurnControlCapabilities {
+        steering: controls.steering && GENERATED_ACPX_STEERING_AGENTS.contains(&agent),
+        queued_follow_up: controls.queued_follow_up
+            && GENERATED_ACPX_QUEUED_FOLLOW_UP_AGENTS.contains(&agent),
+    })
 }
 
 pub struct AcpxProviderSession {
@@ -2483,25 +2480,62 @@ mod tests {
         ] {
             assert!(verified_turn_controls(Some(&value), "pi").is_err());
         }
-        assert!(
+        assert_eq!(
             verified_turn_controls(
                 Some(&json!({"steering":true,"queuedFollowUp":false})),
                 "claude"
             )
-            .unwrap()
-            .steering
+            .unwrap(),
+            AcpxTurnControlCapabilities {
+                steering: true,
+                queued_follow_up: false,
+            }
         );
-        assert!(verified_turn_controls(
-            Some(&json!({"steering":true,"queuedFollowUp":true})),
-            "claude"
-        )
-        .is_err());
-        for agent in ["codex", "cursor", "copilot"] {
-            assert!(verified_turn_controls(
-                Some(&json!({"steering":true,"queuedFollowUp":false})),
-                agent
+        assert_eq!(
+            verified_turn_controls(
+                Some(&json!({"steering":true,"queuedFollowUp":true})),
+                "claude"
             )
-            .is_err());
+            .unwrap(),
+            AcpxTurnControlCapabilities {
+                steering: true,
+                queued_follow_up: false,
+            }
+        );
+        assert_eq!(
+            verified_turn_controls(
+                Some(&json!({"steering":true,"queuedFollowUp":true})),
+                "grok"
+            )
+            .unwrap(),
+            AcpxTurnControlCapabilities {
+                steering: true,
+                queued_follow_up: false,
+            }
+        );
+        assert_eq!(
+            verified_turn_controls(
+                Some(&json!({"steering":true,"queuedFollowUp":false})),
+                "grok"
+            )
+            .unwrap(),
+            AcpxTurnControlCapabilities {
+                steering: true,
+                queued_follow_up: false,
+            }
+        );
+        for agent in ["codex", "cursor", "copilot"] {
+            assert_eq!(
+                verified_turn_controls(
+                    Some(&json!({"steering":true,"queuedFollowUp":true})),
+                    agent
+                )
+                .unwrap(),
+                AcpxTurnControlCapabilities {
+                    steering: false,
+                    queued_follow_up: false,
+                }
+            );
         }
     }
 
