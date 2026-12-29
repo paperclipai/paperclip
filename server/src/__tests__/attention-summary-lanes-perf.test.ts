@@ -920,5 +920,73 @@ describeAttentionEmbeddedPostgres("attention summary lanes: review_liveness TOAS
     const moderateGenericBuffers = await measureBuffers(moderateQueries[0]!.query, moderateQueries[0]!.params, true);
     expect(moderateAutoBuffers).toBeLessThan(800);
     expect(moderateGenericBuffers).toBeLessThan(800);
+
+    await db.execute(sql`UPDATE ${agentWakeupRequests} SET status = 'completed' WHERE id = ${malformedWakeId}::uuid`);
+    const tailCandidateIssueId = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+    await insertIssue({
+      id: tailCandidateIssueId,
+      companyId,
+      identifier: "SWS-TAIL-129",
+      title: "High-lexicographic review task beyond first 128 keys",
+      status: "in_review",
+      assigneeAgentId: workerId,
+    });
+    const tailCandidateWakeId = randomUUID();
+    await db.insert(agentWakeupRequests).values({
+      id: tailCandidateWakeId,
+      companyId,
+      agentId: workerId,
+      source: "assignment",
+      status: "queued",
+      reason: "issue_assigned",
+      idempotencyKey: "tail-cutoff-wake",
+      payload: { issueId: tailCandidateIssueId, blob: toastBlob },
+    });
+    await db.execute(sql`
+      INSERT INTO ${agentWakeupRequests} (id, company_id, agent_id, source, status, payload)
+      SELECT gen_random_uuid(), ${companyId}::uuid, ${workerId}::uuid, 'assignment', 'deferred_issue_execution',
+        jsonb_build_object('issueId', '00000000-0000-4000-8000-' || lpad(g::text, 12, '0'), 'blob', ${toastBlob}::text)
+      FROM generate_series(1, 98) AS g
+    `);
+    await db.$client.unsafe("ANALYZE issues, agent_wakeup_requests");
+
+    const countDistinctActiveKeys = async () => {
+      const [row] = await db.execute<{ cnt: number }>(sql`
+        SELECT count(DISTINCT (${agentWakeupRequests.payload} ->> 'issueId'))::int AS cnt
+        FROM ${agentWakeupRequests}
+        WHERE ${agentWakeupRequests.companyId} = ${companyId}
+          AND ${agentWakeupRequests.status} IN ('queued', 'deferred_issue_execution', 'claimed')
+          AND (${agentWakeupRequests.payload} ->> 'issueId') IS NOT NULL
+      `);
+      return row?.cnt ?? 0;
+    };
+
+    const expectedCutoffWakeIds = [childWakeId, explicitBlockerWakeId, reviewWakeId, tailCandidateWakeId].sort();
+    expect(await countDistinctActiveKeys()).toBe(128);
+    const exactCutoffResult = await loadSharedAttentionLivenessFacts(db, companyId, {
+      loadActiveChatEndpoints: false,
+      loadReviewFacts: true,
+    });
+    expect(exactCutoffResult.activeWakes.map((w) => w.id).sort()).toEqual(expectedCutoffWakeIds);
+    expect(exactCutoffResult.activeWakes.find((w) => w.id === tailCandidateWakeId)).toMatchObject({
+      id: tailCandidateWakeId, companyId, issueId: tailCandidateIssueId, payloadIssueId: tailCandidateIssueId,
+      recoveryActionId: null, agentId: workerId, status: "queued", reason: "issue_assigned",
+      idempotencyKey: "tail-cutoff-wake", runId: null,
+    });
+
+    await db.insert(agentWakeupRequests).values({
+      id: randomUUID(), companyId, agentId: workerId, source: "assignment", status: "deferred_issue_execution",
+      payload: { issueId: "00000000-0000-4000-8000-000000000099", blob: toastBlob },
+    });
+    await db.$client.unsafe("ANALYZE agent_wakeup_requests");
+    expect(await countDistinctActiveKeys()).toBe(129);
+    const fallbackCutoffResult = await loadSharedAttentionLivenessFacts(db, companyId, {
+      loadActiveChatEndpoints: false,
+      loadReviewFacts: true,
+    });
+    expect(fallbackCutoffResult.activeWakes.map((w) => w.id).sort()).toEqual(expectedCutoffWakeIds);
+    expect(fallbackCutoffResult.activeWakes.find((w) => w.id === tailCandidateWakeId)).toEqual(
+      exactCutoffResult.activeWakes.find((w) => w.id === tailCandidateWakeId),
+    );
   });
 });
