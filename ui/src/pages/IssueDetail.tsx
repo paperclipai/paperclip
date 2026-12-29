@@ -4339,6 +4339,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
         {
           descendantOf: issue!.id,
           includeBlockedBy: true,
+          includeTaskGroup: true,
         },
         { signal },
       ),
@@ -4360,6 +4361,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
         {
           createdFromIssueId: issue!.id,
           includeRoutineExecutions: true,
+          includeTaskGroup: true,
         },
         { signal },
       ),

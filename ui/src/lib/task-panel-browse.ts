@@ -16,6 +16,7 @@ export type RelatedTaskGroupInput = Pick<
   Issue,
   | "status"
   | "displayStatus"
+  | "taskGroup"
   | "activeRun"
   | "activeRecoveryAction"
   | "scheduledRetry"
@@ -37,6 +38,7 @@ export function classifyRelatedTaskGroup(
   task: RelatedTaskGroupInput,
   viewerUserId?: string | null,
 ): TaskGroup {
+  if (task.taskGroup) return task.taskGroup;
   const openBlockers = (task.blockedBy ?? [])
     .filter((blocker) => blocker.status !== "done")
     .map((blocker) => ({

@@ -167,6 +167,9 @@ describe("task panel browse", () => {
     // Viewer-aware human assignee classification.
     expect(classifyRelatedTaskGroup({ ...base, status: "todo", assigneeAgentId: null, assigneeUserId: "viewer-1" }, "viewer-1")).toBe("waiting_on_you");
     expect(classifyRelatedTaskGroup({ ...base, status: "todo", assigneeAgentId: null, assigneeUserId: "other-user" }, "viewer-1")).toBe("working");
+    // Server-computed viewer-aware taskGroup takes precedence when present.
+    expect(classifyRelatedTaskGroup({ ...base, status: "in_progress", taskGroup: "waiting_on_you" }, "viewer-1")).toBe("waiting_on_you");
+    expect(classifyRelatedTaskGroup({ ...base, status: "todo", taskGroup: "working" }, "viewer-1")).toBe("working");
     // blockerAttention with state "needs_attention" puts an idle task in Waiting on you.
     expect(
       classifyRelatedTaskGroup(

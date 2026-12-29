@@ -137,6 +137,7 @@ import { Router, type Request, type RequestHandler, type Response } from "expres
 import multer from "multer";
 import { z } from "zod";
 import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
+import { loadTaskGroups } from "../services/task-groups.js";
 import type { Db } from "@paperclipai/db";
 import type { ChatChannelService } from "../services/chat-channels.js";
 import { ANTIGRAVITY_SWARM_COMMAND, ANTIGRAVITY_SWARM_UNAVAILABLE, antigravitySwarmCommentRefusal, antigravitySwarmRequestFromComment, antigravitySwarmRequestRefusal, applyAntigravitySwarmMarkers, loadAntigravitySwarmCommentMarkers, loadAntigravitySwarmCommentMarkersForIssues, recordAntigravitySwarmRequest, withAntigravitySwarmMarkers } from "../services/antigravity-swarm.js";
@@ -9583,6 +9584,7 @@ export function issueRoutes(
       canReadCompanyScope?: boolean;
       timing?: ReturnType<typeof createIssueListTiming>;
       skipEtag?: boolean;
+      includeTaskGroups?: boolean;
     } = {},
   ): Promise<IssueListPreparedResponse> {
     const timing = options.timing;
@@ -9801,15 +9803,27 @@ export function issueRoutes(
       };
     }
     const resolvedChannelPaths = channelPaths ?? new Map<string, string>();
+    const taskGroups = options.includeTaskGroups && req.actor.type === "board" && req.actor.userId && result.length > 0
+      ? await loadTaskGroups(db, {
+          companyId,
+          taskIds: result.map((issue) => issue.id),
+          viewerUserId: req.actor.userId,
+          readable: listFilters.readCondition ?? sql`true`,
+        })
+      : null;
     return {
       kind: "full",
-      body: result.map((issue) => ({
-        ...stripIssueClaimTokenHash(issue),
-        channelPath: issue.channelId ? (resolvedChannelPaths.get(issue.channelId) ?? null) : null,
-        successfulRunHandoff: handoffStates.get(issue.id) ?? null,
-        activeRecoveryAction: withoutRecoveryTextForSupportSession(req.actor, recoveryActionByIssue.get(issue.id) ?? null),
-        interruption: interruptions.get(issue.id) ?? null,
-      })),
+      body: result.map((issue) => {
+        const groupState = taskGroups?.get(issue.id);
+        return {
+          ...stripIssueClaimTokenHash(issue),
+          channelPath: issue.channelId ? (resolvedChannelPaths.get(issue.channelId) ?? null) : null,
+          successfulRunHandoff: handoffStates.get(issue.id) ?? null,
+          activeRecoveryAction: withoutRecoveryTextForSupportSession(req.actor, recoveryActionByIssue.get(issue.id) ?? null),
+          interruption: interruptions.get(issue.id) ?? null,
+          ...(groupState ? { taskGroup: groupState.group, taskGroupReason: groupState.reason } : {}),
+        };
+      }),
       pagination,
       serverTimingPhases: timing?.phases(),
     };
@@ -10286,12 +10300,16 @@ export function issueRoutes(
     // readCondition is a Drizzle SQL object with cyclic internal references;
     // actor identity already scopes the coordinator key, so only serializable
     // request filters belong in its normalized query.
+    const includeTaskGroups =
+      req.query.includeTaskGroup === "true" ||
+      req.query.includeTaskGroup === "1";
     const { readCondition: _readCondition, ...requestKeyFilters } = listFilters;
     const requestKey = issueListRequestKey({
       req,
       companyId,
       normalizedQuery: {
         ...requestKeyFilters,
+        includeTaskGroups,
         view,
       },
     });
@@ -10308,6 +10326,7 @@ export function issueRoutes(
           reportPagination: true,
           canReadCompanyScope,
           timing,
+          includeTaskGroups,
         });
       },
     });
