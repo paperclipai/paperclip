@@ -21,6 +21,7 @@ import {
   activityLog,
   agentWakeupRequests,
   agents,
+  builtInManagedResources,
   companies,
   closeDedicatedDbConnections,
   completionContracts,
@@ -924,7 +925,7 @@ describe("native workspace finalization recovery", () => {
     },
   );
 
-  it.each(["opt-out provider", "foreign environment pluginKey"] as const)(
+  it.each(["opt-out provider", "foreign environment pluginKey", "foreign company environment"] as const)(
     "omits environment during finalization for %s",
     async scenario => {
       const pluginId = randomUUID(), environmentId = randomUUID(), workspaceId = randomUUID();
@@ -947,17 +948,38 @@ describe("native workspace finalization recovery", () => {
           driverConfig: { secretScope: "foreign" },
         },
       });
+      if (scenario === "foreign company environment") {
+        const otherCompanyId = randomUUID();
+        await db.insert(companies).values({
+          id: otherCompanyId, name: `Other ${otherCompanyId}`, issuePrefix: `O${otherCompanyId.slice(0, 6).toUpperCase()}`,
+        });
+        await db.insert(builtInManagedResources).values({
+          companyId: otherCompanyId,
+          bundleKey: "test-bundle",
+          resourceKind: "environment",
+          resourceKey: `env-${environmentId}`,
+          resourceId: environmentId,
+          stockVersion: "1.0.0",
+          stockHash: "hash-foreign-env",
+        });
+      }
       await db.insert(executionWorkspaces).values({
         id: workspaceId, companyId, projectId, name: "Guarded plugin worktree", providerType: "plugin",
         providerRef: binding.workspaceRef, mode: "isolated_workspace", strategyType: "git_worktree",
-        branchName: "task-branch", metadata: { workspaceProvider: binding },
+        branchName: "task-branch",
+        metadata: {
+          workspaceProvider: binding,
+          ...(scenario === "foreign company environment" ? { config: { environmentId } } : {}),
+        },
       });
       const { runId, issueId } = await seedRun({ executionWorkspaceId: workspaceId, title: `Finalize guard: ${scenario}` });
-      await db.insert(environmentLeases).values({
-        companyId, environmentId, executionWorkspaceId: workspaceId, heartbeatRunId: runId, issueId,
-        status: "active", provider: `plugin:${pluginKey}:sandbox-tasks`, providerLeaseId: "task-guard",
-        metadata: { pluginId, agentId, driverKey: "sandbox-tasks" },
-      });
+      if (scenario !== "foreign company environment") {
+        await db.insert(environmentLeases).values({
+          companyId, environmentId, executionWorkspaceId: workspaceId, heartbeatRunId: runId, issueId,
+          status: "active", provider: `plugin:${pluginKey}:sandbox-tasks`, providerLeaseId: "task-guard",
+          metadata: { pluginId, agentId, driverKey: "sandbox-tasks" },
+        });
+      }
       const worker = vi.fn().mockResolvedValue({ kind: "finalized", branchName: "task-branch", headSha: "d".repeat(40) });
       const workers = { getWorker: () => ({ supportedMethods: ["workspaceOperation"] }), call: worker } as unknown as pluginWorkspaces.WorkspaceWorkers;
       await expect(resumeNativeWorkspaceFinalization({ db, runId, pluginWorkerManager: workers })).resolves.toMatchObject({

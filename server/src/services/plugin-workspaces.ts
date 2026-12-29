@@ -6,6 +6,7 @@ import { disambiguatePluginWorkspaceBranchName, replaceCollidingPluginWorkspaceR
 import { randomUUID, createHash } from "node:crypto";
 import { and, desc, eq, isNotNull, sql } from "drizzle-orm";
 import {
+  builtInManagedResources,
   environmentLeases,
   environments,
   executionWorkspaces,
@@ -796,39 +797,55 @@ async function resolvePluginWorkspaceFinalizationEnvironment(
   runId: string,
   provided?: SelectedEnvironment | null,
 ): Promise<SelectedEnvironment | undefined> {
-  if (provided) return { id: provided.id, driver: provided.driver, config: provided.config };
-  const leases = await db
-    .select({
-      environmentId: environmentLeases.environmentId,
-      executionWorkspaceId: environmentLeases.executionWorkspaceId,
-    })
-    .from(environmentLeases)
+  let environment: { id: string; driver: string; config: Record<string, unknown> } | undefined;
+  if (provided) {
+    environment = { id: provided.id, driver: provided.driver, config: provided.config };
+  } else {
+    const leases = await db
+      .select({
+        environmentId: environmentLeases.environmentId,
+        executionWorkspaceId: environmentLeases.executionWorkspaceId,
+      })
+      .from(environmentLeases)
+      .where(
+        and(
+          eq(environmentLeases.companyId, workspace.companyId),
+          eq(environmentLeases.heartbeatRunId, runId),
+          isNotNull(environmentLeases.environmentId),
+        ),
+      )
+      .orderBy(desc(environmentLeases.createdAt));
+    const workspaceConfig = workspace.metadata?.config;
+    const fallbackEnvironmentId =
+      workspaceConfig && typeof workspaceConfig === "object" && !Array.isArray(workspaceConfig)
+        ? (workspaceConfig as Record<string, unknown>).environmentId
+        : undefined;
+    const environmentId =
+      leases.find((lease) => lease.executionWorkspaceId === workspace.id)?.environmentId
+      ?? leases[0]?.environmentId
+      ?? (typeof fallbackEnvironmentId === "string" && UUID_RE.test(fallbackEnvironmentId) ? fallbackEnvironmentId : null);
+    if (!environmentId) return undefined;
+    const [row] = await db
+      .select({ id: environments.id, driver: environments.driver, config: environments.config })
+      .from(environments)
+      .where(eq(environments.id, environmentId))
+      .limit(1);
+    environment = row;
+  }
+  if (environment?.driver !== "plugin") return undefined;
+  const bindings = await db
+    .select({ companyId: builtInManagedResources.companyId })
+    .from(builtInManagedResources)
     .where(
       and(
-        eq(environmentLeases.companyId, workspace.companyId),
-        eq(environmentLeases.heartbeatRunId, runId),
-        isNotNull(environmentLeases.environmentId),
+        eq(builtInManagedResources.resourceKind, "environment"),
+        eq(builtInManagedResources.resourceId, environment.id),
       ),
-    )
-    .orderBy(desc(environmentLeases.createdAt));
-  const workspaceConfig = workspace.metadata?.config;
-  const fallbackEnvironmentId =
-    workspaceConfig && typeof workspaceConfig === "object" && !Array.isArray(workspaceConfig)
-      ? (workspaceConfig as Record<string, unknown>).environmentId
-      : undefined;
-  const environmentId =
-    leases.find((lease) => lease.executionWorkspaceId === workspace.id)?.environmentId
-    ?? leases[0]?.environmentId
-    ?? (typeof fallbackEnvironmentId === "string" && UUID_RE.test(fallbackEnvironmentId) ? fallbackEnvironmentId : null);
-  if (!environmentId) return undefined;
-  const [environment] = await db
-    .select({ id: environments.id, driver: environments.driver, config: environments.config })
-    .from(environments)
-    .where(eq(environments.id, environmentId))
-    .limit(1);
-  return environment?.driver === "plugin"
-    ? { id: environment.id, driver: "plugin", config: environment.config }
-    : undefined;
+    );
+  if (bindings.length > 0 && !bindings.some((binding) => binding.companyId === workspace.companyId)) {
+    return undefined;
+  }
+  return { id: environment.id, driver: "plugin", config: environment.config };
 }
 
 export async function resolvePluginWorkspaceFinalization(db: Db, workspace: Workspace,
