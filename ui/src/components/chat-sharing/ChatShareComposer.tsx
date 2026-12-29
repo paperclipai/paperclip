@@ -274,6 +274,14 @@ export function ChatShareComposer({
           </Button>
         </p>
       ) : null}
+      {issue.error && !issue.data ? (
+        <p role="alert" data-testid="chat-share-task-error" className="flex items-center gap-2 px-1 text-sm text-destructive">
+          Couldn't load the task these messages come from.
+          <Button type="button" variant="outline" size="sm" onClick={() => void issue.refetch()}>
+            Retry
+          </Button>
+        </p>
+      ) : null}
       {agents.error && !agents.data ? (
         <p role="alert" data-testid="chat-share-agents-error" className="flex items-center gap-2 px-1 text-sm text-destructive">
           Couldn't load agents.
