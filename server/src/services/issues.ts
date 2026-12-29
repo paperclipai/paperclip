@@ -69,6 +69,7 @@ import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
 import { requestRestorePointDeletion } from "./git-restore-point-ledger.js";
 import { requestIssueConnectionContentDeletion } from "./tool-access/connections/issue-content-deletion.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { searchWords } from "./search-words.js";
 import { recordChatHandoff, recordAcceptedChatHandoff, lockAcceptedChatHandoffSource, recordChatCompletion, existingChatCompletionReply, acknowledgeChatCompletionReply } from "./chat-completion-delivery.js";
 import { mirrorSlackBoardComment, slackBoardReplyBindings } from "./slack-board-messages.js";
@@ -17152,6 +17153,100 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       }
 
       return redactIssueComment(comment, currentUserRedactionOptions.enabled);
+    },
+
+    validateExistingBoardUserCommentRetry: (
+      existing: typeof issueComments.$inferSelect,
+      body: string,
+      censorUsernameInLogs: boolean,
+    ) => {
+      const redactedBody = redactCurrentUserText(body, {
+        enabled: censorUsernameInLogs,
+      });
+      if (existing.body !== redactedBody) {
+        throw conflict("Message request ID was already used for different content");
+      }
+      return redactIssueComment(existing, censorUsernameInLogs);
+    },
+
+    prepareFastLockedBoardUserCommentWrite: async (
+      tx: Db,
+      input: {
+        id: string;
+        companyId: string;
+        issueId: string;
+        userId: string;
+        body: string;
+        censorUsernameInLogs: boolean;
+        clientRequestId?: string | null;
+        presentation?: unknown;
+        metadata?: unknown;
+        kvLabels?: Record<string, string>;
+        schemaBlocks?: SchemaBlock[];
+        isConversation: boolean;
+        updateIssueRecency: boolean;
+      },
+    ) => {
+      if ((input.metadata as Record<string, unknown> | null | undefined)?.chatMessage) {
+        throw forbidden("Chat message provenance is server-owned");
+      }
+      const redactedBody = redactCurrentUserText(input.body, {
+        enabled: input.censorUsernameInLogs,
+      });
+      const presentation = issueCommentPresentationSchema
+        .nullable()
+        .parse(input.presentation ?? null);
+      const metadata = issueCommentMetadataSchema
+        .nullable()
+        .parse(input.metadata ?? null);
+      await notifyIssueRecovery(tx, {
+        companyId: input.companyId,
+        issueId: input.issueId,
+      });
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, `company:${input.companyId}`);
+      const nowSql = sql`statement_timestamp()`;
+      return {
+        executeInsert: () => {
+          const insertPromise = tx
+            .insert(issueComments)
+            .values({
+              id: input.id,
+              replyToCommentId: null,
+              companyId: input.companyId,
+              issueId: input.issueId,
+              authorAgentId: null,
+              authorUserId: input.userId,
+              onBehalfOfUserId: null,
+              authorType: "user",
+              createdByRunId: null,
+              body: redactedBody,
+              clientRequestId: input.clientRequestId ?? null,
+              presentation,
+              metadata,
+              ...(input.kvLabels !== undefined ? { kvLabels: input.kvLabels } : {}),
+              ...(input.schemaBlocks !== undefined ? { schemaBlocks: input.schemaBlocks } : {}),
+              sourceTrust: null,
+              createdAt: nowSql,
+              updatedAt: nowSql,
+            })
+            .returning()
+            .execute();
+          const recencyPromise = input.updateIssueRecency
+            ? tx
+                .update(issues)
+                .set({
+                  updatedAt: nowSql,
+                  ...(input.isConversation ? { conversationState: "active" } : {}),
+                })
+                .where(eq(issues.id, input.issueId))
+                .execute()
+            : Promise.resolve();
+          return Promise.all([insertPromise, recencyPromise]).then(([[comment]]) => {
+            if (!comment) throw new Error("Failed to create issue comment");
+            return redactIssueComment(comment, input.censorUsernameInLogs);
+          });
+        },
+      };
     },
 
     createAttachment: async (input: {

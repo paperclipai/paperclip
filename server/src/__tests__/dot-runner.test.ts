@@ -2423,6 +2423,11 @@ describe("durable Dot Runner integration", () => {
       const task = await issueService(db).create(f.company.id, {
         title: "Wait for manual pickup", assigneeAgentId: f.agent.id, createdByUserId: f.userId, status: "todo",
       });
+      // A warm chat or task comment can claim a run before the normal queue dispatches it.
+      const prefetch = await heartbeat.prefetchInteractiveCommentWake({
+        companyId: f.company.id, agentId: f.agent.id, issueId: task.id, projectId: null, actorUserId: f.userId,
+      });
+      expect(prefetch).toMatchObject({ eligible: false, agent: { id: f.agent.id } });
       await queueIssueAssignmentWakeup({ heartbeat, issue: task, reason: "issue_assigned", mutation: "update",
         contextSource: "issue.update", requestedByActorType: "user", requestedByActorId: f.userId,
         requestedByActorCompanyId: f.company.id, rethrowOnError: true });

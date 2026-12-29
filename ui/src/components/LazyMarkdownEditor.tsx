@@ -16,6 +16,7 @@ import type {
   MentionOption,
 } from "./MarkdownEditor";
 import { applyTextareaListKeyDown } from "../lib/textarea-list-editing";
+import { applyTextareaPasteLink } from "../lib/paste-link";
 import { FILE_DROP_TARGET_ATTRIBUTE } from "../lib/file-drop-target";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import {
@@ -515,6 +516,29 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
               }}
               onDragOver={handleDragOver}
               onDrop={handleDrop}
+              onPaste={(event) => {
+                if (readOnly) return;
+                const pastedText = event.clipboardData?.getData("text/plain");
+                if (!pastedText) return;
+                const textarea = event.currentTarget;
+                const next = applyTextareaPasteLink(
+                  {
+                    value,
+                    selectionStart: textarea.selectionStart ?? value.length,
+                    selectionEnd: textarea.selectionEnd ?? value.length,
+                  },
+                  pastedText,
+                );
+                if (!next) return;
+                event.preventDefault();
+                onChange(next.value);
+                startLoading();
+                requestAnimationFrame(() => {
+                  if (fallbackRef.current) {
+                    fallbackRef.current.setSelectionRange(next.selectionStart, next.selectionEnd);
+                  }
+                });
+              }}
               onKeyDown={(event) => {
                 if (readOnly) return;
                 if (onSubmit && isSubmitKeyEvent(event, submitKey, composingRef.current)) {

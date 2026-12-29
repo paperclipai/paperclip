@@ -1453,6 +1453,43 @@ export function createPostgresIssueWakeAdmission(db: Db) {
             async readBlocker({ commentId, requestedByActorType, requestedByActorId }) {
               const issue = lockedIssue;
               const userComment = requestedByActorType === "user" ? commentId : null;
+              const preserveWorkspace = Boolean(userComment && issue?.executionWorkspaceId);
+              if (!preserveWorkspace) {
+                const [[resetComment], [recovery], ownershipBlocker] = await Promise.all([
+                  isConversation(issue) && userComment && requestedByActorId
+                    ? tx.select({ body: issueComments.body }).from(issueComments).where(and(
+                        eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
+                        eq(issueComments.id, userComment), eq(issueComments.authorUserId, requestedByActorId),
+                        eq(issueComments.authorType, "user"), isNull(issueComments.deletedAt), isNull(issueComments.createdByRunId),
+                      )).limit(1)
+                    : Promise.resolve([]),
+                  tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
+                    .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId))).limit(1),
+                  getExecutionOwnershipBlocker(tx as unknown as Db, companyId, issueId),
+                ]);
+                const verifiedReset = Boolean(resetComment && isConversationReset(resetComment.body));
+                if (!recovery) {
+                  const fastResult = {
+                    blocker: verifiedReset && isConversation(issue) ? null : ownershipBlocker,
+                    verifiedReset,
+                  };
+                  Object.defineProperty(fastResult, "hasAnyRecoveryAction", {
+                    value: false,
+                    enumerable: false,
+                  });
+                  return fastResult;
+                }
+                const blocker = await getExecutionBlocker(tx as unknown as Db, companyId, issueId, {
+                  conversationResetCommentId: verifiedReset ? userComment : null,
+                  lockedIssue: issue ?? undefined,
+                });
+                const fullResult = { blocker, verifiedReset };
+                Object.defineProperty(fullResult, "hasAnyRecoveryAction", {
+                  value: true,
+                  enumerable: false,
+                });
+                return fullResult;
+              }
               const [resetComment] = isConversation(issue) && userComment && requestedByActorId
                 ? await tx.select({ body: issueComments.body }).from(issueComments).where(and(
                     eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
@@ -1461,19 +1498,9 @@ export function createPostgresIssueWakeAdmission(db: Db) {
                   )).limit(1)
                 : [];
               const verifiedReset = Boolean(resetComment && isConversationReset(resetComment.body));
-              const preserveWorkspace = userComment && issue?.executionWorkspaceId;
-              if (preserveWorkspace) await preserveTaskRemoteWorkspaceWriter(tx as unknown as Db, companyId, issueId);
-              if (!preserveWorkspace && issue?.conversationAgentId === null) {
-                const [recovery] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
-                  .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId))).limit(1);
-                if (!recovery) return {
-                  blocker: await getExecutionOwnershipBlocker(tx as unknown as Db, companyId, issueId),
-                  verifiedReset,
-                };
-              }
+              await preserveTaskRemoteWorkspaceWriter(tx as unknown as Db, companyId, issueId);
               const blocker = await getExecutionBlocker(tx as unknown as Db, companyId, issueId, {
                 conversationResetCommentId: verifiedReset ? userComment : null,
-                lockedIssue: preserveWorkspace ? undefined : issue ?? undefined,
               });
               return { blocker, verifiedReset };
             },
