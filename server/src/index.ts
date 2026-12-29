@@ -131,6 +131,7 @@ import { connectionIntentDeliveryService } from "./services/connection-intent-de
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import type { Server, RequestListener } from "node:http";
 import { createPaperclipHttpServer } from "./http/server.js";
+import { httpListenerCount, listenWithParallelAccept } from "./http/parallel-listeners.js";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { stdin, stdout } from "node:process";
@@ -1203,20 +1204,15 @@ async function startServerWithDatabaseTeardown(
   // to this address; delaying listen until after orphan reconciliation makes
   // authenticated adoption impossible and turns a healthy process into a
   // duplicate-provider risk.
-  await startupTimeline.precondition("listen", () => new Promise<void>((resolveListen, rejectListen) => {
-    const onError = (err: Error) => {
-      server.off("error", onError);
-      rejectListen(err);
-    };
-    server.once("error", onError);
-    server.listen(listenPort, config.host, () => {
-      server.off("error", onError);
-      logger.info(
-        `Server listener bound on ${config.host}:${listenPort}; startup recovery in progress`,
-      );
-      resolveListen();
-    });
+  await startupTimeline.precondition("listen", () => listenWithParallelAccept(server, {
+    port: listenPort,
+    host: config.host,
+    listeners: httpListenerCount(),
+    onFallback: (err) => logger.warn({ err }, "HTTP server uses fewer listeners than configured"),
   }));
+  logger.info(
+    `Server listener bound on ${config.host}:${listenPort}; startup recovery in progress`,
+  );
   startupListenerBound = true;
   startupTimeline.mark("listening");
   // A blocked event loop lapses every controller lease and freezes every
