@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import type { ComponentProps, ReactNode } from "react";
 import { flushSync } from "react-dom";
-import { createRoot } from "react-dom/client";
+import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ThemeProvider } from "@/context/ThemeContext";
@@ -38,53 +38,81 @@ vi.mock("@/components/task-chat/TaskChatComposer", async (original) => ({
 
 import { TaskChatThread } from "./TaskChatThread";
 
-const container = document.createElement("div");
-const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-const at = (second: number) => `2026-08-25T18:00:0${second}.000Z`;
+const COMMENT_COUNT = 400;
+const at = (second: number) => new Date(Date.UTC(2026, 7, 25, 18, 0, second)).toISOString();
 
-beforeEach(() => document.body.append(container));
+let container: HTMLDivElement;
+let root: Root;
+let client: QueryClient;
+let bodyReads: number;
+let bodyReadLimit: number;
+
+beforeEach(() => {
+  seen.transcripts.clear();
+  seen.thread.length = 0;
+  seen.composer.length = 0;
+  bodyReads = 0;
+  bodyReadLimit = Infinity;
+  container = document.createElement("div");
+  document.body.append(container);
+  root = createRoot(container);
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+});
 afterEach(() => {
+  flushSync(() => root.unmount());
   client.clear();
   container.remove();
 });
 
-it.each(["legacy", "native"] as const)("leaves the history and message box alone while a %s reply streams", async (runtimeMode) => {
-  const root = createRoot(container);
-  const comments = [1, 2].map((index) => ({
+function longHistory() {
+  return Array.from({ length: COMMENT_COUNT }, (_, index) => ({
     id: `comment-${index}`, companyId: "company-1", issueId: "issue-1", authorType: "user", authorAgentId: null,
-    authorUserId: "user-1", body: `Message ${index}`, presentation: null, metadata: null, createdAt: new Date(at(index)), updatedAt: new Date(at(index)),
+    authorUserId: "user-1", presentation: null, metadata: null, createdAt: new Date(at(index)), updatedAt: new Date(at(index)),
+    get body() {
+      bodyReads += 1;
+      if (bodyReads > bodyReadLimit) throw new Error(`More than ${bodyReadLimit} message reads`);
+      return `Message ${index}`;
+    },
   }));
+}
+
+it.each(["legacy", "native"] as const)("leaves a long history and the message box alone while a %s reply streams", async (runtimeMode) => {
+  const comments = longHistory();
+  const activeRun = {
+    id: "live-run", runtimeMode, status: "running", invocationSource: "issue", triggerDetail: null,
+    startedAt: at(COMMENT_COUNT + 1), finishedAt: null, createdAt: at(COMMENT_COUNT + 1), agentId: "agent-1",
+    agentName: "Runner", adapterType: runtimeMode === "native" ? "paperclip_runner" : "claude_local",
+  };
   const show = (text: string) => {
-    seen.transcripts.set("live-run", [{ kind: "assistant", ts: at(5), text, channel: "progress" }]);
+    seen.transcripts.set("live-run", [{ kind: "assistant", ts: at(COMMENT_COUNT + 2), text, channel: "progress" }]);
     flushSync(() => root.render(
       <QueryClientProvider client={client}><ThemeProvider><TooltipProvider>
         <TaskChatThread {...{
           issueId: "issue-1", companyId: "company-1", conversationMode: true, issueStatus: "in_progress", comments,
           onAdd: async () => {}, onRetryFailedRun: async () => {},
-          activeRun: {
-            id: "live-run", runtimeMode, status: "running", invocationSource: "issue", triggerDetail: null, startedAt: at(4),
-            finishedAt: null, createdAt: at(4), agentId: "agent-1", agentName: "Runner",
-            adapterType: runtimeMode === "native" ? "paperclip_runner" : "claude_local",
-          },
+          activeRun,
         } as unknown as ComponentProps<typeof TaskChatThread>} />
       </TooltipProvider></ThemeProvider></QueryClientProvider>,
     ));
   };
 
   show("One");
-  await vi.waitFor(() => expect(container.textContent).toContain("One"));
+  await vi.waitFor(() => {
+    expect(container.textContent).toContain("One");
+    expect(seen.thread.at(-1)?.items).toHaveLength(COMMENT_COUNT);
+  });
   show("One two");
   const settled = seen.thread.at(-1)!;
   const composerRenders = seen.composer.length;
   expect(composerRenders).toBeGreaterThan(0);
+  expect(bodyReads).toBeGreaterThanOrEqual(COMMENT_COUNT);
 
-  show("One two three");
+  bodyReadLimit = bodyReads;
+  for (const text of ["One two three", "One two three four", "One two three four five"]) show(text);
   const streamed = seen.thread.at(-1)!;
-  expect(container.textContent).toContain("One two three");
+  expect(container.textContent).toContain("One two three four five");
   expect(streamed).not.toBe(settled);
   const changed = Object.keys(streamed).filter((key) => !Object.is(streamed[key], settled[key]));
   expect(changed.filter((key) => !["tail", "contentKey", "header"].includes(key))).toEqual([]);
   expect(seen.composer).toHaveLength(composerRenders);
-
-  flushSync(() => root.unmount());
 });

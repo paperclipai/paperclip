@@ -3,7 +3,7 @@ import { useLayoutEffect, useRef, type RefObject } from "react";
 const OFFSCREEN_ROW_MARGIN = "1200px 0px";
 
 export function useOffscreenRows(bodyRef: RefObject<HTMLElement | null>, rows: unknown): void {
-  const observerRef = useRef<IntersectionObserver | null>(null);
+  const observerRef = useRef<{ observer: IntersectionObserver; observed: WeakSet<Element> } | null>(null);
 
   useLayoutEffect(() => {
     const root = bodyRef.current?.closest(".task-chat-scroll-viewport");
@@ -13,7 +13,7 @@ export function useOffscreenRows(bodyRef: RefObject<HTMLElement | null>, rows: u
         target.toggleAttribute("data-offscreen-row", !isIntersecting && boundingClientRect.height > 0);
       }
     }, { root, rootMargin: OFFSCREEN_ROW_MARGIN });
-    observerRef.current = observer;
+    observerRef.current = { observer, observed: new WeakSet() };
     return () => {
       observer.disconnect();
       observerRef.current = null;
@@ -21,8 +21,12 @@ export function useOffscreenRows(bodyRef: RefObject<HTMLElement | null>, rows: u
   }, [bodyRef]);
 
   useLayoutEffect(() => {
-    const observer = observerRef.current;
-    if (!observer) return;
-    for (const row of bodyRef.current?.querySelectorAll(":scope > [data-thread-anchor]") ?? []) observer.observe(row);
+    if (!observerRef.current) return;
+    const { observer, observed } = observerRef.current;
+    for (const row of bodyRef.current?.querySelectorAll(":scope > [data-thread-anchor]") ?? []) {
+      if (observed.has(row)) continue;
+      observed.add(row);
+      observer.observe(row);
+    }
   }, [bodyRef, rows]);
 }
