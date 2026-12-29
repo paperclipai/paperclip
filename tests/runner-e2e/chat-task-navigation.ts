@@ -1,0 +1,37 @@
+import type { Page } from "@playwright/test";
+
+/** The task a page address or link names: `/<prefix>/issues/<ref>`. */
+export function taskRefFromHref(href: string, base: string): string | undefined {
+  try {
+    const parts = new URL(href, base).pathname.split("/").map(decodeURIComponent);
+    const at = parts.indexOf("issues");
+    return at >= 0 ? parts[at + 1] || undefined : undefined;
+  } catch { return undefined; }
+}
+
+/**
+ * Finish following a chat's task link. A task link clicked in a chat opens the
+ * task beside the conversation and leaves the address alone; its "Open task"
+ * control leads to the full page. Wait until the panel (or the address, when
+ * the link navigated) names the expected task, then land on that full page.
+ * A panel that shows any other task never satisfies this.
+ */
+export async function settleOpenedTask(page: Page, task: { id: string; identifier?: string | null }, options: { timeout?: number } = {}) {
+  const expected = [task.id, task.identifier].filter((ref): ref is string => !!ref);
+  const names = (href: string) => expected.includes(taskRefFromHref(href, page.url()) ?? "");
+  const deadline = Date.now() + (options.timeout ?? 30_000);
+  const openTask = page.getByTestId("right-task-open-full").filter({ visible: true }).first();
+  let shown = "no task";
+  while (!names(page.url())) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error(`The task link did not open ${task.identifier ?? task.id}; the side panel showed ${shown}`);
+    const href = await openTask.count() ? await openTask.getAttribute("href", { timeout: Math.min(remaining, 1000) }).catch(() => null) : null;
+    shown = (href && taskRefFromHref(href, page.url())) || "no task";
+    if (href && names(href)) {
+      await openTask.click({ timeout: remaining });
+      await page.waitForURL(url => names(url.href), { timeout: Math.max(1, deadline - Date.now()) });
+      return;
+    }
+    await page.waitForTimeout(Math.min(100, remaining));
+  }
+}

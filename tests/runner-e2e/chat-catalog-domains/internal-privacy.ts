@@ -1,4 +1,5 @@
 import { chatCatalogNativePhaseDeadline, chatCatalogNativePhaseIsTimely } from "../chat-catalog-contract.js";
+import { settleOpenedTask } from "../chat-task-navigation.js";
 import { expect, type Page } from "@playwright/test";
 import { deriveProjectUrlKey, hasNonAsciiContent, normalizeProjectUrlKey } from "../../../packages/shared/src/project-url-key.js";
 import { settleRouteKey } from "./runtime-support.js";
@@ -342,6 +343,7 @@ function sharePrivateTask(): ChatCatalogCase {
       if (!href) throw new Error("Owner handoff omitted the actual private task link");
       const sourceUrl = ctx.input.page.url();
       await internalResultLink(ctx, o, href).first().click();
+      await settleOpenedTask(ctx.input.page, t);
       await expect(ctx.input.page.getByRole("heading", { name: t.title!, exact: true }).first()).toBeVisible();
       await ctx.input.page.getByRole("button", { name: "More task actions", exact: true }).click();
       const share = ctx.input.page.getByRole("button", { name: "Share…", exact: true });

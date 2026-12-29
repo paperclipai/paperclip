@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { expect } from "@playwright/test";
 import { parseIssueReferenceFromHref } from "../../../ui/src/lib/issue-reference.js";
 import type { ChatCatalogCase, ChatCatalogContext } from "../chat-catalog-contract.js";
+import { settleOpenedTask } from "../chat-task-navigation.js";
 import { pollUntil } from "../api.js";
 import { internalResultLink, entity, hasLink, observeInternal, type Entity, type InternalObservation } from "./internal-support.js";
 
@@ -89,7 +90,7 @@ export function withRenderedCommentReference(base: ChatCatalogCase): ChatCatalog
       try {
         const link = internalResultLink(ctx, o, taskHref).first();
         await expect(link).toBeVisible(); await link.click();
-        await page.waitForURL(url => hasLink({ ...o, links: [url.href] }, "issues", target));
+        await settleOpenedTask(page, target);
         await expect(page.getByRole("heading", { name: target.title!, exact: true }).first()).toBeVisible();
         const comment = page.locator(`[id=${JSON.stringify(`comment-${added[0]!.id}`)}]`);
         await expect(comment).toBeVisible();
@@ -97,7 +98,7 @@ export function withRenderedCommentReference(base: ChatCatalogCase): ChatCatalog
         const href = hrefs.find(value => hasLink({ ...o, links: [value] }, "issues", design));
         if (!href) return;
         const designLink = comment.locator(`a[href=${JSON.stringify(href)}]`).first(); await expect(designLink).toBeVisible(); await designLink.click();
-        await page.waitForURL(url => hasLink({ ...o, links: [url.href] }, "issues", design));
+        await settleOpenedTask(page, design);
         await expect(page.getByRole("heading", { name: design.title!, exact: true }).first()).toBeVisible();
         const actual = await ctx.input.api.get<Entity>(`/api/issues/${design.id}`);
         state.savedCommentReference = { commentId: added[0]!.id, taskId: target.id, designId: design.id, bodySha256: digest(added[0]!.body ?? ""), href,

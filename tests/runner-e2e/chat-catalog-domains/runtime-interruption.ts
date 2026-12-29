@@ -1,4 +1,5 @@
 import { chatCatalogNativePhaseDeadline, chatCatalogNativePhaseIsTimely, chatCatalogNativePhaseRemainingBudget } from "../chat-catalog-contract.js";
+import { settleOpenedTask } from "../chat-task-navigation.js";
 import { expect } from "@playwright/test";
 import { writeFile } from "node:fs/promises";
 import type { HeartbeatRun } from "../../../packages/shared/src/types/heartbeat.js";
@@ -91,7 +92,7 @@ export const runtimeInterruptionCases = [runtimeDefinition("steering.interrupt-w
     state.queryReply = replied.reply;
     const href = replied.links.find(link => hasLink({ ...replied, links: [link] }, "issues", task) && replied.renderedLinkEvidence?.some(row => row.href === link))!;
     await internalResultLink(ctx, replied, href).first().click();
-    await ctx.input.page.waitForURL(url => { const parts = url.pathname.split("/").map(decodeURIComponent), at = parts.indexOf("issues"); return at >= 0 && [task.id, task.identifier].includes(parts[at + 1]); });
+    await settleOpenedTask(ctx.input.page, task);
     state.humanFollowedReplyTaskLink = true;
     const interruptPaths = issueApiPaths(task, "/queued-comments/interrupt");
     chatCatalogNativePhaseRemainingBudget(ctx)?.();
