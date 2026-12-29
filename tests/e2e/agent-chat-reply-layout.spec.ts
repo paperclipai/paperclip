@@ -87,6 +87,29 @@ for (const viewport of VIEWPORTS) {
       authorType: "agent",
     };
 
+    // Existing handoffs created before the user prompt so attaching reportCommentIds / reportingRunId
+    // only updates the reply reference slot without inserting a new standalone card between userComment2 and the agent turn.
+    const baseHandoffA = {
+      id: "handoff-1",
+      issueId: childTaskA.id,
+      identifier: childTaskA.identifier,
+      title: childTaskA.title,
+      status: childTaskA.status,
+      priority: "medium",
+      createdAt: "2026-12-29T04:59:50.000Z",
+      updatedAt: "2026-12-29T05:00:05.000Z",
+    };
+    const baseHandoffB = {
+      id: "handoff-2",
+      issueId: childTaskB.id,
+      identifier: childTaskB.identifier,
+      title: childTaskB.title,
+      status: childTaskB.status,
+      priority: "medium",
+      createdAt: "2026-12-29T04:59:55.000Z",
+      updatedAt: "2026-12-29T05:00:05.000Z",
+    };
+
     let mockComments: Record<string, unknown>[] = [userComment1, userComment2, baseAgentComment];
     let mockHandoffs: Record<string, unknown>[] = [];
     let mockRuns: Record<string, unknown>[] = [];
@@ -156,23 +179,31 @@ for (const viewport of VIEWPORTS) {
 
     const routePath = `/${company.issuePrefix}/chats/${agent.id}`;
 
-    async function loadAndMeasureAgentIdentity(p: Page) {
+    // Measure the agent header's offset below the immediately preceding human message (`userComment2`).
+    // Using a content-space anchor keeps measurements independent of viewport scroll anchoring.
+    async function loadAndMeasureHeaderOffset(p: Page, headerTestId: "task-chat-agent-identity" | "task-chat-runner-identity-row") {
       await p.goto(routePath);
-      const identity = p.getByTestId("task-chat-agent-identity").first();
-      await expect(identity).toBeVisible({ timeout: 20_000 });
-      const box = await identity.boundingBox();
-      expect(box).toBeTruthy();
-      return box!;
+      const header = p.getByTestId(headerTestId).first();
+      await expect(header).toBeVisible({ timeout: 20_000 });
+      const prevHuman = p.locator('[data-conversation-message="human"]').last();
+      await expect(prevHuman).toBeVisible();
+      const [headerBox, prevHumanBox] = await Promise.all([header.boundingBox(), prevHuman.boundingBox()]);
+      expect(headerBox).toBeTruthy();
+      expect(prevHumanBox).toBeTruthy();
+      return {
+        headerBox: headerBox!,
+        offsetFromPrevMessage: headerBox!.y - (prevHumanBox!.y + prevHumanBox!.height),
+      };
     }
 
     // 1. Baseline: spacer reserved above agent identity when no reply reference exists yet.
-    const baselineIdentity = await loadAndMeasureAgentIdentity(page);
+    const baseline = await loadAndMeasureHeaderOffset(page, "task-chat-agent-identity");
     const spacer = page.getByTestId("task-chat-reply-slot-spacer").first();
     await expect(spacer).toBeVisible();
     const spacerBox = await spacer.boundingBox();
     expect(spacerBox).toBeTruthy();
     expect(Math.abs(spacerBox!.height - 28)).toBeLessThanOrEqual(1);
-    expect(spacerBox!.y + spacerBox!.height).toBeLessThanOrEqual(baselineIdentity.y + 1);
+    expect(spacerBox!.y + spacerBox!.height).toBeLessThanOrEqual(baseline.headerBox.y + 1);
 
     // 2. User-message reply reference (MessageReplyLine) replaces spacer with 0px shift.
     mockComments = [
@@ -180,57 +211,35 @@ for (const viewport of VIEWPORTS) {
       userComment2,
       { ...baseAgentComment, replyToCommentId: userComment1.id },
     ];
-    const replyLineIdentity = await loadAndMeasureAgentIdentity(page);
+    const replyLineMetrics = await loadAndMeasureHeaderOffset(page, "task-chat-agent-identity");
     const replyLine = page.getByTestId("task-chat-reply-line").first();
     await expect(replyLine).toBeVisible();
     await expect(page.getByTestId("task-chat-reply-slot-spacer")).toHaveCount(0);
     const replyLineBox = await replyLine.boundingBox();
     expect(replyLineBox).toBeTruthy();
-    expect(replyLineBox!.y + replyLineBox!.height).toBeLessThanOrEqual(replyLineIdentity.y + 1);
-    expect(Math.abs(replyLineIdentity.y - baselineIdentity.y)).toBeLessThanOrEqual(1);
+    expect(replyLineBox!.y + replyLineBox!.height).toBeLessThanOrEqual(replyLineMetrics.headerBox.y + 1);
+    expect(Math.abs(replyLineMetrics.offsetFromPrevMessage - baseline.offsetFromPrevMessage)).toBeLessThanOrEqual(1);
 
     // 3. Single reported task (ReportedTaskRows) replaces spacer with 0px shift.
     mockComments = [userComment1, userComment2, baseAgentComment];
-    mockHandoffs = [
-      {
-        id: "handoff-1",
-        issueId: childTaskA.id,
-        identifier: childTaskA.identifier,
-        title: childTaskA.title,
-        status: childTaskA.status,
-        priority: "medium",
-        createdAt: "2026-12-29T05:00:02.000Z",
-        updatedAt: "2026-12-29T05:00:05.000Z",
-        reportCommentIds: [baseAgentComment.id],
-      },
-    ];
-    const reportedSingleIdentity = await loadAndMeasureAgentIdentity(page);
+    mockHandoffs = [{ ...baseHandoffA, reportCommentIds: [baseAgentComment.id] }];
+    const reportedSingleMetrics = await loadAndMeasureHeaderOffset(page, "task-chat-agent-identity");
     const reportedSingle = page.getByTestId("reported-task-rows").first();
     await expect(reportedSingle).toBeVisible();
     await expect(page.getByTestId("task-chat-reply-slot-spacer")).toHaveCount(0);
     const reportedSingleBox = await reportedSingle.boundingBox();
     expect(reportedSingleBox).toBeTruthy();
-    expect(reportedSingleBox!.y + reportedSingleBox!.height).toBeLessThanOrEqual(reportedSingleIdentity.y + 1);
-    expect(Math.abs(reportedSingleIdentity.y - baselineIdentity.y)).toBeLessThanOrEqual(1);
+    expect(reportedSingleBox!.y + reportedSingleBox!.height).toBeLessThanOrEqual(reportedSingleMetrics.headerBox.y + 1);
+    expect(Math.abs(reportedSingleMetrics.offsetFromPrevMessage - baseline.offsetFromPrevMessage)).toBeLessThanOrEqual(1);
 
     // 4. Grouped reported tasks (TaskCountToggle) replaces spacer with 0px shift.
     mockHandoffs = [
-      ...mockHandoffs,
-      {
-        id: "handoff-2",
-        issueId: childTaskB.id,
-        identifier: childTaskB.identifier,
-        title: childTaskB.title,
-        status: childTaskB.status,
-        priority: "medium",
-        createdAt: "2026-12-29T05:00:03.000Z",
-        updatedAt: "2026-12-29T05:00:05.000Z",
-        reportCommentIds: [baseAgentComment.id],
-      },
+      { ...baseHandoffA, reportCommentIds: [baseAgentComment.id] },
+      { ...baseHandoffB, reportCommentIds: [baseAgentComment.id] },
     ];
-    const reportedGroupedIdentity = await loadAndMeasureAgentIdentity(page);
+    const reportedGroupedMetrics = await loadAndMeasureHeaderOffset(page, "task-chat-agent-identity");
     await expect(page.getByTestId("task-count-toggle").first()).toBeVisible();
-    expect(Math.abs(reportedGroupedIdentity.y - baselineIdentity.y)).toBeLessThanOrEqual(1);
+    expect(Math.abs(reportedGroupedMetrics.offsetFromPrevMessage - baseline.offsetFromPrevMessage)).toBeLessThanOrEqual(1);
 
     // 5. Source task (FromTaskLine) replaces spacer with 0px shift.
     mockHandoffs = [];
@@ -248,14 +257,14 @@ for (const viewport of VIEWPORTS) {
         },
       },
     ];
-    const sourceTaskIdentity = await loadAndMeasureAgentIdentity(page);
+    const sourceTaskMetrics = await loadAndMeasureHeaderOffset(page, "task-chat-agent-identity");
     const fromTaskLine = page.getByTestId("from-task-line").first();
     await expect(fromTaskLine).toBeVisible();
     await expect(page.getByTestId("task-chat-reply-slot-spacer")).toHaveCount(0);
     const fromTaskBox = await fromTaskLine.boundingBox();
     expect(fromTaskBox).toBeTruthy();
-    expect(fromTaskBox!.y + fromTaskBox!.height).toBeLessThanOrEqual(sourceTaskIdentity.y + 1);
-    expect(Math.abs(sourceTaskIdentity.y - baselineIdentity.y)).toBeLessThanOrEqual(1);
+    expect(fromTaskBox!.y + fromTaskBox!.height).toBeLessThanOrEqual(sourceTaskMetrics.headerBox.y + 1);
+    expect(Math.abs(sourceTaskMetrics.offsetFromPrevMessage - baseline.offsetFromPrevMessage)).toBeLessThanOrEqual(1);
 
     // 6. Live runner header -> FromTaskLine -> saved reply handoff preserves vertical header alignment.
     const liveRunId = "run-live-1";
@@ -277,43 +286,23 @@ for (const viewport of VIEWPORTS) {
         contextSnapshot: { issueId: chat.id },
       },
     ];
-    await page.goto(routePath);
-    const liveRow = page.getByTestId("task-chat-runner-identity-row").first();
-    await expect(liveRow).toBeVisible({ timeout: 20_000 });
+    const liveBefore = await loadAndMeasureHeaderOffset(page, "task-chat-runner-identity-row");
     const liveSpacer = page.getByTestId("task-chat-reply-slot-spacer").first();
     await expect(liveSpacer).toBeVisible();
-    const liveRowBoxBefore = await liveRow.boundingBox();
     const liveSpacerBox = await liveSpacer.boundingBox();
-    expect(liveRowBoxBefore).toBeTruthy();
     expect(liveSpacerBox).toBeTruthy();
-    expect(liveSpacerBox!.y + liveSpacerBox!.height).toBeLessThanOrEqual(liveRowBoxBefore!.y + 1);
+    expect(liveSpacerBox!.y + liveSpacerBox!.height).toBeLessThanOrEqual(liveBefore.headerBox.y + 1);
 
     // Live run picks up a reporting task (FromTaskLine replaces spacer above runner header).
-    mockHandoffs = [
-      {
-        id: "handoff-live-1",
-        issueId: childTaskA.id,
-        identifier: childTaskA.identifier,
-        title: childTaskA.title,
-        status: childTaskA.status,
-        priority: "medium",
-        createdAt: "2026-12-29T05:00:03.000Z",
-        updatedAt: "2026-12-29T05:00:04.000Z",
-        reportingRunId: liveRunId,
-      },
-    ];
-    await page.goto(routePath);
-    const liveRowWithFrom = page.getByTestId("task-chat-runner-identity-row").first();
-    await expect(liveRowWithFrom).toBeVisible({ timeout: 20_000 });
+    mockHandoffs = [{ ...baseHandoffA, reportingRunId: liveRunId }];
+    const liveWithFrom = await loadAndMeasureHeaderOffset(page, "task-chat-runner-identity-row");
     const liveFrom = page.getByTestId("from-task-line").first();
     await expect(liveFrom).toBeVisible();
     await expect(page.getByTestId("task-chat-reply-slot-spacer")).toHaveCount(0);
-    const liveRowBoxWithFrom = await liveRowWithFrom.boundingBox();
     const liveFromBox = await liveFrom.boundingBox();
-    expect(liveRowBoxWithFrom).toBeTruthy();
     expect(liveFromBox).toBeTruthy();
-    expect(liveFromBox!.y + liveFromBox!.height).toBeLessThanOrEqual(liveRowBoxWithFrom!.y + 1);
-    expect(Math.abs(liveRowBoxWithFrom!.y - liveRowBoxBefore!.y)).toBeLessThanOrEqual(1);
+    expect(liveFromBox!.y + liveFromBox!.height).toBeLessThanOrEqual(liveWithFrom.headerBox.y + 1);
+    expect(Math.abs(liveWithFrom.offsetFromPrevMessage - liveBefore.offsetFromPrevMessage)).toBeLessThanOrEqual(1);
 
     // Saved handoff: run settles and saved agent bubble with replyTo replaces the live tail.
     mockRuns = [
@@ -329,8 +318,8 @@ for (const viewport of VIEWPORTS) {
       userComment2,
       { ...baseAgentComment, runId: liveRunId, replyToCommentId: userComment1.id },
     ];
-    const settledIdentity = await loadAndMeasureAgentIdentity(page);
+    const settled = await loadAndMeasureHeaderOffset(page, "task-chat-agent-identity");
     await expect(page.getByTestId("task-chat-reply-line").first()).toBeVisible();
-    expect(Math.abs(settledIdentity.y - liveRowBoxBefore!.y)).toBeLessThanOrEqual(2);
+    expect(Math.abs(settled.offsetFromPrevMessage - liveBefore.offsetFromPrevMessage)).toBeLessThanOrEqual(2);
   });
 }
