@@ -4170,8 +4170,15 @@
     {
       "idx": 597,
       "version": "7",
-      "when": 1798519933427,
-      "tag": "0597_parched_sandman",
+      "when": 1798518818234,
+      "tag": "0597_sudden_wraith",
+      "breakpoints": true
+    },
+    {
+      "idx": 598,
+      "version": "7",
+      "when": 1798522068369,
+      "tag": "0598_fine_edwin_jarvis",
       "breakpoints": true
     }
   ]
