@@ -43,7 +43,7 @@ import { insertIssueComment } from "../issue-comment-writes.js";
 import { withExternalAdmissionGuard } from "../../modules/external-agents/index.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
 import { normalizeAgentNameKey } from "./retries.js";
-import { GROK_CHAT_FOLLOW_UP_RUN_KEY, publishActiveDotComment } from "../dot-assignment-follow-up.js";
+import { EXTERNAL_CHAT_FOLLOW_UP_RUN_KEY, publishActiveDotComment } from "../dot-assignment-follow-up.js";
 import { publishActiveMuseComment } from "../muse-assignment-follow-up.js";
 import {
   type WakeupOptions,
@@ -3949,7 +3949,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     };
     const reason = opts.reason ?? null;
     let payload = opts.payload ? { ...opts.payload } : null;
-    if (payload) delete payload[GROK_CHAT_FOLLOW_UP_RUN_KEY];
+    if (payload) delete payload[EXTERNAL_CHAT_FOLLOW_UP_RUN_KEY];
     // Only the board queue route can record interruption authority on an
     // existing receipt. Never accept this internal marker from a wake caller.
     if (payload) {
@@ -6275,7 +6275,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
             // The offer may not exist yet. Remember which execution this
             // ordinary chat send was deferred behind without consuming it.
-            const grokChatFollowUp = followUpProvider === "grok_bot" && bindingId &&
+            const externalChatFollowUp = (followUpProvider === "grok_bot" || followUpProvider === "openai_dot") && bindingId &&
               activeExecutionRun.agentId === agentId && issue.conversationAgentId === agentId && issue.assigneeAgentId === agentId &&
               issue.conversationUserId && opts.requestedByActorType === "user" &&
               opts.requestedByActorId === issue.conversationUserId &&
@@ -6312,7 +6312,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               contextSnapshot: enrichedContextSnapshot,
               source,
               triggerDetail,
-              payload: grokChatFollowUp ? { ...payload, [GROK_CHAT_FOLLOW_UP_RUN_KEY]: activeExecutionRun.id } : payload,
+              payload: externalChatFollowUp ? { ...payload, [EXTERNAL_CHAT_FOLLOW_UP_RUN_KEY]: activeExecutionRun.id } : payload,
               requestedByActorType: opts.requestedByActorType ?? null,
               requestedByActorId: opts.requestedByActorId ?? null,
               idempotencyKey: opts.idempotencyKey ?? null,

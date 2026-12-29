@@ -2,6 +2,7 @@ import type { QueryClient } from "@tanstack/react-query";
 import { queryKeys } from "./queryKeys";
 import { authApi } from "@/api/auth";
 import { classifySendFailure } from "./pending-send";
+import { subscribeToQueryState } from "./query-cache-events";
 import { hasUnverifiedSession } from "./cached-session";
 
 type AccountGeneration = { owner: string | undefined; generation: number };
@@ -24,7 +25,7 @@ export function bindAccount(client: QueryClient) {
     account = { owner: currentOwner(client), generation: 0 };
     accounts.set(client, account);
     const tracked = account;
-    client.getQueryCache().subscribe(event => {
+    subscribeToQueryState(client, event => {
       const owner = currentOwner(client);
       const removed = event.type === "removed" && JSON.stringify(event.query.queryKey) === JSON.stringify(queryKeys.auth.session);
       if (owner !== tracked.owner || removed) {
@@ -41,7 +42,7 @@ export function bindAccount(client: QueryClient) {
     let stopped = false;
     let unsubscribe = () => {};
     const ready = new Promise<void>(resolve => {
-      unsubscribe = client.getQueryCache().subscribe(() => {
+      unsubscribe = subscribeToQueryState(client, () => {
         if ((account.owner !== undefined && !hasUnverifiedSession(client)) || !isCurrentScope()) resolve();
       });
     });

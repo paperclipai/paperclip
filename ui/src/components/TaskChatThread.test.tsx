@@ -6809,6 +6809,24 @@ describe("TaskChatThread Paperclip Runner queue", () => {
     return container.textContent?.split(text).length! - 1;
   }
 
+  it("shows Grok correction guidance only while the author can edit the queued message", () => {
+    const run = nativeRunningRun();
+    const grok = grokRunnerAgent(run.agentId);
+    const props = {
+      conversationMode: true, currentUserId: "user-1", comments: [queuedComment],
+      onAdd: async () => {}, onEditQueuedComment: async () => {}, agentMap: new Map([[grok.id, grok]]),
+      activeRun: { ...run, startedAt: new Date(Date.now() - 298_000).toISOString(),
+        execution: { phase: "working", label: "Working", cause: null, canStop: true, lastConfirmedActivityAt: null,
+          retryAt: null, attempt: 1, maxAttempts: 3, recoveryOwner: null, nextAction: null,
+          permittedActions: [], predecessorRunId: null, successorRunId: null } satisfies ExecutionProjection },
+    };
+    render(<TaskChatThread {...props} queuedCommentQueue={queue} />);
+    expect(container.textContent).toContain("edit it to remove the secret");
+    render(<TaskChatThread {...props} queuedCommentQueue={{ ...queue,
+      entries: queue.entries.map(entry => ({ ...entry, canEdit: false })) }} />);
+    expect(container.textContent).not.toContain("edit it to remove the secret");
+  });
+
   it("keeps a chat follow-up in the conversation while its previous turn finishes", async () => {
     const props = {
       conversationMode: true,
@@ -8803,14 +8821,12 @@ it("caps synchronous frame-0 work to the latest 16 viewport-tail items on a 200-
     expect(container.textContent).not.toContain("Conversation message #001");
     expect(container.textContent).not.toContain("Conversation message #184");
 
-    // Flushing animation frames hydrates the remaining older rows once, reaching all 200.
-    await act(async () => {
-      while (rafCallbacks.length > 0) {
-        const next = rafCallbacks.shift()!;
-        next(performance.now());
-      }
-      await Promise.resolve();
-    });
+    for (let frame = 0; frame < 30 && container.querySelectorAll("[data-thread-anchor]").length < TOTAL_MESSAGES; frame += 1) {
+      await act(async () => {
+        rafCallbacks.splice(0).forEach((callback) => callback(performance.now()));
+        await Promise.resolve();
+      });
+    }
 
     const expandedRows = container.querySelectorAll("[data-thread-anchor]");
     expect(expandedRows).toHaveLength(TOTAL_MESSAGES);

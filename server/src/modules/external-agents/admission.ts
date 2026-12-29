@@ -23,7 +23,7 @@ export function externalOverlapSubqueriesSql(companyId: string, agentId: string,
     : sql`case when exists (
         select 1 from ${dotAgentBindings}
         where ${dotAgentBindings.companyId} = ${companyId} and ${dotAgentBindings.agentId} = ${agentId}
-          and ${dotAgentBindings.providerKind} = 'grok_bot'
+          and ${dotAgentBindings.providerKind} in ('grok_bot', 'openai_dot')
       ) then ${agentMutationInFlightSql(companyId, agentId)} else false end`;
   return sql`
     ${directWrite} AS "hasDirectWrite",

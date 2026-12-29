@@ -242,6 +242,7 @@ describe("BreadcrumbBar mobile behavior", () => {
     expect(heading?.className).toContain("tracking-title");
     expect(heading?.className).toContain("text-foreground");
     expect(heading?.className).not.toContain("text-muted-foreground");
+    expect(heading?.parentElement?.className).toContain("h-full");
 
     const moreActions = container.querySelector<HTMLButtonElement>('button[aria-label="More actions for Mayer"]');
     const support = [...container.querySelectorAll<HTMLButtonElement>("button")].find(

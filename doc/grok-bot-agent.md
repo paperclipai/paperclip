@@ -231,10 +231,18 @@ revised answer with that receipt. This path supports up to eight eligible
 comments with a combined encoded size of 128 KiB.
 
 For protected text, ask the sender to remove secrets from the queued message.
+The author can edit a queued message in the chat. If a batch exceeds eight
+comments or 128 KiB, ask the author to consolidate or shorten the messages.
 Never answer from a partial correction. Use `get_task_history` once only when
 the response requests it. If a correction is missing or truncated, use the
 regular blocked workflow. Skip status checks on feedback. Check status for
 pending or lost operations.
+
+When a correction arrives after the report was accepted, Paperclip holds the
+old reply until the new message has a durable place in the queue. On
+`follow_up_pending`, wait for `retryAfterMs` and repeat the same finish call
+with its original IDs. Paperclip suppresses the outdated answer and delivers
+the correction to the next turn. Do not send a second reply yourself.
 
 The Runner's first accepted report
 is final. If another operator message is queued before the finish is

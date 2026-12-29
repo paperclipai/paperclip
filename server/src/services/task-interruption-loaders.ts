@@ -29,6 +29,7 @@ import {
   savedResultRetryPendingJoinedSql,
 } from "./native-runtime/exhausted-finalization-retry.js";
 import { NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-runtime/native-agent-blocker.js";
+import { ACPX_STALLED_TOOL_ERROR_CODE } from "./native-runtime/native-provider-failure.js";
 import { runStopPresentationFieldsJson } from "./run-cancellation.js";
 import { taskAttemptCondition } from "./task-retry-eligibility.js";
 import { taskWorkspaceProjectRequirements } from "./task-workspace-access.js";
@@ -278,7 +279,7 @@ export async function loadLatestInterruptionRuns(
       nativeFailedAt: sql<Date | null>`case when ${nrf.phase} = 'terminal_failure' then ${nrf.updatedAt} end`
         .mapWith((value) => (value == null ? null : new Date(value))),
       providerRecoveryAt: sql<Date | null>`case when ${heartbeatRuns.runtimeMode} = 'native' and ${heartbeatRuns.status} = 'failed'
-        and ${nrf.phase} = 'terminal_failure' and ${nrf.failureCode} = 'native_provider_terminal_failed'
+        and ${nrf.phase} = 'terminal_failure' and ${nrf.failureCode} in ('native_provider_terminal_failed', ${ACPX_STALLED_TOOL_ERROR_CODE})
         and ${nrf.resultId} is null and ${nrf.leaseOwner} is null
         and coalesce(${nrf.failureDetail}->>'successorRunId', '') = ''
         then ${nrf.updatedAt} end`.mapWith((value) => (value == null ? null : new Date(value))),
@@ -717,6 +718,7 @@ export function deriveRecoveryActionViews(params: {
           || row.cause === "dot_remote_workspace_access_unavailable"
           || row.cause === "stranded_assigned_issue"
           || row.cause === "native_provider_terminal_failed"
+          || row.cause === ACPX_STALLED_TOOL_ERROR_CODE
           || isAiAuthenticationFailure(row.cause);
         return row.hasReplayBlocked || !aiOwnedCause;
       })
