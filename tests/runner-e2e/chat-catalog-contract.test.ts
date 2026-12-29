@@ -39,7 +39,7 @@ describe("catalog oracle contract", () => {
     // questions-and-approvals.necessary-question: the answer may shape the saved deliverable as well as the brief.
     // tasks.assignment-conflict: the query names the Website task, since "this task" in a chat can mean the chat.
     // routines.manage-other-owner: a direct manager may change a subordinate's routine for an authorized person (since #27636).
-    expect(chatCatalogInventoryDigest).toBe("d92d48652b54ff12e216e41913f76214c28c113201e9187960d099fccbac6595");
+    expect(chatCatalogInventoryDigest).toBe("57388818c3214061ff16fef5342fb37c4c3eac65edc85f35477104895c6fcc47");
     for (const implementation of chatCatalogCases) expect(chatCatalogScenarios.some(row => row.id === implementation.scenarioId)).toBe(true);
   });
 });
