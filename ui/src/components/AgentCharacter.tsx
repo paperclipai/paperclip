@@ -2,9 +2,10 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObj
 import { resolveAgentAppearance, type CharacterState } from "@paperclipai/shared";
 import { parseCssTimeMs } from "@/components/task-chat/motion-tokens";
 import { cn } from "@/lib/utils";
-import { characterSlot, orgChartCharacterSlots } from "@/lib/agent-character-slot";
+import { characterSlot, dragOverlayCharacterSlot, orgChartCharacterSlots } from "@/lib/agent-character-slot";
 import { AgentAvatar, avatarSizeClasses, type AgentAvatarProps } from "./AgentAvatar";
 import type { createCharacter } from "@paperclipai/shared/cliplab/runtime";
+import type { Sample } from "@paperclipai/shared/cliplab/model";
 
 type Player = ReturnType<typeof createCharacter>;
 let characterModules: Promise<[typeof import("@paperclipai/shared/cliplab/runtime"), typeof import("@paperclipai/shared/cliplab/definition")]> | undefined;
@@ -23,13 +24,21 @@ export interface AgentCharacterProps extends Omit<AgentAvatarProps, "pose"> {
   followCursor?: boolean;
   followRotation?: boolean;
   /** Org leadership cards may animate together, within a bounded canvas budget. */
-  animationGroup?: "hero" | "org-chart";
+  animationGroup?: "hero" | "org-chart" | "drag-overlay";
+  /** Optional live-only pose/expression modifier applied each frame (skipped under reduced motion). */
+  sampleModifier?: (sample: Sample, elapsed: number) => Sample;
 }
-export function AgentCharacter({ agent, appearance, size = 256, state = "idle", muted = false, motion = "auto", transitionStates = false, trackingRegion, trackingScope = "region", followCursor = true, followRotation = true, animationGroup = "hero", className, label, name }: AgentCharacterProps) {
+export function AgentCharacter({ agent, appearance, size = 256, state = "idle", muted = false, motion = "auto", transitionStates = false, trackingRegion, trackingScope = "region", followCursor = true, followRotation = true, animationGroup = "hero", sampleModifier, className, label, name }: AgentCharacterProps) {
   const identity = useMemo(() => resolveAgentAppearance(appearance ?? agent?.appearance, agent?.id), [appearance, agent?.appearance, agent?.id]);
   const root = useRef<HTMLSpanElement>(null), host = useRef<HTMLSpanElement>(null), player = useRef<Player | null>(null);
+  const sampleModifierRef = useRef(sampleModifier);
+  sampleModifierRef.current = sampleModifier;
   const slotId = useRef(Symbol("agent-character"));
-  const slots = animationGroup === "org-chart" ? orgChartCharacterSlots : characterSlot;
+  const slots = animationGroup === "org-chart"
+    ? orgChartCharacterSlots
+    : animationGroup === "drag-overlay"
+      ? dragOverlayCharacterSlot
+      : characterSlot;
   const owners = useSyncExternalStore(slots.subscribe, slots.getSnapshot, slots.getSnapshot);
   const ownsSlot = owners.has(slotId.current);
   const [visible, setVisible] = useState(false), [reduced, setReduced] = useState(true), [failed, setFailed] = useState(false), [ready, setReady] = useState(false);
@@ -55,7 +64,9 @@ export function AgentCharacter({ agent, appearance, size = 256, state = "idle", 
       if (disposed || !host.current) return;
       player.current = runtime.createCharacter(host.current, library.characterDefinition(identity, muted), {
         animation: library.animationId(state), trackingRegion: trackingRegion?.current ?? root.current ?? undefined,
-        followCursor, followRotation, trackingScope, displaySize: size, onError: () => setFailed(true),
+        followCursor, followRotation, trackingScope, displaySize: size,
+        sampleModifier: (sample, elapsed) => sampleModifierRef.current ? sampleModifierRef.current(sample, elapsed) : sample,
+        onError: () => setFailed(true),
       });
       setReady(true);
     }).catch(() => { if (!disposed) setFailed(true); });

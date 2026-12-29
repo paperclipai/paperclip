@@ -157,6 +157,7 @@ import {
   isOutdatedPlanConfirmation,
   isSuppressedThreadInteraction,
 } from "@/components/task-chat/interaction-thread-order";
+import { SeenMessageProvider, showsOwnChatProgress } from "@/components/task-chat/SeenMessage";
 import { linkTasksToMessages, messagedTasksByRun, reportedTasksByComment } from "@/components/task-chat/link-tasks-to-messages";
 import { KnownTasksProvider } from "@/context/KnownTasksContext";
 import { StartedTaskRows } from "@/components/task-chat/TaskLinkRows";
@@ -3522,6 +3523,8 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   const renderRunnerTurn = tailRunSource?.adapterType === "paperclip_runner" ||
     optimisticRunnerStartup ||
     (tailOpening && tailItems.some(item => item.kind === "message" && item.channel === "final" && item.text.trim()));
+  const awaitsFirstSign = conversationMode === true && (Boolean(liveRun) || optimisticRunnerStartup)
+    && !showsOwnChatProgress(tailAgent) && (tailMessagedTasks.length === 0 || tailTimelineAnchors.length > 0);
   const handleCancelRun = useMemo(() => {
     if (!onCancelRun || (!liveRun && !optimisticRunnerStartup)) return undefined;
     return async () => {
@@ -4310,6 +4313,8 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                       <SteeringReceiptLabels.Provider value={steeringReceiptLabelsById}>
                       <RunFileCardsContext.Provider value={runFileCards}>
                       <KnownTasksProvider tasks={knownTasks}>
+                      <SeenMessageProvider items={displayedItems} live={tailItems} startedTasks={tailTaskCreationItems}
+                        waiting={awaitsFirstSign} sentAt={(messageId) => toMs(commentsById.get(messageId)?.createdAt)}>
                       <TaskChatThreadView
                         items={initialPaintItems}
                         historyVisible={historyRevealed}
@@ -4459,6 +4464,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                         contentKey={`${autoFollowContentKey}:${historyRevealed}:${conversationMode ? `${queuedMessageQueue?.revision ?? ""}:${queuedMessageQueue?.entries.length ?? 0}` : ""}`}
                         className={isMobile ? undefined : "pt-3"}
                       />
+                      </SeenMessageProvider>
                       </KnownTasksProvider>
                       </RunFileCardsContext.Provider>
                       </SteeringReceiptLabels.Provider>

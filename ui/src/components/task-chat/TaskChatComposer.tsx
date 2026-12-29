@@ -1989,6 +1989,7 @@ export function TaskChatComposer({
           collapseCompactComposer();
         }}
         onKeyDownCapture={(e) => {
+        if (e.target instanceof Node && !surfaceRef.current?.contains(e.target)) return;
         if (e.key === "Escape" && compactExpanded && canBeCompact && openOverlayCountRef.current === 0) {
           e.preventDefault();
           collapseCompactComposer();
@@ -2054,6 +2055,7 @@ export function TaskChatComposer({
           <ComposerImageAttachments
             images={creation?.images ?? imageAttachments}
             disabled={disabled || !!uncertainSubmission || submitting || creation?.readOnly}
+            onPreviewOpenChange={handleOverlayOpenChange}
             onRemove={(id) => {
               if (creation) creation.onRemoveImage?.(id);
               else setAttachments(current => current.filter(item => item.id !== id));

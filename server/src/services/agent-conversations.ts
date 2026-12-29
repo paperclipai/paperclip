@@ -10,13 +10,14 @@ import {
   type ActivityPublication,
 } from "./activity-log.js";
 import type { NativeStatusDecision } from "./native-runtime/status-arbiter.js";
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, ne, sql } from "drizzle-orm";
 import {
   agents,
   agentTaskSessions,
   agentWakeupRequests,
   dedicatedDbConnectionStats,
   heartbeatRuns,
+  issueCommentReactions,
   issueComments,
   issueTreeHolds,
   issueThreadInteractions,
@@ -147,7 +148,7 @@ export const RESPONSIBILITIES_OFF_CHAT_DIRECTIVE = RESPONSIBILITIES_OFF_GUIDANCE
 
 export const COORDINATOR_CHAT_HANDOFF_DIRECTIVE = `In this conversation you coordinate work for the person. They send short messages, often several in a row, and go on with their day. Keep this conversation free and carry the work in tasks. Where the guidance above differs on when to hand off, ask or confirm, follow this section; its rules on projects, links, permissions and approvals still apply.
 
-Paperclip shows the person at once that you got each message: it puts 👀 on the message in your name. Do not add or remove that 👀, do not mention it, and do not open with a line that only says you got the message.
+Paperclip shows 👀 on the latest message while the person waits for your first sign, and takes it away when your reply arrives. Do not react with 👀 yourself, and do not open with a line that only says you got the message. When a message needs no written answer, such as thanks or an OK, put a reaction that stays on it, such as 👍, and write nothing.
 
 Decide for each request in the message:
 - Answer here when you can answer well from what you know or from a few quick reads. Questions about status, plans and earlier work belong here. So does a short document, of about a page or less, that you can write at once without research: save it as a document in this conversation and link it. Do not add facts, numbers or terms that the person did not give to a text they will publish or rely on; leave them out, or name each one in your reply.
@@ -307,7 +308,10 @@ export async function prepareConversationTurn(
                 and reply.origin = 'comment' and reply.author_agent_id = ${issue.conversationAgentId}::uuid and reply.deleted_at is null)
                 or exists (select 1 from issue_thread_interactions question where question.company_id = ${run.companyId}::uuid
                   and question.issue_id = ${issueId}::uuid and question.source_run_id = completed.id
-                  and question.created_by_agent_id = ${issue.conversationAgentId}::uuid)))`,
+                  and question.created_by_agent_id = ${issue.conversationAgentId}::uuid)
+                or exists (select 1 from issue_comment_reactions reaction where reaction.company_id = ${run.companyId}::uuid
+                  and reaction.issue_id = ${issueId}::uuid and reaction.created_by_run_id = completed.id
+                  and reaction.agent_id = ${issue.conversationAgentId}::uuid and reaction.emoji <> '👀')))`,
         }).from(issueComments).where(and(
           eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issueId),
           isNull(issueComments.deletedAt), isNull(issueComments.createdByRunId), isNull(issueComments.authorAgentId),
@@ -355,7 +359,7 @@ export async function prepareConversationTurn(
   return result;
 }
 
-/** Finalizers only park a turn with a durable response, interaction, or processed /new. */
+/** Finalizers only park a turn with a durable response, reaction, interaction, or processed /new. */
 export async function settleConversationTurn(
   db: Db,
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status" | "contextSnapshot">,
@@ -409,7 +413,19 @@ export async function settleConversationTurn(
           ))
           .limit(1)
       : [];
-    if (!response && !interaction && context.conversationReset !== true) return false;
+    const [reaction] = !response && !interaction && context.conversationReset !== true
+      ? await tx.select({ id: issueCommentReactions.id })
+          .from(issueCommentReactions)
+          .where(and(
+            eq(issueCommentReactions.companyId, run.companyId),
+            eq(issueCommentReactions.issueId, issueId),
+            eq(issueCommentReactions.createdByRunId, run.id),
+            eq(issueCommentReactions.agentId, issue.conversationAgentId!),
+            ne(issueCommentReactions.emoji, "👀"),
+          ))
+          .limit(1)
+      : [];
+    if (!response && !interaction && !reaction && context.conversationReset !== true) return false;
     if (
       context.conversationSessionGeneration !==
       issue.conversationSessionGeneration
