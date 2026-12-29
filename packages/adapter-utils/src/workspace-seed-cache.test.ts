@@ -140,6 +140,37 @@ it("cleans a verified workspace copy if the cached Git archive is corrupt", asyn
   expect(await fs.readdir(destination)).toEqual([]);
 });
 
+it("overlaps generation reads within a fixed bound for capacity and eviction", async () => {
+  const f = await fixture();
+  for (let i = 0; i < 65; i++) {
+    const directory = path.join(f.workspace, generation(i));
+    await fs.mkdir(directory, { recursive: true });
+    await fs.writeFile(path.join(directory, "workspace.tar"), "cached");
+  }
+
+  const lstat = fs.lstat.bind(fs);
+  let active = 0, peak = 0;
+  vi.spyOn(fs, "lstat").mockImplementation(async (...args: Parameters<typeof fs.lstat>) => {
+    if (path.dirname(String(args[0])) !== f.workspace) return lstat(...args);
+    peak = Math.max(peak, ++active);
+    try { return await lstat(...args); } finally { active--; }
+  });
+  const peaks = new Map([["workspace.seed_cache_capacity", 0], ["workspace.seed_cache_evict", 0]]);
+  const runtimeSpan = async <T>(name: string, work: () => Promise<T>) => {
+    if (!peaks.has(name)) return work();
+    peak = 0;
+    const result = await work();
+    peaks.set(name, peak);
+    return result;
+  };
+
+  expect(await publishWorkspaceSeedGeneration(f.workspace, generation(65), f.seed, { scope: "company", runtimeSpan })).toBe(true);
+  for (const [name, count] of peaks) {
+    expect(count, name).toBeGreaterThan(1);
+    expect(count, name).toBeLessThanOrEqual(64);
+  }
+});
+
 it("stops new workspace generations at capacity while retaining reusable and per-run seeds", async () => {
   const f = await fixture(); const options = { companyDirectory: f.company, limits: { workspaceGenerations: 1 } };
   expect(await publishWorkspaceSeedGeneration(f.workspace, generation(1), f.seed, options)).toBe(true);
