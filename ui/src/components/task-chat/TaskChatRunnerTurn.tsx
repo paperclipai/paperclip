@@ -6,7 +6,7 @@ import { WAITING_TO_START_LABEL, useWaitingToStart } from "./useWaitingToStart";
 import { McpAppTurnViews, mcpAppRunRefreshKey } from "@/components/mcp-app/McpAppTurnViews";
 import { ToolCallProgressRunProvider } from "./tool-call-progress";
 import { lazy, Suspense, useLayoutEffect, useRef, type ReactNode } from "react";
-import type { ExecutionProjection, RunStartupStage } from "@paperclipai/shared";
+import type { ExecutionProjection, IssueAttachment, RunStartupStage } from "@paperclipai/shared";
 import { RUN_STARTUP_STAGE_LABELS, runStartupStageLabel, useHeldLabel } from "./run-startup-stage";
 import { useSecondTick } from "@/hooks/useSecondTick";
 import { cn } from "@/lib/utils";
@@ -241,11 +241,12 @@ export function TaskChatRunnerHeader({
   );
 }
 
-export function TaskChatRunnerReply({ item, showIdentity = false, streaming = false, afterBody }: {
+export function TaskChatRunnerReply({ item, showIdentity = false, streaming = false, afterBody, attachments }: {
   item: TaskChatMessageItem;
   showIdentity?: boolean;
   afterBody?: ReactNode;
   streaming?: boolean;
+  attachments?: IssueAttachment[];
 }) {
   const reply = useRef<HTMLDivElement>(null);
   const nextWordAt = useRef(0);
@@ -276,6 +277,7 @@ export function TaskChatRunnerReply({ item, showIdentity = false, streaming = fa
           animateEntry={false}
           hideAgentIdentity={!showIdentity}
           afterBody={afterBody}
+          attachments={attachments}
           actions={<TaskChatBubbleActions copyText={replyCopyText(item)} message={item} fastResponse={Boolean(item.fastReplyText)} />}
         />
       </MarkdownWordStreaming.Provider>
@@ -306,6 +308,7 @@ export function TaskChatRunnerTurn({
   showHeader = true,
   fastReplyText,
   turnId = `${runId}:turn`,
+  attachments,
   onRuntimeRequestDecision,
 }: {
   /** Stable identity used to clear replay-latched final text for the next turn. */
@@ -341,6 +344,7 @@ export function TaskChatRunnerTurn({
   showHeader?: boolean;
   fastReplyText?: string;
   turnId?: string;
+  attachments?: IssueAttachment[];
   onRuntimeRequestDecision?: (
     item: TaskChatRuntimeRequestItem,
     decision: TaskChatRuntimeRequestDecision,
@@ -451,6 +455,7 @@ export function TaskChatRunnerTurn({
       <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} />
       {final ? (
         <TaskChatRunnerReply item={{ ...final, authorName: agentName ?? undefined, agentIcon, agent, fastReplyText }}
+          attachments={attachments}
           afterBody={fastReplyText ? timeline : undefined}
           streaming={!terminal && final.streaming && remainingItems.length === timelineItems.length}
           showIdentity={!fastReplyText && continuedAfterSteering} />

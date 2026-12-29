@@ -166,6 +166,7 @@ export function commentsToTaskChatItems(
     items.push({
       ...(replyTo ? { replyTo } : {}),
       ...(comment.reactions?.length ? { reactions: comment.reactions } : {}),
+      ...(comment.referencedAttachments?.length ? { referencedAttachments: comment.referencedAttachments } : {}),
       id: comment.id || comment.clientId || `${comment.createdAt}`,
       renderKey: comment.clientId ?? comment.id,
       kind: "message",
