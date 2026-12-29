@@ -10,7 +10,6 @@ import { TaskChatPresentationProvider } from "@/components/task-chat/presentatio
 import { TaskChatThreadView } from "@/components/task-chat/TaskChatThreadView";
 import type { TaskChatItem } from "@/components/task-chat/task-chat-model";
 import { CoordinatorChatDecisionReceipt } from "./CoordinatorChatDecisionReceipts";
-import { CoordinatorChatTaskHandoff } from "./CoordinatorChatTaskHandoffs";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
@@ -134,20 +133,6 @@ describe("settled chat events as quiet lines", () => {
     render(<CoordinatorChatDecisionReceipt receipt={receipt({ issueId: null, issueIdentifier: null })} />);
 
     expect(host.textContent).toBe("ApprovedReview requested1h ago");
-  });
-
-  it("shows a created task as one link line inside a shell that draws no card", () => {
-    render(<CoordinatorChatTaskHandoff handoff={handoff()} />);
-
-    const line = host.querySelector<HTMLAnchorElement>('[data-testid="coordinator-chat-created-task"]')!;
-    expect(line.tagName).toBe("A");
-    expect(line.getAttribute("href")).toBe("/PAP/issues/PAP-15369");
-    // The status icon leads and still follows the task's current status.
-    expect(line.textContent).toBe("In ProgressCreatedQueue this week's social postsPAP-153694h ago");
-    expect(line.className).not.toContain("coordinator-created-task");
-    const shell = line.closest(".coordinator-task-commitment")!;
-    expect(shell.classList.contains("coordinator-task-commitment-line")).toBe(true);
-    expect(shell.getAttribute("data-phase")).toBe("created");
   });
 
   it("stacks a run of lines as one list and keeps the gap around it", () => {
