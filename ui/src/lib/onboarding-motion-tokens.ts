@@ -11,6 +11,9 @@ function token(name: string): string {
     : getComputedStyle(document.documentElement).getPropertyValue(name).trim();
   return value || defaults.get(name) || "";
 }
+export function motionCssValue(name: string): string {
+  return token(name);
+}
 export function motionNumber(name: string): number {
   return Number.parseFloat(token(name)) || 0;
 }

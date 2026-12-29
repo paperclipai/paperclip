@@ -530,4 +530,40 @@ describe("groupFastReplies", () => {
     expect(items[2]).not.toHaveProperty("reportedTasks");
     expect(items[3]).not.toHaveProperty("reportedTasks");
   });
+
+  it("carries referencedAttachments from comments onto TaskChatMessageItem", () => {
+    const referencedAttachments = [
+      {
+        id: "2db7d97b-23ba-4015-a714-ef6881bc9926",
+        contentType: "image/png",
+        byteSize: 2048,
+        originalFilename: "dark-mode.png",
+        contentPath: "/api/attachments/2db7d97b-23ba-4015-a714-ef6881bc9926/content",
+        openPath: "/api/attachments/2db7d97b-23ba-4015-a714-ef6881bc9926/content",
+        downloadPath: "/api/attachments/2db7d97b-23ba-4015-a714-ef6881bc9926/content?download=1",
+      },
+    ];
+    const items = commentsToTaskChatItems([
+      {
+        id: "c-ref",
+        companyId: "co-1",
+        issueId: "chat-1",
+        authorType: "agent",
+        authorAgentId: "agent-1",
+        authorUserId: null,
+        body: "See [dark mode](/api/attachments/2db7d97b-23ba-4015-a714-ef6881bc9926/content)",
+        presentation: null,
+        metadata: null,
+        referencedAttachments,
+        createdAt: new Date("2026-12-29T12:00:00Z"),
+        updatedAt: new Date("2026-12-29T12:00:00Z"),
+      },
+    ]);
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({
+      kind: "message",
+      id: "c-ref",
+      referencedAttachments,
+    });
+  });
 });

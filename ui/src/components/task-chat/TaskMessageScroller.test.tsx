@@ -61,7 +61,7 @@ describe("task transcript focus", () => {
     render(true, undefined, { ...entry, ready: false });
     const scroller = render(true, undefined, { ...entry, ready: true });
     expect(scroller.scrollTop).toBe(0);
-    expect(container.querySelector('button[aria-label="Scroll to latest"]')).not.toBeNull();
+    expect(scroller.nextElementSibling?.getAttribute("aria-label")).toBe("Scroll to latest");
     act(() => root.render(null));
     const restored = render(true, undefined, { pathname: entry.pathname, ready: true, restore: true });
     expect(restored.scrollTop).toBe(0);

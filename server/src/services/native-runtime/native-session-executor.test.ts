@@ -36019,6 +36019,25 @@ it.each([
   ).toBe("native_event_replay_conflict");
 });
 
+it("preserves acpx_stalled_tool from NativeProviderTerminalFailure as a permanent stalled-tool failure", () => {
+  const stalled = new NativeProviderTerminalFailure(
+    "acpx_stalled_tool",
+    false,
+    "A pending tool call (kind execute) had no update and the turn remained silent for 2123s; Paperclip ended the hung turn.",
+  );
+  const code = nativeSessionFailureSourceCode(stalled);
+  expect(code).toBe("acpx_stalled_tool");
+  expect(nativeSessionFailureDisposition(1, new Date(), code)).toEqual({
+    phase: "terminal_failure",
+    failureCode: "acpx_stalled_tool",
+    nextAttemptAt: null,
+  });
+  // Unrelated provider terminal codes remain generic provider terminal failures.
+  expect(
+    nativeSessionFailureSourceCode(new NativeProviderTerminalFailure("provider_turn_failed", false, "boom")),
+  ).toBe("native_provider_terminal_failed");
+});
+
 it("saves a runner-marked model rejection from a provider terminal as a model choice", () => {
   const rejected = new NativeProviderTerminalFailure("provider_turn_failed", false,
     "native_provider_model_rejected: openrouter/unavailable-model is not a valid model ID");
