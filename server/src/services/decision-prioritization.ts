@@ -38,7 +38,7 @@ import { aiConnectionService } from "./ai-connections.js";
 import {
   filterReadableAgentIdsForAttention,
   filterReadableBudgetIncidentsForAttention,
-  listUnreadablePrivateAgents,
+  listReadableAgentNamesForAttention,
 } from "./attention-agent-budget-lanes.js";
 import { readRunIssueId } from "./attention-source-eligibility.js";
 import { approvalReadSqlCondition, issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
@@ -1808,7 +1808,10 @@ export function decisionPrioritizationService(
     ] = await Promise.all([
       interactionIds.length > 0
         ? db
-            .select({ id: issueThreadInteractions.id })
+            .select({
+              id: issueThreadInteractions.id,
+              createdByAgentId: issueThreadInteractions.createdByAgentId,
+            })
             .from(issueThreadInteractions)
             .innerJoin(
               issues,
@@ -1827,7 +1830,10 @@ export function decisionPrioritizationService(
         : Promise.resolve([]),
       approvalIds.length > 0
         ? db
-            .select({ id: approvals.id })
+            .select({
+              id: approvals.id,
+              requestedByAgentId: approvals.requestedByAgentId,
+            })
             .from(approvals)
             .where(
               and(
@@ -1839,7 +1845,10 @@ export function decisionPrioritizationService(
         : Promise.resolve([]),
       decisionIds.length > 0
         ? db
-            .select({ id: decisions.id })
+            .select({
+              id: decisions.id,
+              originAgentId: decisions.originAgentId,
+            })
             .from(decisions)
             .innerJoin(
               issues,
@@ -1865,7 +1874,10 @@ export function decisionPrioritizationService(
         : Promise.resolve([]),
       allIssueIdsToCheck.length > 0
         ? db
-            .select({ id: issues.id })
+            .select({
+              id: issues.id,
+              assigneeAgentId: issues.assigneeAgentId,
+            })
             .from(issues)
             .where(
               and(
@@ -1887,6 +1899,18 @@ export function decisionPrioritizationService(
     const readableApprovals = new Set(readableApprovalRows.map((r) => r.id));
     const readableDecisions = new Set(readableDecisionRows.map((r) => r.id));
     const readableIssues = new Set(readableIssueRows.map((r) => r.id));
+    const interactionRequesterAgentById = new Map(
+      readableInteractionRows.map((r) => [r.id, r.createdByAgentId]),
+    );
+    const approvalRequesterAgentById = new Map(
+      readableApprovalRows.map((r) => [r.id, r.requestedByAgentId]),
+    );
+    const decisionRequesterAgentById = new Map(
+      readableDecisionRows.map((r) => [r.id, r.originAgentId]),
+    );
+    const issueAssigneeAgentById = new Map(
+      readableIssueRows.map((r) => [r.id, r.assigneeAgentId]),
+    );
     const readableRecoveryActions = new Set(
       recoveryRows
         .filter(
@@ -1920,17 +1944,48 @@ export function decisionPrioritizationService(
       return { userId, status: prioritizationStatus, profile: null };
     }
 
-    const unreadablePrivateAgents = await listUnreadablePrivateAgents(db, companyId, options.actor);
-    const unreadableAgentNames = new Set(
-      unreadablePrivateAgents.map((agent) => agent.name.trim().toLowerCase()).filter(Boolean),
-    );
-    const sanitizedEvents = unreadableAgentNames.size > 0
-      ? permittedEvents.map((event) =>
-          event.requesterLabel && unreadableAgentNames.has(event.requesterLabel.trim().toLowerCase())
-            ? { ...event, requesterLabel: null }
-            : event,
-        )
-      : permittedEvents;
+    const resolveRequesterAgentId = (event: (typeof permittedEvents)[number]): string | null => {
+      if (event.sourceKind === "issue_thread_interaction") {
+        return interactionRequesterAgentById.get(event.sourceId) ?? null;
+      }
+      if (event.sourceKind === "approval") {
+        return approvalRequesterAgentById.get(event.sourceId) ?? null;
+      }
+      if (event.sourceKind === "decision") {
+        return decisionRequesterAgentById.get(event.sourceId) ?? null;
+      }
+      if (event.sourceKind === "failed_run") {
+        return runMetaByRunId.get(event.sourceId)?.agentId ?? null;
+      }
+      if (event.sourceKind === "agent_error_alert") {
+        return event.sourceId;
+      }
+      if (directIssueSourceKinds.has(event.sourceKind)) {
+        return issueAssigneeAgentById.get(event.sourceId) ?? null;
+      }
+      return null;
+    };
+
+    const requesterAgentIds = [
+      ...new Set(
+        permittedEvents
+          .map((event) => resolveRequesterAgentId(event))
+          .filter((id): id is string => Boolean(id)),
+      ),
+    ];
+    const readableRequesterNames =
+      requesterAgentIds.length > 0
+        ? await listReadableAgentNamesForAttention(db, companyId, options.actor, requesterAgentIds)
+        : new Map<string, string>();
+
+    const sanitizedEvents = permittedEvents.map((event) => {
+      const requesterAgentId = resolveRequesterAgentId(event);
+      const verifiedName = requesterAgentId ? readableRequesterNames.get(requesterAgentId) ?? null : null;
+      return {
+        ...event,
+        requesterLabel: verifiedName ? truncate(verifiedName, 120) : null,
+      };
+    });
 
     return {
       userId,

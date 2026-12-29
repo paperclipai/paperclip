@@ -114,18 +114,19 @@ export async function redactUnreadablePrivateAgentsOnAttentionItems(
   }
 }
 
-export async function filterReadableAgentIdsForAttention(
+export async function listReadableAgentNamesForAttention(
   readDb: Pick<Db, "select">,
   companyId: string,
   actor: AuthorizationActor,
   candidateAgentIds: readonly string[],
-): Promise<Set<string>> {
+): Promise<Map<string, string>> {
   const uniqueIds = [...new Set(candidateAgentIds.filter((id) => UUID_RE.test(id)))];
-  if (uniqueIds.length === 0) return new Set();
+  if (uniqueIds.length === 0) return new Map();
   const agentRows = await readDb
     .select({
       id: agents.id,
       companyId: agents.companyId,
+      name: agents.name,
       visibility: agents.visibility,
       privacyOwnerUserId: agents.privacyOwnerUserId,
       ownerTeamId: agents.ownerTeamId,
@@ -135,7 +136,17 @@ export async function filterReadableAgentIdsForAttention(
     .from(agents)
     .where(and(eq(agents.companyId, companyId), inUuidArray(agents.id, uniqueIds)));
   const readable = await filterReadableAgentsForPrivacy(readDb, companyId, actor, agentRows);
-  return new Set(readable.map((agent) => agent.id));
+  return new Map(readable.map((agent) => [agent.id, agent.name]));
+}
+
+export async function filterReadableAgentIdsForAttention(
+  readDb: Pick<Db, "select">,
+  companyId: string,
+  actor: AuthorizationActor,
+  candidateAgentIds: readonly string[],
+): Promise<Set<string>> {
+  const readable = await listReadableAgentNamesForAttention(readDb, companyId, actor, candidateAgentIds);
+  return new Set(readable.keys());
 }
 
 export async function filterReadableBudgetIncidentsForAttention<

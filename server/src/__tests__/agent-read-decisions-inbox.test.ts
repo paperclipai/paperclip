@@ -877,6 +877,108 @@ describeEmbeddedPostgres("agent read access to user decisions, prioritization, a
       .expect(403);
   });
 
+  it("omits unreadable private requester names from agent prioritization digests even when truncated or renamed", async () => {
+    const { companyId, ownerUserId, otherUserId, agentId, agentForOwner } = await seedBase();
+    const publicIssueId = randomUUID();
+    const privateLongNameAgentId = randomUUID();
+    const privateInteractionId = randomUUID();
+    const publicInteractionId = randomUUID();
+    const longPrivateAgentName =
+      `SECRET_LONG_PRIVATE_AGENT_${"X".repeat(120)}_SUFFIX`;
+    const truncatedPrivateLabel = longPrivateAgentName.slice(0, 120);
+
+    await db.insert(agents).values({
+      id: privateLongNameAgentId,
+      companyId,
+      name: longPrivateAgentName,
+      role: "engineer",
+      status: "idle",
+      adapterType: "process",
+      visibility: "private",
+      privacyOwnerUserId: otherUserId,
+    });
+    await db.insert(issues).values({
+      id: publicIssueId,
+      companyId,
+      title: "Public task with private requester",
+      status: "in_progress",
+      priority: "high",
+    });
+    await db.insert(issueThreadInteractions).values([
+      {
+        id: privateInteractionId,
+        companyId,
+        issueId: publicIssueId,
+        kind: "request_confirmation",
+        status: "resolved",
+        title: "Private requester confirmation",
+        createdByAgentId: privateLongNameAgentId,
+        payload: { requestKind: "confirm" },
+      },
+      {
+        id: publicInteractionId,
+        companyId,
+        issueId: publicIssueId,
+        kind: "request_confirmation",
+        status: "resolved",
+        title: "Public requester confirmation",
+        createdByAgentId: agentId,
+        payload: { requestKind: "confirm" },
+      },
+    ]);
+    await db.insert(userDecisionBehaviorEvents).values([
+      {
+        companyId,
+        userId: ownerUserId,
+        sourceKind: "issue_thread_interaction",
+        sourceId: privateInteractionId,
+        action: "resolved",
+        cardType: "confirmation",
+        title: "Private requester confirmation",
+        projectName: "Shared Project",
+        requesterLabel: truncatedPrivateLabel,
+        skippedAboveCount: 0,
+        latencySeconds: 30,
+      },
+      {
+        companyId,
+        userId: ownerUserId,
+        sourceKind: "issue_thread_interaction",
+        sourceId: privateInteractionId,
+        action: "claimed",
+        cardType: "confirmation",
+        title: "Private requester confirmation",
+        projectName: "Shared Project",
+        requesterLabel: "STALE_OLD_PRIVATE_AGENT_NAME",
+        skippedAboveCount: 0,
+        latencySeconds: 20,
+      },
+      {
+        companyId,
+        userId: ownerUserId,
+        sourceKind: "issue_thread_interaction",
+        sourceId: publicInteractionId,
+        action: "resolved",
+        cardType: "confirmation",
+        title: "Public requester confirmation",
+        projectName: "Shared Project",
+        requesterLabel: "Chief of Staff",
+        skippedAboveCount: 0,
+        latencySeconds: 25,
+      },
+    ]);
+
+    const res = await request(appFor(agentForOwner))
+      .get(`/api/companies/${companyId}/attention/prioritization`)
+      .expect(200);
+
+    expect(res.body.profile?.profileSource).toBe("scoped");
+    expect(res.body.profile?.profileText).toContain("Shared Project");
+    expect(res.body.profile?.profileText).toContain("Chief of Staff");
+    expect(res.body.profile?.profileText).not.toContain("SECRET_LONG_PRIVATE_AGENT");
+    expect(res.body.profile?.profileText).not.toContain("STALE_OLD_PRIVATE_AGENT_NAME");
+  });
+
   it("exposes agent-readable attention, prioritization, dismissal, and sidebar preference GET operations in the OpenAPI spec while keeping mutations board-only", () => {
     const spec = buildOpenApiSpec() as any;
     const paths = spec.paths as Record<string, Record<string, any>>;
