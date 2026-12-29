@@ -6,7 +6,7 @@ import { agentChatsApi } from "@/api/agentChats";
 import { chatSharesApi } from "@/api/chatShares";
 import { describeError } from "@/api/errors";
 import { issuesApi } from "@/api/issues";
-import { AgentAvatar, type AvatarAgent } from "@/components/AgentAvatar";
+import { AgentAvatar } from "@/components/AgentAvatar";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import { useToast } from "@/context/ToastContext";
@@ -17,16 +17,10 @@ import { issueDetailQueryOptions } from "@/lib/issueDetailQuery";
 import { cn } from "@/lib/utils";
 import { taskChatComposerSurfaceClasses } from "../task-chat/composer-surface";
 import { ChatShareExcerpt, type ExcerptFile } from "./ChatShareExcerpt";
-import { useChatShareSelection } from "./selection";
+import { useChatShareSelection, type ChatShareDraftRecipient } from "./selection";
 import { describeSelection, shareRefsForItem } from "./share-items";
 
-interface Person {
-  kind: "user" | "agent";
-  id: string;
-  name: string;
-  image: string | null;
-  agent?: AvatarAgent;
-}
+type Person = ChatShareDraftRecipient;
 
 function initials(name: string): string {
   const parts = name.trim().split(/\s+/);
@@ -90,9 +84,12 @@ export function ChatShareComposer({
 }) {
   const selection = useChatShareSelection()!;
   const { pushToast } = useToast();
-  const [recipients, setRecipients] = useState<Person[]>([]);
+  const { draft, setDraft } = selection;
+  const { recipients, note } = draft;
+  const setRecipients = (update: (current: readonly Person[]) => readonly Person[]) =>
+    setDraft((current) => ({ ...current, recipients: update(current.recipients) }));
+  const setNote = (next: string) => setDraft((current) => ({ ...current, note: next }));
   const [query, setQuery] = useState("");
-  const [note, setNote] = useState("");
   const [previewOpen, setPreviewOpen] = useState(false);
 
   const directory = useQuery(companyUserDirectoryQueryOptions(companyId));
