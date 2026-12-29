@@ -18,6 +18,7 @@ import {
 } from "../../services/durable-issue-wakeup.js";
 import { shouldWakeAssigneeForIssueComment } from "../../services/issue-comment-wakeup.js";
 import { normalizeIssueExecutionPolicy, parseIssueExecutionState } from "../../services/issue-execution-policy.js";
+import { resolveNewTaskParent } from "../../services/issue-hierarchy.js";
 import { issueReferenceService } from "../../services/issue-references.js";
 import { issueService, type IssuePostCommitAction } from "../../services/issues.js";
 import { assertLowTrustTaskCreationAllowed, assertLowTrustTaskUpdateAllowed } from "../../services/low-trust-privacy.js";
@@ -331,19 +332,37 @@ export async function applyMuseDirectTaskChange(
     if (!isOrdinaryMuseTask(issue)) throw notFound("Task is unavailable to the current Muse agent and authorizer.");
     return issue;
   }
+  async function assertNoDelegationCycle(parentId: string | null, assigneeAgentId: string | null) {
+    if (!parentId || !assigneeAgentId || assigneeAgentId === subject.agentId) return;
+    // An ancestor in the chain may be hidden from the authorizer.
+    if (await svc.findOpenAncestorCreatedByAgent(parentId, assigneeAgentId)) {
+      throw conflict("This would delegate work back to an agent that delegated it. Leave it unassigned or choose another assignee.",
+        { code: "delegation_cycle" });
+    }
+  }
 
   let issue: Pick<Issue, keyof Target | "identifier" | "assigneeUserId" | "priority">;
   let shouldWake: boolean;
   if (command.command === "task.create") {
     const parent = command.parentId ? await ordinaryTask(command.parentId) : null;
     if (parent) await assertAccess("issue:mutate", issueResource(parent));
+    // The admission transaction holds the tree lock. Authorize both the user's
+    // requested task and the parent the normal agent depth policy will write.
+    const { effectiveParentId } = await resolveNewTaskParent(tx, companyId, parent?.id);
+    const adjustedParent = effectiveParentId && effectiveParentId !== parent?.id
+      ? await ordinaryTask(effectiveParentId) : null;
+    if (adjustedParent) await assertAccess("issue:mutate", issueResource(adjustedParent));
     const projectId = command.projectId ?? parent?.projectId ?? null;
     if (projectId) await assertAccess("project:read", { type: "project", companyId, projectId });
     const assigneeAgentId = options.assignToSelf ? subject.agentId : command.assigneeAgentId ?? null;
     const assigneeUserId = options.assignToSelf ? null : command.assigneeUserId ?? null;
     if (assigneeAgentId && !options.assignToSelf) await assertAssigneeVisible(assigneeAgentId);
-    await assertAccess("tasks:assign", { type: "issue", companyId, projectId, parentIssueId: parent?.id ?? null,
-      assigneeAgentId, assigneeUserId });
+    const parentIds = new Set([parent?.id ?? null, effectiveParentId]);
+    for (const parentIssueId of parentIds) {
+      await assertAccess("tasks:assign", { type: "issue", companyId, projectId, parentIssueId,
+        assigneeAgentId, assigneeUserId });
+    }
+    await assertNoDelegationCycle(parent?.id ?? null, assigneeAgentId);
 
     const [[agent], [project]] = await Promise.all([
       tx.select({ companyId: agents.companyId, permissions: agents.permissions })
@@ -352,18 +371,30 @@ export async function applyMuseDirectTaskChange(
         .from(projects).where(and(eq(projects.id, projectId), eq(projects.companyId, companyId))) : Promise.resolve([]),
     ]);
     if (projectId && !project) throw notFound("Project is unavailable to the current Muse agent and authorizer.");
-    const trust = resolveCoreTrustPreset({ companyId, agent, project, issue: parent });
+    let trust = resolveCoreTrustPreset({ companyId, agent, project, issue: parent });
     if (trust.kind === "denied") throw forbidden(trust.detail);
+    if (adjustedParent) {
+      // Intersect low-trust boundaries. Moving up the tree cannot discard a
+      // restriction inherited from the requested child.
+      const placedTrust = resolveCoreTrustPreset({ companyId, agent, project, issue: adjustedParent,
+        teamBoundary: trust.boundary });
+      if (placedTrust.kind === "denied") throw forbidden(placedTrust.detail);
+      if (placedTrust.kind === "low_trust_review") trust = placedTrust;
+    }
     const executionPolicy = trust.kind === "low_trust_review"
       ? { ...normalizeIssueExecutionPolicy({ authorizationPolicy: { trustPreset: trust.preset, trustBoundary: trust.boundary } }) }
       : undefined;
+    const privacyInput = { assigneeAgentId, projectId, executionPolicy };
     const privacy = await assertLowTrustTaskCreationAllowed(tx, companyId, {
-      assigneeAgentId, projectId, parentId: parent?.id, executionPolicy,
+      ...privacyInput, parentId: effectiveParentId,
     }, actors[0]);
+    if (parent && parent.id !== effectiveParentId) {
+      await assertLowTrustTaskCreationAllowed(tx, companyId, { ...privacyInput, parentId: parent.id }, actors[0]);
+    }
     await assertMuseBudget(tx, subject, projectId);
     const created = await svc.create(companyId, {
       title: command.title, description: command.description, parentId: parent?.id, projectId,
-      expectedParentId: parent?.id, status: command.status ?? "todo", priority: command.priority,
+      expectedParentId: effectiveParentId, status: command.status ?? "todo", priority: command.priority,
       assigneeAgentId, assigneeUserId, createdByAgentId: subject.agentId, responsibleUserId: subject.authorizingUserId,
       actorResponsibleUserId: subject.authorizingUserId,
       ...(privacy ?? (trust.kind === "low_trust_review" ? { visibility: "private" as const } : {})),
@@ -396,6 +427,9 @@ export async function applyMuseDirectTaskChange(
           explicitWorkspaceFieldsChanged: false, assigneeWillChange: true, assigneeAgentId,
         });
       }
+    }
+    if (assigneeChanged || (statusChanged && command.status === "todo")) {
+      await assertNoDelegationCycle(existing.parentId, assigneeAgentId);
     }
     const { title, description, priority } = command;
     await assertMuseBudget(tx, subject, existing.projectId);

@@ -2460,6 +2460,62 @@ describe("personal Muse control plane",()=>{
     const result=await f.broker.act(f.subject,command);expect(result.status).toBe("created");
     const [child]=await db.select().from(issues).where(eq(issues.id,String(result.issueId)));expect(child.parentId).toBe(parent.id);expect(child.projectId).toBe(project.id);
   });
+  it("places an idle Muse task beside its requested child parent and replays the same task", async () => {
+    const f = await fixture();
+    const [root] = await db.insert(issues).values({ companyId: f.company.id, title: "Root task", status: "todo",
+      responsibleUserId: f.operatorId }).returning();
+    const [parent] = await db.insert(issues).values({ companyId: f.company.id, title: "Requested child parent", status: "todo",
+      parentId: root.id, assigneeAgentId: f.agent.id, responsibleUserId: f.operatorId }).returning();
+    const command = { version: 1, command: "task.create", requestId: randomUUID(), title: "Place at permitted depth",
+      parentId: parent.id } as const;
+    const result = await f.broker.act(f.subject, command);
+    expect(result).toMatchObject({ status: "created", taskStatus: "todo", assigneeAgentId: null });
+    await expect(f.broker.act(f.subject, command)).resolves.toEqual(result);
+    const created = await db.select({ id: issues.id, parentId: issues.parentId }).from(issues)
+      .where(and(eq(issues.companyId, f.company.id), eq(issues.title, command.title)));
+    expect(created).toEqual([{ id: result.issueId, parentId: root.id }]);
+    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.company.id))).toHaveLength(0);
+  });
+  it("denies idle Muse task placement under an unavailable effective parent", async () => {
+    const f = await fixture();
+    const [root] = await db.insert(issues).values({ companyId: f.company.id, title: "Hidden root", status: "todo",
+      hiddenAt: new Date(), responsibleUserId: f.operatorId }).returning();
+    const [parent] = await db.insert(issues).values({ companyId: f.company.id, title: "Readable requested parent", status: "todo",
+      parentId: root.id, assigneeAgentId: f.agent.id, responsibleUserId: f.operatorId }).returning();
+    await expect(f.broker.inspect(f.subject, { version: 1, query: "task.read", issueId: parent.id }))
+      .resolves.toMatchObject({ task: { id: parent.id } });
+    await expect(f.broker.inspect(f.subject, { version: 1, query: "task.read", issueId: root.id }))
+      .rejects.toMatchObject({ status: 404 });
+    await expect(f.broker.act(f.subject, { version: 1, command: "task.create", requestId: randomUUID(),
+      title: "Cannot create below the hidden root", parentId: parent.id })).rejects.toMatchObject({ status: 404 });
+    expect(await db.select().from(issues).where(eq(issues.companyId, f.company.id))).toHaveLength(2);
+    expect(await db.select().from(museIdleReceipts).where(eq(museIdleReceipts.bindingId, f.binding.id))).toHaveLength(0);
+  });
+  it.each(["task.create", "task.update"] as const)("rejects an idle Muse delegation cycle through %s without effects", async command => {
+    const f = await fixture();
+    await f.broker.inspect(f.subject, { version: 1, query: "identify", clientVersion: MUSE_TASK_ACCESS_CLIENT_VERSION });
+    const wakeup = vi.fn().mockResolvedValue(null);
+    museRunnerBroker(db, { heartbeat: { wakeup, cancelRun: vi.fn() } });
+    const [delegator] = await db.insert(agents).values({ companyId: f.company.id, name: "Delegating agent",
+      role: "engineer", status: "active", adapterType: "process" }).returning();
+    const [parent] = await db.insert(issues).values({ companyId: f.company.id, title: "Open delegated task", status: "todo",
+      createdByAgentId: delegator.id, assigneeAgentId: f.agent.id, responsibleUserId: f.operatorId }).returning();
+    const [child] = command === "task.update" ? await db.insert(issues).values({ companyId: f.company.id,
+      title: "Initially unassigned", status: "todo", parentId: parent.id, responsibleUserId: f.operatorId }).returning() : [];
+    const base = { version: 1, requestId: randomUUID(), assigneeAgentId: delegator.id } as const;
+    const change = child ? { ...base, command: "task.update", issueId: child.id } as const
+      : { ...base, command: "task.create", title: "Send back the same work", parentId: parent.id } as const;
+    await expect(f.broker.act(f.subject, change)).rejects.toMatchObject({ status: 409,
+      details: { code: "delegation_cycle" } });
+    expect(await db.select().from(issues).where(eq(issues.companyId, f.company.id))).toHaveLength(child ? 2 : 1);
+    if (child) {
+      const [saved] = await db.select({ assigneeAgentId: issues.assigneeAgentId, status: issues.status }).from(issues).where(eq(issues.id, child.id));
+      expect(saved).toEqual({ assigneeAgentId: null, status: "todo" });
+    }
+    expect(wakeup).not.toHaveBeenCalled();
+    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.company.id))).toHaveLength(0);
+    expect(await db.select().from(museIdleReceipts).where(eq(museIdleReceipts.bindingId, f.binding.id))).toHaveLength(0);
+  });
   it("creates an assigned turn intake atomically before requesting ordinary admission",async()=>{
     const f=await fixture(),wakeup=vi.fn().mockImplementation(async(agentId,options)=>{
       const [issue]=await db.select().from(issues).where(eq(issues.id,options.payload.issueId));
@@ -4157,9 +4213,9 @@ describe("personal Muse control plane",()=>{
     expect(manifests[8].body.assets).toEqual({"client.py":{sha256:"0f554db8cd0ccd31389edbbdd442ee7baac0622a7bd12f2449868c904b26cffe"},"detector.sh":{sha256:"1cbd1dd379987c7dadebbc466af312d72065e322d19c1ac2d8931ae2779885d7"},"instructions.md":{sha256:"4b21be49184cfbfeb21b31c9534c35df1e28e8279c17394fbcb12b65767242bf"}});
     expect(manifests[9].body.assets).toEqual({"client.py":{sha256:"c0fe520fa092fed2e878964bca51b9d849f8e11509b5e111f151e98d75a6583a"},"detector.sh":{sha256:"44c28b9019682649611be6a1cf00d9c93efa3d22e0dbafb5d312fc24fda05eea"},"instructions.md":{sha256:"a891e3002fbef4a2fa9d11574502c676d022907473c840e18e1bbc47235b7eee"}});
     expect(manifests[10].body.assets).toEqual({
-      "client.py": { sha256: "8351c46681e33da5677cf2ad0d51ba91d2139a359d2482daf65884e69173a692" },
+      "client.py": { sha256: "4f3c214c944e2367b6118611613fbc3df3693f27cb1337348366bb617c21ea2f" },
       "detector.sh": { sha256: "67f683f24dee81deeb6b5a473ecd3f61f47a8dc22cafcabb240d97371c17ee5b" },
-      "instructions.md": { sha256: "c8080c57d56e0117a243bb0667c7b1e55b01350efe8818267401f798a58d6192" },
+      "instructions.md": { sha256: "3a29709db475744c60bfbddf73dca3abc88db2b3a6591673d2f99d96248db15c" },
     });
     for(const version of versions){
       const manifest=manifests[version-1];expect(manifest.status).toBe(200);expect(manifest.body.assetVersion).toBe(version);expect(manifest.body.clientVersion).toBe(String(version));expect(manifest.headers["cache-control"]).toContain("immutable");

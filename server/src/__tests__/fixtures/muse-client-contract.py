@@ -1915,17 +1915,21 @@ class TaskAccessClient(unittest.TestCase):
                     self.cli(["command", "--key", key], {**command, "unexpected": True}, transport)
                 self.assertEqual(calls, [calls[0]] * 4)
 
-    def configure_real_v10(self):
-        self.client.close()
-        shutil.rmtree(self.client.directory)
-        current_root = client_module.ROOT
-        previous_root = current_root.with_name("v10")
-        previous_root.mkdir()
+    def real_v10(self):
         path = client_path.parent.parent / "v10" / "client.py"
         previous_spec = importlib.util.spec_from_file_location("muse_client_v10", path)
         previous = importlib.util.module_from_spec(previous_spec)
         previous_spec.loader.exec_module(previous)
-        (previous_root / "instructions.md").write_bytes(path.with_name("instructions.md").read_bytes())
+        return previous
+
+    def configure_real_v10(self):
+        self.client.close()
+        shutil.rmtree(self.client.directory)
+        previous_root = client_module.ROOT.with_name("v10")
+        previous_root.mkdir()
+        previous = self.real_v10()
+        instructions = client_path.parent.parent / "v10" / "instructions.md"
+        (previous_root / "instructions.md").write_bytes(instructions.read_bytes())
         patches = {"ROOT": previous_root, "HOOK_ROOT": client_module.HOOK_ROOT, "SKILL_ROOT": client_module.SKILL_ROOT}
         with patch.multiple(previous, **patches):
             old = previous.Client(BINDING)
@@ -1959,6 +1963,10 @@ class TaskAccessClient(unittest.TestCase):
         def transport(url, body, token):
             self.assertEqual(token, CREDENTIAL_NAME)
             self.assertEqual(url, ORIGIN + "/api/muse/v1/queries")
+            if body.get("clientVersion") == "11":
+                self.assertIn('v11/detector.sh" "' + BINDING + '" v10', active_wrapper.read_text())
+                self.assertIn('MUSE_STATE="$HOME/.config/paperclip-muse/v10/$MUSE_BINDING"', self.client.skill_path().read_text())
+                self.assertEqual(json.loads((previous / "connection.json").read_text())["minimumClientVersion"], "11")
             calls.append(body)
             return identity()
         result = self.cli(["upgrade", "--hook-script", str(active_wrapper)], {}, transport)
@@ -1988,6 +1996,45 @@ class TaskAccessClient(unittest.TestCase):
             self.assertEqual(body, json.loads(original)["command"])
             return {"status": "created", "issueId": ASSIGNMENT}
         self.assertEqual(self.cli(["command", "--key", "create:original"], command, reconcile)["status"], "created")
+
+    def test_legacy_worker_cannot_open_upgraded_binding_after_reconfigure(self):
+        previous, _, journal = self.configure_real_v10()
+        original = journal.read_bytes()
+        wrapper = client_module.HOOK_ROOT / ("paperclip-muse-" + BINDING + ".sh")
+        self.cli(["upgrade", "--hook-script", str(wrapper)], {}, lambda *_: identity())
+        configure = ["configure", "--origin", ORIGIN, "--company-id", SCOPE["companyId"], "--company-name", SCOPE["companyName"],
+                     "--agent-id", SCOPE["agentId"], "--agent-name", SCOPE["agentName"]]
+        transport = Mock(return_value=identity())
+        self.cli(configure, {}, transport)
+        transport.assert_not_called()
+        self.cli(["status"], {}, transport)
+        self.assertEqual(json.loads((previous / "connection.json").read_text())["minimumClientVersion"], "11")
+        old = self.real_v10()
+        transport.reset_mock()
+        worker = old.Client.__new__(old.Client)
+        with patch.multiple(old, ROOT=previous.parent, http=transport):
+            try:
+                with self.assertRaisesRegex(RuntimeError, "Unexpected connection profile"):
+                    worker.__init__(BINDING)
+            finally:
+                worker.close()
+        transport.assert_not_called()
+        self.assertEqual(journal.read_bytes(), original)
+
+    def test_upgrade_publication_failure_does_not_register_v11(self):
+        previous, _, journal = self.configure_real_v10()
+        original = journal.read_bytes()
+        wrapper = client_module.HOOK_ROOT / ("paperclip-muse-" + BINDING + ".sh")
+        old_wrapper = wrapper.read_bytes()
+        old_skill = self.client.skill_path().read_bytes()
+        transport = Mock(return_value=identity())
+        with patch.object(client_module, "save_text", side_effect=OSError("Synthetic failed publication")), self.assertRaises(OSError):
+            self.cli(["upgrade", "--hook-script", str(wrapper)], {}, transport)
+        self.assertEqual([call.args[1] for call in transport.call_args_list], [{"version": 1, "query": "identify"}])
+        self.assertEqual(wrapper.read_bytes(), old_wrapper)
+        self.assertEqual(self.client.skill_path().read_bytes(), old_skill)
+        self.assertEqual(journal.read_bytes(), original)
+        self.assertFalse(json.loads((previous / "v11-upgrade.json").read_text())["published"])
 
     def test_upgrade_checks_authenticated_scope_and_resumes_interrupted_publication(self):
         previous, _, journal = self.configure_real_v10()
@@ -2023,24 +2070,35 @@ class TaskAccessClient(unittest.TestCase):
             self.assertFalse((previous / "v11-upgrade.json").exists())
             self.assertEqual(wrapper.read_bytes(), old_wrapper)
             self.assertEqual(self.client.skill_path().read_bytes(), old_skill)
-        transport = Mock(side_effect=[identity(), RuntimeError("Synthetic registration failed")])
-        with self.assertRaisesRegex(RuntimeError, "registration failed"):
+        fsync = os.fsync
+        hook_directory = client_module.HOOK_ROOT.stat()
+        def interrupt_hook_publication(fd):
+            opened = os.fstat(fd)
+            if (opened.st_dev, opened.st_ino) == (hook_directory.st_dev, hook_directory.st_ino):
+                raise OSError("Synthetic failed wrapper directory sync")
+            fsync(fd)
+        transport = Mock(return_value=identity())
+        with patch.object(client_module.os, "fsync", side_effect=interrupt_hook_publication), self.assertRaisesRegex(OSError, "directory sync"):
             self.cli(upgrade, {}, transport)
-        self.assertEqual(transport.call_count, 2)
+        self.assertEqual([call.args[1] for call in transport.call_args_list], [{"version": 1, "query": "identify"}])
         marker = json.loads((previous / "v11-upgrade.json").read_text())
         self.assertEqual(marker, {"generation": 1, "published": False, "hookScript": wrapper.name})
-        self.assertEqual(wrapper.read_bytes(), old_wrapper)
-        self.assertEqual(self.client.skill_path().read_bytes(), old_skill)
-        with patch.object(client_module, "save_text", side_effect=OSError("Synthetic failed publication")), self.assertRaises(OSError):
-            self.cli(upgrade, {}, lambda *_: identity())
-        self.assertEqual(wrapper.read_bytes(), old_wrapper)
-        self.assertFalse(json.loads((previous / "v11-upgrade.json").read_text())["published"])
+        self.assertIn('v11/detector.sh" "' + BINDING + '" v10', wrapper.read_text())
+        with patch.object(client_module.os, "fsync", side_effect=interrupt_hook_publication), self.assertRaisesRegex(OSError, "directory sync"):
+            self.cli(["pickup", "--brief"], {}, transport)
+        self.assertEqual([call.args[1] for call in transport.call_args_list], [{"version": 1, "query": "identify"}] * 2)
         with self.assertRaisesRegex(RuntimeError, "has not advertised support"):
             self.cli(["status"], {}, lambda *_: old_server)
-        self.assertEqual(wrapper.read_bytes(), old_wrapper)
-        self.assertEqual(self.client.skill_path().read_bytes(), old_skill)
-        self.assertFalse(json.loads((previous / "v11-upgrade.json").read_text())["published"])
-        result = self.cli(["status"], {}, lambda *_: identity())
+        expected_identify = [{"version": 1, "query": "identify"}, {"version": 1, "query": "identify", "clientVersion": "11"}]
+        for error in (RuntimeError("Synthetic registration refused"), TimeoutError("Synthetic registration response lost")):
+            transport = Mock(side_effect=[identity(), error])
+            with self.assertRaises(type(error)):
+                self.cli(["pickup", "--brief"], {}, transport)
+            self.assertEqual([call.args[1] for call in transport.call_args_list], expected_identify)
+            self.assertEqual(json.loads((previous / "v11-upgrade.json").read_text()), marker)
+        transport = Mock(return_value=identity())
+        result = self.cli(["status"], {}, transport)
+        self.assertEqual([call.args[1] for call in transport.call_args_list], expected_identify)
         self.assertEqual(result["localClientVersion"], "11")
         self.assertEqual(result["detectorScriptPath"], str(wrapper))
         self.assertEqual(canonical.read_bytes(), old_wrapper)

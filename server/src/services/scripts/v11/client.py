@@ -322,6 +322,7 @@ class Client:
             if self.config is not None: self.validate_profile(self.config)
             self.upgrade_state = self.directory / "v11-upgrade.json"
             self.upgrade_hook = None
+            self.recovered_upgrade_identity = None
             self.publication = self.directory / "connection-commit.json"
             if self.uses_v10_state:
                 self.publication = self.directory / "connection-commit-v11.json"
@@ -338,10 +339,13 @@ class Client:
                         self.upgrade_hook = HOOK_ROOT / self.detector_script_name(marker["hookScript"])
                     elif not upgrading:
                         raise RuntimeError("Verify the exact registered detector with the upgrade command")
-                    if not marker["published"] and not upgrading:
+                    if not upgrading and (not marker["published"] or self.config.get("minimumClientVersion") != VERSION):
                         self.verify_upgrade_detector(self.upgrade_hook)
-                        self.identify_client()
-                        self.publish_upgrade()
+                        self.check_identity(self.query({"query": "identify"}))
+                        # Pickup and commands cannot run under legacy rules if
+                        # version registration was interrupted.
+                        self.save_upgrade(False)
+                        self.recovered_upgrade_identity = self.finish_upgrade()
                 elif not upgrading:
                     raise RuntimeError("Verify the scoped v10 binding with the v11 upgrade command first")
             if self.publication.exists():
@@ -391,21 +395,31 @@ class Client:
         self.upgrade_hook = wrapper
         self.check_identity(self.query({"query": "identify"}))
         self.save_upgrade(False)
-        identity = self.identify_client()
-        self.publish_upgrade()
-        return self.status_result(identity)
+        return self.status_result(self.finish_upgrade())
     def save_upgrade(self, published):
         save(self.upgrade_state, {"generation": self.config["generation"], "published": published,
                                   "hookScript": self.upgrade_hook.name})
-    def publish_upgrade(self):
+    def finish_upgrade(self):
+        # Version registration is monotonic on the server. Finish durable
+        # local publication before asking it to switch correction semantics.
         self._publish_profile(self.config)
+        if self.config.get("minimumClientVersion") != VERSION:
+            # v10 validates this profile under the same lock. An already-woken
+            # v10 command must stop locally after the detector has switched.
+            value = {**self.config, "minimumClientVersion": VERSION}
+            save(self.path, value)
+            self.config = value
+        identity = self.identify_client()
         self.save_upgrade(True)
+        return identity
     def credential_name(self):
         if self.config is None: raise RuntimeError("Configure this binding's nonsecret connection profile first")
         return self.config["credentialName"]
     def validate_profile(self, value):
         required = {"version", "bindingId", "origin", "credentialName"}
-        if not isinstance(value, dict) or not required.issubset(value) or set(value) - required - {"generation", "delegationScope"} or value["version"] != 1 or value["bindingId"] != self.binding or value["credentialName"] != "custom.paperclip-muse-" + self.binding:
+        if not isinstance(value, dict) or not required.issubset(value) or set(value) - required - {"generation", "delegationScope", "minimumClientVersion"} or value["version"] != 1 or value["bindingId"] != self.binding or value["credentialName"] != "custom.paperclip-muse-" + self.binding:
+            raise RuntimeError("Unexpected connection profile")
+        if "minimumClientVersion" in value and (not self.uses_v10_state or value["minimumClientVersion"] != VERSION):
             raise RuntimeError("Unexpected connection profile")
         origin(value["origin"])
         if "delegationScope" in value: validate_scope(value["delegationScope"])
@@ -418,6 +432,7 @@ class Client:
             if self.config["origin"] != value["origin"]: raise RuntimeError("Configured connection origin changed; use a fresh binding")
             if "delegationScope" in self.config and any(self.config["delegationScope"][field] != scope[field] for field in ("companyId", "agentId")): raise RuntimeError("Delegation identity changed; use a fresh binding")
             if "generation" in self.config and "delegationScope" in self.config: value["generation"] = self.config["generation"]
+            if self.config.get("minimumClientVersion") == VERSION: value["minimumClientVersion"] = VERSION
         # Keep initial setup local until preflight and authenticated status.
         # A server serving an older client must not get a v11 hook or skill.
         save(self.path, value)
@@ -431,22 +446,25 @@ class Client:
         finally: os.close(descriptor)
     def _publish_profile(self, value):
         self.require_installed_assets()
+        if self.config and self.config.get("minimumClientVersion") == VERSION:
+            value = {**value, "minimumClientVersion": VERSION}
         wrapper = self.upgrade_hook if self.uses_v10_state else HOOK_ROOT / ("paperclip-muse-" + self.binding + ".sh")
         target = self.detector_wrapper(VERSION)
         current = self.verify_upgrade_detector(wrapper) if self.uses_v10_state else None
         self.config = value; save(self.path, value)
         self.publish_delegation_skill()
         save(self.directory / "receiver.json", {"version": 1, "origin": value["origin"], "bindingId": self.binding})
-        if current == target: return
-        HOOK_ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
-        descriptor, temporary = tempfile.mkstemp(prefix="." + wrapper.name + ".", dir=HOOK_ROOT)
-        try:
-            with os.fdopen(descriptor, "wb") as stream:
-                stream.write(target); os.fchmod(stream.fileno(), 0o700); stream.flush(); os.fsync(stream.fileno())
-            if self.uses_v10_state: self.verify_upgrade_detector(wrapper)
-            os.replace(temporary, wrapper)
-        finally:
-            Path(temporary).unlink(missing_ok=True)
+        if current != target:
+            HOOK_ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
+            descriptor, temporary = tempfile.mkstemp(prefix="." + wrapper.name + ".", dir=HOOK_ROOT)
+            try:
+                with os.fdopen(descriptor, "wb") as stream:
+                    stream.write(target); os.fchmod(stream.fileno(), 0o700); stream.flush(); os.fsync(stream.fileno())
+                if self.uses_v10_state: self.verify_upgrade_detector(wrapper)
+                os.replace(temporary, wrapper)
+            finally:
+                Path(temporary).unlink(missing_ok=True)
+        # A previous process may have replaced the wrapper before this sync.
         descriptor = os.open(HOOK_ROOT, os.O_RDONLY)
         try: os.fsync(descriptor)
         finally: os.close(descriptor)
@@ -842,6 +860,7 @@ class Client:
         save(path, state)
         return result
     def status(self):
+        if self.recovered_upgrade_identity is not None: return self.status_result(self.recovered_upgrade_identity)
         identity = self.identify_client()
         self.remember_identity(identity)
         return self.status_result(identity)

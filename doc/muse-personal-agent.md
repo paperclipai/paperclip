@@ -82,6 +82,9 @@ A lookup returns current facts and a task link. It starts no task, run,
 workspace or wake. Direct changes need no extra intake. Client 10 supports
 creation and comments. With client 11, assigning an eligible Todo can
 schedule work. An assignment in Backlog does not wake the assignee.
+Paperclip applies its usual task depth limit. A new task requested under a
+child can land beside it only if both parents are permitted. Muse cannot
+delegate work back to an agent that created an open ancestor.
 
 Updates support title, description, priority, one assignee and transitions
 between Backlog and Todo. Use Paperclip for approvals or other status changes.
@@ -118,7 +121,10 @@ binding. An upgrade keeps that binding's v10 state directory, lock and
 journal. List hooks including disabled registrations and pass the exact
 enabled script path to `upgrade --hook-script`, including any numeric suffix.
 Stop if there is no unique match. Keep the registration ID and cadence,
-and leave unrelated hooks alone. Check that the installed client reports
+and leave unrelated hooks alone. The installer publishes the skill and
+wrapper and blocks stale v10 workers before registering v11. If interrupted,
+keep the binding idle and repeat the upgrade with the same path. Use a new
+binding for a rollback to v10. Check that the installed client reports
 the same script path. Verify the expanded catalog and confirm a separate
 autonomous wake actually executes v11 pickup and saves its result.
 
