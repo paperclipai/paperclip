@@ -148,6 +148,8 @@ export function agentHarnessVerificationService(db: Db, manager: PluginWorkerMan
         preconfiguredHome,
         hasAiBinding: Boolean(binding),
         runtimeConfig: agent.runtimeConfig,
+        adapterConfig: config,
+        environmentEnvVars: environment.envVars,
       }) && await pluginEnvironmentRunnerTaskDriver(db, environment)) throw pluginRunnerAiConnectionRequiredFailure(preconfiguredHome);
       const env = Object.fromEntries(Object.entries(binding || usesCloudTrial ? stripAiAuthBindings(environment?.envVars) : parseObject(environment?.envVars))
         .filter(([key]) => !isForbiddenConfigEnvKey(key)));

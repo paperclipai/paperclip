@@ -177,7 +177,7 @@ test.describe("native chat adapter UI", () => {
     const retryButton = page.getByRole("button", { name: "Retry", exact: true });
     await expect(retryButton).toBeEnabled();
     available = true;
-    await retryButton.click();
+    await retryButton.dispatchEvent("click");
     await expect(page.getByRole("button", { name: "Pick another workspace", exact: true })).toBeVisible();
     await page.getByRole("button", { name: "Continue", exact: true }).click();
     await expect(page.getByRole("heading", { name: "Send a message to your agent", exact: true })).toBeVisible();

@@ -407,6 +407,7 @@ export const queryKeys = {
       ["issues", companyId, "summaries", userId ?? "__local_board__", sortedIds] as const,
     detail: (id: string) => ["issues", "detail", id] as const,
     comments: (issueId: string) => ["issues", "comments", issueId] as const,
+    chatSettings: (issueId: string) => ["issues", "chat-settings", issueId] as const,
     acknowledgedComments: (issueId: string) => ["issues", "comments", issueId, "acknowledged"] as const,
     earlierComments: (issueId: string) => ["issues", "comments", issueId, "earlier"] as const,
     commentsList: (issueId: string) =>
@@ -659,6 +660,8 @@ export const queryKeys = {
   budgets: {
     overview: (companyId: string) =>
       ["budgets", "overview", companyId] as const,
+    agentUnpricedUsage: (companyId: string, agentId: string) =>
+      ["budgets", "agent-unpriced-usage", companyId, agentId] as const,
   },
   approvals: {
     list: (companyId: string, status?: string) =>

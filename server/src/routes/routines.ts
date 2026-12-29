@@ -52,6 +52,7 @@ import {
   resolveAgentRequestTrust,
 } from "./agent-person-authz.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
+import { isDirectSubordinateAgent } from "../services/agent-privacy.js";
 import {
   assertNoAgentHostWorkspaceCommandMutation,
   collectIssueWorkspaceCommandPaths,
@@ -171,9 +172,22 @@ export function routineRoutes(
     if (req.actor.type === "board") return;
     if (req.actor.type !== "agent" || !req.actor.agentId) throw unauthorized();
     await assertAgentCanMutateRoutines(db, req, companyId);
-    if (assigneeAgentId !== req.actor.agentId) {
-      throw forbidden("Agents can only manage routines assigned to themselves");
+    if (assigneeAgentId === req.actor.agentId) return;
+    if (
+      assigneeAgentId &&
+      (await isDirectSubordinateAgent(db, companyId, req.actor.agentId, assigneeAgentId))
+    ) {
+      const person = await agentPersonInCompany(db, req, companyId);
+      if (
+        person &&
+        (person.role === "owner" ||
+          person.role === "admin" ||
+          (await access.canUser(companyId, person.userId, "tasks:assign")))
+      ) {
+        return;
+      }
     }
+    throw forbidden("Agents can only manage routines assigned to themselves");
   }
 
   /**
@@ -190,12 +204,41 @@ export function routineRoutes(
    * its schedule): an agent may do it on a routine it runs and keeps running,
    * and on any other only when the person it acts for may assign tasks.
    */
-  async function assertAgentCanAssign(req: Request, routine: { companyId: string; responsibleUserId: string | null }, runsIt: boolean) {
+  async function assertAgentCanAssign(
+    req: Request,
+    routine: { companyId: string; responsibleUserId: string | null; assigneeAgentId?: string | null },
+    runsIt: boolean,
+    nextAssigneeAgentId?: string | null,
+  ) {
     if (req.actor.type !== "agent" || runsIt) return;
     const actsFor = await agentActsForRoutinePerson(req, routine);
-    if (!actsFor || !(await access.canUser(routine.companyId, actsFor, "tasks:assign"))) {
-      throw forbidden("Agents can change who runs a routine, turn it on or change its schedule only on routines they run, unless the person they act for may assign tasks");
+    if (actsFor && (await access.canUser(routine.companyId, actsFor, "tasks:assign"))) {
+      return;
     }
+    if (
+      routine.assigneeAgentId &&
+      req.actor.agentId &&
+      (routine.assigneeAgentId === req.actor.agentId ||
+        (await isDirectSubordinateAgent(db, routine.companyId, req.actor.agentId, routine.assigneeAgentId)))
+    ) {
+      const replacementAllowed =
+        nextAssigneeAgentId === undefined ||
+        nextAssigneeAgentId === null ||
+        nextAssigneeAgentId === req.actor.agentId ||
+        (await isDirectSubordinateAgent(db, routine.companyId, req.actor.agentId, nextAssigneeAgentId));
+      if (replacementAllowed) {
+        const person = await agentPersonInCompany(db, req, routine.companyId);
+        if (
+          person &&
+          (person.role === "owner" ||
+            person.role === "admin" ||
+            (await access.canUser(routine.companyId, person.userId, "tasks:assign")))
+        ) {
+          return;
+        }
+      }
+    }
+    throw forbidden("Agents can change who runs a routine, turn it on or change its schedule only on routines they run, unless the person they act for may assign tasks");
   }
 
   async function assertCanManageExistingRoutine(req: Request, routineId: string) {
@@ -213,14 +256,31 @@ export function routineRoutes(
       routine.companyId,
       routine.ownerTeamId,
     );
-    // An agent manages its own routines, those of the person its run works for,
-    // and team-owned routines where both the agent and responsible user belong to the team.
+    // An agent manages its own routines, those of direct-report subordinates when
+    // directed by an authorized person (owner/admin or tasks:assign), those of the
+    // person its run works for, and team-owned routines where both the agent and
+    // responsible user belong to the team.
     if (
       routine.assigneeAgentId !== req.actor.agentId &&
       !isOwnerTeamMember &&
       !(await agentActsForRoutinePerson(req, routine))
     ) {
-      throw forbidden("Agents can only manage routines assigned to themselves, or routines the person they work for is responsible for");
+      let canManageSubordinate = false;
+      if (
+        routine.assigneeAgentId &&
+        (await isDirectSubordinateAgent(db, routine.companyId, req.actor.agentId, routine.assigneeAgentId))
+      ) {
+        const person = await agentPersonInCompany(db, req, routine.companyId);
+        canManageSubordinate = Boolean(
+          person &&
+            (person.role === "owner" ||
+              person.role === "admin" ||
+              (await access.canUser(routine.companyId, person.userId, "tasks:assign"))),
+        );
+      }
+      if (!canManageSubordinate) {
+        throw forbidden("Agents can only manage routines assigned to themselves, or routines the person they work for is responsible for");
+      }
     }
     return routine;
   }
@@ -805,7 +865,7 @@ export function routineRoutes(
     if (assigneeWillChange) {
       await assertBoardCanAssignTasks(req, routine.companyId);
       // Taking a routine from another agent, or handing one on, is an assignment the person must be allowed to make.
-      await assertAgentCanAssign(req, routine, false);
+      await assertAgentCanAssign(req, routine, false, req.body.assigneeAgentId ?? null);
       // Fast pre-check; svc.update re-enforces this against locked.env and locked.assigneeAgentId under FOR UPDATE.
       if (
         req.actor.type === "agent" &&
@@ -822,7 +882,12 @@ export function routineRoutes(
       routine.status !== "active";
     if (statusWillActivate || req.body.schedule !== undefined) {
       await assertBoardCanAssignTasks(req, routine.companyId);
-      await assertAgentCanAssign(req, routine, routine.assigneeAgentId === req.actor.agentId && !assigneeWillChange);
+      await assertAgentCanAssign(
+        req,
+        routine,
+        routine.assigneeAgentId === req.actor.agentId && !assigneeWillChange,
+        assigneeWillChange ? (req.body.assigneeAgentId ?? null) : undefined,
+      );
     }
     const actsFor = req.actor.type === "agent" ? await agentActsForRoutinePerson(req, routine) : null;
     const updated = await svc.update(routine.id, req.body, {
@@ -1250,7 +1315,12 @@ export function routineRoutes(
       routine.assigneeAgentId === req.actor.agentId &&
       effectiveAssigneeAgentId === req.actor.agentId;
     // Starting another agent's routine starts that agent's work, as an assignment does.
-    await assertAgentCanAssign(req, routine, runsRoutineSelf);
+    await assertAgentCanAssign(
+      req,
+      routine,
+      runsRoutineSelf,
+      effectiveAssigneeAgentId !== routine.assigneeAgentId ? effectiveAssigneeAgentId : undefined,
+    );
     if (
       req.actor.type === "agent" &&
       effectiveAssigneeAgentId !== routine.assigneeAgentId &&

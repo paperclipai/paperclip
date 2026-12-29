@@ -1,4 +1,4 @@
-import { pluginRunnerAiConnectionRequiredTestResult } from "../services/plugin-runner-ai-connection.js";
+import { hasEnvBoundPluginRunnerCredential, pluginRunnerAiConnectionRequiredTestResult } from "../services/plugin-runner-ai-connection.js";
 import { HttpError } from "../errors.js";
 import type { AdapterRuntimeCommandSpec, ServerAdapterModule } from "./types.js";
 import { parseAdapterModelsEnv } from "../services/adapter-models-env.js";
@@ -446,8 +446,13 @@ const paperclipRunnerAdapter: ServerAdapterModule = {
       };
     }
     if (profile.provider !== "cursor_cloud" && profile.provider !== "azure_foundry" && context.executionTarget?.kind === "remote" && context.executionTarget.transport === "sandbox" && context.executionTarget.runnerTask) {
+      if (hasEnvBoundPluginRunnerCredential({ adapterConfig: context.config })) {
+        const { probePluginRunnerEnvironment } = await import("../services/native-runtime/plugin-runner-probe.js");
+        return probePluginRunnerEnvironment(context);
+      }
       // Managed connections probe through testManagedEnvironment. This path has
-      // none, which a plugin Runner-task environment never runs.
+      // none, which a plugin Runner-task environment never runs unless cursor,
+      // kimi, or pi carry an explicit env-bound company credential.
       return pluginRunnerAiConnectionRequiredTestResult("paperclip_runner");
     }
     if (profile.provider === "cursor_cloud") {

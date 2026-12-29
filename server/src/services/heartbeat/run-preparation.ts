@@ -1,3 +1,4 @@
+import { withReplyContext } from "../comment-replies.js";
 import { ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { skillPackageStore, skillVersionMetadataColumns } from "../skill-package-store.js";
@@ -7,7 +8,7 @@ import { buildReviewPathRecoveryDisposition } from "../recovery/review-path-reco
 import { readByEarlierTurnCommentIds } from "../queued-comment-delivery.js";
 import type { AuthorizationActor } from "../authorization.js";
 import { spekoToolsForSession } from "../voice/speko-agent-tools.js";
-import { githubConfiguredInstructionSources } from "../chat-github-review-policy.js";
+import { githubCommentGuidanceBoundaries, githubConfiguredInstructionSources } from "../chat-github-review-policy.js";
 import { resolveGitHubReviewInstructions } from "../chat-channels/github/review-instructions.js";
 import { CONFIGURED_ENVIRONMENT_KEYS } from "../../vendor/paperclip-runner/index.js";
 import { ASSIGNED_MCP_SERVER_NAME } from "../mcp-tool-names.js";
@@ -2420,7 +2421,7 @@ export async function attestReviewedExternalChatRun(input: {
 
 export async function readHeartbeatWakeComments(db: Db, companyId: string, issueId: string | null, commentIds: string[]) {
   if (commentIds.length === 0) return [];
-  return db
+  const comments = await db
     .select({
       id: issueComments.id,
       companyId: issueComments.companyId,
@@ -2448,6 +2449,7 @@ export async function readHeartbeatWakeComments(db: Db, companyId: string, issue
         inArray(issueComments.id, commentIds),
       ),
     );
+  return withReplyContext(db, { companyId }, comments);
 }
 
 // Answer routes for interaction kinds that can be addressed to an agent.
@@ -2991,8 +2993,18 @@ export async function buildPaperclipWakePayload(input: {
   const resolvedExecutionContinuation = input.executionContinuationPromise
     ? await input.executionContinuationPromise
     : (input.contextSnapshot.executionContinuation ?? null);
+  const history = parseObject(resolvedExecutionContinuation);
+  const resumeDelta = parseObject(history.resumeDelta);
+  const commentGuidanceBoundaries = externalChatProvider === "github"
+    ? githubCommentGuidanceBoundaries([
+        ...comments,
+        ...(Array.isArray(history.messages) ? history.messages : []),
+        ...(Array.isArray(resumeDelta.messages) ? resumeDelta.messages : []),
+      ])
+    : {};
   const payload = {
     reason: readNonEmptyString(input.contextSnapshot.wakeReason),
+    ...(Object.keys(commentGuidanceBoundaries).length ? { commentGuidanceBoundaries } : {}),
     addressedInteraction,
     executionContinuation: resolvedExecutionContinuation ?? null,
     chatCompletionUpdates: input.contextSnapshot.chatCompletionUpdates ?? null,
