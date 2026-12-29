@@ -2510,8 +2510,11 @@ function renderPaperclipWakePromptBody(
     normalized.requestedCount > 0;
   const executionStage = normalized.executionStage;
   const recovery = normalized.recovery;
+  // Owner disposition repair must continue unfinished work before recording
+  // its state. A dedicated recovery job still has the repair-only contract.
+  const ownerDispositionRepair = recovery?.cause === "deliberate_wait_without_target" && Boolean(normalized.dispositionRepair);
   const recoveryScoped = Boolean(
-    recovery || normalized.reason === "source_scoped_recovery_action",
+    (recovery && !ownerDispositionRepair) || normalized.reason === "source_scoped_recovery_action",
   );
   // Ordinary resumed sessions receive compact assignment markdown, so an
   // objective whose source is absent from the delta remains necessary. Fresh,
