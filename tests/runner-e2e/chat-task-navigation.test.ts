@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { chromium, type Browser, type Page } from "@playwright/test";
-import { settleOpenedTask, taskRefFromHref } from "./chat-task-navigation.js";
+import { answerInput, settleOpenedTask, taskRefFromHref } from "./chat-task-navigation.js";
 
 const executablePath = process.env.PAPERCLIP_RUNNER_E2E_CHROMIUM_EXECUTABLE;
 const origin = "http://chat.test";
@@ -61,5 +61,19 @@ describe.skipIf(!executablePath && process.env.CI)("following a chat task link",
     await expect(settleOpenedTask(page, task, { timeout: 700 })).rejects.toThrow(`did not open COM-1; the side panel showed ${shown}`);
     expect(page.url()).toBe(`${origin}/COM/chats/ceo`);
     await page.close();
+  });
+  // fix4 (necessary-question): a question with a length limit shows a plain text box that carries the test id itself.
+  it.each([
+    ["plain text box", '<textarea data-testid="answer"></textarea>'],
+    ["wrapped text box", '<div data-testid="answer"><textarea></textarea></div>'],
+    ["rich editor", '<div data-testid="answer"><div contenteditable="true"></div></div>'],
+  ])("finds the input of a question shown as a %s", async (_name, html) => {
+    const page = await browser.newPage();
+    try {
+      await page.setContent(`<textarea id="message"></textarea>${html}`);
+      await answerInput(page.getByTestId("answer")).fill("Quillmere", { timeout: 2_000 });
+      expect(await page.locator("#message").inputValue()).toBe("");
+      expect(await page.getByTestId("answer").evaluate(node => (node.querySelector("textarea") ?? node as HTMLTextAreaElement).value ?? node.textContent)).toBe("Quillmere");
+    } finally { await page.close(); }
   });
 });

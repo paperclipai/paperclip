@@ -258,6 +258,8 @@ export function chatCatalogAllowsHumanQuestionAnswer(scenarioId: string): boolea
   // tasks.ambiguous-task: the person can answer the clarification by choosing one of the card's saved options.
   return ["secrets.personal-secret", "secrets.configure-company-secret", "tasks.ambiguous-task"].includes(scenarioId);
 }
+/** The message box saves a typed address as a link to itself, "[address](address)". That is still the text the person typed. */
+const withoutAutolinks = (text: string) => text.replace(/\[([^\]\s]+)\]\(<?([^)\s>]+)>?\)/g, (link, label, address) => label === address ? address : link).trim();
 export function chatCatalogHumanHistoryMatches(input: {
   implementation: Pick<ChatCatalogCase, "setupHumanMessageCount" | "expectedHumanMessageCount" | "queryOutcome"> & Partial<Pick<ChatCatalogCase, "scenarioId" | "optionalCompanySecretBindingApproval">>;
   questionAnswer?: ChatCatalogVerifiedHumanQuestionAnswer;
@@ -277,7 +279,7 @@ export function chatCatalogHumanHistoryMatches(input: {
     && input.boundary.runIds.every(id => input.runIds.includes(id))
     && (input.implementation.queryOutcome === "rejected"
       ? input.human.length === count
-      : input.human[count]?.body.trim() === input.renderedQuery.trim()
+      : withoutAutolinks(input.human[count]?.body ?? "") === withoutAutolinks(input.renderedQuery)
         && input.human.length + (input.questionAnswer ? 1 : 0) === (input.implementation.expectedHumanMessageCount ?? 1));
 }
 

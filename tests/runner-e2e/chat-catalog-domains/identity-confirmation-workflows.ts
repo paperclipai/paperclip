@@ -1,3 +1,4 @@
+import { answerInput } from "../chat-task-navigation.js";
 import { expect, type Locator, type Page, type Route } from "@playwright/test";
 import { createIssueThreadInteractionSchema } from "../../../packages/shared/src/validators/issue.js";
 import type { IssueDocument, IssueDocumentSummary, DocumentRevision } from "../../../packages/shared/src/types/issue.js";
@@ -192,7 +193,7 @@ export const confirmationWorkflowIdentityCases: readonly ChatCatalogCase[] = [
       for (const page of [ctx.input.page, other]) {
         const form = page.getByTestId("task-chat-composer-takeover");
         if (!(await form.isVisible())) await page.locator(`#interaction-${entity(state, "original").id}`).click({ timeout: remainingIdentityObservationBudget(ctx) });
-        await expect(form).toBeVisible({ timeout: remainingIdentityObservationBudget(ctx) }); editors.push(form.getByTestId("question-text-answer-composer").locator('[contenteditable="true"],textarea').first());
+        await expect(form).toBeVisible({ timeout: remainingIdentityObservationBudget(ctx) }); editors.push(answerInput(form.getByTestId("question-text-answer-composer")));
       }
       await fillAnswerInBothTabs(editors[0]!, editors[1]!, "Acorn", remainingIdentityObservationBudget(ctx));
       const endpoint = `/api/issues/${ctx.issue()!.id}/interactions/${entity(state, "original").id}/respond`;

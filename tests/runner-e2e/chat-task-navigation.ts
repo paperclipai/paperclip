@@ -52,3 +52,7 @@ export async function settleOpenedTask(page: Page, task: { id: string; identifie
 export function conversationComposer(page: Page): Locator {
   return page.getByTestId("task-chat-composer-input").first();
 }
+
+/** The input of a question's answer field, looked up from the field's test id. A question with a length limit or a pattern
+ * shows a plain text box that carries the test id itself; every other one wraps its editor. */
+export const answerInput = (field: Locator): Locator => field.locator('xpath=descendant-or-self::*[self::textarea or @contenteditable="true"]').first();
