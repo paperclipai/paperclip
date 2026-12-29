@@ -136,14 +136,18 @@ function RunnerTurnStatus({
   );
 }
 
-function RunnerCurrentActivityTail({ status, waitingLabel, startupLabel }: {
+function RunnerCurrentActivityTail({ status, waitingLabel, startupLabel, immediateStartupEnd = false }: {
   status: string;
   waitingLabel?: string | null;
   /** The claimed run's startup step; work in progress, so it shimmers like Thinking. */
   startupLabel?: string | null;
+  /** Clear startup subtitle immediately when a warm resumed turn enters Thinking. */
+  immediateStartupEnd?: boolean;
 }) {
   const shimmer = useTaskChatShimmer("working");
-  const heldStartupLabel = useHeldLabel(waitingLabel ? null : startupLabel ?? null);
+  const heldStartupLabel = useHeldLabel(waitingLabel ? null : startupLabel ?? null, {
+    immediateEnd: immediateStartupEnd,
+  });
   if (isTerminalRunStatus(status)) return null;
   return <div className="mt-1 flex min-h-7 min-w-0 items-center gap-2 px-1 py-1 text-xs text-muted-foreground" data-testid="task-chat-current-activity" data-turn-position="tail">
     <span className={cn(!waitingLabel && shimmer && "shimmer-text shimmer-text-muted")} aria-live="polite" data-testid="task-chat-current-activity-label">{waitingLabel ?? heldStartupLabel ?? "Thinking"}</span>
@@ -466,7 +470,8 @@ export function TaskChatRunnerTurn({
       {!final && currentActivityItems.length === 0 && execution?.phase !== "waiting_for_provider"
         && !(status === "queued" && (waitingLabel || agentQueueWaitFor({ status, execution })))
         ? <RunnerCurrentActivityTail status={status} waitingLabel={waitingLabel}
-          startupLabel={runnerStartupLabel(status, startupStage, startupSessionResumed)} /> : null}
+          startupLabel={runnerStartupLabel(status, startupStage, startupSessionResumed)}
+          immediateStartupEnd={startupSessionResumed} /> : null}
     </div></ToolCallProgressRunProvider></TaskChatShimmerScope>
   );
 }
