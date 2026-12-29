@@ -192,25 +192,46 @@ describe("ComposerImageAttachments", () => {
     expect(document.body.querySelector('[role="dialog"]')).toBeNull();
   });
 
-  it("closes the preview and notifies onPreviewOpenChange(false) when the open image is removed or unmounted", async () => {
+  it("reuses File object URLs across rerenders, revokes on removal and unmount, and notifies onPreviewOpenChange(false) when removed or unmounted", async () => {
     const onPreviewOpenChange = vi.fn();
-    const images: ComposerImageAttachment[] = [
-      { id: "att-1", name: "shot.png", contentPath: "/api/attachments/att-1/content", status: "attached" },
-    ];
+    const fileA = new File(["a"], "shot-a.png", { type: "image/png" });
+    const fileB = new File(["b"], "shot-b.png", { type: "image/png" });
 
     await act(async () => {
       root.render(
         <ComposerImageAttachments
-          images={images}
+          images={[{ id: "att-a", name: "shot-a.png", file: fileA, status: "attached" }]}
           onRemove={vi.fn()}
           onPreviewOpenChange={onPreviewOpenChange}
         />,
       );
     });
+    expect(createdUrls).toEqual(["blob:http://localhost/test-1"]);
+    expect(revokedUrls).toEqual([]);
 
-    const trigger = container.querySelector<HTMLButtonElement>('button[aria-label="Preview shot.png"]')!;
+    // Adding a second file reuses fileA's object URL and creates only one new URL for fileB.
     await act(async () => {
-      trigger.click();
+      root.render(
+        <ComposerImageAttachments
+          images={[
+            { id: "att-a", name: "shot-a.png", file: fileA, status: "attached" },
+            { id: "att-b", name: "shot-b.png", file: fileB, status: "attached" },
+          ]}
+          onRemove={vi.fn()}
+          onPreviewOpenChange={onPreviewOpenChange}
+        />,
+      );
+    });
+    expect(createdUrls).toEqual([
+      "blob:http://localhost/test-1",
+      "blob:http://localhost/test-2",
+    ]);
+    expect(revokedUrls).toEqual([]);
+
+    // Open preview on shot-a, then remove shot-a: preview closes, fileA URL is revoked, fileB URL stays live.
+    const triggerA = container.querySelector<HTMLButtonElement>('button[aria-label="Preview shot-a.png"]')!;
+    await act(async () => {
+      triggerA.click();
     });
     await flushLazyModal();
     expect(document.body.querySelector('[role="dialog"]')).not.toBeNull();
@@ -219,7 +240,7 @@ describe("ComposerImageAttachments", () => {
     await act(async () => {
       root.render(
         <ComposerImageAttachments
-          images={[]}
+          images={[{ id: "att-b", name: "shot-b.png", file: fileB, status: "attached" }]}
           onRemove={vi.fn()}
           onPreviewOpenChange={onPreviewOpenChange}
         />,
@@ -227,6 +248,29 @@ describe("ComposerImageAttachments", () => {
     });
     expect(document.body.querySelector('[role="dialog"]')).toBeNull();
     expect(onPreviewOpenChange).toHaveBeenLastCalledWith(false);
+    expect(revokedUrls).toEqual(["blob:http://localhost/test-1"]);
+
+    // Open preview on shot-b, then unmount the component while open:
+    // onPreviewOpenChange(false) fires and fileB's object URL is revoked.
+    const triggerB = container.querySelector<HTMLButtonElement>('button[aria-label="Preview shot-b.png"]')!;
+    await act(async () => {
+      triggerB.click();
+    });
+    await flushLazyModal();
+    expect(document.body.querySelector('[role="dialog"]')).not.toBeNull();
+    expect(onPreviewOpenChange).toHaveBeenLastCalledWith(true);
+
+    await act(async () => {
+      root.unmount();
+    });
+    expect(onPreviewOpenChange).toHaveBeenLastCalledWith(false);
+    expect(revokedUrls).toEqual([
+      "blob:http://localhost/test-1",
+      "blob:http://localhost/test-2",
+    ]);
+
+    // Recreate root for afterEach cleanup.
+    root = createRoot(container);
   });
 
   it("closes only the image preview without dismissing a parent composer dialog on Escape or backdrop click", async () => {
@@ -257,20 +301,41 @@ describe("ComposerImageAttachments", () => {
     const trigger = document.body.querySelector<HTMLButtonElement>('button[aria-label="Preview nested.png"]')!;
     expect(trigger).not.toBeNull();
 
+    // Close via Escape
     await act(async () => {
       trigger.click();
     });
     await flushLazyModal();
 
-    const dialogs = document.body.querySelectorAll<HTMLElement>('[role="dialog"]');
-    expect(dialogs.length).toBe(2);
+    const dialogsAfterOpen = document.body.querySelectorAll<HTMLElement>('[role="dialog"]');
+    expect(dialogsAfterOpen.length).toBe(2);
 
-    const galleryDialog = dialogs[dialogs.length - 1]!;
+    const galleryDialog = dialogsAfterOpen[dialogsAfterOpen.length - 1]!;
+    expect(galleryDialog.hasAttribute("data-paperclip-floating-ui")).toBe(true);
     await act(async () => {
       galleryDialog.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     });
 
     expect(document.body.querySelectorAll('[role="dialog"]').length).toBe(1);
     expect(onParentOpenChange).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(trigger);
+
+    // Re-open and close via pointerdown + click on the gallery backdrop
+    await act(async () => {
+      trigger.click();
+    });
+    await flushLazyModal();
+
+    const dialogsForBackdrop = document.body.querySelectorAll<HTMLElement>('[role="dialog"]');
+    expect(dialogsForBackdrop.length).toBe(2);
+    const galleryBackdrop = dialogsForBackdrop[dialogsForBackdrop.length - 1]!;
+    await act(async () => {
+      galleryBackdrop.dispatchEvent(new Event("pointerdown", { bubbles: true, cancelable: true }));
+      galleryBackdrop.click();
+    });
+
+    expect(document.body.querySelectorAll('[role="dialog"]').length).toBe(1);
+    expect(onParentOpenChange).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(trigger);
   });
 });

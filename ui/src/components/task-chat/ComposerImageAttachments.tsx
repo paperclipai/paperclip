@@ -163,6 +163,7 @@ export function ComposerImageAttachments({
 }) {
   const fileUrls = useFilePreviewUrls(images);
   const [previewImageId, setPreviewImageId] = useState<string | null>(null);
+  const [hasOpenedPreview, setHasOpenedPreview] = useState(false);
   const returnFocusRef = useRef<HTMLElement | null>(null);
   const onPreviewOpenChangeRef = useRef(onPreviewOpenChange);
   onPreviewOpenChangeRef.current = onPreviewOpenChange;
@@ -242,6 +243,7 @@ export function ComposerImageAttachments({
             disabled={disabled}
             onPreview={(id, trigger) => {
               returnFocusRef.current = trigger;
+              setHasOpenedPreview(true);
               setPreviewImageId(id);
             }}
             onRemove={onRemove}
@@ -249,12 +251,12 @@ export function ComposerImageAttachments({
           />
         ))}
       </div>
-      {previewOpen ? (
+      {hasOpenedPreview && galleryItems.length > 0 ? (
         <Suspense fallback={null}>
           <LazyImageGalleryModal
             items={galleryItems}
-            initialIndex={previewIndex}
-            open
+            initialIndex={previewIndex >= 0 ? previewIndex : 0}
+            open={previewOpen}
             returnFocusRef={returnFocusRef}
             title="Attached image preview"
             onOpenChange={(open) => {
