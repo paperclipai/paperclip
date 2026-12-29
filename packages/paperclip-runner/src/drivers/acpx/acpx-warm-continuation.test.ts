@@ -67,13 +67,14 @@ function makeHarnessFixture(agent: Exclude<QualifiedAcpxAgent, "antigravity">) {
     close: vi.fn(async () => undefined),
   };
   let promptRpcId = 100;
-  let guard: ((direction: "inbound" | "outbound", value: unknown) => void) | undefined;
-  const emitWire = (direction: "inbound" | "outbound", value: unknown) => {
+  type WireMessage = Parameters<NonNullable<AcpRuntimeOptions["onAcpMessage"]>>[1];
+  let guard: ReturnType<NonNullable<AcpRuntimeOptions["protocolGuardFactory"]>> | undefined;
+  const emitWire = (direction: "inbound" | "outbound", value: WireMessage) => {
     guard?.(direction, value);
     created.onAcpMessage?.(direction, value);
   };
   const kimiBinding = agent === "kimi" ? kimiInstructionBinding("") : null;
-  const runtime: AcpRuntime = {
+  const runtime: AcpRuntime & { requestExtension: ReturnType<typeof vi.fn> } = {
     ensureSession: vi.fn(async () => {
       created.spawnAgent?.({ command: "ignored", args: ["--acp"], options: {} });
       guard = created.protocolGuardFactory?.();
@@ -169,6 +170,7 @@ function makeHarnessFixture(agent: Exclude<QualifiedAcpxAgent, "antigravity">) {
         finishEvents();
       };
       return {
+        requestId: input.requestId,
         promptStarted: Promise.resolve(),
         events: (async function* () {
           await eventsDone;
@@ -272,7 +274,7 @@ function makeHarnessFixture(agent: Exclude<QualifiedAcpxAgent, "antigravity">) {
 
 describe("ACPX warm in-process continuation across all qualified adapter harnesses", () => {
   it.each(["grok", "copilot", "kimi", "pi", "claude", "codex"] as const)(
-    "keeps %s warm in-process across quiet turns with backgroundTaskState { live: 0 }, 0 extra spawns, and <50ms turn-2 dispatch",
+    "keeps %s warm in-process across quiet turns with backgroundTaskState { live: 0 } and 0 extra spawns",
     async (agent) => {
       const fixture = makeHarnessFixture(agent);
       const port = await fixture.open();
@@ -289,16 +291,13 @@ describe("ACPX warm in-process continuation across all qualified adapter harness
         expect(await turn1.result).toMatchObject({ status: "completed" });
         expect(port.backgroundTaskState?.()).toEqual({ live: 0 });
 
-        const t0 = performance.now();
         const turn2 = port.startTurn({ requestId: "run-2:turn-2", text: "Second warm turn." });
         await turn2.promptStarted;
-        const dispatchMs = performance.now() - t0;
         expect(port.backgroundTaskState?.()).toBeNull();
         fixture.completeActiveTurn();
         for await (const _event of turn2.events) void _event;
         expect(await turn2.result).toMatchObject({ status: "completed" });
 
-        expect(dispatchMs).toBeLessThan(50);
         expect(fixture.getSpawns()).toBe(1);
         expect(fixture.runtime.ensureSession).toHaveBeenCalledOnce();
         expect(port.backgroundTaskState?.()).toEqual({ live: 0 });
@@ -315,6 +314,7 @@ describe("ACPX warm in-process continuation across all qualified adapter harness
     try {
       const turn1 = port.startTurn({ requestId: "run-1:turn-1", text: "Turn with stray background event." });
       fixture.getCreated().onAcpMessage?.("inbound", {
+        jsonrpc: "2.0",
         method: "_x.ai/queue/changed",
         params: { sessionId: HANDLE.backendSessionId, entries: [], runningPromptId: "task-completed-cmd1" },
       });

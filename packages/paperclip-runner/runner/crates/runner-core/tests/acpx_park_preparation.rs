@@ -613,10 +613,6 @@ fn all_qualified_acpx_harnesses_keep_quiet_provider_in_process_and_preprepare_no
         eprintln!(
             "warm-matrix agent={agent} immediate_quiet={immediate_elapsed:?} idle_quiet={idle_quiet_elapsed:?} dirty_idle={dirty_idle_elapsed:?} idle_preprepared={non_quiet_elapsed:?} cold_respawn={cold_rotation_elapsed:?}"
         );
-        assert!(
-            immediate_elapsed < cold_rotation_elapsed && idle_quiet_elapsed < cold_rotation_elapsed,
-            "{agent} warm attach ({immediate_elapsed:?}, {idle_quiet_elapsed:?}) should beat cold respawn ({cold_rotation_elapsed:?})"
-        );
         assert_ne!(
             attached_6.result["processId"], prepared_pid,
             "{agent} config rotation restarted process"

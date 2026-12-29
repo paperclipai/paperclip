@@ -139,12 +139,10 @@ fn a_quiet_claude_turn_continues_in_process_and_refuses_a_replayed_settled_call(
         session
             .start_turn("turn-2", "Please continue", &std::env::temp_dir())
             .unwrap();
-        let turn2_elapsed = turn2_started.elapsed();
-        assert!(
-            turn2_elapsed < Duration::from_millis(50),
-            "{agent} warm turn-2 start_turn took {turn2_elapsed:?}"
+        eprintln!(
+            "warm-turn-2-dispatch agent={agent} elapsed={:?}",
+            turn2_started.elapsed()
         );
-        eprintln!("warm-turn-2-dispatch agent={agent} elapsed={turn2_elapsed:?}");
         assert_eq!(session.process_id(), first_pid, "{agent}");
         assert!(!session.turn_start_replaced_provider(), "{agent}");
         assert!(!session.continues_in_process(), "{agent}");

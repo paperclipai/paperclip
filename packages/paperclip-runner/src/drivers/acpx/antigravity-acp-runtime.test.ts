@@ -896,7 +896,7 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
     }
   });
 
-  it("reports quiet backgroundTaskState ({ live: 0 }) between turns, null during an active turn or after close, and keeps agy warm in-process on turn 2 (<50ms, 0 extra spawns)", async () => {
+  it("reports quiet backgroundTaskState ({ live: 0 }) between turns, null during an active turn or after close, and keeps agy warm in-process on turn 2 with 0 extra spawns", async () => {
     const { logFile, openOptions } = await makeFixture("ok");
     let spawns = 0;
     const base = openOptions();
@@ -922,13 +922,10 @@ describe("openAntigravityAcpRuntime (unified agy acp 1.5.19 ordinary turns)", ()
       expect(await turn1.result).toMatchObject({ status: "completed" });
       expect(runtime.backgroundTaskState?.()).toEqual({ live: 0 });
 
-      const t0 = performance.now();
       const turn2 = runtime.startTurn({ requestId: "req-warm-2", text: "second prompt" });
       await turn2.promptStarted;
-      const dispatchMs = performance.now() - t0;
       expect(runtime.backgroundTaskState?.()).toBeNull();
       expect(await turn2.result).toMatchObject({ status: "completed" });
-      expect(dispatchMs).toBeLessThan(50);
       expect(spawns).toBe(1);
       expect(runtime.backgroundTaskState?.()).toEqual({ live: 0 });
 

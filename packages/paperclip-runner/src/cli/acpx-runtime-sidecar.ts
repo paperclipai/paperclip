@@ -495,6 +495,7 @@ async function dispatch(
         providerTurnOffer === null &&
         tools.size === 0 &&
         normalizingTools.size === 0 &&
+        abortedTools.size < MAX_PENDING_TOOLS &&
         inputs.size === 0 &&
         permissions.size === 0 &&
         sidecarBackgroundTasks(activeHost)?.live === 0;
@@ -510,11 +511,8 @@ async function dispatch(
     }
     const attachment = parseAcpxRunAttachment(request.params);
     if (initializedCandidateAdmission) parseAcpxCandidateStartupAdmission(initializedCandidateAdmission, { agent: initializedAgent!, model: initializedModel!, runId: attachment.runId, normalizedSessionId: openParams!.normalizedSessionId });
-    if (turnStartedInProcess) {
-      abortedTools.clear();
-      if (!toolUseAdmission) {
-        callIdNamespace = `r${randomUUID().replaceAll("-", "").slice(0, 12)}`;
-      }
+    if (turnStartedInProcess && !toolUseAdmission) {
+      callIdNamespace = `r${randomUUID().replaceAll("-", "").slice(0, 12)}`;
     }
     runId = attachment.runId;
     return {

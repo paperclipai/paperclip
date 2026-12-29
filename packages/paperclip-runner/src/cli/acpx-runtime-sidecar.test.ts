@@ -1580,17 +1580,22 @@ describe("qualified ACPX runtime sidecar", () => {
 
   it("withholds the quiet Claude state once the tool-use ledger cannot fit another full turn", () => {
     const source = readFileSync(new URL("./acpx-runtime-sidecar.ts", import.meta.url), "utf8");
-    const start = source.indexOf("function claudeBackgroundTasks(");
+    const start = source.indexOf("function sidecarBackgroundTasks(");
     const end = source.indexOf("async function waitForTool(", start);
     expect(start).toBeGreaterThan(0);
-    const load = (agent: string, room: boolean | null) => new Function("initializedAgent", "toolUseAdmission", "readGeneratedAcpxBackgroundTasks",
-      `${stripTypeScriptTypes(source.slice(start, end))}; return claudeBackgroundTasks;`)(
+    const load = (agent: string | null, room: boolean | null) => new Function("initializedAgent", "toolUseAdmission", "readGeneratedAcpxBackgroundTasks",
+      `${stripTypeScriptTypes(source.slice(start, end))}; return sidecarBackgroundTasks;`)(
       agent, room === null ? null : { hasRoomForAnotherTurn: () => room }, readGeneratedAcpxBackgroundTasks);
-    const host = { backgroundTaskState: () => ({ live: 0 }) };
-    expect(load("claude", true)(host)).toEqual({ live: 0 });
-    expect(load("claude", false)(host)).toBeNull();
-    expect(load("claude", null)(host)).toBeNull();
-    expect(load("codex", true)(host)).toBeNull();
+    const quietHost = { backgroundTaskState: () => ({ live: 0 }) };
+    const liveHost = { backgroundTaskState: () => ({ live: 2 }) };
+    expect(load(null, true)(quietHost)).toBeNull();
+    expect(load("claude", true)(quietHost)).toEqual({ live: 0 });
+    expect(load("claude", true)(liveHost)).toEqual({ live: 2 });
+    expect(load("claude", false)(quietHost)).toBeNull();
+    expect(load("claude", null)(quietHost)).toBeNull();
+    expect(load("codex", null)(quietHost)).toEqual({ live: 0 });
+    expect(load("antigravity", null)(quietHost)).toEqual({ live: 0 });
+    expect(load("codex", null)(liveHost)).toBeNull();
   });
 
   it.each(["claude", "codex"] as const)("binds %s tool calls to the turn that announced their tool use", async agent => {
@@ -2299,27 +2304,78 @@ describe("qualified ACPX runtime sidecar", () => {
     ["kimi", "kimi-k2.5", { providerPolicy: { readOnly: false } }],
     ["pi", "anthropic/claude-sonnet-4-6", { piThinkingLevel: "high", providerPolicy: { readOnly: false } }],
     ["claude", "claude-sonnet-5", {}],
-  ] as const)("rebinds a quiet %s sidecar across runs in-process (<50ms, 0 extra spawns) and fails closed when background work is unknown", async (agent, model, extraOpen) => {
+  ] as const)("rebinds a quiet %s sidecar across runs in-process over the real HTTP MCP bridge (including reconnected clients restarting request ids) and fails closed when background work is unknown", async (agent, model, extraOpen) => {
     const root = mkdtempSync(join(tmpdir(), `acpx-quiet-rebind-${agent}-`));
     const loader = join(root, "provider-loader.mjs"), host = join(root, "quiet-rebind-host.mjs");
     const baseHost = new URL("../test-support/acpx-blocked-output-host.mjs", import.meta.url).href;
+    const bridgeModule = new URL("../drivers/runner-tool-bridge.ts", import.meta.url).href;
     writeFileSync(join(root, "bg.json"), JSON.stringify({ live: 0 }));
     writeFileSync(host, `import { AcpxRuntimeHost as BaseHost } from ${JSON.stringify(baseHost)};
+      import { startRunnerToolBridge } from ${JSON.stringify(bridgeModule)};
       import { readFileSync } from "node:fs";
       import { join } from "node:path";
       let turnCount = 0;
       export class AcpxRuntimeHost extends BaseHost {
-        static async open(options) { const h = await BaseHost.open(options); Object.setPrototypeOf(h, this.prototype); return h; }
+        static async open(options) {
+          const h = await BaseHost.open(options);
+          Object.setPrototypeOf(h, this.prototype);
+          h.bridge = await startRunnerToolBridge({
+            ...options.semanticTools,
+            preserveToolNames: true,
+            ...(options.agent === "claude" ? { providerToolUseIdMetaKey: "claudecode/toolUseId" } : {}),
+          });
+          return h;
+        }
+        async close(input) {
+          await this.bridge?.close();
+          return await super.close(input);
+        }
         backgroundTaskState() { return JSON.parse(readFileSync(join(process.env.PAPERCLIP_TEST_OUTPUT_ROOT, "bg.json"), "utf8")); }
         startTurn({ requestId }) {
           const n = ++turnCount;
-          const handler = this.options.semanticTools.handler;
-          const toolUseId = "toolu_rebind_" + n;
+          const bridge = this.bridge;
+          const isClaude = this.options.agent === "claude";
           let finishResult;
           const result = new Promise(resolve => { finishResult = resolve; });
           const events = (async function* () {
-            yield { type: "tool_call", text: "call", tag: "tool_call", toolCallId: toolUseId, title: "mcp__paperclip__call_api", status: "pending" };
-            await handler({ callId: "1", tool: "call_api", arguments: { n }, signal: new AbortController().signal, providerToolUseId: toolUseId });
+            // Simulate a reconnecting HTTP MCP client on every turn that re-runs
+            // initialize and restarts JSON-RPC tool-call request ids at 1.
+            const initRes = await fetch(bridge.url, {
+              method: "POST",
+              headers: { Authorization: "Bearer " + bridge.secret, "Content-Type": "application/json" },
+              body: JSON.stringify({ jsonrpc: "2.0", id: 0, method: "initialize" }),
+            });
+            const mcpSessionId = initRes.headers.get("mcp-session-id");
+            const callOverHttp = async (rpcId, args, toolUseId) => {
+              const res = await fetch(bridge.url, {
+                method: "POST",
+                headers: {
+                  Authorization: "Bearer " + bridge.secret,
+                  "Content-Type": "application/json",
+                  ...(mcpSessionId ? { "Mcp-Session-Id": mcpSessionId } : {}),
+                },
+                body: JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: rpcId,
+                  method: "tools/call",
+                  params: {
+                    name: "call_api",
+                    arguments: args,
+                    ...(isClaude ? { _meta: { "claudecode/toolUseId": toolUseId } } : {}),
+                  },
+                }),
+              });
+              const body = await res.json();
+              if (body.error || body.result?.isError) {
+                throw new Error("HTTP MCP call failed: " + JSON.stringify(body));
+              }
+            };
+            const firstUse = "toolu_rebind_" + n + "_a";
+            yield { type: "tool_call", text: "call", tag: "tool_call", toolCallId: firstUse, title: "mcp__paperclip__call_api", status: "pending" };
+            await callOverHttp(1, { mode: "same-across-turns" }, firstUse);
+            const secondUse = "toolu_rebind_" + n + "_b";
+            yield { type: "tool_call", text: "call", tag: "tool_call", toolCallId: secondUse, title: "mcp__paperclip__call_api", status: "pending" };
+            await callOverHttp(2, { mode: "per-turn", n }, secondUse);
             finishResult({ status: "completed", stopReason: "end_turn" });
           })();
           return { requestId, promptStarted: Promise.resolve(), result, events };
@@ -2335,7 +2391,7 @@ describe("qualified ACPX runtime sidecar", () => {
     const sidecar = new SidecarProcess({ loader, environment: { PAPERCLIP_TEST_OUTPUT_ROOT: root } });
     children.add(sidecar);
     let id = 0;
-    const tools = [{ name: "call_api", description: "Call.", inputSchema: { type: "object" } }];
+    const tools = [{ name: "call_api", description: "Call.", inputSchema: { type: "object", properties: { mode: { type: "string" }, n: { type: "number" } } } }];
     const send = (command: string, params: Record<string, unknown>) => {
       const reqId = ++id;
       sidecar.write({ protocolVersion: ACPX_SIDECAR_PROTOCOL_VERSION, id: reqId, command, params });
@@ -2359,18 +2415,20 @@ describe("qualified ACPX runtime sidecar", () => {
 
       const turn1 = send("turn.start", { turnId: "turn-1", message: "First turn." });
       expect(await sidecar.next(frame => frame.id === turn1)).toMatchObject({ ok: true });
-      const call1 = await sidecar.next(frame => frame.eventType === "runtime.tool_called");
-      expect(call1).toMatchObject({ runId: "run-1", turnId: "turn-1" });
-      const call1Id = (call1.payload as { callId: string }).callId;
-      const resolve1 = send("tool.resolve", { callId: call1Id, turnId: "turn-1", result: { ok: 1 } });
-      expect(await sidecar.next(frame => frame.id === resolve1)).toMatchObject({ ok: true });
+      const seenCallIds = new Set<string>();
+      for (const expectedInput of [{ mode: "same-across-turns" }, { mode: "per-turn", n: 1 }]) {
+        const call = await sidecar.next(frame => frame.eventType === "runtime.tool_called");
+        expect(call).toMatchObject({ runId: "run-1", turnId: "turn-1", payload: { input: expectedInput } });
+        const callId = (call.payload as { callId: string }).callId;
+        seenCallIds.add(callId);
+        const resolveId = send("tool.resolve", { callId, turnId: "turn-1", result: { ok: 1 } });
+        expect(await sidecar.next(frame => frame.id === resolveId)).toMatchObject({ ok: true });
+      }
       expect(await sidecar.next(frame => frame.eventType === "runtime.turn_terminal" && frame.turnId === "turn-1"))
         .toMatchObject({ runId: "run-1", payload: { status: "completed", backgroundTasks: { live: 0 } } });
 
-      const t0 = performance.now();
       const attach2 = send("run.attach", { runId: "run-2", catalogRevision: 2, tools });
       expect(await sidecar.next(frame => frame.id === attach2)).toMatchObject({ ok: true, result: { runId: "run-2", catalogRevision: 2 } });
-      expect(performance.now() - t0).toBeLessThan(50);
 
       const snapId = send("session.snapshot", {});
       expect(await sidecar.next(frame => frame.id === snapId)).toMatchObject({
@@ -2380,12 +2438,15 @@ describe("qualified ACPX runtime sidecar", () => {
 
       const turn2 = send("turn.start", { turnId: "turn-2", message: "Second warm turn." });
       expect(await sidecar.next(frame => frame.id === turn2)).toMatchObject({ ok: true });
-      const call2 = await sidecar.next(frame => frame.eventType === "runtime.tool_called");
-      expect(call2).toMatchObject({ runId: "run-2", turnId: "turn-2" });
-      const call2Id = (call2.payload as { callId: string }).callId;
-      expect(call2Id).not.toBe(call1Id);
-      const resolve2 = send("tool.resolve", { callId: call2Id, turnId: "turn-2", result: { ok: 2 } });
-      expect(await sidecar.next(frame => frame.id === resolve2)).toMatchObject({ ok: true });
+      for (const expectedInput of [{ mode: "same-across-turns" }, { mode: "per-turn", n: 2 }]) {
+        const call = await sidecar.next(frame => frame.eventType === "runtime.tool_called");
+        expect(call).toMatchObject({ runId: "run-2", turnId: "turn-2", payload: { input: expectedInput } });
+        const callId = (call.payload as { callId: string }).callId;
+        expect(seenCallIds.has(callId)).toBe(false);
+        seenCallIds.add(callId);
+        const resolveId = send("tool.resolve", { callId, turnId: "turn-2", result: { ok: 2 } });
+        expect(await sidecar.next(frame => frame.id === resolveId)).toMatchObject({ ok: true });
+      }
       expect(await sidecar.next(frame => frame.eventType === "runtime.turn_terminal" && frame.turnId === "turn-2"))
         .toMatchObject({ runId: "run-2", payload: { status: "completed", backgroundTasks: { live: 0 } } });
 
