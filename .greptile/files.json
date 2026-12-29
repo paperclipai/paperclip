@@ -220,6 +220,46 @@
         "server/src/services/connectors/**",
         "doc/connections/**"
       ]
+    },
+    {
+      "path": "rules/external-provider-and-environment-boundaries.mdc",
+      "description": "External provider, environment driver, and storage backend boundaries: default-off experimental gating across UI and 422 server mutations, provider-hosted null environment placement and automatic MCP tools, multi-replica and preconfigured-home runner credential portability, and keeping BYOC drivers and deployment policy out of Core.",
+      "scope": [
+        "packages/shared/src/*.ts",
+        "packages/shared/src/types/**",
+        "packages/shared/src/validators/**",
+        "packages/plugins/sdk/**",
+        "packages/plugins/sandbox-providers/**",
+        "packages/plugins/*/src/**",
+        "packages/adapter-utils/src/**",
+        "packages/adapters/*/src/**",
+        "packages/paperclip-runner/src/**",
+        "packages/paperclip-runner/runner/**",
+        "server/src/adapters/**",
+        "server/src/routes/**",
+        "server/src/services/**",
+        "server/src/storage/**",
+        "ui/src/adapters/**",
+        "ui/src/api/**",
+        "ui/src/hooks/**",
+        "ui/src/lib/**",
+        "ui/src/components/AgentConfigForm*.tsx",
+        "ui/src/components/NewAgentDialog.tsx",
+        "ui/src/components/OnboardingWizard*.tsx",
+        "ui/src/components/agent-detail/**",
+        "ui/src/components/agents/**",
+        "ui/src/components/ai-connections/**",
+        "ui/src/components/new-agent/**",
+        "ui/src/components/onboarding/**",
+        "ui/src/components/provider-auth/**",
+        "ui/src/pages/Agent*.tsx",
+        "ui/src/pages/CompanyConnections*.tsx",
+        "ui/src/pages/CompanyEnvironments*.tsx",
+        "ui/src/pages/CompanySettings*.tsx",
+        "ui/src/pages/Instance*.tsx",
+        "ui/src/pages/NewAgent*.tsx",
+        "ui/src/pages/PluginSettings*.tsx"
+      ]
     }
   ]
 }
