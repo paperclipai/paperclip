@@ -2372,6 +2372,63 @@ describe("durable Dot Runner integration", () => {
     } finally { await close(); }
   }, 30_000);
 
+  it("does not replay Grok chat corrections delivered on both sides of acceptance", async () => {
+    const { f, heartbeat, issueId, assignment, call, work, close } =
+      await startGrokChatAssignment("What is ten plus one?", "paperclip", randomUUID(), "default", false);
+    const service = issueService(db);
+    const runs = () => db.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, f.company.id), eq(heartbeatRuns.agentId, f.agent.id)));
+    try {
+      const send = async (body: string) => {
+        const issue = (await service.getById(issueId))!;
+        const comment = await service.addComment(issueId, body, { userId: f.userId }, { clientRequestId: randomUUID() });
+        await deliverConversationComments(db, issue, heartbeat.wakeup);
+        return comment;
+      };
+      const reply = (summary: string, feedbackReceipt?: string) => call("paperclip_grok_tool", {
+        ...work.replyCall, arguments: { ...work.replyCall.arguments, summary, feedbackReceipt },
+      });
+
+      const first = await send("Use ten plus two.");
+      const initialFeedback = await reply("Eleven.");
+      expect(initialFeedback).toMatchObject({ phase: "feedback", status: "feedback_required",
+        feedbackReceipt: expect.any(String), comments: [{ id: first.id, body: first.body }] });
+      const [accepted] = await db.select({ status: dotRunnerAssignments.status }).from(dotRunnerAssignments)
+        .where(eq(dotRunnerAssignments.id, assignment.id));
+      expect(accepted?.status).toBe("accepted");
+
+      const second = await send("Use ten plus three.");
+      const latestFeedback = await reply("Twelve.", initialFeedback.feedbackReceipt);
+      expect(latestFeedback).toMatchObject({ phase: "feedback", status: "feedback_required",
+        feedbackReceipt: expect.any(String), comments: [{ id: first.id, body: first.body }, { id: second.id, body: second.body }] });
+      expect(latestFeedback.feedbackReceipt).not.toBe(initialFeedback.feedbackReceipt);
+      expect(await reply("Thirteen.", latestFeedback.feedbackReceipt)).toMatchObject({ phase: "finish", status: "completed" });
+      await heartbeat.waitForRunExecutionDrain(assignment.runId, { timeoutMs: 8_000 });
+
+      await deliverConversationComments(db, (await service.getById(issueId))!, heartbeat.wakeup);
+
+      expect(await runs()).toEqual([{ id: assignment.runId, status: "succeeded" }]);
+      const keys = [first, second].map(({ id }) => `conversation-comment:${id}`).sort();
+      expect(await db.select({ idempotencyKey: agentWakeupRequests.idempotencyKey,
+        status: agentWakeupRequests.status, runId: agentWakeupRequests.runId }).from(agentWakeupRequests)
+        .where(and(eq(agentWakeupRequests.companyId, f.company.id), inArray(agentWakeupRequests.idempotencyKey, keys)))
+        .orderBy(agentWakeupRequests.idempotencyKey)).toEqual(keys.map(idempotencyKey => ({
+        idempotencyKey, status: "coalesced", runId: assignment.runId,
+      })));
+      expect(await db.select({ body: issueComments.body }).from(issueComments)
+        .where(and(eq(issueComments.issueId, issueId), eq(issueComments.authorAgentId, f.agent.id))))
+        .toEqual([{ body: "Thirteen." }]);
+    } finally {
+      try {
+        for (const run of await runs()) {
+          if (run.id === assignment.runId) continue;
+          if (["queued", "running"].includes(run.status)) await heartbeat.cancelRun(run.id, "Test complete");
+          await heartbeat.waitForRunExecutionDrain(run.id);
+        }
+      } finally { await close(); }
+    }
+  }, 30_000);
+
   it.each([
     { kind: "batch beyond the inline limit", bodies: ["Use eleven plus two.", "Here are more details.", "The final note."], size: 3000, completeHistory: true },
     { kind: "single oversized comment", bodies: ["Use eleven plus two."], size: 5000, completeHistory: false },
@@ -2392,10 +2449,14 @@ describe("durable Dot Runner integration", () => {
         message: expect.stringContaining("Read get_task_history once") });
       expect(blocked).not.toHaveProperty("comments");
       expect(blocked).not.toHaveProperty("feedbackReceipt");
-      const wake = async () => (await db.select().from(agentWakeupRequests)
+      const wakes = () => db.select({ idempotencyKey: agentWakeupRequests.idempotencyKey,
+        status: agentWakeupRequests.status, runId: agentWakeupRequests.runId }).from(agentWakeupRequests)
         .where(and(eq(agentWakeupRequests.companyId, f.company.id),
-          sql`${agentWakeupRequests.payload}->>'dotAssignmentFollowUp' = ${assignmentId}`)));
-      expect(await wake()).toMatchObject([{ status: "deferred_issue_execution", runId: null }]);
+          sql`${agentWakeupRequests.payload}->>'dotAssignmentFollowUp' = ${assignmentId}`))
+        .orderBy(agentWakeupRequests.idempotencyKey);
+      const keys = corrections.map(({ id }) => `conversation-comment:${id}`).sort();
+      const pending = keys.map(idempotencyKey => ({ idempotencyKey, status: "deferred_issue_execution", runId: null }));
+      expect(await wakes()).toEqual(pending);
       const history = await call("paperclip_grok_tool", { assignmentId, requestId: randomUUID(), name: "get_task_history", arguments: {} });
       expect(history).toMatchObject({ status: "completed", isError: false, result: {
         comments: expect.arrayContaining(corrections.map(({ id, body }) => expect.objectContaining({
@@ -2403,11 +2464,11 @@ describe("durable Dot Runner integration", () => {
         }))),
       } });
       if (!completeHistory) {
-        expect(await wake()).toMatchObject([{ status: "deferred_issue_execution", runId: null }]);
+        expect(await wakes()).toEqual(pending);
         expect(blocked.message).toContain("Do not repeat the history read.");
         return;
       }
-      expect(await wake()).toMatchObject([{ status: "coalesced", runId: assignment.runId }]);
+      expect(await wakes()).toEqual(keys.map(idempotencyKey => ({ idempotencyKey, status: "coalesced", runId: assignment.runId })));
       expect(await call("paperclip_grok_tool", grokChatReplyInput(assignmentId, requestId, reportRequestId, work, "Thirteen.")))
         .toMatchObject({ phase: "finish", status: "completed" });
       await heartbeat.waitForRunExecutionDrain(assignment.runId, { timeoutMs: 8_000 });

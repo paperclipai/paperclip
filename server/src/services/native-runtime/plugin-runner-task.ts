@@ -154,7 +154,9 @@ export function pluginRunnerHarnessSupportsReleaseResume(
 const DEFAULT_STATUS_READ_WINDOW_MS = 45_000;
 const DEFAULT_STATUS_POLL_BACKOFF_MS = [50, 100, 200, 350, 500] as const;
 const DEFAULT_STARTUP_STATUS_POLL_BACKOFF_MS = [20, 40, 75, 100, 150, 200] as const;
+const DEFAULT_PROJECT_AUTH_RETRY_BACKOFF_MS = [250, 1_000] as const;
 const MAX_STOP_ATTEMPTS = 5, STOP_RETRY_WINDOW_MS = 2_000;
+const MAX_PROJECT_AUTH_ATTEMPTS = 3, PROJECT_AUTH_RETRY_WINDOW_MS = 45_000;
 
 export function createPluginRunnerTaskOwner(input: {
   executionContext?: NativeExecutionContext;
@@ -201,6 +203,8 @@ export function createPluginRunnerTaskOwner(input: {
     explicitPollMs ?? DEFAULT_STATUS_POLL_BACKOFF_MS[Math.min(attempt, DEFAULT_STATUS_POLL_BACKOFF_MS.length - 1)]!;
   const startupPollDelayMs = (attempt: number) =>
     explicitPollMs ?? DEFAULT_STARTUP_STATUS_POLL_BACKOFF_MS[Math.min(attempt, DEFAULT_STARTUP_STATUS_POLL_BACKOFF_MS.length - 1)]!;
+  const projectAuthRetryDelayMs = (attempt: number) =>
+    explicitPollMs ?? DEFAULT_PROJECT_AUTH_RETRY_BACKOFF_MS[Math.min(attempt, DEFAULT_PROJECT_AUTH_RETRY_BACKOFF_MS.length - 1)]!;
   let registrationGeneration = 0;
   let registeredAuthority: DurablePrpControlPlane | null = null;
   let relaunchProgress: "none" | "sent" | "refused" = "none";
@@ -303,7 +307,24 @@ export function createPluginRunnerTaskOwner(input: {
   const checkProjectAuth = async (configurationId:string) => {
     if (input.projectAuthCheckVersion !== 1) throw new Error("Plugin Runner managed project authentication validation unavailable");
     const provider = input.harness === "codex" ? "openai" : input.harness === "claude" ? "anthropic" : input.harness;
-    const validation = await call({kind:"check_project_auth",configurationId,provider,projectIds:[...input.projectIds]});
+    const retryDeadline = Date.now() + PROJECT_AUTH_RETRY_WINDOW_MS;
+    const deadline = input.executionContext ? Math.min(retryDeadline, input.executionContext.deadlineAtMs) : retryDeadline;
+    let validation!: PluginEnvironmentTaskResult;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        validation = await call({kind:"check_project_auth",configurationId,provider,projectIds:[...input.projectIds]});
+        break;
+      } catch (error) {
+        if (released || stopRequested || input.executionContext?.signal.aborted) throw new Error("Plugin Runner preparation cancelled");
+        const pluginTaskError = readPluginTaskError(error), backoffMs = projectAuthRetryDelayMs(attempt);
+        if (!pluginTaskError || pluginTaskError.retryable !== true || isNonRetryablePluginTaskError(pluginTaskError) || attempt + 1 >= MAX_PROJECT_AUTH_ATTEMPTS || Date.now() + backoffMs >= deadline) {
+          throw error;
+        }
+        await delay(backoffMs, undefined, input.executionContext ? { signal: input.executionContext.signal } : undefined).catch(() => {});
+        if (released || stopRequested || input.executionContext?.signal.aborted) throw new Error("Plugin Runner preparation cancelled");
+        if (Date.now() >= deadline) throw error;
+      }
+    }
     if (released || stopRequested) throw new Error("Plugin Runner preparation cancelled");
     if (validation.kind !== "project_auth" || !validation.allowed || validation.configurationId !== configurationId
       || validation.provider !== provider) throw new Error("Plugin Runner project authentication conflicts with the selected managed account");
