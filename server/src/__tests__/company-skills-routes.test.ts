@@ -143,8 +143,6 @@ function denySkillPolicy(action = "skills.import") {
 }
 
 function registerModuleMocks() {
-  // Importing the real module here reaches project-skill-source-bindings
-  // through task-retry and projects before the mock is ready.
   vi.doMock("../services/run-identity.js", () => ({
     captureRunIdentity: mockCaptureRunIdentity,
   }));
@@ -297,7 +295,6 @@ function createSkillTestRunDetails(overrides: Record<string, unknown> = {}) {
 
 describe("company skill mutation permissions", () => {
   const routeModules = hoistModuleGraph(registerModuleMocks, async () => {
-    // Exercise the import order where identity loads before skill setup.
     await import("../services/run-identity.js");
     const [{ companySkillRoutes }, { errorHandler }] = await Promise.all([
       vi.importActual<typeof import("../routes/company-skills.js")>("../routes/company-skills.js"),
