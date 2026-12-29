@@ -73,7 +73,7 @@
       "capabilityProfile": {
         "key": "write",
         "label": "Read and write",
-        "description": "Read product status, issues, performance, pricing data and settings in your Merchant Center accounts, and create, change or delete products, feeds, promotions, shipping and other settings."
+        "description": "Read product status, issues, performance, pricing data and settings in your Merchant Center accounts, and create, change or delete products, feeds, promotions, shipping, account users and other settings."
       }
     }
   ]

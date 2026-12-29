@@ -167,7 +167,7 @@
       "providerDefaultReason": "AdPlug's protected-resource metadata publishes scopes_supported: []. Its authorization server lists only identity scopes and offline_access, and none of them limits access to Merchant Center accounts. Access follows the signed-in user's AdPlug team permissions and connected Merchant Center accounts.",
       "requestedScopes": [],
       "capability": "write",
-      "supportedActions": "Read product status, issues, performance, pricing data, and settings for connected Merchant Center accounts (11 read tools). Preview a change without applying it (1 tool, listed as read). Apply changes to products, data sources, promotions, inventory, shipping, returns, and account settings (1 destructive tool).",
+      "supportedActions": "Read product status, issues, performance, pricing data, and settings for connected Merchant Center accounts (11 read tools). Preview a change without applying it (1 tool, listed as read). Apply changes to products, data sources, promotions, inventory, shipping, returns, account users, and account settings (1 destructive tool).",
       "evidence": [
         "https://api.adplug.app/mcp/google-merchant-center",
         "https://api.adplug.app/.well-known/oauth-protected-resource/mcp/google-merchant-center",
