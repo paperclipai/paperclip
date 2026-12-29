@@ -277,10 +277,6 @@ test("resolveSerialSlowdown only calibrates 2-worker (4-vCPU hosted) runners", (
 });
 
 test("partitionE2eShards tie-breaks tied maxWallMs by balancing remaining serial and parallel shards", () => {
-  // When one large serial spec pins maxWallMs at 100s, a naive strict `<` search
-  // stops at serialShardCount=2 ([100s, 95s] serial + [30s, 30s, 30s] parallel)
-  // instead of moving an underloaded parallel shard to serial ([100s, 50s, 45s]
-  // serial + [60s, 30s] parallel) to cut the second-heaviest shard from 95s to 60s.
   const files = [
     "tests/e2e/agent-chat-projects.spec.ts",
     "tests/e2e/agent-chat-sessions.spec.ts",

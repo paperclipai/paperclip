@@ -85,9 +85,7 @@ function compareDescendingWalls(left, right) {
 // Isolate instance-mutating specs onto dedicated serial shards so every other
 // shard runs purely parallel-safe specs with `workers > 1` and `fullyParallel`.
 // Choose the serial/parallel shard split that minimizes projected max wall-clock
-// across all shards (serial shards run at 1x, parallel shards at 1/parallelWorkers),
-// breaking maxWallMs ties lexicographically across the remaining shards so one
-// dominant spec cannot leave sibling shards unbalanced.
+// across all shards (serial shards run at 1x, parallel shards at 1/parallelWorkers).
 export function partitionE2eShards(
   files,
   shardCount,

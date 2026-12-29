@@ -5,11 +5,6 @@ import { idle, json, send, setup } from "./agent-chat.shared";
 test.use({ trace: "retain-on-failure" });
 test.setTimeout(120_000);
 
-/**
- * Agent chat repository selection, shared questions, history pagination, and
- * retired opt-out coverage. Paired with agent-chat-projects-plan-approval.spec.ts
- * so every serial E2E spec stays well under the 85s 16-shard AWS ceiling.
- */
 for (const selection of [
   { ids: ["101"] },
   { ids: ["101", "102"] },
@@ -158,10 +153,6 @@ test("shared questions resume and existing project reuse creates no project card
       }),
     );
     expect(ordinaryChild.parentId).toBe(task.id);
-    // The delegated task finishes on its own and wakes the conversation with
-    // a completion reporting turn. Wait for that turn to post its reply and
-    // settle before reading status, or this read can catch the conversation
-    // mid-turn.
     await idle(request, f.chatPath, 4);
     expect(
       (await json(await request.get(`/api/issues/${chat.id}`))).status,
@@ -184,7 +175,6 @@ test("shared history loads older messages without replacing the latest turn", as
     await expect(
       page.getByText("History message 64", { exact: true }),
     ).toBeVisible();
-    // Scroll the shared transcript, including its older-page sentinel.
     await page.getByText("History message 64", { exact: true }).hover();
     for (
       let attempt = 0;

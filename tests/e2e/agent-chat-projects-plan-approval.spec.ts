@@ -5,10 +5,6 @@ import { idle, json, send, setup } from "./agent-chat.shared";
 test.use({ trace: "retain-on-failure" });
 test.setTimeout(120_000);
 
-/**
- * Agent chat plan-approval handoff coverage. Isolated into its own serial E2E
- * spec so every serial spec stays well under the 85s 16-shard AWS ceiling.
- */
 test("plan approval hands the preserved revision to an assigned project task", async ({
   page,
   request,
@@ -46,7 +42,6 @@ test("plan approval hands the preserved revision to an assigned project task", a
         { timeout: 60_000 },
       )
       .toBe(1);
-    // Task completion is delivered back to the chat as another real turn.
     await idle(request, f.chatPath, 3);
     const task = (
       await json(await request.get(`/api/companies/${f.company.id}/issues`))
