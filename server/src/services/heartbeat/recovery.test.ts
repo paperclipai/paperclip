@@ -2,7 +2,7 @@ import { retireInheritedRemoteRunnerIdentity } from "../native-runtime/native-in
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { once } from "node:events";
 import { connect, createServer, type AddressInfo, type Socket } from "node:net";
@@ -782,6 +782,48 @@ describePostgres("heartbeat recovery module ownership", () => {
     } finally {
       registerRunStartHandover(null);
       try { await f.cleanupAll(); } finally { await child.stop(); }
+    }
+  });
+
+  it.each(["stopped", "alive", "remote_owner"] as const)("resumes a failed turn on a reused local runner only once that runner is gone: %s", async condition => {
+    const child = await ownedProcess();
+    const f = await nativeProcessFixture(child.pid, condition === "remote_owner" ? "remote" : "local", "failed");
+    const nativeSessionId = randomUUID(), runnerInstanceId = randomUUID(), ownerId = randomUUID();
+    const deferred = vi.fn();
+    try {
+      await db.update(agents).set({ adapterType: "paperclip_runner", status: "active" }).where(eq(agents.id, f.run.agentId));
+      await db.update(issues).set({ status: "in_progress", assigneeAgentId: f.run.agentId,
+        executionRunId: null, checkoutRunId: null }).where(eq(issues.id, f.run.issueId!));
+      await db.update(nativeRunFinalizations).set({ failureDetail: { recoveryMode: "exact_checkpoint_resume",
+        checkpointExists: true, providerSessionEstablished: true, providerEventsExist: false } })
+        .where(eq(nativeRunFinalizations.runId, f.run.id));
+      await db.update(heartbeatRuns).set({ nativeSessionId, runnerInstanceId, runnerProfileJson: {
+        nativeExecutionInput: { fixture: true }, sessionCheckpoint: { identity: { runId: f.run.id, companyId: f.run.companyId,
+          issueId: f.run.issueId, agentId: f.run.agentId, sessionId: nativeSessionId }, providerSessionId: "existing-provider",
+          activeTurnId: null, pendingRuntimeRequests: [] } } }).where(eq(heartbeatRuns.id, f.run.id));
+      await db.insert(nativeRunnerCheckpoints).values({ runId: f.run.id, companyId: f.run.companyId,
+        issueId: f.run.issueId!, part: "opaque-checkpoint-record", material: { fixture: true } });
+      const run = await f.current();
+      await db.insert(heartbeatRuns).values({ id: ownerId, companyId: run.companyId, agentId: run.agentId, status: "succeeded",
+        runtimeMode: "native", nativeSessionId, runnerInstanceId, createdAt: new Date(Date.now() - 600_000), finishedAt: new Date(),
+        processPid: run.processPid, processGroupId: run.processGroupId, processStartedAt: run.processStartedAt });
+      await db.update(heartbeatRunEvents).set({ runId: ownerId }).where(eq(heartbeatRunEvents.runId, run.id));
+      await appendHeartbeatRunEvent(db, { companyId: run.companyId, runId: run.id, agentId: run.agentId,
+        eventType: PROCESS_START_REQUESTED, stream: "system", level: "info", payload: { hostname: hostname() } });
+      if (condition !== "alive") await child.stop();
+      await createHeartbeatRecovery(db, f.deps).resumeRetryableNativeProcessSessions({ runId: run.id, onDeferredDeadline: deferred });
+      await Promise.all([...f.deps.activeRunExecutionPromises]);
+      const stopped = condition === "stopped";
+      expect(vi.mocked(f.deps.executeRun).mock.calls.map(([id]) => id)).toEqual(stopped ? [run.id] : []);
+      expect((await f.current()).processPid).toBe(stopped ? null : child.pid);
+      expect(await hasNativeLocalProcessStop(db, run.companyId, run.id)).toBe(stopped);
+      expect(deferred.mock.calls.length > 0).toBe(!stopped);
+    } finally {
+      await child.stop();
+      await db.delete(nativeRunnerCheckpoints).where(eq(nativeRunnerCheckpoints.runId, f.run.id));
+      await db.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, ownerId));
+      await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, ownerId));
+      await f.cleanup();
     }
   });
 
