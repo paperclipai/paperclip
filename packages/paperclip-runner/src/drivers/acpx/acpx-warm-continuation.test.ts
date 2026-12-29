@@ -10,7 +10,9 @@ import type {
 import { describe, expect, it, vi } from "vitest";
 
 import { openQualifiedAcpxRuntime } from "./acpx-runtime-adapter.js";
+import { COPILOT_ACP_EVENT_METHOD } from "./copilot-events.js";
 import { COPILOT_AGENT_MODE } from "./copilot-policy.js";
+import { cursorInstructionBinding } from "./cursor-instructions.js";
 import type { VerifiedAcpxCommandLease } from "./installation-integrity.js";
 import { kimiInstructionBinding } from "./kimi-instructions.js";
 import { resolveQualifiedAcpxProfile, type QualifiedAcpxAgent } from "./qualified-profiles.js";
@@ -74,6 +76,7 @@ function makeHarnessFixture(agent: Exclude<QualifiedAcpxAgent, "antigravity">) {
     created.onAcpMessage?.(direction, value);
   };
   const kimiBinding = agent === "kimi" ? kimiInstructionBinding("") : null;
+  const cursorBinding = agent === "cursor" ? cursorInstructionBinding("") : null;
   const runtime: AcpRuntime & { requestExtension: ReturnType<typeof vi.fn> } = {
     ensureSession: vi.fn(async () => {
       created.spawnAgent?.({ command: "ignored", args: ["--acp"], options: {} });
@@ -116,10 +119,13 @@ function makeHarnessFixture(agent: Exclude<QualifiedAcpxAgent, "antigravity">) {
               ? { currentModeId: "high", availableModes: [{ id: "high" }] }
               : agent === "copilot"
                 ? { currentModeId: COPILOT_AGENT_MODE }
-                : undefined,
+                : agent === "cursor"
+                  ? { currentModeId: "agent" }
+                  : undefined,
           configOptions: [
             { id: "model", currentValue: profile.reportedModelId },
             ...(agent === "pi" ? [{ id: "thought_level", currentValue: "high" }] : []),
+            ...(agent === "cursor" ? [{ id: "mode", currentValue: "agent" }] : []),
             ...(agent === "copilot"
               ? [
                   { id: "mode", currentValue: COPILOT_AGENT_MODE },
@@ -140,7 +146,17 @@ function makeHarnessFixture(agent: Exclude<QualifiedAcpxAgent, "antigravity">) {
                   },
                 },
               }
-            : {}),
+            : cursorBinding
+              ? {
+                  _meta: {
+                    paperclipCursorInstructions: {
+                      schema: "paperclip.cursor.instructions.v1",
+                      digest: cursorBinding.digest,
+                      byteLength: cursorBinding.byteLength,
+                    },
+                  },
+                }
+              : {}),
         },
       });
       return HANDLE;
@@ -254,6 +270,7 @@ function makeHarnessFixture(agent: Exclude<QualifiedAcpxAgent, "antigravity">) {
   return {
     options,
     runtime,
+    emitWire,
     getCreated: () => created,
     getSpawns: () => spawns,
     completeActiveTurn: () => activeTurnResolve?.(),
@@ -273,7 +290,7 @@ function makeHarnessFixture(agent: Exclude<QualifiedAcpxAgent, "antigravity">) {
 }
 
 describe("ACPX warm in-process continuation across all qualified adapter harnesses", () => {
-  it.each(["grok", "copilot", "kimi", "pi", "claude", "codex"] as const)(
+  it.each(["grok", "copilot", "cursor", "kimi", "pi", "claude", "codex"] as const)(
     "keeps %s warm in-process across quiet turns with backgroundTaskState { live: 0 } and 0 extra spawns",
     async (agent) => {
       const fixture = makeHarnessFixture(agent);
@@ -324,6 +341,222 @@ describe("ACPX warm in-process continuation across all qualified adapter harness
       expect(port.backgroundTaskState?.()).toBeNull();
     } finally {
       await port.close({ reason: "grok dirty test complete" });
+    }
+  });
+
+  it("withholds Grok quiet state across BackgroundTaskStarted and background spawn_subagent until subagent_finished", async () => {
+    const subagentFixture = makeHarnessFixture("grok");
+    const subagentPort = await subagentFixture.open();
+    try {
+      const turn1 = subagentPort.startTurn({ requestId: "run-1:turn-1", text: "Spawn background subagent." });
+      subagentFixture.emitWire("inbound", {
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: HANDLE.backendSessionId,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "call-spawn-1",
+            title: "spawn_subagent",
+            rawInput: { description: "Read alpha", subagent_type: "explore", background: true },
+            _meta: { "x.ai/tool": { name: "spawn_subagent" } },
+          },
+        },
+      });
+      subagentFixture.emitWire("inbound", {
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: HANDLE.backendSessionId,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "call-spawn-1",
+            status: "completed",
+            rawOutput: { type: "Text", text: "Subagent started in background.\nsubagent_id: sess-child-1\ntype: explore" },
+          },
+        },
+      });
+      subagentFixture.completeActiveTurn();
+      for await (const _event of turn1.events) void _event;
+      expect(await turn1.result).toMatchObject({ status: "completed" });
+      expect(subagentPort.backgroundTaskState?.()).toBeNull();
+
+      subagentFixture.emitWire("inbound", {
+        jsonrpc: "2.0",
+        method: "_x.ai/session_notification",
+        params: {
+          sessionId: "sess-child-1",
+          update: { sessionUpdate: "subagent_finished", status: "completed", output: "done" },
+        },
+      });
+      expect(subagentPort.backgroundTaskState?.()).toEqual({ live: 0 });
+    } finally {
+      await subagentPort.close({ reason: "grok subagent test complete" });
+    }
+
+    const bashBgFixture = makeHarnessFixture("grok");
+    const bashBgPort = await bashBgFixture.open();
+    try {
+      const turn1 = bashBgPort.startTurn({ requestId: "run-1:turn-1", text: "Start background command." });
+      bashBgFixture.emitWire("inbound", {
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: HANDLE.backendSessionId,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "cmd-bg-1",
+            status: "completed",
+            rawOutput: { type: "BackgroundTaskStarted" },
+          },
+        },
+      });
+      bashBgFixture.completeActiveTurn();
+      for await (const _event of turn1.events) void _event;
+      expect(await turn1.result).toMatchObject({ status: "completed" });
+      expect(bashBgPort.backgroundTaskState?.()).toBeNull();
+    } finally {
+      await bashBgPort.close({ reason: "grok bash bg test complete" });
+    }
+  });
+
+  it("withholds Cursor quiet state while background task or subagent is running until cursor/task or subagent_state_update settles", async () => {
+    const fixture = makeHarnessFixture("cursor");
+    const port = await fixture.open();
+    try {
+      const turn1 = port.startTurn({ requestId: "run-1:turn-1", text: "Run Cursor background task." });
+      fixture.emitWire("inbound", {
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: HANDLE.backendSessionId,
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "cursor-bg-1",
+            title: "Task: Audit",
+            status: "pending",
+            rawInput: { _toolName: "task", description: "Audit" },
+          },
+        },
+      });
+      fixture.emitWire("inbound", {
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: HANDLE.backendSessionId,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "cursor-bg-1",
+            status: "completed",
+            rawOutput: { durationMs: 50, isBackground: true },
+          },
+        },
+      });
+      fixture.emitWire("inbound", {
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: HANDLE.backendSessionId,
+          update: {
+            sessionUpdate: "subagent_spawned",
+            subagentSessionId: "cursor-child-1",
+            _meta: { cursor: { toolCallId: "cursor-sub-1" } },
+          },
+        },
+      });
+      fixture.completeActiveTurn();
+      for await (const _event of turn1.events) void _event;
+      expect(await turn1.result).toMatchObject({ status: "completed" });
+      expect(port.backgroundTaskState?.()).toBeNull();
+
+      fixture.emitWire("inbound", {
+        jsonrpc: "2.0",
+        method: "cursor/task",
+        params: { sessionId: HANDLE.backendSessionId, toolCallId: "cursor-bg-1", description: "Audit", durationMs: 120 },
+      });
+      expect(port.backgroundTaskState?.()).toBeNull();
+
+      fixture.emitWire("inbound", {
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: HANDLE.backendSessionId,
+          update: {
+            sessionUpdate: "subagent_state_update",
+            subagentSessionId: "cursor-child-1",
+            state: "completed",
+            _meta: { cursor: { toolCallId: "cursor-sub-1" } },
+          },
+        },
+      });
+      expect(port.backgroundTaskState?.()).toEqual({ live: 0 });
+    } finally {
+      await port.close({ reason: "cursor background test complete" });
+    }
+  });
+
+  it("withholds Copilot quiet state while background subagents or unsettled background_tasks_changed events remain live", async () => {
+    const fixture = makeHarnessFixture("copilot");
+    const port = await fixture.open();
+    try {
+      const turn1 = port.startTurn({ requestId: "run-1:turn-1", text: "Run Copilot background subagent." });
+      fixture.emitWire("inbound", {
+        jsonrpc: "2.0",
+        method: COPILOT_ACP_EVENT_METHOD,
+        params: {
+          sessionId: HANDLE.backendSessionId,
+          type: "session.background_tasks_changed",
+          data: {},
+        },
+      });
+      fixture.emitWire("inbound", {
+        jsonrpc: "2.0",
+        method: COPILOT_ACP_EVENT_METHOD,
+        params: {
+          sessionId: HANDLE.backendSessionId,
+          agentId: "agent-bg-1",
+          type: "subagent.started",
+          data: { toolCallId: "copilot-sub-1", executionMode: "background" },
+        },
+      });
+      fixture.emitWire("inbound", {
+        jsonrpc: "2.0",
+        method: COPILOT_ACP_EVENT_METHOD,
+        params: {
+          sessionId: HANDLE.backendSessionId,
+          type: "session.idle",
+          data: { mode: "interactive" },
+        },
+      });
+      fixture.completeActiveTurn();
+      for await (const _event of turn1.events) void _event;
+      expect(await turn1.result).toMatchObject({ status: "completed" });
+      expect(port.backgroundTaskState?.()).toBeNull();
+
+      fixture.emitWire("inbound", {
+        jsonrpc: "2.0",
+        method: COPILOT_ACP_EVENT_METHOD,
+        params: {
+          sessionId: HANDLE.backendSessionId,
+          agentId: "agent-bg-1",
+          type: "subagent.completed",
+          data: { toolCallId: "copilot-sub-1" },
+        },
+      });
+      expect(port.backgroundTaskState?.()).toEqual({ live: 0 });
+
+      fixture.emitWire("inbound", {
+        jsonrpc: "2.0",
+        method: COPILOT_ACP_EVENT_METHOD,
+        params: {
+          sessionId: HANDLE.backendSessionId,
+          type: "session.background_tasks_changed",
+          data: {},
+        },
+      });
+      expect(port.backgroundTaskState?.()).toBeNull();
+    } finally {
+      await port.close({ reason: "copilot background test complete" });
     }
   });
 });

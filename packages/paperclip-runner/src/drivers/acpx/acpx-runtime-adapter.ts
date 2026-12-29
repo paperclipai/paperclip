@@ -12,6 +12,7 @@ import { resolveClaudeEffort, createClaudeEffortAdmission } from "./claude-effor
 import { CLAUDE_ASYNC_TASKS_CAPABILITY } from "./claude-background-tasks.js";
 import { ClaudeProviderCycles } from "./claude-provider-turns.js";
 import { createAcpxInlineImageTracker, type AcpxInlineImageTracker } from "./acp-inline-images.js";
+import { createAcpxProviderBackgroundTracker, type AcpxProviderBackgroundTracker } from "./provider-background-work.js";
 import { ANTIGRAVITY_MODEL_UNAVAILABLE, acpxProviderFailure, acpxTypedSessionFailureClientCapabilities, acpxTypedTerminalSessionFailure, type AcpxTerminalSessionFailure } from "./provider-failure.js";
 import type { QualifiedAcpxAgent } from "./qualified-profiles.js";
 import { AcpxTurnSettledError, type AcpxTurnControlMode } from "./turn-controls.js";
@@ -549,6 +550,10 @@ export async function openQualifiedAcpxRuntime(
     active: null, sessionIds: new Set(), steering: null, promptDispatch: null,
   };
   const inlineImages = createAcpxInlineImageTracker(options.cwd);
+  const providerBackgroundWork =
+    options.profile.agent !== "claude" && options.profile.agent !== "grok"
+      ? createAcpxProviderBackgroundTracker(options.profile.agent)
+      : null;
   const providerCycles = options.profile.agent === "claude" ? new ClaudeProviderCycles({
     sessionId: () => extensionBoundary.sessionIds.values().next().value ?? null,
     promptActive: () => extensionBoundary.active !== null && extensionBoundary.active !== providerCycleTurn.active,
@@ -781,6 +786,7 @@ export async function openQualifiedAcpxRuntime(
       }
       permissionReplies.observe(direction, message);
       grokSteering?.observe(direction, message);
+      providerBackgroundWork?.observe(direction, message);
       inlineImages.observe(direction, message);
       const active = extensionBoundary.active;
       // ACPX calls this synchronously before it writes an outbound message to
@@ -810,6 +816,7 @@ export async function openQualifiedAcpxRuntime(
       commandLaunches.count += 1;
       // Each stdio connection starts with fresh Copilot admission state.
       copilotPolicy?.connect();
+      providerBackgroundWork?.connect();
       modelGate.connect();
       bootRpcStartedAt.clear();
       claudePlanModeTracker?.connect();
@@ -1062,6 +1069,7 @@ export async function openQualifiedAcpxRuntime(
       providerCycles ? { cycles: providerCycles, turn: providerCycleTurn } : null,
       grokSteering,
       inlineImages,
+      providerBackgroundWork,
     );
   } catch (error) {
     const cleanupReason = "ACPX runtime identity validation failed";
@@ -1525,6 +1533,7 @@ function runtimePort(
   providerCycles?: { cycles: ClaudeProviderCycles; turn: { active: AcpxRuntimeExtensionTurn | null } } | null,
   grokSteering?: GrokLiveSteering | null,
   inlineImages?: AcpxInlineImageTracker | null,
+  providerBackgroundWork?: AcpxProviderBackgroundTracker | null,
 ): AcpxRuntimePort {
   extensionBoundary.sessionIds = new Set([identity.backendSessionId]);
   let cycleStream: AcpxProviderCycleStream | null = null;
@@ -1847,6 +1856,9 @@ function runtimePort(
         return grokSteering && !grokSteering.hasBackgroundedWork() ? { live: 0 } : null;
       }
       if (agent === "copilot" && copilotPolicy?.violation) {
+        return null;
+      }
+      if (providerBackgroundWork && !providerBackgroundWork.isQuiet()) {
         return null;
       }
       return { live: 0 };

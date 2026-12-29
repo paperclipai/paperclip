@@ -137,5 +137,37 @@ describe("Grok live steering", () => {
     const stray = session();
     stray.steering.observe("inbound", { method: "_x.ai/queue/changed", params: { sessionId: "s1", entries: [], runningPromptId: "task-completed-t1" } });
     expect((stray.steering as unknown as { hasBackgroundedWork(): boolean }).hasBackgroundedWork()).toBe(true);
+
+    const nativeBgCmd = session();
+    nativeBgCmd.tool();
+    nativeBgCmd.update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "t1",
+      status: "completed",
+      rawOutput: { type: "BackgroundTaskStarted", terminalId: "t1" },
+    });
+    expect(nativeBgCmd.steering.hasBackgroundedWork()).toBe(true);
+
+    const subagent = session();
+    subagent.update({
+      sessionUpdate: "tool_call",
+      toolCallId: "spawn-1",
+      title: "spawn_subagent",
+      rawInput: { description: "Audit", subagent_type: "explore", background: true },
+      _meta: { "x.ai/tool": { name: "spawn_subagent" } },
+    });
+    expect(subagent.steering.hasBackgroundedWork()).toBe(true);
+    subagent.update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "spawn-1",
+      status: "completed",
+      rawOutput: { type: "Text", text: "Subagent started in background.\nsubagent_id: sess-child-1\ntype: explore" },
+    });
+    expect(subagent.steering.hasBackgroundedWork()).toBe(true);
+    subagent.steering.observe("inbound", {
+      method: "_x.ai/session_notification",
+      params: { sessionId: "sess-child-1", update: { sessionUpdate: "subagent_finished", status: "completed" } },
+    });
+    expect(subagent.steering.hasBackgroundedWork()).toBe(false);
   });
 });
