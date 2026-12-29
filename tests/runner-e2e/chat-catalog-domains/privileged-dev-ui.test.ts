@@ -1,4 +1,5 @@
 import { createServer } from "node:http";
+import { connect } from "node:net";
 import { afterEach, describe, expect, it } from "vitest";
 import { startOwnedDevUi } from "./privileged-dev-ui.js";
 
@@ -58,5 +59,27 @@ describe("startOwnedDevUi", () => {
     const postApi = await fetch(new URL("/api/issues", devUi.origin), { method: "POST" });
     expect(postApi.status).toBe(403);
     expect(seenPost).toBe(false);
+  }, 30_000);
+
+  // The app opens its live-updates WebSocket on every page. The dev server does not
+  // proxy that upgrade, so nobody answers it, and Node drops an upgraded socket from
+  // closeAllConnections(): stop() used to wait for it forever.
+  it("stops while a page's unanswered live-updates connection is still open", async () => {
+    const devUi = await startOwnedDevUi({ input: { api: { baseURL: "http://127.0.0.1:1" } } as never });
+    const { hostname, port } = new URL(devUi.origin);
+    const socket = connect(Number(port), hostname);
+    socket.on("error", () => {});
+    const closed = new Promise<void>((resolve) => socket.once("close", () => resolve()));
+    socket.write(`GET /api/companies/company/events/ws HTTP/1.1\r\nHost: ${hostname}:${port}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n`
+      + "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n");
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const outcome = await Promise.race([devUi.stop().then(() => "stopped"),
+        new Promise<string>((resolve) => { timer = setTimeout(() => resolve("still waiting"), 10_000); })]);
+      expect(outcome).toBe("stopped");
+      await closed;
+    } finally { clearTimeout(timer); socket.destroy(); }
+    await expect(fetch(devUi.origin)).rejects.toThrow();
   }, 30_000);
 });
