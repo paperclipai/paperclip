@@ -17776,8 +17776,6 @@ export function issueRoutes(
       // own run (for example handing work to a signoff reviewer).
       const issueMutationStopId = randomUUID();
       if (req.actor.source !== "mcp_oauth" && assigneeWillChange && existing.assigneeAgentId) {
-        // A refused handoff must leave the reviewer able to retry. The update
-        // checks again under the row lock in case dependencies change.
         if (transition.decision?.outcome === "changes_requested" && updateFields.status === "in_progress") {
           await assertNoUnresolvedBlockers(db, existing.companyId, existing.id, req.body.blockedByIssueIds);
         }

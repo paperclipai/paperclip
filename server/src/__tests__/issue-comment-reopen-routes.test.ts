@@ -204,6 +204,7 @@ vi.mock("../services/instance-settings.js", () => ({
 }));
 
 vi.mock("../services/issues.js", () => ({
+  assertNoUnresolvedBlockers: vi.fn(async () => undefined),
   issueService: () => mockIssueService,
 }));
 
