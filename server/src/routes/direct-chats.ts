@@ -3,7 +3,8 @@ import type { Db } from "@paperclipai/db";
 import { listDirectChatMessagesQuerySchema, listDirectChatsQuerySchema, markDirectChatReadSchema, sendDirectChatMessageSchema } from "@paperclipai/shared";
 import { badRequest, forbidden } from "../errors.js";
 import { validate } from "../middleware/validate.js";
-import { directChatService, logActivity } from "../services/index.js";
+import { directChatService, logActivity, publishActivity } from "../services/index.js";
+import type { ActivityPublication } from "../services/activity-log.js";
 import { assertCompanyAccess, getActorInfo } from "./authz.js";
 
 /** Conversations between people; agents and unauthenticated callers are refused. */
@@ -47,11 +48,14 @@ export function directChatRoutes(db: Db) {
     assertCompanyAccess(req, companyId);
     const userId = requireBoardUser(req);
     const otherUserId = req.params.userId as string;
-    const { message, chatId, created } = await svc.send(companyId, userId, otherUserId, req.body);
-    if (created) {
-      const actor = getActorInfo(req);
+    const actor = getActorInfo(req);
+    const publications: ActivityPublication[] = [];
+    // The activity entry is saved with the message. If it were written after,
+    // a failure there would fail the request with the message already saved,
+    // and the repeat would find the message and never record or announce it.
+    const { message, created } = await svc.send(companyId, userId, otherUserId, req.body, async (tx, sent) => {
       // Identifiers only, never the text. The live event reaches the two people and nobody else.
-      await logActivity(db, {
+      await logActivity(tx as unknown as Db, {
         companyId,
         actorType: actor.actorType,
         actorId: actor.actorId,
@@ -60,10 +64,12 @@ export function directChatRoutes(db: Db) {
         agentApiKeyId: actor.agentApiKeyId,
         action: "direct_chat.message_created",
         entityType: "direct_chat",
-        entityId: chatId,
-        details: { messageId: message.id, recipientUserIds: [otherUserId] },
-      });
-    }
+        entityId: sent.chatId,
+        details: { messageId: sent.message.id, recipientUserIds: [otherUserId] },
+      }, publications);
+    });
+    // Announced only after the commit, so a reader that refetches finds the message.
+    for (const publication of publications) publishActivity(publication);
     res.status(created ? 201 : 200).json(message);
   });
 
