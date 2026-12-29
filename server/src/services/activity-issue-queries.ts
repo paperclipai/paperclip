@@ -159,6 +159,7 @@ export const lateralActivityLogColumns = {
   entityId: sql`al_lat."entity_id"`.mapWith(activityLog.entityId),
   agentId: sql`al_lat."agent_id"`.mapWith(activityLog.agentId),
   runId: sql`al_lat."run_id"`.mapWith(activityLog.runId),
+  apiKeyId: sql`al_lat."api_key_id"`.mapWith(activityLog.apiKeyId),
   responsibleUserId: sql`al_lat."responsible_user_id"`.mapWith(activityLog.responsibleUserId),
   details: sql`al_lat."details"`.mapWith(activityLog.details),
   createdAt: sql`al_lat."created_at"`.mapWith(activityLog.createdAt),

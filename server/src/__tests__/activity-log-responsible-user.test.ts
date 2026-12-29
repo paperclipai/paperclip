@@ -22,6 +22,7 @@ import {
   logActivitiesBatch,
   logActivity,
   persistActivity,
+  prepareTransactionalIssueActivityWrite,
   resolveResponsibleUserIdForActivity,
   type ActivityPublication,
   type LogActivityInput,
@@ -530,6 +531,40 @@ describeEmbeddedPostgres("logActivity attribution stamping", () => {
       { actorId: "second-row", apiKeyId: boardApiKeyId },
     ]));
     expect(rows).toHaveLength(3);
+  });
+
+  it("stamps the request key on the row and the publication of a transactional activity write", async () => {
+    const companyId = randomUUID();
+    const boardApiKeyId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip Transactional Writes",
+      issuePrefix: `X${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+
+    const postCommitPublications: ActivityPublication[] = [];
+    await withRequestActor({ type: "board", userId: "board-key-user", keyId: boardApiKeyId, source: "board_key" }, () =>
+      db.transaction(async (tx) => {
+        const write = await prepareTransactionalIssueActivityWrite(tx as unknown as Db, activityInput({
+          companyId, actorType: "user", actorId: "board-key-user", agentId: null,
+          entityType: "company", entityId: companyId, details: { step: "transactional" },
+        }), postCommitPublications);
+        await write.executeInsert();
+      }),
+    );
+
+    const rows = await db
+      .select({ apiKeyId: activityLog.apiKeyId })
+      .from(activityLog)
+      .where(eq(activityLog.companyId, companyId));
+    expect(rows).toEqual([{ apiKeyId: boardApiKeyId }]);
+    expect(postCommitPublications).toHaveLength(1);
+    expect(postCommitPublications[0]?.payload).toMatchObject({
+      apiKeyId: boardApiKeyId,
+      details: { step: "transactional" },
+    });
   });
 
   it("reuses a supplied redactor and skips nested savepoints when persistActivity runs inside a PgTransaction", async () => {

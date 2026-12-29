@@ -411,6 +411,7 @@ export async function prepareTransactionalIssueActivityWrite(
   await notifyIssueActivitySideEffects(tx, input);
   const publication = buildActivityPublication(
     input,
+    prepared.apiKeyId,
     prepared.redactedDetails,
     prepared.responsibleUserId,
   );
