@@ -958,30 +958,34 @@ describe.skipIf(!support.supported)("chat bootstrap cb_runs and cb_comments Post
       originKind: "responsibility_dashboard",
       originId: "other-dashboard-owner",
     }).returning();
-    const tiedAt = new Date("2026-02-06T00:00:00.123456Z");
     const tieHigh = "ffffffff-ffff-4fff-8fff-ffffffffffff";
     const tieMid = "88888888-8888-4888-8888-888888888888";
     const tieLow = "11111111-1111-4111-8111-111111111111";
-    await db.insert(activityLog).values([
-      ...Array.from({ length: 134 }, (_, idx) => ({
-        id: `aaaa0000-0000-4000-8000-${String(idx + 1).padStart(12, "0")}`,
-        companyId,
-        actorType: "system",
-        actorId: "system",
-        action: "issue.updated",
-        entityType: "issue",
-        entityId: privateDashboardIssue!.id,
-        details: { hiddenIdx: idx },
-        createdAt: tiedAt,
-      })),
-      { id: tieLow, companyId, actorType: "user", actorId: userId, action: "tie.low", entityType: "issue", entityId: issueA!.id, details: {}, createdAt: tiedAt },
-      { id: tieHigh, companyId, actorType: "agent", actorId: agentId, action: "tie.high", entityType: "issue", entityId: issueA!.id, details: {}, createdAt: tiedAt },
-      { id: tieMid, companyId, actorType: "user", actorId: "local-board", action: "tie.mid", entityType: "issue", entityId: issueA!.id, details: {}, createdAt: tiedAt },
-    ]);
+    const subMsAfter = "22222222-2222-4222-8222-222222222222";
+    await db.execute(sql`
+      insert into activity_log (id, company_id, actor_type, actor_id, action, entity_type, entity_id, details, created_at)
+      select
+        ('aaaa0000-0000-4000-8000-' || lpad(n::text, 12, '0'))::uuid,
+        ${companyId}::uuid,
+        'system',
+        'system',
+        'issue.updated',
+        'issue',
+        ${privateDashboardIssue!.id}::text,
+        jsonb_build_object('hiddenIdx', n),
+        '2026-02-06T00:00:00.123456Z'::timestamptz
+      from generate_series(1, 134) n
+      union all
+      values
+        (${tieLow}::uuid, ${companyId}::uuid, 'user', ${userId}::text, 'tie.low', 'issue', ${issueA!.id}::text, '{}'::jsonb, '2026-02-06T00:00:00.123456Z'::timestamptz),
+        (${tieHigh}::uuid, ${companyId}::uuid, 'agent', ${agentId}::text, 'tie.high', 'issue', ${issueA!.id}::text, '{}'::jsonb, '2026-02-06T00:00:00.123456Z'::timestamptz),
+        (${tieMid}::uuid, ${companyId}::uuid, 'user', 'local-board', 'tie.mid', 'issue', ${issueA!.id}::text, '{}'::jsonb, '2026-02-06T00:00:00.123456Z'::timestamptz),
+        (${subMsAfter}::uuid, ${companyId}::uuid, 'user', 'local-board', 'tie.subms', 'issue', ${issueA!.id}::text, '{}'::jsonb, '2026-02-06T00:00:00.123100Z'::timestamptz)
+    `);
 
     const tiedList = await actSvc.list({ companyId, limit: 10, dashboardUserId: userId });
     const tiedNamed = await actSvc.listWithActorNames({ companyId, limit: 10, dashboardUserId: userId });
-    expect(tiedList.slice(0, 3).map((row) => row.id)).toEqual([tieHigh, tieMid, tieLow]);
-    expect(tiedNamed.slice(0, 3).map((row) => row.id)).toEqual([tieHigh, tieMid, tieLow]);
+    expect(tiedList.slice(0, 4).map((row) => row.id)).toEqual([tieHigh, tieMid, tieLow, subMsAfter]);
+    expect(tiedNamed.slice(0, 4).map((row) => row.id)).toEqual([tieHigh, tieMid, tieLow, subMsAfter]);
   }, 60_000);
 });
