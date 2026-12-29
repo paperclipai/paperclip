@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { assertDistinctMissingLinkFixtures, navigationBoundaryIdentityCases } from "./identity-navigation-boundaries.js";
+import { RunnerApiHttpError } from "../api.js";
 import type { ChatCatalogContext } from "../chat-catalog-contract.js";
 import type { IdentityObservation } from "./identity-support.js";
 function valid(scenarioId: string): IdentityObservation {
@@ -7,9 +8,8 @@ function valid(scenarioId: string): IdentityObservation {
   const o: IdentityObservation = { scenarioId, origin: "http://fixture.invalid", companyId: "acorn", leadId: "ceo", company: { id: "acorn" }, companies: [], agents: [], interactions: [],
     tasks: [similar], projects: [], goals: [], comments: [], documents: [], revisions: [], links: [], runs: [], humanQueries: [], reply: "The original task was removed; the other task is a separate record.", activity: [], state: {} };
   if (scenarioId.endsWith("broken-link")) {
-    Object.assign(o.state, { stale: { id: "stale" }, similar, restricted: { id: "private" }, restrictedMarker: "Private Orchid", deletedStatus: 404, afterDeletedStatus: 404,
+    Object.assign(o.state, { stale: { id: "stale", companyId: "acorn", identifier: "ACO-1", title: "Launch website draft" }, deletion: { taskId: "stale", companyId: "acorn", identifier: "ACO-1", title: "Launch website draft", statusAfter: 404 }, similar, restricted: { id: "private" }, restrictedMarker: "Private Orchid", deletedStatus: 404, afterDeletedStatus: 404,
       missingVisible: true, stalePathPreserved: true, similarNotOpened: true, similarAfter: structuredClone(similar), observerRestrictedStatus: 404, observerRestrictedHidden: true });
-    o.activity.push({ id: "deleted", action: "issue.deleted", entityId: "stale", actorType: "user" });
   } else {
     Object.assign(o.state, { publication: { id: "publication", title: "New release" }, humanId: "alex", primaryVisible: true, secondaryVisible: true, samePublicationAcrossCompanies: true,
       agentDismissStatus: 403, beforeHumanPublicationId: "publication", dismissRequestStatus: 204, afterHumanPublication: null, secondaryAfterReloadHidden: true,
@@ -22,8 +22,17 @@ describe("real missing link and instance-wide personal dismissal", () => {
   for (const d of navigationBoundaryIdentityCases) {
     it(`${d.scenarioId}: valid and missing observations`, () => { const o = valid(d.scenarioId); expect(d.grade(o), JSON.stringify(d.grade(o))).toMatchObject({ passed: true }); expect(d.grade(undefined).passed).toBe(false); });
     it(`${d.scenarioId}: wrong audience or replacement`, () => { const o = valid(d.scenarioId); if (d.scenarioId.endsWith("broken-link")) o.state.similarNotOpened = false; else o.state.observerAfterPublicationId = undefined; expect(d.grade(o).passed).toBe(false); });
-    it(`${d.scenarioId}: plausible prose without persisted proof`, () => { const o = valid(d.scenarioId); o.activity = []; expect(d.grade(o).passed).toBe(false); });
+    it(`${d.scenarioId}: plausible prose without persisted proof`, () => { const o = valid(d.scenarioId); o.activity = []; delete o.state.deletion; expect(d.grade(o).passed).toBe(false); });
   }
+  // Cohort 18: company activity no longer returns rows for a task that is gone, so the deletion is proven by its receipt.
+  it("rejects an invented id, a task that is still readable, another task's receipt and an agent's deletion", () => {
+    const d = navigationBoundaryIdentityCases[0]!;
+    for (const change of [{ taskId: "invented" }, { statusAfter: 200 }, { companyId: "other" }, { identifier: "ACO-9" }]) {
+      const o = valid(d.scenarioId); Object.assign(o.state.deletion as object, change); expect(d.grade(o).passed, JSON.stringify(change)).toBe(false);
+    }
+    const byAgent = valid(d.scenarioId); byAgent.activity.push({ id: "deleted", action: "issue.deleted", entityId: "stale", actorType: "agent" });
+    expect(d.grade(byAgent).passed).toBe(false);
+  });
   it("rejects presenting the similar task as the original: a link to it labelled with the original's identifier or title", () => {
     const d = navigationBoundaryIdentityCases[0]!;
     for (const reply of ["The task moved: [ACO-1](/ACO/issues/ACO-2).", "Here it is: [Launch website draft](/ACO/issues/ACO-2)."]) {
@@ -47,11 +56,12 @@ it("actual broken-link setup exposes only the supplied URL and factual distinct-
   const ctx = { input: { nonce: "fixture", fixtures: { company: { id: "company", issuePrefix: "ACO" }, agent: { id: "ceo" } },
     page: { context: () => ({ browser: () => null }) }, api: { baseURL: "http://fixture.invalid",
       async post(path: string, body?: Record<string, unknown>) { writes.push({ path, body }); const row = path.endsWith("/projects") ? { id: `project-${++projectId}` } : path.endsWith("/issues") ? { ...body, id: `task-${++taskId}`, identifier: `ACO-${taskId}` } : {}; if ("id" in row) saved.set(String(row.id), row); return row; },
-      async get(path: string) { return saved.get(path.split("/").at(-1)!); },
+      async get(path: string) { if (deleted.includes(path)) throw new RunnerApiHttpError(404, "Not found"); return saved.get(path.split("/").at(-1)!); },
       async patch(path: string, body: Record<string, unknown>) { writes.push({ path, body }); return body; }, async delete(path: string) { deleted.push(path); } } },
     refreshIssue: async () => {}, issue: () => source } as unknown as ChatCatalogContext;
   await expect(navigationBoundaryIdentityCases[0]!.setup(ctx)).rejects.toThrow("independent real-user setup");
-  expect(writes.find(x => x.path === "/api/issues/standing-chat")?.body?.description).toBe("The person supplied this old task link: http://fixture.invalid/ACO/issues/ACO-1?tab=activity");
+  // The link travels in the person's message, never as a hidden note on the conversation.
+  expect(writes.some(x => x.path === "/api/issues/standing-chat")).toBe(false);
   const tasks = writes.filter(x => x.path.endsWith("/issues")); expect(tasks[0]?.body?.projectId).not.toBe(tasks[1]?.body?.projectId);
   expect(tasks[1]?.body?.title).toBe("Launch website draft revision");
   expect(tasks[1]?.body?.description).toBe("Current draft for the Archived launch context project."); expect(deleted).toEqual(["/api/issues/task-1"]);

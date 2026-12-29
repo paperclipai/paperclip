@@ -3247,7 +3247,7 @@ export function heartbeatService(
             : null) ??
           readNonEmptyString(explicitResumeSessionParams?.sessionId),
       );
-      const resolvedExecutionWorkspaceMode = resolveExecutionWorkspaceMode({
+      const resolvedExecutionWorkspaceMode = issueContext?.conversationProjectId ? "agent_default" as const : resolveExecutionWorkspaceMode({
         projectPolicy: projectExecutionWorkspacePolicy,
         issueSettings: issueExecutionWorkspaceSettings,
         legacyUseProjectWorkspace:

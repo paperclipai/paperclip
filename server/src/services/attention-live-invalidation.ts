@@ -64,10 +64,43 @@ const ATTENTION_NEUTRAL_HEARTBEAT_RUN_COLUMNS: ReadonlySet<string> = new Set([
   "lastOutputBytes",
   "logBytes",
   "lastUsefulActionAt",
+  "usageJson",
+  "costAccountingPending",
+  "costAccountedAt",
+  "accountingProjectionVersion",
+  "accountingLastAttemptAt",
+  "accountingLastError",
+  "accountingAttemptCount",
+  "logStore",
+  "logRef",
+  "logSha256",
+  "logCompressed",
+  "controllerBootId",
+  "controllerLeaseExpiresAt",
+  "controllerProcess",
+  "executionControlDeadlineAt",
+  "processPid",
+  "processGroupId",
+  "processStartedAt",
+  "processHostHash",
+  "legacyProcessSettlement",
+  "runnerProfileJson",
+  "nativePhase",
+  "nativePhaseUpdatedAt",
 ]);
 
-export function shouldInvalidateAttentionSummaryForHeartbeatRunUpdate(set: unknown): boolean {
+const ATTENTION_NEUTRAL_AGENT_COLUMNS: ReadonlySet<string> = new Set(["lifecycleOperation", "lifecycleError"]);
+
+function changesColumnOutside(set: unknown, neutralColumns: ReadonlySet<string>): boolean {
   if (!isPlainRow(set)) return true;
   const columns = Object.keys(set).filter((column) => column !== "updatedAt" && set[column] !== undefined);
-  return columns.length === 0 || columns.some((column) => !ATTENTION_NEUTRAL_HEARTBEAT_RUN_COLUMNS.has(column));
+  return columns.length === 0 || columns.some((column) => !neutralColumns.has(column));
+}
+
+export function shouldInvalidateAttentionSummaryForHeartbeatRunUpdate(set: unknown): boolean {
+  return changesColumnOutside(set, ATTENTION_NEUTRAL_HEARTBEAT_RUN_COLUMNS);
+}
+
+export function shouldInvalidateAttentionSummaryForAgentUpdate(set: unknown): boolean {
+  return changesColumnOutside(set, ATTENTION_NEUTRAL_AGENT_COLUMNS);
 }

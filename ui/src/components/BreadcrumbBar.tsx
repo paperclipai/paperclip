@@ -73,9 +73,11 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
   const {
     breadcrumbs,
     breadcrumbToolbar,
+    breadcrumbToolbarAction,
     breadcrumbPanelControl,
     mobileToolbar,
   } = useBreadcrumbs();
+  const resolvedToolbarAction = toolbarAction ?? breadcrumbToolbarAction;
   const { toggleSidebar, isMobile } = useSidebar();
   const { panelVisible, togglePanelVisible } = usePanel();
   const { selectedCompanyId, selectedCompany } = useCompany();
@@ -106,7 +108,7 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
   const globalToolbarSlots = (
     <GlobalToolbar
       context={globalToolbarSlotContext}
-      pageToolbar={isMobile ? null : <>{breadcrumbToolbar}{toolbarAction}</>}
+      pageToolbar={isMobile ? null : <>{breadcrumbToolbar}{resolvedToolbarAction}</>}
     />
   );
 
