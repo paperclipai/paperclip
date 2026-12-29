@@ -1,6 +1,6 @@
 import { and, asc, eq, gte, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
 import { agents, companies, heartbeatRuns, type Db } from "@paperclipai/db";
-import { duetPickupWindow } from "../modules/external-agents/index.js";
+import { duetPickupWindow, excludeWaitingMuseRuns } from "../modules/external-agents/index.js";
 import { availableDuetBindings } from "./external-bot-authority.js";
 import { instanceSettingsService, isTruthyRuntimeEnvValue, resolveWorktreeRunExecutionActivation } from "./instance-settings.js";
 import { maxConcurrentRunsSql } from "./heartbeat/timer-policy.js";
@@ -32,7 +32,7 @@ type PageCursor = UndispatchedQueuedRunCursor;
 
 /** One page of undispatched queued runs. Live runs are counted once per agent. */
 export function undispatchedQueuedRunPageQuery(db: Db, companyId: string | undefined, createdAfter: Date | null | undefined,
-  after: PageCursor | null, limit: number, availableBindingIds: readonly string[] = []) {
+  after: PageCursor | null, limit: number, forRedrive = false, availableBindingIds: readonly string[] = []) {
   const pickup = duetPickupWindow(availableBindingIds, true);
   const liveRuns = db.select({ companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
     count: sql<number>`count(*)`.as("live_count") }).from(heartbeatRuns)
@@ -55,6 +55,7 @@ export function undispatchedQueuedRunPageQuery(db: Db, companyId: string | undef
     .where(and(
       eq(heartbeatRuns.status, "queued"),
       or(isNull(pickup.bindingId), isNotNull(pickup.pickedUpAt)),
+      forRedrive ? excludeWaitingMuseRuns(db) : undefined,
       companyId ? eq(heartbeatRuns.companyId, companyId) : undefined,
       createdAfter ? gte(heartbeatRuns.createdAt, createdAfter) : undefined,
       eq(companies.status, "active"),
@@ -71,19 +72,19 @@ export function undispatchedQueuedRunPageQuery(db: Db, companyId: string | undef
     .limit(limit);
 }
 
-/** Every undispatched queued run, read page by page with no cap; one
+/** Every queued run eligible for redrive, read page by page with no cap; one
  * company's runs when `companyId` is given. `createdAfter` is the worktree
  * execution cutoff: dispatch never starts a run created before it. */
 export async function listUndispatchedQueuedRuns(db: Db,
   options: { companyId?: string; createdAfter?: Date | null; pageSize?: number } = {}):
   Promise<UndispatchedQueuedRun[]> {
-  return (await readUndispatchedQueuedRuns(db, options)).runs;
+  return (await readUndispatchedQueuedRuns(db, { ...options, forRedrive: true })).runs;
 }
 
 /** Reads from `after` until the set ends or `maxRuns` rows were read. `next`
  * is where a later read continues, or null when the set was read to its end. */
 export async function readUndispatchedQueuedRuns(db: Db, options: { companyId?: string; createdAfter?: Date | null;
-  pageSize?: number; after?: UndispatchedQueuedRunCursor | null; maxRuns?: number } = {}):
+  pageSize?: number; after?: UndispatchedQueuedRunCursor | null; maxRuns?: number; forRedrive?: boolean } = {}):
   Promise<{ runs: UndispatchedQueuedRun[]; next: UndispatchedQueuedRunCursor | null }> {
   const pageSize = options.pageSize ?? UNDISPATCHED_PAGE_SIZE;
   const maxRuns = options.maxRuns ?? Number.POSITIVE_INFINITY;
@@ -92,7 +93,8 @@ export async function readUndispatchedQueuedRuns(db: Db, options: { companyId?: 
   let after: PageCursor | null = options.after ?? null;
   for (;;) {
     const want = Math.min(pageSize, maxRuns - runs.length);
-    const page = await undispatchedQueuedRunPageQuery(db, options.companyId, options.createdAfter, after, want, availableBindingIds);
+    // A connection awaiting repair must remain visible in ownership diagnostics.
+    const page = await undispatchedQueuedRunPageQuery(db, options.companyId, options.createdAfter, after, want, options.forRedrive, availableBindingIds);
     runs.push(...page.map(({ cursorAt: _cursorAt, ...run }) => run));
     if (page.length < want) return { runs, next: null };
     const last = page[page.length - 1]!;

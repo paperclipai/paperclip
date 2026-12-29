@@ -271,4 +271,19 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     expect(document.body.textContent).toContain("Reconnect Maia in Acme to your personal Muse. This keeps the same Paperclip agent.");
     expect(Array.from(document.body.querySelectorAll("button")).some(button => button.textContent === "Reconnect Muse")).toBe(true);
   });
+
+  it("shows receiver recovery in an otherwise completed Muse invitation", () => {
+    root = createRoot(host);
+    flushSync(() => root!.render(<Dialog open onOpenChange={vi.fn()}>
+      <ExternalAgentInviteContent preset="muse" prompt="" companyName="Acme"
+        museConnection={{ paired: true, receiverDetected: true, backgroundReplyVerified: true, ready: true, receiverContactStale: true }}
+        connection={{ phase: "waiting" }} onSelect={vi.fn()} onBack={vi.fn()} onClose={vi.fn()}
+        onCopied={vi.fn()} onRetry={vi.fn()} onNewPrompt={vi.fn()} />
+    </Dialog>));
+
+    expect(document.body.textContent).toContain("Check your Muse connection");
+    expect(document.body.textContent).not.toContain("Muse is connected");
+    expect(document.body.textContent).not.toContain("Paste the setup prompt");
+    expect(document.querySelector('a[href="https://muse.ai"]')?.textContent).toBe("Open Muse");
+  });
 });
