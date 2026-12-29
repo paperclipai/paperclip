@@ -49,6 +49,8 @@ export interface DirectChatPerson {
   unread: number;
 }
 
+const NO_PEOPLE: DirectChatPerson[] = [];
+
 /**
  * The people the viewer can talk to: those they already talk to first, most
  * recent first, then everyone else by name. One source for the chat list and
@@ -152,7 +154,10 @@ export function useDirectChatPeople(companyId: string | null, search = "") {
         : countQuery.error && countQuery.data === undefined
           ? { error: countQuery.error, action: "count your unread conversations", retry: () => void countQuery.refetch(), retrying: countQuery.isFetching }
           : null;
-  return { enabled: enabled && !!currentUserId, people, failure, older };
+  // With Chat sharing off, what an earlier read left in the cache is not
+  // offered: every action on it would call an API that is now disabled.
+  if (!enabled) return { enabled: false, people: NO_PEOPLE, failure: null, older: null };
+  return { enabled: !!currentUserId, people, failure, older };
 }
 
 /**

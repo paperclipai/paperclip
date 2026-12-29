@@ -4,16 +4,16 @@ import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { DirectChatPeopleNav } from "./DirectChatPeopleNav";
+import { DirectChatPeopleNav, useDirectChatPeople } from "./DirectChatPeopleNav";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const api = vi.hoisted(() => ({ list: vi.fn(), directory: vi.fn(), unreadCount: vi.fn() }));
+const api = vi.hoisted(() => ({ list: vi.fn(), directory: vi.fn(), unreadCount: vi.fn(), sharing: { on: true } }));
 
 vi.mock("@/api/directChats", () => ({ directChatsApi: { list: api.list, unreadCount: (...args: unknown[]) => api.unreadCount(...args) } }));
 vi.mock("@/api/access", () => ({ accessApi: { listUserDirectory: api.directory } }));
 vi.mock("@/api/auth", () => ({ authApi: { getSession: async () => ({ user: { id: "user-0" }, session: { userId: "user-0" } }) } }));
-vi.mock("@/hooks/useChatSharingEnabled", () => ({ useChatSharingEnabled: () => true }));
+vi.mock("@/hooks/useChatSharingEnabled", () => ({ useChatSharingEnabled: () => api.sharing.on }));
 vi.mock("@/lib/router", () => ({
   useLocation: () => ({ pathname: "/chats" }),
   Link: ({ children, to, onClick }: { children: ReactNode; to: string; onClick?: () => void }) => <a href={to} onClick={onClick}>{children}</a>,
@@ -35,6 +35,7 @@ describe("DirectChatPeopleNav", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     api.unreadCount.mockResolvedValue({ count: 0 });
+    api.sharing.on = true;
     client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     container = document.createElement("div");
     document.body.appendChild(container);
@@ -166,6 +167,36 @@ describe("DirectChatPeopleNav", () => {
     expect(api.list).toHaveBeenLastCalledWith("company-1", moved[199]!.lastMessageAt);
     expect(container.querySelectorAll("a")).toHaveLength(203);
     expect(container.querySelector('a[href="/chats/people/gone-199"]')).not.toBeNull();
+  });
+
+  it("offers no people, paging or failure once Chat sharing is turned off", async () => {
+    api.directory.mockResolvedValue(people(1));
+    api.list.mockImplementation(async (_companyId: string, before?: string) => {
+      if (before) throw new Error("older unavailable");
+      return Array.from({ length: 200 }, (_unused, index) => ({
+        id: `chat-${index}`, companyId: "company-1", userId: `gone-${index}`, unreadCount: 0,
+        lastMessageAt: new Date(1_800_000_000_000 - index * 60_000).toISOString(),
+        lastMessage: { authorUserId: `gone-${index}`, body: "Hi", shareId: null, createdAt: new Date(1_800_000_000_000 - index * 60_000).toISOString() },
+      }));
+    });
+    let seen: ReturnType<typeof useDirectChatPeople> | null = null;
+    function Probe() {
+      seen = useDirectChatPeople("company-1");
+      return null;
+    }
+    await render(<Probe />);
+    expect(seen!.enabled).toBe(true);
+    expect(seen!.older).not.toBeNull();
+    await act(async () => { seen!.older!.load(); });
+    await render(<Probe />);
+    expect(seen!.failure).not.toBeNull();
+
+    api.sharing.on = false;
+    await render(<Probe />);
+    expect(seen!.enabled).toBe(false);
+    expect(seen!.people).toEqual([]);
+    expect(seen!.older).toBeNull();
+    expect(seen!.failure).toBeNull();
   });
 
   it("does not carry older conversations over to another company", async () => {
