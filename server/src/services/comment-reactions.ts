@@ -1,11 +1,13 @@
 import { and, asc, count, eq } from "drizzle-orm";
-import { heartbeatRuns, issueCommentReactions, type Db } from "@paperclipai/db";
+import { agents, heartbeatRuns, issueCommentReactions, type Db } from "@paperclipai/db";
 import type { CommentReaction } from "@paperclipai/shared";
 import { inUuidArray } from "../database-id-filter.js";
 import { conflict, unprocessable } from "../errors.js";
 import { findLiveComment, turnMessageId } from "./comment-replies.js";
 
 const MAX_REACTIONS_PER_ACTOR = 8;
+export const CHAT_MESSAGE_SEEN_EMOJI = "👀";
+const PROVIDERS_WITH_OWN_CHAT_SIGNS = ["openai_dot", "grok_bot", "muse"];
 type Connection = Pick<Db, "select" | "selectDistinct">;
 type Actor = { userId: string; agentId?: undefined; runId?: null } | { agentId: string; userId?: undefined; runId: string };
 
@@ -56,4 +58,17 @@ export async function changeCommentReaction(db: Db, input: {
       .onConflictDoNothing().returning({ id: issueCommentReactions.id })).length > 0;
   }
   return { commentId, changed, reactions: (await loadCommentReactions(db, companyId, [commentId])).get(commentId) ?? [] };
+}
+
+export async function markChatMessageSeen(tx: Pick<Db, "select" | "insert">, message: {
+  companyId: string; issueId: string; commentId: string; agentId: string; body: string;
+}) {
+  const { companyId, issueId, commentId, agentId } = message;
+  if (/^\s*\//.test(message.body)) return;
+  const [agent] = await tx.select({ status: agents.status, adapterType: agents.adapterType, adapterConfig: agents.adapterConfig })
+    .from(agents).where(and(eq(agents.id, agentId), eq(agents.companyId, companyId)));
+  if (!agent || ["paused", "terminated"].includes(agent.status)) return;
+  if (agent.adapterType === "paperclip_runner" && PROVIDERS_WITH_OWN_CHAT_SIGNS.includes(String(agent.adapterConfig?.provider))) return;
+  await tx.insert(issueCommentReactions).values({ companyId, issueId, commentId, agentId, emoji: CHAT_MESSAGE_SEEN_EMOJI })
+    .onConflictDoNothing();
 }
