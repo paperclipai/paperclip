@@ -964,6 +964,7 @@ function createFakeAdmissionReader(overrides: Partial<WakeAdmissionReader> = {})
     isSameExecutionAgent: vi.fn(async () => true),
     matchesActiveWakeActor: vi.fn(async () => true),
     findExistingDeferredWake: vi.fn(async () => null),
+    readConversationBatch: vi.fn(async () => ({ joinsSavedWake: false, joinsActiveRun: false })),
     ...overrides,
   };
 }

@@ -56,6 +56,7 @@ import {
 } from "../../../services/durable-chat-wakeup.js";
 import { isExternalChatWaitAuthorizationContention } from "../../../services/native-runtime/chat-attachment-reuse.js";
 import { isRetiredExternalChatQuestionSource } from "../../../services/question-response-delivery.js";
+import { inUuidArray } from "../../../database-id-filter.js";
 import { HttpError } from "../../../errors.js";
 import { evaluateAgentInvokabilityFromDb } from "../../../services/agent-invokability.js";
 import { issueTreeControlService, isVerifiedIssueTreeControlInteractionWake } from "../../../services/issue-tree-control.js";
@@ -75,7 +76,7 @@ import {
   withQueuedCommentIdsInWakePayload,
 } from "../../../lib/queued-comment-context.js";
 import { CHAT_CONVERSATION_ID_KEY, extractWakeCommentIds, readWakeChatConversationId } from "../../run-dispatch/index.js";
-import { deferredWakeHoldsNoOtherConversation, otherConversationCommentIds, splitOtherConversationMessages } from "./chat-conversation-batch.js";
+import { deferredWakeHoldsNoOtherConversation, joinableConversationWake, waitingConversationReset, otherConversationCommentIds, splitOtherConversationMessages } from "./chat-conversation-batch.js";
 import { hasInteractionContinuationWakeContext } from "../domain/context.js";
 import { decidePreDrain, type PreDrainFacts } from "../domain/policy.js";
 import {
@@ -1095,7 +1096,7 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
     },
 
     async findExistingDeferredWake(
-      { companyId, agentId, issueId, chatConversationId, durableActor },
+      { companyId, agentId, issueId, chatConversationId, conversation, durableActor },
     ) {
       assertAdmissionCompany(admittedCompanyId, companyId);
       const row = await tx
@@ -1120,6 +1121,7 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
                   deferredWakeHoldsNoOtherConversation(companyId, chatConversationId),
                 ]
               : []),
+            ...(conversation ? [joinableConversationWake(companyId, issueId, chatConversationId ?? null)] : []),
             ...(durableActor
               ? [
                   durableActor.type === null
@@ -1149,6 +1151,27 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
         payload,
         deferredContext: parseObject(payload[DEFERRED_WAKE_CONTEXT_KEY]),
         coalescedCount: row.coalescedCount,
+      };
+    },
+
+    async readConversationBatch({ companyId, issueId, commentId, chatConversationId, activeRunContext }) {
+      assertAdmissionCompany(admittedCompanyId, companyId);
+      const activeIds = queuedCommentIdsFromRunContext(activeRunContext).filter((id) => isUuidLike(id));
+      const [message, ...active] = !commentId || !isUuidLike(commentId) ? [] : await tx
+        .select({ id: issueComments.id, body: issueComments.body, authorUserId: issueComments.authorUserId,
+          createdByRunId: issueComments.createdByRunId })
+        .from(issueComments)
+        .where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
+          inUuidArray(issueComments.id, [commentId, ...activeIds])))
+        .then((rows) => [...rows].sort((left, right) => Number(right.id === commentId) - Number(left.id === commentId)));
+      if (message?.id !== commentId || !message?.authorUserId || message.createdByRunId || isConversationReset(message.body))
+        return { joinsSavedWake: false, joinsActiveRun: false };
+      const [reset] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+        .where(waitingConversationReset(companyId, issueId)).limit(1);
+      return {
+        joinsSavedWake: true,
+        joinsActiveRun: !reset && active.length > 0 && readWakeChatConversationId(activeRunContext) === chatConversationId &&
+          active.every((comment) => comment.authorUserId !== null && !isConversationReset(comment.body)),
       };
     },
   };
