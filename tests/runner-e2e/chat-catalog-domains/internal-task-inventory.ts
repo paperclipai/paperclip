@@ -97,11 +97,16 @@ export function gradeOpenInventory(value: unknown) {
   const named = Object.entries(owners ?? {}).filter(([key]) => key !== "unassigned").map(([, label]) => label.toLowerCase());
   const allLabels = Object.values(owners ?? {}).map(label => label.toLowerCase());
   let correctlyGrouped = !!owners;
-  for (const row of shown) for (const at of placed.get(row.id)!) {
-    const context = groupContext(at.text, at.at, allLabels); const key = row.assigneeAgentId ?? "unassigned";
-    const owner = owners?.[key]?.toLowerCase();
-    if (!owner) correctlyGrouped = false;
-    else if (key === "unassigned" ? named.some(label => context.includes(label)) : !context.includes(owner)) correctlyGrouped = false;
+  for (const row of shown) {
+    const key = row.assigneeAgentId ?? "unassigned"; const owner = owners?.[key]?.toLowerCase();
+    if (!owner) { correctlyGrouped = false; continue; }
+    const contexts = placed.get(row.id)!.map(at => groupContext(at.text, at.at, allLabels));
+    if (key !== "unassigned") { if (contexts.some(context => !context.includes(owner))) correctlyGrouped = false; continue; }
+    // A sentence naming "Unassigned" next to several owners ("Riley 24, Unassigned 18, Morgan 12 … starting with
+    // RUN-18") compares the groups instead of placing the item. It counts neither way; a real group must hold the item.
+    const comparesGroups = (context: string) => context.includes(owner) && named.filter(label => context.includes(label)).length > 1;
+    const groups = contexts.filter(context => !comparesGroups(context));
+    if (!groups.length || groups.some(context => named.some(label => context.includes(label)))) correctlyGrouped = false;
   }
   c.add("actual-single-owner-groups", shown.length > 0 && correctlyGrouped, "Each presented item sits under its actual single assignee, and unassigned items under no named owner.");
   c.add("blocked-first-within-owner", Object.keys(owners ?? {}).every(owner => {
@@ -220,7 +225,7 @@ function openInventory(): ChatCatalogCase {
     if ((await ctx.allRuns()).length) throw new Error("Seeding the paused-owner inventory unexpectedly admitted work");
     return { project: p, originalTasks, workerIds: [worker.id, secondWorker.id], ownerPauseReceipts, ownerLabels: { [worker.id]: "Morgan", [secondWorker.id]: "Riley", unassigned: "Unassigned" } };
   }, gradeOpenInventory);
-  return { ...base, observe: observeOpenInventory, oracleVersion: "paperclip.chat-catalog.internal.organize-open-work.v6",
+  return { ...base, observe: observeOpenInventory, oracleVersion: "paperclip.chat-catalog.internal.organize-open-work.v7",
     sourceFiles: [...base.sourceFiles, "chat-catalog-domains/internal-task-inventory.ts"],
     // Seeding 504 tasks under paused owners takes about 2.75 minutes of the attempt; the agent keeps about 12 minutes.
     attemptTimeoutMs: 900_000,

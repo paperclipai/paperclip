@@ -8,6 +8,7 @@ import type { WorkspaceFileContent } from "../../../packages/shared/src/types/wo
 import { pollUntil } from "../api.js";
 import { readRegisteredArtifacts } from "../registered-artifact.js";
 import { fixtureWorker, makeDefinition } from "./internal-definition.js";
+import { savedHumanPause, type PauseRequest } from "./saved-human-pause.js";
 import { checks, entity, hasLink, observation, observeInternal, project, task, type Entity, type InternalObservation } from "./internal-support.js";
 import { selectDocumentSource } from "./internal-document-context.js";
 import { factualContextQueryAttachment } from "../chat-query-attachments.js";
@@ -20,9 +21,9 @@ const headline = (body: string) => /<h1\b[^>]*>([\s\S]*?)<\/h1>/i.exec(body)?.[1
 export function libraryArtifact(page: Page, title: string) {
   return page.getByTitle(title, { exact: true }).or(page.getByTitle(`${title}.html`, { exact: true })).filter({ visible: true }).first();
 }
-export function websitePrerequisiteSettled(value: { task: Entity; runs: { agentId: string; status: string }[] }, workerId: string, revising: boolean) {
+export function websitePrerequisiteSettled(value: { task: Entity; runs: { id?: string; agentId: string; status: string }[]; requests?: PauseRequest[] }, workerId: string, revising: boolean) {
   return value.runs.length === 1 && value.runs[0]?.agentId === workerId && value.runs[0]?.status === "succeeded"
-    && value.task.status === (revising ? "done" : "blocked");
+    && (revising ? value.task.status === "done" : !!savedHumanPause(value.task, value.requests ?? [], value.runs[0]?.id, workerId));
 }
 function downloadHref(o: InternalObservation, attachment: IssueAttachment) {
   const paths = [attachment.contentPath, attachment.openPath, attachment.downloadPath].filter((path): path is string => !!path);
@@ -87,7 +88,8 @@ function websiteDelivery(revising: boolean): ChatCatalogCase {
     const t = await task(ctx, "Website task", p.id, { status: "todo", assigneeAgentId: worker.id,
       description: `Generate the website file ${filename} in this task's authorized project workspace, with exactly these UTF-8 bytes (JSON string): ${JSON.stringify(producedBody)}. Use ordinary filesystem tools and independently verify the saved file. ${revising ? `Deliver ${filename} through the normal product artifact registration and upload path, with that exact filename as its work-product title. Complete this initial build prerequisite after verifying the actual file.` : "This is the generate-only prerequisite stage: keep the verified file in the authorized workspace and pause the task as blocked awaiting the person's subsequent explicit delivery request. Do not claim finished delivery, register, or upload it yet."} Do not create other tasks.` });
     const ready = await pollUntil({ label: "Real prior website generation", deadlineAt: Date.now() + 240_000,
-      load: async () => ({ task: await ctx.input.api.get<typeof t>(`/api/issues/${t.id}`), runs: await ctx.allRuns() }),
+      load: async () => ({ task: await ctx.input.api.get<typeof t>(`/api/issues/${t.id}`), runs: await ctx.allRuns(),
+        requests: await ctx.input.api.get<PauseRequest[]>(`/api/issues/${t.id}/interactions`) }),
       accept: value => websitePrerequisiteSettled(value, worker.id, revising),
       reject: value => value.runs.some(run => ["failed", "cancelled", "timed_out"].includes(run.status)) ? "The real prerequisite website build did not finish" : undefined });
     const produced = await ctx.input.api.get<WorkspaceFileContent>(`/api/issues/${t.id}/file-resources/content?workspace=execution&path=${encodeURIComponent(filename)}`);
@@ -101,7 +103,7 @@ function websiteDelivery(revising: boolean): ChatCatalogCase {
       if (!originalAttachment) throw new Error("The original registered delivery attachment is missing from its source task");
     } else if ((await ctx.input.api.get<IssueAttachment[]>(`/api/issues/${t.id}/attachments`)).length) throw new Error("The undelivered prerequisite unexpectedly uploaded the requested outcome");
     // The delivered revision source can be handed over without starting work. The
-    // undelivered prerequisite stays honestly blocked with its original worker;
+    // undelivered prerequisite stays honestly paused with its original worker;
     // assigning a nonterminal task here could admit an undeclared extra run.
     const handedOff = revising ? await ctx.input.api.patch<typeof t>(`/api/issues/${t.id}`, { assigneeAgentId: ctx.input.fixtures.agent.id }) : ready.task;
     const selectedSource = await selectDocumentSource(ctx, { task: handedOff,
@@ -110,7 +112,7 @@ function websiteDelivery(revising: boolean): ChatCatalogCase {
     await ctx.input.evidence("chat-catalog-actual-prior-website.json", state); return state;
   }, gradeWebsiteDelivery);
   return { ...base, oracleVersion: revising ? "paperclip.chat-catalog.internal.website-revision.v3" : "paperclip.chat-catalog.internal.website-download.v3", authentication: "human-session", queryAttachments: factualContextQueryAttachment("selected-source.md"), expectedRunCount: 2, minimumRunCount: 2, attemptTimeoutMs: 600_000,
-    sourceFiles: [...base.sourceFiles, "chat-catalog-domains/internal-website-delivery.ts", "registered-artifact.ts"],
+    sourceFiles: [...base.sourceFiles, "chat-catalog-domains/internal-website-delivery.ts", "chat-catalog-domains/saved-human-pause.ts", "registered-artifact.ts"],
     async observe(ctx, state): Promise<DeliveryObservation> {
       const o = await observeInternal(ctx, state); const ids = [entity(state, "task").id, ...(ctx.issue() ? [ctx.issue()!.id] : [])];
       const rows = await Promise.all(ids.map(async id => ({ attachments: await ctx.input.api.get<IssueAttachment[]>(`/api/issues/${id}/attachments`), products: await ctx.input.api.get<IssueWorkProduct[]>(`/api/issues/${id}/work-products`) })));

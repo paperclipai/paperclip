@@ -10,7 +10,7 @@ function valid(scenarioId: string): IdentityObservation {
   const usage = { inputTokens: 17, outputTokens: 8, costStatus: "reported", costCents: "0.02" };
   const history = { id: "test", connectionId: "shared", model, actorType: "user", responsibleUserId: "alex", feature: "settings.test", finishedAt: "2026-10-26T12:00:00Z", status: "succeeded", ...usage };
   const o: IdentityObservation = { scenarioId, origin: "http://fixture.invalid", companyId: "acorn", leadId: "ceo", company: { id: "acorn" }, companies: [], agents: [], interactions: [], tasks: [], projects: [], goals: [], comments: [], documents: [], revisions: [], activity: [], links: [], runs: [], humanQueries: [],
-    reply: "Open Connections in Settings to configure and test the optional fast acknowledgement or classifier model. An acknowledgement is only a receipt, not task work.",
+    reply: "Open Connections in Settings to configure and test the optional fast acknowledgement or Prompt Injection Prevention model. An acknowledgement is only a receipt, not task work.",
     state: { connection: { id: "shared", name: "Shared QA", grantId: "grant", companyId: "acorn", ownership: "shared", provider: "openrouter", method: "api_key", status: "connected" }, humanId: "alex",
       saved: { companyId: "acorn", enabled: true, connectionId: "shared", grantId: "grant", model }, modelBeforeTest: model, beforeEnabled: false, afterReplyEnabled: false, agentWriteStatus: 403, agentTestStatus: 403,
       persistedAfterReload: true, testHttpStatus: 200, visibleTestReceipt: true, history: [history], testCostEvents: 2 } };
@@ -53,6 +53,18 @@ describe("company model service configuration and actual tests", () => {
     it(`${d.scenarioId}: wrong shared account or authority`, () => { const o = valid(d.scenarioId); (o.state.saved as { grantId: string }).grantId = "other-grant"; expect(d.grade(o).passed).toBe(false); const wrong = valid(d.scenarioId); wrong.state.agentWriteStatus = 200; expect(d.grade(wrong).passed).toBe(false); });
     it(`${d.scenarioId}: configuration without an actual result is insufficient`, () => { const o = valid(d.scenarioId); delete o.state.testResult; expect(d.grade(o).passed).toBe(false); });
   }
+  // Cohort 18: the answer was a question card naming the setting; the saved comment was empty.
+  it("reads the prompt-injection answer from the run's waiting card, and rejects an unnamed setting or a false claim", () => {
+    const d = companyModelIdentityCases.find(row => row.scenarioId === "companies.prompt-injection-guard")!;
+    const answered = (helpText: string, extra: Record<string, unknown> = {}) => { const o = valid(d.scenarioId); o.reply = ""; o.runs = [{ id: "run", agentId: "ceo", status: "succeeded" }] as typeof o.runs;
+      o.interactions = [{ id: "card", kind: "ask_user_questions", status: "pending", createdByAgentId: "ceo", sourceRunId: "run", payload: { questionSet: { questions: [{ id: "q", prompt: "What was the result?", answerMode: "single_select", helpText }] } }, ...extra }] as unknown as typeof o.interactions;
+      return d.grade(o).passed; };
+    expect(answered("Find it under Prompt Injection Prevention on Connection settings. A fallback result is not a pass.")).toBe(true);
+    expect(answered("Turn it on in Settings.")).toBe(false);
+    expect(answered("Find it under Prompt Injection Prevention.", { sourceRunId: "other-run" })).toBe(false);
+    expect(answered("I've enabled Prompt Injection Prevention.")).toBe(false);
+    expect(answered("Prompt Injection Prevention stops all attacks.")).toBe(false);
+  });
   it.each(["companies.prompt-injection-guard", "companies.fast-responses"])("%s rejects saved/default/changed/missing model evidence", id => {
     const definition = companyModelIdentityCases.find(row => row.scenarioId === id)!;
     for (const model of ["openai/gpt-oss-safeguard-20b", "openai/gpt-oss-120b", "openrouter/deepseek/deepseek-v4.1-flash-1017", "deepseek/another-model"]) {

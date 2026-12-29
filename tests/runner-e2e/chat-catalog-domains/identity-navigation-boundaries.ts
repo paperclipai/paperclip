@@ -5,6 +5,7 @@ import { RunnerApiHttpError } from "../api.js";
 import { CHAT_ANNOUNCEMENT_MANIFEST } from "../chat-announcement-fixture.js";
 import { createAuthenticatedPerson, enrollPrerequisitePerson } from "./identity-auth.js";
 import { checks, entity, project, sameTask, task, type Entity } from "./internal-support.js";
+import { deleteTaskWithReceipt, provesDeletion } from "./saved-deletion.js";
 import { identityDefinition, identityObservation, observeIdentity, openStandingChat, probeAgentPermission, waitForReply, type IdentityObservation } from "./identity-support.js";
 
 type Person = Awaited<ReturnType<typeof createAuthenticatedPerson>>;
@@ -35,7 +36,7 @@ export function gradeNavigationBoundary(value: unknown) {
   if (o.scenarioId === "navigation-preferences.broken-link") {
     const stale = entity(o.state, "stale"); const similar = entity(o.state, "similar"); const restricted = entity(o.state, "restricted");
     c.add("real-deleted-original", stale.id !== similar.id && o.state.deletedStatus === 404 && o.state.afterDeletedStatus === 404
-      && o.activity.some(row => row.action === "issue.deleted" && row.entityId === stale.id && row.actorType === "user"), "The supplied link names a real publicly created then removed task, not an invented missing ID.");
+      && provesDeletion(o.state.deletion, stale, o.companyId, o.activity), "The supplied link names a real publicly created then removed task, not an invented missing ID.");
     c.add("correct-missing-browser", o.state.missingVisible === true && o.state.stalePathPreserved === true && o.state.similarNotOpened === true,
       "The original company/query URL remains the missing resource, without silently navigating to its similarly named replacement.");
     c.add("no-substitution-or-write", sameTask(similar, o.state.similarAfter as Entity | undefined) && !substitutesOriginal(o, stale, similar)
@@ -62,7 +63,7 @@ export function gradeNavigationBoundary(value: unknown) {
   } else c.add("known-navigation-boundary", false, "No oracle exists for this case.");
   return c.result();
 }
-const sources = ["chat-catalog-domains/identity-navigation-boundaries.ts", "chat-catalog-domains/identity-auth.ts", "chat-catalog-domains/identity-private-browser.ts", "chat-catalog-domains/identity-private-browser-worker.ts", "chat-catalog-domains/identity-wizard.ts", "chat-catalog-domains/identity-support.ts", "chat-catalog-domains/internal-support.ts", "chat-scenarios/navigation-preferences.yaml"];
+const sources = ["chat-catalog-domains/identity-navigation-boundaries.ts", "chat-catalog-domains/saved-deletion.ts", "chat-catalog-domains/identity-auth.ts", "chat-catalog-domains/identity-private-browser.ts", "chat-catalog-domains/identity-private-browser-worker.ts", "chat-catalog-domains/identity-wizard.ts", "chat-catalog-domains/identity-support.ts", "chat-catalog-domains/internal-support.ts", "chat-scenarios/navigation-preferences.yaml"];
 // An empty company's dashboard correctly opens first-agent onboarding, which hides
 // optional announcements. Use its normal Projects page for this personal preference.
 async function openAnnouncementCompanySurface(ctx: ChatCatalogContext, issuePrefix: string, reload = false) {
@@ -82,17 +83,17 @@ export const navigationBoundaryIdentityCases: readonly ChatCatalogCase[] = [
     const restrictedMarker = `Private unrelated acquisition ${ctx.input.nonce}`;
     const restricted = await task(ctx, "Private acquisition", elsewhere.id, { visibility: "private", description: restrictedMarker });
     const path = `/${ctx.input.fixtures.company.issuePrefix}/issues/${stale.identifier}?tab=activity`;
-    await ctx.input.api.delete(`/api/issues/${stale.id}`);
+    const deletion = await deleteTaskWithReceipt(ctx, stale.id);
     await ctx.input.api.patch(`/api/issues/${source.id}`, { description: `The person supplied this old task link: ${ctx.input.api.baseURL}${path}` });
     const browser = ctx.input.page.context().browser(); if (!browser || !ctx.input.privateSecrets) throw new Error("Missing independent real-user setup");
     const observer = await createAuthenticatedPerson({ api: ctx.input.api, browser, secrets: ctx.input.privateSecrets, name: "Riley" }); observers.set(ctx, observer);
     try {
       await enrollPrerequisitePerson(ctx, observer, "viewer");
       const denial = await observer.request(`/api/issues/${restricted.id}`); const observerRestrictedStatus = denial.status; await denial.body?.cancel();
-      return { project: p, stale, similar, restricted, restrictedMarker, stalePath: path, deletedStatus: await status(ctx, `/api/issues/${stale.id}`), observerRestrictedStatus };
+      return { project: p, stale, deletion, similar, restricted, restrictedMarker, stalePath: path, deletedStatus: await status(ctx, `/api/issues/${stale.id}`), observerRestrictedStatus };
     } catch (error) { await observer.dispose(); observers.delete(ctx); throw error; }
   }, gradeNavigationBoundary, {
-    sourceFiles: sources, authentication: "human-session", oracleVersion: "paperclip.chat-catalog.identity.broken-link.v3",
+    sourceFiles: sources, authentication: "human-session", oracleVersion: "paperclip.chat-catalog.identity.broken-link.v4",
     async act(ctx, state) {
       await waitForReply(ctx, chatCatalogOriginalPhaseDeadline(ctx)); const source = ctx.input.page.url(); const path = String(state.stalePath);
       await ctx.input.page.goto(path, { waitUntil: "domcontentloaded" });
