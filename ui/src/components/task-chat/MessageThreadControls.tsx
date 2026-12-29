@@ -161,21 +161,53 @@ export function MessageReactButton({ messageId, reactions }: { messageId: string
   );
 }
 
-export function MessageReactions({ messageId, reactions, className }: { messageId: string; reactions?: CommentReaction[]; className?: string }) {
+export function MessageReactions({
+  messageId,
+  reactions,
+  className,
+  overlapBubble = false,
+}: {
+  messageId: string;
+  reactions?: CommentReaction[];
+  className?: string;
+  overlapBubble?: boolean;
+}) {
   const control = useContext(MessageThreadContext);
   if (!reactions?.length) return null;
   return (
-    <div className={cn("flex flex-wrap gap-1 px-1", className)} data-testid="task-chat-reactions">
+    <div
+      className={cn(
+        "flex flex-wrap gap-1.5 px-1",
+        overlapBubble && "relative z-10 -mt-3.5 justify-end pr-2",
+        className,
+      )}
+      data-testid="task-chat-reactions"
+      data-overlap-bubble={overlapBubble ? "true" : undefined}
+    >
       {reactions.map(({ emoji, actors }) => {
         const mine = actors.some((actor) => actor.id === control?.currentUserId);
         const names = control ? actors.map(control.nameOf).join(", ") : "";
         return (
-          <button key={emoji} type="button" aria-pressed={mine} disabled={!control?.currentUserId}
-            title={names} aria-label={`${emoji} ${names}`}
-            className={cn("inline-flex h-6 items-center gap-1 rounded-full border px-2 text-xs transition-colors hover:bg-accent",
-              mine ? "border-primary/40 bg-accent text-foreground" : "border-border text-muted-foreground")}
-            onClick={() => control?.react(messageId, reactions, emoji)}>
-            <span>{emoji}</span>{actors.length > 1 ? <span>{actors.length}</span> : null}
+          <button
+            key={emoji}
+            type="button"
+            aria-pressed={mine}
+            disabled={!control?.currentUserId}
+            title={names}
+            aria-label={`${emoji} ${names}`}
+            className={cn(
+              "inline-flex h-7 items-center gap-1 rounded-full border px-2.5 transition-colors hover:bg-accent",
+              mine
+                ? "border-primary/40 bg-accent text-foreground"
+                : "border-border bg-background text-muted-foreground hover:text-foreground",
+              overlapBubble && "ring-2 ring-background shadow-xs",
+            )}
+            onClick={() => control?.react(messageId, reactions, emoji)}
+          >
+            <span className="text-base leading-none">{emoji}</span>
+            {actors.length > 1 ? (
+              <span className="text-xs font-medium leading-none tabular-nums">{actors.length}</span>
+            ) : null}
           </button>
         );
       })}

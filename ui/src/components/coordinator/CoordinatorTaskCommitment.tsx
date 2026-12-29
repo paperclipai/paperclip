@@ -121,15 +121,20 @@ export function CoordinatorTaskMotion({
 }
 
 
-/** A server-confirmed task identity as a card row. An accepted suggestion settles
- * into it, and the conversation's Tasks tab lists it. */
-export function CoordinatorCreatedTaskLink({ task, createdAt }: {
+/** A server-confirmed task identity as a card row or compact list item. An
+ * accepted suggestion settles into the card variant, and the conversation's
+ * Tasks tab lists the compact borderless variant. */
+export function CoordinatorCreatedTaskLink({ task, createdAt, variant = "card" }: {
   createdAt?: Date | string | null;
+  variant?: "card" | "list";
   task: Pick<ConversationTaskHandoff, "issueId" | "identifier" | "title"> & { status?: ConversationTaskHandoff["status"]; groupReason?: string }
     & Partial<Pick<IssueSummary, "displayStatus" | "externalConversationState" | "blockerAttention">>;
 }) {
   const OpenIcon = useTaskPanelPeek()?.opensOnClick ? ChevronRight : ArrowUpRight;
-  return <Link to={`/issues/${task.identifier ?? task.issueId}`} className="coordinator-created-task">
+  return <Link
+    to={`/issues/${task.identifier ?? task.issueId}`}
+    className={cn("coordinator-created-task", variant === "list" && "coordinator-created-task-list")}
+  >
     {task.status ? <StatusIcon {...taskStatusIconProps({ ...task, status: task.status })} size="lg" /> : <FileCheck2 className="size-5 shrink-0 text-muted-foreground" aria-label="Task created" />}
     <span className="min-w-0 flex-1">
       <span className={cn("block truncate text-sm font-medium", ANALYTICS_WORK_CONTENT_CLASS)}>{task.title}</span>

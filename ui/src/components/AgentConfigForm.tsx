@@ -128,8 +128,8 @@ import { useProposalReview } from "../pages/secrets/proposal-review";
 import { AGENT_ACCESS_CONFIG_PATH_PREFIX } from "../lib/secret-delivery";
 import { shouldShowLegacyWorkingDirectoryField } from "../lib/legacy-agent-config";
 import { listAdapterOptions, listVisibleAdapterTypes } from "../adapters/metadata";
-import { useCloudInstanceStatus } from "@/hooks/useCloudInstance";
-import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
+import { useDeploymentHealthStatus } from "@/hooks/useDeploymentHealth";
+import { useHarnessPolicy } from "@/hooks/useHarnessPolicy";
 import { getAdapterDisplay, getAdapterLabel } from "../adapters/adapter-display-registry";
 import { useDisabledAdaptersSync } from "../adapters/use-disabled-adapters";
 import { buildAgentUpdatePatch, buildEffectiveAdapterConfig, omitUndefinedEntries, type AgentConfigOverlay } from "../lib/agent-config-patch";
@@ -1202,8 +1202,8 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const modelProvider = adapterType === "opencode_local" && aiConnectionBindingSchema.safeParse(currentAiConnection).data?.provider === "openrouter" ? "openrouter" : runnerProvider;
   const runnerAcpxAgent = adapterType === "paperclip_runner" && runnerProvider === "acpx"
     ? String(isCreate ? props.values.adapterSchemaValues?.acpxAgent ?? "claude" : eff("adapterConfig", "acpxAgent", config.acpxAgent ?? "claude")) : undefined;
-  const cloudStatus = useCloudInstanceStatus();
-  const cloud = Boolean(cloudStatus.cloud);
+  const healthStatus = useDeploymentHealthStatus();
+  const managedRuntime = healthStatus.health?.features?.managedRuntime === true;
   const effectiveDotEnvironmentId =
     (rawCurrentDefaultEnvironmentId || null) ?? instanceSettings?.defaultEnvironmentId ?? null;
   const effectiveDotEnvironment = effectiveDotEnvironmentId
@@ -1218,15 +1218,15 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     forcedKubernetes ||
     instanceSettings === undefined ||
     instanceSettingsQuery.isError ||
-    !cloudStatus.isReady ||
-    cloud ||
+    !healthStatus.isReady ||
+    managedRuntime ||
     (Boolean(effectiveDotEnvironmentId) && (
       environmentsQuery.data === undefined ||
       environmentsQuery.isError ||
       effectiveDotEnvironment === null ||
       effectiveDotEnvironment.driver !== "local"
     ));
-  const harnessPolicy = useCloudHarnessPolicy();
+  const harnessPolicy = useHarnessPolicy();
   const cloudHarnessAllowed = harnessPolicy.isCloudHarnessAllowed(adapterType, { provider: runnerProvider, acpxAgent: runnerAcpxAgent });
   const modelAiBinding = aiConnectionBindingSchema.safeParse(currentAiConnection).data;
   const [createManagedHarnessKey, setCreateManagedHarnessKey] = useState<string | null>(null);
@@ -1299,7 +1299,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   // Fetch adapter models for the effective provider, including unsaved changes.
   const modelAdapterType = accountBoundCatalog ? "paperclip_runner" : isRunnerHarness ? harnessType : adapterType;
   const allowAdapterRefresh = supportsAdapterModelRefresh(adapterType)
-    && (!cloud || modelAdapterType !== "claude_local" || runnerAvailability?.modelCatalogRefreshable === true);
+    && (!managedRuntime || modelAdapterType !== "claude_local" || runnerAvailability?.modelCatalogRefreshable === true);
   const savedAgentCatalogProvider = !isCreate && props.agent.adapterType === "paperclip_runner"
     ? String(props.agent.adapterConfig.provider ?? "codex")
     : undefined;
@@ -4899,7 +4899,7 @@ export function AdapterTypeDropdown({
   nativeRunnerEnabled?: boolean;
   nativeAcpxHarnessesEnabled?: boolean;
 }) {
-  const harnessPolicy = useCloudHarnessPolicy();
+  const harnessPolicy = useHarnessPolicy();
   const selectedManaged = managedHarnesses.find((item) => item.choiceId === value);
   const selectedDisplay = getAdapterDisplay(value);
   const antigravityQualified = nativeAcpxHarnessesEnabled && PAPERCLIP_RUNNER_ACPX_PROFILES.some(profile => profile.value === "antigravity" && profile.qualified);

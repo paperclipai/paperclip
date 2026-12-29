@@ -16,8 +16,8 @@ import { environmentsApi } from "@/api/environments";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { useCompany } from "@/context/CompanyContext";
 import { useAgentAppearanceDraft } from "@/hooks/useAgentAppearanceDraft";
-import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
-import { useCloudInstance } from "@/hooks/useCloudInstance";
+import { useHarnessPolicy } from "@/hooks/useHarnessPolicy";
+import { useDeploymentHealth } from "@/hooks/useDeploymentHealth";
 import {
   resolveAdapterTestEnvironmentId,
   resolveLocalDefaultEnvironmentId,
@@ -133,8 +133,9 @@ export function AgentBasicsDialog({
   const [advancedBinding, setAdvancedBinding] = useState<AiConnectionBinding | undefined>();
   const [retryingLoginComputer, setRetryingLoginComputer] = useState(false);
 
-  const cloud = Boolean(useCloudInstance());
-  const harnessPolicy = useCloudHarnessPolicy();
+  const health = useDeploymentHealth();
+  const managedRuntime = health?.features?.managedRuntime === true;
+  const harnessPolicy = useHarnessPolicy();
   const experimental = useQuery({
     queryKey: queryKeys.instance.experimentalSettings,
     queryFn: instanceSettingsApi.getExperimental,
@@ -184,7 +185,7 @@ export function AgentBasicsDialog({
             harnessPolicy,
             nativeRunnerEnabled: true,
           }) &&
-          (!cloud || adapter.type !== "cursor_cloud" || adapter.supportedRunners?.includes("paperclip")) &&
+          (!managedRuntime || adapter.type !== "cursor_cloud" || adapter.supportedRunners?.includes("paperclip")) &&
           !["process", "http"].includes(adapter.type) &&
           !getAdapterDisplay(adapter.type).comingSoon,
       ),
@@ -192,7 +193,7 @@ export function AgentBasicsDialog({
       ...(antigravityAvailable ? [{ ...nativeRunner!, type: "antigravity_runtime" }] : []),
       ...(kimiAvailable ? [{ ...nativeRunner!, type: "kimi_runtime" }] : []),
     ],
-    [adapters, antigravityAvailable, cloud, copilotAvailable, harnessPolicy, kimiAvailable, nativeRunner],
+    [adapters, antigravityAvailable, managedRuntime, copilotAvailable, harnessPolicy, kimiAvailable, nativeRunner],
   );
   const baseChoiceTypes = useMemo(() => choices.map((adapter) => adapter.type), [choices]);
   const managedHarnesses = useManagedAiHarnessChoices({
@@ -399,7 +400,7 @@ export function AgentBasicsDialog({
 
     const { nextAdapter, nextProvider, nextRunner, adapterConfig } = resolveWireAdapterSelection(
       targetAdapter,
-      cloud,
+      managedRuntime,
     );
     const pendingAntigravity = nextProvider === "antigravity" && !antigravityQualified;
     const { setupAdapterChoice: _previousChoice, ...metadata } = agent.metadata ?? {};
@@ -556,7 +557,7 @@ export function AgentBasicsDialog({
       } else if (onContinue) {
         const { nextAdapter, nextProvider, nextRunner } = resolveWireAdapterSelection(
           adapterType,
-          cloud,
+          managedRuntime,
         );
         onContinue({
           name: agent.name,
