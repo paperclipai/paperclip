@@ -62,6 +62,20 @@ describe("workspace preference authorization", () => {
       .put(url).send({ coordinatorWorkspaceEnabled: false }).expect(200);
     expect(mocks.set).toHaveBeenCalledWith(companyId, "local-board", { coordinatorWorkspaceEnabled: false, timeZone: undefined });
   });
+  it("replays the read-only company check after a pooled socket drops", async () => {
+    // Sentry PAPERCLIP-BACKEND-DD: postgres.js failed the companies lookup with `write EPIPE`.
+    const epipe = Object.assign(new Error("write EPIPE"), { code: "EPIPE", errno: -32, syscall: "write" });
+    mocks.findCompany.mockRejectedValueOnce(new Error("Failed query: select … from \"companies\"", { cause: epipe }));
+    await request(app()).put(url).send({ coordinatorWorkspaceEnabled: true }).expect(200);
+    expect(mocks.findCompany).toHaveBeenCalledTimes(2);
+    expect(mocks.set).toHaveBeenCalledTimes(1);
+  });
+  it("does not replay the company check after a non-connection failure", async () => {
+    mocks.findCompany.mockRejectedValueOnce(new Error("Failed query", { cause: Object.assign(new Error("syntax"), { code: "42601" }) }));
+    await request(app()).put(url).send({ coordinatorWorkspaceEnabled: true }).expect(500);
+    expect(mocks.findCompany).toHaveBeenCalledTimes(1);
+    expect(mocks.set).not.toHaveBeenCalled();
+  });
   it("reports a failed save rather than claiming the shell changed", async () => {
     mocks.set.mockRejectedValue(new Error("Database unavailable"));
     await request(app()).put(url).send({ coordinatorWorkspaceEnabled: true }).expect(500);

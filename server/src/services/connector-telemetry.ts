@@ -4,7 +4,7 @@ import { isIP } from "node:net";
 import { parse as parseHostname } from "tldts";
 import {
   CONNECTION_ERROR_EVENT,
-  connectionErrorTelemetryToPostHogProperties,
+  connectionErrorTelemetryToAnalyticsProperties,
   getConnectableAppDefinition,
   isPluginAppSlug,
   normalizeConnectionErrorSlug,
@@ -551,7 +551,7 @@ export function emitConnectionError(input: {
         ? input.httpStatus
         : undefined;
 
-    const properties = connectionErrorTelemetryToPostHogProperties({
+    const properties = connectionErrorTelemetryToAnalyticsProperties({
       connectorKind: input.connectorKind,
       connectorKey,
       ...(adapterType ? { adapterType } : {}),

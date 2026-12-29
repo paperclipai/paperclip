@@ -108,9 +108,9 @@ describe("onboarding first-task gating in AnnouncementWell and GitHubStarPrompt"
     expect(issuesApiMock.listCompact).toHaveBeenCalledTimes(1);
   });
 
-  it("skips onboarding first-task and done queries in GitHubStarPrompt on Cloud or once already seen", async () => {
+  it("skips onboarding first-task and done queries in GitHubStarPrompt on managed runtimes or once already seen", async () => {
     issuesApiMock.listCompact.mockResolvedValue([]);
-    queryClient.setQueryData(queryKeys.health, { cloud: { stackSlug: "demo", cloudBaseUrl: "https://cloud.example" } });
+    queryClient.setQueryData(queryKeys.health, { status: "ok", features: { managedRuntime: true } });
     await act(async () => {
       root.render(<QueryClientProvider client={queryClient}><GitHubStarPrompt /></QueryClientProvider>);
     });
@@ -120,7 +120,7 @@ describe("onboarding first-task gating in AnnouncementWell and GitHubStarPrompt"
     await act(async () => root.unmount());
     root = createRoot(container);
     window.localStorage.setItem(STAR_PROMPT_SEEN_KEY, "2026-10-01T00:00:00.000Z");
-    queryClient.setQueryData(queryKeys.health, { cloud: null });
+    queryClient.setQueryData(queryKeys.health, { status: "ok" });
     await act(async () => {
       root.render(<QueryClientProvider client={queryClient}><GitHubStarPrompt /></QueryClientProvider>);
     });
