@@ -105,16 +105,16 @@ const support = await getEmbeddedPostgresTestSupport();
   });
 
   it.each([
-    ["the lineage was already proven stopped", { marker: false, verified: false, preview: false }, true],
-    ["the lineage is proven stopped now", { marker: true, verified: true, preview: false }, true],
-    ["a tool of the reused runner is still alive", { marker: true, verified: false, preview: false }, false],
-    ["a preview finds an unproven lineage", { marker: true, verified: true, preview: true }, false],
-    ["the runner kept no lineage journal", { marker: null, verified: true, preview: false }, false],
+    ["the close already proved the lineage stopped", { receipt: { pid: deadPid, ageMs: 0 }, verified: false }, true],
+    ["the lineage is proven stopped now", { receipt: null, verified: true }, true],
+    ["a tool is still alive or the runner lost its journal", { receipt: null, verified: false }, false],
+    ["another runner's lineage was proven stopped", { receipt: { pid: deadPid + 1, ageMs: 0 }, verified: false }, false],
+    ["an earlier runner with the same PID was proven stopped", { receipt: { pid: deadPid, ageMs: 600_000 }, verified: false }, false],
   ] as const)("needs proof that a reused runner's tools stopped: %s", async (_label, input, expected) => {
     const base = await mkdtemp(join(tmpdir(), "reused-runner-lineage-"));
     try {
-      const reaped = join(base, "reaped"), binary = join(base, "runnerd");
-      await writeFile(binary, `#!/bin/sh\ntouch '${reaped}'\necho '${JSON.stringify({
+      const binary = join(base, "runnerd");
+      await writeFile(binary, `#!/bin/sh\necho '${JSON.stringify({
         schema: "paperclip.runner.process-lineage-reap.v1", verified: input.verified,
         reason: input.verified ? null : "unattributed_orphan", journals: 1, signalled: 0, remaining: input.verified ? [] : [4242],
       })}'\n`);
@@ -134,15 +134,16 @@ const support = await getEmbeddedPostgresTestSupport();
         interactionResponses: [], credentialBindings: [],
       };
       const root = scopedRunnerdStateRoot(execution as never), runner = join(root, "runner");
-      await mkdir(input.marker === null ? runner : join(runner, "process-lineage"), { recursive: true });
+      await mkdir(join(runner, "process-lineage"), { recursive: true });
       await mkdir(join(root, "control-plane"));
       for (const file of ["control-plane/control-plane-state.json", "runner/runner-state.json", "runner/codex-provider-state.json"])
         await writeFile(join(root, file), "{}");
-      if (input.marker) await writeFile(join(runner, "process-lineage", `writer-${deadPid}.json`), "{}");
-      const stopped = await provenStoppedOwnNativeSession(db, { ...run, runnerProfileJson: { nativeExecutionInput: execution } },
-        { preview: input.preview });
+      const receipt = join(runner, "process-lineage", "reaped.json");
+      if (input.receipt) await writeFile(receipt, JSON.stringify({ schema: "paperclip.runner.process-lineage-reap.v1",
+        runnerPid: input.receipt.pid, reapedAt: new Date(Date.now() - input.receipt.ageMs).toISOString() }));
+      const stopped = await provenStoppedOwnNativeSession(db, { ...run, runnerProfileJson: { nativeExecutionInput: execution } });
       expect(stopped).toEqual(expected ? { processPid: deadPid, processGroupId: deadPid, providerPids: [] } : null);
-      expect(existsSync(reaped)).toBe(input.marker === true && !input.preview);
+      expect(existsSync(receipt)).toBe(expected || input.receipt !== null);
     } finally {
       vi.unstubAllEnvs();
       await rm(base, { recursive: true, force: true });

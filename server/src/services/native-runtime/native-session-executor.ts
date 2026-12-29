@@ -290,7 +290,7 @@ import {
   NativeRunnerSourceReconciliationRequiredError,
   NativeSessionCleanupQuarantinedError,
   NativeSessionCloseUnrecoverableError,
-  reapExitedRunnerLineage,
+  exitedRunnerLineageStopped,
   NativeSessionProtocolIntegrityError,
   completeRetainedNativeSessionCleanup,
   completeTerminatedLocalNativeSessionCleanup,
@@ -5084,20 +5084,15 @@ export async function verifyStoppedNativeSessionForAutomaticReplacement(
   return verifyStoppedNativeSessionForContinuation(db, run);
 }
 
-async function exitedLocalRunnerLineageStopped(
-  run: Pick<typeof heartbeatRuns.$inferSelect, "processPid" | "runnerProfileJson">,
-  preview: boolean,
+export async function exitedLocalRunnerLineageStopped(
+  run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "processPid" | "processStartedAt" | "runnerProfileJson">,
 ): Promise<boolean> {
   try {
     const execution = parseNativeExecutionInput(record(run.runnerProfileJson).nativeExecutionInput);
-    const stateDirectory = resolve(scopedRunnerdStateRoot(execution), "runner");
-    const lineage = resolve(stateDirectory, "process-lineage");
-    if (!run.processPid || !isSafeNativeStateDirectory(stateDirectory) || !isSafeNativeStateDirectory(lineage)) return false;
-    if (!existsSync(resolve(lineage, `writer-${run.processPid}.json`))) return true;
-    if (preview) return false;
-    const report = await reapExitedRunnerLineage({ runnerBinaryPath: await resolvePaperclipRunnerBinaryAsync(),
-      stateDirectory, runnerPid: run.processPid, timeoutMs: 5_000 });
-    return report?.verified === true;
+    if (!run.processPid || !run.processStartedAt || !await noLocalRunnerProcessForRun(run.id)) return false;
+    return await exitedRunnerLineageStopped({ runnerBinaryPath: await resolvePaperclipRunnerBinaryAsync(),
+      stateDirectory: resolve(scopedRunnerdStateRoot(execution), "runner"), runnerPid: run.processPid,
+      runnerStartedAt: run.processStartedAt, timeoutMs: 5_000 });
   } catch {
     return false;
   }
@@ -5112,7 +5107,6 @@ export async function provenStoppedOwnNativeSession(
   db: Db,
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "runtimeMode" | "runnerInstanceId" | "runnerProfileJson"
     | "processPid" | "processGroupId" | "processStartedAt">,
-  options: { preview?: boolean } = {},
 ): Promise<{ processPid: number; processGroupId: number; providerPids: number[] } | null> {
   if (run.runtimeMode !== "native" || !run.runnerInstanceId || process.platform === "win32") return null;
   if (activeNativeSessions.has(run.id)) return null;
@@ -5124,8 +5118,8 @@ export async function provenStoppedOwnNativeSession(
   const stopped = await readNativeLocalProcessStop(db, run.companyId, run.id)
     ?? (run.processPid && run.processPid > 1 && run.processGroupId === run.processPid
       && (await recordedLocalExecutionStopped(db, run) ||
-        await inheritedLocalExecutionStopped(db, run.id) && await noLocalRunnerProcessForRun(run.id) &&
-        await exitedLocalRunnerLineageStopped(run, options.preview === true))
+        await inheritedLocalExecutionStopped(db, run.id) &&
+        await exitedLocalRunnerLineageStopped(run))
       ? { processPid: run.processPid, processGroupId: run.processPid } : null);
   if (!stopped) return null;
   const events = await db.select({ eventType: heartbeatRunEvents.eventType, payload: heartbeatRunEvents.payload })
@@ -5233,7 +5227,7 @@ export async function retireStoppedSessionCleanupGates(
   for (const owner of owners) {
     if (!blocked()) break;
     if (!owner.runnerInstanceId || owner.companyId !== input.companyId) continue;
-    const stopped = await provenStoppedOwnNativeSession(db, owner, { preview: input.preview });
+    const stopped = await provenStoppedOwnNativeSession(db, owner);
     if (!stopped) continue;
     if (input.preview) return true;
     let retired = false;

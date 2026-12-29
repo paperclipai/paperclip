@@ -2409,6 +2409,13 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         scope.onDeferredDeadline?.(Date.now() + 30_000);
         continue;
       }
+      if (inheritedStop) {
+        const { exitedLocalRunnerLineageStopped } = await import("../native-runtime/native-session-executor.js");
+        if (!await exitedLocalRunnerLineageStopped(run)) {
+          scope.onDeferredDeadline?.(Date.now() + 30_000);
+          continue;
+        }
+      }
       const cleared = await db.transaction(async tx => {
         const cleared = await tx
           .update(heartbeatRuns)
