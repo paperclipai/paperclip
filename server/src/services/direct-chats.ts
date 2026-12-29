@@ -16,6 +16,8 @@ import type { AuthorizationActor } from "./authorization.js";
 import { chatShareService } from "./chat-shares.js";
 import { directChatPair, touchDirectChats } from "./direct-chat-writes.js";
 
+type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
+
 type MessageRow = typeof directChatMessages.$inferSelect;
 
 /**
@@ -209,6 +211,12 @@ export function directChatService(db: Db) {
       userId: string,
       otherUserId: string,
       input: SendDirectChatMessageInput,
+      /**
+       * Runs in the message's transaction, once, when the request made a new
+       * message. What it writes is saved with the message or not at all, so a
+       * repeat of a request that failed here makes the message again.
+       */
+      onCreated?: (tx: DbTransaction, sent: { message: DirectChatMessage; chatId: string }) => Promise<void>,
     ): Promise<{ message: DirectChatMessage; chatId: string; created: boolean }> {
       await shares.assertEnabled();
       await assertPeer(companyId, userId, otherUserId);
@@ -259,7 +267,9 @@ export function directChatService(db: Db) {
                 ),
               )
           )[0]!;
-        return toResult(row, !!inserted);
+        const result = toResult(row, !!inserted);
+        if (inserted && onCreated) await onCreated(tx, result);
+        return result;
       });
     },
 
