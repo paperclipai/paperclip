@@ -608,8 +608,8 @@ async function explainGeneric(rawSql: any, query: CapturedQuery): Promise<string
     expect(listQueries).toHaveLength(1);
     expect(countWaves(listQueries)).toBe(1);
     expect(listRes.body).toHaveLength(20);
-    expect(listRes.body[0]).toEqual(slugRes.body);
-    expect(listRes.body[1]).toEqual(unreadRes.body);
+    expect(listRes.body[0]).toEqual({ ...slugRes.body, conversationAgentStatus: "idle" });
+    expect(listRes.body[1]).toEqual({ ...unreadRes.body, conversationAgentStatus: "idle" });
     expect(listRes.body.some((row: any) => row.id === privateChatId)).toBe(false);
 
     const listPlan = (await explainGeneric(rawSql, listQueries[0]!)).join("\n");
