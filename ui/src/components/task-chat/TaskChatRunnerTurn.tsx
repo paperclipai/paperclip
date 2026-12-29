@@ -42,6 +42,7 @@ import {
   isTerminalRunStatus,
   omitProgressRepeatedByResponse,
   paperclipRunnerFinalResponse,
+  unclassifiedTextAsProgress,
   paperclipRunnerTimelineItems,
 } from "./transcript-adapter";
 
@@ -125,7 +126,7 @@ function RunnerTurnStatus({
       aria-live="polite"
       aria-atomic="true"
     >
-      {continuedAfterSteering ? <span data-conversation-meta="">Continued after steering<span className={statusVisibility}> · </span></span> : null}
+      {continuedAfterSteering && terminal ? <span data-conversation-meta="">Continued after steering<span className={statusVisibility}> · </span></span> : null}
       <span className={statusVisibility}>{label}<span data-conversation-meta="">{suffix}</span></span>
     </span>
   );
@@ -245,7 +246,7 @@ export function TaskChatRunnerReply({ item, showIdentity = false, streaming = fa
           animateEntry={false}
           hideAgentIdentity={!showIdentity}
           afterBody={afterBody}
-          actions={<TaskChatBubbleActions copyText={replyCopyText(item)} fastResponse={Boolean(item.fastReplyText)} />}
+          actions={<TaskChatBubbleActions copyText={replyCopyText(item)} message={item} fastResponse={Boolean(item.fastReplyText)} />}
         />
       </MarkdownWordStreaming.Provider>
     </div>
@@ -342,15 +343,15 @@ export function TaskChatRunnerTurn({
   // always replaces a structured summary fallback, even when it is shorter;
   // within either class, displayed answer text remains monotonic.
   const finalRef = useRef<{
-    runId?: string | null;
+    turnId?: string;
     item?: TaskChatMessageItem;
     providerText?: boolean;
-  }>({ runId });
-  if (finalRef.current.runId !== runId) finalRef.current = { runId };
+  }>({ turnId });
+  if (finalRef.current.turnId !== turnId) finalRef.current = { turnId };
   // A provider final can arrive before the accepted yielded result. Clear any
   // replay latch once the control plane establishes that this turn is waiting
   // for continuation; only an authored (non-wait) final is re-latched below.
-  if (yielded || awaitingContinuation) finalRef.current = { runId };
+  if (yielded || awaitingContinuation) finalRef.current = { turnId };
   if (
     observedFinal &&
     (!finalRef.current.item ||
@@ -366,13 +367,13 @@ export function TaskChatRunnerTurn({
   const currentActivityItems = currentActivityStatusItems(timelineItems);
   const remainingItems = omitProgressRepeatedByResponse(timelineItems, final?.text);
   const timelineRows = buildTurnTimelineRows(
-    remainingItems,
+    terminal && !final ? unclassifiedTextAsProgress(remainingItems) : remainingItems,
     !terminal && !final,
   );
 
   const appendToFastReply = Boolean(fastReplyText && final);
   const timeline = <TaskChatRunnerTimeline key={turnId} turnId={turnId} rows={timelineRows} history={workHistory}
-    completed={Boolean(final) && !terminalStatusFailed(status)}
+    completed={Boolean(final) && !terminalStatusFailed(status)} keepText={continuedAfterSteering}
     renderChild={row => row.kind === "activity_phase" ? (
       <TaskChatRunnerActivityGroup item={row} />
     ) : row.kind === "plan_document" ? (

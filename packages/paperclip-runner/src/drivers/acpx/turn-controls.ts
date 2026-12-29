@@ -29,6 +29,11 @@ export function parseAcpxTurnControl(input: Record<string, unknown>): AcpxTurnCo
 }
 
 /** Reserve before dispatch and retain ambiguous attempts until the turn ends. */
+export class AcpxTurnSettledError extends Error {
+  readonly code = "ACPX_TURN_SETTLED";
+  constructor() { super("The provider's active turn had already ended"); }
+}
+
 export class AcpxTurnControlLedger {
   #turnId: string | null = null;
   #attempts = new Set<string>();

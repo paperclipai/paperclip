@@ -18,6 +18,7 @@ import {
   setDefaultCloudTrialInferenceController,
 } from "../services/cloud-trial-inference.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { seedTrialInferencePluginFixture } from "./helpers/trial-inference-plugin-fixture.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const describePostgres = support.supported ? describe : describe.skip;
@@ -281,14 +282,10 @@ describePostgres("saved harness account preflight", () => {
       .where(eq(agents.id, agent.id))
       .returning();
 
-    const trialController = createCloudTrialInferenceController({
-      env: {
-        PAPERCLIP_ONBOARDING_VARIANT: "free_inference_1",
-        PAPERCLIP_CLOUD_TRIAL_OPENROUTER_API_KEY: "sk-or-v1-test-trial-key",
-      },
-      fetchImpl: vi.fn(async () => new Response(JSON.stringify({ data: { limit: 1, usage: 0, limit_remaining: 1 } }), { status: 200 })),
+    const trialFixture = await seedTrialInferencePluginFixture(db, {
+      apiKey: "sk-or-v1-test-trial-key",
     });
-    setDefaultCloudTrialInferenceController(trialController);
+    setDefaultCloudTrialInferenceController(trialFixture.controller);
 
     try {
       await expect(verify()).resolves.toBe("complete");
@@ -310,6 +307,7 @@ describePostgres("saved harness account preflight", () => {
       await expect(verify()).rejects.toMatchObject({ code: "ai_connection_required" });
     } finally {
       setDefaultCloudTrialInferenceController(createCloudTrialInferenceController());
+      await trialFixture.cleanup();
     }
   });
 });

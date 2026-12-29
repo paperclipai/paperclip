@@ -940,6 +940,79 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
     expect(result!.containedSelfAuthoredComment).toBe(false);
   });
 
+  it("releases a finished chat and promotes its ordered corrections on one primary connection", async () => {
+    const companyId = await seedCompany();
+    const agentId = await seedAgent({ companyId });
+    const issueId = await seedIssue({ companyId, assigneeAgentId: agentId });
+    const runId = await seedRun({ companyId, agentId, status: "succeeded", contextSnapshot: { issueId } });
+    await db.update(heartbeatRuns).set({ finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    await db.update(issues).set({
+      executionRunId: runId, checkoutRunId: runId,
+      conversationAgentId: agentId, conversationUserId: "responsible-user", conversationState: "active",
+    }).where(eq(issues.id, issueId));
+    const [first, correction] = await db.insert(issueComments).values([
+      { companyId, issueId, authorType: "user", authorUserId: "responsible-user", body: "Use 23 and 7.",
+        createdAt: new Date("2026-01-01T00:00:00Z") },
+      { companyId, issueId, authorType: "user", authorUserId: "responsible-user", body: "Use 29 and 9.",
+        createdAt: new Date("2026-01-01T00:00:01Z") },
+    ]).returning();
+    const orderedIds = [first.id, correction.id];
+    const wakeId = await seedDeferredWake({ companyId, agentId, issueId, requestedByActorId: "responsible-user",
+      payload: { commentId: correction.id, _paperclipWakeContext: {
+        issueId, wakeReason: "issue_commented", wakeCommentIds: orderedIds,
+      } },
+    });
+
+    const single = createDb(external ?? tempDb!.connectionString, { maxConnections: 1 });
+    const sessionBefore = vi.fn(async (input: { companyId: string; agentId: string }, reader: Pick<Db, "select"> = single) => {
+      const [agent] = await reader.select({ id: agents.id }).from(agents)
+        .where(and(eq(agents.companyId, input.companyId), eq(agents.id, input.agentId)));
+      return agent ? "existing-chat-session" : null;
+    });
+    const getRoutineEnv = vi.fn(async (input: { companyId: string }, reader: Pick<Db, "select"> = single) => {
+      const [company] = await reader.select({ defaultUser: companies.defaultResponsibleUserId }).from(companies)
+        .where(eq(companies.id, input.companyId));
+      return { routineId: null, env: null, responsibleUserId: company?.defaultUser ?? null };
+    });
+    const resolveResponsibleUserId = vi.fn(async (
+      input: { companyId: string; contextSnapshot: Record<string, unknown> }, reader: Pick<Db, "select"> = single,
+    ) => {
+      const latest = String(input.contextSnapshot.wakeCommentId);
+      const [message] = await reader.select({ authorUserId: issueComments.authorUserId }).from(issueComments)
+        .where(and(eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, issueId), eq(issueComments.id, latest)));
+      return message?.authorUserId ?? null;
+    });
+    const release = createReleaseIssueExecution({
+      issueLock: createPostgresWakeQueueAdapter(single, { resolveSessionBeforeForWakeup: sessionBefore, getRoutineEnv, resolveResponsibleUserId }),
+      recovery: { escalateStrandedAssignedIssue: async () => {}, escalateStrandedRecoveryIssueInPlace: async () => {} },
+    });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const result = await Promise.race([
+        release({ companyId, runId, now: new Date(), suppressImmediateRecovery: true }),
+        new Promise<never>((_, reject) => {
+          // test-budget:allow-sleep: Deadline for a stalled real connection checkout.
+          timer = setTimeout(() => reject(new Error("Deferred promotion could not reuse the release transaction")), 3_000);
+        }),
+      ]);
+      expect(result.outcome.kind).toBe("promoted");
+      expect(sessionBefore).toHaveBeenCalledTimes(1);
+      expect(getRoutineEnv).toHaveBeenCalledTimes(1);
+      expect(resolveResponsibleUserId).toHaveBeenCalledTimes(1);
+      const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeId));
+      expect(wake).toMatchObject({ status: "queued", runId: expect.any(String) });
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId))).toHaveLength(2);
+      const [promoted] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, wake.runId!));
+      expect(promoted).toMatchObject({
+        sessionIdBefore: "existing-chat-session", responsibleUserId: "responsible-user",
+        contextSnapshot: { wakeCommentIds: orderedIds, commentId: correction.id, wakeCommentId: correction.id },
+      });
+    } finally {
+      clearTimeout(timer);
+      await single.$client.end({ timeout: 0 });
+    }
+  });
+
   it.each([false, true])("ignores retired Chat off values before interrupted queue promotion (conversation=%s)", async (conversation) => {
     const settings = instanceSettingsService(db);
     const original = (await settings.getExperimental()).enableAgentChat;
@@ -1276,6 +1349,75 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
       expect(issue.status).toBe("blocked");
       expect(actions[0]).toMatchObject({ cause: "native_continuation_requires_reconciliation" });
     }
+  });
+
+  it.each(["issue_waiting_for_response", "issue_paused", "issue_dependencies_blocked", "issue_continuation_waiting_on_review"] as const)(
+    "preserves task status and skips reconciliation hold when a zero-provider-work failure is suppressed by %s",
+    async (gateErrorCode) => {
+      const companyId = await seedCompany();
+      const agentId = await seedAgent({ companyId });
+      const issueId = await seedIssue({ companyId, assigneeAgentId: agentId, status: "in_review" });
+      const runId = await seedRun({ companyId, agentId, status: "failed", contextSnapshot: { issueId } });
+      await db.update(heartbeatRuns).set({
+        runtimeMode: "native",
+        errorCode: "native_predecessor_retirement_unproven",
+        resultJson: {
+          predecessorRetirementFallback: { version: 1, providerWorkStarted: false, predecessorRunId: randomUUID(), replacedProviderLeaseIds: ["sandbox-1"] },
+          executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+          continuationScheduling: "refused",
+          preDispatchTaskWait: { version: 1, providerWorkStarted: false, errorCode: gateErrorCode },
+        },
+      }).where(eq(heartbeatRuns.id, runId));
+      await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
+
+      const adapter = createPostgresWakeQueueAdapter(db, stubDeps);
+      await adapter.withIssueExecutionLock({ companyId, runId, now: new Date() }, async () => undefined as never);
+
+      const issue = (await db.select().from(issues).where(eq(issues.id, issueId)))[0];
+      const actions = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+      expect(issue.status).toBe("in_review");
+      expect(actions).toHaveLength(0);
+    },
+  );
+
+  it("still blocks and records a reconciliation hold when preDispatchTaskWait lacks zero-provider-work proof or is absent", async () => {
+    const companyId = await seedCompany();
+    const agentId = await seedAgent({ companyId });
+
+    // Case 1: preDispatchTaskWait without a verified zero-provider-work receipt must fail closed.
+    const issueUnproven = await seedIssue({ companyId, assigneeAgentId: agentId, status: "in_review" });
+    const runUnproven = await seedRun({ companyId, agentId, status: "failed", contextSnapshot: { issueId: issueUnproven } });
+    await db.update(heartbeatRuns).set({
+      runtimeMode: "native",
+      errorCode: "native_session_interrupted",
+      resultJson: {
+        preDispatchTaskWait: { version: 1, providerWorkStarted: false, errorCode: "issue_waiting_for_response" },
+      },
+    }).where(eq(heartbeatRuns.id, runUnproven));
+    await db.update(issues).set({ executionRunId: runUnproven }).where(eq(issues.id, issueUnproven));
+
+    const adapter = createPostgresWakeQueueAdapter(db, stubDeps);
+    await adapter.withIssueExecutionLock({ companyId, runId: runUnproven, now: new Date() }, async () => undefined as never);
+    expect((await db.select().from(issues).where(eq(issues.id, issueUnproven)))[0].status).toBe("blocked");
+    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueUnproven))).toHaveLength(1);
+
+    // Case 2: predecessorRetirementFallback refused without a task-owned wait gate must still hold.
+    const issueRefused = await seedIssue({ companyId, assigneeAgentId: agentId, status: "in_progress" });
+    const runRefused = await seedRun({ companyId, agentId, status: "failed", contextSnapshot: { issueId: issueRefused } });
+    await db.update(heartbeatRuns).set({
+      runtimeMode: "native",
+      errorCode: "native_predecessor_retirement_unproven",
+      resultJson: {
+        predecessorRetirementFallback: { version: 1, providerWorkStarted: false, predecessorRunId: randomUUID(), replacedProviderLeaseIds: ["sandbox-1"] },
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        continuationScheduling: "refused",
+      },
+    }).where(eq(heartbeatRuns.id, runRefused));
+    await db.update(issues).set({ executionRunId: runRefused }).where(eq(issues.id, issueRefused));
+
+    await adapter.withIssueExecutionLock({ companyId, runId: runRefused, now: new Date() }, async () => undefined as never);
+    expect((await db.select().from(issues).where(eq(issues.id, issueRefused)))[0].status).toBe("blocked");
+    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueRefused))).toHaveLength(1);
   });
 
   it.each(["retryable_failure", "terminal_failure"] as const)(

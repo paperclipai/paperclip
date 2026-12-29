@@ -2037,6 +2037,7 @@ describe("MarkdownEditor", () => {
       for (const [href, label] of [
         ["agent://iris", "@Iris"], ["project://spring", "@Spring"],
         ["user://local-board", "@Local user"], ["/issues/PAP-1", "PAP-1"],
+        ["user://paperclip-id:AbC123", "@Taylor Lee"],
       ]) {
         paragraph.append($createLinkNode(href).append($createTextNode(label)), $createTextNode(" "));
       }
@@ -2049,6 +2050,10 @@ describe("MarkdownEditor", () => {
     expect(displays[1].textContent).toBe("Spring");
     expect(displays[2].querySelector('[data-slot="avatar-fallback"]')?.textContent).toBe("LU");
     expect(displays[2].textContent).not.toContain("@");
+    const person = editable.querySelector('a[href="user://paperclip-id:AbC123"]');
+    expect(person?.getAttribute("data-mention-kind")).toBe("user");
+    expect(person?.querySelector('[data-slot="avatar-fallback"]')?.textContent).toBe("TL");
+    expect(person?.querySelector("[data-mention-display]")?.textContent).toContain("Taylor Lee");
     const task = displays[3].closest("a")!;
     task.dispatchEvent(new MouseEvent("mouseenter"));
     await vi.waitFor(() => {
@@ -2059,7 +2064,7 @@ describe("MarkdownEditor", () => {
     });
     task.dispatchEvent(new MouseEvent("mouseleave"));
     await vi.waitFor(() => expect(document.querySelector('[data-slot="popover-content"]')).toBeNull());
-    expect(editor.getEditorState().read(() => $getRoot().getTextContent())).toBe("@Iris @Spring @Local user PAP-1 ");
+    expect(editor.getEditorState().read(() => $getRoot().getTextContent())).toBe("@Iris @Spring @Local user PAP-1 @Taylor Lee ");
     expect(onChange).not.toHaveBeenCalled();
     editor.setRootElement(null);
     await act(() => root.unmount());
@@ -2274,6 +2279,43 @@ describe("MarkdownEditor", () => {
       menu.dispatchEvent(wheel);
     });
     expect(wheel.defaultPrevented).toBe(false);
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("renders a project's custom icon in the mention menu and falls back to folder when unset", async () => {
+    const handleChange = vi.fn();
+    const mentions: MentionOption[] = [
+      {
+        id: "project:project-flame",
+        kind: "project",
+        name: "Paperclip",
+        projectId: "project-flame",
+        projectColor: "#22c55e",
+        projectIcon: "flame",
+      },
+      {
+        id: "project:project-default",
+        kind: "project",
+        name: "Paperclip Cloud",
+        projectId: "project-default",
+        projectColor: "#ec4899",
+        projectIcon: null,
+      },
+    ];
+    const { menu, root } = await openMentionMenuFor(handleChange, mentions, "Paperclip");
+
+    const options = Array.from(menu.querySelectorAll<HTMLButtonElement>('button[type="button"]'));
+    const flameOption = options.find((btn) => btn.textContent?.includes("Paperclip") && !btn.textContent?.includes("Cloud"));
+    const defaultOption = options.find((btn) => btn.textContent?.includes("Paperclip Cloud"));
+
+    expect(flameOption).toBeDefined();
+    expect(defaultOption).toBeDefined();
+    expect(flameOption!.querySelector("svg.lucide-flame")).not.toBeNull();
+    expect(flameOption!.querySelector("svg.lucide-folder")).toBeNull();
+    expect(defaultOption!.querySelector("svg.lucide-folder")).not.toBeNull();
 
     await act(async () => {
       root.unmount();

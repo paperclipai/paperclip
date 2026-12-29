@@ -236,6 +236,7 @@ function runCommand(command, args, timeoutMs = 20_000) {
   return spawnSync(command, args, {
     encoding: "utf8",
     timeout: timeoutMs,
+    maxBuffer: 16 * 1024 * 1024,
     stdio: ["ignore", "pipe", "pipe"],
   });
 }

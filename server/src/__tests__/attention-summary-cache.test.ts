@@ -6,6 +6,7 @@ import {
   stopTaskDrain,
 } from "../services/task-admission.js";
 import {
+  buildAttentionSummaryCacheKey,
   DEFAULT_ATTENTION_SUMMARY_CACHE_TTL_MS,
   DEFAULT_ATTENTION_SUMMARY_SWR_ERROR_BACKOFF_MS,
   DEFAULT_ATTENTION_SUMMARY_SWR_WINDOW_MS,
@@ -52,6 +53,30 @@ function deferred<T>() {
   });
   return { promise, resolve, reject };
 }
+
+describe("attention summary actor cache key", () => {
+  it("distinguishes MCP agent mutation receipts and admits their known actor keys", () => {
+    const companyId = "company-test";
+    const actor: Express.Request["actor"] = {
+      type: "agent",
+      source: "mcp_oauth",
+      agentId: "agent-test",
+      companyId,
+      authorizingUserId: "user-test",
+      mcpMutationReceiptId: "00000000-0000-4000-8000-000000000001",
+    };
+    const otherActor = { ...actor, mcpMutationReceiptId: "00000000-0000-4000-8000-000000000002" };
+    const first = buildAttentionSummaryCacheKey(companyId, { actor });
+    const second = buildAttentionSummaryCacheKey(companyId, { actor: otherActor });
+
+    expect(first).not.toBeNull();
+    expect(second).not.toBeNull();
+    expect(first).not.toBe(second);
+
+    const unknownActor = { ...actor, unknownAuthority: "unknown" };
+    expect(buildAttentionSummaryCacheKey(companyId, { actor: unknownActor })).toBeNull();
+  });
+});
 
 describe("attention summary SWR cache", () => {
   afterEach(() => {

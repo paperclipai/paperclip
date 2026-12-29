@@ -288,6 +288,9 @@ export interface PluginOrganizationSwitcherProps {
     /** Host-owned logout preserves its session/cache invalidation behavior. */
     onSignOut(): void;
     signingOut: boolean;
+    /** Render the resolved name inside a width-constrained trigger button.
+     * The host handles overflow, hover, keyboard focus, and menu resets. */
+    renderTriggerLabel?(name: string): ReactNode;
     renderIcon(name: string, logoUrl: string | null, inMenu: boolean): ReactNode;
   };
 }
@@ -398,6 +401,93 @@ export interface PluginChatSetupMethodProps {
 }
 
 /**
+ * Props passed to a plugin banner component rendered inside an onboarding wizard step.
+ *
+ * Host context is presentation context, never authorization.
+ */
+export interface PluginOnboardingStepBannerProps {
+  /** The current host context. */
+  context: PluginHostContext;
+  /** Generic onboarding step state and dismiss callback provided by the host wizard. */
+  onboardingStepBanner: {
+    /** Current onboarding wizard step identifier. */
+    step: number;
+    /** Active company ID created during onboarding, if any. */
+    companyId: string | null;
+    /** Whether the host viewport is currently in mobile layout. */
+    isMobile: boolean;
+    /** Whether the user has already picked a model source on the current step. */
+    hasSelectedSource: boolean;
+    /** Whether a provisional setup agent has been created for this onboarding flow. */
+    hasSetupAgent: boolean;
+    /** Whether the agent has already been created in this onboarding flow. */
+    hasCreatedAgent: boolean;
+    /** Whether the banner has been dismissed for the current company. */
+    dismissed: boolean;
+    /** Notify the host when the user dismisses the banner. */
+    onDismiss(): void;
+    /**
+     * Optional callback for the plugin banner to report whether it is actively
+     * presenting a handoff/blocking state for the current onboarding step.
+     */
+    onActiveChange?: (active: boolean) => void;
+  };
+}
+
+/**
+ * Trial-blocked banner payload passed inside the `trialBlockedBanner` UI slot.
+ */
+export interface PluginTrialBlockedBannerProps {
+  companyId: string;
+  reason: "exhausted" | "work_requires_model" | string;
+  canMigrate: boolean;
+  onConnectModel: () => void;
+  className?: string;
+}
+
+/**
+ * Props passed to a plugin component registered for the `trialBlockedBanner` UI slot.
+ *
+ * Host context is presentation context, never authorization.
+ */
+export interface PluginTrialBlockedBannerSlotProps {
+  /** The current host context. */
+  context: PluginHostContext;
+  /** Generic trial-blocked banner state and callback provided by the host. */
+  trialBlockedBanner: PluginTrialBlockedBannerProps;
+}
+
+/**
+ * Trial gate overlay payload passed inside the `trialGateOverlay` UI slot.
+ */
+export interface PluginTrialGateOverlayProps {
+  companyId: string | null;
+  open: boolean;
+  reason: "exhausted" | "work_requires_model" | string | null;
+  canMigrate: boolean;
+  onClose: () => void;
+  /**
+   * Optional callback invoked before a migration request starts so the host
+   * holds the overlay open across racing status updates until the user closes
+   * the confirmation screen.
+   */
+  onMigrationStart?: () => void;
+  onMigrated: () => void;
+}
+
+/**
+ * Props passed to a plugin component registered for the `trialGateOverlay` UI slot.
+ *
+ * Host context is presentation context, never authorization.
+ */
+export interface PluginTrialGateOverlaySlotProps {
+  /** The current host context. */
+  context: PluginHostContext;
+  /** Generic trial gate overlay state and callbacks provided by the host. */
+  trialGateOverlay: PluginTrialGateOverlayProps;
+}
+
+/**
  * Mapping of typed UI extension slot names to their React component prop shapes.
  */
 export interface PluginSlotComponentPropsMap {
@@ -414,6 +504,9 @@ export interface PluginSlotComponentPropsMap {
   sidebarAccountMenuAction: PluginSidebarAccountMenuActionProps;
   sidebarAccountMenuHeaderMeta: PluginSidebarAccountMenuHeaderMetaProps;
   chatSetupMethod: PluginChatSetupMethodProps;
+  onboardingStepBanner: PluginOnboardingStepBannerProps;
+  trialBlockedBanner: PluginTrialBlockedBannerSlotProps;
+  trialGateOverlay: PluginTrialGateOverlaySlotProps;
   commentAnnotation: PluginCommentAnnotationProps;
   commentContextMenuItem: PluginCommentContextMenuItemProps;
   settingsPage: PluginSettingsPageProps;

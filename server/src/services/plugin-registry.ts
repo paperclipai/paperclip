@@ -36,6 +36,8 @@ import type {
 } from "@paperclipai/shared";
 import { conflict, notFound } from "../errors.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { invalidateMcpBrokerIdentityCache } from "./mcp-broker-plugin.js";
+import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
 import { TERMINAL_WORKSPACE_PLUGIN_HINT } from "./terminal-workspace-work.js";
 import { announcePluginManifestChange } from "./plugin-manifest-revision.js";
 
@@ -540,15 +542,16 @@ export function pluginRegistryService(db: Db) {
       companyId: string,
       input: { enabled?: boolean; settingsJson: Record<string, unknown>; lastError?: string | null },
     ): Promise<PluginCompanySettings> => {
-      return db.transaction(async tx => {
-        const db = tx as unknown as Db;
-        await notifyDeliveryWork(db, DELIVERY_QUEUES.pluginLifecycle);
-        await notifyPluginAvailability(db);
-        await notifyExternalObjectRefresh(db, companyId);
-        const plugin = await getById(pluginId, db);
+      let mcpBrokerEnabledChanged = false;
+      const result = await db.transaction(async tx => {
+        const txDb = tx as unknown as Db;
+        await notifyDeliveryWork(txDb, DELIVERY_QUEUES.pluginLifecycle);
+        await notifyPluginAvailability(txDb);
+        await notifyExternalObjectRefresh(txDb, companyId);
+        const plugin = await getById(pluginId, txDb);
         if (!plugin) throw notFound("Plugin not found");
 
-        const existing = await db
+        const existing = await txDb
           .select()
           .from(pluginCompanySettings)
           .where(and(
@@ -557,15 +560,22 @@ export function pluginRegistryService(db: Db) {
           ))
           .then((rows) => rows[0] ?? null);
 
+        const wasEnabled = existing?.enabled ?? true;
+        const nextEnabled = input.enabled ?? existing?.enabled ?? true;
+
         if (plugin.manifestJson.workspaceProvider && existing?.enabled === false && input.enabled === true) {
-          await notifyDeliveryWork(db, DELIVERY_QUEUES.terminalWorkspaces, TERMINAL_WORKSPACE_PLUGIN_HINT);
+          await notifyDeliveryWork(txDb, DELIVERY_QUEUES.terminalWorkspaces, TERMINAL_WORKSPACE_PLUGIN_HINT);
+        }
+        if (plugin.manifestJson.capabilities?.includes("mcp.broker.provide") && wasEnabled !== nextEnabled) {
+          mcpBrokerEnabledChanged = true;
+          await notifyDeliveryWork(txDb, DELIVERY_QUEUES.mcpRevocationIndex, companyId);
         }
 
         if (existing) {
-          return db
+          return txDb
             .update(pluginCompanySettings)
             .set({
-              enabled: input.enabled ?? existing.enabled,
+              enabled: nextEnabled,
               settingsJson: input.settingsJson,
               lastError: input.lastError ?? null,
               updatedAt: new Date(),
@@ -575,18 +585,25 @@ export function pluginRegistryService(db: Db) {
             .then((rows) => rows[0]) as Promise<PluginCompanySettings>;
         }
 
-        return db
+        return txDb
           .insert(pluginCompanySettings)
           .values({
             pluginId,
             companyId,
-            enabled: input.enabled ?? true,
+            enabled: nextEnabled,
             settingsJson: input.settingsJson,
             lastError: input.lastError ?? null,
           })
           .returning()
           .then((rows) => rows[0]) as Promise<PluginCompanySettings>;
       });
+      if (mcpBrokerEnabledChanged) {
+        const workerManager = getRegisteredPluginWorkerManager(db);
+        if (workerManager) {
+          invalidateMcpBrokerIdentityCache(workerManager, pluginId);
+        }
+      }
+      return result;
     },
 
     // ----- Entities -------------------------------------------------------

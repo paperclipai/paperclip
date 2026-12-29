@@ -26,6 +26,7 @@ import {
 } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
 import { budgetService, costService, financeService, companyService, agentService, issueService, heartbeatService, accessService } from "../services/index.js";
+import { describeAgentUnpricedUsage } from "../services/budgets.js";
 import { tryEmptyBudgetOverviewFastPath } from "../services/budget-overview-fast-path.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
 import { fetchCompanyQuotaWindows } from "../services/quota-windows.js";
@@ -63,7 +64,7 @@ export function parseCostLimit(query: Record<string, unknown>) {
   return limit;
 }
 
-const budgetOverviewScopeTypeSchema = z.enum(["company", "agent", "project"]);
+const budgetOverviewScopeTypeSchema = z.enum(["company", "agent", "project", "team"]);
 const budgetOverviewScopeIdSchema = z.string().uuid();
 
 function parseBudgetOverviewScope(query: Record<string, unknown>) {
@@ -425,6 +426,19 @@ export function costRoutes(
       (await tryEmptyBudgetOverviewFastPath(db, companyId, scope)) ??
       (await budgets.overview(companyId, scope));
     res.json(overview);
+  });
+
+  router.get("/companies/:companyId/budgets/agents/:agentId/unpriced-usage", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    if (!(await assertCompanyCostReadAllowed(req, res, companyId))) return;
+    const agent = await getAccessibleResource(req, res, agents.getById(req.params.agentId as string), "Agent not found");
+    if (!agent) return;
+    if (agent.companyId !== companyId) {
+      res.status(404).json({ error: "Agent not found" });
+      return;
+    }
+    res.json(await describeAgentUnpricedUsage(db, companyId, agent.id));
   });
 
   router.post(

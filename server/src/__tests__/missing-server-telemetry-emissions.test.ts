@@ -54,7 +54,7 @@ const nativeRunnerMocks = vi.hoisted(() => ({
 
 vi.mock("../telemetry.js", () => ({
   getTelemetryClient: telemetryMocks.getTelemetryClient,
-  trackCloudPostHogEvent: vi.fn(),
+  emitServerTelemetryPluginEvent: vi.fn(),
   trackCloudTrialExposure: vi.fn(),
 }));
 

@@ -4,7 +4,7 @@ import { attachProviderRetryChains, groupProviderLimits, recoveredProviderRuns, 
 import { shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert, shouldInvalidateAttentionSummaryForLiveEvent } from "./attention-live-invalidation.js";
 import { ATTENTION_BUDGET_WARNING_PERCENT, readRunIssueId, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
 import { firstApprovalIssueId } from "./approval-visibility.js";
-import { Param, SQL, StringChunk, and, asc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
+import { Param, SQL, StringChunk, and, asc, eq, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import {
@@ -20,6 +20,7 @@ import {
   chatEndpoints,
   chatGitHubReviews,
   companies,
+  chatTaskHandoffs,
   companyMemberships,
   decisionBundles,
   decisionRetention,
@@ -79,6 +80,7 @@ import type {
 } from "@paperclipai/shared";
 import { withoutSqlStatementText } from "@paperclipai/shared";
 import { inUuidArray } from "../database-id-filter.js";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import {
   BLOCKER_ATTENTION_MAX_DEPTH,
@@ -1064,7 +1066,9 @@ function budgetObservedPercent(amountObserved: number, amountLimit: number) {
  * list nobody reads.
  */
 export async function loadCompanyAttentionConfig(db: Db, companyId: string) {
-  const row = await db
+  // Read-only select: replay it if the database connection drops or the
+  // connect attempt times out.
+  const row = await retryIdempotentDatabaseOperation(() => db
     .select({
       issuePrefix: companies.issuePrefix,
       defaultDecisionOwnerUserId: sql<string | null>`case when ${companies.defaultDecisionOwnerUserId} is not null and exists (
@@ -1084,7 +1088,7 @@ export async function loadCompanyAttentionConfig(db: Db, companyId: string) {
     })
     .from(companies)
     .where(eq(companies.id, companyId))
-    .then((rows) => rows[0] ?? null);
+    .then((rows) => rows[0] ?? null));
   return {
     prefix: row?.issuePrefix ?? "PAP",
     defaultDecisionOwnerUserId: row?.defaultDecisionOwnerUserId ?? null,
@@ -1092,9 +1096,11 @@ export async function loadCompanyAttentionConfig(db: Db, companyId: string) {
   };
 }
 
-async function dismissalByKey(db: Db, companyId: string, userId: string | null | undefined) {
+export async function dismissalByKey(db: Db, companyId: string, userId: string | null | undefined) {
   if (!userId) return new Map<string, DismissalState>();
-  const rows = await db
+  // Read-only select: replay it if the database connection drops or the
+  // connect attempt times out.
+  const rows = await retryIdempotentDatabaseOperation(() => db
     .select({
       itemKey: inboxDismissals.itemKey,
       kind: inboxDismissals.kind,
@@ -1103,7 +1109,7 @@ async function dismissalByKey(db: Db, companyId: string, userId: string | null |
       fingerprint: inboxDismissals.fingerprint,
     })
     .from(inboxDismissals)
-    .where(and(eq(inboxDismissals.companyId, companyId), eq(inboxDismissals.userId, userId)));
+    .where(and(eq(inboxDismissals.companyId, companyId), eq(inboxDismissals.userId, userId))));
   return new Map(rows.map((row) => [row.itemKey, {
     kind: row.kind,
     dismissedAt: row.dismissedAt,
@@ -1453,10 +1459,12 @@ export async function resolveIssueAudienceContextMap(
     frontier = nextFrontier;
   }
 
-  const result = new Map<string, IssueAudienceContext>();
+  const instigatorByStart = new Map<string, string | null>();
+  const agentOnlyPathByStart = new Map<string, string[]>();
   for (const start of starts) {
     let cursor: string | null = start;
     let instigatorUserId: string | null = null;
+    const path: string[] = [];
     for (let steps = 0; cursor && steps <= MAX_INSTIGATOR_CHAIN_DEPTH; steps += 1) {
       const node = chain.get(cursor);
       if (!node) break;
@@ -1464,13 +1472,58 @@ export async function resolveIssueAudienceContextMap(
         instigatorUserId = node.instigatorSelf;
         break;
       }
+      path.push(cursor);
       cursor = node.parentId;
     }
+    instigatorByStart.set(start, instigatorUserId);
+    if (!instigatorUserId && path.length > 0) agentOnlyPathByStart.set(start, path);
+  }
+
+  // A task an agent created from a chat has no human creator. Its nearest
+  // handed-off ancestor names the chat, and the chat names its person
+  // (PAP-15194). Only an active member counts, like a project owner.
+  const handoffTaskIds = [...new Set([...agentOnlyPathByStart.values()].flat())];
+  const chatUserByTaskId = new Map<string, string>();
+  if (handoffTaskIds.length > 0) {
+    const chat = alias(issues, "audience_handoff_chat");
+    const handoffBatches = await Promise.all(
+      chunkValues(handoffTaskIds, 1_000).map((chunk) =>
+        db
+          .select({ taskId: chatTaskHandoffs.taskId, userId: chat.conversationUserId })
+          .from(chatTaskHandoffs)
+          .innerJoin(chat, and(
+            eq(chat.id, chatTaskHandoffs.conversationId),
+            eq(chat.companyId, companyId),
+            isNotNull(chat.conversationAgentId),
+          ))
+          .innerJoin(companyMemberships, and(
+            eq(companyMemberships.companyId, companyId),
+            eq(companyMemberships.principalType, "user"),
+            eq(companyMemberships.principalId, chat.conversationUserId),
+            eq(companyMemberships.status, "active"),
+          ))
+          .where(and(
+            eq(chatTaskHandoffs.companyId, companyId),
+            sql`${chatTaskHandoffs.taskId} = any(${sql.param(chunk)}::uuid[])`,
+          )),
+      ),
+    );
+    for (const rows of handoffBatches) {
+      for (const row of rows) if (row.userId) chatUserByTaskId.set(row.taskId, row.userId);
+    }
+  }
+
+  const result = new Map<string, IssueAudienceContext>();
+  for (const start of starts) {
+    const instigatorUserId = instigatorByStart.get(start) ?? null;
+    const handoffPath = agentOnlyPathByStart.get(start) ?? [];
+    const chatHandoffUserId = handoffPath.map((id) => chatUserByTaskId.get(id)).find(Boolean) ?? null;
     const context = starterContext.get(start);
     result.set(start, {
       conversationUserId: context?.conversationUserId ?? null,
       assigneeUserId: context?.assigneeUserId ?? null,
       instigatorUserId,
+      chatHandoffUserId,
       issueStatus: context?.issueStatus ?? null,
       projectOwnerUserId: context?.projectOwnerUserId ?? null,
     });
@@ -1635,11 +1688,18 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       };
       const getInteractionIssue = (issueId: string): IssueSummaryRow | IssueSubjectRow | null =>
         fetchedIssues.get(issueId) ?? reviewRowById.get(issueId) ?? blockedRowById.get(issueId) ?? null;
+      // A request the agent asks in a 1:1 chat (a question, an approval, or a
+      // decision) is a card for the chat's person, like the same request on a
+      // task (PAP-15194). Run, recovery, blocker, and review cards still skip chats.
+      const getRequestIssue = (issueId: string | null | undefined): IssueSummaryRow | IssueSubjectRow | null =>
+        issueId ? getInteractionIssue(issueId) : null;
 
       if (includeApprovals) {
         for (const approval of pendingApprovals) {
           const linkedIssueId = approval.linkedIssueId ?? null;
-          if (linkedIssueId && !getExecutionIssue(linkedIssueId)) continue;
+          const linkedIssue = getRequestIssue(linkedIssueId);
+          if (linkedIssueId && !linkedIssue) continue;
+          const chatIssue = linkedIssue?.conversationAgentId ? linkedIssue : null;
           const dedupKey = `approval:${approval.id}`;
           const title = approvalTitle(approval.type, approval.payload);
           add(createItem({
@@ -1675,7 +1735,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             activityAt: toIso(approval.updatedAt),
             createdAt: toIso(approval.createdAt),
             updatedAt: toIso(approval.updatedAt),
-            relatedIssue: null,
+            relatedIssue: chatIssue ? issueSubject(prefix, chatIssue) : null,
             detail: approvalDetail(approval.type, approval.payload),
           }), { issueId: linkedIssueId, requestedByUserId: approval.requestedByUserId }, {
             // `updatedAt` moves only when the request (re)enters pending, e.g. a
@@ -1719,7 +1779,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       if (includeAllSources) {
         const bundleTitleMap = new Map(bundleRows.map((row) => [row.id, row.title]));
         for (const decision of openDecisions) {
-          const issue = getExecutionIssue(decision.originIssueId);
+          const issue = getRequestIssue(decision.originIssueId);
           if (decision.originIssueId && !issue) continue;
           const dedupKey = `decision:${decision.id}`;
           if (!summaryOnly && issue) {
@@ -1755,7 +1815,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             activityAt: toIso(decision.updatedAt),
             createdAt: toIso(decision.createdAt),
             updatedAt: toIso(decision.updatedAt),
-            relatedIssue: issue ? issueSubject(prefix, issue) : null,
+            relatedIssue: issue ? issueSubject(prefix, issue, `decision-${decision.id}`) : null,
             ...issueContext(issue),
             detail: { kind: "generic", summaryExcerpt: decision.body.slice(0, DETAIL_EXCERPT_LENGTH), images: [] },
           }), { issueId: decision.originIssueId }, {

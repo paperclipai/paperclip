@@ -3,7 +3,7 @@ import { openProjectTaskThroughList, reopenProjectThroughList } from "./product-
 
 const origin = "https://project-context.test", projectName = "Journey QA project owned-campaign";
 const taskTitle = "Journey QA project task owned-campaign", prompt = "I will review this task myself.";
-const projectPath = "/QA/projects/owned-project-f962db91/issues", taskPath = "/QA/issues/QA-201";
+const projectPath = "/QA/projects/owned-project-f962db91", taskPath = "/QA/issues/QA-201";
 const projectInput = { origin, issuePrefix: "QA", projectName, projectRef: "owned-project-f962db91" };
 const taskInput = { origin, issuePrefix: "QA", projectName, taskTitle, prompt, taskRef: "QA-201" };
 
@@ -19,7 +19,7 @@ async function fixture(page: Page, changes: { missingProject?: boolean; wrongPro
     const panel = changes.sidePanel
       ? `<button aria-label="Toggle side panel" aria-pressed="false" onclick="const p=document.querySelector('#properties');p.removeAttribute('inert');p.removeAttribute('aria-hidden');p.style.width='300px';this.setAttribute('aria-pressed','true')">Open</button><aside id="properties" inert aria-hidden="true" style="width:0;overflow:hidden"><div style="width:300px"><div data-property-row><span data-property-label="Project">Project</span><div data-property-value>${propertyValue}</div></div></div></aside>`
       : `<button onclick="document.querySelector('#properties').hidden=false;this.hidden=true">Show properties</button><section id="properties" hidden><div data-property-row><span data-property-label="Project">Project</span><div data-property-value>${propertyValue}</div></div></section>`;
-    const body = path === "/QA/projects" ? `${sidebar}<main id="main-content">${changes.missingProject ? "" : `<a href="${changes.wrongProject ? "/QA/projects/foreign/issues" : projectPath}"><span>${projectName}</span></a>`}</main>`
+    const body = path === "/QA/projects" ? `${sidebar}<main id="main-content">${changes.missingProject ? "" : `<a href="${changes.wrongProject ? "/QA/projects/foreign" : projectPath}"><span>${projectName}</span></a>`}</main>`
       : path.includes("/projects/") ? `${sidebar}<main id="main-content"><h2>${projectName}</h2>${changes.missingTask ? "" : `<div data-issue-row-id="owned-task" style="position:relative;min-height:44px"><a style="position:absolute;inset:0" href="${changes.wrongTask ? "/QA/issues/QA-999" : taskPath}"><span class="sr-only">Open QA-201: ${taskTitle}</span></a><span>${taskTitle}</span></div>`}</main>`
         : `${sidebar}<main id="main-content"><h1>${taskTitle}</h1><p>${prompt}</p>${panel}</main>`;
     await route.fulfill({ contentType: "text/html", body: `<style>.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0)}</style>${body}` });

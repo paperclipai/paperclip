@@ -11,7 +11,6 @@ import {
   type AiProvider,
 } from "@paperclipai/shared";
 import { fastResponsesApi } from "@/api/fast-responses";
-import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -324,11 +323,11 @@ export function FastResponseSettingsSection({
 }: {
   companyId: string;
 }) {
-  const cloudInstance = useCloudInstance();
   const { hidden: hiddenSettings } = useHiddenSettings();
-  const hiddenByOperator =
-    cloudInstance?.managed === true ||
-    hidesCompanySection(hiddenSettings, "company.connections.fastResponses");
+  const hiddenByOperator = hidesCompanySection(
+    hiddenSettings,
+    "company.connections.fastResponses",
+  );
   const client = useQueryClient(),
     key = ["fast-response", companyId];
   const query = useQuery({
