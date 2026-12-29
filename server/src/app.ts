@@ -261,6 +261,7 @@ import {
   SELF_HOSTED_AUTO_INSTALL_KEYS,
   BUNDLED_PLUGIN_CATALOG,
   ensureBundledPlugins,
+  handoverSupersededSandboxProviderState,
   resolveBundledCatalogRoot,
   resolveBundledPluginInstalls,
   resolveManagedBundledPluginKeys,
@@ -1633,7 +1634,13 @@ export async function createApp(
     registry: pluginRegistry, lifecycle, logger, retireConnections: (pluginKey) => retirePluginAppConnections(db, pluginKey),
   }).then(() => ensureBundledPlugins(
     bundledPluginInstalls,
-    { registry: pluginRegistry, loader, lifecycle, logger },
+    {
+      registry: pluginRegistry,
+      loader,
+      lifecycle,
+      logger,
+      handoverSandboxProviderState: (input) => handoverSupersededSandboxProviderState(db, input),
+    },
     {
       reinstallUninstalled: managedAutoInstallKeys !== null,
       preservePackagePath: managedAutoInstallKeys !== null,
