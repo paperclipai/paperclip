@@ -285,6 +285,25 @@ describe("inbox helpers", () => {
     storage.clear();
   });
 
+  it("hides a snoozed conversation only until the snooze ends, whatever arrives meanwhile", () => {
+    const now = Date.parse("2026-12-10T12:00:00.000Z");
+    const snooze = (itemKey: string, snoozedUntil: string) => ({
+      id: itemKey, companyId: "company-1", userId: "user-1", itemKey, kind: "snooze" as const,
+      dismissedAt: new Date("2026-12-10T09:00:00.000Z"), snoozedUntil: new Date(snoozedUntil),
+      fingerprint: null, createdAt: new Date("2026-12-10T09:00:00.000Z"), updatedAt: new Date("2026-12-10T09:00:00.000Z"),
+    });
+    const dismissedAtByKey = buildInboxDismissedAtByKey(
+      [snooze("dm:user-ended", "2026-12-10T11:00:00.000Z"), snooze("dm:user-active", "2026-12-10T18:00:00.000Z"), snooze("issue:issue-1", "2026-12-10T11:00:00.000Z")],
+      now,
+    );
+    // The snooze ended: the row is back, though nothing arrived since it was snoozed.
+    expect(isInboxEntityDismissed(dismissedAtByKey, "dm:user-ended", "2026-12-10T08:00:00.000Z")).toBe(false);
+    // The snooze runs: a message that arrived after it began stays hidden.
+    expect(isInboxEntityDismissed(dismissedAtByKey, "dm:user-active", "2026-12-10T11:30:00.000Z")).toBe(true);
+    // Other kinds keep their rule.
+    expect(isInboxEntityDismissed(dismissedAtByKey, "issue:issue-1", "2026-12-10T08:00:00.000Z")).toBe(true);
+  });
+
   it("resurfaces non-issue items when they change after dismissal", () => {
     const dismissedAtByKey = buildInboxDismissedAtByKey([
       {
