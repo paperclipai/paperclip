@@ -40,7 +40,8 @@ export function ChatShareDetail() {
     refetchOnWindowFocus: false,
   });
   const { data: share } = shareQuery;
-  const { data: session } = useAccountSessionQuery();
+  const sessionQuery = useAccountSessionQuery();
+  const session = sessionQuery.data;
   const currentUserId = session?.user.id ?? session?.session.userId ?? null;
   const sentByMe = !!share && !!currentUserId && share.createdByUserId === currentUserId;
   const shareView = useQueryView(shareQuery);
@@ -127,6 +128,16 @@ export function ChatShareDetail() {
   return (
     <div className="space-y-6 max-w-3xl">
       {/* The messages stay; a failed lookup of names is said, with a retry. */}
+      {/* Without the viewer, the share cannot be marked read and the sender's view of who read it is not shown. */}
+      {sessionQuery.error && session === undefined ? (
+        <QueryErrorState
+          size="inline"
+          error={sessionQuery.error}
+          action="check who is signed in"
+          onRetry={() => void sessionQuery.refetch()}
+          retrying={sessionQuery.isFetching}
+        />
+      ) : null}
       {directoryQuery.error && !directory ? (
         <QueryErrorState
           size="inline"
