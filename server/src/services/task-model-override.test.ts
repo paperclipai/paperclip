@@ -339,6 +339,26 @@ describe("resolveTaskAssigneeAdapterOverrides", () => {
       },
     });
     expect(accountFallbackWithoutConnection?.applied.reasoningEffort).toBe("high");
+    const responsibleUserAccountId = await resolveTaskAssigneeAdapterOverrides(
+      {
+        adapterType: "paperclip_runner",
+        adapterConfig: {
+          provider: "acpx",
+          acpxAgent: "antigravity",
+          model: "gemini-pro-agent",
+        },
+        runtimeConfig: {
+          aiConnection: { provider: "google", method: "api_key", mode: "responsible_user" },
+        },
+      },
+      { reasoningEffort: "low" },
+    );
+    expect(responsibleUserAccountId?.assigneeAdapterOverrides).toEqual({
+      adapterConfig: {
+        model: "gemini-3.1-pro-low",
+      },
+    });
+    expect(responsibleUserAccountId?.applied.reasoningEffort).toBe("low");
   });
 
   it("omits unsupported reasoningEffort for Claude models that support no effort levels", async () => {

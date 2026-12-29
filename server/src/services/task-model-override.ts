@@ -174,7 +174,11 @@ function resolveAntigravityCatalog(
 ): "server" | "account" | null {
   for (const source of [runtimeConfig.aiConnection, config.managedAiConnection]) {
     if (source && typeof source === "object" && !Array.isArray(source)) {
-      const method = readTrimmedString((source as Record<string, unknown>).method);
+      const record = source as Record<string, unknown>;
+      // `responsible_user` bindings carry a legacy wire `method` field, while the
+      // user's actual provider default decides api_key vs. subscription at runtime.
+      if (readTrimmedString(record.mode) === "responsible_user") continue;
+      const method = readTrimmedString(record.method);
       if (method === "subscription") return "account";
       if (method === "api_key") return "server";
     }
@@ -187,10 +191,11 @@ function resolveAntigravityModelForEffort(
   requestedEffort: TaskReasoningEffort,
   catalog: "server" | "account" | null,
 ): { model: string; appliedEffort: string } | null {
-  const parsedAg = catalog
-    ? parseAntigravityModelId(baseModel, { catalog })
-    : parseAntigravityModelId(baseModel, { catalog: "server" }) ??
-      parseAntigravityModelId(baseModel, { catalog: "account" });
+  const parsedAg =
+    catalog === "account"
+      ? parseAntigravityModelId(baseModel, { catalog: "account" })
+      : parseAntigravityModelId(baseModel, { catalog: "server" }) ??
+        parseAntigravityModelId(baseModel, { catalog: "account" });
   if (!parsedAg) return null;
 
   if (parsedAg.spelling === "legacy") {

@@ -103,7 +103,11 @@ function stripSlug(raw: string): string {
 function antigravityThinkingRank(modelId: string, catalog?: "server" | "account"): number {
   const slug = stripSlug(modelId);
   if (!slug.startsWith("gemini-")) return 0;
-  const parsed = parseAntigravityModelId(slug, { catalog: catalog ?? "server" });
+  const parsed =
+    catalog === "account"
+      ? parseAntigravityModelId(slug, { catalog: "account" })
+      : parseAntigravityModelId(slug, { catalog: catalog ?? "server" }) ??
+        parseAntigravityModelId(slug, { catalog: "account" });
   return parsed ? (ANTIGRAVITY_THINKING_RANK[parsed.level] ?? 0) : 0;
 }
 
