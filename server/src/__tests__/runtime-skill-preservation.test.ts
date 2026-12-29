@@ -129,6 +129,32 @@ describe("admitted unversioned runtime skill preservation", () => {
     expect(await fs.readFile(path.join(f.bundle.rootPath, "SKILL.md"), "utf8")).toBe("# original admitted skill\n");
     expect(await db.select().from(heartbeatRuns)).toHaveLength(1);
   });
+  it("defers a preserved unversioned skill on reconnect until a launch needs its files", async () => {
+    const f = await fixture();
+    await preserveRuntimeSkillAssets(db, f, storage);
+    await removeRuntimeAssetTree(f.bundle.rootPath);
+    const meter = meterDatabaseStatements(db, database.connectionString);
+    try {
+      const before = meter.read();
+      const source = await prepareRuntimeContextSource(db, f, f.context, { deferUntilStaged: true });
+      await expect(fs.stat(f.bundle.rootPath)).rejects.toMatchObject({ code: "ENOENT" });
+      expect(meter.read().statements - before.statements).toBe(1);
+      const staged = await source.forStaging();
+      expect(await fs.readFile(path.join(staged.skills[0]!.bundle.rootPath, "SKILL.md"), "utf8"))
+        .toBe("# original admitted skill\n");
+    } finally {
+      meter.uninstall();
+    }
+  });
+  it("does not defer a reconnect when the requested skill differs from the preserved one", async () => {
+    const f = await fixture();
+    await preserveRuntimeSkillAssets(db, f, storage);
+    const changed = structuredClone(f.context);
+    changed.skills[0]!.runtimeName = "other";
+    changed.aggregateDigest = canonicalNativeRuntimeContextDigest(changed);
+    await expect(prepareRuntimeContextSource(db, f, changed, { deferUntilStaged: true }))
+      .rejects.toThrow("runtime_skill_preservation_required");
+  });
   it("reuses an authenticated local bundle during a storage outage and restores a damaged cache from its package", async () => {
     const f = await fixture();
     await preserveRuntimeSkillAssets(db, f, storage);

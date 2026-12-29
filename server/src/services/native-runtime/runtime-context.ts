@@ -35,7 +35,7 @@ import { createHash } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { and, desc, eq, isNull } from "drizzle-orm";
+import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import { agentFileRoots, agentInstructionRevisions, agents, companySkillVersions, heartbeatRuns, type Db } from "@paperclipai/db";
 import type { PaperclipSkillEntry } from "@paperclipai/adapter-utils/server-utils";
 import { isToolConnectionAttentionHealth } from "@paperclipai/shared";
@@ -65,6 +65,7 @@ import {
 import { toolAccessService } from "../tool-access.js";
 import { filterResolvedGitHubConnectionsForRun } from "../git-credentials.js";
 import { rehydratePreservedRuntimeSkill } from "./runtime-skill-preservation.js";
+import { readRuntimeSkillPreservation, sameRuntimeSkill } from "./runtime-skill-preservation-reference.js";
 
 
 const MAX_ASSET_IO_CONCURRENCY = 16;
@@ -829,22 +830,35 @@ export async function prepareRuntimeContextSource(
   context: NativeRuntimeContextSnapshot,
   options: { deferUntilStaged: boolean; remoteLaunch?: boolean },
 ) {
-  // Defer only when preparation already checked access to every admitted skill:
-  // each one is pinned to its exact version in the run's saved selection.
-  const pinned = options.deferUntilStaged && context.skills.length > 0
-    ? await db.select({ contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(
+  // A reconnect needs proof of the exact selection, not the files. Avoid reading
+  // the full Runner profile when version pins alone can prove the selection.
+  const canDefer = options.deferUntilStaged && context.skills.length > 0
+    ? await db.select({
+      contextSnapshot: heartbeatRuns.contextSnapshot,
+      nativeIssueId: heartbeatRuns.nativeIssueId,
+      runnerProfileJson: context.skills.some(skill => skill.versionId === null) ? heartbeatRuns.runnerProfileJson : sql<null>`null`,
+    }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.agentId, binding.agentId)))
       .then(([run]) => {
-        const pins = run?.contextSnapshot?.skillVersions;
-        return Boolean(pins && typeof pins === "object" && !Array.isArray(pins)
-          && context.skills.every(skill => skill.versionId && (pins as Record<string, unknown>)[skill.key] === skill.versionId));
+        if (!run) return false;
+        const pins = run.contextSnapshot?.skillVersions;
+        const receipt = run.runnerProfileJson?.nativeRuntimeSkillPreservation
+          ? readRuntimeSkillPreservation({ ...binding, id: binding.runId, ...run })
+          : null;
+        const preserved = receipt && new Map(receipt.assets.map(asset => [asset.key, asset]));
+        return context.skills.every(skill => {
+          if (skill.versionId !== null) return Boolean(pins && typeof pins === "object" && !Array.isArray(pins)
+            && (pins as Record<string, unknown>)[skill.key] === skill.versionId);
+          const asset = preserved?.get(skill.key);
+          return !!asset && sameRuntimeSkill(asset, skill);
+        });
       })
     : options.deferUntilStaged;
   const rehydrateContext = async (packages?: Map<number, AuthorizedSkillPackage>) => {
     const withInstructions = await rehydratePinnedInstructionAsset(db, binding, context);
     return rehydratePinnedSkillAssets(db, binding, withInstructions, undefined, packages);
   };
-  let staged = pinned || options.remoteLaunch ? null : await rehydrateContext();
+  let staged = canDefer || options.remoteLaunch ? null : await rehydrateContext();
   return {
     described: staged ?? context,
     forStaging: async (packages?: Map<number, AuthorizedSkillPackage>) => packages
