@@ -110,3 +110,74 @@ esac`);
   assert.equal(existsSync(env.PROBE), false);
   assert.equal(existsSync(path.join(root, "packages/paperclip-runner/runner/target")), false);
 });
+
+test("install wraps pnpm with disk lease when the sandbox lease socket is available and accepts the worktree", { skip: process.platform === "win32" }, t => {
+  const { root } = worktree(t);
+  execFileSync("git", ["init", "--quiet"], { cwd: root });
+  writeFileSync(path.join(root, "package.json"), JSON.stringify({ packageManager: "pnpm@9.15.4" }));
+  const bin = path.join(root, "bin");
+  mkdirSync(bin);
+  const socketFile = path.join(root, "disk.sock");
+  writeFileSync(socketFile, "");
+  const leaseLog = path.join(root, "lease.log");
+  const script = (name, body) => writeFileSync(path.join(bin, name), `#!/bin/sh\nset -eu\n${body}\n`, { mode: 0o755 });
+  script("pnpm", 'case "$*" in --version) echo 9.15.4;; "install --frozen-lockfile --prefer-offline") echo installed > node_modules/.modules.yaml;; *) exit 2;; esac');
+  script("disk", `echo "$*" >> "$LEASE_LOG"
+test "$1" = "lease"
+test "$2" = "node_modules"
+test "$3" = "--"
+shift 3
+exec "$@"`);
+  const env = { ...process.env, PATH: bin, PAPERCLIP_DISK_LEASE_SOCKET: socketFile, LEASE_LOG: leaseLog };
+  const results = preflight({ root, options: parseArguments(["--deps-only"]), env }).results;
+  assert.equal(results[0].step, "install");
+  assert.equal(results[0].action, "ran");
+  const calls = readFileSync(leaseLog, "utf8").trim().split("\n");
+  assert.ok(calls.some(line => line.includes("lease node_modules -- pnpm install --frozen-lockfile --prefer-offline")),
+    `expected pnpm install to run under disk lease, got:\n${calls.join("\n")}`);
+  // Second run skips install because the stamp and .modules.yaml persisted after lease release.
+  const second = preflight({ root, options: parseArguments(["--deps-only"]), env }).results;
+  assert.equal(second[0].action, "skipped");
+});
+
+test("install falls back to direct pnpm when disk lease refuses the path, and still surfaces pnpm failures", { skip: process.platform === "win32" }, t => {
+  const { root } = worktree(t);
+  execFileSync("git", ["init", "--quiet"], { cwd: root });
+  writeFileSync(path.join(root, "package.json"), JSON.stringify({ packageManager: "pnpm@9.15.4" }));
+  const bin = path.join(root, "bin");
+  mkdirSync(bin);
+  const socketFile = path.join(root, "disk.sock");
+  writeFileSync(socketFile, "");
+  const script = (name, body) => writeFileSync(path.join(bin, name), `#!/bin/sh\nset -eu\n${body}\n`, { mode: 0o755 });
+  script("pnpm", 'case "$*" in --version) echo 9.15.4;; "install --frozen-lockfile --prefer-offline") test ! -f "$FAIL_PNPM" && echo installed > node_modules/.modules.yaml;; *) exit 2;; esac');
+  script("disk", 'echo "disk lease: lease needs a subdirectory of a writable project or task worktree mount" >&2; exit 1');
+  const failMarker = path.join(root, "fail-pnpm");
+  const env = { ...process.env, PATH: bin, PAPERCLIP_DISK_LEASE_SOCKET: socketFile, FAIL_PNPM: failMarker };
+  const results = preflight({ root, options: parseArguments(["--deps-only"]), env }).results;
+  assert.equal(results[0].action, "ran");
+
+  writeFileSync(failMarker, "");
+  assert.throws(
+    () => preflight({ root, options: parseArguments(["--deps-only", "--force-install"]), env }),
+    /pnpm install --frozen-lockfile --prefer-offline failed/,
+  );
+});
+
+test("resolvePnpm falls back to npm install -g when mise install fails transiently", { skip: process.platform === "win32" }, t => {
+  const { root } = worktree(t);
+  execFileSync("git", ["init", "--quiet"], { cwd: root });
+  writeFileSync(path.join(root, "package.json"), JSON.stringify({ packageManager: "pnpm@9.15.4" }));
+  const bin = path.join(root, "bin");
+  mkdirSync(bin);
+  const marker = path.join(root, "npm-installed-pnpm");
+  const script = (name, body) => writeFileSync(path.join(bin, name), `#!/bin/sh\nset -eu\n${body}\n`, { mode: 0o755 });
+  script("pnpm", `test -f "$MARKER" || exit 127
+case "$*" in --version) echo 9.15.4;; "install --frozen-lockfile --prefer-offline") echo installed > node_modules/.modules.yaml;; *) exit 2;; esac`);
+  script("mise", 'echo "mise ERROR Failed to install aqua:pnpm/pnpm@9.15.4: http2 error" >&2; exit 1');
+  script("npm", 'test "$*" = "install -g pnpm@9.15.4"; : > "$MARKER"');
+  const env = { ...process.env, PATH: bin, MARKER: marker };
+  const results = preflight({ root, options: parseArguments(["--deps-only"]), env }).results;
+  assert.equal(results[0].step, "install");
+  assert.equal(results[0].action, "ran");
+  assert.equal(existsSync(marker), true);
+});
