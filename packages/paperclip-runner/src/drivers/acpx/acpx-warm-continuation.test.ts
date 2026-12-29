@@ -514,6 +514,15 @@ describe("ACPX warm in-process continuation across all qualified adapter harness
         method: COPILOT_ACP_EVENT_METHOD,
         params: {
           sessionId: HANDLE.backendSessionId,
+          type: "subagent.configured",
+          data: { agentName: "review" },
+        },
+      });
+      fixture.emitWire("inbound", {
+        jsonrpc: "2.0",
+        method: COPILOT_ACP_EVENT_METHOD,
+        params: {
+          sessionId: HANDLE.backendSessionId,
           agentId: "agent-bg-1",
           type: "subagent.started",
           data: { toolCallId: "copilot-sub-1", executionMode: "background" },

@@ -129,7 +129,7 @@ export function createAcpxProviderBackgroundTracker(agent: QualifiedAcpxAgent) {
       if (agent === "copilot" && method === COPILOT_ACP_EVENT_METHOD) {
         const eventType = nonEmptyString(params.type);
         const data = record(params.data);
-        if (eventType === "subagent.started" || eventType === "subagent.configured") {
+        if (eventType === "subagent.started") {
           const toolCallId = nonEmptyString(data.toolCallId);
           const agentId = nonEmptyString(params.agentId);
           const canonical = toolCallId ?? agentId;
