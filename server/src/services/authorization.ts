@@ -1567,7 +1567,7 @@ export function authorizationServiceWithRetainedRows(db: Db | DbTransaction, ret
   return createAuthorizationService(db, snapshot);
 }
 
-type ReadAuthorizationResource = Extract<AuthorizationResource, { type: "issue" | "project" | "company" }>;
+type ReadAuthorizationResource = Extract<AuthorizationResource, { type: "issue" | "project" | "company" | "agent" }>;
 
 /** Per-resource decisions of one batched read that run at the same time. */
 export const READ_DECISION_CONCURRENCY = 8;
@@ -1928,7 +1928,9 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
               ? (options?.issueAction ?? "issue:read")
               : resource.type === "project"
                 ? "project:read"
-                : "company_scope:read",
+                : resource.type === "agent"
+                  ? "agent:read"
+                  : "company_scope:read",
           });
         };
         return options?.wrapDecision ? options.wrapDecision(resource, runDecision) : runDecision();
@@ -2052,7 +2054,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       return grant?.companyId === companyId && grant.principalType === principalType &&
         grant.principalId === principalId && grant.permissionKey === permissionKey ? grant : null;
     }
-    return readOncePerAuthorizationCheck(`grant:${companyId}:${principalType}:${principalId}:${permissionKey}`, () =>
+    const grantKey = `grant:${companyId}:${principalType}:${principalId}:${permissionKey}`;
+    return batchRead(grantKey, () => readOncePerAuthorizationCheck(grantKey, () =>
       readCachedPermissionGrant(db, { companyId, principalType, principalId, permissionKey }, () =>
         (supportsPreparedStatements(db)
           ? authorizationPrincipalGrantStatement(db).execute({ companyId, principalType, principalId, permissionKey })
@@ -2067,7 +2070,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
                 eq(principalPermissionGrants.permissionKey, permissionKey),
               ),
             )
-        ).then((rows) => rows[0] ?? null)));
+        ).then((rows) => rows[0] ?? null))));
   }
 
   async function decidePrincipalGrant(input: {
@@ -2348,10 +2351,12 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       : input.resource);
     const run = await loadRunPolicy(input.actor.runId, input.companyId, input.actorAgent.id, input.actor);
     const teamBoundary = isAgentLowTrustPreset(input.companyId, input.actorAgent.permissions)
-      ? await loadTeamDerivedLowTrustBoundary(db, {
-          companyId: input.companyId,
-          agentId: input.actorAgent.id,
-        })
+      ? await batchRead(`team_boundary:${input.companyId}:${input.actorAgent.id}`, () =>
+          loadTeamDerivedLowTrustBoundary(db, {
+            companyId: input.companyId,
+            agentId: input.actorAgent.id,
+          }),
+        )
       : null;
     const resolution = resolveCoreTrustPreset({
       companyId: input.companyId,
