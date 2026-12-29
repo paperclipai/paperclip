@@ -259,7 +259,6 @@ describe("native provider limit cooldown", () => {
       },
     });
 
-    // Before recovery, both fingerprint-scoped and fallback host lookups hold agent A.
     expect(await agentProviderLimitCooldown(db, {
       companyId,
       agentId: agentA,
@@ -273,7 +272,6 @@ describe("native provider limit cooldown", () => {
       now,
     })).toMatchObject({ category: "quota_exhausted", sourceRunId: limitRunId });
 
-    // A success on a different CODEX_HOME fingerprint does NOT clear agent A's hold.
     await db.insert(heartbeatRuns).values({
       id: randomUUID(),
       companyId,
@@ -297,8 +295,6 @@ describe("native provider limit cooldown", () => {
       now,
     })).toMatchObject({ category: "quota_exhausted", sourceRunId: limitRunId });
 
-    // A later success by agent B on the same shared fingerprint clears agent A's hold
-    // for both explicit fingerprint checks and pre-preparation { kind: "host" } checks.
     await db.insert(heartbeatRuns).values({
       id: randomUUID(),
       companyId,
@@ -321,5 +317,93 @@ describe("native provider limit cooldown", () => {
       credential: HOST,
       now,
     })).toBeNull();
+  });
+
+  it("keeps the cooldown when a newer shorter limit failure follows an intervening sibling success", async () => {
+    const sharedFingerprint = buildHostCredentialFingerprint({
+      harness: "codex_local",
+      effectiveHome: "/tmp/shared-codex",
+      sharedHome: true,
+    });
+    expect(sharedFingerprint).toBeTruthy();
+
+    const now = new Date();
+    const firstFailureAt = new Date(now.getTime() - 20 * 60_000);
+    const siblingSuccessAt = new Date(now.getTime() - 10 * 60_000);
+    const secondFailureAt = new Date(now.getTime() - 2 * 60_000);
+    const longResetAt = new Date(now.getTime() + 60 * 60_000);
+    const shortResetAt = new Date(now.getTime() + 15 * 60_000);
+
+    const agentA = randomUUID();
+    const agentB = randomUUID();
+    await db.insert(agents).values([
+      { id: agentA, companyId, name: `codex-a-${agentA.slice(0, 6)}`, status: "active", adapterType: "codex_local" },
+      { id: agentB, companyId, name: `codex-b-${agentB.slice(0, 6)}`, status: "active", adapterType: "codex_local" },
+    ]);
+
+    await db.insert(heartbeatRuns).values({
+      id: randomUUID(),
+      companyId,
+      agentId: agentA,
+      invocationSource: "assignment",
+      status: "failed",
+      startedAt: new Date(firstFailureAt.getTime() - 60_000),
+      finishedAt: firstFailureAt,
+      errorCode: "native_provider_usage_limit",
+      contextSnapshot: { [PROVIDER_CREDENTIAL_FINGERPRINT_CONTEXT_KEY]: sharedFingerprint },
+      resultJson: {
+        providerFailure: {
+          schema: "paperclip.provider-failure.v1",
+          provider: "openai",
+          phase: "turn",
+          category: "quota_exhausted",
+          message: "Usage limit reached.",
+          retryAt: longResetAt.toISOString(),
+          retryability: "retryable_later",
+        },
+      },
+    });
+
+    await db.insert(heartbeatRuns).values({
+      id: randomUUID(),
+      companyId,
+      agentId: agentB,
+      invocationSource: "assignment",
+      status: "succeeded",
+      startedAt: new Date(siblingSuccessAt.getTime() - 60_000),
+      finishedAt: siblingSuccessAt,
+      contextSnapshot: { [PROVIDER_CREDENTIAL_FINGERPRINT_CONTEXT_KEY]: sharedFingerprint },
+    });
+
+    const newerLimitRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: newerLimitRunId,
+      companyId,
+      agentId: agentA,
+      invocationSource: "assignment",
+      status: "failed",
+      startedAt: new Date(secondFailureAt.getTime() - 60_000),
+      finishedAt: secondFailureAt,
+      errorCode: "native_provider_usage_limit",
+      contextSnapshot: { [PROVIDER_CREDENTIAL_FINGERPRINT_CONTEXT_KEY]: sharedFingerprint },
+      resultJson: {
+        providerFailure: {
+          schema: "paperclip.provider-failure.v1",
+          provider: "openai",
+          phase: "turn",
+          category: "quota_exhausted",
+          message: "Usage limit reached again.",
+          retryAt: shortResetAt.toISOString(),
+          retryability: "retryable_later",
+        },
+      },
+    });
+
+    expect(await agentProviderLimitCooldown(db, {
+      companyId,
+      agentId: agentA,
+      credential: HOST,
+      now,
+    })).toMatchObject({ category: "quota_exhausted" });
   });
 });

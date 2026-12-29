@@ -70,7 +70,6 @@ export function buildHostCredentialFingerprint(input: {
   sharedHome?: boolean;
   hasApiKey?: boolean;
 }): string | null {
-  // Per-agent API keys must never share cooldown evidence across agents.
   if (input.hasApiKey) return null;
   const harness = input.harness.toLowerCase();
   const homeTag = input.sharedHome
@@ -275,16 +274,15 @@ export async function agentProviderLimitCooldown(db: Db, input: {
         : { resetAt: row.observedAt.getTime() + PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS, resetReported: false, category: "quota_exhausted", sourceRunId: row.id };
     }
     if (recorded) recorded.grantId = recordedGrantId(row.contextSnapshot);
-    if (recorded && (!latest || recorded.resetAt > latest.resetAt)) {
-      latest = recorded;
+    if (recorded && (!latestObservedAt || row.observedAt.getTime() > latestObservedAt.getTime())) {
       latestObservedAt = row.observedAt;
       latestFingerprint = runProviderCredentialFingerprint(row.contextSnapshot);
     }
+    if (recorded && (!latest || recorded.resetAt > latest.resetAt)) {
+      latest = recorded;
+    }
   }
   if (!latest || latest.resetAt <= now) return null;
-  // When the caller did not yet resolve a host fingerprint (for example, a
-  // scheduled wake checked before run preparation), a later success by another
-  // agent on the exact same recorded host fingerprint clears this limit hold.
   if (!sharedHostFingerprint && input.credential.kind === "host" && latestFingerprint && latestObservedAt) {
     const [recovered] = await db
       .select({ id: heartbeatRuns.id })

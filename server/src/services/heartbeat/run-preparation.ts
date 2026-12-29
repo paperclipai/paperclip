@@ -632,12 +632,14 @@ export async function resolveExecutionRunAdapterConfig(input: {
       configuredCodexHome,
       configuredApiKey,
     });
-    providerCredentialFingerprint = buildHostCredentialFingerprint({
-      harness: "codex_local",
-      effectiveHome: readiness.effectiveHome,
-      sharedHome: readiness.managed && !configuredCodexHome,
-      hasApiKey: Boolean(configuredApiKey),
-    });
+    if ((input.environmentDriver ?? null) !== "ssh") {
+      providerCredentialFingerprint = buildHostCredentialFingerprint({
+        harness: "codex_local",
+        effectiveHome: readiness.effectiveHome,
+        sharedHome: readiness.managed && !configuredCodexHome,
+        hasApiKey: Boolean(configuredApiKey),
+      });
+    }
     if (readiness.managed && !readiness.ready) {
       throw new ConfigurationIncompleteFailure(
         `configuration incomplete: no Codex credentials available for managed home "${readiness.effectiveHome}". ` +

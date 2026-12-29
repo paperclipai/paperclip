@@ -562,13 +562,31 @@ async function prepareHeartbeatExecutionConfigurationInner(
       if (cached.shadowedSkills.length > 0) {
         context.shadowedSkills = cached.shadowedSkills;
       }
+      const cachedFingerprint = cached.providerCredentialFingerprint ?? null;
+      const hasInheritedWarmFingerprint =
+        Object.prototype.hasOwnProperty.call(context, PROVIDER_CREDENTIAL_FINGERPRINT_CONTEXT_KEY);
+      const warmFingerprintPatch = cachedFingerprint
+        ? { [PROVIDER_CREDENTIAL_FINGERPRINT_CONTEXT_KEY]: cachedFingerprint }
+        : null;
+      if (cachedFingerprint) {
+        context[PROVIDER_CREDENTIAL_FINGERPRINT_CONTEXT_KEY] = cachedFingerprint;
+      } else if (hasInheritedWarmFingerprint) {
+        delete context[PROVIDER_CREDENTIAL_FINGERPRINT_CONTEXT_KEY];
+      }
       const mergedContextSnapshotPatch = {
         ...(aiConnectionSnapshotPatch ?? {}),
         ...(skillSnapshotPatchToApply ?? {}),
+        ...(warmFingerprintPatch ?? {}),
       };
-      if (Object.keys(mergedContextSnapshotPatch).length > 0) {
+      const clearInheritedWarmFingerprint = !cachedFingerprint && hasInheritedWarmFingerprint;
+      if (Object.keys(mergedContextSnapshotPatch).length > 0 || clearInheritedWarmFingerprint) {
+        const baseSnapshot = clearInheritedWarmFingerprint
+          ? sql`(coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) - ${PROVIDER_CREDENTIAL_FINGERPRINT_CONTEXT_KEY})`
+          : sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb)`;
         await db.update(heartbeatRuns).set({
-          contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify(mergedContextSnapshotPatch)}::jsonb`,
+          contextSnapshot: Object.keys(mergedContextSnapshotPatch).length > 0
+            ? sql`${baseSnapshot} || ${JSON.stringify(mergedContextSnapshotPatch)}::jsonb`
+            : baseSnapshot,
         }).where(eq(heartbeatRuns.id, run.id));
       }
       return {
@@ -972,22 +990,32 @@ async function prepareHeartbeatExecutionConfigurationInner(
   if (resolvedShadowedSkills.length) {
     context.shadowedSkills = resolvedShadowedSkills;
   }
+  const hasInheritedFingerprint =
+    Object.prototype.hasOwnProperty.call(context, PROVIDER_CREDENTIAL_FINGERPRINT_CONTEXT_KEY);
   const providerCredentialFingerprintPatch = providerCredentialFingerprint
     ? { [PROVIDER_CREDENTIAL_FINGERPRINT_CONTEXT_KEY]: providerCredentialFingerprint }
     : null;
   if (providerCredentialFingerprint) {
     context[PROVIDER_CREDENTIAL_FINGERPRINT_CONTEXT_KEY] = providerCredentialFingerprint;
+  } else if (hasInheritedFingerprint) {
+    delete context[PROVIDER_CREDENTIAL_FINGERPRINT_CONTEXT_KEY];
   }
+  const clearInheritedFingerprint = !providerCredentialFingerprint && hasInheritedFingerprint;
   const mergedContextSnapshotPatch = {
     ...(aiConnectionSnapshotPatch ?? {}),
     ...(pendingSkillSnapshotPatch ?? {}),
     ...(providerCredentialFingerprintPatch ?? {}),
   };
   const postWaveUpdates: Promise<unknown>[] = [];
-  if (!isSyntheticPrewarm && Object.keys(mergedContextSnapshotPatch).length > 0) {
+  if (!isSyntheticPrewarm && (Object.keys(mergedContextSnapshotPatch).length > 0 || clearInheritedFingerprint)) {
+    const baseSnapshot = clearInheritedFingerprint
+      ? sql`(coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) - ${PROVIDER_CREDENTIAL_FINGERPRINT_CONTEXT_KEY})`
+      : sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb)`;
     postWaveUpdates.push(
       db.update(heartbeatRuns).set({
-        contextSnapshot: sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify(mergedContextSnapshotPatch)}::jsonb`,
+        contextSnapshot: Object.keys(mergedContextSnapshotPatch).length > 0
+          ? sql`${baseSnapshot} || ${JSON.stringify(mergedContextSnapshotPatch)}::jsonb`
+          : baseSnapshot,
       }).where(eq(heartbeatRuns.id, run.id)),
     );
   }
@@ -1205,6 +1233,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
         shadowedSkills: resolvedShadowedSkills,
         identityRedactorValues: cachedRedactorValues,
         hasAiBinding: Boolean(aiBinding),
+        providerCredentialFingerprint,
       }, fp.watermarks, {
         agentKey: agentSnapshotKey ?? undefined,
         agentSnapshotEligible,
