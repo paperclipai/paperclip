@@ -124,6 +124,25 @@ describe("automatic task conversation evidence", () => {
     expect(e.missing).toContain("progress");
   });
 
+  it("keeps the progress of runs already read when an older run page fails", async () => {
+    const api = fixture();
+    const newer = Array.from({ length: 100 }, (_, i) => ({ runId: `new-${i}`, runtimeMode: i === 0 ? "native" : "legacy", agentId: "agent" }));
+    const e = await captureTaskChat({ companyId: "company", secrets: [], get: async <T>(route: string): Promise<T> => {
+      if (route.endsWith("/runs?limit=100")) return newer as T;
+      if (route.endsWith("/runs?limit=100&before=new-99")) throw new Error("PRIVATE_RUN_PAGE_ERROR");
+      if (route.startsWith("/api/heartbeat-runs/new-0/events?")) return [{ seq: 1, eventType: "item.completed", createdAt: time, payload: { prpEvent: {
+        schema: "paperclip.prp.event.v1", schemaVersion: 1, runId: "new-0", itemId: "item", eventType: "item.completed",
+        payload: { kind: "agent_message", channel: "progress", text: "Newer progress." },
+      } } }] as T;
+      return api.get<T>(route);
+    } });
+    expect(e.status).toBe("partial");
+    expect(e.missing).toEqual(["progress"]);
+    expect(e.threads[0]!.status).toBe("partial");
+    expect(e.threads[0]!.messages).toContainEqual(expect.objectContaining({ kind: "progress", body: "Newer progress." }));
+    expect(JSON.stringify(e)).not.toContain("PRIVATE_RUN_PAGE_ERROR");
+  });
+
   it("retains every item-review verdict and reason with its visible label", () => {
     const review = { id: "review", kind: "request_item_verdicts", status: "resolved", createdAt: time, resolvedAt: time,
       payload: { prompt: "Review both changes", items: [{ id: "a", label: "Release note" }, { id: "b", label: "Announcement" }] },

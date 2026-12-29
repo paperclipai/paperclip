@@ -169,8 +169,8 @@ export async function captureTaskChat(input: {
     catch { complete = false; evidence.missing.push("interactions"); }
     try {
       const thread = projectTaskChatThread(issue, comments, interactions, names);
+      const runs: TaskChatRun[] = [];
       try {
-        const runs: TaskChatRun[] = [];
         const seenRuns = new Set<string>();
         for (let page = 0, before = ""; ; page++) {
           if (page === 100) throw new Error("Run capture exceeded page bound");
@@ -183,6 +183,8 @@ export async function captureTaskChat(input: {
           }
           if (batch.length < 100) break;
         }
+      } catch { complete = false; evidence.missing.push("progress"); }
+      try {
         for (const run of runs.filter(run => run.runtimeMode === "native")) {
           const events = await collectRunEvents((afterSeq, limit) => get(`/api/heartbeat-runs/${encodeURIComponent(run.runId)}/events?afterSeq=${afterSeq}&limit=${limit}`));
           thread.messages.push(...taskChatProgress(run.runId, events, names.get(run.agentId) ?? "Agent"));
