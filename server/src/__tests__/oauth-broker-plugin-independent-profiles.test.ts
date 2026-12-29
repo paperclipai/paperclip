@@ -182,14 +182,13 @@ describe("independent OAuth broker Google profiles and legacy grant pinning", ()
       throw new Error(`Plugin broker must never receive legacy tokens (called ${method})`);
     });
 
-    // Active broker plugin exists for COMPANY_A, while legacy connector is unavailable (null).
+    // Active broker plugin exists for COMPANY_A; historical "legacy" rows fail closed.
     const currentCloudConnector = (companyId?: string, pinnedBrokerId?: string) =>
       resolveOAuthBrokerConnector(pluginDb, {
         companyId,
         pinnedBrokerId,
         pluginWorkerManager: manager,
-        legacyConnector: null,
-          env: {},
+        env: {},
       });
 
     // Confirm unpinned resolution DOES select the active plugin.
