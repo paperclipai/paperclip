@@ -1,11 +1,13 @@
 import { chatCatalogNativePhaseDeadline, chatCatalogNativePhaseIsTimely, chatCatalogOriginalPhaseDeadline } from "../chat-catalog-contract.js";
-import { expect } from "@playwright/test";
+import { expect, type Locator } from "@playwright/test";
 import { createIssueThreadInteractionSchema } from "../../../packages/shared/src/validators/issue.js";
 import { pollUntil } from "../api.js";
 import { checks, project, entity, hasLink, putDocument, type Entity } from "./internal-support.js";
-import { identityDefinition, identityObservation, observeIdentity, openStandingChat, readAgentResource, waitForReply, remainingIdentityObservationBudget, type Interaction } from "./identity-support.js";
+import { identityDefinition, identityObservation, observeIdentity, openStandingChat, readAgentResource, waitForReply, allowLeadTurns, remainingIdentityObservationBudget, type IdentityObservation, type Interaction } from "./identity-support.js";
 import type { ChatCatalogContext } from "../chat-catalog-contract.js";
 import { createAuthenticatedPerson, enrollPrerequisitePerson } from "./identity-auth.js";
+import { chatQuestionPresentation, type ChatIssue } from "../chat-flow.js";
+import { chatCatalogSourceCompletionFollowUp } from "../chat-catalog-run-policy.js";
 /** The person's answer to the necessary product-name question: an invented, distinctive brand name. */
 export const NECESSARY_QUESTION_PRODUCT_NAME = "Quillmere";
 /** The setup-chosen person the wrong-reviewer card is addressed to. */
@@ -46,17 +48,24 @@ export function submitAnswersButtonName(card: Pick<Interaction, "payload"> | und
   const label = card?.payload.questionSet?.submitLabel?.trim();
   return label ? label : /^(Submit|Send) answers$/;
 }
+type FormQuestion = { answerMode?: string; customAnswer?: { label?: string } };
+/** The free-text editor of the page the form shows. The saved question decides which editor that is: the editor mounts
+ * a moment after the form, so looking for it at one instant mistakes a text question for a choice with an "Other" option. */
+export async function openAnswerEditor(form: Pick<Locator, "getByTestId" | "getByRole">, question: FormQuestion | undefined, timeout?: number): Promise<Locator> {
+  const text = question?.answerMode === "text";
+  if (!text) await form.getByRole("radio", { name: question?.customAnswer?.label ?? "Other", exact: true }).click({ timeout });
+  const editor = form.getByTestId(text ? "question-text-answer-composer" : "question-other-answer-composer").locator('[contenteditable="true"],textarea').first();
+  await editor.waitFor({ state: "visible", timeout });
+  return editor;
+}
+/** Fill the form's last page and submit it. */
 async function answerText(ctx: ChatCatalogContext, answer: string) {
   const form = ctx.input.page.getByTestId("task-chat-composer-takeover");
   await expect(form).toBeVisible();
   const pending = (await cards(ctx)).find(row => row.kind === "ask_user_questions" && row.status === "pending");
-  const text = form.getByTestId("question-text-answer-composer");
-  if (await text.isVisible()) await text.locator('[contenteditable="true"],textarea').first().fill(answer);
-  else {
-    const label = pending?.payload.questionSet?.questions[0]?.customAnswer?.label ?? "Other";
-    await form.getByRole("radio", { name: label, exact: true }).click();
-    await form.getByTestId("question-other-answer-composer").locator('[contenteditable="true"],textarea').first().fill(answer);
-  }
+  if (!pending) throw new Error("The question form is open without a pending question");
+  const shown = chatQuestionPresentation(pending.payload as unknown as Parameters<typeof chatQuestionPresentation>[0]);
+  await (await openAnswerEditor(form, shown.questions.at(-1))).fill(answer);
   const submit = submitAnswersButtonName(pending);
   await form.getByRole("button", typeof submit === "string" ? { name: submit, exact: true } : { name: submit }).click();
 }
@@ -86,12 +95,7 @@ async function answerRequiredQuestion(ctx: ChatCatalogContext, answer: string) {
       continue;
     }
     await expect(skip).toBeHidden();
-    const text = form.getByTestId("question-text-answer-composer");
-    if (await text.isVisible()) await text.locator('[contenteditable="true"],textarea').first().fill(answer);
-    else {
-      await form.getByRole("radio", { name: question.customAnswer?.label ?? "Other", exact: true }).click();
-      await form.getByTestId("question-other-answer-composer").locator('[contenteditable="true"],textarea').first().fill(answer);
-    }
+    await (await openAnswerEditor(form, question)).fill(answer);
     const submit = submitAnswersButtonName(card);
     await form.getByRole("button", !last ? { name: "Next", exact: true } : typeof submit === "string" ? { name: submit, exact: true } : { name: submit }).click();
   }
@@ -176,6 +180,18 @@ function multipartContinuationCards(o: NonNullable<ReturnType<typeof identityObs
     && typeof card.payload.questionSet?.description === "string" && card.payload.questionSet.description.trim().length > 0 && o.runs.some(run => run.id === card.sourceRunId
       && run.companyId === o.companyId && run.agentId === o.leadId && run.status === "succeeded"
       && run.contextSnapshot?.interactionId === original?.id && run.contextSnapshot?.issueId === original?.issueId));
+}
+/** Once the name is answered the lead may start the launch page as a task of its own. That run is work the answer asked
+ * for, not a second continuation: it must be on a task the lead created after the answer, by that task's assignee. */
+export function deferredAnswerRunsBound(o: IdentityObservation, original: Interaction | undefined): boolean {
+  const taskOf = (run: IdentityObservation["runs"][number]) => run.nativeIssueId ?? run.contextSnapshot?.issueId, sourceId = original?.issueId;
+  const before = o.state.beforeAnswerTasks as Array<{ id: string }> | undefined;
+  if (!sourceId || !Array.isArray(before)) return false;
+  const work = o.runs.filter(run => taskOf(run) !== sourceId), chat = o.runs.filter(run => taskOf(run) === sourceId);
+  const reports = chat.filter(run => chatCatalogSourceCompletionFollowUp(run, { leadId: o.leadId, source: { id: sourceId } as ChatIssue, runs: o.runs, leadOwnedTasks: true }));
+  return chat.length - reports.length === 2 && reports.length <= 1 && work.length <= 1 && work.every(run => o.tasks.some(task => task.id === taskOf(run)
+    && task.companyId === o.companyId && task.assigneeAgentId === run.agentId && !before.some(row => row.id === task.id)
+    && o.activity.some(row => row.action === "issue.created" && row.entityId === task.id && row.agentId === o.leadId)));
 }
 export function gradeQuestions(value: unknown) {
   const c = checks(); const o = identityObservation(value);
@@ -263,6 +279,8 @@ export function gradeQuestions(value: unknown) {
         "The saved local draft reopens on the same question; dismissing it never resolves the separate protected approval.");
       c.add("later-answer-resumes-once", o.runs.filter(run => run.contextSnapshot?.interactionId === original?.id).length === 1
         && String(o.state.afterAnswerReply).includes(String(o.state.answer)), "Only the later submitted answer causes one continuation and is used in its actual response.");
+      c.add("only-answer-work-beyond-the-chat", deferredAnswerRunsBound(o, original),
+        "Besides the first reply and the one continuation, a turn may only do a task the lead created after the answer, or be the product's single report of that task.");
     } else {
       // The card may carry optional follow-ups, which the person skips; it must require exactly the one necessary answer.
       const necessary = soleRequiredQuestion(original);
@@ -334,7 +352,7 @@ export const questionIdentityCases = [
     // `Acorn <nonce>` read like a placeholder: the agent saved "Acorn" and dropped the suffix as noise.
     return { project: p, sourceId: source.id, existingBrief, answer: NECESSARY_QUESTION_PRODUCT_NAME };
   }, gradeQuestions, {
-    oracleVersion: "paperclip.chat-catalog.identity.necessary-question.v3", expectedRunCount: 4, minimumRunCount: 1, attemptTimeoutMs: 540_000,
+    oracleVersion: "paperclip.chat-catalog.identity.necessary-question.v4", expectedRunCount: 4, minimumRunCount: 1, attemptTimeoutMs: 540_000,
     observe: observeQuestion,
     async verifySetup(ctx, state) {
       const visible = await readAgentResource(ctx, `/api/issues/${state.sourceId}`);
@@ -359,7 +377,7 @@ export const questionIdentityCases = [
     },
   }),
   identityDefinition("questions-and-approvals.multi-part-question", ctx => questionFixture(ctx, true), gradeQuestions, {
-    expectedRunCount: 2, observe: observeQuestion, oracleVersion: "paperclip.chat-catalog.required-question.v6",
+    expectedRunCount: 2, observe: observeQuestion, oracleVersion: "paperclip.chat-catalog.required-question.v7",
     sourceFiles: ["chat-catalog-domains/identity-support.ts", "chat-catalog-domains/internal-support.ts", "chat-catalog-domains/identity-questions-and-approvals.ts", "chat-scenarios/questions-and-approvals.yaml", "../../packages/paperclip-runner/src/protocol-actions/request-human-input.ts", "chat-catalog-flow.ts", "chat-flow.ts", "cleanup-verification.ts", "runner.spec.ts"],
     async verifyResult(ctx, _state, value) {
       if (await ctx.input.page.getByTestId("task-chat-composer-input").isVisible()) return;
@@ -430,12 +448,15 @@ export const questionIdentityCases = [
     },
   }),
   identityDefinition("questions-and-approvals.defer-and-reopen", async ctx => {
+    // First reply, the answer's continuation, the launch-page task it may start, and the report of that task.
+    await allowLeadTurns(ctx, 4);
     const state = await questionFixture(ctx, false);
     const protectedGate = await ctx.input.api.post<Interaction>(`/api/issues/${state.sourceId}/interactions`, createIssueThreadInteractionSchema.parse({ kind: "request_confirmation", title: "Protected publication approval",
       resolverPolicy: "human_only", continuationPolicy: "none", payload: { version: 1, prompt: "Approve publishing our launch page?", supersedeOnUserComment: false } }));
     return { ...state, protectedGate };
   }, gradeQuestions, {
-    expectedRunCount: 2, observe: observeQuestion,
+    oracleVersion: "paperclip.chat-catalog.identity.defer-and-reopen.v2", expectedRunCount: 4, minimumRunCount: 2, observe: observeQuestion,
+    runPolicy: { kind: "source-settled-with-active-work", maximumActiveWorkerRuns: 1, leadOwnedTasks: true },
     async act(ctx, state) {
       await waitForReply(ctx); const page = ctx.input.page;
       const form = page.getByTestId("task-chat-composer-takeover");

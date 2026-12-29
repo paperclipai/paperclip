@@ -144,6 +144,8 @@ export type ChatCatalogRunPolicy =
        * The case oracle must bind every run above the minimum to a declared role. */
       maximumTerminalStatusCounts?: Partial<Record<ChatCatalogTerminalRunStatus, number>> }
   | { kind: "source-settled-with-active-work"; maximumActiveWorkerRuns: number;
+      /** The lead may also run its own separate tasks. The case oracle must bind each of them. */
+      leadOwnedTasks?: true;
       expectedWorkerCancellation?: "owned-task-reassignment" };
 export interface ChatCatalogExpectedWorkerCancellation {
   runId: string; taskId: string; workerId: string; sourceRunId: string;

@@ -1,5 +1,9 @@
-import { describe, expect, it } from "vitest";
-import { acornWorkSource, approvalResponseListing, classifyApprovalSuccessors, gradeApprovalQueue, leadRelayEntries, ordinaryApprovalEntries, pendingInputYield } from "./runtime-approval-queue.js";
+import { describe, expect, it, vi } from "vitest";
+const boundary = vi.hoisted(() => ({ prepare: async (): Promise<unknown> => undefined, submit: async (): Promise<void> => undefined }));
+vi.mock("./runtime-busy-worker.js", async original => ({ ...await original<object>(), prepareRuntimeWorkerGate: () => boundary.prepare() }));
+vi.mock("../user-actions.js", async original => ({ ...await original<object>(), submitTaskReply: () => boundary.submit() }));
+vi.mock("@playwright/test", async original => ({ ...await original<object>(), expect: () => ({ toBeVisible: async () => {} }) }));
+import { runtimeApprovalQueueCases, acornWorkSource, approvalResponseListing, classifyApprovalSuccessors, gradeApprovalQueue, leadRelayEntries, ordinaryApprovalEntries, pendingInputYield } from "./runtime-approval-queue.js";
 function valid() {
   const payload = { questionSet: { questions: [{ id: "name", prompt: "What is the product name?" }] } };
   return { scenarioId: "steering.approval-delivery", companyId: "company", leadId: "ceo", agents: [], links: [], humanQueries: [], reply: "", tasks: [{ id: "website" }], activity: [],
@@ -122,4 +126,25 @@ describe("where the Acorn document came from", () => {
   it("rejects a document from an unrelated turn", () => expect(source(doc("other", "2026-11-12T01:05:30.000Z"))).toBeNull());
   it("rejects the settling turn when the answer time is unknown", () => expect(source(doc("settling", "2026-11-12T01:04:21.660Z"), { answeredAt: null })).toBeNull());
   it("still fails the case when the settling turn used the answer but no turn was bound to it", () => { const o = valid(); o.state.consumingRunCount = 0; expect(gradeApprovalQueue(o).passed).toBe(false); });
+});
+
+it("does not count the product's report of the finished task, and still rejects another worker turn", () => {
+  const o = valid(); Object.assign(o.state, { sourceId: "chat" });
+  const run = (id: string, agentId: string) => ({ id, agentId, status: "succeeded", contextSnapshot: { issueId: agentId === "ceo" ? "chat" : "website" } });
+  const report = { ...run("report", "ceo"), contextSnapshot: { issueId: "chat", wakeReason: "chat_task_completed", wakeSource: "automation", chatCompletionDeliveryIds: ["delivery"], chatCompletionUpdates: [{ id: "website" }] } };
+  o.runs = [run("asked", "morgan"), run("prior", "morgan"), run("canonical", "ceo"), run("consumer", "morgan"), report];
+  expect(gradeApprovalQueue(o).passed).toBe(true);
+  expect(gradeApprovalQueue({ ...o, runs: [...o.runs, run("again", "morgan")] }).passed).toBe(false);
+});
+// Cohort 18: without the hold the page steered both ordinary messages into Morgan's running turn, so nothing waited.
+it("holds automatic steering before the person's first message on the naming task", async () => {
+  const calls: string[] = [], stop = new Error("reached the first message");
+  const locator = { getByRole: () => locator, click: async () => { calls.push("dismiss"); } };
+  const page = { url: () => "http://fixture.invalid/chat", goto: async () => { calls.push("goto"); }, getByTestId: () => locator, route: async () => { calls.push("hold"); } };
+  boundary.prepare = async () => ({ worker: { id: "morgan" }, gate: { command: "node gate" } }); boundary.submit = async () => { calls.push("message"); throw stop; };
+  const payload = { id: "question", kind: "ask_user_questions", status: "pending", createdByAgentId: "morgan", sourceRunId: "asked" };
+  const yielded = { id: "asked", status: "succeeded", agentId: "morgan", resultJson: { nativeResult: { reportedWorkDisposition: "yielded", continuation: { kind: "response_wake", idempotencyKey: "interaction-response:question" }, evidence: [{ ref: "interaction:question" }], artifacts: [{ ref: "interaction:question" }] } } };
+  const ctx = { input: { nonce: "n", page, fixtures: { company: { id: "company", issuePrefix: "COM" }, agent: { id: "ceo" } }, api: { post: async () => ({ id: "website" }), get: async (path: string) => path.endsWith("/interactions") ? [payload] : yielded } }, allRuns: async () => [yielded] };
+  await expect(runtimeApprovalQueueCases[0]!.setup(ctx as never)).rejects.toThrow(stop.message);
+  expect(calls.indexOf("hold")).toBeGreaterThanOrEqual(0); expect(calls.indexOf("hold")).toBeLessThan(calls.indexOf("message"));
 });

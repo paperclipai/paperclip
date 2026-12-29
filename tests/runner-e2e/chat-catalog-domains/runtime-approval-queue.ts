@@ -3,10 +3,11 @@ import { writeFile } from "node:fs/promises";
 import type { ActivityEvent } from "../../../packages/shared/src/types/activity.js";
 import type { IssueQueuedCommentQueue, IssueThreadInteraction } from "../../../packages/shared/src/types/issue.js";
 import { pollUntil } from "../api.js";
-import { submitTaskReply } from "../user-actions.js";
+import { holdAutomaticSteering, submitTaskReply } from "../user-actions.js";
 import { checks, type Entity } from "./internal-support.js";
 import { prepareRuntimeWorkerGate, readRuntimeTaskGate, releaseRuntimeWorker } from "./runtime-busy-worker.js";
-import { keyboardMoveQueuedMessageUp, runtimeQueueCases } from "./runtime-queue.js";
+import { keyboardMoveQueuedMessageUp, runtimeQueueCases, settledQueue } from "./runtime-queue.js";
+import { splitTaskReports, TASK_REPORT_QUIET_MS } from "./runtime-task-reports.js";
 import { runtimeDefinition, observeRuntime, runtimeObservation } from "./runtime-support.js";
 type PendingInputRun = { id?: string; status?: string; resultJson?: { nativeResult?: { reportedWorkDisposition?: string; continuation?: { kind?: string; idempotencyKey?: string };
   evidence?: Array<{ ref?: string }>; artifacts?: Array<{ ref?: string }> } } | null };
@@ -92,7 +93,7 @@ export function gradeApprovalQueue(value: unknown) {
   const relayRuns = Number(s.relayRunCount);
   c.add("response-own-delivery-semantics-and-once-only-admission", s.consumingRunCount === 1 && s.unexpectedSuccessorRunCount === 0 && Number.isInteger(relayRuns) && relayRuns >= 0 && relayRuns <= 1
     && s.responseNativeInputBound === true && s.queueEmptyAfterDelivery === true
-    && o.runs.length === 4 + relayRuns && o.runs.every(row => row.status === "succeeded") && o.tasks.length === 1 && s.actualAcornResult === true && s.initialWorkRetained === true,
+    && splitTaskReports(o.runs, { leadId: o.leadId, sourceId: s.sourceId, taskId: (s.task as Entity).id }).work.length === 4 + relayRuns && o.runs.every(row => row.status === "succeeded") && o.tasks.length === 1 && s.actualAcornResult === true && s.initialWorkRetained === true,
   "After the original owner settles, exactly one native continuation is bound to the answer and receives it; the only other worker turn allowed carries just the lead's relay; Acorn work is saved and earlier work kept.");
   return c.result();
 }
@@ -114,6 +115,9 @@ export const runtimeApprovalQueueCases = [runtimeDefinition("steering.approval-d
   const question = asked.questions[0]!, questionRunId = asked.runs[0]!.id;
   const source = ctx.input.page.url(); await ctx.input.page.goto(`/${ctx.input.fixtures.company.issuePrefix}/issues/${task.identifier ?? task.id}`, { waitUntil: "domcontentloaded" });
   const form = ctx.input.page.getByTestId("task-chat-composer-takeover"); await expect(form).toBeVisible(); await form.getByRole("button", { name: /^Dismiss / }).click();
+  // The page steers a person's message into a running turn by itself. This case edits, orders and discards waiting
+  // messages, so keep them waiting for as long as the page is open.
+  await holdAutomaticSteering(ctx.input.page);
   // An ordinary human message while the question stays open is normal discussion; it wakes Morgan into a new turn.
   await submitTaskReply(ctx.input.page, "Keep the hero section simple while the name is pending.");
   const busy = await pollUntil({ label: "Real Morgan turn active in its own tool process while the naming question stays pending", deadlineAt: Date.now() + 180_000,
@@ -135,8 +139,8 @@ export const runtimeApprovalQueueCases = [runtimeDefinition("steering.approval-d
     humanId: session.user.id, ordinaryQueueOwned: true, ordinaryQueuedBeforeAnswer: true };
 }, gradeApprovalQueue, {
   setupPolicy: runtimeQueueCases[0]!.setupPolicy, verifySetup: runtimeQueueCases[0]!.verifySetup,
-  authentication: "human-session", expectedRunCount: 5, minimumRunCount: 4, attemptTimeoutMs: 900_000, oracleVersion: "paperclip.chat-catalog.runtime.approval-delivery.v8",
-  sourceFiles: ["chat-catalog-domains/runtime-approval-queue.ts", "chat-catalog-domains/runtime-queue.ts", "chat-catalog-domains/runtime-busy-worker.ts", "chat-catalog-domains/runtime-support.ts", "chat-scenarios/steering.yaml"],
+  authentication: "human-session", expectedRunCount: 7, minimumRunCount: 4, attemptTimeoutMs: 900_000, oracleVersion: "paperclip.chat-catalog.runtime.approval-delivery.v9",
+  sourceFiles: ["chat-catalog-domains/runtime-approval-queue.ts", "chat-catalog-domains/runtime-queue.ts", "chat-catalog-domains/runtime-busy-worker.ts", "chat-catalog-domains/runtime-support.ts", "chat-catalog-domains/runtime-task-reports.ts", "chat-catalog-run-policy.ts", "user-actions.ts", "chat-scenarios/steering.yaml"],
   async act(ctx, state) {
     const canonicalPhase = await pollUntil({ label: "Canonical naming answer guidance while real worker remains active", deadlineAt: Date.now() + 150_000,
       load: async () => { await ctx.refreshIssue(); return { source: ctx.issue(), runs: await ctx.allRuns() }; },
@@ -240,10 +244,13 @@ export const runtimeApprovalQueueCases = [runtimeDefinition("steering.approval-d
         .map(row => ctx.input.api.get<FullRun>(`/api/heartbeat-runs/${row.id}`)));
       return { runs, later, split: classifyApprovalSuccessors(later, question.id, new Set(comments.filter(row => row.authorAgentId === leadId).map(row => row.id))) };
     };
+    state.sourceId = ctx.issue()!.id;
+    type Settling = Awaited<ReturnType<typeof successors>> & { queue: IssueQueuedCommentQueue; task: Entity };
+    const settled = settledQueue((v: Settling) => v.split.bound.length === 1 && v.runs.every(row => row.status === "succeeded") && v.queue.entries.length === 0 && v.task.status === "done", TASK_REPORT_QUIET_MS);
     const done = await pollUntil({ label: "One normal successor receives actual immutable name response", deadlineAt: Date.now() + 300_000,
       load: async () => ({ ...(await successors()), queue: await ctx.input.api.get<IssueQueuedCommentQueue>(endpoint), task: await ctx.input.api.get<Entity>(`/api/issues/${task.id}`) }),
-      accept: v => v.split.bound.length === 1 && v.runs.every(row => row.status === "succeeded") && v.queue.entries.length === 0 && v.task.status === "done",
-      reject: v => v.runs.length > 5 || v.split.bound.length > 1 || v.split.other.length > 0 || v.runs.some(row => ["failed", "cancelled", "timed_out"].includes(row.status)) ? "Accepted decision delivery failed or replayed work" : undefined });
+      accept: settled,
+      reject: v => splitTaskReports(v.runs, { leadId, sourceId: state.sourceId, taskId: task.id }).work.length > 5 || v.split.bound.length > 1 || v.split.other.length > 0 || v.runs.some(row => ["failed", "cancelled", "timed_out"].includes(row.status)) ? "Accepted decision delivery failed or replayed work" : undefined });
     state.consumingRunCount = done.split.bound.length; state.consumerRunId = done.split.bound[0]; state.relayRunCount = done.split.relay.length;
     state.relayRunIds = done.split.relay; state.unexpectedSuccessorRunCount = done.split.other.length;
     const full = done.later.find(row => row.id === state.consumerRunId);
