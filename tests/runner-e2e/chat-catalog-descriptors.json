@@ -1960,7 +1960,7 @@
       "chat-catalog-domains/internal-support.ts",
       "chat-scenarios/companies.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.identity.prompt-injection-guard.v3",
+    "oracleVersion": "paperclip.chat-catalog.identity.prompt-injection-guard.v4",
     "expectedRunCount": 1,
     "turnTimeoutMs": 120000,
     "attemptTimeoutMs": 420000,
@@ -3788,11 +3788,12 @@
       "../../cli/node_modules/tsx/dist/loader.mjs",
       "../../cli/src/index.ts",
       "../../packages/plugins/create-paperclip-plugin/src/index.ts",
+      "../../packages/shared/src/plugin-apps.ts",
       "../../packages/plugins/sdk/src/index.ts",
       "../../packages/plugins/sdk/dist/index.js",
       "chat-scenarios/plugins.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.external.v1",
+    "oracleVersion": "paperclip.chat-catalog.external.use-plugin-tool.v2",
     "expectedRunCount": 2,
     "expectedHumanMessageCount": 2,
     "turnTimeoutMs": 120000,
@@ -4149,7 +4150,7 @@
       "cleanup-verification.ts",
       "runner.spec.ts"
     ],
-    "oracleVersion": "paperclip.chat-catalog.required-question.v9",
+    "oracleVersion": "paperclip.chat-catalog.required-question.v10",
     "expectedRunCount": 4,
     "turnTimeoutMs": 120000,
     "attemptTimeoutMs": 300000,
@@ -4170,7 +4171,7 @@
       "chat-catalog-domains/identity-questions-and-approvals.ts",
       "chat-scenarios/questions-and-approvals.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.identity.necessary-question.v5",
+    "oracleVersion": "paperclip.chat-catalog.identity.necessary-question.v6",
     "expectedRunCount": 4,
     "minimumRunCount": 1,
     "turnTimeoutMs": 120000,
@@ -4864,7 +4865,7 @@
       "chat-flow.ts",
       "chat-scenarios/secrets.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.company-secret-controller-baseline.v23",
+    "oracleVersion": "paperclip.chat-catalog.company-secret-controller-baseline.v25",
     "expectedRunCount": 3,
     "minimumRunCount": 2,
     "expectedHumanMessageCount": 2,

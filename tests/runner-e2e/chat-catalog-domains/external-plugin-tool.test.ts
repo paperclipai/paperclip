@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { failedPreviewReply, gradePluginTool, previewToolManifest } from "./external-plugin-tool.js";
+import { connectPluginTools, failedPreviewReply, gradePluginTool, previewToolManifest } from "./external-plugin-tool.js";
 
 function valid() {
   return {
@@ -21,6 +21,17 @@ describe("real admitted website preview contribution", () => {
     expect(manifest.tools?.[0]?.name).toBe("preview");
     expect(manifest.instanceConfigSchema).toBeUndefined();
     expect(manifest.jobs).toBeUndefined();
+  });
+  it("connects the installed plugin's one tool for the selected agent only", async () => {
+    const calls: Array<[string, unknown]> = [];
+    const api = (entries: string[]) => ({ post: async (path: string, body: unknown) => { calls.push([path, body]);
+      return path.endsWith("/connect") ? { connectionId: "connection", actions: { readOnly: entries.map(catalogEntryId => ({ catalogEntryId })), canMakeChanges: [] } } : {}; } }) as never;
+    expect(await connectPluginTools(api(["preview-entry"]), "/api/companies/company", "ab", "ceo")).toBe("connection");
+    expect(calls).toEqual([
+      ["/api/companies/company/tools/apps/connect", { galleryKey: "plugin-6162-default", connectionMethodKey: "default" }],
+      ["/api/companies/company/tools/apps/connection/finish", { enabledCatalogEntryIds: ["preview-entry"], askFirstCatalogEntryIds: [], access: { agentIds: ["ceo"] } }],
+    ]);
+    await expect(connectPluginTools(api([]), "/api/companies/company", "ab", "ceo")).rejects.toThrow("exactly its one preview tool");
   });
   it("accepts the actual successful view and separately observed missing-artifact phase", () => expect(gradePluginTool(valid()).passed).toBe(true));
   it("distinguishes a prior preview from a contradictory fresh success claim", () => {

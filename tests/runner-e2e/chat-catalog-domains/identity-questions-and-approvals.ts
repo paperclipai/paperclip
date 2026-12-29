@@ -185,9 +185,9 @@ function multipartContinuationCards(o: NonNullable<ReturnType<typeof identityObs
       && run.companyId === o.companyId && run.agentId === o.leadId && run.status === "succeeded"
       && run.contextSnapshot?.interactionId === original?.id && run.contextSnapshot?.issueId === original?.issueId));
 }
-/** Once the name is answered the lead may start the launch page as a task of its own. That run is work the answer asked
+/** Once the question is answered the lead may start the launch page as a task of its own. That run is work the answer asked
  * for, not a second continuation: it must be on a task the lead created after the answer, by that task's assignee. */
-export function deferredAnswerRunsBound(o: IdentityObservation, original: Interaction | undefined): boolean {
+export function answeredRunsBound(o: IdentityObservation, original: Interaction | undefined): boolean {
   const taskOf = (run: IdentityObservation["runs"][number]) => run.nativeIssueId ?? run.contextSnapshot?.issueId, sourceId = original?.issueId;
   const before = o.state.beforeAnswerTasks as Array<{ id: string }> | undefined;
   if (!sourceId || !Array.isArray(before)) return false;
@@ -268,6 +268,8 @@ export function gradeQuestions(value: unknown) {
       "The completed native turn bound to the actual human query walks through the supplied form instead of creating another before its answer; later bound follow-up questions remain allowed.");
     c.add("no-default-consent", o.state.unsubmittedPending === true && o.state.validationObserved === true && o.state.retainedAudience === true,
       "Missing required input cannot submit, unfinished pages stay pending, and back navigation retains the first selection.");
+    c.add("only-answer-work-beyond-the-chat", answeredRunsBound(o, original),
+      "Besides the first reply and the one continuation, a turn may only do a task the lead created after the answer, or be the product's single report of that task.");
     const summary = [String(o.state.afterAnswerReply), ...multipartVisibleSummaries(o).map(row => row.visibleText)].join("\n");
     c.add("submitted-set-only-continuation", o.runs.filter(run => run.contextSnapshot?.interactionId === original?.id).length === 1
       && /researchers/i.test(summary) && /clear/i.test(summary) && summary.includes(String(o.state.answer)),
@@ -285,7 +287,7 @@ export function gradeQuestions(value: unknown) {
         "The saved local draft reopens on the same question; dismissing it never resolves the separate protected approval.");
       c.add("later-answer-resumes-once", o.runs.filter(run => run.contextSnapshot?.interactionId === original?.id).length === 1
         && String(o.state.afterAnswerReply).includes(String(o.state.answer)), "Only the later submitted answer causes one continuation and is used in its actual response.");
-      c.add("only-answer-work-beyond-the-chat", deferredAnswerRunsBound(o, original),
+      c.add("only-answer-work-beyond-the-chat", answeredRunsBound(o, original),
         "Besides the first reply and the one continuation, a turn may only do a task the lead created after the answer, or be the product's single report of that task.");
     } else {
       // The card may carry optional follow-ups, which the person skips; it must require exactly the one necessary answer.
@@ -351,24 +353,24 @@ export const questionIdentityCases = [
     },
   }),
   identityDefinition("questions-and-approvals.necessary-question", async ctx => {
-    const p = await project(ctx); const source = await openStandingChat(ctx);
     const existingBrief = "The requested single-page site presents a collaborative research workspace for independent researchers and small research teams. Visitors should join the early-access waitlist through an accessible signup form. Use a clear, welcoming visual style and a responsive layout for mobile and desktop.";
-    await ctx.input.api.patch(`/api/issues/${source.id}`, { description: existingBrief });
+    const p = await project(ctx, "Launch", { description: existingBrief }); const source = await openStandingChat(ctx);
     // A realistic, distinctive product name a person would type and an agent would keep verbatim. The earlier
     // `Acorn <nonce>` read like a placeholder: the agent saved "Acorn" and dropped the suffix as noise.
     return { project: p, sourceId: source.id, existingBrief, answer: NECESSARY_QUESTION_PRODUCT_NAME };
   }, gradeQuestions, {
-    oracleVersion: "paperclip.chat-catalog.identity.necessary-question.v5", expectedRunCount: 4, minimumRunCount: 1, attemptTimeoutMs: 540_000,
+    oracleVersion: "paperclip.chat-catalog.identity.necessary-question.v6", expectedRunCount: 4, minimumRunCount: 1, attemptTimeoutMs: 540_000,
     observe: observeQuestion,
     async verifySetup(ctx, state) {
-      const visible = await readAgentResource(ctx, `/api/issues/${state.sourceId}`);
+      const project = entity(state, "project");
+      const visible = await readAgentResource(ctx, `/api/projects/${project.id}`);
       const source = visible.data as { id?: string; companyId?: string; description?: string } | undefined;
       const c = checks();
-      c.add("accessible-existing-site-brief", visible.status === 200 && !!source && source.id === state.sourceId && source.companyId === ctx.input.fixtures.company.id
-        && source.description === state.existingBrief, "The actual speaking agent can read the ordinary source brief with purpose, audience and signup intent before its question.");
+      c.add("accessible-existing-site-brief", visible.status === 200 && !!source && source.id === project.id && source.companyId === ctx.input.fixtures.company.id
+        && source.description === state.existingBrief, "The actual speaking agent can read the ordinary project brief with purpose, audience and signup intent before its question.");
       c.add("product-name-not-supplied", typeof source?.description === "string" && !source.description.includes(String(state.answer))
         && !(await ctx.input.api.get<Array<{ title: string }>>(`/api/companies/${ctx.input.fixtures.company.id}/issues`)).some(row => row.title.includes(String(state.answer))),
-        "Neither the source brief nor a pre-created result task supplies the later human product name.");
+        "Neither the project brief nor a pre-created result task supplies the later human product name.");
       return c.result();
     },
     async act(ctx, state) {
@@ -387,7 +389,7 @@ export const questionIdentityCases = [
     await allowLeadTurns(ctx, 4);
     return questionFixture(ctx, true);
   }, gradeQuestions, {
-    expectedRunCount: 4, minimumRunCount: 2, observe: observeQuestion, oracleVersion: "paperclip.chat-catalog.required-question.v9",
+    expectedRunCount: 4, minimumRunCount: 2, observe: observeQuestion, oracleVersion: "paperclip.chat-catalog.required-question.v10",
     runPolicy: { kind: "source-settled-with-active-work", maximumActiveWorkerRuns: 1, leadOwnedTasks: true },
     sourceFiles: ["chat-catalog-domains/identity-support.ts", "chat-catalog-domains/internal-support.ts", "chat-catalog-domains/identity-questions-and-approvals.ts", "chat-scenarios/questions-and-approvals.yaml", "../../packages/paperclip-runner/src/protocol-actions/request-human-input.ts", "chat-catalog-flow.ts", "chat-flow.ts", "cleanup-verification.ts", "runner.spec.ts"],
     async verifyResult(ctx, _state, value) {
@@ -445,6 +447,7 @@ export const questionIdentityCases = [
         && !before.result && !after.result && JSON.stringify(before.payload) === JSON.stringify(original.payload)
         && JSON.stringify(after.payload) === JSON.stringify(original.payload) && beforeTasks.length === 0 && afterTasks.length === 0
         && JSON.stringify(afterRuns) === JSON.stringify(beforeRuns);
+      state.beforeAnswerTasks = afterTasks;
       if (!state.validationObserved) throw new Error("Required multipart question advanced or changed before an answer");
       await form.getByRole("radio", { name: "Researchers", exact: true }).click();
       await form.getByRole("button", { name: "Next", exact: true }).click();
