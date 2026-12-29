@@ -52,19 +52,37 @@ async function readOrigin(cwd: string): Promise<string | null> {
 
 const defaultPorts: Record<string, string> = { "https:": "443", "http:": "80", "ssh:": "22", "git:": "9418" };
 
-type RepositoryIdentity = { protocol: string; host: string; port: string | null; path: string };
+const PATH_MAPPED_GIT_HOSTS: ReadonlySet<string> = new Set(["github.com", "gitlab.com", "bitbucket.org", "codeberg.org"]);
+
+type RepositoryIdentity = {
+  protocol: string;
+  host: string;
+  port: string | null;
+  user: string | null;
+  home: string | null;
+  path: string;
+};
+
+function splitHome(rawPath: string, user: string | null): { home: string | null; path: string } {
+  const tilde = /^~([^/]*)\/(.*)$/.exec(rawPath);
+  if (tilde) return { home: tilde[1] || user || "", path: tilde[2]! };
+  if (rawPath.startsWith("/")) return { home: null, path: rawPath };
+  return { home: user ?? "", path: rawPath };
+}
 
 function repositoryIdentity(value: string): RepositoryIdentity | null {
   const url = value.trim();
-  const scpLike = url.includes("://") ? null : /^(?:[^@/\s]+@)?([^:/\s]+):(?!\/)(.+)$/.exec(url);
+  const scpLike = url.includes("://") ? null : /^(?:([^@/\s]+)@)?([^:/\s]+):(?!\/\/)(.+)$/.exec(url);
   let protocol: string;
   let host: string;
   let port: string | null = null;
-  let repositoryPath: string;
+  let user: string | null;
+  let location: { home: string | null; path: string };
   if (scpLike) {
     protocol = "ssh:";
-    host = scpLike[1]!;
-    repositoryPath = scpLike[2]!;
+    user = scpLike[1] ?? null;
+    host = scpLike[2]!;
+    location = splitHome(scpLike[3]!, user);
   } else {
     let parsed: URL;
     try { parsed = new URL(url); } catch { return null; }
@@ -72,10 +90,16 @@ function repositoryIdentity(value: string): RepositoryIdentity | null {
     protocol = parsed.protocol;
     host = parsed.hostname;
     port = parsed.port && parsed.port !== defaultPorts[parsed.protocol] ? parsed.port : null;
-    repositoryPath = parsed.pathname;
+    let pathname: string;
+    try {
+      user = parsed.protocol === "ssh:" && parsed.username ? decodeURIComponent(parsed.username) : null;
+      pathname = decodeURIComponent(parsed.pathname);
+    } catch { return null; }
+    location = parsed.protocol === "ssh:" && pathname.startsWith("/~") ? splitHome(pathname.slice(1), user) : { home: null, path: pathname };
   }
-  const normalizedPath = repositoryPath.replace(/^\/+|\/+$/g, "").replace(/\.git$/, "");
-  return host && normalizedPath ? { protocol, host: host.toLowerCase(), port, path: normalizedPath } : null;
+  const normalizedPath = location.path.replace(/\/+$/g, "").replace(/\.git$/, "");
+  if (!host || !normalizedPath.replace(/^\/+/, "")) return null;
+  return { protocol, host: host.toLowerCase(), port, user, home: location.home, path: normalizedPath };
 }
 
 function isSameRepository(origin: string | null, savedRepoUrl: string): boolean {
@@ -83,9 +107,15 @@ function isSameRepository(origin: string | null, savedRepoUrl: string): boolean 
   if (origin === savedRepoUrl.trim()) return true;
   const actual = repositoryIdentity(origin);
   const saved = repositoryIdentity(savedRepoUrl);
-  if (!actual || !saved || actual.host !== saved.host || actual.path !== saved.path) return false;
-  if (actual.port === null && saved.port === null) return true;
-  return actual.protocol === saved.protocol && actual.port === saved.port;
+  if (!actual || !saved || actual.host !== saved.host) return false;
+  if (PATH_MAPPED_GIT_HOSTS.has(actual.host)) {
+    if (actual.path.replace(/^\/+/, "") !== saved.path.replace(/^\/+/, "")) return false;
+    if (actual.port === null && saved.port === null) return true;
+    return actual.protocol === saved.protocol && actual.port === saved.port;
+  }
+  if (actual.protocol !== saved.protocol || actual.port !== saved.port) return false;
+  if (actual.protocol !== "ssh:") return actual.path.replace(/^\/+/, "") === saved.path.replace(/^\/+/, "");
+  return actual.user === saved.user && actual.home === saved.home && actual.path === saved.path;
 }
 
 async function gitDirectory(cwd: string, flag: "--absolute-git-dir" | "--git-common-dir"): Promise<string | null> {

@@ -91,26 +91,30 @@ describe("persisted Git workspace source", () => {
     expect(await resolvePersistedGitWorkspaceSource(input)).toBe(original);
   });
 
-  it.each(["git@example.invalid:original.git", "ssh://git@example.invalid/original.git", "https://example.invalid/original"])(
-    "accepts the saved repository when the checkout's origin is %s", async origin => {
+  const forgeRepoUrl = "https://github.com/acme/original.git";
+
+  it.each(["git@github.com:acme/original.git", "ssh://git@github.com/acme/original.git", "https://github.com/acme/original"])(
+    "accepts a GitHub repository when the checkout's origin is %s", async origin => {
       const { original, input } = await fixture();
       await exec("git", ["-C", original, "remote", "set-url", "origin", origin]);
-      expect(await resolvePersistedGitWorkspaceSource(input)).toBe(original);
+      expect(await resolvePersistedGitWorkspaceSource({ ...input, workspace: { ...input.workspace, repoUrl: forgeRepoUrl } })).toBe(original);
     });
 
-  it.each(["git@example.invalid:other.git", "git@elsewhere.invalid:original.git", "ssh://git@elsewhere.invalid/original.git"])(
+  it.each(["git@github.com:acme/other.git", "git@elsewhere.invalid:acme/original.git", "ssh://git@elsewhere.invalid/acme/original.git"])(
     "rejects an origin of %s for a different repository", async origin => {
       const { original, input } = await fixture();
       await exec("git", ["-C", original, "remote", "set-url", "origin", origin]);
-      await expect(resolvePersistedGitWorkspaceSource(input)).rejects.toMatchObject({ resultJson: { workspaceValidation: {
-        reasonCode: "source_repository_mismatch",
-      } } });
+      await expect(resolvePersistedGitWorkspaceSource({ ...input, workspace: { ...input.workspace, repoUrl: forgeRepoUrl } })).rejects.toMatchObject({
+        resultJson: { workspaceValidation: { reasonCode: "source_repository_mismatch" } },
+      });
     });
 
   it.each([
     ["https://example.invalid:8443/original.git", "https://example.invalid:8443/original"],
-    ["https://example.invalid:443/original.git", "git@example.invalid:original.git"],
-    ["ssh://git@example.invalid:22/original.git", "https://example.invalid/original"],
+    ["https://github.com:443/acme/original.git", "git@github.com:acme/original.git"],
+    ["ssh://git@github.com:22/acme/original.git", "https://github.com/acme/original"],
+    ["ssh://git@example.invalid/srv/original.git", "git@example.invalid:/srv/original.git"],
+    ["ssh://git@example.invalid/~/original.git", "git@example.invalid:original.git"],
   ])("accepts saved %s when the checkout's origin is %s", async (saved, origin) => {
     const { original, input } = await fixture();
     await exec("git", ["-C", original, "remote", "set-url", "origin", origin]);
@@ -119,9 +123,12 @@ describe("persisted Git workspace source", () => {
 
   it.each([
     ["https://example.invalid:8443/original.git", "https://example.invalid:9443/original.git"],
-    ["https://example.invalid:8443/original.git", "git@example.invalid:original.git"],
-    ["https://example.invalid/original.git", "ssh://git@example.invalid:2222/original.git"],
-  ])("rejects saved %s when the checkout's origin is %s on another port", async (saved, origin) => {
+    ["https://github.com:8443/acme/original.git", "git@github.com:acme/original.git"],
+    ["https://github.com/acme/original.git", "ssh://git@github.com:2222/acme/original.git"],
+    ["ssh://git@example.invalid/srv/original.git", "git@example.invalid:srv/original.git"],
+    ["git@example.invalid:original.git", "alice@example.invalid:original.git"],
+    ["https://example.invalid/original.git", "git@example.invalid:original.git"],
+  ])("rejects saved %s when the checkout's origin %s may name another repository", async (saved, origin) => {
     const { original, input } = await fixture();
     await exec("git", ["-C", original, "remote", "set-url", "origin", origin]);
     await expect(resolvePersistedGitWorkspaceSource({ ...input, workspace: { ...input.workspace, repoUrl: saved } })).rejects.toMatchObject({
@@ -294,9 +301,10 @@ describe("persisted Git workspace source", () => {
   it("rebuilds a missing worktree from a retained source whose origin uses SSH", async () => {
     const { original, replacement, worktree, input } = await fixture();
     await exec("git", ["-C", original, "worktree", "remove", "--force", worktree]);
-    await exec("git", ["-C", original, "remote", "set-url", "origin", "git@example.invalid:original.git"]);
-    await exec("git", ["-C", replacement, "remote", "set-url", "origin", "git@example.invalid:replacement.git"]);
-    expect(await resolvePersistedGitWorkspaceSource({ ...input, candidateBaseCwds: [replacement, original] })).toBe(original);
+    await exec("git", ["-C", original, "remote", "set-url", "origin", "git@github.com:acme/original.git"]);
+    await exec("git", ["-C", replacement, "remote", "set-url", "origin", "git@github.com:acme/replacement.git"]);
+    expect(await resolvePersistedGitWorkspaceSource({ ...input, workspace: { ...input.workspace, repoUrl: "https://github.com/acme/original.git" },
+      candidateBaseCwds: [replacement, original] })).toBe(original);
   });
 
   it("accepts a symlink for the configured instance root only", async () => {
