@@ -14,8 +14,6 @@ import {
 
 type Readiness = { lifecycleState: string; noLifecycleHolds: boolean };
 
-// A skipped request records the pause at admission. The hold may already
-// have cleared by the time Muse reconciles the receipt.
 export const musePauseRecovery =
   "If work is paused, open the task in Paperclip. Choose Resume task or Resume work for one task, or Resume subtree for a group. " +
   "Check for resumed work before requesting another run.";

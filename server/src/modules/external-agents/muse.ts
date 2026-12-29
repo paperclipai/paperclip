@@ -728,7 +728,6 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
       if (q.query === "task.read") {
         const { id, companyId, identifier, title, description, status, priority, parentId, projectId,
           assigneeAgentId, assigneeUserId, createdAt, updatedAt, completedAt } = issue;
-        // An empty execution lock can also mean work is between attempts.
         const needsGuidance = status === "in_progress" && assigneeAgentId === s.agentId &&
           !issue.checkoutRunId && !issue.executionRunId;
         return { task: { id, companyId, identifier, title, description, status, priority, parentId, projectId,

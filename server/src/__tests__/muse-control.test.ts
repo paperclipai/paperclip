@@ -2610,7 +2610,6 @@ describe("personal Muse control plane",()=>{
     const saved = await f.broker.act(f.subject, assign);
     expect(saved).toMatchObject({ status: "updated", url, assigneeAgentId: f.agent.id,
       wakeAdmission: { status: "failed", reason: "issue_tree_hold_active", recovery: expect.stringContaining("Resume task") } });
-    // A pause can also leave the same agent's task In Progress with no live locks.
     await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, issueId));
     const move = { version: 1, command: "task.update", requestId: randomUUID(), issueId, status: "backlog" } as const;
     await expect(f.broker.act(f.subject, move)).rejects.toMatchObject({ status: 409, details: { code: "MUSE_ACTIVE_EXECUTION" } });
@@ -2621,14 +2620,16 @@ describe("personal Muse control plane",()=>{
     const read = { version: 1, query: "task.read", issueId } as const;
     await expect(f.broker.inspect(f.subject, read)).resolves.toMatchObject({ task: { url, recovery: expect.stringContaining("Resume work") } });
     await db.update(issueTreeHolds).set({ status: "released", releasedAt: new Date() }).where(eq(issueTreeHolds.id, holdId));
+    await db.update(issues).set({ status: "todo" }).where(eq(issues.id, issueId));
     const [review] = await db.insert(approvals).values({ companyId, type: "approve_plan", status: "pending", payload: {} }).returning();
     await db.insert(issueApprovals).values({ companyId, issueId, approvalId: review.id });
-    await expect(f.broker.act(f.subject, { ...move, requestId: randomUUID() })).rejects.toMatchObject({ status: 409 });
+    await expect(f.broker.act(f.subject, { ...move, requestId: randomUUID() }))
+      .rejects.toMatchObject({ status: 403, details: { code: "MUSE_REVIEW_REQUIRED" } });
     await expect(f.broker.act(f.subject, command)).resolves.toEqual(receipt);
     await expect(f.broker.act(f.subject, assign)).resolves.toEqual(saved);
     expect(wakeup).toHaveBeenCalledTimes(2);
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId))).toHaveLength(0);
-    expect(await db.select().from(issues).where(eq(issues.companyId, companyId))).toMatchObject([{ id: issueId, status: "in_progress" }]);
+    expect(await db.select().from(issues).where(eq(issues.companyId, companyId))).toMatchObject([{ id: issueId, status: "todo" }]);
   });
   it("retains the workspace refusal for an eligible Muse work request", async () => {
     const f = await fixture();
