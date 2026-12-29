@@ -10,6 +10,9 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { queryKeys } from "@/lib/queryKeys";
 import type { RecentTaskEntry } from "@/lib/recent-tasks";
 import { CoordinatorSidebar } from "./CoordinatorSidebar";
+import * as AgentChatPinModule from "./AgentChatPin";
+import { PIN_PICKER_PAGE_SIZE } from "./SidebarPinnedAgentGrid";
+import { saveExperimentalPinnedAgentGrid } from "@/lib/experimental-pinned-agent-grid";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -240,18 +243,24 @@ vi.mock("@/context/SidebarContext", () => ({
 
 let mockSessionIsSuccess = true;
 let mockHasMoreRecents = false;
+let mockActiveAgentsOverride: Agent[] | undefined = undefined;
+let mockChatsOverride: Issue[] | undefined = undefined;
 const mockLoadMoreRecents = vi.fn();
 const mockUseRecentTasksCalls: Array<{ companyId: string | null | undefined; userId: string | null | undefined }> = [];
 
-vi.mock("@/hooks/useAgentChatNavigation", () => ({
-  useAgentChatNavigation: () => ({
-    companyId: COMPANY_ID,
-    userId: mockSessionIsSuccess ? USER_ID : null,
-    agents: { data: mockAgents },
-    chats: { data: mockChats },
-    session: { isSuccess: mockSessionIsSuccess },
-  }),
-}));
+vi.mock("@/hooks/useAgentChatNavigation", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/hooks/useAgentChatNavigation")>();
+  return {
+    ...actual,
+    useAgentChatNavigation: () => ({
+      companyId: COMPANY_ID,
+      userId: mockSessionIsSuccess ? USER_ID : null,
+      agents: { data: mockActiveAgentsOverride ?? mockAgents },
+      chats: { data: mockChatsOverride ?? mockChats },
+      session: { isSuccess: mockSessionIsSuccess },
+    }),
+  };
+});
 
 vi.mock("@/hooks/useCoordinatorAttentionCount", () => ({
   useCoordinatorAttentionCount: () => 0,
@@ -326,13 +335,11 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
 
   function renderSidebar(
     initialPath = "/PAP/issues",
-    experimentalSettings: Record<string, boolean> = { enableRecords: false },
   ) {
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false, staleTime: Infinity } },
     });
     queryClient.setQueryData(queryKeys.projects.list(COMPANY_ID, { includeArchived: true }), mockProjects);
-    queryClient.setQueryData(queryKeys.instance.experimentalSettings, experimentalSettings);
     queryClient.setQueryData(queryKeys.auth.session, { user: { id: USER_ID } });
     queryClient.setQueryData(queryKeys.sidebarPreferences.pinnedNavigation(COMPANY_ID, USER_ID), { pins: seededPins, updatedAt: null });
     root = createRoot(container);
@@ -448,23 +455,8 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
     expect(container.querySelector('[role="region"][aria-label="Recents"]')).toBeNull();
   });
 
-  it("hides Databases from More and Pinned navigation when enableRecords is disabled", () => {
-    seedPins(["/records"]);
-
-    renderSidebar("/PAP/issues", { enableRecords: false });
-
-    expect(document.body.querySelector('a[href="/PAP/records"]')).toBeNull();
-
-    const moreButton = container.querySelector<HTMLButtonElement>('button[aria-label="More workspace pages"]')!;
-    act(() => {
-      moreButton.click();
-    });
-
-    expect(document.body.querySelector('a[href="/PAP/records"]')).toBeNull();
-  });
-
-  it("shows Databases under More by default and allows pinning when enableRecords is enabled", () => {
-    renderSidebar("/PAP/issues", { enableRecords: true });
+  it("shows Databases under More by default and allows pinning", () => {
+    renderSidebar("/PAP/issues");
 
     expect(container.querySelector('a[href="/PAP/records"]')).toBeNull();
 
@@ -492,7 +484,7 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
     seedPins(["/routines", "/artifacts", "/agents/all", "/skills", "/apps"],
     );
 
-    renderSidebar("/PAP/issues", { enableRecords: true });
+    renderSidebar("/PAP/issues");
 
     const moreButton = container.querySelector<HTMLButtonElement>('button[aria-label="More workspace pages"]')!;
     act(() => {
@@ -542,7 +534,7 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
       ],
     );
 
-    renderSidebar("/PAP/issues", { enableRecords: true });
+    renderSidebar("/PAP/issues");
 
     const initialMoreButton = container.querySelector<HTMLButtonElement>('button[aria-label="More workspace pages"]')!;
     act(() => {
@@ -671,6 +663,146 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
       expect(mockUseRecentTasksCalls.at(-1)).toEqual({ companyId: COMPANY_ID, userId: USER_ID });
     } finally {
       mockSessionIsSuccess = true;
+    }
+  });
+
+  it("excludes unread chats for terminated or removed agents from the Chat sidebar badge", () => {
+    const terminatedAgent: Agent = {
+      ...mockAgents[0]!,
+      id: "agent-terminated",
+      name: "Terminated Test",
+      urlKey: "terminated-test",
+      status: "terminated",
+    };
+    mockActiveAgentsOverride = [...mockAgents, terminatedAgent];
+    mockChatsOverride = [
+      { id: "chat-codie", conversationAgentId: "agent-codie", updatedAt: new Date(5_000), isUnreadForMe: true },
+      { id: "chat-terminated", conversationAgentId: "agent-terminated", updatedAt: new Date(4_000), isUnreadForMe: true },
+      { id: "chat-removed", conversationAgentId: "agent-missing", updatedAt: new Date(3_000), isUnreadForMe: true },
+    ] as unknown as Issue[];
+    try {
+      renderSidebar("/PAP/chats/codie");
+      const chatLink = container.querySelector<HTMLAnchorElement>('a[href="/PAP/chats"]');
+      expect(chatLink).toBeTruthy();
+      expect(chatLink?.querySelector('[aria-label*="unread chats"]')?.textContent).toBe("1");
+    } finally {
+      mockActiveAgentsOverride = undefined;
+      mockChatsOverride = undefined;
+    }
+  });
+
+  it("renders pinned agents in a top grid above New task and omits them from the lower pinned list when experimentalPinnedAgentGrid is enabled", () => {
+    saveExperimentalPinnedAgentGrid(true);
+    try {
+      seedPins([
+        `agent-chat:${COMPANY_ID}:agent-codie`,
+        "/routines",
+        `agent-chat:${COMPANY_ID}:agent-mayer`,
+      ]);
+
+      renderSidebar("/PAP/chats/codie");
+
+      const grid = container.querySelector<HTMLElement>('[data-slot="pinned-agent-grid"]');
+      const newTaskButton = container.querySelector<HTMLButtonElement>('button[aria-label="New task"]');
+      expect(grid).not.toBeNull();
+      expect(newTaskButton).not.toBeNull();
+      expect(Boolean(grid!.compareDocumentPosition(newTaskButton!) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+
+      const gridLinks = Array.from(grid!.querySelectorAll<HTMLAnchorElement>('[data-slot="pinned-agent-tile"]'));
+      expect(gridLinks.map((link) => link.getAttribute("href"))).toEqual([
+        "/PAP/chats/codie",
+        "/PAP/chats/mayer",
+      ]);
+
+      // Non-agent pins remain in the lower pinned list, while agent pins are not duplicated there.
+      expect(container.querySelector('.design-sidebar-pinned-row a[href="/PAP/routines"]')).not.toBeNull();
+      expect(container.querySelector('.design-sidebar-pinned-row a[href="/PAP/chats/codie"]')).toBeNull();
+      expect(container.querySelector('.design-sidebar-pinned-row a[href="/PAP/chats/mayer"]')).toBeNull();
+      expect(grid!.querySelector('[data-slot="sidebar-group-label"]')).toBeNull();
+    } finally {
+      saveExperimentalPinnedAgentGrid(false);
+    }
+  });
+
+  it("shows the first agent and any unread agents in the top grid even when no agents are pinned", () => {
+    saveExperimentalPinnedAgentGrid(true);
+    mockChatsOverride = [
+      { id: "chat-codie", conversationAgentId: "agent-codie", updatedAt: new Date(5_000), isUnreadForMe: false },
+      { id: "chat-mayer", conversationAgentId: "agent-mayer", updatedAt: new Date(4_000), isUnreadForMe: false },
+      { id: "chat-speko", conversationAgentId: "agent-speko", updatedAt: new Date(9_000), isUnreadForMe: true, unreadMessageCount: 2 },
+    ] as unknown as Issue[];
+    try {
+      seedPins([]);
+      renderSidebar("/PAP/issues");
+
+      const grid = container.querySelector<HTMLElement>('[data-slot="pinned-agent-grid"]');
+      expect(grid).not.toBeNull();
+      const gridLinks = Array.from(grid!.querySelectorAll<HTMLAnchorElement>('[data-slot="pinned-agent-tile"]'));
+      expect(gridLinks.map((link) => link.getAttribute("href"))).toEqual([
+        "/PAP/chats/codie",
+        "/PAP/chats/speko",
+      ]);
+      expect(grid!.querySelector('[data-slot="pin-agent-tile"]')).not.toBeNull();
+    } finally {
+      mockChatsOverride = undefined;
+      saveExperimentalPinnedAgentGrid(false);
+    }
+  });
+
+  it("renders the enabled pinned agent grid and paginated picker within a deterministic linear work budget for a large roster", () => {
+    const totalAgents = 250;
+    const pinnedCount = 12;
+    const largeRoster: Agent[] = Array.from({ length: totalAgents }, (_, index) => ({
+      ...mockAgents[0]!,
+      id: `agent-large-${String(index).padStart(3, "0")}`,
+      name: `Roster Agent ${String(index).padStart(3, "0")}`,
+      urlKey: `roster-agent-${String(index).padStart(3, "0")}`,
+      title: `Engineer ${index}`,
+    }));
+    const largeChats = largeRoster.map((agent, index) => ({
+      id: `chat-large-${index}`,
+      conversationAgentId: agent.id,
+      updatedAt: new Date(10_000 - index),
+      isUnreadForMe: false,
+    })) as unknown as Issue[];
+
+    const maxPinKeyCalls = totalAgents * 8;
+    let pinKeyCalls = 0;
+    const realPinKey = AgentChatPinModule.agentChatPinKey;
+    const pinKeySpy = vi.spyOn(AgentChatPinModule, "agentChatPinKey").mockImplementation((companyId, agentId) => {
+      pinKeyCalls += 1;
+      if (pinKeyCalls > maxPinKeyCalls) {
+        throw new Error(`Exceeded deterministic work limit (${maxPinKeyCalls} agentChatPinKey calls)`);
+      }
+      return realPinKey(companyId, agentId);
+    });
+
+    saveExperimentalPinnedAgentGrid(true);
+    mockActiveAgentsOverride = largeRoster;
+    mockChatsOverride = largeChats;
+    try {
+      seedPins(largeRoster.slice(0, pinnedCount).map((agent) => realPinKey(COMPANY_ID, agent.id)));
+
+      renderSidebar("/PAP/issues");
+
+      const grid = container.querySelector<HTMLElement>('[data-slot="pinned-agent-grid"]');
+      expect(grid).not.toBeNull();
+      expect(grid!.querySelectorAll('[data-slot="pinned-agent-tile"]')).toHaveLength(pinnedCount);
+
+      const openPicker = grid!.querySelector<HTMLButtonElement>('button[aria-label="Pin agent"]')!;
+      act(() => {
+        openPicker.click();
+      });
+
+      expect(document.body.querySelectorAll('[data-slot="pin-agent-option"]')).toHaveLength(PIN_PICKER_PAGE_SIZE);
+      expect(document.body.querySelector('[data-slot="pin-agent-show-more"]')).not.toBeNull();
+      expect(pinKeyCalls).toBeGreaterThan(0);
+      expect(pinKeyCalls).toBeLessThanOrEqual(maxPinKeyCalls);
+    } finally {
+      pinKeySpy.mockRestore();
+      mockActiveAgentsOverride = undefined;
+      mockChatsOverride = undefined;
+      saveExperimentalPinnedAgentGrid(false);
     }
   });
 });

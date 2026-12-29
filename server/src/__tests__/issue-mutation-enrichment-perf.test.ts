@@ -21,10 +21,12 @@ import {
   toolConnections,
 } from "@paperclipai/db";
 import { issueRoutes } from "../routes/issues.js";
+import { heartbeatService } from "../services/heartbeat.js";
 import { issueReferenceService } from "../services/issue-references.js";
 import { issueService } from "../services/issues.js";
 import { errorHandler } from "../middleware/index.js";
 import { uniqueIssuePrefix } from "./helpers/issue-prefix.js";
+import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import {
   describeEmbeddedPostgres,
@@ -526,7 +528,7 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
       const faultLog = meter.stopLog();
       expect(lookupFailure).toHaveBeenCalled();
       expect(faultLog.some((s) => s.sql.includes('left join "agents"'))).toBe(false);
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      await drainHeartbeatRunsToQuiescence(freshDb, heartbeatService(freshDb));
       const runsAfterFault = await freshDb
         .select({ id: heartbeatRuns.id })
         .from(heartbeatRuns)
@@ -534,7 +536,12 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
       expect(runsAfterFault).toHaveLength(runsBeforeFault.length);
     } finally {
       meter.uninstall();
-      await freshDb.$client.end({ timeout: 1 });
+      // The response can precede the comment wakeup and its run teardown.
+      try {
+        await drainHeartbeatRunsToQuiescence(freshDb, heartbeatService(freshDb));
+      } finally {
+        await freshDb.$client.end({ timeout: 1 });
+      }
     }
   });
 });

@@ -22,6 +22,7 @@ import {
 import { NATIVE_RUN_PAYLOAD_TOO_LARGE } from "./native-runtime/native-run-payload-too-large.js";
 import { NATIVE_SANDBOX_DISK_FULL } from "./native-runtime/native-sandbox-disk-full.js";
 import { PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED } from "./native-runtime/native-staged-attachment-diagnostics.js";
+import { PROVIDER_INPUT_LIMIT_ERROR_CODE } from "./provider-input-limit.js";
 import { REVIEWED_CHAT_BINDING_NOT_READY } from "./reviewed-chat-binding-diagnostics.js";
 import { trackAgentTaskCompleted, trackAgentTaskRun } from "@paperclipai/shared/telemetry";
 import { parseObject } from "../adapters/utils.js";
@@ -224,6 +225,7 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   provider_request_timeout: "provider_error",
   provider_request_protocol_error: "provider_error",
   provider_frame_too_large: "provider_error",
+  [PROVIDER_INPUT_LIMIT_ERROR_CODE]: "provider_error",
   environment_provider_unavailable: "provider_error",
   codex_transient_upstream: "provider_error",
   provider_failed: "provider_error",

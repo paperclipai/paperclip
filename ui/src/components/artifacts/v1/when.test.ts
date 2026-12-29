@@ -24,8 +24,8 @@ describe("panelDateLabel", () => {
 
 describe("countLabel and sizeLabel", () => {
   it("pluralise and format", () => {
-    expect(countLabel(1)).toBe("1 Artifact");
-    expect(countLabel(21)).toBe("21 Artifacts");
+    expect(countLabel(1)).toBe("1 item");
+    expect(countLabel(21)).toBe("21 items");
     expect(sizeLabel(512)).toBe("512 B");
     expect(sizeLabel(59085)).toBe("57.7 KB");
     expect(sizeLabel(1289748)).toBe("1.2 MB");

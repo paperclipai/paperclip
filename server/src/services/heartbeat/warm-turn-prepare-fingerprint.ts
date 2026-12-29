@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { retryIdempotentDatabaseOperation } from "../../database-retry.js";
 import { logger } from "../../middleware/logger.js";
 import {
   VOLATILE_GITHUB_TENANT_KEYS,
@@ -264,7 +265,8 @@ export async function readWarmTurnPrepareRevisionFingerprintDetailed(
       /^[0-9a-f-]{36}$/i.test(params.prewarmProjectId)
         ? params.prewarmProjectId
         : null;
-    const rows = await db.execute<Record<string, unknown>>(sql`
+    const rows = await retryIdempotentDatabaseOperation(() =>
+      db.execute<Record<string, unknown>>(sql`
       WITH
         issue_row AS MATERIALIZED (
           SELECT
@@ -461,7 +463,8 @@ export async function readWarmTurnPrepareRevisionFingerprintDetailed(
         ${environmentExpr} AS environment_rev,
         (SELECT coalesce(max(updated_at)::text, '') || ':' || count(*)::text FROM plugin_company_settings WHERE company_id = ${params.companyId}::uuid) AS plugin_settings_rev,
         ${wakeMentionsExpr} AS wake_comment_skill_mentions
-    `);
+    `),
+    );
     const row = Array.isArray(rows) ? rows[0] : (rows as { rows?: Record<string, unknown>[] })?.rows?.[0];
     if (!row) return { ok: false, reason: "empty_row" };
     const agentStatus = typeof row.agent_status === "string" ? row.agent_status : null;

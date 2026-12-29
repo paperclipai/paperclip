@@ -7,6 +7,7 @@ import { validate } from "../middleware/validate.js";
 import { accessService, goalService, logActivity } from "../services/index.js";
 import { assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
 import { getTelemetryClient } from "../telemetry.js";
+import { requireDeletionApproval } from "../services/agent-deletion-approval.js";
 
 export function goalRoutes(db: Db) {
   const router = Router();
@@ -94,6 +95,7 @@ export function goalRoutes(db: Db) {
     const existing = await getAccessibleResource(req, res, svc.getById(id), "Goal not found");
     if (!existing) return;
     await assertGoalAction(req, existing.companyId, "goal:manage");
+    await requireDeletionApproval(db, req.actor, { companyId: existing.companyId, kind: "goal", id: existing.id, name: existing.title });
     const goal = await svc.remove(id);
     if (!goal) {
       res.status(404).json({ error: "Goal not found" });

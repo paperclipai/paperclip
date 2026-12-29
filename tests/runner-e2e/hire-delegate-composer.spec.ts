@@ -194,3 +194,70 @@ for (const compact of [false, true]) test(`saved hire result waits for client na
     { id: "review", identifier: "QA-2", title: "Saved review" }, Date.now() + 5000,
     { companyId: "company", chatId: "chat", runId: "callback" })).toBe(true);
 });
+
+test("handoff sends once when Send becomes temporarily unavailable after the trial click", async ({ page }) => {
+  const key = "slow-send";
+  await open(page, key, "valid", "streamlined");
+  const text = message();
+  let intents = 0;
+  await sendHireHandoffMessage(page, text, references, Date.now() + 20_000, async () => {
+    intents++;
+    await page.getByTestId("task-chat-composer-send").evaluate(button => {
+      button.style.pointerEvents = "none";
+      window.setTimeout(() => { button.style.pointerEvents = ""; }, 6_000);
+    });
+  });
+  expect(intents).toBe(1);
+  await expect.poll(() => saved(page, key)).toEqual([{ id: "1", body: text }]);
+});
+
+test("handoff keeps a committed agent mention when the click times out", async ({ page }) => {
+  const key = "slow-mention-click";
+  await open(page, key);
+  await page.evaluate(() => {
+    // The editor commits on pointerdown. Delay acknowledgement past the click budget.
+    document.addEventListener("pointerdown", () => {
+      const until = performance.now() + 5_200;
+      while (performance.now() < until) continue;
+    }, { once: true, capture: true });
+  });
+  const text = message();
+  await sendHireHandoffMessage(page, text, references, Date.now() + 20_000);
+  await expect.poll(() => saved(page, key)).toEqual([{ id: "1", body: text }]);
+});
+
+test("handoff waits past five seconds for a mention option under load within the deadline", async ({ page }) => {
+  const key = "slow-mention-option";
+  await open(page, key, "valid", "streamlined");
+  await page.evaluate(() => {
+    // Delay the first mention dropdown's visibility past the old 5s per-step cap.
+    const observer = new MutationObserver(() => {
+      const menu = document.querySelector('[data-testid="mention-autocomplete-menu"]') as HTMLElement | null;
+      if (menu && !menu.dataset.delayedOnce) {
+        menu.dataset.delayedOnce = "1";
+        menu.style.visibility = "hidden";
+        window.setTimeout(() => { menu.style.visibility = ""; }, 5_500);
+        observer.disconnect();
+      }
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+  });
+  const text = message(true);
+  await sendHireHandoffMessage(page, text, references, Date.now() + 25_000);
+  await expect.poll(() => saved(page, key)).toEqual([{ id: "1", body: text }]);
+});
+
+test("reuse waits for a slow project chip before completing the handoff", async ({ page }) => {
+  const key = "slow-project-chip";
+  await open(page, key);
+  await page.addStyleTag({ content: `
+    @keyframes revealProject { from { visibility: hidden } to { visibility: visible } }
+    a[data-mention-kind="project"] { animation: revealProject 6s steps(1, end) }
+  ` });
+  const text = message(true);
+  await sendHireHandoffMessage(page, text, references, Date.now() + 20_000, async () => {
+    await expect(page.locator('a[data-mention-kind="project"]')).toBeVisible();
+    expect(await saved(page, key)).toEqual([]);
+  });
+  await expect.poll(() => saved(page, key)).toEqual([{ id: "1", body: text }]);
+});

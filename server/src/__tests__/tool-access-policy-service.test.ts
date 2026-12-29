@@ -961,11 +961,39 @@ describeEmbeddedPostgres("tool access policy service", () => {
     expect(replay.invocation.id).toBe(first.invocation.id);
   });
 
-  // PAPERCLIP-BACKEND-D7: one run sent a burst of parallel test calls. The
-  // invocation insert share-locks the company, agent, issue and run rows in
-  // that order, while each call's runner authorization locks the run row and
-  // then the agent row FOR UPDATE. The insert lost that cycle with 40P01.
-  it("keeps a run's invocation insert from losing to repeated run-then-agent lockers", async () => {
+  async function writeAgainstRepeatedRunThenAgentLockers(runId: string, agentId: string, write: () => Promise<unknown>) {
+    let writeSettled = false;
+    let firstRunLocked!: () => void;
+    const runLock = new Promise<void>(resolve => { firstRunLocked = resolve; });
+    // Each competitor holds the run row, waits until the insert is blocked on
+    // a row lock, and then asks for the agent row. Its longer deadlock_timeout
+    // makes the insert the loser of any cycle, as in the production event.
+    const competeOnce = (first: boolean) => db.transaction(async tx => {
+      await tx.execute(sql`set local deadlock_timeout = '30s'`);
+      const [self] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+      await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).for("update");
+      if (first) firstRunLocked();
+      await vi.waitFor(async () => {
+        if (writeSettled) return;
+        const [waiting] = await db.execute<{ count: number }>(sql`
+          select count(*)::int as count from pg_stat_activity
+          where datname = current_database() and wait_event_type = 'Lock' and pid <> ${self!.pid}`);
+        expect(waiting?.count).toBeGreaterThan(0);
+      }, { timeout: 10_000, interval: 10 });
+      await tx.select({ id: agents.id }).from(agents).where(eq(agents.id, agentId)).for("update");
+    });
+    const competitors = (async () => {
+      for (let round = 0; round < 8 && !writeSettled; round += 1) await competeOnce(round === 0);
+    })();
+    await runLock;
+
+    const settled = write().then(() => null, (error: unknown) => error).finally(() => { writeSettled = true; });
+    const [competition] = await Promise.allSettled([competitors, settled]);
+    expect(competition.status).toBe("fulfilled");
+    return settled;
+  }
+
+  async function runThenAgentFixture() {
     const company = await createCompany(db);
     const agent = await createAgent(db, company.id);
     const issue = await createIssue(db, company.id);
@@ -983,44 +1011,39 @@ describeEmbeddedPostgres("tool access policy service", () => {
     const svc = toolAccessPolicyService(db);
     const decision = await svc.decide(input);
     expect(decision).toMatchObject({ allowed: true, decision: "allow" });
+    return { company, agent, issue, run, input, svc, decision };
+  }
 
-    let writeSettled = false;
-    let firstRunLocked!: () => void;
-    const runLock = new Promise<void>(resolve => { firstRunLocked = resolve; });
-    // Each competitor holds the run row, waits until the insert is blocked on
-    // a row lock, and then asks for the agent row. Its longer deadlock_timeout
-    // makes the insert the loser of any cycle, as in the production event.
-    const competeOnce = (first: boolean) => db.transaction(async tx => {
-      await tx.execute(sql`set local deadlock_timeout = '30s'`);
-      const [self] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
-      await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)).for("update");
-      if (first) firstRunLocked();
-      await vi.waitFor(async () => {
-        if (writeSettled) return;
-        const [waiting] = await db.execute<{ count: number }>(sql`
-          select count(*)::int as count from pg_stat_activity
-          where datname = current_database() and wait_event_type = 'Lock' and pid <> ${self!.pid}`);
-        expect(waiting?.count).toBeGreaterThan(0);
-      }, { timeout: 10_000, interval: 10 });
-      await tx.select({ id: agents.id }).from(agents).where(eq(agents.id, agent.id)).for("update");
-    });
-    const competitors = (async () => {
-      for (let round = 0; round < 8 && !writeSettled; round += 1) await competeOnce(round === 0);
-    })();
-    await runLock;
+  it("keeps a run's invocation insert from losing to repeated run-then-agent lockers", async () => {
+    const { company, agent, issue, run, input, svc, decision } = await runThenAgentFixture();
+    let recorded!: Awaited<ReturnType<typeof svc.recordInvocation>>;
 
-    const write = svc.recordInvocation(input, decision);
-    const settled = write.then(() => null, (error: unknown) => error).finally(() => { writeSettled = true; });
-    const [competition] = await Promise.allSettled([competitors, settled]);
-
-    expect(competition.status).toBe("fulfilled");
-    expect(await settled).toBeNull();
-    const recorded = await write;
+    expect(await writeAgainstRepeatedRunThenAgentLockers(run.id, agent.id, async () => {
+      recorded = await svc.recordInvocation(input, decision);
+    })).toBeNull();
     expect(recorded).toMatchObject({ replayed: false, invocation: { runId: run.id, agentId: agent.id,
       issueId: issue.id, idempotencyKey: input.request.idempotencyKey, status: "authorized" } });
     const rows = await db.select({ id: toolInvocations.id }).from(toolInvocations)
       .where(eq(toolInvocations.companyId, company.id));
     expect(rows).toEqual([{ id: recorded.invocation.id }]);
+  }, 60_000);
+
+  it("keeps a run's policy-decision audit from losing to repeated run-then-agent lockers", async () => {
+    const { company, agent, issue, run, input, svc, decision } = await runThenAgentFixture();
+    let audited!: Awaited<ReturnType<typeof svc.writeAudit>>;
+
+    expect(await writeAgainstRepeatedRunThenAgentLockers(run.id, agent.id, async () => {
+      audited = await svc.writeAudit(input, decision);
+    })).toBeNull();
+    expect(audited.toolCallEvent).toMatchObject({ eventType: "policy_decision", decision: "allow",
+      outcome: "success", runId: run.id, agentId: agent.id, issueId: issue.id,
+      metadata: expect.objectContaining({ legacyAuditEventId: audited.legacyAuditEvent.id }) });
+    const events = await db.select({ id: toolCallEvents.id }).from(toolCallEvents)
+      .where(eq(toolCallEvents.companyId, company.id));
+    expect(events).toEqual([{ id: audited.toolCallEvent.id }]);
+    const legacyAudits = await db.select({ id: toolAccessAuditEvents.id }).from(toolAccessAuditEvents)
+      .where(eq(toolAccessAuditEvents.companyId, company.id));
+    expect(legacyAudits).toEqual([{ id: audited.legacyAuditEvent.id }]);
   }, 60_000);
 
   it("derives a canonical idempotency key for side-effecting calls without caller-supplied keys", async () => {

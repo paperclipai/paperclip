@@ -4,6 +4,7 @@ import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { AdapterEnvironmentTestContext } from "@paperclipai/adapter-utils";
 import type { ServerAdapterModule } from "../adapters/index.js";
+import { hoistModuleGraph } from "./helpers/hoist-module-graph.js";
 
 const mockAgentService = vi.hoisted(() => ({
   getById: vi.fn(),
@@ -200,13 +201,17 @@ function mockManagedRuntime(method: "api_key" | "subscription") {
   );
 }
 
-vi.resetModules();
-const [{ agentRoutes }, { errorHandler }] = await Promise.all([
-  vi.importActual<typeof import("../routes/agents.js")>("../routes/agents.js"),
-  vi.importActual<typeof import("../middleware/index.js")>("../middleware/index.js"),
-]);
+function loadAppModules() {
+  return Promise.all([
+    vi.importActual<typeof import("../routes/agents.js")>("../routes/agents.js"),
+    vi.importActual<typeof import("../middleware/index.js")>("../middleware/index.js"),
+  ]);
+}
+
+const appModules = hoistModuleGraph(() => vi.resetModules(), loadAppModules);
 
 async function createApp(actor: Record<string, unknown> = {}) {
+  const [{ agentRoutes }, { errorHandler }] = appModules.value;
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {

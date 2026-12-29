@@ -82,7 +82,6 @@ export function responsibilitySummaryRoutes(db: Db, opts: { summaries?: Responsi
     const row = await getAccessibleResource(req, res, responsibilities.getById(req.params.id as string), NOT_FOUND);
     if (!row) return;
     await assertCompanyRead(req, row.companyId);
-    const recordsEnabled = (await settings.getExperimental()).enableRecords === true;
     const isTeamOrRestricted = Boolean(row.ownerTeamId) || row.accessMode === "restricted";
     if (isBreakGlassRequested(req.query as Record<string, unknown>)) {
       await authorizeAndAuditTeamBreakGlass(db, {
@@ -92,7 +91,7 @@ export function responsibilitySummaryRoutes(db: Db, opts: { summaries?: Responsi
         resourceType: "responsibility",
         resourceId: row.id,
       });
-    } else if (recordsEnabled || isTeamOrRestricted) {
+    } else if (isTeamOrRestricted) {
       const coordActor = await resolveRecordServiceActor(db, req, row.companyId);
       await assertResponsibilityCoordinationAccessInTx({
         tx: db,

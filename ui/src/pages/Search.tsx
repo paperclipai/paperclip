@@ -58,7 +58,7 @@ import {
 import type { ReactNode } from "react";
 import type { Agent, IssueLabel, Project } from "@paperclipai/shared";
 
-const SEARCH_DEBOUNCE_MS = 250;
+const SEARCH_DEBOUNCE_MS = 120;
 const SEARCH_STALE_TIME_MS = 60_000;
 const IDENTIFIER_PATTERN = /^[A-Z]+-\d+$/;
 
@@ -617,6 +617,18 @@ export function Search() {
             onFocus={() => setInputFocused(true)}
             onBlur={() => setInputFocused(false)}
             onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+                if (draftQuery !== committedQuery) {
+                  setCommittedQuery(draftQuery);
+                  const nextParams = buildSearchParams(parsedDraftQuery.query, scope, draftFilters, sort);
+                  const nextSerialized = nextParams.toString();
+                  if (nextSerialized !== serializedSearchParams && nextSerialized !== lastWrittenSearchRef.current) {
+                    lastWrittenSearchRef.current = nextSerialized;
+                    setSearchParams(nextParams, { replace: true });
+                  }
+                }
+                return;
+              }
               if (event.key === "Escape") {
                 if (draftQuery.length > 0) {
                   event.preventDefault();
