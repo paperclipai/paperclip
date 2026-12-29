@@ -336,7 +336,7 @@ export function conversationDecisionReceiptsService(db: Db) {
           .where(and(eq(chatTaskFollows.companyId, companyId), eq(chatTaskFollows.conversationId, conversationId),
             eq(chatTaskFollows.agentId, conversation.conversationAgentId!)))).as("links");
       const rows = await db.select({ issueId: issues.id, identifier: issues.identifier, title: issues.title,
-        status: issues.status, createdAt: links.createdAt, sourceCommentId: links.sourceCommentId, origin: links.origin, sourceRunId: issues.originRunId,
+        status: issues.status, createdAt: links.createdAt, updatedAt: issues.updatedAt, sourceCommentId: links.sourceCommentId, origin: links.origin, sourceRunId: issues.originRunId,
         createdAtCursor: sql<string>`${links.createdAt}::text`,
         suggestionInteractionId: sql<string | null>`(select ${issueThreadInteractions.id} from ${issueThreadInteractions}
           where ${issueThreadInteractions.companyId} = ${companyId} and ${issueThreadInteractions.issueId} = ${conversationId}
@@ -373,7 +373,7 @@ export function conversationDecisionReceiptsService(db: Db) {
       ]);
       return {
         items: page.map(({ createdAtCursor: _cursor, ...row }) => ({ ...row,
-          group: groups.get(row.issueId)?.group, groupReason: groups.get(row.issueId)?.reason, sentMessages: sentMessages.get(row.issueId) ?? [], id: `chat_handoff:${row.issueId}`, status: row.status as ConversationTaskHandoff["status"], createdAt: row.createdAt.toISOString() })),
+          group: groups.get(row.issueId)?.group, groupReason: groups.get(row.issueId)?.reason, sentMessages: sentMessages.get(row.issueId) ?? [], id: `chat_handoff:${row.issueId}`, status: row.status as ConversationTaskHandoff["status"], createdAt: row.createdAt.toISOString(), updatedAt: (row.updatedAt ?? row.createdAt).toISOString() })),
         nextCursor: rows.length > limit && last
           ? Buffer.from(JSON.stringify({ at: last.createdAtCursor, id: last.issueId })).toString("base64url") : null,
       };

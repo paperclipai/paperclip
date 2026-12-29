@@ -1,8 +1,39 @@
 import { createHash } from "node:crypto";
 import { githubBrokerEnvironment } from "@paperclipai/adapter-utils/github-launcher";
-import { cleanupGitHubOperationLaunchers, prepareGitHubOperationLaunchers } from "@paperclipai/adapter-utils/execution-target";
+import { cleanupGitHubOperationLaunchers, prepareGitHubExecutionEnvironment, prepareGitHubOperationLaunchers } from "@paperclipai/adapter-utils/execution-target";
+import type { createRunPreparationTiming } from "./execution-preparation-timing.js";
 
-type LauncherInput = Parameters<typeof prepareGitHubOperationLaunchers>[0];
+type HeartbeatGitHubLaunchersInput = Parameters<typeof prepareGitHubOperationLaunchers>[0] & {
+  native: boolean;
+  githubConfigured: boolean;
+  agentId: string;
+  brokerUrl: string;
+  createBrokerToken: () => string;
+};
+
+export async function prepareHeartbeatGitHubExecution(
+  input: HeartbeatGitHubLaunchersInput & {
+    grokBotController: boolean;
+    hostCredentials: boolean;
+    networkAccess: boolean;
+    providerApiPlacement: boolean;
+  },
+  measure: ReturnType<typeof createRunPreparationTiming>,
+) {
+  if (input.native && input.grokBotController && !input.hostCredentials &&
+    input.target?.kind === "remote" && input.target.transport === "sandbox" && !input.target.runnerTask) {
+    return { env: githubBrokerEnvironment({
+      ...input.env,
+      PAPERCLIP_GIT_METADATA_ROOTS: "[]",
+      PAPERCLIP_RUNNER_NETWORK_ROOTS: "[]",
+      PAPERCLIP_GITHUB_AUTH_MODE: "managed",
+      PAPERCLIP_RUNNER_NETWORK_ACCESS: input.networkAccess ? "enabled" : "disabled",
+    }, { url: "", token: "" }), cleanupLocation: null };
+  }
+  const env = await measure("github_environment", () => prepareGitHubExecutionEnvironment(input));
+  if (input.hostCredentials || input.providerApiPlacement) return { env, cleanupLocation: null };
+  return measure("github_launchers", () => prepareHeartbeatGitHubLaunchers({ ...input, env }));
+}
 
 const ANONYMOUS_SANDBOX_LAUNCHER_CACHE_TTL_MS = 5 * 60_000;
 const MAX_CACHED_ANONYMOUS_SANDBOX_LAUNCHERS = 256;
@@ -13,13 +44,7 @@ export function clearAnonymousSandboxGitHubLauncherCacheForTests(): void {
 }
 
 export async function prepareHeartbeatGitHubLaunchers(
-  input: LauncherInput & {
-    native: boolean;
-    githubConfigured: boolean;
-    agentId: string;
-    brokerUrl: string;
-    createBrokerToken: () => string;
-  },
+  input: HeartbeatGitHubLaunchersInput,
   prepareLaunchers = prepareGitHubOperationLaunchers,
   cleanupLaunchers = cleanupGitHubOperationLaunchers,
 ) {
