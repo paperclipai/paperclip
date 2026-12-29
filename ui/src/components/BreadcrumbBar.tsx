@@ -199,11 +199,9 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
                         <span data-slot="task-title-identifier" className="whitespace-nowrap font-mono text-label">{crumb.identifier}</span>
                       </span>
                     </span>
-                    {crumb.trailing ? (
-                      <span data-slot="task-compact-meta" className="invisible contents text-label">
-                        <span className="flex shrink-0 items-center">{crumb.trailing}</span>
-                      </span>
-                    ) : null}
+                    <span data-slot="task-compact-meta" className="invisible contents text-label">
+                      {crumb.trailing ? <span className="flex shrink-0 items-center">{crumb.trailing}</span> : null}
+                    </span>
                   </div>
                 </BreadcrumbItem>
               );

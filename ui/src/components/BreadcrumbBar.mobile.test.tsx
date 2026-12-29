@@ -253,4 +253,33 @@ describe("BreadcrumbBar mobile behavior", () => {
       Boolean(moreActions!.compareDocumentPosition(support!) & Node.DOCUMENT_POSITION_FOLLOWING),
     ).toBe(true);
   });
+  it("keeps the compact Live badge inside a meta slot that exists before a run starts", () => {
+    mockState.isMobile = false;
+    let header: HTMLElement | null = null;
+    const taskHeaderRef = (node: HTMLElement | null) => { header = node; };
+    const crumbs = (live: boolean): Breadcrumb[] => [
+      { label: "Tasks", href: "/issues" },
+      {
+        label: "Unify Core task run tracing",
+        identifier: "PAP-15427",
+        taskHeaderRef,
+        ...(live ? { trailing: <span data-testid="live-badge">Live</span>, trailingKey: "live" } : {}),
+      },
+    ];
+    const render = (live: boolean) => root.render(
+      <MemoryRouter>
+        <BreadcrumbProvider>
+          <SeedBreadcrumbs crumbs={crumbs(live)} />
+          <BreadcrumbBar taskDetailLayout />
+        </BreadcrumbProvider>
+      </MemoryRouter>,
+    );
+    act(() => render(false));
+    const metaAtMount = [...header!.querySelectorAll('[data-slot="task-compact-meta"]')];
+
+    act(() => render(true));
+    const live = container.querySelector('[data-testid="live-badge"]');
+    expect(live).not.toBeNull();
+    expect(metaAtMount).toContain(live!.closest('[data-slot="task-compact-meta"]'));
+  });
 });
