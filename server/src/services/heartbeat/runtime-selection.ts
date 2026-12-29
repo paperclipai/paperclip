@@ -58,7 +58,6 @@ import {
   buildNativeRuntimeContext,
   CompletionContractPrefetchStaleError,
   ensureNativeCompletionContract,
-  nativeCompletionContractLockKey,
   findNativeSessionResumeRun,
   isUnusedNativeSessionBootstrap,
   isUnusedLegacyNativeRetryReplacement,
@@ -1358,214 +1357,6 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
     let ownershipHeld = false;
     const runSelectionTx = () =>
       retryTransientLockContention(async () => {
-        if (
-          !persistedNativeExecutionInput &&
-          !runOptions.nativeRestartRecovery &&
-          !stagedRuntimeSkills &&
-          prefetchedContractCandidate &&
-          typeof db.execute === "function" &&
-          typeof (db as { $client?: unknown }).$client === "function" &&
-          !(
-            typeof (db as { transaction?: unknown }).transaction === "function" &&
-            "mock" in (db as unknown as { transaction: object }).transaction
-          )
-        ) {
-          ownershipHeld = false;
-          const candidate = prefetchedContractCandidate;
-          const nowIso = new Date().toISOString();
-          const cRow = candidate.row;
-          const cRowCreatedAtIso =
-            cRow.createdAt instanceof Date ? cRow.createdAt.toISOString() : new Date(cRow.createdAt).toISOString();
-          const contractLockKey = nativeCompletionContractLockKey(
-            candidate.companyId,
-            candidate.issueId,
-          );
-          const promptKey = String(parseObject(parseObject(nativeExecution).task).prompt ?? "");
-          const fastRunnerProfileJson = {
-            ...nativeRuntimeResolution.profile,
-            ...(nativeExecution?.provider.kind === "cursor_cloud" || nativeExecution?.provider.kind === "azure_foundry"
-              ? { executionPlacement: resolveProviderApiPlacement({ agent, run }) }
-              : {}),
-            nativePreparationFencingVersion: NATIVE_PREPARATION_FENCING_VERSION,
-            recoveryEventInventoryVersion: 1,
-            ...(providerTraceRequested
-              ? {
-                  providerTrace: {
-                    mode: "raw",
-                    traceId: providerTraceCapture?.metadata.id ?? null,
-                    maxBytes: PROVIDER_TRACE_MAX_BYTES,
-                  },
-                }
-              : {}),
-            nativeExecutionInput: nativeExecution,
-            ...(grokChatNoteStartByPrompt.size > 0
-              ? { nativeGrokChatNoteStart: grokChatNoteStartByPrompt.get(nativeExecution!.task.prompt) }
-              : {}),
-            nativeDeliveredContinuationMessages: deliveredContinuationByPrompt.get(promptKey)?.delivered ?? {},
-            nativeBootstrapDeliveredContinuationMessages: deliveredContinuationByPrompt.get(promptKey)?.bootstrap ?? {},
-            nativeToolRefreshOnResume: toolRefreshOnResume === true,
-            ...(previousNativeRun?.nativeSessionId === nativeSessionId &&
-            (previousNativeRun.processPid != null || previousNativeRun.processGroupId != null)
-              ? { inheritedProcessIdentityRunId: previousNativeRun.id }
-              : {}),
-            nativeResourceDisposition: providerResourceDispositionForRun,
-            nativeToolContractFingerprint: nativeToolContractFingerprintForTarget(
-              executionTarget?.kind ?? "local",
-              nativeExecution!.provider.kind,
-              {
-                codeModeEnabled: input.config.codeModeEnabled === true,
-                interactiveDecisionViewsEnabled: input.config.interactiveDecisionViewsEnabled === true,
-                installableRoutinesEnabled: input.config.installableRoutinesEnabled === true,
-                liveApps: usesLiveApps(nativeExecution!),
-              },
-            ),
-            ...(nativeResumeCheckpoint
-              ? { sessionCheckpoint: nativeResumeCheckpoint as unknown as Record<string, unknown> }
-              : {}),
-          };
-          const fastRunnerInstanceId =
-            previousNativeRun?.runnerInstanceId && nativeSessionId === previousNativeRun.nativeSessionId
-              ? previousNativeRun.runnerInstanceId
-              : nativeRunnerInstanceId;
-          const inheritPrevProcess = previousNativeRun?.nativeSessionId === nativeSessionId;
-          const fastProcessPid = inheritPrevProcess ? (previousNativeRun?.processPid ?? null) : null;
-          const fastProcessGroupId = inheritPrevProcess ? (previousNativeRun?.processGroupId ?? null) : null;
-          const fastProcessStartedAtIso =
-            inheritPrevProcess && previousNativeRun?.processStartedAt
-              ? previousNativeRun.processStartedAt instanceof Date
-                ? previousNativeRun.processStartedAt.toISOString()
-                : new Date(previousNativeRun.processStartedAt).toISOString()
-              : null;
-          const fastProcessHostHash = inheritPrevProcess ? (previousNativeRun?.processHostHash ?? null) : null;
-          const fastDriverKind = nativeExecution?.session.driverKind ?? "codex_app_server";
-
-          const cteRows = (await measureRunPhase("runtime_selection.run_write", () =>
-            db.execute(sql`
-              WITH locked_issue AS (
-                SELECT ${issues.id} AS id
-                FROM ${issues}
-                WHERE ${issues.id} = ${issueRef.id}
-                  AND ${issues.companyId} = ${agent.companyId}
-                FOR KEY SHARE
-              ),
-              locked_run AS (
-                SELECT ${heartbeatRuns.id} AS id
-                FROM ${heartbeatRuns}
-                WHERE ${heartbeatRuns.id} = ${run.id}
-                  AND EXISTS (SELECT 1 FROM locked_issue)
-                  AND ${heartbeatRuns.status} = 'running'
-                  AND coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) -> 'startupCancellation' IS NULL
-                  AND (
-                    ${heartbeatRuns.runtimeMode} = 'native'
-                    OR (${heartbeatRuns.runtimeModeResolvedAt} IS NULL AND ${heartbeatRuns.controllerBootId} IS NULL)
-                  )
-                  AND coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb) = '{}'::jsonb
-                  AND ${heartbeatRuns.nativeSessionId} IS NULL
-                  AND ${heartbeatRuns.runnerInstanceId} IS NULL
-                  AND ${heartbeatRuns.processPid} IS NULL
-                  AND ${heartbeatRuns.processGroupId} IS NULL
-                  AND ${heartbeatRuns.processStartedAt} IS NULL
-                  AND NOT EXISTS (
-                    SELECT 1
-                    FROM ${heartbeatRunEvents}
-                    WHERE ${heartbeatRunEvents.runId} = ${run.id}
-                      AND ${heartbeatRunEvents.sourceEventId} IS NOT NULL
-                  )
-                FOR UPDATE
-              ),
-              contract_lock AS (
-                SELECT
-                  locked_run.id AS run_id,
-                  pg_advisory_xact_lock(hashtextextended(${contractLockKey}, 0)) AS locked
-                FROM locked_run
-              ),
-              contract_verified AS (
-                SELECT contract_lock.run_id
-                FROM contract_lock
-                WHERE (
-                  SELECT ${completionContracts.id}
-                  FROM ${completionContracts}
-                  WHERE ${completionContracts.companyId} = ${candidate.companyId}
-                    AND ${completionContracts.issueId} = ${candidate.issueId}
-                  ORDER BY ${completionContracts.revision} DESC
-                  LIMIT 1
-                ) IS NOT DISTINCT FROM ${
-                  candidate.expectedLatestId
-                    ? sql`${candidate.expectedLatestId}::uuid`
-                    : sql`NULL::uuid`
-                }
-              ),
-              contract_ready AS (
-                ${
-                  candidate.needsInsert
-                    ? sql`INSERT INTO ${completionContracts} (
-                            id, company_id, issue_id, revision, schema_version, policy_version,
-                            risk, completion_authority, incomplete_criteria_policy,
-                            contract_json, canonical_sha256, created_by_actor_type, created_by_actor_id,
-                            created_at, supersedes_contract_id
-                          )
-                          SELECT
-                            ${cRow.id}::uuid,
-                            ${cRow.companyId}::uuid,
-                            ${cRow.issueId}::uuid,
-                            ${cRow.revision},
-                            ${cRow.schemaVersion},
-                            ${cRow.policyVersion},
-                            ${cRow.risk},
-                            ${cRow.completionAuthority},
-                            ${cRow.incompleteCriteriaPolicy},
-                            ${JSON.stringify(cRow.contractJson)}::jsonb,
-                            ${cRow.canonicalSha256},
-                            ${cRow.createdByActorType},
-                            ${cRow.createdByActorId},
-                            ${cRowCreatedAtIso}::timestamptz,
-                            ${cRow.supersedesContractId ? sql`${cRow.supersedesContractId}::uuid` : sql`NULL::uuid`}
-                          FROM contract_verified
-                          RETURNING ${cRow.id}::uuid AS id`
-                    : sql`SELECT ${cRow.id}::uuid AS id FROM contract_verified`
-                }
-              ),
-              inserted_coord AS (
-                INSERT INTO ${nativeRunFinalizations} (run_id, company_id, issue_id, phase)
-                SELECT ${run.id}, ${agent.companyId}, ${issueRef.id}, 'observed'
-                FROM contract_ready
-                ON CONFLICT (run_id) DO NOTHING
-                RETURNING run_id
-              )
-              UPDATE ${heartbeatRuns}
-              SET
-                runtime_mode = 'native',
-                legacy_process_settlement = NULL,
-                controller_boot_id = NULL,
-                controller_lease_expires_at = NULL,
-                execution_stage = NULL,
-                runtime_mode_resolver_version = coalesce(${heartbeatRuns.runtimeModeResolverVersion}, ${nativeRuntimeResolution.resolverVersion}),
-                runtime_mode_reason = coalesce(${heartbeatRuns.runtimeModeReason}, ${nativeRuntimeResolution.reason}),
-                runtime_mode_resolved_at = coalesce(${heartbeatRuns.runtimeModeResolvedAt}, ${nowIso}::timestamptz),
-                runner_profile_json = ${JSON.stringify(fastRunnerProfileJson)}::jsonb,
-                runner_instance_id = ${fastRunnerInstanceId},
-                native_session_id = ${nativeSessionId},
-                process_pid = ${fastProcessPid},
-                process_group_id = ${fastProcessGroupId},
-                process_started_at = ${fastProcessStartedAtIso ? sql`${fastProcessStartedAtIso}::timestamptz` : sql`NULL`},
-                process_host_hash = ${fastProcessHostHash},
-                native_issue_id = coalesce(${heartbeatRuns.nativeIssueId}, ${issueRef.id}),
-                driver_kind = coalesce(${heartbeatRuns.driverKind}, ${fastDriverKind}),
-                driver_version = coalesce(${heartbeatRuns.driverVersion}, 'phase6-v1'),
-                completion_contract_id = coalesce(${heartbeatRuns.completionContractId}, ${completionContract.row.id}),
-                completion_contract_sha256 = coalesce(${heartbeatRuns.completionContractSha256}, ${completionContract.row.canonicalSha256}),
-                native_phase = coalesce(${heartbeatRuns.nativePhase}, 'observed'),
-                native_phase_updated_at = coalesce(${heartbeatRuns.nativePhaseUpdatedAt}, ${nowIso}::timestamptz),
-                updated_at = ${nowIso}::timestamptz
-              FROM locked_run, contract_ready
-              WHERE ${heartbeatRuns.id} = locked_run.id
-              RETURNING ${heartbeatRuns.id} AS id
-            `),
-          )) as unknown as Array<{ id: string }>;
-          if (Array.isArray(cteRows) && cteRows.length === 1) {
-            return true;
-          }
-        }
         return measureRunTransaction(db, "runtime_selection", async (tx) => {
           ownershipHeld = false;
           const canPipelinePostLockVerify =
@@ -1817,7 +1608,13 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         nativeSelected = await runSelectionTx();
         break;
       } catch (err) {
-        if (fallbackAttempt < 2 && err instanceof CompletionContractPrefetchStaleError) {
+        const isContractConflict =
+          err instanceof CompletionContractPrefetchStaleError ||
+          (typeof err === "object" &&
+            err !== null &&
+            (err as { code?: unknown }).code === "23505" &&
+            String((err as { constraint?: unknown }).constraint ?? "").includes("completion_contracts"));
+        if (fallbackAttempt < 2 && isContractConflict) {
           completionContract = await measureRunPhase("runtime_selection.contract_ensure", () =>
             ensureNativeCompletionContract(completionContractInput),
           );

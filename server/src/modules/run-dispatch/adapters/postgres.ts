@@ -24,7 +24,6 @@ import type { Db } from "@paperclipai/db";
 import {
   agentWakeupRequests,
   agents,
-  budgetPolicies,
   budgetReservations,
   companies,
   connectionIntentDeliveries,
@@ -50,18 +49,13 @@ import {
   agentScopeFields,
   budgetService,
   budgetServiceInTransaction,
-  buildCandidateBudgetPoliciesQuery,
   companyScopeFields,
   loadActiveHardStopBudgetPoliciesForReservation,
   projectScopeFields,
   recheckAdmittedRunBudgetReadOnly,
   type RetainedBudgetScopeRows,
 } from "../../../services/budgets.js";
-import {
-  lockRunBudgetRecoveryOwnerInTransaction,
-  peekBudgetReservationScopeHint,
-  recheckRunBudgetReservationInTransaction,
-} from "../../../services/budget-reservations.js";
+import { lockRunBudgetRecoveryOwnerInTransaction, recheckRunBudgetReservationInTransaction } from "../../../services/budget-reservations.js";
 import { isCompletedOnboardingHandoffWake } from "../../../services/chat-completion-delivery.js";
 import { isAuthorizedIssueTimerWake } from "../../../services/issue-timers.js";
 import { isUnstartedTaskQuestionAnswer } from "../../../services/unstarted-task-question-answer.js";
@@ -283,29 +277,14 @@ export function createPostgresRunDispatchAdapter(
     // that owns the issue lock and is waiting for the run.
     const skipPreTxHint = mode === "ownership" && input.enforceContinuationOwnership === false;
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      const inMemoryScopeHint =
-        !skipPreTxHint &&
-        attempt === 0 &&
-        mode === "accounting" &&
-        input.enforceContinuationOwnership === false &&
-        !input.recoveryLeaseOwner
-          ? peekBudgetReservationScopeHint(input.companyId, input.runId)
-          : null;
-      const usedInMemoryHint = inMemoryScopeHint !== null;
       const hint = skipPreTxHint
         ? null
-        : inMemoryScopeHint
-          ? {
-              contextSnapshot: null,
-              agentId: inMemoryScopeHint.agentId,
-              projectId: inMemoryScopeHint.projectId,
-            }
-          : await db
-              .select({ contextSnapshot: heartbeatRuns.contextSnapshot, agentId: heartbeatRuns.agentId, projectId: budgetReservations.projectId })
-              .from(heartbeatRuns)
-              .leftJoin(budgetReservations, and(eq(budgetReservations.runId, heartbeatRuns.id), eq(budgetReservations.companyId, heartbeatRuns.companyId)))
-              .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)))
-              .then((rows) => rows[0] ?? null);
+        : await db
+            .select({ contextSnapshot: heartbeatRuns.contextSnapshot, agentId: heartbeatRuns.agentId, projectId: budgetReservations.projectId })
+            .from(heartbeatRuns)
+            .leftJoin(budgetReservations, and(eq(budgetReservations.runId, heartbeatRuns.id), eq(budgetReservations.companyId, heartbeatRuns.companyId)))
+            .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)))
+            .then((rows) => rows[0] ?? null);
       if (!skipPreTxHint && !hint) return onMissing();
       // Already-admitted ordinary work owes the budget/run gate, not another
       // continuation or chat-control issue lock. Its authority is captured on
@@ -320,9 +299,6 @@ export function createPostgresRunDispatchAdapter(
         retainedScopeRows?: RetainedBudgetScopeRows,
       ) => {
         if (!run) return { kind: "missing" as const };
-        if (usedInMemoryHint && run.agentId !== hint!.agentId) {
-          return { kind: "retry" as const };
-        }
 
         const lockedIssueId = input.enforceContinuationOwnership === false ? null
           : readNonEmptyString(parseObject(run.contextSnapshot).issueId);
@@ -379,43 +355,6 @@ export function createPostgresRunDispatchAdapter(
               db,
               input.companyId,
               async (typedTx) => {
-                // When continuation ownership is already enforced (`hintedIssueId === null`),
-                // pipeline shared admission fences + agent/run/reservation locks + candidate
-                // policies in a SINGLE round-trip wave in strict lock order:
-                // companies -> projects -> agents -> heartbeat_runs -> budget_reservations.
-                if (!hintedIssueId) {
-                  const [companyRows, projectRows, agentRows, runRows, reservationRows, candidatePolicies] = await Promise.all([
-                    typedTx.select({ id: companies.id, ...companyScopeFields }).from(companies)
-                      .where(eq(companies.id, input.companyId)).for("share"),
-                    hint!.projectId
-                      ? typedTx.select({ id: projects.id, ...projectScopeFields }).from(projects)
-                          .where(and(eq(projects.id, hint!.projectId), eq(projects.companyId, input.companyId))).for("share")
-                      : Promise.resolve(null),
-                    typedTx.select({ id: agents.id, lifecycleState: agents.lifecycleState, ...agentScopeFields }).from(agents)
-                      .where(and(eq(agents.id, hint!.agentId), eq(agents.companyId, input.companyId))).for("share"),
-                    typedTx.select().from(heartbeatRuns)
-                      .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).for("update"),
-                    typedTx.select().from(budgetReservations)
-                      .where(and(
-                        eq(budgetReservations.companyId, input.companyId),
-                        eq(budgetReservations.runId, input.runId),
-                        eq(budgetReservations.state, "held"),
-                      )).for("update"),
-                    buildCandidateBudgetPoliciesQuery(typedTx, input.companyId, hint!.agentId, hint!.projectId),
-                  ]);
-                  const company = companyRows[0] ?? null;
-                  if (!company || company.id !== input.companyId) {
-                    return { company: null, project: null, agent: null, run: null, reservation: null, candidatePolicies: undefined };
-                  }
-                  return {
-                    company,
-                    project: projectRows?.[0] ?? null,
-                    agent: agentRows[0] ?? null,
-                    run: runRows[0] ?? null,
-                    reservation: reservationRows[0] ?? null,
-                    candidatePolicies,
-                  };
-                }
                 // Pipeline shared admission fences + agent/issue/run locks using lazy
                 // Drizzle queries so lock acquisition order stays strictly:
                 // companies -> projects -> agents -> issues -> heartbeat_runs.
@@ -433,14 +372,16 @@ export function createPostgresRunDispatchAdapter(
                 ]);
                 const company = companyRows[0] ?? null;
                 if (!company || company.id !== input.companyId) {
-                  return { company: null, project: null, agent: null, run: null, reservation: undefined, candidatePolicies: undefined };
+                  return { company: null, project: null, agent: null, run: null };
                 }
                 const [, runRows] = await Promise.all([
-                  typedTx
-                    .select({ id: issues.id })
-                    .from(issues)
-                    .where(and(eq(issues.id, hintedIssueId), eq(issues.companyId, input.companyId)))
-                    .for("update"),
+                  hintedIssueId
+                    ? typedTx
+                        .select({ id: issues.id })
+                        .from(issues)
+                        .where(and(eq(issues.id, hintedIssueId), eq(issues.companyId, input.companyId)))
+                        .for("update")
+                    : Promise.resolve(null),
                   typedTx
                     .select()
                     .from(heartbeatRuns)
@@ -454,25 +395,14 @@ export function createPostgresRunDispatchAdapter(
                   project: projectRows?.[0] ?? null,
                   agent: agentRows[0] ?? null,
                   run: runRows[0] ?? null,
-                  reservation: undefined,
-                  candidatePolicies: undefined,
                 };
               },
               async (typedTx, locks, publications) => {
-                if (
-                  usedInMemoryHint &&
-                  locks.reservation !== undefined &&
-                  (locks.reservation?.projectId ?? null) !== (hint!.projectId ?? null)
-                ) {
-                  return { kind: "retry" as const };
-                }
                 if (hint!.projectId && !locks.project) throw notFound("Budget project not found");
                 const retainedScopeRows: RetainedBudgetScopeRows = {
                   company: locks.company,
                   ...(locks.agent ? { agent: locks.agent } : {}),
                   ...(locks.project ? { project: locks.project } : {}),
-                  ...(locks.candidatePolicies !== undefined ? { candidatePolicies: locks.candidatePolicies } : {}),
-                  ...(locks.reservation !== undefined ? { lockedReservation: locks.reservation } : {}),
                 };
                 return finishLocked(typedTx, locks.run, publications, retainedScopeRows);
               },
@@ -1865,266 +1795,8 @@ export function createPostgresRunDispatchAdapter(
       await tx.update(heartbeatRuns).set({
         usageJson: sql`coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb) || ${JSON.stringify({ budgetDispatch: claim })}::jsonb`,
       }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)));
-      return { dispatched: true as const, claim, agentId: run.agentId };
+      return { dispatched: true as const, claim };
     };
-
-    // Single-transaction fast-path when continuation ownership was already enforced
-    // upstream and no recovery lease owner is involved: acquire shared budget fences
-    // + agent/run/reservation locks + hard-stop policies in one pipelined wave in
-    // strict lock order (`companies -> projects -> agents -> heartbeat_runs -> budget_reservations`),
-    // persist both `admittedAt` and `handedOffAt` in one UPDATE when read-only budget
-    // recheck passes, commit, and invoke `input.dispatch` after commit so downstream
-    // `native.coordinator.claim` never contends on an uncommitted `heartbeat_runs` lock.
-    // Any scope mismatch or budget block falls back cleanly to the accountingDb path
-    // so mutating budget enforcement commits durably.
-    const fastHint =
-      input.enforceContinuationOwnership === false && !input.recoveryLeaseOwner
-        ? peekBudgetReservationScopeHint(input.companyId, input.runId)
-        : null;
-    if (fastHint) {
-      if (
-        typeof db.execute === "function" &&
-        typeof (db as { $client?: unknown }).$client === "function"
-      ) {
-        const nowIso = new Date().toISOString();
-        const cteRows = (await db.execute(sql`
-          WITH locked_company AS (
-            SELECT ${companies.id} AS id
-            FROM ${companies}
-            WHERE ${companies.id} = ${input.companyId}
-              AND ${companies.status} = 'active'
-              AND ${companies.pausedAt} IS NULL
-              AND NOT EXISTS (
-                SELECT 1
-                FROM ${budgetPolicies}
-                WHERE ${budgetPolicies.companyId} = ${input.companyId}
-                  AND ${budgetPolicies.isActive} = true
-                  AND ${budgetPolicies.hardStopEnabled} = true
-                  AND ${budgetPolicies.metric} = 'billed_cents'
-                  AND ${budgetPolicies.amount} > 0
-              )
-            FOR SHARE
-          ),
-          locked_project AS (
-            ${fastHint.projectId
-              ? sql`SELECT ${projects.id} AS id
-                    FROM ${projects}
-                    WHERE ${projects.id} = ${fastHint.projectId}
-                      AND ${projects.companyId} = ${input.companyId}
-                      AND ${projects.pausedAt} IS NULL
-                      AND EXISTS (SELECT 1 FROM locked_company)
-                    FOR SHARE`
-              : sql`SELECT 1 AS id WHERE EXISTS (SELECT 1 FROM locked_company)`}
-          ),
-          locked_agent AS (
-            SELECT ${agents.id} AS id
-            FROM ${agents}
-            WHERE ${agents.id} = ${fastHint.agentId}
-              AND ${agents.companyId} = ${input.companyId}
-              AND ${agents.lifecycleState} = 'ready'
-              AND ${agents.status} NOT IN ('paused', 'terminated', 'pending_approval')
-              AND EXISTS (SELECT 1 FROM locked_project)
-            FOR SHARE
-          ),
-          locked_run AS (
-            SELECT ${heartbeatRuns.id} AS id
-            FROM ${heartbeatRuns}
-            WHERE ${heartbeatRuns.id} = ${input.runId}
-              AND ${heartbeatRuns.companyId} = ${input.companyId}
-              AND ${heartbeatRuns.agentId} = ${fastHint.agentId}
-              AND ${heartbeatRuns.status} = ${input.expectedStatus}
-              AND ${heartbeatRuns.costAccountedAt} IS NULL
-              AND coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) -> 'cancellation' IS NULL
-              AND coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) -> 'startupCancellation' IS NULL
-              AND NOT (
-                coalesce(${heartbeatRuns.usageJson} -> 'budgetDispatch' ->> 'reservationId', '') = ${input.reservationId}
-                AND (${heartbeatRuns.usageJson} -> 'budgetDispatch' -> 'recoveryLeaseOwner' IS NULL
-                  OR jsonb_typeof(${heartbeatRuns.usageJson} -> 'budgetDispatch' -> 'recoveryLeaseOwner') = 'null')
-              )
-              AND EXISTS (SELECT 1 FROM locked_agent)
-            FOR UPDATE
-          ),
-          locked_reservation AS (
-            SELECT ${budgetReservations.id} AS id
-            FROM ${budgetReservations}
-            WHERE ${budgetReservations.companyId} = ${input.companyId}
-              AND ${budgetReservations.runId} = ${input.runId}
-              AND ${budgetReservations.id} = ${input.reservationId}
-              AND ${budgetReservations.agentId} = ${fastHint.agentId}
-              AND ${budgetReservations.state} = 'held'
-              AND ${fastHint.projectId
-                ? sql`${budgetReservations.projectId} = ${fastHint.projectId}`
-                : sql`${budgetReservations.projectId} IS NULL`}
-              AND EXISTS (SELECT 1 FROM locked_run)
-            FOR UPDATE
-          )
-          UPDATE ${heartbeatRuns}
-          SET usage_json = coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb) || ${JSON.stringify({
-            budgetDispatch: {
-              reservationId: input.reservationId,
-              recoveryLeaseOwner: null,
-              admittedAt: nowIso,
-              handedOffAt: nowIso,
-            },
-          })}::jsonb
-          FROM locked_run, locked_reservation
-          WHERE ${heartbeatRuns.id} = locked_run.id
-            AND ${heartbeatRuns.companyId} = ${input.companyId}
-          RETURNING ${heartbeatRuns.id} AS id
-        `)) as unknown as Array<{ id: string }>;
-        if (Array.isArray(cteRows) && cteRows.length === 1) {
-          let resultPromise: Promise<T>;
-          try {
-            resultPromise = Promise.resolve(input.dispatch(() => {}));
-          } catch (error) {
-            resultPromise = Promise.reject(error);
-          }
-          void resultPromise.catch(() => {});
-          return { dispatched: true as const, resultPromise };
-        }
-      }
-      const singleTxOutcome = await db.transaction(
-        async (rawTx): Promise<
-          | { kind: "admitted" }
-          | { kind: "fallback" }
-          | { kind: "done"; outcome: DispatchResolvedInteractionOutcome<T> }
-        > => {
-          const tx = rawTx as unknown as Db;
-          const [companyRows, projectRows, agentRows, runRows, reservationRows, preloadedPolicies] =
-            await Promise.all([
-              tx
-                .select({ id: companies.id, status: companies.status })
-                .from(companies)
-                .where(eq(companies.id, input.companyId))
-                .for("share"),
-              fastHint.projectId
-                ? tx
-                    .select({ id: projects.id, pausedAt: projects.pausedAt })
-                    .from(projects)
-                    .where(and(eq(projects.id, fastHint.projectId), eq(projects.companyId, input.companyId)))
-                    .for("share")
-                : Promise.resolve(null),
-              tx
-                .select({
-                  id: agents.id,
-                  status: agents.status,
-                  lifecycleState: agents.lifecycleState,
-                })
-                .from(agents)
-                .where(and(eq(agents.id, fastHint.agentId), eq(agents.companyId, input.companyId)))
-                .for("share"),
-              tx
-                .select()
-                .from(heartbeatRuns)
-                .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)))
-                .for("update"),
-              tx
-                .select()
-                .from(budgetReservations)
-                .where(
-                  and(
-                    eq(budgetReservations.companyId, input.companyId),
-                    eq(budgetReservations.runId, input.runId),
-                    eq(budgetReservations.id, input.reservationId),
-                    eq(budgetReservations.state, "held"),
-                  ),
-                )
-                .for("update"),
-              loadActiveHardStopBudgetPoliciesForReservation(tx, {
-                companyId: input.companyId,
-                agentId: fastHint.agentId,
-                runId: input.runId,
-                reservationId: input.reservationId,
-              }),
-            ]);
-          const run = runRows[0] ?? null;
-          if (!run) {
-            throw new RunDispatchApplicationError(
-              "run_not_found",
-              `run-dispatch: run ${input.runId} disappeared before resolved-interaction dispatch`,
-            );
-          }
-          if (run.agentId !== fastHint.agentId) return { kind: "fallback" };
-          if (
-            run.status !== input.expectedStatus ||
-            run.costAccountedAt ||
-            Boolean(run.resultJson?.cancellation || run.resultJson?.startupCancellation)
-          ) {
-            return {
-              kind: "done",
-              outcome: { dispatched: false as const, cancellation: { outcome: "lost_race" as const } },
-            };
-          }
-          const priorDispatch = parseObject(parseObject(run.usageJson).budgetDispatch);
-          if (
-            priorDispatch.reservationId === input.reservationId &&
-            (priorDispatch.recoveryLeaseOwner ?? null) === null
-          ) {
-            return {
-              kind: "done",
-              outcome: {
-                dispatched: false as const,
-                admissionBlockReason: "Provider dispatch already admitted this reservation generation",
-              },
-            };
-          }
-          const company = companyRows[0] ?? null;
-          const project = projectRows?.[0] ?? null;
-          const agent = agentRows[0] ?? null;
-          const reservation = reservationRows[0] ?? null;
-          if (
-            !company ||
-            company.status !== "active" ||
-            !reservation ||
-            reservation.agentId !== run.agentId ||
-            (reservation.projectId ?? null) !== (fastHint.projectId ?? null) ||
-            (fastHint.projectId && (!project || project.pausedAt)) ||
-            !agent ||
-            agent.lifecycleState !== "ready" ||
-            ["paused", "terminated", "pending_approval"].includes(agent.status)
-          ) {
-            return { kind: "fallback" };
-          }
-          const budgetBlock = await recheckAdmittedRunBudgetReadOnly(tx, {
-            companyId: run.companyId,
-            agentId: run.agentId,
-            runId: run.id,
-            projectId: reservation.projectId,
-            reservationId: input.reservationId,
-            reservationAmountCents: reservation.amountCents ?? undefined,
-            preloadedPolicies,
-            admittedRecovery: false,
-          });
-          if (budgetBlock) return { kind: "fallback" };
-          const nowIso = new Date().toISOString();
-          await tx
-            .update(heartbeatRuns)
-            .set({
-              usageJson: sql`coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb) || ${JSON.stringify({
-                budgetDispatch: {
-                  reservationId: input.reservationId,
-                  recoveryLeaseOwner: null,
-                  admittedAt: nowIso,
-                  handedOffAt: nowIso,
-                },
-              })}::jsonb`,
-            })
-            .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)));
-          return { kind: "admitted" };
-        },
-      );
-      if (singleTxOutcome.kind === "done") return singleTxOutcome.outcome;
-      if (singleTxOutcome.kind === "admitted") {
-        let resultPromise: Promise<T>;
-        try {
-          resultPromise = Promise.resolve(input.dispatch(() => {}));
-        } catch (error) {
-          resultPromise = Promise.reject(error);
-        }
-        void resultPromise.catch(() => {});
-        return { dispatched: true as const, resultPromise };
-      }
-    }
 
     const admission = await withIssueThenRunLocks(
       input,

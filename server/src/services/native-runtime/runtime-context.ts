@@ -65,6 +65,7 @@ import {
   getCachedInstructionBundle,
   isRealInstructionCacheDbHandle,
   managedAgentInstructionBundleMap,
+  readManagedAgentInstructionCacheGeneration,
   rememberInstructionBundle,
   rememberManagedAgentInstructionBundle,
 } from "./runtime-instruction-cache.js";
@@ -426,6 +427,9 @@ async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, agentFi
       managedAgentInstructionBundleMap(db).delete(cacheKey);
     }
   }
+  const instructionCacheGeneration = canUseDbManagedCache
+    ? readManagedAgentInstructionCacheGeneration(db)
+    : 0;
   if (agentFiles) {
     const current = await agentInstructionRevisionService(db).readCommittedForRuntime({ companyId: agent.companyId, agentId: agent.id });
     if (!current) throw new Error("Configured instruction entry is missing");
@@ -438,7 +442,7 @@ async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, agentFi
       const verified = await verifyCachedPublishedAsset(cached.bundle.digest, cached.bundle.manifestDigest);
       if (verified) {
         if (canUseDbManagedCache) {
-          rememberManagedAgentInstructionBundle(db, cacheKey, { configKey, entryPath, bundle: verified.bundle, files });
+          rememberManagedAgentInstructionBundle(db, cacheKey, { configKey, entryPath, bundle: verified.bundle, files }, instructionCacheGeneration);
         }
         await persistDurableInstructionBundle(db, { companyId: agent.companyId, agentId: agent.id }, verified.bundle, files, {
           maxEncodedBytes: MAX_DURABLE_INSTRUCTION_BUNDLE_ENCODED_BYTES,
@@ -450,7 +454,7 @@ async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, agentFi
     const bundle = await materializeAsset(files);
     rememberInstructionBundle(cacheKey, { contentKey, entryPath, bundle });
     if (canUseDbManagedCache) {
-      rememberManagedAgentInstructionBundle(db, cacheKey, { configKey, entryPath, bundle, files });
+      rememberManagedAgentInstructionBundle(db, cacheKey, { configKey, entryPath, bundle, files }, instructionCacheGeneration);
     }
     await persistDurableInstructionBundle(db, { companyId: agent.companyId, agentId: agent.id }, bundle, files, {
       maxEncodedBytes: MAX_DURABLE_INSTRUCTION_BUNDLE_ENCODED_BYTES,
@@ -480,7 +484,7 @@ async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, agentFi
     const verified = await verifyCachedPublishedAsset(cached.bundle.digest, cached.bundle.manifestDigest);
     if (verified) {
       if (canUseDbManagedCache) {
-        rememberManagedAgentInstructionBundle(db, cacheKey, { configKey, entryPath, bundle: verified.bundle, files });
+        rememberManagedAgentInstructionBundle(db, cacheKey, { configKey, entryPath, bundle: verified.bundle, files }, instructionCacheGeneration);
       }
       await persistDurableInstructionBundle(db, { companyId: agent.companyId, agentId: agent.id }, verified.bundle, files, {
         maxEncodedBytes: MAX_DURABLE_INSTRUCTION_BUNDLE_ENCODED_BYTES,
@@ -492,7 +496,7 @@ async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, agentFi
   const bundle = await materializeAsset(files);
   rememberInstructionBundle(cacheKey, { contentKey, entryPath, bundle });
   if (canUseDbManagedCache) {
-    rememberManagedAgentInstructionBundle(db, cacheKey, { configKey, entryPath, bundle, files });
+    rememberManagedAgentInstructionBundle(db, cacheKey, { configKey, entryPath, bundle, files }, instructionCacheGeneration);
   }
   await persistDurableInstructionBundle(db, { companyId: agent.companyId, agentId: agent.id }, bundle, files, {
     maxEncodedBytes: MAX_DURABLE_INSTRUCTION_BUNDLE_ENCODED_BYTES,

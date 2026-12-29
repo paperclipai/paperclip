@@ -34,6 +34,7 @@ const allManagedAgentInstructionBundleCaches = new Set<
   Map<string, CachedManagedInstructionBundleEntry>
 >();
 const managedInstructionHookedDbs = new WeakSet<object>();
+let managedAgentInstructionCacheGeneration = 0;
 const MANAGED_INSTRUCTION_WATCHED_TABLES: ReadonlySet<unknown> = new Set([
   agentFileRoots,
   agentInstructionRevisions,
@@ -42,6 +43,7 @@ const MANAGED_INSTRUCTION_WATCHED_TABLES: ReadonlySet<unknown> = new Set([
 ]);
 
 function evictManagedAgentInstructionBundles(companyId?: string, agentId?: string) {
+  managedAgentInstructionCacheGeneration += 1;
   for (const map of allManagedAgentInstructionBundleCaches) {
     if (!companyId && !agentId) {
       map.clear();
@@ -101,6 +103,7 @@ export function managedAgentInstructionBundleMap(db: Db) {
         return false;
       },
       onSettled: ({ companyId, reason }) => {
+        managedAgentInstructionCacheGeneration += 1;
         map?.clear();
         publishCacheInvalidation(
           {
@@ -116,12 +119,21 @@ export function managedAgentInstructionBundleMap(db: Db) {
   return map;
 }
 
+export function readManagedAgentInstructionCacheGeneration(db: Db): number {
+  managedAgentInstructionBundleMap(db);
+  return managedAgentInstructionCacheGeneration;
+}
+
 export function rememberManagedAgentInstructionBundle(
   db: Db,
   key: string,
   entry: CachedManagedInstructionBundleEntry,
+  expectedGeneration: number,
 ) {
   const map = managedAgentInstructionBundleMap(db);
+  if (expectedGeneration !== managedAgentInstructionCacheGeneration) {
+    return;
+  }
   map.delete(key);
   while (map.size >= MAX_CACHED_INSTRUCTION_BUNDLES) {
     map.delete(map.keys().next().value!);

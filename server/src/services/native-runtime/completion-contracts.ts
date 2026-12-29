@@ -276,21 +276,19 @@ export async function verifyPrefetchedNativeCompletionContractLockInTx(
   tx: Db,
   candidate: PrefetchedNativeCompletionContractCandidate,
 ): Promise<void> {
-  const [, latestRows] = await Promise.all([
-    tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(
-      ${nativeCompletionContractLockKey(candidate.companyId, candidate.issueId)}, 0))`),
-    tx
-      .select({ id: completionContracts.id, revision: completionContracts.revision })
-      .from(completionContracts)
-      .where(
-        and(
-          eq(completionContracts.companyId, candidate.companyId),
-          eq(completionContracts.issueId, candidate.issueId),
-        ),
-      )
-      .orderBy(desc(completionContracts.revision))
-      .limit(1),
-  ]);
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(
+    ${nativeCompletionContractLockKey(candidate.companyId, candidate.issueId)}, 0))`);
+  const latestRows = await tx
+    .select({ id: completionContracts.id, revision: completionContracts.revision })
+    .from(completionContracts)
+    .where(
+      and(
+        eq(completionContracts.companyId, candidate.companyId),
+        eq(completionContracts.issueId, candidate.issueId),
+      ),
+    )
+    .orderBy(desc(completionContracts.revision))
+    .limit(1);
   const latest = latestRows[0] ?? null;
   if (
     (latest?.id ?? null) !== candidate.expectedLatestId ||

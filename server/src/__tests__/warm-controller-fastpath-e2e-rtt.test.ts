@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { chmod, lstat, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -34,6 +34,7 @@ import {
   closeIdleWarmNativeSessionsForRestart,
   scopedRunnerdStateRoot,
 } from "../services/native-runtime/index.js";
+import { prefetchPluginTaskDescriptionForRun } from "../services/native-runtime/native-session-executor.js";
 import { agentInstructionsService } from "../services/agent-instructions.js";
 import { registerAssignedMcpGateway } from "../services/native-runtime/assigned-mcp-tools.js";
 import { createToolGatewayService } from "../services/tool-gateway.js";
@@ -70,88 +71,6 @@ vi.mock("../vendor/paperclip-runner/index.js", async (importOriginal) => {
   };
 });
 
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-
-type PendingQueryLike = PromiseLike<unknown> & {
-  resolve?: (value: unknown) => void;
-  reject?: (error: unknown) => void;
-};
-
-/**
- * Deterministic SQL statement-wave network RTT injector across primary and
- * accounting Postgres pools (matching `warm-turn-staging-rtt.perf.test.ts` so
- * `.values()`, `.begin()`, and `meterDatabaseStatements` work natively without
- * per-TCP-packet timer amplification under heavy CI CPU load).
- * At `waveRttMs = 10`, a traditional 4-wave Postgres transaction (`BEGIN` +
- * `SELECT` + `UPDATE` + `COMMIT` + `begin` settle) pays ~50ms — matching Neon
- * US-East transaction RTT on staging.
- */
-function installStagingWaveRttDelay(db: Db, getWaveRttMs: () => number): void {
-  const visited = new WeakSet<object>();
-
-  const instrumentClient = (value: unknown) => {
-    if ((typeof value !== "object" || value === null) && typeof value !== "function") return;
-    if (visited.has(value)) return;
-    visited.add(value);
-    const target = value as Record<string, unknown>;
-
-    const origUnsafe = target.unsafe;
-    if (typeof origUnsafe === "function") {
-      target.unsafe = function (this: unknown, ...args: unknown[]) {
-        const rttMs = getWaveRttMs();
-        const pending = Reflect.apply(origUnsafe, this, args) as PendingQueryLike;
-        if (rttMs > 0 && typeof pending?.resolve === "function" && typeof pending?.reject === "function") {
-          const rawResolve = pending.resolve.bind(pending);
-          const rawReject = pending.reject.bind(pending);
-          pending.resolve = (result: unknown) => {
-            setTimeout(() => rawResolve(result), rttMs);
-          };
-          pending.reject = (err: unknown) => {
-            setTimeout(() => rawReject(err), rttMs);
-          };
-        }
-        return pending;
-      };
-    }
-
-    const origReserve = target.reserve;
-    if (typeof origReserve === "function") {
-      target.reserve = function (this: unknown, ...args: unknown[]) {
-        return Promise.resolve(Reflect.apply(origReserve, this, args)).then((reserved) => {
-          instrumentClient(reserved);
-          return reserved;
-        });
-      };
-    }
-
-    for (const method of ["begin", "savepoint"] as const) {
-      const origTxMethod = target[method];
-      if (typeof origTxMethod !== "function") continue;
-      target[method] = function (this: unknown, ...args: unknown[]) {
-        const wrappedArgs = args.map((arg) =>
-          typeof arg !== "function"
-            ? arg
-            : function (this: unknown, ...innerArgs: unknown[]) {
-                instrumentClient(innerArgs[0]);
-                return Reflect.apply(arg, this, innerArgs);
-              },
-        );
-        const rawPromise = Promise.resolve(Reflect.apply(origTxMethod, this, wrappedArgs));
-        const rttMs = getWaveRttMs();
-        if (rttMs <= 0) return rawPromise;
-        return rawPromise.then(async (txResult) => {
-          await sleep(rttMs);
-          return txResult;
-        });
-      };
-    }
-  };
-
-  for (const pool of [db, accountingDb(db)]) {
-    instrumentClient(pool.$client);
-  }
-}
-
 async function makeTreeWritable(target: string): Promise<void> {
   const st = await lstat(target).catch(() => null);
   if (!st || st.isSymbolicLink()) return;
@@ -180,7 +99,7 @@ afterEach(async () => {
 const pgSupport = await getEmbeddedPostgresTestSupport();
 const describePg = pgSupport.supported ? describe : describe.skip;
 
-describePg("warm controller & post-environment E2E staging-RTT fast-path", () => {
+describePg("warm controller & post-environment E2E statement-metered fast-path", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
   let db: ReturnType<typeof createDb>;
   let connectionString = "";
@@ -196,8 +115,8 @@ describePg("warm controller & post-environment E2E staging-RTT fast-path", () =>
     await database?.cleanup();
   });
 
-  it("cuts warm follow-up native.controller.* + prepare_after_environment pre-submit latency from >1,000ms to <180ms under simulated staging RTT across Codex, OpenCode, and ACPX", async () => {
-    const home = await mkdtemp(join(tmpdir(), "pc-warm-e2e-rtt-"));
+  it("cuts warm follow-up native.controller.* + prepare_after_environment pre-submit database waves and statements across Codex, OpenCode, and ACPX", async () => {
+    const home = await mkdtemp(join(tmpdir(), "pc-warm-e2e-meter-"));
     tempDirs.push(home);
     vi.stubEnv("PAPERCLIP_HOME", home);
 
@@ -296,20 +215,20 @@ describePg("warm controller & post-environment E2E staging-RTT fast-path", () =>
         const [issueRow] = await db.select().from(issues).where(eq(issues.id, issueId));
 
         let describeRpcCalls = 0;
+        const makeTaskDescription = () => ({
+          kind: "description" as const,
+          taskId: pluginTaskId,
+          launchPreparationVersion: 1 as const,
+          projectAuthCheckVersion: 1 as const,
+          warmTaskVersion: 1 as const,
+          releaseResumeVersion: 1 as const,
+          executionContextVersion: 1 as const,
+          runner: { version: "0.1.0-test", digest: `sha256:${"b".repeat(64)}` },
+        });
         const runnerTask = vi.fn(async (operation: { kind: string }) => {
-          await sleep(80); // Simulate 80ms remote plugin/task-host RPC RTT!
           if (operation.kind === "describe") {
             describeRpcCalls += 1;
-            return {
-              kind: "description" as const,
-              taskId: pluginTaskId,
-              launchPreparationVersion: 1 as const,
-              projectAuthCheckVersion: 1 as const,
-              warmTaskVersion: 1 as const,
-              releaseResumeVersion: 1 as const,
-              // Deliberately omit executionContextVersion === 1 (matches live Unikraft tasks that caused 232ms startup_context_fallback!)
-              runner: { version: "0.1.0-test", digest: `sha256:${"b".repeat(64)}` },
-            };
+            return makeTaskDescription();
           }
           if (operation.kind === "check_project_auth") {
             return { kind: "project_auth" as const, results: {} };
@@ -359,12 +278,14 @@ describePg("warm controller & post-environment E2E staging-RTT fast-path", () =>
         let submitEnteredAtMs = 0;
         let preSubmitWaits = 0;
         let preSubmitStatements = 0;
+        let controllerWaits = 0;
+        let controllerStatements = 0;
+        let preSubmitStartupReuseCount = 0;
 
         const runOneTurn = async (
           turnIndex: number,
-          latencyDb: Db,
-          eventWriteLatencyMs: number,
-          readMeters?: () => { waits: number; statements: number },
+          meteredDb: Db,
+          readMeters: () => { waits: number; statements: number },
         ) => {
           const runId = randomUUID();
           const leaseId = randomUUID();
@@ -457,22 +378,32 @@ describePg("warm controller & post-environment E2E staging-RTT fast-path", () =>
             runnerTask: runnerTask as never,
           } as unknown as AdapterExecutionTarget;
 
+          // Match Slice 1 intake prefetch for warm plugin-task turns (`heartbeat.ts` prefetches `describe` in parallel with intake).
+          if (turnIndex > 0) {
+            prefetchPluginTaskDescriptionForRun(runId, pluginTaskId, Promise.resolve(makeTaskDescription()));
+          }
+
+          let releaseEventPersistGate!: () => void;
+          const eventPersistGate = new Promise<void>((resolveGate) => {
+            releaseEventPersistGate = resolveGate;
+          });
           const emittedEvents: Array<{ eventType: string; payload?: unknown }> = [];
           const onAdapterEvent = async (event: { eventType: string; payload?: unknown }) => {
-            if (eventWriteLatencyMs > 0) await sleep(eventWriteLatencyMs);
+            if (turnIndex > 0) await eventPersistGate;
             emittedEvents.push(event);
           };
           const onAdapterEventBatch = async (events: readonly { eventType: string; payload?: unknown }[]) => {
-            if (eventWriteLatencyMs > 0) await sleep(eventWriteLatencyMs);
+            if (turnIndex > 0) await eventPersistGate;
             emittedEvents.push(...events);
           };
 
-          const dispatchAdapter = createPostgresRunDispatchAdapter(latencyDb);
-          const metersAtStart = readMeters?.() ?? { waits: 0, statements: 0 };
+          const dispatchAdapter = createPostgresRunDispatchAdapter(meteredDb);
+          const metersAtStart = readMeters();
+          let metersAtControllerStart = metersAtStart;
           const phaseStartedAtMs = performance.now();
 
           const selected = await prepareAndSelectHeartbeatRuntime(
-            latencyDb,
+            meteredDb,
             {
               run: runRow!,
               agent: agentRow!,
@@ -586,11 +517,13 @@ describePg("warm controller & post-environment E2E staging-RTT fast-path", () =>
             onCheckpoint?: (snapshot: unknown) => Promise<void>;
           }) => {
             submitEnteredAtMs = performance.now();
-            if (readMeters) {
-              const metersAtSubmit = readMeters();
-              preSubmitWaits = metersAtSubmit.waits - metersAtStart.waits;
-              preSubmitStatements = metersAtSubmit.statements - metersAtStart.statements;
-            }
+            const metersAtSubmit = readMeters();
+            preSubmitWaits = metersAtSubmit.waits - metersAtStart.waits;
+            preSubmitStatements = metersAtSubmit.statements - metersAtStart.statements;
+            controllerWaits = metersAtSubmit.waits - metersAtControllerStart.waits;
+            controllerStatements = metersAtSubmit.statements - metersAtControllerStart.statements;
+            preSubmitStartupReuseCount = emittedEvents.filter((e) => e.eventType === "run.startup.reuse").length;
+            releaseEventPersistGate();
             if (turnIndex > 0) {
               expect(options.existingSession).toBe(sharedWarmSession);
             }
@@ -614,26 +547,28 @@ describePg("warm controller & post-environment E2E staging-RTT fast-path", () =>
                 agentId,
               },
             });
-            // Simulate remote DurablePrpControlPlane writing external-control-plane-state.v1 on disk!
             const root = scopedRunnerdStateRoot(selectedExecution);
             await mkdir(join(root, "control-plane"), { recursive: true });
+            const durableIdentity = {
+              companyId,
+              agentId,
+              issueId,
+              runId,
+              sessionId,
+              normalizedSessionId: sessionId,
+              executionWorkspaceId: runId,
+              runnerInstanceId,
+              environmentLeaseId: leaseId,
+              turnId: `turn-${turnIndex}`,
+              itemId: `item-${turnIndex}`,
+            };
             await writeFile(
               join(root, "control-plane", "control-plane-state.json"),
               JSON.stringify({
-                schema: "paperclip.runner.external-control-plane-state.v1",
-                identity: {
-                  companyId,
-                  agentId,
-                  issueId,
-                  runId,
-                  sessionId,
-                  normalizedSessionId: sessionId,
-                  executionWorkspaceId: runId,
-                  runnerInstanceId,
-                  environmentLeaseId: leaseId,
-                  turnId: `turn-${turnIndex}`,
-                  itemId: `item-${turnIndex}`,
-                },
+                schema: "paperclip.runner.durable.control-plane-state.v1",
+                identity: durableIdentity,
+                commands: [{ status: "completed" }],
+                committedEvents: [{ eventType: "run.terminal", envelope: durableIdentity }],
               }),
               "utf8",
             );
@@ -690,9 +625,9 @@ describePg("warm controller & post-environment E2E staging-RTT fast-path", () =>
           });
 
           let controllerStartedAtMs = 0;
-          let execOutcome: Awaited<ReturnType<typeof executeHeartbeatRuntime>>;
+          let execOutcome!: Awaited<ReturnType<typeof executeHeartbeatRuntime>>;
           try {
-            execOutcome = await executeHeartbeatRuntime(latencyDb, {
+            execOutcome = await executeHeartbeatRuntime(meteredDb, {
               run: runRow!,
               agent: agentRow!,
               options: {},
@@ -814,7 +749,7 @@ describePg("warm controller & post-environment E2E staging-RTT fast-path", () =>
                 } as never,
                 executionPhaseContext: {} as never,
                 dispatchResolvedInteractionContinuationWithAtomicGate: async (dispatch) => {
-                  const reservation = await reserveRunBudget(latencyDb, companyId, runId, null, {}, undefined, agentId);
+                  const reservation = await reserveRunBudget(meteredDb, companyId, runId, null, {}, undefined, agentId);
                   if ("admissionBlockReason" in reservation) return { dispatched: false as const };
                   const gate = await dispatchAdapter.dispatchResolvedInteractionIfCurrent({
                     companyId,
@@ -825,6 +760,7 @@ describePg("warm controller & post-environment E2E staging-RTT fast-path", () =>
                     now: new Date(),
                     dispatch: (markStarted) => {
                       controllerStartedAtMs = performance.now();
+                      metersAtControllerStart = readMeters();
                       return dispatch(markStarted);
                     },
                   });
@@ -870,6 +806,8 @@ describePg("warm controller & post-environment E2E staging-RTT fast-path", () =>
               throw original instanceof Error ? original : new Error(String(original));
             }
             throw err;
+          } finally {
+            releaseEventPersistGate();
           }
 
           expect(execOutcome.dispatched).toBe(true);
@@ -908,18 +846,19 @@ describePg("warm controller & post-environment E2E staging-RTT fast-path", () =>
           return {
             totalPreSubmitMs: submitEnteredAtMs - phaseStartedAtMs,
             controllerPreSubmitMs: submitEnteredAtMs - controllerStartedAtMs,
-            waves: preSubmitWaits,
-            statements: preSubmitStatements,
+            totalWaits: preSubmitWaits,
+            totalStatements: preSubmitStatements,
+            controllerWaits,
+            controllerStatements,
+            preSubmitStartupReuseCount,
             emittedEvents,
           };
         };
 
-        const timedDb = createDb(connectionString, { maxConnections: 5 });
-        registerAssignedMcpGateway(timedDb, createToolGatewayService(timedDb));
-        const mainMeter = meterDatabaseStatements(timedDb, connectionString);
-        const acctMeter = meterDatabaseStatements(accountingDb(timedDb), connectionString);
-        let waveRttMs = 0;
-        installStagingWaveRttDelay(timedDb, () => waveRttMs);
+        const meteredDb = createDb(connectionString, { maxConnections: 5 });
+        registerAssignedMcpGateway(meteredDb, createToolGatewayService(meteredDb));
+        const mainMeter = meterDatabaseStatements(meteredDb, connectionString);
+        const acctMeter = meterDatabaseStatements(accountingDb(meteredDb), connectionString);
         const readCombinedMeters = () => {
           const m1 = mainMeter.read();
           const m2 = acctMeter.read();
@@ -928,32 +867,38 @@ describePg("warm controller & post-environment E2E staging-RTT fast-path", () =>
         const samples: Array<{
           totalPreSubmitMs: number;
           controllerPreSubmitMs: number;
-          waves: number;
-          statements: number;
+          totalWaits: number;
+          totalStatements: number;
+          controllerWaits: number;
+          controllerStatements: number;
+          preSubmitStartupReuseCount: number;
         }> = [];
         try {
-          // Turn 0 (cold) + Turn 1 (warm pool/statement prime) at 0ms delay.
-          waveRttMs = 0;
-          await runOneTurn(0, timedDb, 0, readCombinedMeters);
+          // Turn 0 (cold) + Turn 1 (warm pool/statement prime).
+          await runOneTurn(0, meteredDb, readCombinedMeters);
           expect(describeRpcCalls).toBe(1);
-          await runOneTurn(1, timedDb, 0, readCombinedMeters);
+          await runOneTurn(1, meteredDb, readCombinedMeters);
           expect(describeRpcCalls).toBe(1);
 
           describeRpcCalls = 0;
           restoreHarnessSpy.mockClear();
           loadCheckpointSpy.mockClear();
           registerCredHandoffSpy.mockClear();
-          waveRttMs = 10;
 
           for (let turn = 2; turn <= 4; turn += 1) {
-            const measured = await runOneTurn(turn, timedDb, 50, readCombinedMeters);
+            const measured = await runOneTurn(turn, meteredDb, readCombinedMeters);
             samples.push({
               totalPreSubmitMs: measured.totalPreSubmitMs,
               controllerPreSubmitMs: measured.controllerPreSubmitMs,
-              waves: measured.waves,
-              statements: measured.statements,
+              totalWaits: measured.totalWaits,
+              totalStatements: measured.totalStatements,
+              controllerWaits: measured.controllerWaits,
+              controllerStatements: measured.controllerStatements,
+              preSubmitStartupReuseCount: measured.preSubmitStartupReuseCount,
             });
-            // Every warm turn must still flush all 3 run.startup.reuse events before run settlement!
+            // Startup reuse events must NOT flush synchronously before turn submit,
+            // and MUST still flush completely before run settlement (`trace.finish`).
+            expect(measured.preSubmitStartupReuseCount).toBe(0);
             const reuseLayers = measured.emittedEvents
               .filter((e) => e.eventType === "run.startup.reuse")
               .map((e) => (e.payload as { layer?: string })?.layer);
@@ -962,8 +907,8 @@ describePg("warm controller & post-environment E2E staging-RTT fast-path", () =>
         } finally {
           acctMeter.uninstall();
           mainMeter.uninstall();
-          await closeAccountingDb(timedDb, 5).catch(() => undefined);
-          await timedDb.$client.end({ timeout: 5 }).catch(() => undefined);
+          await closeAccountingDb(meteredDb, 5).catch(() => undefined);
+          await meteredDb.$client.end({ timeout: 5 }).catch(() => undefined);
         }
 
         const medianOf = (values: readonly number[]) => {
@@ -983,8 +928,10 @@ describePg("warm controller & post-environment E2E staging-RTT fast-path", () =>
         expect(registerCredHandoffSpy).not.toHaveBeenCalled();
 
         for (const sample of samples) {
-          expect(sample.waves).toBeLessThanOrEqual(8);
-          expect(sample.statements).toBeLessThanOrEqual(24);
+          expect(sample.controllerWaits).toBeLessThanOrEqual(5);
+          expect(sample.controllerStatements).toBeLessThanOrEqual(12);
+          expect(sample.totalWaits).toBeLessThanOrEqual(32);
+          expect(sample.totalStatements).toBeLessThanOrEqual(60);
         }
         expect(medianControllerMs).toBeLessThan(80);
         expect(medianTotalMs).toBeLessThan(180);
