@@ -2,10 +2,8 @@ import { personRequestKindCondition } from "./task-groups.js";
 import { and, asc, desc, eq, inArray, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
-  agentRuntimeState,
   agents,
   approvals,
-  budgetIncidents,
   invites,
   issueApprovals,
   issueRecoveryActions,
@@ -15,8 +13,12 @@ import {
 } from "@paperclipai/db";
 import { RESPONSIBILITY_DASHBOARD_ORIGIN_KIND } from "@paperclipai/shared";
 import { inUuidArray } from "../database-id-filter.js";
-import { filterReadableAgentsForPrivacy } from "./agent-privacy.js";
 import { firstApprovalIssueId } from "./approval-visibility.js";
+import {
+  filterReadableAgentIdsForAttention,
+  loadBudgetIncidentLane,
+  loadErroredAgentLane,
+} from "./attention-agent-budget-lanes.js";
 import type { AuthorizationActor } from "./authorization.js";
 import { evaluateAgentInvokability } from "./agent-invokability.js";
 import { listAttentionExhaustedRuns } from "./attention-exhausted-runs.js";
@@ -33,9 +35,8 @@ import {
 import { providerHoldRuns, scheduledProviderWaits } from "./attention-provider-limits.js";
 import type { AttentionReadTiming } from "./attention-read-timing.js";
 import {
-  ATTENTION_AGENT_ERROR_STATUS,
-  HUMAN_RECOVERY_OWNER_TYPES,
   collapsePendingConfirmationsToNewest,
+  HUMAN_RECOVERY_OWNER_TYPES,
   listFailedRunsWithNewerRun,
   loadNewestSettledConfirmationAt,
   readRunIssueId,
@@ -46,7 +47,6 @@ import {
   extractDismissedUuidIds,
   filterSuspectReviews,
 } from "./attention-summary-enrichment.js";
-import { budgetService } from "./budgets.js";
 import {
   activeIssueInteractionCondition,
   deferrableInteractionCondition,
@@ -473,9 +473,22 @@ async function loadFailedRunLane(options: AttentionSourceLaneOptions, recoveryPr
       recoveryPromise,
     ]);
     const holdRunIds = new Set(extractProviderHoldRunIds(recoveryRows));
-    const scheduledByRun = new Map(scheduled.map((run) => [run.id, run.limit]));
-    const failedRows = [...exhausted, ...scheduled];
+    let failedRows = [...exhausted, ...scheduled];
+    if (options.actor && failedRows.length > 0) {
+      const readableAgentIds = await filterReadableAgentIdsForAttention(
+        readDb,
+        companyId,
+        options.actor,
+        failedRows.map((row) => row.agentId),
+      );
+      failedRows = failedRows.filter((row) => readableAgentIds.has(row.agentId));
+    }
+    const survivingRunIds = new Set(failedRows.map((row) => row.id));
+    const scheduledByRun = new Map(
+      scheduled.filter((run) => survivingRunIds.has(run.id)).map((run) => [run.id, run.limit]),
+    );
     const newerRunProbes = exhausted.flatMap((row) => {
+      if (!survivingRunIds.has(row.id)) return [];
       if (scheduledByRun.has(row.id) || holdRunIds.has(row.id)) return [];
       if (row.providerLimited && row.providerResumed) return [];
       if (row.settledProviderHold) return [];
@@ -486,104 +499,6 @@ async function loadFailedRunLane(options: AttentionSourceLaneOptions, recoveryPr
       : new Set<string>();
     return { scheduledByRun, failedRows, failedRunsWithNewerRun };
   });
-}
-
-async function loadBudgetIncidentLane(options: AttentionSourceLaneOptions) {
-  const { readDb, companyId, summaryOnly, includeAllSources, timing } = options;
-  if (!includeAllSources) return [];
-  return timing.time("lane_budget_incidents", async () => {
-    // Check open incidents with one cheap indexed read first: summary reads and
-    // companies with zero open incidents avoid opening an accounting snapshot
-    // transaction; when open incidents exist on feed reads, use `openIncidents`
-    // instead of `overview` so we never compute spend for every budget policy.
-    const rows = await readDb
-      .select({
-        id: budgetIncidents.id,
-        policyId: budgetIncidents.policyId,
-        scopeType: budgetIncidents.scopeType,
-        scopeId: budgetIncidents.scopeId,
-        windowStart: budgetIncidents.windowStart,
-        thresholdType: budgetIncidents.thresholdType,
-        amountLimit: budgetIncidents.amountLimit,
-        amountObserved: budgetIncidents.amountObserved,
-        status: budgetIncidents.status,
-        approvalId: budgetIncidents.approvalId,
-        createdAt: budgetIncidents.createdAt,
-        updatedAt: budgetIncidents.updatedAt,
-      })
-      .from(budgetIncidents)
-      .where(and(eq(budgetIncidents.companyId, companyId), eq(budgetIncidents.status, "open")))
-      .orderBy(desc(budgetIncidents.createdAt));
-    if (rows.length === 0) return [];
-    let incidents = summaryOnly
-      ? rows.map((row) => ({
-          ...row,
-          scopeName: "",
-          approvalStatus: null as string | null,
-        }))
-      : await budgetService(readDb).openIncidents(companyId);
-    if (options.actor) {
-      const agentScopeIds = [
-        ...new Set(
-          incidents
-            .filter((row) => row.scopeType === "agent" && UUID_RE.test(row.scopeId))
-            .map((row) => row.scopeId),
-        ),
-      ];
-      if (agentScopeIds.length > 0) {
-        const agentRows = await readDb
-          .select({
-            id: agents.id,
-            companyId: agents.companyId,
-            visibility: agents.visibility,
-            privacyOwnerUserId: agents.privacyOwnerUserId,
-            ownerTeamId: agents.ownerTeamId,
-            createdByUserId: agents.createdByUserId,
-            reportsTo: agents.reportsTo,
-          })
-          .from(agents)
-          .where(and(eq(agents.companyId, companyId), inUuidArray(agents.id, agentScopeIds)));
-        const readableIds = new Set(
-          (await filterReadableAgentsForPrivacy(readDb, companyId, options.actor, agentRows)).map((a) => a.id),
-        );
-        incidents = incidents.filter(
-          (row) => row.scopeType !== "agent" || readableIds.has(row.scopeId),
-        );
-      }
-    }
-    return incidents;
-  });
-}
-
-async function loadErroredAgentLane(options: AttentionSourceLaneOptions) {
-  const { readDb, companyId, actor, includeAllSources, timing } = options;
-  if (!includeAllSources) return [];
-  const rows = await timing.time("lane_errored_agents", () =>
-    readDb
-      .select({
-        id: agents.id,
-        companyId: agents.companyId,
-        name: agents.name,
-        role: agents.role,
-        status: agents.status,
-        errorReason: agents.errorReason,
-        visibility: agents.visibility,
-        privacyOwnerUserId: agents.privacyOwnerUserId,
-        ownerTeamId: agents.ownerTeamId,
-        createdByUserId: agents.createdByUserId,
-        reportsTo: agents.reportsTo,
-        lastRunId: agentRuntimeState.lastRunId,
-        lastError: agentRuntimeState.lastError,
-        createdAt: agents.createdAt,
-        updatedAt: agents.updatedAt,
-      })
-      .from(agents)
-      .leftJoin(agentRuntimeState, and(eq(agentRuntimeState.agentId, agents.id), eq(agentRuntimeState.companyId, companyId)))
-      .where(and(eq(agents.companyId, companyId), eq(agents.status, ATTENTION_AGENT_ERROR_STATUS)))
-      .orderBy(desc(agents.updatedAt), desc(agents.id)),
-  );
-  if (!actor) return rows;
-  return filterReadableAgentsForPrivacy(readDb, companyId, actor, rows);
 }
 
 export async function loadCompanyAgents(readDb: Db, companyId: string) {

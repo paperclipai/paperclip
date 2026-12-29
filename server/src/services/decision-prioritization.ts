@@ -34,8 +34,11 @@ import {
   type DecisionRequest,
 } from "@paperclipai/shared";
 import { withOperationAccountingTransaction } from "./accounting-transaction.js";
-import { filterReadableAgentsForPrivacy } from "./agent-privacy.js";
 import { aiConnectionService } from "./ai-connections.js";
+import {
+  filterReadableAgentIdsForAttention,
+  filterReadableBudgetIncidentsForAttention,
+} from "./attention-agent-budget-lanes.js";
 import { readRunIssueId } from "./attention-source-eligibility.js";
 import { approvalReadSqlCondition, issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import { queueBudgetEvaluation } from "./budget-evaluation-work.js";
@@ -1733,6 +1736,7 @@ export function decisionPrioritizationService(
         ? db
             .select({
               id: heartbeatRuns.id,
+              agentId: heartbeatRuns.agentId,
               issueId: heartbeatRuns.issueId,
               nativeIssueId: heartbeatRuns.nativeIssueId,
               contextSnapshot: heartbeatRuns.contextSnapshot,
@@ -1762,18 +1766,18 @@ export function decisionPrioritizationService(
         : Promise.resolve([]),
     ]);
 
-    const runIssueIdByRunId = new Map<string, string>();
+    const runMetaByRunId = new Map<string, { agentId: string; issueId: string }>();
     for (const run of runRows) {
       const issueId = run.issueId ?? run.nativeIssueId ?? readRunIssueId(run.contextSnapshot);
       if (issueId && UUID_RE.test(issueId)) {
-        runIssueIdByRunId.set(run.id, issueId);
+        runMetaByRunId.set(run.id, { agentId: run.agentId, issueId });
       }
     }
 
     const allIssueIdsToCheck = [
       ...new Set([
         ...directIssueIds,
-        ...runIssueIdByRunId.values(),
+        ...[...runMetaByRunId.values()].map((r) => r.issueId),
         ...recoveryRows.flatMap((r) =>
           [r.sourceIssueId, r.recoveryIssueId].filter((id): id is string => Boolean(id && UUID_RE.test(id))),
         ),
@@ -1783,9 +1787,7 @@ export function decisionPrioritizationService(
     const allAgentIdsToCheck = [
       ...new Set([
         ...agentAlertIds,
-        ...budgetRows
-          .filter((b) => b.scopeType === "agent" && UUID_RE.test(b.scopeId))
-          .map((b) => b.scopeId),
+        ...[...runMetaByRunId.values()].map((r) => r.agentId),
       ]),
     ];
 
@@ -1800,7 +1802,8 @@ export function decisionPrioritizationService(
       readableApprovalRows,
       readableDecisionRows,
       readableIssueRows,
-      candidateAgentRows,
+      readableAgents,
+      readableBudgetRows,
     ] = await Promise.all([
       interactionIds.length > 0
         ? db
@@ -1872,18 +1875,10 @@ export function decisionPrioritizationService(
             )
         : Promise.resolve([]),
       allAgentIdsToCheck.length > 0
-        ? db
-            .select({
-              id: agents.id,
-              companyId: agents.companyId,
-              visibility: agents.visibility,
-              privacyOwnerUserId: agents.privacyOwnerUserId,
-              ownerTeamId: agents.ownerTeamId,
-              createdByUserId: agents.createdByUserId,
-              reportsTo: agents.reportsTo,
-            })
-            .from(agents)
-            .where(and(eq(agents.companyId, companyId), inArray(agents.id, allAgentIdsToCheck)))
+        ? filterReadableAgentIdsForAttention(db, companyId, options.actor, allAgentIdsToCheck)
+        : Promise.resolve(new Set<string>()),
+      budgetRows.length > 0
+        ? filterReadableBudgetIncidentsForAttention(db, companyId, options.actor, budgetRows)
         : Promise.resolve([]),
     ]);
 
@@ -1891,13 +1886,6 @@ export function decisionPrioritizationService(
     const readableApprovals = new Set(readableApprovalRows.map((r) => r.id));
     const readableDecisions = new Set(readableDecisionRows.map((r) => r.id));
     const readableIssues = new Set(readableIssueRows.map((r) => r.id));
-    const readableAgents = new Set(
-      (
-        candidateAgentRows.length > 0
-          ? await filterReadableAgentsForPrivacy(db, companyId, options.actor, candidateAgentRows)
-          : []
-      ).map((a) => a.id),
-    );
     const readableRecoveryActions = new Set(
       recoveryRows
         .filter(
@@ -1907,11 +1895,7 @@ export function decisionPrioritizationService(
         )
         .map((r) => r.id),
     );
-    const readableBudgetAlerts = new Set(
-      budgetRows
-        .filter((b) => b.scopeType !== "agent" || readableAgents.has(b.scopeId))
-        .map((b) => b.id),
-    );
+    const readableBudgetAlerts = new Set(readableBudgetRows.map((b) => b.id));
 
     const permittedEvents = rawEvents.filter((event) => {
       if (event.sourceKind === "issue_thread_interaction") return readableInteractions.has(event.sourceId);
@@ -1919,8 +1903,8 @@ export function decisionPrioritizationService(
       if (event.sourceKind === "decision") return readableDecisions.has(event.sourceId);
       if (event.sourceKind === "join_request") return options.canReadJoinRequests === true;
       if (event.sourceKind === "failed_run") {
-        const issueId = runIssueIdByRunId.get(event.sourceId);
-        return Boolean(issueId && readableIssues.has(issueId));
+        const meta = runMetaByRunId.get(event.sourceId);
+        return Boolean(meta && readableIssues.has(meta.issueId) && readableAgents.has(meta.agentId));
       }
       if (event.sourceKind === "recovery_action") return readableRecoveryActions.has(event.sourceId);
       if (event.sourceKind === "agent_error_alert") return readableAgents.has(event.sourceId);

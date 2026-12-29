@@ -26,6 +26,7 @@ import {
 import { logger } from "../middleware/logger.js";
 import { evaluateAgentInvokability, type AgentOrgRow } from "./agent-invokability.js";
 import { firstApprovalIssueId } from "./approval-visibility.js";
+import { filterReadableBudgetIncidentsForAttention } from "./attention-agent-budget-lanes.js";
 import {
   approvalTitle,
   escalateStaleAudience,
@@ -326,11 +327,12 @@ export function attentionReceiptService(db: Db) {
       const issueIds = [...new Set(candidates.map((candidate) => candidate.receipt.issueId).filter((id): id is string => Boolean(id)))];
       const approvalIds = candidates.filter(candidate => candidate.receipt.sourceKind === "approval").map(candidate => candidate.receipt.sourceId);
       const decisionIds = [...new Set(candidates.filter(candidate => candidate.receipt.sourceKind === "decision").map(candidate => candidate.receipt.sourceId))];
+      const budgetAlertIds = [...new Set(candidates.filter(candidate => candidate.receipt.sourceKind === "budget_alert").map(candidate => candidate.receipt.sourceId))];
       const [readCondition, approvalRead] = await Promise.all([
         issueIds.length > 0 || decisionIds.length > 0 ? issueReadSqlCondition(db, options.actor) : Promise.resolve(null),
         approvalIds.length > 0 ? approvalReadSqlCondition(db, options.actor) : Promise.resolve(null),
       ]);
-      const [dismissedRows, issueRows, company, approvalRows, decisionRows] = await Promise.all([
+      const [dismissedRows, issueRows, company, approvalRows, decisionRows, budgetIncidentRows] = await Promise.all([
         db
           .select({ itemKey: inboxDismissals.itemKey })
           .from(inboxDismissals)
@@ -367,11 +369,28 @@ export function attentionReceiptService(db: Db) {
               )`,
             ))
           : Promise.resolve([]),
+        budgetAlertIds.length > 0
+          ? db
+            .select({
+              id: budgetIncidents.id,
+              scopeType: budgetIncidents.scopeType,
+              scopeId: budgetIncidents.scopeId,
+            })
+            .from(budgetIncidents)
+            .where(and(eq(budgetIncidents.companyId, companyId), inArray(budgetIncidents.id, budgetAlertIds)))
+          : Promise.resolve([]),
       ]);
       const dismissed = new Set(dismissedRows.map((row) => row.itemKey));
       const readableIssues = new Map(issueRows.map((row) => [row.id, row]));
       const readableApprovals = new Set(approvalRows.map(row => row.id));
       const readableDecisions = new Set(decisionRows.map(row => row.id));
+      const readableBudgetAlerts = new Set(
+        (
+          budgetIncidentRows.length > 0
+            ? await filterReadableBudgetIncidentsForAttention(db, companyId, options.actor, budgetIncidentRows)
+            : []
+        ).map((row) => row.id),
+      );
       const prefix = company?.prefix ?? "PAP";
 
       const receipts: AttentionReceipt[] = [];
@@ -380,6 +399,7 @@ export function attentionReceiptService(db: Db) {
         if (dismissed.has(dismissalKey)) continue;
         if (receipt.sourceKind === "approval" && !readableApprovals.has(receipt.sourceId)) continue;
         if (receipt.sourceKind === "decision" && !readableDecisions.has(receipt.sourceId)) continue;
+        if (receipt.sourceKind === "budget_alert" && !readableBudgetAlerts.has(receipt.sourceId)) continue;
         const issueRow = receipt.issueId ? readableIssues.get(receipt.issueId) : null;
         // A task the person can no longer read takes its receipt with it.
         if (receipt.issueId && !issueRow) continue;
