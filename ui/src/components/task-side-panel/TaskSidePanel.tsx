@@ -1048,23 +1048,30 @@ function TaskSidePanelForScope({
     content = conversationAgentId ? (
       coordinatorWorkspaceEnabled
         ? <>
-            <div hidden={activeChatTask !== null}>
+            <div
+              hidden={activeChatTask !== null}
+              className={chatTaskOpens > 0 && !activeChatTask ? "chat-tasks-list-return" : undefined}
+            >
               <CoordinatorConversationTasksPanel conversationIssueId={issue.id} />
             </div>
             {activeChatTask ? (
-              <RightTaskPanel
+              <div
                 key={`${activeChatTask.taskRef}:${chatTaskOpens}`}
-                taskRef={activeChatTask.taskRef}
-                initialTitle={activeChatTask.title}
-                initialStack={chatTaskStackRef.current}
-                onStackChange={(nextStack) => {
-                  chatTaskStackRef.current = nextStack;
-                }}
-                centerTaskRefs={[issue.id, ...(issue.identifier ? [issue.identifier] : [])]}
-                parentCrumb={{ label: "Tasks", onSelect: showChatTaskList }}
-                opensTasksOnClick
-                onClose={showChatTaskList}
-              />
+                className="chat-tasks-detail-enter h-full min-h-0"
+              >
+                <RightTaskPanel
+                  taskRef={activeChatTask.taskRef}
+                  initialTitle={activeChatTask.title}
+                  initialStack={chatTaskStackRef.current}
+                  onStackChange={(nextStack) => {
+                    chatTaskStackRef.current = nextStack;
+                  }}
+                  centerTaskRefs={[issue.id, ...(issue.identifier ? [issue.identifier] : [])]}
+                  parentCrumb={{ label: "Tasks", onSelect: showChatTaskList }}
+                  opensTasksOnClick
+                  onClose={showChatTaskList}
+                />
+              </div>
             ) : null}
           </>
         : <AgentTasksPanel companyId={issue.companyId} agentId={conversationAgentId} excludeIssueId={issue.id} />
