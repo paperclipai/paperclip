@@ -183,7 +183,12 @@ export interface TaskInterruptionPresentation {
     /** Board confirms that a run whose server restarted before it recorded the agent's process has stopped. */
     | "confirm_run_stopped" | "unblock" | null;
   /** Only the task's own project id is exposed. Other source projects stay unnamed. */
-  projectAccess?: { agentId: string; projectId: string | null; ready: boolean };
+  projectAccess?: {
+    agentId: string;
+    projectId: string | null;
+    ready: boolean;
+    reason?: "low_trust_boundary" | "private_project";
+  };
   sourceRunIds: string[];
   observedRunId: string | null;
   /** Run status when this interruption was projected. Run history can refresh independently. */

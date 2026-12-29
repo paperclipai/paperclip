@@ -282,12 +282,12 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     selfHostedDefault: false,
   },
   enableRecords: {
-    title: "Record Databases",
+    title: "Record Databases (compatibility)",
     description:
-      "Show the experimental Record Databases web UI (/records) for browsing and editing typed company databases, Table and Board views, two-way relations, files, and Markdown record pages. Agent APIs, CLI commands, and Runner access remain available when hidden.",
+      "Deprecated compatibility key. Record Databases are always enabled; stored and managed values are ignored.",
     tier: "managed",
-    cloudDefault: false,
-    selfHostedDefault: false,
+    cloudDefault: true,
+    selfHostedDefault: true,
   },
   enableInstallableRoutines: {
     title: "Installable routines",
@@ -316,6 +316,13 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
   enableBetaSkills: {
     title: "Beta skills",
     description: "Allow agents to pin beta releases of the Paperclip core skill.",
+    tier: "preference",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
+  enableThreeColumnDecisionInbox: {
+    title: "3-column decision inbox",
+    description: "Show navigation, the decision list and the selected card side by side. On smaller screens, open one decision at a time.",
     tier: "preference",
     cloudDefault: false,
     selfHostedDefault: false,
@@ -370,7 +377,7 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
   enablePaperclipDeveloperMode: {
     title: "Paperclip Developer Mode",
     description:
-      "Show internal Paperclip maintainer tools and observability links, including Honeycomb trace queries on run pages.",
+      "Show internal Paperclip maintainer tools and observability links on run pages.",
     tier: "preference",
     cloudDefault: false,
     selfHostedDefault: false,
@@ -450,7 +457,7 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
   enableCloudTrialInference: {
     title: "Cloud starter inference",
     description:
-      "Lets new Cloud workspaces start their first agent right away (OpenCode / GPT-6 Luna via server proxy) before asking the user to connect a model provider.",
+      "Lets new workspaces start their first agent right away via an authorized starter-inference plugin before asking the user to connect a model provider.",
     tier: "managed",
     cloudDefault: false,
     selfHostedDefault: false,

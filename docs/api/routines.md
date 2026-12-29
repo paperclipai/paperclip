@@ -60,6 +60,7 @@ Fields:
 | `title` | yes | Routine name |
 | `description` | no | Human-readable description of the routine |
 | `assigneeAgentId` | yes | Agent who receives each run |
+| `assigneeAdapterOverrides` | no | Optional saved adapter overrides (such as `adapterConfig.model`, reasoning/thinking effort, `fastMode`, or `useProjectWorkspace`) forwarded to issues created by routine runs. Pass `null` to clear saved overrides. Agent callers cannot set host-executed workspace commands (`adapterConfig.workspaceStrategy.{provisionCommand,runtimeProvisionCommand,teardownCommand}`, `403 Forbidden`). |
 | `projectId` | yes | Project this routine belongs to |
 | `goalId` | no | Goal to link runs to |
 | `parentIssueId` | no | Parent issue for created run issues |
@@ -93,7 +94,7 @@ PATCH /api/routines/{routineId}
 }
 ```
 
-All fields from create are updatable. `baseRevisionId` is optional for backward compatibility; when provided, stale values return `409 Conflict` with the current revision id. **Standard-trust agents can only update routines assigned to themselves (or routines whose responsible person directed the run), cannot configure routine `env` bindings, and cannot reassign a routine to another agent (including when acting for a responsible person if the routine has `env` bindings, `403 Forbidden`).** Agents with `low_trust_review` or `denied` trust resolution cannot borrow a person's authority and cannot update, restore, trigger, or run any routine (`403 Forbidden`).
+All fields from create are updatable. `baseRevisionId` is optional for backward compatibility; when provided, stale values return `409 Conflict` with the current revision id. Changing `assigneeAgentId` without supplying `assigneeAdapterOverrides` clears previously saved overrides so stale model/effort settings from the prior agent are not carried over; passing `assigneeAdapterOverrides: null` also clears them explicitly. **Standard-trust agents can only update routines assigned to themselves (or routines whose responsible person directed the run), cannot configure routine `env` bindings or host-executed workspace commands in `assigneeAdapterOverrides` (including via revision restore), and cannot reassign a routine to another agent (including when acting for a responsible person if the routine has `env` bindings, `403 Forbidden`).** Agents with `low_trust_review` or `denied` trust resolution cannot borrow a person's authority and cannot update, restore, trigger, or run any routine (`403 Forbidden`).
 
 When `env` contains a variable that an active plugin environment sets on its
 own tasks (`protectedEnvironmentKeys`), create and update still save it. The
@@ -223,7 +224,7 @@ POST /api/routines/{routineId}/run
 
 Fires a run immediately, bypassing the schedule. Concurrency policy still applies.
 
-A run an agent starts through this endpoint is always recorded with source `manual`; the server ignores a `source` value an agent sends. Board callers may send `manual` or `api`. Agent callers cannot override `assigneeAgentId` to another agent without assignment authority, and cannot override `assigneeAgentId` to a different agent on routines carrying `env` bindings (`403 Forbidden`).
+A run an agent starts through this endpoint is always recorded with source `manual`; the server ignores a `source` value an agent sends. Board callers may send `manual` or `api`. Pass `assigneeAdapterOverrides` to replace the routine's saved overrides for this single run only (or `null` to run with the agent's default settings without changing the routine); when omitted, the routine's saved `assigneeAdapterOverrides` are forwarded to the created issue. Agent callers cannot override `assigneeAgentId` to another agent without assignment authority, cannot override `assigneeAgentId` to a different agent on routines carrying `env` bindings, and cannot supply host-executed workspace commands in `assigneeAdapterOverrides` or `executionWorkspaceSettings` (`403 Forbidden`).
 
 `triggerId` is optional. When supplied, the server validates the trigger belongs to this routine (`403`) and is enabled (`409`), then records the run against that trigger and updates its `lastFiredAt`. Omit it for a generic manual run with no trigger attribution.
 
@@ -474,3 +475,68 @@ POST /api/issues/{issueId}/routine-template-offers/{interactionId}/undo-decline
 ```
 
 Board-only (agents receive `403 Forbidden`). Reopens a `rejected` offer back to `pending` (clearing `result` and resolution metadata) and returns `200 OK` with the updated interaction. Returns `409` (`interaction_cannot_undo_decline`) if the offer is already accepted or otherwise not declined.
+
+## Private Visibility & Access Members
+
+Routines have a `visibility` field (`"open"` by default, or `"private"`). Private routines are hidden from company members who do not have access (returning `404 Not Found` on detail, run, revision, trigger, and access-member endpoints, and omitted from list responses).
+
+### Inherited vs. Explicit Access
+
+When a routine is `private`, read access is granted strictly to:
+
+- **Inherited principals**: the routine's `responsibleUserId`, `createdByUserId`, `assigneeAgentId`, `createdByAgentId`, and active members of `ownerTeamId` (when set).
+- **Explicit access members**: people (`user`), agents (`agent`), and teams (`team`) added to `routine_access_members` via the access-member endpoints below.
+
+Private routine reads do not have an admin bypass: a company or instance admin without inherited or explicit access still receives `404 Not Found`.
+
+Changing `visibility` via `PATCH /api/routines/{routineId}` — or changing `ownerTeamId`, `responsibleUserId`, or `assigneeAgentId` on a private routine — requires a board caller who can both access the routine and manage routine privacy (routine `responsibleUserId`, `createdByUserId`, company `owner`/`admin`, instance admin, or a `lead` of `ownerTeamId`). Changing `ownerTeamId` to a team also enforces team grant policy.
+
+### List Routine Access Members
+
+```
+GET /api/routines/{routineId}/access-members
+```
+
+- **Permissions**: Any caller who can read the routine (board user or agent). Returns `404 Not Found` if the routine does not exist or is unreadable.
+- **Response (`200 OK`)**: Array of enriched explicit access-member entries:
+
+```json
+[
+  {
+    "id": "uuid",
+    "companyId": "uuid",
+    "routineId": "uuid",
+    "subjectType": "user",
+    "subjectId": "user-id",
+    "displayName": "Ada Lovelace",
+    "avatarUrl": "https://...",
+    "memberCount": null,
+    "isLowTrustPod": false,
+    "createdAt": "2026-12-28T15:00:00.000Z"
+  }
+]
+```
+
+### Add Routine Access Member
+
+```
+POST /api/routines/{routineId}/access-members
+{
+  "subjectType": "user" | "agent" | "team",
+  "subjectId": "<user-id | agent-uuid | team-uuid>"
+}
+```
+
+- **Permissions**: Board-only; caller must be able to manage routine privacy (`403 Forbidden` otherwise). Team grants also validate team grant policy.
+- **Validation**: `subjectId` must reference an active member, agent, or non-archived team in the routine's company (`422 Unprocessable Entity` otherwise). Duplicate grants are idempotent.
+- **Response (`201 Created`)**: The enriched access-member object.
+
+### Remove Routine Access Member
+
+```
+DELETE /api/routines/{routineId}/access-members/{memberId}
+```
+
+- **Permissions**: Board-only; caller must be able to manage routine privacy (`403 Forbidden` otherwise).
+- **Behavior**: Removes the explicit membership row by `memberId`. Does not remove inherited access from `responsibleUserId`, `createdByUserId`, `ownerTeamId`, `assigneeAgentId`, or `createdByAgentId`.
+- **Response (`200 OK`)**: The deleted `routine_access_members` row (`{ id, companyId, routineId, subjectType, subjectId, createdAt }`).

@@ -24,13 +24,10 @@ vi.mock("@/api/access", () => ({
   },
 }));
 
-vi.mock("@/hooks/useCloudInstance", () => ({
-  useCloudInstance: () => false,
-}));
-
-vi.mock("@/hooks/useCloudHarnessPolicy", () => ({
-  useCloudHarnessPolicy: () => null,
-}));
+vi.mock("@/hooks/useCloudHarnessPolicy", async () => {
+  const { unrestrictedCloudHarnessPolicy } = await import("@/lib/cloud-harness-policy");
+  return { useCloudHarnessPolicy: () => unrestrictedCloudHarnessPolicy };
+});
 
 function makeAgent(overrides: Partial<Agent> = {}): Agent {
   return {

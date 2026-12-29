@@ -38,7 +38,9 @@ describe("live steering", () => {
     [{ adapterType: "paperclip_runner", adapterConfig: { provider: "acpx" } }, true],
     [{ adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "pi" } }, true],
     [{ adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "cursor" } }, false],
-    [{ adapterType: "paperclip_runner", adapterConfig: { provider: "opencode" } }, false],
+    [{ adapterType: "paperclip_runner", adapterConfig: { provider: "opencode" } }, true],
+    [{ adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "antigravity" } }, true],
+    [{ adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent: "grok" } }, true],
     [{ adapterType: "claude_local", adapterConfig: {} }, false],
     [null, false],
   ])("knows which harnesses take messages mid-turn: %j", (agent, expected) => {
@@ -47,7 +49,7 @@ describe("live steering", () => {
 
   it.each([
     ["Also check the tests", true], ["/new", false], ["/swarm fix it", false], ["/swarmed", true],
-    ["Look ![shot](/api/attachments/abc/content)", false], ["Look ![shot](/api/assets/abc/content)", false],
+    ["Look ![shot](/api/attachments/abc/content)", true], ["Look ![shot](/api/assets/abc/content)", true],
   ])("decides whether %j can join the running turn", (body, expected) => {
     expect(messageCanJoinLiveTurn(body)).toBe(expected);
   });
@@ -111,6 +113,15 @@ describe("live steering", () => {
     expect(placed({ queue: queue("unsupported") })).toEqual([]);
     expect(placed({ queue: queue("temporarily_unavailable") })).toEqual(["a"]);
     expect(placed({ queue: queue("temporarily_unavailable"), graceExpired: true })).toEqual([]);
+  });
+
+  it("keeps a message in place when the server queue names its run before the run lists do", () => {
+    const missing = { liveRunIds: none };
+    const waiting = queueOf([comment("a", 1)], { steeringDisposition: "temporarily_unavailable" });
+    expect(placed({ queue: queueOf([comment("a", 1)]), ...missing })).toEqual(["a"]);
+    expect(placed({ queue: waiting, ...missing })).toEqual(["a"]);
+    expect(placed({ queue: waiting, ...missing, expectsSteering: () => false })).toEqual([]);
+    expect(placed({ queue: waiting, ...missing, graceExpired: true })).toEqual([]);
   });
 
   it("queues everything sent after a message that has to wait", () => {

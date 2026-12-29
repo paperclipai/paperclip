@@ -38,7 +38,12 @@ export const projectsApi = {
   gitAuthorizationOptions: (companyId: string) => api.get<ProjectGitAuthorization["options"]>(`/companies/${companyId}/project-git-authorizations`),
   gitAuthorization: (id: string) => api.get<ProjectGitAuthorization>(projectPath(id, undefined, "/git-authorization")),
   setGitAuthorization: (id: string, grantId: string | null) => api.put<ProjectGitAuthorization>(projectPath(id, undefined, "/git-authorization"), { grantId }),
-  repositoryOptions: (companyId: string) => api.get<ProjectRepositoryOptions>(`/companies/${companyId}/project-repositories`),
+  repositoryOptions: (companyId: string, options?: { refresh?: boolean }) =>
+    api.get<ProjectRepositoryOptions>(
+      options?.refresh
+        ? `/companies/${companyId}/project-repositories?refresh=true`
+        : `/companies/${companyId}/project-repositories`,
+    ),
   setRepositories: (
     id: string,
     repositoryIds: string[],

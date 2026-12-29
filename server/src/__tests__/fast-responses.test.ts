@@ -621,6 +621,31 @@ describe("fast response accepted turns", () => {
     await g.service.process({ ...expired, expiresAt: new Date(0) });
     expect(g.provider).not.toHaveBeenCalled();
   });
+  it("gives fast responses a 5-second deadline from acceptedAt", async () => {
+    const f = await fixture();
+    const withinFiveSeconds = new Date(Date.now() - 3_500);
+    await db.transaction((tx) =>
+      enqueueFastResponse(tx as unknown as typeof db, {
+        ...f.source,
+        sourceKey: `deadline-ok:${randomUUID()}`,
+        acceptedAt: withinFiveSeconds,
+      }),
+    );
+    const pastFiveSeconds = new Date(Date.now() - 5_500);
+    await db.transaction((tx) =>
+      enqueueFastResponse(tx as unknown as typeof db, {
+        ...f.source,
+        sourceKey: `deadline-expired:${randomUUID()}`,
+        acceptedAt: pastFiveSeconds,
+      }),
+    );
+    const rows = await db
+      .select()
+      .from(fastResponseRequests)
+      .where(eq(fastResponseRequests.companyId, f.companyId));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.expiresAt.getTime() - rows[0]!.acceptedAt.getTime()).toBe(5_000);
+  });
   it("never regenerates interrupted attempts and keeps unknown charges reserved", async () => {
     const f = await fixture(),
       row = await f.enqueue();
@@ -1316,8 +1341,8 @@ describe("fast response accepted turns", () => {
       }),
     } as unknown as PluginWorkerManager;
 
-    const prevToken = process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN;
-    process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN = hostedEnv.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN;
+    vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", hostedEnv.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN);
+    vi.stubEnv("PAPERCLIP_HIDDEN_SETTINGS", hostedEnv.PAPERCLIP_HIDDEN_SETTINGS);
     try {
       const provider = vi.fn().mockResolvedValue(structuredClone(outcome));
       const authorizeExternal = vi.fn().mockResolvedValue({
@@ -1572,8 +1597,7 @@ describe("fast response accepted turns", () => {
         }),
       ).toBe(false);
     } finally {
-      if (prevToken === undefined) delete process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN;
-      else process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN = prevToken;
+      vi.unstubAllEnvs();
       await rm(catalogRoot, { recursive: true, force: true });
       await db.delete(plugins).where(eq(plugins.id, pluginId));
     }

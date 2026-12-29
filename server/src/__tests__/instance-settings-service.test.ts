@@ -10,6 +10,14 @@ import {
 import type { ManagedInstanceConfig } from "../services/managed-config.js";
 
 describe("instance settings service", () => {
+  it("keeps the three-column inbox opt-in independent from sidebar visibility", () => {
+    expect(normalizeExperimentalSettings({ enableGoalsSidebarLink: true }).enableThreeColumnDecisionInbox).toBe(false);
+    const enabled = applyExperimentalSettingsPatch({}, { enableThreeColumnDecisionInbox: true });
+    const saved = JSON.parse(JSON.stringify(enabled));
+    expect(applyExperimentalSettingsPatch(saved, { enableGoalsSidebarLink: false }).enableThreeColumnDecisionInbox).toBe(true);
+    expect(applyExperimentalSettingsPatch(saved, { enableThreeColumnDecisionInbox: false }).enableThreeColumnDecisionInbox).toBe(false);
+  });
+
   it("retains the legacy composer preference through saved and unrelated settings updates", () => {
     expect(normalizeExperimentalSettings({}).enableLegacyComposerSubmit).toBe(false);
     const enabled = applyExperimentalSettingsPatch({}, { enableLegacyComposerSubmit: true });
@@ -185,7 +193,8 @@ describe("instance settings service", () => {
       enableBetaSkills: false,
       enableStatusCards: false,
       enableResponsibilities: false,
-      enableRecords: false,
+      enableRecords: true,
+      enableThreeColumnDecisionInbox: false,
       enableFastResponses: true,
       enableDecisionPrioritization: false,
       enableGoalsSidebarLink: true,
@@ -373,18 +382,18 @@ describe("instance settings service", () => {
     expect(normalizeExperimentalSettings({ enableBetaSkills: true }).enableBetaSkills).toBe(true);
   });
 
-  it("defaults enableRecords to false and round-trips experimental patches", () => {
-    expect(normalizeExperimentalSettings(undefined).enableRecords).toBe(false);
-    expect(normalizeExperimentalSettings({}).enableRecords).toBe(false);
+  it("always enables enableRecords and ignores historical off values or patches", () => {
+    expect(normalizeExperimentalSettings(undefined).enableRecords).toBe(true);
+    expect(normalizeExperimentalSettings({}).enableRecords).toBe(true);
+    expect(normalizeExperimentalSettings({ enableRecords: false }).enableRecords).toBe(true);
     expect(INSTANCE_FEATURE_CATALOG.enableRecords).toMatchObject({
-      title: "Record Databases",
+      title: "Record Databases (compatibility)",
       tier: "managed",
-      cloudDefault: false,
-      selfHostedDefault: false,
+      cloudDefault: true,
+      selfHostedDefault: true,
     });
-    const enabled = applyExperimentalSettingsPatch({}, { enableRecords: true });
-    expect(enabled.enableRecords).toBe(true);
-    expect(applyExperimentalSettingsPatch(enabled, { enableRecords: false }).enableRecords).toBe(false);
+    const patchedOff = applyExperimentalSettingsPatch({}, { enableRecords: false });
+    expect(patchedOff.enableRecords).toBe(true);
   });
 
   it("sets worktree run execution activation fields on a false to true transition", () => {

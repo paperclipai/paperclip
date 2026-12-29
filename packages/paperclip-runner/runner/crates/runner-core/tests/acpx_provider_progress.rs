@@ -469,3 +469,63 @@ fn omits_truncated_progress_snapshot_past_32k_chars_and_128k_bytes_while_advanci
                 && ev.payload["text"] == "Short follow-up milestone."
     ));
 }
+
+#[test]
+fn starts_a_new_agent_message_for_the_answer_to_each_live_message() {
+    let mut state = AcpxProviderState::new("run-1").unwrap();
+    state.begin_turn("turn-1").unwrap();
+    let read = json!({"type":"status","tag":"session_info_update","text":"","userInputRead":true});
+    let say = |text: &str| json!({"type":"text_delta","text":text,"messageId":"message-1"});
+    let mut events = Vec::new();
+    for (index, payload) in [
+        read.clone(),
+        say("Waiting."),
+        read.clone(),
+        say("Got "),
+        say("it."),
+        read.clone(),
+        say("Understood."),
+        read,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        events.extend(
+            state
+                .accept_event(&event(
+                    index as u64 + 1,
+                    GeneratedAcpxSidecarEventType::RuntimeEvent,
+                    Some("turn-1"),
+                    payload,
+                ))
+                .unwrap(),
+        );
+    }
+    let completed: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            AcpxProviderStateEvent::Activity(ev) if ev.event_type == "item.completed" => Some((
+                ev.payload["itemId"].as_str().unwrap().to_owned(),
+                ev.payload["text"].as_str().unwrap().to_owned(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(completed.len(), 2);
+    assert_eq!(completed[0].1, "Waiting.");
+    assert_eq!(completed[1].1, "Got it.");
+    assert_ne!(completed[0].0, completed[1].0);
+
+    let terminal = state
+        .accept_event(&event(
+            9,
+            GeneratedAcpxSidecarEventType::RuntimeTurnTerminal,
+            Some("turn-1"),
+            json!({"status":"completed"}),
+        ))
+        .unwrap();
+    assert!(terminal.iter().any(|event| matches!(
+        event,
+        AcpxProviderStateEvent::AssistantMessage { text, segment: 2, .. } if text == "Understood."
+    )));
+}

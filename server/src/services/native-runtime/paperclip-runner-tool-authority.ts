@@ -127,6 +127,7 @@ import { runnerApiCatalog, searchRunnerApi, withCompanyPagePaths } from "./runne
 import { assertRunnerApiDispatchable, executeRunnerApi, readOnlyApiMethod, validateRunnerApiCall, RUNNER_API_MAX_BYTES, type RunnerApiCall, type RunnerApiCaptureWait, type RunnerApiFile, type RunnerApiIo } from "./runner-api-client.js";
 import { finishPendingRunnerApiCaptureDeletes, markRunnerApiCaptureEvictions, RUNNER_API_CAPTURE_EVICTION_PASSES, runnerApiCaptureCleanupStalled, runnerApiCaptureUsageBytes } from "./runner-api-capture-retention.js";
 import { acquireRunnerApiResponseSlot, waitForRunnerApiResponseSlot, RUNNER_API_RESPONSE_DEADLINE_MS, RunnerApiCaptureReservationReclaimedError, runnerApiCompanyCaptureMaxBytes, RUNNER_API_RESPONSE_MAX_BYTES, RUNNER_API_RESPONSE_RUN_MAX_BYTES, RunnerApiResponseLimitError } from "./runner-api-response-limits.js";
+import { retryTransientLockContention } from "../transient-lock-contention.js";
 import { and, desc, eq, getTableColumns, inArray, isNull, notInArray, sql, type SQL } from "drizzle-orm";
 import { AGENT_TOOL_CALL_LOOP, TOOL_CALL_LOOP_HINT, toolCallLoopContinuationKey, type ToolCallLoopError } from "./repeated-tool-failure-guard.js";
 import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
@@ -164,7 +165,7 @@ import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { readPersistedConfirmationDecision } from "../confirmation-decision.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext, type NativeReviewAssignmentContext } from "./native-review-participant.js";
 import { childReviewOutcomes } from "./child-review-outcomes.js";
-import { logActivity, persistActivity, publishActivity } from "../activity-log.js";
+import { logActivity, persistActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { captureRunIdentityWithRetry } from "../run-identity.js";
 import {
   findExistingNativeRunnerFileHandoff,
@@ -222,6 +223,8 @@ import {
 } from "./native-task-metadata.js";
 import { logger } from "../../middleware/logger.js";
 import { measureToolPhase } from "./native-tool-trace.js";
+import { issueTimerService } from "../issue-timers.js";
+import { createIssueTimerSchema } from "@paperclipai/shared";
 
 // Artifacts are at most RUNNER_API_MAX_BYTES; a healthy read takes seconds.
 // Stay well inside the provider MCP client's five-minute request cutoff.
@@ -232,7 +235,7 @@ const IMPLEMENTED_OPERATIONS = new Set<string>([
   "submit_complaint", "submit_suggestion",
   "read_agent_instructions", "update_agent_instructions", "get_agent_instruction_history", "restore_agent_instructions",
   "search_api", "call_api", "hire_agent",
-  "get_task_context", "get_task_history", "search_tasks", "report_progress", "set_task_title", "set_task_monitor",
+  "get_task_context", "get_task_history", "search_tasks", "report_progress", "set_task_title", "set_task_monitor", "schedule_timer", "list_task_timers", "cancel_task_timer",
   "request_human_input",
   "get_workspace", "list_workspaces", "select_workspace", "prepare_repository", "create_skill", "update_skill", "update_skill_details", "create_task", "reassign_task", "set_dependencies", "create_project", "list_project_repositories", "list_projects", "register_deliverable",
   "list_documents", "read_document", "list_document_revisions", "write_document",
@@ -244,7 +247,7 @@ const IMPLEMENTED_OPERATIONS = new Set<string>([
 export const MUSE_NATIVE_OPERATIONS = new Set<string>([
   "get_identity", "list_people",
   "request_human_input",
-  "submit_complaint", "submit_suggestion", "get_task_context", "get_task_history", "search_tasks", "report_progress", "set_task_title", "set_task_monitor",
+  "submit_complaint", "submit_suggestion", "get_task_context", "get_task_history", "search_tasks", "report_progress", "set_task_title", "set_task_monitor", "schedule_timer", "list_task_timers", "cancel_task_timer",
   "create_task", "reassign_task", "set_dependencies", "create_project", "list_projects", "list_documents", "read_document", "list_document_revisions", "write_document",
   "list_agents", "get_agent", "list_approvals", "get_approval", "get_approval_context", "read_current_wake_comments", "resolve_review",
 ]);
@@ -858,6 +861,8 @@ export class PaperclipRunnerToolAuthority {
     else if (call.tool === "request_human_input") recovered = await this.#requestHumanInput(input, null, true);
     else if (call.tool === "reassign_task") recovered = await this.#reassignTask(input, true);
     else if (call.tool === "set_task_monitor") recovered = await this.#setTaskMonitor(input, true);
+    else if (call.tool === "schedule_timer") recovered = await this.#scheduleTimer(input, true);
+    else if (call.tool === "cancel_task_timer") recovered = await this.#cancelTaskTimer(input, true);
     else if (typeof input.idempotencyKey === "string" && input.idempotencyKey.trim()) {
       // The other semantic mutations retain their original input and use
       // requiredString for their retry key. A null effect is receipt-only.
@@ -1720,6 +1725,9 @@ export class PaperclipRunnerToolAuthority {
       case "reassign_task": return this.#reassignTask(input);
       case "set_task_title": return this.#setTaskTitle(input);
       case "set_task_monitor": return this.#setTaskMonitor(input);
+      case "schedule_timer": return this.#scheduleTimer(input);
+      case "list_task_timers": return this.#listTaskTimers(input, context);
+      case "cancel_task_timer": return this.#cancelTaskTimer(input);
       case "set_dependencies": return this.#setDependencies(input);
       case "register_deliverable": return this.#registerDeliverable(input);
       default: throw new Error("paperclip_runner_tool_not_bound");
@@ -2425,11 +2433,11 @@ export class PaperclipRunnerToolAuthority {
         const storage = this.binding.storage ?? getStorageService();
         storageAttempted = true;
         const saved = await storage.putFile({ companyId: this.binding.companyId, namespace: "runner-api", originalFilename: contentType.includes("json") ? "response.json" : "response.bin", contentType, signal: AbortSignal.timeout(RUNNER_API_RESPONSE_DEADLINE_MS), ...(Buffer.isBuffer(bytes) ? { body: bytes } : { body: createReadStream(bytes.path), byteSize: bytes.byteSize, sha256: bytes.sha256 }) });
-        const asset = await this.db.transaction(async tx => {
+        const asset = await retryTransientLockContention(() => this.db.transaction(async tx => {
           await this.#lockApiCaptureCompany(tx as unknown as Db);
           const [held] = await tx.select({ id: runnerApiResponseReservations.id }).from(runnerApiResponseReservations).where(and(
             eq(runnerApiResponseReservations.id, reservationId!), eq(runnerApiResponseReservations.companyId, this.binding.companyId),
-            isNull(runnerApiResponseReservations.assetId))).for("update");
+            isNull(runnerApiResponseReservations.assetId))).for("no key update");
           if (!held) {
             await tx.insert(runnerApiResponseReservations).values({ companyId: this.binding.companyId, runId: null,
               reservedBytes: saved.byteSize, pendingDeleteObjectKey: saved.objectKey });
@@ -2438,12 +2446,12 @@ export class PaperclipRunnerToolAuthority {
           const asset = await assetService(tx as unknown as Db).create(this.binding.companyId, { ...saved, createdByAgentId: this.binding.agentId });
           await tx.update(runnerApiResponseReservations).set({ assetId: asset.id, reservedBytes: asset.byteSize }).where(and(eq(runnerApiResponseReservations.id, reservationId!), eq(runnerApiResponseReservations.companyId, this.binding.companyId)));
           return asset;
-        }).catch(async error => {
+        })).catch(async error => {
           // A failed commit acknowledgement can still leave a committed
           // asset. A locking read waits out that transaction before proving
           // the reservation is unlinked and safe to compensate.
           const reservation = await this.db.select({ assetId: runnerApiResponseReservations.assetId })
-            .from(runnerApiResponseReservations).where(and(eq(runnerApiResponseReservations.id, reservationId!), eq(runnerApiResponseReservations.companyId, this.binding.companyId))).for("update")
+            .from(runnerApiResponseReservations).where(and(eq(runnerApiResponseReservations.id, reservationId!), eq(runnerApiResponseReservations.companyId, this.binding.companyId))).for("no key update")
             .then(rows => rows[0]).catch(() => undefined);
           if (reservation?.assetId === null) {
             const removed = await storage.deleteObject(this.binding.companyId, saved.objectKey).then(() => true, () => false);
@@ -2481,29 +2489,32 @@ export class PaperclipRunnerToolAuthority {
         wait.signal.throwIfAborted();
       }
       for (let attempt = 0; id === undefined; attempt++) {
-        id = await this.db.transaction(async tx => {
-          await this.#lockApiCaptureCompany(tx as unknown as Db);
-          const locked = await this.#lockAuthorizedMutationContext(tx as unknown as Db);
-          const resultJson = record(locked.run.resultJson);
-          const used = resultJson.apiResponseCaptureBytes ?? 0;
-          if (typeof used !== "number" || !Number.isSafeInteger(used) || used < 0
-            || used + RUNNER_API_RESPONSE_MAX_BYTES > RUNNER_API_RESPONSE_RUN_MAX_BYTES) {
-            throw new RunnerApiResponseLimitError("api_response_capture_limit", "This run has insufficient capture budget (4 GiB per run). Read an existing asset or narrow the query.");
-          }
-          const companyBytes = await runnerApiCaptureUsageBytes(tx as unknown as Db, this.binding.companyId);
-          const overBy = companyBytes + RUNNER_API_RESPONSE_MAX_BYTES - runnerApiCompanyCaptureMaxBytes();
-          if (Number.isSafeInteger(companyBytes) && companyBytes >= 0 && overBy > 0 && attempt < RUNNER_API_CAPTURE_EVICTION_PASSES) {
-            const marked = await markRunnerApiCaptureEvictions(tx as unknown as Db, this.binding.companyId, overBy);
-            if (marked.releasedBytes >= overBy) return this.#insertApiCaptureReservation(tx as unknown as Db, resultJson, used);
-            return undefined;
-          }
-          if (cleanupFailing && overBy > 0) {
-            throw new RunnerApiResponseLimitError("api_response_company_storage_limit", "Saved API responses for this company cannot be stored right now because file storage keeps failing to delete old ones. Paperclip keeps retrying the cleanup automatically. Read a saved response you already have, ask for less data, or try again later.");
-          }
-          if (!Number.isSafeInteger(companyBytes) || companyBytes < 0 || overBy > 0) {
-            throw new RunnerApiResponseLimitError("api_response_company_storage_limit", "Saved API responses for this company are using all of their storage, and none can be removed yet: they belong to runs that are still working, are attached to tasks, or are still being deleted. Read a saved response you already have, ask for less data, or try again in a few minutes.");
-          }
-          return this.#insertApiCaptureReservation(tx as unknown as Db, resultJson, used);
+        id = await retryTransientLockContention(() => {
+          wait?.signal.throwIfAborted();
+          return this.db.transaction(async tx => {
+            await this.#lockApiCaptureCompany(tx as unknown as Db);
+            const locked = await this.#lockAuthorizedMutationContext(tx as unknown as Db);
+            const resultJson = record(locked.run.resultJson);
+            const used = resultJson.apiResponseCaptureBytes ?? 0;
+            if (typeof used !== "number" || !Number.isSafeInteger(used) || used < 0
+              || used + RUNNER_API_RESPONSE_MAX_BYTES > RUNNER_API_RESPONSE_RUN_MAX_BYTES) {
+              throw new RunnerApiResponseLimitError("api_response_capture_limit", "This run has insufficient capture budget (4 GiB per run). Read an existing asset or narrow the query.");
+            }
+            const companyBytes = await runnerApiCaptureUsageBytes(tx as unknown as Db, this.binding.companyId);
+            const overBy = companyBytes + RUNNER_API_RESPONSE_MAX_BYTES - runnerApiCompanyCaptureMaxBytes();
+            if (Number.isSafeInteger(companyBytes) && companyBytes >= 0 && overBy > 0 && attempt < RUNNER_API_CAPTURE_EVICTION_PASSES) {
+              const marked = await markRunnerApiCaptureEvictions(tx as unknown as Db, this.binding.companyId, overBy);
+              if (marked.releasedBytes >= overBy) return this.#insertApiCaptureReservation(tx as unknown as Db, resultJson, used);
+              return undefined;
+            }
+            if (cleanupFailing && overBy > 0) {
+              throw new RunnerApiResponseLimitError("api_response_company_storage_limit", "Saved API responses for this company cannot be stored right now because file storage keeps failing to delete old ones. Paperclip keeps retrying the cleanup automatically. Read a saved response you already have, ask for less data, or try again later.");
+            }
+            if (!Number.isSafeInteger(companyBytes) || companyBytes < 0 || overBy > 0) {
+              throw new RunnerApiResponseLimitError("api_response_company_storage_limit", "Saved API responses for this company are using all of their storage, and none can be removed yet: they belong to runs that are still working, are attached to tasks, or are still being deleted. Read a saved response you already have, ask for less data, or try again in a few minutes.");
+            }
+            return this.#insertApiCaptureReservation(tx as unknown as Db, resultJson, used);
+          });
         });
         if (id === undefined) {
           const cleanup = await finishPendingRunnerApiCaptureDeletes(this.db, this.binding.storage ?? getStorageService(), this.binding.companyId);
@@ -2517,20 +2528,26 @@ export class PaperclipRunnerToolAuthority {
       if (settled) return;
       settled = true;
       try {
-        await this.db.transaction(async tx => {
-          await this.#lockApiCaptureCompany(tx as unknown as Db);
+        const reclaimReservation = Boolean(cleaned && !storageAttempted);
+        if (!reclaimReservation && completedBytes === undefined) return;
+        await retryTransientLockContention(() => this.db.transaction(async tx => {
+          if (reclaimReservation) {
+            await this.#lockApiCaptureCompany(tx as unknown as Db);
+          }
+          // Lock the run row before deleting the reservation so reserve and settle share heartbeat_runs -> reservation order.
+          const [run] = completedBytes !== undefined
+            ? await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, this.binding.runId), eq(heartbeatRuns.companyId, this.binding.companyId))).for("no key update")
+            : [undefined];
           // Reclaim a handled pre-storage failure only after disk cleanup.
           // Crashes, failed cleanup, and ambiguous storage failures keep their
           // reservation until company admission reclaims it after the run ends.
-          if (cleaned && !storageAttempted) await tx.delete(runnerApiResponseReservations).where(and(eq(runnerApiResponseReservations.id, reservationId), isNull(runnerApiResponseReservations.assetId)));
-          if (completedBytes === undefined) return;
-          const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, this.binding.runId), eq(heartbeatRuns.companyId, this.binding.companyId))).for("no key update");
-          if (!run) return;
+          if (reclaimReservation) await tx.delete(runnerApiResponseReservations).where(and(eq(runnerApiResponseReservations.id, reservationId), isNull(runnerApiResponseReservations.assetId)));
+          if (!run || completedBytes === undefined) return;
           const resultJson = record(run.resultJson);
           const used = resultJson.apiResponseCaptureBytes;
           if (typeof used !== "number" || !Number.isSafeInteger(used) || used < RUNNER_API_RESPONSE_MAX_BYTES) return;
           await tx.update(heartbeatRuns).set({ resultJson: { ...resultJson, apiResponseCaptureBytes: used - RUNNER_API_RESPONSE_MAX_BYTES + completedBytes } }).where(eq(heartbeatRuns.id, run.id));
-        });
+        }));
       } finally { release(); }
     } };
   }
@@ -4158,6 +4175,197 @@ export class PaperclipRunnerToolAuthority {
     if (result === undefined) return undefined;
     if (publication) publishActivity(publication);
     return { ...record(result), ...(replayed ? { status: replayStatus, monitor: replayMonitor } : {}), replayed };
+  }
+
+  async #resolveTimerTarget(
+    conn: Db,
+    targetTaskId: string | undefined,
+    opts: {
+      mode: "read" | "write";
+      run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "responsibleUserId" | "contextSnapshot">;
+      agent: typeof agents.$inferSelect;
+    },
+  ): Promise<typeof issues.$inferSelect> {
+    const taskId = targetTaskId?.trim() || this.binding.issueId;
+    const selectQuery = conn
+      .select()
+      .from(issues)
+      .where(and(eq(issues.id, taskId), eq(issues.companyId, this.binding.companyId)));
+    const [target] = opts.mode === "write"
+      ? await selectQuery.for("update", { noWait: true })
+      : await selectQuery.limit(1);
+    if (!target) throw notFound("Task not found");
+
+    if (opts.mode === "write") {
+      await assertLowTrustTaskWriteAllowed(
+        conn,
+        this.binding.companyId,
+        target,
+        { type: "agent", agentId: this.binding.agentId, runId: this.binding.runId },
+      );
+    }
+
+    const actor = this.#privacyActor(opts.run);
+    const access = authorizationService(conn);
+    const actions = opts.mode === "write" ? (["issue:read", "issue:mutate"] as const) : (["issue:read"] as const);
+    for (const action of actions) {
+      const decision = await access.decide({
+        actor,
+        action,
+        resource: {
+          type: "issue",
+          companyId: this.binding.companyId,
+          issueId: target.id,
+          status: target.status,
+          assigneeAgentId: target.assigneeAgentId,
+          assigneeUserId: target.assigneeUserId,
+        },
+      });
+      if (!decision.allowed) throw forbidden(decision.explanation, authorizationDeniedDetails(decision));
+    }
+
+    const project = target.projectId
+      ? (await conn.select().from(projects).where(and(eq(projects.id, target.projectId), eq(projects.companyId, this.binding.companyId))))[0] ?? null
+      : null;
+    const taskSources = { companyId: this.binding.companyId, agent: opts.agent, project, issue: target };
+    const taskTrust = resolveCoreTrustPreset(taskSources);
+    const runTrust = resolveCoreTrustPreset({
+      ...taskSources,
+      run: { companyId: this.binding.companyId, executionPolicy: opts.run.contextSnapshot?.executionPolicy },
+    });
+    if (runTrust.kind === "low_trust_review") {
+      const withinBoundary =
+        taskTrust.kind === "low_trust_review" &&
+        canonicalJson(taskTrust.boundary) === canonicalJson(runTrust.boundary) &&
+        (await issueWithinResolvedLowTrustBoundary({ db: conn, boundary: taskTrust.boundary, issue: target }));
+      if (!withinBoundary) {
+        throw forbidden("Target task is outside the low-trust review boundary");
+      }
+    }
+
+    if (target.assigneeAgentId !== this.binding.agentId || target.assigneeUserId) {
+      throw forbidden("Timers can only be managed on tasks assigned to this agent");
+    }
+    return target;
+  }
+
+  async #scheduleTimer(rawInput: Record<string, unknown>, receiptOnly = false): Promise<unknown> {
+    const idempotencyKey = requiredString(rawInput.idempotencyKey);
+    const taskId = typeof rawInput.taskId === "string" && rawInput.taskId.trim() ? rawInput.taskId.trim() : undefined;
+    const parsed = createIssueTimerSchema.safeParse({
+      fireAt: rawInput.fireAt,
+      label: rawInput.label,
+      prompt: rawInput.prompt,
+      timezone: rawInput.timezone ?? null,
+      idempotencyKey,
+    });
+    if (!parsed.success) {
+      throw unprocessable(parsed.error.issues[0]?.message ?? "Invalid timer input");
+    }
+    let replayed = false;
+    let publication: ActivityPublication | null = null;
+    const result = await this.#withMutationReceipt("schedule_timer", idempotencyKey, rawInput, async (tx, context) => {
+      const target = await this.#resolveTimerTarget(tx as unknown as Db, taskId, {
+        mode: "write",
+        run: context.run,
+        agent: context.actor,
+      });
+      const scheduled = await issueTimerService(tx as unknown as Db).schedule(
+        this.binding.companyId,
+        target.id,
+        parsed.data,
+        {
+          actorType: "agent",
+          actorId: this.binding.agentId,
+          agentId: this.binding.agentId,
+          runId: this.binding.runId,
+        },
+        new Date(),
+        { deferActivityPublication: true },
+      );
+      replayed = scheduled.replayed;
+      publication = scheduled.activityPublication ?? null;
+      return { taskId: target.id, timer: scheduled.timer };
+    }, {
+      receiptOnly,
+      beforeReceiptReplay: async (tx, context) => {
+        await this.#resolveTimerTarget(tx as unknown as Db, taskId, {
+          mode: "write",
+          run: context.run,
+          agent: context.actor,
+        });
+        replayed = true;
+      },
+    });
+    if (result === undefined) return undefined;
+    if (publication) publishActivity(publication);
+    return { ...record(result), replayed };
+  }
+
+  async #listTaskTimers(
+    rawInput: Record<string, unknown>,
+    context: {
+      run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "responsibleUserId" | "contextSnapshot">;
+      actor: typeof agents.$inferSelect;
+    },
+  ): Promise<unknown> {
+    const taskId = typeof rawInput.taskId === "string" && rawInput.taskId.trim() ? rawInput.taskId.trim() : undefined;
+    const includeCompleted = rawInput.includeCompleted === true;
+    const target = await this.#resolveTimerTarget(this.db, taskId, {
+      mode: "read",
+      run: context.run,
+      agent: context.actor,
+    });
+    const timers = await issueTimerService(this.db).listForIssue(
+      this.binding.companyId,
+      target.id,
+      { includeCompleted },
+    );
+    return { taskId: target.id, timers };
+  }
+
+  async #cancelTaskTimer(rawInput: Record<string, unknown>, receiptOnly = false): Promise<unknown> {
+    const idempotencyKey = requiredString(rawInput.idempotencyKey);
+    const timerId = requiredString(rawInput.timerId);
+    const taskId = typeof rawInput.taskId === "string" && rawInput.taskId.trim() ? rawInput.taskId.trim() : undefined;
+    let replayed = false;
+    let publication: ActivityPublication | null = null;
+    const result = await this.#withMutationReceipt("cancel_task_timer", idempotencyKey, rawInput, async (tx, context) => {
+      const target = await this.#resolveTimerTarget(tx as unknown as Db, taskId, {
+        mode: "write",
+        run: context.run,
+        agent: context.actor,
+      });
+      const cancelled = await issueTimerService(tx as unknown as Db).cancel(
+        this.binding.companyId,
+        target.id,
+        timerId,
+        {
+          actorType: "agent",
+          actorId: this.binding.agentId,
+          agentId: this.binding.agentId,
+          runId: this.binding.runId,
+        },
+        new Date(),
+        { deferActivityPublication: true },
+      );
+      replayed = cancelled.alreadyCancelled;
+      publication = cancelled.activityPublication ?? null;
+      return { taskId: target.id, timer: cancelled.timer };
+    }, {
+      receiptOnly,
+      beforeReceiptReplay: async (tx, context) => {
+        await this.#resolveTimerTarget(tx as unknown as Db, taskId, {
+          mode: "write",
+          run: context.run,
+          agent: context.actor,
+        });
+        replayed = true;
+      },
+    });
+    if (result === undefined) return undefined;
+    if (publication) publishActivity(publication);
+    return { ...record(result), replayed };
   }
 
   async #setDependencies(input: Record<string, unknown>): Promise<unknown> {

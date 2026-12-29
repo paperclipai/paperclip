@@ -10,8 +10,9 @@ import type {
   ManagedSettingMetadata,
   PatchInstanceExperimentalSettings,
 } from "@paperclipai/shared";
-import { experimentalSettingKey } from "@paperclipai/shared";
+import { experimentalSettingKey, INSTANCE_FEATURE_CATALOG } from "@paperclipai/shared";
 import { instanceSettingsApi } from "@/api/instanceSettings";
+import { focusAwareExperimentalSettingsQueryOptions } from "@/api/companies-query";
 import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
@@ -26,6 +27,7 @@ import { LegacyUiSetting } from "@/components/LegacyUiSetting";
 import { ClassicWorkspaceSetting } from "@/components/ClassicWorkspaceSetting";
 import { ExperimentalDecChatLayoutSetting } from "@/components/ExperimentalDecChatLayoutSetting";
 import { ExperimentalMinichatSetting } from "@/components/ExperimentalMinichatSetting";
+import { ExperimentalPinnedAgentGridSetting } from "@/components/ExperimentalPinnedAgentGridSetting";
 import { describeError } from "@/api/errors";
 
 type WorktreeRunExecutionDisplayState =
@@ -144,10 +146,7 @@ export function InstanceExperimentalSettings() {
     ]);
   }, [setBreadcrumbs]);
 
-  const experimentalQuery = useQuery({
-    queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: () => instanceSettingsApi.getExperimental(),
-  });
+  const experimentalQuery = useQuery(focusAwareExperimentalSettingsQueryOptions);
   const experimentalView = useQueryView(experimentalQuery);
   const isWaitingForExperimental =
     experimentalQuery.isLoading || !isQueryViewSettled(experimentalView.kind);
@@ -224,6 +223,7 @@ export function InstanceExperimentalSettings() {
       <ClassicWorkspaceSetting />
       <ExperimentalDecChatLayoutSetting />
       <ExperimentalMinichatSetting />
+      <ExperimentalPinnedAgentGridSetting />
     </>
   );
 
@@ -278,7 +278,6 @@ export function InstanceExperimentalSettings() {
   const enableBetaSkills = experimentalQuery.data?.enableBetaSkills === true;
   const enableInstallableRoutines =
     experimentalQuery.data?.enableInstallableRoutines === true;
-  const enableRecords = experimentalQuery.data?.enableRecords === true;
   const enableTeams = experimentalQuery.data?.enableTeams === true;
   const enableResponsibilities = experimentalQuery.data?.enableResponsibilities === true;
   const enableGoalsSidebarLink = experimentalQuery.data?.enableGoalsSidebarLink === true;
@@ -429,6 +428,19 @@ export function InstanceExperimentalSettings() {
           ariaLabel="Toggle Dotta's Right Task experimental setting"
         />
 
+        {experimentalQuery.data?.canUseThreeColumnDecisionInbox === true && (
+          <ExperimentalToggleCard
+            title={INSTANCE_FEATURE_CATALOG.enableThreeColumnDecisionInbox.title}
+            description={INSTANCE_FEATURE_CATALOG.enableThreeColumnDecisionInbox.description}
+            checked={experimentalQuery.data.enableThreeColumnDecisionInbox === true}
+            onCheckedChange={(checked) => toggleMutation.mutate({ enableThreeColumnDecisionInbox: checked })}
+            disabled={toggleMutation.isPending}
+            settingKey="enableThreeColumnDecisionInbox"
+            managed={managedKeys.enableThreeColumnDecisionInbox}
+            ariaLabel="3-column decision inbox"
+          />
+        )}
+
         <ExperimentalToggleCard
           title="Durable app actions (MCP Tasks)"
           description="Let connected apps run long actions, such as CI runs or deploys, as tasks Paperclip keeps track of. If an action outlasts a call, a restart, or a deploy, the agent collects the result later and the work is never started twice."
@@ -571,28 +583,6 @@ export function InstanceExperimentalSettings() {
         />
 
         <ExperimentalToggleCard
-          title="Record Databases"
-          description="Browse and edit structured company records in typed databases with lazy slash-path folders, Table and Board views, two-way relations, files & media, linked tasks, and Markdown document bodies."
-          footnote="Turning this off hides the Databases web UI routes; agent APIs, CLI commands, and existing database and record data remain active."
-          action={
-            enableRecords ? (
-              <Button asChild variant="outline" size="sm">
-                <Link to="/records">
-                  Open Databases
-                  <ArrowUpRight className="size-3.5" />
-                </Link>
-              </Button>
-            ) : null
-          }
-          checked={enableRecords}
-          onCheckedChange={(checked) => toggleMutation.mutate({ enableRecords: checked })}
-          disabled={toggleMutation.isPending}
-          settingKey="enableRecords"
-          managed={managedKeys.enableRecords}
-          ariaLabel="Toggle Record Databases experimental setting"
-        />
-
-        <ExperimentalToggleCard
           title="Teams"
           description="Create teams of people and agents, manage team membership and privacy, and share private record databases, projects, and tasks with whole teams."
           footnote="Turning this off hides the Teams UI; existing team memberships and security boundaries stay enforced."
@@ -685,7 +675,7 @@ export function InstanceExperimentalSettings() {
           <ExperimentalToggleCard
             heading="h3"
             title="Paperclip Developer Mode"
-            description="Show internal Paperclip maintainer tools and observability links, including Honeycomb trace queries on run pages."
+            description="Show internal Paperclip maintainer tools and observability links on run pages."
             checked={enablePaperclipDeveloperMode}
             onCheckedChange={(checked) =>
               toggleMutation.mutate({ enablePaperclipDeveloperMode: checked })

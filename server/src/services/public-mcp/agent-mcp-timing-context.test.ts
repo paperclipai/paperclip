@@ -3,7 +3,7 @@ import { context, ROOT_CONTEXT, trace, TraceFlags } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
 import { AlwaysOffSampler, InMemorySpanExporter, ParentBasedSampler, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { withAgentMcpSpan } from "./agent-mcp-timing.js";
+import { timeGrokPhase, withAgentMcpSpan } from "./agent-mcp-timing.js";
 
 function requestParent(traceFlags: TraceFlags) {
   return { traceId: "1".repeat(32), spanId: "2".repeat(16), traceFlags, isRemote: true };
@@ -36,6 +36,8 @@ it.each([TraceFlags.NONE, TraceFlags.SAMPLED])("exports one Grok tool span with 
   const tracer = trace.getTracer("tool-operations");
   const result = { outcome: "completed", text: "private result" };
   const work = vi.fn(async () => {
+    await timeGrokPhase("connection", async () => setImmediate());
+    await timeGrokPhase("dispatch", async () => setImmediate());
     const child = tracer.startSpan("database.select");
     expect(child.isRecording()).toBe(flags === TraceFlags.SAMPLED);
     child.end();
@@ -53,6 +55,11 @@ it.each([TraceFlags.NONE, TraceFlags.SAMPLED])("exports one Grok tool span with 
   expect(toolSpans).toHaveLength(1);
   const [toolSpan] = toolSpans;
   expect(toolSpan.duration[0] * 1e9 + toolSpan.duration[1]).toBeGreaterThan(0);
+  expect(toolSpan.attributes).toMatchObject({
+    "paperclip.mcp.connection_ms": expect.any(Number),
+    "paperclip.mcp.dispatch_ms": expect.any(Number),
+  });
+  expect(toolSpan.attributes).not.toHaveProperty("paperclip.mcp.admission_ms");
   if (flags === TraceFlags.SAMPLED) {
     expect(toolSpan.parentSpanContext).toEqual(parent);
     expect(spans.find(span => span.name === "database.select")?.parentSpanContext?.spanId).toBe(toolSpan.spanContext().spanId);
@@ -60,7 +67,11 @@ it.each([TraceFlags.NONE, TraceFlags.SAMPLED])("exports one Grok tool span with 
     expect(spans).toHaveLength(1);
     expect(toolSpan.parentSpanContext).toBeUndefined();
     expect(toolSpan.links).toEqual([]);
-    expect(toolSpan.attributes).toEqual({ "paperclip.mcp.tool": "paperclip_grok_finish" });
+    expect(toolSpan.attributes).toMatchObject({
+      "paperclip.mcp.tool": "paperclip_grok_finish",
+      "paperclip.mcp.connection_ms": expect.any(Number),
+      "paperclip.mcp.dispatch_ms": expect.any(Number),
+    });
   }
 });
 
@@ -75,7 +86,50 @@ it("still honors the configured root sampler when ingress was unsampled", async 
   expect(exporter.getFinishedSpans()).toEqual([]);
 });
 
-it("leaves unknown tools, missing agent identity, other protocols and failed calls under ingress sampling", async () => {
+it("exports an unsampled Grok call failure without attaching error details", async () => {
+  const exporter = setupTracing();
+  const parent = requestParent(TraceFlags.NONE);
+  const denial = new Error("private authorization details");
+  const work = vi.fn(async () => timeGrokPhase("recheck", async () => { throw denial; }));
+  await context.with(trace.setSpanContext(ROOT_CONTEXT, parent), async () => {
+    await expect(withAgentMcpSpan("call", work, "private-agent", "paperclip_grok_update_task")).rejects.toBe(denial);
+    expect(trace.getActiveSpan()?.spanContext()).toEqual(parent);
+  });
+
+  expect(work).toHaveBeenCalledOnce();
+  expect(exporter.getFinishedSpans()).toMatchObject([{
+    name: "mcp.agent.call",
+    attributes: {
+      "paperclip.mcp.tool": "paperclip_grok_update_task",
+      "paperclip.mcp.recheck_ms": expect.any(Number),
+    },
+    status: { code: 2 },
+    events: [],
+  }]);
+  expect(exporter.getFinishedSpans()[0]?.parentSpanContext).toBeUndefined();
+});
+
+it("keeps concurrent Grok phase durations scoped to their own calls", async () => {
+  const exporter = setupTracing();
+  const invoke = (parent: ReturnType<typeof requestParent>, tool: string, phase: "connection" | "dispatch") =>
+    context.with(trace.setSpanContext(ROOT_CONTEXT, parent), () => withAgentMcpSpan("call", async () => {
+      await timeGrokPhase(phase, async () => setImmediate());
+    }, "agent", tool));
+  await Promise.all([
+    invoke(requestParent(TraceFlags.SAMPLED), "paperclip_grok_finish", "connection"),
+    invoke(requestParent(TraceFlags.NONE), "paperclip_grok_read", "dispatch"),
+  ]);
+  const spans = exporter.getFinishedSpans().filter(span => span.name === "mcp.agent.call");
+  expect(spans).toHaveLength(2);
+  const finish = spans.find(span => span.attributes["paperclip.mcp.tool"] === "paperclip_grok_finish");
+  const read = spans.find(span => span.attributes["paperclip.mcp.tool"] === "paperclip_grok_read");
+  expect(finish?.attributes).toMatchObject({ "paperclip.mcp.connection_ms": expect.any(Number) });
+  expect(finish?.attributes).not.toHaveProperty("paperclip.mcp.dispatch_ms");
+  expect(read?.attributes).toMatchObject({ "paperclip.mcp.dispatch_ms": expect.any(Number) });
+  expect(read?.attributes).not.toHaveProperty("paperclip.mcp.connection_ms");
+});
+
+it("leaves unknown tools, missing agent identity and other protocols under ingress sampling", async () => {
   const exporter = setupTracing();
   await context.with(trace.setSpanContext(ROOT_CONTEXT, requestParent(TraceFlags.NONE)), async () => {
     await withAgentMcpSpan("authenticate", async () => true);
@@ -83,10 +137,6 @@ it("leaves unknown tools, missing agent identity, other protocols and failed cal
     await withAgentMcpSpan("call", async () => true, "agent", "paperclip_grok_unknown");
     await withAgentMcpSpan("call", async () => true, "agent", "paperclip_dot_finish");
     await withAgentMcpSpan("call", async () => true, null, "paperclip_grok_finish");
-    const failure = new Error("private failure");
-    const work = vi.fn(async () => { throw failure; });
-    await expect(withAgentMcpSpan("call", work, "agent", "paperclip_grok_finish")).rejects.toBe(failure);
-    expect(work).toHaveBeenCalledOnce();
   });
   expect(exporter.getFinishedSpans()).toEqual([]);
 });

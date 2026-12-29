@@ -108,6 +108,7 @@ import {
   type AcpxRecoveryWorkspaceLease,
 } from "./runtime-sandbox.js";
 
+import { claudeUserInputRead } from "../../governance-events.js";
 import { workspaceRootsFor } from "../../tool-file-changes.js";
 import { AcpxTurnControlLedger, parseAcpxTurnControl, type AcpxTurnControlMode } from "./turn-controls.js";
 import { claudeRateLimitSnapshot, rateLimitNoticeEvent, rateLimitSnapshotChanged, type ProviderRateLimitSnapshot } from "../provider-rate-limits.js";
@@ -823,6 +824,7 @@ class CodexAcpxSession implements HarnessSession {
   #progressText = "";
   #progressItemId: string | null = null;
   #progressSegmentCount = 0;
+  #userMessageRead = false;
   #lastFlushedMessageId: string | null = null;
   /** Tracks Claude compaction notice pairing and unproductive compaction loops. */
   readonly #compactionTracker = createClaudeCompactionTracker();
@@ -968,6 +970,7 @@ class CodexAcpxSession implements HarnessSession {
     this.#progressText = "";
     this.#progressItemId = null;
     this.#progressSegmentCount = 0;
+    this.#userMessageRead = false;
     this.#lastFlushedMessageId = null;
     this.#assistantMessageId = null;
     this.#emit("turn.submitted", { text: input.message.text }, { turnId });
@@ -1896,6 +1899,11 @@ class CodexAcpxSession implements HarnessSession {
     index: number,
   ): void {
     const fallbackItemId = `${turnId}:acp:${index}`;
+    if (claudeUserInputRead(event)) {
+      this.#userMessageRead = true;
+      this.#emit("item.started", { kind: "userMessage" }, { turnId, itemId: `${fallbackItemId}:user-input` });
+      return;
+    }
     if (event.type === "text_delta") {
       const output = boundedText(event.text, 64 * 1024);
       const isReasoning =
@@ -1939,6 +1947,11 @@ class CodexAcpxSession implements HarnessSession {
       // The pinned Copilot mapper supplies actual native identity, including
       // empty starts. Unidentified session info/warnings remain activity only.
       if (!isReasoning && !event.piMessageHistory && !event.assistantMessageHistory && (this.#agent !== "copilot" || messageId)) {
+        if (output && this.#userMessageRead) {
+          this.#userMessageRead = false;
+          this.#flushProgress(turnId);
+          this.#assistantText = "";
+        }
         const kimiClears = this.#agent === "kimi" && kimiMessageBoundaryClears(event);
         if (kimiClears && this.#assistantText) {
           kimiCommentary = { text: this.#assistantText, itemId: this.#assistantItemId(turnId, this.#assistantMessageId) };

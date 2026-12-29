@@ -954,4 +954,60 @@ describeEmbeddedPostgres("teams Phase 2 — core work & low-trust pods", { concu
     expect([403, 404]).toContain(moveRes.status);
   });
 
+  it("auto-adds the creating agent as a private project access member even when ownerTeamId is set", async () => {
+    const company = await seedCompany();
+    const ownerId = await seedHuman(company.id, "owner");
+    const ownerActor = boardActor(company.id, ownerId, "owner");
+
+    const teamsSvc = teamService(db);
+    const foundersTeam = await teamsSvc.createTeam(
+      company.id,
+      { name: "Founders", defaultResourceVisibility: "team_private" },
+      ownerActor,
+    );
+
+    const creatorAgent = await seedAgent(company.id, "Creator Agent");
+    await teamsSvc.addTeamMember(
+      company.id,
+      foundersTeam.id,
+      { subjectType: "agent", subjectId: creatorAgent.id, role: "lead" },
+      ownerActor,
+    );
+    const creatorActor: Express.Request["actor"] = {
+      type: "agent",
+      companyId: company.id,
+      agentId: creatorAgent.id,
+      source: "agent_key",
+      onBehalfOfUserId: ownerId,
+      onBehalfOfMemberships: [{ companyId: company.id, membershipRole: "owner", status: "active" }],
+    };
+    const creatorApp = createPhase2App(db, creatorActor);
+
+    const createRes = await request(creatorApp)
+      .post(`/api/companies/${company.id}/projects`)
+      .send({
+        name: "F500 Private Project",
+        visibility: "private",
+        ownerTeamId: foundersTeam.id,
+      });
+    expect(createRes.status).toBe(201);
+    const projectId = createRes.body.id as string;
+
+    const members = await teamsSvc.listTeamMembers(company.id, foundersTeam.id, ownerActor);
+    const agentMembership = members.find((m) => m.subjectType === "agent" && m.subjectId === creatorAgent.id);
+    if (agentMembership) {
+      await teamsSvc.removeTeamMember(company.id, foundersTeam.id, agentMembership.id, ownerActor);
+    }
+
+    const getRes = await request(creatorApp).get(`/api/projects/${projectId}`);
+    expect(getRes.status).toBe(200);
+    expect(getRes.body.id).toBe(projectId);
+
+    const patchRes = await request(creatorApp)
+      .patch(`/api/projects/${projectId}`)
+      .send({ description: "Updated by creating agent" });
+    expect(patchRes.status).toBe(200);
+    expect(patchRes.body.description).toBe("Updated by creating agent");
+  });
+
 });

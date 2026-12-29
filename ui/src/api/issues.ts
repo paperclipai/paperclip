@@ -14,7 +14,10 @@ import type {
   DeclineRoutineTemplateOfferInput,
   InboxMineSnapshot,
   InstallRoutineTemplateResult,
+  CreateIssueTimerInput,
   CreateIssueTreeHold,
+  IssueTimer,
+  UpdateIssueTimerInput,
   DocumentRevision,
   ExactDocumentRevision,
   FeedbackTargetType,
@@ -440,6 +443,18 @@ export const issuesApi = {
     api.put<IssueWatchdog>(`/issues/${id}/watchdog`, data),
   deleteWatchdog: (id: string) =>
     api.delete<{ ok: true }>(`/issues/${id}/watchdog`),
+  listTimers: (id: string, opts?: { includeCompleted?: boolean }) =>
+    api.get<IssueTimer[]>(
+      `/issues/${id}/timers${opts?.includeCompleted === false ? "?includeCompleted=false" : ""}`,
+    ),
+  createTimer: (id: string, data: CreateIssueTimerInput) =>
+    api.post<IssueTimer>(`/issues/${id}/timers`, data),
+  updateTimer: (id: string, timerId: string, data: UpdateIssueTimerInput) =>
+    api.patch<IssueTimer>(`/issues/${id}/timers/${timerId}`, data),
+  cancelTimer: (id: string, timerId: string) =>
+    api.post<IssueTimer>(`/issues/${id}/timers/${timerId}/cancel`, {}),
+  runTimerNow: (id: string, timerId: string) =>
+    api.post<IssueTimer>(`/issues/${id}/timers/${timerId}/run-now`, {}),
   markRead: (id: string, throughCommentId?: string) =>
     api.post<{ id: string; lastReadAt: Date }>(`/issues/${id}/read`, throughCommentId ? { throughCommentId } : {}),
   markUnread: (id: string) =>

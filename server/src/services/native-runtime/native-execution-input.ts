@@ -313,6 +313,9 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
   const completionSources = !externalChatTurn && !input.conversationMode && input.taskPrompt.trim()
     ? verifiedCompletionSources(input.turnContext, input.completionContract.sources ?? [])
     : [];
+  const directReply = input.conversationMode === true && !externalChatTurn && executionMode !== "plan"
+    && wake?.reason === "issue_commented"
+    && (input.provider === undefined || input.provider === "codex" || (input.provider === "acpx" && acpxProfile!.agent === "claude"));
   const prepared = {
     schema: input.grokEffort !== undefined || input.grokDisableWebSearch !== undefined ? "paperclip.native-execution-input.v10"
       : input.claudeEffort !== undefined ? "paperclip.native-execution-input.v9"
@@ -448,6 +451,7 @@ export function buildNativeExecutionInput(input: BuildNativeExecutionInput): Nat
       contractRevision: input.completionContract.contract.revision,
       criteria: completionSources,
     } } : {}),
+    ...(directReply ? { directReply: true as const } : {}),
     ...(input.provider === "azure_foundry" ? (() => {
       const guidance = [input.initialCommunicationGuidance, input.freshSessionHandoff].filter(Boolean).join("\n\n");
       const envelopePrompt = guidance ? `${guidance}\n\n${taskPrompt}` : taskPrompt;
