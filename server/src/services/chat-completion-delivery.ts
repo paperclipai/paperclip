@@ -597,7 +597,7 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
       const heldUntil = claimed.attempts === 0 ? await holdNews(row, waiting) : null;
       if (heldUntil) {
         await db.update(deliveries).set({ heldFor: heldUntil.heldFor, nextAttemptAt: heldUntil.until })
-          .where(and(inArray(deliveries.id, heldUntil.ids), eq(deliveries.status, "pending"), isNull(deliveries.targetRunId),
+          .where(and(inUuidArray(deliveries.id, heldUntil.ids), eq(deliveries.status, "pending"), isNull(deliveries.targetRunId),
             or(and(eq(deliveries.id, id), eq(deliveries.nextAttemptAt, claimed.nextAttemptAt)), lte(deliveries.nextAttemptAt, new Date()))));
         return;
       }
