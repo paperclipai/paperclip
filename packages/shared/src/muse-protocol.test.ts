@@ -1,10 +1,29 @@
 import { describe, expect, it } from "vitest";
-import { MUSE_ASSET_VERSION, MUSE_CLIENT_VERSION, MUSE_PUBLIC_ROUTES, museCommandSchema, musePairSchema, museQuerySchema } from "./muse-protocol.js";
+import { MUSE_ASSET_VERSION, MUSE_CLIENT_VERSION, MUSE_PUBLIC_ROUTES, MUSE_TASK_ACCESS_ASSET_VERSION, MUSE_TASK_ACCESS_CLIENT_VERSION, museCommandSchema, musePairSchema, museQuerySchema } from "./muse-protocol.js";
 import { paperclipQuestionSetPayloadSchema } from "./validators/issue.js";
 
 const assignmentId = "00000000-0000-4000-8000-000000000001";
 const requestId = "00000000-0000-4000-8000-000000000002";
 const operation = { version: 1, assignmentId, requestId };
+it("keeps Muse directory queries and direct task changes narrow and unambiguous", () => {
+  for (const query of ["agent.list", "person.list", "project.list"]) {
+    const value = { version: 1, query, queryText: "Dev", limit: 10 };
+    expect(museQuerySchema.parse(value)).toEqual(value);
+    for (const extra of [{ limit: 51 }, { companyId: assignmentId }, { queryText: " " }]) {
+      expect(museQuerySchema.safeParse({ ...value, ...extra }).success).toBe(false);
+    }
+  }
+  const create = { version: 1, command: "task.create", requestId, title: "Coordinate", status: "backlog", assigneeUserId: "employee" };
+  const edit = { version: 1, command: "task.update", requestId, issueId: assignmentId };
+  const clear = { ...edit, assigneeAgentId: null, description: null };
+  for (const value of [create, clear, { ...edit, status: "todo", priority: "high" }]) {
+    expect(museCommandSchema.parse(value)).toEqual(value);
+  }
+  for (const value of [edit, { ...create, assigneeAgentId: assignmentId }, { ...clear, assigneeUserId: "member" },
+    { ...edit, status: "done" }, { ...edit, projectId: assignmentId }, { ...edit, title: null }]) {
+    expect(museCommandSchema.safeParse(value).success).toBe(false);
+  }
+});
 const questionSet = {
   schema: "paperclip.question_set.v1",
   questions: [{ id: "answer", prompt: "What should happen next?", required: true, answerMode: "text" }],
@@ -82,22 +101,24 @@ it("only adds inline pickup to an explicit mailbox request", () => {
 it("keeps installed-version declarations finite and backward compatible", () => {
   expect(MUSE_ASSET_VERSION).toBe(10);
   expect(MUSE_CLIENT_VERSION).toBe("10");
+  expect(MUSE_TASK_ACCESS_ASSET_VERSION).toBe(11);
+  expect(MUSE_TASK_ACCESS_CLIENT_VERSION).toBe("11");
   expect(museQuerySchema.parse({ version: 1, query: "identify" })).toEqual({ version: 1, query: "identify" });
-  for (const clientVersion of ["2", "3", "4", "5", "6", "7", "8", "9", "10"]) {
+  for (const clientVersion of ["2", "3", "4", "5", "6", "7", "8", "9", "10", "11"]) {
     expect(museQuerySchema.parse({ version: 1, query: "identify", clientVersion })).toMatchObject({ clientVersion });
     expect(musePairSchema.parse({ version: 1, ticket: "synthetic-unused-ticket", clientVersion })).toMatchObject({ clientVersion });
   }
-  for (const clientVersion of ["1", "11"]) {
+  for (const clientVersion of ["1", "12"]) {
     expect(() => museQuerySchema.parse({ version: 1, query: "identify", clientVersion })).toThrow();
     expect(() => musePairSchema.parse({ version: 1, ticket: "synthetic-unused-ticket", clientVersion })).toThrow();
   }
 });
 
-it("exposes only the exact immutable asset paths for all ten versions", () => {
-  expect(MUSE_PUBLIC_ROUTES).toHaveLength(52);
-  expect(new Set(MUSE_PUBLIC_ROUTES.map(({ method, path }) => `${method} ${path}`)).size).toBe(52);
+it("exposes only the exact immutable asset paths for all eleven versions", () => {
+  expect(MUSE_PUBLIC_ROUTES).toHaveLength(56);
+  expect(new Set(MUSE_PUBLIC_ROUTES.map(({ method, path }) => `${method} ${path}`)).size).toBe(56);
   expect(MUSE_PUBLIC_ROUTES.filter(({ path }) => path.includes("/assets/"))).toEqual(
-    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].flatMap((version) => ["manifest.json", "client.py", "detector.sh", "instructions.md"].map((name) => ({
+    [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].flatMap((version) => ["manifest.json", "client.py", "detector.sh", "instructions.md"].map((name) => ({
       method: "GET", path: `/api/muse/v1/assets/${version}/${name}`,
     }))),
   );

@@ -1,11 +1,14 @@
 """Exercise the shipped client with synthetic responses; never contacts a provider."""
 import copy
+from contextlib import redirect_stdout
 from email.message import Message
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -29,14 +32,16 @@ SCOPE = {"companyId": "30000000-0000-4000-8000-000000000001", "companyName": "Sc
 CREDENTIAL_NAME = "custom.paperclip-muse-" + BINDING
 
 def identity():
-    return {"bindingId": BINDING, "generation": 1, "companyId": SCOPE["companyId"], "agentId": SCOPE["agentId"]}
+    value = {"bindingId": BINDING, "generation": 1, "companyId": SCOPE["companyId"], "agentId": SCOPE["agentId"]}
+    if client_module.VERSION == "11": value["supportedClientVersions"] = ["10", "11"]
+    return value
 
 
 class ClientContract(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="muse-client-contract-")
         client_root = Path(self.temporary.name) / ".config/paperclip-muse"
-        if client_module.VERSION == "10": client_root /= "v10"
+        if client_module.VERSION in ("10", "11"): client_root /= "v" + client_module.VERSION
         self.root_patch = patch.object(client_module, "ROOT", client_root)
         self.root_patch.start()
         self.hook_patch = patch.object(client_module, "HOOK_ROOT", Path(self.temporary.name) / "hooks/scripts")
@@ -45,6 +50,9 @@ class ClientContract(unittest.TestCase):
         self.skill_patch.start()
         client_module.ROOT.mkdir(parents=True)
         (client_module.ROOT / "instructions.md").write_text(client_path.with_name("instructions.md").read_text())
+        if client_module.VERSION == "11":
+            for name in ("client.py", "detector.sh"):
+                (client_module.ROOT / name).write_bytes(client_path.with_name(name).read_bytes())
         self.client = client_module.Client(BINDING)
         self.client.configure(ORIGIN, SCOPE)
         self.client.remember_identity(identity())
@@ -75,7 +83,8 @@ class ClientContract(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(self.client.directory.stat().st_mode), 0o700)
         wrapper = client_module.HOOK_ROOT / ("paperclip-muse-" + BINDING + ".sh")
         self.assertEqual(stat.S_IMODE(wrapper.stat().st_mode), 0o700)
-        detector_root = ".config/paperclip-muse/v10" if client_module.VERSION == "10" else ".config/paperclip-muse"
+        detector_root = ".config/paperclip-muse"
+        if client_module.VERSION in ("10", "11"): detector_root += "/v" + client_module.VERSION
         self.assertEqual(wrapper.read_text(), '#!/usr/bin/env bash\nexec bash "$HOME/' + detector_root + '/detector.sh" "' + BINDING + '"\n')
         self.assertEqual(set(self.client.config), {"version", "bindingId", "origin", "credentialName", "generation", "delegationScope"})
         self.assertFalse((self.client.directory / "worker.json").exists())
@@ -125,7 +134,8 @@ class ClientContract(unittest.TestCase):
         self.assertFalse(self.client.skill_path().exists())
         self.client.configure(ORIGIN, SCOPE)
         self.assertNotIn("generation", self.client.config)
-        self.assertIn('"generation": null', self.client.skill_path().read_text())
+        if client_module.VERSION == "11": self.assertFalse(self.client.skill_path().exists())
+        else: self.assertIn('"generation": null', self.client.skill_path().read_text())
         self.client.remember_identity(identity())
         self.assertIn('"generation": 1', self.client.skill_path().read_text())
 
@@ -140,7 +150,11 @@ class ClientContract(unittest.TestCase):
         self.assertEqual(json.loads(self.client.path.read_text())["generation"], 1)
         self.assertIn('"generation": null', self.client.skill_path().read_text())
         self.assertTrue(self.client.publication.exists())
-        self.reopen()
+        with patch.object(client_module, "http", return_value=identity()) as transport:
+            self.reopen()
+        if client_module.VERSION == "11":
+            self.assertEqual(transport.call_args.args[1], {"version": 1, "query": "identify"})
+        else: transport.assert_not_called()
         self.assertEqual(self.client.generation(), 1)
         self.assertIn('"generation": 1', self.client.skill_path().read_text())
         self.assertFalse(self.client.publication.exists())
@@ -152,6 +166,8 @@ class ClientContract(unittest.TestCase):
         other = client_module.Client(ASSIGNMENT)
         try:
             other.configure(ORIGIN, {**SCOPE, "agentId": ASSIGNMENT, "agentName": "Other agent"})
+            if client_module.VERSION == "11":
+                other.remember_identity({**identity(), "bindingId": ASSIGNMENT, "agentId": ASSIGNMENT})
             self.assertNotEqual(other.skill_path(), self.client.skill_path())
             self.assertIn("name: paperclip-muse-" + ASSIGNMENT, other.skill_path().read_text())
             self.assertIn('"agentId": "' + ASSIGNMENT + '"', other.skill_path().read_text())
@@ -356,17 +372,22 @@ class ClientContract(unittest.TestCase):
                 self.client.query({"query": "identify"})
             self.assertNotIn("synthetic-private-surrogate", str(error.exception))
 
-    def test_profile_publication_recovers_without_authentication_or_secret_state(self):
+    def test_profile_publication_recovers_after_receiver_write_failure(self):
         original_save = client_module.save
         def fail_receiver_publish(path, value):
             if path.name == "receiver.json": raise OSError("Synthetic interruption after profile publication")
             original_save(path, value)
         with patch.object(client_module, "save", fail_receiver_publish):
-            with self.assertRaises(OSError): self.client.configure(ORIGIN)
+            with self.assertRaises(OSError):
+                if client_module.VERSION == "11": self.client.remember_identity(identity())
+                else: self.client.configure(ORIGIN)
         self.assertTrue((self.client.directory / "connection-commit.json").exists())
-        with patch.object(client_module, "http", side_effect=AssertionError("Profile recovery must not authenticate")):
+        with patch.object(client_module, "http", return_value=identity()) as transport:
             self.reopen()
             self.assertEqual(self.client.credential_name(), CREDENTIAL_NAME)
+        if client_module.VERSION == "11":
+            self.assertEqual(transport.call_args.args[1], {"version": 1, "query": "identify"})
+        else: transport.assert_not_called()
         receiver = json.loads((self.client.directory / "receiver.json").read_text())
         self.assertEqual(receiver, {"version": 1, "origin": ORIGIN, "bindingId": BINDING})
         self.assertFalse((self.client.directory / "connection-commit.json").exists())
@@ -578,7 +599,7 @@ urllib.request.build_opener = lambda *args: Opener()
         self.assertIn('removal requested', output)
         self.assert_public_request(requests)
 
-    @unittest.skipUnless(client_module.VERSION == "10", "asset 10 retry policy")
+    @unittest.skipUnless(client_module.VERSION in ("10", "11"), "requires the versioned retry policy")
     def test_detector_recovers_on_the_next_tick_and_caps_repeated_failures(self):
         retry = Path(self.temporary.name) / "hooks/state" / ("paperclip-" + BINDING) / "retry"
         for delay in (5, 10, 20, 30, 30):
@@ -590,7 +611,7 @@ urllib.request.build_opener = lambda *args: Opener()
             retry.write_text(f"0 {delay}\n")
         signal = {"version": 1, "signal": {"reference": "sha256:" + "a" * 64}}
         output, _ = self.run_detector(response=signal, dry=False)
-        self.assertIn('python3 "$HOME/.config/paperclip-muse/v10/client.py" --binding ' + BINDING + ' pickup --brief\n', output)
+        self.assertIn('python3 "$HOME/.config/paperclip-muse/v' + client_module.VERSION + '/client.py" --binding ' + BINDING + ' pickup --brief\n', output)
         self.assertIn("top-level directReply", output)
         self.assertIn("authority_revoked", output)
         self.assertFalse(retry.exists())
@@ -1248,7 +1269,7 @@ urllib.request.build_opener = lambda *args: Opener()
             answer = self.client.answer(ASSIGNMENT, "question-2")
         self.assertEqual(answer["continuationReceiptId"], rows["question-2"]["continuationReceiptId"])
 
-@unittest.skipUnless(client_module.VERSION == "10", "requires the asset 10 worker")
+@unittest.skipUnless(client_module.VERSION in ("10", "11"), "requires the versioned worker")
 class WorkerRoundTrips(unittest.TestCase):
     setUp = ClientContract.setUp
     tearDown = ClientContract.tearDown
@@ -1707,6 +1728,280 @@ class WorkerRoundTrips(unittest.TestCase):
             self.assertEqual(result["status"], "pending")
             self.assertLessEqual(transport.call_count, 6)
             self.assertEqual([c.args[1]["command"] for c in transport.call_args_list if "command" in c.args[1]], ["tool"])
+
+    @unittest.skipUnless(client_module.VERSION == "11", "requires exact correction references")
+    def test_completion_recovers_from_feedback_refusal_before_admission_or_acceptance(self):
+        self.accepted()
+        comments = [{"commentId": BINDING, "commentUpdatedAt": "2026-12-24T10:00:00.123Z"}]
+        key = "native-completion:" + ASSIGNMENT
+        for reserved in (False, True):
+            with self.subTest(reserved=reserved):
+                draft = {"summary": "Earlier draft"}
+                feedback = ({"status": "rejected", "code": "muse_feedback_required", "comments": comments}
+                            if reserved else client_module.FeedbackRequired(comments))
+                with patch.object(client_module, "http", side_effect=[self.empty, feedback]) as transport:
+                    self.assertEqual(self.client.complete(ASSIGNMENT, draft), {"status": "feedback_required", "comments": comments})
+                original = transport.call_args.args[1]
+                saved = json.loads(self.client.journal_path(key).read_text())
+                self.assertEqual(saved["command"], original)
+                if reserved: self.assertEqual(saved["receipt"], feedback)
+                self.reopen()
+                steps = [] if reserved else [client_module.OperationReceiptMissing("Original proposal absent")]
+                with patch.object(client_module, "http", side_effect=steps + [self.empty, self.tool(), {"status": "completed"}]) as transport:
+                    self.assertEqual(self.client.complete(ASSIGNMENT, self.arguments)["status"], "completed")
+                bodies = [call.args[1] for call in transport.call_args_list]
+                if not reserved:
+                    self.assertEqual(bodies[0], {"version": 1, "query": "operation.receipt", "assignmentId": ASSIGNMENT, "requestId": original["requestId"]})
+                proposal, finish = bodies[-2:]
+                self.assertNotEqual(proposal["requestId"], original["requestId"])
+                self.assertEqual(proposal["arguments"], self.arguments)
+                self.assertEqual(finish["result"], self.report)
+                self.assertEqual(json.loads(self.client.journal_path(key).read_text())["command"], original)
+                for marker in (key, key + ":after-feedback:" + original["requestId"], "finish:" + ASSIGNMENT):
+                    self.client.journal_path(marker).unlink()
+
+    @unittest.skipUnless(client_module.VERSION == "11", "requires the transport refusal marker")
+    def test_feedback_conflict_requires_exact_completion_command_and_bounded_references(self):
+        url = ORIGIN + "/api/muse/v1/commands"
+        body = {"version": 1, "command": "tool", "name": "paperclip_finish",
+                "assignmentId": ASSIGNMENT, "arguments": {"summary": "Result"}, "requestId": BINDING}
+        comments = [{"commentId": BINDING, "commentUpdatedAt": "2026-12-24T10:00:00.123Z"}]
+        headers = Message(); headers["Content-Type"] = "application/json"
+        candidates = [
+            (body, comments, 409, client_module.FeedbackRequired),
+            ({**body, "name": "get_task_history"}, comments, 409, RuntimeError),
+            (body, [{"commentId": "synthetic-private", "commentUpdatedAt": comments[0]["commentUpdatedAt"]}], 409, RuntimeError),
+            (body, comments, 403, RuntimeError),
+        ]
+        for proposed, refs, status, expected in candidates:
+            with self.subTest(status=status, proposed=proposed["name"]):
+                request = urllib.request.Request(url, client_module.canonical(proposed))
+                encoded = client_module.canonical({"code": "muse_feedback_required", "details": {"comments": refs}})
+                response = urllib.error.HTTPError(url, status, "Synthetic", headers, io.BytesIO(encoded))
+                with patch.object(client_module.HTTP, "open", side_effect=response), self.assertRaises(expected) as failure:
+                    client_module.request_json(request, json.load)
+                self.assertIs(type(failure.exception), expected)
+                if expected is client_module.FeedbackRequired: self.assertEqual(failure.exception.comments, comments)
+                self.assertNotIn("synthetic-private", str(failure.exception))
+
+@unittest.skipUnless(client_module.VERSION == "11", "requires the task access client")
+class TaskAccessClient(unittest.TestCase):
+    setUp = ClientContract.setUp
+    tearDown = ClientContract.tearDown
+    run_detector = ClientContract.run_detector
+    assert_public_request = ClientContract.assert_public_request
+
+    def cli(self, args, body, transport):
+        stdout = io.StringIO()
+        with (patch.object(sys, "argv", ["client.py", "--binding", BINDING, *args]),
+              patch.object(sys, "stdin", io.StringIO(json.dumps(body))),
+              patch.object(client_module, "http", side_effect=transport), redirect_stdout(stdout)):
+            client_module.main()
+        return json.loads(stdout.getvalue())
+
+    def test_installed_cli_queries_live_data_without_admission(self):
+        self.client.close()
+        operations = {
+            "identify": {"clientVersion": "11"},
+            "task.list": {},
+            "task.search": {"text": "release notes"},
+            "task.read": {"issueId": ASSIGNMENT},
+            "task.history": {"issueId": ASSIGNMENT},
+            "task.document.read": {"issueId": ASSIGNMENT, "key": "plan"},
+            "agent.list": {"queryText": "Sam"},
+            "person.list": {"queryText": "Sam"},
+            "project.list": {"queryText": "Release"},
+        }
+        fact = "initial"
+        def transport(url, body, token):
+            self.assertEqual(url, ORIGIN + "/api/muse/v1/queries")
+            self.assertEqual(token, CREDENTIAL_NAME)
+            self.assertEqual(body, {"version": 1, "query": body["query"], **operations[body["query"]]})
+            return {**identity(), "fact": fact} if body["query"] == "identify" else {"fact": fact}
+        for fact in ("initial", "changed after pairing"):
+            for name, fields in operations.items():
+                with self.subTest(query=name, fact=fact):
+                    expected = {**identity(), "fact": fact} if name == "identify" else {"fact": fact}
+                    self.assertEqual(self.cli(["query"], {"query": name, **fields}, transport), expected)
+        self.assertFalse((self.client.directory / "journal").exists())
+        self.assertFalse((self.client.directory / "mailbox.json").exists())
+
+    def test_installed_cli_reconciles_exact_direct_requests_under_current_authority(self):
+        self.client.close()
+        person = "synthetic-user"
+        commands = [
+            {"command": "task.create", "title": "Review notes", "projectId": ASSIGNMENT, "assigneeAgentId": SCOPE["agentId"], "status": "backlog"},
+            {"command": "task.update", "issueId": ASSIGNMENT, "assigneeUserId": person, "status": "todo", "description": None},
+            {"command": "task.comment", "issueId": ASSIGNMENT, "body": "Exact comment"},
+            {"command": "turn.request", "prompt": "Find the actual evidence"},
+            {"command": "work.request", "issueId": ASSIGNMENT},
+        ]
+        for command in commands:
+            with self.subTest(command=command["command"]):
+                key = command["command"] + ":requested-effect"
+                journal = self.client.journal_path(key)
+                calls = []
+                outcome = {"status": "completed", "issueId": ASSIGNMENT, "url": ORIGIN + "/issues/CMP-1"}
+                def transport(url, body, token):
+                    self.assertEqual(url, ORIGIN + "/api/muse/v1/commands")
+                    self.assertEqual(token, CREDENTIAL_NAME)
+                    self.assertEqual({k: v for k, v in body.items() if k != "requestId"}, {"version": 1, **command})
+                    self.assertEqual(json.loads(journal.read_text())["command"], body)
+                    calls.append(body)
+                    if len(calls) == 1: raise TimeoutError()
+                    if len(calls) == 4: raise RuntimeError("Synthetic current authority denied")
+                    return outcome
+                with self.assertRaises(TimeoutError):
+                    self.cli(["command", "--key", key], command, transport)
+                self.assertEqual(self.cli(["command", "--key", key], command, transport), outcome)
+                self.assertEqual(self.cli(["command", "--key", key], command, transport), outcome)
+                with self.assertRaisesRegex(RuntimeError, "current authority denied"):
+                    self.cli(["command", "--key", key], command, transport)
+                observed = self.cli(["receipt", "--key", key], {}, transport)
+                self.assertEqual(observed["requestId"], calls[0]["requestId"])
+                self.assertNotIn("receipt", observed)
+                changed = {**command, "requestId": "50000000-0000-4000-8000-000000000002"}
+                with self.assertRaisesRegex(RuntimeError, "different input"):
+                    self.cli(["command", "--key", key], changed, transport)
+                with self.assertRaisesRegex(RuntimeError, "different input"):
+                    self.cli(["command", "--key", key], {**command, "unexpected": True}, transport)
+                self.assertEqual(calls, [calls[0]] * 4)
+
+    def configure_real_v10(self):
+        self.client.close()
+        shutil.rmtree(self.client.directory)
+        current_root = client_module.ROOT
+        previous_root = current_root.with_name("v10")
+        previous_root.mkdir()
+        path = client_path.parent.parent / "v10" / "client.py"
+        previous_spec = importlib.util.spec_from_file_location("muse_client_v10", path)
+        previous = importlib.util.module_from_spec(previous_spec)
+        previous_spec.loader.exec_module(previous)
+        (previous_root / "instructions.md").write_bytes(path.with_name("instructions.md").read_bytes())
+        patches = {"ROOT": previous_root, "HOOK_ROOT": client_module.HOOK_ROOT, "SKILL_ROOT": client_module.SKILL_ROOT}
+        with patch.multiple(previous, **patches):
+            old = previous.Client(BINDING)
+            try:
+                old.configure(ORIGIN, SCOPE)
+                old.remember_identity(identity())
+                old_body = {"command": "task.create", "title": "Prepared before upgrade"}
+                with patch.object(previous, "http", side_effect=TimeoutError()), self.assertRaises(TimeoutError):
+                    old.command("create:original", old_body)
+                previous.save_text(old.directory / "work-continuations" / (ASSIGNMENT + ".json"), '{"workState":"saved before upgrade"}')
+                previous.save(old.directory / "mailbox.json", {"bindingId": BINDING, "generation": 1, "ackedThrough": 12})
+                return old.directory, old_body, old.journal_path("create:original")
+            finally:
+                old.close()
+
+    def test_upgrade_uses_v10_lock_and_original_command_id_and_keeps_existing_detector_binding(self):
+        previous, command, journal = self.configure_real_v10()
+        original = journal.read_bytes()
+        work = previous / "work-continuations" / (ASSIGNMENT + ".json")
+        original_work = work.read_bytes()
+        lock = (previous / "client.lock").stat().st_ino
+        wrapper = client_module.HOOK_ROOT / ("paperclip-muse-" + BINDING + ".sh")
+        other_hook = wrapper.with_name("unrelated.sh")
+        other_hook.write_text("unrelated\n")
+        with self.assertRaisesRegex(RuntimeError, "upgrade command first"):
+            client_module.Client(BINDING)
+        calls = []
+        def transport(url, body, token):
+            self.assertEqual(token, CREDENTIAL_NAME)
+            self.assertEqual(url, ORIGIN + "/api/muse/v1/queries")
+            calls.append(body)
+            return identity()
+        result = self.cli(["upgrade"], {}, transport)
+        self.assertEqual(result["statePath"], str(previous))
+        self.assertEqual(calls, [{"version": 1, "query": "identify"}, {"version": 1, "query": "identify", "clientVersion": "11"}])
+        self.assertEqual(journal.read_bytes(), original)
+        self.assertEqual(work.read_bytes(), original_work)
+        self.assertEqual((previous / "client.lock").stat().st_ino, lock)
+        self.assertFalse((client_module.ROOT / BINDING).exists())
+        self.assertIn('v11/detector.sh" "' + BINDING + '" v10', wrapper.read_text())
+        self.assertEqual(other_hook.read_text(), "unrelated\n")
+        self.assertIn('MUSE_STATE="$HOME/.config/paperclip-muse/v10/$MUSE_BINDING"', self.client.skill_path().read_text())
+        output, requests = self.run_detector(response={"version": 1, "signal": {"reference": "sha256:" + "a" * 64}}, wrapper=True)
+        self.assert_public_request(requests)
+        self.assertIn("v11/client.py", output)
+        def reconcile(url, body, token):
+            self.assertEqual(body, json.loads(original)["command"])
+            return {"status": "created", "issueId": ASSIGNMENT}
+        self.assertEqual(self.cli(["command", "--key", "create:original"], command, reconcile)["status"], "created")
+
+    def test_upgrade_checks_authenticated_scope_and_resumes_interrupted_publication(self):
+        previous, _, journal = self.configure_real_v10()
+        original = journal.read_bytes()
+        wrapper = client_module.HOOK_ROOT / ("paperclip-muse-" + BINDING + ".sh")
+        old_wrapper = wrapper.read_bytes()
+        old_skill = self.client.skill_path().read_bytes()
+        old_server = {**identity(), "supportedClientVersions": ["10"]}
+        detector = client_module.ROOT / "detector.sh"
+        detector_bytes = detector.read_bytes()
+        detector.unlink()
+        transport = Mock(return_value=identity())
+        with self.assertRaisesRegex(RuntimeError, "Install all three verified v11 assets"):
+            self.cli(["upgrade"], {}, transport)
+        transport.assert_not_called()
+        self.assertFalse((previous / "v11-upgrade.json").exists())
+        self.assertEqual(wrapper.read_bytes(), old_wrapper)
+        detector.write_bytes(detector_bytes)
+        for altered in ({"generation": 2}, {"agentId": ASSIGNMENT}, {"companyId": ASSIGNMENT}):
+            with self.subTest(altered=altered), self.assertRaises(RuntimeError):
+                self.cli(["upgrade"], {}, lambda *_: {**identity(), **altered})
+            self.assertFalse((previous / "v11-upgrade.json").exists())
+            self.assertEqual(wrapper.read_bytes(), old_wrapper)
+        unversioned_old_server = {key: value for key, value in old_server.items() if key != "supportedClientVersions"}
+        for response in (unversioned_old_server, old_server):
+            transport = Mock(return_value=response)
+            with self.assertRaisesRegex(RuntimeError, "has not advertised support"):
+                self.cli(["upgrade"], {}, transport)
+            transport.assert_called_once()
+            self.assertFalse((previous / "v11-upgrade.json").exists())
+            self.assertEqual(wrapper.read_bytes(), old_wrapper)
+            self.assertEqual(self.client.skill_path().read_bytes(), old_skill)
+        transport = Mock(side_effect=[identity(), RuntimeError("Synthetic registration failed")])
+        with self.assertRaisesRegex(RuntimeError, "registration failed"):
+            self.cli(["upgrade"], {}, transport)
+        self.assertEqual(transport.call_count, 2)
+        self.assertFalse((previous / "v11-upgrade.json").exists())
+        self.assertEqual(wrapper.read_bytes(), old_wrapper)
+        self.assertEqual(self.client.skill_path().read_bytes(), old_skill)
+        with patch.object(client_module, "save_text", side_effect=OSError("Synthetic failed publication")), self.assertRaises(OSError):
+            self.cli(["upgrade"], {}, lambda *_: identity())
+        self.assertEqual(wrapper.read_bytes(), old_wrapper)
+        self.assertFalse(json.loads((previous / "v11-upgrade.json").read_text())["published"])
+        with self.assertRaisesRegex(RuntimeError, "has not advertised support"):
+            self.cli(["status"], {}, lambda *_: old_server)
+        self.assertEqual(wrapper.read_bytes(), old_wrapper)
+        self.assertEqual(self.client.skill_path().read_bytes(), old_skill)
+        self.assertFalse(json.loads((previous / "v11-upgrade.json").read_text())["published"])
+        result = self.cli(["status"], {}, lambda *_: identity())
+        self.assertEqual(result["localClientVersion"], "11")
+        self.assertTrue(json.loads((previous / "v11-upgrade.json").read_text())["published"])
+        self.assertEqual(journal.read_bytes(), original)
+
+    def test_fresh_configuration_waits_for_authorized_version_before_publishing(self):
+        self.client.close()
+        shutil.rmtree(self.client.directory)
+        wrapper = client_module.HOOK_ROOT / ("paperclip-muse-" + BINDING + ".sh")
+        wrapper.unlink()
+        self.client.skill_path().unlink()
+        args = ["configure", "--origin", ORIGIN, "--company-id", SCOPE["companyId"], "--company-name", SCOPE["companyName"],
+                "--agent-id", SCOPE["agentId"], "--agent-name", SCOPE["agentName"]]
+        transport = Mock()
+        self.assertTrue(self.cli(args, {}, transport)["configured"])
+        transport.assert_not_called()
+        for supports in (["10"], ["10", "11"]):
+            if "11" in supports:
+                self.assertEqual(self.cli(["status"], {}, lambda *_: identity())["generation"], 1)
+                self.assertTrue(wrapper.exists())
+                self.assertTrue(self.client.skill_path().exists())
+                continue
+            with self.assertRaisesRegex(RuntimeError, "has not advertised support"):
+                self.cli(["status"], {}, lambda *_: {**identity(), "supportedClientVersions": supports})
+            self.assertFalse(wrapper.exists())
+            self.assertFalse(self.client.skill_path().exists())
+            self.assertFalse((self.client.directory / "receiver.json").exists())
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--receiver-sequence"]:

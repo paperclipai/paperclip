@@ -252,6 +252,67 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     return { user, company, agent, issue, deps, queue: createHeartbeatQueue(db, deps) };
   }
 
+  it.each(["assignment", "comment", "stale assignment", "denied assignment"] as const)("durably admits a direct %s once across concurrent retries", async kind => {
+    const f = await waitingConversationFixture();
+    const [issue] = await db.update(issues).set({
+      conversationAgentId: null, conversationUserId: null, conversationState: null, status: "todo",
+    }).where(eq(issues.id, f.issue.id)).returning();
+    const [requester] = await db.insert(agents).values({
+      companyId: f.company.id, name: "Paired requester", status: "idle", adapterType: "process",
+    }).returning();
+    const comment = kind === "comment" ? (await db.insert(issueComments).values({
+      companyId: f.company.id, issueId: issue.id, authorAgentId: requester.id, authorType: "agent", body: "An exact comment wake",
+    }).returning())[0] : undefined;
+    const receiptId = randomUUID();
+    const authorize = vi.fn(async () => {});
+    const opts = {
+      source: comment ? "automation" as const : "assignment" as const,
+      triggerDetail: "system" as const,
+      reason: comment ? "issue_commented" : "issue_assigned",
+      requestedByActorType: "agent" as const, requestedByActorId: requester.id, requestedByActorCompanyId: f.company.id,
+      idempotencyKey: `test-direct:${receiptId}`,
+      payload: { issueId: issue.id, ...(comment ? { commentId: comment.id } : {}) },
+      issueStateGuard: {
+        statuses: ["todo"], assigneeAgentId: f.agent.id,
+        statusVersion: issue.statusVersion + (kind === "stale assignment" ? 1 : 0),
+      },
+      durableIssueWake: {
+        id: receiptId, companyId: f.company.id, agentId: f.agent.id, requestedByAgentId: requester.id,
+        issueId: issue.id, commentId: comment?.id ?? null,
+        idempotencyKey: `test-direct:${receiptId}`, requestedAt: new Date(), authorize,
+      },
+    };
+    if (kind === "denied assignment") {
+      authorize.mockRejectedValueOnce(new Error("Current authorizer cannot schedule this task"));
+      await expect(f.queue.enqueueWakeup(f.agent.id, opts)).rejects.toThrow("Current authorizer");
+      expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, f.agent.id))).toHaveLength(0);
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agent.id))).toHaveLength(0);
+    }
+    const restarted = createHeartbeatQueue(db, f.deps);
+    const [first, retry] = await Promise.all([f.queue.enqueueWakeup(f.agent.id, opts), restarted.enqueueWakeup(f.agent.id, opts)]);
+    const receipts = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, f.agent.id));
+    expect(receipts).toHaveLength(1);
+    expect(receipts[0]).toMatchObject({
+      id: receiptId, companyId: f.company.id, agentId: f.agent.id, requestedByActorId: requester.id, idempotencyKey: opts.idempotencyKey,
+      payload: expect.objectContaining(opts.payload),
+    });
+    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agent.id));
+    if (kind === "stale assignment") {
+      expect(first).toBeNull();
+      expect(retry).toBeNull();
+      expect(receipts[0]).toMatchObject({ status: "skipped", reason: "issue_state_guard_mismatch", runId: null });
+      expect(runs).toHaveLength(0);
+    } else {
+      expect(runs).toHaveLength(1);
+      expect(first?.id).toBe(runs[0].id);
+      expect(retry?.id).toBe(runs[0].id);
+      expect(receipts[0].runId).toBe(runs[0].id);
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runs[0].id));
+      await expect(restarted.enqueueWakeup(f.agent.id, opts)).resolves.toMatchObject({ id: runs[0].id, status: "succeeded" });
+    }
+    expect(authorize).toHaveBeenCalledTimes(kind === "stale assignment" ? 0 : kind === "denied assignment" ? 2 : 1);
+  });
+
   async function waitingCompactionFixture() {
     const f = await waitingConversationFixture();
     const [agent] = await db.update(agents).set({ adapterType: "paperclip_runner", adapterConfig: { provider: "codex" } })

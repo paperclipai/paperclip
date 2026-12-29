@@ -42,6 +42,51 @@ For a single text message from the pairing operator in their current chat, Paper
 
 A successful background check confirms setup. If Muse’s background detector misses more than one minute of checks plus the reporting delay, the invitation and connection settings show a warning. A fresh check clears the warning. This does not change the agent’s permissions or prove the worker is running. Each assignment still needs its own acceptance. If an offer waits 30 seconds, the person who connected Muse can follow the main chat link to check for a request or safety notice. Paperclip cannot infer a private decision from receiver activity. If Muse declines a request, respect that decision and use Stop in Paperclip to cancel the outstanding offer. Inspect the original run before sending any new work. A denied cleanup check alone proves neither a revoked grant nor a stopped private worker.
 
+### Questions, changes and delegation
+
+Start in the personal Muse conversation and use the authenticated client for
+the named agent. Check `identify` for the current company, agent, binding,
+generation and supported operations. A public check only returns an opaque
+wake reference. It cannot look up a task.
+
+| User request | Client action | Expected result |
+| --- | --- | --- |
+| Who owns a task, what changed, or what does its plan say? | Use `task.list` or `task.search`, then `task.read`, `task.history` or `task.document.read` as needed. | Current authorized facts and a company task link. The question starts no run or workspace. |
+| Create a task or add a comment | Use `task.create` or `task.comment` once. | One agent-authored change. A plain create makes an unassigned Todo. A comment can notify the assignee. |
+| Find a person, agent or project, assign work, or edit a task | On a verified v11 client, use `person.list`, `agent.list`, `project.list`, then `task.create` or `task.update`. Clarify ambiguous names. | One requested change. A task in Backlog does not wake its assignee. Assigning an eligible Todo can schedule work. |
+| Research something or deliver a result | Use `turn.request` for new work or `work.request` for an eligible existing task assigned to Muse. | One assigned intake for new work, or the same task for existing work. Wait for normal Runner admission and native acceptance. |
+
+Updates support title, description, priority, one assignee and transitions
+between Backlog and Todo. Use Paperclip for approvals or other status changes.
+Direct access excludes private chats. New direct changes wait for managed work
+to settle. During an accepted assignment a separate question uses the
+connection's permissions and requires a current lease. Stop and unresolved
+native effects block that access.
+
+Use the same command key and body after a lost response. The v11 client
+resubmits that request to check current authority. A pending assignment
+notification resumes with its original queue receipt ID. A skipped admission
+is a failure. If admission is uncertain, reconcile that request before doing
+anything else. Never use a new turn to repeat a denied or uncertain change.
+
+For corrections, use the assignment's `get_task_history` with the pending
+`commentIds`. Incorporate the returned text before reporting. Paperclip
+checks the ID, body and current revision of each comment individually.
+Reading a mailbox reference alone leaves the correction pending.
+
+### Testing the v11 candidate
+
+Invitations continue to install v10 while the four v11 asset routes await
+Cloud deployment. Before testing v11, verify the exact manifest, client,
+detector and instructions hashes through tenant ingress. The unversioned
+`identify` response must include `"11"` in `supportedClientVersions`.
+Use the [v11 instructions](../server/src/services/scripts/v11/instructions.md)
+for a fresh installation or an explicit upgrade of an idle, verified v10
+binding. An upgrade keeps that binding's v10 state directory, lock and
+journal. Preserve unrelated hooks. Verify the expanded catalog using v11
+and check authenticated pickup separately. A local contract test cannot
+certify an installed detector.
+
 ### When background checks stop
 
 For an agent assigned directly to Muse, Paperclip keeps new tasks and chats queued once the last saved check is more than 90 seconds old. This allows one minute of silence and 30 seconds for reporting. The queue keeps the original run and wake request without starting a Runner or spending its acceptance window. Leave the message in place. Sending it again creates another request.

@@ -1,11 +1,16 @@
 import { z } from "zod";
+import { ISSUE_PRIORITIES } from "./constants.js";
 import { paperclipQuestionSetPayloadSchema } from "./validators/issue.js";
 
 export const MUSE_PROTOCOL_VERSION = 1 as const;
+// Keep the invitation on v10 until the Cloud ingress manifest serves v11.
 export const MUSE_ASSET_VERSION = 10 as const;
 export const MUSE_CLIENT_VERSION = "10" as const;
-export const MUSE_ASSET_VERSIONS = [1, 2, 3, 4, 5, 6, 7, 8, 9, MUSE_ASSET_VERSION] as const;
-const museClientVersion = z.enum(["2", "3", "4", "5", "6", "7", "8", "9", MUSE_CLIENT_VERSION]);
+export const MUSE_TASK_ACCESS_ASSET_VERSION = 11 as const;
+export const MUSE_TASK_ACCESS_CLIENT_VERSION = "11" as const;
+export const MUSE_ASSET_VERSIONS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, MUSE_TASK_ACCESS_ASSET_VERSION] as const;
+export const MUSE_SUPPORTED_CLIENT_VERSIONS = ["2", "3", "4", "5", "6", "7", "8", "9", "10", MUSE_TASK_ACCESS_CLIENT_VERSION] as const;
+const museClientVersion = z.enum(MUSE_SUPPORTED_CLIENT_VERSIONS);
 export const MUSE_PUBLIC_ROUTES = [
   { method: "GET", path: "/api/muse/v1/assets/1/manifest.json" },
   { method: "GET", path: "/api/muse/v1/assets/1/client.py" },
@@ -47,6 +52,10 @@ export const MUSE_PUBLIC_ROUTES = [
   { method: "GET", path: "/api/muse/v1/assets/10/client.py" },
   { method: "GET", path: "/api/muse/v1/assets/10/detector.sh" },
   { method: "GET", path: "/api/muse/v1/assets/10/instructions.md" },
+  { method: "GET", path: "/api/muse/v1/assets/11/manifest.json" },
+  { method: "GET", path: "/api/muse/v1/assets/11/client.py" },
+  { method: "GET", path: "/api/muse/v1/assets/11/detector.sh" },
+  { method: "GET", path: "/api/muse/v1/assets/11/instructions.md" },
   { method: "POST", path: "/api/muse/v1/pair" },
   { method: "POST", path: "/api/muse/v1/refresh" },
   { method: "POST", path: "/api/muse/v1/oauth/register" },
@@ -80,6 +89,7 @@ export const MUSE_ACCESS_TTL_MS = 15 * 60_000;
 export const MUSE_REFRESH_INACTIVITY_MS = 30 * 24 * 60 * 60_000;
 export const MUSE_CLEANUP_TTL_MS = 24 * 60 * 60_000;
 export const MUSE_IDLE_OPERATIONS = ["identify", "task.list", "task.search", "task.read", "task.history", "task.document.read", "task.create", "task.comment"] as const;
+export const MUSE_TASK_ACCESS_OPERATIONS = [...MUSE_IDLE_OPERATIONS, "agent.list", "person.list", "project.list", "task.update"] as const;
 const id = z.uuid();
 const boundedId = z.string().min(1).max(200);
 // Runtime correlation must also be representable by the native question bridge.
@@ -102,11 +112,31 @@ const progressText = z.string().trim().min(1).max(12000).refine(
 );
 const envelope = { version: z.literal(MUSE_PROTOCOL_VERSION) };
 const operation = { ...envelope, assignmentId: id, requestId: id };
+const directory = {
+  ...envelope, queryText: z.string().trim().min(1).max(200).optional(),
+  limit: z.int().min(1).max(50).optional(),
+};
+const taskFields = {
+  status: z.enum(["backlog", "todo"]).optional(),
+  priority: z.enum(ISSUE_PRIORITIES).optional(),
+};
+const taskTitle = z.string().trim().min(1).max(500);
+const taskDescription = z.string().max(16000);
+const oneAssignee = (value: { assigneeAgentId?: string | null; assigneeUserId?: string | null }) =>
+  value.assigneeAgentId === undefined || value.assigneeUserId === undefined;
 export const museCommandSchema = z.discriminatedUnion("command", [
   z.object({ ...envelope, command: z.literal("challenge.confirm"), nonce: z.string().min(1).max(200), requestId: id }).strict(),
   z.object({ ...envelope, command: z.literal("work.request"), issueId: id, requestId: id }).strict(),
   z.object({ ...envelope, command: z.literal("turn.request"), prompt: z.string().trim().min(1).max(16000), requestId: id }).strict(),
-  z.object({ ...envelope, command: z.literal("task.create"), requestId: id, title: z.string().trim().min(1).max(500), description: z.string().max(16000).optional(), parentId: id.optional(), projectId: id.optional() }).strict(),
+  z.object({ ...envelope, ...taskFields, command: z.literal("task.create"), requestId: id, title: taskTitle,
+    description: taskDescription.optional(), parentId: id.optional(), projectId: id.optional(),
+    assigneeAgentId: id.optional(), assigneeUserId: boundedId.optional(),
+  }).strict().refine(oneAssignee, "Specify just one assignee."),
+  z.object({ ...envelope, ...taskFields, command: z.literal("task.update"), requestId: id, issueId: id,
+    title: taskTitle.optional(), description: taskDescription.nullish(),
+    assigneeAgentId: id.nullish(), assigneeUserId: boundedId.nullish(),
+  }).strict().refine(oneAssignee, "Specify just one assignee.")
+    .refine(c => [c.title, c.description, c.priority, c.status, c.assigneeAgentId, c.assigneeUserId].some(v => v !== undefined), "Specify a task change."),
   z.object({ ...envelope, command: z.literal("task.comment"), requestId: id, issueId: id, body: z.string().trim().min(1).max(16000) }).strict(),
   z.object({ ...operation, command: z.literal("accept") }).strict(),
   z.object({ ...operation, command: z.literal("tool"), name: boundedId, arguments: z.record(z.string(), z.unknown()) }).strict(),
@@ -118,6 +148,9 @@ export const museCommandSchema = z.discriminatedUnion("command", [
 ]);
 export const museQuerySchema = z.discriminatedUnion("query", [
   z.object({ ...envelope, query: z.literal("identify"), clientVersion: museClientVersion.optional() }).strict(),
+  z.object({ ...directory, query: z.literal("agent.list"), after: id.optional() }).strict(),
+  z.object({ ...directory, query: z.literal("person.list"), after: boundedId.optional() }).strict(),
+  z.object({ ...directory, query: z.literal("project.list"), after: id.optional() }).strict(),
   z.object({ ...envelope, query: z.literal("mailbox"), after: z.number().int().nonnegative().default(0), includeOffer: z.literal(true).optional() }).strict(),
   z.object({ ...envelope, query: z.literal("assignment.read"), assignmentId: id }).strict(),
   z.object({ ...envelope, query: z.literal("input.pending"), assignmentId: id, nativeRequestId }).strict(),

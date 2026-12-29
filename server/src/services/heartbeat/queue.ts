@@ -1,3 +1,4 @@
+import { readDurableIssueWakeReceipt, recordDurableIssueWakeRefusal } from "../durable-issue-wakeup.js";
 import { managedSandboxRequired } from "../managed-sandbox-host-floor.js";
 import { QUEUED_MESSAGES_DELIVERED_REASON } from "../../modules/wake-queue/index.js";
 import { connectionIntentService } from "../connection-intents.js";
@@ -44,7 +45,7 @@ import { withExternalAdmissionGuard } from "../../modules/external-agents/index.
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
 import { normalizeAgentNameKey } from "./retries.js";
 import { GROK_CHAT_FOLLOW_UP_RUN_KEY, publishActiveDotComment } from "../dot-assignment-follow-up.js";
-import { publishActiveMuseComment } from "../muse-assignment-follow-up.js";
+import { MUSE_CHAT_FOLLOW_UP_RUN_KEY, publishActiveMuseComment } from "../muse-assignment-follow-up.js";
 import {
   type WakeupOptions,
   mergeCoalescedContextSnapshot,
@@ -4071,6 +4072,26 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       enrichedContextSnapshot.wakeReason === "issue_comment_mentioned";
     if (isMentionOnlyWake) return null;
 
+    const issueWake = opts.durableIssueWake;
+    if (issueWake) {
+      const guard = opts.issueStateGuard;
+      if (durableRequest || opts.durableDotRequest || opts.durableMuseRequest || executionWaitRequestId ||
+          opts.manualUserWake || opts.taskRetryRequestId || opts.failedRunId ||
+          issueWake.agentId !== agent.id || issueWake.companyId !== agent.companyId ||
+          issueWake.issueId !== issueId || payload?.issueId !== issueWake.issueId ||
+          issueWake.commentId !== (payload?.commentId ?? null) ||
+          (issueWake.commentId ? source !== "automation" || reason !== "issue_commented" ||
+            wakeCommentId !== issueWake.commentId : source !== "assignment" || reason !== "issue_assigned") ||
+          opts.requestedByActorType !== "agent" || opts.requestedByActorId !== issueWake.requestedByAgentId ||
+          opts.requestedByActorCompanyId !== issueWake.companyId || opts.idempotencyKey !== issueWake.idempotencyKey ||
+          !guard || guard.assigneeAgentId !== issueWake.agentId || guard.statuses.length !== 1 ||
+          !Number.isSafeInteger(guard.statusVersion)) {
+        throw conflict("Task wake request does not match its admission authority.");
+      }
+      const prior = await readDurableIssueWakeReceipt(db, issueWake);
+      if (prior) return prior.runId ? getRun(prior.runId) : null;
+    }
+
     const initialIssueId = issueId;
     const initialProjectId = readNonEmptyString(enrichedContextSnapshot.projectId);
     const prefetchedIssueIdForPauseHold =
@@ -4176,7 +4197,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // Overlap read-only wake prechecks with preflightIssueWake on the normal hot path
     // (no failedRunId retry or durable receipt replay).
     const canOverlapWakeReadWave = Boolean(
-      issueId && !opts.failedRunId && !durableRequest && !opts.durableDotRequest && !opts.durableMuseRequest,
+      issueId && !opts.failedRunId && !durableRequest && !opts.durableDotRequest && !opts.durableMuseRequest && !issueWake,
     );
     const overlappedWakeReadWave = canOverlapWakeReadWave ? startWakeReadWave() : null;
     overlappedWakeReadWave?.catch(() => {});
@@ -4209,6 +4230,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       }
       if (deliveryHeld || preflight.kind === "skipped") {
         if (overlappedWakeReadWave) await overlappedWakeReadWave.catch(() => {});
+        if (issueWake) {
+          const receipt = await recordDurableIssueWakeRefusal(db, issueWake, deliveryHeld ? "issue_delivery_held" : "issue_wake_preflight_refused");
+          return receipt.runId ? getRun(receipt.runId) : null;
+        }
         return null;
       }
       if (preflight.onboardingCompletion) enrichedContextSnapshot.onboardingCompletion = true;
@@ -4303,11 +4328,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         opts.idempotencyKey !== museRequest.idempotencyKey)) {
       throw conflict("Muse work request does not match its admission authority.");
     }
-    const receiptRequest = durableRequest ?? dotRequest ?? museRequest;
+    const receiptRequest = durableRequest ?? dotRequest ?? museRequest ?? issueWake;
     const durableReceiptFields = receiptRequest
       ? { id: receiptRequest.id, requestedAt: receiptRequest.requestedAt }
       : {};
     const existingDurableReceipt = async (queryDb: Db) => {
+      if (issueWake) return readDurableIssueWakeReceipt(queryDb, issueWake);
       if (!receiptRequest) return null;
       const receipt = await queryDb
         .select()
@@ -4345,7 +4371,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       }
       return receipt;
     };
-    const priorReceipt = await existingDurableReceipt(db);
+    const priorReceipt = issueWake ? null : await existingDurableReceipt(db);
     if (priorReceipt) {
       // Replaying an admission receipt is not fresh authority to dispatch it.
       // The normal queue owns dispatch and its current execution-policy checks.
@@ -4507,6 +4533,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       schedulingSuppression.suppressed &&
       schedulingSuppression.reason !== "task_drain"
     ) {
+      if (issueWake && schedulingSuppression.reason === "database_restore_in_progress") {
+        throw new HttpError(503, "Task wake admission is temporarily unavailable during database restore.", { retryable: true });
+      }
       await writeSkippedHeartbeatRequest("heartbeat.scheduling_suppressed", {
         reason: schedulingSuppression.reason,
       });
@@ -5133,6 +5162,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             return { kind: "skipped" as const };
           }
 
+          if (issueWake && isConversation(issue)) {
+            const receipt = await recordDurableIssueWakeRefusal(tx, issueWake, "issue_wake_conversation_unavailable");
+            return { kind: "durable" as const, receipt };
+          }
+
           // Completion can settle the conversation while admission is outside
           // the issue lock. Recheck the current state before persisting a wake.
           if (
@@ -5148,6 +5182,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               companyId: issue.companyId, issueId: issue.id, requestId: opts.taskRetryRequestId!,
               sourceRunId: readNonEmptyString(enrichedContextSnapshot.previousRunId)!,
             })) return { kind: "deferred" as const };
+          }
+          if (issueWake?.commentId) {
+            const [comment] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+              eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
+              eq(issueComments.id, issueWake.commentId), eq(issueComments.authorAgentId, issueWake.requestedByAgentId),
+              isNull(issueComments.deletedAt),
+            ));
+            if (!comment) {
+              const receipt = await recordDurableIssueWakeRefusal(tx, issueWake, "issue_wake_comment_unavailable");
+              return { kind: "durable" as const, receipt };
+            }
           }
           const issueStateGuard = opts.issueStateGuard;
           const activeMonitorRun = issueStateGuard?.monitorNextCheckAt === undefined ? null
@@ -5210,6 +5255,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             });
             return { kind: "skipped" as const };
           }
+          if (issueWake) await issueWake.authorize(tx);
 
           if (opts.failedRunId) {
             // The issue lock makes double-clicks and network retries adopt the
@@ -6214,7 +6260,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 && bindingId && activeExecutionRun.agentId === agentId && issue.assigneeAgentId === agentId
                 && reason === "issue_commented" && wakeCommentId && opts.allowRunCoalescing !== false
                 && enrichedContextSnapshot.forceFreshSession !== true && !explicitResumeSession && !opts.manualUserWake
-                && !enrichedContextSnapshot.interactionId && !payload?.interactionId && !receiptRequest) {
+                && !enrichedContextSnapshot.interactionId && !payload?.interactionId && (!receiptRequest || issueWake)) {
               // Receipt consumption uses the same issue -> wake -> run -> guard ->
               // binding order. Lock before publishing, then reuse these wake rows.
               pendingFollowUps = await tx.select().from(agentWakeupRequests).where(and(
@@ -6243,13 +6289,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 wake.payload?.[followUpPayloadKey] === assignmentId &&
                 wake.requestedByActorType === (opts.requestedByActorType ?? null) &&
                 wake.requestedByActorId === (opts.requestedByActorId ?? null));
-              if (pending) await tx.update(agentWakeupRequests).set({
+              if (pending && !issueWake) await tx.update(agentWakeupRequests).set({
                 payload: withQueuedCommentIdsInWakePayload(pending.payload,
                   [...new Set([...queuedCommentIdsFromWakePayload(pending.payload), wakeCommentId!])]),
                 coalescedCount: pending.coalescedCount + 1, updatedAt: new Date(),
               }).where(and(eq(agentWakeupRequests.id, pending.id), eq(agentWakeupRequests.companyId, agent.companyId),
                 eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.status, "deferred_issue_execution")));
-              else await tx.insert(agentWakeupRequests).values({ companyId: agent.companyId, agentId, source, triggerDetail,
+              else await tx.insert(agentWakeupRequests).values({ ...durableReceiptFields, companyId: agent.companyId, agentId, source, triggerDetail,
                 reason, payload: withQueuedCommentIdsInWakePayload({ ...payload, issueId: issue.id,
                   [followUpPayloadKey]: followUp.assignmentId,
                   [DEFERRED_WAKE_CONTEXT_KEY]: enrichedContextSnapshot }, [wakeCommentId!]),
@@ -6275,7 +6321,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
             // The offer may not exist yet. Remember which execution this
             // ordinary chat send was deferred behind without consuming it.
-            const grokChatFollowUp = followUpProvider === "grok_bot" && bindingId &&
+            const preOfferChatFollowUp = (followUpProvider === "grok_bot" || museFollowUp) && bindingId &&
               activeExecutionRun.agentId === agentId && issue.conversationAgentId === agentId && issue.assigneeAgentId === agentId &&
               issue.conversationUserId && opts.requestedByActorType === "user" &&
               opts.requestedByActorId === issue.conversationUserId &&
@@ -6312,7 +6358,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               contextSnapshot: enrichedContextSnapshot,
               source,
               triggerDetail,
-              payload: grokChatFollowUp ? { ...payload, [GROK_CHAT_FOLLOW_UP_RUN_KEY]: activeExecutionRun.id } : payload,
+              payload: preOfferChatFollowUp ? { ...payload,
+                [museFollowUp ? MUSE_CHAT_FOLLOW_UP_RUN_KEY : GROK_CHAT_FOLLOW_UP_RUN_KEY]: activeExecutionRun.id } : payload,
               requestedByActorType: opts.requestedByActorType ?? null,
               requestedByActorId: opts.requestedByActorId ?? null,
               idempotencyKey: opts.idempotencyKey ?? null,

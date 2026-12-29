@@ -10,11 +10,11 @@ import { and, asc, desc, eq, getTableColumns, gt, inArray, isNotNull, isNull, sq
 import { isCanonicalUuid } from "../../database-id-filter.js";
 import { alias } from "drizzle-orm/pg-core";
 import { z } from "zod";
-import { agents, companies, projects, activityLog, heartbeatRuns, issues, issueComments, issueDocuments, documents, nativeRunFinalizations, agentWakeupRequests,
+import { agents, companies, activityLog, heartbeatRuns, issues, issueComments, issueDocuments, documents, nativeRunFinalizations, agentWakeupRequests,
   museAgentBindings as bindings, museCredentials as credentials, museRunnerAssignments as assignments, museRunnerOperations as operations,
   museMailboxItems as mailbox, museInputDeliveries as inputs, museIdleReceipts as idleReceipts, externalAgentHolds as holds,
   museReceiverContactBuckets, mcpOauthGrants, mcpOauthTokens, type Db } from "@paperclipai/db";
-import { MUSE_TICKET_TTL_MS, MUSE_CLEANUP_TTL_MS, MUSE_RESOURCE_PATH, museStopBoundarySchema, MUSE_ASSET_VERSION, type AgentConnectionSubject, type MuseBinding, type MuseCommand,
+import { MUSE_TICKET_TTL_MS, MUSE_CLEANUP_TTL_MS, MUSE_RESOURCE_PATH, MUSE_SUPPORTED_CLIENT_VERSIONS, MUSE_IDLE_OPERATIONS, MUSE_TASK_ACCESS_OPERATIONS, MUSE_TASK_ACCESS_CLIENT_VERSION, museStopBoundarySchema, MUSE_ASSET_VERSION, type AgentConnectionSubject, type MuseBinding, type MuseCommand,
   type MuseQuery, type MusePairing, type MuseStopBoundary, type MuseQualificationEvidence, type MuseQualificationBeginResult, museDetectorCleanupAttestationSchema, type MuseDetectorCleanupEvidence, type MuseDetectorCleanupAttestationInput } from "@paperclipai/shared";
 import { externalOperationDigest, parsePaperclipQuestionSet, type MuseBindingSnapshot, type ExternalProviderPort, type ExternalProviderOperation } from "../../vendor/paperclip-runner/index.js";
 import { conflict, forbidden, HttpError, notFound, unprocessable } from "../../errors.js";
@@ -24,12 +24,12 @@ import { updateAgentConfigurationInTransaction } from "../../services/agent-conf
 import { canConfigureAgentConnection, requestAgentLifecycleRecheckInTransaction } from "../agent-lifecycle/index.js";
 import { authorizationService, canActorReadIssuePrivacy, issueReadSqlCondition, type AuthorizationActor } from "../../services/authorization.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../../services/activity-log.js";
-import { issueService } from "../../services/issues.js";
-import { resolveCoreTrustPreset } from "../../services/trust-preset-resolver.js";
-import { assertLowTrustTaskCreationAllowed, assertLowTrustTaskWriteAllowed } from "../../services/low-trust-privacy.js";
-import { normalizeIssueExecutionPolicy } from "../../services/issue-execution-policy.js";
+import { issueService, executeIssuePostCommitActions, type IssuePostCommitAction } from "../../services/issues.js";
+import type { MuseDirectWake } from "./muse-direct.js";
+import { assertMuseDirectRead, assertMuseDirectWrite, readPendingMuseWake, requireTaskClient } from "./muse-direct-access.js";
+import { assertLowTrustTaskWriteAllowed } from "../../services/low-trust-privacy.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "../../services/native-runtime/native-review-participant.js";
-import { withExternalAdmissionGuard, assertNoExternalOverlap, type ExternalAdmissionTransaction } from "./admission.js";
+import { withExternalAdmissionGuard, type ExternalAdmissionTransaction } from "./admission.js";
 import { createNativeExternalBroker } from "./native-broker.js";
 import { consumeMuseHistoryReceipt } from "../../services/muse-assignment-follow-up.js";
 import type { heartbeatService } from "../../services/heartbeat.js";
@@ -169,30 +169,48 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
   async function subjectBinding(s:AgentConnectionSubject,ready=true) {
     return (await subjectContext(s,ready)).binding;
   }
-  async function canReadIssue(authorization:ReturnType<typeof authorizationService>,actor:AuthorizationActor,issue:Pick<typeof issues.$inferSelect,"id"|"companyId"|"projectId"|"parentId"|"assigneeAgentId"|"assigneeUserId"|"status"|"originKind"|"originId">) {
-    const scope={issueId:issue.id,projectId:issue.projectId,parentIssueId:issue.parentId,assigneeAgentId:issue.assigneeAgentId,assigneeUserId:issue.assigneeUserId};
-    // decide intersects the agent, responsible user and current authorizer;
-    // privacy SQL alone does not enforce the ordinary work/trust boundary.
-    return (await authorization.decide({actor,action:"issue:read",resource:{type:"issue",companyId:issue.companyId,...scope,status:issue.status,originKind:issue.originKind,originId:issue.originId},scope})).allowed;
+  function readResource(issue: Pick<typeof issues.$inferSelect, "id" | "companyId" | "projectId" | "parentId" |
+    "assigneeAgentId" | "assigneeUserId" | "status" | "originKind" | "originId">) {
+    return { type: "issue" as const, companyId: issue.companyId, issueId: issue.id, projectId: issue.projectId,
+      parentIssueId: issue.parentId, assigneeAgentId: issue.assigneeAgentId, assigneeUserId: issue.assigneeUserId,
+      status: issue.status, originKind: issue.originKind, originId: issue.originId };
   }
   async function assertIssue(s:AgentConnectionSubject,issueId:string,runResponsibleUserId?:string|null,database:Db|ExternalAdmissionTransaction=db,runId?:string) {
     const actor=agentActor(s,runId,runResponsibleUserId);
     const conditions=[eq(issues.companyId,s.companyId),eq(issues.id,issueId),await issueReadSqlCondition(database,actor),isNull(issues.hiddenAt),isNull(issues.harnessKind)];
     const [issue]=await database.select().from(issues).where(and(...conditions));
-    if(!issue||!await canReadIssue(authorizationService(database),actor,issue)) throw notFound("Task is unavailable to the current Muse agent and authorizer.");
+    // The batch decision reads current issue, actor and policy state together.
+    // A SQL privacy predicate alone cannot authorize a task outside a trust boundary.
+    const [decision] = issue ? await authorizationService(database).decideReads(actor, [readResource(issue)], { requireExistingIssues: true }) : [];
+    if (!issue || !decision?.allowed) throw notFound("Task is unavailable to the current Muse agent and authorizer.");
     return issue;
   }
-  async function listReadableIssues(s:AgentConnectionSubject,q:Extract<MuseQuery,{query:"task.list"|"task.search"}>) {
+  function taskUrl(prefix: string, issue: Pick<typeof issues.$inferSelect, "id" | "identifier">) {
+    const origin = connectionResource().slice(0, -MUSE_RESOURCE_PATH.length);
+    return `${origin}/${encodeURIComponent(prefix)}/issues/${encodeURIComponent(issue.identifier ?? issue.id)}`;
+  }
+  async function directTask(s: AgentConnectionSubject, id: string, database: Db | ExternalAdmissionTransaction = db) {
+    const issue = await assertIssue(s, id, undefined, database);
+    const { isOrdinaryMuseTask } = await import("./muse-direct.js");
+    if (!isOrdinaryMuseTask(issue)) throw notFound("Task is unavailable to the current Muse agent and authorizer.");
+    return issue;
+  }
+  async function listReadableIssues(s:AgentConnectionSubject,q:Extract<MuseQuery,{query:"task.list"|"task.search"}>,prefix:string) {
     const actor=agentActor(s),condition=await issueReadSqlCondition(db,actor),authorization=authorizationService(db);
-    const tasks:Array<Pick<typeof issues.$inferSelect,"id"|"identifier"|"title"|"status"|"assigneeAgentId">>=[];
+    const { isOrdinaryMuseTask } = await import("./muse-direct.js");
+    const tasks:Array<Pick<typeof issues.$inferSelect,"id"|"identifier"|"title"|"status"|"assigneeAgentId"|"assigneeUserId"> & {url:string}>=[];
     let cursor=q.after,scanned=0;
     // Bound ordinary decisions without exposing the last denied candidate as
     // a cursor. Search can narrow collections beyond this 200-candidate limit.
     while(scanned<200) {
-      const candidates=await db.select({id:issues.id,companyId:issues.companyId,identifier:issues.identifier,title:issues.title,status:issues.status,projectId:issues.projectId,parentId:issues.parentId,assigneeAgentId:issues.assigneeAgentId,assigneeUserId:issues.assigneeUserId,originKind:issues.originKind,originId:issues.originId}).from(issues).where(and(eq(issues.companyId,s.companyId),condition,isNull(issues.hiddenAt),isNull(issues.harnessKind),cursor?gt(issues.id,cursor):undefined,q.query==="task.search"?sql`(${issues.title} ilike ${`%${q.text}%`} or ${issues.description} ilike ${`%${q.text}%`})`:undefined)).orderBy(asc(issues.id)).limit(50);
-      for(const issue of candidates) {
+      const candidates=await db.select({id:issues.id,companyId:issues.companyId,identifier:issues.identifier,title:issues.title,status:issues.status,projectId:issues.projectId,parentId:issues.parentId,assigneeAgentId:issues.assigneeAgentId,assigneeUserId:issues.assigneeUserId,originKind:issues.originKind,originId:issues.originId,scope:issues.scope,conversationAgentId:issues.conversationAgentId,conversationUserId:issues.conversationUserId}).from(issues).where(and(eq(issues.companyId,s.companyId),condition,isNull(issues.hiddenAt),isNull(issues.harnessKind),cursor?gt(issues.id,cursor):undefined,q.query==="task.search"?sql`(${issues.title} ilike ${`%${q.text}%`} or ${issues.description} ilike ${`%${q.text}%`})`:undefined)).orderBy(asc(issues.id)).limit(50);
+      const decisions = await authorization.decideReads(actor, candidates.map(readResource), { requireExistingIssues: true });
+      for (const [index, issue] of candidates.entries()) {
         scanned++;cursor=issue.id;
-        if(await canReadIssue(authorization,actor,issue))tasks.push({id:issue.id,identifier:issue.identifier,title:issue.title,status:issue.status,assigneeAgentId:issue.assigneeAgentId});
+        if(isOrdinaryMuseTask(issue) && decisions[index]?.allowed) tasks.push({
+          id:issue.id,identifier:issue.identifier,title:issue.title,status:issue.status,
+          assigneeAgentId:issue.assigneeAgentId,assigneeUserId:issue.assigneeUserId,url:taskUrl(prefix,issue),
+        });
         if(tasks.length===50)return {tasks,nextCursor:tasks.at(-1)!.id};
       }
       if(candidates.length<50)return {tasks,nextCursor:tasks.at(-1)?.id??null};
@@ -268,7 +286,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
         ...(direct ? [DIRECT_CHAT_INSTRUCTIONS,
           "For a short answer put the exact reply in the paperclip_finish summary. Finish with the accepted completionReport. Do not send a separate comment or progress message for that answer."] : []),
         "Observe native acceptance before any task effect. Check the mailbox for corrections before completing work.",
-        "Use one get_task_history read under the same active lease for outstanding follow_up items. Match each referenced commentId and incorporate it into your continuation before finishing. A reference alone grants no authority.",
+        "Use one get_task_history read with commentIds under the same active lease for outstanding follow_up items. Match each commentId and its current updatedAt revision, then save the complete correction in your continuation before finishing. A reference alone grants no authority.",
       ].join("\n\n"),
       accounting: {usage:null,cost:null},
     };
@@ -632,7 +650,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
         publications.forEach(publishActivity);
         return {status:"ready",bindingId:b.id,generation:b.generation};
       }
-      if(c.command==="task.create"||c.command==="task.comment")return idleMutation(s,c);
+      if(c.command==="task.create"||c.command==="task.comment"||c.command==="task.update")return idleMutation(s,c);
       if(c.command==="work.request"||c.command==="turn.request")return requestWork(s,c);
       const input=c.command==="accept"?{}:c.command==="tool"?{name:c.name,arguments:c.arguments}:c.command==="progress"?{text:c.text}:c.command==="finish"?{result:c.result}:c.command==="renew"?{expiresAtUnixMs:c.expiresAtUnixMs}:c.command==="request_user_input"?{requestId:c.nativeRequestId,questionSet:c.questionSet}:{requestId:c.nativeRequestId,inputDigest:c.inputDigest};
       return operation(s,c.assignmentId,c.requestId,c.command,input,c.command==="consume_input"?{continuationReceiptId:c.continuationReceiptId,continuationPersisted:c.continuationPersisted}:undefined);
@@ -650,6 +668,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
           const [current]=await tx.select().from(bindings).where(and(eq(bindings.id,b.id),eq(bindings.companyId,s.companyId),eq(bindings.agentId,s.agentId),eq(bindings.generation,s.generation),isNull(bindings.revokedAt))).for("update");
           if(!current)throw forbidden("Muse connection authority is unavailable.");
           await assertMuseSubjectCredential(tx,s,connectionResource());await assertMuseCurrentAuthority(tx,current,true);
+          if (Number(current.clientVersion) >= Number(q.clientVersion)) return;
           await tx.update(bindings).set({clientVersion:q.clientVersion}).where(and(eq(bindings.id,current.id),eq(bindings.generation,s.generation),isNull(bindings.revokedAt)));
         }));
         // The challenge verifies a reply before the hire finishes. Reuse the
@@ -659,7 +678,9 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
           && agent.lifecycleState === "ready" && agent.status !== "paused" && agent.noLifecycleHolds;
         return { companyId:b.companyId, agentId:b.agentId, bindingId:b.id, generation:b.generation,
           authorizingUserId:b.operatorId, backgroundReplyVerified, setupComplete,
-          idleOperations:["identify","task.list","task.search","task.read","task.history","task.document.read","task.create","task.comment"],
+          supportedClientVersions: MUSE_SUPPORTED_CLIENT_VERSIONS,
+          idleOperations: q.clientVersion === MUSE_TASK_ACCESS_CLIENT_VERSION
+            ? MUSE_TASK_ACCESS_OPERATIONS : MUSE_IDLE_OPERATIONS,
           usage:null, cost:null };
       }
       if(q.query==="mailbox") {
@@ -695,16 +716,26 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
       }
       if(q.query==="operation.receipt") return nativeBroker.operationStatus(s,q.assignmentId,q.requestId);
       if(q.query==="input.pending") {const {a}=await authorizeAssignment(s,q.assignmentId);const [delivery]=await db.select().from(inputs).where(and(eq(inputs.assignmentId,a.id),eq(inputs.requestId,q.nativeRequestId),eq(inputs.turnId,a.turnId)));return delivery?{assignmentId:a.id,bindingId:b.id,generation:b.generation,requestId:delivery.requestId,turnId:delivery.turnId,inputDigest:delivery.inputDigest,response:delivery.response,consumed:!!delivery.consumedAt}:{status:"pending"};}
-      if(q.query==="task.list"||q.query==="task.search")return listReadableIssues(s,q);
-      const issue=await assertIssue(s,q.issueId);
-      if(q.query==="task.read")return {task:issue};
+      const directory = q.query === "agent.list" || q.query === "person.list" || q.query === "project.list";
+      if (directory) requireTaskClient(b);
+      await assertMuseDirectRead(db, s, agent, async id => (await authorizeAssignment(s, id)).a.status === "accepted");
+      if (directory) return (await import("./muse-direct.js")).readMuseDirectory(db, s, q);
+      if(q.query==="task.list"||q.query==="task.search")return listReadableIssues(s,q,agent.companyPrefix);
+      const issue=await directTask(s,q.issueId);
+      const url = taskUrl(agent.companyPrefix, issue);
+      if (q.query === "task.read") {
+        const { id, companyId, identifier, title, description, status, priority, parentId, projectId,
+          assigneeAgentId, assigneeUserId, createdAt, updatedAt, completedAt } = issue;
+        return { task: { id, companyId, identifier, title, description, status, priority, parentId, projectId,
+          assigneeAgentId, assigneeUserId, createdAt, updatedAt, completedAt, url } };
+      }
       if(q.query==="task.history") {
         const comments=await issueService(db).listComments(issue.id,{limit:100});
-        return {comments};
+        return {comments, url};
       }
       const [document]=await db.select({key:issueDocuments.key,title:documents.title,body:documents.latestBody,revision:documents.latestRevisionNumber}).from(issueDocuments).innerJoin(documents,and(eq(documents.id,issueDocuments.documentId),eq(documents.companyId,s.companyId))).where(and(eq(issueDocuments.companyId,s.companyId),eq(issueDocuments.issueId,issue.id),eq(issueDocuments.key,q.key)));
       if(!document)throw notFound("Document not found.");
-      return {document};
+      return {document, url};
     },
     async cleanup(s:AgentConnectionSubject,command:{command:"control.inspect"}|{command:"worker.quiescent";boundary:MuseStopBoundary;requestId:string}) {
       const publications: ActivityPublication[] = [];
@@ -819,83 +850,136 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
       throw new HttpError(503, "Muse invitation setup is still completing. Retry this request shortly.", { retryable: true });
     }
   }
-  async function idleMutation(s:AgentConnectionSubject,c:Extract<MuseCommand,{command:"task.create"|"task.comment"}>,assignToSelf=false) {
+  async function authorizeTaskEffect(tx: ExternalAdmissionTransaction, s: AgentConnectionSubject,
+    issue: typeof issues.$inferSelect, action: "issue:comment" | "issue:mutate" | "tasks:assign") {
+    const authorization = authorizationService(tx);
+    const resource = readResource(issue);
+    const scope = { issueId: issue.id, projectId: issue.projectId, parentIssueId: issue.parentId,
+      assigneeAgentId: issue.assigneeAgentId, assigneeUserId: issue.assigneeUserId };
+    for (const actor of [agentActor(s), authorizerActor(s)]) {
+      const decision = await authorization.decide({ actor, action, resource, scope });
+      if (!decision.allowed) throw forbidden(decision.explanation);
+    }
+    if (action === "issue:comment") await assertLowTrustTaskWriteAllowed(tx as unknown as Db, s.companyId, issue, agentActor(s));
+  }
+
+  async function authorizeWake(tx: ExternalAdmissionTransaction, s: AgentConnectionSubject, wake: MuseDirectWake) {
+    // The queue already holds the recipient task lock. A pending intent is
+    // not permission to enqueue after disconnect, reassignment or a grant loss.
+    const [current] = await tx.select().from(bindings).where(and(eq(bindings.companyId, s.companyId),
+      eq(bindings.agentId, s.agentId), eq(bindings.id, s.bindingId), eq(bindings.generation, s.generation),
+      isNull(bindings.revokedAt)));
+    if (!current || !await identity.enabled(tx)) throw forbidden("Muse connection authority is unavailable.");
+    await assertMuseSubjectCredential(tx, s, s.credentialSource === "oauth" ? connectionResource() : undefined);
+    const agent = await assertMuseCurrentAuthority(tx, current);
+    const issue = await directTask(s, wake.issue.id, tx);
+    if (!agent.noLifecycleHolds || agent.lifecycleState !== "ready" ||
+        await budgetServiceInTransaction(tx as unknown as Db).getInvocationBlock(s.companyId, s.agentId, { projectId: issue.projectId })) {
+      throw forbidden("Muse cannot schedule work while paused or over budget.");
+    }
+    await authorizeTaskEffect(tx, s, issue, wake.mutation === "comment" ? "issue:comment" : "tasks:assign");
+    if (wake.mutation === "update") await authorizeTaskEffect(tx, s, issue, "issue:mutate");
+  }
+
+  async function idleMutation(s:AgentConnectionSubject,c:Extract<MuseCommand,{command:"task.create"|"task.comment"|"task.update"|"work.request"}>,assignToSelf=false) {
     await authorizeIdleMutation(s);
+    const { applyMuseDirectTaskChange, museDirectCommentWake, queueMuseDirectTaskWake } = await import("./muse-direct.js");
     const digest=externalOperationDigest("tool",assignToSelf?{command:c,assigneeAgentId:s.agentId}:{command:c});
-    return db.transaction(async tx=>{
+    const publications: ActivityPublication[] = [];
+    const postCommitActions: IssuePostCommitAction[] = [];
+    const result = await db.transaction(async tx=>{
       // Task lock precedes admission and binding. Parent creation locks its
       // existing parent first; new issue rows cannot be owned by another tx.
       if(c.command==="task.create")await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${s.companyId}`},0))`);
-      const issueId=c.command==="task.comment"?c.issueId:c.parentId;
+      const issueId=c.command==="task.create"?c.parentId:c.issueId;
       if(issueId)await tx.select({id:issues.id}).from(issues).where(and(eq(issues.id,issueId),eq(issues.companyId,s.companyId))).for("update");
       return withExternalAdmissionGuard(tx,s.companyId,s.agentId,async()=>{
-        const [b]=await tx.select().from(bindings).where(and(eq(bindings.id,s.bindingId),eq(bindings.generation,s.generation),isNull(bindings.revokedAt))).for("update");
-        if(!b)throw forbidden("Muse binding was fenced.");await assertMuseSubjectCredential(tx,s,s.credentialSource==="oauth"?connectionResource():undefined);await assertMuseCurrentAuthority(tx,b);if((await inspectMuseConnectionCredential(tx,b,b.grantId?connectionResource():undefined)).state!=="active")throw forbidden("Muse credential authority is unavailable.");
+        const [b]=await tx.select().from(bindings).where(and(eq(bindings.id,s.bindingId),eq(bindings.companyId,s.companyId),eq(bindings.agentId,s.agentId),eq(bindings.generation,s.generation),isNull(bindings.revokedAt))).for("update");
+        if(!b)throw forbidden("Muse binding was fenced.");await assertMuseSubjectCredential(tx,s,s.credentialSource==="oauth"?connectionResource():undefined);const agent=await assertMuseCurrentAuthority(tx,b);if((await inspectMuseConnectionCredential(tx,b,b.grantId?connectionResource():undefined)).state!=="active")throw forbidden("Muse credential authority is unavailable.");
         const [old]=await tx.select().from(idleReceipts).where(and(eq(idleReceipts.bindingId,b.id),eq(idleReceipts.bindingGeneration,b.generation),eq(idleReceipts.requestId,c.requestId)));
         if(old){
           if(old.digest!==digest)throw conflict("Request ID reused with changed input.");
-          if(typeof old.outcome.issueId==="string"){
-            await assertIssue(s,old.outcome.issueId,undefined,tx);
-          }
-          return old.outcome;
+          if (old.companyId !== s.companyId || typeof old.outcome.issueId !== "string") throw forbidden("Invalid Muse receipt.");
+          await directTask(s,old.outcome.issueId,tx);
+          const { _pendingWake, ...outcome } = old.outcome;
+          return { outcome, wake: readPendingMuseWake(_pendingWake, c.command, c.requestId, outcome) };
         }
-        const authorization=authorizationService(tx as unknown as Db);
-        const actors=[agentActor(s),authorizerActor(s)];
-        const assertWrite=async(issue:typeof issues.$inferSelect,action:"issue:comment"|"issue:mutate")=>{
-          const resource={type:"issue" as const,companyId:s.companyId,issueId:issue.id,projectId:issue.projectId,parentIssueId:issue.parentId,
-            status:issue.status,assigneeAgentId:issue.assigneeAgentId,assigneeUserId:issue.assigneeUserId,originKind:issue.originKind,originId:issue.originId};
-          for(const actor of actors){const decision=await authorization.decide({actor,action,resource});if(!decision.allowed)throw forbidden(decision.explanation);}
-        };
+        // Older work requests predate the shared reservation. Do not let a
+        // direct write or a turn reuse one of their durable scheduler keys.
+        const [legacy] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+          eq(agentWakeupRequests.companyId, s.companyId), eq(agentWakeupRequests.agentId, s.agentId),
+          eq(agentWakeupRequests.idempotencyKey, `muse-work:${b.id}:${b.generation}:${c.requestId}`),
+        )).limit(1);
+        if (legacy) throw conflict("Request ID reused with changed input.");
+        if (c.command === "work.request") {
+          const issue = await directTask(s, c.issueId, tx);
+          assertWorkTarget(s, issue);
+          const outcome: Record<string, unknown> = { status: "reserved", issueId: issue.id };
+          await tx.insert(idleReceipts).values({ companyId: s.companyId, bindingId: b.id, bindingGeneration: b.generation,
+            requestId: c.requestId, digest, outcome });
+          return { outcome, wake: null };
+        }
+        if (c.command === "task.update" || (c.command === "task.create" &&
+            [c.status, c.priority, c.assigneeAgentId, c.assigneeUserId].some(value => value !== undefined))) {
+          requireTaskClient(b);
+        }
+        await assertMuseDirectWrite(tx, s, agent);
         let outcome:Record<string,unknown>;
+        let wake: MuseDirectWake | null;
         if(c.command==="task.comment") {
-          const issue=await assertIssue(s,c.issueId,undefined,tx);
-          await assertWrite(issue,"issue:comment");
-          await assertLowTrustTaskWriteAllowed(tx as unknown as Db,s.companyId,issue,agentActor(s));
+          const issue=await directTask(s,c.issueId,tx);
+          await authorizeTaskEffect(tx, s, issue, "issue:comment");
           const comment=await issueService(db).addComment(c.issueId,c.body,{agentId:s.agentId,onBehalfOfUserId:s.authorizingUserId},undefined,tx);
-          outcome={status:"commented",issueId:c.issueId,commentId:comment.id};
+          outcome={status:"commented",issueId:c.issueId,commentId:comment.id,url:taskUrl(agent.companyPrefix, issue)};
+          wake = museDirectCommentWake(s, issue, c.requestId, comment.id);
         } else {
-          const parent=c.parentId?await assertIssue(s,c.parentId,undefined,tx):null;
-          if(parent)await assertWrite(parent,"issue:mutate");
-          const projectId=c.projectId??parent?.projectId??null;
-          const scope={projectId,parentIssueId:c.parentId??null,assigneeAgentId:assignToSelf?s.agentId:null,assigneeUserId:null};
-          for(const actor of actors){
-            if(projectId){const projectAccess=await authorization.decide({actor,action:"project:read",resource:{type:"project",companyId:s.companyId,projectId}});if(!projectAccess.allowed)throw forbidden(projectAccess.explanation);}
-            const decision=await authorization.decide({actor,action:"tasks:assign",resource:{type:"issue",companyId:s.companyId,...scope},scope});
-            if(!decision.allowed)throw forbidden(decision.explanation);
-          }
-          const [agent]=await tx.select({companyId:agents.companyId,permissions:agents.permissions}).from(agents).where(and(eq(agents.id,s.agentId),eq(agents.companyId,s.companyId)));
-          const project=projectId?(await tx.select({companyId:projects.companyId,executionWorkspacePolicy:projects.executionWorkspacePolicy}).from(projects).where(and(eq(projects.id,projectId),eq(projects.companyId,s.companyId))))[0]:null;
-          const trust=resolveCoreTrustPreset({companyId:s.companyId,agent,project,issue:parent});
-          if(trust.kind==="denied")throw forbidden(trust.detail);
-          const lowTrustCreation=await assertLowTrustTaskCreationAllowed(tx as unknown as Db,s.companyId,{assigneeAgentId:scope.assigneeAgentId,parentId:c.parentId??null,projectId},agentActor(s));
-          const issueId=randomUUID();
-          const issue=await issueService(tx as unknown as Db).create(s.companyId,{id:issueId,title:c.title,description:c.description,parentId:c.parentId,projectId,status:"todo",assigneeAgentId:scope.assigneeAgentId,createdByAgentId:s.agentId,responsibleUserId:s.authorizingUserId,actorResponsibleUserId:s.authorizingUserId,
-            ...(lowTrustCreation?{visibility:lowTrustCreation.visibility}:trust.kind==="low_trust_review"?{visibility:"private" as const}:{}),
-            ...(trust.kind==="low_trust_review"?{executionPolicy:{...normalizeIssueExecutionPolicy({authorizationPolicy:{trustPreset:trust.preset,trustBoundary:trust.boundary}})}}:{}),
-          },tx);
-          outcome={status:"created",issueId:issue.id,identifier:issue.identifier};
+          const change = await applyMuseDirectTaskChange(tx, s, c, {
+            assertIssue: id => directTask(s, id, tx), assignToSelf, publications, postCommitActions,
+          });
+          outcome = { ...change.outcome, url: taskUrl(agent.companyPrefix, {
+            id: change.outcome.issueId, identifier: change.outcome.identifier,
+          }) };
+          wake = change.wake;
         }
-        await tx.insert(idleReceipts).values({companyId:s.companyId,bindingId:b.id,bindingGeneration:b.generation,requestId:c.requestId,digest,outcome});
-        await logActivity(tx as unknown as Db,{companyId:s.companyId,actorType:"agent",actorId:s.agentId,action:`muse.${c.command}`,entityType:"issue",entityId:String(outcome.issueId),details:{authorizingUserId:s.authorizingUserId,requestId:c.requestId}});
-        return outcome;
+        const stored = wake ? { ...outcome, _pendingWake: { version: 1, wake } } : outcome;
+        await tx.insert(idleReceipts).values({companyId:s.companyId,bindingId:b.id,bindingGeneration:b.generation,requestId:c.requestId,digest,outcome:stored});
+        await logActivity(tx as unknown as Db,{companyId:s.companyId,actorType:"agent",actorId:s.agentId,action:`muse.${c.command}`,entityType:"issue",entityId:String(outcome.issueId),details:{authorizingUserId:s.authorizingUserId,requestId:c.requestId}},publications);
+        return { outcome, wake };
       });
     });
+    publications.forEach(publishActivity);
+    await executeIssuePostCommitActions(db, postCommitActions);
+    if (result.wake) {
+      // Queue admission owns the stable wake primary key. If this process
+      // exits on either side of enqueue, the same request resumes that key.
+      const wake = result.wake;
+      await queueMuseDirectTaskWake(db, await heartbeat(), s, wake, tx => authorizeWake(tx, s, wake));
+      await db.update(idleReceipts).set({ outcome: result.outcome }).where(and(
+        eq(idleReceipts.companyId, s.companyId), eq(idleReceipts.bindingId, s.bindingId),
+        eq(idleReceipts.bindingGeneration, s.generation), eq(idleReceipts.requestId, c.requestId),
+        eq(idleReceipts.digest, digest),
+        sql`${idleReceipts.outcome} #>> '{_pendingWake,wake,receiptId}' = ${result.wake.receiptId}`,
+      ));
+    }
+    return result.outcome;
+  }
+  function assertWorkTarget(s: AgentConnectionSubject, issue: typeof issues.$inferSelect) {
+    if (issue.assigneeAgentId !== s.agentId || !["todo", "in_progress"].includes(issue.status)) {
+      throw conflict("Request work only for an eligible task assigned to this Muse agent.");
+    }
   }
   async function requestWork(s:AgentConnectionSubject,c:Extract<MuseCommand,{command:"work.request"|"turn.request"}>) {
     const b=await subjectBinding(s);
     const requestKey=`muse-work:${b.id}:${b.generation}:${c.requestId}`;
     const requestDigest=externalOperationDigest("tool",{command:c});
-    let issueId:string;
-    if(c.command==="turn.request") {
-      // Reserve and assign ordinary intake in the same task transaction, with
-      // both principals checked against the exact self-assignment scope.
-      const result=await idleMutation(s,{version:1,command:"task.create",requestId:c.requestId,title:c.prompt.slice(0,500),description:c.prompt},true);
-      issueId=String(result.issueId);
-    } else issueId=c.issueId;
     const receipt=async()=>(await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId,s.companyId),eq(agentWakeupRequests.agentId,s.agentId),eq(agentWakeupRequests.idempotencyKey,requestKey))).limit(1))[0];
     const replay=async(row:typeof agentWakeupRequests.$inferSelect)=>{
-      if(row.source!=="assignment"||row.requestedByActorType!=="agent"||row.requestedByActorId!==s.agentId||row.payload?.issueId!==issueId||row.payload?.museRequestId!==c.requestId||row.payload?.museBindingId!==b.id||row.payload?.museBindingGeneration!==b.generation||row.payload?.museRequestDigest!==requestDigest)throw conflict("Request ID reused with changed input.");
-      await assertIssue(s,issueId);
+      const issueId = c.command === "work.request" ? c.issueId : row.payload?.issueId;
+      if(typeof issueId !== "string" || !isCanonicalUuid(issueId) || row.source!=="assignment"||row.requestedByActorType!=="agent"||row.requestedByActorId!==s.agentId||row.payload?.issueId!==issueId||row.payload?.museRequestId!==c.requestId||row.payload?.museBindingId!==b.id||row.payload?.museBindingGeneration!==b.generation||row.payload?.museRequestDigest!==requestDigest)throw conflict("Request ID reused with changed input.");
+      await directTask(s,issueId);
+      if (["skipped", "cancelled", "failed"].includes(row.status)) {
+        return { status: "admission_failed", issueId, runId: row.runId, admissionStatus: row.status };
+      }
       const [run]=row.runId?await db.select({status:heartbeatRuns.status}).from(heartbeatRuns).where(and(eq(heartbeatRuns.id,row.runId),eq(heartbeatRuns.companyId,s.companyId),eq(heartbeatRuns.agentId,s.agentId))):[];
       if(run&&["failed","cancelled","timed_out"].includes(run.status))return {status:"admission_failed",issueId,runId:row.runId,admissionStatus:run.status};
       return {status:"requested",issueId,runId:row.runId};
@@ -903,16 +987,29 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
     // A retry reads its original receipt even after task completion. It never
     // creates fresh admission authority or a replacement run.
     const prior=await receipt();if(prior)return replay(prior);
-    const issue=await assertIssue(s,issueId);
-    if(issue.assigneeAgentId!==s.agentId||!["todo","in_progress"].includes(issue.status))throw conflict("Request work only for an eligible task assigned to this Muse agent.");
+    // Reserve the same namespace as direct effects before creating anything.
+    // New work gets a single self-assigned intake. Existing work has no intake.
+    const reservation = c.command === "turn.request"
+      ? await idleMutation(s, { version: 1, command: "task.create", requestId: c.requestId,
+          title: c.prompt.slice(0, 500), description: c.prompt }, true)
+      : await idleMutation(s, c);
+    const issueId = String(reservation.issueId);
+    const concurrent = await receipt();
+    if (concurrent) return replay(concurrent);
+    const issue = await directTask(s, issueId);
+    assertWorkTarget(s, issue);
     const hex=createHash("sha256").update(requestKey).digest("hex");
     const receiptId=`${hex.slice(0,8)}-${hex.slice(8,12)}-8${hex.slice(13,16)}-${((parseInt(hex[16]!,16)&3)|8).toString(16)}${hex.slice(17,20)}-${hex.slice(20,32)}`;
     try {
       // The existing wake receipt PK reserves identity in the same transaction
       // as its queued run, including requests competing under different issues.
-      const run=await(await heartbeat()).wakeup(s.agentId,{source:"assignment",triggerDetail:"system",reason:"issue_assigned",payload:{issueId,museRequestId:c.requestId,museBindingId:b.id,museBindingGeneration:b.generation,museRequestDigest:requestDigest},contextSnapshot:{issueId},idempotencyKey:requestKey,requestedByActorType:"agent",requestedByActorId:s.agentId,allowRunCoalescing:false,
+      await(await heartbeat()).wakeup(s.agentId,{source:"assignment",triggerDetail:"system",reason:"issue_assigned",payload:{issueId,museRequestId:c.requestId,museBindingId:b.id,museBindingGeneration:b.generation,museRequestDigest:requestDigest},contextSnapshot:{issueId},idempotencyKey:requestKey,requestedByActorType:"agent",requestedByActorId:s.agentId,allowRunCoalescing:false,
         durableMuseRequest:{id:receiptId,companyId:s.companyId,agentId:s.agentId,issueId,requestId:c.requestId,idempotencyKey:requestKey,requestedAt:new Date(),bindingId:b.id,bindingGeneration:b.generation,requestDigest}});
-      const reserved=await receipt();return reserved?replay(reserved):{status:"requested",issueId,runId:run?.id??null};
+      const reserved = await receipt();
+      if (reserved) return replay(reserved);
+      throw new HttpError(503, "Muse admission is unresolved. Retry with the same request ID.", {
+        code: "muse_admission_unresolved", retryable: true,
+      });
     } catch(error) {
       // Replay only this reservation's unique-key race, never an unrelated DB
       // failure or an uncertain native effect.
