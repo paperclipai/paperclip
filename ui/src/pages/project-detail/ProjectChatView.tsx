@@ -155,7 +155,7 @@ function useProjectChatRoomTimeline(companyId: string, projectId: string, laneId
     staleTime: PROJECT_CHAT_STALE_TIME_MS,
     enabled,
   });
-  const { data, hasNextPage, isFetchingNextPage, isFetchNextPageError, fetchNextPage, isError, refetch } = query;
+  const { data, hasNextPage, isFetchingNextPage, isFetchNextPageError, fetchNextPage, error, refetch } = query;
   const lanes = data?.pages[0]?.lanes ?? EMPTY_LANES;
   const content = useMemo(() => {
     const seen = new Set<string>();
@@ -176,9 +176,9 @@ function useProjectChatRoomTimeline(companyId: string, projectId: string, laneId
     loadingOlder: isFetchingNextPage,
     olderError: isFetchNextPageError,
     loadOlder: fetchNextPage,
-    failed: isError && !isFetchNextPageError,
+    failed: !data && error !== null,
     retry: refetch,
-  }), [content.entries, otherLanes, windowStart, hasNextPage, isFetchingNextPage, isFetchNextPageError, fetchNextPage, isError, refetch]);
+  }), [content.entries, otherLanes, windowStart, hasNextPage, isFetchingNextPage, isFetchNextPageError, fetchNextPage, data, error, refetch]);
   return { timeline, lanes, pending: query.isPending && query.fetchStatus !== "paused" };
 }
 
