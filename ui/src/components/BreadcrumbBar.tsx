@@ -176,9 +176,6 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
             const accessibleLabel = [crumb.label, crumb.identifier].filter(Boolean).join(" ");
             if (taskHeader && isLast) {
               return (
-                // Size from content (flex-auto, not flex-1) so the parent crumb and the
-                // identifier give up space before the task title does. The heading
-                // clips horizontally so its status icon cannot overlap the meta.
                 <BreadcrumbItem key={i} aria-current="page" className="min-w-0 flex-auto">
                   <div
                     ref={taskHeader}
@@ -197,8 +194,6 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
                         {crumb.label}
                       </span>
                     </span>
-                    {/* `contents` lets the identifier shrink first while the trailing
-                        badge (Live) keeps its full width; visibility still inherits. */}
                     <span data-slot="task-compact-meta" className="invisible contents text-label">
                       <span data-slot="task-title-identifier" className="min-w-0 shrink-100 truncate font-mono">{crumb.identifier}</span>
                       {crumb.trailing ? <span className="flex shrink-0 items-center">{crumb.trailing}</span> : null}
@@ -214,7 +209,7 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
                   className={cn(
                     isLast || isTask || isMobile ? "min-w-0" : "shrink-0",
                     !isLast && isMobile && (isTask ? "shrink max-w-24" : "shrink max-w-28"),
-                    isTask && !isLast && !isMobile && "min-w-12 max-w-(--breadcrumb-parent-max-width) shrink-100",
+                    isTask && !isLast && !isMobile && (crumb.control ? "shrink-0" : "min-w-12 max-w-(--breadcrumb-parent-max-width) shrink-100"),
                     (pinnedIdentifier || (isMobile && isLast)) && "flex-1",
                   )}
                 >

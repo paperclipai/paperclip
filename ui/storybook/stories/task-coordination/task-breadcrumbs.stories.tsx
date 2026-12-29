@@ -125,10 +125,6 @@ export const PrivateParentMobile: Story = {
   },
 };
 
-/**
- * Task detail header after the page title scrolls away: the compact heading
- * and its meta (identifier and Live badge) are visible in the breadcrumb bar.
- */
 function CompactTaskHeaderPreview({ parentTitle, title }: { parentTitle: string; title: string }) {
   const { setBreadcrumbs } = useBreadcrumbs();
   useEffect(() => {
@@ -178,12 +174,9 @@ export const CompactTaskHeaderNarrow: StoryObj<typeof CompactTaskHeaderPreview> 
     const parent = within(bar).getByRole("link", { name: /Monitor and improve/ }).getBoundingClientRect();
     const live = within(canvasElement).getByTestId("live-badge").getBoundingClientRect();
     const trail = bar.parentElement!.getBoundingClientRect();
-    // The task title keeps more room than the parent crumb and the identifier.
     await expect(title.width).toBeGreaterThan(parent.width);
     await expect(title.width).toBeGreaterThan(identifier.width);
-    // The status icon and title stay inside the heading, before the meta.
     await expect(heading.right).toBeLessThanOrEqual(identifier.left);
-    // The Live badge is fully inside the breadcrumb trail, not under the toolbar.
     await expect(live.width).toBeGreaterThan(0);
     await expect(live.right).toBeLessThanOrEqual(trail.right);
   },
