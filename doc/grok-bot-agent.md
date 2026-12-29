@@ -112,6 +112,11 @@ alone does not confirm an attachment. The list contains metadata for up to
 If the list is unavailable or truncated, explain that you could not verify
 the full list.
 
+After a completed managed finish, `paperclip_grok_get_task` can briefly wait
+for that same task's run to settle. If Paperclip says the work may still be
+finalizing, check the saved task in Paperclip or retry the read. Avoid repeating
+the write or starting another turn to verify it.
+
 For “Save this for later and assign the launch agent,” set the assignee and
 `status: "backlog"` to save it without scheduling work. Omit `status` to
 create it in `todo`.
