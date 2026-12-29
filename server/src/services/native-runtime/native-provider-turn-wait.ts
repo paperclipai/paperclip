@@ -110,9 +110,13 @@ export function nativeProviderStartedTurns(provider: NativeExecutionInput["provi
   return provider.kind === "acpx" && provider.agent === "claude";
 }
 
-export async function nativeProviderTurnWaitOptions(db: Db, scope: NativeRunScope): Promise<ProviderTurnWaitOptions> {
+export async function nativeProviderTurnWaitOptions(
+  db: Db,
+  scope: NativeRunScope,
+  options?: { skipPriorEventLookup?: boolean },
+): Promise<ProviderTurnWaitOptions> {
   return {
-    startedAtMs: await nativeProviderTurnWaitStartedAt(db, scope),
+    startedAtMs: options?.skipPriorEventLookup ? null : await nativeProviderTurnWaitStartedAt(db, scope),
     onWait: ({ signal }) => awaitPersonCommentDuringNativeRun(db, scope, signal),
   };
 }

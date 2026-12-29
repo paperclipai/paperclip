@@ -613,11 +613,12 @@ export async function prepareNativeSessionBootstrapPersistence(
     selectedSessionId: string;
     execution: NativeExecutionInput;
     restoringCheckpoint: boolean;
+    preloadedHasProviderEvents?: boolean;
   },
 ) {
-  const hasProviderEvents = (
-    await nativeSessionProviderEvidence(db, [input.run.id])
-  ).has(input.run.id);
+  const hasProviderEvents =
+    input.preloadedHasProviderEvents ??
+    (await nativeSessionProviderEvidence(db, [input.run.id])).has(input.run.id);
   const profile = record(input.run.runnerProfileJson);
   if (
     profile.nativeExecutionInput !== undefined &&

@@ -27,6 +27,10 @@ const taskChangeFields = {
 const taskFields = ["id", "companyId", "identifier", "status", "assigneeAgentId", "assigneeUserId"];
 const commentFields = ["id", "issueId", "authorAgentId"];
 
+function taskLink(origin: string, principal: McpPrincipal, id: unknown) {
+  return `${origin}/${pathId(principal.company.issuePrefix)}/issues/${pathId(id)}`;
+}
+
 function assertAgentWritePrincipal(principal: McpPrincipal, companyId: unknown, label: string) {
   const { actor, grant } = principal;
   if (
@@ -65,7 +69,7 @@ export function directTaskWrites(prefix: string, label: string, createKey: strin
           idempotencyKey: `${createKey}:${principal.grant.id}:${requestId}`,
         });
         const task = pick(result, taskFields);
-        return { task, url: `${origin}/${pathId(principal.company.issuePrefix)}/issues/${pathId(task.identifier ?? task.id)}` };
+        return { task, url: taskLink(origin, principal, task.identifier ?? task.id) };
       },
     },
     {
@@ -73,10 +77,11 @@ export function directTaskWrites(prefix: string, label: string, createKey: strin
       description: `Post a comment on a regular Paperclip task as the connected ${label} agent. The comment may notify the current assignee. Keep the same requestId on retries.`,
       write: true,
       schema: z.strictObject({ requestId, taskId, body: z.string().trim().min(1).max(50_000) }),
-      run: async (principal, args, api) => {
+      run: async (principal, args, api, origin) => {
         assertAgentWritePrincipal(principal, args.companyId, label);
         const result = await api(principal, "POST", `/issues/${pathId(args.taskId)}/comments`, { body: args.body });
-        return { comment: pick(result, commentFields) };
+        const comment = pick(result, commentFields);
+        return { comment, url: `${taskLink(origin, principal, args.taskId)}#comment-${pathId(comment.id)}` };
       },
     },
     {
@@ -87,10 +92,11 @@ export function directTaskWrites(prefix: string, label: string, createKey: strin
       schema: z.strictObject({ requestId, taskId, ...taskChangeFields })
         .refine((value) => Object.keys(taskChangeFields).some((key) => key in value), "Supply at least one change.")
         .refine(singleAssignee, assigneeError),
-      run: async (principal, args, api) => {
+      run: async (principal, args, api, origin) => {
         const { companyId, requestId, taskId, ...changes } = args;
         assertAgentWritePrincipal(principal, companyId, label);
-        return { task: pick(await api(principal, "PATCH", `/issues/${pathId(taskId)}`, changes), taskFields) };
+        const task = pick(await api(principal, "PATCH", `/issues/${pathId(taskId)}`, changes), taskFields);
+        return { task, url: taskLink(origin, principal, task.identifier ?? taskId) };
       },
     },
   ];

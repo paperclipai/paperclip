@@ -144,6 +144,7 @@ import { Router, type Request, type RequestHandler, type Response } from "expres
 import multer from "multer";
 import { z } from "zod";
 import { and, asc, desc, eq, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
+import { loadTaskGroups } from "../services/task-groups.js";
 import type { Db } from "@paperclipai/db";
 import type { ChatChannelService } from "../services/chat-channels.js";
 import { ANTIGRAVITY_SWARM_COMMAND, ANTIGRAVITY_SWARM_UNAVAILABLE, antigravitySwarmCommentRefusal, antigravitySwarmRequestFromComment, antigravitySwarmRequestRefusal, applyAntigravitySwarmMarkers, loadAntigravitySwarmCommentMarkers, loadAntigravitySwarmCommentMarkersForIssues, recordAntigravitySwarmRequest, withAntigravitySwarmMarkers } from "../services/antigravity-swarm.js";
@@ -6432,7 +6433,7 @@ export function issueRoutes(
       /** Used only to name the task in denial copy (plan §6). */
       identifier?: string | null;
     },
-    options: { allowVisibleIssueWrite?: boolean } = {},
+    options: { allowVisibleIssueWrite?: boolean; allowIdleMcpStatusChange?: boolean } = {},
   ) {
     if (!(await assertIssueReadAllowed(req, res, issue))) return false;
     if (req.actor.type !== "agent") return true;
@@ -6540,7 +6541,7 @@ export function issueRoutes(
       }
       return boundaryDecision;
     }
-    if (issue.status !== "in_progress") {
+    if (issue.status !== "in_progress" || options.allowIdleMcpStatusChange) {
       return boundaryDecision;
     }
     const runId = requireAgentRunId(req, res);
@@ -9612,6 +9613,7 @@ export function issueRoutes(
       canReadCompanyScope?: boolean;
       timing?: ReturnType<typeof createIssueListTiming>;
       skipEtag?: boolean;
+      includeTaskGroups?: boolean;
     } = {},
   ): Promise<IssueListPreparedResponse> {
     const timing = options.timing;
@@ -9830,15 +9832,27 @@ export function issueRoutes(
       };
     }
     const resolvedChannelPaths = channelPaths ?? new Map<string, string>();
+    const taskGroups = options.includeTaskGroups && req.actor.type === "board" && req.actor.userId && result.length > 0
+      ? await loadTaskGroups(db, {
+          companyId,
+          taskIds: result.map((issue) => issue.id),
+          viewerUserId: req.actor.userId,
+          readable: listFilters.readCondition ?? sql`true`,
+        })
+      : null;
     return {
       kind: "full",
-      body: result.map((issue) => ({
-        ...stripIssueClaimTokenHash(issue),
-        channelPath: issue.channelId ? (resolvedChannelPaths.get(issue.channelId) ?? null) : null,
-        successfulRunHandoff: handoffStates.get(issue.id) ?? null,
-        activeRecoveryAction: withoutRecoveryTextForSupportSession(req.actor, recoveryActionByIssue.get(issue.id) ?? null),
-        interruption: interruptions.get(issue.id) ?? null,
-      })),
+      body: result.map((issue) => {
+        const groupState = taskGroups?.get(issue.id);
+        return {
+          ...stripIssueClaimTokenHash(issue),
+          channelPath: issue.channelId ? (resolvedChannelPaths.get(issue.channelId) ?? null) : null,
+          successfulRunHandoff: handoffStates.get(issue.id) ?? null,
+          activeRecoveryAction: withoutRecoveryTextForSupportSession(req.actor, recoveryActionByIssue.get(issue.id) ?? null),
+          interruption: interruptions.get(issue.id) ?? null,
+          ...(groupState ? { taskGroup: groupState.group, taskGroupReason: groupState.reason } : {}),
+        };
+      }),
       pagination,
       serverTimingPhases: timing?.phases(),
     };
@@ -10315,12 +10329,16 @@ export function issueRoutes(
     // readCondition is a Drizzle SQL object with cyclic internal references;
     // actor identity already scopes the coordinator key, so only serializable
     // request filters belong in its normalized query.
+    const includeTaskGroups =
+      req.query.includeTaskGroup === "true" ||
+      req.query.includeTaskGroup === "1";
     const { readCondition: _readCondition, ...requestKeyFilters } = listFilters;
     const requestKey = issueListRequestKey({
       req,
       companyId,
       normalizedQuery: {
         ...requestKeyFilters,
+        includeTaskGroups,
         view,
       },
     });
@@ -10337,6 +10355,7 @@ export function issueRoutes(
           reportPagination: true,
           canReadCompanyScope,
           timing,
+          includeTaskGroups,
         });
       },
     });
@@ -16728,6 +16747,11 @@ export function issueRoutes(
       const mcpParticipationChange = req.actor.source === "mcp_oauth" &&
         ["status", "assigneeAgentId", "assigneeUserId", "blockedByIssueIds", "parentId", "projectId"].some(key => req.body[key] !== undefined);
       if (mcpParticipationChange) await assertMcpTaskParticipation(db, existing);
+      // Stop can leave an in-progress task with no execution owner. A direct
+      // status change by its assignee still goes through the locked MCP gates.
+      const allowIdleMcpStatusChange = isDirectMcpAgent(req) && req.body.status !== undefined &&
+        existing.status === "in_progress" && existing.assigneeAgentId === req.actor.agentId &&
+        !existing.checkoutRunId && !existing.executionRunId;
 
       assertNoAgentHostWorkspaceCommandMutation(
         req,
@@ -16756,7 +16780,7 @@ export function issueRoutes(
         req,
         res,
         existing,
-        { allowVisibleIssueWrite: true },
+        { allowVisibleIssueWrite: true, allowIdleMcpStatusChange },
       );
       if (!issueMutationAccess) return;
       if ((req.body.comment || req.body.summary) && !(await assertBoardCommentNotPaused(req, res, existing))) return;
@@ -18078,6 +18102,10 @@ export function issueRoutes(
                 assertDirectMcpAgentOrdinaryIssue(req, lockedIssue);
                 await lockAgentMcpMutation(tx, lockedIssue.companyId, req.actor, "update_task");
                 await assertLockedDirectMcpTaskUpdate(tx, req, lockedIssue, mcpParticipationChange);
+                if (allowIdleMcpStatusChange &&
+                  (lockedIssue.assigneeAgentId !== actor.agentId || lockedIssue.checkoutRunId || lockedIssue.executionRunId)) {
+                  throw conflict("The task's assignment or execution changed before the status update.");
+                }
                 if (lowTrustAgentWrite) {
                   await assertLowTrustTaskWriteAllowed(tx, existing.companyId, lockedIssue, req.actor);
                 }

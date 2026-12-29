@@ -186,6 +186,18 @@ export const addProjectAccessMemberSchema = z.object({
   subjectId: z.string().min(1),
 });
 
+export const projectChatTimelineQuerySchema = z.object({
+  cursor: z.string().max(1000).optional(),
+  limit: z.coerce.number().int().min(1).max(100).optional(),
+}).strict();
+
+export const createProjectChatMessageSchema = z.object({
+  body: z.string().trim().min(1).max(50_000),
+  clientRequestId: z.string().trim().min(1).max(200),
+}).strict();
+
+export type CreateProjectChatMessage = z.infer<typeof createProjectChatMessageSchema>;
+
 export type AddProjectAccessMember = z.infer<typeof addProjectAccessMemberSchema>;
 
 export type ProjectExecutionWorkspacePolicy = z.infer<typeof projectExecutionWorkspacePolicySchema>;

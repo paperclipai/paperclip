@@ -19,6 +19,14 @@ const taskSummaryFields = [
 ];
 const commentSummaryFields = ["id", "authorAgentId", "authorUserId", "createdAt"];
 const documentSummaryFields = ["id", "key", "title", "format", "latestRevisionId", "latestRevisionNumber", "updatedAt"];
+const attachmentPreviewLimit = 10;
+const attachmentPreviewSchema = z.array(z.object({
+  id: z.uuid(),
+  originalFilename: z.string().nullable(),
+  contentType: z.string(),
+  byteSize: z.number().int().nonnegative(),
+  createdAt: z.iso.datetime({ offset: true }),
+}));
 
 function ordinaryTask(issue: Record<string, unknown>) {
   return issue.scope !== "chat"
@@ -32,7 +40,7 @@ export async function readTaskCore(p: McpPrincipal, taskId: unknown, api: ApiDis
   if (typeof issue.id !== "string" || issue.companyId !== p.company.id || !ordinaryTask(issue)) {
     throw new McpApiError(404);
   }
-  return { issue, base: `/issues/${pathId(issue.id)}` };
+  return { issue, taskId: issue.id, base: `/issues/${pathId(issue.id)}` };
 }
 
 function previewText(key: string, value: unknown, limit: number) {
@@ -47,6 +55,28 @@ async function optionalRead(read: Promise<unknown>) {
     if (error instanceof McpApiError && (error.status === 403 || error.status === 404)) return null;
     throw error;
   }
+}
+
+async function readTaskAttachments(p: McpPrincipal, taskId: string, api: ApiDispatch) {
+  const unavailable = { status: "unavailable" } as const;
+  const result = await optionalRead(api(p, "GET", `/issues/${pathId(taskId)}/attachments`));
+  if (!Array.isArray(result) || result.some(value => {
+    const row = object(value);
+    return row.issueId !== taskId || row.companyId !== p.company.id;
+  })) return unavailable;
+  const preview = attachmentPreviewSchema.safeParse(result.slice(0, attachmentPreviewLimit));
+  if (!preview.success) return unavailable;
+  return {
+    status: "available" as const,
+    items: preview.data.map(({ id, originalFilename, contentType, byteSize, createdAt }) => ({
+      id,
+      ...previewText("originalFilename", originalFilename, 240),
+      ...previewText("contentType", contentType, 128),
+      byteSize,
+      createdAt,
+    })),
+    truncated: result.length > attachmentPreviewLimit,
+  };
 }
 
 async function readAssigneeName(p: McpPrincipal, issue: Record<string, unknown>, api: ApiDispatch) {
@@ -92,18 +122,20 @@ export function directTaskReads(prefix: string): Capability[] {
   return [
     {
       name: `${prefix}_get_task`,
-      description: "Read the current task, its assignee, document keys and newest comments. Supply the identifier or UUID directly. Includes visible blockers when the task is blocked or includeBlockers is true.",
+      description: "Read the current task, its assignee, document keys and newest comments. Supply the identifier or UUID directly. Includes visible blockers when the task is blocked or includeBlockers is true. Set includeAttachments to true to verify saved file metadata. Check attachments.status and attachments.truncated when reporting whether a file is attached.",
       schema: z.object({
         ...task,
         commentLimit: z.number().int().min(1).max(10).default(5),
         includeBlockers: z.boolean().optional(),
+        includeAttachments: z.boolean().optional().describe("Read metadata for up to 10 saved attachments on this task."),
       }).strict(),
       run: async (p, a, api, origin) => {
-        const { issue, base } = await readTaskCore(p, a.taskId, api);
-        const [comments, assigneeName, blockers] = await Promise.all([
+        const { issue, taskId, base } = await readTaskCore(p, a.taskId, api);
+        const [comments, assigneeName, blockers, attachments] = await Promise.all([
           api(p, "GET", `${base}/comments?order=desc&limit=${a.commentLimit}`),
           readAssigneeName(p, issue, api),
           issue.status === "blocked" || a.includeBlockers === true ? readBlockers(p, base, api) : null,
+          a.includeAttachments === true ? readTaskAttachments(p, taskId, api) : null,
         ]);
         return {
           task: {
@@ -118,6 +150,7 @@ export function directTaskReads(prefix: string): Capability[] {
           })),
           blockers,
           documents: rows(issue.documentSummaries).map((row) => pick(row, documentSummaryFields)),
+          ...(attachments ? { attachments } : {}),
         };
       },
     },

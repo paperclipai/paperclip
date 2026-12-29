@@ -28,6 +28,7 @@ import { LegacyUiSetting } from "@/components/LegacyUiSetting";
 import { ClassicWorkspaceSetting } from "@/components/ClassicWorkspaceSetting";
 import { ExperimentalDecChatLayoutSetting } from "@/components/ExperimentalDecChatLayoutSetting";
 import { ExperimentalMinichatSetting } from "@/components/ExperimentalMinichatSetting";
+import { ExperimentalProjectBasedChatsSetting } from "@/components/ExperimentalProjectBasedChatsSetting";
 import { describeError } from "@/api/errors";
 
 type WorktreeRunExecutionDisplayState =
@@ -224,6 +225,7 @@ export function InstanceExperimentalSettings() {
       <ClassicWorkspaceSetting />
       <ExperimentalDecChatLayoutSetting />
       <ExperimentalMinichatSetting />
+      <ExperimentalProjectBasedChatsSetting />
     </>
   );
 
@@ -269,6 +271,8 @@ export function InstanceExperimentalSettings() {
   // Streamlined left navigation and Streamlined UI are now standard;
   // their experimental opt-outs were retired, so neither surfaces a toggle here.
   const enableClassicTaskInterface = experimentalQuery.data?.enableClassicTaskInterface === true;
+  const enableSeparateInboxAndTaskList =
+    experimentalQuery.data?.enableCombinedInboxTasks === false;
   const enableIssuePlanDecompositions =
     experimentalQuery.data?.enableIssuePlanDecompositions === true;
   const enableExperimentalFileViewer =
@@ -296,7 +300,10 @@ export function InstanceExperimentalSettings() {
     "enableServerInfoDebugView",
     "enableIssuePlanDecompositions",
   ] satisfies InstanceFeatureKey[]).some(isVisible);
-  const showLegacySection = isVisible("enableClassicTaskInterface") || isVisible("enableGoalsSidebarLink");
+  const showLegacySection =
+    isVisible("enableClassicTaskInterface")
+    || isVisible("enableGoalsSidebarLink")
+    || isVisible("enableCombinedInboxTasks");
   return (
     <div className="max-w-6xl space-y-6">
       {header}
@@ -376,18 +383,6 @@ export function InstanceExperimentalSettings() {
           settingKey="enableCodeMode"
           managed={managedKeys.enableCodeMode}
           ariaLabel="Toggle Code Mode experimental setting"
-        />
-
-        <ExperimentalToggleCard
-          title="Combined Inbox + Task List"
-          description="In the Classic workspace, fold Inbox into Tasks. One Tasks row carries the unread badge, and a Views menu reaches every personal and organization task view."
-          footnote="Coordinator always includes personal views in Tasks. For Classic, turning this off restores its separate Inbox. No data changes."
-          checked={experimentalQuery.data?.enableCombinedInboxTasks ?? false}
-          onCheckedChange={(checked) => toggleMutation.mutate({ enableCombinedInboxTasks: checked })}
-          disabled={toggleMutation.isPending}
-          settingKey="enableCombinedInboxTasks"
-          managed={managedKeys.enableCombinedInboxTasks}
-          ariaLabel="Toggle combined inbox and task list experimental setting"
         />
 
         <ExperimentalToggleCard
@@ -542,6 +537,18 @@ export function InstanceExperimentalSettings() {
           settingKey="enableGoogleWorkspaceSelfManagedConnector"
           managed={managedKeys.enableGoogleWorkspaceSelfManagedConnector}
           ariaLabel="Toggle Google Workspace Paperclip Closed Beta connector setting"
+        />
+
+        <ExperimentalToggleCard
+          title="Claude Duet"
+          description="Invite an existing Claude Duet as a named agent. Ask Duet to check Paperclip for new messages and assignments."
+          footnote="Requires Paperclip Runner and an authenticated public HTTPS address. The connector is shared across your Claude account. Claude does not report usage or cost to Paperclip."
+          checked={experimentalQuery.data?.enableClaudeDuet === true}
+          onCheckedChange={(checked) => toggleMutation.mutate({ enableClaudeDuet: checked })}
+          disabled={toggleMutation.isPending}
+          settingKey="enableClaudeDuet"
+          managed={managedKeys.enableClaudeDuet}
+          ariaLabel="Toggle Claude Duet experimental setting"
         />
 
         <ExperimentalToggleCard
@@ -791,6 +798,21 @@ export function InstanceExperimentalSettings() {
             settingKey="enableGoalsSidebarLink"
             managed={managedKeys.enableGoalsSidebarLink}
             ariaLabel="Toggle goals sidebar link experimental setting"
+          />
+
+          <ExperimentalToggleCard
+            heading="h3"
+            title="Separate Inbox + Task List"
+            description="Restore the separate Inbox navigation item and pages in the Classic workspace instead of folding Inbox into Tasks."
+            footnote="Coordinator always includes personal views in Tasks. Turning this off returns to the default Combined Inbox + Task List. No data changes."
+            checked={enableSeparateInboxAndTaskList}
+            onCheckedChange={(checked) =>
+              toggleMutation.mutate({ enableCombinedInboxTasks: !checked })
+            }
+            disabled={toggleMutation.isPending}
+            settingKey="enableCombinedInboxTasks"
+            managed={managedKeys.enableCombinedInboxTasks}
+            ariaLabel="Toggle separate inbox and task list legacy setting"
           />
         </section>
       ) : null}

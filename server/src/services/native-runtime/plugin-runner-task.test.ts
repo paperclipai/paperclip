@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import {
   environmentTaskErrorCodeData,
+  environmentTaskResultSchema,
   PluginEnvironmentTaskError,
   readEnvironmentTaskErrorCode,
 } from "@paperclipai/plugin-sdk";
@@ -17,7 +18,7 @@ import {
 import { retireResumedPluginRunnerTask } from "./plugin-runner-task-retirement.js";
 import { readSettledPluginRunnerTaskExitState } from "./predecessor-retirement.js";
 import { NativeExecutionContext } from "./native-execution-context.js";
-import { RemoteRunnerRecoveryError, readRemoteRunnerRecoveryError } from "./remote-runner-recovery-diagnostics.js";
+import { RemoteRunnerRecoveryError, formatStoppedPluginTaskCompletionDiagnostic, readRemoteRunnerRecoveryError } from "./remote-runner-recovery-diagnostics.js";
 
 const sockets = vi.hoisted(() => ({ create: null as (() => unknown) | null }));
 vi.mock("ws", async importOriginal => {
@@ -1911,6 +1912,70 @@ describe("verifyPluginRunnerTaskReattachment", () => {
       runnerExitEvidence: "== plugin task status\nphase=failed\nexitCode=137\nsessionStateAvailable=unreported\ndurableState=not_retained",
     });
     expect(task.mock.calls.map(([op]) => op.kind)).toEqual(["status", "read_state"]);
+  });
+
+  it("records the provider's error code when the provider set the stopped Runner's exit code", async () => {
+    const task = vi.fn(async (operation: any): Promise<unknown> => {
+      if (operation.kind === "status") {
+        return {
+          kind: "status",
+          taskId: "task",
+          phase: "failed",
+          exitCode: 1,
+          executionStopped: true,
+          sessionStateAvailable: false,
+          errorCode: "task_root_checkin_failed",
+        };
+      }
+      if (operation.kind === "read_state") {
+        throw new Error("session state unavailable");
+      }
+      throw new Error(`unexpected operation: ${operation.kind}`);
+    });
+
+    const caught = await verifyPluginRunnerTaskReattachment(task, requirements.identity).catch(error => error);
+    expect(readRemoteRunnerRecoveryError(caught)).toEqual({
+      stage: "process_verification",
+      reason: "process_not_running",
+      runnerExitEvidence: "== plugin task status\nphase=failed\nexitCode=1\nsessionStateAvailable=false\nproviderErrorCode=task_root_checkin_failed\ndurableState=not_retained",
+    });
+  });
+
+  it("includes the provider's error code in the stopped plugin task completion diagnostic", () => {
+    const status = environmentTaskResultSchema.parse({
+      kind: "status",
+      taskId: "task",
+      phase: "failed",
+      exitCode: 1,
+      executionStopped: true,
+      sessionStateAvailable: true,
+      errorCode: "task_root_checkin_failed",
+    });
+    if (status.kind !== "status") throw new Error("expected status");
+    expect(formatStoppedPluginTaskCompletionDiagnostic({
+      status,
+      exitedDiagnostics: {},
+      durableState: "not_retained",
+      redact: text => text,
+    })).toBe("plugin task phase=failed exitCode=1 sessionStateAvailable=true providerErrorCode=task_root_checkin_failed");
+    expect(environmentTaskResultSchema.safeParse({
+      kind: "status", taskId: "task", phase: "failed", errorCode: "bad code with spaces",
+    }).success).toBe(false);
+  });
+
+  it("keeps the plugin task status and provider error code when long saved Runner diagnostics fill the bound", () => {
+    const longDiagnostics = ["a", "b", "c", "d"].map(letter => letter.repeat(500));
+    const diagnostic = formatStoppedPluginTaskCompletionDiagnostic({
+      status: { phase: "failed", exitCode: 1, sessionStateAvailable: true, errorCode: "task_root_checkin_failed" },
+      exitedDiagnostics: { runnerLifecycle: "ready", runnerDiagnostics: longDiagnostics },
+      durableState: "read",
+      redact: text => text,
+    });
+    expect(diagnostic.length).toBeLessThanOrEqual(1_000);
+    expect(diagnostic.startsWith(
+      "plugin task phase=failed exitCode=1 sessionStateAvailable=true providerErrorCode=task_root_checkin_failed lifecycle=ready diagnostics=",
+    )).toBe(true);
+    expect(diagnostic.endsWith("d".repeat(500))).toBe(true);
   });
 
   it("still throws process_not_running when best-effort read_state fails or mismatches identity", async () => {

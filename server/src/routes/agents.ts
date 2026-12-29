@@ -368,6 +368,7 @@ import {
   resolvePaperclipRunnerProviderProfile,
   validatePaperclipRunnerDotConfig,
   validatePaperclipRunnerGrokConfig,
+  validatePaperclipRunnerDuetConfig,
   validatePaperclipRunnerMuseConfig,
 } from "../services/native-runtime/provider-profile.js";
 import { managedAgentProfileService } from "../services/managed-agent-profiles.js";
@@ -2207,6 +2208,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
         if (experimental.enableMuse !== true) throw unprocessable("Muse is experimental and disabled on this instance.", { code: "paperclip_runner_muse_disabled" });
       } else if (asRecord(config)?.provider === "grok_bot" && experimental.enableGrokBot !== true) {
         throw unprocessable("Enable Grok Bot before connecting this agent.", { code: "paperclip_runner_grok_disabled" });
+      } else if (selected?.provider === "claude_duet" && experimental.enableClaudeDuet !== true) {
+        throw unprocessable("Enable Claude Duet before connecting this agent.", { code: "paperclip_runner_duet_disabled" });
       }
     }
     const disabled = new Set(await adapterSettingsService(db).getDisabledTypes());
@@ -2251,6 +2254,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
     try {
       if (adapterConfig.provider === "grok_bot") {
         validatePaperclipRunnerGrokConfig(adapterConfig, false);
+        return;
+      }
+      if (adapterConfig.provider === "claude_duet") {
+        validatePaperclipRunnerDuetConfig(adapterConfig, false);
         return;
       }
       if (adapterConfig.provider === "openai_dot") {
@@ -2377,7 +2384,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     ) {
       return input.nextAdapterConfig;
     }
-    if (["openai_dot", "muse", "azure_foundry"].includes(String(input.nextAdapterConfig.provider))) return input.nextAdapterConfig;
+    if (["openai_dot", "claude_duet", "muse", "azure_foundry"].includes(String(input.nextAdapterConfig.provider))) return input.nextAdapterConfig;
     // A provisional setup harness supplies no Cursor model or permissions.
     // Legacy Cursor conversion still retains its provider-specific defaults.
     if (input.nextAdapterConfig.provider === "cursor_cloud" && input.previousAdapterType !== "cursor_cloud") return input.nextAdapterConfig;
@@ -3280,7 +3287,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     boardOnboardingFirstAgent = false,
     adapterConfig?: Record<string, unknown>,
   ): AgentDesiredSkillEntry[] | undefined {
-    if (adapterType === "paperclip_runner" && ["openai_dot", "grok_bot"].includes(String(adapterConfig?.provider))) return undefined;
+    if (adapterType === "paperclip_runner" && ["openai_dot", "grok_bot", "claude_duet"].includes(String(adapterConfig?.provider))) return undefined;
     if (role !== "ceo" && !boardOnboardingFirstAgent) return undefined;
     const adapter = findActiveServerAdapter(adapterType);
     if (!adapter?.listSkills && !adapter?.syncSkills) return undefined;
@@ -3930,7 +3937,9 @@ function inlineAgentFileMimeType(filename: string): string | null {
         ...(type === "paperclip_runner" && requestedEnvironment?.driver === "ssh" ? { homeMode: requestedEnvironment.config.useHostAuth === false ? "isolated" : "preconfigured" } : {}) };
       if (requestedEnvironment) await assertAdapterTestEnvironmentForCompany(companyId, requestedEnvironment.id, type);
       const adapter = requireServerAdapter(type);
-      if (!retainsSavedExecution) await assertSelectableAdapterType(type, adapterConfigForTest, companyId);
+      if (!retainsSavedExecution || (type === "paperclip_runner" && adapterConfigForTest.provider === "claude_duet")) {
+        await assertSelectableAdapterType(type, adapterConfigForTest, companyId);
+      }
       if (poolBinding?.mode === "router") {
         await validateManagedAgentBinding(req, companyId, savedAgentId ?? "", type, adapterConfigForTest, poolBinding, requestedEnvironmentId, "none", !savedAgentId || testingSetup);
         res.json({ adapterType: type, status: "warn", testedAt: new Date().toISOString(), checks: [{ code: "ai_connection_pool_task_test_required", level: "warn", message: "Pool configuration is available. Run a task to verify the selected account and harness; this preview does not allocate a task or contact a provider." }] });
@@ -3973,22 +3982,29 @@ function inlineAgentFileMimeType(filename: string): string | null {
         return;
       }
       const externalProvider = adapterConfigForTest.provider;
-      if (type === "paperclip_runner" && requestedEnvironment?.driver === "plugin"
-        && (externalProvider === "grok_bot" || externalProvider === "muse")) {
-        if (retainsSavedExecution) await assertSelectableAdapterType(type, adapterConfigForTest, companyId);
+      if (type === "paperclip_runner" && (externalProvider === "claude_duet"
+        || (requestedEnvironment?.driver === "plugin" && (externalProvider === "grok_bot" || externalProvider === "muse")))) {
+        if (retainsSavedExecution && externalProvider !== "claude_duet") await assertSelectableAdapterType(type, adapterConfigForTest, companyId);
         try {
-          const validate = externalProvider === "muse" ? validatePaperclipRunnerMuseConfig : validatePaperclipRunnerGrokConfig;
+          const validate = externalProvider === "muse" ? validatePaperclipRunnerMuseConfig
+            : externalProvider === "claude_duet" ? validatePaperclipRunnerDuetConfig : validatePaperclipRunnerGrokConfig;
           validate(adapterConfigForTest, false);
         } catch (error) {
           if (error instanceof PaperclipRunnerProviderProfileError) throw unprocessable(error.message, { code: error.code });
           throw error;
+        }
+        const connectionCheck: AdapterEnvironmentCheck = { code: "external_runner_connection", level: "warn",
+          message: externalProvider === "claude_duet" ? "Use Claude Duet to verify its Paperclip tools." : "Send a message to verify the external connection." };
+        if (requestedEnvironment?.driver !== "plugin") {
+          res.json({ adapterType: type, status: "warn", testedAt: new Date().toISOString(), checks: [connectionCheck] });
+          return;
         }
         const driver = await pluginEnvironmentRunnerTaskDriver(db, requestedEnvironment, options.pluginWorkerManager);
         const supported = driver?.supportedAdapters?.includes(externalProvider) === true;
         const checks: AdapterEnvironmentCheck[] = [supported
           ? { code: "external_runner_environment", level: "info", message: "The selected environment supports this external agent." }
           : { code: "external_runner_environment", level: "error", message: "Choose an environment that supports this external agent." }];
-        if (supported) checks.push({ code: "external_runner_connection", level: "warn", message: "Send a message to verify the external connection." });
+        if (supported) checks.push(connectionCheck);
         res.json({ adapterType: type, status: supported ? "warn" : "fail", testedAt: new Date().toISOString(), checks });
         return;
       }
@@ -5139,7 +5155,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
     );
     const rollbackAdapterConfig = asRecord(rollbackConfig.adapterConfig) ?? {};
     const existingRollbackProvider = asRecord(existing.adapterConfig)?.provider;
-    if (rollbackAdapterType !== existing.adapterType || (rollbackAdapterType === "paperclip_runner"
+    if (rollbackAdapterType !== existing.adapterType || (rollbackAdapterType === "paperclip_runner" && rollbackAdapterConfig.provider === "claude_duet")
+      || (rollbackAdapterType === "paperclip_runner"
       && rollbackAdapterConfig.provider !== existingRollbackProvider
       && (["openai_dot", "muse"].includes(String(rollbackAdapterConfig.provider)) || ["openai_dot", "muse"].includes(String(existingRollbackProvider))))) {
       await assertSelectableAdapterType(rollbackAdapterType, rollbackAdapterConfig, existing.companyId);
@@ -6820,9 +6837,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
           : undefined;
       // Moving between standalone external/managed providers and general Runner is a new
       // selection. Preserve historical edits within the general Runner rollout.
-      if (!changingAdapterType && requestedAdapterType === "paperclip_runner"
-        && rawEffectiveAdapterConfig.provider !== existingRunnerProvider
-        && (["openai_dot", "muse", "azure_foundry"].includes(String(rawEffectiveAdapterConfig.provider)) || ["openai_dot", "muse", "azure_foundry"].includes(String(existingRunnerProvider)))) {
+      if (!changingAdapterType && requestedAdapterType === "paperclip_runner" && (
+        rawEffectiveAdapterConfig.provider === "claude_duet" ||
+        (rawEffectiveAdapterConfig.provider !== existingRunnerProvider &&
+          (["openai_dot", "muse", "azure_foundry"].includes(String(rawEffectiveAdapterConfig.provider)) || ["openai_dot", "muse", "azure_foundry"].includes(String(existingRunnerProvider)))))) {
         await assertSelectableAdapterType(requestedAdapterType, rawEffectiveAdapterConfig, existing.companyId);
       }
       if (!isAgentSetupDraft(existing) && (

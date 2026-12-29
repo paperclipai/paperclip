@@ -1,8 +1,9 @@
-import { and, asc, eq, gte, inArray, notInArray, sql } from "drizzle-orm";
+import { and, asc, eq, gte, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
 import { agents, companies, heartbeatRuns, type Db } from "@paperclipai/db";
+import { duetPickupWindow, excludeWaitingMuseRuns } from "../modules/external-agents/index.js";
+import { availableDuetBindings } from "./external-bot-authority.js";
 import { instanceSettingsService, isTruthyRuntimeEnvValue, resolveWorktreeRunExecutionActivation } from "./instance-settings.js";
 import { maxConcurrentRunsSql } from "./heartbeat/timer-policy.js";
-import { excludeWaitingMuseRuns } from "../modules/external-agents/index.js";
 
 export const QUEUED_RUN_REDRIVE_AFTER_MS = 60_000;
 export const QUEUED_RUN_REDRIVE_MAX_INTERVAL_MS = 15 * 60_000;
@@ -18,14 +19,21 @@ export type UndispatchedQueuedRun = {
   agentId: string;
   issueId: string | null;
   createdAt: Date;
+  /** Work waiting for manual pickup cannot lose a dispatch signal before release. */
+  dispatchableAt?: Date | null;
 };
+
+export function dispatchableSince(run: UndispatchedQueuedRun) {
+  return Math.max(run.createdAt.getTime(), run.dispatchableAt?.getTime() ?? -Infinity);
+}
 
 export type UndispatchedQueuedRunCursor = { at: string; runId: string };
 type PageCursor = UndispatchedQueuedRunCursor;
 
 /** One page of undispatched queued runs. Live runs are counted once per agent. */
 export function undispatchedQueuedRunPageQuery(db: Db, companyId: string | undefined, createdAfter: Date | null | undefined,
-  after: PageCursor | null, limit: number, forRedrive = false) {
+  after: PageCursor | null, limit: number, forRedrive = false, availableBindingIds: readonly string[] = []) {
+  const pickup = duetPickupWindow(availableBindingIds, true);
   const liveRuns = db.select({ companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
     count: sql<number>`count(*)`.as("live_count") }).from(heartbeatRuns)
     .where(and(inArray(heartbeatRuns.status, ["running", "scheduled_retry"]),
@@ -37,13 +45,16 @@ export function undispatchedQueuedRunPageQuery(db: Db, companyId: string | undef
     agentId: heartbeatRuns.agentId,
     issueId: sql<string | null>`coalesce(${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`,
     createdAt: heartbeatRuns.createdAt,
+    dispatchableAt: pickup.pickedUpAt,
     cursorAt: sql<string>`to_char(${heartbeatRuns.createdAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
   }).from(heartbeatRuns)
     .innerJoin(companies, eq(companies.id, heartbeatRuns.companyId))
     .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, heartbeatRuns.companyId)))
+    .leftJoinLateral(pickup, sql`true`)
     .leftJoin(liveRuns, and(eq(liveRuns.companyId, heartbeatRuns.companyId), eq(liveRuns.agentId, heartbeatRuns.agentId)))
     .where(and(
       eq(heartbeatRuns.status, "queued"),
+      or(isNull(pickup.bindingId), isNotNull(pickup.pickedUpAt)),
       forRedrive ? excludeWaitingMuseRuns(db) : undefined,
       companyId ? eq(heartbeatRuns.companyId, companyId) : undefined,
       createdAfter ? gte(heartbeatRuns.createdAt, createdAfter) : undefined,
@@ -78,11 +89,12 @@ export async function readUndispatchedQueuedRuns(db: Db, options: { companyId?: 
   const pageSize = options.pageSize ?? UNDISPATCHED_PAGE_SIZE;
   const maxRuns = options.maxRuns ?? Number.POSITIVE_INFINITY;
   const runs: UndispatchedQueuedRun[] = [];
+  const availableBindingIds = [...(await availableDuetBindings(db, options.companyId)).values()];
   let after: PageCursor | null = options.after ?? null;
   for (;;) {
     const want = Math.min(pageSize, maxRuns - runs.length);
     // A connection awaiting repair must remain visible in ownership diagnostics.
-    const page = await undispatchedQueuedRunPageQuery(db, options.companyId, options.createdAfter, after, want, options.forRedrive);
+    const page = await undispatchedQueuedRunPageQuery(db, options.companyId, options.createdAfter, after, want, options.forRedrive, availableBindingIds);
     runs.push(...page.map(({ cursorAt: _cursorAt, ...run }) => run));
     if (page.length < want) return { runs, next: null };
     const last = page[page.length - 1]!;
@@ -108,8 +120,9 @@ export function createQueuedRunRedriveSchedule(now: () => number = Date.now) {
       }
       for (const run of runs) {
         const prior = tracked.get(run.runId);
-        tracked.set(run.runId, prior ? { ...prior, run }
-          : { run, count: 0, dueAt: run.createdAt.getTime() + QUEUED_RUN_REDRIVE_AFTER_MS });
+        const since = dispatchableSince(run);
+        tracked.set(run.runId, prior && dispatchableSince(prior.run) === since ? { ...prior, run }
+          : { run, count: 0, dueAt: since + QUEUED_RUN_REDRIVE_AFTER_MS });
       }
       const companyIds = new Set<string>();
       let nextAt: number | null = null;

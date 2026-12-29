@@ -27,6 +27,7 @@ import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./native-runtime/status-arb
 import { isExternalRunnerControllerHandoff } from "./native-runtime/native-runner-recovery-contract.js";
 import { activeNativeReviewRunIds, readNativeReviewAssignmentContext } from "./native-runtime/native-review-participant.js";
 import { agentQueueLinesForRuns } from "./heartbeat/queued-run-line.js";
+import { duetPickupStatesForRuns } from "../modules/external-agents/index.js";
 import { isAcknowledgedLegacyUserStop } from "./run-cancellation.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
 import { ACPX_STALLED_TOOL_ERROR_CODE } from "./native-runtime/native-provider-failure.js";
@@ -118,6 +119,7 @@ const externalProviderLabels = {
   muse: "Muse",
   openai_dot: "Dot",
   grok_bot: "Grok Bot",
+  claude_duet: "Claude Duet",
 } as const;
 type ExternalProviderWait =
   | { provider: keyof typeof externalProviderLabels; offeredAt?: Date; reconnecting?: false }
@@ -207,6 +209,7 @@ export async function executionProjectionsForRuns(
   const dotJournalProviderByRun = new Map<string, typeof dotAgentBindings.$inferSelect.providerKind>();
   for (const id of externalRunIds("openai_dot_mcp")) dotJournalProviderByRun.set(id, "openai_dot");
   for (const id of externalRunIds("grok_bot_mcp")) dotJournalProviderByRun.set(id, "grok_bot");
+  for (const id of externalRunIds("claude_duet_mcp")) dotJournalProviderByRun.set(id, "claude_duet");
   const dotAssignmentOffered = and(eq(dotRunnerAssignments.status, "offered"), isNull(dotRunnerAssignments.acceptedAt));
   const liveGrokAssignment = and(
     eq(dotAgentBindings.providerKind, "grok_bot"), eq(dotAgentBindings.status, "ready"),
@@ -325,6 +328,7 @@ export async function executionProjectionsForRuns(
       ? read(async () => db
         .select({
           runId: dotRunnerAssignments.runId,
+          bindingId: dotRunnerAssignments.bindingId,
           provider: dotAgentBindings.providerKind,
           offeredAt: dotRunnerAssignments.createdAt,
           offered: sql<boolean>`(${dotAssignmentOffered})`,
@@ -495,6 +499,7 @@ export async function executionProjectionsForRuns(
       : Promise.resolve([]),
   ]));
 
+  const duetOffers = new Map<string, string>();
   const coordinatorByRun = new Map(coordinators.map(row => [row.runId, row]));
   const waitingByRun = new Map<string, ExternalProviderWait>();
   for (const { runId, offeredAt } of museOffered) waitingByRun.set(runId, { provider: "muse", offeredAt });
@@ -502,7 +507,10 @@ export async function executionProjectionsForRuns(
   for (const assignment of dotJournalAssignments) {
     const { runId, provider, offeredAt, offered, matchingGrokSession, controllerGeneration, phase } = assignment;
     if (dotJournalProviderByRun.get(runId) !== provider) continue;
-    if (offered) waitingByRun.set(runId, { provider, offeredAt });
+    if (offered) {
+      waitingByRun.set(runId, { provider, offeredAt });
+      if (provider === "claude_duet") duetOffers.set(runId, assignment.bindingId);
+    }
     const coordinator = coordinatorByRun.get(runId);
     if (provider === "grok_bot" && matchingGrokSession && controllerGeneration !== null && phase && coordinator &&
         !coordinator.resultId && !coordinator.failureCode &&
@@ -559,7 +567,7 @@ export async function executionProjectionsForRuns(
   const revisionWaitAgentIds = [...new Set(revisionWaitParentRuns.map((run) => run.agentId))];
 
   // Wave 2: overlap full-agent queue line computation with batched predecessor cleanup.
-  const [agentQueueByRun, pendingPredecessorIds, revisionWaitSuccessors] = await Promise.all([
+  const [agentQueueByRun, pendingPredecessorIds, revisionWaitSuccessors, duetStates] = await Promise.all([
     unstartedQueuedRuns.length
       ? timePhase("queue_lines", () =>
         read(() => agentQueueLinesForRuns(db, companyId, unstartedQueuedRuns, now, {
@@ -589,6 +597,9 @@ export async function executionProjectionsForRuns(
         )
         .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)))
       : Promise.resolve([]),
+    read(() => duetPickupStatesForRuns(db, companyId, {
+      runs, unstartedQueuedRuns, unstartedAgentRows, offeredBindings: duetOffers,
+    })),
   ]);
 
   const revisionWaitSuccessorByRun = new Map<string, string>();
@@ -646,6 +657,7 @@ export async function executionProjectionsForRuns(
         run.status === "queued" && !run.startedAt ? routineHolderByIssue.get(issueIdOf(run) ?? "") : undefined,
         cleanupRequiredKeys.has(run.id),
         revisionWaitSuccessorByRun.get(run.id) ?? null,
+        duetStates.get(run.id) ?? null,
       ),
     );
   }
@@ -678,6 +690,7 @@ export function projectExecution(
   routineHolder?: string,
   predecessorCleanupRequired = false,
   retrySuccessorRunId: string | null = null,
+  duetState: "pickup" | "unavailable" | null = null,
 ): ExecutionProjection {
   const detail = coordinator?.failureDetail ?? {};
   const successorRunId = text(detail.successorRunId) ?? retrySuccessorRunId ?? null;
@@ -710,6 +723,12 @@ export function projectExecution(
   };
   const set = (phase: ExecutionProjection["phase"], label: string) =>
     Object.assign(projection, { phase, label });
+  const duetUnavailable = () => {
+    projection.cause = "agent_setup_failed";
+    projection.recoveryOwner = "board";
+    projection.nextAction = "Check that Claude Duet is enabled in experimental settings and reconnect the agent with an authorized operator.";
+    return set("recovery_needed", "Claude Duet connection unavailable");
+  };
   if (recoveryAction?.status === "resolved" && recoveryAction.evidence?.automaticRecovery) {
     projection.cause = recoveryAction.cause;
     projection.nextAction = workspaceRecoveryDisplay(recoveryAction.evidence, run.id, { status: run.status, retryOffered: false })?.message
@@ -902,6 +921,11 @@ export function projectExecution(
       projection.nextAction = waitingForProvider.provider === "muse"
         ? "Muse has not accepted this assignment yet."
         : "The assignment is offered. Waiting for the external agent to accept it.";
+      if (waitingForProvider.provider === "claude_duet") {
+        if (duetState === "unavailable") return duetUnavailable();
+        projection.manualPickup = "claude_duet";
+        projection.nextAction = "Ask Claude Duet to read and accept the current Paperclip assignment.";
+      }
       if (waitingForProvider.offeredAt) projection.lastConfirmedActivityAt = waitingForProvider.offeredAt.toISOString();
       return set("waiting_for_provider", `Waiting for ${externalProviderLabels[waitingForProvider.provider]}`);
     }
@@ -915,8 +939,19 @@ export function projectExecution(
     projection.cause = needsRepair ? "agent_setup_failed" : "agent_setup_pending";
     projection.nextAction = needsRepair
       ? "Open the agent's Harness / Runtime settings to repair its configuration, then retry verification."
+      : duetState ? "Finish setup and verification, then ask Claude Duet to collect this work."
       : "This turn starts automatically after the agent finishes setup and verification.";
     return set("queued", needsRepair ? "Agent setup needs attention" : "Waiting for agent setup");
+  }
+  if (run.status === "queued" && !run.startedAt && duetState && !predecessorCleanupRequired) {
+    if (duetState === "unavailable") return duetUnavailable();
+    projection.manualPickup = "claude_duet";
+    projection.cause = agentQueue ? "agent_at_capacity" : "manual_pickup";
+    if (agentQueue) projection.agentQueue = agentQueue;
+    projection.nextAction = agentQueue
+      ? `This turn is ${agentQueue.position} of ${agentQueue.queuedCount} in line. When the current work finishes, ask Claude Duet to collect this turn.`
+      : "Ask Claude Duet to collect this turn from Paperclip.";
+    return set("queued", "Waiting for Claude Duet pickup");
   }
   if (run.status === "queued" && !run.startedAt && readTaskDrain(now)) {
     projection.cause = "task_drain";

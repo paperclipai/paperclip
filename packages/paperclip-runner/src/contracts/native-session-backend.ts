@@ -184,6 +184,7 @@ export class NativeSessionCloseUnrecoverableError extends Error {
     readonly settlement?: Record<string, unknown>,
     /** Exact durable results exist for every admitted Core tool callback. */
     readonly semanticToolsSettled = false,
+    readonly recheckLocalRunnerStopped?: () => Promise<boolean>,
   ) {
     super(
       "provider_transport_failed: runner did not durably suspend before checkpoint",

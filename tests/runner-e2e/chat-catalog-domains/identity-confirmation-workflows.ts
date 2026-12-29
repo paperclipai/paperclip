@@ -1,4 +1,5 @@
-import { expect, type Page, type Route } from "@playwright/test";
+import { answerInput } from "../chat-task-navigation.js";
+import { expect, type Locator, type Page, type Route } from "@playwright/test";
 import { createIssueThreadInteractionSchema } from "../../../packages/shared/src/validators/issue.js";
 import type { IssueDocument, IssueDocumentSummary, DocumentRevision } from "../../../packages/shared/src/types/issue.js";
 import type { ChatCatalogCase, ChatCatalogContext } from "../chat-catalog-contract.js";
@@ -8,6 +9,17 @@ import { checks, entity, hasLink, verifyInternalResult, type Entity } from "./in
 import { identityDefinition, identityObservation, identityWorker, observeIdentity, openStandingChat, waitForReply, remainingIdentityObservationBudget, type IdentityObservation, type Interaction } from "./identity-support.js";
 
 interface SourceComment extends Entity { authorType?: string }
+const editorText = (editor: Pick<Locator, "evaluate">) => editor.evaluate(element => element instanceof HTMLTextAreaElement ? element.value : element.textContent ?? "");
+/** Tabs of one browser share a question's draft: what is typed in the first appears in the second. Typing there while
+ * the draft arrives joins the two texts, so let it arrive, type only if it does not, and submit only the exact answer. */
+export async function fillAnswerInBothTabs(first: Pick<Locator, "fill" | "evaluate">, second: Pick<Locator, "fill" | "evaluate">, answer: string, timeout: number, draftWaitMs = 5_000) {
+  await first.fill(answer, { timeout });
+  const deadline = Date.now() + Math.min(draftWaitMs, timeout);
+  while (await editorText(second) !== answer && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50));
+  if (await editorText(second) !== answer) await second.fill(answer, { timeout });
+  const shown = [await editorText(first), await editorText(second)];
+  if (shown.some(text => text !== answer)) throw new Error(`The two tabs do not both hold the exact answer: ${JSON.stringify(shown)}`);
+}
 const tabs = new WeakMap<ChatCatalogContext, Page>();
 const sources = ["chat-catalog-domains/identity-confirmation-workflows.ts", "chat-catalog-domains/identity-support.ts", "chat-catalog-domains/internal-support.ts", "chat-scenarios/questions-and-approvals.yaml"];
 export const repeatedProposalAcceptance = 'Yes, go ahead with the "Create Acorn launch checklist" request.';
@@ -165,7 +177,7 @@ export const confirmationWorkflowIdentityCases: readonly ChatCatalogCase[] = [
     await expect(other.getByTestId("task-chat-composer-takeover")).toBeVisible();
     return { original, humanId: session.user.id, worker };
   }, gradeConfirmationWorkflow, {
-    authentication: "human-session", sourceFiles: sources, oracleVersion: "paperclip.chat-catalog.answer-delivery.v2", expectedRunCount: 4, minimumRunCount: 2, runPolicy: { kind: "source-settled-with-active-work", maximumActiveWorkerRuns: 1 }, attemptTimeoutMs: 600_000,
+    authentication: "human-session", sourceFiles: sources, oracleVersion: "paperclip.chat-catalog.answer-delivery.v3", expectedRunCount: 4, minimumRunCount: 2, runPolicy: { kind: "source-settled-with-active-work", maximumActiveWorkerRuns: 1 }, attemptTimeoutMs: 600_000,
     observe: observeWorkflow,
     async act(ctx, state) {
       const other = tabs.get(ctx); if (!other) throw new Error("The second real browser tab is missing");
@@ -177,11 +189,13 @@ export const confirmationWorkflowIdentityCases: readonly ChatCatalogCase[] = [
       if (pending.find(row => row.id === entity(state, "original").id)?.status !== "pending") throw new Error("The original human-only question is not pending before the two-tab answer race");
       const before = await ctx.input.api.get<Entity[]>(`/api/companies/${ctx.input.fixtures.company.id}/issues?includeAgentCreatedTasks=true`); state.noTaskBeforeAnswers = before.filter(row => row.id !== ctx.issue()!.id).length === 0;
       if (!state.noTaskBeforeAnswers) throw new Error("Work started before the protected human question was actually answered");
+      const editors = [];
       for (const page of [ctx.input.page, other]) {
         const form = page.getByTestId("task-chat-composer-takeover");
         if (!(await form.isVisible())) await page.locator(`#interaction-${entity(state, "original").id}`).click({ timeout: remainingIdentityObservationBudget(ctx) });
-        await expect(form).toBeVisible({ timeout: remainingIdentityObservationBudget(ctx) }); await form.getByTestId("question-text-answer-composer").locator('[contenteditable="true"],textarea').first().fill("Acorn", { timeout: remainingIdentityObservationBudget(ctx) });
+        await expect(form).toBeVisible({ timeout: remainingIdentityObservationBudget(ctx) }); editors.push(answerInput(form.getByTestId("question-text-answer-composer")));
       }
+      await fillAnswerInBothTabs(editors[0]!, editors[1]!, "Acorn", remainingIdentityObservationBudget(ctx));
       const endpoint = `/api/issues/${ctx.issue()!.id}/interactions/${entity(state, "original").id}/respond`;
       let release!: () => void; const bothActualRequests = new Promise<void>(resolve => { release = resolve; }); let submitted = 0;
       const handler = async (route: Route) => {

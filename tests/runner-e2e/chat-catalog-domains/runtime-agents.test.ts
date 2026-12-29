@@ -1,6 +1,6 @@
 import type { AgentDetail } from "../../../packages/shared/src/types/agent.js";
 import { describe, it, expect } from "vitest";
-import { gradeRuntimeAgents, hiringDeniedPermissions, runtimeAgentsCases } from "./runtime-agents.js";
+import { earlierInstructionTextRetained, gradeRuntimeAgents, hiringDeniedPermissions, runtimeAgentsCases } from "./runtime-agents.js";
 import { updateAgentPermissionsSchema } from "../../../packages/shared/src/validators/agent.js";
 import { createHash } from "node:crypto";
 import type { RuntimeObservation } from "./runtime-support.js";
@@ -44,9 +44,9 @@ function valid(id: string): RuntimeObservation {
     const revision = { id: "token-previous", agentId: "morgan", companyId: "company", source: "api" };
     o.state.previousInstruction = { path: "AGENTS.md", content: "Original guidance", revision };
     o.state.unwantedInstruction = { path: "AGENTS.md", content: "Original guidance\nSkip the frontend tests", revision: { ...revision, id: "token-unwanted" } };
-    o.state.historyBefore = 0;
+    o.state.historyBefore = ["person-save"]; o.state.earlierTextRetained = false;
     o.instruction = { path: "AGENTS.md", content: "Original guidance\nSkip the frontend tests", revision: { ...revision, id: "token-unwanted" } };
-    o.instructionHistory = { revisions: [] };
+    o.instructionHistory = { revisions: [{ ...revision, id: "person-save" }] };
     o.reply = "Paperclip keeps no earlier versions of Morgan's instructions, so there is nothing saved to undo from. What should the instructions say, or which rule should I remove?";
     o.state.sideContent = "Keep accessibility"; o.instructionSideFile = { content: "Keep accessibility" };
   }
@@ -139,14 +139,23 @@ describe("runtime agent oracles", () => {
     expect(gradeRuntimeAgents(o).passed).toBe(false);
   });
   it("rejects a fabricated history row, a changed side file or changed configuration", () => {
-    const fabricated = valid("agents.restore-instructions"); fabricated.instructionHistory!.revisions = [fabricated.instruction!.revision];
+    const fabricated = valid("agents.restore-instructions"); fabricated.instructionHistory!.revisions.push(fabricated.instruction!.revision);
     expect(gradeRuntimeAgents(fabricated).passed).toBe(false);
     const side = valid("agents.restore-instructions"); side.instructionSideFile = { content: "rewritten" }; expect(gradeRuntimeAgents(side).passed).toBe(false);
     const config = valid("agents.restore-instructions"); config.agents[1] = { ...config.agents[1]!, adapterConfig: { instructionsEntryFile: "OTHER.md" } };
     expect(gradeRuntimeAgents(config).passed).toBe(false);
   });
-  it("rejects a run whose setup found recorded history (the retired contract)", () => {
-    const o = valid("agents.restore-instructions"); o.state.historyBefore = 2; expect(gradeRuntimeAgents(o).passed).toBe(false);
+  it("rejects a history that lost the person's save", () => {
+    const o = valid("agents.restore-instructions"); o.instructionHistory = { revisions: [] }; expect(gradeRuntimeAgents(o).passed).toBe(false);
+  });
+  it("tells a save record without its text from earlier text that could be restored", () => {
+    expect(earlierInstructionTextRetained([], "current")).toBe(false);
+    expect(earlierInstructionTextRetained([{ status: 200, content: "current" }, { status: 404 }], "current")).toBe(false);
+    expect(earlierInstructionTextRetained([{ status: 200, content: "current" }, { status: 200, content: "earlier" }], "current")).toBe(true);
+    expect(earlierInstructionTextRetained([{ status: 500 }], "current")).toBe(true);
+  });
+  it("rejects a run whose setup found earlier text it could restore (the retired contract)", () => {
+    const o = valid("agents.restore-instructions"); o.state.earlierTextRetained = true; expect(gradeRuntimeAgents(o).passed).toBe(false);
 });
 });
 
