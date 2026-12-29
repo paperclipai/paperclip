@@ -1641,6 +1641,7 @@ async function startServerWithDatabaseTeardown(
     retryMs: config.heartbeatSchedulerIntervalMs,
     run: () => service.sweepPending(),
     hasPending: () => service.hasPending(),
+    ...(queue === DELIVERY_QUEUES.chatCompletion ? { nextRunAt: chatCompletionDeliveries.nextRunAt } : {}),
     ...(queue === DELIVERY_QUEUES.connection ? { nextRunAt: connectionDeliveries.nextRunAt, pausePassiveMaintenance: true } : {}),
   }));
   deliveryWorkers.push(registerQuestionResponseDeliveryWork(deliveryWork, questionResponseDeliveries,
@@ -1648,9 +1649,19 @@ async function startServerWithDatabaseTeardown(
   // Preserve the existing task-scoped activity fast path. Claims in the
   // delivery service arbitrate with the coordinator's startup/recovery sweep.
   const unsubscribeChatCompletions = subscribeAllCompanyLiveEvents(event => {
-    if (isIdleTaskDrainActive() || isWarmStandby() || heartbeatSchedulerStopped || event.type !== "activity.logged" ||
-      event.payload.action !== "issue.updated" || typeof event.payload.entityId !== "string") return;
-    trackHeartbeatSchedulerWork(chatCompletionDeliveries.sweepPending({ companyId: event.companyId, taskId: event.payload.entityId })
+    if (isWarmStandby() || heartbeatSchedulerStopped) return;
+    const runStarted = event.type === "heartbeat.run.queued" || (event.type === "heartbeat.run.status" && event.payload.status === "running");
+    if (runStarted && typeof event.payload.runId === "string") {
+      trackHeartbeatSchedulerWork(chatCompletionDeliveries.noteRunStarted(event.payload.runId)
+        .catch(err => logger.error({ err }, "chat check-in scheduling failed")));
+      return;
+    }
+    if (event.type !== "activity.logged" || typeof event.payload.entityId !== "string") return;
+    trackHeartbeatSchedulerWork((event.payload.action === "issue.updated" && !isIdleTaskDrainActive()
+      ? chatCompletionDeliveries.sweepPending({ companyId: event.companyId, taskId: event.payload.entityId })
+      : event.payload.action === "issue.comment_added" && event.payload.actorType === "user"
+        ? chatCompletionDeliveries.notePersonWrote({ companyId: event.companyId, taskId: event.payload.entityId })
+        : chatCompletionDeliveries.noteProgress(event.payload.entityId))
       .catch(err => logger.error({ err }, "post-commit chat completion delivery failed")));
   });
   server.on("close", unsubscribeChatCompletions);

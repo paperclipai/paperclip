@@ -16,6 +16,7 @@ import { DocumentAnnotationsCountChip, IssueDocumentAnnotations } from "@/compon
 import { DocumentMarkdownBody } from "@/components/DocumentMarkdownBody";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
+import { TaskPanelPeekContext } from "@/context/TaskPanelPeekContext";
 import { deriveDocumentRevisionState } from "@/lib/document-revisions";
 import { documentDisplayTitle } from "@/lib/issue-artifacts";
 import { createIssueDetailPath } from "@/lib/issueDetailBreadcrumb";
@@ -61,10 +62,12 @@ function projectRevisionAsDocument(
 
 export function TaskDocumentSourceLink({ taskRef }: { taskRef: string }) {
   return (
-    <Link to={createIssueDetailPath(encodeURIComponent(taskRef))} disableIssueQuicklook
-      className="inline-flex w-fit items-center gap-1.5 rounded-sm text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-      Open source task <ArrowUpRight className="size-4" aria-hidden />
-    </Link>
+    <TaskPanelPeekContext.Provider value={null}>
+      <Link to={createIssueDetailPath(encodeURIComponent(taskRef))} disableIssueQuicklook
+        className="inline-flex w-fit items-center gap-1.5 rounded-sm text-sm text-muted-foreground underline-offset-4 hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
+        Open source task <ArrowUpRight className="size-4" aria-hidden />
+      </Link>
+    </TaskPanelPeekContext.Provider>
   );
 }
 

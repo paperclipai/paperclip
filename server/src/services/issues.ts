@@ -15,6 +15,7 @@ import { notifyMergeConfirmationWork } from "./merged-pr-confirmation-notificati
 import { notifyExternalObjectRefresh } from "./external-object-refresh-notifications.js";
 import { notifyNativeHarnessBackupExpiration } from "./native-harness-backup-expiration-notifications.js";
 import { notifyExternalConversationSettlement } from "./external-conversation-settlement-notifications.js";
+import { agentReplyTarget, requireReplyTarget } from "./comment-replies.js";
 import { notifyNativeRecoveryNotices } from "./native-recovery-notice-notifications.js";
 import { notifyNativeRunProjection } from "./native-run-projection-notifications.js";
 import { notifyNativeResultCommit } from "./native-result-commit-notifications.js";
@@ -14817,7 +14818,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           agentId: actorAgentId ?? null,
           userId: actorUserId ?? null,
         });
-        await recordChatCompletion(tx, receiptExisting, updated);
+        await recordChatCompletion(tx, receiptExisting, updated, { userId: actorUserId, runId: actorRunId });
         // An operator explicitly choosing a disposition owns that decision,
         // including choosing In Review while the conversation is Idle.
         if (actorUserId && issueData.status !== undefined) {
@@ -16621,6 +16622,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         sourceTrust?: typeof issueComments.$inferInsert.sourceTrust;
         createdAt?: Date | string | null;
         clientRequestId?: string;
+        replyToCommentId?: string | null;
         proactiveChatMessage?: { sourceTaskId: string; userId: string };
         /** Server-only: authenticated Paperclip messages also belong in the Slack thread. */
         mirrorToSlack?: boolean;
@@ -16991,7 +16993,14 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       }
       const insertedNewComment = !comment;
       if (!comment) {
+        const replyScope = { companyId: issue.companyId, issueId };
+        const replyToCommentId = options?.replyToCommentId
+          ? await requireReplyTarget(dbOrTx, replyScope, options.replyToCommentId)
+          : actor.agentId && createdByRunId && actor.agentId === issue.conversationAgentId && !options?.proactiveChatMessage
+            ? await agentReplyTarget(dbOrTx, replyScope, createdByRunId)
+            : null;
         [comment] = await measureRunPhase("response.write", () => insertIssueComment(dbOrTx, {
+          replyToCommentId,
           companyId: issue.companyId,
           issueId,
           authorAgentId: actor.agentId ?? null,

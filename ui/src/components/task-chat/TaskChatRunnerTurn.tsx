@@ -246,7 +246,7 @@ export function TaskChatRunnerReply({ item, showIdentity = false, streaming = fa
           animateEntry={false}
           hideAgentIdentity={!showIdentity}
           afterBody={afterBody}
-          actions={<TaskChatBubbleActions copyText={replyCopyText(item)} fastResponse={Boolean(item.fastReplyText)} />}
+          actions={<TaskChatBubbleActions copyText={replyCopyText(item)} message={item} fastResponse={Boolean(item.fastReplyText)} />}
         />
       </MarkdownWordStreaming.Provider>
     </div>

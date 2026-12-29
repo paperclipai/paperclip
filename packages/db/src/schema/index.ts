@@ -10,6 +10,7 @@ export { instanceUserRoles } from "./instance_user_roles.js";
 export { chatVoiceCallbacks } from "./chat_voice_callbacks.js";
 export { userSidebarPreferences } from "./user_sidebar_preferences.js";
 export { agents } from "./agents.js";
+export { agentAccessMembers } from "./agent_access_members.js";
 export { builtInManagedResources } from "./built_in_managed_resources.js";
 export { agentMemberships } from "./agent_memberships.js";
 export { boardApiKeys } from "./board_api_keys.js";
@@ -239,6 +240,9 @@ export { aiProviderDefaults } from "./ai_provider_defaults.js";
 export * from "./email.js";
 export { announcementDismissals, announcementPublications } from "./announcement_dismissals.js";
 export { chatTaskHandoffs, chatCompletionDeliveries } from "./chat_completion_deliveries.js";
+export { userPresence } from "./user_presence.js";
+export { chatUpdatePreferences } from "./chat_update_preferences.js";
+export { issueCommentReactions } from "./issue_comment_reactions.js";
 
 export { agentInstructionRevisions, agentInstructionHeads, agentInstructionWorkingCopies } from "./agent_instruction_revisions.js";
 export { agentFileRoots, type DurableAgentFileEntry } from "./agent_file_roots.js";

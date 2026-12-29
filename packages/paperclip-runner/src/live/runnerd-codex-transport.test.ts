@@ -6540,9 +6540,11 @@ it("admits only exact live turn controls of agents that declare them", () => {
     expect(() => parseAcpxTurnControlCapabilities(value, "pi")).toThrow("malformed");
   }
   expect(parseAcpxTurnControlCapabilities({ steering: true, queuedFollowUp: false }, "claude")).toEqual({ steering: true, queuedFollowUp: false });
-  expect(() => parseAcpxTurnControlCapabilities({ steering: true, queuedFollowUp: true }, "claude")).toThrow("cannot advertise");
+  expect(parseAcpxTurnControlCapabilities({ steering: true, queuedFollowUp: true }, "claude")).toEqual({ steering: true, queuedFollowUp: false });
+  expect(parseAcpxTurnControlCapabilities({ steering: true, queuedFollowUp: true }, "grok")).toEqual({ steering: true, queuedFollowUp: false });
+  expect(parseAcpxTurnControlCapabilities({ steering: true, queuedFollowUp: false }, "grok")).toEqual({ steering: true, queuedFollowUp: false });
   for (const agent of ["cursor", "copilot", "codex", undefined]) {
-    expect(() => parseAcpxTurnControlCapabilities({ steering: true, queuedFollowUp: false }, agent)).toThrow("cannot advertise");
+    expect(parseAcpxTurnControlCapabilities({ steering: true, queuedFollowUp: true }, agent)).toEqual({ steering: false, queuedFollowUp: false });
   }
 });
 
