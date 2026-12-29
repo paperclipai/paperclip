@@ -97,23 +97,24 @@ export function listAttentionExhaustedRuns(
     ),
     "candidate_runs" as materialized (
       select
-        ${heartbeatRuns.id} as "run_id",
-        ${agents.name} as "agent_name",
+        "matched_candidate"."run_id" as "run_id",
         "latest_exhaustion"."event_id" as "event_id",
         "latest_exhaustion"."message" as "exhaustion_message"
       from "latest_exhaustion"
-      inner join ${heartbeatRuns}
-        on ${heartbeatRuns.id} = "latest_exhaustion"."run_id"
-        and ${heartbeatRuns.companyId} = ${companyId}
-      inner join ${agents}
-        on ${heartbeatRuns.agentId} = ${agents.id}
-        and ${agents.companyId} = ${companyId}
-      ${closedIssuesJoin}
-      where ${agents.status} <> 'terminated'
-        and ${heartbeatRuns.status} in ('failed', 'timed_out')
-        ${closedIssuesPredicate}
+      cross join lateral (
+        select
+          ${heartbeatRuns.id} as "run_id"
+        from ${heartbeatRuns}
+        ${closedIssuesJoin}
+        where ${heartbeatRuns.id} = "latest_exhaustion"."run_id"
+          and ${heartbeatRuns.companyId} = ${companyId}
+          and ${heartbeatRuns.status} in ('failed', 'timed_out')
+          ${closedIssuesPredicate}
+        limit 1
+        offset 0
+      ) as "matched_candidate"
     )
-    select "run_id", "agent_name", "event_id", "exhaustion_message"
+    select "run_id", "event_id", "exhaustion_message"
     from "candidate_runs"
   ) as "candidate_runs"`;
 
@@ -133,38 +134,64 @@ export function listAttentionExhaustedRuns(
 
   const runRowsSubquery = sql`(
     select
-      ${heartbeatRuns.id} as "id",
-      ${heartbeatRuns.companyId} as "company_id",
-      ${heartbeatRuns.agentId} as "agent_id",
-      "candidate_runs"."agent_name" as "agent_name",
-      ${heartbeatRuns.status} as "status",
-      ${options.compact ? sql`null::text` : heartbeatRuns.error} as "error",
-      ${heartbeatRuns.errorCode} as "error_code",
-      ${heartbeatRuns.issueId} as "issue_id",
-      ${heartbeatRuns.nativeIssueId} as "native_issue_id",
-      ${heartbeatRuns.contextSnapshot} as "raw_context_snapshot",
-      ${heartbeatRuns.resultJson} -> 'providerFailure' as "provider_failure",
-      case
-        when ${heartbeatRuns.errorCode} = 'native_provider_usage_limit'
-          and coalesce(${heartbeatRuns.issueId}, ${heartbeatRuns.nativeIssueId}) is not null
-        then exists(
-          select 1 from ${issueRecoveryActions} hold where hold.company_id = ${heartbeatRuns.companyId}
-            and hold.source_issue_id = coalesce(${heartbeatRuns.issueId}, ${heartbeatRuns.nativeIssueId})
-            and hold.evidence->>'runId' = ${heartbeatRuns.id}::text and hold.cause = 'native_provider_usage_limit'
-            and hold.status in ('resolved','cancelled'))
-        else false
-      end as "settled_provider_hold",
-      coalesce(${heartbeatRuns.issueId}, ${heartbeatRuns.nativeIssueId}) as "bound_task_id",
-      ${contextSnapshotSql} as "context_snapshot",
-      ${heartbeatRuns.createdAt} as "created_at",
-      ${heartbeatRuns.updatedAt} as "updated_at",
-      ${heartbeatRuns.finishedAt} as "finished_at",
+      "matched_run"."id" as "id",
+      "matched_run"."company_id" as "company_id",
+      "matched_run"."agent_id" as "agent_id",
+      "matched_run"."agent_name" as "agent_name",
+      "matched_run"."status" as "status",
+      "matched_run"."error" as "error",
+      "matched_run"."error_code" as "error_code",
+      "matched_run"."issue_id" as "issue_id",
+      "matched_run"."native_issue_id" as "native_issue_id",
+      "matched_run"."raw_context_snapshot" as "raw_context_snapshot",
+      "matched_run"."provider_failure" as "provider_failure",
+      "matched_run"."settled_provider_hold" as "settled_provider_hold",
+      "matched_run"."bound_task_id" as "bound_task_id",
+      "matched_run"."context_snapshot" as "context_snapshot",
+      "matched_run"."created_at" as "created_at",
+      "matched_run"."updated_at" as "updated_at",
+      "matched_run"."finished_at" as "finished_at",
       "candidate_runs"."event_id" as "event_id",
       ${options.compact ? sql`null::text` : sql`"candidate_runs"."exhaustion_message"`} as "exhaustion_message"
     from ${candidateRunsSubquery}
-    inner join ${heartbeatRuns}
-      on ${heartbeatRuns.companyId} = ${companyId}
-      and ${heartbeatRuns.id} = "candidate_runs"."run_id"
+    cross join lateral (
+      select
+        ${heartbeatRuns.id} as "id",
+        ${heartbeatRuns.companyId} as "company_id",
+        ${heartbeatRuns.agentId} as "agent_id",
+        ${agents.name} as "agent_name",
+        ${heartbeatRuns.status} as "status",
+        ${options.compact ? sql`null::text` : heartbeatRuns.error} as "error",
+        ${heartbeatRuns.errorCode} as "error_code",
+        ${heartbeatRuns.issueId} as "issue_id",
+        ${heartbeatRuns.nativeIssueId} as "native_issue_id",
+        ${heartbeatRuns.contextSnapshot} as "raw_context_snapshot",
+        ${heartbeatRuns.resultJson} -> 'providerFailure' as "provider_failure",
+        case
+          when ${heartbeatRuns.errorCode} = 'native_provider_usage_limit'
+            and coalesce(${heartbeatRuns.issueId}, ${heartbeatRuns.nativeIssueId}) is not null
+          then exists(
+            select 1 from ${issueRecoveryActions} hold where hold.company_id = ${heartbeatRuns.companyId}
+              and hold.source_issue_id = coalesce(${heartbeatRuns.issueId}, ${heartbeatRuns.nativeIssueId})
+              and hold.evidence->>'runId' = ${heartbeatRuns.id}::text and hold.cause = 'native_provider_usage_limit'
+              and hold.status in ('resolved','cancelled'))
+          else false
+        end as "settled_provider_hold",
+        coalesce(${heartbeatRuns.issueId}, ${heartbeatRuns.nativeIssueId}) as "bound_task_id",
+        ${contextSnapshotSql} as "context_snapshot",
+        ${heartbeatRuns.createdAt} as "created_at",
+        ${heartbeatRuns.updatedAt} as "updated_at",
+        ${heartbeatRuns.finishedAt} as "finished_at"
+      from ${heartbeatRuns}
+      inner join ${agents}
+        on ${heartbeatRuns.agentId} = ${agents.id}
+        and ${agents.companyId} = ${companyId}
+      where ${heartbeatRuns.id} = "candidate_runs"."run_id"
+        and ${heartbeatRuns.companyId} = ${companyId}
+        and ${agents.status} <> 'terminated'
+      limit 1
+      offset 0
+    ) as "matched_run"
     offset 0
   ) as "run_rows"`;
 
