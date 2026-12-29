@@ -2306,6 +2306,27 @@ describe("personal Muse control plane",()=>{
     });
     expect(await db.select().from(issues).where(eq(issues.companyId, f.company.id))).toHaveLength(1);
   });
+  it.each(["title", "description", "priority"] as const)("a direct Muse %s edit cannot bypass another agent's ownership", async field => {
+    const f = await fixture();
+    await f.broker.inspect(f.subject, { version: 1, query: "identify", clientVersion: "11" });
+    const [owner] = await db.insert(agents).values({ companyId: f.company.id, name: "Task owner",
+      role: "engineer", status: "active", adapterType: "process" }).returning();
+    const [task] = await db.insert(issues).values({ companyId: f.company.id, title: "Original", description: "Original",
+      priority: "low", assigneeAgentId: owner.id, status: "in_progress", responsibleUserId: f.operatorId }).returning();
+    const edit = { version: 1, command: "task.update", requestId: randomUUID(), issueId: task.id,
+      [field]: field === "priority" ? "high" : "Changed" } as const;
+    // No active run row is required to retain an assigned in-progress task's checkout boundary.
+    await expect(f.broker.act(f.subject, edit)).rejects.toMatchObject({ status: 409, details: { code: "MUSE_ACTIVE_EXECUTION" } });
+    await db.update(issues).set({ status: "todo" }).where(eq(issues.id, task.id));
+    const [run] = await db.insert(heartbeatRuns).values({
+      companyId: f.company.id, agentId: owner.id, status: "running", nativeIssueId: task.id,
+    }).returning();
+    await expect(f.broker.act(f.subject, edit)).rejects.toMatchObject({ status: 409, details: { code: "MUSE_ACTIVE_EXECUTION" } });
+    expect(await db.select().from(issues).where(eq(issues.id, task.id))).toMatchObject([{ title: "Original", description: "Original", priority: "low" }]);
+    expect(await db.select().from(museIdleReceipts).where(eq(museIdleReceipts.bindingId, f.binding.id))).toHaveLength(0);
+    await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, run.id));
+    await expect(f.broker.act(f.subject, edit)).resolves.toMatchObject({ status: "updated" });
+  });
   it("Muse direct task edits respect a pending review and another agent's live execution", async () => {
     const f = await fixture();
     await f.broker.inspect(f.subject, { version: 1, query: "identify", clientVersion: "11" });
@@ -2314,6 +2335,8 @@ describe("personal Muse control plane",()=>{
     await db.insert(issueApprovals).values({ companyId: f.company.id, issueId: issue.id, approvalId: approval.id });
     const change = { version: 1, command: "task.update", requestId: randomUUID(), issueId: issue.id, status: "backlog" } as const;
     await expect(f.broker.act(f.subject, change)).rejects.toMatchObject({ status: 403 });
+    await expect(f.broker.act(f.subject, { version: 1, command: "task.update", requestId: randomUUID(), issueId: issue.id, title: "Bypass" }))
+      .rejects.toMatchObject({ status: 403, details: { code: "MUSE_REVIEW_REQUIRED" } });
     await db.update(approvals).set({ status: "approved" }).where(eq(approvals.id, approval.id));
 
     const [recipient] = await db.insert(agents).values({ companyId: f.company.id, name: "Other agent",

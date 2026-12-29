@@ -85,6 +85,8 @@ schedule work. An assignment in Backlog does not wake the assignee.
 
 Updates support title, description, priority, one assignee and transitions
 between Backlog and Todo. Use Paperclip for approvals or other status changes.
+Even a title change must wait for pending review, an agent's checkout or
+scheduled execution to clear. Add a comment to send a correction during work.
 Direct access excludes private chats. New direct changes wait for managed work
 to settle. During an accepted assignment a separate question uses the
 connection's permissions and requires a current lease. Stop and unresolved

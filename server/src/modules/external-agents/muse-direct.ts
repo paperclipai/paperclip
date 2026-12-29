@@ -135,7 +135,12 @@ export function issueResource(issue: Issue): Extract<AuthorizationResource, { ty
   };
 }
 
-async function assertDirectTaskParticipationChange(tx: ExternalAdmissionTransaction, issue: Issue) {
+async function assertDirectTaskEdit(tx: ExternalAdmissionTransaction, issue: Issue) {
+  // Independent commands carry no checkout authority, even when the
+  // assigned worker's run is between execution attempts.
+  if (issue.status === "in_progress" && issue.assigneeAgentId) {
+    throw conflict("This task is checked out. Wait or manage it in Paperclip.", { code: "MUSE_ACTIVE_EXECUTION" });
+  }
   const [pendingApproval] = await tx.select({ id: approvals.id }).from(issueApprovals)
     .innerJoin(approvals, and(eq(approvals.id, issueApprovals.approvalId), eq(approvals.companyId, issueApprovals.companyId)))
     .where(and(eq(issueApprovals.companyId, issue.companyId), eq(issueApprovals.issueId, issue.id),
@@ -372,12 +377,12 @@ export async function applyMuseDirectTaskChange(
   } else {
     const existing = await ordinaryTask(command.issueId);
     await assertAccess("issue:mutate", issueResource(existing));
+    await assertDirectTaskEdit(tx, existing);
     const changesAssignee = command.assigneeAgentId !== undefined || command.assigneeUserId !== undefined;
     const assigneeAgentId = changesAssignee ? command.assigneeAgentId ?? null : existing.assigneeAgentId;
     const assigneeUserId = changesAssignee ? command.assigneeUserId ?? null : existing.assigneeUserId;
     const assigneeChanged = assigneeAgentId !== existing.assigneeAgentId || assigneeUserId !== existing.assigneeUserId;
     const statusChanged = command.status !== undefined && command.status !== existing.status;
-    if (assigneeChanged || statusChanged) await assertDirectTaskParticipationChange(tx, existing);
     if (statusChanged && existing.status !== "todo" && existing.status !== "backlog") {
       throw conflict("Only Backlog and Todo tasks can change status through Muse. Use Paperclip for the current status.");
     }
