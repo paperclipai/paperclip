@@ -51,6 +51,7 @@ import { resolveLocalRuntimeApiUrl } from "../runtime-api.js";
 import { explicitlyRequestsFileOutput } from "../services/native-runtime/native-deliverable-feedback.js";
 import { finalizeNativeRun } from "../services/native-runtime/native-run-finalizer.js";
 import { deliverConversationComments } from "../services/agent-conversations.js";
+import { readGrokOutboxCarryover } from "../services/grok-bot/outbox.js";
 import { queueIssueAssignmentWakeup } from "../services/issue-assignment-wakeup.js";
 import { resolveHeartbeatNativeRuntimeMode, resolveNativeRuntimeMode } from "../services/native-runtime/runtime-mode.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -3059,6 +3060,11 @@ describe("durable Dot Runner integration", () => {
       expect(await replies()).toEqual([]);
       expect(await deliverConversationComments(db, issue, heartbeat.wakeup)).toBe("deferred");
       expect(await wakeReceipts()).toEqual([]);
+
+      const [opening] = await db.select({ id: issueComments.id }).from(issueComments).where(and(
+        eq(issueComments.companyId, f.company.id), eq(issueComments.issueId, issueId), eq(issueComments.body, original)));
+      const batch = await readGrokOutboxCarryover(db, issue, f.agent.id, [opening!.id, correction.id]);
+      expect([...batch]).toEqual([[correction.id, [opening!.id]]]);
 
       await db.update(heartbeatRuns).set({ startedAt: new Date(Date.now() - 86_400_000) }).where(and(
         eq(heartbeatRuns.companyId, f.company.id), eq(heartbeatRuns.id, assignment.runId)));

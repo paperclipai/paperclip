@@ -1,31 +1,36 @@
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { dotAgentBindings, agentWakeupRequests, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { queuedCommentIdsFromWakePayload } from "../issue-queued-comment-queue.js";
 
 const GROK_OUTBOX_CARRYOVER_CONTEXT_KEY = "grokOutboxCarryover";
 
-export async function readGrokOutboxCarryover(db: Pick<Db, "select">, agentId: string, comment: typeof issueComments.$inferSelect) {
-  if (!comment.authorUserId) return [];
-  const generation = comment.conversationSessionGeneration ?? 0;
+export async function readGrokOutboxCarryover(db: Pick<Db, "selectDistinctOn">,
+  issue: { id: string; companyId: string }, agentId: string, commentIds: string[]) {
+  if (!commentIds.length) return new Map<string, string[]>();
   const carryover = sql`${heartbeatRuns.contextSnapshot}->${GROK_OUTBOX_CARRYOVER_CONTEXT_KEY}::text`;
-  const [previous] = await db.select({ carryover }).from(heartbeatRuns).innerJoin(issues, and(
-    eq(issues.id, heartbeatRuns.nativeIssueId), eq(issues.companyId, heartbeatRuns.companyId),
-    eq(issues.conversationAgentId, agentId), eq(issues.conversationUserId, comment.authorUserId),
-    eq(issues.conversationSessionGeneration, generation),
-  )).innerJoin(dotAgentBindings, and(
-    eq(dotAgentBindings.companyId, heartbeatRuns.companyId), eq(dotAgentBindings.agentId, agentId),
-    eq(dotAgentBindings.operatorId, comment.authorUserId), eq(dotAgentBindings.providerKind, "grok_bot"),
-    isNull(dotAgentBindings.revokedAt), eq(dotAgentBindings.status, "ready"),
-    sql`(${carryover})->>'bindingId' = ${dotAgentBindings.id}::text`,
-    sql`(${carryover})->>'bindingGeneration' = ${dotAgentBindings.generation}::text`,
-  )).where(and(
-    eq(heartbeatRuns.companyId, comment.companyId), eq(heartbeatRuns.nativeIssueId, comment.issueId),
-    eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.driverKind, "grok_bot_mcp"),
-    sql`${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration' = to_jsonb(${generation}::integer)`,
-    sql`(${carryover})->'outboxCommentIds' @> ${JSON.stringify([comment.id])}::jsonb`,
-  )).orderBy(desc(heartbeatRuns.createdAt)).limit(1);
-  return queuedCommentIdsFromRunContext(previous?.carryover);
+  const rows = await db.selectDistinctOn([issueComments.id], { id: issueComments.id, carryover })
+    .from(heartbeatRuns).innerJoin(issues, and(
+      eq(issues.id, heartbeatRuns.nativeIssueId), eq(issues.companyId, heartbeatRuns.companyId),
+      eq(issues.conversationAgentId, agentId),
+    )).innerJoin(issueComments, and(
+      eq(issueComments.issueId, issues.id), eq(issueComments.companyId, issues.companyId),
+      eq(issueComments.authorUserId, issues.conversationUserId), isNull(issueComments.deletedAt),
+      sql`coalesce(${issueComments.conversationSessionGeneration}, 0) = ${issues.conversationSessionGeneration}`,
+      sql`(${carryover})->'outboxCommentIds' @> jsonb_build_array(${issueComments.id})`,
+    )).innerJoin(dotAgentBindings, and(
+      eq(dotAgentBindings.companyId, heartbeatRuns.companyId), eq(dotAgentBindings.agentId, agentId),
+      eq(dotAgentBindings.operatorId, issues.conversationUserId), eq(dotAgentBindings.providerKind, "grok_bot"),
+      isNull(dotAgentBindings.revokedAt), eq(dotAgentBindings.status, "ready"),
+      sql`(${carryover})->>'bindingId' = ${dotAgentBindings.id}::text`,
+      sql`(${carryover})->>'bindingGeneration' = ${dotAgentBindings.generation}::text`,
+    )).where(and(
+      eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.nativeIssueId, issue.id),
+      eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.driverKind, "grok_bot_mcp"),
+      inArray(issueComments.id, commentIds),
+      sql`${heartbeatRuns.contextSnapshot}->'conversationSessionGeneration' = to_jsonb(${issues.conversationSessionGeneration})`,
+    )).orderBy(issueComments.id, desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id));
+  return new Map(rows.map(row => [row.id, queuedCommentIdsFromRunContext(row.carryover)]));
 }
 
 export async function deferRecordedGrokOutboxReply(tx: Pick<Db, "select" | "update">,
