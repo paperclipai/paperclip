@@ -22,6 +22,7 @@ import { motionTokenMs } from "./motion-tokens";
 import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
 import { afterVisibleConversationPaint, useVisibleWelcomeEntry, type WelcomeAnimation } from "@/lib/onboarding-chat";
 import type { IssueAttachment } from "@paperclipai/shared";
+import { ProjectChatEntry } from "@/components/project-chat/ProjectChatEntry";
 import { cn } from "@/lib/utils";
 import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
@@ -314,6 +315,7 @@ function renderItem(
   },
 ) {
   switch (item.kind) {
+    case "project_chat_entry": return <ProjectChatEntry entry={item.entry} />;
     case "pending_question": return <CoordinatorChatPendingQuestion item={item.question} />;
     case "task_handoff": return <StartedTaskRows attached={false} tasks={[{ ...item.handoff, animateEntry: item.animateEntry }]} />;
     case "decision_receipt": return <CoordinatorChatDecisionReceipt receipt={item.receipt} />;
