@@ -374,8 +374,10 @@ describe("issue update comment wakeups", () => {
     expect(mockHeartbeatService.cancelRun).not.toHaveBeenCalled();
   });
 
-  it.each([false, true])("still wakes explicitly reopened work (reassigned: %s)", async (reassigned) => {
-    const existing = makeIssue({ status: "done", assigneeAgentId: PREVIOUS_AGENT_ID, assigneeUserId: null });
+  it.each([
+    ["done", false], ["done", true], ["backlog", false], ["blocked", false], ["in_progress", false],
+  ] as const)("wakes %s work moved to todo (reassigned: %s)", async (status, reassigned) => {
+    const existing = makeIssue({ status, assigneeAgentId: PREVIOUS_AGENT_ID, assigneeUserId: null });
     const agentId = reassigned ? ASSIGNEE_AGENT_ID : PREVIOUS_AGENT_ID;
     mockIssueService.getById.mockResolvedValue(existing);
     mockIssueService.update.mockResolvedValue(makeIssue({ status: "todo", assigneeAgentId: agentId, assigneeUserId: null }));
@@ -390,6 +392,7 @@ describe("issue update comment wakeups", () => {
       reason: reassigned ? "issue_assigned" : "issue_status_changed",
       payload: expect.objectContaining({ issueId: existing.id }),
     }));
+    expect(mockIssueService.addComment).not.toHaveBeenCalled();
   });
 
   it.each([null, "active"] as const)("includes the new comment and shared session key in assignment wakes (external: %s)", async (externalConversationState) => {
@@ -669,26 +672,6 @@ describe("issue update comment wakeups", () => {
     expect(res.status).toBe(400);
     expect(mockIssueService.update).not.toHaveBeenCalled();
   });
-
-  it.each(["backlog", "blocked", "in_progress"])(
-    "wakes the same assignee when %s work moves to todo without a comment",
-    async (status) => {
-      const existing = makeIssue({ assigneeAgentId: ASSIGNEE_AGENT_ID, assigneeUserId: null, status });
-      mockIssueService.getById.mockResolvedValue(existing);
-      mockIssueService.update.mockResolvedValue({ ...existing, status: "todo" });
-      const res = await request(await createApp()).patch(`/api/issues/${existing.id}`).send({ status: "todo" });
-      expect(res.status).toBe(200);
-      await new Promise<void>((resolve) => setImmediate(resolve));
-      expect(mockHeartbeatService.wakeup).toHaveBeenCalledExactlyOnceWith(
-        ASSIGNEE_AGENT_ID,
-        expect.objectContaining({
-          source: "automation", reason: "issue_status_changed",
-          payload: expect.objectContaining({ issueId: existing.id }),
-        }),
-      );
-      expect(mockIssueService.addComment).not.toHaveBeenCalled();
-    },
-  );
 
   it("wakes the assignee on comment-only issue updates", async () => {
     const existing = makeIssue({
