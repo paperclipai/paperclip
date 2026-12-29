@@ -57,6 +57,7 @@ import {
   useQueryClient,
   type InfiniteData,
   type QueryClient,
+  type QueryKey,
 } from "@tanstack/react-query";
 import {
   AMBIENT_INVALIDATION_SPACING_MS,
@@ -931,11 +932,33 @@ function hasPatchKey<K extends keyof RunLiveStatusPatch>(
   return Object.prototype.hasOwnProperty.call(patch, key);
 }
 
+const RUN_ACTIVITY_TIME_RESOLUTION_MS = 5_000;
+
+function isRecentTimestampOnlyPatch(
+  run: ActiveRunForIssue | LiveRunForIssue,
+  patch: RunLiveStatusPatch,
+): boolean {
+  if (
+    (hasPatchKey(patch, "message") && patch.message !== run.currentStatusMessage) ||
+    (hasPatchKey(patch, "currentToolName") && patch.currentToolName !== run.currentToolName) ||
+    (hasPatchKey(patch, "lastAssistantSnippet") && patch.lastAssistantSnippet !== run.lastAssistantSnippet) ||
+    (hasPatchKey(patch, "startupStage") && patch.startupStage !== run.startupStage) ||
+    (hasPatchKey(patch, "startupSessionResumed") && patch.startupSessionResumed !== run.startupSessionResumed)
+  ) {
+    return false;
+  }
+  if (!hasPatchKey(patch, "lastEventAt")) return !hasPatchKey(patch, "updatedAt");
+  if (!run.lastEventAt || !patch.lastEventAt) return run.lastEventAt === patch.lastEventAt;
+  const elapsed = new Date(patch.lastEventAt).getTime() - new Date(run.lastEventAt).getTime();
+  return elapsed < RUN_ACTIVITY_TIME_RESOLUTION_MS;
+}
+
 function applyRunLiveStatusPatch<T extends ActiveRunForIssue | LiveRunForIssue>(
   run: T,
   patch: RunLiveStatusPatch,
 ): T {
   if (run.id !== patch.runId) return run;
+  if (isRecentTimestampOnlyPatch(run, patch)) return run;
   return {
     ...run,
     ...(hasPatchKey(patch, "message")
@@ -969,9 +992,9 @@ function applyRunLiveStatusPatchToArray<T extends LiveRunForIssue>(
   if (!runs) return runs;
   let changed = false;
   const nextRuns = runs.map((run) => {
-    if (run.id !== patch.runId) return run;
-    changed = true;
-    return applyRunLiveStatusPatch(run, patch);
+    const next = applyRunLiveStatusPatch(run, patch);
+    if (next !== run) changed = true;
+    return next;
   });
   return changed ? nextRuns : runs;
 }
@@ -1035,15 +1058,15 @@ function applyRunLiveStatusPatchToCaches(
   patch: RunLiveStatusPatch,
   options?: VisibleRouteOptions,
 ): boolean {
-  let changed = false;
-  queryClient.setQueryData(
-    queryKeys.liveRuns(companyId),
-    (current: LiveRunForIssue[] | undefined) => {
-      const nextRuns = applyRunLiveStatusPatchToArray(current, patch);
-      if (nextRuns !== current) changed = true;
-      return nextRuns;
-    },
-  );
+  let tracked = false;
+  const patchRuns = (queryKey: QueryKey) => {
+    const current = queryClient.getQueryData<LiveRunForIssue[]>(queryKey);
+    if (!current?.some((run) => run.id === patch.runId)) return;
+    tracked = true;
+    const next = applyRunLiveStatusPatchToArray(current, patch);
+    if (next !== current) queryClient.setQueryData(queryKey, next);
+  };
+  patchRuns(queryKeys.liveRuns(companyId));
 
   const issueRefs = new Set<string>();
   if (patch.issueId) {
@@ -1074,25 +1097,17 @@ function applyRunLiveStatusPatchToCaches(
   }
 
   for (const issueRef of issueRefs) {
-    queryClient.setQueryData(
-      queryKeys.issues.activeRun(issueRef),
-      (current: ActiveRunForIssue | null | undefined) => {
-        if (!current || current.id !== patch.runId) return current;
-        changed = true;
-        return applyRunLiveStatusPatch(current, patch);
-      },
-    );
-    queryClient.setQueryData(
-      queryKeys.issues.liveRuns(issueRef),
-      (current: LiveRunForIssue[] | undefined) => {
-        const nextRuns = applyRunLiveStatusPatchToArray(current, patch);
-        if (nextRuns !== current) changed = true;
-        return nextRuns;
-      },
-    );
+    const activeRunKey = queryKeys.issues.activeRun(issueRef);
+    const activeRun = queryClient.getQueryData<ActiveRunForIssue | null>(activeRunKey);
+    if (activeRun?.id === patch.runId) {
+      tracked = true;
+      const next = applyRunLiveStatusPatch(activeRun, patch);
+      if (next !== activeRun) queryClient.setQueryData(activeRunKey, next);
+    }
+    patchRuns(queryKeys.issues.liveRuns(issueRef));
   }
 
-  return changed;
+  return tracked;
 }
 
 function shouldSuppressAgentStatusToastForVisibleIssue(

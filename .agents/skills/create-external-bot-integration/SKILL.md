@@ -1,22 +1,29 @@
 ---
 name: create-external-bot-integration
 description: >-
-  Build and qualify external bots such as Dot in Paperclip. Use for two-way work,
-  invitation, identity, wakeup, Runner lifecycle, native tools, recovery, and
-  Cloud delivery. CLI adapters and app-only connectors use their existing skills.
+  Design, build and qualify personal agents such as Dot, Grok Bot and Muse in
+  Paperclip. Use for direct MCP or native task access, two-way chat, pairing,
+  wakeup, managed Runner work, recovery and Cloud delivery.
 ---
 
 # Create an External Bot Integration
 
-Make an existing external agent a useful Paperclip participant: Paperclip can
-assign work to it, and it can initiate governed work from its own conversation.
-It uses its relevant native capabilities, returns inspectable results to
-Paperclip, and participates in normal admission, authority, and finalization.
+Start with the [personal agent playbook](../../../doc/PERSONAL-AGENT-PLAYBOOK.md).
+For a standalone installation, open `doc/PERSONAL-AGENT-PLAYBOOK.md` in the
+target Paperclip checkout. Verify the connected provider's actual catalog and
+current documentation. The Dot case study is historical evidence.
 
-This workflow incorporates the September 30–October 9, 2026 Dot integration.
-Provider facts and code paths in the references are dated evidence, not a claim
-that every future bot supports the same APIs. Verify the current implementation
-and official provider documentation before choosing a transport or changing code.
+Classify a request from the bot's own conversation before selecting a tool.
+
+| User intent | Expected effect |
+| --- | --- |
+| Ask about company work | Read directly under the paired agent's permissions. Create no task, run or workspace. |
+| Create, comment, assign or edit | Use the supported direct operation with a stable request ID. Verify one intended change and no extra intake. Ordinary scheduling can still wake the recipient. |
+| Have the agent perform work | Reuse an eligible assignment or admit one new task through Runner. Verify the saved result and finalization. |
+
+Keep Paperclip-initiated chat and assignments on the provider's verified wake
+path. Preserve the bot's native tools. Report missing capabilities and reconcile
+uncertain changes without starting a replacement turn.
 
 ## 1. Establish the release contract before narrowing the implementation
 
@@ -45,12 +52,14 @@ in settings is callable in the agent's current conversation.
 Use a synthetic company and stable public HTTPS endpoint. Start with a scripted
 client for deterministic protocol tests, then the actual provider account:
 
-1. Fresh connection → callable read tool → verified event round trip.
-2. Paperclip assignment → autonomous acceptance → persisted result → finalization.
-3. Idle bot request → one governed intake → useful action → finalization.
+1. Pair from a fresh invitation and verify a real background wake and reply.
+2. Ask about a recently changed task, then request one direct change. Check
+   the answer and attribution, then compare task and run counts.
+3. Assign from Paperclip and verify autonomous acceptance, result and cleanup.
+4. Delegate new work from the bot's chat. Verify one intake and finalization.
+   Repeat with an existing assigned task and verify reuse.
 
-If idle autonomy is in scope, the third journey is a first milestone, not an
-optional expansion. Do not make the user create a placeholder task for the bot.
+Exercise both directions early. Do not require a placeholder task.
 Label every nudge, operator repair, simulated dependency, and manual tool call.
 A successful assisted run does not prove prompt-only first-time setup.
 
@@ -102,6 +111,12 @@ restart, authority loss, and cleanup. For recovery, compare the original run,
 assignment, session, process identity, and lease. A restart test in which the
 controller never restarted is invalid. Unknown mutation outcomes require
 reconciliation, not a new request ID and a second execution.
+
+Race direct writes against admission in both orders. Test an independent read
+while busy and a late correction after acceptance. Count history reads, status
+polls, extra runs and duplicate replies after recovery. Time transport, first
+authenticated contact, acceptance and saved reply separately. Record provider
+approval waits in the end-to-end sample and mark assisted runs explicitly.
 
 If setup needs a reboot, app reattachment, or manual inbox nudge, record the
 functional success and the remaining onboarding defect separately. Do not quietly

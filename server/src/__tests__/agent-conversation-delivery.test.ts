@@ -260,12 +260,13 @@ const support = await getEmbeddedPostgresTestSupport();
       ({ companyId, issueId: chat.id, authorAgentId: agentId, body }))).returning();
     const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", invocationSource: "automation" }).returning();
     await db.insert(chatCompletionDeliveries).values([
-      ...replies.map((reply, index) => ({ companyId, taskId: task!.id, statusVersion: index + 1, status: "delivered" as const, responseCommentId: reply.id })),
+      ...replies.map((reply, index) => ({ companyId, taskId: task!.id, statusVersion: index + 1, status: "delivered" as const, responseCommentId: reply.id,
+        outcome: index ? "done" as const : "still_running" as const })),
       { companyId, taskId: task!.id, statusVersion: 3, status: "queued" as const, targetRunId: run!.id },
     ]);
     const page = await conversationDecisionReceiptsService(db).listCreatedTasks(companyId, chat.id, {
       actor: { type: "board", source: "local_implicit", userId: chat.conversationUserId! }, userId: chat.conversationUserId! });
-    expect(page.items).toMatchObject([{ issueId: task!.id, reportingRunId: run!.id }]);
+    expect(page.items).toMatchObject([{ issueId: task!.id, reportingRunId: run!.id, checkInCommentIds: [replies[0]!.id] }]);
     expect(page.items[0]!.reportCommentIds!.toSorted()).toEqual(replies.map(reply => reply.id).toSorted());
   });
 
