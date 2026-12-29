@@ -361,6 +361,22 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await f.reports()).toEqual([]);
   });
 
+  it("lists an open subtask in the onboarding report only when the person can read it", async () => {
+    const f = await handedOffWithSubtask("done");
+    const [source] = await db.insert(issues).values({ companyId: f.companyId, title: "First task", status: "in_progress", originKind: "onboarding_first_task",
+      assigneeAgentId: f.agentId, responsibleUserId: "local-board" }).returning();
+    await db.update(issues).set({ parentId: source!.id }).where(eq(issues.id, f.task.id));
+    const report = async () => {
+      const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "queued",
+        contextSnapshot: { issueId: source!.id, wakeReason: "issue_children_completed" } }).returning();
+      return JSON.stringify((await prepareChatCompletionTurn(db, run!)).contextSnapshot);
+    };
+    expect(await report()).toContain(f.subtask.identifier!);
+    await db.update(issues).set({ visibility: "private", responsibleUserId: "someone-else" }).where(eq(issues.id, f.subtask.id));
+    expect(await report()).toContain(f.task.identifier!);
+    expect(await report()).not.toContain(f.subtask.identifier!);
+  });
+
   it("reports a subtask that finishes while its parent's completion is being saved", async () => {
     const f = await handedOffWithSubtask("in_progress");
     let subtaskDone: Promise<unknown> = Promise.resolve();

@@ -122,7 +122,7 @@ type ChatReader = { companyId: string; agentId: string; userId: string | null };
 
 async function readableInChat(tx: Connection, { companyId, agentId, userId }: ChatReader) {
   return and(await issueReadSqlCondition(tx, { type: "agent", agentId, companyId }),
-    userId ? await issueReadSqlCondition(tx, { type: "board", userId }) : undefined);
+    userId ? await issueReadSqlCondition(tx, { type: "board", userId }) : sql`false`);
 }
 
 async function lockSubtaskReports(tx: Connection, parentId: string) {
@@ -463,7 +463,7 @@ export async function prepareChatCompletionTurn(db: Db, run: Run): Promise<Run> 
   return db.transaction(async tx => {
     const [source] = await tx.select().from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId))).for("update");
     if (!source) return run;
-    const reader = { companyId: run.companyId, agentId: run.agentId, userId: source.conversationUserId };
+    const reader = { companyId: run.companyId, agentId: run.agentId, userId: source.conversationUserId ?? source.responsibleUserId ?? source.createdByUserId };
     if (source.originKind === "onboarding_first_task" && run.contextSnapshot?.wakeReason === "issue_children_completed") {
       const children = await tx.select().from(issues).where(and(eq(issues.companyId, run.companyId), eq(issues.parentId, source.id), eq(issues.status, "done"))).orderBy(issues.createdAt).limit(20);
       const contextSnapshot = { ...run.contextSnapshot, onboardingCompletion: true,
