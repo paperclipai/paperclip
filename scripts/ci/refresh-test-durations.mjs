@@ -8,7 +8,7 @@ import { listE2eSpecs } from "../e2e-shard.mjs";
 import { ghApi } from "./gh-api.mjs";
 import { oversizedThresholdEnv, oversizedThresholdMs } from "./oversized-test-files.mjs";
 import { collectMergedPrSamples, e2eManifest, e2eShardJob, isMergedIntoHead, parseE2eLog, parseRunnerLog,
-  runnerInventory, runnerManifest, runnerPackageJob } from "./pr-run-durations.mjs";
+  runJobsPageSize, runnerInventory, runnerManifest, runnerPackageJob } from "./pr-run-durations.mjs";
 import { timingPrefix } from "./test-timing-reporter.mjs";
 
 const repository = "paperclipai/paperclip";
@@ -148,6 +148,16 @@ export const serverLane = name => /General tests \(server \(\d+\/\d+\)\)$/.test(
 
 const readManifest = file => existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : { durations: {} };
 
+export async function fetchRunJobs(gh, run, pageSize = runJobsPageSize) {
+  const jobs = [];
+  for (let page = 1; ; page++) {
+    const result = await gh(`${api}/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=${pageSize}&page=${page}`);
+    jobs.push(...result.jobs);
+    if (result.jobs.length < pageSize) break;
+  }
+  return jobs;
+}
+
 async function refreshMasterLanes(runIds) {
   const inventory = JSON.parse(execFileSync(process.execPath, ["scripts/run-vitest-stable.mjs", "--mode", "general",
     "--group", "general-server", "--shard-index", "0", "--shard-count", "1", "--dry-run"], {
@@ -156,15 +166,7 @@ async function refreshMasterLanes(runIds) {
   const lanes = {
     serialized: { files: new Set(inventory.selectedSerializedSuites), path: "scripts/serialized-shard-durations.json", samples: [] },
   };
-  const runJobs = async run => {
-    const jobs = [];
-    for (let page = 1; ; page++) {
-      const result = await github(`${api}/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=50&page=${page}`);
-      jobs.push(...result.jobs);
-      if (result.jobs.length < 50) break;
-    }
-    return jobs;
-  };
+  const runJobs = run => fetchRunJobs(github, run);
   const candidates = [];
   if (runIds.length) {
     assert.ok(runIds.length <= 3, "Expected one to three successful master runs");

@@ -47,6 +47,7 @@ import { museTransportRoutes, museBoardRoutes } from "./routes/muse.js";
 import { museQualificationRoutes } from "./routes/muse-qualification.js";
 import { startMuseMaintenance } from "./services/muse-maintenance.js";
 import { grokBotRoutes } from "./routes/grok-bot.js";
+import { claudeDuetRoutes } from "./routes/claude-duet.js";
 import { createGrokRoutineDispatcher } from "./services/grok-bot/dispatcher.js";
 import { dotRunnerRoutes } from "./routes/dot-runner.js";
 import { createPublicMcpTransfers } from "./services/public-mcp/file-transfers.js";
@@ -250,6 +251,7 @@ import { sandboxedFrameRoutes } from "./routes/sandboxed-frame.js";
 import { photonLinkPreviewRoutes } from "./routes/photon-link-previews.js";
 import { staticUiCacheControl } from "./static-ui-cache.js";
 import { staticUiCompression } from "./middleware/static-ui-compression.js";
+import { compressedUiAssets } from "./middleware/compressed-ui-assets.js";
 import { applyUiBranding } from "./ui-branding.js";
 import { logger } from "./middleware/logger.js";
 import {
@@ -1281,6 +1283,7 @@ export async function createApp(
     apiDispatch.use(publicMcpManagementRoutes(publicMcpOAuth, dotOAuth));
     apiDispatch.use(dotRunnerRoutes(db, () => dotOAuth.config.resource));
     apiDispatch.use(grokBotRoutes(db, () => dotOAuth.config.resource));
+    apiDispatch.use(claudeDuetRoutes(db, () => dotOAuth.config.resource));
   }
 
   apiDispatch.use(museBoardRoutes(db, liveAuthPublicBaseUrl));
@@ -1310,6 +1313,7 @@ export async function createApp(
       fs.existsSync(path.join(p, "index.html")),
     );
     if (uiDist) {
+      staticUi.use("/assets", compressedUiAssets(path.join(uiDist, "assets")));
       staticUi.use(staticUiCompression());
       // Hashed asset files (Vite emits them under /assets/<name>.<hash>.<ext>)
       // never change once built, so they can be cached aggressively.

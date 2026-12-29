@@ -1,3 +1,6 @@
+import { deriveTaskKey } from "./task-session-reset.js";
+export { deriveTaskKey };
+import type { DurableIssueWake } from "../durable-issue-wakeup.js";
 import { withReplyContext } from "../comment-replies.js";
 import { ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
 import { isUniqueViolation } from "../../db-errors.js";
@@ -893,6 +896,14 @@ export interface WakeupOptions {
     bindingId: string;
     bindingGeneration: number;
     requestDigest: string;
+    /** A skipped admission can itself block the task. Check its original locked target in that case. */
+    authorize(tx: Parameters<Parameters<Db["transaction"]>[0]>[0],
+      beforeSkip?: { status: string; assigneeAgentId: string | null }): Promise<void>;
+  };
+  /** Server-owned admission receipt for the wake from a committed task change. */
+  durableIssueWake?: DurableIssueWake & {
+    /** Recheck the first admission with the issue locked. Never supplied by clients. */
+    authorize(tx: Parameters<Parameters<Db["transaction"]>[0]>[0]): Promise<void>;
   };
   source?: "timer" | "assignment" | "on_demand" | "automation";
   triggerDetail?: "manual" | "ping" | "callback" | "system";
@@ -1697,21 +1708,6 @@ export async function createManagedMcpRunConfig(input: {
     managedMcpOnly: true,
     gateways: managedGateways,
   };
-}
-
-export function deriveTaskKey(
-  contextSnapshot: Record<string, unknown> | null | undefined,
-  payload: Record<string, unknown> | null | undefined,
-) {
-  return (
-    readNonEmptyString(contextSnapshot?.taskKey) ??
-    readNonEmptyString(contextSnapshot?.taskId) ??
-    readNonEmptyString(contextSnapshot?.issueId) ??
-    readNonEmptyString(payload?.taskKey) ??
-    readNonEmptyString(payload?.taskId) ??
-    readNonEmptyString(payload?.issueId) ??
-    null
-  );
 }
 
 function mergeWakeCommentIds(...values: Array<unknown>): string[] {

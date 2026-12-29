@@ -12,6 +12,7 @@ export type ConversationReadStateFields = {
 };
 
 type IssueRow = typeof issues.$inferSelect;
+type AgentRow = typeof agents.$inferSelect;
 
 function toDateOrNull(value: unknown): Date | null {
   if (value instanceof Date) return value;
@@ -132,7 +133,7 @@ export async function listConversationsWithReadState(
     userId: string;
     readCondition: SQL<boolean>;
   },
-): Promise<Array<IssueRow & ConversationReadStateFields>> {
+): Promise<Array<IssueRow & ConversationReadStateFields & { conversationAgentStatus: AgentRow["status"] | null }>> {
   const { companyId, userId, readCondition } = input;
   const { latestExternalComment, unreadMessages } = buildConversationCommentLaterals(
     db,
@@ -142,11 +143,17 @@ export async function listConversationsWithReadState(
   const rows = await db
     .select({
       issue: getTableColumns(issues),
+      conversationAgentStatus: agents.status,
       latest: latestExternalComment.createdAt,
       unreadMessageCount: sql<number>`coalesce(${unreadMessages.unreadCount}, 0)::int`.mapWith(Number),
       lastReadAt: issueReadStates.lastReadAt,
     })
     .from(issues)
+    .leftJoin(agents, and(
+      eq(agents.companyId, companyId),
+      eq(agents.id, issues.conversationAgentId),
+      ne(agents.visibility, "private"),
+    ))
     .leftJoin(
       issueReadStates,
       and(
@@ -167,7 +174,12 @@ export async function listConversationsWithReadState(
     )
     .orderBy(desc(issues.updatedAt), asc(issues.id));
 
-  return rows.map((row) => attachReadState(row.issue, row.latest, row.unreadMessageCount, row.lastReadAt));
+  return rows.map((row) => attachReadState(
+    { ...row.issue, conversationAgentStatus: row.conversationAgentStatus },
+    row.latest,
+    row.unreadMessageCount,
+    row.lastReadAt,
+  ));
 }
 
 export interface AgentChatPickerItem {

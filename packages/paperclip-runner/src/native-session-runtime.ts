@@ -2706,11 +2706,16 @@ export async function executeNativeSession(
     // usable. Keep its terminal fingerprint so replay cannot execute it twice.
     persistedSession = { ...persistedSession, terminal: null };
   }
-  await options.onSessionAdmission?.();
   if (options.existingSession) {
     if (options.existingSession.attachRun === undefined) {
+      await options.onSessionAdmission?.();
       throw new Error("native_session_multi_run_unavailable");
     }
+    // Start session-admission event persistence synchronously up to its first
+    // await (so diagnostic bindings attach immediately), then overlap its async
+    // DB write with warm provider attachment.
+    const admissionPromise = Promise.resolve().then(() => options.onSessionAdmission?.());
+    void admissionPromise.catch(() => undefined);
     // Attaching can fail even after the retained session's identity passes the
     // static binding check (for example, when the provider lost multi-run
     // state). Prove the provider attachment before opening durable
@@ -2738,7 +2743,9 @@ export async function executeNativeSession(
         operation: attach,
       });
       else await attach();
+      await admissionPromise;
     } catch (error) {
+      await admissionPromise.catch(() => undefined);
       // attachRun has no transactional guarantee: a provider may bind the new
       // run before reporting a later failure. Conservatively quarantine the
       // session so neither the old nor partially attached run can reuse it.
@@ -2752,7 +2759,9 @@ export async function executeNativeSession(
     }
     session = options.existingSession;
     recovered = true;
-  } else if (persistedSession) {
+  } else {
+    await options.onSessionAdmission?.();
+    if (persistedSession) {
     // A persisted checkpoint proves that this is recovery of an existing
     // durable run. Reconcile its cursor and prove provider continuity before
     // re-opening that run in the control plane: ControlPlanePort has no
@@ -2905,6 +2914,7 @@ export async function executeNativeSession(
     } else {
       session = recovery.session;
       recovered = true;
+    }
     }
   }
   if (session === null) {
@@ -3358,7 +3368,18 @@ export async function executeNativeSession(
     // first, retaining the older checkpoint lets the next recovery adopt and
     // emit the same provider terminal again instead of reconstructing a closed
     // session with no event to finalize.
-    if (!adoptedProviderTerminal) {
+    // For live in-memory warm reuse (`options.existingSession` with no prior
+    // persisted checkpoint for this run), defer the pre-turn checkpoint so it
+    // overlaps with event consumption, wake-attachment preparation, and
+    // queued-input sealing instead of writing the identical snapshot twice
+    // serially before `session.startTurn`.
+    const deferLiveWarmPreTurnCheckpoint =
+      options.existingSession !== undefined &&
+      persistedSession === null &&
+      !adoptedProviderTerminal &&
+      !governedWait &&
+      !(recoveredSnapshot.semanticResult && recoveredSnapshot.terminal);
+    if (!adoptedProviderTerminal && !deferLiveWarmPreTurnCheckpoint) {
       await persistCheckpoint(recoveredSnapshot);
     }
 
@@ -3547,6 +3568,19 @@ export async function executeNativeSession(
       // abandoned consumer will reject when its stream closes. Without a handler
       // that later rejection becomes process-fatal under Node's strict policy.
       void consuming.catch(() => undefined);
+      let deferredWarmPreTurnCheckpoint: Promise<void> | null =
+        deferLiveWarmPreTurnCheckpoint
+          ? persistCheckpoint(recoveredSnapshot)
+          : null;
+      if (deferredWarmPreTurnCheckpoint) {
+        void deferredWarmPreTurnCheckpoint.catch(() => undefined);
+      }
+      const settleDeferredWarmCheckpoint = async () => {
+        if (!deferredWarmPreTurnCheckpoint) return;
+        const pending = deferredWarmPreTurnCheckpoint;
+        deferredWarmPreTurnCheckpoint = null;
+        await pending;
+      };
       try {
         const shouldStartFreshTurn = !governedWait && (
           !recovered ||
@@ -3556,6 +3590,7 @@ export async function executeNativeSession(
             !dispositionRecoveryStillOwned &&
             !resumedProviderTurnWait));
         if (options.sessionCompaction) {
+          await settleDeferredWarmCheckpoint();
           // Compaction summarizes existing provider context. A new session or
           // one that is still running a turn has nothing safe to compact.
           // A restart of this same compaction run keeps waiting on (or adopts)
@@ -3577,12 +3612,14 @@ export async function executeNativeSession(
           });
           await checkpoint();
         } else if (options.sessionGoalControl) {
+          await settleDeferredWarmCheckpoint();
           // Explicit controls remain authoritative after controller loss. In
           // particular, pause/clear/edit must reach a recovered session even
           // while its provider turn is still active.
           await applyNativeSessionGoalControl(session, options.sessionGoalControl);
           await checkpoint();
         } else if (options.resumeSessionGoalHeartbeat && shouldStartFreshTurn) {
+          await settleDeferredWarmCheckpoint();
           const requestId = `recovery_${input.binding.runId}`;
           if (recoveredSnapshot.goal?.status === "active") {
             await applyNativeSessionGoalControl(session, { requestId, action: "resume" });
@@ -3595,6 +3632,7 @@ export async function executeNativeSession(
           }
           await checkpoint();
         } else if (shouldStartFreshTurn && recovered && checkpointedInterruption) {
+          await settleDeferredWarmCheckpoint();
           await startRestartContinuation();
         } else if (shouldStartFreshTurn) {
           let modelEnvelope = recovered
@@ -3640,8 +3678,10 @@ export async function executeNativeSession(
             modelEnvelope.workspace.cwd = recoveredSnapshot.workingDirectory;
           }
           if (!dispositionOnlyRecovery || effectFreeInitialAcpxTurn) {
-            const attachments = await options.prepareWakeAttachmentPrompt?.();
-            const queuedInput = await options.getFirstTurnQueuedInput?.();
+            const [attachments, queuedInput] = await Promise.all([
+              options.prepareWakeAttachmentPrompt?.(),
+              options.getFirstTurnQueuedInput?.(),
+            ]);
             const supplemental = [attachments, queuedInput].filter(Boolean).join("\n\n");
             if (supplemental && "task" in modelEnvelope) {
               modelEnvelope.task.prompt = `${modelEnvelope.task.prompt}\n\n${supplemental}`;
@@ -3661,10 +3701,22 @@ export async function executeNativeSession(
               input.completionContract.contract.criteria,
             );
           }
-          // A recovered session is shared provider state: prove ownership with
-          // the fenced checkpoint right before the submit. A new session's
-          // normal path adds nothing before turn.start.
-          if (recovered) await checkpoint();
+          // A recovered session from a persisted checkpoint is shared provider
+          // state: prove ownership with the fenced checkpoint right before the
+          // submit. Live in-memory warm sessions pipeline their single pre-turn
+          // checkpoint when no async input callbacks intervened, and run a
+          // fresh fenced ownership checkpoint whenever async input callbacks
+          // waited before submission.
+          if (recovered && !deferLiveWarmPreTurnCheckpoint) {
+            await checkpoint();
+          } else if (
+            deferLiveWarmPreTurnCheckpoint &&
+            (options.prepareWakeAttachmentPrompt !== undefined ||
+              options.getFirstTurnQueuedInput !== undefined)
+          ) {
+            await settleDeferredWarmCheckpoint();
+            await checkpoint();
+          }
           const startedTaskTurn = await session.startTurn({
             message: { role: "user", text: JSON.stringify(modelEnvelope) },
             ...(recovered && modelEnvelope.schema === "paperclip.native-continuation.v1"
@@ -3682,10 +3734,17 @@ export async function executeNativeSession(
           if (dispositionOnlyRecovery && !effectFreeInitialAcpxTurn) {
             recordedDispositionRecoveryTurnId = startedTaskTurn.turnId;
           }
+          await settleDeferredWarmCheckpoint();
           await checkpoint();
+        } else {
+          await settleDeferredWarmCheckpoint();
         }
         settleStartupDecision();
       } catch (error) {
+        if (deferredWarmPreTurnCheckpoint) {
+          await deferredWarmPreTurnCheckpoint.catch(() => undefined);
+          deferredWarmPreTurnCheckpoint = null;
+        }
         settleStartupDecision();
         // Consumption starts before provider launch so eager events cannot be
         // lost. If launch or its checkpoint fails, abort any in-flight append
@@ -3992,9 +4051,12 @@ export async function executeNativeSession(
         if (!completionAdmissionStarted) {
           // Replay/appends can yield after the prepared result's last snapshot.
           // Observe the driver's latched integrity fault once more before
-          // admitting completion; Codex snapshots inspect local state only.
+          // admitting completion. A driver without a conclusive local check
+          // still probes with a snapshot.
           try {
-            await session.snapshot({ signal });
+            if (session.checkProtocolIntegrityIfIdle?.() !== true) {
+              await session.snapshot({ signal });
+            }
           } catch (error) {
             if (error instanceof NativeSessionProtocolIntegrityError) throw error;
             // Generic snapshot failures remain checkpoint enrichment failures,

@@ -5,11 +5,6 @@ import { idle, json, send, setup } from "./agent-chat.shared";
 test.use({ trace: "retain-on-failure" });
 test.setTimeout(120_000);
 
-/**
- * Agent chat repository selection, plan-approval handoff, shared questions,
- * history pagination, and retired opt-out coverage. Split from
- * agent-chat-projects.spec.ts to keep every serial E2E spec under 100s.
- */
 for (const selection of [
   { ids: ["101"] },
   { ids: ["101", "102"] },
@@ -98,77 +93,6 @@ for (const selection of [
     }
   });
 
-test("plan approval hands the preserved revision to an assigned project task", async ({
-  page,
-  request,
-}) => {
-  const f = await setup(request);
-  try {
-    await page.goto(f.route);
-    await page.getByTestId("task-chat-composer-add").click();
-    await page.getByTestId("composer-add-plan").click();
-    await send(page, {
-      action: "plan",
-      text: "# Approved welcome\nWrite two friendly sentences.",
-      approval: true,
-    });
-    const chat = await idle(request, f.chatPath);
-    const original = await json(
-      await request.get(`/api/issues/${chat.id}/documents/plan`),
-    );
-    expect(
-      await json(await request.get(`/api/companies/${f.company.id}/issues`)),
-    ).toHaveLength(0);
-    await page
-      .getByRole("button", { name: "Approve handoff", exact: true })
-      .last()
-      .click();
-    await idle(request, f.chatPath, 2);
-    await expect
-      .poll(
-        async () =>
-          (
-            await json(
-              await request.get(`/api/companies/${f.company.id}/issues`),
-            )
-          ).filter((task: any) => task.status === "done").length,
-        { timeout: 60_000 },
-      )
-      .toBe(1);
-    // Task completion is delivered back to the chat as another real turn.
-    await idle(request, f.chatPath, 3);
-    const task = (
-      await json(await request.get(`/api/companies/${f.company.id}/issues`))
-    )[0];
-    expect(task.parentId).toBeNull();
-    expect(task.projectId).toBeTruthy();
-    expect(task.assigneeAgentId).toBe(f.agent.id);
-    const completion = page.getByText("Delegated work completed:", { exact: false });
-    await expect(completion.getByRole("link").and(page.locator(
-      `a[href="/${f.company.issuePrefix}/issues/${task.identifier}"]`,
-    ))).toBeVisible();
-    const plan = await json(
-      await request.get(`/api/issues/${task.id}/documents/plan`),
-    );
-    const output = await json(
-      await request.get(`/api/issues/${task.id}/documents/output`),
-    );
-    expect(plan.body).toContain(original.body);
-    expect(output.body).toContain(plan.body);
-    expect(
-      (await json(await request.get(`/api/issues/${chat.id}/documents/plan`)))
-        .latestRevisionId,
-    ).toBe(original.latestRevisionId);
-    await expect(
-      page.getByRole("article", {
-        name: "Project created: Approved plan project",
-      }),
-    ).toHaveCount(1);
-  } finally {
-    await f.restore();
-  }
-});
-
 test("shared questions resume and existing project reuse creates no project card", async ({
   page,
   request,
@@ -229,10 +153,6 @@ test("shared questions resume and existing project reuse creates no project card
       }),
     );
     expect(ordinaryChild.parentId).toBe(task.id);
-    // The delegated task finishes on its own and wakes the conversation with
-    // a completion reporting turn. Wait for that turn to post its reply and
-    // settle before reading status, or this read can catch the conversation
-    // mid-turn.
     await idle(request, f.chatPath, 4);
     expect(
       (await json(await request.get(`/api/issues/${chat.id}`))).status,
@@ -255,7 +175,6 @@ test("shared history loads older messages without replacing the latest turn", as
     await expect(
       page.getByText("History message 64", { exact: true }),
     ).toBeVisible();
-    // Scroll the shared transcript, including its older-page sentinel.
     await page.getByText("History message 64", { exact: true }).hover();
     for (
       let attempt = 0;

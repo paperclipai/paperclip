@@ -111,12 +111,12 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
   const coordinators = (id: string) => db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, id));
   const sandbox = { kind: "remote" as const, transport: "sandbox" as const, remoteCwd: "/workspace", reusableLeaseConfigured: false };
 
-  it.each(["grok_bot", "muse"] as const)("keeps a managed %s task bound to its controller sandbox without workspace transfer", async (provider) => {
+  it.each(["grok_bot", "claude_duet", "muse"] as const)("keeps a managed %s task bound to its controller sandbox without workspace transfer", async (provider) => {
     const { input, issue, run, agent } = await fixture();
     const externalBindingId = randomUUID();
     agent.adapterConfig = provider === "muse"
       ? { provider: "muse", museBindingId: externalBindingId, allowUnmeteredProvider: true }
-      : { provider: "grok_bot", externalBindingId, allowUnmeteredProvider: true };
+      : { provider, externalBindingId, allowUnmeteredProvider: true };
     await db.update(agents).set({ adapterConfig: agent.adapterConfig }).where(eq(agents.id, agent.id));
     const lease = input.workspace.activeEnvironmentLease!.lease;
     lease.providerLeaseId = `${provider}-managed-sandbox`;
@@ -124,7 +124,7 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     input.workspace.isDotRun = true;
     input.workspace.executionTarget = { ...sandbox, leaseId: lease.id, runner: { execute } } as typeof input.workspace.executionTarget;
     input.nativeRuntimeResolution = resolveHeartbeatNativeRuntimeMode({
-      persisted: run, enabled: true, grokEnabled: true, museEnabled: true, runtimeConfig: {}, adapterConfig: agent.adapterConfig,
+      persisted: run, enabled: true, grokEnabled: true, duetEnabled: true, museEnabled: true, runtimeConfig: {}, adapterConfig: agent.adapterConfig,
       agent, issue, target: input.workspace.executionTarget, workspaceId: null,
     });
     const snapshot = vi.fn(async () => ({
@@ -148,7 +148,7 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
           provider: { kind: provider }, workspace: { access: "none", cwd: null },
         },
       });
-      expect(snapshot).toHaveBeenCalledWith(agent.companyId, agent.id, externalBindingId, ...(provider === "grok_bot" ? ["grok_bot"] : []));
+      expect(snapshot).toHaveBeenCalledWith(agent.companyId, agent.id, externalBindingId, ...(provider === "muse" ? [] : [provider]));
       expect((await read(run.id)).runnerProfileJson?.nativeWorkspaceSync).toMatchObject({
         controllerOnly: true, workspaceId: run.id, leaseId: lease.id,
         providerLeaseId: lease.providerLeaseId, remoteCwd: sandbox.remoteCwd,
@@ -1625,7 +1625,7 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     try {
       const selected = await selectHeartbeatRuntime(db, f.input);
       expect(selected.selected).toBe(true);
-      expect(selectionTxCalls).toBe(3);
+      expect(selectionTxCalls).toBe(2);
       expect(f.input.stopControllerLease).toHaveBeenCalledOnce();
       expect(await read(f.run.id)).toMatchObject({
         runtimeMode: "native",

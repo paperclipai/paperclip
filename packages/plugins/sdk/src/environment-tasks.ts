@@ -181,7 +181,7 @@ export type PluginEnvironmentTaskAssets = z.infer<typeof environmentTaskAssetsSc
 export const environmentRunnerLaunchRequirementsSchema = z.object({
   schema: z.literal("paperclip.runner.launch-requirements.v1"),
   identity: durableIdentity,
-  provider: z.enum(["codex", "opencode", "acpx", "claude_managed", "aws_agentcore", "openai_dot", "grok_bot", "muse"]),
+  provider: z.enum(["codex", "opencode", "acpx", "claude_managed", "aws_agentcore", "openai_dot", "grok_bot", "claude_duet", "muse"]),
   model: z.string().min(1).nullable(), instructions: z.string().max(1024 * 1024),
   /** During prepare, roots are readable on the worker host except for explicitly offered package slots. */
   runtimeContext: z.record(z.string(), z.unknown()).nullable(),

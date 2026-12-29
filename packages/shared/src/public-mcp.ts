@@ -50,7 +50,7 @@ export interface McpConnection {
 
 /** Code-scoped details shown before activating an operator-approved Dot agent. */
 export interface McpDotPairingPreview {
-  providerKind?: "openai_dot" | "grok_bot";
+  providerKind?: "openai_dot" | "grok_bot" | "claude_duet";
   authorizingPerson?: string;
   company: { id: string; name: string };
   agent: { id: string; name: string };

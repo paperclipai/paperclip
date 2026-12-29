@@ -4272,28 +4272,40 @@ describe("executeNativeSession recovery", () => {
   );
 
   it.each([
-    { boundary: "control-plane replay", fault: "typed", admitted: false },
-    { boundary: "final event append", fault: "typed", admitted: false },
+    { boundary: "control-plane replay", fault: "typed", admitted: false, probe: "absent" },
+    { boundary: "control-plane replay", fault: "typed", admitted: false, probe: "idle" },
+    { boundary: "final event append", fault: "typed", admitted: false, probe: "busy" },
+    { boundary: "control-plane replay", fault: "none", admitted: true, probe: "idle" },
+    { boundary: "final event append", fault: "typed", admitted: false, probe: "absent" },
     {
       boundary: "lost final event acknowledgement",
       fault: "typed",
       admitted: false,
+      probe: "absent",
     },
-    { boundary: "control-plane replay", fault: "lookalike", admitted: true },
-    { boundary: "control-plane replay", fault: "generic", admitted: true },
+    { boundary: "control-plane replay", fault: "lookalike", admitted: true, probe: "absent" },
+    { boundary: "control-plane replay", fault: "generic", admitted: true, probe: "absent" },
     {
       boundary: "completion invoked before commit",
       fault: "typed",
       admitted: true,
+      probe: "absent",
     },
     {
       boundary: "lost completion acknowledgement",
       fault: "typed",
       admitted: true,
+      probe: "idle",
+    },
+    {
+      boundary: "lost completion acknowledgement",
+      fault: "typed",
+      admitted: true,
+      probe: "absent",
     },
   ] as const)(
     "observes integrity before completion admission without revoking admitted completion (%j)",
-    async ({ boundary, fault, admitted }) => {
+    async ({ boundary, fault, admitted, probe }) => {
       vi.useFakeTimers();
       let releaseBoundary = () => {};
       const boundaryReleased = new Promise<void>((resolve) => {
@@ -4315,6 +4327,11 @@ describe("executeNativeSession recovery", () => {
               })
             : new Error("snapshot temporarily unavailable");
       let latchedFailure: Error | null = null;
+      const checkProtocolIntegrityIfIdle = vi.fn(() => {
+        if (probe === "busy") return false;
+        if (latchedFailure !== null) throw latchedFailure;
+        return true;
+      });
       let boundaryBlocked = false;
       const waitAtBoundary = async () => {
         if (boundaryBlocked) return;
@@ -4348,7 +4365,8 @@ describe("executeNativeSession recovery", () => {
           return { turnId: "turn-recovery" };
         },
         result: resolveResult,
-        async snapshot() {
+        ...(probe === "absent" ? {} : { checkProtocolIntegrityIfIdle }),
+        snapshot: vi.fn(async (): Promise<PersistedNativeSession> => {
           if (latchedFailure !== null) throw latchedFailure;
           return {
             backendKind: "mock",
@@ -4360,7 +4378,7 @@ describe("executeNativeSession recovery", () => {
             pendingRuntimeRequests: [],
             lineage: [],
           };
-        },
+        }),
         close,
       };
       const backend: NativeSessionBackend = {
@@ -4467,11 +4485,12 @@ describe("executeNativeSession recovery", () => {
       try {
         await boundaryReached;
         const checkpointsBeforeFault = checkpointSession.mock.calls.length;
+        const snapshotsBeforeFault = vi.mocked(session.snapshot).mock.calls.length;
         if (boundary === "completion invoked before commit") {
           expect(completeRun).toHaveBeenCalledOnce();
           expect(durableCompletion).toBeNull();
         }
-        latchedFailure = failure;
+        if (fault !== "none") latchedFailure = failure;
         releaseBoundary();
         if (
           boundary === "lost completion acknowledgement" ||
@@ -4500,7 +4519,12 @@ describe("executeNativeSession recovery", () => {
         expect(
           events.filter((event) => event.sourceKind === "control_plane"),
         ).toHaveLength(2);
-        expect(checkpointSession).toHaveBeenCalledTimes(checkpointsBeforeFault);
+        expect(checkpointSession).toHaveBeenCalledTimes(checkpointsBeforeFault + (fault === "none" ? 1 : 0));
+        if (probe !== "absent") {
+          expect(checkProtocolIntegrityIfIdle).toHaveBeenCalledOnce();
+          const lateSnapshotCount = admitted || probe === "busy" ? 1 : 0;
+          expect(session.snapshot).toHaveBeenCalledTimes(snapshotsBeforeFault + lateSnapshotCount);
+        }
         expect(resolveResult).toHaveBeenCalledOnce();
         expect(close).toHaveBeenCalledOnce();
       } finally {
