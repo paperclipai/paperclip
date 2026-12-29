@@ -14,6 +14,7 @@ import {
   SidebarPinnedAgentGrid,
   buildPinnedAgentGridItems,
   mergeReorderedAgentPinKeys,
+  shouldShowPinnedAgentGridAddTile,
 } from "./SidebarPinnedAgentGrid";
 
 vi.mock("@/context/CompanyContext", () => ({
@@ -231,7 +232,8 @@ describe("SidebarPinnedAgentGrid", () => {
     expect(container.querySelector('[aria-label="Codie is working"]')).not.toBeNull();
     expect(container.querySelector('[aria-label="Speko is paused"]')).not.toBeNull();
     expect(container.querySelector('[data-slot="sidebar-group-label"]')).toBeNull();
-    expect(container.querySelector('[data-slot="pin-agent-tile"]')).not.toBeNull();
+    // 3 visible agents fill a complete 3-column row, so the Add tile is omitted.
+    expect(container.querySelector('[data-slot="pin-agent-tile"]')).toBeNull();
 
     const unpinButton = container.querySelector<HTMLButtonElement>('button[aria-label="Unpin Mayer"]');
     expect(unpinButton).not.toBeNull();
@@ -403,7 +405,8 @@ describe("SidebarPinnedAgentGrid", () => {
       ]);
 
       const gridChildren = Array.from(wrappers[0]!.parentElement!.children);
-      expect(gridChildren[gridChildren.length - 1]?.getAttribute("data-slot")).toBe("pin-agent-tile");
+      expect(gridChildren).toHaveLength(3);
+      expect(container.querySelector('[data-slot="pin-agent-tile"]')).toBeNull();
 
       act(() => {
         vi.advanceTimersByTime(120);
@@ -648,7 +651,7 @@ describe("SidebarPinnedAgentGrid", () => {
 
   it("caps initial picker mounts and stays within a linear work budget for a hundreds-of-agents roster", () => {
     const totalAgents = 300;
-    const pinnedCount = 12;
+    const pinnedCount = 11;
     const largeRoster: Agent[] = Array.from({ length: totalAgents }, (_, index) =>
       makeAgent(`agent-${String(index).padStart(3, "0")}`, `Agent ${String(index).padStart(3, "0")}`, {
         status: index === 0 ? "running" : index === 1 ? "error" : "idle",
@@ -1084,5 +1087,186 @@ describe("SidebarPinnedAgentGrid", () => {
     const exitingAddTile = container.querySelector<HTMLElement>('[data-slot="pin-agent-tile"][data-exiting="true"]');
     expect(exitingAddTile).not.toBeNull();
     expect(exitingAddTile?.getAttribute("aria-hidden")).toBe("true");
+  });
+
+  it("shows the Add tile only in spot 2 or 3 (never on an empty row for 3n visible agents)", () => {
+    expect(shouldShowPinnedAgentGridAddTile(0, true, 2)).toBe(false);
+    expect(shouldShowPinnedAgentGridAddTile(1, true, 2)).toBe(true);
+    expect(shouldShowPinnedAgentGridAddTile(2, true, 2)).toBe(true);
+    expect(shouldShowPinnedAgentGridAddTile(3, true, 2)).toBe(false);
+    expect(shouldShowPinnedAgentGridAddTile(4, true, 2)).toBe(true);
+    expect(shouldShowPinnedAgentGridAddTile(5, true, 2)).toBe(true);
+    expect(shouldShowPinnedAgentGridAddTile(6, true, 2)).toBe(false);
+    expect(shouldShowPinnedAgentGridAddTile(9, true, 2)).toBe(false);
+    expect(shouldShowPinnedAgentGridAddTile(2, false, 2)).toBe(false);
+    expect(shouldShowPinnedAgentGridAddTile(2, true, 0)).toBe(false);
+
+    const roster = Array.from({ length: 10 }, (_, index) =>
+      makeAgent(`agent-${index}`, `Agent ${index}`),
+    );
+    const available = [makeAgent("agent-extra", "Extra")];
+
+    root = createRoot(container);
+    for (const count of [1, 2, 3, 4, 5, 6, 9]) {
+      const subset = roster.slice(0, count);
+      const pins = subset.map((agent) => agentChatPinKey(COMPANY_ID, agent.id));
+      const items = buildPinnedAgentGridItems(pins, subset, []);
+
+      act(() => {
+        root!.render(
+          <MemoryRouter initialEntries={["/PAP/issues"]}>
+            <TooltipProvider>
+              <SidebarPinnedAgentGrid
+                items={items}
+                availableAgents={available}
+                canPin={true}
+                onPin={vi.fn()}
+                onUnpin={vi.fn()}
+                onReorder={vi.fn()}
+              />
+            </TooltipProvider>
+          </MemoryRouter>,
+        );
+      });
+
+      const activeAddTile = container.querySelector<HTMLElement>('[data-slot="pin-agent-tile"]:not([data-exiting="true"])');
+      if (count % 3 === 0) {
+        expect(activeAddTile, `expected no Add tile for ${count} visible agents`).toBeNull();
+      } else {
+        expect(activeAddTile, `expected Add tile for ${count} visible agents`).not.toBeNull();
+      }
+    }
+  });
+
+  it("renders the Add tile with a dashed cliptoon silhouette and hover-only/focus-visible reveal", () => {
+    const pins = [
+      agentChatPinKey(COMPANY_ID, "agent-codie"),
+      agentChatPinKey(COMPANY_ID, "agent-mayer"),
+    ];
+    const items = buildPinnedAgentGridItems(pins, agents, []);
+
+    root = createRoot(container);
+    act(() => {
+      root!.render(
+        <MemoryRouter initialEntries={["/PAP/issues"]}>
+          <TooltipProvider>
+            <SidebarPinnedAgentGrid
+              items={items}
+              availableAgents={[agents[3]!]}
+              canPin={true}
+              onPin={vi.fn()}
+              onUnpin={vi.fn()}
+              onReorder={vi.fn()}
+            />
+          </TooltipProvider>
+        </MemoryRouter>,
+      );
+    });
+
+    const section = container.querySelector<HTMLElement>('[data-slot="pinned-agent-grid"]')!;
+    expect(section.className).toContain("group/agent-grid");
+
+    const addButton = container.querySelector<HTMLButtonElement>('button[aria-label="Pin agent"]')!;
+    expect(addButton).not.toBeNull();
+    expect(addButton.className).toContain("opacity-0");
+    expect(addButton.className).toContain("group-hover/agent-grid:opacity-100");
+    expect(addButton.className).toContain("focus-visible:opacity-100");
+    expect(addButton.className).toContain("data-[state=open]:opacity-100");
+    expect(addButton.className).toContain("pointer-coarse:opacity-100");
+
+    const silhouette = addButton.querySelector<HTMLElement>('[data-slot="pin-agent-tile-silhouette"]')!;
+    expect(silhouette).not.toBeNull();
+    expect(silhouette.className).not.toContain("rounded-xl");
+    expect(silhouette.className).not.toContain("border-dashed");
+
+    const svg = silhouette.querySelector("svg");
+    expect(svg?.getAttribute("viewBox")).toBe("0 0 48 48");
+    const path = svg?.querySelector("path");
+    expect(path?.getAttribute("d")).toBeTruthy();
+    expect(path?.getAttribute("stroke-dasharray")).toBeTruthy();
+  });
+
+  it("keeps the picker open with its search filter when pinning fills a 3-column row (2 -> 3), then removes Add on close", () => {
+    const roster = [
+      makeAgent("agent-1", "Alpha"),
+      makeAgent("agent-2", "Bravo"),
+      makeAgent("agent-3", "Charlie"),
+      makeAgent("agent-4", "Delta"),
+      makeAgent("agent-5", "Echo"),
+      makeAgent("agent-6", "Foxtrot"),
+      makeAgent("agent-7", "Golf"),
+      makeAgent("agent-8", "Hotel"),
+      makeAgent("agent-9", "Charlie Two"),
+    ];
+
+    function StatefulPickerHarness() {
+      const [pins, setPins] = useState<string[]>([
+        agentChatPinKey(COMPANY_ID, "agent-1"),
+        agentChatPinKey(COMPANY_ID, "agent-2"),
+      ]);
+      const items = buildPinnedAgentGridItems(pins, roster, []);
+      const pinnedSet = new Set(pins);
+      const available = roster.filter((agent) => !pinnedSet.has(agentChatPinKey(COMPANY_ID, agent.id)));
+      return (
+        <SidebarPinnedAgentGrid
+          items={items}
+          availableAgents={available}
+          canPin={true}
+          onPin={(key) => setPins((prev) => [...prev, key])}
+          onUnpin={(key) => setPins((prev) => prev.filter((entry) => entry !== key))}
+          onReorder={setPins}
+        />
+      );
+    }
+
+    function setInputValue(input: HTMLInputElement, value: string) {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+      setter?.call(input, value);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+
+    root = createRoot(container);
+    act(() => {
+      root!.render(
+        <MemoryRouter initialEntries={["/PAP/issues"]}>
+          <TooltipProvider>
+            <StatefulPickerHarness />
+          </TooltipProvider>
+        </MemoryRouter>,
+      );
+    });
+
+    const addButton = container.querySelector<HTMLButtonElement>('button[aria-label="Pin agent"]')!;
+    act(() => {
+      addButton.click();
+    });
+
+    const searchInput = document.body.querySelector<HTMLInputElement>('input[aria-label="Filter agents"]')!;
+    expect(searchInput).not.toBeNull();
+    act(() => {
+      setInputValue(searchInput, "charlie");
+    });
+
+    const matchesBefore = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[data-slot="pin-agent-option"]'));
+    expect(matchesBefore).toHaveLength(2);
+
+    // Pin Charlie: visible count moves from 2 to 3 (a full 3-column row).
+    act(() => {
+      matchesBefore[0]!.click();
+    });
+
+    expect(container.querySelectorAll('[data-slot="pinned-agent-tile"]')).toHaveLength(3);
+    // Picker remains open and keeps the active search query so the user can continue pinning.
+    const searchAfter = document.body.querySelector<HTMLInputElement>('input[aria-label="Filter agents"]');
+    expect(searchAfter).not.toBeNull();
+    expect(searchAfter?.value).toBe("charlie");
+    expect(document.body.querySelectorAll('[data-slot="pin-agent-option"]')).toHaveLength(1);
+
+    // Closing the picker removes the Add tile since the 3-column row is now full.
+    act(() => {
+      container.querySelector<HTMLButtonElement>('button[aria-label="Pin agent"]')!.click();
+    });
+    expect(document.body.querySelector('input[aria-label="Filter agents"]')).toBeNull();
+    expect(container.querySelector('[data-slot="pin-agent-tile"]:not([data-exiting="true"])')).toBeNull();
   });
 });

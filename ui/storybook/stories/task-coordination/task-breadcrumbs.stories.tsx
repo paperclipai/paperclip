@@ -168,15 +168,20 @@ export const CompactTaskHeaderNarrow: StoryObj<typeof CompactTaskHeaderPreview> 
       if (!node) throw new Error(`Missing ${selector}`);
       return node.getBoundingClientRect();
     };
-    const heading = box('[data-slot="task-compact-heading"]');
     const title = box('[data-slot="task-compact-title"]');
     const identifier = box('[data-slot="task-compact-heading"] ~ [data-slot="task-compact-meta"] [data-slot="task-title-identifier"]');
     const parent = within(bar).getByRole("link", { name: /Monitor and improve/ }).getBoundingClientRect();
     const live = within(canvasElement).getByTestId("live-badge").getBoundingClientRect();
     const trail = bar.parentElement!.getBoundingClientRect();
+    const fit = box('[data-slot="task-compact-fit"]');
+    const identifierShown = identifier.top < fit.bottom;
     await expect(title.width).toBeGreaterThan(parent.width);
-    await expect(title.width).toBeGreaterThan(identifier.width);
-    await expect(heading.right).toBeLessThanOrEqual(identifier.left);
+    if (identifierShown) {
+      await expect(title.right).toBeLessThanOrEqual(identifier.left);
+      await expect(identifier.right).toBeLessThanOrEqual(fit.right + 0.5);
+    } else {
+      await expect(identifier.top).toBeGreaterThanOrEqual(fit.bottom - 0.5);
+    }
     await expect(live.width).toBeGreaterThan(0);
     await expect(live.right).toBeLessThanOrEqual(trail.right);
   },

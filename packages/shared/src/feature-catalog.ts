@@ -228,10 +228,10 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
   enableCombinedInboxTasks: {
     title: "Combined Inbox + Task List",
     description:
-      "Inbox becomes a set of views inside Tasks: one Tasks row in the nav carries the unread badge, and a Views menu reaches every inbox and task view.",
+      "Enabled by default: Inbox is a set of views inside Tasks, one Tasks row in the nav carries the unread badge, and a Views menu reaches every inbox and task view. Set to false to restore the legacy separate Inbox.",
     tier: "managed",
-    cloudDefault: false,
-    selfHostedDefault: false,
+    cloudDefault: true,
+    selfHostedDefault: true,
   },
   enableArtifactsV1: {
     title: "Artifacts V1",

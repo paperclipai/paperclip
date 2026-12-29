@@ -1319,8 +1319,10 @@ function QuestionOptionButton({
         onClick();
       }}
     >
-      {compact ? <span aria-hidden="true" className={cn("mt-0.5 flex size-4 shrink-0 items-center justify-center border", selectionMode === "single" ? "rounded-full" : "rounded-sm", selected ? uiStyle("border-foreground", "border-interactive") : uiStyle("border-muted-foreground/50", "border-input"))}>
-        {selected ? <span className={cn("size-2", uiStyle("bg-foreground", "bg-interactive"), selectionMode === "single" ? "rounded-full" : "rounded-xs")} /> : null}
+      {compact ? <span aria-hidden="true" className="flex h-5 shrink-0 items-center">
+        <span className={cn("flex size-4 items-center justify-center border", selectionMode === "single" ? "rounded-full" : "rounded-sm", selected ? uiStyle("border-foreground", "border-interactive") : uiStyle("border-muted-foreground/50", "border-input"))}>
+          {selected ? <span className={cn("size-2", uiStyle("bg-foreground", "bg-interactive"), selectionMode === "single" ? "rounded-full" : "rounded-xs")} /> : null}
+        </span>
       </span> : null}
       <div className={compact ? "min-w-0" : "contents"}>
       <div
@@ -1577,7 +1579,9 @@ function AskUserQuestionsCard({
         />
       ) : interaction.status === "pending" ? (
         <div ref={legacyPanel} className="space-y-4">
-          {compact ? <DecisionPanel>{questions.map((question, index) => (
+          {compact ? <>
+            <DecisionPanel />
+            <div className="flex min-w-0 flex-col gap-3">{questions.map((question, index) => (
             <div key={question.id} data-question-index={index} className="flex flex-col gap-1.5">
               <div className={cn("text-(length:--text-compact) leading-5", promptStated && "sr-only", uiRefresh && !promptStated && "flex flex-wrap items-baseline justify-between gap-x-2")}>
                 <div id={`${interaction.id}-${question.id}-prompt`} className="font-medium text-foreground">
@@ -1641,7 +1645,8 @@ function AskUserQuestionsCard({
               </div>
               {otherActiveQuestions[question.id] ? writtenField(question) : null}
             </div>
-          ))}</DecisionPanel> : questions.map((question, index) => {
+          ))}</div>
+          </> : questions.map((question, index) => {
             const hasFreeTextOption = question.options.some(
               (option) => option.freeText === true,
             );
@@ -1649,7 +1654,7 @@ function AskUserQuestionsCard({
             <div
               key={question.id}
               data-question-index={index}
-              className={`rounded-2xl border border-border/70 ${uiStyle("bg-background/82", "bg-card")} p-4 shadow-(--shadow-extract-9)`}
+              className={cn(index > 0 && "border-t border-border/60 pt-4")}
             >
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="min-w-0 flex-1 basis-40">
@@ -1736,7 +1741,7 @@ function AskUserQuestionsCard({
           })}
 
           <DecisionCardFooter leading={footerSlot}>
-            <div className={compact ? "flex flex-wrap items-center justify-end gap-3" : "flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border/70 bg-background/75 p-4"}>
+            <div className={compact ? "flex flex-wrap items-center justify-end gap-3" : "flex flex-wrap items-center justify-between gap-3 border-t border-border/60 pt-3"}>
               {!compact ? <div className="text-sm text-muted-foreground">
                 Submit once after you finish the full form.
               </div> : null}
@@ -1821,7 +1826,7 @@ function AskUserQuestionsCard({
           ) : null}
         </div>
       ) : (
-        <div className="space-y-3">
+        <div className="divide-y divide-border/60">
           {questions.map((question) => {
             const answer = interaction.result?.answers.find(item => item.questionId === question.id);
             const labels = answer?.optionIds.flatMap(id => question.options.find(option => option.id === id && !option.freeText)?.label ?? []) ?? [];
@@ -1829,7 +1834,7 @@ function AskUserQuestionsCard({
             return (
               <div
                 key={question.id}
-                className={uiStyle("rounded-2xl border border-border/70 bg-background/82 p-4", "rounded-2xl border border-border/70 bg-card p-4")}
+                className="py-3 first:pt-0 last:pb-0"
               >
                 <div className="text-sm font-semibold text-foreground">
                   {question.prompt}

@@ -725,6 +725,7 @@ function InlineResolver({
     if (!issueId) {
       return <p className="text-xs text-muted-foreground">Missing issue reference for this decision.</p>;
     }
+    const isQuestion = item.subject.metadata?.kind === "ask_user_questions";
     return (
       <>
         <AttentionInteractionResolver
@@ -732,11 +733,13 @@ function InlineResolver({
           issueId={issueId}
           interactionId={item.subject.id}
           initialInteraction={item.interaction}
+          presentation={isQuestion ? "coordinator-decision" : undefined}
+          footerSlot={isQuestion ? toggle : undefined}
           agentMap={agentMap}
           currentUserId={currentUserId}
           userLabelMap={userLabelMap}
         />
-        {toggle && <div className="flex items-center">{toggle}</div>}
+        {!isQuestion && toggle && <div className="flex items-center">{toggle}</div>}
       </>
     );
   }
