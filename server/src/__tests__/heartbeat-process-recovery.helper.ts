@@ -4249,17 +4249,23 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
           return orchestrator.acquireForRun(...input);
         } };
       });
+      const { logger } = await import("../middleware/logger.js");
+      const errorLog = vi.spyOn(logger, "error");
       try {
         const heartbeat = heartbeatService(db);
         await heartbeat.resumeQueuedRuns();
         await heartbeat.drainActiveRunExecutions();
         expect(stopRecorded).toBe(true);
+        expect(errorLog).not.toHaveBeenCalledWith(expect.anything(), "heartbeat execution failed");
         expect(mockAdapterExecute).not.toHaveBeenCalled();
         expect(await heartbeat.getRun(runId, { includeExecutionEvidence: true })).toMatchObject({
           status: "cancelled", errorCode, error: "Stopped while starting", resultJson: { cancellation } });
         const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
         expect(task.executionRunId).toBeNull();
-      } finally { factory.mockRestore(); }
+      } finally {
+        errorLog.mockRestore();
+        factory.mockRestore();
+      }
     });
   });
 
