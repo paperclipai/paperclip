@@ -2242,12 +2242,12 @@ describe("TaskChatThread runtime transcript selection", () => {
       expect(link()).toBeNull();
       await act(async () => { await vi.advanceTimersByTimeAsync(1_100); });
       expect(link()?.textContent).toBe("View Grok Bot connection");
-      expect(container.textContent).toContain("You don’t need to resend your message.");
+      expect(container.textContent?.includes("You don’t need to resend your message.")).toBe(conversationMode);
       expect(container.textContent).not.toContain("Waiting for Grok Bot");
       render(<TaskChatThread key="reopened" {...props} activeRun={{ ...activeRun,
         startedAt: new Date(Date.now() - 298_000).toISOString() }} />);
       expect(link()?.textContent).toBe("View Grok Bot connection");
-      expect(container.textContent).toContain("You don’t need to resend your message.");
+      expect(container.textContent?.includes("You don’t need to resend your message.")).toBe(conversationMode);
       const stop = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]')!;
       expect(stop.disabled).toBe(false);
       await act(async () => { stop.click(); });

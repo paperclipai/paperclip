@@ -3,6 +3,7 @@ import { isContextCompactionRun } from "./context-compaction.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
+import { readGrokOutboxCarryover } from "./grok-bot/outbox.js";
 import { FAST_RESPONSE_AGENT_GUIDANCE, fastResponseHistoryBody, ONBOARDING_CHAT_ORIGIN_KIND } from "@paperclipai/shared";
 import {
   persistActivity,
@@ -765,6 +766,9 @@ export async function deliverConversationComments(
           return "deferred" as const;
         }
         await resumeConversationForReset(db, comment);
+        const carryover = prefetchedAgent?.adapterConfig?.provider === "grok_bot" && !isConversationReset(comment.body)
+          ? await readGrokOutboxCarryover(tx, issue.conversationAgentId!, comment)
+          : [];
         try {
           await enqueue(issue.conversationAgentId!, {
             source: "on_demand",
@@ -780,7 +784,7 @@ export async function deliverConversationComments(
               taskKey: issue.id,
               commentId: comment.id,
               wakeCommentId: comment.id,
-              wakeCommentIds: [comment.id],
+              wakeCommentIds: [...carryover.filter(id => id !== comment.id), comment.id],
               source: "issue.comment",
             },
           });

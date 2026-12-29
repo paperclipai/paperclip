@@ -44,15 +44,20 @@ export async function unreadExternalChatFeedbackIds(db: Pick<Db, "select">, bind
   return (await unreadExternalChatFeedback(db, binding, assignmentId, issue)).map(comment => comment.id);
 }
 
-export async function hasUnqueuedExternalChatFeedback(db: Pick<Db, "select">, binding: ExternalChatBinding,
+export async function unqueuedExternalChatFeedbackIds(db: Pick<Db, "select">, binding: ExternalChatBinding,
   issue: Pick<typeof issues.$inferSelect, "id" | "conversationSessionGeneration">, runCreatedAt: Date) {
-  const comments = await db.select({ body: issueComments.body }).from(issueComments).where(and(
+  const comments = await db.select({ id: issueComments.id, body: issueComments.body }).from(issueComments).where(and(
     directChatCommentCondition(binding, issue.id, issue.conversationSessionGeneration),
     gte(issueComments.createdAt, runCreatedAt), isNotNull(issueComments.clientRequestId),
     sql`not exists (select 1 from ${agentWakeupRequests} where ${agentWakeupRequests.companyId} = ${binding.companyId}
       and ${agentWakeupRequests.idempotencyKey} = 'conversation-comment:' || ${issueComments.id}::text)`,
   ));
-  return comments.some(({ body }) => !isConversationReset(body));
+  return comments.filter(({ body }) => !isConversationReset(body)).map(({ id }) => id);
+}
+
+export async function hasUnqueuedExternalChatFeedback(db: Pick<Db, "select">, binding: ExternalChatBinding,
+  issue: Pick<typeof issues.$inferSelect, "id" | "conversationSessionGeneration">, runCreatedAt: Date) {
+  return (await unqueuedExternalChatFeedbackIds(db, binding, issue, runCreatedAt)).length > 0;
 }
 
 export async function deferRecordedExternalChatReply(tx: Pick<Db, "select" | "update">, binding: ExternalChatBinding,
@@ -76,13 +81,16 @@ export async function deferRecordedExternalChatReply(tx: Pick<Db, "select" | "up
   }
   const wake = pendingWakes.find(row => queuedCommentIdsFromWakePayload(row.payload).some(id => unreadIds.includes(id)));
   if (!wake) return false;
+  const deferredReplyCommentIds = queuedCommentIdsFromWakePayload(wake.payload).filter(id => unreadIds.includes(id));
   const prior = wakes.filter(row => row.runId === run.id).flatMap(row => queuedCommentIdsFromWakePayload(row.payload));
-  const ids = [...new Set([originalId, ...prior, ...queuedCommentIdsFromWakePayload(wake.payload)])];
+  const ids = [...new Set([...queuedCommentIdsFromRunContext(run.contextSnapshot), originalId,
+    ...prior, ...queuedCommentIdsFromWakePayload(wake.payload)])];
   await tx.update(agentWakeupRequests).set({
     payload: withQueuedCommentIdsInWakePayload(wake.payload, ids), updatedAt: new Date(),
   }).where(and(eq(agentWakeupRequests.id, wake.id), linked, pending));
+  const context = { skipIssueComment: true, deferredReplyWakeId: wake.id, deferredReplyCommentIds };
   await tx.update(heartbeatRuns).set({
-    contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || '{"skipIssueComment":true}'::jsonb`,
+    contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || ${JSON.stringify(context)}::jsonb`,
   }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, binding.companyId),
     eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.status, "running")));
   return true;

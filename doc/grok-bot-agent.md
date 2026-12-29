@@ -75,8 +75,8 @@ Paperclip offered the assignment and Grok has yet to accept it. A prolonged
 pickup wait adds **View Grok Bot connection**, which also opens Runtime.
 Refreshing the chat restores the wait from the saved offer. Acceptance clears
 the pickup status. If the run is still **Working** a minute after it started,
-Paperclip shows the connection link and a reminder that you don’t need to
-resend your message. Both survive a reload. The chat footer suggests checking
+Paperclip shows the connection link. Personal chats and turns with a queued
+message also remind you that you don’t need to resend it. Both survive a reload. The chat footer suggests checking
 the Grok Bot desktop app for approvals. Paperclip cannot tell whether
 Grok is waiting for approval. In Grok Bot, review the requested action and
 destination before approving or declining. You can use **Stop** in Paperclip
@@ -242,7 +242,10 @@ When a correction arrives after the report was accepted, Paperclip holds the
 old reply until the new message has a durable place in the queue. On
 `follow_up_pending`, wait for `retryAfterMs` and repeat the same finish call
 with its original IDs. Paperclip suppresses the outdated answer and delivers
-the correction to the next turn. Do not send a second reply yourself.
+the correction to the next turn. If the agent has reached its daily run
+limit, the saved correction waits in the outbox until the limit resets.
+The same connection can then resume with the original question and the
+correction together. Do not send a second reply yourself.
 
 The Runner's first accepted report
 is final. If another operator message is queued before the finish is

@@ -38,8 +38,10 @@ import { DOT_AGENT_TOOL_GUIDANCE, GROK_BOT_AGENT_TOOL_GUIDANCE, setAgentAvatarSc
 import { setAgentProfileAvatar } from "../../services/agent-profile-avatar.js";
 import {
   acknowledgeExternalChatFeedback, deferRecordedExternalChatReply, hasUnqueuedExternalChatFeedback, publishDeferredChatFeedback, publishDeferredGrokChatFeedback,
-  unreadExternalChatFeedback, unreadExternalChatFeedbackIds,
+  unqueuedExternalChatFeedbackIds, unreadExternalChatFeedback, unreadExternalChatFeedbackIds,
 } from "../../services/dot-assignment-follow-up.js";
+import { deferRecordedGrokOutboxReply } from "../../services/grok-bot/outbox.js";
+import { conversationDeliveryHold } from "../../services/agent-conversations.js";
 import { deriveCommentId } from "../run-dispatch/index.js";
 import { getStorageService } from "../../storage/index.js";
 import { agents, companies, heartbeatRuns, issues, agentWakeupRequests, nativeRunFinalizations, mcpOauthGrants,
@@ -59,7 +61,7 @@ import { logActivity } from "../../services/activity-log.js";
 import { authorizationService } from "../../services/authorization.js";
 import { canConfigureAgentConnection } from "../agent-lifecycle/index.js";
 import { issueService } from "../../services/issues.js";
-import { DIRECT_CHAT_INSTRUCTIONS, isDirectOperatorChatMessage } from "./direct-chat.js";
+import { DIRECT_CHAT_INSTRUCTIONS, isDirectOperatorChatMessage, isOperatorChatTurn } from "./direct-chat.js";
 import { READ_CURRENT_WAKE_COMMENTS_TOOL_NAME } from "../../services/native-runtime/current-wake-comments.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "../../services/native-runtime/native-review-participant.js";
 import { resolveNativeCompletionPolicy } from "../../services/native-runtime/completion-contracts.js";
@@ -332,7 +334,7 @@ function createBroker(db: Db) {
       try {
         const current = await authorizeAssignment(principal, assignmentId, false, database);
         return hasHistoryTool(current.assignment) &&
-          await isDirectOperatorChatMessage(database, current.binding, current.issue, current.run);
+          await isOperatorChatTurn(database, current.binding, current.issue, current.run);
       } catch (error) {
         if (error instanceof McpOAuthError && error.code === "access_denied") return false;
         throw error;
@@ -684,9 +686,9 @@ function createBroker(db: Db) {
       deadline?: number,
     ) {
       let result = input.result;
-      let mayBeDirectChat = true;
-      if (input.reportRequestId) {
-        const { assignment, binding, issue } = await authorizeAcceptedGrokAssignment(principal, assignmentId);
+      const accepted = input.reportRequestId ? await authorizeAcceptedGrokAssignment(principal, assignmentId) : undefined;
+      if (input.reportRequestId && accepted) {
+        const { assignment, binding } = accepted;
         const [receipt] = await db.select({ outcome: operations.outcome }).from(operations).where(and(
           eq(operations.companyId, binding.companyId), eq(operations.assignmentId, assignment.id),
           eq(operations.requestId, input.reportRequestId), eq(operations.status, "completed"),
@@ -696,14 +698,19 @@ function createBroker(db: Db) {
         const parsed = grokAcceptedReportReceipt.safeParse(receipt?.outcome);
         if (!parsed.success) throw fail("An accepted report for this assignment is required. Check paperclip_grok_operation_status first.");
         result = parsed.data.result.completionReport;
-        mayBeDirectChat = issue?.conversationAgentId === binding.agentId && issue.conversationUserId === binding.operatorId;
       }
 
       const finish = (options?: NativeOperationOptions) =>
         nativeBroker.operation(principal, assignmentId, requestId, "finish", { result }, undefined, options);
       const requireDirectChat = deadline !== undefined;
-      if (result?.reportedWorkDisposition === "blocked" || (!mayBeDirectChat && !requireDirectChat)) {
-        return finish(deadline === undefined ? undefined : { deadline });
+      if (result?.reportedWorkDisposition === "blocked") {
+        return finish(requireDirectChat ? { deadline } : undefined);
+      }
+      if (!requireDirectChat) {
+        const current = accepted ?? await authorizeAssignment(principal, assignmentId);
+        const { binding, issue } = current;
+        if (issue?.conversationAgentId !== binding.agentId || issue.conversationUserId !== binding.operatorId) return finish();
+        await publishGrokFeedback(principal, binding, assignmentId);
       }
       try {
         return await finish({
@@ -711,16 +718,24 @@ function createBroker(db: Db) {
           beforeReserve: async tx => {
             const query = tx as unknown as Db;
             const latest = await authorizeAssignment(principal, assignmentId, false, query);
-            if (!latest.issue || !latest.run || !await canCombineGrokChatReply(latest, query)) {
+            if (!latest.issue || !latest.run || latest.assignment.status !== "accepted" ||
+              latest.binding.providerKind !== "grok_bot" || !hasHistoryTool(latest.assignment) ||
+              !isStandardLowRiskAssignment(latest.issue, latest.run) ||
+              !await isOperatorChatTurn(query, latest.binding, latest.issue, latest.run)) {
               if (requireDirectChat) throw fail("Chat authority changed.");
               return;
             }
-            if (await hasUnqueuedExternalChatFeedback(query, latest.binding, latest.issue, latest.run.createdAt)) {
-              throw new GrokLateCorrectionPending();
+            const original = deriveCommentId(latest.run.contextSnapshot);
+            const unqueued = await unqueuedExternalChatFeedbackIds(query, latest.binding, latest.issue, latest.run.createdAt);
+            if (unqueued.length) {
+              const [agent] = await query.select().from(agents).where(and(
+                eq(agents.id, latest.binding.agentId), eq(agents.companyId, latest.binding.companyId)));
+              if (!original || !agent || !await conversationDeliveryHold(query, agent)) throw new GrokLateCorrectionPending();
+              await deferRecordedGrokOutboxReply(query, latest.binding, assignmentId, latest.run, original, unqueued);
+              return;
             }
             const unread = await unreadExternalChatFeedbackIds(query, latest.binding, assignmentId, latest.issue);
             if (!unread.length) return;
-            const original = deriveCommentId(latest.run.contextSnapshot);
             const deferred = original && await deferRecordedExternalChatReply(query, latest.binding, assignmentId, latest.run,
               original, unread, { requireAllUnreadWakes: true });
             if (!deferred) throw new GrokLateCorrectionPending();

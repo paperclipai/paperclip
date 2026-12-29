@@ -3151,7 +3151,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   const waitAction = tailAgent && (delayedExternalPickup || queuedExternalChat || workingGrok)
     && !aiConnectionRouterBindingSchema.safeParse(tailAgent.runtimeConfig?.aiConnection).success
     ? <>
-        {workingGrok && (
+        {workingGrok && (conversationMode || queuedMessageQueue) && (
           <span className="text-xs text-muted-foreground">
             You don’t need to resend your message.
             {onEditQueuedComment && queuedMessageQueue?.entries.some(entry => entry.canEdit)
