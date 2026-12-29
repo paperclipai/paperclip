@@ -21,7 +21,6 @@ import type { Agent, IssueAttachment } from "@paperclipai/shared";
 import { IssueGalleryContext } from "@/context/IssueGalleryContext";
 import { agentRouteRef, cn } from "@/lib/utils";
 import { agentDetailHref } from "@/pages/agent-detail-navigation";
-import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { chatReplayContent } from "@/lib/analytics/privacy";
 import {
@@ -218,6 +217,9 @@ export function TaskChatBubble(props: TaskChatBubbleProps) {
   const email = useEmailComment(props.item.id);
   return email ?? <TaskChatBubbleContent {...props} />;
 }
+const MESSAGE_FOOTER_HOVER_CLASS =
+  "transition-opacity motion-reduce:transition-none opacity-0 group-hover/message:opacity-100 group-focus-within/message:opacity-100 has-[[data-state=open]]:opacity-100 pointer-coarse:opacity-100";
+
 function TaskChatBubbleContent({
   item,
   animateEntry = true,
@@ -233,7 +235,6 @@ function TaskChatBubbleContent({
   replayPartial = false,
 }: TaskChatBubbleProps) {
   const readRef = useAgentChatRead(item.id, item.createdAtIso, item.author === "agent" && !item.optimistic);
-  const streamlined = useStreamlinedTaskChatPresentation();
   const coordinator = useCoordinatorPresentation();
   const steeringReceipt = useContext(SteeringReceiptLabels)?.get(item.id);
   const recordedTimestamp = item.createdAtIso ?? (typeof item.atMs === "number" && Number.isFinite(item.atMs) ? new Date(item.atMs) : null);
@@ -367,7 +368,7 @@ function TaskChatBubbleContent({
       data-conversation-message={isHuman ? "human" : "agent"}
       ref={readRef}
       className={cn(
-        "flex w-full min-w-0 flex-col gap-1",
+        "group/message flex w-full min-w-0 flex-col gap-1",
         animateEntry && "tc-enter-bubble",
         isOwnMessage ? "items-end" : "items-start",
       )}
@@ -554,39 +555,53 @@ function TaskChatBubbleContent({
           {attachedTurn}
         </div>
       ) : isOwnMessage ? (
-        <div className="group/message-toolbar flex items-center gap-1">
-          <div className="flex items-center gap-0.5 transition-opacity motion-reduce:transition-none sm:opacity-0 sm:group-hover/message-toolbar:opacity-100 sm:group-focus-within/message-toolbar:opacity-100 pointer-coarse:opacity-100">
-            <UndoMessageButton messageId={item.id} />
-            <TaskChatBubbleActions copyText={item.text} message={item} />
-          </div>
+        <div
+          data-testid="task-chat-bubble-footer"
+          className={cn(
+            "flex min-h-7 items-center justify-end gap-1",
+            MESSAGE_FOOTER_HOVER_CLASS,
+          )}
+        >
           {item.pageContext ? (
             <SentFromContextBadge context={item.pageContext} />
           ) : null}
-          <span className="px-1 text-(length:--text-micro) text-muted-foreground">
+          {timestamp || footerNotes.length > 0 ? (
+            <span className="px-1 text-(length:--text-micro) text-muted-foreground">
+              {footerLine}
+            </span>
+          ) : null}
+          <div className="flex items-center gap-0.5">
+            <UndoMessageButton messageId={item.id} />
+            <TaskChatBubbleActions copyText={item.text} message={item} />
+          </div>
+        </div>
+      ) : actions ? (
+        <div
+          data-testid="task-chat-bubble-footer"
+          className={cn(
+            "flex min-h-7 w-full items-center justify-end gap-1.5 px-1",
+            MESSAGE_FOOTER_HOVER_CLASS,
+          )}
+        >
+          {timestamp ? (
+            <span className="text-(length:--text-micro) text-muted-foreground">
+              {timestamp}
+            </span>
+          ) : null}
+          {actions}
+        </div>
+      ) : timestamp || footerNotes.length > 0 ? (
+        <div
+          data-testid="task-chat-bubble-footer"
+          className={cn(
+            "flex min-h-7 w-full items-center justify-end px-1",
+            MESSAGE_FOOTER_HOVER_CLASS,
+          )}
+        >
+          <span className="text-(length:--text-micro) text-muted-foreground">
             {footerLine}
           </span>
         </div>
-      ) : actions ? (
-        streamlined ? (
-          <div className="flex w-full items-center justify-between gap-2 px-1">
-            <span className="text-(length:--text-micro) text-muted-foreground">{timestamp}</span>
-            {actions}
-          </div>
-        ) : (
-          <div className="flex items-center gap-1">
-            {actions}
-            {timestamp ? (
-              <span className="px-1 text-(length:--text-micro) text-muted-foreground">
-                {timestamp}
-              </span>
-            ) : null}
-          </div>
-        )
-      ) : timestamp || footerNotes.length > 0 ? (
-        // Timestamps are always visible (round 9) — no longer hover-revealed.
-        <span className="px-1 text-(length:--text-micro) text-muted-foreground">
-          {footerLine}
-        </span>
       ) : null}
       {artifactsV1 && imageRefs.length + attachmentRefs.length > 0 ? (
         // Artifacts V1 (doc/plans/2026-10-22-artifacts-mvp-v1.md): the files a message produced hang under its
