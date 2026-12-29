@@ -142,6 +142,7 @@ function getHostHealthContracts(env: CloudInstanceEnv) {
   const availableHarnesses = getAvailableHarnesses(env);
   const { auth, features: hostFeatures, connectorPolicy } = resolveHostHealthContracts(env, {
     legacyFallback: context ? deriveLegacyCloudHostHealthContracts(context) : undefined,
+    localCompanyCreationForbidden: isCloudManagedInstance(env),
   });
   const nativeConnectorYieldOverrides = connectorPolicy?.yieldOverrides;
 

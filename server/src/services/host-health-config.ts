@@ -329,7 +329,15 @@ export function getConfiguredHostHealthContracts(
  */
 export function resolveHostHealthContracts(
   env: CloudInstanceEnv = process.env,
-  options: { legacyFallback?: HostHealthContracts } = {},
+  options: {
+    legacyFallback?: HostHealthContracts;
+    /**
+     * When true, `POST /api/companies` forbids local organization creation on
+     * this deployment. Explicit config never advertises `companyCreation.mode: "local"`,
+     * falling back to a non-local fallback or `{ mode: "unavailable", externalUrl: null }`.
+     */
+    localCompanyCreationForbidden?: boolean;
+  } = {},
 ): HostHealthContracts {
   const configured = getConfiguredHostHealthContracts(env);
   const fallback = options.legacyFallback;
@@ -350,6 +358,24 @@ export function resolveHostHealthContracts(
     ...(fallback?.features ?? {}),
     ...(configured?.features ?? {}),
   };
+  if (
+    options.localCompanyCreationForbidden &&
+    (featuresCandidate.companyCreation === undefined || featuresCandidate.companyCreation.mode === "local")
+  ) {
+    if (configured?.features?.companyCreation?.mode === "local") {
+      logger.warn(
+        `${HOST_HEALTH_CONFIG_ENV_KEY}.features.companyCreation.mode="local" ignored while local company creation is forbidden`,
+      );
+    }
+    const fallbackCreation = fallback?.features?.companyCreation;
+    featuresCandidate.companyCreation =
+      fallbackCreation && fallbackCreation.mode !== "local"
+        ? fallbackCreation
+        : {
+            mode: "unavailable",
+            externalUrl: null,
+          };
+  }
   const features = Object.keys(featuresCandidate).length > 0 ? featuresCandidate : undefined;
 
   const mergedYieldOverrides =

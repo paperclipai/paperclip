@@ -237,7 +237,7 @@ describe("GET /health", () => {
     });
   });
 
-  it("prefers explicit PAPERCLIP_HOST_HEALTH_CONFIG over legacy Cloud fallback values", async () => {
+  it("prefers explicit PAPERCLIP_HOST_HEALTH_CONFIG over legacy Cloud fallback while refusing local companyCreation when forbidden", async () => {
     const app = createApp(undefined, testServerInfo, undefined, {
       PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "tenant-token",
       PAPERCLIP_STACK_SLUG: "acme",
@@ -263,7 +263,9 @@ describe("GET /health", () => {
       providerLabel: "Acme SSO",
     });
     expect(res.body.features).toMatchObject({
-      companyCreation: { mode: "local" },
+      // POST /api/companies still returns 403 cloud_managed when isCloudManagedInstance() is true,
+      // so /health never advertises companyCreation.mode = "local".
+      companyCreation: { mode: "external", externalUrl: "https://app.paperclip.app/stacks/new" },
       managedByLabel: "Acme IT",
       organizationPortfolioUrl: "https://app.paperclip.app/orgs?manage=1",
     });

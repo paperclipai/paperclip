@@ -95,7 +95,7 @@ describe("host-health-config", () => {
       }),
     };
 
-    expect(resolveHostHealthContracts(env, { legacyFallback })).toEqual({
+    expect(resolveHostHealthContracts(env, { legacyFallback, localCompanyCreationForbidden: false })).toEqual({
       auth: {
         externalSignInUrl: "https://sso.custom.example/entry",
         externalSignOutUrl: "https://sso.custom.example/logout",
@@ -114,6 +114,61 @@ describe("host-health-config", () => {
         yieldCustomerOAuthToAggregators: false,
         yieldOverrides: { box: "native" },
       },
+    });
+  });
+
+  it("never advertises companyCreation.mode='local' when local company creation is forbidden by the server", () => {
+    const legacyFallback = deriveLegacyCloudHostHealthContracts({
+      stackId: "stack-1",
+      stackSlug: "acme",
+      accountGroupId: "group-1",
+      primaryHost: "acme.paperclip.app",
+      cloudOrigin: "https://app.paperclip.app",
+    });
+
+    const withCloudFallback = resolveHostHealthContracts(
+      {
+        [HOST_HEALTH_CONFIG_ENV_KEY]: JSON.stringify({
+          features: { companyCreation: { mode: "local" }, managedByLabel: "Custom Ops" },
+        }),
+      },
+      { legacyFallback, localCompanyCreationForbidden: true },
+    );
+    expect(withCloudFallback.features?.companyCreation).toEqual({
+      mode: "external",
+      externalUrl: "https://app.paperclip.app/stacks/new",
+    });
+    expect(withCloudFallback.features?.managedByLabel).toBe("Custom Ops");
+
+    const withoutFallback = resolveHostHealthContracts(
+      {
+        [HOST_HEALTH_CONFIG_ENV_KEY]: JSON.stringify({
+          features: { companyCreation: { mode: "local" } },
+        }),
+      },
+      { localCompanyCreationForbidden: true },
+    );
+    expect(withoutFallback.features?.companyCreation).toEqual({
+      mode: "unavailable",
+      externalUrl: null,
+    });
+
+    const withNonLocalOverride = resolveHostHealthContracts(
+      {
+        [HOST_HEALTH_CONFIG_ENV_KEY]: JSON.stringify({
+          features: {
+            companyCreation: {
+              mode: "external",
+              externalUrl: "https://portal.custom.example/orgs/new",
+            },
+          },
+        }),
+      },
+      { legacyFallback, localCompanyCreationForbidden: true },
+    );
+    expect(withNonLocalOverride.features?.companyCreation).toEqual({
+      mode: "external",
+      externalUrl: "https://portal.custom.example/orgs/new",
     });
   });
 

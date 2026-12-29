@@ -1242,9 +1242,14 @@ function StandardConnectionSetupFlow({
     [galleryQuery.data, chatConnectorsEnabled, microsoftTeamsBotEnabled, connectorAvailability.enabled],
   );
   const deploymentHealth = useDeploymentHealth();
-  const oauthBrokerAvailable =
-    deploymentHealth?.features?.managedOAuthBroker === true ||
-    Boolean(galleryQuery.data?.apps.some((app) => app.methods.some(connectionMethodUsesManagedConnector)));
+  const managedOAuthBroker = deploymentHealth?.features?.managedOAuthBroker === true;
+  const galleryApps = galleryQuery.data?.apps;
+  const oauthBrokerAvailable = useMemo(
+    () =>
+      managedOAuthBroker ||
+      Boolean(galleryApps?.some((app) => app.methods.some(connectionMethodUsesManagedConnector))),
+    [managedOAuthBroker, galleryApps],
+  );
   const bundledRequestedDefinition = requestedAppKey
     ? getConnectableAppDefinition(requestedAppKey)
     : null;
