@@ -2680,7 +2680,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     (): [string, ...string[]] => issueQueryRef === issueId ? [issueId] : [issueId, issueQueryRef],
     [issueId, issueQueryRef],
   );
-  const messageThread = useMessageThreadControl({ issueRefs: undoIssueRefs, currentUserId, agentMap, userLabelMap, scope: draftKey });
+  const messageThread = useMessageThreadControl({ issueRefs: undoIssueRefs, currentUserId, agentMap, userLabelMap, scope: draftKey,
+    threadHref: embeddedPanel ? createIssueDetailPath(issueQueryRef) : undefined });
   const addMessage = useCallback(async (...args: Parameters<typeof onAdd>) => {
     const attemptId = args[4] ??= createUuid();
     args[7] = messageThread.draft.begin(attemptId);

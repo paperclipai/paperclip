@@ -27,6 +27,7 @@ import { LegacyUiSetting } from "@/components/LegacyUiSetting";
 import { ClassicWorkspaceSetting } from "@/components/ClassicWorkspaceSetting";
 import { ExperimentalDecChatLayoutSetting } from "@/components/ExperimentalDecChatLayoutSetting";
 import { ExperimentalMinichatSetting } from "@/components/ExperimentalMinichatSetting";
+import { ExperimentalPinnedAgentGridSetting } from "@/components/ExperimentalPinnedAgentGridSetting";
 import { describeError } from "@/api/errors";
 
 type WorktreeRunExecutionDisplayState =
@@ -220,6 +221,7 @@ export function InstanceExperimentalSettings() {
       <ClassicWorkspaceSetting />
       <ExperimentalDecChatLayoutSetting />
       <ExperimentalMinichatSetting />
+      <ExperimentalPinnedAgentGridSetting />
     </>
   );
 

@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
+import { createContext, useCallback, useContext, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent, type ReactNode, type RefObject } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type { CommentReaction } from "@paperclipai/shared";
 import { CornerUpLeft, SmilePlus, X } from "lucide-react";
@@ -8,6 +8,7 @@ import { useToastActions } from "@/context/ToastContext";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { patchCommentReactions, toggleReaction } from "@/lib/message-thread";
 import { queryKeys } from "@/lib/queryKeys";
+import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import type { TaskChatReplyTarget } from "./task-chat-model";
 
@@ -29,6 +30,17 @@ export function createReplyDraft() {
     subscribe: (listener: () => void) => {
       listeners.add(listener);
       return () => { listeners.delete(listener); };
+    },
+    take() {
+      const taken = target;
+      if (taken) set(null);
+      return taken;
+    },
+    restore(taken: TaskChatReplyTarget | null) {
+      if (taken && !target) set(taken);
+    },
+    assign(attemptId: string, taken: TaskChatReplyTarget | null) {
+      attempts.set(attemptId, taken);
     },
     replay(attemptId: string, replyToCommentId: string | undefined) {
       if (!attempts.has(attemptId)) replayed.set(attemptId, replyToCommentId);
@@ -54,16 +66,18 @@ interface MessageThreadControl {
   currentUserId: string | null;
   react: (messageId: string, reactions: CommentReaction[], emoji: string) => void;
   nameOf: (actor: CommentReaction["actors"][number]) => string;
+  threadHref?: string;
 }
 
 const MessageThreadContext = createContext<MessageThreadControl | null>(null);
 
-export function useMessageThreadControl({ issueRefs, currentUserId, agentMap, userLabelMap, scope }: {
+export function useMessageThreadControl({ issueRefs, currentUserId, agentMap, userLabelMap, scope, threadHref }: {
   issueRefs: readonly [string, ...string[]];
   currentUserId: string | null;
   agentMap?: ReadonlyMap<string, { name: string }>;
   userLabelMap?: ReadonlyMap<string, string> | null;
   scope: string;
+  threadHref?: string;
 }): MessageThreadControl {
   const queryClient = useQueryClient();
   const { pushToast } = useToastActions();
@@ -91,7 +105,7 @@ export function useMessageThreadControl({ issueRefs, currentUserId, agentMap, us
     if (actor.type === "agent") return agentMap?.get(actor.id)?.name ?? "Agent";
     return actor.id === currentUserId ? "You" : userLabelMap?.get(actor.id) ?? "Someone";
   }, [agentMap, currentUserId, userLabelMap]);
-  return useMemo(() => ({ draft, composerRef, currentUserId, react, nameOf }), [draft, currentUserId, react, nameOf]);
+  return useMemo(() => ({ draft, composerRef, currentUserId, react, nameOf, threadHref }), [draft, currentUserId, react, nameOf, threadHref]);
 }
 
 export function MessageThreadProvider({ control, children }: { control: MessageThreadControl; children: ReactNode }) {
@@ -168,20 +182,26 @@ export function MessageReactions({ messageId, reactions, className }: { messageI
 }
 
 export function MessageReplyLine({ target }: { target: TaskChatReplyTarget }) {
-  return (
-    <a href={`#comment-${target.id}`} data-testid="task-chat-reply-line"
-      className="flex max-w-(--pct-85) min-w-0 items-center gap-1.5 px-1 text-xs text-muted-foreground no-underline hover:text-foreground"
-      onClick={(event) => {
-        const message = document.getElementById(`comment-${target.id}`);
-        if (!message) return;
-        event.preventDefault();
-        message.scrollIntoView({ block: "center", behavior: "smooth" });
-      }}>
+  const threadHref = useContext(MessageThreadContext)?.threadHref;
+  const anchor = `#comment-${target.id}`;
+  const props = {
+    "data-testid": "task-chat-reply-line",
+    className: "flex max-w-(--pct-85) min-w-0 items-center gap-1.5 px-1 text-xs text-muted-foreground no-underline hover:text-foreground",
+    onClick: (event: MouseEvent<HTMLAnchorElement>) => {
+      const message = document.getElementById(`comment-${target.id}`);
+      if (!message) return;
+      event.preventDefault();
+      message.scrollIntoView({ block: "center", behavior: "smooth" });
+    },
+  };
+  const line = (
+    <>
       <CornerUpLeft className="size-3 shrink-0" aria-hidden />
       <span className="shrink-0">{target.authorName}</span>
       <span className={cn("truncate", ANALYTICS_WORK_CONTENT_CLASS)}>{target.excerpt}</span>
-    </a>
+    </>
   );
+  return threadHref ? <Link to={`${threadHref}${anchor}`} {...props}>{line}</Link> : <a href={anchor} {...props}>{line}</a>;
 }
 
 export function ComposerReplyTarget() {
