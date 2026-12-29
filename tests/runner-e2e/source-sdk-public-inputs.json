@@ -487,7 +487,7 @@
     "packages/shared/src/constants.ts": "9e057b8d686b0ceb0656c599ae838dc67380aaa1",
     "packages/shared/src/coordination-cel-engine.ts": "ac3e56108fc9829f4169e8f386c07d16a1d4f552",
     "packages/shared/src/coordination-cel.ts": "757f7ab690e8ea85cdedec36a5450c3ed40dd380",
-    "packages/shared/src/crash-point-registry.ts": "3cbf2d290bc111061376b43020848623e493737c",
+    "packages/shared/src/crash-point-registry.ts": "85d9802b5b29f1cb940507f8ecfd315202003e30",
     "packages/shared/src/crash-points.test.ts": "3564a1f62d22f54a3c2fb0a72b3a6cde17c957d2",
     "packages/shared/src/crash-points.ts": "c15259f39610e352eac5423a491548ec1bae94fe",
     "packages/shared/src/customer-success.ts": "e0de6d58ed69578bedc0e16507af2d55ea373a29",
