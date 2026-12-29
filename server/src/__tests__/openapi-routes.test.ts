@@ -1927,3 +1927,12 @@ describe("GET /api/openapi.json deployment-mode authentication", () => {
     expect(unavailableProps).toHaveProperty("runtimeIdentity");
   });
 });
+
+it("tells agents to name webhook key controls the routine page really has", () => {
+  const description = buildOpenApiSpec().paths["/api/routines/{id}/triggers"].post.description as string;
+  const instruction = /then choose ([A-Z][\w ]+?)\./.exec(description)?.[1];
+  const dialog = fs.readFileSync(path.resolve(__dirname, "../../../ui/src/components/routine-page/RoutineWebhookDialog.tsx"), "utf8");
+  expect(instruction).toBe("Replace key");
+  expect(dialog).toContain(`>${instruction}</Button>`);
+  expect(description).not.toMatch(/Edit webhook|Generate new key|triggerSetup/);
+});
