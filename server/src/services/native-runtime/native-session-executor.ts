@@ -15343,7 +15343,10 @@ async function executePaperclipNativeSessionAttempt(
       }
     });
   };
-  const deferInitialStartupReuse = !input.restartRecovery && hasUnreleasedIdleWarmNativeSessionOwner(input);
+  const deferInitialStartupReuse =
+    Boolean(input.onEventBatch) &&
+    !input.restartRecovery &&
+    hasUnreleasedIdleWarmNativeSessionOwner(input);
   if (deferInitialStartupReuse) {
     deferStartupReuseEvents([
       [
@@ -17210,11 +17213,18 @@ async function executePaperclipNativeSessionAttempt(
           }
         }
         const emitReuse = () => timeController("startup_reuse_emit", async () => {
-          executionContext?.assertOpen();
-          deferStartupReuseEvents([
-            ["runner", relaunchReleased ? { state: "fresh", reason: "replacement" } : { state: "reused", reason: "verified_reuse" }],
-            ["provider_session", { state: "reused", reason: "verified_reuse" }],
-          ]);
+          if (input.onEventBatch) {
+            executionContext?.assertOpen();
+            deferStartupReuseEvents([
+              ["runner", relaunchReleased ? { state: "fresh", reason: "replacement" } : { state: "reused", reason: "verified_reuse" }],
+              ["provider_session", { state: "reused", reason: "verified_reuse" }],
+            ]);
+          } else {
+            await emitStartupReuse(input.onEvent, "runner", relaunchReleased
+              ? { state: "fresh", reason: "replacement" } : { state: "reused", reason: "verified_reuse" });
+            executionContext?.assertOpen();
+            await emitStartupReuse(input.onEvent, "provider_session", { state: "reused", reason: "verified_reuse" });
+          }
           trace.setBudgetStart("warm");
         });
         try {
