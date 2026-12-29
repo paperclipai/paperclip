@@ -537,6 +537,7 @@ function hireAgentResult(value: unknown, provider: unknown) {
 type FullContextSnapshot = {
   snapshot: NativeTaskContextSnapshot;
   scopeIssueIds: string[];
+  scopeChannelIds: string[];
   scopeProjectId: string | null;
   children: Parameters<typeof recordChildTaskRead>[1]["children"];
   comments: Array<{ id: string; updatedAt: Date }>;
@@ -950,6 +951,10 @@ export class PaperclipRunnerToolAuthority {
   }
 
   async #agentNotFound(actorId: string, privacyActor?: Parameters<typeof filterReadableAgentsForPrivacy>[2]): Promise<Error> {
+    // A persisted Duet error can outlive access to any suggested matches.
+    if (this.binding.duetRuntime) {
+      return new Error("paperclip_runner_agent_not_found: No accessible agent has this id. Call list_agents for current choices.");
+    }
     const rawActors = await this.db
       .select({
         id: agents.id,
@@ -3147,7 +3152,11 @@ export class PaperclipRunnerToolAuthority {
       projectContextItems.length > 0 && typeof activeProjectId === "string" && activeProjectId.length > 0
         ? activeProjectId
         : null;
-    const cached: FullContextSnapshot = { snapshot, comments,
+    // A task can move after the snapshot was taken. Remember the channels
+    // whose paths were actually disclosed, independent of current placement.
+    const scopeChannelIds = [taskContext.activeTask, ...(Array.isArray(taskContext.childTasks) ? taskContext.childTasks : [])]
+      .map(task => record(task).channelId).filter((id): id is string => typeof id === "string");
+    const cached: FullContextSnapshot = { snapshot, comments, scopeChannelIds,
       children: children.map(({ id, parentId, status, updatedAt, lastStatusDecisionId }) =>
         ({ id, parentId, status, updatedAt, lastStatusDecisionId })),
       scopeProjectId,
@@ -3185,7 +3194,8 @@ export class PaperclipRunnerToolAuthority {
     // A saved JSON fragment cannot describe its own access scope. Retain the
     // snapshot's complete scope for Duet's receipt check and strip it at delivery.
     return this.binding.duetRuntime ? {
-      ...page, duetReceiptScope: { issueIds: cached.scopeIssueIds, projectId: cached.scopeProjectId },
+      ...page, duetReceiptScope: { issueIds: cached.scopeIssueIds, projectId: cached.scopeProjectId,
+        channelIds: cached.scopeChannelIds, commentIds: cached.comments.map(comment => comment.id) },
     } : page;
   }
 

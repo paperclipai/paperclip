@@ -1,10 +1,10 @@
-import { agents, approvals, heartbeatRuns, type Db } from "@paperclipai/db";
+import { agents, approvals, companyMemberships, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
-import { and, eq, sql } from "drizzle-orm";
-import { inUuidArray } from "../../database-id-filter.js";
+import { and, eq, isNull, sql } from "drizzle-orm";
+import { inTextArray, inUuidArray } from "../../database-id-filter.js";
 import { filterReadableAgentsForPrivacy } from "../../services/agent-privacy.js";
 import { approvalReadSqlCondition, authorizationService, type AuthorizationActor } from "../../services/authorization.js";
-import { buildRunnerChannelActor } from "../../services/native-runtime/native-task-channels.js";
+import { buildRunnerChannelActor, resolveAccessibleTaskChannelPaths } from "../../services/native-runtime/native-task-channels.js";
 import { nativeRunKeyScope } from "../../services/native-runtime/native-skill-test-scope.js";
 import {
   continuationReviewIssueIds, readableNativeTaskContextIssueIds, reviewOutcomeIssueIds,
@@ -29,8 +29,28 @@ function validatedIds(values: unknown) {
   return [...result];
 }
 
+async function checkComments(db: Db, companyId: string, issueId: string, commentIds: string[]) {
+  if (!commentIds.length) return;
+  const rows = await db.select({ id: issueComments.id }).from(issueComments).where(and(
+    eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
+    isNull(issueComments.deletedAt), inUuidArray(issueComments.id, commentIds),
+  ));
+  if (rows.length !== commentIds.length) throw denied();
+}
+
 const scopedReads = new Set(["search_tasks", "get_task_context", "get_approval_context",
-  "get_approval", "list_approvals", "get_agent", "list_agents"]);
+  "get_approval", "list_approvals", "get_agent", "list_agents", "list_people",
+  "get_task_history", "read_current_wake_comments"]);
+
+function isReadError(result: Row) {
+  if (Object.keys(result).every(key => ["error", "message", "code", "outcome"].includes(key))) return true;
+  // #recoverRead encodes a known read failure as a single text item. Never
+  // allow this envelope to bypass checks on additional result data.
+  if (result.success !== false || Object.keys(result).length !== 2 ||
+    !Array.isArray(result.contentItems) || result.contentItems.length !== 1) return false;
+  const item = record(result.contentItems[0]);
+  return Object.keys(item).length === 2 && item.type === "inputText" && typeof item.text === "string";
+}
 
 /** Runner receipts are immutable, but the right to see other records in them can change.
  * Authorize the entire result for both the first delivery and every replay. Never run the tool again. */
@@ -40,8 +60,9 @@ export async function observeDuetReceipt(
 ): Promise<Row> {
   const tool = record(command.input).name;
   if (command.action !== "tool" || typeof tool !== "string" || !scopedReads.has(tool)) return outcome;
+  if (outcome.status === "rejected" && outcome.result == null) return outcome;
   const result = record(outcome.result);
-  if (outcome.isError && !Object.keys(result).some(key => !["error", "message", "code", "outcome"].includes(key))) return outcome;
+  if (outcome.isError === true && outcome.result === result && isReadError(result)) return outcome;
   const { companyId, agentId, operatorId } = binding;
   if (!operatorId) throw denied();
   const [run] = await db.select({ ...duetRunFields,
@@ -59,6 +80,27 @@ export async function observeDuetReceipt(
     onBehalfOfUserId: run.responsibleUserId, authorizingUserId: operatorId,
     keyScope: nativeRunKeyScope({ issueId, contextSnapshot: run.contextSnapshot }) };
 
+  if (tool === "list_people") {
+    if (!Array.isArray(outcome.result)) throw denied();
+    const userIds = outcome.result.map(person => {
+      const id = record(person).id;
+      if (typeof id !== "string" || !id) throw denied();
+      return id;
+    });
+    const rows = await db.select({ id: companyMemberships.principalId }).from(companyMemberships).where(and(
+      eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, "user"),
+      eq(companyMemberships.status, "active"), inTextArray(companyMemberships.principalId, userIds),
+    ));
+    if (rows.length !== userIds.length) throw denied();
+    return outcome;
+  }
+  if (tool === "get_task_history" || tool === "read_current_wake_comments") {
+    if (!Array.isArray(result.comments)) throw denied();
+    const comments = tool === "get_task_history" ? result.comments
+      : result.comments.filter(comment => !["deleted", "missing"].includes(String(record(comment).state)));
+    await checkComments(db, companyId, issueId, ids(comments));
+    return outcome;
+  }
   if (tool === "get_agent" || tool === "list_agents") {
     const agentIds = ids(tool === "get_agent" ? [result.actor] : result.actors);
     const rows = await db.select({
@@ -77,20 +119,25 @@ export async function observeDuetReceipt(
   }
 
   const taskIds = new Set([issueId]);
+  let channelIds: string[];
   let projectId: unknown;
   let response = outcome;
   if (tool !== "get_task_context") {
     for (const id of ids(result.tasks)) taskIds.add(id);
+    channelIds = savedChannelIds(result.tasks);
   } else if ("jsonText" in result) {
     const { duetReceiptScope, ...page } = result;
     const scope = record(duetReceiptScope);
     const members = validatedIds(scope.issueIds);
     if (!members.includes(issueId)) throw denied();
     for (const id of members) taskIds.add(id);
+    channelIds = validatedIds(scope.channelIds);
+    await checkComments(db, companyId, issueId, validatedIds(scope.commentIds));
     projectId = scope.projectId;
     response = { ...outcome, result: page };
   } else {
     for (const id of ids(result.childTasks ?? [])) taskIds.add(id);
+    channelIds = savedChannelIds([result.activeTask, ...(Array.isArray(result.childTasks) ? result.childTasks : [])]);
     for (const id of reviewOutcomeIssueIds(result.childReviewOutcomes)) taskIds.add(id);
     for (const id of continuationReviewIssueIds(result.executionContinuation)) taskIds.add(id);
     const source = record(result.sourcePlanApproval).sourceIssueId;
@@ -111,9 +158,18 @@ export async function observeDuetReceipt(
   }
   const channelActor = buildRunnerChannelActor({ companyId, agentId, agentName: run.agentName, agentRole: run.agentRole,
     responsibleUserId: run.responsibleUserId, useAuthorizingUser: true, externalAuthorizingUserId: operatorId });
+  if (channelIds.length) {
+    const { accessiblePaths } = await resolveAccessibleTaskChannelPaths(db, companyId, channelActor, channelIds);
+    if (accessiblePaths.size !== channelIds.length) throw denied();
+  }
   const readable = await readableNativeTaskContextIssueIds(db, {
     companyId, actor, channelActor, requireReadDecision: true,
   }, [...taskIds]);
   if (readable.size !== taskIds.size) throw denied();
   return response;
+}
+
+function savedChannelIds(tasks: unknown) {
+  if (!Array.isArray(tasks)) throw denied();
+  return validatedIds(tasks.map(task => record(task).channelId).filter(id => id != null));
 }

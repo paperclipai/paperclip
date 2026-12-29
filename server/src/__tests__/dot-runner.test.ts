@@ -2052,8 +2052,8 @@ describe("durable Dot Runner integration", () => {
     } finally { await close(); }
   }, 70_000);
 
-  it("withholds Duet search receipts and exact replays when a different task becomes private", async () => {
-    const { f, assignmentId, call, status, close } =
+  it("withholds Duet read receipts and exact replays after a child becomes private or a comment is deleted", async () => {
+    const { f, issueId, assignmentId, call, status, close } =
       await startExternalChatAssignment("claude_duet", "Find a related task.", "task");
     try {
       const companyId = f.company.id, owner = randomUUID(), taskId = randomUUID();
@@ -2062,27 +2062,48 @@ describe("durable Dot Runner integration", () => {
       await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: owner, membershipRole: "owner", status: "active" });
       await db.update(companyMemberships).set({ membershipRole: "member" })
         .where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalId, f.userId)));
-      await db.insert(issues).values({ id: taskId, companyId, title, status: "todo", assigneeAgentId: f.agent.id,
+      await db.insert(issues).values({ id: taskId, companyId, parentId: issueId, title, status: "todo", assigneeAgentId: f.agent.id,
         createdByUserId: owner, responsibleUserId: owner });
-      const requestId = randomUUID();
-      const command = { assignmentId, requestId, name: "search_tasks", arguments: { query: "Juniper" } };
-      await call("paperclip_duet_tool", command);
-      await vi.waitFor(async () => expect(await status(requestId)).toMatchObject({
-        status: "completed", isError: false, result: { tasks: [{ id: taskId, title }] },
-      }), { timeout: 10_000 });
+      const read = async (name: string, input: Record<string, unknown>) => {
+        const command = { assignmentId, requestId: randomUUID(), name, arguments: input };
+        const initial = await call.send("paperclip_duet_tool", command);
+        expect(initial.body.result?.structuredContent?.outcome).toBe("completed");
+        expect(JSON.stringify(initial.body)).not.toContain("duetReceiptScope");
+        const receipt = await vi.waitFor(async () => {
+          const saved = await status(command.requestId);
+          expect(saved).toMatchObject({ status: "completed", isError: false });
+          return saved;
+        }, { timeout: 10_000 });
+        expect(JSON.stringify(receipt)).not.toContain("duetReceiptScope");
+        return { command, result: receipt.result };
+      };
+      const denial = "This saved result is no longer available. Request a fresh read.";
+      const denied = { isError: true, content: [{ type: "text", text: denial }] };
+      const search = await read("search_tasks", { query: "Juniper" });
+      expect(search.result).toMatchObject({ tasks: [{ id: taskId, title }] });
+      const context = await read("get_task_context", { view: "full" });
+      expect(context.result).toMatchObject({ offset: 0, jsonText: expect.stringContaining(taskId) });
+      expect(context.result.jsonText).toContain(title);
 
       // The agent remains assigned to both tasks. Only the operator loses access to the search hit.
       await db.update(issues).set({ visibility: "private", privacyRootIssueId: taskId })
         .where(and(eq(issues.companyId, companyId), eq(issues.id, taskId)));
       expect(await f.broker.read(f.principal, assignmentId)).toMatchObject({ text: expect.stringContaining("Find a related task.") });
-      await expect(f.broker.operationStatus(f.principal, assignmentId, requestId)).rejects.toMatchObject({ code: "access_denied" });
-      const denied = await call.send("paperclip_duet_operation_status", { assignmentId, requestId });
-      const replay = await call.send("paperclip_duet_tool", command);
-      for (const response of [denied, replay]) {
-        expect(response.body.result?.isError).toBe(true);
-        expect(JSON.stringify(response.body)).not.toContain(title);
-        expect(JSON.stringify(response.body)).not.toContain(taskId);
-      }
+      await expect(f.broker.operationStatus(f.principal, assignmentId, search.command.requestId))
+        .rejects.toMatchObject({ code: "access_denied", message: denial });
+      const savedStatus = (requestId: string) => call.send("paperclip_duet_operation_status", { assignmentId, requestId });
+      expect((await savedStatus(search.command.requestId)).body.result).toEqual(denied);
+      expect((await call.send("paperclip_duet_tool", search.command)).body.result).toEqual(denied);
+      expect((await savedStatus(context.command.requestId)).body.result).toEqual(denied);
+      expect((await call.send("paperclip_duet_tool", context.command)).body.result).toEqual(denied);
+
+      const commentId = randomUUID(), body = "Synthetic delivery note";
+      await db.insert(issueComments).values({ id: commentId, companyId, issueId, authorUserId: f.userId, body });
+      const history = await read("get_task_history", {});
+      expect(history.result.comments).toContainEqual(expect.objectContaining({ id: commentId, body }));
+      await db.update(issueComments).set({ deletedAt: new Date() }).where(and(
+        eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), eq(issueComments.id, commentId)));
+      expect((await savedStatus(history.command.requestId)).body.result).toEqual(denied);
     } finally { await close(); }
   }, 70_000);
 

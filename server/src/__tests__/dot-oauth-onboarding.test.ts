@@ -6,7 +6,7 @@ import express from "express";
 import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { createDb, authUsers, companies, companyMemberships, agents, dotAgentBindings, dotMailboxItems, heartbeatRuns, instanceSettings, issues, mcpEventSubscriptions, mcpOauthClientMirrorState, mcpOauthDeviceRequests, mcpOauthGrants, mcpOauthRequests, mcpOauthTokens, plugins } from "@paperclipai/db";
+import { createDb, authUsers, channels, companies, companyMemberships, agents, dotAgentBindings, dotMailboxItems, heartbeatRuns, instanceSettings, issues, mcpEventSubscriptions, mcpOauthClientMirrorState, mcpOauthDeviceRequests, mcpOauthGrants, mcpOauthRequests, mcpOauthTokens, plugins } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { createPublicMcpOAuth, publicMcpConfig, hashMcpSecret, DEVICE_GRANT } from "../services/public-mcp/oauth.js";
@@ -29,6 +29,7 @@ import { createPublicMcpExecutor, type ApiDispatch } from "../services/public-mc
 import { accessService } from "../services/access.js";
 import { grokRoutineService } from "../services/grok-bot/routine.js";
 import { uncollectedDuetRunSql } from "../modules/external-agents/index.js";
+import { observeDuetReceipt } from "../modules/external-agents/duet-receipt-access.js";
 import { availableDuetBindings } from "../services/external-bot-authority.js";
 import { agentHarnessVerificationService } from "../services/agent-harness-verification.js";
 import { createQueuedRunRedriveSchedule, listUndispatchedQueuedRuns, QUEUED_RUN_NOT_DISPATCHED } from "../services/queued-run-dispatch-liveness.js";
@@ -256,6 +257,43 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
       createdAt: sql`'2026-10-30T12:00:00.123456Z'::timestamptz`,
     })));
     expect(await dotRunnerBroker(db).mailbox(principal)).toMatchObject({ pendingPickup: { runId: ids[50] } });
+  });
+
+  it("preserves Duet recovery errors and rechecks saved channels and membership after access changes", async () => {
+    const f = await fixture(undefined, "ready", "claude_duet");
+    const companyId = f.company.id, agentId = f.agent.id;
+    const binding = { companyId, agentId, operatorId: f.userId };
+    const channelId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
+    const path = "delivery";
+    await db.insert(channels).values({ companyId, id: channelId, path });
+    await db.insert(issues).values({ companyId, id: issueId, title: "Delivery", assigneeAgentId: agentId, channelId });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, scopeKind: "issue",
+      responsibleUserId: f.userId, status: "running" });
+    const observe = (name: string, result: unknown) => observeDuetReceipt(db, binding, runId,
+      { action: "tool", input: { name } }, { status: "completed", isError: false, result });
+    const recovered = { status: "completed", isError: true, result: { success: false,
+      contentItems: [{ type: "inputText", text: "paperclip_runner_agent_not_found: No accessible agent has this id." }] } };
+    const missingAgent = { action: "tool", input: { name: "get_agent" } };
+    await expect(observeDuetReceipt(db, binding, runId, missingAgent, recovered)).resolves.toEqual(recovered);
+    await expect(observeDuetReceipt(db, binding, runId, missingAgent, {
+      ...recovered, result: { ...recovered.result, actor: { id: randomUUID() } },
+    })).rejects.toMatchObject({ code: "access_denied" });
+    const search = () => observe("search_tasks", { tasks: [{ id: issueId, channelId, channelPath: path }] });
+    await expect(search()).resolves.toMatchObject({ status: "completed" });
+    await db.update(issues).set({ channelId: null }).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+    await db.update(channels).set({ visibility: "private" }).where(and(eq(channels.companyId, companyId), eq(channels.id, channelId)));
+    await expect(search()).rejects.toMatchObject({ code: "access_denied" });
+    await expect(observe("search_tasks", { tasks: [{ id: issueId }] })).resolves.toMatchObject({ status: "completed" });
+
+    const person = "member-" + randomUUID();
+    await db.insert(authUsers).values({ id: person, name: "Former member", email: person + "@example.test",
+      createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: person, membershipRole: "member", status: "active" });
+    const people = () => observe("list_people", [{ id: person, name: "Former member" }]);
+    await expect(people()).resolves.toMatchObject({ status: "completed" });
+    await db.delete(companyMemberships).where(and(eq(companyMemberships.companyId, companyId),
+      eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, person)));
+    await expect(people()).rejects.toMatchObject({ code: "access_denied" });
   });
 
   it("parks uncollected Duet runs across restart and starts dispatch and I7 deadlines on pickup", async () => {

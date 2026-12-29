@@ -200,13 +200,14 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
       await authorizeController(tx, assignment, assignment.controllerGeneration, { ...binding, providerKind: null });
     });
   }
-  async function observedOutcome(outcome: Record<string, unknown>, command: Receipt["command"], authority: Authority) {
+  async function observedOutcome(outcome: Record<string, unknown>, receipt: Receipt, authority: Authority) {
     const { assignment: a, binding } = authority;
-    if (binding.providerKind === "claude_duet") {
-      return observeDuetReceipt(db, binding, a.runId, command, outcome);
-    }
+    // A refused history read must not acknowledge any deferred corrections.
+    const visible = binding.providerKind === "claude_duet"
+      ? await observeDuetReceipt(db, binding, a.runId, receipt.command, outcome) : outcome;
+    await consumeHistory(receipt, binding);
     const result = outcome.result as Record<string, unknown> | undefined;
-    if (provider !== "muse" || outcome.isError !== true || result?.error !== MUSE_FEEDBACK_REQUIRED) return outcome;
+    if (provider !== "muse" || outcome.isError !== true || result?.error !== MUSE_FEEDBACK_REQUIRED) return visible;
     // Preserve the immutable Runner outcome in storage. The authenticated caller
     // also needs the current references when its mailbox cursor passed an edit.
     return { status: "rejected", code: MUSE_FEEDBACK_REQUIRED, message: MUSE_FEEDBACK_MESSAGE,
@@ -373,8 +374,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
               await db.update(dotRunnerOperations).set({ observedAt: new Date() }).where(eq(dotRunnerOperations.id, r.id));
             }
           }
-          await consumeHistory(reserved, observed.binding);
-          return observedOutcome(r.outcome, reserved.command, observed);
+          return observedOutcome(r.outcome, reserved, observed);
         }
         if (r?.status === "unknown") {
           await identity.authorize(subject, id, true);
@@ -632,11 +632,10 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
     // A generic conflict is insufficient evidence for replay after a lost request.
     if (!row) throw conflict("Operation does not exist.", provider === "muse" ? { code: "muse_operation_not_found" } : undefined);
     if(provider==="openai_dot"&&row.outcome){const a=await assignment(db,assignmentId);const [binding]=a?await db.select({providerKind:dotAgentBindings.providerKind}).from(dotAgentBindings).where(eq(dotAgentBindings.id,a.bindingId)):[];if(binding?.providerKind==="grok_bot")await db.update(dotRunnerOperations).set({observedAt:new Date()}).where(eq(dotRunnerOperations.id,row.id));}
-    await consumeHistory(row, authorized.binding);
     if (!row.outcome) return { status: row.status, requestId };
     const current = authorized.binding.providerKind === "claude_duet"
       ? await identity.authorize(subject, assignmentId, true) : authorized;
-    return observedOutcome(row.outcome, row.command, current);
+    return observedOutcome(row.outcome, row, current);
   }
   return {
     operation, operationStatus, feedbackConsume, port,
