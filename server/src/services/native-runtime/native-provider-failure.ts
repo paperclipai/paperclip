@@ -499,17 +499,13 @@ export function nativeAcceptedResultOutlivesProviderFailure(input: {
     if (input.providerFailure.errorCode === NATIVE_PROVIDER_OVERLOADED_CODE) return true;
     if (input.providerFailure.errorCode === ACPX_TOOL_CALL_RETIRED_ERROR_CODE) return true;
     const diagnostic = record(input.providerFailure.diagnostic);
-    if (diagnostic.category === ACPX_TOOL_CALL_RETIRED_ERROR_CODE || diagnostic.classification === ACPX_TOOL_CALL_RETIRED_ERROR_CODE) {
+    if (diagnostic.category === ACPX_TOOL_CALL_RETIRED_ERROR_CODE && diagnostic.provider === "acpx") {
       return true;
     }
     return false;
   }
   const failure = input.providerExplanation;
-  if (failure !== null) {
-    if ((failure.category as string) === ACPX_TOOL_CALL_RETIRED_ERROR_CODE) return true;
-    if (failure.retryability === "transient" && TRANSIENT_PROVIDER_REFUSALS.has(failure.category)) return true;
-  }
-  return false;
+  return failure !== null && failure.retryability === "transient" && TRANSIENT_PROVIDER_REFUSALS.has(failure.category);
 }
 
 /** Observe only events accepted by the bound control-plane persistence port. */
@@ -565,15 +561,18 @@ export function createNativeProviderFailureObservation(
         if (provider.kind === "acpx") {
           const sidecarRejection = record(errorRecord.sidecarRejection);
           const commandRejection = record(errorRecord.commandRejection);
+          const command =
+            typeof commandRejection.command === "string"
+              ? commandRejection.command
+              : typeof sidecarRejection.command === "string"
+                ? sidecarRejection.command
+                : null;
+          const isToolResolve = command === "tool.resolve";
           const isToolCallRetired =
-            errorRecord.code === ACPX_TOOL_CALL_RETIRED_ERROR_CODE ||
-            errorRecord.code === "ACPX_TOOL_CALL_STALE" ||
-            errorRecord.classification === ACPX_TOOL_CALL_RETIRED_ERROR_CODE ||
-            sidecarRejection.classification === ACPX_TOOL_CALL_RETIRED_ERROR_CODE ||
-            sidecarRejection.code === "ACPX_TOOL_CALL_STALE" ||
-            commandRejection.classification === ACPX_TOOL_CALL_RETIRED_ERROR_CODE ||
-            (errorMessage !== null && errorMessage.includes("classification=provider_tool_call_retired")) ||
-            (failure?.category as string) === ACPX_TOOL_CALL_RETIRED_ERROR_CODE;
+            isToolResolve &&
+            (commandRejection.classification === ACPX_TOOL_CALL_RETIRED_ERROR_CODE ||
+              sidecarRejection.classification === ACPX_TOOL_CALL_RETIRED_ERROR_CODE ||
+              sidecarRejection.code === "ACPX_TOOL_CALL_STALE");
 
           if (isToolCallRetired) {
             toolCallRetiredTurns.set(event.turnId, buildAcpxToolCallRetiredClassification(errorRecord.message, provider.agent));

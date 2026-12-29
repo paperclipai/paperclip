@@ -622,7 +622,7 @@ describe("an accepted finish followed by a provider refusal", () => {
       terminal: done,
       providerFailure: {
         errorCode: "command_execution_failed",
-        diagnostic: { classification: "provider_tool_call_retired" },
+        diagnostic: { provider: "acpx", category: "provider_tool_call_retired" },
       },
       providerExplanation: null,
     })).toBe(true);
@@ -630,22 +630,43 @@ describe("an accepted finish followed by a provider refusal", () => {
       terminal: done,
       providerFailure: {
         errorCode: "command_execution_failed",
-        diagnostic: { category: "provider_tool_call_retired" },
+        diagnostic: { provider: "other", category: "provider_tool_call_retired" },
       },
       providerExplanation: null,
-    })).toBe(true);
+    })).toBe(false);
+  });
+
+  it("does not classify free-text provider errors mentioning provider_tool_call_retired", () => {
+    const observed = createNativeProviderFailureObservation(
+      { kind: "acpx", agent: "antigravity", model: "gemini-3.8-flash-low" },
+      { antigravityRoute: "subscription" },
+    );
+    observed.observe({
+      ...event,
+      payload: {
+        status: "failed",
+        error: {
+          code: "provider_error",
+          classification: "provider_tool_call_retired",
+          message: "Internal error: classification=provider_tool_call_retired",
+        },
+      },
+    });
+
+    // Without runner-authenticated commandRejection/sidecarRejection for tool.resolve,
+    // this must NOT be classified as provider_tool_call_retired.
+    const providerFailure = observed.forTerminal("turn", done);
+    expect(providerFailure).toBeNull();
     expect(nativeAcceptedResultOutlivesProviderFailure({
       terminal: done,
-      providerFailure: null,
-      providerExplanation: {
-        schema: "paperclip.provider-failure.v1",
-        provider: "acpx",
-        phase: "turn",
-        category: "provider_tool_call_retired" as never,
-        message: "retired",
-        retryability: "requires_action",
-      },
-    })).toBe(true);
+      providerFailure,
+      providerExplanation: null,
+    })).toBe(false);
+    expect(deriveNativeAcceptedOutcome({
+      terminal: done,
+      providerFailure,
+      providerExplanation: null,
+    })).toBeNull();
   });
 });
 
