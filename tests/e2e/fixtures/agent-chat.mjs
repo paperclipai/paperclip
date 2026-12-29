@@ -70,13 +70,16 @@ if (!task.conversationAgentId) {
     await api(`/issues/${task.id}`, "PATCH", { status: "in_review" });
     process.exit(0);
   }
-  if (plan.body.includes("subtask-question") && !(await api(`/companies/${task.companyId}/issues?parentId=${task.id}`)).length) {
+  const finishesFirst = plan?.body.includes("late-subtask");
+  if ((finishesFirst || plan.body.includes("subtask-question")) && !(await api(`/companies/${task.companyId}/issues?parentId=${task.id}`)).length) {
     const subtask = await api(`/companies/${task.companyId}/issues`, "POST", {
       title: "Choose the audience", description: "task-question-fixture", parentId: task.id,
       assigneeAgentId: task.assigneeAgentId, status: "todo",
     });
-    await api(`/issues/${task.id}`, "PATCH", { status: "blocked", blockedByIssueIds: [subtask.id] });
-    process.exit(0);
+    if (!finishesFirst) {
+      await api(`/issues/${task.id}`, "PATCH", { status: "blocked", blockedByIssueIds: [subtask.id] });
+      process.exit(0);
+    }
   }
   await api(`/issues/${task.id}/documents/output`, "PUT", {
     title: "Output",
