@@ -19,6 +19,17 @@ test("PR workflows restore dependency stores without creating branch copies", ()
   assert.doesNotMatch(policy, /uses: actions\/cache|cache: pnpm/);
 });
 
+test("Node setup does not spend the shared GITHUB_TOKEN API quota", () => {
+  for (const name of ["pr-trusted.yml", "release-verify.yml"]) {
+    const source = readFileSync(new URL(`../../workflows/${name}`, import.meta.url), "utf8");
+    const steps = source.split("uses: actions/setup-node@").slice(1);
+    assert.ok(steps.length > 0, name);
+    for (const step of steps) {
+      assert.match(step, /^[0-9a-f]{40}[^\n]*\n +with:\n +token: ""\n/, name);
+    }
+  }
+});
+
 for (const [, job, body] of installers) {
   test(`${job}: reuse master keys before installing with an inline stale-lockfile fallback`, () => {
     const locate = body.indexOf("      - name: Locate pnpm store");
