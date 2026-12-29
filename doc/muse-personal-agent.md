@@ -95,6 +95,14 @@ to settle. During an accepted assignment a separate question uses the
 connection's permissions and requires a current lease. Stop and unresolved
 native effects block that access.
 
+Pausing a task can leave it In Progress after its execution lock clears.
+Use the task link to change that status in Paperclip. To continue paused
+work, choose **Resume task** in task chat or **Resume work** on the task.
+Use **Resume subtree** for a group. Check whether work has resumed before
+requesting another run. A skipped request with reason
+`issue_tree_hold_active` records the pause at the time of the request.
+Replaying it after a resume cannot start another run.
+
 Use the same command key and body after a lost response. The v11 client
 resubmits that request to check current authority. A pending assignment
 notification resumes with its original queue receipt ID. A saved task can
