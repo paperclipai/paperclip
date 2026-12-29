@@ -950,5 +950,38 @@ describe.skipIf(!support.supported)("chat bootstrap cb_runs and cb_comments Post
         ).toBe(false);
       }
     }
+
+    const [privateDashboardIssue] = await db.insert(issues).values({
+      companyId,
+      title: "Private dashboard thread",
+      status: "in_progress",
+      originKind: "responsibility_dashboard",
+      originId: "other-dashboard-owner",
+    }).returning();
+    const tiedAt = new Date("2026-02-06T00:00:00.123456Z");
+    const tieHigh = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+    const tieMid = "88888888-8888-4888-8888-888888888888";
+    const tieLow = "11111111-1111-4111-8111-111111111111";
+    await db.insert(activityLog).values([
+      ...Array.from({ length: 134 }, (_, idx) => ({
+        id: `aaaa0000-0000-4000-8000-${String(idx + 1).padStart(12, "0")}`,
+        companyId,
+        actorType: "system",
+        actorId: "system",
+        action: "issue.updated",
+        entityType: "issue",
+        entityId: privateDashboardIssue!.id,
+        details: { hiddenIdx: idx },
+        createdAt: tiedAt,
+      })),
+      { id: tieLow, companyId, actorType: "user", actorId: userId, action: "tie.low", entityType: "issue", entityId: issueA!.id, details: {}, createdAt: tiedAt },
+      { id: tieHigh, companyId, actorType: "agent", actorId: agentId, action: "tie.high", entityType: "issue", entityId: issueA!.id, details: {}, createdAt: tiedAt },
+      { id: tieMid, companyId, actorType: "user", actorId: "local-board", action: "tie.mid", entityType: "issue", entityId: issueA!.id, details: {}, createdAt: tiedAt },
+    ]);
+
+    const tiedList = await actSvc.list({ companyId, limit: 10, dashboardUserId: userId });
+    const tiedNamed = await actSvc.listWithActorNames({ companyId, limit: 10, dashboardUserId: userId });
+    expect(tiedList.slice(0, 3).map((row) => row.id)).toEqual([tieHigh, tieMid, tieLow]);
+    expect(tiedNamed.slice(0, 3).map((row) => row.id)).toEqual([tieHigh, tieMid, tieLow]);
   }, 60_000);
 });

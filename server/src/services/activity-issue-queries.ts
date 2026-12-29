@@ -242,38 +242,30 @@ export function buildBoundedActivityFeedSubquery(input: PreparedActivityFeedCond
           ${activityLog.createdAt} as created_at
         from ${activityLog}
         where ${and(...input.streamConditions)}
-        order by ${activityLog.createdAt} desc
+        order by ${activityLog.createdAt} desc, ${activityLog.id} desc
         limit ${windowLimitLiteral}
       ) ordered_raw
     ),
-    window_agg as (
-      select
-        count(*)::int as scanned_count,
-        (array_agg(rw.created_at))[count(*)] as cursor_created_at
-      from raw_window rw
-    ),
     window_meta as (
       select
-        wa.scanned_count,
-        to_json(wa.cursor_created_at)#>>'{}' as cursor_created_at_iso,
-        coalesce(
-          (select array_agg(rw2.id::text) from raw_window rw2 where rw2.created_at = wa.cursor_created_at),
-          array[]::text[]
-        ) as cursor_seen_ids
-      from window_agg wa
+        count(*)::int as scanned_count,
+        to_json((array_agg(rw.created_at))[count(*)])#>>'{}' as cursor_created_at_iso,
+        (array_agg(rw.id::text))[count(*)] as cursor_id
+      from raw_window rw
     )
     select
       inner_matched.matched_id,
       inner_matched.matched_ord as ord,
       wm.scanned_count,
       wm.cursor_created_at_iso,
-      wm.cursor_seen_ids
+      wm.cursor_id
     from window_meta wm
     left join lateral (
       select ${activityLog.id} as matched_id, "activity_log".raw_ord as matched_ord
       from raw_window as "activity_log"
       ${optionalIssuesJoinSql}
       where ${and(...input.filterConditions)}
+      order by "activity_log".raw_ord asc
       limit ${limitLiteral}
     ) inner_matched on true
   ) as matched`;
@@ -284,13 +276,13 @@ function buildRemainderActivityFeedSubquery(
   issueEntityUuid: SQL,
   remainingLimit: number,
   cursorCreatedAtIso: string,
-  cursorSeenIds: string[],
+  cursorId: string,
 ) {
   const limitLiteral = sqlPositiveIntLiteral(remainingLimit);
   const optionalIssuesJoinSql = buildOptionalLateralIssuesJoinSql(prepared.joinsIssues, issueEntityUuid);
   const cursorCondition = sql<boolean>`(
-    ${activityLog.createdAt} <= ${cursorCreatedAtIso}::timestamptz
-    and not (${activityLog.id} = any(${sql.param(cursorSeenIds)}::uuid[]))
+    ${activityLog.createdAt} < ${cursorCreatedAtIso}::timestamptz
+    or (${activityLog.createdAt} = ${cursorCreatedAtIso}::timestamptz and ${activityLog.id} < ${cursorId}::uuid)
   )`;
   return sql`(
     select inner_matched.matched_id,
@@ -300,7 +292,7 @@ function buildRemainderActivityFeedSubquery(
       from ${activityLog}
       ${optionalIssuesJoinSql}
       where ${and(...prepared.streamConditions, cursorCondition, ...prepared.filterConditions)}
-      order by ${activityLog.createdAt} desc
+      order by ${activityLog.createdAt} desc, ${activityLog.id} desc
       limit ${limitLiteral}
     ) inner_matched
   ) as matched`;
@@ -326,7 +318,7 @@ export async function queryBoundedActivityFeed(input: {
       hasMatch: sql<boolean>`matched.matched_id is not null`,
       scannedCount: sql<number>`matched.scanned_count`,
       cursorCreatedAtIso: sql<string | null>`matched.cursor_created_at_iso`,
-      cursorSeenIds: sql<string[] | null>`matched.cursor_seen_ids`,
+      cursorId: sql<string | null>`matched.cursor_id`,
       activityLog: lateralActivityLogColumns,
     })
     .from(buildOptionalLateralActivityPkJoinSource(matchedSubquery, sql`matched.matched_id`, companyId))
@@ -338,6 +330,7 @@ export async function queryBoundedActivityFeed(input: {
     || !meta
     || meta.scannedCount < windowLimit
     || !meta.cursorCreatedAtIso
+    || !meta.cursorId
   ) {
     return matchedFirst;
   }
@@ -346,7 +339,7 @@ export async function queryBoundedActivityFeed(input: {
     issueEntityUuid,
     limit - matchedFirst.length,
     meta.cursorCreatedAtIso,
-    meta.cursorSeenIds ?? [],
+    meta.cursorId,
   );
   const remainderRows = await db
     .select({ activityLog: lateralActivityLogColumns })
@@ -382,7 +375,7 @@ export async function queryBoundedActivityFeedWithActorNames(input: {
       hasMatch: sql<boolean>`matched.matched_id is not null`,
       scannedCount: sql<number>`matched.scanned_count`,
       cursorCreatedAtIso: sql<string | null>`matched.cursor_created_at_iso`,
-      cursorSeenIds: sql<string[] | null>`matched.cursor_seen_ids`,
+      cursorId: sql<string | null>`matched.cursor_id`,
       activityLog: lateralActivityLogColumns,
       agentName: agents.name,
       userName: authUsers.name,
@@ -403,6 +396,7 @@ export async function queryBoundedActivityFeedWithActorNames(input: {
     || !meta
     || meta.scannedCount < windowLimit
     || !meta.cursorCreatedAtIso
+    || !meta.cursorId
   ) {
     return matchedFirst;
   }
@@ -411,7 +405,7 @@ export async function queryBoundedActivityFeedWithActorNames(input: {
     issueEntityUuid,
     limit - matchedFirst.length,
     meta.cursorCreatedAtIso,
-    meta.cursorSeenIds ?? [],
+    meta.cursorId,
   );
   const remainderRows = await db
     .select({ activityLog: lateralActivityLogColumns, agentName: agents.name, userName: authUsers.name })
