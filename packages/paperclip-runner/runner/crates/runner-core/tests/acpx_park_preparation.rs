@@ -347,6 +347,51 @@ fn park_reaps_the_old_generation_before_spawning_and_proves_the_new_one_dormant(
 }
 
 #[test]
+fn a_failed_attach_leaves_the_runner_on_its_run_so_it_can_suspend_and_attach_again() {
+    for fault in ["reject-open", "reject-goal"] {
+        let mut harness = Harness::new();
+        harness.complete_turn("first");
+        harness.quiesce();
+        harness.fixture.fault(fault);
+        let payload = harness.attach_payload("run-2", |_| {});
+        harness.sequence += 1;
+        harness
+            .executor
+            .execute(&command(harness.sequence, "run.attach", payload))
+            .unwrap_err();
+        for started in harness.fixture.process_starts() {
+            assert!(!alive(&started["processStart"]), "{fault}: {started}");
+        }
+        let state = harness.fixture.state();
+        assert_eq!(state["descriptor"]["runId"], "run-1", "{fault}");
+        assert_eq!(state["lifecycle"], "suspended", "{fault}");
+        for kind in ["runner.drain", "runner.suspend"] {
+            let stopped = harness.execute(kind, json!({}));
+            assert_eq!(stopped.result["status"], "completed", "{fault}: {kind}");
+        }
+        harness.executor.shutdown().unwrap();
+
+        harness.fixture.fault("");
+        harness.config.run_id = "run-2".to_owned();
+        harness.executor =
+            NativeProviderCommandExecutor::with_runner_config(&harness.fixture.0, &harness.config);
+        let mut payload = harness.attach_payload("run-2", |_| {});
+        payload
+            .as_object_mut()
+            .unwrap()
+            .remove("paperclipNextAuthority");
+        let attached = harness.execute("run.attach", payload);
+        assert_eq!(attached.result["status"], "resumed", "{fault}");
+        assert_eq!(
+            attached.result["providerSessionId"], harness.opened["providerSessionId"],
+            "{fault}"
+        );
+        assert_eq!(harness.fixture.state()["descriptor"]["runId"], "run-2");
+        harness.executor.shutdown().unwrap();
+    }
+}
+
+#[test]
 fn compatible_attach_keeps_the_prepared_provider_and_rebinds_its_run() {
     let mut cold = Harness::new();
     cold.complete_turn("first");

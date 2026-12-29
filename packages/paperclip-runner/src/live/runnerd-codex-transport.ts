@@ -6719,6 +6719,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     // runnerd exited on its own, unsuspended, while the session was open: it
     // was lost (killed or crashed), not stopped or broken by this close.
     let runnerLost = false;
+    let runnerForceStopped = false;
     let runnerRetained = false;
     const remoteRunnerRetainable = this.#retainUnsettledRemoteRunner
       && this.options.recoveryPurpose !== "stop_cleanup"
@@ -6929,6 +6930,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           this.#evidence.runnerExited = !(await adoptedAlive());
         }
       } catch (error) {
+        runnerForceStopped = this.#handle !== null;
         this.#diagnostic(`runner shutdown failed: ${String(error)}`);
       }
     }
@@ -7064,7 +7066,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         }),
         forceKill: async () => {
           const handle = this.#handle;
-          if (!handle || this.#evidence.runnerExited || runnerRetained) return;
+          if (!handle || runnerRetained) return;
+          if (this.#evidence.runnerExited) {
+            if (runnerForceStopped) await this.#reapLostLocalRunnerLineage(closeDeadline);
+            return;
+          }
           handle.child.kill("SIGKILL");
           // A remote kill dispatches an asynchronous, ownership-fenced RPC.
           // Do not release the session for reuse until its process monitor has
@@ -7080,6 +7086,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           this.#evidence.runnerExited = true;
           this.#evidence.runnerExitCode = result.code;
           this.#evidence.runnerSignal = result.signal as NodeJS.Signals | null;
+          await this.#reapLostLocalRunnerLineage(closeDeadline);
         },
         release: release && (async () => {
           const releaseStartedAt = Date.now();

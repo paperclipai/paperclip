@@ -763,6 +763,12 @@ fn settled_checkpoint_blockers(state: &AcpxDurableState) -> Vec<&'static str> {
     blockers
 }
 
+struct AttachmentRollback {
+    state: AcpxDurableState,
+    candidate_admission: Option<crate::acpx_candidate_admission::AcpxCandidateAdmission>,
+    failed_turn_end_restart: Option<String>,
+}
+
 impl AcpxDurableState {
     fn new(
         descriptor: AcpxProviderDescriptor,
@@ -2237,6 +2243,44 @@ impl AcpxCommandExecutor {
         saved
     }
 
+    fn attachment_rollback(&self) -> Option<AttachmentRollback> {
+        let state = self
+            .state
+            .as_ref()
+            .filter(|state| state.descriptor.run_id == self.context.run_id)?;
+        Some(AttachmentRollback {
+            state: state.clone(),
+            candidate_admission: self
+                .launch_profile
+                .as_ref()
+                .and_then(|profile| profile.candidate_admission.clone()),
+            failed_turn_end_restart: self.failed_turn_end_restart.clone(),
+        })
+    }
+
+    fn abandon_attachment(&mut self, previous: AttachmentRollback) {
+        if self.state.as_ref().is_none_or(|state| {
+            state.provider_exit_unconfirmed || state.descriptor.run_id == self.context.run_id
+        }) || self.persistence_error.is_some()
+        {
+            return;
+        }
+        if let Some(session) = self.session.as_mut() {
+            if session.shutdown("run attachment failed").is_err() {
+                return;
+            }
+        }
+        self.session = None;
+        if let Some(profile) = self.launch_profile.as_mut() {
+            profile.candidate_admission = previous.candidate_admission;
+        }
+        self.failed_turn_end_restart = previous.failed_turn_end_restart;
+        let mut state = previous.state;
+        state.lifecycle = "suspended".to_owned();
+        self.state = Some(state);
+        let _ = self.save_state();
+    }
+
     fn open_session(&mut self) -> Result<CommandExecution, DurableRunnerError> {
         if self
             .state
@@ -3684,12 +3728,22 @@ impl CommandExecutor for AcpxCommandExecutor {
         match command.command_type.as_str() {
             "run.prepare" => self.prepare(&command.payload),
             "run.attach" => {
+                let mut previous = None;
                 if self.state.is_none() && command.payload.get("provider").is_some() {
                     self.prepare(&command.payload)?;
                 } else {
+                    previous = self.attachment_rollback();
                     self.attach_run(&command.payload)?;
                 }
-                let mut execution = self.open_session()?;
+                let mut execution = match self.open_session() {
+                    Ok(execution) => execution,
+                    Err(error) => {
+                        if let Some(previous) = previous {
+                            self.abandon_attachment(previous);
+                        }
+                        return Err(error);
+                    }
+                };
                 execution.events.push((
                     "run.attached".to_owned(),
                     EventPriority::P0,
@@ -6786,7 +6840,8 @@ mod tests {
         assert!(error.contains("failed to start ACPX provider"), "{error}");
         assert!(sentinel.exists(), "the ordinary launch ran the sidecar");
         let updated = executor.state.as_ref().unwrap();
-        assert_eq!(updated.descriptor.run_id, "run-2");
+        assert_eq!(updated.descriptor.run_id, "run-1");
+        assert_eq!(updated.lifecycle, "suspended");
         assert_eq!(executor.context.run_id, "run-1");
         assert!(executor
             .launch_profile

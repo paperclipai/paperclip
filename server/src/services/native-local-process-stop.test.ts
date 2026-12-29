@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { hostname } from "node:os";
+import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agents, companies, createDb, heartbeatRuns } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { currentProcessSpaceHash, currentProcessStartedAtMs } from "./controller-process-identity.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
-import { PROCESS_IDENTITY_RECORDED, recordedLocalExecutionStopped } from "./native-local-process-stop.js";
+import { inheritedLocalExecutionStopped, PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, recordedLocalExecutionStopped } from "./native-local-process-stop.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 
@@ -67,5 +68,34 @@ const support = await getEmbeddedPostgresTestSupport();
     // it cannot hold the recorded execution's children.
     expect(await recordedLocalExecutionStopped(db, await execution({ pid: process.pid, startedAt: recorded,
       processHostHash: currentProcessSpaceHash() }))).toBe(true);
+  });
+
+  async function reusedRunner(input: { pid?: number; startedAt?: Date; successorPid?: number; sessionId?: string; launched?: boolean }) {
+    const nativeSessionId = randomUUID(), runnerInstanceId = randomUUID();
+    const pid = input.pid ?? deadPid, startedAt = input.startedAt ?? minuteAgo();
+    const owner = await execution({ pid, startedAt, processHostHash: currentProcessSpaceHash() });
+    await db.update(heartbeatRuns).set({ nativeSessionId, runnerInstanceId, createdAt: minuteAgo() })
+      .where(eq(heartbeatRuns.id, owner.id));
+    const successorPid = input.successorPid ?? pid;
+    const [successor] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "succeeded", runtimeMode: "native",
+      nativeSessionId: input.sessionId ?? nativeSessionId, runnerInstanceId, processPid: successorPid,
+      processGroupId: successorPid, processStartedAt: startedAt, processHostHash: currentProcessSpaceHash() }).returning();
+    if (input.launched !== false) await appendHeartbeatRunEvent(db, { companyId, runId: successor!.id, agentId,
+      eventType: PROCESS_START_REQUESTED, payload: { hostname: hostname() } });
+    expect(await recordedLocalExecutionStopped(db, successor!)).toBe(false);
+    return successor!.id;
+  }
+
+  it("proves the stop of a reused runner from the run that launched it", async () => {
+    expect(await inheritedLocalExecutionStopped(db, await reusedRunner({}))).toBe(true);
+  });
+
+  it.each([
+    ["the reused runner is alive", async () => ({ pid: process.pid, startedAt: await ownStart() })],
+    ["the run recorded another process", async () => ({ successorPid: deadPid + 1 })],
+    ["the runner belongs to another session", async () => ({ sessionId: randomUUID() })],
+    ["the run never asked for a runner", async () => ({ launched: false })],
+  ])("proves no inherited stop when %s", async (_label, input) => {
+    expect(await inheritedLocalExecutionStopped(db, await reusedRunner(await input()))).toBe(false);
   });
 });

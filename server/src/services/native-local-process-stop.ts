@@ -1,7 +1,7 @@
 import { notifyLiveRunRecovery } from "./live-run-recovery-notifications.js";
 import { notifyInstructionCollection, notifyInstructionCopyStopEvidence, notifyInstructionCopyStopEvidenceForRuns } from "./instruction-collection-notifications.js";
 import { notifyDirectoryCleanup } from "./directory-cleanup-notifications.js";
-import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, type Db } from "@paperclipai/db";
 import { preparedStatements } from "./prepared-statements.js";
 import { notifyRetainedNativeSessionCleanup } from "./retained-native-session-cleanup-notifications.js";
@@ -54,6 +54,29 @@ export async function recordedLocalExecutionStopped(db: Db, run: Pick<typeof hea
     processSpace: run.processHostHash ?? currentProcessSpaceHash(), bootId: null, pid: run.processPid,
     processStartedAt: run.processStartedAt.toISOString(), processGroupId: run.processGroupId });
   return proof.verdict === "gone";
+}
+
+export async function inheritedLocalExecutionStopped(db: Db, runId: string): Promise<boolean> {
+  const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).limit(1);
+  if (!run?.nativeSessionId || !run.runnerInstanceId || !run.processPid || !run.processStartedAt) return false;
+  const [launch] = await db.select({ eventType: heartbeatRunEvents.eventType, payload: heartbeatRunEvents.payload })
+    .from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
+      isNull(heartbeatRunEvents.sourceEventId),
+      inArray(heartbeatRunEvents.eventType, [PROCESS_START_REQUESTED, PROCESS_IDENTITY_RECORDED, LOCAL_PROCESS_STOPPED]),
+    )).orderBy(desc(heartbeatRunEvents.seq)).limit(1);
+  if (launch?.eventType !== PROCESS_START_REQUESTED || launch.payload?.hostname !== os.hostname()) return false;
+  const [owner] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+    .innerJoin(heartbeatRunEvents, and(
+      eq(heartbeatRunEvents.companyId, heartbeatRuns.companyId), eq(heartbeatRunEvents.runId, heartbeatRuns.id),
+      eq(heartbeatRunEvents.eventType, PROCESS_IDENTITY_RECORDED), isNull(heartbeatRunEvents.sourceEventId),
+    ))
+    .where(and(
+      eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
+      eq(heartbeatRuns.nativeSessionId, run.nativeSessionId), eq(heartbeatRuns.runnerInstanceId, run.runnerInstanceId),
+      lt(heartbeatRuns.createdAt, run.createdAt),
+    )).orderBy(desc(heartbeatRuns.createdAt)).limit(1);
+  return owner !== undefined && await recordedLocalExecutionStopped(db, { ...run, id: owner.id });
 }
 
 /**
