@@ -135,6 +135,29 @@ describe("settled chat events as quiet lines", () => {
     expect(host.textContent).toBe("ApprovedReview requested1h ago");
   });
 
+  it("skips unchanged history when one task changes in a long chat", () => {
+    let reads = 0;
+    const readTitle = () => {
+      if (++reads > 200) throw new Error("Repeated history scan");
+      return "Original";
+    };
+    const items: TaskChatItem[] = [];
+    for (let i = 0; i < 100; i++) {
+      const task = { ...handoff({ id: `task-${i}` }), get title() { return readTitle(); } };
+      const decision = { ...receipt({ id: `decision-${i}` }), get title() { return readTitle(); } };
+      items.push({ id: task.id, kind: "task_handoff", handoff: task });
+      items.push({ id: decision.id, kind: "decision_receipt", receipt: decision });
+    }
+    const show = () => render(<TaskChatThreadView items={[...items]} scroll={false} />);
+    show();
+    expect(reads).toBe(200);
+    reads = 0;
+    items[0] = { id: "task-0", kind: "task_handoff", handoff: handoff({ id: "task-0", title: "Updated" }) };
+    show();
+    expect(host.textContent).toContain("Updated");
+    expect(reads).toBe(0);
+  });
+
   it("stacks a run of lines as one list and keeps the gap around it", () => {
     const items: TaskChatItem[] = [
       { id: "reply", kind: "message", author: "agent", authorName: "Mayer", text: "Scheduled the reminder." },

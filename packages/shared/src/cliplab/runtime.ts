@@ -4,7 +4,7 @@ import { CharacterRenderer } from './renderer.js'
 import { sampleDefinition, animationDuration, faceLayers, mixFaceLayers, mixPose, type Sample, type Definition } from './model.js'
 import { centeredGaze, easeGaze, pointerGaze } from './gaze.js'
 export interface CharacterOptions {
-  animation?: string; followCursor?: boolean; followRotation?: boolean;
+  animation?: string; followCursor?: boolean; followRotation?: boolean; pointerOnly?: boolean;
   trackingRegion?: HTMLElement; trackingScope?: 'region' | 'page'; displaySize?: number;
   sampleModifier?: (sample: Sample, elapsed: number) => Sample;
   onComplete?: () => void; onError?: () => void;
@@ -50,8 +50,14 @@ export function createCharacter(target: HTMLElement, definition: Definition, opt
     return sampleModifier && !reduced.matches ? sampleModifier(resolved, elapsed) : resolved
   }
   const render = () => renderer.render({ ...definition.character, followCursor: options.followCursor !== false, followRotation: options.followRotation !== false }, currentSample(), { cursor: gaze, reducedMotion: reduced.matches }, gaze)
-  const pointer = (event: PointerEvent) => { if (event.pointerType !== 'touch') goal = pointerGaze(event, target.getBoundingClientRect()) }
-  const leave = () => { goal = centeredGaze() }
+  // easeGaze snaps to the exact goal. A pointer-only portrait can then sleep until the next movement.
+  const needsFrame = () => !options.pointerOnly || gaze.x !== goal.x || gaze.y !== goal.y
+  function setGoal(next: typeof goal) {
+    goal = next
+    if (!raf) sync()
+  }
+  const pointer = (event: PointerEvent) => { if (event.pointerType !== 'touch') setGoal(pointerGaze(event, target.getBoundingClientRect())) }
+  const leave = () => setGoal(centeredGaze())
   function track(enabled: boolean) {
     if (tracking === enabled) return
     tracking = enabled
@@ -61,18 +67,19 @@ export function createCharacter(target: HTMLElement, definition: Definition, opt
   function sync() {
     cancelAnimationFrame(raf); raf = 0
     track(canRun() && !coarse.matches && (options.followCursor !== false || options.followRotation !== false))
-    if (canRun() && playing) { last = performance.now(); raf = requestAnimationFrame(frame) }
+    if (canRun() && playing && needsFrame()) { last = performance.now(); raf = requestAnimationFrame(frame) }
   }
   function frame(now: number) {
     if (!canRun()) { sync(); return }
     const seconds = Math.min((now - last) / 1000, .1); last = now
-    elapsed += seconds; gaze = easeGaze(gaze, goal, seconds, false)
+    if (!options.pointerOnly) elapsed += seconds
+    gaze = easeGaze(gaze, goal, seconds, false)
     try { render() } catch { playing = false; sync(); options.onError?.(); return }
     const selected = definition.animations.find(a => a.id === animation)
     if (selected && !selected.loop && elapsed * definition.character.speed >= animationDuration(selected)) {
       animation = 'idle'; elapsed = 0; options.onComplete?.()
     }
-    raf = requestAnimationFrame(frame)
+    raf = needsFrame() ? requestAnimationFrame(frame) : 0
   }
   function renderSafely() {
     if (destroyed) return
@@ -104,7 +111,7 @@ export function createCharacter(target: HTMLElement, definition: Definition, opt
   return {
     setAnimation(id: string, transitionSeconds = 0) {
       if (animation === id) return
-      transition = transitionSeconds > 0 && playing && canRun()
+      transition = !options.pointerOnly && transitionSeconds > 0 && playing && canRun()
         ? { from: baseSample(), seconds: transitionSeconds }
         : undefined
       animation = id; elapsed = 0; renderSafely()
