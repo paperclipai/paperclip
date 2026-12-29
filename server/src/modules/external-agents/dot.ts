@@ -205,7 +205,7 @@ class GrokChatFeedbackRequired extends Error {
   constructor(readonly delivery?:
     | { feedbackReceipt: string; comments: GrokFeedbackComment[]; message: string }
     | ReturnType<typeof grokFeedbackPage>
-    | { message: string }) {
+    | { message: string; retryAfterMs?: number }) {
     super("Chat feedback requires a revised reply.");
   }
 }
@@ -867,7 +867,11 @@ function createBroker(db: Db) {
             const safe = await createRunSecretRedactionRegistry(queryDb).redactForIssue(latest.binding.companyId, latest.issue.id, bodies);
             if (bodies.some((body, i) => safe[i] !== body || redactSensitiveText(body) !== body || redactPaperclipSemanticValue(body) !== body)) {
               throw new GrokChatFeedbackRequired({
-                message: "A correction contains protected text. Do not post the previous answer or read history. Ask the sender to edit the queued message without secrets. Use the normal blocked workflow if they cannot revise it.",
+                retryAfterMs: 15_000,
+                message: "A correction contains protected text. The sender can edit the queued message in Paperclip. " +
+                  "Wait 15 seconds and repeat this same reply call with the original IDs to get the edited correction. " +
+                  "While waiting, do not post an answer, ask a separate question, submit a report, or check history or status. " +
+                  "If still protected after four checks, tell the sender in Grok to remove secrets from the queued message and stop checking.",
               });
             }
             if (unread.some(comment => !comment.plainText) ||

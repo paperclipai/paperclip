@@ -1,27 +1,54 @@
 import {
-  dotAgentBindings as bindings, dotRunnerAssignments as assignments, dotRunnerOperations as operations,
+  afterTransactionCommit, dotAgentBindings as bindings, dotRunnerAssignments as assignments, dotRunnerOperations as operations,
   grokBotDispatches, grokBotRoutines, issueAttachments, mcpAttachmentUploads, mcpFileTickets,
-  nativeRunFinalizations, nativeRunResults, type Db,
+  nativeRunFinalizations, nativeRunResults, type heartbeatRuns, type Db,
 } from "@paperclipai/db";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { logActivity } from "../../services/activity-log.js";
+import { persistActivity, publishActivity } from "../../services/activity-log.js";
+import { hasAcknowledgedNativeRunStopReceipt } from "../../services/acknowledged-native-stop.js";
+import { readRunCancellation } from "../../services/run-cancellation.js";
 import { McpOAuthError } from "../../services/public-mcp/oauth.js";
 import { externalOperationDigest } from "../../vendor/paperclip-runner/index.js";
 import { type ExternalAdmissionTransaction, withExternalExecutionAdmission } from "./admission.js";
-import { grokDeclineCall } from "./grok-wake-offer.js";
+import { GROK_DECLINE_REPLY, grokDeclineCall } from "./grok-wake-offer.js";
 
 const declineArguments = z.object({ reason: z.literal("user_declined") }).strict();
 const unavailable = () => new McpOAuthError("access_denied",
   "Decline only an accepted compact chat with no other actions or new feedback. Do not publish a declined reply.", 409);
 
-export function grokChatDecline(assignment: typeof assignments.$inferSelect, requestId: string, args: unknown) {
-  const { id: assignmentId, runId, companyId, agentId, bindingId, bindingGeneration } = assignment;
+function declineRecord(assignmentId: string) {
   const call = grokDeclineCall(assignmentId);
-  if (call.requestId !== requestId || !declineArguments.safeParse(args).success) throw unavailable();
   const command = { action: call.name, assignmentId, ...call.arguments };
   const digest = externalOperationDigest("tool", command);
-  const outcome = { status: "declined", requestId, reason: call.arguments.reason, reportedBy: "grok_bot", replyPublished: false };
+  const outcome = { status: "declined", requestId: call.requestId, reason: call.arguments.reason, reportedBy: "grok_bot", replyPublished: false };
+  return { command, digest, outcome };
+}
+
+export async function hasAcknowledgedExternalReplyDecline(db: Pick<Db, "select">, run: Pick<typeof heartbeatRuns.$inferSelect,
+  "companyId" | "id" | "agentId" | "nativeSessionId" | "nativeIssueId" | "runtimeMode" | "driverKind" | "resultJson" | "status">) {
+  if (run.runtimeMode !== "native" || run.driverKind !== "grok_bot_mcp" || !run.nativeIssueId || !run.nativeSessionId ||
+    run.resultJson?.cancelledByActorType !== "agent" || !hasAcknowledgedNativeRunStopReceipt(run)) return false;
+  const cancellation = readRunCancellation(run.resultJson);
+  if (!cancellation?.expected || cancellation.source !== "control_plane" ||
+    cancellation.initiator.type !== "agent" || cancellation.initiator.id !== run.agentId) return false;
+  const [row] = await db.select({ assignmentId: assignments.id, requestId: operations.requestId, command: operations.command,
+    digest: operations.digest, outcome: operations.outcome }).from(assignments)
+    .innerJoin(operations, and(eq(operations.assignmentId, assignments.id), eq(operations.companyId, run.companyId)))
+    .where(and(eq(assignments.companyId, run.companyId), eq(assignments.runId, run.id), eq(assignments.agentId, run.agentId),
+      eq(assignments.normalizedSessionId, run.nativeSessionId), eq(assignments.status, "settled"),
+      eq(operations.status, "completed"), sql`${operations.command}->>'action' = ${GROK_DECLINE_REPLY}`)).limit(1);
+  if (!row) return false;
+  const expected = declineRecord(row.assignmentId);
+  return row.requestId === expected.outcome.requestId && row.digest === expected.digest &&
+    isDeepStrictEqual(row.command, expected.command) && isDeepStrictEqual(row.outcome, expected.outcome);
+}
+
+export function grokChatDecline(assignment: typeof assignments.$inferSelect, requestId: string, args: unknown) {
+  const { id: assignmentId, runId, companyId, agentId, bindingId, bindingGeneration } = assignment;
+  const { command, digest, outcome } = declineRecord(assignmentId);
+  if (outcome.requestId !== requestId || !declineArguments.safeParse(args).success) throw unavailable();
 
   async function receipt(db: Db) {
     const [old] = await db.select({ digest: operations.digest, outcome: operations.outcome }).from(operations)
@@ -80,8 +107,9 @@ export function grokChatDecline(assignment: typeof assignments.$inferSelect, req
       await tx.update(assignments).set({ status: "settled", settledAt: now, lastActivityAt: now })
         .where(and(eq(assignments.id, assignmentId), eq(assignments.companyId, companyId)));
       await tx.insert(operations).values({ companyId, assignmentId, requestId, command, digest, status: "completed", outcome });
-      await logActivity(database, { companyId, actorType: "agent", actorId: agentId, action: "grok.reply_declined",
+      const { publication } = await persistActivity(database, { companyId, actorType: "agent", actorId: agentId, action: "grok.reply_declined",
         entityType: "agent", entityId: agentId, details: { assignmentId, runId, ...outcome, remoteTerminationConfirmed: false } });
+      afterTransactionCommit(() => publishActivity(publication));
     });
   }
 
