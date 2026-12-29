@@ -17,6 +17,8 @@ import {
   queryActivityInputFactsForIssues,
   queryActivityLivenessEventStatsForRuns,
   queryActivityRetryExhaustionForRuns,
+  queryBoundedActivityFeed,
+  queryBoundedActivityFeedWithActorNames,
 } from "./activity-issue-queries.js";
 import { queryIssuesForRun, type KnownRunForIssues } from "./activity-run-issues.js";
 import { and, asc, desc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
@@ -535,70 +537,60 @@ export function activityService(db: Db) {
     return new Map([...runsByIssue.entries()].map(([issueId, issueRuns]) => [issueId, issueRuns.map((run) => formatRun(issueId, run))]));
   }
 
-  async function buildMatchedActivitySubquery(filters: ActivityFilters) {
-    const limit = normalizeActivityLimit(filters.limit);
-    const limitLiteral = sqlPositiveIntLiteral(limit);
+  async function prepareActivityFeedConditions(filters: ActivityFilters) {
     const joinsIssues = !filters.entityType || filters.entityType === "issue";
     const needsDashboardActivityFilter = !filters.entityType || isDashboardActivity(filters.entityType);
     const needsConversationFilter = !filters.entityType
       || ["issue", "issue_comment", "issue_document"].includes(filters.entityType);
     const skillCondition = filters.skillCondition
       ?? await skillAccessService(db).activityCondition(filters.companyId, filters.entityType);
-    const conditions: SQL[] = [
+    const streamConditions: SQL[] = [
       eq(activityLog.companyId, filters.companyId),
+      ...(!filters.entityType ? [sql<boolean>`${activityLog.entityType} <> 'case'`] : []),
+    ];
+    if (filters.agentId) streamConditions.push(eq(activityLog.agentId, filters.agentId));
+    if (filters.entityType) streamConditions.push(eq(activityLog.entityType, filters.entityType));
+    if (filters.entityId) streamConditions.push(eq(activityLog.entityId, filters.entityId));
+    const filterConditions: SQL[] = [
       skillCondition,
       ...(needsDashboardActivityFilter ? [dashboardActivityCondition(filters.dashboardUserId)] : []),
       ...(needsConversationFilter ? [dashboardAuditConversationCondition(filters.dashboardUserId, { joinedIssues: joinsIssues })] : []),
-      ...(!filters.entityType ? [sql<boolean>`${activityLog.entityType} <> 'case'`] : []),
     ];
-    if (filters.agentId) conditions.push(eq(activityLog.agentId, filters.agentId));
-    if (filters.entityType) conditions.push(eq(activityLog.entityType, filters.entityType));
-    if (filters.entityId) conditions.push(eq(activityLog.entityId, filters.entityId));
     if (joinsIssues) {
-      conditions.push(or(
+      filterConditions.push(or(
         sql`${activityLog.entityType} != 'issue'`,
         and(visibleIssueCondition(), filters.readCondition ?? sql<boolean>`true`),
       )!);
     }
-
-    const optionalIssuesJoinSql = joinsIssues
-      ? sql`left join ${issues} on ${activityLog.entityType} = 'issue'
-          and ${issues.companyId} = ${activityLog.companyId} and ${issues.id} = ${issueEntityUuid}`
-      : sql``;
-    return sql`(
-      select inner_matched.matched_id,
-        row_number() over (order by inner_matched.matched_created_at desc, inner_matched.matched_id desc) as ord
-      from (
-        select ${activityLog.id} as matched_id, ${activityLog.createdAt} as matched_created_at
-        from ${activityLog}
-        ${optionalIssuesJoinSql}
-        where ${and(...conditions)}
-        order by ${activityLog.createdAt} desc
-        limit ${limitLiteral}
-      ) inner_matched
-    ) as matched`;
+    return { joinsIssues, streamConditions, filterConditions };
   }
 
   return {
     list: async (filters: ActivityFilters) => {
       if (filters.entityType === "case") return [];
-      const matchedSubquery = await buildMatchedActivitySubquery(filters);
-      return db.select({ activityLog: lateralActivityLogColumns })
-        .from(buildLateralActivityPkJoinSource(matchedSubquery, sql`matched.matched_id`, filters.companyId))
-        .orderBy(sql`matched.ord asc`)
-        .then((rows) => rows.map((r) => r.activityLog));
+      const limit = normalizeActivityLimit(filters.limit);
+      const prepared = await prepareActivityFeedConditions(filters);
+      return queryBoundedActivityFeed({
+        db,
+        companyId: filters.companyId,
+        limit,
+        issueEntityUuid,
+        prepared,
+      });
     },
 
     listWithActorNames: async (filters: ActivityFilters) => {
       if (filters.entityType === "case") return [];
-      const matchedSubquery = await buildMatchedActivitySubquery(filters);
-      const actorAgentUuid = sql<string | null>`case when ${lateralActivityLogColumns.actorType} = 'agent' then ${textAsUuid(sql`lower(${lateralActivityLogColumns.actorId})`)} else null end`;
-      return db.select({ activityLog: lateralActivityLogColumns, agentName: agents.name, userName: authUsers.name })
-        .from(buildLateralActivityPkJoinSource(matchedSubquery, sql`matched.matched_id`, filters.companyId))
-        .leftJoin(agents, and(sql`${lateralActivityLogColumns.actorType} = 'agent'`, sql`${agents.companyId} = ${lateralActivityLogColumns.companyId}`, sql`${agents.id} = ${actorAgentUuid}`))
-        .leftJoin(authUsers, and(sql`${lateralActivityLogColumns.actorType} = 'user'`, sql`${lateralActivityLogColumns.actorId} <> 'local-board'`, sql`${authUsers.id} = ${lateralActivityLogColumns.actorId}`))
-        .orderBy(sql`matched.ord asc`)
-        .then((rows) => rows.map((row) => ({ ...row.activityLog, actorName: resolveActivityActorName(row.activityLog, row.agentName, row.userName) })));
+      const limit = normalizeActivityLimit(filters.limit);
+      const prepared = await prepareActivityFeedConditions(filters);
+      return queryBoundedActivityFeedWithActorNames({
+        db,
+        companyId: filters.companyId,
+        limit,
+        issueEntityUuid,
+        prepared,
+        resolveActorName: resolveActivityActorName,
+      });
     },
 
     inputFactsForIssue: async (companyId: string, issueId: string, commentIds: string[]) => {

@@ -919,5 +919,36 @@ describe.skipIf(!support.supported)("chat bootstrap cb_runs and cb_comments Post
       const buffers = (plan["Shared Hit Blocks"] ?? 0) + (plan["Shared Read Blocks"] ?? 0);
       expect(buffers, `expected < 250 buffers in forIssues under ${mode}, got ${buffers}`).toBeLessThan(250);
     }
+
+    queries.length = 0;
+    capture = true;
+    const listedPage = await actSvc.list({ companyId, limit: 500 });
+    capture = false;
+    expect(listedPage).toHaveLength(500);
+    expect(listedPage.every((row) => row.companyId === companyId)).toBe(true);
+    const listMainQuery = queries.find(({ query }) => /al_lat/i.test(query));
+    expect(listMainQuery).toBeDefined();
+
+    queries.length = 0;
+    capture = true;
+    const listedNamedPage = await actSvc.listWithActorNames({ companyId, limit: 500 });
+    capture = false;
+    expect(listedNamedPage).toEqual(await actSvc.withActorNames(listedPage));
+    const listNamedMainQuery = queries.find(({ query }) => /al_lat/i.test(query));
+    expect(listNamedMainQuery).toBeDefined();
+
+    for (const [label, capturedQuery] of [
+      ["list(limit=500)", listMainQuery!],
+      ["listWithActorNames(limit=500)", listNamedMainQuery!],
+    ] as const) {
+      for (const mode of ["auto", "force_generic_plan"] as const) {
+        const plan = await explainJson(capturedQuery.query, capturedQuery.parameters, mode);
+        const nodes = collectPlanNodes(plan);
+        expect(
+          nodes.some((node) => node["Node Type"] === "Seq Scan" && node["Relation Name"] === "activity_log"),
+          `unexpected Seq Scan on activity_log in ${label} under ${mode}`,
+        ).toBe(false);
+      }
+    }
   }, 60_000);
 });
