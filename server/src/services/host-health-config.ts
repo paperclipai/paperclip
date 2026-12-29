@@ -1,10 +1,10 @@
 import type { NativeConnectorYieldOverride } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
 import type { CloudInstanceEnv } from "./cloud-instance.js";
-import { getNativeConnectorYieldOverrides } from "./connection-native-yield.js";
 
 export const HOST_HEALTH_CONFIG_ENV_KEY = "PAPERCLIP_HOST_HEALTH_CONFIG";
 export const EXTERNAL_SIGN_OUT_URL_ENV_KEY = "PAPERCLIP_EXTERNAL_SIGN_OUT_URL";
+export const NATIVE_CONNECTOR_YIELD_OVERRIDES_ENV_KEY = "PAPERCLIP_NATIVE_CONNECTOR_YIELD_OVERRIDES";
 
 const MAX_CONFIG_BYTES = 16_384;
 const MAX_LABEL_LENGTH = 120;
@@ -48,6 +48,49 @@ export interface HostHealthContracts {
 let configCache:
   | { raw: string | undefined; parsed: HostHealthContracts | undefined }
   | undefined;
+
+let envOverridesCache:
+  | { raw: string | undefined; overrides: Record<string, NativeConnectorYieldOverride> | undefined }
+  | undefined;
+
+/**
+ * Parses deployment-owned per-connector overrides from `PAPERCLIP_NATIVE_CONNECTOR_YIELD_OVERRIDES`.
+ * Unset leaves connector defaults intact; invalid values log a warning (omitting
+ * the raw value) and fall back to defaults.
+ */
+export function getEnvNativeConnectorYieldOverrides(
+  env: CloudInstanceEnv = process.env,
+): Record<string, NativeConnectorYieldOverride> | undefined {
+  const raw = env[NATIVE_CONNECTOR_YIELD_OVERRIDES_ENV_KEY];
+  if (envOverridesCache && envOverridesCache.raw === raw) return envOverridesCache.overrides;
+  let overrides: Record<string, NativeConnectorYieldOverride> | undefined;
+  if (raw !== undefined && raw.trim() !== "") {
+    let parsed: unknown;
+    try {
+      parsed = raw.length <= MAX_CONFIG_BYTES ? JSON.parse(raw) : null;
+    } catch {
+      parsed = null;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      logger.warn(`${NATIVE_CONNECTOR_YIELD_OVERRIDES_ENV_KEY} is invalid; using connector defaults`);
+    } else {
+      const entries = Object.entries(parsed as Record<string, unknown>);
+      if (
+        entries.length > MAX_OVERRIDE_ENTRIES ||
+        entries.some(
+          ([slug, policy]) =>
+            !CONNECTOR_SLUG_PATTERN.test(slug) || (policy !== "native" && policy !== "yield"),
+        )
+      ) {
+        logger.warn(`${NATIVE_CONNECTOR_YIELD_OVERRIDES_ENV_KEY} is invalid; using connector defaults`);
+      } else {
+        overrides = Object.fromEntries(entries) as Record<string, NativeConnectorYieldOverride>;
+      }
+    }
+  }
+  envOverridesCache = { raw, overrides };
+  return overrides;
+}
 
 export function resolveSafeHttpUrl(rawUrl: string | null | undefined, relativePath?: string): string | null {
   const trimmed = rawUrl?.trim();
@@ -294,7 +337,7 @@ export function resolveHostHealthContracts(
   if (env[EXTERNAL_SIGN_OUT_URL_ENV_KEY]?.trim() && !standaloneSignOutUrl) {
     logger.warn(`${EXTERNAL_SIGN_OUT_URL_ENV_KEY} is unsafe or invalid; ignoring`);
   }
-  const envYieldOverrides = getNativeConnectorYieldOverrides(env);
+  const envYieldOverrides = getEnvNativeConnectorYieldOverrides(env);
 
   const authCandidate: HostHealthAuthConfig = {
     ...(fallback?.auth ?? {}),
@@ -310,11 +353,11 @@ export function resolveHostHealthContracts(
   const features = Object.keys(featuresCandidate).length > 0 ? featuresCandidate : undefined;
 
   const mergedYieldOverrides =
-    fallback?.connectorPolicy?.yieldOverrides || configured?.connectorPolicy?.yieldOverrides || envYieldOverrides
+    fallback?.connectorPolicy?.yieldOverrides || envYieldOverrides || configured?.connectorPolicy?.yieldOverrides
       ? {
           ...(fallback?.connectorPolicy?.yieldOverrides ?? {}),
-          ...(configured?.connectorPolicy?.yieldOverrides ?? {}),
           ...(envYieldOverrides ?? {}),
+          ...(configured?.connectorPolicy?.yieldOverrides ?? {}),
         }
       : undefined;
   const yieldCustomerOAuth =

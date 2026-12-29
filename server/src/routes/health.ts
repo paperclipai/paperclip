@@ -27,7 +27,6 @@ import { getCloudRuntimeIdentity } from "../services/cloud-runtime-identity.js";
 import { resolveHostHealthContracts } from "../services/host-health-config.js";
 import { getHiddenSettings } from "../services/settings-visibility.js";
 import { getAvailableHarnesses } from "../services/harness-availability.js";
-import { getNativeConnectorYieldOverrides } from "../services/connection-native-yield.js";
 import {
   inspectDatabaseBackupHealth,
   type DatabaseBackupHealthStatus,
@@ -141,7 +140,10 @@ function getHostHealthContracts(env: CloudInstanceEnv) {
       }
     : undefined;
   const availableHarnesses = getAvailableHarnesses(env);
-  const nativeConnectorYieldOverrides = getNativeConnectorYieldOverrides(env);
+  const { auth, features: hostFeatures, connectorPolicy } = resolveHostHealthContracts(env, {
+    legacyFallback: context ? deriveLegacyCloudHostHealthContracts(context) : undefined,
+  });
+  const nativeConnectorYieldOverrides = connectorPolicy?.yieldOverrides;
 
   const cloud = context
     ? {
@@ -154,10 +156,6 @@ function getHostHealthContracts(env: CloudInstanceEnv) {
         ...(runtimeIdentity ? { runtimeIdentity } : {}),
       }
     : undefined;
-
-  const { auth, features: hostFeatures, connectorPolicy } = resolveHostHealthContracts(env, {
-    legacyFallback: context ? deriveLegacyCloudHostHealthContracts(context) : undefined,
-  });
 
   return {
     availableHarnesses,

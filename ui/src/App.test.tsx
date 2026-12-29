@@ -126,6 +126,46 @@ describe("CloudAccessGate", () => {
     unmountRoot(root);
   });
 
+  it("preserves deep-linked target path during external auth recovery and unlocks after session restoration", async () => {
+    mockHealthApi.get.mockResolvedValue({
+      status: "ok",
+      deploymentMode: "authenticated",
+      bootstrapStatus: "ready",
+      auth: {
+        externalSignInUrl: "https://cloud.example.test/v1/stacks/test-workspace/entry-redirect",
+        externalSignOutUrl: "/cloud/logout",
+        providerLabel: "Paperclip Cloud",
+      },
+    });
+    mockAuthApi.getSession.mockResolvedValueOnce(null);
+    beginCloudSignInMock.mockReturnValue(true);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const root = renderGate(container, false, client);
+    await vi.waitFor(() => expect(beginCloudSignInMock).toHaveBeenCalledTimes(1));
+    expect(beginCloudSignInMock).toHaveBeenCalledWith(
+      "https://cloud.example.test/v1/stacks/test-workspace/entry-redirect?returnTo=%2Finstance%2Fsettings%2Fgeneral",
+    );
+    expect(container.querySelector('input[autocomplete="current-password"]')).toBeNull();
+
+    // Once external auth sets the session cookie, returning renders the protected board without another redirect.
+    mockAuthApi.getSession.mockResolvedValue({
+      session: { id: "test-session", userId: "local-board" },
+      user: { id: "local-board", email: "test@example.test", name: "Test user", image: null },
+    });
+    mockAccessApi.getCurrentBoardAccess.mockResolvedValue({
+      user: { id: "local-board", email: "test@example.test", name: "Test user", image: null },
+      userId: "local-board",
+      isInstanceAdmin: false,
+      companyIds: ["company-1"],
+      source: "session",
+      keyId: null,
+    });
+    await client.invalidateQueries({ queryKey: queryKeys.auth.session });
+    await waitForText(container, "Outlet content");
+    expect(beginCloudSignInMock).toHaveBeenCalledTimes(1);
+    unmountRoot(root);
+  });
+
   it("does not mistake a session service failure for a signed-out user", async () => {
     mockAuthApi.getSession.mockRejectedValue(new Error("Session service unavailable"));
     const root = renderGate(container);

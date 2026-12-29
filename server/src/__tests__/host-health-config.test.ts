@@ -166,4 +166,23 @@ describe("host-health-config", () => {
     expect(resolveHostHealthContracts({ [HOST_HEALTH_CONFIG_ENV_KEY]: "{not-json" })).toEqual({});
     expect(resolveHostHealthContracts({ [HOST_HEALTH_CONFIG_ENV_KEY]: "[]" })).toEqual({});
   });
+
+  it("layers PAPERCLIP_HOST_HEALTH_CONFIG connectorPolicy.yieldOverrides over PAPERCLIP_NATIVE_CONNECTOR_YIELD_OVERRIDES", () => {
+    expect(
+      resolveHostHealthContracts({
+        PAPERCLIP_NATIVE_CONNECTOR_YIELD_OVERRIDES: '{"box":"yield","slack":"yield"}',
+        [HOST_HEALTH_CONFIG_ENV_KEY]: JSON.stringify({
+          connectorPolicy: {
+            yieldCustomerOAuthToAggregators: true,
+            yieldOverrides: { box: "native" },
+          },
+        }),
+      }),
+    ).toEqual({
+      connectorPolicy: {
+        yieldCustomerOAuthToAggregators: true,
+        yieldOverrides: { box: "native", slack: "yield" },
+      },
+    });
+  });
 });
