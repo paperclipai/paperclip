@@ -18,6 +18,7 @@ import {
   reportPluginStartupStage,
   RUN_STARTUP_STAGE_TTL_MS,
   runStartupStageForStep,
+  setRunStartupSessionResumed,
 } from "./run-startup-stage.js";
 
 const companyId = "company-startup-stage";
@@ -300,7 +301,7 @@ describe("run startup stages", () => {
       }
     });
 
-    it("keeps cold-boot starting_environment and sessionResumed=false when contextSnapshot forces a fresh session", () => {
+    it("keeps cold-boot starting_environment and sessionResumed=false when contextSnapshot forces a fresh session or changes workspace selection", () => {
       const recorder = recordEvents();
       try {
         beginRunStartupStages({
@@ -311,6 +312,47 @@ describe("run startup stages", () => {
         noteRunStartupStep(run.id, "heartbeat.prepare.workspace_environment_acquire");
         noteRunStartupStep(run.id, "runner.session.startup");
         expect(recorder.events.map(e => ({ stage: e.payload.stage, sessionResumed: e.payload.sessionResumed }))).toEqual([
+          { stage: "getting_ready", sessionResumed: false },
+          { stage: "starting_environment", sessionResumed: false },
+          { stage: "starting_agent", sessionResumed: false },
+        ]);
+
+        recorder.events.length = 0;
+        beginRunStartupStages({
+          ...run,
+          sessionIdBefore: "old-session",
+          contextSnapshot: { workspaceSelectionChanged: true },
+        });
+        noteRunStartupStep(run.id, "heartbeat.prepare.workspace_environment_acquire");
+        noteRunStartupStep(run.id, "runner.session.startup");
+        expect(recorder.events.map(e => ({ stage: e.payload.stage, sessionResumed: e.payload.sessionResumed }))).toEqual([
+          { stage: "getting_ready", sessionResumed: false },
+          { stage: "starting_environment", sessionResumed: false },
+          { stage: "starting_agent", sessionResumed: false },
+        ]);
+      } finally {
+        recorder.unsubscribe();
+      }
+    });
+
+    it("clears sessionResumed when session preparation discards the saved session and chooses a fresh session", () => {
+      const recorder = recordEvents();
+      try {
+        beginRunStartupStages({
+          ...run,
+          sessionIdBefore: "old-session",
+        });
+        expect(getRunStartupStage(run.id)).toEqual({ stage: "getting_ready", sessionResumed: true });
+
+        // Session preparation discards the saved session (e.g. workspace selection or config fingerprint changed).
+        setRunStartupSessionResumed(run.id, false);
+        expect(getRunStartupStage(run.id)).toEqual({ stage: "getting_ready", sessionResumed: false });
+
+        // Subsequent environment acquire and agent startup now emit cold-boot labels instead of "Resuming session".
+        noteRunStartupStep(run.id, "heartbeat.prepare.workspace_environment_acquire");
+        noteRunStartupStep(run.id, "runner.session.startup");
+        expect(recorder.events.map(e => ({ stage: e.payload.stage, sessionResumed: e.payload.sessionResumed }))).toEqual([
+          { stage: "getting_ready", sessionResumed: true },
           { stage: "getting_ready", sessionResumed: false },
           { stage: "starting_environment", sessionResumed: false },
           { stage: "starting_agent", sessionResumed: false },

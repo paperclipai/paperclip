@@ -68,12 +68,14 @@ import { aiConnectionService } from "../../services/ai-connections.js";
 import { companySkillService } from "../../services/company-skills.js";
 import { heartbeatService } from "../../services/heartbeat.js";
 import { instanceSettingsService } from "../../services/instance-settings.js";
+import { subscribeCompanyLiveEvents } from "../../services/live-events.js";
 import { registerAssignedMcpGateway } from "../../services/native-runtime/assigned-mcp-tools.js";
 import { closeIdleWarmNativeSessionsForRestart } from "../../services/native-runtime/native-session-executor.js";
 import type { PluginWorkerManager } from "../../services/plugin-worker-manager.js";
 import { createToolGatewayService } from "../../services/tool-gateway.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { createStorageService } from "../../storage/service.js";
+import { meterDatabaseStatements } from "../helpers/database-statement-meter.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../helpers/embedded-postgres.js";
 
 const { createPrivateHostControlFixture } = await import(
@@ -106,15 +108,6 @@ export const WARM_TURN_PHASES = [
 ] as const;
 export type WarmTurnPhaseName = (typeof WARM_TURN_PHASES)[number];
 
-export interface RecordedDbQuery {
-  sql: string;
-  pool: string;
-  startedAtMs: number;
-  endedAtMs: number;
-  startedNewWave: boolean;
-  asyncScope: string | null;
-}
-
 export interface RecordedPluginRpc {
   method: string;
   operationKind: string | null;
@@ -144,6 +137,11 @@ export interface WarmTurnSampleMetrics {
   phases: Record<WarmTurnPhaseName, WarmTurnPhaseMetrics>;
 }
 
+interface StatementMeterTotals {
+  statements: number;
+  waits: number;
+}
+
 const asyncScopeStore = new AsyncLocalStorage<string>();
 
 type PendingQueryLike = PromiseLike<unknown> & {
@@ -151,15 +149,16 @@ type PendingQueryLike = PromiseLike<unknown> & {
   reject?: (error: unknown) => void;
 };
 
-function installStagingDbRttMeter(db: Db, getDbRttMs: () => number) {
-  let queries: RecordedDbQuery[] = [];
-  let recording = false;
-  let inFlight = 0;
+/**
+ * Pure configurable network-RTT delay injector across primary and private
+ * Postgres pools. Maintains zero statement or wait counters; all statement and
+ * wait counting is performed exclusively by `meterDatabaseStatements`.
+ */
+function installStagingDbRttDelay(db: Db, getDbRttMs: () => number): void {
   const visited = new WeakSet<object>();
-
   const delayMs = (ms: number) => new Promise<void>((done) => setTimeout(done, ms));
 
-  const instrumentClient = (value: unknown, poolName: string) => {
+  const instrumentClient = (value: unknown) => {
     if ((typeof value !== "object" || value === null) && typeof value !== "function") return;
     if (visited.has(value)) return;
     visited.add(value);
@@ -168,70 +167,19 @@ function installStagingDbRttMeter(db: Db, getDbRttMs: () => number) {
     const origUnsafe = target.unsafe;
     if (typeof origUnsafe === "function") {
       target.unsafe = function (this: unknown, ...args: unknown[]) {
-        const sqlText = typeof args[0] === "string" ? args[0] : String(args[0] ?? "");
         const asyncScope = asyncScopeStore.getStore() ?? null;
-        const capture = recording && asyncScope !== "bench_harness_probe";
-        const rttMs = capture ? getDbRttMs() : 0;
-        const startedAtMs = Date.now();
-        const startedNewWave = capture && inFlight === 0;
-        if (capture) inFlight += 1;
-
+        const rttMs = asyncScope === "bench_harness_probe" ? 0 : getDbRttMs();
         const pending = Reflect.apply(origUnsafe, this, args) as PendingQueryLike;
-        const entry: RecordedDbQuery | null = capture
-          ? {
-              sql: sqlText.replace(/\s+/g, " ").trim().slice(0, 180),
-              pool: poolName,
-              startedAtMs,
-              endedAtMs: startedAtMs,
-              startedNewWave,
-              asyncScope,
-            }
-          : null;
-        if (entry) queries.push(entry);
 
-        if (typeof pending?.resolve === "function" && typeof pending?.reject === "function") {
+        if (rttMs > 0 && typeof pending?.resolve === "function" && typeof pending?.reject === "function") {
           const rawResolve = pending.resolve.bind(pending);
           const rawReject = pending.reject.bind(pending);
-          let settled = false;
-          const finish = () => {
-            if (settled) return;
-            settled = true;
-            if (capture) inFlight = Math.max(0, inFlight - 1);
-            if (entry) entry.endedAtMs = Date.now();
-          };
           pending.resolve = (result: unknown) => {
-            if (rttMs > 0) {
-              setTimeout(() => {
-                finish();
-                rawResolve(result);
-              }, rttMs);
-            } else {
-              finish();
-              rawResolve(result);
-            }
+            setTimeout(() => rawResolve(result), rttMs);
           };
           pending.reject = (err: unknown) => {
-            if (rttMs > 0) {
-              setTimeout(() => {
-                finish();
-                rawReject(err);
-              }, rttMs);
-            } else {
-              finish();
-              rawReject(err);
-            }
+            setTimeout(() => rawReject(err), rttMs);
           };
-        } else if (capture && pending && typeof pending.then === "function") {
-          pending.then(
-            () => {
-              inFlight = Math.max(0, inFlight - 1);
-              if (entry) entry.endedAtMs = Date.now();
-            },
-            () => {
-              inFlight = Math.max(0, inFlight - 1);
-              if (entry) entry.endedAtMs = Date.now();
-            },
-          );
         }
         return pending;
       };
@@ -241,7 +189,7 @@ function installStagingDbRttMeter(db: Db, getDbRttMs: () => number) {
     if (typeof origReserve === "function") {
       target.reserve = function (this: unknown, ...args: unknown[]) {
         return Promise.resolve(Reflect.apply(origReserve, this, args)).then((reserved) => {
-          instrumentClient(reserved, `${poolName}:reserved`);
+          instrumentClient(reserved);
           return reserved;
         });
       };
@@ -255,61 +203,69 @@ function installStagingDbRttMeter(db: Db, getDbRttMs: () => number) {
           typeof arg !== "function"
             ? arg
             : function (this: unknown, ...innerArgs: unknown[]) {
-                instrumentClient(innerArgs[0], `${poolName}:${method}`);
+                instrumentClient(innerArgs[0]);
                 return Reflect.apply(arg, this, innerArgs);
               },
         );
         const asyncScope = asyncScopeStore.getStore() ?? null;
         const rawPromise = Promise.resolve(Reflect.apply(origTxMethod, this, wrappedArgs));
-        if (!recording || asyncScope === "bench_harness_probe") return rawPromise;
+        if (asyncScope === "bench_harness_probe") return rawPromise;
+        const rttMs = getDbRttMs();
+        if (rttMs <= 0) return rawPromise;
         return rawPromise.then(async (txResult) => {
-          if (!recording) return txResult;
-          const rttMs = getDbRttMs();
-          const commitStart = Date.now();
-          const startedNewWave = inFlight === 0;
-          inFlight += 1;
-          const commitEntry: RecordedDbQuery = {
-            sql: method === "begin" ? "COMMIT" : "RELEASE SAVEPOINT",
-            pool: poolName,
-            startedAtMs: commitStart,
-            endedAtMs: commitStart,
-            startedNewWave,
-            asyncScope,
-          };
-          queries.push(commitEntry);
-          try {
-            if (rttMs > 0) await delayMs(rttMs);
-          } finally {
-            inFlight = Math.max(0, inFlight - 1);
-            commitEntry.endedAtMs = Date.now();
-          }
+          await delayMs(rttMs);
           return txResult;
         });
       };
     }
   };
 
-  // Instrument primary pool and initialize + instrument all private sub-pools up front.
-  instrumentClient(db.$client, "main");
-  instrumentClient(runEventsDb(db).$client, "runEvents");
-  instrumentClient(accountingDb(db).$client, "accounting");
-  instrumentClient(checkpointDb(db).$client, "checkpoint");
-  instrumentClient(livenessDb(db).$client, "liveness");
-  instrumentClient(controllerLeaseDb(db).$client, "controllerLease");
-  instrumentClient(fileStorageDb(db).$client, "fileStorage");
-  instrumentClient(healthDb(db).$client, "health");
+  for (const pool of [
+    db,
+    runEventsDb(db),
+    accountingDb(db),
+    checkpointDb(db),
+    livenessDb(db),
+    controllerLeaseDb(db),
+    fileStorageDb(db),
+    healthDb(db),
+  ]) {
+    instrumentClient(pool.$client);
+  }
+}
 
+/**
+ * Installs the shared `meterDatabaseStatements` meter across `db` and every
+ * private sub-pool so statement and wait counts follow the repository-wide
+ * metering rules.
+ */
+function createSharedMultiPoolStatementMeter(db: Db, databaseUrl: string) {
+  const pools = [
+    db,
+    runEventsDb(db),
+    accountingDb(db),
+    checkpointDb(db),
+    livenessDb(db),
+    controllerLeaseDb(db),
+    fileStorageDb(db),
+    healthDb(db),
+  ];
+  const meters = pools.map((pool) => meterDatabaseStatements(pool, databaseUrl));
   return {
-    startWindow() {
-      queries = [];
-      inFlight = 0;
-      recording = true;
+    read(): StatementMeterTotals {
+      let statements = 0;
+      let waits = 0;
+      for (const meter of meters) {
+        const reading = meter.read();
+        statements += reading.statements;
+        waits += reading.waits;
+      }
+      return { statements, waits };
     },
-    stopWindow(): RecordedDbQuery[] {
-      recording = false;
-      const recorded = queries;
-      queries = [];
-      return recorded;
+    uninstall() {
+      for (let i = meters.length - 1; i >= 0; i -= 1) {
+        meters[i]!.uninstall();
+      }
     },
   };
 }
@@ -403,7 +359,8 @@ describeBench("staging-RTT warm-turn E2E benchmark (POST comment -> heartbeat ->
 
       let activeDbRttMs = 0;
       let activePluginRpcRttMs = 0;
-      const dbMeter = installStagingDbRttMeter(db, () => activeDbRttMs);
+      installStagingDbRttDelay(db, () => activeDbRttMs);
+      const dbStatementMeter = createSharedMultiPoolStatementMeter(db, pgDatabase.connectionString);
 
       await instanceSettingsService(db).updateExperimental({
         enableNativeRunner: true,
@@ -724,6 +681,7 @@ describeBench("staging-RTT warm-turn E2E benchmark (POST comment -> heartbeat ->
         };
       };
 
+      let onTransportAttachEnd: (() => void) | null = null;
       tlsServer.on("upgrade", (req, socket, head) => {
         if (req.headers["x-fixture-token"] !== "staging-bench-ingress") {
           socket.destroy();
@@ -749,6 +707,7 @@ describeBench("staging-RTT warm-turn E2E benchmark (POST comment -> heartbeat ->
 
             front.on("message", (data, binary) => forwardToRunner(data, binary));
             back.on("open", () => {
+              onTransportAttachEnd?.();
               for (const msg of pendingToRunner.splice(0)) {
                 back.send(msg.data, { binary: msg.binary });
               }
@@ -788,10 +747,12 @@ describeBench("staging-RTT warm-turn E2E benchmark (POST comment -> heartbeat ->
       let runnerHandle: RunnerProcessHandle | undefined;
       let taskSubmissions = 0;
 
-      // Plugin / remote task-host RPC recorder & latency injector
+      // Plugin / remote task-host RPC recorder, latency injector, and live phase meter checkpoints
       let recordedRpcs: RecordedPluginRpc[] = [];
       let recordingRpcs = false;
       let rpcsInFlight = 0;
+      let onEnvironmentAcquireStart: (() => void) | null = null;
+      let sawConnectionRpcInTurn = false;
 
       const sleepRpcRtt = async () => {
         if (activePluginRpcRttMs > 0) {
@@ -880,9 +841,11 @@ describeBench("staging-RTT warm-turn E2E benchmark (POST comment -> heartbeat ->
               return { kind: "removed" };
             }
             if (method === "environmentAcquireLease") {
+              onEnvironmentAcquireStart?.();
               return { providerLeaseId: taskId, metadata: { remoteCwd: workspaceDir } };
             }
             if (method === "environmentResumeLease") {
+              onEnvironmentAcquireStart?.();
               return { providerLeaseId: String(params.providerLeaseId ?? taskId), metadata: { remoteCwd: workspaceDir } };
             }
             if (method === "environmentReleaseLease" || method === "environmentDestroyLease") {
@@ -1000,6 +963,7 @@ describeBench("staging-RTT warm-turn E2E benchmark (POST comment -> heartbeat ->
               return { kind: "accepted", taskId };
             }
             if (operation.kind === "connection") {
+              sawConnectionRpcInTurn = true;
               return {
                 kind: "connection",
                 taskId,
@@ -1012,6 +976,9 @@ describeBench("staging-RTT warm-turn E2E benchmark (POST comment -> heartbeat ->
               };
             }
             if (operation.kind === "status") {
+              if (sawConnectionRpcInTurn) {
+                onTransportAttachEnd?.();
+              }
               return {
                 kind: "status",
                 taskId,
@@ -1128,25 +1095,87 @@ describeBench("staging-RTT warm-turn E2E benchmark (POST comment -> heartbeat ->
         activePluginRpcRttMs = injectStagingRtt ? targetPluginRpcRttMs : 0;
         recordedRpcs = [];
         rpcsInFlight = 0;
+        sawConnectionRpcInTurn = false;
         recordingRpcs = true;
-        dbMeter.startWindow();
+
+        const meterAt: {
+          t0: StatementMeterTotals;
+          t1: StatementMeterTotals | null;
+          t2: StatementMeterTotals | null;
+          t3: StatementMeterTotals | null;
+          t4: StatementMeterTotals | null;
+          t5: StatementMeterTotals | null;
+        } = {
+          t0: dbStatementMeter.read(),
+          t1: null,
+          t2: null,
+          t3: null,
+          t4: null,
+          t5: null,
+        };
+
+        onEnvironmentAcquireStart = () => {
+          if (!meterAt.t2) meterAt.t2 = dbStatementMeter.read();
+        };
+        onTransportAttachEnd = () => {
+          if (!meterAt.t4) meterAt.t4 = dbStatementMeter.read();
+        };
+
+        let observedStartupRunId: string | null = null;
+        let resolveStartupEnded!: () => void;
+        const startupEndedPromise = new Promise<void>((done) => {
+          resolveStartupEnded = done;
+        });
+        const unsubscribeStartup = subscribeCompanyLiveEvents(companyId, (event) => {
+          if (event.type !== "heartbeat.run.startup_stage") return;
+          const evRunId = typeof event.payload.runId === "string" ? event.payload.runId : null;
+          if (!evRunId || priorRunIds.has(evRunId)) return;
+          observedStartupRunId ??= evRunId;
+          if (evRunId !== observedStartupRunId) return;
+          const stage = event.payload.stage;
+          if (stage === "getting_ready" && !meterAt.t1) {
+            meterAt.t1 = dbStatementMeter.read();
+          } else if (stage === "starting_agent" && !meterAt.t3) {
+            meterAt.t3 = dbStatementMeter.read();
+          } else if (stage === null && !meterAt.t5) {
+            meterAt.t5 = dbStatementMeter.read();
+            resolveStartupEnded();
+          }
+        });
 
         const t0 = Date.now();
-        const postResponse = await asyncScopeStore.run("http_comment_post", () =>
-          request(httpServer)
-            .post(`/api/issues/${issueId}/comments`)
-            .send({
-              body: `Warm benchmark turn ${turnNumber}`,
-              clientRequestId: randomUUID(),
-            }),
-        );
-        if (postResponse.status !== 201) {
-          throw new Error(`POST comment failed (${postResponse.status}): ${JSON.stringify(postResponse.body)}`);
-        }
-        expect(postResponse.status).toBe(201);
+        try {
+          const postResponse = await asyncScopeStore.run("http_comment_post", () =>
+            request(httpServer)
+              .post(`/api/issues/${issueId}/comments`)
+              .send({
+                body: `Warm benchmark turn ${turnNumber}`,
+                clientRequestId: randomUUID(),
+              }),
+          );
+          if (postResponse.status !== 201) {
+            throw new Error(`POST comment failed (${postResponse.status}): ${JSON.stringify(postResponse.body)}`);
+          }
+          expect(postResponse.status).toBe(201);
 
-        // Wait for the newly created run to finish without perturbing activeDbRttMs or dbMeter
-        let turnRunId: string | null = null;
+          // Wait for startup to end via live events first so zero harness probe queries execute during [t0, t5]
+          let startupTimeout: ReturnType<typeof setTimeout> | undefined;
+          await Promise.race([
+            startupEndedPromise,
+            new Promise<void>((_reject, reject) => {
+              startupTimeout = setTimeout(() => reject(new Error(`Turn ${turnNumber} startup timed out`)), 110_000);
+            }),
+          ]).finally(() => {
+            if (startupTimeout) clearTimeout(startupTimeout);
+          });
+        } finally {
+          unsubscribeStartup();
+          onEnvironmentAcquireStart = null;
+          onTransportAttachEnd = null;
+        }
+
+        // Wait for the newly created run to finish without perturbing activeDbRttMs
+        let turnRunId: string | null = observedStartupRunId;
         await vi.waitFor(
           async () => {
             const latestRuns = await asyncScopeStore.run("bench_harness_probe", () =>
@@ -1181,7 +1210,6 @@ describeBench("staging-RTT warm-turn E2E benchmark (POST comment -> heartbeat ->
         activeDbRttMs = 0;
         activePluginRpcRttMs = 0;
         recordingRpcs = false;
-        const queries = dbMeter.stopWindow();
         const rpcs = recordedRpcs;
 
         await heartbeat.drainActiveRunExecutions();
@@ -1262,30 +1290,34 @@ describeBench("staging-RTT warm-turn E2E benchmark (POST comment -> heartbeat ->
             : t3;
         const t5 = turnSubmit ? Math.max(t4, turnSubmit.endedAtMs) : t4;
 
-        const preSubmitQueries = queries.filter((q) => q.startedAtMs >= t0 && q.startedAtMs <= t5);
         const preSubmitRpcs = rpcs.filter((r) => r.startedAtMs >= t0 && r.startedAtMs <= t5);
+        const clampMeter = (candidate: StatementMeterTotals | null, floor: StatementMeterTotals): StatementMeterTotals => ({
+          statements: Math.max(floor.statements, candidate?.statements ?? floor.statements),
+          waits: Math.max(floor.waits, candidate?.waits ?? floor.waits),
+        });
+        const s0 = meterAt.t0;
+        const s1 = clampMeter(meterAt.t1, s0);
+        const s2 = clampMeter(meterAt.t2, s1);
+        const s3 = clampMeter(meterAt.t3, s2);
+        const s4 = clampMeter(meterAt.t4, s3);
+        const s5 = clampMeter(meterAt.t5, s4);
 
         const buildPhase = (
           phase: WarmTurnPhaseName,
           startMs: number,
           endMs: number,
+          startMeter: StatementMeterTotals,
+          endMeter: StatementMeterTotals,
           includeEnd = false,
         ): WarmTurnPhaseMetrics => {
           const inWindow = (ts: number) =>
             includeEnd ? ts >= startMs && ts <= endMs : ts >= startMs && ts < endMs;
-          const phaseQueries = preSubmitQueries.filter((q) => {
-            if (phase === "intake+queue") {
-              return inWindow(q.startedAtMs) || (q.asyncScope === "http_comment_post" && q.startedAtMs <= t5);
-            }
-            if (q.asyncScope === "http_comment_post") return false;
-            return inWindow(q.startedAtMs);
-          });
           const phaseRpcs = preSubmitRpcs.filter((r) => inWindow(r.startedAtMs));
           return {
             phase,
             elapsedMs: Math.max(0, endMs - startMs),
-            dbQueries: phaseQueries.length,
-            dbSerialWaves: phaseQueries.filter((q) => q.startedNewWave).length,
+            dbQueries: Math.max(0, endMeter.statements - startMeter.statements),
+            dbSerialWaves: Math.max(0, endMeter.waits - startMeter.waits),
             pluginRpcs: phaseRpcs.length,
             pluginRpcSerialWaves: phaseRpcs.filter((r) => r.startedNewWave).length,
             rpcMethods: phaseRpcs.map((r) => (r.operationKind ? `${r.method}:${r.operationKind}` : r.method)),
@@ -1293,11 +1325,11 @@ describeBench("staging-RTT warm-turn E2E benchmark (POST comment -> heartbeat ->
         };
 
         const phases: Record<WarmTurnPhaseName, WarmTurnPhaseMetrics> = {
-          "intake+queue": buildPhase("intake+queue", t0, t1),
-          prepare_before_environment: buildPhase("prepare_before_environment", t1, t2),
-          "env+post_env+controller": buildPhase("env+post_env+controller", t2, t3),
-          "runner.transport.attach": buildPhase("runner.transport.attach", t3, t4),
-          provider_open_to_submit: buildPhase("provider_open_to_submit", t4, t5, true),
+          "intake+queue": buildPhase("intake+queue", t0, t1, s0, s1),
+          prepare_before_environment: buildPhase("prepare_before_environment", t1, t2, s1, s2),
+          "env+post_env+controller": buildPhase("env+post_env+controller", t2, t3, s2, s3),
+          "runner.transport.attach": buildPhase("runner.transport.attach", t3, t4, s3, s4),
+          provider_open_to_submit: buildPhase("provider_open_to_submit", t4, t5, s4, s5, true),
         };
 
         return {
@@ -1384,6 +1416,7 @@ describeBench("staging-RTT warm-turn E2E benchmark (POST comment -> heartbeat ->
         activeDbRttMs = 0;
         activePluginRpcRttMs = 0;
         recordingRpcs = false;
+        dbStatementMeter.uninstall();
         await heartbeat.drainActiveRunExecutions().catch(() => undefined);
         await closeIdleWarmNativeSessionsForRestart().catch(() => undefined);
         await hostControl.close().catch(() => undefined);

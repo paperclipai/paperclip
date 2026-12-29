@@ -108,6 +108,7 @@ function inferInitialSessionResumed(run: {
   if (!hasPriorSession) return false;
   if (
     shouldResetTaskSessionForWake(run.contextSnapshot) ||
+    run.contextSnapshot?.workspaceSelectionChanged === true ||
     run.contextSnapshot?.resetTaskSession === true ||
     run.contextSnapshot?.conversationReset === true
   ) {
@@ -165,13 +166,18 @@ export function noteRunStartupStep(runId: string, stepName: string) {
   if (shownStage(entry) !== shown) publish(runId, entry);
 }
 
-/** The provider confirmed it resumed a saved session for this run. */
-export function noteRunStartupSessionResumed(runId: string) {
+/** Updates whether this startup attempt is resuming an existing session or starting fresh. */
+export function setRunStartupSessionResumed(runId: string, sessionResumed: boolean) {
   const entry = entriesByRunId.get(runId);
-  if (!entry || entry.sessionResumed) return;
-  entry.sessionResumed = true;
+  if (!entry || entry.sessionResumed === sessionResumed) return;
+  entry.sessionResumed = sessionResumed;
   entry.updatedAt = new Date();
   publish(runId, entry);
+}
+
+/** The provider confirmed it resumed a saved session for this run. */
+export function noteRunStartupSessionResumed(runId: string) {
+  setRunStartupSessionResumed(runId, true);
 }
 
 /**
