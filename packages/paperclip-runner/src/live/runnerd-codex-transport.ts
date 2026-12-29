@@ -14,7 +14,7 @@ import { applyProviderObservabilityEnvironment, redactObservabilityDiagnostic } 
 import { redactProviderDiagnostic } from "../drivers/diagnostic-redaction.js";
 import type { RunnerExecutionDriver } from "../control-plane/runner-execution-driver.js";
 import { resolvePinnedOpenCodeCommand } from "../drivers/opencode/opencode-server-driver.js";
-import { OPENCODE_DIRECT_PROVIDER_API_KEY_ENV_KEYS } from "../drivers/opencode/provider-proxy.js";
+import { OPENCODE_DIRECT_PROVIDER_API_KEY_ENV_KEYS, OPENROUTER_IGNORED_HOSTS_ENV } from "../drivers/opencode/provider-proxy.js";
 import { bindAcpxCandidateAdmission, isAntigravityNativeTarget, parseAcpxCandidateAdmission, type AcpxCandidateAdmission, type AcpxCandidateStartupAdmission } from "../drivers/acpx/candidate-admission.js";
 import { ACPX_CAPABILITY_PROFILES } from "../drivers/acpx/capability-profiles.js";
 import { resolveClaudeEffort, admittedClaudeEffort } from "../drivers/acpx/claude-effort.js";
@@ -4576,6 +4576,7 @@ export const OPEN_CODE_RUNNER_ENVIRONMENT_KEYS = new Set([
   "PAPERCLIP_AI_PROXY_TOKEN",
   "PAPERCLIP_OPENROUTER_PROXY_URL",
   "PAPERCLIP_OPENROUTER_PROXY_TOKEN",
+  OPENROUTER_IGNORED_HOSTS_ENV,
 ]);
 
 export function createSanitizedOpenCodeRunnerEnvironment(

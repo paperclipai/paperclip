@@ -10,6 +10,7 @@
   --decision-card-motion-travel: -6;
   --decision-card-motion-enter-scale: 0.99;
   --decision-card-motion-exit-scale: 0.98;
+  --sidebar-agent-tile-motion-scale: 0.92;
   --onboarding-motion-step: 280ms;
   --onboarding-motion-capsule: 1000ms;
   --onboarding-motion-preview: 450ms;

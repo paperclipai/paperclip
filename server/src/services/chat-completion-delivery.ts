@@ -11,7 +11,7 @@ import { inUuidArray } from "../database-id-filter.js";
 import { conflict, forbidden, notFound } from "../errors.js";
 import { handoffSourceMessage } from "./comment-replies.js";
 import { loadTaskGroupFacts } from "./task-groups.js";
-import { chatUpdateTiming, findCheckIns, isHandedOffRun, loadChatPace, loadRunningTaskIds, workRunsCondition } from "./chat-update-timing.js";
+import { chatUpdateTiming, findCheckIns, isHandedOffRun, loadChatPace, loadRunningTaskIds, loadTaskIdsWithWaitingWake, workRunsCondition } from "./chat-update-timing.js";
 import { releaseSavedNews } from "./user-presence.js";
 
 export const CHAT_COMPLETION_WAKE_REASON = "chat_task_completed";
@@ -89,14 +89,17 @@ export async function followTaskFromChat(tx: Connection, task: Pick<Issue, "id" 
   const turn = await turnConversation(tx, task.companyId, actor.agentId, actor.runId);
   if (!turn) return false;
   const { run, source } = turn;
-  const sourceCommentId = await handoffSourceMessage(tx, { companyId: source.companyId, issueId: source.id }, run, task);
+  const [handoff] = await tx.select().from(handoffs).where(eq(handoffs.taskId, task.id));
+  const answered = handoff?.conversationId === source.id ? handoff.latestSourceCommentId ?? handoff.sourceCommentId : null;
+  const sourceCommentId = await handoffSourceMessage(tx, { companyId: source.companyId, issueId: source.id }, run, task, answered);
   const link = { taskId: task.id, companyId: task.companyId, conversationId: source.id, agentId: actor.agentId, sourceCommentId };
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatCompletion);
   const added = await tx.insert(handoffs).values({ ...link, sessionGeneration: source.conversationSessionGeneration, origin: "followed" })
     .onConflictDoNothing().returning({ taskId: handoffs.taskId });
   if (added.length) return true;
-  const [handoff] = await tx.select({ conversationId: handoffs.conversationId }).from(handoffs).where(eq(handoffs.taskId, task.id));
-  if (handoff && handoff.conversationId !== source.id) await tx.insert(chatTaskFollows).values(link).onConflictDoNothing();
+  const [owner] = handoff ? [handoff] : await tx.select().from(handoffs).where(eq(handoffs.taskId, task.id));
+  if (owner && owner.conversationId !== source.id) await tx.insert(chatTaskFollows).values(link).onConflictDoNothing();
+  else if (owner && sourceCommentId) await tx.update(handoffs).set({ latestSourceCommentId: sourceCommentId }).where(eq(handoffs.taskId, task.id));
   return false;
 }
 
@@ -129,6 +132,16 @@ export async function recordChatCompletion(tx: Connection, before: Issue, after:
   await tx.insert(deliveries).values({ companyId: after.companyId, taskId: after.id, statusVersion: after.statusVersion, outcome,
     ...(outcome === "done" ? {} : { nextAttemptAt: new Date(Date.now() + SETTLE_MS) }) }).onConflictDoNothing();
   return true;
+}
+
+export async function keepReportedBlock(tx: Connection, input: { companyId: string; taskId: string; reportedVersion: number; restoredVersion: number }) {
+  if (input.reportedVersion === input.restoredVersion) return;
+  const task = and(eq(deliveries.companyId, input.companyId), eq(deliveries.taskId, input.taskId));
+  const [reported] = await tx.select({ id: deliveries.id }).from(deliveries).where(and(task, eq(deliveries.statusVersion, input.reportedVersion),
+    inArray(deliveries.outcome, ["blocked", "stopped"]), eq(deliveries.status, "delivered")));
+  if (!reported) return;
+  await tx.delete(deliveries).where(and(task, eq(deliveries.statusVersion, input.restoredVersion), eq(deliveries.status, "pending")));
+  await tx.update(deliveries).set({ statusVersion: input.restoredVersion, outcome: "blocked" }).where(eq(deliveries.id, reported.id));
 }
 
 async function isConversationRun(tx: Connection, handoff: typeof handoffs.$inferSelect, runId: string | null | undefined) {
@@ -514,9 +527,10 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
   requestedByActorType: "system"; requestedByActorId: string; payload: Record<string, unknown>; contextSnapshot: Record<string, unknown>;
 }): Promise<{ id: string } | null> }) {
   async function holdNews(row: Audience, news: Audience[]) {
-    const pace = await loadChatPace(db, row.source, news.map(audience => audience.task.id));
+    const taskIds = news.map(audience => audience.task.id);
+    const [pace, waitingForRun] = await Promise.all([loadChatPace(db, row.source, taskIds), loadTaskIdsWithWaitingWake(db, row.source.companyId, taskIds)]);
     const timing = chatUpdateTiming(news.map(audience => ({ outcome: audience.delivery.outcome, since: audience.delivery.createdAt,
-      askedIn: audience.handoff.sourceCommentId, heldFor: audience.delivery.heldFor })), pace, new Date());
+      askedIn: (waitingForRun.has(audience.task.id) ? null : audience.handoff.latestSourceCommentId) ?? audience.handoff.sourceCommentId, heldFor: audience.delivery.heldFor })), pace, new Date());
     return timing.speak ? null : { ...timing, ids: news.map(audience => audience.delivery.id) };
   }
 

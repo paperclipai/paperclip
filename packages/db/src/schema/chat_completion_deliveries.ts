@@ -15,6 +15,7 @@ export const chatTaskHandoffs = pgTable("chat_task_handoffs", {
   sessionGeneration: integer("session_generation").notNull(),
   origin: text("origin").$type<"created" | "followed">().notNull().default("created"),
   sourceCommentId: uuid("source_comment_id").references(() => issueComments.id, { onDelete: "set null" }),
+  latestSourceCommentId: uuid("latest_source_comment_id").references(() => issueComments.id, { onDelete: "set null" }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 }, t => ({ sourceIdx: index("chat_task_handoffs_source_idx").on(t.companyId, t.conversationId),
   createdIdx: index("chat_task_handoffs_created_idx").on(t.createdAt).concurrently() }));

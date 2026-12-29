@@ -33,6 +33,7 @@ import {
   type ExecutionReconciliation,
 } from "@paperclipai/shared";
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
+import { ACPX_STALLED_TOOL_ERROR_CODE } from "./native-runtime/native-provider-failure.js";
 import { isSupersededConversationRun } from "./agent-conversations.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
@@ -849,7 +850,7 @@ export function unresolvedExecutionDispositions(db: Db, limit: number) {
           eq(nativeRunFinalizations.phase, "terminal_failure"),
         ),
         sql`coalesce(${nativeRunFinalizations.failureDetail}->>'successorRunId', '') = ''`,
-        sql`(${heartbeatRuns.runtimeMode} <> 'native' or coalesce(${nativeRunFinalizations.failureCode}, '') <> 'native_provider_terminal_failed'
+        sql`(${heartbeatRuns.runtimeMode} <> 'native' or coalesce(${nativeRunFinalizations.failureCode}, '') not in ('native_provider_terminal_failed', ${ACPX_STALLED_TOOL_ERROR_CODE})
         or coalesce(${nativeRunFinalizations.failureDetail}->>'replacementDenied', '') <> '')`,
       ),
     )
@@ -1018,7 +1019,8 @@ export async function settleUnrecoverableExecutions(
           coordinator?.failureDetail?.successorRunId ||
           (coordinator && coordinator.phase !== "terminal_failure") ||
           (run.runtimeMode === "native" &&
-            coordinator?.failureCode === "native_provider_terminal_failed" &&
+            (coordinator?.failureCode === "native_provider_terminal_failed" ||
+              coordinator?.failureCode === ACPX_STALLED_TOOL_ERROR_CODE) &&
             !coordinator.failureDetail?.replacementDenied)
         )
           return;
