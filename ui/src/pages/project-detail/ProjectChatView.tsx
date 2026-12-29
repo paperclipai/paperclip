@@ -565,6 +565,22 @@ export function ProjectChatView({
     [project.id, project.name, project.urlKey, canonicalProjectRef],
   );
 
+  const conversationProp = useMemo(
+    () =>
+      activeAgent
+        ? {
+            agent: activeAgent,
+            issue: effectiveChat ?? null,
+            userId,
+            ensureIssue,
+            projectId: project.id,
+            pageContext: projectPageContext,
+            suppressBreadcrumbs: true as const,
+          }
+        : null,
+    [activeAgent, effectiveChat, userId, ensureIssue, project.id, projectPageContext],
+  );
+
   const reconnecting =
     agentsView.kind === "reconnecting" ||
     sessionView.kind === "reconnecting" ||
@@ -636,15 +652,7 @@ export function ProjectChatView({
       >
         <TaskDetailSurface
           key={`${project.id}:${activeAgent.id}:${userId}`}
-          conversation={{
-            agent: activeAgent,
-            issue: effectiveChat ?? null,
-            userId,
-            ensureIssue,
-            projectId: project.id,
-            pageContext: projectPageContext,
-            suppressBreadcrumbs: true,
-          }}
+          conversation={conversationProp!}
         />
       </div>
     </>

@@ -4706,13 +4706,14 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     ...childIssues.filter((task) => task.parentId === issue?.id),
     ...(createdTasksQuery.data ?? EMPTY_ISSUES),
   ], [childIssues, createdTasksQuery.data, issue?.id]);
+  const hasConversationProp = Boolean(conversation);
   const resolvedTasksTab = useMemo(() => {
     if (tasksTab) return tasksTab;
     if (!streamlinedTaskDetailEnabled || !issue) return undefined;
     const createdTasks = createdTasksQuery.data ?? EMPTY_ISSUES;
     const hasError = createdTasksQuery.isError || childIssuesError;
     const isPendingRelated = !issue.id.startsWith("chat:")
-      && (childIssuesPending || (!conversation && !issue.conversationAgentId && createdTasksQuery.isPending));
+      && (childIssuesPending || (!hasConversationProp && !issue.conversationAgentId && createdTasksQuery.isPending));
     return {
       count: new Set([
         ...(issue?.createdFrom ? [issue.createdFrom.issue] : []),
@@ -4751,7 +4752,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     issue?.ancestors,
     issue?.createdFrom,
     issue?.conversationAgentId,
-    conversation,
+    hasConversationProp,
     currentUserId,
     resolvedIssueDetailState,
     location.state,
