@@ -23,7 +23,8 @@ for request routing and qualification across providers.
    Approve the agent if company policy requires it. Dot uses the shared Runner
    internally; its own experimental toggle does not require enabling the general
    **Paperclip Runner** option and does not enable other Runner providers.
-3. In the agent configuration, choose **Pair Dot**, then **Set up with Dot**.
+3. Choose **Copy setup prompt** in the Dot invitation, or **Pair Dot** and
+   **Set up with Dot** in the agent’s **Harness / Runtime** settings.
    The shared setup-prompt component copies the MCP URL, one-use pairing code,
    expiry, and event instructions. Paste the prompt into your Dot so it can add
    or reuse the private plugin and finish OAuth in its own browser. Dot enters
@@ -33,13 +34,18 @@ for request routing and qualification across providers.
    previewing consumes no code and creates no grant. No operator sign-in in Dot’s browser is
    needed. The personal `/mcp/paperclip` connection
    cannot execute as Dot.
+   If Dot cannot add the plugin, expand **Set up the plugin manually** in the
+   invitation or runtime settings. Follow the ChatGPT Plugins and OAuth steps
+   there, then return to your Dot conversation to finish setup.
 4. The OAuth code approval pairs Dot atomically. Attach the connected plugin
    to the Dot conversation if ChatGPT has not exposed its action tools. Dot calls
    `paperclip_dot_inbox` to verify access, then subscribes to
    `paperclip.dot.mailbox_updated` with the setup company and inbox binding IDs.
    Its callback must pass the signed webhook verification. The prompt stays
-   only in page memory and disappears when its code expires; if you leave the
-   page or the code expires, revoke the pending connection and pair again.
+   only in page memory. An open invitation prepares a fresh prompt when the
+   code expires. After leaving the invitation, use **Create a new prompt** in
+   the same agent’s **Harness / Runtime** settings. Reuse any plugin already
+   added for that agent in ChatGPT.
 5. Choose **Test event delivery**. Dot drains `paperclip_dot_inbox` and confirms
    the readiness challenge. Readiness requires this round trip, not just an
    HTTP acknowledgement from the callback.

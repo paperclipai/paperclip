@@ -750,6 +750,7 @@ export async function steerRunViaPeer(
 }
 
 export type CancelRunOptions = {
+    beforeNativeCancellationFence?: (tx: Parameters<Parameters<Db["transaction"]>[0]>[0]) => Promise<void>;
     /** Cancel only the run in the state the caller authorized. */
     expectedStatus?: "scheduled_retry" | "running";
     budgetEnforcement?: BudgetEnforcementScope;
@@ -1943,6 +1944,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     };
     const stopIssueId = run.nativeIssueId ?? run.issueId ?? (typeof run.contextSnapshot?.issueId === "string" ? run.contextSnapshot.issueId : null);
     const revokesTaskRunWrites = options.resultJson?.cancelledByActorType === "user" || options.errorCode === "issue_reassigned";
+    if (options.beforeNativeCancellationFence && (run.runtimeMode !== "native" || options.expectedStatus !== "running" ||
+      revokesTaskRunWrites || options.cancellationRequestId || options.budgetEnforcement || committedBudgetCancellation || options.nativeStopRecovery)) {
+      throw conflict("A conditional native cancellation requires an active run and an independent cancellation request.");
+    }
     let cancellationClaimed = false;
     let stopRetryClaimed = false;
     if (stopIssueId && revokesTaskRunWrites) {
@@ -2126,13 +2131,17 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         }).where(and(eq(heartbeatRuns.id, runId), inArray(heartbeatRuns.status,
           options.expectedStatus ? [options.expectedStatus] : pendingNativeRetry ? [...CANCELLABLE_HEARTBEAT_RUN_STATUSES, "failed"] : [...CANCELLABLE_HEARTBEAT_RUN_STATUSES],
         ))).returning();
+        if (!fenced && options.beforeNativeCancellationFence) throw conflict("Run changed before cancellation.");
         return fenced ?? null;
       };
       let fenced: typeof run | null;
       try {
         fenced = options.budgetEnforcement
           ? await withCurrentBudgetEnforcement(db, options.budgetEnforcement, fence)
-          : await db.transaction(tx => fence(tx as unknown as Db));
+          : await db.transaction(async tx => {
+            await options.beforeNativeCancellationFence?.(tx);
+            return fence(tx as unknown as Db);
+          });
       } catch (error) {
         stopOwnership?.release();
         throw error;

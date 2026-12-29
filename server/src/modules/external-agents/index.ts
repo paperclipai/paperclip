@@ -4,6 +4,10 @@ import { dotPrincipalControlBodyParser, dotPrincipalControlRoutes, isDotPrincipa
 
 export { museExternalAgents, withMuseQuestionGuidance } from "./muse.js";
 export {
+  excludeWaitingMuseRuns, isReturningMuseReceiver, museDispatchMustWait,
+  MUSE_CONTACT_PERSISTENCE_LAG_MS, notifyWaitingMuseRuns,
+} from "./muse-dispatch.js";
+export {
   withExternalAdmissionGuard,
   withExternalExecutionAdmission,
   assertNoExternalOverlap,
@@ -15,6 +19,7 @@ export {
 
 export { dotRunnerBroker, createDotRunnerMcpTools, isDotBindingUnavailableReason, type DotBindingUnavailableReason } from "./dot.js";
 export { dotDirectReadySql } from "./dot-direct-readiness.js";
+export { hasAcknowledgedExternalReplyDecline } from "./grok-chat-decline.js";
 
 export { notifyExternalAgentSettlement, pendingMuseTerminalBindings, type ExternalAgentSettlementScope } from "./muse-terminal-settlement.js";
 

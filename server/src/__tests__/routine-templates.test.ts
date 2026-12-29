@@ -304,6 +304,20 @@ describeEmbeddedPostgres("routine templates routes and service", () => {
     expect(missingRes.status).toBe(404);
   });
 
+  it("leaves the author blank when GitHub supplies only a display name", async () => {
+    const { company, githubConnectionId } = await seedCompany({ withGitHubConnection: true });
+    await db.update(connectionGrants)
+      .set({ providerTenant: { name: "Engineering" } })
+      .where(eq(connectionGrants.connectionId, githubConnectionId!));
+
+    const detail = await request(createApp(boardActor()))
+      .get(`/api/companies/${company.id}/routine-templates/hourly-pr-followup`)
+      .expect(200);
+    const author = detail.body.setupFields.find((field: { key: string }) => field.key === "github_author");
+    expect(author).toBeDefined();
+    expect(author.autoFillValue).toBeUndefined();
+  });
+
   it("installs editable routines with catalog_template origin, schedule triggers, startPaused, and alreadyInstalled detection", async () => {
     const { company, engineerAgent, project } = await seedCompany({ withGitHubConnection: true });
     const app = createApp(boardActor());
@@ -380,6 +394,9 @@ describeEmbeddedPostgres("routine templates routes and service", () => {
       });
     expect(pausedRes.status).toBe(201);
     expect(pausedRes.body.routine.status).toBe("paused");
+    const [pausedRoutine] = await db.select().from(routines).where(eq(routines.id, pausedRes.body.routine.id));
+    expect(pausedRoutine!.description).toContain("by `octocat` in `Selected project`");
+    expect(pausedRoutine!.description).toContain("Merge mode is `auto_merge`");
     expect(pausedRes.body.startPaused).toBe(true);
     expect(pausedRes.body.cadenceLabel).toBe("Every 2 hours at :15");
 

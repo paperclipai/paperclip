@@ -45,6 +45,7 @@ import { queryKeys } from "../lib/queryKeys";
 import { useChatInitialLoadSettled } from "../hooks/useChatInitialLoadSettled";
 import { useInboxBadge } from "../hooks/useInboxBadge";
 import { useInboxMinePrefetchHandlers } from "../hooks/useInboxMineIssues";
+import { resolveCombinedInboxTasksEnabled } from "../hooks/useCombinedInboxTasksEnabled";
 import { useStreamlinedUiEnabled } from "../hooks/useStreamlinedUiEnabled";
 import { usePublishSharedQueryData, useSharedPollingQuery } from "../hooks/useSharedPolling";
 import { cn } from "../lib/utils";
@@ -110,7 +111,7 @@ function ClassicSidebar({ children }: { children?: ReactNode }) {
   const chatRail = agentChatEnabled && streamlinedUiEnabled;
   // The merged Tasks page only exists in the streamlined shell, so the legacy
   // shell keeps its Inbox row even with the flag on.
-  const combinedInboxTasks = streamlinedUiEnabled && experimentalSettings?.enableCombinedInboxTasks === true;
+  const combinedInboxTasks = streamlinedUiEnabled && resolveCombinedInboxTasksEnabled(experimentalSettings);
   const showWorkspacesLink = experimentalSettings?.enableIsolatedWorkspaces === true;
   const goalsLinkPending = experimentalSettings === undefined;
   const showGoalsLink = experimentalSettings?.enableGoalsSidebarLink === true;

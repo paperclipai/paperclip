@@ -6,6 +6,7 @@ import { Link } from "@/lib/router";
 import { ArrowLeft, Bot, Check, Circle, CircleAlert, Loader2 } from "lucide-react";
 import { AdapterMark } from "../AdapterMark";
 import { AgentSetupPrompt } from "../AgentSetupPrompt";
+import { DotManualPairingGuide } from "../DotManualPairingGuide";
 import { Button } from "../ui/button";
 import { DialogDescription, DialogTitle } from "../ui/dialog";
 import { cn } from "@/lib/utils";
@@ -88,6 +89,7 @@ export type MuseConnectionState = {
   receiverDetected: boolean;
   backgroundReplyVerified: boolean;
   ready: boolean;
+  receiverContactStale?: boolean;
   finishing?: boolean;
   testing?: boolean;
   problem?: "no_recent_response" | "prompt_unavailable" | "offline" | "agent_unavailable" | "disconnected" | "disabled" | "connection_expired";
@@ -109,6 +111,7 @@ export function MuseConnectionChecks({ state }: { state: MuseConnectionState }) 
     : state.problem === "agent_unavailable" ? "Connection checks passed. Resolve this agent’s setup or approval blocker before assigning tasks."
     : state.problem === "no_recent_response" ? "No recent response. Open Muse to check the current conversation and hostname permission, then test again. Silence does not identify a permission problem."
     : state.testing ? "Waiting for Muse to reply to the current background test."
+    : state.receiverContactStale ? null
     : checksPassed && state.ready ? "Muse is connected. Check each task to see whether Muse has accepted it."
     : checksPassed ? "All connection checks passed. Paperclip is finishing agent setup."
     : !state.paired ? "Watching for Muse to pair. Copy the setup prompt into your current Muse conversation."
@@ -128,14 +131,17 @@ export function MuseConnectionChecks({ state }: { state: MuseConnectionState }) 
         </div>
       </li>)}
     </ol>
-    <p role="status" aria-live="polite" className="text-sm leading-relaxed text-muted-foreground">{message}</p>
+    <div role="status" aria-live="polite" className="space-y-2 text-sm leading-relaxed">
+      {state.receiverContactStale && <p className="text-warning">Muse’s background detector hasn’t checked in recently. Open the paired Muse chat and check that the Paperclip detector is enabled. If a task is waiting, check for a request or safety notice.</p>}
+      {message && <p className="text-muted-foreground">{message}</p>}
+    </div>
   </section>;
 }
 
 /** Shared presentation for the invitation flow. The caller owns invitations and watching. */
 export function ExternalAgentInviteContent({
   preset, prompt, companyName, museAgentName, connection, onSelect, onBack, onClose, onCopied, onRetry, onNewPrompt,
-  dotDisabledReason, grokDisabledReason, busy = false, error, approvalHref, museEnabled = false, museConnection, museDraft, onMuseDraftChange, onMuseContinue,
+  dotDisabledReason, dotResourceUrl, grokDisabledReason, busy = false, error, approvalHref, museEnabled = false, museConnection, museDraft, onMuseDraftChange, onMuseContinue,
 }: {
   museEnabled?: boolean;
   museAgentName?: string;
@@ -144,6 +150,7 @@ export function ExternalAgentInviteContent({
   onMuseDraftChange?: (draft: MuseInvitationDraft) => void;
   onMuseContinue?: () => void;
   dotDisabledReason?: string;
+  dotResourceUrl?: string | null;
   grokDisabledReason?: string;
   busy?: boolean;
   error?: string;
@@ -163,7 +170,8 @@ export function ExternalAgentInviteContent({
   const muse = preset === "muse";
   const museDetails = muse && !!museDraft;
   const museAwaitingInvitation = muse && !museDetails && !museConnection && !approvalHref;
-  const museReady = muse && !!museConnection?.ready && museConnection.paired && museConnection.receiverDetected && museConnection.backgroundReplyVerified && !museConnection.problem && !museConnection.testing;
+  const museReceiverStale = muse && museConnection?.receiverContactStale;
+  const museReady = muse && !!museConnection?.ready && museConnection.paired && museConnection.receiverDetected && museConnection.backgroundReplyVerified && !museConnection.problem && !museConnection.testing && !museReceiverStale;
   const provider = presets.find(item => item.id === preset);
   const dot = preset === "dot";
   const ready = museReady || (dot && connection.phase === "ready" && !connection.problem);
@@ -180,20 +188,21 @@ export function ExternalAgentInviteContent({
         {provider && <AdapterMark type={provider.adapter} className="size-10" />}
         <div className="space-y-2">
           <DialogTitle className="text-xl font-semibold tracking-tight">
-            {!provider ? "Invite an external agent" : muse ? ready ? "Muse is connected" : museDetails || museAwaitingInvitation ? "Invite your Muse" : "Connect your Muse" : dot ? ready ? "Your Dot is connected" : "Connect your Dot" : preset === "hermes" ? "Invite your Hermes agent" : "Invite your agent"}
+            {!provider ? "Invite an external agent" : muse ? ready ? "Muse is connected" : museDetails || museAwaitingInvitation ? "Invite your Muse" : museReceiverStale ? "Check your Muse connection" : "Connect your Muse" : dot ? ready ? "Your Dot is connected" : "Connect your Dot" : preset === "hermes" ? "Invite your Hermes agent" : "Invite your agent"}
           </DialogTitle>
           <DialogDescription className="text-sm leading-relaxed">
             {!provider ? `Bring an agent you already use into ${companyName}.`
               : muse ? museDetails ? `Give your personal Muse a name and role in ${companyName}.`
               : museAwaitingInvitation ? "Muse requires an authenticated Paperclip instance with a public HTTPS URL and a company operator account."
               : ready ? `Muse can receive assignments and work with ${companyName}.`
+              : museReceiverStale ? `Muse is paired with ${companyName}. Paperclip is waiting for the background detector to check in again.`
               : !prompt && !museConnection?.paired ? "We’re checking whether this instance can prepare Muse setup."
               : "Paste the setup prompt into your current Muse conversation. Complete Connect Paperclip if Muse asks, then approve this Paperclip hostname. Muse keeps the connection credential in its secure vault. The hostname permission applies to future requests."
               : ready ? `Your Dot can now receive assignments and work with ${companyName}.`
               : connection.problem === "agent_unavailable" ? "Your Dot is connected. This agent must be available in Paperclip before it can receive assignments."
               : connection.phase === "finishing" ? "Your Dot has connected and confirmed task updates. Paperclip is preparing it for assignments."
               : connecting ? "Your Dot has connected. We’re checking that task updates can travel both ways."
-              : dot ? "Copy the setup prompt and send it to your Dot in ChatGPT. Your Dot will connect itself; we’ll watch for it here."
+              : dot ? "Copy the setup prompt and send it to your Dot in ChatGPT. If Dot needs help adding the plugin, follow the manual steps below."
               : `Copy the invitation prompt and send it to your ${preset === "hermes" ? "Hermes " : ""}agent. Approve its join request in Paperclip when it’s ready.`}
           </DialogDescription>
         </div>
@@ -228,7 +237,8 @@ export function ExternalAgentInviteContent({
           {!museConnection.paired && <a href="https://muse.ai" target="_blank" rel="noopener noreferrer" className="inline-flex text-sm text-foreground underline underline-offset-4">Open Muse</a>}
           <p className="text-xs text-muted-foreground">Receiver contact is persisted in batches and may lag. Setup never creates a task. Provider usage and cost are unavailable.</p>
         </>
-        : busy && !prompt && connection.phase === "waiting" ? <p role="status" className="text-sm text-muted-foreground">Preparing your invitation…</p> : dot ? <>
+        : busy && !prompt && connection.phase === "waiting" && !(dot && dotResourceUrl) ? <p role="status" className="text-sm text-muted-foreground">Preparing your invitation…</p> : dot ? <>
+        {connection.phase !== "ready" && dotResourceUrl && <DotManualPairingGuide resourceUrl={dotResourceUrl} connected={connecting} />}
         <div className="border-t pt-6"><DotConnectionChecks state={connection} />
           {connection.phase === "waiting" && <p className="mt-4 text-xs text-muted-foreground">Dot uses your OpenAI account. Provider usage and cost aren’t reported to Paperclip.</p>}</div>
         {connection.problem === "event_timeout" && <Button variant="outline" disabled={busy} onClick={onRetry}>Retry test event</Button>}

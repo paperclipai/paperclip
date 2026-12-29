@@ -31,6 +31,7 @@ import { useSettledLegacyRunTranscriptCache } from "@/lib/issueDetailCache";
 import { useProjectCreatedItems } from "@/hooks/useProjectCreatedItems";
 import { useRecordActivityItems } from "@/hooks/useRecordActivityItems";
 import { useRoutineEditItems } from "@/hooks/useRoutineEditItems";
+import { useThrottledRefetch } from "@/hooks/useThrottledRefetch";
 import { skillCreatedItems } from "@/components/task-chat/skill-created-items";
 import { taskCreatedItems } from "@/components/task-chat/task-created-items";
 import { useCoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
@@ -2990,13 +2991,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   }, [items, coordinatorEnabled, tailRunId, reportedTasks, sourceTasks, messagedTasks]);
   const lastAgentCommentId = comments.findLast((comment) => comment.authorAgentId)?.id;
   const taskReportKey = [issueId, liveRun?.id, liveRun?.status, liveRun?.startupStage, lastAgentCommentId].join(":");
-  const refreshedTaskReportKey = useRef(taskReportKey);
-  const refetchTaskHandoffs = taskHandoffs.enabled ? taskHandoffs.refetch : null;
-  useEffect(() => {
-    if (refreshedTaskReportKey.current === taskReportKey) return;
-    refreshedTaskReportKey.current = taskReportKey;
-    void refetchTaskHandoffs?.();
-  }, [taskReportKey, refetchTaskHandoffs]);
+  useThrottledRefetch(taskReportKey, taskHandoffs.enabled ? taskHandoffs.refetch : null, taskHandoffs.dataUpdatedAt);
   const tailStartedTasks = useMemo(() => tailTaskCreationItems.flatMap((item) =>
     item.kind === "task_handoff" ? [{ ...item.handoff, animateEntry: item.animateEntry }] : []), [tailTaskCreationItems]);
   const tailMessagedTasks = tailRunId ? messagedTasks.get(tailRunId) ?? NO_LINKED_TASKS : NO_LINKED_TASKS;
@@ -3141,15 +3136,25 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   const runAgentId = tailOwner?.agentId ?? linkedRunMetaById.get(tailRunId ?? "")?.agentId;
   const tailAgentId = runAgentId ?? submissionAgentId ?? issueAssigneeAgentId;
   const tailAgent = tailAgentId ? agentMap?.get(tailAgentId) : undefined;
+  const provider = tailAgent?.adapterConfig?.provider;
   const externalProvider = tailAgent?.adapterType === "paperclip_runner"
-    && (tailAgent.adapterConfig?.provider === "grok_bot" || tailAgent.adapterConfig?.provider === "muse")
-    ? tailAgent.adapterConfig.provider : null;
+    && (provider === "grok_bot" || provider === "muse" || provider === "openai_dot")
+    ? provider : null;
   const delayedExternalPickup = tailStatus === "running" && liveRun?.execution?.phase === "waiting_for_provider" && !!externalProvider;
-  const queuedExternalChat = conversationMode && tailStatus === "queued" && !!externalProvider;
-  const providerLabel = externalProvider === "muse" ? "Muse" : "Grok Bot";
-  const waitAction = tailAgent && (delayedExternalPickup || queuedExternalChat)
+  const workingGrok = externalProvider === "grok_bot" && tailStatus === "running" && liveRun?.execution?.phase === "working";
+  const queuedExternalChat = conversationMode && tailStatus === "queued" && (externalProvider === "grok_bot" || externalProvider === "muse");
+  const providerLabel = externalProvider === "openai_dot" ? "Dot" : externalProvider === "muse" ? "Muse" : "Grok Bot";
+  const waitAction = tailAgent && (delayedExternalPickup || queuedExternalChat || workingGrok)
     && !aiConnectionRouterBindingSchema.safeParse(tailAgent.runtimeConfig?.aiConnection).success
     ? <>
+        {workingGrok && (conversationMode || queuedMessageQueue) && (
+          <span className="text-xs text-muted-foreground">
+            You don’t need to resend your message.
+            {onEditQueuedComment && queuedMessageQueue?.entries.some(entry => entry.canEdit)
+              ? " If a queued message contains a secret, edit it to remove the secret."
+              : null}
+          </span>
+        )}
         {externalProvider === "muse" && queuedExternalChat && (
           <span className="text-xs text-muted-foreground">Paperclip queued your message. No need to resend it.</span>
         )}
@@ -3163,7 +3168,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
           </span>
         )}
         <Link to={agentDetailHref(agentRouteRef(tailAgent), "runtime")} className="text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground">
-          {delayedExternalPickup || externalProvider === "muse" ? `View ${providerLabel} connection` : `Check ${providerLabel} connection`}
+          {queuedExternalChat && externalProvider === "grok_bot" ? "Check Grok Bot connection" : `View ${providerLabel} connection`}
         </Link>
       </>
     : null;
@@ -3653,6 +3658,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
           agentMap={agentMap}
           currentUserId={currentUserId}
           userLabelMap={userLabelMap}
+          userProfileMap={userProfileMap}
           onAcceptInteraction={onAcceptInteraction}
           onRejectInteraction={onRejectInteraction}
           onSubmitInteractionAnswers={onSubmitInteractionAnswers}
@@ -3673,6 +3679,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
       agentMap,
       currentUserId,
       userLabelMap,
+      userProfileMap,
       onAcceptInteraction,
       onRejectInteraction,
       onSubmitInteractionAnswers,
@@ -3744,6 +3751,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
           agentMap={agentMap}
           currentUserId={currentUserId}
           userLabelMap={userLabelMap}
+          userProfileMap={userProfileMap}
           onAcceptInteraction={handleTakeoverAcceptInteraction}
           onRejectInteraction={handleTakeoverRejectInteraction}
           onSubmitInteractionAnswers={onSubmitInteractionAnswers}

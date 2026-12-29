@@ -118,7 +118,7 @@ it("places reply references above the agent avatar and name in bubbles and turns
     authorName: "Mayer",
     agent: { id: "agent-mayer", name: "Mayer" },
     text: "Started PAP-15552.",
-    replyTo: { id: "u1", authorName: "You", excerpt: "can we fix the root cause please" },
+    replyTo: { id: "u1", authorName: "You", isCurrentUser: true, excerpt: "can we fix the root cause please" },
   };
   show(<ThemeProvider><TaskChatBubble item={agentMsg} /></ThemeProvider>);
   expect(isBefore(all("task-chat-reply-line")[0], all("task-chat-agent-identity")[0])).toBe(true);
@@ -206,7 +206,7 @@ it("reserves vertical reply space above agent identity in coordinator mode and s
   show(
     <ThemeProvider>
       <CoordinatorPresentation.Provider value>
-        <TaskChatBubble item={{ ...baseMessage, replyTo: { id: "u1", authorName: "You", excerpt: "can we fix the root cause please" } }} />
+        <TaskChatBubble item={{ ...baseMessage, replyTo: { id: "u1", authorName: "You", isCurrentUser: true, excerpt: "can we fix the root cause please" } }} />
       </CoordinatorPresentation.Provider>
     </ThemeProvider>,
   );
@@ -250,11 +250,14 @@ it("centers the left connector stem over the 20px avatar slot and gives consiste
   // User-message reply reference: stem at left-2 (8px) + x=2 -> 10px center of size-5 (20px) avatar.
   show(
     <ThemeProvider>
-      <TaskChatBubble item={{ ...baseMessage, replyTo: { id: "u1", authorName: "You", excerpt: "in the tasks tab" } }} />
+      <TaskChatBubble item={{ ...baseMessage, replyTo: { id: "u1", authorName: "You", isCurrentUser: true, excerpt: "in the tasks tab" } }} />
     </ThemeProvider>,
   );
   const replySlot = all("task-chat-reply-slot")[0]!;
   expect(replySlot.className).toContain("pb-1.5");
+  const replyLine = all("task-chat-reply-line")[0]!;
+  expect(replyLine.querySelector('[data-testid="task-chat-reply-author-icon"]')).not.toBeNull();
+  expect(replyLine.textContent).toBe("in the tasks tab");
   const replyConnector = all("message-connector")[0]!;
   expect(replyConnector.getAttribute("class")).toContain("left-2");
   expect(replyConnector.getAttribute("class")).toContain("w-4");

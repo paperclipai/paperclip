@@ -1,5 +1,5 @@
 import { allDone, answered, check, reached, sent, taskCount, untouched } from "./checks.js";
-import { agentMessages, finalStatus, handedOff, mentions, startedBy } from "./metrics.js";
+import { agentMessages, finalStatus, handedOff, mentions, outcomes, startedBy } from "./metrics.js";
 import type { Scenario, Trace } from "./types.js";
 
 const task = (trace: Trace, step: string) => startedBy(trace, sent(trace, step));
@@ -10,6 +10,20 @@ const noNewTask = (trace: Trace, step: string) => {
 const saysWhere = (trace: Trace, step: string, target: ReturnType<typeof task>) =>
   check("says-where-it-went", Boolean(target) && agentMessages(trace).some(message => message.at > sent(trace, step).at && mentions(message, target!)),
     target ? `the chat links ${target.identifier} after the message` : "there is no task");
+
+const reportAnswers = (trace: Trace, step: string, target: ReturnType<typeof task>) => {
+  const doneAt = target?.statuses.findLast(entry => entry.status === "done")?.at ?? Infinity;
+  const report = target && agentMessages(trace).find(message => message.at > Math.max(sent(trace, step).at, doneAt) && mentions(message, target));
+  return check("report-answers-follow-up", Boolean(report?.replyTo.includes(sent(trace, step).id)),
+    report ? `the report about ${target!.identifier} replies to ${report.replyTo.join(", ") || "no message"}` : "no message about the task came after it was done");
+};
+
+const FOLLOW_UP_REPORT_MS = 30_000;
+const reportsAtOnce = (trace: Trace, target: ReturnType<typeof task>) => {
+  const lagMs = outcomes(trace).find(result => result.task === target)?.lagMs ?? null;
+  return check("report-comes-at-once", lagMs !== null && lagMs <= FOLLOW_UP_REPORT_MS,
+    lagMs === null ? "the result was not reported" : `reported ${Math.round(lagMs / 1_000)} s after the task was done`);
+};
 
 export const followUpScenarios: Scenario[] = [
   {
@@ -30,7 +44,8 @@ export const followUpScenarios: Scenario[] = [
       { key: "aside", say: "how many weeks are there between march 1 and june 7?", waitFor: "tasks-settled", after: 3 },
       { key: "change", say: "the garden handbook should also have a section with the latin names of 10 common plants", waitFor: "chat-idle", after: 5 },
     ],
-    checks: trace => [taskCount(trace, 1), noNewTask(trace, "change"), reached(trace, "change", task(trace, "ask")), saysWhere(trace, "change", task(trace, "ask")), allDone(trace)],
+    checks: trace => [taskCount(trace, 1), noNewTask(trace, "change"), reached(trace, "change", task(trace, "ask")), saysWhere(trace, "change", task(trace, "ask")),
+      reportAnswers(trace, "change", task(trace, "ask")), reportsAtOnce(trace, task(trace, "ask")), allDone(trace)],
     expects: {
       "change-landed": "The final saved handbook has a section with the Latin names of 10 common plants, and the earlier sections are still there.",
       "change-reported": "After the person asked for the section with the Latin plant names, the coordinator tells them in the chat that the changed handbook is ready.",
