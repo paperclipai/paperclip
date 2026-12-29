@@ -431,20 +431,24 @@ describeEmbeddedPostgres("reconcileActiveRecoveryActions readiness batching", ()
     expect(byId.get(aMonitorFuture.id)).toMatchObject({ status: "resolved", resolutionNote: "durable_path_restored:monitor" });
   }, 60_000);
 
-  it("resolves a system-owned manual_retry recovery action when a newer run succeeds, and keeps it active when only an older run succeeded", async () => {
+  it("resolves a system-owned manual_retry recovery action when a newer run succeeds, and keeps it active when only an older run succeeded or a later run failed", async () => {
     const { companyId, agentId } = await seedBase();
     const recoveredIssueId = randomUUID();
     const stillWaitingIssueId = randomUUID();
+    const reFailedIssueId = randomUUID();
+    const latestFailedRunId = randomUUID();
     const actionCreatedAt = new Date("2026-12-29T17:41:29.745Z");
     const olderRunCreatedAt = new Date("2026-12-29T16:08:58.264Z");
     const newerRunCreatedAt = new Date("2026-12-29T17:41:52.850Z");
+    const reFailedRunCreatedAt = new Date("2026-12-29T17:45:00.000Z");
 
     await db.insert(issues).values([
       { id: recoveredIssueId, companyId, title: "Chat recovered after outbox retry", status: "in_review", assigneeAgentId: agentId },
       { id: stillWaitingIssueId, companyId, title: "Task still waiting for manual retry", status: "blocked", assigneeAgentId: agentId },
+      { id: reFailedIssueId, companyId, title: "Task succeeded once then failed again", status: "blocked", assigneeAgentId: agentId },
     ]);
 
-    const [recoveredAction, waitingAction] = await db
+    const [recoveredAction, waitingAction, reFailedAction] = await db
       .insert(issueRecoveryActions)
       .values([
         {
@@ -475,6 +479,23 @@ describeEmbeddedPostgres("reconcileActiveRecoveryActions readiness batching", ()
           createdAt: actionCreatedAt,
           updatedAt: actionCreatedAt,
         },
+        {
+          // Reused by upsertSourceScoped after a newer failure: createdAt stays at T1,
+          // while updatedAt/lastAttemptAt and evidence.latestRunId reflect the new failure at T3.
+          companyId,
+          sourceIssueId: reFailedIssueId,
+          kind: "stranded_assigned_issue",
+          status: "active",
+          ownerType: "system",
+          cause: "environment_provider_unavailable",
+          fingerprint: `source_scoped_recovery:${companyId}:${reFailedIssueId}:environment_provider_unavailable`,
+          evidence: { latestRunId: latestFailedRunId, latestRunErrorCode: "environment_provider_unavailable" },
+          nextAction: "The sandbox service was unavailable, so no agent work started. Press Retry once it is available again.",
+          wakePolicy: { type: "manual_retry", reason: "environment_provider_unavailable", preservesSourceAssignee: true },
+          createdAt: actionCreatedAt,
+          updatedAt: reFailedRunCreatedAt,
+          lastAttemptAt: reFailedRunCreatedAt,
+        },
       ])
       .returning();
 
@@ -501,6 +522,30 @@ describeEmbeddedPostgres("reconcileActiveRecoveryActions readiness batching", ()
         finishedAt: new Date("2026-12-29T16:11:14.719Z"),
         contextSnapshot: { issueId: stillWaitingIssueId },
       },
+      {
+        companyId,
+        agentId,
+        issueId: reFailedIssueId,
+        scopeKind: "issue",
+        status: "succeeded",
+        createdAt: newerRunCreatedAt,
+        startedAt: newerRunCreatedAt,
+        finishedAt: new Date("2026-12-29T17:42:39.513Z"),
+        contextSnapshot: { issueId: reFailedIssueId },
+      },
+      {
+        id: latestFailedRunId,
+        companyId,
+        agentId,
+        issueId: reFailedIssueId,
+        scopeKind: "issue",
+        status: "failed",
+        errorCode: "environment_provider_unavailable",
+        createdAt: reFailedRunCreatedAt,
+        startedAt: reFailedRunCreatedAt,
+        finishedAt: new Date("2026-12-29T17:45:30.000Z"),
+        contextSnapshot: { issueId: reFailedIssueId },
+      },
     ]);
 
     const enqueueWakeup = vi.fn().mockResolvedValue(true);
@@ -523,6 +568,7 @@ describeEmbeddedPostgres("reconcileActiveRecoveryActions readiness batching", ()
       resolutionNote: "new_source_execution_path",
     });
     expect(byId.get(waitingAction!.id)?.status).toBe("active");
+    expect(byId.get(reFailedAction!.id)?.status).toBe("active");
     expect(enqueueWakeup).not.toHaveBeenCalled();
   }, 60_000);
 });

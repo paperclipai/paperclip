@@ -4212,15 +4212,25 @@ export function recoveryService(
       db,
       classifiedRows
         .filter((row) => row.disposition.kind === "reconcile")
-        .map(({ action, issue, disposition }) => ({
-          actionId: action.id,
-          companyId: action.companyId,
-          issueId: issue.id,
-          succeededAfter:
-            disposition.kind === "reconcile" && disposition.wakePolicyType === "manual_retry"
-              ? action.createdAt
-              : null,
-        })),
+        .map(({ action, issue, disposition }) => {
+          const isManualRetry =
+            disposition.kind === "reconcile" && disposition.wakePolicyType === "manual_retry";
+          const latestActionTimeMs = Math.max(
+            action.createdAt.getTime(),
+            action.updatedAt.getTime(),
+            action.lastAttemptAt?.getTime() ?? 0,
+          );
+          const latestRecordedRunId = isManualRetry
+            ? readNonEmptyString(parseObject(action.evidence).latestRunId)
+            : null;
+          return {
+            actionId: action.id,
+            companyId: action.companyId,
+            issueId: issue.id,
+            succeededAfter: isManualRetry ? new Date(latestActionTimeMs) : null,
+            latestRunId: latestRecordedRunId,
+          };
+        }),
     );
 
     let sourceBlockRetryAt: number | null = null;

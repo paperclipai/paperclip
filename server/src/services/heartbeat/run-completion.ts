@@ -2178,7 +2178,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               logger.warn({ err: updateError, runId: livenessRun.id }, "failed to record runner_revision_wait successorRunId on native coordinator");
             });
         }
-        reportRunnerRevisionDecision(runnerRevisionWait?.outcome === "scheduled" ? "scheduled" : "not_scheduled");
+        const isChatCompletionOutboxOwnedRetry = (
+          candidate: { outcome: string; errorCode?: unknown } | null | undefined,
+        ) =>
+          candidate?.outcome === "not_scheduled" &&
+          "errorCode" in candidate &&
+          candidate.errorCode === "chat_completion_outbox_owns_retry";
         const workspaceStorageWait = storageWait !== null || runnerRevisionWait !== null ? null
           : livenessRun.errorCode !== null && WORKSPACE_STORAGE_RETRY_CODES.has(livenessRun.errorCode)
             && (nativeTerminalFailureCode === null || WORKSPACE_STORAGE_RETRY_CODES.has(nativeTerminalFailureCode))
@@ -2197,7 +2202,23 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           : !stoppedDuringFailure && predecessorRetirementFallback
             ? await schedulePredecessorRetirementFallbackRetry(livenessRun, agent, predecessorRetirementFallback)
             : await scheduleNativePreDispatchRetry(livenessRun, agent);
-        reportPredecessorRetirementDecision(nativePreDispatchRetry?.outcome === "scheduled" ? "scheduled" : "not_scheduled");
+        const chatCompletionOutboxRetryPending =
+          [storageWait, runnerRevisionWait, workspaceStorageWait, nativePreDispatchRetry].some(
+            isChatCompletionOutboxOwnedRetry,
+          ) &&
+          (await hasPendingChatCompletionOutboxRetry(db, livenessRun).catch(() => false));
+        reportRunnerRevisionDecision(
+          runnerRevisionWait?.outcome === "scheduled" ||
+            (isChatCompletionOutboxOwnedRetry(runnerRevisionWait) && chatCompletionOutboxRetryPending)
+            ? "scheduled"
+            : "not_scheduled",
+        );
+        reportPredecessorRetirementDecision(
+          nativePreDispatchRetry?.outcome === "scheduled" ||
+            (isChatCompletionOutboxOwnedRetry(nativePreDispatchRetry) && chatCompletionOutboxRetryPending)
+            ? "scheduled"
+            : "not_scheduled",
+        );
         // The workspace may hold this run's setup files: the caller preserves it as today.
         preserveFailedWorkspace = nativePreDispatchRetry?.outcome === "workspace_preservation_required";
         let fallbackRetry: { outcome: string } | null | undefined = nativePreDispatchRetry;
@@ -2212,14 +2233,6 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             agent,
           );
         }
-        const chatCompletionOutboxRetryPending =
-          [storageWait, runnerRevisionWait, workspaceStorageWait, nativePreDispatchRetry].some(
-            (candidate) =>
-              candidate?.outcome === "not_scheduled" &&
-              "errorCode" in candidate &&
-              candidate.errorCode === "chat_completion_outbox_owns_retry",
-          ) &&
-          (await hasPendingChatCompletionOutboxRetry(db, livenessRun).catch(() => false));
         // Another retry that took over after a failed storage wait keeps the promise.
         autoRetryScheduled =
           storageWait?.outcome === "scheduled" ||
