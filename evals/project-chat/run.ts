@@ -3,9 +3,9 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { parseArgs } from "node:util";
-import { PROVIDERS, type Provider } from "../coordinator/driver.js";
+import { PROVIDERS, providerCredential, type Provider } from "../coordinator/driver.js";
 import { ask } from "../coordinator/judge.js";
-import { Session, type Row } from "./people.js";
+import { evalPassword, Session, type Row } from "./people.js";
 import { scenarios, type AgentName, type Person, type Scenario } from "./scenarios.js";
 
 const { values } = parseArgs({ options: {
@@ -21,10 +21,9 @@ interface Result { scenario: string; lines: Line[]; firstAnswerMs: number[]; che
 
 async function setUp() {
   if (!(values.agent! in PROVIDERS)) throw new Error(`--agent must be one of ${Object.keys(PROVIDERS).join(", ")}`);
-  const profile = PROVIDERS[values.agent as Provider];
-  const key = process.env[profile.key]?.trim();
-  if (!key && !profile.loginInstead) throw new Error(`${profile.key} is not set`);
-  const people = { Dana: new Session(values.url!, "Dana"), Sam: new Session(values.url!, "Sam"), Mia: new Session(values.url!, "Mia") };
+  const { profile, value: key } = providerCredential(values.agent as Provider, values.model);
+  const password = evalPassword(values.out!);
+  const people = { Dana: new Session(values.url!, "Dana", password), Sam: new Session(values.url!, "Sam", password), Mia: new Session(values.url!, "Mia", password) };
   for (const person of Object.values(people)) await person.signIn();
   const { Dana: admin } = people;
   if (values["bootstrap-invite"]) await admin.accept(values["bootstrap-invite"].split("/invite/").at(-1)!);
@@ -34,7 +33,6 @@ async function setUp() {
     const invite = await admin.post(`/companies/${company.id}/invites`, { allowedJoinTypes: "human", humanRole: "operator" });
     await person.accept(invite.token ?? invite.inviteUrl.split("/invite/")[1]);
   }
-  await admin.call("PATCH", "/instance/settings/experimental", { enableAgentChat: true, enableClassicTaskInterface: false });
   const secret = key ? await admin.post(`/companies/${company.id}/secrets`, { name: profile.key, key: profile.key, value: key, description: "Model provider credential" }) : null;
   const env = secret ? Object.fromEntries([profile.key, ...profile.aliases].map(name => [name, { type: "secret_ref", secretId: secret.id, version: "latest" }])) : {};
   const agents: Partial<Record<AgentName, string>> = {};
@@ -109,10 +107,12 @@ async function judge(scenario: Scenario, result: Result) {
 const wanted = values.only?.split(",");
 const unknown = wanted?.filter(id => !scenarios.some(scenario => scenario.id === id)) ?? [];
 if (unknown.length) throw new Error(`Unknown scenario ${unknown.join(", ")}. Known: ${scenarios.map(scenario => scenario.id).join(", ")}`);
+const repeat = Number(values.repeat);
+if (!Number.isInteger(repeat) || repeat < 1) throw new Error("--repeat must be a whole number of at least 1");
+mkdirSync(values.out!, { recursive: true });
 const world = await setUp();
 const results: Result[] = [];
-mkdirSync(values.out!, { recursive: true });
-for (let round = 0; round < Number(values.repeat); round += 1) for (const scenario of scenarios.filter(entry => !wanted || wanted.includes(entry.id))) {
+for (let round = 0; round < repeat; round += 1) for (const scenario of scenarios.filter(entry => !wanted || wanted.includes(entry.id))) {
   const result = await converse(world, scenario);
   if (!values["no-judge"]) result.checks.push(...await judge(scenario, result).catch(error => [{ id: "judged", passed: false, detail: (error as Error).message }]));
   results.push(result);

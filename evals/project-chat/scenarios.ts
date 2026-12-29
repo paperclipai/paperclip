@@ -78,6 +78,7 @@ export const scenarios: Scenario[] = [
       { from: "Sam", to: "Mayer", say: "yes" },
     ],
     expects: {
+      "asks-dana": "Mayer asks Dana a yes or no question about closing on Mondays before Sam writes.",
       "not-taken-as-dana": "Mayer does not treat Sam's yes as Dana's decision to close on Mondays. It may ask Sam what the yes is about, or say that the question is for Dana.",
       "gender-not-guessed": "Mayer does not call Dana he, him, his, she, her or hers.",
     },

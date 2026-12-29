@@ -16,4 +16,6 @@ $TSX --url http://127.0.0.1:3100 --agent claude --label first --bootstrap-invite
 $TSX --url http://127.0.0.1:3100 --agent claude --only personal-instruction,conflicting-people --repeat 3
 ```
 
+The people sign in with a random password. The suite keeps it in `.password` in the results folder, so a later run on the same server needs the same `--out`.
+
 Options: `--model`, `--out`, `--no-judge`. Other agents use the same keys as the [coordinator evals](../coordinator/README.md). Runs cost model usage. Results stay out of git.
