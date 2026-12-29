@@ -134,11 +134,11 @@ export function ProjectChatActivity() {
   const timeline = useProjectChatTimeline();
   const recipient = useProjectChatRecipient();
   if (!timeline || !recipient) return null;
+  const selectable = new Set(recipient.agents.map((agent) => agent.id));
   const working = timeline.otherLanes.filter((lane) => lane.working);
-  const asking = timeline.otherLanes.filter((lane) => lane.mine && lane.pendingQuestions > 0
-    && recipient.agents.some((agent) => agent.id === lane.agentId));
-  const stuck = timeline.otherLanes.filter((lane) => lane.mine && lane.needsRetry
-    && recipient.agents.some((agent) => agent.id === lane.agentId));
+  const mine = timeline.otherLanes.filter((lane) => lane.mine && selectable.has(lane.agentId));
+  const asking = mine.filter((lane) => lane.pendingQuestions > 0);
+  const stuck = mine.filter((lane) => lane.needsRetry);
   if (!timeline.failed && stuck.length === 0 && working.length === 0 && asking.length === 0) return null;
   return (
     <div

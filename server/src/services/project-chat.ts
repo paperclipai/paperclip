@@ -23,7 +23,6 @@ import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
 
 export type ProjectChatCursor = { at: string; id: string };
 
-const MAX_LANES = 500;
 const EXCERPT_LENGTH = 160;
 const ROOM_MESSAGE_LIMIT = 16;
 const ROOM_BODY_LENGTH = 600;
@@ -58,7 +57,12 @@ function cursorCondition(createdAt: SQL, id: SQL, cursor: ProjectChatCursor | nu
 async function loadLanes(db: Db, input: {
   companyId: string; projectId: string; actor: AuthorizationActor; excludeLaneId?: string; readerAgentId?: string;
 }) {
-  const readable = await issueReadSqlCondition(db, input.actor);
+  const { userId } = input.actor;
+  const readers: AuthorizationActor[] = [input.actor];
+  if (input.readerAgentId) {
+    readers.push({ type: "agent", agentId: input.readerAgentId, companyId: input.companyId, onBehalfOfUserId: userId, source: "agent_jwt" });
+  }
+  const readable = await Promise.all(readers.map((reader) => issueReadSqlCondition(db, reader)));
   const rows = await db.select({
     issueId: issues.id,
     agentId: sql<string>`${issues.conversationAgentId}`,
@@ -83,16 +87,10 @@ async function loadLanes(db: Db, input: {
       eq(issues.companyId, input.companyId),
       eq(issues.conversationProjectId, input.projectId),
       isNull(issues.hiddenAt),
-      readable,
+      ...readable,
       input.excludeLaneId ? sql`${issues.id} <> ${input.excludeLaneId}` : undefined,
     ))
-    .orderBy(desc(issues.updatedAt), desc(issues.id))
-    .limit(MAX_LANES);
-  const { userId } = input.actor;
-  const readers: AuthorizationActor[] = [input.actor];
-  if (input.readerAgentId) {
-    readers.push({ type: "agent", agentId: input.readerAgentId, companyId: input.companyId, onBehalfOfUserId: userId, source: "agent_jwt" });
-  }
+    .orderBy(desc(issues.updatedAt), desc(issues.id));
   let visibleAgents = [...new Map(rows.map(({ agentPrivacy }) => [agentPrivacy.id, agentPrivacy])).values()];
   for (const reader of readers) visibleAgents = await filterReadableAgentsForPrivacy(db, input.companyId, reader, visibleAgents);
   const visibleIds = new Set(visibleAgents.map((agent) => agent.id));
@@ -250,11 +248,8 @@ export async function listProjectChatTimeline(db: Db, input: {
       createdAt: new Date(row.at).toISOString(),
     };
   });
-  const redactions = createRunSecretRedactionRegistry(db);
-  const laneIdsInPage = [...new Set(entries.flatMap((entry) => entry.laneId ?? []))];
-  const redactedById = new Map((await Promise.all(laneIdsInPage.map((laneId) =>
-    redactions.redactForIssue(companyId, laneId, entries.filter((entry) => entry.laneId === laneId)),
-  ))).flat().map((entry) => [entry.id, entry]));
+  const redact = await createRunSecretRedactionRegistry(db)
+    .prepareRedactorForIssues(companyId, entries.flatMap((entry) => entry.laneId ?? []));
   const pending = new Map(pendingRows.map((row) => [row.laneId, row.count]));
   return {
     lanes: laneRows.map(({ runStatus, ...lane }): ProjectChatLane => ({
@@ -263,7 +258,7 @@ export async function listProjectChatTimeline(db: Db, input: {
       working: runStatus === "queued" || runStatus === "running",
       pendingQuestions: pending.get(lane.issueId) ?? 0,
     })),
-    entries: entries.map((entry) => redactedById.get(entry.id) ?? entry).reverse(),
+    entries: entries.map((entry) => entry.laneId ? redact(entry.laneId, entry) : entry).reverse(),
     nextCursor: found.length > limit && last
       ? Buffer.from(JSON.stringify({ at: last.at, id: last.id })).toString("base64url")
       : null,

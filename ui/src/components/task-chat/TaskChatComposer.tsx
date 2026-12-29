@@ -173,6 +173,7 @@ interface TaskChatComposerProps {
     submitLabel: string;
     errorAction?: string;
     canSubmitWithoutBody?: boolean;
+    awaitingConfirmation?: boolean;
     header?: ReactNode;
     details?: ReactNode;
     contextBar?: ReactNode;
@@ -807,7 +808,7 @@ export function TaskChatComposer({
   }, [draftKey]);
 
   const projectRecipient = useProjectChatRecipient();
-  const awaitingConfirmation = Boolean(replayableRequest(uncertainSubmission, draftOwner));
+  const awaitingConfirmation = Boolean(creation?.awaitingConfirmation) || Boolean(replayableRequest(uncertainSubmission, draftOwner));
   const projectChatHandle: ProjectChatComposerHandle = {
     blockedReason() {
       if (queuedEdit) return "Finish editing your message before you change who it goes to.";

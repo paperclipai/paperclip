@@ -397,6 +397,15 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(await loadProjectChatRoomContext(db, { companyId, issueId: task[0]!.id, agentId: mayerId })).toBeNull();
     });
 
+    it("leaves a private conversation out of the background of an agent without access to it", async () => {
+      await say(lanes.danaCliptoon!, { user: dana }, "Keep the merger quiet", 6);
+      await db.update(issues).set({ visibility: "private" }).where(eq(issues.id, lanes.danaCliptoon!));
+      expect((await readTimeline(dana)).entries.some((entry) => entry.body === "Keep the merger quiet")).toBe(true);
+      expect((await readTimeline(sam)).entries.some((entry) => entry.body === "Keep the merger quiet")).toBe(false);
+      expect(await loadProjectChatRoomContext(db, { companyId, issueId: lanes.danaMayer!, agentId: mayerId })).not.toContain("Keep the merger quiet");
+      await db.update(issues).set({ visibility: "open" }).where(eq(issues.id, lanes.danaCliptoon!));
+    });
+
     it("tells people which conversation waits for an answer or needs another try", async () => {
       await db.insert(issueThreadInteractions).values({
         companyId, issueId: lanes.danaCliptoon!, kind: "ask_user_questions", status: "pending", title: "Which colour?",
@@ -435,6 +444,13 @@ const support = await getEmbeddedPostgresTestSupport();
       expect((await Promise.all(attempts)).map((response) => response.status)).toEqual(attempts.map(() => 403));
       const [stored] = await db.select().from(issues).where(eq(issues.id, lanes.danaMayer!));
       expect(stored!.title).not.toBe("Mine now");
+      const [run] = await db.insert(heartbeatRuns).values({
+        companyId, agentId: mayerId, invocationSource: "assignment", status: "succeeded", contextSnapshot: { issueId: lanes.danaMayer },
+      }).returning();
+      for (const control of ["cancel", `runtime-requests/${randomUUID()}/resolve`]) {
+        await request(as(sam)).post(`/api/heartbeat-runs/${run!.id}/${control}`).send({}).expect(403);
+        await request(as(dana)).post(`/api/heartbeat-runs/${run!.id}/${control}`).send({}).expect(404);
+      }
       await request(as(dana)).put(`${lane}/title`).send({ title: "Launch" }).expect(200);
       await request(as(sam)).post(`${lane}/read`).send({}).expect(200);
     });

@@ -248,6 +248,12 @@ vi.mock("@/components/coordinator/CoordinatorPresentation", () => ({
   useCoordinatorPresentation: () => true,
 }));
 
+vi.mock("@/components/MarkdownBody", () => ({ MarkdownBody: ({ children }: { children: ReactNode }) => <p>{children}</p> }));
+
+vi.mock("@/components/project-chat/ProjectChatPeopleComposer", () => ({
+  ProjectChatPeopleComposer: () => <div data-testid="mock-people-composer"><ComposerStandIn /></div>,
+}));
+
 vi.mock("@/pages/IssueDetail", () => ({
   TaskDetailSurface: (props: {
     conversation?: {
@@ -296,6 +302,7 @@ describe("ProjectChatView", () => {
 
   beforeEach(() => {
     window.localStorage.clear();
+    window.sessionStorage.clear();
     clearProjectChatPreferenceMemory();
     vi.mocked(agentsApi.list).mockResolvedValue(AGENTS);
     vi.mocked(projectsApi.getChat).mockReset().mockImplementation(async (projectId, agentId) => laneIssue(projectId, agentId));
@@ -548,6 +555,26 @@ describe("ProjectChatView", () => {
     await pick("Alpha");
     expect(composer.refuse).toHaveBeenCalledWith("Remove the files first.");
     expect(surfaceAgent()).toBe("agent-mayer");
+  });
+
+  it("keeps the messages and the people composer when no agent is left", async () => {
+    vi.mocked(agentsApi.list).mockResolvedValue(AGENTS.map((agent) => ({ ...agent, status: "terminated" })));
+    vi.mocked(projectsApi.listChatTimeline).mockResolvedValue({
+      lanes: [], nextCursor: null,
+      entries: [{
+        id: "old-answer", kind: "message", laneId: "lane-old", body: "The page is live",
+        author: { type: "agent", id: "agent-mayer", name: "Mayer" }, recipient: { type: "user", id: USER_ID, name: "Dana" },
+        replyTo: null, attachments: [], createdAt: "2026-01-01T00:00:00.000Z",
+      }],
+    });
+    renderProject(PROJECT_A);
+    await vi.waitFor(() => expect(container.querySelector('[data-testid="mock-people-composer"]')).not.toBeNull());
+    expect(container.textContent).toContain("The page is live");
+    expect(container.textContent).toContain("No active agents available for this project.");
+    expect(picker()?.textContent).toContain("Only people");
+    act(() => selectRecipient("agent:agent-mayer", "> Mayer: The page is live"));
+    expect(composer.addText).toHaveBeenCalledWith("> Mayer: The page is live");
+    expect(picker()?.textContent).toContain("Only people");
   });
 
   it("remembers people only, and a link to an agent's conversation wins over it", async () => {

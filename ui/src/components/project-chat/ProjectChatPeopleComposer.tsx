@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { projectsApi } from "@/api/projects";
 import { TaskChatComposer } from "@/components/task-chat/TaskChatComposer";
 import { useToastActions } from "@/context/ToastContext";
 import { loadDraft, saveDraft } from "@/lib/composer-draft";
+import { classifySendFailure } from "@/lib/pending-send";
 import { queryKeys } from "@/lib/queryKeys";
 import { createUuid } from "@/lib/uuid";
 import { useProjectChatIdentity, useProjectChatRecipient } from "./project-chat-room";
@@ -40,7 +41,11 @@ export function ProjectChatPeopleComposer({ mobile }: { mobile: boolean }) {
   const queryClient = useQueryClient();
   const { pushToast } = useToastActions();
   const [value, setValue] = useState(() => loadDraft(draftKey));
-  const attemptRef = useRef<Attempt | null>(loadAttempt(attemptKey));
+  const [attempt, setAttempt] = useState(() => loadAttempt(attemptKey));
+  const keepAttempt = (next: Attempt | null) => {
+    setAttempt(next);
+    saveAttempt(attemptKey, next);
+  };
   useEffect(() => saveDraft(draftKey, value), [draftKey, value]);
 
   const refuseFiles = useCallback(() => {
@@ -51,12 +56,15 @@ export function ProjectChatPeopleComposer({ mobile }: { mobile: boolean }) {
   const { companyId, projectId } = identity;
   const send = async (submitted: string) => {
     const body = submitted.trim();
-    const attempt = attemptRef.current?.body === body ? attemptRef.current : { id: createUuid(), body };
-    attemptRef.current = attempt;
-    saveAttempt(attemptKey, attempt);
-    await projectsApi.postChatMessage(projectId, { body, clientRequestId: attempt.id });
-    attemptRef.current = null;
-    saveAttempt(attemptKey, null);
+    const current = attempt?.body === body ? attempt : { id: createUuid(), body };
+    keepAttempt(current);
+    try {
+      await projectsApi.postChatMessage(projectId, { body, clientRequestId: current.id });
+    } catch (error) {
+      if (classifySendFailure(error) === "rejected") keepAttempt(null);
+      throw error;
+    }
+    keepAttempt(null);
     setValue((current) => (current.startsWith(submitted) ? current.slice(submitted.length).trimStart() : current));
     void queryClient.invalidateQueries({ queryKey: queryKeys.projectChat.timeline(companyId, projectId) });
   };
@@ -67,7 +75,11 @@ export function ProjectChatPeopleComposer({ mobile }: { mobile: boolean }) {
       placeholder="Message the people in this project"
       creation={{
         value,
-        onChange: setValue,
+        onChange: (next) => {
+          setValue(next);
+          if (!next.trim()) keepAttempt(null);
+        },
+        awaitingConfirmation: attempt !== null,
         onSubmit: send,
         submitLabel: "Send",
         errorAction: "send the message",

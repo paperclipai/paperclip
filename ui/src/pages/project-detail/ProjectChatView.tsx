@@ -6,6 +6,7 @@ import { accountSessionQueryOptions, useAccountIdentity } from "@/api/companies-
 import { projectsApi } from "@/api/projects";
 import { CoordinatorProjectTasksPanel } from "@/components/coordinator/CoordinatorProjectTasksPanel";
 import { usePrimaryAgentPresentation } from "@/components/primary-agent/PrimaryAgentPresentation";
+import { ProjectChatPeopleRoom } from "@/components/project-chat/ProjectChatPeopleRoom";
 import {
   PROJECT_CHAT_PEOPLE,
   ProjectChatIdentityContext,
@@ -327,9 +328,9 @@ export function ProjectChatView({
   }, [activeRoster, activeAgent?.id, myLaneAgentIds, memberships.isSuccess, memberships.data]);
   const agentById = useMemo(() => new Map(roster.map((agent) => [agent.id, agent])), [roster]);
 
-  const recipientValue: ProjectChatRecipientValue | null = peopleOnly
+  const recipientValue: ProjectChatRecipientValue = peopleOnly || !activeAgent
     ? PROJECT_CHAT_PEOPLE
-    : activeAgent ? `agent:${activeAgent.id}` : null;
+    : `agent:${activeAgent.id}`;
   const composerRef = useRef<RefObject<ProjectChatComposerHandle> | null>(null);
   const waitingChoice = useRef<{ value: ProjectChatRecipientValue; quote: string } | null>(null);
   const focusNextComposer = useRef(false);
@@ -341,8 +342,8 @@ export function ProjectChatView({
     waitingChoice.current = null;
   }, [prefScopeKey]);
 
-  const selectRecipient = useCallback((value: ProjectChatRecipientValue, quote = "") => {
-    if (!recipientValue) return;
+  const selectRecipient = useCallback((wanted: ProjectChatRecipientValue, quote = "") => {
+    const value = activeRoster.some((agent) => `agent:${agent.id}` === wanted) ? wanted : PROJECT_CHAT_PEOPLE;
     const composer = composerRef.current?.current;
     if (value === recipientValue) {
       waitingChoice.current = null;
@@ -387,7 +388,7 @@ export function ProjectChatView({
       }, { replace: true });
     }
     void client.invalidateQueries({ queryKey: queryKeys.projectChat.timeline(companyId, project.id) }, { cancelRefetch: false });
-  }, [recipientValue, draftKeyFor, resolvedAgentId, prefScopeKey, companyId, userId, project.id, linkedAgentId, setSearchParams, client]);
+  }, [activeRoster, recipientValue, draftKeyFor, resolvedAgentId, prefScopeKey, companyId, userId, project.id, linkedAgentId, setSearchParams, client]);
 
   const registerComposer = useCallback((handle: RefObject<ProjectChatComposerHandle>) => {
     composerRef.current = handle;
@@ -411,7 +412,7 @@ export function ProjectChatView({
     if (!sent) waitingChoice.current = null;
     else if (waiting) selectRecipient(waiting.value, waiting.quote);
   }, [selectRecipient]);
-  const recipient = useMemo<ProjectChatRecipient | null>(() => recipientValue ? {
+  const recipient = useMemo<ProjectChatRecipient>(() => ({
     value: recipientValue,
     label: recipientValue === PROJECT_CHAT_PEOPLE ? "only people" : activeAgent?.name ?? "",
     agents: orderedAgents,
@@ -419,7 +420,7 @@ export function ProjectChatView({
     select: selectRecipient,
     registerComposer,
     flush: flushRecipient,
-  } : null, [recipientValue, activeAgent?.name, orderedAgents, draftKeyFor, selectRecipient, registerComposer, flushRecipient]);
+  }), [recipientValue, activeAgent?.name, orderedAgents, draftKeyFor, selectRecipient, registerComposer, flushRecipient]);
   const identity = useMemo<ProjectChatIdentity>(
     () => ({ companyId, projectId: project.id, currentUserId: userId, agentById }),
     [companyId, project.id, userId, agentById],
@@ -592,28 +593,30 @@ export function ProjectChatView({
     );
   }
 
-  if (!activeAgent) {
+  if ((activeAgent && chat.isPending) || timelinePending) {
     return (
-      <div className="mx-auto flex max-w-md flex-col items-start gap-3 py-12">
-        <p className="text-sm font-medium text-foreground">No active agents available for this project.</p>
-        <p className="text-sm text-muted-foreground">
-          Create or resume an agent to start chatting in {project.name}.
-        </p>
-        <div className="flex items-center gap-2">
-          <Button variant="outline" size="sm" asChild>
-            <Link to="/agents/all">Browse agents</Link>
-          </Button>
-          <Button variant="ghost" size="sm" asChild>
-            <Link to={projectDetailHref(canonicalProjectRef, "general")}>Project settings</Link>
-          </Button>
-        </div>
-      </div>
+      <p className="py-4 text-sm text-muted-foreground">Loading conversation…</p>
     );
   }
 
-  if (chat.isPending || timelinePending) {
+  if (!activeAgent) {
     return (
-      <p className="py-4 text-sm text-muted-foreground">Loading conversation…</p>
+      <ProjectChatRoom identity={identity} timeline={timeline} recipient={recipient} laneAgentName="">
+        <ProjectChatPeopleRoom mobile={isMobile}>
+          <p className="text-sm font-medium text-foreground">No active agents available for this project.</p>
+          <p className="text-sm text-muted-foreground">
+            You can still write to the people here. Create or resume an agent to work in {project.name}.
+          </p>
+          <div className="flex items-center gap-2">
+            <Button variant="outline" size="sm" asChild>
+              <Link to="/agents/all">Browse agents</Link>
+            </Button>
+            <Button variant="ghost" size="sm" asChild>
+              <Link to={projectDetailHref(canonicalProjectRef, "general")}>Project settings</Link>
+            </Button>
+          </div>
+        </ProjectChatPeopleRoom>
+      </ProjectChatRoom>
     );
   }
 
@@ -636,7 +639,7 @@ export function ProjectChatView({
 function ProjectChatRoom({ identity, timeline, recipient, laneAgentName, children }: {
   identity: ProjectChatIdentity;
   timeline: ProjectChatTimeline;
-  recipient: ProjectChatRecipient | null;
+  recipient: ProjectChatRecipient;
   laneAgentName: string;
   children: ReactNode;
 }) {
