@@ -385,6 +385,9 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
             }
           }));
         } catch(error) {if(ports.get(runId)?.token===token)ports.delete(runId);throw error;}
+        if (execution.provider.kind === "grok_bot" && existing?.bindingId === ref.bindingId &&
+            existing.bindingGeneration === ref.bindingGeneration && existing.controllerGeneration < owner.controllerGeneration &&
+            (existing.status === "offered" || existing.status === "accepted")) publishAssignmentProgress();
         let timer:NodeJS.Timeout|undefined;
         let draining = false, queued = false;
         const kick = () => {

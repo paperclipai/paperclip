@@ -1,5 +1,6 @@
 import { applyPendingMigrations } from "@paperclipai/db";
 import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
+import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { createGrokRoutineDispatcher } from "../services/grok-bot/dispatcher.js";
@@ -1750,6 +1751,74 @@ describe("durable Dot Runner integration", () => {
     await expect(f.broker.read(f.principal, assignment.id)).rejects.toThrow("execution authority");
     await f.events.unsubscribe(f.principal, f.subscription); await f.events.stop();
   }, 30000);
+
+  it("keeps a pending Grok acceptance fenced and recoverable through controller handoff", async () => {
+    const f = await fixture({ provider: "grok_bot" });
+    const { run, assignment } = await offeredWork(f);
+    const [task] = await db.insert(issues).values({
+      companyId: f.company.id, title: "Recover a single pending acceptance", status: "in_progress",
+      assigneeAgentId: f.agent.id, executionRunId: run.id,
+    }).returning({ id: issues.id });
+    const issueId = task!.id;
+    const companyId = f.company.id;
+    const owner = and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, run.id));
+    await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: issueId,
+      nativeSessionId: assignment.normalizedSessionId }).where(eq(heartbeatRuns.id, run.id));
+    await db.insert(nativeRunFinalizations).values({ runId: run.id, companyId, issueId, phase: "observed",
+      controllerGeneration: assignment.controllerGeneration, leaseExpiresAt: new Date(Date.now() + 60_000) });
+    const requestId = randomUUID();
+    const assignmentId = assignment.id;
+    const tools = createDotRunnerMcpTools(db);
+    const status = () => tools.callTool(f.principal, "paperclip_grok_operation_status", { assignmentId, requestId });
+    const read = () => tools.callTool(f.principal, "paperclip_grok_read", { assignmentId });
+    const port = f.broker.port({ binding: { companyId, agentId: f.agent.id, runId: run.id, issueId },
+      provider: { kind: "grok_bot", binding: f.snapshot } });
+    const send = vi.fn(async () => {});
+    let detach: (() => Promise<void>) | undefined;
+    try {
+      await expect(f.broker.operation(f.principal, assignmentId, requestId, "accept", {}))
+        .resolves.toMatchObject({ status: "pending", requestId });
+      await port.settle({ sourceEventId: randomUUID(), payload: { requestId, binding: { ...f.snapshot, runId: run.id,
+        normalizedSessionId: assignment.normalizedSessionId, turnId: assignment.turnId, assignmentRevision: assignment.revision },
+        outcome: { status: "accepted" } } } as Parameters<typeof port.settle>[0]);
+      const reconnecting = { outcome: "completed", result: { status: "pending", phase: "reconnecting",
+        retryAfterMs: 5000, message: expect.stringContaining("same") } };
+      await db.update(nativeRunFinalizations).set({ recoveryState: "awaiting_runner_reattach",
+        recoveryHistory: [{ disposition: "restart_suspended", at: new Date().toISOString() }], leaseExpiresAt: new Date(Date.now() - 100) }).where(owner);
+      await expect(status()).resolves.toMatchObject(reconnecting);
+      await db.update(nativeRunFinalizations).set({ controllerGeneration: assignment.controllerGeneration + 1,
+        recoveryHistory: [{ disposition: "reattach_remote_runner", at: new Date().toISOString() }], leaseExpiresAt: new Date(Date.now() + 60_000) }).where(owner);
+      await expect(status()).resolves.toMatchObject(reconnecting);
+      await expect(read()).resolves.toMatchObject(reconnecting);
+      await expect(f.broker.operation(f.principal, assignmentId, randomUUID(), "finish", {})).rejects.toThrow();
+      const receipts = () => db.select({ requestId: dotRunnerOperations.requestId, observedAt: dotRunnerOperations.observedAt })
+        .from(dotRunnerOperations).where(and(eq(dotRunnerOperations.companyId, companyId), eq(dotRunnerOperations.assignmentId, assignmentId)));
+      expect(await receipts()).toEqual([{ requestId, observedAt: null }]);
+      await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
+      await expect(status()).rejects.toThrow("execution authority");
+      await db.update(issues).set({ executionRunId: run.id }).where(eq(issues.id, issueId));
+      await expect(port.attach(send, undefined, false)).rejects.toThrow("checkpoint");
+      await expect(status()).resolves.toMatchObject(reconnecting);
+      const progress = vi.fn();
+      const unsubscribe = subscribeCompanyLiveEvents(companyId, progress);
+      try {
+        detach = await port.attach(send, undefined, true);
+        expect(progress).toHaveBeenCalledWith(expect.objectContaining({
+          type: "heartbeat.run.progress", payload: expect.objectContaining({ issueId, runId: run.id, executionProjectionChanged: true }),
+        }));
+      } finally {
+        unsubscribe();
+      }
+      await expect(status()).resolves.toMatchObject({ result: { status: "accepted" } });
+      expect(await receipts()).toEqual([{ requestId, observedAt: expect.any(Date) }]);
+      expect(send).not.toHaveBeenCalled();
+      await db.update(dotRunnerAssignments).set({ status: "fenced" }).where(eq(dotRunnerAssignments.id, assignmentId));
+      await expect(status()).rejects.toThrow("Assignment authority");
+    } finally {
+      await detach?.();
+      await f.events.stop();
+    }
+  }, 30_000);
 
   it("checks the Grok controller in one read and rechecks the lease after waiting for the issue lock", async () => {
     const f = await fixture({ provider: "grok_bot" }), { run, assignment } = await offeredWork(f);
