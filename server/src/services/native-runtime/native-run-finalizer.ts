@@ -514,6 +514,7 @@ async function recordRetryableFailure(input: {
         ? ("cancelled" as const)
         : ("failed" as const);
   let terminalRunToEmit: typeof heartbeatRuns.$inferSelect | null = null;
+  let beforeTerminal: typeof heartbeatRuns.$inferSelect | undefined;
   const admitted = input;
   const outcome = await retryTransientLockContention(() => input.db.transaction(async (tx) => {
     input = admitted;
@@ -745,7 +746,10 @@ async function recordRetryableFailure(input: {
       .where(eq(heartbeatRuns.id, input.run.id))
       .returning();
     if (projectsTerminalStatus && updatedRun) await settleNativeTerminalWake(tx as unknown as Db, updatedRun);
-    if (projectsTerminalStatus) terminalRunToEmit = updatedRun ?? null;
+    if (projectsTerminalStatus) {
+      terminalRunToEmit = updatedRun ?? null;
+      beforeTerminal = currentRun;
+    }
     let workspaceFinalizationBlock: Record<string, unknown> | undefined;
     if (supersededByNewerRun) {
       await issueRecoveryActionService(
@@ -839,7 +843,7 @@ async function recordRetryableFailure(input: {
     };
   }));
   if (terminalRunToEmit) {
-    await emitAgentTaskRun(input.db, terminalRunToEmit);
+    await emitAgentTaskRun(input.db, terminalRunToEmit, beforeTerminal);
     void reportRunFailure(input.db, terminalRunToEmit);
   }
   return {
@@ -2406,11 +2410,11 @@ export async function finalizeNativeRun(input: {
             !alreadyEmittedByCommittedDecision &&
             projection && projection.after.status !== projection.before.status
           ) {
-            await emitAgentTaskRun(input.db, projection.after);
+            await emitAgentTaskRun(input.db, projection.after, projection.before);
             void reportRunFailure(input.db, projection.after);
           } else if (input.projectRunStatus && !alreadyEmittedByCommittedDecision && projection
             && isNewTerminalRunFailure(projection.before, projection.after)) {
-            void emitAgentTaskRun(input.db, projection.after);
+            void emitAgentTaskRun(input.db, projection.after, projection.before);
             void reportRunFailure(input.db, projection.after);
           }
         })(),

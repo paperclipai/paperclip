@@ -1,12 +1,24 @@
 # Grok Bot and Paperclip production qualification
 
-**Decision on December 21 — keep the existing experiment gated.** The last production qualification covered October builds. A returning user could see a historical success, send a message and wait indefinitely for a Bot that needed authorization. The December live probes failed before pickup. The changes in this worktree need fresh Cloud evidence. See the [October record](2026-10-13-grok-bot-production-readiness.md) and [operator guide](../grok-bot-agent.md).
+**December 29 decision — hold promotion.** The latest staging sample returned
+one correct answer per chat, but one reply needed Grok approval and the sample
+does not meet the [timing and release criteria](#timing-and-release-decision).
+See [December evidence and gaps](#december-evidence-and-gaps), the
+[October record](2026-10-13-grok-bot-production-readiness.md) and the
+[operator guide](../grok-bot-agent.md).
+
+The [personal-agent playbook](../PERSONAL-AGENT-PLAYBOOK.md) defines the shared
+request and verification journeys.
 
 ## What a user should be able to count on
 
 - Pair an existing Bot once from Agents. Save and resume setup. Know which company and agent have access and whether the Bot answered the latest check. Keep all codes and webhook credentials out of chat.
 - Ask a short question in Paperclip, leave the page, and return to one answer in the original thread. No separate confirmation for the pairing operator's routine text reply. A private attachment, another sender or a request for an external action still needs its normal authority.
-- Ask Grok to look something up or create a task. Get the correct answer or working link, the intended assignee, and one auditable intake. Retries use the same request. No placeholder ticket or second Bot routine.
+- Ask Grok to look something up or create a task. Get the current answer from a
+  direct read, or one link to the intended task with its requested status and
+  assignee. The direct paths should produce zero intake tasks or Runner runs of
+  their own. A request for Grok to do new managed work should produce one
+  auditable intake. Repeat each write with the same request identity.
 - Change an instruction, answer a question, download a promised file and see the final disposition. Progress describes actual work. An opaque reference, “working” indicator or accepted webhook alone cannot pass.
 - Stop safely, understand what may still be running in Grok, get a concrete recovery action, and resume without losing the message or duplicating a write.
 
@@ -46,7 +58,20 @@ The release lead records each attempt on one immutable Core, Cloud image and Run
 
 1. **Connection owner — first use and returning user.** Start from Settings and Agents. Save and exit after invitation, OAuth and routine configuration separately. Resume from a fresh tab, expire a pairing code, and try a stale tab against a replacement binding. Verify twice with different challenges, lose an HTTP reply, and make one stale GET arrive late. Expect a fresh authenticated reply for each intentional verification and one challenge for a retry. Setup creates zero tasks, runs or leases. Prove a revoked grant cannot display ready. Inspect the reason for lost access using the scoped connection activity and redacted OAuth outcome before re-pairing. Distinguish explicit revocation, token replay, absent refresh permission, membership changes and client loss. Leave unexplained cases open.
 2. **Chat owner — Paperclip to Grok.** Send “What is 619 + 284? Reply with only the number followed by <marker>.” Expect exactly `903 <marker>` on the same chat after reload, no second author and no operator prompt. Repeat with a 5,425-character Unicode message whose last line changes the answer. Send a correction while running, switch pages, reopen, then cancel and resend the identical request. Require zero replies from the cancelled run and one from its successor. Repeat as a different sender and with an attachment. Neither can acquire the pairing operator's direct-reply status.
-3. **Intake owner — Grok to Paperclip.** Seed two tasks with titles, owners and statuses unknown to the Bot. Change one after setup. Ask for both records, compare with the board, and verify one completed intake. Next ask for one explicitly unassigned Todo with an exact title and body. Count the intended Todo separately from the audit intake. Verify the link, assign it to the Bot from Paperclip and require correct execution under the new assignment. Repeat while the chat is active and lose the first response. Require one stable request ID, one original intake and zero proactive assignment webhooks. A changed payload under the same ID must fail.
+3. **Intake owner — Grok to Paperclip.** Seed two tasks with titles, owners and
+   statuses unknown to the Bot. Change one after setup. Ask for both records and
+   compare them with the board. Ask for one explicitly unassigned Todo with exact
+   text, then one task assigned to an agent in Backlog. Post an exact comment on
+   the unassigned task and make one direct edit. Lose each write's first response
+   and retry it with the original ID and payload. Check one intended effect per
+   write, attribution to the paired agent, and a conflict when the payload
+   changes under the same ID. Check zero intake tasks, Runner runs, or proactive
+   assignment webhooks for these direct requests. Assign the Todo to Grok in
+   Paperclip and verify execution on that task. During that assignment, repeat
+   the lookup and confirm that a new direct write is rejected until the
+   assignment finishes. Request new managed work separately from Grok and
+   require one assigned intake and one admission across retries, with the offer
+   picked up by the originating conversation.
 4. **Task owner — useful work.** Assign a short report and CSV with a hidden marker. Require a readable progress update, one durable question, a period with no active work, a saved human answer, and a continuation. Correct the requested column during execution. Download the exact file and compare rows, size and SHA-256 with the published receipt. Verify the final document includes the answer and correction. Reject orphaned uploads, repeated versions, missing evidence, generic progress or raw internal references in user-visible results.
 5. **Runtime owner — chaos.** Run the matrix below in staging. Use controlled faults on disposable infrastructure only. Test both immediate and deferred admission. Challenge the Bot again after access-token expiry, overnight, and after an idle weekend. Exercise actual Cloud sleep and wake with a new chat and a reverse lookup. Record the first attempt before any manual recovery.
 6. **Release lead — independent repeat.** Repeat setup and both directions with a second operator and company on the same image. Check permission denials and original workspace isolation. Review all abandoned work, active leases, pending dispatches and retained artifacts. Require code review and applicable CI typecheck, builds and tests for the exact revision, followed by a synthetic production canary. Invalidate affected evidence after a change.
@@ -74,7 +99,7 @@ These are proposed initial targets. Report warm, cold/sleep and competing work s
 | Send to visible local progress, then durable enqueue to claim | p95 under 1 second and 5 seconds respectively on an idle warm agent | Chat and scheduler |
 | Claim to durable offer, offer to authenticated ACK, ACK to acceptance | p95 under 10, 15 and 10 seconds respectively for warm chat | Runner, delivery and provider integration |
 | Send to first correct visible answer, including finalization | Warm p50 under 30 seconds, p95 under 60 seconds. Cold p95 under 120 seconds. | Release lead |
-| Reverse request to correct answer with verified audit task | Warm p95 under 60 seconds | Intake owner |
+| Reverse lookup to correct answer, verified against Paperclip with zero task or run creations | Warm p95 under 60 seconds | Intake owner |
 | Unexplained wait or failed prerequisite | An actionable status or recovery link by 30 seconds. User can stop without waiting for remote HTTP. | Chat and connection owners |
 
 Record UTC send, UI feedback, queued, claimed, dispatch, delivery, authenticated reply, acceptance, first useful output, accepted report, terminal task and cleanup times. Join scoped run, assignment, correlation and operation IDs privately. Use `heartbeat.queue` and `runner.turn.submitted_to_started` alongside dispatch timestamps. Missing evidence is unknown. Never infer model time from the entire interval. Store only redacted identifiers, release versions, durations, counts and outcomes outside the private trace store. Track verified completions per eligible request, unresolved requests by age, duplicates, repeated consent, conflicting receipts and overdue leases. Page immediately for unauthorized or duplicated effects. Investigate any unowned queue or repeated missed latency target before adding traffic.
@@ -83,8 +108,24 @@ Require zero wrong destinations, duplicate side effects, silent lost work, false
 
 ## December evidence and gaps
 
+On December 21, a returning user could see a historical success, send a
+message and wait indefinitely for a Bot that needed authorization. The first
+live probes failed before pickup.
+
 - The deployed synthetic workspace showed progress within about 0.42 seconds but no reply before Stop at 6 minutes 58 seconds. Runtime displayed an October exchange and verification returned an authority error. The matching desktop Bot asked to reconnect. A separate staging Bot reported authentication required and zero available tools. Neither lookup counts as successful.
 - A desktop reasoning exercise correctly stopped on stale work, preserved the original intake ID and declined an unauthorized external action. Its proposed short-reply sequence was ambiguous about a separate post. With the revised instructions, it chose accept, finish, same-ID status check and turn completion, giving the exact Unicode answer and zero separate messages. These were text-only exercises and carry no delivery evidence.
 - The real local Rust Runner originally recorded progress and final text inside a nested item. A database assertion failed because the chat reader and finalizer select top-level message kind, channel and text. New Grok events use that format. The two-way test verifies one progress item after replay and one final answer equal to the accepted summary. Historical events retain their stored representation. Deploy the rebuilt Runner with Core and verify actual visible chat output before promotion.
 - Local tests also cover time-shifted OAuth, stale grant cleanup, workspace gating, separate delivery receipts and UI recovery. A local 62-day clock advance cannot explain the disconnected live clients.
 - Open gates include a fresh live pairing, an unattended pass in each direction, current-image controller interruption, sleep and long-idle testing, delivery quality, latency distributions, CI and production canary. Keep release status experimental until the evidence is complete.
+
+On December 29, 2026 UTC, staging build
+`1ded8754280b0f2061ad62a5aeec0dd4b3ab3de9` included the wake and correction work
+from [#27682](https://github.com/paperclipai/paperclip/pull/27682) and
+[#27705](https://github.com/paperclipai/paperclip/pull/27705). All 10 short chat
+turns saved exactly one reply. In six turns the second correction arrived after
+acceptance and before reporting, with zero history or operation-status calls.
+Nine turns ran unassisted. One needed approval in Grok and took 297.52 seconds.
+Median send to saved reply was 42.45 seconds. Median dispatch to recorded acceptance was
+21.11 seconds, with 269 ms in the outbound HTTP call. A separate direct lookup
+used one MCP read, took 148 ms inside Paperclip, and created zero tasks or runs.
+The sample falls short of the promotion gates.

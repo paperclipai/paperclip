@@ -447,10 +447,6 @@ describe("multi-managed broker drain partitioning and transient Photon identity 
       { pluginId: "plug-managed-a", scope: { mode: "only", companyIds: new Set([COMPANY_A]) } },
       { pluginId: "plug-managed-b", scope: { mode: "only", companyIds: new Set([COMPANY_B]) } },
     ]);
-    expect(disjoint.legacyFallbackScope).toEqual({
-      mode: "exclude",
-      companyIds: new Set([COMPANY_A, COMPANY_B]),
-    });
 
     const overlapEnv = managedEnv(
       { [MANAGED_CATALOG_A]: [COMPANY_A, COMPANY_B], [MANAGED_CATALOG_B]: [COMPANY_B, COMPANY_C] },

@@ -20,22 +20,30 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function renderHeldLabel(initial: string | null) {
+function renderHeldLabel(initial: string | null, immediateEnd = false) {
   const host = document.createElement("div");
   document.body.append(host);
   const root = createRoot(host);
   const result = { current: null as string | null };
   let label = initial;
-  function Harness() { result.current = useHeldLabel(label); return null; }
-  const rerender = (next: string | null) => { label = next; act(() => root.render(createElement(Harness))); };
+  let immediate = immediateEnd;
+  function Harness() { result.current = useHeldLabel(label, { immediateEnd: immediate }); return null; }
+  const rerender = (next: string | null, nextImmediate = immediate) => {
+    label = next;
+    immediate = nextImmediate;
+    act(() => root.render(createElement(Harness)));
+  };
   unmounts.push(() => { act(() => root.unmount()); host.remove(); });
-  rerender(initial);
+  rerender(initial, immediateEnd);
   return { result, rerender };
 }
 
-it("names every startup stage and the resumed session", () => {
+it("names every startup stage and shows Resuming session instead of Starting agent when resuming", () => {
   for (const stage of RUN_STARTUP_STAGES) expect(RUN_STARTUP_STAGE_LABELS[stage]).toBeTruthy();
+  expect(runStartupStageLabel("getting_ready", true)).toBe("Getting ready");
   expect(runStartupStageLabel("starting_environment")).toBe("Waking up");
+  // An explicit plugin starting_environment report (e.g. a suspended machine genuinely waking) preserves Waking up.
+  expect(runStartupStageLabel("starting_environment", true)).toBe("Waking up");
   expect(runStartupStageLabel("connecting_tools")).toBe("Connecting tools");
   expect(runStartupStageLabel("starting_agent")).toBe("Starting agent");
   expect(runStartupStageLabel("starting_agent", true)).toBe("Resuming session");
@@ -137,4 +145,19 @@ it("keeps the shown label when a change is undone", () => {
   rerender("Getting ready");
   advance(STARTUP_LABEL_MIN_HOLD_MS * 2);
   expect(result.current).toBe("Getting ready");
+});
+
+it("clears startup immediately without held subtitle lag on sub-second warm resumed turns", () => {
+  vi.useFakeTimers();
+  const { result, rerender } = renderHeldLabel("Getting ready", false);
+  expect(result.current).toBe("Getting ready");
+
+  // Claimed warm run arrives at t=120ms and submits turn at t=350ms (< 833ms hold).
+  advance(120);
+  rerender("Resuming session", true);
+  expect(result.current).toBe("Getting ready");
+
+  advance(230);
+  rerender(null, true);
+  expect(result.current).toBeNull();
 });
