@@ -618,6 +618,13 @@ async function explainGeneric(rawSql: any, query: CapturedQuery): Promise<string
     expect(listPlan).not.toContain("Seq Scan on issues");
     expect(listPlan).not.toContain("Seq Scan on issue_comments");
     expect(listPlan).not.toContain("Bitmap Heap Scan on issue_comments");
+
+    const chatAgentId = listRes.body[0].conversationAgentId;
+    await db.update(agents).set({ visibility: "private" }).where(eq(agents.id, chatAgentId));
+    const privateList = await request(app).get(`/api/companies/${companyId}/chats`).expect(200);
+    await db.update(agents).set({ visibility: "open" }).where(eq(agents.id, chatAgentId));
+    expect(privateList.body[0]).toEqual({ ...slugRes.body, conversationAgentStatus: null });
+    expect(privateList.body[1].conversationAgentStatus).toBe("idle");
   }, 60_000);
 
   it("preserves exact parity with withConversationReadState, slug edge cases, creation idempotency, and access control", async () => {

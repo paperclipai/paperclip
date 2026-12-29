@@ -149,7 +149,11 @@ export async function listConversationsWithReadState(
       lastReadAt: issueReadStates.lastReadAt,
     })
     .from(issues)
-    .leftJoin(agents, and(eq(agents.companyId, companyId), eq(agents.id, issues.conversationAgentId)))
+    .leftJoin(agents, and(
+      eq(agents.companyId, companyId),
+      eq(agents.id, issues.conversationAgentId),
+      ne(agents.visibility, "private"),
+    ))
     .leftJoin(
       issueReadStates,
       and(
