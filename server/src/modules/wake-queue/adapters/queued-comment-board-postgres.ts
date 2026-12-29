@@ -1,3 +1,4 @@
+import { withReplyContext } from "../../../services/comment-replies.js";
 import { agentWakeupRequests, agents, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import type { IssueQueuedCommentQueue } from "@paperclipai/shared";
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
@@ -483,8 +484,9 @@ export function createQueuedCommentSteeringAdapter(db: Db): QueuedCommentSteerin
             });
           },
           async deliver(message, identity) {
+            const [withContext] = await withReplyContext(tx, { companyId }, [{ id: commentId, body: message }]);
             delivered ??= await deliverSteeredMessage(db, {
-              executor: tx, companyId, runId: targetRunId, messageId: commentId, message, identity,
+              executor: tx, companyId, runId: targetRunId, messageId: commentId, message: withContext!.body, identity,
             });
             return delivered;
           },

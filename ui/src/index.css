@@ -1,5 +1,6 @@
 @import "./motion-tokens.css";
-@import "tailwindcss";
+@import "tailwindcss" source("./");
+@source "../index.html";
 @plugin "@tailwindcss/typography";
 
 /* offline-recovery:start */
@@ -469,13 +470,11 @@
      hardcoded ms / cubic-bezier in components (enforced by a check script).
      ──────────────────────────────────────────────────────────────────────── */
 
-  /* Shared easing and instant/fast duration primitives are in the imported
-     motion-tokens.css so JavaScript motion uses the same defaults.
+  /* Shared easing and instant/fast/base/slow duration primitives are in the
+     imported motion-tokens.css so JavaScript motion uses the same defaults.
      --motion-ease-out is declared by the decision/quicklook block below. */
 
   /* Duration primitives (tunable) */
-  --motion-duration-base: 240ms;
-  --motion-duration-slow: 360ms;
   --motion-duration-deliberate: 520ms;
 
   /* State/component-scoped — grouped for the tweak panel (tunable) */
@@ -1775,6 +1774,9 @@ html[data-fixed-task-viewport] #root {
   scrollbar-width: thin;
   scrollbar-color: transparent transparent;
 }
+:where(.scrollbar-while-scrolling > *) {
+  scrollbar-color: transparent transparent;
+}
 .scrollbar-while-scrolling::-webkit-scrollbar {
   width: var(--scrollbar-size);
   height: var(--scrollbar-size);
@@ -1832,7 +1834,7 @@ html[data-fixed-task-viewport] #root {
 /* The task-chat shell owns its desktop scroll viewport. Release Layout's
    otherwise-useful reserved main scrollbar gutter so that viewport can meet
    the properties-pane border instead of stopping one scrollbar-width early. */
-#main-content:has([data-task-chat-shell]) {
+.paperclip-app-shell[data-layout-chat] #main-content {
   scrollbar-gutter: auto;
 }
 
@@ -3019,8 +3021,13 @@ a.paperclip-mention-chip::before {
 }
 
 /* Keep the editor's Markdown label intact under the visible chip. */
+.paperclip-mdxeditor-content a.paperclip-mention-chip:has(> [data-mention-display]:not(:empty)) {
+  --mention-label-display: none;
+}
+.paperclip-mdxeditor-content a.paperclip-mention-chip > :not([data-mention-display]) {
+  display: var(--mention-label-display, inline);
+}
 .paperclip-mdxeditor-content [data-mention-display]:empty,
-.paperclip-mdxeditor-content a.paperclip-mention-chip:has(> [data-mention-display]:not(:empty)) > :not([data-mention-display]),
 .paperclip-mdxeditor-content a.paperclip-mention-chip:is([data-mention-kind="issue"], [data-mention-kind="user"])::before {
   display: none;
 }
@@ -4039,7 +4046,6 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
    - components/FileViewerSheet.tsx — half-migrated var(--paperclip-code-highlight-*, fallback) pattern at the time of Batch 1; RESOLVED in Batch 4 via *-resolved wrapper tokens (see the Batch 4 MISC token block below) — no longer allowlisted.
 */
 :root {
-  --hex-959596: #959596; /* Muted feed actor/verb/title text (ActivityFeed.tsx, FeedCard.tsx) — PRIOR-ART-flagged gap cluster, no existing token match. */
   --hex-1d1d1d: #1d1d1d; /* OnboardingWizard.tsx dark decorative panel background, singleton. */
   --hex-22d3ee: #22d3ee; /* OrgChart.tsx agent status dot — 'running' (independent palette from --status-agent-*, see TOKEN-AUDIT.md 1.2). */
   --hex-4ade80: #4ade80; /* OrgChart.tsx agent status dot — 'active'. */
@@ -4156,8 +4162,6 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   --sz-390px: 390px;
   --sz-64px: 64px;
   --sz-3px: 3px; /* Extracted from ui/src/components/ActivityCharts.tsx (gap-[3px]). */
-  --sz-calc-1: calc(100% - 1.5rem); /* Extracted from ui/src/components/ActivityFeed.tsx (w-[calc(100%-1.5rem)]). */
-  --sz-calc-2: calc(100% - 0.75rem); /* Extracted from ui/src/components/ActivityFeed.tsx (w-[calc(100%-0.75rem)]). */
   --sz-16rem: 16rem; /* Extracted from ui/src/components/ActivityFeed.tsx (max-w-[16rem]). */
   --sz-20rem: 20rem; /* AgentSkillReleasePicker.tsx release menu width cap. */
   --sz-18px: 18px; /* Extracted from ui/src/components/ActivityFeed.tsx (p-[18px]). */
@@ -4181,7 +4185,6 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   --sz-5_75rem: 5.75rem; /* Extracted from ui/src/components/BlockedInboxView.tsx (w-[5.75rem]). */
   --sz-12rem: 12rem; /* Extracted from ui/src/components/BlockedInboxView.tsx (max-w-[12rem]). */
   --sz-200px: 200px; /* Extracted from ui/src/components/ChatComposer.test.tsx (max-h-[200px]). */
-  --sz-22px: 22px; /* Extracted from ui/src/components/ChatComposer.test.tsx (max-h-[22px]). */
   --sz-60px: 60px; /* Extracted from ui/src/components/CommentThread.tsx (min-h-[60px]). */
   --sz-220px: 220px; /* Extracted from ui/src/components/CompanySwitcher.tsx (w-[220px]). */
   --sz-88vh: 88vh; /* Extracted from ui/src/components/DocumentAnnotationPanel.tsx (max-h-[88vh]). */
@@ -4271,7 +4274,6 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   --sz-30rem: 30rem; /* Extracted from ui/src/pages/AgentDetail.tsx (w-[30rem]). */
   --sz-38rem: 38rem; /* Extracted from ui/src/pages/AgentDetail.tsx (max-h-[38rem]). */
   --sz-7rem: 7rem; /* Extracted from ui/src/pages/Agents.test.tsx (min-w-[7rem]). */
-  --sz-calc-29: calc(100% + 3rem); /* Extracted from ui/src/pages/BoardChat.tsx (h-[calc(100%+3rem)]). */
   --sz-22rem: 22rem; /* Extracted from ui/src/pages/CompanyEnvironments.tsx (h-[22rem]). */
   --sz-560px: 560px; /* Extracted from ui/src/pages/CompanyExport.tsx (min-h-[560px]). */
   --sz-520px: 520px; /* Extracted from ui/src/pages/CompanyExport.tsx (min-h-[520px]). */
@@ -4616,6 +4618,9 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   overflow-anchor: none;
   scrollbar-gutter: stable;
 }
+.task-chat-scroll-viewport [data-thread-anchor] { contain-intrinsic-block-size: auto none; }
+.group\/runner:has([data-work-disclosure]) .runner-turn-status { display: none; }
+.task-chat-scroll-viewport [data-offscreen-row] { content-visibility: auto; }
 
 .task-chat-loading-shell .animate-pulse {
   animation: none;
@@ -6677,7 +6682,6 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
   height: calc(var(--spacing) * 4.5);
 }
 .coordinator-workspace [data-conversation-text] { font-size: var(--coordinator-body-size); line-height: var(--coordinator-body-leading); }
-.coordinator-workspace [data-conversation-text="progress"] { font-size: var(--text-sm); line-height: var(--text-sm--line-height); }
 .coordinator-workspace [data-conversation-text] .paperclip-markdown { font-size: inherit; line-height: inherit; }
 .coordinator-workspace [data-conversation-text="human"] { background: var(--bubble-human-bg); color: var(--bubble-human-fg); }
 .coordinator-workspace [data-question-answer] { background: var(--card); }
@@ -6912,9 +6916,6 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
   --coordinator-task-radius: var(--radius-xl);
 }
 .coordinator-task-commitment-content { position: relative; min-width: 0; }
-/* A created task in the chat feed is a quiet line: the shell keeps its entry
-   light and draws no card. */
-.coordinator-task-commitment.coordinator-task-commitment-line { border: 0; border-radius: var(--radius-sm); background: transparent; }
 .coordinator-decision-motion { border-radius: var(--radius-lg); box-shadow: var(--coordinator-card-shadow); }
 :where([data-ui-refresh]) :is(.coordinator-decision-motion, .coordinator-decision-card, [data-attention-row]) {
   background-color: var(--decision-surface);
@@ -7002,7 +7003,9 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
 .coordinator-task-light::before { content: ""; position: absolute; inset: 0; background: linear-gradient(110deg, transparent 15%, color-mix(in oklab, var(--coordinator-task-light-cool) 18%, transparent) 37%, color-mix(in oklab, var(--foreground) 20%, transparent) 50%, color-mix(in oklab, var(--coordinator-task-light-warm) 18%, transparent) 63%, transparent 85%); animation: coordinator-task-light-pass var(--coordinator-task-light-duration) var(--coordinator-task-ease) both; }
 :where([data-ui-refresh]) .coordinator-task-light::before { background: linear-gradient(110deg, transparent 15%, color-mix(in oklab, var(--interactive) 18%, transparent) 37%, color-mix(in oklab, var(--foreground) 20%, transparent) 50%, color-mix(in oklab, var(--interactive) 18%, transparent) 63%, transparent 85%); }
 .coordinator-created-task, .coordinator-decision-receipt { display: flex; align-items: center; gap: calc(var(--spacing) * 3); padding: calc(var(--spacing) * 4); color: var(--foreground); transition: background-color var(--motion-fast, 120ms); }
+.coordinator-created-task-list { gap: calc(var(--spacing) * 2); padding: calc(var(--spacing) * 1.5) calc(var(--spacing) * 2); border-radius: var(--radius-md); }
 .coordinator-created-task:hover, .coordinator-decision-receipt:hover { background: var(--accent); }
+.coordinator-created-task-list:active { background: var(--selected, var(--accent)); }
 .coordinator-created-task:focus-visible, .coordinator-decision-receipt:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
 .coordinator-decision-receipt { border: 1px solid var(--border); border-radius: 14px; background: var(--card); padding-block: calc(var(--spacing) * 3); }
 @keyframes coordinator-task-arrive { from { opacity: 0; transform: translateY(var(--coordinator-task-arrive-distance)); } to { opacity: 1; transform: none; } }
@@ -7839,8 +7842,7 @@ html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
   --org-mask-open: white;
   --org-mask-card: black;
 }
-#main-content:has(.agents-surface) { scrollbar-gutter: stable; }
-#main-content:has(.agents-org-surface) { padding: 0; overflow: hidden; }
+.paperclip-app-shell[data-layout-org] #main-content { padding: 0; overflow: hidden; }
 /* Reserve camera-control space in both views so only opacity changes. */
 .agents-org-controls-reveal { opacity: 0; visibility: hidden; pointer-events: none; transition: opacity var(--motion-duration-exit) var(--motion-ease-in), visibility 0s var(--motion-duration-exit); }
 .agents-org-controls-reveal[data-visible="true"] { opacity: 1; visibility: visible; pointer-events: auto; transition: opacity var(--motion-duration-enter) var(--motion-ease-out), visibility 0s; }
@@ -7868,7 +7870,7 @@ html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
   .paperclip-app-shell[data-layout-org] :is(.app-main-row, .app-content-row) { display: flex; flex: 1; min-height: 0; overflow: hidden; }
   .paperclip-app-shell[data-layout-org] .app-content-column { flex: 1; min-height: 0; }
   .paperclip-app-shell[data-layout-org] .app-breadcrumb { flex-shrink: 0; }
-  #main-content:has(.agents-org-surface) { min-height: 0; padding-bottom: var(--tc-composer-visible-nav-offset); }
+  .paperclip-app-shell[data-layout-org] #main-content { min-height: 0; padding-bottom: var(--tc-composer-visible-nav-offset); }
   .agents-org-toolbar [data-toolbar-search] { flex: 1; min-width: 0; }
   .agents-org-toolbar .design-toolbar-actions { width: 100%; justify-content: flex-end; gap: var(--spacing); }
   .agents-org-toolbar .org-chart-controls { gap: var(--spacing); }
@@ -8430,4 +8432,22 @@ html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
 
 .unified-label-dot {
   background-color: var(--ul-dot);
+}
+
+@keyframes pinned-agent-tile-settle {
+  0% { transform: scale(1); }
+  28% { transform: scale(1.07, 0.92); }
+  62% { transform: scale(0.97, 1.04); }
+  84% { transform: scale(1.02, 0.99); }
+  100% { transform: scale(1); }
+}
+
+.pinned-agent-tile-settle {
+  animation: pinned-agent-tile-settle var(--motion-duration-slow) var(--motion-ease-out-expo) var(--motion-duration-instant) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pinned-agent-tile-settle {
+    animation: none;
+  }
 }

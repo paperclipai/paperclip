@@ -43,7 +43,7 @@ import { insertIssueComment } from "../issue-comment-writes.js";
 import { withExternalAdmissionGuard } from "../../modules/external-agents/index.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
 import { normalizeAgentNameKey } from "./retries.js";
-import { GROK_CHAT_FOLLOW_UP_RUN_KEY, publishActiveDotComment } from "../dot-assignment-follow-up.js";
+import { EXTERNAL_CHAT_FOLLOW_UP_RUN_KEY, publishActiveDotComment } from "../dot-assignment-follow-up.js";
 import { publishActiveMuseComment } from "../muse-assignment-follow-up.js";
 import {
   type WakeupOptions,
@@ -3949,7 +3949,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     };
     const reason = opts.reason ?? null;
     let payload = opts.payload ? { ...opts.payload } : null;
-    if (payload) delete payload[GROK_CHAT_FOLLOW_UP_RUN_KEY];
+    if (payload) delete payload[EXTERNAL_CHAT_FOLLOW_UP_RUN_KEY];
     // Only the board queue route can record interruption authority on an
     // existing receipt. Never accept this internal marker from a wake caller.
     if (payload) {
@@ -4003,6 +4003,20 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       typeof opts.idempotencyKey === "string" &&
       opts.idempotencyKey.startsWith("issue-timer:"),
     );
+    const isVerifiedIssueMonitorWake = () => Boolean(
+      opts.issueStateGuard?.monitorNextCheckAt &&
+      opts.issueStateGuard.monitorWakeRequestedAt &&
+      typeof opts.idempotencyKey === "string" &&
+      (
+        (reason === "issue_monitor_due" &&
+          enrichedContextSnapshot.source === "issue.monitor" &&
+          readNonEmptyString(enrichedContextSnapshot.nextCheckAt) === opts.issueStateGuard.monitorNextCheckAt &&
+          opts.idempotencyKey.startsWith("issue-monitor:")) ||
+        (reason === "issue_monitor_recovery" &&
+          enrichedContextSnapshot.source === "issue.monitor.recovery" &&
+          opts.idempotencyKey.startsWith("issue-monitor-recovery:"))
+      ),
+    );
     const hasIndependentConversationWakeCause = () => Boolean(
       wakeCommentId || opts.taskRetryRequestId ||
       (reason === "onboarding_chat_greeting" && opts.manualUserWake === true
@@ -4010,7 +4024,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       hasInteractionContinuationWakeContext(enrichedContextSnapshot) ||
       reason === CHAT_COMPLETION_WAKE_REASON || isManualContextCompactionWake() ||
       isHumanAnnotationQuestionWake() ||
-      isVerifiedIssueTimerWake(),
+      isVerifiedIssueTimerWake() ||
+      isVerifiedIssueMonitorWake(),
     );
     // Keep each request's own server-derived origin, including coalesced wakes.
     // A run's merged context cannot establish which caller authored one receipt.
@@ -6222,7 +6237,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             if (followUp) {
               if (!followUp.consumed) await notifyDeferredExecutionWork(tx, { companyId: agent.companyId });
               const assignmentId = followUp.assignmentId;
-              const pending = followUp.consumed ? undefined : pendingFollowUps.find(wake =>
+              const needsOwnChatOutboxReceipt = isConversation(issue) &&
+                opts.idempotencyKey === `${CONVERSATION_COMMENT_KEY_PREFIX}${wakeCommentId}`;
+              const pending = followUp.consumed || needsOwnChatOutboxReceipt ? undefined : pendingFollowUps.find(wake =>
                 wake.payload?.[followUpPayloadKey] === assignmentId &&
                 wake.requestedByActorType === (opts.requestedByActorType ?? null) &&
                 wake.requestedByActorId === (opts.requestedByActorId ?? null));
@@ -6258,7 +6275,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
             // The offer may not exist yet. Remember which execution this
             // ordinary chat send was deferred behind without consuming it.
-            const grokChatFollowUp = followUpProvider === "grok_bot" && bindingId &&
+            const externalChatFollowUp = (followUpProvider === "grok_bot" || followUpProvider === "openai_dot") && bindingId &&
               activeExecutionRun.agentId === agentId && issue.conversationAgentId === agentId && issue.assigneeAgentId === agentId &&
               issue.conversationUserId && opts.requestedByActorType === "user" &&
               opts.requestedByActorId === issue.conversationUserId &&
@@ -6295,7 +6312,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               contextSnapshot: enrichedContextSnapshot,
               source,
               triggerDetail,
-              payload: grokChatFollowUp ? { ...payload, [GROK_CHAT_FOLLOW_UP_RUN_KEY]: activeExecutionRun.id } : payload,
+              payload: externalChatFollowUp ? { ...payload, [EXTERNAL_CHAT_FOLLOW_UP_RUN_KEY]: activeExecutionRun.id } : payload,
               requestedByActorType: opts.requestedByActorType ?? null,
               requestedByActorId: opts.requestedByActorId ?? null,
               idempotencyKey: opts.idempotencyKey ?? null,

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import E2eTimingReporter, { e2eTimingPrefix } from "./e2e-timing-reporter.mjs";
 import { ghApi, resetGhApiForTests } from "./gh-api.mjs";
 import OversizedSpecReporter from "./oversized-test-files-playwright.mjs";
 import OversizedTestFileReporter, { oversizedAnnotation, oversizedThresholdMs } from "./oversized-test-files.mjs";
@@ -42,6 +43,48 @@ test("gh api opts into escape sequences, falls back for older gh, and strips col
   resetGhApiForTests();
   const failing = async () => { throw Object.assign(new Error("HTTP 404"), { stderr: "gh: Not Found (HTTP 404)" }); };
   await assert.rejects(ghApi("/missing", { run: failing }), /HTTP 404/);
+  resetGhApiForTests();
+});
+
+test("gh api retries transient 5xx errors with backoff and never retries 4xx or killed timeouts", async () => {
+  resetGhApiForTests();
+  const delays = [];
+  const sleep = async ms => { delays.push(ms); };
+
+  // Transient 502 recovers on attempt 3
+  let attempts = 0;
+  const flaky = async () => {
+    attempts += 1;
+    if (attempts <= 2) {
+      throw Object.assign(new Error("Command failed"), { code: 1, stderr: "gh: Server Error (HTTP 502)\n" });
+    }
+    return { stdout: "{\"recovered\":true}" };
+  };
+  assert.deepEqual(await ghApi("/repos/x/actions/runs/1/jobs", { run: flaky, sleep, baseDelayMs: 50 }), { recovered: true });
+  assert.equal(attempts, 3);
+  assert.deepEqual(delays, [50, 100]);
+
+  // Persistent 502 exhausts maxRetries and rejects
+  delays.length = 0;
+  attempts = 0;
+  const always502 = async () => {
+    attempts += 1;
+    throw Object.assign(new Error("Command failed"), { code: 1, stderr: "gh: Bad Gateway (HTTP 502)\n" });
+  };
+  await assert.rejects(ghApi("/repos/x/actions/runs/2/jobs", { run: always502, sleep, maxRetries: 2, baseDelayMs: 25 }), /HTTP 502/);
+  assert.equal(attempts, 3);
+  assert.deepEqual(delays, [25, 50]);
+
+  // Non-transient 403 rate limit fails immediately with zero retries
+  delays.length = 0;
+  attempts = 0;
+  const rateLimited = async () => {
+    attempts += 1;
+    throw Object.assign(new Error("Command failed"), { code: 1, stderr: "gh: API rate limit exceeded (HTTP 403)\n" });
+  };
+  await assert.rejects(ghApi("/repos/x/actions/runs/3/jobs", { run: rateLimited, sleep }), /HTTP 403/);
+  assert.equal(attempts, 1);
+  assert.deepEqual(delays, []);
   resetGhApiForTests();
 });
 
@@ -108,6 +151,56 @@ test("e2e weights are gaps between Playwright results, attributed to the running
   assert.throws(() => parseE2eLog(logLines([[0, shardLine]]), inventory), /No Playwright run/);
   assert.throws(() => parseE2eLog(e2eLog.replace("tests/e2e/gone.spec.ts:1:1", "tests/e2e/elsewhere.spec.ts:1:1"), inventory),
     /not in this shard/);
+});
+
+test("e2e structured timing reporter supports parallel multi-worker Playwright shards", () => {
+  const emitted = [];
+  const reporter = new E2eTimingReporter({ write: line => emitted.push(line), root: "/repo" });
+  assert.equal(reporter.printsToStdio(), false);
+  const directSpec = file => ({ location: { file: `/repo/${file}` } });
+  const sharedHelperSpec = file => ({
+    location: { file: "/repo/tests/e2e/smoke-lab.shared.ts" },
+    parent: { type: "describe", location: { file: "/repo/tests/e2e/smoke-lab.shared.ts" },
+      parent: { type: "file", location: { file: `/repo/${file}` }, parent: { type: "project" } } },
+  });
+  reporter.onTestEnd(directSpec("tests/e2e/alpha.spec.ts"), { status: "passed", duration: 12_340.2 });
+  reporter.onTestEnd(directSpec("tests/e2e/alpha.spec.ts"), { status: "passed", duration: 4_100 });
+  reporter.onTestEnd(directSpec("tests/e2e/alpha.spec.ts"), { status: "skipped", duration: 99_999 });
+  reporter.onTestEnd(sharedHelperSpec("tests/e2e/smoke-lab-p5-p7.spec.ts"), { status: "passed", duration: 19_500 });
+  reporter.onEnd();
+
+  assert.equal(emitted.length, 2);
+  assert.ok(emitted.every(line => line.startsWith(e2eTimingPrefix)));
+
+  const parallelShardLog = logLines([
+    [0, "shard 3/16 specs: tests/e2e/alpha.spec.ts tests/e2e/smoke-lab-p5-p7.spec.ts tests/e2e/gone.spec.ts"],
+    [5, "Running 6 tests using 4 workers"],
+    [12, "  ✓  1 [chromium] › tests/e2e/alpha.spec.ts:9:1 › first (12.3s)"],
+    [14, "  ✓  2 [chromium] › tests/e2e/smoke-lab.shared.ts:88:3 › Smoke Lab (P5-P7) (19.5s)"],
+    [16, `  ${esc}[2m${emitted[0]}${esc}[22m`],
+    [16, emitted[1]],
+    [16, `${e2eTimingPrefix}${JSON.stringify({ version: 1, file: "tests/e2e/gone.spec.ts", durationMs: 3200 })}`],
+    [17, "  3 passed (16.5s)"],
+  ]);
+  const inventory = new Set(["tests/e2e/alpha.spec.ts", "tests/e2e/smoke-lab-p5-p7.spec.ts"]);
+  const parsed = parseE2eLog(parallelShardLog, inventory);
+  assert.deepEqual(Object.fromEntries(parsed), {
+    "tests/e2e/alpha.spec.ts": { ms: 16_441, complete: true },
+    "tests/e2e/smoke-lab-p5-p7.spec.ts": { ms: 19_500, complete: true },
+  });
+
+  // Reject path traversal and files outside the shard's declared spec list.
+  assert.throws(() => parseE2eLog(
+    logLines([[0, "Running 1 test using 4 workers"],
+      [1, `${e2eTimingPrefix}${JSON.stringify({ version: 1, file: "tests/e2e/../outside.spec.ts", durationMs: 500 })}`]]),
+    inventory,
+  ));
+  assert.throws(() => parseE2eLog(
+    logLines([[0, "shard 1/16 specs: tests/e2e/alpha.spec.ts"],
+      [1, "Running 1 test using 4 workers"],
+      [2, `${e2eTimingPrefix}${JSON.stringify({ version: 1, file: "tests/e2e/smoke-lab-p5-p7.spec.ts", durationMs: 500 })}`]]),
+    inventory,
+  ), /not in this shard/);
 });
 
 test("shared-file tests map to exactly one shard spec", () => {
@@ -203,8 +296,8 @@ test("collection skips unmerged, absent, stale-head and incomplete runs, and sam
     [`${api}/actions/workflows/pr.yml/runs?head_sha=${sha("1")}&event=pull_request&status=success&per_page=20`]: { workflow_runs: [prRun(11, sha("9"))] },
     [`${api}/actions/workflows/pr.yml/runs?head_sha=${sha("2")}&event=pull_request&status=success&per_page=20`]: { workflow_runs: [prRun(20, sha("2")), prRun(21, sha("2"))] },
     [`${api}/actions/workflows/pr.yml/runs?head_sha=${sha("5")}&event=pull_request&status=success&per_page=20`]: { workflow_runs: [prRun(50, sha("5"))] },
-    [`${api}/actions/runs/21/jobs?filter=latest&per_page=100&page=1`]: { jobs: e2eJobs.map(job => ({ ...job, run_id: 21, conclusion: "success" })) },
-    [`${api}/actions/runs/50/jobs?filter=latest&per_page=100&page=1`]: { jobs: [{ id: 501, name: "ci / e2e shard (1/1)", run_id: 50, conclusion: "success" }] },
+    [`${api}/actions/runs/21/jobs?filter=latest&per_page=50&page=1`]: { jobs: e2eJobs.map(job => ({ ...job, run_id: 21, conclusion: "success" })) },
+    [`${api}/actions/runs/50/jobs?filter=latest&per_page=50&page=1`]: { jobs: [{ id: 501, name: "ci / e2e shard (1/1)", run_id: 50, conclusion: "success" }] },
     [`${api}/actions/jobs/101/logs`]: e2eLog,
     [`${api}/actions/jobs/102/logs`]: runnerLog,
     [`${api}/actions/jobs/501/logs`]: e2eLog.replace("Running 4 tests", "Running 9 tests"),
@@ -253,10 +346,10 @@ test("general server weights come from complete full-width PR shard sets that co
     ...Object.fromEntries([1, 2, 3, 4].map(n => [
       `${api}/actions/workflows/pr.yml/runs?head_sha=${sha(String(n))}&event=pull_request&status=success&per_page=20`,
       { workflow_runs: [prRun(n * 10, sha(String(n)))] }])),
-    [`${api}/actions/runs/10/jobs?filter=latest&per_page=100&page=1`]: jobs(10, [101, 102]),
-    [`${api}/actions/runs/20/jobs?filter=latest&per_page=100&page=1`]: jobs(20, [201]),
-    [`${api}/actions/runs/30/jobs?filter=latest&per_page=100&page=1`]: jobs(30, [301, 302]),
-    [`${api}/actions/runs/40/jobs?filter=latest&per_page=100&page=1`]: jobs(40, [401, 402]),
+    [`${api}/actions/runs/10/jobs?filter=latest&per_page=50&page=1`]: jobs(10, [101, 102]),
+    [`${api}/actions/runs/20/jobs?filter=latest&per_page=50&page=1`]: jobs(20, [201]),
+    [`${api}/actions/runs/30/jobs?filter=latest&per_page=50&page=1`]: jobs(30, [301, 302]),
+    [`${api}/actions/runs/40/jobs?filter=latest&per_page=50&page=1`]: jobs(40, [401, 402]),
     [`${api}/actions/jobs/101/logs`]: timing(files[0], 1000),
     [`${api}/actions/jobs/102/logs`]: timing(files[1], 3000),
     [`${api}/actions/jobs/301/logs`]: timing(files[0], 2000),
@@ -395,4 +488,5 @@ test("CI test configs wire the oversized-file reporters for GitHub Actions", () 
   assert.match(readFileSync("vitest.config.ts", "utf8"), /GITHUB_ACTIONS === "true"[\s\S]{0,120}oversized-test-files\.mjs/);
   assert.match(readFileSync("packages/paperclip-runner/vitest.config.ts", "utf8"), /GITHUB_ACTIONS === "true"[^\n]*oversized-test-files\.mjs/);
   assert.match(readFileSync("tests/e2e/playwright.config.ts", "utf8"), /GITHUB_ACTIONS === "true"[\s\S]{0,120}oversized-test-files-playwright\.mjs/);
+  assert.match(readFileSync("tests/e2e/playwright.config.ts", "utf8"), /GITHUB_ACTIONS === "true"[\s\S]{0,260}e2e-timing-reporter\.mjs/);
 });

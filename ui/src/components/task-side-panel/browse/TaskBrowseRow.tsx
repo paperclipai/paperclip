@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 import { PanelRight } from "lucide-react";
 import { StatusIcon } from "@/components/StatusIcon";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { TASK_PANEL_PEEK_SHORTCUT, useTaskPanelPeek } from "@/context/TaskPanelPeekContext";
+import { TASK_PANEL_PEEK_SHORTCUT, takeTaskPanelPeekClick, useTaskPanelPeek } from "@/context/TaskPanelPeekContext";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import {
   createIssueDetailPath,
@@ -93,6 +93,8 @@ export function TaskBrowseRow({
   const pathId = taskPanelPathId(task);
   const detailState = withIssueDetailHeaderSeed(issueLinkState, task);
   const current = peek?.currentTaskRefs.includes(pathId) ?? false;
+  const openInSidePanelOnClick = Boolean(peek?.opensOnClick) && !current;
+  const showPeekButton = Boolean(peek) && !peek!.opensOnClick && !current;
   return (
     <li
       data-slot="task-browse-row"
@@ -108,9 +110,16 @@ export function TaskBrowseRow({
           to={createIssueDetailPath(pathId)}
           state={detailState}
           disableIssueQuicklook
-          onClickCapture={() => rememberIssueDetailLocationState(pathId, detailState)}
+          data-side-panel-click={openInSidePanelOnClick ? "" : undefined}
+          onClickCapture={() => {
+            if (!openInSidePanelOnClick) rememberIssueDetailLocationState(pathId, detailState);
+          }}
+          onClick={openInSidePanelOnClick ? (event) => {
+            takeTaskPanelPeekClick(event, peek, { taskRef: pathId, title: task.title });
+          } : undefined}
           className={cn(
-            "line-clamp-2 pr-8 text-pretty text-sm leading-5 text-inherit no-underline outline-none after:absolute after:inset-0 after:rounded-md focus-visible:after:ring-2 focus-visible:after:ring-ring",
+            "line-clamp-2 text-pretty text-sm leading-5 text-inherit no-underline outline-none after:absolute after:inset-0 after:rounded-md focus-visible:after:ring-2 focus-visible:after:ring-ring",
+            showPeekButton && "pr-8",
             ANALYTICS_WORK_CONTENT_CLASS,
           )}
         >
@@ -124,7 +133,7 @@ export function TaskBrowseRow({
           {current ? <TaskBrowseTag>Viewing</TaskBrowseTag> : null}
         </TaskBrowseMeta>
       </span>
-      <PeekButton task={task} />
+      {showPeekButton ? <PeekButton task={task} /> : null}
     </li>
   );
 }

@@ -24,10 +24,11 @@ export function useMobileEntityPickerViewportStyle(): MobileEntityPickerViewport
       const next = readVisualViewportHeight();
       if (next !== null) setHeight(next);
     };
-    update();
+    const frame = requestAnimationFrame(update);
     viewport.addEventListener("resize", update);
     viewport.addEventListener("scroll", update);
     return () => {
+      cancelAnimationFrame(frame);
       viewport.removeEventListener("resize", update);
       viewport.removeEventListener("scroll", update);
     };

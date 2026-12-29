@@ -2107,7 +2107,7 @@ describeEmbeddedPostgres("Workflow Coordination Layer service, REST API, deadlin
     const personalConvReq = adminViewOwnerOnlyReqs.body.requirements.find(
       (r: { requirement: { key: string } }) => r.requirement.key === "personal_dashboard_conv_task",
     );
-    expect(normalPrivReq?.outcome).toBe("met");
+    expect(normalPrivReq?.outcome).toBe("unmet");
     expect(personalConvReq?.outcome).toBe("unmet");
     expect(personalConvReq?.reason).not.toContain("Confidential Owner Personal Dashboard Thread");
     expect(personalConvReq?.reason).not.toContain(personalDashboardIssue.identifier ?? "NEVER");

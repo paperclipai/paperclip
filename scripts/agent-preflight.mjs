@@ -61,6 +61,26 @@ function exec(command, args, cwd, env = process.env) {
   return (Date.now() - started) / 1000;
 }
 
+const DEFAULT_DISK_LEASE_SOCKET = "/run/paperclip-disk/socket";
+
+function canUseDiskLease(paths, cwd, env = process.env) {
+  const socketPath = env.PAPERCLIP_DISK_LEASE_SOCKET ?? DEFAULT_DISK_LEASE_SOCKET;
+  if (!socketPath || !existsSync(socketPath)) return false;
+  const probe = spawnSync("disk", ["lease", ...paths, "--", process.execPath, "-e", ""], {
+    cwd,
+    env,
+    stdio: "ignore",
+  });
+  return !probe.error && probe.status === 0;
+}
+
+function execWithDiskLease(paths, command, args, cwd, env = process.env) {
+  if (canUseDiskLease(paths, cwd, env)) {
+    return exec("disk", ["lease", ...paths, "--", command, ...args], cwd, env);
+  }
+  return exec(command, args, cwd, env);
+}
+
 function readJson(file) {
   try { return JSON.parse(readFileSync(file, "utf8")); } catch { return null; }
 }
@@ -91,21 +111,46 @@ function resolvePnpm(root, env) {
       throw new Error("Expected package.json to pin a pnpm release before using mise.");
     }
     const miseEnv = { ...env, MISE_SAFE: "1" };
+    let usedNpmFallback = false;
     try {
       exec("mise", ["install", packageManager], root, miseEnv);
     } catch (installError) {
-      if (installError.code !== "ENOENT") throw installError;
-      if (probeError.code !== "ENOENT") throw probeError;
-      throw new Error(`Install ${packageManager} or make mise available on PATH.`);
+      if (installError.code === "ENOENT") {
+        if (probeError.code !== "ENOENT") throw probeError;
+        throw new Error(`Install ${packageManager} or make mise available on PATH.`);
+      }
+      // mise downloads pnpm from GitHub Releases, which can fail transiently under
+      // sandbox HTTP/2 proxies; fall back to npm when available.
+      try {
+        exec("npm", ["install", "-g", packageManager], root, env);
+        usedNpmFallback = true;
+      } catch {
+        throw installError;
+      }
     }
-    const binary = execFileSync("mise", ["which", "pnpm", "--tool", packageManager], {
-      cwd: root, env: miseEnv, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"],
-    }).trim();
-    // Nested pnpm scripts need its bin directory; keep Node and Rust on their original PATH.
-    env = { ...env, PATH: [path.dirname(binary), env.PATH].filter(Boolean).join(path.delimiter) };
+    if (usedNpmFallback) {
+      const npmPrefix = execFileSync("npm", ["prefix", "-g"], {
+        cwd: root, env, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"],
+      }).trim();
+      if (npmPrefix) {
+        const npmBinDir = process.platform === "win32" ? npmPrefix : path.join(npmPrefix, "bin");
+        // Prepend npm's global bin dir ahead of any inactive mise shim on PATH.
+        env = { ...env, PATH: [npmBinDir, env.PATH].filter(Boolean).join(path.delimiter) };
+      }
+    } else {
+      const binary = execFileSync("mise", ["which", "pnpm", "--tool", packageManager], {
+        cwd: root, env: miseEnv, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"],
+      }).trim();
+      // Nested pnpm scripts need its bin directory; keep Node and Rust on their original PATH.
+      env = { ...env, PATH: [path.dirname(binary), env.PATH].filter(Boolean).join(path.delimiter) };
+    }
     pnpmVersion = version();
   }
-  return { version: pnpmVersion, run: args => exec("pnpm", args, root, env) };
+  return {
+    version: pnpmVersion,
+    run: args => exec("pnpm", args, root, env),
+    runWithDiskLease: (paths, args) => execWithDiskLease(paths, "pnpm", args, root, env),
+  };
 }
 
 export function installKey(root, pnpm) {
@@ -127,7 +172,7 @@ function installStep(root, options, pnpm) {
     && stamp.modulesMtimeMs === statSync(modules).mtimeMs) {
     return { step: "install", action: "skipped", reason: "lockfile, manifests and toolchain unchanged" };
   }
-  const seconds = pnpm.run(["install", "--frozen-lockfile", "--prefer-offline"]);
+  const seconds = pnpm.runWithDiskLease(["node_modules"], ["install", "--frozen-lockfile", "--prefer-offline"]);
   if (key) writeJson(stampFile, { key, modulesMtimeMs: statSync(modules).mtimeMs });
   return { step: "install", action: "ran", seconds };
 }

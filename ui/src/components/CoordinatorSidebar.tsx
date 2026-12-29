@@ -40,7 +40,6 @@ import { taskPinKey } from "@/lib/navigation-pin-keys";
 import { PinnedNavigationList, type PinnedNavigationItem } from "./SortablePinnedDnd";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { NavigationPinButton, type PinControls } from "./NavigationPinButton";
-import { usePrimaryAgentPresentation } from "@/components/primary-agent/PrimaryAgentPresentation";
 import { useExperimentalPinnedAgentGrid } from "@/lib/experimental-pinned-agent-grid";
 import {
   SidebarPinnedAgentGrid,
@@ -61,7 +60,7 @@ const moreDestinations = [
   { label: "Dashboard", to: "/dashboard", icon: LayoutDashboard, group: 0 },
   { label: "Projects", to: "/projects", icon: Folder, group: 0 },
   { label: "Routines", to: "/routines", icon: Repeat, group: 0 },
-  { label: "Artifacts", to: "/artifacts", icon: Boxes, group: 0 },
+  { label: "Library", to: "/artifacts", icon: Boxes, group: 0 },
   { label: "Databases", to: "/records", icon: Database, group: 0 },
   { label: "Agents", to: "/agents/all", icon: Network, group: 1 },
   { label: "Skills", to: "/skills", icon: Boxes, group: 1 },
@@ -263,7 +262,6 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   const agentList = agents.data ?? NO_AGENTS;
   const chatList = chats.data ?? NO_CHATS;
   const projectList = projects ?? NO_PROJECTS;
-  const primaryAgent = usePrimaryAgentPresentation(companyId);
   const pinnedAgentGridEnabled = useExperimentalPinnedAgentGrid();
   const pinnedAgentGridItems = useMemo(
     () =>
@@ -272,10 +270,9 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
             pinnedNavigation.pins,
             agentList,
             chatList,
-            primaryAgent?.primaryAgentId,
           )
         : NO_PINNED_AGENT_GRID_ITEMS,
-    [pinnedAgentGridEnabled, pinnedNavigation.pins, agentList, chatList, primaryAgent?.primaryAgentId],
+    [pinnedAgentGridEnabled, pinnedNavigation.pins, agentList, chatList],
   );
   const pinnedAgentGridKeys = useMemo(
     () => new Set(pinnedAgentGridItems.map((item) => item.key)),

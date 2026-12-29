@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { INSTANCE_FEATURE_CATALOG, instanceExperimentalSettingsSchema, type InstanceExperimentalSettings } from "@paperclipai/shared";
+import { INSTANCE_FEATURE_CATALOG, instanceExperimentalSettingsSchema, patchInstanceExperimentalSettingsSchema, type InstanceExperimentalSettings } from "@paperclipai/shared";
 import {
   applyExperimentalSettingsPatch,
   applyCloudCatalogDefaults,
@@ -113,7 +113,7 @@ describe("instance settings service", () => {
     expect(applyExperimentalSettingsPatch(enabled, { enableOpenAiDot: false }).enableOpenAiDot).toBe(false);
   });
   it("keeps chat connectors opt-in across legacy storage and patches without disabling Apps", () => {
-    for (const stored of [undefined, {}, { enableApps: true }, { enableConferenceRoomChat: true }]) {
+    for (const stored of [undefined, {}, { enableApps: true }]) {
       expect(normalizeExperimentalSettings(stored).enableChatConnectors).toBe(false);
     }
     const enabled = applyExperimentalSettingsPatch({}, { enableChatConnectors: true });
@@ -181,14 +181,14 @@ describe("instance settings service", () => {
       enableGoogleWorkspaceSelfManagedConnector: true,
       enableAwsConnector: true,
       enableAzureFoundry: false,
-      enableConferenceRoomChat: false,
+      enableByocStorage: false,
       enableClassicTaskInterface: false,
       enableLegacyComposerSubmit: false,
       enableExternalObjects: true,
       enableCloudTrialInference: false,
       enableIssuePlanDecompositions: true,
       enableExperimentalFileViewer: true,
-      enableDottasRightTask: false,
+      enableDottasRightTask: true,
       enableBuiltInAgents: true,
       enableBetaSkills: false,
       enableStatusCards: false,
@@ -242,14 +242,6 @@ describe("instance settings service", () => {
     ).toBe(true);
   });
 
-  it("defaults enableDottasRightTask to false and preserves explicit opt-in", () => {
-    expect(normalizeExperimentalSettings(undefined).enableDottasRightTask).toBe(false);
-    expect(normalizeExperimentalSettings({}).enableDottasRightTask).toBe(false);
-    expect(
-      normalizeExperimentalSettings({ enableDottasRightTask: true }).enableDottasRightTask,
-    ).toBe(true);
-  });
-
   it("strips the removed enableFirstTaskPlanProposal key from stored settings", () => {
     const normalized = normalizeExperimentalSettings({
       enableFirstTaskPlanProposal: true,
@@ -259,13 +251,11 @@ describe("instance settings service", () => {
     expect(normalized.enablePaperclipDeveloperMode).toBe(true);
   });
 
-  it("defaults enableConferenceRoomChat to false for empty and legacy stored settings", () => {
-    expect(normalizeExperimentalSettings(undefined).enableConferenceRoomChat).toBe(false);
-    expect(normalizeExperimentalSettings({}).enableConferenceRoomChat).toBe(false);
-    // Rows persisted before the flag existed (PAP-137) must normalize to off.
-    expect(
-      normalizeExperimentalSettings({ enableStreamlinedLeftNavigation: true }).enableConferenceRoomChat,
-    ).toBe(false);
+  it("ignores the retired Conference Room setting in stored rows and patches", () => {
+    const stored = normalizeExperimentalSettings({ enableConferenceRoomChat: true, enableAzureFoundry: true });
+    expect(stored).not.toHaveProperty("enableConferenceRoomChat");
+    expect(stored.enableAzureFoundry).toBe(true);
+    expect(patchInstanceExperimentalSettingsSchema.parse({ enableConferenceRoomChat: true })).toEqual({});
   });
 
   it("defaults enableClassicTaskInterface to false for empty and legacy stored settings", () => {
@@ -321,7 +311,7 @@ describe("instance settings service", () => {
   });
 
   it("keeps promoted features on across stored and managed values", () => {
-    for (const key of ["enableExternalObjects", "enableFastResponses", "enableInteractiveDecisionViews"] as const) {
+    for (const key of ["enableExternalObjects", "enableFastResponses", "enableInteractiveDecisionViews", "enableDottasRightTask"] as const) {
       expect(instanceExperimentalSettingsSchema.parse({})[key]).toBe(true);
       expect(INSTANCE_FEATURE_CATALOG[key]).toMatchObject({ cloudDefault: true, selfHostedDefault: true });
       expect(normalizeExperimentalSettings({ [key]: false })[key]).toBe(true);
@@ -349,25 +339,6 @@ describe("instance settings service", () => {
       normalizeExperimentalSettings({ enableWorkspaceBranchReconcileForward: false })
         .enableWorkspaceDirtyQuarantineRepair,
     ).toBe(true);
-  });
-
-  it("round-trips an enableConferenceRoomChat patch through the update merge", () => {
-    // updateExperimental merges `{ ...normalize(current), ...patch }` and
-    // re-normalizes; emulate that to prove the flag survives the roundtrip
-    // without disturbing other settings.
-    const current = normalizeExperimentalSettings({});
-    const enabled = normalizeExperimentalSettings({ ...current, enableConferenceRoomChat: true });
-    expect(enabled.enableConferenceRoomChat).toBe(true);
-    expect(enabled.enableStreamlinedLeftNavigation).toBe(true);
-
-    const disabled = normalizeExperimentalSettings({ ...enabled, enableConferenceRoomChat: false });
-    expect(disabled).toEqual(current);
-  });
-
-  it("rejects non-boolean enableConferenceRoomChat values back to the default", () => {
-    expect(
-      normalizeExperimentalSettings({ enableConferenceRoomChat: "yes" }).enableConferenceRoomChat,
-    ).toBe(false);
   });
 
   it("defaults enableBuiltInAgents to false for empty and legacy stored settings", () => {

@@ -87,12 +87,13 @@ export interface InstanceExperimentalSettings {
   enableAwsConnector: boolean;
   /** Show and allow Microsoft Foundry project connections, hired custom Foundry agents, and Azure Foundry Hosted Agents / BYO AKS environments. */
   enableAzureFoundry: boolean;
+  /** Route company object storage and run logs to a company-configured BYO S3 or Azure Blob backend. */
+  enableByocStorage: boolean;
   enableAgentChat: boolean;
   /** Reorganized left nav, Inbox-as-Tasks-views, and the chat agent rail + task cards. */
   enableCombinedInboxTasks: boolean;
   /** The artifact presentation from the artifact directions lab (MVP V1) on the Artifacts page, the panel's Artifacts tab and the task thread. */
   enableArtifactsV1: boolean;
-  enableConferenceRoomChat: boolean;
   enableClassicTaskInterface: boolean;
   /** Require Cmd/Ctrl+Enter to submit task replies and new tasks. */
   enableLegacyComposerSubmit: boolean;

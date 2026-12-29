@@ -91,6 +91,7 @@ function makeMockDb(results: unknown[][]) {
     };
     chain.innerJoin = pass;
     chain.unionAll = pass;
+    chain.as = pass;
     chain.where = (condition?: SQL) => {
       whereConditions.push({ table: tableName, condition });
       return chain;
@@ -109,6 +110,7 @@ function makeMockDb(results: unknown[][]) {
   return {
     db: {
       select: vi.fn(() => makeChain()),
+      execute: vi.fn(async () => []),
     } as unknown as Db,
     queriedTables,
     executedTables,

@@ -87,6 +87,10 @@ company tailnet and select its machines in SSH environments.
 outside clouds, such as AWS, verify a company's connections without stored
 cloud keys.
 
+[Company storage backends](storage-backends.md) let instance administrators
+configure and probe per-company BYO S3 or Azure Blob object storage when
+`enableByocStorage` is enabled.
+
 ## Health Endpoint
 
 `GET /api/health` returns instance liveness and database readiness (`200` when ready or starting, `503` with `error: "database_unreachable"` when the database probe fails).
@@ -98,6 +102,19 @@ Full-detail responses (authenticated board or agent callers, or `local_trusted` 
 - `pid` — operating system process ID of the responding server process.
 
 On `200` full-detail responses with a database connection, `features.interactiveDecisionViewsEnabled` is always `true`.
+
+When configured by the hosting deployment (via `PAPERCLIP_HOST_HEALTH_CONFIG`, `PAPERCLIP_AVAILABLE_HARNESSES`, `PAPERCLIP_NATIVE_CONNECTOR_YIELD_OVERRIDES`, or managed control-plane environment), `GET /api/health` also surfaces host-neutral deployment contracts (omitted on unconfigured self-hosted deployments):
+
+- `availableHarnesses` — optional array of operator-allowed harness IDs. Omitted when unrestricted; an empty array `[]` disables all harness selection.
+- `runtimeIdentity` — optional `{ canonicalOrigin, stackSlug }` object identifying the verified runtime origin bound by a hosting control plane. Also included on `503` responses when present.
+- `auth` — optional external authentication contract:
+  - `externalSignInUrl` — optional `http:`/`https:` sign-in handoff URL, or `null`. **Absent/omitted** means the instance uses the local email/password sign-in flow; a **non-null URL** redirects signed-out callers externally with `?returnTo=...`; an explicit **`null`** means the host requires external authentication but no reachable sign-in URL is currently configured (the UI fails closed with an unavailable notice instead of rendering the local sign-in form).
+  - `externalSignOutUrl` — optional same-origin relative `/` path or `http:`/`https:` URL for top-level host sign-out navigation, or `null`.
+  - `providerLabel` — optional display name shown on external sign-in prompts.
+- `features` — optional host capability and policy flags: `companyDeletionEnabled`, `interactiveDecisionViewsEnabled`, `companyCreation` (`{ mode: "local" | "external" | "unavailable", externalUrl?: string | null, unavailableMessage?: string | null }`), `organizationPortfolioUrl`, `companyRenameRenumbersPrefix`, `managedByLabel`, `managedRuntime`, `managedOAuthBroker`, and `trialInferenceAvailable`. When local company creation is forbidden by the server (`POST /api/companies` returns `403 cloud_managed`), `companyCreation.mode` never advertises `"local"`.
+- `connectorPolicy` — optional connector discovery and aggregator yield policy (`yieldCustomerOAuthToAggregators` and per-slug `yieldOverrides` mapping to `"native"` or `"yield"`). Both the UI catalog and server-side agent connection discovery use this same resolved policy.
+
+On Cloud-managed deployments, the deprecated `cloud` compatibility object remains populated alongside these top-level fields for control-plane bootstrap compatibility.
 
 Redacted responses (unauthenticated callers in `authenticated` mode) and warm-standby responses omit `bootId`, `processRole`, and `pid`.
 

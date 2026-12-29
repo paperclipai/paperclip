@@ -18,6 +18,10 @@ env:
   # Empty keeps the PR default of one Vitest retry (scripts/ci/vitest-retry.mjs).
   # Set the CI_VITEST_RETRY repository variable to 0 to switch retries off.
   PAPERCLIP_VITEST_RETRY: ${{ vars.CI_VITEST_RETRY }}
+  # Abort stalled git HTTPS pack fetches after 25s (<1 KiB/s) so actions/checkout
+  # retries on a fresh socket instead of hanging 15-30m until TCP/job timeout.
+  GIT_HTTP_LOW_SPEED_LIMIT: "1024"
+  GIT_HTTP_LOW_SPEED_TIME: "25"
 
 concurrency:
   group: ${{ github.event_name == 'merge_group' && format('merge-group-{0}', github.ref) || (github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number)) || format('{0}-{1}', github.event_name, github.ref) }}
@@ -52,6 +56,7 @@ jobs:
           fetch-depth: 2
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
+          token: ""
           node-version-file: .nvmrc
           package-manager-cache: false
       - name: Check source-diff eligibility
@@ -68,6 +73,7 @@ jobs:
         if: steps.eligible.outputs.enabled == 'true'
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
+          token: ""
           node-version-file: .nvmrc
           package-manager-cache: false
       - name: Check preinstalled pnpm
@@ -212,6 +218,7 @@ jobs:
       - name: Setup Node.js for pnpm bootstrap
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
+          token: ""
           node-version-file: .nvmrc
           package-manager-cache: false
 
@@ -449,6 +456,7 @@ jobs:
       - name: Setup Node.js for pnpm bootstrap
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
+          token: ""
           node-version-file: .nvmrc
           package-manager-cache: false
 
@@ -717,6 +725,7 @@ jobs:
       - name: Setup Node.js for pnpm bootstrap
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
+          token: ""
           node-version-file: .nvmrc
           package-manager-cache: false
 
@@ -895,6 +904,7 @@ jobs:
       - name: Setup Node.js for pnpm bootstrap
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
+          token: ""
           node-version-file: .nvmrc
           package-manager-cache: false
 
@@ -980,6 +990,7 @@ jobs:
       - name: Setup Node.js for pnpm bootstrap
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
+          token: ""
           node-version-file: .nvmrc
           package-manager-cache: false
 
@@ -1093,6 +1104,7 @@ jobs:
       - name: Setup Node.js for pnpm bootstrap
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
+          token: ""
           node-version-file: .nvmrc
           package-manager-cache: false
 
@@ -1346,6 +1358,7 @@ jobs:
       - name: Setup Node.js for pnpm bootstrap
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
+          token: ""
           node-version-file: .nvmrc
           package-manager-cache: false
 
@@ -1593,6 +1606,7 @@ jobs:
       - name: Setup Node.js for pnpm bootstrap
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
+          token: ""
           node-version-file: .nvmrc
           package-manager-cache: false
 
@@ -1702,6 +1716,7 @@ jobs:
       - name: Setup Node.js for pnpm bootstrap
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
+          token: ""
           node-version-file: .nvmrc
           package-manager-cache: false
 
@@ -1937,6 +1952,7 @@ jobs:
       - name: Setup Node.js for pnpm bootstrap
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
+          token: ""
           node-version-file: .nvmrc
           package-manager-cache: false
 
