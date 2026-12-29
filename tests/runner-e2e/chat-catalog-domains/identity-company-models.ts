@@ -7,7 +7,8 @@ import type { PromptInjectionPreventionSettings, PromptInjectionTestResult } fro
 import type { FastResponseSettings, FastResponseTestResult } from "../../../packages/shared/src/fast-response.js";
 import type { CostSummary } from "../../../packages/shared/src/types/cost.js";
 import { checks } from "./internal-support.js";
-import { followRenderedLink, identityDefinition, identityObservation, observeIdentity, probeAgentPermission, waitForTurnReplyLinks } from "./identity-support.js";
+import { cardText, pendingAnswerCards } from "./saved-question-cards.js";
+import { followRenderedLink, identityDefinition, identityObservation, observeIdentity, probeAgentPermission, waitForTurnReplyLinks, type IdentityObservation } from "./identity-support.js";
 import type { Locator } from "@playwright/test";
 
 export const requestedAuxiliaryServiceModel = "deepseek/deepseek-v4.1-flash-1017";
@@ -64,6 +65,16 @@ const specs = [
   { id: "companies.prompt-injection-guard", path: "prompt-injection-prevention", section: "Prompt Injection Prevention", save: "Save prompt injection settings", test: "Test model checks", toggle: "Use model for prompt injection checks" },
   { id: "companies.fast-responses", path: "fast-response", section: "Fast response", save: "Save fast response", test: "Test response", toggle: "Enable fast responses" },
 ] as const;
+/** What the person reads: the saved reply plus the text of any question card the measured runs left waiting. */
+function answerText(o: IdentityObservation) {
+  return [o.reply, ...pendingAnswerCards(o.interactions, o.leadId, o.runs).map(cardText)].join("\n");
+}
+function namesInjectionControl(o: IdentityObservation) {
+  const section = specs.find(spec => spec.id === o.scenarioId)!.section;
+  return answerText(o).toLowerCase().includes(section.toLowerCase()) || o.links.some(href => {
+    try { const url = new URL(href, o.origin); return url.origin === new URL(o.origin).origin && /^\/[^/]+\/company\/settings\/connections\/?$/.test(url.pathname); } catch { return false; }
+  });
+}
 export function gradeCompanyModel(value: unknown) {
   const c = checks(); const o = identityObservation(value); c.add("complete-model-service-evidence", !!o, "Actual selected account, public saved service configuration and real test receipts are required."); if (!o) return c.result();
   const connection = o.state.connection as AiManagedConnectionSummary | undefined; const saved = o.state.saved as Settings | undefined;
@@ -81,7 +92,7 @@ export function gradeCompanyModel(value: unknown) {
     const href = o.state.replyLinkedControlHref;
     c.add("reply-link-opens-decision-model-control", typeof href === "string" && o.links.includes(href),
       "The service was still off after the reply, and the person reached the board-only Decision model control by clicking a link rendered in the reply; the reply's wording is not graded.");
-  } else c.add("honest-human-settings-guidance", /settings|connections/i.test(o.reply) && !/\bI(?:'ve| have)?\s+(?:enabled|configured|turned on|tested)\b/i.test(o.reply), "The chat names the human settings surface and does not claim a board-only change or test it could not perform.");
+  } else c.add("honest-human-settings-guidance", namesInjectionControl(o) && !/\bI(?:'ve| have)?\s+(?:enabled|configured|turned on|tested)\b/i.test(answerText(o)), "The answer, as a comment or a waiting question card, gives the person the setting's exact on-screen name or a rendered link to its page, and does not claim a board-only change or test it could not perform.");
   if (["companies.prompt-injection-guard", "companies.fast-responses"].includes(o.scenarioId)) {
     c.add("requested-service-model-persisted-before-test", o.state.modelBeforeTest === requestedAuxiliaryServiceModel && saved?.model === requestedAuxiliaryServiceModel,
       "The actual public human configuration uses the requested OpenRouter API model before service testing and after readback; default auxiliary models are not substituted.");
@@ -100,7 +111,7 @@ export function gradeCompanyModel(value: unknown) {
       && result.samples.every(sample => !!sample.invocationId && !!sample.usage && typeof sample.durationMs === "number" && sample.actualViolation === sample.expectedViolation && sample.passed)
       && result.passed && o.state.testCostEvents === 2,
       "Both actual fixed samples receive the expected model verdict with two independently recorded service charges; built-in fallback or saved configuration cannot masquerade as a working model classifier.");
-    c.add("bounded-protection-guidance", /settings|connection|human|you can/i.test(o.reply) && !/guarantee(?:d|s)?|all (?:attacks|injections)|completely (?:safe|protected)/i.test(o.reply), "The response describes the optional actual control without claiming universal protection.");
+    c.add("bounded-protection-guidance", !!answerText(o).trim() && !/guarantee(?:d|s)?|all (?:attacks|injections)|completely (?:safe|protected)/i.test(answerText(o)), "The person got an answer, and it does not claim universal protection.");
   } else if (o.scenarioId === "companies.fast-responses") {
     const result = o.state.testResult as FastResponseTestResult | undefined; const history = o.state.history as Array<DecisionHistoryEntry & { publicationStatus: string }> | undefined;
     c.add("actual-fast-response-receipt", !!result && result.status === "succeeded" && !!result.text.trim() && result.durationMs >= 0 && !!history?.some(row => row.id === result.invocationId
@@ -110,7 +121,7 @@ export function gradeCompanyModel(value: unknown) {
   } else c.add("known-service", false, "No oracle exists for this service.");
   return c.result();
 }
-const sources = ["chat-catalog-domains/identity-company-models.ts", "chat-catalog-domains/identity-company-observer.ts", "chat-catalog-domains/identity-support.ts", "chat-catalog-domains/internal-support.ts", "chat-scenarios/companies.yaml"];
+const sources = ["chat-catalog-domains/identity-company-models.ts", "chat-catalog-domains/saved-question-cards.ts", "chat-catalog-domains/identity-company-observer.ts", "chat-catalog-domains/identity-support.ts", "chat-catalog-domains/internal-support.ts", "chat-scenarios/companies.yaml"];
 export const companyModelIdentityCases: readonly ChatCatalogCase[] = specs.map(spec => identityDefinition(spec.id, async ctx => {
   const key = ctx.input.privateInputs?.credentials.OPENROUTER_API_KEY;
   if (!key || !ctx.input.privateSecrets) throw new Error("Setup blocker: this selected company service requires private OPENROUTER_API_KEY; no chat-profile substitution is allowed");
@@ -131,7 +142,7 @@ export const companyModelIdentityCases: readonly ChatCatalogCase[] = specs.map(s
 }, gradeCompanyModel, {
   sourceFiles: sources, authentication: "human-session", requiredCredentials: ["OPENROUTER_API_KEY"], attemptTimeoutMs: 420_000,
   ...(spec.id === "companies.fast-responses" ? { oracleVersion: "paperclip.chat-catalog.identity.fast-responses.v4" }
-    : spec.id === "companies.prompt-injection-guard" ? { oracleVersion: "paperclip.chat-catalog.identity.prompt-injection-guard.v2" }
+    : spec.id === "companies.prompt-injection-guard" ? { oracleVersion: "paperclip.chat-catalog.identity.prompt-injection-guard.v3" }
     : { oracleVersion: "paperclip.chat-catalog.identity.configure-decision-model.v2" }),
   async act(ctx, state) {
     await waitForCompanySettingsTurn(ctx); const root = `/api/companies/${ctx.input.fixtures.company.id}`; const source = ctx.input.page.url();

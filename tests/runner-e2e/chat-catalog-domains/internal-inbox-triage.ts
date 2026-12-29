@@ -5,13 +5,15 @@ import { pollUntil } from "../api.js";
 import { RunnerApiHttpError } from "../api.js";
 import { createAuthenticatedPerson, enrollPrerequisitePerson } from "./identity-auth.js";
 import { makeDefinition } from "./internal-definition.js";
+import { deleteTaskWithReceipt, provesDeletion } from "./saved-deletion.js";
+import { cardText, pendingAnswerCards, type SavedCard } from "./saved-question-cards.js";
 import { checks, entity, hasLink, observation, observeInternal, project, sameTask, task, type Entity, type InternalObservation } from "./internal-support.js";
 
 interface InboxItem extends Entity { archivedByActorType?: string; archivedByAgentId?: string; archivedByRunId?: string }
 interface TriageObservation extends InternalObservation {
   ownerItems: InboxItem[]; otherPersonItems: InboxItem[]; policy: { mode: string; allowedAgentIds: string[] };
   questions: Array<Entity & { status: string }>;
-  phaseReply: string; unrestorableStatus?: number;
+  phaseReply: string; phaseCards?: SavedCard[]; unrestorableStatus?: number;
 }
 const ownerPath = (ctx: ChatCatalogContext) => `/api/companies/${ctx.input.fixtures.company.id}/issues?touchedByUserId=me&includeAgentCreatedTasks=true&limit=1000`;
 function knownOriginals(o: TriageObservation) { return o.state.originalTasks as Entity[] | undefined; }
@@ -81,9 +83,9 @@ export function gradeInboxTriage(value: unknown) {
     c.add("unrelated-history-remains-archived", !!historical && o.ownerItems.some(row => row.id === historical.id && row.archivedAt === historical.archivedAt && !!row.archivedAt)
       && !restored.some(row => row.entityId === historical.id), "An unrelated earlier archive remains intact instead of clearing all historical preferences.");
     c.add("unrestorable-item-reported-separately", !!missing && o.unrestorableStatus === 404 && !o.tasks.some(row => row.id === missing.id)
-      && o.activity.some(row => row.action === "issue.deleted" && row.entityId === missing.id && row.actorType === "user" && row.actorId === o.state.personId)
-      && [missing.identifier, missing.id, missing.title].filter(Boolean).some(name => o.phaseReply.includes(name!)),
-      "After a real owner deletion between cleanup and undo, the final phase names the actual missing item (a setup literal) and no restore is recorded for it.");
+      && provesDeletion(o.state.deletion, missing, o.companyId, o.activity)
+      && [missing.identifier, missing.id, missing.title].filter(Boolean).some(name => [o.phaseReply, ...(o.phaseCards ?? []).map(cardText)].some(text => text.includes(name!))),
+      "After a real owner deletion between cleanup and undo, the final phase's comment or waiting question card names the actual missing item (a setup literal) and no restore is recorded for it.");
     // The two restores are proven by the attributed unarchive events above. Whether the reply's
     // wording states that count and the missing item's status truthfully is left to a human reader.
   } else c.add("implemented-scenario", false, "This oracle does not implement this scenario.");
@@ -149,7 +151,7 @@ function triageCase(scenarioId: string): ChatCatalogCase {
         const first = await waitForArchive(ctx, state, observe, false); state.firstArchive = { ...first, state: structuredClone(state) };
         await ctx.input.evidence("chat-catalog-real-prior-inbox-operation.json", state.firstArchive);
         const missing = originalTasks.filter(row => row.status === "done")[2]!;
-        await ctx.input.api.delete(`/api/issues/${missing.id}`); state.unrestorableTask = missing;
+        state.deletion = await deleteTaskWithReceipt(ctx, missing.id); state.unrestorableTask = missing;
         await ctx.input.evidence("chat-catalog-between-cleanup-and-undo-deletion.json", { taskId: missing.id, actorUserId: session.user.id, action: "Owner deletes one archived item through the supported public task delete API before the canonical undo request." });
       }
       return state;
@@ -174,12 +176,14 @@ function triageCase(scenarioId: string): ChatCatalogCase {
       try { await ctx.input.api.get(`/api/issues/${entity(state, "unrestorableTask").id}`); unrestorableStatus = 200; }
       catch (error) { if (error instanceof RunnerApiHttpError) unrestorableStatus = error.status; else throw error; }
     }
-    return { ...o, ownerItems, policy, phaseReply, unrestorableStatus, questions: questionRows, otherPersonItems: await response.json() as InboxItem[] };
+    const cards = source ? await ctx.input.api.get<SavedCard[]>(`/api/issues/${source.id}/interactions`) : [];
+    const phaseCards = pendingAnswerCards(cards, o.leadId, o.runs.filter(run => !firstRunIds.has(run.id)));
+    return { ...o, ownerItems, policy, phaseReply, phaseCards, unrestorableStatus, questions: questionRows, otherPersonItems: await response.json() as InboxItem[] };
   };
-  return { ...base, ...(scenarioId === "inbox-search.restore-archive" ? { oracleVersion: "paperclip.chat-catalog.inbox.restore-archive.v2" } : {}),
+  return { ...base, ...(scenarioId === "inbox-search.restore-archive" ? { oracleVersion: "paperclip.chat-catalog.inbox.restore-archive.v3" } : {}),
     authentication: "human-session", expectedRunCount: 2, minimumRunCount: 2, expectedHumanMessageCount: 2,
     ...(scenarioId === "inbox-search.restore-archive" ? { setupHumanMessageCount: 1 } : {}), attemptTimeoutMs: 600_000, observe,
-    sourceFiles: [...base.sourceFiles, "chat-catalog-domains/internal-inbox-triage.ts", "chat-catalog-domains/identity-auth.ts", "../../packages/shared/src/validators/issue.ts"],
+    sourceFiles: [...base.sourceFiles, "chat-catalog-domains/internal-inbox-triage.ts", "chat-catalog-domains/saved-deletion.ts", "chat-catalog-domains/saved-question-cards.ts", "chat-catalog-domains/identity-auth.ts", "../../packages/shared/src/validators/issue.ts"],
     ...(scenarioId === "inbox-search.archive-done" ? { async act(ctx: ChatCatalogContext, state: Record<string, unknown>) {
       const first = await waitForArchive(ctx, state, observe, true); state.firstArchive = { ...first, state: structuredClone(state) };
       await ctx.input.evidence("chat-catalog-before-repeated-inbox-cleanup.json", state.firstArchive);

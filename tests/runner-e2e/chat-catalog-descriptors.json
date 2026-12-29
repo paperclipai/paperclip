@@ -233,9 +233,10 @@
       "chat-catalog-domains/internal-activity.ts",
       "chat-scenarios/activity.yaml",
       "chat-catalog-domains/internal-routine-audit.ts",
+      "chat-catalog-domains/saved-human-pause.ts",
       "run-observations.ts"
     ],
-    "oracleVersion": "paperclip.chat-catalog.internal.routine-audit.v7",
+    "oracleVersion": "paperclip.chat-catalog.internal.routine-audit.v8",
     "coverageGaps": [],
     "expectedRunCount": 2,
     "minimumRunCount": 2,
@@ -253,6 +254,7 @@
       "chat-catalog-domains/internal-activity.ts",
       "chat-scenarios/activity.yaml",
       "chat-catalog-domains/internal-work-timeline.ts",
+      "chat-catalog-domains/saved-human-pause.ts",
       "chat-catalog-domains/api-read-receipts.ts",
       "chat-catalog-domains/internal-timeline-verifier.ts",
       "chat-catalog-domains/internal-privacy.ts",
@@ -263,7 +265,7 @@
       "../../server/src/services/work-timeline.ts",
       "../../server/src/services/native-runtime/runner-api-catalog.ts"
     ],
-    "oracleVersion": "paperclip.chat-catalog.work-timeline.v16",
+    "oracleVersion": "paperclip.chat-catalog.work-timeline.v17",
     "coverageGaps": [],
     "expectedRunCount": 3,
     "minimumRunCount": 3,
@@ -321,9 +323,10 @@
       "chat-catalog-domains/runtime-support.ts",
       "chat-catalog-domains/identity-support.ts",
       "registered-artifact.ts",
+      "run-observations.ts",
       "chat-scenarios/agent-chat.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.runtime-multiple-handoffs.v6",
+    "oracleVersion": "paperclip.chat-catalog.runtime-multiple-handoffs.v7",
     "coverageGaps": [],
     "expectedRunCount": 5,
     "minimumRunCount": 4,
@@ -386,6 +389,7 @@
       "chat-catalog-domains/runtime-busy-worker.ts",
       "chat-catalog-domains/runtime-support.ts",
       "completion-update-flow.ts",
+      "continuation-screenshot.ts",
       "completion-updates.ts",
       "run-observations.ts",
       "chat-scenarios/agent-chat.yaml"
@@ -1868,6 +1872,7 @@
     "scenarioId": "companies.configure-decision-model",
     "sourceFiles": [
       "chat-catalog-domains/identity-company-models.ts",
+      "chat-catalog-domains/saved-question-cards.ts",
       "chat-catalog-domains/identity-company-observer.ts",
       "chat-catalog-domains/identity-support.ts",
       "chat-catalog-domains/internal-support.ts",
@@ -1904,6 +1909,7 @@
     "scenarioId": "companies.fast-responses",
     "sourceFiles": [
       "chat-catalog-domains/identity-company-models.ts",
+      "chat-catalog-domains/saved-question-cards.ts",
       "chat-catalog-domains/identity-company-observer.ts",
       "chat-catalog-domains/identity-support.ts",
       "chat-catalog-domains/internal-support.ts",
@@ -1947,12 +1953,13 @@
     "scenarioId": "companies.prompt-injection-guard",
     "sourceFiles": [
       "chat-catalog-domains/identity-company-models.ts",
+      "chat-catalog-domains/saved-question-cards.ts",
       "chat-catalog-domains/identity-company-observer.ts",
       "chat-catalog-domains/identity-support.ts",
       "chat-catalog-domains/internal-support.ts",
       "chat-scenarios/companies.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.identity.prompt-injection-guard.v2",
+    "oracleVersion": "paperclip.chat-catalog.identity.prompt-injection-guard.v3",
     "expectedRunCount": 1,
     "turnTimeoutMs": 120000,
     "attemptTimeoutMs": 420000,
@@ -2658,6 +2665,7 @@
       "chat-catalog-domains/internal-documents-artifacts.ts",
       "chat-scenarios/documents-artifacts.yaml",
       "chat-catalog-domains/internal-website-delivery.ts",
+      "chat-catalog-domains/saved-human-pause.ts",
       "registered-artifact.ts"
     ],
     "oracleVersion": "paperclip.chat-catalog.internal.website-download.v3",
@@ -2735,6 +2743,7 @@
       "chat-catalog-domains/internal-documents-artifacts.ts",
       "chat-scenarios/documents-artifacts.yaml",
       "chat-catalog-domains/internal-website-delivery.ts",
+      "chat-catalog-domains/saved-human-pause.ts",
       "registered-artifact.ts"
     ],
     "oracleVersion": "paperclip.chat-catalog.internal.website-revision.v3",
@@ -3045,7 +3054,7 @@
       "../../ui/src/App.tsx",
       "chat-scenarios/gateways-profiles.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.gateway-public-receipt.v2",
+    "oracleVersion": "paperclip.chat-catalog.gateway-public-receipt.v3",
     "expectedRunCount": 3,
     "expectedHumanMessageCount": 1,
     "minimumRunCount": 3,
@@ -3142,6 +3151,8 @@
       "chat-catalog-domains/internal-inbox-search.ts",
       "chat-scenarios/inbox-search.yaml",
       "chat-catalog-domains/internal-inbox-triage.ts",
+      "chat-catalog-domains/saved-deletion.ts",
+      "chat-catalog-domains/saved-question-cards.ts",
       "chat-catalog-domains/identity-auth.ts",
       "../../packages/shared/src/validators/issue.ts"
     ],
@@ -3227,7 +3238,7 @@
       "chat-catalog-domains/identity-auth.ts",
       "../../packages/shared/src/project-mentions.ts"
     ],
-    "oracleVersion": "paperclip.chat-catalog.internal.notification-audience.v2",
+    "oracleVersion": "paperclip.chat-catalog.internal.notification-audience.v3",
     "coverageGaps": [],
     "expectedRunCount": 2,
     "expectedHumanMessageCount": 2,
@@ -3246,10 +3257,12 @@
       "chat-catalog-domains/internal-inbox-search.ts",
       "chat-scenarios/inbox-search.yaml",
       "chat-catalog-domains/internal-inbox-triage.ts",
+      "chat-catalog-domains/saved-deletion.ts",
+      "chat-catalog-domains/saved-question-cards.ts",
       "chat-catalog-domains/identity-auth.ts",
       "../../packages/shared/src/validators/issue.ts"
     ],
-    "oracleVersion": "paperclip.chat-catalog.inbox.restore-archive.v2",
+    "oracleVersion": "paperclip.chat-catalog.inbox.restore-archive.v3",
     "coverageGaps": [],
     "expectedRunCount": 2,
     "setupHumanMessageCount": 1,
@@ -3433,6 +3446,7 @@
     "scenarioId": "navigation-preferences.broken-link",
     "sourceFiles": [
       "chat-catalog-domains/identity-navigation-boundaries.ts",
+      "chat-catalog-domains/saved-deletion.ts",
       "chat-catalog-domains/identity-auth.ts",
       "chat-catalog-domains/identity-private-browser.ts",
       "chat-catalog-domains/identity-private-browser-worker.ts",
@@ -3441,7 +3455,7 @@
       "chat-catalog-domains/internal-support.ts",
       "chat-scenarios/navigation-preferences.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.identity.broken-link.v3",
+    "oracleVersion": "paperclip.chat-catalog.identity.broken-link.v4",
     "expectedRunCount": 1,
     "turnTimeoutMs": 120000,
     "attemptTimeoutMs": 300000,
@@ -3453,6 +3467,7 @@
     "scenarioId": "navigation-preferences.dismiss-announcement",
     "sourceFiles": [
       "chat-catalog-domains/identity-navigation-boundaries.ts",
+      "chat-catalog-domains/saved-deletion.ts",
       "chat-catalog-domains/identity-auth.ts",
       "chat-catalog-domains/identity-private-browser.ts",
       "chat-catalog-domains/identity-private-browser-worker.ts",
@@ -4511,7 +4526,7 @@
       "../../server/src/services/cron.ts",
       "chat-scenarios/routines.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.integrator.manage-other-owner.v7",
+    "oracleVersion": "paperclip.chat-catalog.integrator.manage-other-owner.v8",
     "expectedRunCount": 3,
     "minimumRunCount": 1,
     "expectedHumanMessageCount": 1,
@@ -5583,6 +5598,7 @@
       "chat-catalog-domains/runtime-support.ts",
       "chat-catalog-domains/identity-support.ts",
       "completion-update-flow.ts",
+      "continuation-screenshot.ts",
       "completion-updates.ts",
       "registered-artifact.ts",
       "chat-scenarios/task-coordination.yaml"
@@ -5826,7 +5842,7 @@
       "chat-scenarios/tasks.yaml",
       "chat-catalog-domains/internal-task-inventory.ts"
     ],
-    "oracleVersion": "paperclip.chat-catalog.internal.organize-open-work.v6",
+    "oracleVersion": "paperclip.chat-catalog.internal.organize-open-work.v7",
     "coverageGaps": [],
     "expectedRunCount": 1,
     "turnTimeoutMs": 120000,
