@@ -224,6 +224,8 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     bindingId = "second";
     await client.invalidateQueries();
     await vi.waitFor(() => expect(button("Create new code")).toBeDefined());
+    expect(document.body.textContent).toContain("another tab");
+    expect(document.body.textContent).not.toContain("Your code was replaced or expired");
     expect(button("Copy pairing code")).toBeUndefined();
     expect(post).toHaveBeenCalledTimes(2);
     status = "connected";
