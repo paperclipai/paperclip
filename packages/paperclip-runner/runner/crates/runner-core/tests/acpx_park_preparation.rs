@@ -575,6 +575,30 @@ fn a_generation_that_ran_a_turn_is_never_rebound() {
 }
 
 #[test]
+fn a_rejected_close_of_the_old_provider_still_attaches_the_next_run() {
+    let mut harness = Harness::new();
+    let old_pid = harness.opened["processId"].clone();
+    harness.complete_turn("first");
+    harness.quiesce();
+    harness.fixture.fault("reject-close");
+    let (attached, _) = harness.attach("run-2", |_| {});
+    harness.fixture.fault("");
+    assert_eq!(attached.result["status"], "resumed");
+    assert_eq!(
+        attached.result["providerSessionId"],
+        harness.opened["providerSessionId"]
+    );
+    assert_ne!(attached.result["processId"], old_pid);
+    assert!(!alive(&old_pid));
+    let state = harness.fixture.state();
+    assert_eq!(state["descriptor"]["runId"], "run-2");
+    assert_eq!(state["lifecycle"], "session_open");
+    assert_eq!(state["providerExitUnconfirmed"], false);
+    harness.complete_turn("second");
+    harness.executor.shutdown().unwrap();
+}
+
+#[test]
 fn late_and_pre_turn_callbacks_never_reach_the_next_run() {
     let mut harness = Harness::new();
     harness.complete_turn("first");

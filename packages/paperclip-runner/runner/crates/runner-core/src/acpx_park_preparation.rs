@@ -150,6 +150,26 @@ impl AcpxCommandExecutor {
         Ok(())
     }
 
+    pub(super) fn retire_session_for_attach(&mut self) -> Result<(), DurableRunnerError> {
+        let Some(session) = self.session.as_mut() else {
+            return Ok(());
+        };
+        let Err(close) = session.shutdown("run authority rotation") else {
+            self.session = None;
+            return Ok(());
+        };
+        let failed = format!("failed to checkpoint ACPX before attaching a new run: {close}");
+        if self
+            .state
+            .as_ref()
+            .is_none_or(|state| state.identity.is_none() || state.provider_turn_wait.is_some())
+        {
+            return Err(DurableRunnerError::invalid(failed));
+        }
+        self.recover_failed_generation_restart()
+            .map_err(|recovery| DurableRunnerError::invalid(format!("{failed}; {recovery}")))
+    }
+
     pub(super) fn rebind_prepared_session(
         &mut self,
         descriptor: &AcpxProviderDescriptor,
