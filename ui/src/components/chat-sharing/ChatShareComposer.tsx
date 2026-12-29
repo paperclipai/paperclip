@@ -174,7 +174,8 @@ export function ChatShareComposer({
   const delivered = useRef({ people: new Set<string>(), agents: new Set<string>(), requestIds: new Map<string, string>() });
 
   const send = useMutation({
-    mutationFn: async () => {
+    // The variable names the selection this send began in.
+    mutationFn: async (_attempt: number) => {
       // Checked again at the moment of sending: the answer on screen may be old.
       const fresh = await chatSharesApi.checkRecipients(companyId, {
         issueId,
@@ -210,9 +211,11 @@ export function ChatShareComposer({
         done.agents.add(agent.id);
       }
     },
-    onSuccess: () => {
+    onSuccess: (_result, attempt) => {
       pushToast({ title: `Sent to ${listNames(reachable.map((person) => person.name))}`, tone: "success" });
-      selection.cancel();
+      // A send can finish after Cancel, when the reader may already be writing
+      // another share. Only the selection this send began in is closed.
+      if (selection.attempt() === attempt) selection.cancel();
     },
   });
 
@@ -235,7 +238,7 @@ export function ChatShareComposer({
       className={cn(taskChatComposerSurfaceClasses(mobile, streamlined), "chat-share-composer flex min-h-0 flex-col gap-3")}
       onSubmit={(event) => {
         event.preventDefault();
-        if (canSend) send.mutate();
+        if (canSend) send.mutate(selection.attempt());
       }}
     >
       <div data-testid="chat-share-composer-fields" className="flex min-h-0 flex-col gap-3 overflow-y-auto scrollbar-auto-hide">
@@ -383,7 +386,7 @@ export function ChatShareComposer({
       ) : null}
       </div>
       <div className="flex shrink-0 items-center justify-between gap-3">
-        <Button type="button" variant="ghost" size="sm" onClick={() => selection.setStage("selecting")}>
+        <Button type="button" variant="ghost" size="sm" disabled={send.isPending} onClick={() => selection.setStage("selecting")}>
           Back
         </Button>
         <button
