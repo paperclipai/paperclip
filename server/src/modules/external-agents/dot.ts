@@ -44,6 +44,7 @@ import {
   unqueuedExternalChatFeedbackIds, unreadExternalChatFeedback, unreadExternalChatFeedbackIds,
 } from "../../services/dot-assignment-follow-up.js";
 import { deferRecordedGrokOutboxReply } from "../../services/grok-bot/outbox.js";
+import { isExternalRunnerControllerHandoff } from "../../services/native-runtime/native-runner-recovery-contract.js";
 import { conversationDeliveryHold } from "../../services/agent-conversations.js";
 import { deriveCommentId } from "../run-dispatch/index.js";
 import { getStorageService } from "../../storage/index.js";
@@ -187,6 +188,8 @@ const GROK_FEEDBACK_REQUIRED =
 const GROK_INLINE_FEEDBACK_REQUIRED =
   "Revise your reply to incorporate these comments. Retry this same call with the same IDs and echo feedbackReceipt in arguments. Skip history and operation status for this feedback response.";
 const GROK_INLINE_FEEDBACK_MAX_COMMENTS = 8;
+const GROK_RUNNER_RECONNECTING = "grok_runner_reconnecting";
+
 class GrokLateCorrectionPending extends Error {}
 const GROK_PAGED_FEEDBACK_MAX_BYTES = 128 * 1024;
 const GROK_HISTORY_BODY_MAX_BYTES = 4096;
@@ -310,6 +313,13 @@ function createBroker(db: Db) {
       run: heartbeatRuns, companyStatus: companies.status, agentStatus: agents.status,
       controllerGeneration: nativeRunFinalizations.controllerGeneration,
       leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt, issue: issues,
+      phase: nativeRunFinalizations.phase, recoveryState: nativeRunFinalizations.recoveryState,
+      resultId: nativeRunFinalizations.resultId, failureCode: nativeRunFinalizations.failureCode,
+      coordinatorIssueId: nativeRunFinalizations.issueId,
+      lastRecoveryAt: sql<string | null>`case when ${nativeRunFinalizations.recoveryState} = 'awaiting_runner_reattach'
+        then ${nativeRunFinalizations.recoveryHistory} -> -1 ->> 'at' end`,
+      lastRecoveryDisposition: sql<string | null>`case when ${nativeRunFinalizations.recoveryState} = 'awaiting_runner_reattach'
+        then ${nativeRunFinalizations.recoveryHistory} -> -1 ->> 'disposition' end`,
     }).from(heartbeatRuns)
       .innerJoin(companies, eq(companies.id, heartbeatRuns.companyId))
       .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, heartbeatRuns.companyId)))
@@ -326,15 +336,25 @@ function createBroker(db: Db) {
     const ownsTask = issue && run && (reviewContext
       ? !!review && (review.interaction.status !== "pending" || issue.executionRunId === run.id)
       : issue.assigneeAgentId === a.agentId && [issue.checkoutRunId, issue.executionRunId].includes(run.id));
+    const now = new Date();
+    const ownsController = controllerGeneration === a.controllerGeneration && leaseExpiresAt && leaseExpiresAt > now;
+    const reconnecting = !ownsController && binding.providerKind === "grok_bot" && snapshot.resultId === null &&
+      snapshot.failureCode === null && !run.errorCode && snapshot.coordinatorIssueId === issue?.id &&
+      (a.status === "accepted" || a.acceptBy > now) && isExternalRunnerControllerHandoff({
+        assignmentControllerGeneration: a.controllerGeneration, controllerGeneration, leaseExpiresAt, now,
+        phase: snapshot.phase, recoveryState: snapshot.recoveryState,
+        lastRecoveryDisposition: snapshot.lastRecoveryDisposition, lastRecoveryAt: snapshot.lastRecoveryAt,
+      });
     if (run.status !== "running" || run.runtimeMode !== "native" || run.nativeSessionId !== a.normalizedSessionId
-        || !ownsTask
+        || !ownsTask || (!ownsController && !reconnecting)
         || (binding.providerKind === "claude_duet" && !await duetCanReadRun(queryDb, binding, run))
-        || controllerGeneration !== a.controllerGeneration || !leaseExpiresAt || leaseExpiresAt <= new Date()
         || ["terminal_failure", "turn_stopping", "turn_stopped"].includes(run.nativePhase ?? "")
         || companyStatus !== "active" || ["paused", "terminated", "pending_approval"].includes(agentStatus)
         || await budgetServiceInTransaction(queryDb).getInvocationBlock(a.companyId, a.agentId, { issueId: run.nativeIssueId })) {
       throw fail("The run no longer owns this task or its execution authority.");
     }
+    if (reconnecting) throw new McpOAuthError("temporarily_unavailable",
+      "Paperclip is reconnecting this assignment. Wait for the original operation before continuing.", 409, GROK_RUNNER_RECONNECTING);
     return { binding, assignment: a, issue, run };
   }
 
@@ -1547,6 +1567,22 @@ export function createDotRunnerMcpTools(
         return { outcome: "completed", result: await broker.grokFinishRecorded(principal, assignmentId, requestId, { reportRequestId, result }) };
       }
       const input = definition.schema.parse(raw) as Record<string, unknown>;
+      if (name === "paperclip_grok_read" || name === "paperclip_grok_operation_status") {
+        const assignmentId = String(input.assignmentId);
+        try {
+          const result = name === "paperclip_grok_read"
+            ? await broker.read(principal, assignmentId)
+            : await broker.operationStatus(principal, assignmentId, String(input.requestId));
+          return { outcome: "completed", result };
+        } catch (error) {
+          if (!(error instanceof McpOAuthError) || error.reason !== GROK_RUNNER_RECONNECTING) throw error;
+          return { outcome: "completed", result: {
+            status: "pending", phase: "reconnecting", retryAfterMs: 5000,
+            message: "Paperclip is reconnecting this assignment. Wait 5 seconds and repeat this same call with the same IDs. " +
+              "Do not start new work, repeat a write, check history or accept again. Continue only after confirmation.",
+          } };
+        }
+      }
       if (name === "paperclip_grok_accept") {
         return { outcome: "completed", result: await broker.grokAccept(principal, String(input.assignmentId), String(input.requestId)) };
       }
