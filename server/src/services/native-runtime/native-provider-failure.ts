@@ -1,5 +1,6 @@
 import type { PrpEvent, PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
 import { antigravityModelRefusalMessage, readProviderFailure, type AntigravityAuthRoute, type ProviderFailure } from "@paperclipai/shared";
+import { isProviderInputLimitError, PROVIDER_INPUT_LIMIT_ERROR_CODE } from "../provider-input-limit.js";
 
 /** The runner driver's provider code for a model Google refused for the connection. */
 const ANTIGRAVITY_MODEL_UNAVAILABLE_CODE = "antigravity_model_unavailable";
@@ -447,6 +448,7 @@ export function createNativeProviderFailureObservation(
   let missingModelTurnId: string | null = null;
   let overloadedTurnId: string | null = null;
   const stalledToolTurns = new Map<string, ReturnType<typeof buildAcpxStalledToolClassification>>();
+  const inputLimitTurns = new Set<string>();
   const failedTurns = new Map<string, NativeTurnFailureDiagnostic>();
   const providerFailures = new Map<string, ProviderFailure>();
   /** The first typed usage limit a failed turn reported in this attempt. */
@@ -460,7 +462,14 @@ export function createNativeProviderFailureObservation(
     observe(event: PrpEvent) {
       if (event.sourceKind === "runner" && event.eventType === "turn.failed" && event.turnId
         && event.payload.status === "failed") {
-        const failure = readProviderFailure(record(event.payload.error).providerFailure);
+        const error = record(event.payload.error);
+        const failure = readProviderFailure(error.providerFailure);
+        const errorCode = typeof error.code === "string" ? error.code : null;
+        const errorMessage = typeof error.message === "string" ? error.message : null;
+        if (event.payload.recoverable !== true && error.recoverable !== true &&
+            (errorCode === "input_too_large" || isProviderInputLimitError(errorCode, errorMessage))) {
+          inputLimitTurns.add(event.turnId);
+        }
         if (failure && !providerFailures.has(event.turnId)) providerFailures.set(event.turnId, failure);
         if (failure && !usageLimitFailure && (failure.category === "quota_exhausted" || failure.category === "rate_limit")) {
           usageLimitFailure = failure;
@@ -528,6 +537,11 @@ export function createNativeProviderFailureObservation(
     },
     forTerminal(turnId: string | null | undefined, terminal: PrpTerminalState) {
       if (!turnId || terminal.turnTerminalState !== "failed" || terminal.runTerminalState !== "failed") return null;
+      if (inputLimitTurns.has(turnId)) return {
+        errorCode: PROVIDER_INPUT_LIMIT_ERROR_CODE,
+        errorMessage: "The provider rejected this input because it was too large.",
+        diagnostic: { category: PROVIDER_INPUT_LIMIT_ERROR_CODE },
+      };
       if (turnId === overloadedTurnId) return {
         errorCode: NATIVE_PROVIDER_OVERLOADED_CODE,
         errorMessage: NATIVE_PROVIDER_OVERLOADED_MESSAGE,
@@ -556,7 +570,7 @@ export function createNativeProviderFailureObservation(
     unclassifiedTurnFailure(turnId: string | null | undefined, terminal: PrpTerminalState) {
       if (!turnId || terminal.turnTerminalState !== "failed" || terminal.runTerminalState !== "failed" ||
           turnId === overloadedTurnId || stalledToolTurns.has(turnId) || turnId === rejectedTurnId ||
-          turnId === missingModelTurnId || modelUnavailableTurn(turnId)) return null;
+          turnId === missingModelTurnId || inputLimitTurns.has(turnId) || modelUnavailableTurn(turnId)) return null;
       const diagnostic = failedTurns.get(turnId);
       return diagnostic ? { ...diagnostic } : null;
     },

@@ -1,6 +1,6 @@
 {
-  "id": "2cfce19b-0893-48d2-ac46-4710c4d85047",
-  "prevId": "74802eb5-6dd5-4e42-ac18-aee604329f80",
+  "id": "77f9287e-78d8-458a-86c1-dd407db0d762",
+  "prevId": "60506638-42c7-4c4f-9d99-ff94cee8cae0",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
@@ -2097,6 +2097,150 @@
       "uniqueConstraints": {},
       "policies": {},
       "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.agent_access_members": {
+      "name": "agent_access_members",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "uuid",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "gen_random_uuid()"
+        },
+        "company_id": {
+          "name": "company_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "agent_id": {
+          "name": "agent_id",
+          "type": "uuid",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "subject_type": {
+          "name": "subject_type",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "subject_id": {
+          "name": "subject_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "now()"
+        }
+      },
+      "indexes": {
+        "agent_access_members_agent_subject_uq": {
+          "name": "agent_access_members_agent_subject_uq",
+          "columns": [
+            {
+              "expression": "agent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "subject_type",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "subject_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": true,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        },
+        "agent_access_members_subject_lookup_idx": {
+          "name": "agent_access_members_subject_lookup_idx",
+          "columns": [
+            {
+              "expression": "company_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "subject_type",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "subject_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            },
+            {
+              "expression": "agent_id",
+              "isExpression": false,
+              "asc": true,
+              "nulls": "last"
+            }
+          ],
+          "isUnique": false,
+          "concurrently": false,
+          "method": "btree",
+          "with": {}
+        }
+      },
+      "foreignKeys": {
+        "agent_access_members_company_id_companies_id_fk": {
+          "name": "agent_access_members_company_id_companies_id_fk",
+          "tableFrom": "agent_access_members",
+          "tableTo": "companies",
+          "columnsFrom": [
+            "company_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        },
+        "agent_access_members_agent_id_agents_id_fk": {
+          "name": "agent_access_members_agent_id_agents_id_fk",
+          "tableFrom": "agent_access_members",
+          "tableTo": "agents",
+          "columnsFrom": [
+            "agent_id"
+          ],
+          "columnsTo": [
+            "id"
+          ],
+          "onDelete": "cascade",
+          "onUpdate": "no action"
+        }
+      },
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "agent_access_members_subject_type_check": {
+          "name": "agent_access_members_subject_type_check",
+          "value": "\"agent_access_members\".\"subject_type\" in ('user', 'agent', 'team')"
+        }
+      },
       "isRLSEnabled": false
     },
     "public.agent_api_keys": {
@@ -5144,6 +5288,19 @@
         "owner_team_id": {
           "name": "owner_team_id",
           "type": "uuid",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "visibility": {
+          "name": "visibility",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'open'"
+        },
+        "privacy_owner_user_id": {
+          "name": "privacy_owner_user_id",
+          "type": "text",
           "primaryKey": false,
           "notNull": false
         },
@@ -15566,12 +15723,6 @@
           "notNull": true,
           "default": "now()"
         },
-        "held_for": {
-          "name": "held_for",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
         "target_run_id": {
           "name": "target_run_id",
           "type": "uuid",
@@ -15769,21 +15920,6 @@
           ],
           "isUnique": false,
           "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "chat_task_handoffs_created_idx": {
-          "name": "chat_task_handoffs_created_idx",
-          "columns": [
-            {
-              "expression": "created_at",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": true,
           "method": "btree",
           "with": {}
         }
@@ -76593,60 +76729,6 @@
           "value": "\"user_inbox_agent_policies\".\"mode\" in ('open', 'allowlist', 'disabled')"
         }
       },
-      "isRLSEnabled": false
-    },
-    "public.user_presence": {
-      "name": "user_presence",
-      "schema": "",
-      "columns": {
-        "company_id": {
-          "name": "company_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "user_id": {
-          "name": "user_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "last_active_at": {
-          "name": "last_active_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {
-        "user_presence_company_id_companies_id_fk": {
-          "name": "user_presence_company_id_companies_id_fk",
-          "tableFrom": "user_presence",
-          "tableTo": "companies",
-          "columnsFrom": [
-            "company_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {
-        "user_presence_company_id_user_id_pk": {
-          "name": "user_presence_company_id_user_id_pk",
-          "columns": [
-            "company_id",
-            "user_id"
-          ]
-        }
-      },
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
       "isRLSEnabled": false
     },
     "public.user_recent_tasks": {
