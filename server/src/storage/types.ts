@@ -82,6 +82,8 @@ export interface PresignedUrlResult {
 export interface StorageProvider {
   id: StorageProviderId;
   readonly immutableObjectNamespace?: string;
+  /** Distinct cache identity per bucket/container/prefix (including AWS S3 without custom endpoint). */
+  readonly destinationCacheKey?: string;
   putObject(input: PutObjectInput): Promise<void | PutObjectReceipt>;
   getObject(input: GetObjectInput): Promise<GetObjectResult>;
   headObject(input: GetObjectInput): Promise<HeadObjectResult>;
@@ -127,6 +129,7 @@ export interface PutFileResult {
 export interface StorageService {
   provider: StorageProviderId;
   readonly immutableObjectNamespace?: string;
+  readonly destinationCacheKey?: string;
   putFile(input: PutFileInput): Promise<PutFileResult>;
   getObject(companyId: string, objectKey: string, options?: Pick<GetObjectInput, "range" | "signal">): Promise<GetObjectResult>;
   headObject(companyId: string, objectKey: string, options?: Pick<GetObjectInput, "signal">): Promise<HeadObjectResult>;

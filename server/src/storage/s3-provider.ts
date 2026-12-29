@@ -381,6 +381,14 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
     immutableObjectNamespace: config.endpoint ? createHash("sha256").update(JSON.stringify(["s3",
       new URL(config.endpoint).href, region, bucket, prefix, Boolean(config.forcePathStyle),
     ])).digest("hex") : undefined,
+    destinationCacheKey: createHash("sha256").update(JSON.stringify([
+      "s3",
+      config.endpoint ? new URL(config.endpoint).href : "aws-s3",
+      region,
+      bucket,
+      prefix,
+      Boolean(config.forcePathStyle),
+    ])).digest("hex"),
 
     async putObjectConditional(input) {
       const send = () => withS3FailureDiagnostics("put_object", () => client.send(new PutObjectCommand({

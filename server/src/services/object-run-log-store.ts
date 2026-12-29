@@ -132,14 +132,24 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
       return { store: primaryStore, writer, sourcePrefixVerified: false };
     }
 
-    // Resumed/retried run: if BYO storage was activated between attempts, check whether the
-    // earlier attempt began in defaultJournal and copy + verify its prefix into primaryStore
-    // so earlier log output is preserved even when fallbackReadDefault is false!
+    // Resumed/retried run: if BYO storage was activated between attempts (including when a
+    // prior migration attempt was interrupted after claiming or partially copying into primaryStore),
+    // compare primaryStore against defaultJournal and complete any remaining prefix bytes so earlier
+    // log output is never lost!
     const existingPrimaryHead = await primaryStore.head(input.signal);
-    if (!existingPrimaryHead || existingPrimaryHead.head.deleted) {
+    if (!existingPrimaryHead || (!existingPrimaryHead.head.closed && !existingPrimaryHead.head.deleted)) {
       const fallbackStore = defaultJournal(logRef);
       const existingFallbackHead = await fallbackStore.head(input.signal);
-      if (existingFallbackHead && !existingFallbackHead.head.deleted) {
+      const primaryEnd =
+        existingPrimaryHead && !existingPrimaryHead.head.deleted
+          ? existingPrimaryHead.head.end
+          : 0;
+      if (
+        existingFallbackHead &&
+        !existingFallbackHead.head.deleted &&
+        (existingFallbackHead.head.end > primaryEnd ||
+          (!existingPrimaryHead && existingFallbackHead.head.generation > 0))
+      ) {
         // Fence any prior writer on the default bucket before migrating its committed prefix.
         const fencedLegacy = await fallbackStore.claim({
           assertAuthority: () => options.assertWriterAuthority(input),
@@ -154,8 +164,25 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
           newRun: false,
           signal: input.signal,
         });
-        if (migratedWriter.head.end === 0 && fencedLegacy.head.end > 0) {
-          for (let start = 0; start < fencedLegacy.head.end; start += segmentBytes) {
+        if (migratedWriter.head.end <= fencedLegacy.head.end) {
+          // Verify any already-copied prefix from an interrupted migration matches byte-for-byte.
+          if (migratedWriter.head.end > 0) {
+            const primaryDigest = createHash("sha256");
+            const legacyDigest = createHash("sha256");
+            for (let off = 0; off < migratedWriter.head.end; off += segmentBytes) {
+              const len = Math.min(segmentBytes, migratedWriter.head.end - off);
+              primaryDigest.update(
+                await primaryStore.readRange(migratedWriter.head, off, len, input.signal),
+              );
+              legacyDigest.update(
+                await fallbackStore.readRange(fencedLegacy.head, off, len, input.signal),
+              );
+            }
+            if (primaryDigest.digest("hex") !== legacyDigest.digest("hex")) {
+              throw new Error("Interrupted run log migration prefix digest mismatch");
+            }
+          }
+          for (let start = migratedWriter.head.end; start < fencedLegacy.head.end; start += segmentBytes) {
             const length = Math.min(segmentBytes, fencedLegacy.head.end - start);
             const isLast = start + length >= fencedLegacy.head.end;
             const chunk = await fallbackStore.readRange(
@@ -171,18 +198,15 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
               migratedWriter,
               chunk,
               input.signal,
-              isLast ? fencedLegacy.head.sequence : 0,
-              isLast ? fencedLegacy.head.sourceCursor : 0,
+              isLast ? fencedLegacy.head.sequence : migratedWriter.head.sequence,
+              isLast ? fencedLegacy.head.sourceCursor : migratedWriter.head.sourceCursor,
             );
           }
           if (
-            migratedWriter.head.end !== fencedLegacy.head.end ||
-            migratedWriter.head.sequence !== fencedLegacy.head.sequence ||
-            migratedWriter.head.sourceCursor !== fencedLegacy.head.sourceCursor
+            migratedWriter.head.end === fencedLegacy.head.end &&
+            legacyPrefixVerified &&
+            !(await primaryStore.hasVerifiedSourcePrefix(migratedWriter.head, input.signal))
           ) {
-            throw new Error("Migrated run log prefix metadata mismatch");
-          }
-          if (legacyPrefixVerified) {
             migratedWriter = await primaryStore.recordVerifiedSourcePrefix(
               migratedWriter,
               fencedLegacy.head.sourceCursor,
@@ -192,7 +216,9 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
           return {
             store: primaryStore,
             writer: migratedWriter,
-            sourcePrefixVerified: legacyPrefixVerified,
+            sourcePrefixVerified:
+              migratedWriter.head.generation > 1 &&
+              (await primaryStore.hasVerifiedSourcePrefix(migratedWriter.head, input.signal)),
           };
         }
         const sourcePrefixVerified =
@@ -233,6 +259,17 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
       const primaryStore = companyByoJournal(custom.provider, companyId, handle.logRef, priority);
       const primarySnap = await primaryStore.head(opts.signal);
       if (primarySnap && !primarySnap.head.deleted) {
+        if (!primarySnap.head.closed && custom.fallbackReadDefault) {
+          const fallbackStore = defaultJournal(handle.logRef, priority);
+          const fallbackSnap = await fallbackStore.head(opts.signal);
+          if (
+            fallbackSnap &&
+            !fallbackSnap.head.deleted &&
+            fallbackSnap.head.end > primarySnap.head.end
+          ) {
+            return { store: fallbackStore, snapshot: fallbackSnap };
+          }
+        }
         return { store: primaryStore, snapshot: primarySnap };
       }
       if (!custom.fallbackReadDefault) {

@@ -99,7 +99,7 @@ export async function resolveEffectiveStorageDestinationNamespace(
 ): Promise<string> {
   return isCompanyStorageRouter(service)
     ? service.effectiveDestinationNamespaceForCompany(companyId)
-    : `${service.provider}:${service.immutableObjectNamespace ?? "default"}`;
+    : `${service.provider}:${service.destinationCacheKey ?? service.immutableObjectNamespace ?? "default"}`;
 }
 
 function ensureCompanyPrefix(companyId: string, objectKey: string): void {
@@ -324,9 +324,9 @@ export function createCompanyStorageRouter(
     async effectiveDestinationNamespaceForCompany(companyId: string): Promise<string> {
       const entry = await resolveForCompany(companyId);
       if (entry) {
-        return `${entry.provider.id}:${entry.provider.immutableObjectNamespace ?? "custom"}`;
+        return `${entry.provider.id}:${entry.provider.destinationCacheKey ?? entry.provider.immutableObjectNamespace ?? "custom"}`;
       }
-      return `${defaultStorage.provider}:${defaultStorage.immutableObjectNamespace ?? "default"}`;
+      return `${defaultStorage.provider}:${defaultStorage.destinationCacheKey ?? defaultStorage.immutableObjectNamespace ?? "default"}`;
     },
 
     async putFile(input: PutFileInput): Promise<PutFileResult> {

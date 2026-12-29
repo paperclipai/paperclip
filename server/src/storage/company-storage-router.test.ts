@@ -5,9 +5,11 @@ import { join } from "node:path";
 import { Readable } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { persistDurableInstructionBundle } from "../services/native-runtime/runtime-instruction-bundle-storage.js";
+import { createObjectByteJournal } from "../services/object-byte-journal.js";
 import { createObjectRunLogStore } from "../services/object-run-log-store.js";
 import { createDurableRunLogStore } from "../services/run-log-store.js";
 import { createCompanyStorageRouter } from "./company-storage-router.js";
+import { createS3StorageProvider } from "./s3-provider.js";
 import { createStorageService } from "./service.js";
 import type { StorageProvider } from "./types.js";
 
@@ -431,6 +433,50 @@ describe("createCompanyStorageRouter", () => {
     const mergedLog = (await strictByoStore.read(retryAttempt2)).content;
     expect(mergedLog).toContain("attempt-1-before-byo");
     expect(mergedLog).toContain("attempt-2-after-byo");
+
+    // 4. Interrupted migration recovery: if a prior migration claimed an empty (end: 0) head in
+    // primaryStore before crashing, the next retry completes copying defaultJournal's prefix!
+    const interruptedRunId = "run-interrupted-migration";
+    const interruptedAttempt1 = await objectStore.begin({
+      companyId: companyA,
+      agentId: "agent-1",
+      runId: interruptedRunId,
+      newRun: true,
+      assertWriterAuthority: async () => {},
+    });
+    await objectStore.append(interruptedAttempt1, {
+      stream: "stdout",
+      chunk: "legacy-before-interrupted-claim\n",
+      ts: "2026-12-28T00:03:00.000Z",
+      seq: 1,
+    });
+    await objectStore.flush!(interruptedAttempt1);
+
+    // Pre-claim an empty head (end: 0) in companyAByoObjProvider to simulate crash mid-migration
+    const byoPartialJournal = createObjectByteJournal({
+      provider: companyAByoObjProvider,
+      prefix: `${companyA}/run-logs/segments-v1/${companyA}/agent-1/${interruptedRunId}`,
+    });
+    await byoPartialJournal.claim({ assertAuthority: async () => {}, newRun: false });
+
+    const recoveredAttempt = await strictByoStore.begin({
+      companyId: companyA,
+      agentId: "agent-1",
+      runId: interruptedRunId,
+      newRun: false,
+      assertWriterAuthority: async () => {},
+    });
+    expect(recoveredAttempt.initialBytes).toBeGreaterThan(0);
+    await strictByoStore.append(recoveredAttempt, {
+      stream: "stdout",
+      chunk: "resumed-after-interrupted-claim\n",
+      ts: "2026-12-28T00:03:05.000Z",
+      seq: 2,
+    });
+    await strictByoStore.finalize(recoveredAttempt);
+    const recoveredText = (await strictByoStore.read(recoveredAttempt)).content;
+    expect(recoveredText).toContain("legacy-before-interrupted-claim");
+    expect(recoveredText).toContain("resumed-after-interrupted-claim");
   });
 
   it("prevents invalidated in-flight lookups from refilling stale results, switches immediately on durable generation change, and skips local_disk instruction bundle writes when disabled", async () => {
@@ -549,9 +595,23 @@ describe("createCompanyStorageRouter", () => {
     expect(fakeDb.insert).not.toHaveBeenCalled();
     expect(defaultProvider.objects.size).toBe(0);
 
-    // 4. Switching between two S3 buckets (distinct immutableObjectNamespace) uploads the instruction bundle to the new bucket!
-    const s3BucketA = createMemoryStorageProvider("s3", { namespace: "s3-bucket-a-ns" });
-    const s3BucketB = createMemoryStorageProvider("s3", { namespace: "s3-bucket-b-ns" });
+    // 4. Switching between two AWS S3 buckets (even without custom endpoint, where immutableObjectNamespace is undefined!)
+    // produces distinct destinationCacheKey values and uploads the instruction bundle to the new bucket!
+    const awsDefaultA = createS3StorageProvider({ bucket: "aws-bucket-a", region: "us-east-1" });
+    const awsDefaultB = createS3StorageProvider({ bucket: "aws-bucket-b", region: "us-east-1" });
+    expect(awsDefaultA.immutableObjectNamespace).toBeUndefined();
+    expect(awsDefaultB.immutableObjectNamespace).toBeUndefined();
+    expect(awsDefaultA.destinationCacheKey).toMatch(/^[a-f0-9]{64}$/);
+    expect(awsDefaultA.destinationCacheKey).not.toBe(awsDefaultB.destinationCacheKey);
+
+    const s3BucketA = Object.assign(createMemoryStorageProvider("s3"), {
+      immutableObjectNamespace: undefined,
+      destinationCacheKey: awsDefaultA.destinationCacheKey,
+    });
+    const s3BucketB = Object.assign(createMemoryStorageProvider("s3"), {
+      immutableObjectNamespace: undefined,
+      destinationCacheKey: awsDefaultB.destinationCacheKey,
+    });
     let activeS3Bucket = "a";
     const s3SwitchRouter = createCompanyStorageRouter({
       defaultStorage: createStorageService(defaultProvider),
