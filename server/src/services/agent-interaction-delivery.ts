@@ -302,7 +302,8 @@ export async function filterQueuedInteractionComments(db: Executor, input: {
 
 async function assignmentDenial(db: Executor, run: AssignmentDenialRun, wake: Wake | undefined, issueId: string | null, lock: boolean, depth = 0): Promise<DeliveryDenial | null> {
   const origin = record(record(wake?.payload)[ORIGIN_KEY]);
-  const reason = wake?.reason ?? string(record(run.contextSnapshot).wakeReason);
+  const reason = string(record(record(wake?.payload)._paperclipWakeContext).wakeReason)
+    ?? wake?.reason ?? string(record(run.contextSnapshot).wakeReason);
   let operation: "assign" | "comment" = origin.operation === "comment" ? "comment" : "assign";
   const capturedAgent = origin.actorType === "agent" ? string(origin.actorId) : null;
   let actorType = capturedAgent ? "agent" : wake?.requestedByActorType;
