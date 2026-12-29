@@ -137,7 +137,7 @@ export function listAttentionExhaustedRuns(
       ${heartbeatRuns.id} as "id",
       ${heartbeatRuns.companyId} as "company_id",
       ${heartbeatRuns.agentId} as "agent_id",
-      "matched_agent"."agent_name" as "agent_name",
+      ${agents.name} as "agent_name",
       ${heartbeatRuns.status} as "status",
       ${options.compact ? sql`null::text` : heartbeatRuns.error} as "error",
       ${heartbeatRuns.errorCode} as "error_code",
@@ -171,15 +171,10 @@ export function listAttentionExhaustedRuns(
       limit 1
       offset 0
     ) as "heartbeat_runs" on true
-    inner join lateral (
-      select ${agents.name} as "agent_name"
-      from ${agents}
-      where ${agents.id} = ${heartbeatRuns.agentId}
-        and ${agents.companyId} = ${companyId}
-        and ${agents.status} <> 'terminated'
-      limit 1
-      offset 0
-    ) as "matched_agent" on true
+    inner join ${agents}
+      on ${agents.id} = ${heartbeatRuns.agentId}
+      and ${agents.companyId} = ${companyId}
+    where ${agents.status} <> 'terminated'
     offset 0
   ) as "run_rows"`;
 
