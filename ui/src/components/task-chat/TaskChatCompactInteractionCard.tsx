@@ -2021,6 +2021,7 @@ export function TaskChatCompactInteractionCard({
     return (
       <DecisionViewCard
         interaction={interaction}
+        presentation={presentation}
         onSubmitDecision={onSubmitInteractionDecision}
         onCancelDecision={onCancelInteraction}
       />

@@ -10,6 +10,7 @@ import type {
   RoutineTriggerSigningMode,
   RoutineVariableType,
 } from "../constants.js";
+import type { IssueAssigneeAdapterOverrides } from "./issue.js";
 import type { EnvBinding } from "./secrets.js";
 import type { ExecutionWorkspaceMode, IssueExecutionWorkspaceSettings } from "./workspace-runtime.js";
 
@@ -82,6 +83,7 @@ export interface Routine {
   title: string;
   description: string | null;
   assigneeAgentId: string | null;
+  assigneeAdapterOverrides?: IssueAssigneeAdapterOverrides | null;
   priority: string;
   status: string;
   concurrencyPolicy: string;
@@ -129,6 +131,7 @@ export interface RoutineRevisionSnapshotRoutineV1 {
   title: string;
   description: string | null;
   assigneeAgentId: string | null;
+  assigneeAdapterOverrides?: IssueAssigneeAdapterOverrides | null;
   priority: IssuePriority;
   status: RoutineStatus;
   concurrencyPolicy: RoutineConcurrencyPolicy;
@@ -240,6 +243,21 @@ export interface RoutineRun {
 export interface RoutineTriggerSecretMaterial {
   webhookUrl: string;
   webhookSecret: string;
+}
+
+export type RoutineAccessMemberSubjectType = "user" | "agent" | "team";
+
+export interface RoutineAccessMember {
+  id: string;
+  companyId: string;
+  routineId: string;
+  subjectType: RoutineAccessMemberSubjectType;
+  subjectId: string;
+  displayName: string;
+  avatarUrl?: string | null;
+  memberCount?: number | null;
+  isLowTrustPod?: boolean;
+  createdAt: Date;
 }
 
 export interface RoutineDetail extends Routine {

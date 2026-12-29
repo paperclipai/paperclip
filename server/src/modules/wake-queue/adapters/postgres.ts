@@ -16,6 +16,7 @@ import { isVerifiedPreDispatchTaskWaitRun } from "../../../services/heartbeat/ru
 import { readRunCancellation } from "../../../services/run-cancellation.js";
 import { withRunRedactionHistory } from "../../../services/run-secret-redaction.js";
 import { CHAT_COMPLETION_WAKE_REASON, isCompletedOnboardingHandoffWake, settleReportedChatCompletions } from "../../../services/chat-completion-delivery.js";
+import { isAuthorizedIssueTimerWake } from "../../../services/issue-timers.js";
 import { earlierDeclinedOutcomeReply } from "../../../services/chat-interaction-outcome-report.js";
 import { currentConversationCommentCondition, isConversation, isConversationReset } from "../../../services/agent-conversations.js";
 import { getExecutionBlocker, getExecutionOwnershipBlocker, hasPendingRunCleanup } from "../../../services/execution-blocker.js";
@@ -618,6 +619,10 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
 
     async isCompletedOnboardingHandoffWake(input) {
       return isCompletedOnboardingHandoffWake(tx, input);
+    },
+
+    async isAuthorizedIssueTimerWake(input) {
+      return isAuthorizedIssueTimerWake(tx, input);
     },
 
     async reopenIssue({ companyId, issueId, status = "todo" }) {

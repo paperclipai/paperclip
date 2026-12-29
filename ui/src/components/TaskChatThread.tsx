@@ -23,7 +23,7 @@ import { markAgentChatPainted } from "@/hooks/useChatInitialLoadSettled";
 import { aiConnectionRouterBindingSchema, hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { workspaceRestoreMarkerDetail } from "@/lib/workspace-restore-marker";
 import { credentialAccessNotice } from "@/lib/credential-access-notice";
-import type { ActivityEvent, Issue, IssueQueuedCommentQueue, TaskBrowser } from "@paperclipai/shared";
+import type { ActivityEvent, Issue, IssueQueuedCommentQueue, IssueTimer, TaskBrowser } from "@paperclipai/shared";
 import type { TranscriptEntry } from "@/adapters";
 import { usePaperclipRunnerTaskCommentPresentation } from "@/adapters/paperclip-runner/task-comment-presentation";
 import { useSettledLegacyRunTranscriptCache } from "@/lib/issueDetailCache";
@@ -34,7 +34,7 @@ import { skillCreatedItems } from "@/components/task-chat/skill-created-items";
 import { taskCreatedItems } from "@/components/task-chat/task-created-items";
 import { useCoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
 import { useConnectivity } from "@/lib/connectivity";
-import { CoordinatorChatHandoffStatus, CoordinatorChatTaskHandoff, standaloneChatHandoffs, useCoordinatorChatTaskHandoffs, useLiveChatHandoffIds } from "@/components/coordinator/CoordinatorChatTaskHandoffs";
+import { CoordinatorChatHandoffStatus, standaloneChatHandoffs, useCoordinatorChatTaskHandoffs, useLiveChatHandoffIds } from "@/components/coordinator/CoordinatorChatTaskHandoffs";
 import { CoordinatorChatReceiptStatus, useCoordinatorChatDecisionReceipts } from "@/components/coordinator/CoordinatorChatDecisionReceipts";
 import { CoordinatorChatQuestionStatus, useCoordinatorChatPendingQuestions } from "@/components/coordinator/CoordinatorChatPendingQuestions";
 import { requiresExecutionReconciliation } from "@paperclipai/shared";
@@ -154,6 +154,10 @@ import {
   isOutdatedPlanConfirmation,
   isSuppressedThreadInteraction,
 } from "@/components/task-chat/interaction-thread-order";
+import { linkTasksToMessages, reportedTasksByComment } from "@/components/task-chat/link-tasks-to-messages";
+import { KnownTasksProvider } from "@/context/KnownTasksContext";
+import { StartedTaskRows } from "@/components/task-chat/TaskLinkRows";
+import { useChatTaskSummaries } from "@/components/task-chat/useChatTaskSummaries";
 import { orderTaskCreationItems, taskCreationSourceRunId } from "@/components/task-chat/task-creation-order";
 import {
   interactionReplacesComposerSkip,
@@ -161,6 +165,7 @@ import {
 } from "@/lib/issue-thread-interactions";
 import { isOnboardingWelcomeChoice, isOverviewVerificationPlaceholder } from "@/lib/onboarding-chat";
 import { markdownToPlainText } from "@/lib/markdown-plain-text";
+import { ComposerReplyTarget, useThreadComposerRef } from "@/components/task-chat/MessageThreadControls";
 import { TaskChatBubbleActions } from "@/components/task-chat/TaskChatBubbleActions";
 import type {
   FeedbackVoteValue,
@@ -239,6 +244,7 @@ import { isRunStopConfirmed } from "@/lib/wait-for-stopped-runs";
 import { safeNavigableUrl } from "@/lib/safe-url";
 
 const EMPTY_BROWSERS: TaskBrowser[] = [];
+const EMPTY_TIMERS: IssueTimer[] = [];
 const EMPTY_DOCUMENTS: NonNullable<TaskChatThreadProps["documents"]> = [];
 const EMPTY_WORK_PRODUCTS: NonNullable<TaskChatThreadProps["workProducts"]> = [];
 const EMPTY_ATTACHMENTS: NonNullable<TaskChatThreadProps["attachments"]> = [];
@@ -736,6 +742,7 @@ function buildPendingQueueItems(
  * folded row. flag-OFF remains byte-for-byte IssueChatThread.
  */
 export function TaskChatThread(props: TaskChatThreadProps) {
+  const threadComposerRef = useThreadComposerRef();
   const coordinatorEnabled = useCoordinatorPresentation();
   const { status: connectionStatus } = useConnectivity();
   const { enabled: streamlinedPreference } = useStreamlinedUiEnabled();
@@ -798,6 +805,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     threadHeader,
     browsers = EMPTY_BROWSERS,
     onOpenBrowser,
+    issueTimers = EMPTY_TIMERS,
+    issueTimersBusy = false,
+    issueTimerErrors,
+    onCancelTimer,
+    onRescheduleTimer,
     hasOlderComments = false,
     issueBrief,
     feedbackVotes,
@@ -892,6 +904,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const conversationWindowStart = props.scrollingHistory?.hasMore && comments.length
     ? Math.min(...comments.map(comment => toMs(comment.createdAt))) : -Infinity;
   const liveHandoffIds = useLiveChatHandoffIds(`${currentUserId}:${issueId}`, taskHandoffs.handoffs, taskHandoffs.isSuccess);
+  const { tasks: sourceTasks, handoffs: linkedHandoffs } = useChatTaskSummaries(companyId, comments, taskHandoffs.handoffs);
+  const reportedTasks = useMemo(() => reportedTasksByComment(linkedHandoffs), [linkedHandoffs]);
+  const knownTasks = useMemo(() => [...sourceTasks.values(), ...linkedHandoffs], [linkedHandoffs, sourceTasks]);
   const createdProjectItems = useProjectCreatedItems(props.creationActivity ?? [], companyId);
   const createdSkillItems = useMemo(() => skillCreatedItems(props.creationActivity ?? []), [props.creationActivity]);
   const recordActivityItems = useRecordActivityItems(props.creationActivity ?? [], companyId);
@@ -1245,6 +1260,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         adapterType: r.adapterType ?? "",
         runtimeMode: r.runtimeMode,
         hasStoredOutput: r.hasStoredOutput,
+        hasLog: r.hasLog,
+        logRef: r.logRef,
         logBytes: r.logBytes,
       });
     }
@@ -1868,6 +1885,21 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         },
       });
     }
+    for (const timer of issueTimers) {
+      if (toMs(timer.createdAt) < historyStart) continue;
+      const id = `timer:${timer.id}`;
+      entries.push({
+        id,
+        ms: toMs(timer.createdAt),
+        order: 2,
+        item: {
+          id,
+          kind: "timer",
+          timer,
+          timestamp: timer.createdAt,
+        },
+      });
+    }
     return entries.sort(
       (a, b) => a.ms - b.ms || a.order - b.order || a.id.localeCompare(b.id),
     );
@@ -1878,6 +1910,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     routineEditItems,
     createdTaskItems,
     browsers,
+    issueTimers,
     hasOlderComments,
     comments,
     projectedComments,
@@ -1995,7 +2028,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       entriesWithFailures.push({ id: `decision-receipt:${receipt.id}`, ms: toMs(receipt.resolvedAt), order: 4,
         item: { id: `decision-receipt:${receipt.id}`, kind: "decision_receipt", receipt } });
     }
-    for (const handoff of standaloneChatHandoffs(taskHandoffs.handoffs, interactions ?? [])) {
+    for (const handoff of standaloneChatHandoffs(linkedHandoffs, interactions ?? [])) {
       if (toMs(handoff.createdAt) < conversationWindowStart) continue;
       entriesWithFailures.push({ id: handoff.id, ms: toMs(handoff.createdAt), order: 4,
         item: { id: handoff.id, kind: "task_handoff", handoff, animateEntry: liveHandoffIds.has(handoff.id) } });
@@ -2796,7 +2829,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     conversationWindowStart,
     decisionReceipts.receipts,
     pendingQuestions.questions,
-    taskHandoffs.handoffs,
+    linkedHandoffs,
     liveHandoffIds,
     props.interruption,
     statusRelevance,
@@ -2910,14 +2943,29 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // A running (or still settling) turn lives outside the chronological body.
   // Its task cards follow that same tail until the complete turn takes over.
   const [threadItems, tailTaskCreationItems] = useMemo<[TaskChatItem[], TaskChatItem[]]>(() => {
-    if (!coordinatorEnabled || !tailRunId) return [items, []];
+    if (!coordinatorEnabled || !tailRunId) return [linkTasksToMessages(items, reportedTasks, sourceTasks), []];
     const body: TaskChatItem[] = [];
     const tail: TaskChatItem[] = [];
     for (const item of items) {
       (taskCreationSourceRunId(item) === tailRunId ? tail : body).push(item);
     }
-    return [body, tail];
-  }, [items, coordinatorEnabled, tailRunId]);
+    return [linkTasksToMessages(body, reportedTasks, sourceTasks), tail];
+  }, [items, coordinatorEnabled, tailRunId, reportedTasks, sourceTasks]);
+  const lastAgentCommentId = comments.findLast((comment) => comment.authorAgentId)?.id;
+  const taskReportKey = [issueId, liveRun?.id, liveRun?.status, liveRun?.startupStage, lastAgentCommentId].join(":");
+  const refreshedTaskReportKey = useRef(taskReportKey);
+  const refetchTaskHandoffs = taskHandoffs.handoffs.length > 0 ? taskHandoffs.refetch : null;
+  useEffect(() => {
+    if (refreshedTaskReportKey.current === taskReportKey) return;
+    refreshedTaskReportKey.current = taskReportKey;
+    void refetchTaskHandoffs?.();
+  }, [taskReportKey, refetchTaskHandoffs]);
+  const tailStartedTasks = useMemo(() => tailTaskCreationItems.flatMap((item) =>
+    item.kind === "task_handoff" ? [{ ...item.handoff, animateEntry: item.animateEntry }] : []), [tailTaskCreationItems]);
+  const reportingTasks = useMemo(
+    () => tailRunId ? linkedHandoffs.filter((handoff) => handoff.reportingRunId === tailRunId) : [],
+    [linkedHandoffs, tailRunId],
+  );
   const tailStreaming = Boolean(liveRun);
   const tailRunSource = tailRunId
     ? runs.find((run) => run.id === tailRunId)
@@ -3467,6 +3515,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       return (
         <TaskChatBubbleActions
           copyText={replyCopyText(item)}
+          message={item.origin === "fast_response" ? undefined : item}
           fastResponse={item.origin === "fast_response" || Boolean(item.fastReplyText)}
           feedback={
             onVote && item.origin !== "fast_response"
@@ -3724,6 +3773,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                   selectedPendingInput.interaction,
                 )
               : runtimeRequestReplacesComposerSkip(selectedPendingInput.item),
+          selfScrolling:
+            selectedPendingInput.kind === "durable" &&
+            selectedPendingInput.interaction.kind === "request_decision_view",
         }
       : null;
   const expansionState = useRef(new Map<string, boolean>());
@@ -4118,7 +4170,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     </Suspense>
   ) : null;
 
-  const noticeInDock = uiRefresh && showComposer && !composerPause && !!composerTakeover;
+  const noticeInDock = uiRefresh && showComposer && !composerPause;
   const assigneeNotice = assignedAgentForNotice?.status === "paused" && !isTerminalIssueStatus(issueStatus) ? (
     <div className={cn("mx-auto w-full max-w-(--tc-shell-max-w) px-4 pt-2", ANALYTICS_MASK_CLASS)}>
       <IssueAssigneePausedNotice
@@ -4220,6 +4272,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                     ) : (
                       <SteeringReceiptLabels.Provider value={steeringReceiptLabelsById}>
                       <RunFileCardsContext.Provider value={runFileCards}>
+                      <KnownTasksProvider tasks={knownTasks}>
                       <TaskChatThreadView
                         items={initialPaintItems}
                         historyVisible={historyRevealed}
@@ -4252,6 +4305,10 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         retryFailedRunId={retryFailedRunId}
                         onOpenSkill={onOpenSkill}
                         onOpenBrowser={onOpenBrowser}
+                        issueTimersBusy={issueTimersBusy}
+                        issueTimerErrors={issueTimerErrors}
+                        onCancelTimer={onCancelTimer}
+                        onRescheduleTimer={onRescheduleTimer}
                         companyId={companyId}
                         activeTailRunId={tailRunId}
                         tail={
@@ -4267,6 +4324,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                     agentName={tailOpening ? null : visibleTailAgentName}
                                     agentIcon={visibleTailAgentIcon}
                                     agent={tailAgent ?? (tailAgentId ? { id: tailAgentId } : undefined)}
+                                    fromTasks={reportingTasks}
                                     status={optimisticRunnerStartup ? "queued" : tailStatus}
                                     execution={liveRun?.id === tailRunId ? liveRun.execution : null}
                                     preparationLabel={optimisticRunnerStartup && submissionTakingLonger ? "Taking longer than usual…" : undefined}
@@ -4349,13 +4407,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                                   </TaskChatShimmerScope>
                                 </div>
                               ) : null}
-                              {tailTaskCreationItems.map(item => (
+                              {tailStartedTasks.length ? <StartedTaskRows tasks={tailStartedTasks} /> : null}
+                              {tailTaskCreationItems.map(item => item.kind === "interaction" ? (
                                 <div key={item.id} data-thread-anchor={item.id} data-thread-item-kind={item.kind} className="mt-4">
-                                  {item.kind === "task_handoff"
-                                    ? <CoordinatorChatTaskHandoff handoff={item.handoff} animateEntry={item.animateEntry} />
-                                    : item.kind === "interaction" ? renderInteraction(item) : null}
+                                  {renderInteraction(item)}
                                 </div>
-                              ))}
+                              ) : null)}
                               {bottomBlockerLinks}
                               {conversationMode ? queuedMessages : null}
                             </>
@@ -4364,6 +4421,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                         contentKey={`${autoFollowContentKey}:${historyRevealed}:${conversationMode ? `${queuedMessageQueue?.revision ?? ""}:${queuedMessageQueue?.entries.length ?? 0}` : ""}`}
                         className={isMobile ? undefined : "pt-3"}
                       />
+                      </KnownTasksProvider>
                       </RunFileCardsContext.Provider>
                       </SteeringReceiptLabels.Provider>
                     )}
@@ -4388,11 +4446,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                     ) : null}
                     <RunnerGoalWidget control={runnerGoal} />
                     <div
+                      ref={threadComposerRef}
                       className="relative isolate flex flex-col"
                       data-testid="task-chat-composer-stack"
                     >
                       {noticeInDock && assigneeNotice}
                       {!conversationMode ? queuedMessages : null}
+                      <ComposerReplyTarget />
                       <div className="relative z-10">
                         <TaskChatComposer
                           currentIssueId={issueId}

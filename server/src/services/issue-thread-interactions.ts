@@ -6474,7 +6474,8 @@ export function issueThreadInteractionService(
             ne(issueThreadInteractions.id, row.id),
             sql`${issueThreadInteractions.payload}->'qualityReview' IS NULL`,
             sql`not coalesce(${issueThreadInteractions.payload}->'target'->>'type' = 'custom'
-              and ${issueThreadInteractions.payload}->'target'->>'key' = 'native_completion_review', false)`,
+              and (${issueThreadInteractions.payload}->'target'->>'key' = 'native_completion_review'
+                or ${issueThreadInteractions.payload}->'target'->>'key' like 'permanent-delete:%'), false)`,
           );
           if (data.kind === "request_confirmation") {
             // The issue lock above excludes concurrent interaction creation.

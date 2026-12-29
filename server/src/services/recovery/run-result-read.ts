@@ -6,6 +6,7 @@ const recoveryResultKeys = [
   "cancelledByActorType", "retryNotBefore", "transientRetryNotBefore",
   "providerQuotaRetryNotBefore", "finalizationReasonCode", "providerFailure",
   "workspaceProviderFailure", "connectionFailure",
+  "executionRecovery", "remoteWorkspaceRestore",
   "claudeCodeEngine", "requiredClaudeCodeVersion", "detectedClaudeCodeVersion",
 ] as const;
 

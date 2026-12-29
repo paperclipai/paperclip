@@ -25,7 +25,7 @@ import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { logActivity } from "./activity-log.js";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
-import { getEffectiveActorTeamIds, resolveActorResponsibleUserIds } from "./authorization-read-scope.js";
+import { getActorTeamIds, getEffectiveActorTeamIds, resolveActorResponsibleUserIds } from "./authorization-read-scope.js";
 import { reconcileAgentsBudgetHolds, reconcileProjectsBudgetHolds } from "./budgets.js";
 import { publishLiveEvent } from "./live-events.js";
 import {
@@ -490,6 +490,25 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
       if (rows.length === 0) return [];
 
       const activeTeamIdSet = new Set(await getEffectiveActorTeamIds(db, companyId, actor));
+      if (actor.type === "agent" && actor.agentId) {
+        const responsibleUserIds = resolveActorResponsibleUserIds(actor);
+        if (
+          responsibleUserIds.length > 0 &&
+          !(await isActorLowTrustReview(db, companyId, actor))
+        ) {
+          const userTeamSets = await Promise.all(
+            responsibleUserIds.map(async (uid) => new Set(await getActorTeamIds(db, companyId, "user", uid))),
+          );
+          const [first, ...rest] = userTeamSets;
+          if (first) {
+            for (const teamId of first) {
+              if (rest.every((set) => set.has(teamId))) {
+                activeTeamIdSet.add(teamId);
+              }
+            }
+          }
+        }
+      }
       const archivedIds = includeArchived
         ? rows.filter((row) => row.archivedAt !== null).map((row) => row.id)
         : [];
@@ -768,11 +787,9 @@ export function teamService(db: Db, options: TeamServiceOptions = {}) {
       const affectedAgentIds = [
         ...new Set([...memberAgents.map((row) => row.subjectId), ...ownedAgents.map((row) => row.id)]),
       ];
-      if (affectedAgentIds.length > 0) {
-        await reconcileAgentsBudgetHolds(db, companyId, affectedAgentIds).catch((err) => {
-          logger.warn({ err, companyId, teamId }, "failed to reconcile agent budget holds after team archive");
-        });
-      }
+      await reconcileAgentsBudgetHolds(db, companyId, affectedAgentIds).catch((err) => {
+        logger.warn({ err, companyId, teamId }, "failed to reconcile agent budget holds after team archive");
+      });
       const affectedProjectIds = [...new Set(ownedProjects.map((row) => row.id))];
       if (affectedProjectIds.length > 0) {
         await reconcileProjectsBudgetHolds(db, companyId, affectedProjectIds).catch((err) => {

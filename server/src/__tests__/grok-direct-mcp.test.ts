@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   activityLog, agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb,
-  dotRunnerAssignments, grokBotDispatches, heartbeatRuns, issueComments, issues, mcpMutationReceipts,
+  dotRunnerAssignments, grokBotDispatches, heartbeatRuns, issueComments, issues, mcpMutationReceipts, nativeRunFinalizations,
 } from "@paperclipai/db";
 import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
 import { and, eq, sql } from "drizzle-orm";
@@ -501,7 +501,62 @@ describe("direct Grok agent MCP through the task routes", () => {
     expect(titles.sort()).toEqual(["Authority check", "Private secret"]);
   });
 
-  it("fences direct reads and writes during an offered run and its recovery hold", async () => {
+  it("answers independent questions during a live Grok assignment without starting work or borrowing its identity", async () => {
+    const f = await fixture();
+    const { run, offer } = await offerManagedWork(f);
+    const [work, lookup] = await db.insert(issues).values([
+      { companyId: f.companyId, title: "Current work", assigneeAgentId: f.agentId, executionRunId: run.id },
+      { companyId: f.companyId, title: "Parallel lookup", identifier: `${f.issuePrefix}-91`, status: "done" },
+    ]).returning();
+    await db.update(heartbeatRuns).set({
+      status: "running", runtimeMode: "native", driverKind: "grok_bot_mcp", nativePhase: "running",
+      nativeIssueId: work!.id, nativeSessionId: offer.normalizedSessionId,
+    }).where(eq(heartbeatRuns.id, run.id));
+    await db.insert(nativeRunFinalizations).values({
+      runId: run.id, companyId: f.companyId, issueId: work!.id, phase: "running",
+      controllerGeneration: offer.controllerGeneration, leaseExpiresAt: new Date(Date.now() + 60_000),
+    });
+    const app = makeApp(dispatch => async (principal, method, path, body) => {
+      expect(principal.actor).toMatchObject({ type: "agent", agentId: f.agentId, authorizingUserId: f.userId });
+      expect(principal.actor.runId).toBeUndefined();
+      expect(method).toBe("GET");
+      return dispatch(principal, method, path, body);
+    });
+    const read = { taskId: lookup!.identifier };
+    const get = () => direct(app, f.token, "paperclip_grok_get_task", read);
+    const denied = async () => expect((await send(app, f.token, "paperclip_grok_get_task", read)).body.result.isError).toBe(true);
+    const projection = { tools: [{ operationId: "get_task" }, { operationId: "search_tasks" }] };
+    await db.update(dotRunnerAssignments).set({ projection }).where(eq(dotRunnerAssignments.id, offer.id));
+    expect((await get()).task).toMatchObject({ id: lookup!.id, status: "done" });
+    await db.update(dotRunnerAssignments).set({ status: "accepted", acceptedAt: new Date() }).where(eq(dotRunnerAssignments.id, offer.id));
+    const [burst, search, write] = await Promise.all([
+      Promise.all(Array.from({ length: 8 }, (_, i) =>
+        direct(app, f.token, "paperclip_grok_get_task", { ...read, commentLimit: i + 1 }))),
+      direct(app, f.token, "paperclip_grok_search_tasks", { query: "Parallel lookup" }),
+      send(app, f.token, "paperclip_grok_comment_task", { taskId: lookup!.id, body: "Forbidden", requestId: randomUUID() }),
+    ]);
+    for (const result of burst) expect(result.task).toMatchObject({ id: lookup!.id, status: "done" });
+    expect(search.tasks).toMatchObject([{ id: lookup!.id }]);
+    expect(write.body.result.isError).toBe(true);
+    expect(await db.select().from(issueComments).where(eq(issueComments.issueId, lookup!.id))).toHaveLength(0);
+    expect(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agentId))).toEqual([{ id: run.id }]);
+    await db.update(issues).set({ reviewPolicy: "human_only" }).where(eq(issues.id, work!.id));
+    await denied();
+    await db.update(issues).set({ reviewPolicy: null }).where(eq(issues.id, work!.id));
+    await db.update(heartbeatRuns).set({ contextSnapshot: { executionPolicy: {
+      trustPreset: "low_trust_review",
+      authorizationPolicy: { trustBoundary: { mode: "low_trust_review", projectIds: [randomUUID()] } },
+    } } }).where(eq(heartbeatRuns.id, run.id));
+    await denied();
+    await db.update(heartbeatRuns).set({ contextSnapshot: {} }).where(eq(heartbeatRuns.id, run.id));
+    await get();
+    await db.update(dotRunnerAssignments).set({ projection: {} }).where(eq(dotRunnerAssignments.id, offer.id));
+    await denied();
+    await db.update(dotRunnerAssignments).set({ projection, bindingGeneration: offer.bindingGeneration + 1 }).where(eq(dotRunnerAssignments.id, offer.id));
+    await denied();
+  });
+
+  it("fences direct reads and writes during an unresolved offer and its recovery hold", async () => {
     const f = await fixture();
     const app = makeApp();
     const [issue] = await db.insert(issues).values({ companyId: f.companyId, title: "Look up after recovery" }).returning();

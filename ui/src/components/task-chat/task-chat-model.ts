@@ -12,6 +12,7 @@
  * inventory for the mapping. No timing/motion values live here — those are
  * CSS motion tokens in ui/src/index.css.
  */
+import type { TaskStatusPresentationInput } from "@/lib/task-status-presentation";
 import type { TaskChatMcpStartupFailure } from "./TaskChatRunHealthBanner";
 import type { TaskChatRecordActivityItem } from "./record-activity-items";
 export type { TaskChatRecordActivityItem };
@@ -19,6 +20,7 @@ import type { TaskChatRoutineEditItem } from "./routine-edit-items";
 export type { TaskChatRoutineEditItem };
 import type {
   Issue,
+  IssueTimer,
   TaskBrowser,
   IssueAttachment,
   IssueCommentMetadata,
@@ -126,7 +128,22 @@ export interface TaskChatTokenUsage {
 }
 
 /** A human/agent/system message bubble. */
+export interface TaskChatReplyTarget {
+  id: string;
+  authorName: string;
+  excerpt: string;
+  preview?: string;
+}
+
+export type TaskChatLinkedTask = Pick<ConversationTaskHandoff, "id" | "issueId" | "identifier" | "title" | "group" | "groupReason">
+  & Partial<TaskStatusPresentationInput> & { status?: ConversationTaskHandoff["status"]; animateEntry?: boolean };
+
 export interface TaskChatMessageItem {
+  startedTasks?: readonly TaskChatLinkedTask[];
+  reportedTasks?: readonly TaskChatLinkedTask[];
+  sourceTask?: TaskChatLinkedTask;
+  replyTo?: TaskChatReplyTarget;
+  reactions?: import("@paperclipai/shared").CommentReaction[];
   questionReceipt?: import("@paperclipai/shared").AskUserQuestionsInteraction;
   origin?: "comment" | "fast_response";
   hasContinuation?: boolean;
@@ -724,11 +741,19 @@ export interface TaskChatBrowserItem {
   timestamp: string;
 }
 
+export interface TaskChatTimerItem {
+  id: string;
+  kind: "timer";
+  timer: IssueTimer;
+  timestamp: string;
+}
+
 export type TaskChatItem =
   | { id: string; kind: "pending_question"; question: AttentionItem }
   | { id: string; kind: "decision_receipt"; receipt: DecisionHistoryItem }
   | { id: string; kind: "task_handoff"; handoff: ConversationTaskHandoff; animateEntry?: boolean }
   | TaskChatBrowserItem
+  | TaskChatTimerItem
   | TaskChatTaskCreatedItem
   | TaskChatProjectCreatedItem
   | TaskChatSkillCreatedItem
