@@ -9,6 +9,7 @@ import { createServer as createTcpServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { getCACertificates, setDefaultCACertificates } from "node:tls";
+import { trace, type Span, type SpanContext, type Tracer, type TracerProvider } from "@opentelemetry/api";
 import { and, desc, eq } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
@@ -140,6 +141,63 @@ export interface WarmTurnSampleMetrics {
 interface StatementMeterTotals {
   statements: number;
   waits: number;
+}
+
+interface PhaseBoundarySnapshot {
+  atMs: number;
+  db: StatementMeterTotals;
+  rpcIndex: number;
+}
+
+function installSpanBoundaryTracerProvider(callbacks: {
+  onSpanStart: (name: string) => void;
+  onSpanEnd: (name: string) => void;
+}): () => void {
+  const dummyContext: SpanContext = {
+    traceId: "00000000000000000000000000000001",
+    spanId: "0000000000000001",
+    traceFlags: 0,
+  };
+  const createSpan = (name: string): Span => {
+    let ended = false;
+    const span: Span = {
+      spanContext: () => dummyContext,
+      setAttribute: () => span,
+      setAttributes: () => span,
+      addEvent: () => span,
+      addLink: () => span,
+      addLinks: () => span,
+      setStatus: () => span,
+      updateName: () => span,
+      end: () => {
+        if (ended) return;
+        ended = true;
+        callbacks.onSpanEnd(name);
+      },
+      isRecording: () => !ended,
+      recordException: () => {},
+    };
+    return span;
+  };
+  const tracer: Tracer = {
+    startSpan(name: string): Span {
+      callbacks.onSpanStart(name);
+      return createSpan(name);
+    },
+    startActiveSpan(name: string, ...rest: unknown[]): unknown {
+      const fn = rest[rest.length - 1] as (span: Span) => unknown;
+      const span = this.startSpan(name);
+      return fn(span);
+    },
+  } as Tracer;
+  const provider: TracerProvider = {
+    getTracer: () => tracer,
+  };
+  trace.disable();
+  trace.setGlobalTracerProvider(provider);
+  return () => {
+    trace.disable();
+  };
 }
 
 const asyncScopeStore = new AsyncLocalStorage<string>();
@@ -299,6 +357,7 @@ describeBench("staging-RTT warm-turn E2E benchmark (POST comment -> heartbeat ->
     vi.stubEnv("PAPERCLIP_INSTANCE_ID", `warm-bench-${randomUUID().slice(0, 8)}`);
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", randomBytes(32).toString("base64"));
     vi.stubEnv("PAPERCLIP_IN_WORKTREE", "false");
+    vi.stubEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:9");
 
     const tlsKeyPath = join(rootDir, "tls.key");
     const tlsCertPath = join(rootDir, "tls.crt");
@@ -681,7 +740,6 @@ describeBench("staging-RTT warm-turn E2E benchmark (POST comment -> heartbeat ->
         };
       };
 
-      let onTransportAttachEnd: (() => void) | null = null;
       tlsServer.on("upgrade", (req, socket, head) => {
         if (req.headers["x-fixture-token"] !== "staging-bench-ingress") {
           socket.destroy();
@@ -707,7 +765,6 @@ describeBench("staging-RTT warm-turn E2E benchmark (POST comment -> heartbeat ->
 
             front.on("message", (data, binary) => forwardToRunner(data, binary));
             back.on("open", () => {
-              onTransportAttachEnd?.();
               for (const msg of pendingToRunner.splice(0)) {
                 back.send(msg.data, { binary: msg.binary });
               }
@@ -747,12 +804,18 @@ describeBench("staging-RTT warm-turn E2E benchmark (POST comment -> heartbeat ->
       let runnerHandle: RunnerProcessHandle | undefined;
       let taskSubmissions = 0;
 
-      // Plugin / remote task-host RPC recorder, latency injector, and live phase meter checkpoints
+      // Plugin / remote task-host RPC recorder and latency injector
       let recordedRpcs: RecordedPluginRpc[] = [];
       let recordingRpcs = false;
       let rpcsInFlight = 0;
-      let onEnvironmentAcquireStart: (() => void) | null = null;
-      let sawConnectionRpcInTurn = false;
+      let activeSpanCallbacks: {
+        onSpanStart: (name: string) => void;
+        onSpanEnd: (name: string) => void;
+      } | null = null;
+      const uninstallSpanObserver = installSpanBoundaryTracerProvider({
+        onSpanStart: (name) => activeSpanCallbacks?.onSpanStart(name),
+        onSpanEnd: (name) => activeSpanCallbacks?.onSpanEnd(name),
+      });
 
       const sleepRpcRtt = async () => {
         if (activePluginRpcRttMs > 0) {
@@ -841,11 +904,9 @@ describeBench("staging-RTT warm-turn E2E benchmark (POST comment -> heartbeat ->
               return { kind: "removed" };
             }
             if (method === "environmentAcquireLease") {
-              onEnvironmentAcquireStart?.();
               return { providerLeaseId: taskId, metadata: { remoteCwd: workspaceDir } };
             }
             if (method === "environmentResumeLease") {
-              onEnvironmentAcquireStart?.();
               return { providerLeaseId: String(params.providerLeaseId ?? taskId), metadata: { remoteCwd: workspaceDir } };
             }
             if (method === "environmentReleaseLease" || method === "environmentDestroyLease") {
@@ -963,7 +1024,6 @@ describeBench("staging-RTT warm-turn E2E benchmark (POST comment -> heartbeat ->
               return { kind: "accepted", taskId };
             }
             if (operation.kind === "connection") {
-              sawConnectionRpcInTurn = true;
               return {
                 kind: "connection",
                 taskId,
@@ -976,9 +1036,6 @@ describeBench("staging-RTT warm-turn E2E benchmark (POST comment -> heartbeat ->
               };
             }
             if (operation.kind === "status") {
-              if (sawConnectionRpcInTurn) {
-                onTransportAttachEnd?.();
-              }
               return {
                 kind: "status",
                 taskId,
@@ -1095,30 +1152,34 @@ describeBench("staging-RTT warm-turn E2E benchmark (POST comment -> heartbeat ->
         activePluginRpcRttMs = injectStagingRtt ? targetPluginRpcRttMs : 0;
         recordedRpcs = [];
         rpcsInFlight = 0;
-        sawConnectionRpcInTurn = false;
         recordingRpcs = true;
 
-        const meterAt: {
-          t0: StatementMeterTotals;
-          t1: StatementMeterTotals | null;
-          t2: StatementMeterTotals | null;
-          t3: StatementMeterTotals | null;
-          t4: StatementMeterTotals | null;
-          t5: StatementMeterTotals | null;
-        } = {
-          t0: dbStatementMeter.read(),
-          t1: null,
-          t2: null,
-          t3: null,
-          t4: null,
-          t5: null,
-        };
+        const snapNow = (): PhaseBoundarySnapshot => ({
+          atMs: Date.now(),
+          db: dbStatementMeter.read(),
+          rpcIndex: recordedRpcs.length,
+        });
 
-        onEnvironmentAcquireStart = () => {
-          if (!meterAt.t2) meterAt.t2 = dbStatementMeter.read();
-        };
-        onTransportAttachEnd = () => {
-          if (!meterAt.t4) meterAt.t4 = dbStatementMeter.read();
+        const boundaries: {
+          b0: PhaseBoundarySnapshot;
+          b1: PhaseBoundarySnapshot | null;
+          b2: PhaseBoundarySnapshot | null;
+          b3: PhaseBoundarySnapshot | null;
+          b3Fallback: PhaseBoundarySnapshot | null;
+          b4: PhaseBoundarySnapshot | null;
+          b4Fallback: PhaseBoundarySnapshot | null;
+          b5: PhaseBoundarySnapshot | null;
+          b5Fallback: PhaseBoundarySnapshot | null;
+        } = {
+          b0: snapNow(),
+          b1: null,
+          b2: null,
+          b3: null,
+          b3Fallback: null,
+          b4: null,
+          b4Fallback: null,
+          b5: null,
+          b5Fallback: null,
         };
 
         let observedStartupRunId: string | null = null;
@@ -1126,6 +1187,29 @@ describeBench("staging-RTT warm-turn E2E benchmark (POST comment -> heartbeat ->
         const startupEndedPromise = new Promise<void>((done) => {
           resolveStartupEnded = done;
         });
+
+        activeSpanCallbacks = {
+          onSpanStart(name: string) {
+            if (name === "heartbeat.prepare.workspace_environment_acquire" && !boundaries.b2) {
+              boundaries.b2 = snapNow();
+            } else if (name === "runner.transport.attach" && !boundaries.b3) {
+              boundaries.b3 = snapNow();
+            } else if (name === "runner.session.startup" && !boundaries.b3Fallback) {
+              boundaries.b3Fallback = snapNow();
+            }
+          },
+          onSpanEnd(name: string) {
+            if (name === "runner.transport.attach" && !boundaries.b4) {
+              boundaries.b4 = snapNow();
+            } else if (name === "runner.session.startup" && !boundaries.b4Fallback) {
+              boundaries.b4Fallback = snapNow();
+            } else if (name === "runner.turn.submit" && !boundaries.b5) {
+              boundaries.b5 = snapNow();
+              resolveStartupEnded();
+            }
+          },
+        };
+
         const unsubscribeStartup = subscribeCompanyLiveEvents(companyId, (event) => {
           if (event.type !== "heartbeat.run.startup_stage") return;
           const evRunId = typeof event.payload.runId === "string" ? event.payload.runId : null;
@@ -1133,17 +1217,14 @@ describeBench("staging-RTT warm-turn E2E benchmark (POST comment -> heartbeat ->
           observedStartupRunId ??= evRunId;
           if (evRunId !== observedStartupRunId) return;
           const stage = event.payload.stage;
-          if (stage === "getting_ready" && !meterAt.t1) {
-            meterAt.t1 = dbStatementMeter.read();
-          } else if (stage === "starting_agent" && !meterAt.t3) {
-            meterAt.t3 = dbStatementMeter.read();
-          } else if (stage === null && !meterAt.t5) {
-            meterAt.t5 = dbStatementMeter.read();
+          if (stage === "getting_ready" && !boundaries.b1) {
+            boundaries.b1 = snapNow();
+          } else if (stage === null && !boundaries.b5Fallback) {
+            boundaries.b5Fallback = snapNow();
             resolveStartupEnded();
           }
         });
 
-        const t0 = Date.now();
         try {
           const postResponse = await asyncScopeStore.run("http_comment_post", () =>
             request(httpServer)
@@ -1158,7 +1239,7 @@ describeBench("staging-RTT warm-turn E2E benchmark (POST comment -> heartbeat ->
           }
           expect(postResponse.status).toBe(201);
 
-          // Wait for startup to end via live events first so zero harness probe queries execute during [t0, t5]
+          // Wait for startup to end via span/live events first so zero harness probe queries execute during [b0, b5]
           let startupTimeout: ReturnType<typeof setTimeout> | undefined;
           await Promise.race([
             startupEndedPromise,
@@ -1170,8 +1251,7 @@ describeBench("staging-RTT warm-turn E2E benchmark (POST comment -> heartbeat ->
           });
         } finally {
           unsubscribeStartup();
-          onEnvironmentAcquireStart = null;
-          onTransportAttachEnd = null;
+          activeSpanCallbacks = null;
         }
 
         // Wait for the newly created run to finish without perturbing activeDbRttMs
@@ -1270,54 +1350,51 @@ describeBench("staging-RTT warm-turn E2E benchmark (POST comment -> heartbeat ->
           { timeout: 5_000, interval: 40 },
         );
 
+        const clampBoundary = (
+          candidate: PhaseBoundarySnapshot | null,
+          floor: PhaseBoundarySnapshot,
+          overrideAtMs?: number,
+        ): PhaseBoundarySnapshot => ({
+          atMs: Math.max(floor.atMs, overrideAtMs ?? candidate?.atMs ?? floor.atMs),
+          db: {
+            statements: Math.max(floor.db.statements, candidate?.db.statements ?? floor.db.statements),
+            waits: Math.max(floor.db.waits, candidate?.db.waits ?? floor.db.waits),
+          },
+          rpcIndex: Math.min(rpcs.length, Math.max(floor.rpcIndex, candidate?.rpcIndex ?? floor.rpcIndex)),
+        });
+
         const prepBefore = spansByName.get("heartbeat.prepare_before_environment");
         const transportAttach = spansByName.get("runner.transport.attach");
-        const turnSubmit = spansByName.get("runner.turn.submit") ?? spansByName.get("runner.session.startup");
-
-        const t1 = prepBefore ? Math.max(t0, prepBefore.startedAtMs) : t0;
-        const t2 = prepBefore ? Math.max(t1, prepBefore.endedAtMs) : t1;
-        // On cold turn 1 there is no runner.transport.attach (cold launch uses runner.session.startup)
         const sessionStartup = spansByName.get("runner.session.startup");
-        const t3 = transportAttach
-          ? Math.max(t2, transportAttach.startedAtMs)
-          : sessionStartup
-            ? Math.max(t2, sessionStartup.startedAtMs)
-            : t2;
-        const t4 = transportAttach
-          ? Math.max(t3, transportAttach.endedAtMs)
-          : sessionStartup
-            ? Math.max(t3, sessionStartup.endedAtMs)
-            : t3;
-        const t5 = turnSubmit ? Math.max(t4, turnSubmit.endedAtMs) : t4;
+        const turnSubmit = spansByName.get("runner.turn.submit") ?? sessionStartup;
 
-        const preSubmitRpcs = rpcs.filter((r) => r.startedAtMs >= t0 && r.startedAtMs <= t5);
-        const clampMeter = (candidate: StatementMeterTotals | null, floor: StatementMeterTotals): StatementMeterTotals => ({
-          statements: Math.max(floor.statements, candidate?.statements ?? floor.statements),
-          waits: Math.max(floor.waits, candidate?.waits ?? floor.waits),
-        });
-        const s0 = meterAt.t0;
-        const s1 = clampMeter(meterAt.t1, s0);
-        const s2 = clampMeter(meterAt.t2, s1);
-        const s3 = clampMeter(meterAt.t3, s2);
-        const s4 = clampMeter(meterAt.t4, s3);
-        const s5 = clampMeter(meterAt.t5, s4);
+        // Every phase uses the exact same synchronous span start/end boundaries for elapsed time, DB meter, and RPCs.
+        const b0 = boundaries.b0;
+        const b1 = clampBoundary(boundaries.b1, b0, prepBefore?.startedAtMs);
+        const b2 = clampBoundary(boundaries.b2, b1, prepBefore?.endedAtMs);
+        const b3 = clampBoundary(
+          boundaries.b3 ?? boundaries.b3Fallback,
+          b2,
+          transportAttach?.startedAtMs ?? sessionStartup?.startedAtMs,
+        );
+        const b4 = clampBoundary(
+          boundaries.b4 ?? boundaries.b4Fallback,
+          b3,
+          transportAttach?.endedAtMs ?? sessionStartup?.endedAtMs,
+        );
+        const b5 = clampBoundary(boundaries.b5 ?? boundaries.b5Fallback, b4, turnSubmit?.endedAtMs);
 
         const buildPhase = (
           phase: WarmTurnPhaseName,
-          startMs: number,
-          endMs: number,
-          startMeter: StatementMeterTotals,
-          endMeter: StatementMeterTotals,
-          includeEnd = false,
+          start: PhaseBoundarySnapshot,
+          end: PhaseBoundarySnapshot,
         ): WarmTurnPhaseMetrics => {
-          const inWindow = (ts: number) =>
-            includeEnd ? ts >= startMs && ts <= endMs : ts >= startMs && ts < endMs;
-          const phaseRpcs = preSubmitRpcs.filter((r) => inWindow(r.startedAtMs));
+          const phaseRpcs = rpcs.slice(start.rpcIndex, end.rpcIndex);
           return {
             phase,
-            elapsedMs: Math.max(0, endMs - startMs),
-            dbQueries: Math.max(0, endMeter.statements - startMeter.statements),
-            dbSerialWaves: Math.max(0, endMeter.waits - startMeter.waits),
+            elapsedMs: Math.max(0, end.atMs - start.atMs),
+            dbQueries: Math.max(0, end.db.statements - start.db.statements),
+            dbSerialWaves: Math.max(0, end.db.waits - start.db.waits),
             pluginRpcs: phaseRpcs.length,
             pluginRpcSerialWaves: phaseRpcs.filter((r) => r.startedNewWave).length,
             rpcMethods: phaseRpcs.map((r) => (r.operationKind ? `${r.method}:${r.operationKind}` : r.method)),
@@ -1325,17 +1402,17 @@ describeBench("staging-RTT warm-turn E2E benchmark (POST comment -> heartbeat ->
         };
 
         const phases: Record<WarmTurnPhaseName, WarmTurnPhaseMetrics> = {
-          "intake+queue": buildPhase("intake+queue", t0, t1, s0, s1),
-          prepare_before_environment: buildPhase("prepare_before_environment", t1, t2, s1, s2),
-          "env+post_env+controller": buildPhase("env+post_env+controller", t2, t3, s2, s3),
-          "runner.transport.attach": buildPhase("runner.transport.attach", t3, t4, s3, s4),
-          provider_open_to_submit: buildPhase("provider_open_to_submit", t4, t5, s4, s5, true),
+          "intake+queue": buildPhase("intake+queue", b0, b1),
+          prepare_before_environment: buildPhase("prepare_before_environment", b1, b2),
+          "env+post_env+controller": buildPhase("env+post_env+controller", b2, b3),
+          "runner.transport.attach": buildPhase("runner.transport.attach", b3, b4),
+          provider_open_to_submit: buildPhase("provider_open_to_submit", b4, b5),
         };
 
         return {
           turnNumber,
           runId: turnRunId!,
-          totalPreModelMs: Math.max(0, t5 - t0),
+          totalPreModelMs: Math.max(0, b5.atMs - b0.atMs),
           totalDbQueries: Object.values(phases).reduce((s, p) => s + p.dbQueries, 0),
           totalDbSerialWaves: Object.values(phases).reduce((s, p) => s + p.dbSerialWaves, 0),
           totalPluginRpcs: Object.values(phases).reduce((s, p) => s + p.pluginRpcs, 0),
@@ -1416,6 +1493,8 @@ describeBench("staging-RTT warm-turn E2E benchmark (POST comment -> heartbeat ->
         activeDbRttMs = 0;
         activePluginRpcRttMs = 0;
         recordingRpcs = false;
+        activeSpanCallbacks = null;
+        uninstallSpanObserver();
         dbStatementMeter.uninstall();
         await heartbeat.drainActiveRunExecutions().catch(() => undefined);
         await closeIdleWarmNativeSessionsForRestart().catch(() => undefined);
