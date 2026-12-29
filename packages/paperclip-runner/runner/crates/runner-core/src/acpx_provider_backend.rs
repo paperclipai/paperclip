@@ -2180,16 +2180,7 @@ impl AcpxCommandExecutor {
         let rebound_warm =
             self.rebind_prepared_session(&descriptor, &tool_set, next_candidate.is_some());
         if !rebound_warm {
-            if let Some(session) = self.session.as_mut() {
-                session
-                    .shutdown("run authority rotation")
-                    .map_err(|error| {
-                        DurableRunnerError::invalid(format!(
-                            "failed to checkpoint ACPX before attaching a new run: {error}"
-                        ))
-                    })?;
-            }
-            self.session = None;
+            self.retire_session_for_attach()?;
         }
         if let Some(admission) = next_candidate {
             self.launch_profile
