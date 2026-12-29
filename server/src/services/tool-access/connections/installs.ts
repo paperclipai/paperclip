@@ -15,6 +15,7 @@ import { permissionsImplyLowTrust } from "../../../lib/agent-permissions.js";
 import { logActivity } from "../../activity-log.js";
 import { agentLowTrustPermissionsSql } from "../connection-access-boundary.js";
 import { safeTeamUuidSql } from "../../authorization-read-scope.js";
+import { inUuidArray } from "../../../database-id-filter.js";
 
 type InstallDependencies = {
   now: () => Date;
@@ -75,7 +76,7 @@ export async function assertPerAgentInstallAdditions(
       .from(connectionGrantDelegations)
       .where(and(
         eq(connectionGrantDelegations.companyId, input.companyId),
-        inArray(connectionGrantDelegations.grantId, grants.map((grant) => grant.id)),
+        inUuidArray(connectionGrantDelegations.grantId, grants.map((grant) => grant.id)),
       ));
     for (const delegation of delegations) authorized.add(delegation.agentId);
   }

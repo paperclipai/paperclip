@@ -10,6 +10,8 @@ import {
   toolApplications,
   toolConnectionInstalls,
   toolConnections,
+  toolProfileBindings,
+  toolProfiles,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { toolAccessService } from "../services/tool-access.js";
@@ -30,7 +32,7 @@ const support = await getEmbeddedPostgresTestSupport();
     await database?.cleanup();
   }, 60_000);
 
-  async function seed(status: "active" | "draft" = "active", credentialPolicy = "per_agent", grantStatus = "active") {
+  async function seed(status: "active" | "draft" = "active", credentialPolicy: "per_agent" | "shared" = "per_agent", grantStatus: "active" | "revoked" = "active") {
     const companyId = randomUUID();
     const [authorized, shared, unauthorized] = [randomUUID(), randomUUID(), randomUUID()];
     const applicationId = randomUUID();
@@ -153,5 +155,49 @@ const support = await getEmbeddedPostgresTestSupport();
       installs: [{ targetType: "agent", targetId: input.unauthorized }],
     })).rejects.toMatchObject({ status: 422 });
     expect(await installs(input.connectionId)).toEqual([input.authorized]);
+  });
+
+  it("rejects an unauthorized addition in finishGalleryAppConnection and leaves prior state unchanged", async () => {
+    const input = await seed();
+    const service = toolAccessService(db);
+    const finished = await service.finishGalleryAppConnection(input.companyId, input.connectionId, {
+      enabledCatalogEntryIds: [],
+      askFirstCatalogEntryIds: [],
+      access: { agentIds: [input.authorized] },
+    });
+    // Make the prior profile distinguishable from what a successful finish
+    // would write, so the assertions below prove the rejection rolled back
+    // the profile rewrite as well as the install/binding additions.
+    await db.update(toolProfiles)
+      .set({ name: "Prior profile", description: "Prior profile description", metadata: { source: "prior" } })
+      .where(eq(toolProfiles.id, finished.profile.id));
+    const priorInstalls = await db.select().from(toolConnectionInstalls)
+      .where(eq(toolConnectionInstalls.connectionId, input.connectionId));
+    const priorBindings = await db.select().from(toolProfileBindings)
+      .where(eq(toolProfileBindings.profileId, finished.profile.id));
+    const [priorProfile] = await db.select().from(toolProfiles)
+      .where(eq(toolProfiles.id, finished.profile.id));
+    expect(priorInstalls.map((row) => row.targetId)).toEqual([input.authorized]);
+    expect(priorBindings.map((row) => row.targetId)).toEqual([input.authorized]);
+
+    await expect(service.finishGalleryAppConnection(input.companyId, input.connectionId, {
+      enabledCatalogEntryIds: [],
+      askFirstCatalogEntryIds: [],
+      access: { agentIds: [input.authorized, input.unauthorized] },
+    })).rejects.toMatchObject({
+      status: 422,
+      message: expect.stringContaining("Unauthorized Agent"),
+      details: {
+        code: "agent_authorization_required",
+        unauthorizedAgents: [{ agentId: input.unauthorized, name: "Unauthorized Agent" }],
+      },
+    });
+
+    expect(await db.select().from(toolConnectionInstalls)
+      .where(eq(toolConnectionInstalls.connectionId, input.connectionId))).toEqual(priorInstalls);
+    expect(await db.select().from(toolProfileBindings)
+      .where(eq(toolProfileBindings.profileId, finished.profile.id))).toEqual(priorBindings);
+    expect(await db.select().from(toolProfiles)
+      .where(eq(toolProfiles.id, finished.profile.id))).toEqual([priorProfile]);
   });
 });
