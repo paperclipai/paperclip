@@ -5991,7 +5991,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           ? this.#lastPreparedRequirements.requirements
           : undefined;
       const priorRequirements = inMemoryPriorRequirements
-        ?? new RunnerLaunchPreparationStore(this.#root).load(prior, core.preparedLaunchConfigurationId(prior))?.requirements
+        ?? new RunnerLaunchPreparationStore(this.#root).load(prior, core.preparedLaunchConfigurationId?.(prior))?.requirements
         ?? (sourceRequirements && recoveryIdentityMatches(sourceRequirements.identity, prior) ? sourceRequirements : undefined);
       const runtimeContext = currentRunGrant ? currentRunGrant.runtimeContext : priorRequirements?.runtimeContext
         ?? priorProvider.runtimeContext as NativeRuntimeContextSnapshot | null;
@@ -7419,7 +7419,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         requirements,
         prepared,
         currentActiveIdentity,
-        { activeConfigurationId: this.#core!.preparedLaunchConfigurationId(currentActiveIdentity) },
+        { activeConfigurationId: this.#core!.preparedLaunchConfigurationId?.(currentActiveIdentity) },
       ));
       this.#core!.persistPreparedLaunchConfiguration(identity, prepared.configurationId, preparedLaunchPolicy(requirements));
     }
@@ -7845,7 +7845,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           preparedLaunch.requirements,
           preparedLaunch.prepared,
           core.store.state.identity,
-          { activeConfigurationId: core.preparedLaunchConfigurationId(core.store.state.identity) },
+          { activeConfigurationId: core.preparedLaunchConfigurationId?.(core.store.state.identity) },
         );
         core.persistPreparedLaunchConfiguration(
           identity,
