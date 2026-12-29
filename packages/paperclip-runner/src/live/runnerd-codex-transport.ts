@@ -4661,11 +4661,10 @@ export function parseAcpxTurnControlCapabilities(
     || typeof controls.steering !== "boolean" || typeof controls.queuedFollowUp !== "boolean") {
     throw new Error("ACPX turn control capabilities are malformed");
   }
-  if ((controls.steering && !GENERATED_ACPX_STEERING_AGENTS.includes(String(agent)))
-    || (controls.queuedFollowUp && !GENERATED_ACPX_QUEUED_FOLLOW_UP_AGENTS.includes(String(agent)))) {
-    throw new Error("ACPX profile cannot advertise these turn controls");
-  }
-  return { steering: controls.steering, queuedFollowUp: controls.queuedFollowUp };
+  return {
+    steering: Boolean(controls.steering && GENERATED_ACPX_STEERING_AGENTS.includes(String(agent))),
+    queuedFollowUp: Boolean(controls.queuedFollowUp && GENERATED_ACPX_QUEUED_FOLLOW_UP_AGENTS.includes(String(agent))),
+  };
 }
 
 class DurablePrpCodexTransport implements CodexAppServerTransport {
@@ -10182,7 +10181,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       descriptor.agent === "codex" ||
       descriptor.agent === "cursor" ||
       descriptor.agent === "copilot" ||
-      descriptor.agent === "antigravity"
+      descriptor.agent === "antigravity" ||
+      descriptor.agent === "grok"
     )
       this.#evidence.acpxAgent = descriptor.agent;
     if (typeof descriptor.agentServerVersion === "string")

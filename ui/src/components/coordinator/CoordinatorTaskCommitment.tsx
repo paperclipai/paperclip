@@ -3,13 +3,11 @@ import { useQuery } from "@tanstack/react-query";
 import { ArrowUpRight, ChevronRight, FileCheck2 } from "lucide-react";
 import type { ConversationTaskHandoff, IssueSummary } from "@paperclipai/shared";
 import type { SuggestTasksInteraction } from "@/lib/issue-thread-interactions";
-import { issuesApi } from "@/api/issues";
-import { queryKeys } from "@/lib/queryKeys";
+import { issueSummaryBatchQuery } from "@/lib/issue-summary-batch-query";
 import { Link } from "@/lib/router";
 import { StatusIcon } from "@/components/StatusIcon";
 import { useTaskPanelPeek } from "@/context/TaskPanelPeekContext";
 import { CoordinatorRelativeTime } from "./CoordinatorRelativeTime";
-import { CoordinatorChatLine } from "./CoordinatorChatLine";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
@@ -142,34 +140,11 @@ export function CoordinatorCreatedTaskLink({ task, createdAt }: {
   </Link>;
 }
 
-/** The same task identity as a quiet line, for a native create_task handoff in
- * the chat feed. The status icon follows the task's current status. */
-export function CoordinatorCreatedTaskLine({ task, createdAt }: {
-  createdAt?: Date | string | null;
-  task: Pick<ConversationTaskHandoff, "issueId" | "identifier" | "title"> & { status?: ConversationTaskHandoff["status"] }
-    & Partial<Pick<IssueSummary, "displayStatus" | "externalConversationState" | "blockerAttention">>;
-}) {
-  return <CoordinatorChatLine
-    to={`/issues/${task.identifier ?? task.issueId}`}
-    data-testid="coordinator-chat-created-task"
-    icon={task.status ? <StatusIcon {...taskStatusIconProps({ ...task, status: task.status })} size="sm" /> : <FileCheck2 className="size-3.5" aria-label="Task created" />}
-    lead="Created"
-    title={task.title}
-    titleClassName={ANALYTICS_WORK_CONTENT_CLASS}
-    identifier={task.identifier}
-    at={createdAt}
-  />;
-}
-
 function CreatedTaskLinks({ interaction }: { interaction: SuggestTasksInteraction }) {
   const { userId } = useCoordinatorWorkspaceEnabled();
   const tasks = interaction.result?.createdTasks ?? [];
   const ids = tasks.map(task => task.issueId).sort();
-  const query = useQuery({
-    queryKey: queryKeys.issues.summaryBatch(interaction.companyId, userId, ids),
-    queryFn: ({ signal }) => issuesApi.summaries(interaction.companyId, ids, { signal }),
-    enabled: ids.length > 0,
-    });
+  const query = useQuery(issueSummaryBatchQuery(interaction.companyId, userId, ids));
   if (tasks.length === 0) return <p className="p-4 text-sm text-muted-foreground">No tasks were created.</p>;
   return <div className="divide-y divide-border">
     {tasks.map(task => {
