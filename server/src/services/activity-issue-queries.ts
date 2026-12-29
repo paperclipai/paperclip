@@ -121,12 +121,100 @@ export async function queryActivityInputFactsForIssues(
   return result;
 }
 
+function sourceIssueActivityTypeAndActionSql() {
+  return sql`entity_type in ('project', 'company_skill', 'record', 'routine')
+    and (
+      (entity_type = 'project' and action = 'project.created')
+      or (entity_type = 'company_skill' and action = 'company.skill_created')
+      or (
+        entity_type = 'record'
+        and action in (
+          'record.created',
+          'record.upserted',
+          'record.updated',
+          'record.document_updated',
+          'record.attachment_uploaded',
+          'record.relations_linked',
+          'record.relations_unlinked'
+        )
+      )
+      or (
+        entity_type = 'routine'
+        and action in (
+          'routine.revision_created',
+          'routine.revision_restored'
+        )
+      )
+    )`;
+}
+
+export const lateralActivityLogColumns = {
+  id: sql`al_lat."id"`.mapWith(activityLog.id),
+  companyId: sql`al_lat."company_id"`.mapWith(activityLog.companyId),
+  actorType: sql`al_lat."actor_type"`.mapWith(activityLog.actorType),
+  actorId: sql`al_lat."actor_id"`.mapWith(activityLog.actorId),
+  action: sql`al_lat."action"`.mapWith(activityLog.action),
+  entityType: sql`al_lat."entity_type"`.mapWith(activityLog.entityType),
+  entityId: sql`al_lat."entity_id"`.mapWith(activityLog.entityId),
+  agentId: sql`al_lat."agent_id"`.mapWith(activityLog.agentId),
+  runId: sql`al_lat."run_id"`.mapWith(activityLog.runId),
+  responsibleUserId: sql`al_lat."responsible_user_id"`.mapWith(activityLog.responsibleUserId),
+  details: sql`al_lat."details"`.mapWith(activityLog.details),
+  createdAt: sql`al_lat."created_at"`.mapWith(activityLog.createdAt),
+} satisfies Record<keyof typeof activityLog.$inferSelect, unknown>;
+
+export function buildLateralActivityPkJoinSource(
+  idSubquery: SQL,
+  idColumnSql: SQL,
+  companyId: string,
+) {
+  return sql`${idSubquery}
+    cross join lateral (
+      select *
+      from ${activityLog} al_pk
+      where al_pk.id = ${idColumnSql}
+        and al_pk.company_id = ${companyId}::uuid
+      offset 0
+    ) as al_lat`;
+}
+
 export function buildRankedActivityForIssuesSubquery(
   companyId: string,
   uniqueIssueIds: readonly string[],
   limitPerIssue: number,
 ) {
   const limitLiteral = sqlPositiveIntLiteral(limitPerIssue);
+  const sourceTypeAndAction = sourceIssueActivityTypeAndActionSql();
+  if (uniqueIssueIds.length === 1) {
+    const singleIssueId = uniqueIssueIds[0]!;
+    return sql`(
+      select ${singleIssueId}::text as target_issue_id, single_combined.activity_id
+      from (
+        (
+          select id as activity_id, created_at
+          from ${activityLog}
+          where company_id = ${companyId}::uuid
+            and entity_type = 'issue'
+            and entity_id = ${singleIssueId}
+          order by created_at desc, id desc
+          limit ${limitLiteral}
+        )
+        union all
+        (
+          select id as activity_id, created_at
+          from ${activityLog}
+          where company_id = ${companyId}::uuid
+            and (details ->> 'sourceIssueId') = ${singleIssueId}
+            and (details ->> 'sourceIssueId') is not null
+            and ${sourceTypeAndAction}
+          order by created_at desc, id desc
+          limit ${limitLiteral}
+        )
+      ) single_combined
+      order by single_combined.created_at desc, single_combined.activity_id desc
+      limit ${limitLiteral}
+    ) as ranked`;
+  }
   return sql`(
     select combined_ranked.target_issue_id, combined_ranked.activity_id
     from (
@@ -156,30 +244,7 @@ export function buildRankedActivityForIssuesSubquery(
           where company_id = ${companyId}::uuid
             and (details ->> 'sourceIssueId') = ti.issue_id
             and (details ->> 'sourceIssueId') is not null
-            and entity_type in ('project', 'company_skill', 'record', 'routine')
-            and (
-              (entity_type = 'project' and action = 'project.created')
-              or (entity_type = 'company_skill' and action = 'company.skill_created')
-              or (
-                entity_type = 'record'
-                and action in (
-                  'record.created',
-                  'record.upserted',
-                  'record.updated',
-                  'record.document_updated',
-                  'record.attachment_uploaded',
-                  'record.relations_linked',
-                  'record.relations_unlinked'
-                )
-              )
-              or (
-                entity_type = 'routine'
-                and action in (
-                  'routine.revision_created',
-                  'routine.revision_restored'
-                )
-              )
-            )
+            and ${sourceTypeAndAction}
           order by created_at desc, id desc
           limit ${limitLiteral}
         ) al

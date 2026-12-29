@@ -9,8 +9,10 @@ import {
   type ProjectedActivityRunRow,
 } from "./activity-run-projection.js";
 import {
+  buildLateralActivityPkJoinSource,
   buildMatchedRunsForIssuesSubquery,
   buildRankedActivityForIssuesSubquery,
+  lateralActivityLogColumns,
   queryActivityEnvironmentLeasesForRuns,
   queryActivityInputFactsForIssues,
   queryActivityLivenessEventStatsForRuns,
@@ -581,9 +583,8 @@ export function activityService(db: Db) {
     list: async (filters: ActivityFilters) => {
       if (filters.entityType === "case") return [];
       const matchedSubquery = await buildMatchedActivitySubquery(filters);
-      return db.select({ activityLog }).from(activityLog)
-        .innerJoin(matchedSubquery, sql`${activityLog.id} = matched.matched_id`)
-        .where(eq(activityLog.companyId, filters.companyId))
+      return db.select({ activityLog: lateralActivityLogColumns })
+        .from(buildLateralActivityPkJoinSource(matchedSubquery, sql`matched.matched_id`, filters.companyId))
         .orderBy(sql`matched.ord asc`)
         .then((rows) => rows.map((r) => r.activityLog));
     },
@@ -591,13 +592,11 @@ export function activityService(db: Db) {
     listWithActorNames: async (filters: ActivityFilters) => {
       if (filters.entityType === "case") return [];
       const matchedSubquery = await buildMatchedActivitySubquery(filters);
-      const actorAgentUuid = sql<string | null>`case when ${activityLog.actorType} = 'agent' then ${textAsUuid(sql`lower(${activityLog.actorId})`)} else null end`;
-      return db.select({ activityLog, agentName: agents.name, userName: authUsers.name })
-        .from(activityLog)
-        .innerJoin(matchedSubquery, sql`${activityLog.id} = matched.matched_id`)
-        .leftJoin(agents, and(eq(activityLog.actorType, "agent"), eq(agents.companyId, activityLog.companyId), sql`${agents.id} = ${actorAgentUuid}`))
-        .leftJoin(authUsers, and(eq(activityLog.actorType, "user"), sql`${activityLog.actorId} <> 'local-board'`, eq(authUsers.id, activityLog.actorId)))
-        .where(eq(activityLog.companyId, filters.companyId))
+      const actorAgentUuid = sql<string | null>`case when ${lateralActivityLogColumns.actorType} = 'agent' then ${textAsUuid(sql`lower(${lateralActivityLogColumns.actorId})`)} else null end`;
+      return db.select({ activityLog: lateralActivityLogColumns, agentName: agents.name, userName: authUsers.name })
+        .from(buildLateralActivityPkJoinSource(matchedSubquery, sql`matched.matched_id`, filters.companyId))
+        .leftJoin(agents, and(sql`${lateralActivityLogColumns.actorType} = 'agent'`, sql`${agents.companyId} = ${lateralActivityLogColumns.companyId}`, sql`${agents.id} = ${actorAgentUuid}`))
+        .leftJoin(authUsers, and(sql`${lateralActivityLogColumns.actorType} = 'user'`, sql`${lateralActivityLogColumns.actorId} <> 'local-board'`, sql`${authUsers.id} = ${lateralActivityLogColumns.actorId}`))
         .orderBy(sql`matched.ord asc`)
         .then((rows) => rows.map((row) => ({ ...row.activityLog, actorName: resolveActivityActorName(row.activityLog, row.agentName, row.userName) })));
     },
@@ -737,11 +736,9 @@ export function activityService(db: Db) {
       if (uniqueIssueIds.length === 0) return result;
       const rankedSubquery = buildRankedActivityForIssuesSubquery(companyId, uniqueIssueIds, limitPerIssue);
       const rows = await db
-        .select({ targetIssueId: sql<string>`ranked.target_issue_id`, activity: activityLog })
-        .from(activityLog)
-        .innerJoin(rankedSubquery, sql`${activityLog.id} = ranked.activity_id`)
-        .where(eq(activityLog.companyId, companyId))
-        .orderBy(sql`ranked.target_issue_id asc`, desc(activityLog.createdAt), desc(activityLog.id));
+        .select({ targetIssueId: sql<string>`ranked.target_issue_id`, activity: lateralActivityLogColumns })
+        .from(buildLateralActivityPkJoinSource(rankedSubquery, sql`ranked.activity_id`, companyId))
+        .orderBy(sql`ranked.target_issue_id asc`, desc(lateralActivityLogColumns.createdAt), desc(lateralActivityLogColumns.id));
       for (const row of rows) {
         result.get(row.targetIssueId)?.push(row.activity);
       }
@@ -751,29 +748,27 @@ export function activityService(db: Db) {
     forIssueWithActorNames: async (companyId: string, issueId: string, limit = 50) => {
       if (!issueId) return [] as Array<typeof activityLog.$inferSelect & { actorName: string }>;
       const rankedSubquery = buildRankedActivityForIssuesSubquery(companyId, [issueId], limit);
-      const actorAgentUuid = sql<string | null>`case when ${activityLog.actorType} = 'agent' then ${textAsUuid(sql`lower(${activityLog.actorId})`)} else null end`;
+      const actorAgentUuid = sql<string | null>`case when ${lateralActivityLogColumns.actorType} = 'agent' then ${textAsUuid(sql`lower(${lateralActivityLogColumns.actorId})`)} else null end`;
       const rows = await db
-        .select({ activity: activityLog, agentName: agents.name, userName: authUsers.name })
-        .from(activityLog)
-        .innerJoin(rankedSubquery, sql`${activityLog.id} = ranked.activity_id`)
+        .select({ activity: lateralActivityLogColumns, agentName: agents.name, userName: authUsers.name })
+        .from(buildLateralActivityPkJoinSource(rankedSubquery, sql`ranked.activity_id`, companyId))
         .leftJoin(
           agents,
           and(
-            eq(activityLog.actorType, "agent"),
-            eq(agents.companyId, activityLog.companyId),
+            sql`${lateralActivityLogColumns.actorType} = 'agent'`,
+            sql`${agents.companyId} = ${lateralActivityLogColumns.companyId}`,
             sql`${agents.id} = ${actorAgentUuid}`,
           ),
         )
         .leftJoin(
           authUsers,
           and(
-            eq(activityLog.actorType, "user"),
-            sql`${activityLog.actorId} <> 'local-board'`,
-            eq(authUsers.id, activityLog.actorId),
+            sql`${lateralActivityLogColumns.actorType} = 'user'`,
+            sql`${lateralActivityLogColumns.actorId} <> 'local-board'`,
+            sql`${authUsers.id} = ${lateralActivityLogColumns.actorId}`,
           ),
         )
-        .where(eq(activityLog.companyId, companyId))
-        .orderBy(desc(activityLog.createdAt), desc(activityLog.id));
+        .orderBy(desc(lateralActivityLogColumns.createdAt), desc(lateralActivityLogColumns.id));
       return rows.map((row) => ({
         ...row.activity,
         actorName: resolveActivityActorName(row.activity, row.agentName, row.userName),
