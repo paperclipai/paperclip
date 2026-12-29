@@ -417,6 +417,41 @@ describe("heartbeat retry module callbacks", () => {
     expect(database.access).not.toHaveBeenCalled();
   });
 
+  it("reports exhaustion when the reset time is ambiguous but the failure budget is spent", async () => {
+    const database = guardedDatabase();
+    const deps = callbacks();
+    const run = {
+      ...unitRun(),
+      errorCode: "provider_quota",
+      resultJson: { errorFamily: "provider_quota" },
+      scheduledRetryReason: "transient_failure",
+      scheduledRetryAttempt: 2,
+      contextSnapshot: { issueId: "issue", executionRetryAccounting: { version: 1, failureRetries: 2, maxTurnContinuations: 0 } },
+    };
+    const retry = await extracted.createHeartbeatRetries(database.db, deps).scheduleBoundedRetryForRun(
+      run, { adapterType: "claude_local" } as Agent,
+    );
+    expect(retry).toMatchObject({ outcome: "retry_exhausted", attempt: 3, maxAttempts: 2 });
+    expect(database.access).not.toHaveBeenCalled();
+  });
+
+  it("reports exhaustion when the reset time is ambiguous but the quota retry is spent", async () => {
+    const database = guardedDatabase();
+    const run = {
+      ...unitRun(),
+      errorCode: "provider_quota",
+      resultJson: { errorFamily: "provider_quota" },
+      scheduledRetryReason: "transient_failure",
+      scheduledRetryAttempt: 1,
+      contextSnapshot: { issueId: "issue", providerQuotaRetryAttempt: 1 },
+    };
+    const retry = await extracted.createHeartbeatRetries(database.db, callbacks()).scheduleBoundedRetryForRun(
+      run, { adapterType: "claude_local" } as Agent,
+    );
+    expect(retry).toMatchObject({ outcome: "retry_exhausted", attempt: 2, maxAttempts: 1 });
+    expect(database.access).not.toHaveBeenCalled();
+  });
+
   it("preserves bounded retries for temporary capacity failures", async () => {
     const database = guardedDatabase();
     const deps = callbacks();

@@ -658,6 +658,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       delayMs?: number;
       preserveWakeContext?: boolean;
       forceFreshSession?: boolean;
+      /** The caller already waited for the quota, so an unknown reset time may retry. */
+      quotaWaitElapsed?: boolean;
     },
   ) {
     if (isProviderInputLimitError(run.errorCode, run.error)) return { outcome: "not_scheduled" as const,
@@ -777,14 +779,6 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       retryReason === BOUNDED_TRANSIENT_HEARTBEAT_RETRY_REASON
         ? readLimitResetRetryAt(run, now)
         : undefined;
-    if (limitRetryAt === null) {
-      return {
-        outcome: "not_scheduled" as const,
-        reason:
-          "Limit reset time is ambiguous; automatic fast retry suppressed.",
-        issueId: readNonEmptyString(run.contextSnapshot?.issueId),
-      };
-    }
     // Interrupted preparation spent no provider work: its own lane, bounded
     // like the native controller-generation cap (execution-recovery-attempt).
     const interruptedPreparationLane = retryReason === INTERRUPTED_PREPARATION_RETRY_REASON;
@@ -805,6 +799,16 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     const nextQuotaAttempt = consumedQuotaAttempts + 1;
     const quotaExhausted = limitRetryAt !== undefined && nextQuotaAttempt > 1;
     const overallExhausted = nextAttempt > maxAttempts;
+    // A spent budget must still be reported as exhausted, so only suppress the
+    // retry for an unknown reset time while attempts remain.
+    if (limitRetryAt === null && !overallExhausted && !quotaExhausted && !opts?.quotaWaitElapsed) {
+      return {
+        outcome: "not_scheduled" as const,
+        reason:
+          "Limit reset time is ambiguous; automatic fast retry suppressed.",
+        issueId: readNonEmptyString(run.contextSnapshot?.issueId),
+      };
+    }
     // An interrupted preparation never spends failures, but it never revives
     // a chain whose real failures already spent the failure budget either.
     const failureBudgetSpent = interruptedPreparationLane && opts?.maxAttempts == null
