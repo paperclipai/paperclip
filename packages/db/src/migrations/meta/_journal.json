@@ -4173,6 +4173,13 @@
       "when": 1798518818234,
       "tag": "0597_sudden_wraith",
       "breakpoints": true
+    },
+    {
+      "idx": 598,
+      "version": "7",
+      "when": 1798523018423,
+      "tag": "0598_petite_black_knight",
+      "breakpoints": true
     }
   ]
 }

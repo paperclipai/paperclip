@@ -91,6 +91,7 @@ function makeMockDb(results: unknown[][]) {
     };
     chain.innerJoin = pass;
     chain.unionAll = pass;
+    chain.as = pass;
     chain.where = (condition?: SQL) => {
       whereConditions.push({ table: tableName, condition });
       return chain;
