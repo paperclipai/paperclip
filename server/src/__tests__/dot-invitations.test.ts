@@ -352,11 +352,31 @@ it("keeps Duet opt-in, resumes one named invitation and fences stale and cross-p
     expect((await request(app).get(path)).body.agent.id).toBe(agentId);
     expect((await request(app).post(path).send({ name })).body.agent.id).toBe(agentId);
     const bindingPath = `/companies/${f.companyId}/agents/${agentId}/duet-binding`;
+    // Hiring permission alone does not confer control over this agent.
+    await request(app).post(bindingPath).send({}).expect(403);
+    await db.insert(principalPermissionGrants).values({ companyId: f.companyId, principalType: "user",
+      principalId: f.userId, permissionKey: "agents:configure" });
     currentResource = "https://paperclip.example:8443/mcp/runner";
     expect((await request(app).get(bindingPath).expect(200)).body.resourceUrl).toBeNull();
     await request(app).post(bindingPath).send({}).expect(422);
     currentResource = resource;
     const first = await request(app).post(bindingPath).send({}).expect(201);
+    const other = randomUUID();
+    await db.insert(authUsers).values({ id: other, name: "Private owner", email: other + "@example.test", createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId: f.companyId, principalType: "user",
+      principalId: other, membershipRole: "owner", status: "active" });
+    await db.update(agents).set({ visibility: "private", privacyOwnerUserId: other }).where(eq(agents.id, agentId));
+    expect((await request(app).get(path).expect(200)).body).toBeNull();
+    await request(app).get(bindingPath).expect(404);
+    await request(app).post(bindingPath).send({ replaceBindingId: first.body.bindingId }).expect(404);
+    await request(app).delete(bindingPath).send({ bindingId: first.body.bindingId }).expect(404);
+    await db.update(agents).set({ visibility: "open", privacyOwnerUserId: null }).where(eq(agents.id, agentId));
+    await db.delete(principalPermissionGrants).where(and(eq(principalPermissionGrants.companyId, f.companyId),
+      eq(principalPermissionGrants.principalId, f.userId), eq(principalPermissionGrants.permissionKey, "agents:configure")));
+    await request(app).delete(bindingPath).send({ bindingId: first.body.bindingId }).expect(403);
+    expect((await request(app).get(bindingPath).expect(200)).body.binding.id).toBe(first.body.bindingId);
+    await db.insert(principalPermissionGrants).values({ companyId: f.companyId, principalType: "user",
+      principalId: f.userId, permissionKey: "agents:configure" });
     const svc = agentService(db);
     const toDot = () => svc.update(agentId, { adapterConfig: { provider: "openai_dot", allowUnmeteredProvider: true } });
     await expect(toDot()).rejects.toMatchObject({ status: 409 });

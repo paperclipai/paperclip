@@ -4,6 +4,8 @@ import type { Db } from "@paperclipai/db";
 import { createDuetInvitationSchema, pairDuetBindingSchema, revokeDuetBindingSchema } from "@paperclipai/shared";
 import { forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { canConfigureAgentConnection } from "../modules/agent-lifecycle/index.js";
+import { accessService } from "../services/access.js";
+import { canActorReadPrivateAgent } from "../services/agent-privacy.js";
 import { agentService } from "../services/agents.js";
 import { assertSupportSessionMayMintCredentials } from "../services/cloud-support-session.js";
 import { dotInvitationService } from "../services/dot-invitations.js";
@@ -15,6 +17,7 @@ import { assertBoard, assertCompanyAccess } from "./authz.js";
 
 export function claudeDuetRoutes(db: Db, resource: LiveOrigin) {
   const router = Router();
+  const access = accessService(db);
   const broker = dotRunnerBroker(db);
   const provider = "claude_duet";
   const invitations = dotInvitationService(db, provider);
@@ -34,12 +37,21 @@ export function claudeDuetRoutes(db: Db, resource: LiveOrigin) {
     return { companyId, operatorId };
   }
 
-  async function scope(req: Request) {
+  async function scope(req: Request, change = false) {
     const input = await operator(req);
     const agentId = z.uuid().parse(req.params.agentId);
     const agent = await agentService(db).getById(agentId);
     if (!agent || agent.companyId !== input.companyId || agent.adapterType !== "paperclip_runner"
-        || agent.adapterConfig.provider !== provider) throw notFound("Claude Duet agent not found");
+        || agent.adapterConfig.provider !== provider || !await canActorReadPrivateAgent(db, req.actor, agent)) {
+      throw notFound("Claude Duet agent not found");
+    }
+    const target = { type: "agent" as const, companyId: input.companyId, agentId };
+    const read = await access.decide({ actor: req.actor, action: "agent:read", resource: target });
+    if (!read.allowed) throw forbidden(read.explanation);
+    if (change) {
+      const update = await access.decide({ actor: req.actor, action: "agent_config:update", resource: target });
+      if (!update.allowed) throw forbidden(update.explanation);
+    }
     return { ...input, agentId, agent };
   }
 
@@ -74,14 +86,14 @@ export function claudeDuetRoutes(db: Db, resource: LiveOrigin) {
   });
   router.post(path, async (req, res) => {
     assertSupportSessionMayMintCredentials(req.actor);
-    const { companyId, agentId, operatorId } = await scope(req);
+    const { companyId, agentId, operatorId } = await scope(req, true);
     await assertSetupAvailable();
     const body = pairDuetBindingSchema.parse(req.body ?? {});
     const pairing = await broker.createPairing({ companyId, agentId, operatorId, provider, ...body });
     res.set("Cache-Control", "no-store").status(201).json(pairing);
   });
   router.delete(path, async (req, res) => {
-    const { companyId, agentId, operatorId } = await scope(req);
+    const { companyId, agentId, operatorId } = await scope(req, true);
     const { bindingId } = revokeDuetBindingSchema.parse(req.body);
     await broker.revoke(companyId, agentId, operatorId, undefined, bindingId, provider);
     res.set("Cache-Control", "no-store").json({ ok: true });

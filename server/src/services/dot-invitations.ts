@@ -1,6 +1,7 @@
 import { and, desc, eq, isNull, ne, sql } from "drizzle-orm";
 import { activityLog, agents, companies, dotAgentBindings, type Db } from "@paperclipai/db";
 import { agentService } from "./agents.js";
+import { filterReadableAgentsForPrivacy } from "./agent-privacy.js";
 import { createAgentLifecycle, scheduleAgentLifecycle } from "./agent-lifecycle.js";
 import { withSingleAdvisoryLock } from "./session-advisory-lock.js";
 import { approvalService } from "./approvals.js";
@@ -32,7 +33,14 @@ export function dotInvitationService(db: Db, provider: keyof typeof invitationPr
           and ${activityLog.entityId} = ${agents.id}::text and ${activityLog.entityType} = 'agent'
           and ${activityLog.actorType} = 'user' and ${activityLog.actorId} = ${operatorId}
           and ${activityLog.action} = 'agent.hire_created' and ${activityLog.details}->>'source' = ${source}))`)).orderBy(desc(agents.createdAt));
-    return rows.find(row => row.binding?.status !== "ready" || row.agent.lifecycleState !== "ready")?.agent ?? null;
+    const unfinished = rows.filter(row => row.binding?.status !== "ready" || row.agent.lifecycleState !== "ready")
+      .map(row => row.agent);
+    if (provider !== "claude_duet") return unfinished[0] ?? null;
+    // An invitation can become private after it was issued. Do not disclose or
+    // resume it through the original operator's invite history after access ends.
+    const readable = await filterReadableAgentsForPrivacy(database, companyId,
+      { type: "board", source: "session", userId: operatorId }, unfinished);
+    return readable[0] ?? null;
   }
   async function describe(agent: Pick<typeof agents.$inferSelect, "id" | "name" | "companyId" | "status" | "role" | "reportsTo" | "metadata">, database: Db = db) {
     const approval = await approvalService(database).findOpenHireApprovalForAgent(agent.companyId, agent.id);

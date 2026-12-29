@@ -15,9 +15,9 @@ a person's `/mcp/paperclip` grant when an agent operation is unavailable.
 ## Connect an existing Claude Duet
 
 Ask your administrator to enable **Claude Duet** in experimental settings.
-Paperclip Runner no longer needs a separate toggle. You need an authenticated
-public HTTPS address on port 443 and permission to add a custom connector
-in Claude.
+Use an authenticated public HTTPS address on port 443. You need permission
+to add a custom connector in Claude and to hire and configure agents in
+Paperclip. For a private agent, you also need access to that agent.
 
 Check [Claude Connectors](https://claude.ai/customize/connectors) before
 inviting an agent. Claude allows one connector per server URL. If another
