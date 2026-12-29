@@ -18,8 +18,8 @@ function TaskGroupSection({ group, tasks, searching }: { group: TaskGroup; tasks
       <ChevronRight className="size-4 shrink-0 text-muted-foreground transition-transform group-data-[state=open]:rotate-90 motion-reduce:transition-none" aria-hidden />
       {TASK_GROUP_LABELS[group]}<span className="font-normal text-muted-foreground">{tasks.length}</span>
     </CollapsibleTrigger>
-    <CollapsibleContent className="space-y-2 pt-1">
-      {tasks.map(task => <div key={task.id} className="overflow-hidden rounded-xl border border-border bg-card"><CoordinatorCreatedTaskLink task={task} /></div>)}
+    <CollapsibleContent className="space-y-0.5 pt-0.5">
+      {tasks.map(task => <CoordinatorCreatedTaskLink key={task.id} task={task} variant="list" />)}
     </CollapsibleContent>
   </Collapsible>;
 }
@@ -37,7 +37,7 @@ export function CoordinatorConversationTasksPanel({ conversationIssueId }: { con
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
     return TASK_GROUPS.map(group => ({ group, tasks: visible.filter(task => (task.group ?? "working") === group) })).filter(entry => entry.tasks.length);
   }, [tasks.handoffs, needle]);
-  return <section className="space-y-4" aria-label="Tasks from this conversation">
+  return <section className="space-y-3" aria-label="Tasks from this conversation">
     <div className="flex items-center justify-end gap-2">
       <ToolbarSearch expandable query={query} onQueryChange={setQuery} label="Search conversation tasks" placeholder="Search tasks or IDs…" />
       <ChatUpdateLevelMenu conversationIssueId={conversationIssueId} />
