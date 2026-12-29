@@ -62,7 +62,7 @@ export class RunnerLaunchPreparationStore {
     requirements: RunnerProviderLaunchRequirements,
     prepared: PreparedRunnerProviderLaunch,
     activeIdentity: DurableRecoveryIdentity,
-    options?: { replaceExisting?: boolean },
+    options?: { replaceExisting?: boolean; activeConfigurationId?: string },
   ): string | null {
     validatePreparedRunnerLaunch(requirements, prepared);
     const entries = this.#read();
@@ -76,9 +76,30 @@ export class RunnerLaunchPreparationStore {
       throw new Error("runner_prepared_launch_recovery_changed");
     }
     if (existing && !changed) return null;
-    const active = entries.find(entry =>
+    const exactActive = entries.find(entry =>
       sameIdentity(entry.requirements.identity, activeIdentity) &&
       !sameIdentity(entry.requirements.identity, requirements.identity));
+    let active = exactActive;
+    if (!active && !sameIdentity(activeIdentity, requirements.identity)) {
+      const compatibleActive = entries.find(
+        entry =>
+          sameSessionLineage(entry.requirements.identity, activeIdentity) &&
+          !sameIdentity(entry.requirements.identity, requirements.identity) &&
+          (options?.activeConfigurationId !== undefined
+            ? entry.prepared.configurationId === options.activeConfigurationId
+            : entries.length === 1),
+      );
+      if (compatibleActive) {
+        const activeRequirements: RunnerProviderLaunchRequirements = {
+          ...compatibleActive.requirements,
+          identity: structuredClone(activeIdentity),
+        };
+        active = {
+          requirements: activeRequirements,
+          prepared: retargetPreparedRunnerProviderLaunch(compatibleActive.prepared, activeRequirements),
+        };
+      }
+    }
     return JSON.stringify({
       schema,
       entries: [{ requirements, prepared }, ...(active ? [active] : [])],
@@ -89,7 +110,7 @@ export class RunnerLaunchPreparationStore {
     requirements: RunnerProviderLaunchRequirements,
     prepared: PreparedRunnerProviderLaunch,
     activeIdentity: DurableRecoveryIdentity,
-    options?: { replaceExisting?: boolean },
+    options?: { replaceExisting?: boolean; activeConfigurationId?: string },
   ): void {
     const payload = this.#prepareSave(requirements, prepared, activeIdentity, options);
     if (payload !== null) atomicPrivateWrite(this.#path, payload);
@@ -99,7 +120,7 @@ export class RunnerLaunchPreparationStore {
     requirements: RunnerProviderLaunchRequirements,
     prepared: PreparedRunnerProviderLaunch,
     activeIdentity: DurableRecoveryIdentity,
-    options?: { replaceExisting?: boolean },
+    options?: { replaceExisting?: boolean; activeConfigurationId?: string },
   ): Promise<void> {
     const previous = saveQueues.get(this.#path) ?? Promise.resolve();
     const task = previous.catch(() => undefined).then(async () => {

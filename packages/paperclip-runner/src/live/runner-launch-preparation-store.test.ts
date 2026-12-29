@@ -154,6 +154,19 @@ it("retargets a compatible same-session entry when expectedConfigurationId match
       expect(retargetedAcpx?.requirements.identity).toEqual(nextIdentity);
       expect(retargetedAcpx?.prepared.provider.runId).toBe("run-4");
       expect(() => validatePreparedRunnerLaunch(retargetedAcpx!.requirements, retargetedAcpx!.prepared)).not.toThrow();
+
+      // Saving a new configuration C while run-4 (reusing run-1's configuration without an exact disk entry)
+      // is active preserves run-4's recovery record alongside C!
+      const runC = acpxPreparation("run-5");
+      acpxStore.save(runC.requirements, runC.prepared, nextIdentity, {
+        activeConfigurationId: acpxPrime.prepared.configurationId,
+      });
+      const preservedB = acpxStore.load(nextIdentity);
+      expect(preservedB).toBeDefined();
+      expect(preservedB?.requirements.identity).toEqual(nextIdentity);
+      expect(preservedB?.prepared.configurationId).toBe(acpxPrime.prepared.configurationId);
+      expect(preservedB?.prepared.provider.runId).toBe("run-4");
+      expect(acpxStore.load(runC.requirements.identity)?.prepared.configurationId).toBe(runC.prepared.configurationId);
     } finally {
       rmSync(acpxRoot, { recursive: true, force: true });
     }

@@ -269,6 +269,9 @@ function startSimulatedRemoteRunnerd(
     onRemoteCommandRpc: (commandType: string) => Promise<void>;
     commandDelayMs?: number;
     external?: boolean;
+    failNextRunAttach?: () => boolean;
+    holdTurnUntilStop?: () => boolean;
+    onTurnStop?: (turnId: string | null) => void;
   },
 ) {
   const livePid = process.pid;
@@ -317,6 +320,7 @@ function startSimulatedRemoteRunnerd(
     let leaseToken = client.leaseToken!;
     let sourceSeq = 0;
     let turnCounter = 0;
+    let heldProviderTurnId: string | null = null;
     const driverSessionId = `thread_${options.harness}_1`;
     const providerSessionId = `prov_${options.harness}_1`;
 
@@ -432,6 +436,10 @@ function startSimulatedRemoteRunnerd(
               turnId: providerTurnId,
             }),
           );
+          if (options.holdTurnUntilStop?.()) {
+            heldProviderTurnId = providerTurnId;
+            return "continue";
+          }
           sourceSeq += 1;
           sendSecure(
             client,
@@ -456,7 +464,52 @@ function startSimulatedRemoteRunnerd(
         return "continue";
       }
 
+      if (commandType === "turn.stop" || commandType === "turn.interrupt") {
+        const stoppedTurnId = heldProviderTurnId;
+        heldProviderTurnId = null;
+        options.onTurnStop?.(stoppedTurnId);
+        sendSecure(client, {
+          protocol: "paperclip.runner",
+          version: 1,
+          kind: "command_result",
+          payload: {
+            commandId,
+            commandType,
+            controllerSeq,
+            status: "completed",
+            result: { status: "stopped" },
+          },
+        });
+        if (stoppedTurnId !== null && !options.external) {
+          sourceSeq += 1;
+          sendSecure(
+            client,
+            makePrpEventEnvelope(identity, sourceSeq, "turn.completed", {
+              providerTurnId: stoppedTurnId,
+              turnId: stoppedTurnId,
+              status: "interrupted",
+            }),
+          );
+        }
+        return "continue";
+      }
+
       if (commandType === "run.attach") {
+        if (options.failNextRunAttach?.()) {
+          sendSecure(client, {
+            protocol: "paperclip.runner",
+            version: 1,
+            kind: "command_result",
+            payload: {
+              commandId,
+              commandType: "run.attach",
+              controllerSeq,
+              status: "failed",
+              result: { message: "transient post-turn settlement blocker" },
+            },
+          });
+          return "continue";
+        }
         const nextAuthority = payload.paperclipNextAuthority as {
           identity: DurableRecoveryIdentity;
           connection?: { connectUrl?: string };
@@ -1206,6 +1259,9 @@ describe("warm runner attach -> turn.submit under simulated 80ms remote RPC + 50
     if (!address || typeof address === "string") throw new Error("missing fixture listener");
 
     let measuring = false;
+    let holdNextTurn = false;
+    let failNextBindingSave = false;
+    const stoppedProviderTurns: Array<string | null> = [];
     let turnStartAtMs = 0;
     const patched = new WeakSet<DurablePrpControlPlane>();
     const savedRecords: CapabilityLiveSessionSnapshot[] = [];
@@ -1263,6 +1319,10 @@ describe("warm runner attach -> turn.submit under simulated 80ms remote RPC + 50
       runnerProcessLauncher: (spec) =>
         startSimulatedRemoteRunnerd(spec, {
           harness: "codex",
+          holdTurnUntilStop: () => holdNextTurn,
+          onTurnStop: (stoppedId) => {
+            stoppedProviderTurns.push(stoppedId);
+          },
           onRemoteCommandRpc: async (commandType) => {
             if (measuring && (commandType === "run.attach" || commandType === "turn.start")) {
               await delay(REMOTE_RPC_RTT_MS);
@@ -1274,6 +1334,11 @@ describe("warm runner attach -> turn.submit under simulated 80ms remote RPC + 50
     const liveService = new CapabilityLiveSessionService({
       store: {
         save: async (record) => {
+          if (failNextBindingSave) {
+            failNextBindingSave = false;
+            await delay(25);
+            throw new Error("simulated_binding_save_failure");
+          }
           if (measuring) await delay(PERSIST_CALLBACK_RTT_MS);
           savedRecords.push(record);
         },
@@ -1301,6 +1366,17 @@ describe("warm runner attach -> turn.submit under simulated 80ms remote RPC + 50
       const submitElapsedMs = turnStartAtMs - startedAt;
       expect(submitElapsedMs).toBeGreaterThan(0);
       expect(submitElapsedMs).toBeLessThan(250);
+
+      // If the pipelined binding save rejects AFTER turn/start was accepted by the provider,
+      // CapabilityLiveSession interrupts and reconciles the active provider turn before releasing admission!
+      holdNextTurn = true;
+      failNextBindingSave = true;
+      await expect(session.sendMessage("Warm turn 4 with failing binding save")).rejects.toThrow(
+        "simulated_binding_save_failure",
+      );
+      holdNextTurn = false;
+      expect(stoppedProviderTurns).toHaveLength(1);
+      expect(session.snapshot().activeTurnId).toBeNull();
     } finally {
       await session.shutdown("done").catch(() => undefined);
       await bundle.transport.close().catch(() => undefined);
@@ -1676,9 +1752,12 @@ describe("warm runner attach -> turn.submit under simulated 80ms remote RPC + 50
       recoveredAdoptedBundle = null;
 
       // 2. Standard ACPX owner (without authorizeRunnerAdoption): skips prepareLaunch + disk rewrite on
-      // unchanged warm attach, then cleanly retargets provider.runId from launch-preparation.json on controller restart!
+      // unchanged warm attach, preserves B's active recovery record if C's changed-config attach fails,
+      // and cleanly retargets provider.runId from launch-preparation.json on controller restart!
       let standardAcpxPrepareCalls = 0;
+      let failNextStandardRunAttach = false;
       const recoveredDescriptors: PreparedRunnerProviderLaunch[] = [];
+      const stdAcpxStateDir = join(root, "state-acpx-restart");
       const createStandardAcpx = (options?: {
         identity?: DurableRecoveryIdentity;
       }) =>
@@ -1686,7 +1765,7 @@ describe("warm runner attach -> turn.submit under simulated 80ms remote RPC + 50
           provider: "acpx",
           acpxAgent: "claude",
           runnerArtifact: { version: TEST_RUNNER_VERSION, digest: TEST_RUNNER_DIGEST },
-          stateDirectory: join(root, "state-acpx-restart"),
+          stateDirectory: stdAcpxStateDir,
           prpIdentity: options?.identity ?? {
             runnerInstanceId: "runner-acpx-std",
             environmentLeaseId: "lease-acpx-std",
@@ -1712,7 +1791,7 @@ describe("warm runner attach -> turn.submit under simulated 80ms remote RPC + 50
               return recovery;
             }
             return {
-              configurationId: "cfg-acpx-std-1",
+              configurationId: `cfg-acpx-std-${standardAcpxPrepareCalls}`,
               requirementsDigest: runnerLaunchRequirementsDigest(requirements),
               provider: createRunnerProviderLaunch(requirements, {
                 options: {},
@@ -1737,6 +1816,10 @@ describe("warm runner attach -> turn.submit under simulated 80ms remote RPC + 50
           runnerProcessLauncher: (spec) =>
             startSimulatedRemoteRunnerd(spec, {
               harness: "acpx",
+              failNextRunAttach: () => {
+                if (!failNextStandardRunAttach) return false;
+                return true;
+              },
               onRemoteCommandRpc: async () => undefined,
             }),
         });
@@ -1769,7 +1852,7 @@ describe("warm runner attach -> turn.submit under simulated 80ms remote RPC + 50
       expect(standardAcpxPrepareCalls).toBe(1);
 
       // Suspend and simulate controller restart while attached to run-2; fresh controller loads
-      // launch-preparation.json (saved under run-1) and retargets ACPX provider.runId to "run-2" without mismatch!
+      // launch-preparation.json (saved under run-1) and recovers run-2 with cfg-acpx-std-1 and provider.runId === "run-2"!
       await standardAcpxBundle.transport.close();
       standardAcpxBundle = null;
       recoveredStandardAcpxBundle = createStandardAcpx({
@@ -1788,6 +1871,113 @@ describe("warm runner attach -> turn.submit under simulated 80ms remote RPC + 50
       expect(recoveredDescriptors).toHaveLength(1);
       expect(recoveredDescriptors[0]?.configurationId).toBe("cfg-acpx-std-1");
       expect(recoveredDescriptors[0]?.provider.runId).toBe("run-2");
+
+      // Complete a turn on run-2, cached-attach to run-3 (reusing cfg-acpx-std-1 without disk rewrite),
+      // then prepare run-4 with CHANGED instructions (cfg-acpx-std-3) whose run.attach fails:
+      // run-3's active recovery record MUST survive in launch-preparation.json!
+      const doneRecTurn2 = (async () => {
+        for await (const note of recoveredStandardAcpxBundle!.transport.notifications()) {
+          if (note.method === "turn/completed") break;
+        }
+      })();
+      await recoveredStandardAcpxBundle.transport.request("turn/start", {
+        input: [{ type: "text", text: "Turn on run-2" }],
+      });
+      await doneRecTurn2;
+      await recoveredStandardAcpxBundle.transport.attachRun!({
+        runId: "run-3",
+        turnId: "turn-3",
+        itemId: "item-3",
+        currentRunGrant: { runtimeContext: null, instructions: "Standard ACPX instructions." },
+      });
+      expect(standardAcpxPrepareCalls).toBe(2);
+      failNextStandardRunAttach = true;
+      await expect(
+        recoveredStandardAcpxBundle.transport.attachRun!({
+          runId: "run-4-failed",
+          turnId: "turn-4-failed",
+          itemId: "item-4-failed",
+          currentRunGrant: { runtimeContext: null, instructions: "Changed instructions for run-4!" },
+        }),
+      ).rejects.toThrow();
+      failNextStandardRunAttach = false;
+      expect(standardAcpxPrepareCalls).toBe(3);
+      const preservedRun3 = new RunnerLaunchPreparationStore(stdAcpxStateDir).load({
+        runnerInstanceId: "runner-acpx-std",
+        environmentLeaseId: "lease-acpx-std",
+        runId: "run-3",
+        normalizedSessionId: "session-acpx-std",
+        turnId: "turn-3",
+        itemId: "item-3",
+      });
+      expect(preservedRun3?.prepared.configurationId).toBe("cfg-acpx-std-1");
+      expect(preservedRun3?.prepared.provider.runId).toBe("run-3");
+
+      // 3. Staged Codex attachment (`onStagedRunAttachment` without `prepareLaunch`):
+      // if fast-path `run.attach` rejects transiently before warmTransition, retry rebinds
+      // stagedRunAttachment.commandId cleanly without throwing "Staged run attachment command conflicts."!
+      let failFirstStagedAttach = true;
+      const stagedInvocations: string[] = [];
+      const stagedCodexBundle = createCapabilityRunnerdCodexTransport({
+        provider: "codex",
+        runnerArtifact: { version: TEST_RUNNER_VERSION, digest: TEST_RUNNER_DIGEST },
+        stateDirectory: join(root, "state-staged-retry"),
+        prpIdentity: {
+          runnerInstanceId: "runner-staged-retry",
+          environmentLeaseId: "lease-staged-retry",
+          runId: "run-1",
+          normalizedSessionId: "session-staged-retry",
+          turnId: "turn-1",
+          itemId: "item-1",
+        },
+        lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 },
+        onStagedRunAttachment: async (_core, stagedInfo) => {
+          stagedInvocations.push(stagedInfo.targetIdentity.runId);
+        },
+        controlPlaneRegistration: async (authority) => {
+          activeAuthority = authority;
+          return {
+            connectUrl: `ws://127.0.0.1:${address.port}/runner`,
+            release: vi.fn(),
+            checkpoint: vi.fn(),
+          };
+        },
+        runnerProcessLauncher: (spec) =>
+          startSimulatedRemoteRunnerd(spec, {
+            harness: "codex",
+            failNextRunAttach: () => {
+              if (!failFirstStagedAttach) return false;
+              failFirstStagedAttach = false;
+              return true;
+            },
+            onRemoteCommandRpc: async () => undefined,
+          }),
+      });
+      try {
+        await stagedCodexBundle.transport.request("thread/start", {
+          cwd: root,
+          model: "gpt-5.4",
+          dynamicTools: [],
+        });
+        const doneStaged1 = (async () => {
+          for await (const note of stagedCodexBundle.transport.notifications()) {
+            if (note.method === "turn/completed") break;
+          }
+        })();
+        await stagedCodexBundle.transport.request("turn/start", {
+          input: [{ type: "text", text: "Staged turn 1" }],
+        });
+        await doneStaged1;
+
+        await stagedCodexBundle.transport.attachRun!({
+          runId: "run-staged-2",
+          turnId: "turn-staged-2",
+          itemId: "item-staged-2",
+        });
+        expect(failFirstStagedAttach).toBe(false);
+      } finally {
+        await stagedCodexBundle.transport.close().catch(() => undefined);
+      }
     } finally {
       await recoveredStandardAcpxBundle?.transport.close().catch(() => undefined);
       await standardAcpxBundle?.transport.close().catch(() => undefined);

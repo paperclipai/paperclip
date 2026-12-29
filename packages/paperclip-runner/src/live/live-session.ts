@@ -1632,7 +1632,6 @@ export class CapabilityLiveSession {
         input: [userInput(value)],
         ...(options.reasoningMode === undefined ? {} : { reasoningMode: options.reasoningMode }),
       });
-      if (attachPersistPromise) await attachPersistPromise;
     } catch (error) {
       if (attachPersistPromise) await attachPersistPromise.catch(() => undefined);
       if (this.#pendingTurnAdmission !== admission) {
@@ -1648,16 +1647,19 @@ export class CapabilityLiveSession {
       throw error;
     }
     if (this.#pendingTurnAdmission !== admission) {
+      if (attachPersistPromise) await attachPersistPromise.catch(() => undefined);
       await terminal.catch(() => undefined);
       throw new Error("Capability live turn start completed after admission teardown");
     }
     const turnId = text(record(response.turn).id);
     if (turnId.length === 0) {
+      if (attachPersistPromise) await attachPersistPromise.catch(() => undefined);
       this.#rejectTurn(new Error("Codex turn response omitted turn.id"));
       this.#releaseTurnAdmission(admission);
       throw new Error("Codex turn response omitted turn.id");
     }
     if (this.#activeTurnId !== null && this.#activeTurnId !== turnId) {
+      if (attachPersistPromise) await attachPersistPromise.catch(() => undefined);
       this.#rejectTurn(new Error("Codex turn identity changed during start"));
       this.#releaseTurnAdmission(admission);
       throw new Error("Codex turn identity changed during start");
@@ -1669,9 +1671,35 @@ export class CapabilityLiveSession {
       draftId === null ? undefined : this.#transcript.find((entry) => entry.id === draftId);
     if (draft !== undefined && draft.turnId === null) draft.turnId = turnId;
     try {
+      if (attachPersistPromise) await attachPersistPromise;
       await this.#persist();
     } catch (error) {
+      // `turn/start` already succeeded on the provider. Keep `#activeTurnId`
+      // bound and interrupt + reconcile the running turn before releasing
+      // admission so failed binding/turn persistence never leaves an orphaned
+      // provider turn running without an interrupt handle.
+      if (this.#activeTurnId === turnId && this.#transport === admission.transport) {
+        try {
+          await admission.transport.request("turn/interrupt", {
+            threadId: this.#providerThreadId,
+            turnId,
+          });
+          await terminal.catch(() => undefined);
+        } catch {
+          // Fall through to reject any remaining waiter if interrupt also failed.
+        }
+      }
+      const hadWaiter = this.#turnWaiter !== null;
       this.#rejectTurn(error);
+      if (!hadWaiter) {
+        this.#status = "failed";
+        this.#emit({
+          turnId,
+          kind: "error",
+          message: redactCodexDiagnostic(error instanceof Error ? error.message : String(error)),
+        });
+      }
+      await this.#persist().catch(() => undefined);
       this.#releaseTurnAdmission(admission);
       await terminal.catch(() => undefined);
       throw error;

@@ -7414,7 +7414,13 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     const sourceLaunch = this.options.recoveryLaunch
       && recoveryIdentityMatches(identity, this.options.recoveryLaunch.requirements.identity);
     if (!sourceLaunch) {
-      await (existingStoreSave ?? new RunnerLaunchPreparationStore(this.#root).saveAsync(requirements, prepared, this.#core!.store.state.identity));
+      const currentActiveIdentity = this.#core!.store.state.identity;
+      await (existingStoreSave ?? new RunnerLaunchPreparationStore(this.#root).saveAsync(
+        requirements,
+        prepared,
+        currentActiveIdentity,
+        { activeConfigurationId: this.#core!.preparedLaunchConfigurationId(currentActiveIdentity) },
+      ));
       this.#core!.persistPreparedLaunchConfiguration(identity, prepared.configurationId, preparedLaunchPolicy(requirements));
     }
     this.#cacheLivePreparedLaunch(requirements, prepared);
@@ -7839,6 +7845,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           preparedLaunch.requirements,
           preparedLaunch.prepared,
           core.store.state.identity,
+          { activeConfigurationId: core.preparedLaunchConfigurationId(core.store.state.identity) },
         );
         core.persistPreparedLaunchConfiguration(
           identity,

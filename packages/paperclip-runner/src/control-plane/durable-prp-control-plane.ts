@@ -4866,10 +4866,22 @@ export class DurablePrpControlPlane {
     if (staged && !retireStaged) {
       if (type === "run.attach") {
         const { paperclipNextAuthority, ...template } = payload;
+        const priorStagedCommand =
+          staged.commandId !== null
+            ? this.#store.state.commands.find((candidate) => candidate.commandId === staged.commandId)
+            : undefined;
+        const canRebindFailedStagedAttach =
+          staged.commandId !== null &&
+          staged.commandId !== commandId &&
+          this.#store.state.warmTransition === undefined &&
+          this.#store.state.completedWarmTransition?.receipt.commandId !== staged.commandId &&
+          priorStagedCommand?.status === "failed";
         if (!isRecord(paperclipNextAuthority)
           || canonicalJson(paperclipNextAuthority.identity) !== canonicalJson(staged.targetIdentity)
           || `sha256:${controllerDigest(template)}` !== staged.templateDigest
-          || (staged.commandId !== null && staged.commandId !== commandId)) throw new Error("Staged run attachment command conflicts.");
+          || (staged.commandId !== null && staged.commandId !== commandId && !canRebindFailedStagedAttach)) {
+          throw new Error("Staged run attachment command conflicts.");
+        }
       } else if (!stagedTargetActivated(this.#store.state) && !["runner.drain", "session.open", "session.snapshot", "turn.stop", "runner.suspend", "session.close", "semantic_tool.result"].includes(type)) {
         throw new Error("Staged run attachment permits recovery maintenance only.");
       }
