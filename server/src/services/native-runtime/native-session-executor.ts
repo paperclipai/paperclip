@@ -15881,6 +15881,7 @@ async function executePaperclipNativeSessionAttempt(
     // must prove its same-controller successor. Shared staging stays after
     // strict predecessor suspension; it cannot run on a failed claim/Stop.
     const ingress = nativeWarmIngressIdentity(input.execution, input.runnerExecutionTarget);
+    const retirementWaitContext = claimedStartupContext;
     if (input.useRunnerd && !claimedStopCleanup) await retireSupersededWarmNativeSessions(
       nativeSessionOwnerScope(input.execution, input.runnerExecutionTarget?.environmentId ?? null),
       nativeSessionScopeKey(input.execution), nativeSessionKey(input.execution), input.execution.binding.runId,
@@ -15891,7 +15892,7 @@ async function executePaperclipNativeSessionAttempt(
         db: input.db,
         companyId: input.execution.binding.companyId,
         timeController,
-        ...(claimedStartupContext ? { wait: <T>(work: () => Promise<T>) => claimedStartupContext.wait(work) } : {}),
+        ...(retirementWaitContext ? { wait: <T>(work: () => Promise<T>) => retirementWaitContext.wait(work) } : {}),
       },
     );
     claimedStartupContext?.assertOpen();
