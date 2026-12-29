@@ -1,10 +1,31 @@
-import { and, eq, sql } from "drizzle-orm";
-import { agents, budgetReservations, companies, heartbeatRuns, nativeRunFinalizations, projects, type Db } from "@paperclipai/db";
+import { types as utilTypes } from "node:util";
+import { and, eq, is, sql } from "drizzle-orm";
+import { PgTransaction } from "drizzle-orm/pg-core";
+import {
+  accountingDb,
+  agents,
+  budgetEvaluationWork,
+  budgetIncidents,
+  budgetPolicies,
+  budgetReservations,
+  companies,
+  heartbeatRuns,
+  nativeRunFinalizations,
+  projects,
+  type Db,
+} from "@paperclipai/db";
+import {
+  DATABASE_WORK_CHANNEL,
+  databaseWorkCommitNotification,
+  publishDatabaseWorkSettled,
+} from "@paperclipai/db/work-signals";
 import { centsToUnits, unitsToCents } from "@paperclipai/shared";
 import { conflict, HttpError, notFound } from "../errors.js";
 import { withOperationAccountingTransaction, withPipelinedCompanyLockAccountingTransaction } from "./accounting-transaction.js";
 import { queueBudgetEvaluation } from "./budget-evaluation-work.js";
 import { lockBudgetAdmissionControls } from "./budget-admission-controls.js";
+import { ensureCostSpendReadCacheHooks } from "./cost-spend-read-cache.js";
+import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import {
   agentScopeFields,
   budgetServiceInTransaction,
@@ -28,7 +49,7 @@ const MAX_BUDGET_RESERVATION_SCOPE_HINTS = 512;
 const BUDGET_RESERVATION_SCOPE_HINT_TTL_MS = 60_000;
 const recentBudgetReservationHints = new Map<
   string,
-  { companyId: string; agentId: string; projectId: string | null; recordedAtMs: number }
+  { companyId: string; agentId: string; projectId: string | null; issueId: string | null; recordedAtMs: number }
 >();
 
 function rememberBudgetReservationScopeHint(
@@ -36,6 +57,7 @@ function rememberBudgetReservationScopeHint(
   runId: string,
   agentId: string,
   projectId: string | null,
+  issueId: string | null = null,
 ): void {
   const key = `${companyId}:${runId}`;
   recentBudgetReservationHints.delete(key);
@@ -46,6 +68,7 @@ function rememberBudgetReservationScopeHint(
     companyId,
     agentId,
     projectId,
+    issueId,
     recordedAtMs: Date.now(),
   });
 }
@@ -53,7 +76,7 @@ function rememberBudgetReservationScopeHint(
 export function peekBudgetReservationScopeHint(
   companyId: string,
   runId: string,
-): { agentId: string; projectId: string | null } | null {
+): { agentId: string; projectId: string | null; issueId: string | null } | null {
   const key = `${companyId}:${runId}`;
   const entry = recentBudgetReservationHints.get(key);
   if (!entry) return null;
@@ -61,7 +84,273 @@ export function peekBudgetReservationScopeHint(
     recentBudgetReservationHints.delete(key);
     return null;
   }
-  return { agentId: entry.agentId, projectId: entry.projectId };
+  return { agentId: entry.agentId, projectId: entry.projectId, issueId: entry.issueId };
+}
+
+function canUseSingleStatementAccountingFastPath(db: Db): boolean {
+  const txFn = (db as { transaction?: unknown }).transaction;
+  const hasMockTx = typeof txFn === "function" && "mock" in txFn;
+  return (
+    !is(db, PgTransaction) &&
+    !hasMockTx &&
+    !utilTypes.isProxy(db) &&
+    typeof (db as { execute?: unknown })?.execute === "function"
+  );
+}
+
+async function trySingleCteReserveRunBudget(
+  db: Db,
+  companyId: string,
+  runId: string,
+  projectId: string | null,
+  ledgerScope: Record<string, unknown>,
+  agentIdHint: string,
+): Promise<(typeof budgetReservations.$inferSelect & { reused: false }) | null> {
+  if (!canUseSingleStatementAccountingFastPath(db)) return null;
+  const targetDb = accountingDb(db);
+  ensureCostSpendReadCacheHooks(targetDb);
+  const commitNotification = databaseWorkCommitNotification(
+    targetDb,
+    DELIVERY_QUEUES.budgetEnforcement,
+    companyId,
+  );
+  const zeroAmountCents = unitsToCents(0n);
+  const mergedLedgerScopePatchJson = JSON.stringify({ ...ledgerScope, projectId });
+
+  let rawRows: unknown;
+  try {
+    rawRows = await targetDb.execute<{
+      id: string;
+      company_id: string;
+      run_id: string;
+      agent_id: string;
+      project_id: string | null;
+      amount_cents: string;
+      state: typeof budgetReservations.$inferSelect.state;
+      provider_started_at: Date | string;
+      settled_at: Date | string | null;
+      created_at: Date | string;
+      updated_at: Date | string;
+      context_issue_id: string | null;
+      native_issue_id: string | null;
+    }>(sql`
+      WITH locked_company AS MATERIALIZED (
+        SELECT c.id, c.status, c.paused_at
+        FROM ${companies} AS c
+        WHERE c.id = ${companyId}::uuid
+        FOR SHARE
+      ),
+      locked_project AS MATERIALIZED (
+        SELECT p.id, p.paused_at
+        FROM ${projects} AS p
+        WHERE ${projectId !== null}
+          AND EXISTS (SELECT 1 FROM locked_company)
+          AND p.id = ${projectId}::uuid
+          AND p.company_id = ${companyId}::uuid
+        FOR SHARE
+      ),
+      locked_agent AS MATERIALIZED (
+        SELECT a.id, a.status, a.lifecycle_state, a.lifecycle_holds
+        FROM ${agents} AS a
+        WHERE EXISTS (SELECT 1 FROM locked_company)
+          AND (${projectId === null} OR EXISTS (SELECT 1 FROM locked_project))
+          AND a.company_id = ${companyId}::uuid
+          AND a.id = ${agentIdHint}::uuid
+        FOR SHARE
+      ),
+      locked_run AS MATERIALIZED (
+        SELECT
+          hr.id,
+          hr.company_id,
+          hr.agent_id,
+          hr.native_issue_id,
+          nullif(btrim(hr.context_snapshot->>'issueId'), '') AS context_issue_id,
+          hr.status,
+          hr.cost_accounted_at,
+          (hr.result_json->'cancellation' IS NOT NULL OR hr.result_json->'startupCancellation' IS NOT NULL) AS has_cancellation,
+          CASE
+            WHEN jsonb_typeof(hr.usage_json->'ledgerScope') = 'object' THEN hr.usage_json->'ledgerScope'
+            ELSE '{}'::jsonb
+          END AS prior_ledger_scope
+        FROM ${heartbeatRuns} AS hr
+        WHERE EXISTS (SELECT 1 FROM locked_company)
+          AND (${projectId === null} OR EXISTS (SELECT 1 FROM locked_project))
+          AND (SELECT count(*) FROM locked_agent) >= 0
+          AND hr.id = ${runId}::uuid
+          AND hr.company_id = ${companyId}::uuid
+        FOR UPDATE
+      ),
+      admitted AS MATERIALIZED (
+        SELECT lr.*
+        FROM locked_run AS lr
+        INNER JOIN locked_company AS lc ON lc.id = lr.company_id
+        INNER JOIN locked_agent AS la ON la.id = lr.agent_id
+        WHERE lc.status <> 'paused'
+          AND lc.paused_at IS NULL
+          AND (${projectId === null} OR EXISTS (SELECT 1 FROM locked_project AS lp WHERE lp.paused_at IS NULL))
+          AND lr.agent_id = ${agentIdHint}::uuid
+          AND la.lifecycle_state = 'ready'
+          AND la.status NOT IN ('paused', 'terminated', 'pending_approval')
+          AND coalesce(jsonb_array_length(la.lifecycle_holds), 0) = 0
+          AND lr.cost_accounted_at IS NULL
+          AND lr.status IN ('queued', 'running')
+          AND NOT lr.has_cancellation
+          AND NOT EXISTS (
+            SELECT 1 FROM ${budgetReservations} AS br
+            WHERE br.company_id = ${companyId}::uuid
+              AND br.run_id = ${runId}::uuid
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM ${budgetPolicies} AS bp
+            WHERE bp.company_id = ${companyId}::uuid
+              AND bp.is_active = true
+              AND bp.hard_stop_enabled = true
+              AND bp.amount > 0
+              AND (
+                (bp.scope_type = 'company' AND bp.scope_id = ${companyId}::uuid)
+                OR (bp.scope_type = 'agent' AND bp.scope_id = ${agentIdHint}::uuid)
+                OR (${projectId !== null} AND bp.scope_type = 'project' AND bp.scope_id = ${projectId}::uuid)
+                OR bp.scope_type = 'team'
+              )
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM ${budgetIncidents} AS bi
+            WHERE bi.company_id = ${companyId}::uuid
+              AND bi.scope_type = 'team'
+              AND bi.threshold_type = 'hard'
+              AND bi.status = 'open'
+          )
+      ),
+      inserted_reservation AS (
+        INSERT INTO ${budgetReservations} (
+          company_id,
+          run_id,
+          agent_id,
+          project_id,
+          amount_cents,
+          provider_started_at
+        )
+        SELECT
+          ${companyId}::uuid,
+          lr.id,
+          lr.agent_id,
+          ${projectId}::uuid,
+          ${zeroAmountCents},
+          now()
+        FROM admitted AS lr
+        RETURNING
+          id,
+          company_id,
+          run_id,
+          agent_id,
+          project_id,
+          amount_cents,
+          state,
+          provider_started_at,
+          settled_at,
+          created_at
+      ),
+      updated_run AS (
+        UPDATE ${heartbeatRuns} AS hr
+        SET
+          cost_accounting_pending = true,
+          usage_json = coalesce(hr.usage_json, '{}'::jsonb) || jsonb_build_object(
+            'accountingReceiptReady',
+            false,
+            'ledgerScope',
+            lr.prior_ledger_scope || ${mergedLedgerScopePatchJson}::jsonb
+          )
+        FROM admitted AS lr
+        WHERE hr.id = lr.id
+        RETURNING hr.id
+      ),
+      queued_eval AS (
+        INSERT INTO ${budgetEvaluationWork} (company_id, agent_id, project_id)
+        SELECT ${companyId}::uuid, lr.agent_id, ${projectId}::uuid
+        FROM admitted AS lr
+        RETURNING id
+      ),
+      notified AS (
+        SELECT pg_notify(${DATABASE_WORK_CHANNEL}, ${commitNotification ?? ""})
+        FROM admitted
+        WHERE ${commitNotification !== null}
+      )
+      SELECT
+        ir.id,
+        ir.company_id,
+        ir.run_id,
+        ir.agent_id,
+        ir.project_id,
+        ir.amount_cents,
+        ir.state,
+        ir.provider_started_at,
+        ir.settled_at,
+        ir.created_at,
+        lr.context_issue_id,
+        lr.native_issue_id
+      FROM inserted_reservation AS ir
+      CROSS JOIN admitted AS lr
+      LEFT JOIN updated_run AS ur ON ur.id = lr.id
+      LEFT JOIN queued_eval AS qe ON true
+      LEFT JOIN notified AS nf ON true
+    `);
+  } catch (error) {
+    publishDatabaseWorkSettled(targetDb, DELIVERY_QUEUES.budgetEnforcement, companyId);
+    throw error;
+  }
+
+  const rows = Array.isArray(rawRows)
+    ? rawRows
+    : ((rawRows as { rows?: Array<Record<string, unknown>> } | null | undefined)?.rows ?? []);
+  const row = rows[0] as
+    | {
+        id: string;
+        company_id: string;
+        run_id: string | null;
+        agent_id: string | null;
+        project_id: string | null;
+        amount_cents: string;
+        state: typeof budgetReservations.$inferSelect.state;
+        provider_started_at: Date | string | null;
+        settled_at: Date | string | null;
+        created_at: Date | string;
+        context_issue_id: string | null;
+        native_issue_id: string | null;
+      }
+    | undefined;
+  if (!row) return null;
+
+  publishDatabaseWorkSettled(targetDb, DELIVERY_QUEUES.budgetEnforcement, companyId);
+  const reservation: typeof budgetReservations.$inferSelect & { reused: false } = {
+    id: row.id,
+    companyId: row.company_id,
+    runId: row.run_id,
+    promptInjectionInvocationId: null,
+    decisionInvocationId: null,
+    fastResponseRequestId: null,
+    responsibilitySummaryInvocationId: null,
+    agentId: row.agent_id,
+    projectId: row.project_id ?? null,
+    amountCents: String(row.amount_cents),
+    state: row.state,
+    providerStartedAt:
+      row.provider_started_at == null
+        ? null
+        : row.provider_started_at instanceof Date
+          ? row.provider_started_at
+          : new Date(row.provider_started_at),
+    settledAt: row.settled_at == null ? null : row.settled_at instanceof Date ? row.settled_at : new Date(row.settled_at),
+    createdAt: row.created_at instanceof Date ? row.created_at : new Date(row.created_at),
+    reused: false,
+  };
+  rememberBudgetReservationScopeHint(
+    companyId,
+    runId,
+    reservation.agentId ?? agentIdHint,
+    reservation.projectId ?? null,
+    row.context_issue_id ?? row.native_issue_id ?? null,
+  );
+  return reservation;
 }
 /** Native finalization takes its coordinator before issue/run locks. Recovery
  * admission uses the same order after the company accounting lock, so its
@@ -172,6 +461,7 @@ const RESERVATION_RUN_COLUMNS = {
   companyId: heartbeatRuns.companyId,
   agentId: heartbeatRuns.agentId,
   nativeIssueId: heartbeatRuns.nativeIssueId,
+  contextIssueId: sql<string | null>`nullif(btrim(${heartbeatRuns.contextSnapshot}->>'issueId'), '')`,
   status: heartbeatRuns.status,
   costAccountedAt: heartbeatRuns.costAccountedAt,
   resultJson: heartbeatRuns.resultJson,
@@ -200,6 +490,7 @@ export async function reserveRunBudget(db: Db, companyId: string, runId: string,
         companyId: string;
         agentId: string;
         nativeIssueId: string | null;
+        contextIssueId?: string | null;
         status: string;
         costAccountedAt: Date | null;
         resultJson: typeof heartbeatRuns.$inferSelect.resultJson;
@@ -290,10 +581,25 @@ export async function reserveRunBudget(db: Db, companyId: string, runId: string,
     ]);
     if (recoveryLeaseOwner && !await extendOwnNativeRecoveryClaimInTransaction(tx, { companyId, runId, leaseOwner: recoveryLeaseOwner }))
       throw conflict("Native recovery no longer owns provider dispatch");
-    return { ...reservation, reused: false };
+    return {
+      ...reservation,
+      reused: false,
+      _hintIssueId: run.contextIssueId ?? run.nativeIssueId ?? null,
+    };
   };
 
   const result = await withBudgetSpan("budget.admission.reserve", async () => {
+    if (agentIdHint && !recoveryLeaseOwner) {
+      const fastReserved = await trySingleCteReserveRunBudget(
+        db,
+        companyId,
+        runId,
+        projectId,
+        ledgerScope,
+        agentIdHint,
+      );
+      if (fastReserved) return fastReserved;
+    }
     return agentIdHint && !recoveryLeaseOwner
       ? withPipelinedCompanyLockAccountingTransaction(
           db,
@@ -370,10 +676,18 @@ export async function reserveRunBudget(db: Db, companyId: string, runId: string,
         }, { isolationLevel: "read committed" });
   });
   if (!("admissionBlockReason" in result) && result.agentId) {
-    rememberBudgetReservationScopeHint(companyId, runId, result.agentId, result.projectId ?? null);
+    const hintIssueId =
+      "_hintIssueId" in result && typeof result._hintIssueId === "string"
+        ? result._hintIssueId
+        : (peekBudgetReservationScopeHint(companyId, runId)?.issueId ?? null);
+    rememberBudgetReservationScopeHint(companyId, runId, result.agentId, result.projectId ?? null, hintIssueId);
   }
   // Commit required block/resume transitions even when dispatch is denied.
   // Throwing inside the transaction would discard those durable obligations.
   if ("admissionBlockReason" in result) throw conflict(result.admissionBlockReason ?? "Budget admission blocked");
+  if ("_hintIssueId" in result) {
+    const { _hintIssueId: _omitted, ...cleanReservation } = result;
+    return cleanReservation;
+  }
   return result;
 }

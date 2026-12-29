@@ -1,37 +1,50 @@
 import { randomUUID } from "node:crypto";
+import express from "express";
+import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
+  accountingDb,
   activityLog,
   agentRuntimeState,
   agentWakeupRequests,
   agents,
   applyPendingMigrations,
+  approvals,
   authUsers,
+  budgetEvaluationWork,
   budgetIncidents,
   budgetPolicies,
   budgetReservations,
+  budgetRunAttempts,
   companies,
   companyMemberships,
   completionContracts,
+  costEvents,
   createDb,
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
   heartbeatRunEvents,
   heartbeatRuns,
+  issueApprovals,
   issueComments,
   issueTreeHolds,
   issues,
   projects,
 } from "@paperclipai/db";
-import { eq, inArray } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
+import { errorHandler } from "../middleware/index.js";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
-import { recheckAdmittedRunBudgetReadOnly } from "../services/budgets.js";
+import { issueRoutes } from "../routes/issues.js";
+import { budgetService, recheckAdmittedRunBudgetReadOnly } from "../services/budgets.js";
 import {
   recheckRunBudgetReservationInTransaction,
   reserveRunBudget,
 } from "../services/budget-reservations.js";
-import { issueTreeControlService } from "../services/issue-tree-control.js";
+import { heartbeatService } from "../services/heartbeat.js";
 import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
+import { issueTreeControlService } from "../services/issue-tree-control.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.js";
@@ -42,45 +55,77 @@ const support = externalDatabaseUrl ? { supported: true } : await getEmbeddedPos
 
 describe.skipIf(!support.supported)("Round 16 queue and dispatch admission optimizations", () => {
   let db: ReturnType<typeof createDb>;
+  let databaseUrl: string;
+  let primaryMeter: ReturnType<typeof meterDatabaseStatements>;
+  let accountingMeter: ReturnType<typeof meterDatabaseStatements>;
   let cleanupDb: (() => Promise<void>) | undefined;
   const createdCompanyIds: string[] = [];
   const createdUserIds: string[] = [];
 
+  function readCombinedMeter() {
+    const p = primaryMeter.read();
+    const a = accountingMeter.read();
+    return {
+      statements: p.statements + a.statements,
+      waits: p.waits + a.waits,
+      transactions: p.transactions + a.transactions,
+    };
+  }
+
   beforeAll(async () => {
     if (externalDatabaseUrl) {
       await applyPendingMigrations(externalDatabaseUrl);
+      databaseUrl = externalDatabaseUrl;
       db = createDb(externalDatabaseUrl);
     } else {
       const started = await startEmbeddedPostgresTestDatabase("paperclip-queue-admit-r2-");
       cleanupDb = started.cleanup;
+      databaseUrl = started.connectionString;
       db = createDb(started.connectionString);
     }
+    primaryMeter = meterDatabaseStatements(db, databaseUrl);
+    accountingMeter = meterDatabaseStatements(accountingDb(db), databaseUrl);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   afterAll(async () => {
-    if (createdCompanyIds.length > 0 && db) {
-      await db.update(issues).set({ executionRunId: null, checkoutRunId: null }).where(inArray(issues.companyId, createdCompanyIds));
-      await db.delete(budgetReservations).where(inArray(budgetReservations.companyId, createdCompanyIds));
-      await db.delete(budgetIncidents).where(inArray(budgetIncidents.companyId, createdCompanyIds));
-      await db.delete(budgetPolicies).where(inArray(budgetPolicies.companyId, createdCompanyIds));
-      await db.delete(issueTreeHolds).where(inArray(issueTreeHolds.companyId, createdCompanyIds));
-      await db.delete(heartbeatRunEvents).where(inArray(heartbeatRunEvents.companyId, createdCompanyIds));
-      await db.delete(activityLog).where(inArray(activityLog.companyId, createdCompanyIds));
-      await db.delete(issueComments).where(inArray(issueComments.companyId, createdCompanyIds));
-      await db.delete(heartbeatRuns).where(inArray(heartbeatRuns.companyId, createdCompanyIds));
-      await db.delete(agentWakeupRequests).where(inArray(agentWakeupRequests.companyId, createdCompanyIds));
-      await db.delete(agentRuntimeState).where(inArray(agentRuntimeState.companyId, createdCompanyIds));
-      await db.delete(completionContracts).where(inArray(completionContracts.companyId, createdCompanyIds));
-      await db.delete(issues).where(inArray(issues.companyId, createdCompanyIds));
-      await db.delete(projects).where(inArray(projects.companyId, createdCompanyIds));
-      await db.delete(agents).where(inArray(agents.companyId, createdCompanyIds));
-      await db.delete(companyMemberships).where(inArray(companyMemberships.companyId, createdCompanyIds));
-      await db.delete(companies).where(inArray(companies.id, createdCompanyIds));
+    try {
+      if (createdCompanyIds.length > 0 && db) {
+        await db.update(issues).set({ executionRunId: null, checkoutRunId: null }).where(inArray(issues.companyId, createdCompanyIds));
+        await db.delete(budgetEvaluationWork).where(inArray(budgetEvaluationWork.companyId, createdCompanyIds));
+        await db.delete(budgetRunAttempts).where(inArray(budgetRunAttempts.companyId, createdCompanyIds));
+        await db.delete(costEvents).where(inArray(costEvents.companyId, createdCompanyIds));
+        await db.delete(budgetReservations).where(inArray(budgetReservations.companyId, createdCompanyIds));
+        await db.delete(budgetIncidents).where(inArray(budgetIncidents.companyId, createdCompanyIds));
+        await db.delete(issueApprovals).where(
+          inArray(
+            issueApprovals.approvalId,
+            db.select({ id: approvals.id }).from(approvals).where(inArray(approvals.companyId, createdCompanyIds)),
+          ),
+        );
+        await db.delete(approvals).where(inArray(approvals.companyId, createdCompanyIds));
+        await db.delete(budgetPolicies).where(inArray(budgetPolicies.companyId, createdCompanyIds));
+        await db.delete(issueTreeHolds).where(inArray(issueTreeHolds.companyId, createdCompanyIds));
+        await db.delete(heartbeatRunEvents).where(inArray(heartbeatRunEvents.companyId, createdCompanyIds));
+        await db.delete(activityLog).where(inArray(activityLog.companyId, createdCompanyIds));
+        await db.delete(issueComments).where(inArray(issueComments.companyId, createdCompanyIds));
+        await db.delete(heartbeatRuns).where(inArray(heartbeatRuns.companyId, createdCompanyIds));
+        await db.delete(agentWakeupRequests).where(inArray(agentWakeupRequests.companyId, createdCompanyIds));
+        await db.delete(agentRuntimeState).where(inArray(agentRuntimeState.companyId, createdCompanyIds));
+        await db.delete(completionContracts).where(inArray(completionContracts.companyId, createdCompanyIds));
+        await db.delete(issues).where(inArray(issues.companyId, createdCompanyIds));
+        await db.delete(projects).where(inArray(projects.companyId, createdCompanyIds));
+        await db.delete(agents).where(inArray(agents.companyId, createdCompanyIds));
+        await db.delete(companyMemberships).where(inArray(companyMemberships.companyId, createdCompanyIds));
+        await db.delete(companies).where(inArray(companies.id, createdCompanyIds));
+      }
+      if (createdUserIds.length > 0 && db) {
+        await db.delete(authUsers).where(inArray(authUsers.id, createdUserIds));
+      }
+    } finally {
+      accountingMeter?.uninstall();
+      primaryMeter?.uninstall();
+      if (cleanupDb) await cleanupDb();
     }
-    if (createdUserIds.length > 0 && db) {
-      await db.delete(authUsers).where(inArray(authUsers.id, createdUserIds));
-    }
-    if (cleanupDb) await cleanupDb();
   });
 
   async function seedFixture(opts: { paused?: boolean; runStatus?: "queued" | "running"; agentStatus?: "idle" | "paused" } = {}) {
@@ -491,5 +536,524 @@ describe.skipIf(!support.supported)("Round 16 queue and dispatch admission optim
       dispatched: false,
       admissionBlockReason: expect.stringContaining("Project is paused"),
     });
+  });
+
+  it("executes getInvocationBlock, reserveRunBudget, and dispatchResolvedInteractionIfCurrent in 1 DB wait each (0 BEGIN/COMMIT transactions) when zero budget policies exist", async () => {
+    const fixture = await seedFixture({ runStatus: "running" });
+    await db
+      .update(issues)
+      .set({ executionRunId: fixture.runId })
+      .where(eq(issues.id, fixture.issueId));
+
+    const budgets = budgetService(db);
+    const invBefore = readCombinedMeter();
+    const invBlock = await budgets.getInvocationBlock(fixture.companyId, fixture.agentId, {
+      issueId: fixture.issueId,
+      projectId: null,
+    });
+    const invAfter = readCombinedMeter();
+    expect(invBlock).toBeNull();
+    expect(invAfter.statements - invBefore.statements).toBe(1);
+    expect(invAfter.waits - invBefore.waits).toBe(1);
+    expect(invAfter.transactions - invBefore.transactions).toBe(0);
+
+    const resBefore = readCombinedMeter();
+    const reservation = await reserveRunBudget(
+      db,
+      fixture.companyId,
+      fixture.runId,
+      null,
+      { issueId: fixture.issueId },
+      undefined,
+      fixture.agentId,
+    );
+    const resAfter = readCombinedMeter();
+    expect(reservation.state).toBe("held");
+    expect(reservation.reused).toBe(false);
+    expect(resAfter.statements - resBefore.statements).toBe(1);
+    expect(resAfter.waits - resBefore.waits).toBe(1);
+    expect(resAfter.transactions - resBefore.transactions).toBe(0);
+
+    const adapter = createPostgresRunDispatchAdapter(db);
+    let dispatchedCalls = 0;
+    const gateBefore = readCombinedMeter();
+    const outcome = await adapter.dispatchResolvedInteractionIfCurrent({
+      companyId: fixture.companyId,
+      runId: fixture.runId,
+      expectedStatus: "running",
+      reservationId: reservation.id,
+      enforceContinuationOwnership: true,
+      now: new Date(),
+      dispatch: async () => {
+        dispatchedCalls += 1;
+        return "fast-dispatched";
+      },
+    });
+    const gateAfter = readCombinedMeter();
+
+    expect(outcome.dispatched).toBe(true);
+    if (outcome.dispatched) {
+      expect(await outcome.resultPromise).toBe("fast-dispatched");
+    }
+    expect(dispatchedCalls).toBe(1);
+    expect(gateAfter.statements - gateBefore.statements).toBe(1);
+    expect(gateAfter.waits - gateBefore.waits).toBe(1);
+    expect(gateAfter.transactions - gateBefore.transactions).toBe(0);
+    // Combined reserveRunBudget + dispatchResolvedInteractionIfCurrent = 2 statements / 2 waits total
+    expect(gateAfter.waits - resBefore.waits).toBe(2);
+
+    const [updatedRun] = await db
+      .select({
+        costAccountingPending: heartbeatRuns.costAccountingPending,
+        usageJson: heartbeatRuns.usageJson,
+      })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, fixture.runId));
+    expect(updatedRun?.costAccountingPending).toBe(true);
+    const budgetDispatch = (updatedRun?.usageJson as Record<string, unknown> | null)?.budgetDispatch as
+      | Record<string, unknown>
+      | undefined;
+    expect(budgetDispatch?.reservationId).toBe(reservation.id);
+    expect(typeof budgetDispatch?.admittedAt).toBe("string");
+    expect(typeof budgetDispatch?.handedOffAt).toBe("string");
+  });
+
+  it("still blocks dispatch when attempted_runs hard-stop, billed_cents hard-stop, scope pauses, or stale execution locks apply", async () => {
+    const budgets = budgetService(db);
+    const adapter = createPostgresRunDispatchAdapter(db);
+
+    // 1. attempted_runs hard-stop policy reaching cap after reservation must block dispatch
+    {
+      const fixture = await seedFixture({ runStatus: "running" });
+      await db.update(issues).set({ executionRunId: fixture.runId }).where(eq(issues.id, fixture.issueId));
+      const reservation = await reserveRunBudget(
+        db,
+        fixture.companyId,
+        fixture.runId,
+        null,
+        { issueId: fixture.issueId },
+        undefined,
+        fixture.agentId,
+      );
+      await budgets.upsertPolicy(
+        fixture.companyId,
+        {
+          scopeType: "company",
+          scopeId: fixture.companyId,
+          metric: "attempted_runs",
+          windowKind: "rolling_24h",
+          amount: 1,
+          warnPercent: 80,
+          hardStopEnabled: true,
+        },
+        fixture.userId,
+      );
+      await budgets.recordRunAttempt(fixture.companyId, {
+        agentId: fixture.agentId,
+        triggerKind: "manual",
+      });
+      const invocationBlock = await budgets.getInvocationBlock(fixture.companyId, fixture.agentId, {
+        issueId: fixture.issueId,
+        projectId: null,
+      });
+      expect(invocationBlock?.cause).toBe("budget_exhausted");
+
+      let dispatched = false;
+      const blocked = await adapter.dispatchResolvedInteractionIfCurrent({
+        companyId: fixture.companyId,
+        runId: fixture.runId,
+        expectedStatus: "running",
+        reservationId: reservation.id,
+        enforceContinuationOwnership: true,
+        now: new Date(),
+        dispatch: async () => {
+          dispatched = true;
+          return "should-not-dispatch";
+        },
+      });
+      expect(dispatched).toBe(false);
+      expect(blocked.dispatched).toBe(false);
+      expect("admissionBlockReason" in blocked && blocked.admissionBlockReason).toBeTruthy();
+    }
+
+    // 2. billed_cents hard-stop policy exceeded after reservation must block dispatch
+    {
+      const fixture = await seedFixture({ runStatus: "running" });
+      await db.update(issues).set({ executionRunId: fixture.runId }).where(eq(issues.id, fixture.issueId));
+      const reservation = await reserveRunBudget(
+        db,
+        fixture.companyId,
+        fixture.runId,
+        null,
+        { issueId: fixture.issueId },
+        undefined,
+        fixture.agentId,
+      );
+      await budgets.upsertPolicy(
+        fixture.companyId,
+        {
+          scopeType: "agent",
+          scopeId: fixture.agentId,
+          metric: "billed_cents",
+          windowKind: "calendar_month_utc",
+          amount: 100,
+          warnPercent: 80,
+          hardStopEnabled: true,
+        },
+        fixture.userId,
+      );
+      await db.insert(costEvents).values({
+        companyId: fixture.companyId,
+        agentId: fixture.agentId,
+        usageKind: "agent",
+        provider: "openai",
+        biller: "openai",
+        billingType: "metered_api",
+        costStatus: "authoritative",
+        model: "gpt-5",
+        inputTokens: 100,
+        outputTokens: 100,
+        costCents: 150,
+        occurredAt: new Date(),
+      });
+
+      let dispatched = false;
+      const blocked = await adapter.dispatchResolvedInteractionIfCurrent({
+        companyId: fixture.companyId,
+        runId: fixture.runId,
+        expectedStatus: "running",
+        reservationId: reservation.id,
+        enforceContinuationOwnership: true,
+        now: new Date(),
+        dispatch: async () => {
+          dispatched = true;
+          return "should-not-dispatch";
+        },
+      });
+      expect(dispatched).toBe(false);
+      expect(blocked.dispatched).toBe(false);
+      expect("admissionBlockReason" in blocked && blocked.admissionBlockReason).toBeTruthy();
+    }
+
+    // 3. Company pause and agent pause must block dispatch
+    {
+      const companyPaused = await seedFixture({ runStatus: "running" });
+      const res1 = await reserveRunBudget(
+        db,
+        companyPaused.companyId,
+        companyPaused.runId,
+        null,
+        {},
+        undefined,
+        companyPaused.agentId,
+      );
+      await db
+        .update(companies)
+        .set({ pausedAt: new Date(), status: "paused" })
+        .where(eq(companies.id, companyPaused.companyId));
+      let dispatched1 = false;
+      const blocked1 = await adapter.dispatchResolvedInteractionIfCurrent({
+        companyId: companyPaused.companyId,
+        runId: companyPaused.runId,
+        expectedStatus: "running",
+        reservationId: res1.id,
+        enforceContinuationOwnership: false,
+        now: new Date(),
+        dispatch: async () => {
+          dispatched1 = true;
+          return "nope";
+        },
+      });
+      expect(dispatched1).toBe(false);
+      expect(blocked1).toMatchObject({ dispatched: false });
+
+      const agentPaused = await seedFixture({ runStatus: "running" });
+      const res2 = await reserveRunBudget(
+        db,
+        agentPaused.companyId,
+        agentPaused.runId,
+        null,
+        {},
+        undefined,
+        agentPaused.agentId,
+      );
+      await db.update(agents).set({ status: "paused" }).where(eq(agents.id, agentPaused.agentId));
+      let dispatched2 = false;
+      const blocked2 = await adapter.dispatchResolvedInteractionIfCurrent({
+        companyId: agentPaused.companyId,
+        runId: agentPaused.runId,
+        expectedStatus: "running",
+        reservationId: res2.id,
+        enforceContinuationOwnership: false,
+        now: new Date(),
+        dispatch: async () => {
+          dispatched2 = true;
+          return "nope";
+        },
+      });
+      expect(dispatched2).toBe(false);
+      expect(blocked2).toMatchObject({
+        dispatched: false,
+        admissionBlockReason: expect.stringContaining("Agent is paused"),
+      });
+    }
+
+    // 4. Stale execution lock under enforceContinuationOwnership cancels the run and releases reservation
+    {
+      const stale = await seedFixture({ runStatus: "running" });
+      // Leave issues.executionRunId = null (lock lost / stale continuation!)
+      await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, stale.issueId));
+      const reservation = await reserveRunBudget(
+        db,
+        stale.companyId,
+        stale.runId,
+        null,
+        { issueId: stale.issueId },
+        undefined,
+        stale.agentId,
+      );
+      let dispatched = false;
+      const cancelled = await adapter.dispatchResolvedInteractionIfCurrent({
+        companyId: stale.companyId,
+        runId: stale.runId,
+        expectedStatus: "running",
+        reservationId: reservation.id,
+        enforceContinuationOwnership: true,
+        now: new Date(),
+        dispatch: async () => {
+          dispatched = true;
+          return "should-not-dispatch";
+        },
+      });
+      expect(dispatched).toBe(false);
+      expect(cancelled.dispatched).toBe(false);
+      if (!cancelled.dispatched && "cancellation" in cancelled) {
+        expect(cancelled.cancellation.outcome).toBe("cancelled");
+      }
+      const [cancelledRun] = await db
+        .select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, stale.runId));
+      expect(cancelledRun?.status).toBe("cancelled");
+      expect(cancelledRun?.errorCode).toBe("issue_execution_lock_changed");
+      const [skippedWake] = await db
+        .select({ status: agentWakeupRequests.status })
+        .from(agentWakeupRequests)
+        .where(eq(agentWakeupRequests.id, stale.wakeupRequestId));
+      expect(skippedWake?.status).toBe("skipped");
+    }
+  });
+
+  it("completes warm board-chat follow-up POST /api/issues/:id/comments -> direct-claim in <= 2 DB waits (0 BEGIN/COMMIT transactions) while preserving activity logging, idempotency, and pause holds", async () => {
+    const companyId = randomUUID();
+    createdCompanyIds.push(companyId);
+    const agentId = randomUUID();
+    const chatIssueId = randomUUID();
+    const userId = `chat-user-${randomUUID()}`;
+    createdUserIds.push(userId);
+
+    await db.insert(authUsers).values({
+      id: userId,
+      name: "Warm Chat Meter User",
+      email: `${userId}@example.com`,
+      emailVerified: true,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Warm Chat Meter Co",
+      issuePrefix: `WCM${companyId.slice(0, 4).toUpperCase()}`,
+    });
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: userId,
+      status: "active",
+      membershipRole: "owner",
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Warm Chat Meter Agent",
+      role: "engineer",
+      status: "idle",
+      lifecycleState: "ready",
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "antigravity" },
+      runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } },
+    });
+    await db.insert(issues).values({
+      id: chatIssueId,
+      companyId,
+      identifier: "WCM-1",
+      title: "Warm chat follow-up",
+      status: "todo",
+      assigneeAgentId: agentId,
+      conversationAgentId: agentId,
+      conversationUserId: userId,
+      conversationState: "active",
+      visibility: "private",
+      createdByUserId: userId,
+      responsibleUserId: userId,
+    });
+
+    let attemptSnapshot: {
+      runId: string;
+      meterAtAttempt: ReturnType<typeof readCombinedMeter>;
+    } | null = null;
+    let resolveAttempt!: (snap: {
+      runId: string;
+      meterAtAttempt: ReturnType<typeof readCombinedMeter>;
+    }) => void;
+    let attemptPromise = new Promise<{
+      runId: string;
+      meterAtAttempt: ReturnType<typeof readCombinedMeter>;
+    }>((resolve) => {
+      resolveAttempt = resolve;
+    });
+
+    const hbOpts: NonNullable<Parameters<typeof heartbeatService>[1]> = {
+      runtimeEnv: { PAPERCLIP_IN_WORKTREE: "false" },
+      onExecuteRunAttemptStart: async ({ runId }) => {
+        const snap = { runId, meterAtAttempt: readCombinedMeter() };
+        attemptSnapshot = snap;
+        resolveAttempt(snap);
+        return "stop_before_prepare" as const;
+      },
+    };
+    const hb = heartbeatService(db, hbOpts);
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = {
+        type: "board",
+        source: "session",
+        userId,
+        companyIds: [companyId],
+        isInstanceAdmin: false,
+      };
+      next();
+    });
+    app.use("/api", issueRoutes(db, {} as never, { heartbeatOptions: hbOpts }));
+    app.use(errorHandler);
+
+    try {
+      // Turn 1: First owner turn (falls back to transactional path so chat.started is recorded)
+      await instanceSettingsService(db).getGeneral();
+      await instanceSettingsService(db).getExperimental();
+      const turn1Res = await request(app)
+        .post(`/api/issues/${chatIssueId}/comments`)
+        .send({ body: "First owner turn", clientRequestId: randomUUID() })
+        .expect(201);
+      expect(turn1Res.body.body).toBe("First owner turn");
+      const turn1Attempt = await attemptPromise;
+      await hb.drainActiveRunExecutions();
+      await db
+        .update(heartbeatRuns)
+        .set({ status: "succeeded", finishedAt: new Date() })
+        .where(eq(heartbeatRuns.id, turn1Attempt.runId));
+      await db
+        .update(issues)
+        .set({
+          status: "in_review",
+          conversationState: "waiting",
+          executionRunId: null,
+          checkoutRunId: null,
+          executionLockedAt: null,
+        })
+        .where(eq(issues.id, chatIssueId));
+
+      // Turn 2: Warm follow-up turn — must complete in <= 2 DB waits and 0 BEGIN/COMMIT transactions
+      attemptSnapshot = null;
+      attemptPromise = new Promise((resolve) => {
+        resolveAttempt = resolve;
+      });
+      const warmClientRequestId = randomUUID();
+      const beforeWarm = readCombinedMeter();
+      const warmRes = await request(app)
+        .post(`/api/issues/${chatIssueId}/comments`)
+        .send({ body: "Warm follow-up message", clientRequestId: warmClientRequestId })
+        .expect(201);
+      const warmAttempt = await attemptPromise;
+      await hb.drainActiveRunExecutions();
+
+      expect(attemptSnapshot).toBeTruthy();
+      const waitsToAttempt = warmAttempt.meterAtAttempt.waits - beforeWarm.waits;
+      const txToAttempt = warmAttempt.meterAtAttempt.transactions - beforeWarm.transactions;
+      expect(waitsToAttempt).toBeLessThanOrEqual(2);
+      expect(txToAttempt).toBe(0);
+
+      // Verify durable activity_log entry (`issue.comment_added`) and issue execution lock
+      const [commentActivity] = await db
+        .select({ action: activityLog.action, details: activityLog.details })
+        .from(activityLog)
+        .where(
+          and(
+            eq(activityLog.companyId, companyId),
+            eq(activityLog.entityId, chatIssueId),
+            eq(activityLog.action, "issue.comment_added"),
+          ),
+        )
+        .then((rows) =>
+          rows.filter(
+            (r) => (r.details as Record<string, unknown> | null)?.commentId === warmRes.body.id,
+          ),
+        );
+      expect(commentActivity?.action).toBe("issue.comment_added");
+
+      const [lockedIssue] = await db
+        .select({ executionRunId: issues.executionRunId, conversationState: issues.conversationState })
+        .from(issues)
+        .where(eq(issues.id, chatIssueId));
+      expect(lockedIssue?.executionRunId).toBe(warmAttempt.runId);
+      expect(lockedIssue?.conversationState).toBe("active");
+
+      // Idempotency retry with same clientRequestId returns existing comment without new run
+      const runsBeforeRetry = await db
+        .select({ id: heartbeatRuns.id })
+        .from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)));
+      const retryRes = await request(app)
+        .post(`/api/issues/${chatIssueId}/comments`)
+        .send({ body: "Warm follow-up message", clientRequestId: warmClientRequestId })
+        .expect(201);
+      expect(retryRes.body.id).toBe(warmRes.body.id);
+      await hb.drainActiveRunExecutions();
+      const runsAfterRetry = await db
+        .select({ id: heartbeatRuns.id })
+        .from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)));
+      expect(runsAfterRetry).toHaveLength(runsBeforeRetry.length);
+
+      // Complete Turn 2, then prove active pause hold blocks Turn 3 with 409
+      await db
+        .update(heartbeatRuns)
+        .set({ status: "succeeded", finishedAt: new Date() })
+        .where(eq(heartbeatRuns.id, warmAttempt.runId));
+      await db
+        .update(issues)
+        .set({
+          status: "in_review",
+          conversationState: "waiting",
+          executionRunId: null,
+          checkoutRunId: null,
+          executionLockedAt: null,
+        })
+        .where(eq(issues.id, chatIssueId));
+      await db.insert(issueTreeHolds).values({
+        companyId,
+        rootIssueId: chatIssueId,
+        mode: "pause",
+        status: "active",
+        reason: "Paused for verification",
+      });
+      await request(app)
+        .post(`/api/issues/${chatIssueId}/comments`)
+        .send({ body: "Blocked while paused", clientRequestId: randomUUID() })
+        .expect(409);
+    } finally {
+      await hb.drainActiveRunExecutions();
+    }
   });
 });
