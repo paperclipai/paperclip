@@ -868,7 +868,7 @@ describe("native workspace finalization recovery", () => {
     }
   });
 
-  it.each(["active lease", "retry after failed finalize and released lease"] as const)(
+  it.each(["active lease", "retry after failed finalize and released lease", "archived leased environment"] as const)(
     "forwards the plugin environment during finalization when workspaceEnvironmentVersion is 1 (%s)",
     async scenario => {
       const pluginId = randomUUID(), environmentId = randomUUID(), workspaceId = randomUUID();
@@ -883,6 +883,7 @@ describe("native workspace finalization recovery", () => {
       });
       await db.insert(environments).values({
         id: environmentId, name: `Sandbox tasks ${environmentId}`, driver: "plugin",
+        status: scenario === "archived leased environment" ? "archived" : "active",
         config: { pluginKey, driverKey: "sandbox-tasks", driverConfig: { region: "us-east-1" } },
       });
       await db.insert(executionWorkspaces).values({
@@ -924,7 +925,6 @@ describe("native workspace finalization recovery", () => {
     "opt-out provider",
     "foreign environment pluginKey",
     "workspace config without run lease",
-    "inactive environment",
     "foreign company environment",
   ] as const)(
     "omits environment during finalization for %s",
@@ -943,7 +943,6 @@ describe("native workspace finalization recovery", () => {
       });
       await db.insert(environments).values({
         id: environmentId, name: `Guarded tasks ${environmentId}`, driver: "plugin",
-        status: scenario === "inactive environment" ? "archived" : "active",
         config: {
           pluginKey: scenario === "foreign environment pluginKey" ? "other-plugin" : pluginKey,
           driverKey: "sandbox-tasks",

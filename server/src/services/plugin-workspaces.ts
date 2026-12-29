@@ -822,13 +822,11 @@ async function resolvePluginWorkspaceFinalizationEnvironment(
       .select({
         id: environments.id,
         driver: environments.driver,
-        status: environments.status,
         config: environments.config,
       })
       .from(environments)
       .where(eq(environments.id, environmentId))
       .limit(1);
-    if (row?.status !== "active") return undefined;
     environment = row;
   }
   if (environment?.driver !== "plugin") return undefined;
