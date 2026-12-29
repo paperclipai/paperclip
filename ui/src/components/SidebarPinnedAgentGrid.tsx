@@ -49,6 +49,11 @@ import { useScrollbarWhileScrolling } from "./side-panel/use-scrollbar-while-scr
 export const PIN_PICKER_PAGE_SIZE = 24;
 export const PINNED_AGENT_GRID_PAGE_SIZE = 24;
 
+// Outlives @dnd-kit/core's 50ms post-drop document click-capture cleanup so a
+// native <a> click synthesized after mouseup always gets preventDefault()
+// before @dnd-kit's stopPropagation() blocks React Router's NavLink handler.
+const POST_DRAG_CLICK_GUARD_MS = 100;
+
 interface GridMotionTiming {
   baseMs: number;
   settleTotalMs: number;
@@ -626,7 +631,7 @@ export function SidebarPinnedAgentGrid({
   const [inertiaMood, setInertiaMood] = useState<DragInertiaMood>("lifted");
 
   const suppressClickRef = useRef(false);
-  const suppressClickTimerRef = useRef<number | null>(null);
+  const postDragClickCleanupRef = useRef<(() => void) | null>(null);
   const dropSettleTimerRef = useRef<number | null>(null);
   const inertiaTrackerRef = useRef<DragInertiaTracker>(new DragInertiaTracker());
   const inertiaSnapshotRef = useRef<DragInertiaSnapshot>(createNeutralDragInertiaSnapshot());
@@ -673,29 +678,61 @@ export function SidebarPinnedAgentGrid({
     };
   }, [activeDragKey, prefersReducedMotion, applyOverlayTransform]);
 
+  const clearPostDragClickGuard = useCallback(() => {
+    const cleanup = postDragClickCleanupRef.current;
+    postDragClickCleanupRef.current = null;
+    cleanup?.();
+    suppressClickRef.current = false;
+  }, []);
+
+  const armPostDragClickGuard = useCallback((mode: "dragging" | "settling") => {
+    postDragClickCleanupRef.current?.();
+    postDragClickCleanupRef.current = null;
+    suppressClickRef.current = true;
+
+    if (typeof window === "undefined") {
+      if (mode === "settling") suppressClickRef.current = false;
+      return;
+    }
+
+    let timerId: number | null = null;
+    const handleWindowClickCapture = (event: MouseEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+      if (mode === "settling") {
+        clearPostDragClickGuard();
+      }
+    };
+    const handleNextPointerStart = () => {
+      clearPostDragClickGuard();
+    };
+
+    window.addEventListener("click", handleWindowClickCapture, { capture: true });
+    if (mode === "settling") {
+      window.addEventListener("mousedown", handleNextPointerStart, { capture: true, once: true });
+      window.addEventListener("touchstart", handleNextPointerStart, { capture: true, once: true });
+      timerId = window.setTimeout(clearPostDragClickGuard, POST_DRAG_CLICK_GUARD_MS);
+    }
+
+    postDragClickCleanupRef.current = () => {
+      window.removeEventListener("click", handleWindowClickCapture, { capture: true });
+      window.removeEventListener("mousedown", handleNextPointerStart, { capture: true });
+      window.removeEventListener("touchstart", handleNextPointerStart, { capture: true });
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [clearPostDragClickGuard]);
+
   useEffect(() => {
     return () => {
-      if (suppressClickTimerRef.current !== null) window.clearTimeout(suppressClickTimerRef.current);
+      clearPostDragClickGuard();
       if (dropSettleTimerRef.current !== null) window.clearTimeout(dropSettleTimerRef.current);
     };
-  }, []);
+  }, [clearPostDragClickGuard]);
 
   const shouldSuppressClick = useCallback(() => suppressClickRef.current, []);
 
-  function scheduleClearClickSuppression() {
-    if (suppressClickTimerRef.current !== null) window.clearTimeout(suppressClickTimerRef.current);
-    suppressClickTimerRef.current = window.setTimeout(() => {
-      suppressClickRef.current = false;
-      suppressClickTimerRef.current = null;
-    }, 0);
-  }
-
   function handleDragStart(event: DragStartEvent) {
-    if (suppressClickTimerRef.current !== null) {
-      window.clearTimeout(suppressClickTimerRef.current);
-      suppressClickTimerRef.current = null;
-    }
-    suppressClickRef.current = true;
+    armPostDragClickGuard("dragging");
     const key = String(event.active.id);
     setActiveDragKey(key);
     setActiveDragWidth(event.active.rect.current.initial?.width ?? null);
@@ -716,7 +753,7 @@ export function SidebarPinnedAgentGrid({
   function handleDragEnd({ active, over }: DragEndEvent) {
     setActiveDragKey(null);
     setActiveDragWidth(null);
-    scheduleClearClickSuppression();
+    armPostDragClickGuard("settling");
     if (!over || active.id === over.id) return;
     const from = pinnedKeys.indexOf(String(active.id));
     const to = pinnedKeys.indexOf(String(over.id));
@@ -736,7 +773,7 @@ export function SidebarPinnedAgentGrid({
   function handleDragCancel() {
     setActiveDragKey(null);
     setActiveDragWidth(null);
-    scheduleClearClickSuppression();
+    armPostDragClickGuard("settling");
   }
 
   if (items.length === 0) {

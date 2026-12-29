@@ -2,7 +2,7 @@
 
 import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Agent, Issue } from "@paperclipai/shared";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -265,6 +265,11 @@ describe("SidebarPinnedAgentGrid", () => {
     vi.useFakeTimers();
     try {
       const onReorder = vi.fn();
+      let currentPath = "";
+      function LocationProbe() {
+        currentPath = useLocation().pathname;
+        return null;
+      }
       const pins = [
         agentChatPinKey(COMPANY_ID, "agent-mayer"),
         agentChatPinKey(COMPANY_ID, "agent-codie"),
@@ -276,6 +281,7 @@ describe("SidebarPinnedAgentGrid", () => {
       act(() => {
         root!.render(
           <MemoryRouter initialEntries={["/PAP/issues"]}>
+            <LocationProbe />
             <TooltipProvider>
               <SidebarPinnedAgentGrid
                 items={items}
@@ -292,11 +298,15 @@ describe("SidebarPinnedAgentGrid", () => {
 
       const wrappers = Array.from(container.querySelectorAll<HTMLElement>('[data-slot="pinned-agent-tile-wrapper"]'));
       const links = Array.from(container.querySelectorAll<HTMLAnchorElement>('[data-slot="pinned-agent-tile"]'));
+      const avatarImgs = Array.from(container.querySelectorAll<HTMLImageElement>('[data-slot="pinned-agent-tile"] img'));
       expect(wrappers).toHaveLength(3);
 
-      // Every pinned link disables native HTML5 dragging so pointer/mouse drag isn't hijacked.
+      // Every pinned link and avatar image disables native HTML5 dragging so pointer/mouse drag isn't hijacked.
       for (const link of links) {
         expect(link.getAttribute("draggable")).toBe("false");
+      }
+      for (const img of avatarImgs) {
+        expect(img.getAttribute("draggable")).toBe("false");
       }
       const nativeDragEvent = new Event("dragstart", { bubbles: true, cancelable: true });
       wrappers[0]!.dispatchEvent(nativeDragEvent);
@@ -338,6 +348,17 @@ describe("SidebarPinnedAgentGrid", () => {
         document.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, clientX: 36, clientY: 36 }));
       });
 
+      // Browser synthesizes a native click on the dragged <a> right after mouseup.
+      // Because @dnd-kit stops click propagation at document capture without
+      // calling preventDefault(), we must prevent default at window capture so
+      // the browser does not follow <a href> and trigger a full page reload.
+      const postDropClick = new MouseEvent("click", { bubbles: true, cancelable: true });
+      act(() => {
+        links[2]!.dispatchEvent(postDropClick);
+      });
+      expect(postDropClick.defaultPrevented).toBe(true);
+      expect(currentPath).toBe("/PAP/issues");
+
       expect(onReorder).toHaveBeenCalledWith([
         agentChatPinKey(COMPANY_ID, "agent-speko"),
         agentChatPinKey(COMPANY_ID, "agent-mayer"),
@@ -350,8 +371,16 @@ describe("SidebarPinnedAgentGrid", () => {
 
       // Flush dnd-kit's 50ms post-drag document click-suppression timer.
       act(() => {
-        vi.advanceTimersByTime(60);
+        vi.advanceTimersByTime(120);
       });
+
+      // A normal click after the drag settles still navigates cleanly via React Router.
+      const normalClick = new MouseEvent("click", { bubbles: true, cancelable: true });
+      act(() => {
+        links[0]!.dispatchEvent(normalClick);
+      });
+      expect(normalClick.defaultPrevented).toBe(true);
+      expect(currentPath).toBe("/PAP/chats/agent-mayer");
     } finally {
       vi.useRealTimers();
     }
