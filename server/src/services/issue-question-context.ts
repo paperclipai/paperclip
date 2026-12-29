@@ -233,3 +233,8 @@ export async function readTaskQuestionContext(db: Db, input: {
   )).orderBy(desc(issueThreadInteractions.createdAt), desc(issueThreadInteractions.id)).limit(51);
   return { questions: rows.slice(0, 50), truncated: rows.length > 50, guidance: TASK_QUESTION_GUIDANCE };
 }
+
+export async function taskHistoryQuestionContext(db: Db, input: Parameters<typeof readTaskQuestionContext>[1]) {
+  const taskQuestionContext = await readTaskQuestionContext(db, input);
+  return taskQuestionContext.questions.length > 0 ? { taskQuestionContext } : {};
+}
