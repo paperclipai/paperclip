@@ -7985,6 +7985,15 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/presence",
+  tags: ["sidebar"],
+  summary: "Report that you are active in a company, so chat updates wait for you while you are away",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: { 204: { description: "Recorded" }, 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
   method: "get",
   path: "/api/companies/{companyId}/sidebar-preferences/me",
   tags: ["sidebar"],

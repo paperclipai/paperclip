@@ -12,7 +12,7 @@ import { queryKeys } from "@/lib/queryKeys";
 import { cn } from "@/lib/utils";
 
 const LEVELS: Record<ChatUpdateLevel, { label: string; detail: string; icon: typeof Bell }> = {
-  results: { label: "Results", detail: "Finished work, and anything that needs you", icon: Bell },
+  results: { label: "Results", detail: "Finished work, anything that needs you, and a check-in on long work", icon: Bell },
   needs_me: { label: "Only when needed", detail: "Questions, approvals and failures", icon: BellMinus },
 };
 
