@@ -10,7 +10,8 @@ import { matchesAdapterLoginTarget, useAdapterLoginCancellation } from "./useAda
 import { QueryStateConflictError } from "@/lib/query-client";
 import { ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS, antigravityModelGroup, isAccountBoundAcpxAgent } from "@/lib/native-model-catalog";
 import { resolveModelForAiConnectionChange, useConnectionModels } from "./ai-connections/useConnectionModels";
-import { agentHarnessName, agentHarnessType, agentRunner, isProviderApiRunnerProvider, paperclipRunnerProfileForHarness, normalizeClaudeRunnerOptions, type AgentRunnerChoice } from "@paperclipai/shared";
+import { agentHarnessName, agentHarnessType, agentRunner, isProviderApiRunnerProvider, paperclipRunnerProfileForHarness, normalizeClaudeRunnerOptions, resolveModelUpgrade, type AgentRunnerChoice } from "@paperclipai/shared";
+import { AgentModelUpgradeBanner } from "./agents/AgentModelUpgradeBanner";
 import { adapterAvailabilityQueryOptions } from "../adapters/adapters-query";
 import { adaptersApi } from "../api/adapters";
 import { canQualifyRunnerEnvironment, qualifyRunnerEnvironment } from "../lib/qualify-claude-setup";
@@ -127,8 +128,8 @@ import { useProposalReview } from "../pages/secrets/proposal-review";
 import { AGENT_ACCESS_CONFIG_PATH_PREFIX } from "../lib/secret-delivery";
 import { shouldShowLegacyWorkingDirectoryField } from "../lib/legacy-agent-config";
 import { listAdapterOptions, listVisibleAdapterTypes } from "../adapters/metadata";
-import { useCloudInstanceStatus } from "@/hooks/useCloudInstance";
-import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
+import { useDeploymentHealthStatus } from "@/hooks/useDeploymentHealth";
+import { useHarnessPolicy } from "@/hooks/useHarnessPolicy";
 import { getAdapterDisplay, getAdapterLabel } from "../adapters/adapter-display-registry";
 import { useDisabledAdaptersSync } from "../adapters/use-disabled-adapters";
 import { buildAgentUpdatePatch, buildEffectiveAdapterConfig, omitUndefinedEntries, type AgentConfigOverlay } from "../lib/agent-config-patch";
@@ -1201,8 +1202,8 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   const modelProvider = adapterType === "opencode_local" && aiConnectionBindingSchema.safeParse(currentAiConnection).data?.provider === "openrouter" ? "openrouter" : runnerProvider;
   const runnerAcpxAgent = adapterType === "paperclip_runner" && runnerProvider === "acpx"
     ? String(isCreate ? props.values.adapterSchemaValues?.acpxAgent ?? "claude" : eff("adapterConfig", "acpxAgent", config.acpxAgent ?? "claude")) : undefined;
-  const cloudStatus = useCloudInstanceStatus();
-  const cloud = Boolean(cloudStatus.cloud);
+  const healthStatus = useDeploymentHealthStatus();
+  const managedRuntime = healthStatus.health?.features?.managedRuntime === true;
   const effectiveDotEnvironmentId =
     (rawCurrentDefaultEnvironmentId || null) ?? instanceSettings?.defaultEnvironmentId ?? null;
   const effectiveDotEnvironment = effectiveDotEnvironmentId
@@ -1217,15 +1218,15 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
     forcedKubernetes ||
     instanceSettings === undefined ||
     instanceSettingsQuery.isError ||
-    !cloudStatus.isReady ||
-    cloud ||
+    !healthStatus.isReady ||
+    managedRuntime ||
     (Boolean(effectiveDotEnvironmentId) && (
       environmentsQuery.data === undefined ||
       environmentsQuery.isError ||
       effectiveDotEnvironment === null ||
       effectiveDotEnvironment.driver !== "local"
     ));
-  const harnessPolicy = useCloudHarnessPolicy();
+  const harnessPolicy = useHarnessPolicy();
   const cloudHarnessAllowed = harnessPolicy.isCloudHarnessAllowed(adapterType, { provider: runnerProvider, acpxAgent: runnerAcpxAgent });
   const modelAiBinding = aiConnectionBindingSchema.safeParse(currentAiConnection).data;
   const [createManagedHarnessKey, setCreateManagedHarnessKey] = useState<string | null>(null);
@@ -1298,7 +1299,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
   // Fetch adapter models for the effective provider, including unsaved changes.
   const modelAdapterType = accountBoundCatalog ? "paperclip_runner" : isRunnerHarness ? harnessType : adapterType;
   const allowAdapterRefresh = supportsAdapterModelRefresh(adapterType)
-    && (!cloud || modelAdapterType !== "claude_local" || runnerAvailability?.modelCatalogRefreshable === true);
+    && (!managedRuntime || modelAdapterType !== "claude_local" || runnerAvailability?.modelCatalogRefreshable === true);
   const savedAgentCatalogProvider = !isCreate && props.agent.adapterType === "paperclip_runner"
     ? String(props.agent.adapterConfig.provider ?? "codex")
     : undefined;
@@ -2618,6 +2619,37 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                 detectModelLabel="Detect model"
                 emptyDetectHint="No model detected. Select or enter one manually."
               />
+              {(() => {
+                const modelUpgrade = resolveModelUpgrade(currentModelId, models, {
+                  antigravityCatalog:
+                    runnerAcpxAgent === "antigravity" && modelAiBinding?.method !== "api_key"
+                      ? "account"
+                      : "server",
+                });
+                if (!modelUpgrade) return null;
+                return (
+                  <AgentModelUpgradeBanner
+                    upgrade={modelUpgrade}
+                    onUpgrade={(v) => {
+                      const supportedEfforts = setupEfforts(isRunnerHarness ? harnessType : adapterType, v);
+                      const clearUnsupportedEffort = ["codex_local", "claude_local", "grok_local"].includes(isRunnerHarness ? harnessType : adapterType)
+                        && Boolean(currentThinkingEffort)
+                        && !supportedEfforts.includes(String(currentThinkingEffort));
+                      if (isCreate) {
+                        set!({
+                          model: v,
+                          ...(clearUnsupportedEffort ? { thinkingEffort: "" } : {}),
+                        });
+                        return;
+                      }
+                      mark("adapterConfig", "model", connectionModels?.resolveModel(v) || v || undefined);
+                      if (clearUnsupportedEffort) {
+                        for (const key of ["modelReasoningEffort", "reasoningEffort", "effort"]) mark("adapterConfig", key, undefined);
+                      }
+                    }}
+                  />
+                );
+              })()}
               {refreshModelsError ? (
                 <p className="text-xs text-destructive">{refreshModelsError}</p>
               ) : connectionModelsError ? (
@@ -4867,7 +4899,7 @@ export function AdapterTypeDropdown({
   nativeRunnerEnabled?: boolean;
   nativeAcpxHarnessesEnabled?: boolean;
 }) {
-  const harnessPolicy = useCloudHarnessPolicy();
+  const harnessPolicy = useHarnessPolicy();
   const selectedManaged = managedHarnesses.find((item) => item.choiceId === value);
   const selectedDisplay = getAdapterDisplay(value);
   const antigravityQualified = nativeAcpxHarnessesEnabled && PAPERCLIP_RUNNER_ACPX_PROFILES.some(profile => profile.value === "antigravity" && profile.qualified);

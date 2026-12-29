@@ -1005,10 +1005,8 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
       getNativeFreshSessionHandoff = nativeReviewRequest ? undefined : getFreshSessionHandoff;
       const projectedNativeProviderConfig = nativeRuntimeResolution.profile.backend === "cursor_cloud_api"
         || nativeRuntimeResolution.profile.backend === "codex_app_server"
-        || (nativeRuntimeResolution.profile.backend === "acpx_runtime" && ["claude_local", "grok_local"].includes(agentHarnessType(agent.adapterType, parseObject(agent.adapterConfig))))
+        || nativeRuntimeResolution.profile.backend === "acpx_runtime"
         || nativeRuntimeResolution.profile.backend === "opencode_server"
-        || (nativeRuntimeResolution.profile.backend === "acpx_runtime"
-          && parseObject(agent.adapterConfig).acpxAgent === "copilot")
         ? projectPaperclipRunnerTaskConfig(
             nativeRuntimeResolution.profile.backend,
             agent.adapterConfig,

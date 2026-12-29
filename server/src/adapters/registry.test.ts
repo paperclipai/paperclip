@@ -389,7 +389,9 @@ describe("plugin Runner-task environment checks", () => {
   it.each([
     { provider: "codex", model: "gpt-6.1-sol" },
     { provider: "acpx", acpxAgent: "claude", model: "claude-opus-5-5" },
-  ])("requires a managed AI connection before any task operation: %j", async config => {
+    { provider: "acpx", acpxAgent: "cursor", model: "claude-4.5-sonnet" },
+    { provider: "acpx", acpxAgent: "kimi", model: "kimi-k2.5" },
+  ])("requires a managed AI connection (or bound env credential for cursor/kimi/pi) before any task operation: %j", async config => {
     const runnerTask = vi.fn();
     const result = await requireServerAdapter("paperclip_runner").testEnvironment!({ companyId: "company-test", adapterType: "paperclip_runner", config,
       executionTarget: { kind: "remote", transport: "sandbox", remoteCwd: ".", leaseId: "probe-lease",
@@ -398,5 +400,44 @@ describe("plugin Runner-task environment checks", () => {
       checks: [{ code: "ai_connection_required", level: "error", message: expect.stringContaining("requires a managed AI connection") }] });
     expect(runnerTask).not.toHaveBeenCalled();
     expect(() => assertHarnessTestPassed(result)).toThrow(expect.objectContaining({ code: "ai_connection_required" }));
+  });
+
+  it.each([
+    { provider: "acpx", acpxAgent: "cursor", model: "claude-4.5-sonnet", env: { CURSOR_API_KEY: "cursor-key" } },
+    { provider: "acpx", acpxAgent: "kimi", model: "kimi-k2.5", env: { KIMI_API_KEY: "kimi-key" } },
+    { provider: "acpx", acpxAgent: "pi", model: "openrouter/anthropic/claude-sonnet-4.6", env: { OPENROUTER_API_KEY: "pi-key" } },
+  ])("delegates env-bound $acpxAgent on a plugin Runner-task target to probePluginRunnerEnvironment", async config => {
+    const runnerTask = vi.fn(async () => ({
+      kind: "description",
+      launchPreparationVersion: 1,
+      projectAuthCheckVersion: 1,
+      taskId: "probe-task",
+      runner: { version: "fixture", digest: `sha256:${"a".repeat(64)}` },
+    }));
+    const runnerRuntime = await import("../vendor/paperclip-runner/index.js");
+    const probeSpy = vi.spyOn(runnerRuntime, "probeNativeRunnerEnvironment").mockImplementation(async input => {
+      await input.onCleanupConfirmed?.();
+      return { provider: "acpx", providerDriver: "acpx_runtime", effectiveModel: config.model, helloProbePassed: true };
+    });
+    try {
+      const result = await requireServerAdapter("paperclip_runner").testEnvironment!({
+        companyId: "company-test",
+        adapterType: "paperclip_runner",
+        config,
+        executionTarget: {
+          kind: "remote",
+          transport: "sandbox",
+          remoteCwd: ".",
+          leaseId: "probe-lease",
+          runnerTaskProbe: { runId: "probe-run", sessionId: "probe-session" },
+          runnerTask,
+        } as never,
+      });
+      expect(result.status).toBe("pass");
+      expect(runnerTask).toHaveBeenCalledWith({ kind: "describe" });
+      expect(probeSpy).toHaveBeenCalledOnce();
+    } finally {
+      probeSpy.mockRestore();
+    }
   });
 });

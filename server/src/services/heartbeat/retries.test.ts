@@ -223,6 +223,32 @@ describe("heartbeat retry module callbacks", () => {
     expect(database.access).not.toHaveBeenCalled();
   });
 
+  it.each([
+    "project_access_denied",
+    "permission_denied",
+    "low_trust_boundary_mismatch",
+  ] as const)("does not schedule a bounded retry for non-retryable preflight failure %s", async (errorCode) => {
+    const database = guardedDatabase();
+    const deps = callbacks();
+    const run = {
+      ...unitRun(),
+      status: "failed",
+      errorCode,
+      error: "Access denied",
+    } as Run;
+    const retry = await extracted.createHeartbeatRetries(database.db, deps).scheduleBoundedRetryForRun(
+      run,
+      { adapterType: "codex_local" } as Agent,
+    );
+    expect(retry).toMatchObject({
+      outcome: "not_scheduled",
+      errorCode: "non_retryable_preflight_failure",
+      issueId: "issue",
+    });
+    expect(deps.appendRunEvent).not.toHaveBeenCalled();
+    expect(database.access).not.toHaveBeenCalled();
+  });
+
   it("passes the service's worktree cutoff and publishes only returned effects", async () => {
     const database = guardedDatabase();
     const deps = callbacks();
@@ -920,6 +946,41 @@ describePostgres("heartbeat retry module database wiring", () => {
     } });
     expect(await deps.getRun(foreign.run.id)).toMatchObject({ status: "scheduled_retry", scheduledRetryAt: foreign.dueAt });
     expect(await retries.retryScheduledRetryNow({ issueId: selected.issue.id, now })).toMatchObject({ outcome: "already_promoted" });
+  });
+
+  it("drops stale retained executionPolicy from retry contextSnapshot so updated agent trustPreset applies", async () => {
+    const { companyId, agent, issue, run } = await fixture();
+    const staleBoundary = {
+      mode: "low_trust_review",
+      companyId,
+      rootIssueId: issue.id,
+    };
+    const staleSnapshot = {
+      issueId: issue.id,
+      executionPolicy: {
+        trustPreset: "low_trust_review",
+        authorizationPolicy: {
+          trustPreset: "low_trust_review",
+          trustBoundary: staleBoundary,
+        },
+      },
+    };
+    await db.update(heartbeatRuns).set({ contextSnapshot: staleSnapshot }).where(eq(heartbeatRuns.id, run.id));
+    await db.update(agents).set({ permissions: { trustPreset: "standard" } }).where(eq(agents.id, agent.id));
+    const [updatedAgent] = await db.select().from(agents).where(eq(agents.id, agent.id));
+    const [updatedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+    const { retries } = boundRetries();
+    const scheduled = await retries.scheduleBoundedRetryForRun(updatedRun!, updatedAgent!, { now, random: () => 0 });
+    expect(scheduled.outcome).toBe("scheduled");
+    if (scheduled.outcome !== "scheduled") throw new Error("Expected scheduled retry");
+    const retryContext = scheduled.run.contextSnapshot as Record<string, unknown>;
+    expect(retryContext).not.toHaveProperty("executionPolicy");
+    const { resolveCoreTrustPreset } = await import("../trust-preset-resolver.js");
+    expect(resolveCoreTrustPreset({
+      companyId,
+      agent: updatedAgent!,
+      run: { companyId, executionPolicy: retryContext.executionPolicy },
+    })).toMatchObject({ kind: "standard", preset: "standard" });
   });
 });
 

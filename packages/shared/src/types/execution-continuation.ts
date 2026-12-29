@@ -53,6 +53,8 @@ export interface ExecutionContinuationEnvelope {
   resumeDelta?: {
     baseRunId: string;
     messages: ExecutionContinuationEnvelope["messages"];
+    /** Unread message IDs from a prior provider-input-limit failure that must be redelivered on resume. */
+    rejectedMessageIds?: string[];
   };
   recoveryOutcomes?: Array<{ recoveryActionId: string; decision: unknown }>;
   completedWork: string | null;
