@@ -306,7 +306,6 @@ describeEmbeddedPostgres("Restricted record databases explicit permissions enfor
         companyId,
         name: "F500 Private Team",
         slug: `f500-${randomUUID().slice(0, 8)}`,
-        visibility: "private",
         defaultResourceVisibility: "team_private",
         createdByUserId: ownerInTeamId,
       })
@@ -534,7 +533,9 @@ describeEmbeddedPostgres("Restricted record databases explicit permissions enfor
           },
         ],
       );
-      expect(redacted.every((row) => row.details?.redacted === true)).toBe(true);
+      expect(
+        redacted.every((row) => (row.details as Record<string, unknown> | null)?.redacted === true),
+      ).toBe(true);
     }
 
     // Company owner can still use explicit audited breakGlass=true read, whereas member cannot
@@ -617,6 +618,65 @@ describeEmbeddedPostgres("Restricted record databases explicit permissions enfor
       .expect(200);
 
     // ownerOutsideId is still denied
+    await request(app)
+      .get(`/api/companies/${companyId}/record-databases/${dbRes.body.id}`)
+      .set("x-test-user-id", ownerOutsideId)
+      .expect(403);
+  });
+
+  it("prevents self-lockout when a company owner restricts an agent-created database with an empty permissions list", async () => {
+    const app = createTestApp();
+
+    const dbRes = await request(app)
+      .post(`/api/companies/${companyId}/record-databases`)
+      .set("Authorization", `Bearer ${agentToken}`)
+      .send({ path: "exec/solo-agent-db", name: "Solo Agent DB" })
+      .expect(201);
+
+    const putRes = await request(app)
+      .put(`/api/companies/${companyId}/record-databases/${dbRes.body.id}/permissions`)
+      .set("x-test-user-id", ownerInTeamId)
+      .send({
+        accessMode: "restricted",
+        permissions: [],
+      })
+      .expect(200);
+
+    expect(
+      putRes.body.permissions.some(
+        (p: { principalType: string; principalId: string; canManageSchema: boolean }) =>
+          p.principalType === "user" &&
+          p.principalId === ownerInTeamId &&
+          p.canManageSchema === true,
+      ),
+    ).toBe(true);
+
+    // ownerInTeamId retained manage_schema and can still read/manage the database
+    await request(app)
+      .get(`/api/companies/${companyId}/record-databases/${dbRes.body.id}`)
+      .set("x-test-user-id", ownerInTeamId)
+      .expect(200);
+
+    await request(app)
+      .put(`/api/companies/${companyId}/record-databases/${dbRes.body.id}/permissions`)
+      .set("x-test-user-id", ownerInTeamId)
+      .send({
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "user",
+            principalId: ownerInTeamId,
+            canRead: true,
+            canCreate: true,
+            canUpdate: true,
+            canDelete: true,
+            canManageSchema: true,
+          },
+        ],
+      })
+      .expect(200);
+
+    // Another company owner outside the explicit list is still denied
     await request(app)
       .get(`/api/companies/${companyId}/record-databases/${dbRes.body.id}`)
       .set("x-test-user-id", ownerOutsideId)
