@@ -361,6 +361,7 @@ const pluginEvictionSuitePaths = [
 ];
 const pluginWarmToPerTurnSuitePath = "server/src/services/native-runtime/plugin-runner-warm-to-per-turn.integration.test.ts";
 const dotRunnerSuitePath = "server/src/__tests__/dot-runner.test.ts";
+const dotRunnerPart2SuitePath = "server/src/__tests__/dot-runner-part-2.test.ts";
 const restartRecoverySuitePath =
   "server/src/services/native-runtime/native-runner-restart-recovery.integration.test.ts";
 const cutTurnStartRetrySuitePath = "server/src/services/native-runtime/native-cut-turn-start-retry.integration.test.ts";
@@ -408,6 +409,7 @@ test("12 PR without-chat shards plus the dedicated chat and native-runner lanes 
   assert.ok(!files.includes(ingressRetrySuitePath));
   assert.ok(!files.includes("server/src/services/native-runtime/native-ingress-bootstrap-retry-opencode.integration.test.ts"));
   assert.ok(!files.includes(dotRunnerSuitePath));
+  assert.ok(!files.includes(dotRunnerPart2SuitePath));
   assert.ok(!files.includes(restartRecoverySuitePath));
   assert.ok(!files.includes(cutTurnStartRetrySuitePath));
   assert.ok(!files.includes(usageDeliverySuitePath));
@@ -421,7 +423,7 @@ test("12 PR without-chat shards plus the dedicated chat and native-runner lanes 
   for (const shard of shards) {
     assert.deepEqual(shard.excludedNightlySuites ?? [], excludedNightly, "nightly exclusions must agree across shards");
   }
-  assert.deepEqual([...files, ...excludedNightly, ...allChatSuites, nativeRunnerSuitePath, ingressRetrySuitePath, "server/src/services/native-runtime/native-ingress-bootstrap-retry-opencode.integration.test.ts", dotRunnerSuitePath, restartRecoverySuitePath, ...restartWaitSuites, cutTurnStartRetrySuitePath, usageDeliverySuitePath, warmCheckpointOwnershipSuitePath, warmSuccessorRunnerReleaseSuitePath, pluginWarmOwnerSuitePath, ...pluginReleaseResumeSuitePaths, ...pluginEvictionSuitePaths, pluginWarmToPerTurnSuitePath, "server/src/services/native-runtime/plugin-runner-probe.test.ts"].sort(), full.selectedGeneralServerSuites.sort());
+  assert.deepEqual([...files, ...excludedNightly, ...allChatSuites, nativeRunnerSuitePath, ingressRetrySuitePath, "server/src/services/native-runtime/native-ingress-bootstrap-retry-opencode.integration.test.ts", dotRunnerSuitePath, dotRunnerPart2SuitePath, restartRecoverySuitePath, ...restartWaitSuites, cutTurnStartRetrySuitePath, usageDeliverySuitePath, warmCheckpointOwnershipSuitePath, warmSuccessorRunnerReleaseSuitePath, pluginWarmOwnerSuitePath, ...pluginReleaseResumeSuitePaths, ...pluginEvictionSuitePaths, pluginWarmToPerTurnSuitePath, "server/src/services/native-runtime/plugin-runner-probe.test.ts"].sort(), full.selectedGeneralServerSuites.sort());
   assert.equal(new Set(files).size, files.length);
   const defaultRun = dryRunJson([], prEnv);
   assert.ok(defaultRun.generalServerSuiteCount === full.generalServerSuiteCount);
@@ -455,6 +457,7 @@ for (const [caller, envOverrides] of [["Release", { GITHUB_WORKFLOW: "Release" }
     }
     assert.ok(files.includes(nativeRunnerSuitePath));
     assert.ok(files.includes(dotRunnerSuitePath));
+    assert.ok(files.includes(dotRunnerPart2SuitePath));
     assert.ok(files.includes(restartRecoverySuitePath));
     assert.ok(files.includes(warmCheckpointOwnershipSuitePath));
     assert.ok(files.includes(warmSuccessorRunnerReleaseSuitePath));
@@ -492,6 +495,7 @@ test("the native-runner lane runs exactly the cargo-dependent suites", () => {
     ingressRetrySuitePath,
     "server/src/services/native-runtime/native-ingress-bootstrap-retry-opencode.integration.test.ts",
     dotRunnerSuitePath,
+    dotRunnerPart2SuitePath,
     restartRecoverySuitePath,
     ...restartWaitSuites,
     cutTurnStartRetrySuitePath,
@@ -507,12 +511,15 @@ test("the native-runner lane runs exactly the cargo-dependent suites", () => {
 
 test("the native-runner group shards cleanly into a complete non-overlapping partition", () => {
   const full = dryRunJson(["--mode", "general", "--group", "general-server-native-runner"]);
-  const shard0 = dryRunJson(["--mode", "general", "--group", "general-server-native-runner", "--shard-index", "0", "--shard-count", "2"]);
-  const shard1 = dryRunJson(["--mode", "general", "--group", "general-server-native-runner", "--shard-index", "1", "--shard-count", "2"]);
-  assert.ok(shard0.selectedGeneralServerSuites.length > 0 && shard1.selectedGeneralServerSuites.length > 0);
-  const combined = [...shard0.selectedGeneralServerSuites, ...shard1.selectedGeneralServerSuites];
-  assert.equal(new Set(combined).size, combined.length, "native-runner shards must not overlap");
-  assert.deepEqual([...combined].sort(), [...full.selectedGeneralServerSuites].sort(), "native-runner shards must cover all suites");
+  for (const shardCount of [2, 4]) {
+    const shards = Array.from({ length: shardCount }, (_, index) =>
+      dryRunJson(["--mode", "general", "--group", "general-server-native-runner", "--shard-index", String(index), "--shard-count", String(shardCount)]),
+    );
+    assert.ok(shards.every((shard) => shard.selectedGeneralServerSuites.length > 0), `all ${shardCount} native-runner shards must be non-empty`);
+    const combined = shards.flatMap((shard) => shard.selectedGeneralServerSuites);
+    assert.equal(new Set(combined).size, combined.length, "native-runner shards must not overlap");
+    assert.deepEqual([...combined].sort(), [...full.selectedGeneralServerSuites].sort(), "native-runner shards must cover all suites");
+  }
 });
 
 // The PR-side exclusion above is safe only while the wiring it assumes holds:

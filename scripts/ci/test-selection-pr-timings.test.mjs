@@ -330,10 +330,10 @@ test("collection skips unmerged, absent, stale-head and incomplete runs, and sam
 });
 
 test("general server weights come from complete full-width PR shard sets that cover the lane", async () => {
-  assert.equal(generalServerShardCount(), 20);
-  assert.deepEqual(generalServerJob("ci / General tests (server (3/20))", 20), { index: 3, count: 20 });
+  assert.equal(generalServerShardCount(), 28);
+  assert.deepEqual(generalServerJob("ci / General tests (server (3/28))", 28), { index: 3, count: 28 });
   for (const name of ["ci / General tests (server (1/3))", "ci / General tests (chat (1/5))", "ci / Serialized tests (1/9)"]) {
-    assert.equal(generalServerJob(name, 20), null);
+    assert.equal(generalServerJob(name, 28), null);
   }
   const api = "/repos/paperclipai/paperclip";
   const timing = (file, ms) => `2026-11-13T00:00:00.0000000Z ${timingPrefix}${JSON.stringify({ version: 1, file, durationMs: ms })}`;
