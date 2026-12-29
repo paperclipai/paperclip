@@ -11,8 +11,10 @@ const mockSidebarPreferenceService = vi.hoisted(() => ({
   upsertPinnedNavigation: vi.fn(),
 }));
 const mockLogActivity = vi.hoisted(() => vi.fn());
+const mockRecordPresence = vi.hoisted(() => vi.fn());
 
 function registerModuleMocks() {
+  vi.doMock("../services/user-presence.js", () => ({ recordUserPresence: mockRecordPresence }));
   vi.doMock("../services/index.js", () => ({
     sidebarPreferenceService: () => mockSidebarPreferenceService,
     logActivity: mockLogActivity,
@@ -290,5 +292,17 @@ describe("sidebar preference routes", () => {
 
     expect(res.status).toBe(400);
     expect(mockSidebarPreferenceService.upsertPinnedNavigation).not.toHaveBeenCalled();
+  });
+
+  it("records presence for a member and for nobody else", async () => {
+    const member = { type: "board", source: "session", userId: "user-1", companyIds: ["company-1"],
+      memberships: [{ companyId: "company-1", status: "active", membershipRole: "viewer" }] };
+    const report = async (actor: Record<string, unknown>) => request(await createApp(actor)).post("/api/companies/company-1/presence").send({});
+    expect((await report(member)).status).toBe(204);
+    expect(mockRecordPresence).toHaveBeenCalledExactlyOnceWith(expect.anything(), { companyId: "company-1", userId: "user-1" });
+    expect((await report({ ...member, companyIds: ["company-2"] })).status).toBe(403);
+    expect((await report({ type: "agent", agentId: "agent-1", companyId: "company-1" })).status).toBe(403);
+    expect((await report({ ...member, source: "board_key" })).status).toBe(204);
+    expect(mockRecordPresence).toHaveBeenCalledOnce();
   });
 });

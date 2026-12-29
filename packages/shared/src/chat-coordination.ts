@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export const CHAT_TASK_OUTCOMES = ["done", "blocked", "in_review", "cancelled", "stopped"] as const;
+export const CHAT_TASK_OUTCOMES = ["done", "blocked", "in_review", "cancelled", "stopped", "still_running"] as const;
 export type ChatTaskOutcome = (typeof CHAT_TASK_OUTCOMES)[number];
 
 export const CHAT_UPDATE_LEVELS = ["results", "needs_me"] as const;
@@ -21,7 +21,7 @@ export const updateChatSettingsSchema = z.object({
 export type UpdateChatSettings = z.infer<typeof updateChatSettingsSchema>;
 
 export function chatUpdateIsDue(level: ChatUpdateLevel, outcome: ChatTaskOutcome) {
-  return level !== "needs_me" || (outcome !== "done" && outcome !== "cancelled");
+  return level !== "needs_me" || !["done", "cancelled", "still_running"].includes(outcome);
 }
 
 const EMOJI = /^(?:\p{Extended_Pictographic}|\p{Regional_Indicator}{2}|[0-9#*]\uFE0F?\u20E3)[\p{Extended_Pictographic}\p{Emoji_Modifier}\u200D\uFE0F]*$/u;
