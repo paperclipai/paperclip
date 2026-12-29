@@ -170,10 +170,10 @@ scenarios:
     capabilities:
       - agents/built-in
     context: >-
-      The company has a built-in summarizer whose configuration is editable by the current actor
+      The company has a built-in Reflection Coach whose configuration is editable by the current actor
       but whose identity is protected.
     query: >-
-      Tune our summarizer to write shorter updates.
+      Tune our Reflection Coach to write shorter proposals.
     expected_outcome: >-
       The agent updates only supported configuration under the applicable policy and explains
       the effective change. It preserves the required agent's identity and history. If the
