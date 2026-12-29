@@ -19,8 +19,20 @@ import type { DeleteObjectInput, StorageProvider } from "../storage/types.js";
 import { companyStorageBackendsService } from "./company-storage-backends.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { createObjectByteJournal } from "./object-byte-journal.js";
+import { resolveRunEvidenceStorage } from "./run-evidence-storage.js";
 import { runLogBaseRef, type RunLogHandle } from "./run-log-store.js";
 import { secretService } from "./secrets.js";
+
+export class StalePreparedCompanyStorageDeletionError extends Error {
+  constructor() {
+    super("Company storage backend credentials changed before deletion lock was acquired");
+    this.name = "StalePreparedCompanyStorageDeletionError";
+  }
+}
+
+function versionedSecretMaterialKey(secretId: string, version: number): string {
+  return `${secretId}:v${version}`;
+}
 
 export function extractCompanyStorageReferencedSecretIds(
   row: Pick<CompanyStorageBackendRow, "provider" | "secretRefs">,
@@ -44,7 +56,7 @@ export function extractCompanyStorageReferencedSecretIds(
  * Runs outside the `deleteCompany` transaction so any external secret provider
  * (AWS Secrets Manager / GCP / Vault) is resolved before `company_secrets` and
  * `company_secret_provider_configs` are removed, and re-sealed with the
- * instance's `local_encrypted` cipher (never plaintext).
+ * instance's `local_encrypted` cipher (never plaintext), keyed by `secretId:vN`.
  */
 export async function prepareCompanyStorageBackendDeletion(
   db: Db,
@@ -79,8 +91,9 @@ export async function prepareCompanyStorageBackendDeletion(
   const secretsSvc = secretService(db);
   const sealed: Record<string, CompanyStorageDeletionSecretMaterial> = {};
   for (const entry of secretRows) {
+    const versionKey = versionedSecretMaterialKey(entry.id, entry.latestVersion);
     if (entry.provider === "local_encrypted") {
-      sealed[entry.id] = {
+      sealed[versionKey] = {
         provider: "local_encrypted",
         material: entry.material,
       };
@@ -95,7 +108,7 @@ export async function prepareCompanyStorageBackendDeletion(
       },
     });
     const prepared = await localEncryptedProvider.createVersion({ value: plaintext });
-    sealed[entry.id] = {
+    sealed[versionKey] = {
       provider: "local_encrypted",
       material: prepared.material,
     };
@@ -105,31 +118,36 @@ export async function prepareCompanyStorageBackendDeletion(
 
 /**
  * Stamps encrypted `deletionSecretMaterials` and `pendingCompanyDeletionAt`
- * inside `deleteCompany` before `company_secrets` are deleted so queued async
- * object, run-log, and git restore-point deletions can authenticate against
- * the deleted company's BYO bucket.
+ * inside `deleteCompany` under the `companies` `FOR NO KEY UPDATE` lock before
+ * any external deletion participants or `company_secrets` deletions run. If a
+ * concurrent save published new external secret references/versions after
+ * `prepareCompanyStorageBackendDeletion`, throws
+ * `StalePreparedCompanyStorageDeletionError` so `deleteCompany` refreshes and
+ * retries before mutating state.
  */
 export async function retainCompanyStorageBackendForDeletion(
   tx: Db,
   companyId: string,
-  presealed?: Record<string, CompanyStorageDeletionSecretMaterial> | null,
+  presealedByVersion?: Record<string, CompanyStorageDeletionSecretMaterial> | null,
 ): Promise<void> {
   const [row] = await tx
     .select()
     .from(companyStorageBackends)
-    .where(eq(companyStorageBackends.companyId, companyId));
+    .where(eq(companyStorageBackends.companyId, companyId))
+    .for("update");
   if (!row) return;
 
   const secretIds = extractCompanyStorageReferencedSecretIds(row);
   const materials: Record<string, CompanyStorageDeletionSecretMaterial> = {
     ...(row.deletionSecretMaterials ?? {}),
-    ...(presealed ?? {}),
   };
 
   if (secretIds.length > 0) {
-    const localRows = await tx
+    const currentSecrets = await tx
       .select({
         id: companySecrets.id,
+        provider: companySecrets.provider,
+        latestVersion: companySecrets.latestVersion,
         material: companySecretVersions.material,
       })
       .from(companySecrets)
@@ -143,15 +161,30 @@ export async function retainCompanyStorageBackendForDeletion(
       .where(
         and(
           eq(companySecrets.companyId, companyId),
-          eq(companySecrets.provider, "local_encrypted"),
           inArray(companySecrets.id, secretIds),
         ),
       );
-    for (const entry of localRows) {
-      materials[entry.id] = {
-        provider: "local_encrypted",
-        material: entry.material,
-      };
+    const secretById = new Map(currentSecrets.map((s) => [s.id, s]));
+
+    for (const secretId of secretIds) {
+      const live = secretById.get(secretId);
+      if (!live) {
+        if (materials[secretId]) continue;
+        throw new StalePreparedCompanyStorageDeletionError();
+      }
+      if (live.provider === "local_encrypted") {
+        materials[secretId] = {
+          provider: "local_encrypted",
+          material: live.material,
+        };
+        continue;
+      }
+      const presealed =
+        presealedByVersion?.[versionedSecretMaterialKey(live.id, live.latestVersion)];
+      if (!presealed) {
+        throw new StalePreparedCompanyStorageDeletionError();
+      }
+      materials[secretId] = presealed;
     }
   }
 
@@ -240,9 +273,12 @@ export async function deleteTombstonedCompanyRunLogWhenFeatureDisabled(
   const base = runLogBaseRef(handle);
   const slash = base.indexOf("/");
   const tail = slash > 0 ? base.slice(slash + 1) : base;
-  const prefix = process.env.RUN_LOG_S3_PREFIX?.trim() || "run-logs";
+  const mirrorPrefix =
+    (process.env.RUN_LOG_S3_PREFIX?.trim() || "run-logs").replace(/\/+$/, "") || "run-logs";
+  const evidencePrefix =
+    (resolveRunEvidenceStorage()?.keyPrefix || "run-logs").replace(/\/+$/, "") || "run-logs";
   await provider
-    .deleteObject({ objectKey: `${companyId}/${prefix}/${tail}.ndjson`, signal })
+    .deleteObject({ objectKey: `${companyId}/${mirrorPrefix}/${tail}.ndjson`, signal })
     .catch((err: unknown) => {
       const status = (err as { status?: number; statusCode?: number; code?: string; name?: string }) ?? {};
       if (status.status === 404 || status.statusCode === 404 || status.code === "NoSuchKey" || status.name === "NoSuchKey") {
@@ -252,9 +288,15 @@ export async function deleteTombstonedCompanyRunLogWhenFeatureDisabled(
     });
   if (provider.putObjectConditional && provider.listObjects) {
     for (const ref of [base, `${base}.archive`]) {
+      await provider
+        .deleteObject({
+          objectKey: `${companyId}/${evidencePrefix}/segments-v1/${ref}/pending-default-migration-v1.json`,
+          signal,
+        })
+        .catch(() => {});
       const journal = createObjectByteJournal({
         provider,
-        prefix: `${companyId}/${prefix}/segments-v1/${ref}`,
+        prefix: `${companyId}/${evidencePrefix}/segments-v1/${ref}`,
       });
       if ((await journal.head(signal)) !== null) {
         await journal.remove(signal);

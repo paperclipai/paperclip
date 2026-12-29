@@ -27,6 +27,7 @@ import {
   prepareCompanyStorageBackendDeletion,
   retainCompanyStorageBackendForDeletion,
   settleDeletedCompanyStorageBackend,
+  StalePreparedCompanyStorageDeletionError,
 } from "./company-storage-deletion.js";
 import { requestCompanyStoredObjectDeletion } from "./tool-access/connections/stored-object-deletion.js";
 import { queueCompanyGoogleRevocations } from "./tool-access/connections/google-pending-revocation.js";
@@ -110,7 +111,6 @@ async function lockCompanyAndSweepLateActivity(tx: DeletionTx, companyId: string
 
 export async function deleteCompany(db: Db, id: string, actorUserId?: string | null) {
   await preparePhotonCompanyDeletion(db, id, actorUserId);
-  const presealedStorageMaterials = await prepareCompanyStorageBackendDeletion(db, id);
   const tailscaleDeletion = createTailscaleCompanyDeletion();
   const lifecycle = createAgentLifecycle(db);
   const companyAgents = await db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, id));
@@ -118,7 +118,11 @@ export async function deleteCompany(db: Db, id: string, actorUserId?: string | n
     await lifecycle.terminateAgent(agent.id);
     await processAgentLifecycle(db, agent.id);
   }
-  const deleted = await withAccountHomeSecretMutationLock(undefined, id, () => db.transaction(async (tx) => {
+  let deleted: typeof companies.$inferSelect | null = null;
+  for (let prepAttempt = 0; ; prepAttempt += 1) {
+    const presealedStorageMaterials = await prepareCompanyStorageBackendDeletion(db, id);
+    try {
+      deleted = await withAccountHomeSecretMutationLock(undefined, id, () => db.transaction(async (tx) => {
         // Exclude accounting writers before taking child locks. KEY SHARE must
         // remain compatible here: native writers can already hold a child row
         // while saving a company-scoped result, so FOR UPDATE now would deadlock
@@ -129,12 +133,12 @@ export async function deleteCompany(db: Db, id: string, actorUserId?: string | n
         const [existing] = await tx.select({ id: companies.id }).from(companies)
           .where(eq(companies.id, id)).for("no key update");
         if (!existing) return null;
-        await requestCompanyStoredObjectDeletion(tx as unknown as Db, id);
         await retainCompanyStorageBackendForDeletion(
           tx as unknown as Db,
           id,
           presealedStorageMaterials,
         );
+        await requestCompanyStoredObjectDeletion(tx as unknown as Db, id);
         await queueCompanyGoogleRevocations(tx as unknown as Db, id, "company_deleted");
         await mcpCompanyDeletion.deleteCompanyData(tx, id);
         await notifyExternalObjectRefresh(tx, id);
@@ -239,6 +243,14 @@ export async function deleteCompany(db: Db, id: string, actorUserId?: string | n
         }
         return rows[0] ?? null;
       }));
+      break;
+    } catch (err) {
+      if (err instanceof StalePreparedCompanyStorageDeletionError && prepAttempt < 3) {
+        continue;
+      }
+      throw err;
+    }
+  }
   invalidateMembershipReadCache(db, { companyId: id });
   invalidatePermissionGrantReadCache(db, { companyId: id });
   invalidateCompanyStorageRouterCache(id);
