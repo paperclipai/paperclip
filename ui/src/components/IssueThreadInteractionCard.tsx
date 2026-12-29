@@ -69,6 +69,7 @@ import { AutomationProposalCard } from "@/components/responsibilities/Automation
 import { DashboardChangesCard } from "@/components/responsibilities/DashboardChangesCard";
 import { issuesApi } from "@/api/issues";
 import { TaskChatRichInput } from "./task-chat/TaskChatRichInput";
+import { ComposerImageAttachments } from "./task-chat/ComposerImageAttachments";
 import { questionImages } from "./task-chat/question-images";
 import { QuestionAnswerValue } from "./task-chat/QuestionAnswerValue";
 import { hasTextConstraints } from "@/lib/question-card";
@@ -3389,32 +3390,21 @@ function RequestConfirmationCard({
           revisePanelChildren={
             allowScreenshots ? (
               <div className="space-y-2">
-                {shots.length > 0 ? (
-                  <div className="flex flex-wrap gap-2">
-                    {shots.map((shot, index) => (
-                      <div
-                        key={`${shot.url}-${index}`}
-                        className="group relative h-16 w-16 overflow-hidden rounded-sm border border-border/70"
-                      >
-                        <img
-                          src={shot.url}
-                          alt={shot.name}
-                          className="h-full w-full object-cover"
-                        />
-                        <button
-                          type="button"
-                          aria-label={`Remove ${shot.name}`}
-                          className="absolute right-0.5 top-0.5 rounded-full bg-background/90 p-0.5 text-foreground opacity-0 transition-opacity group-hover:opacity-100"
-                          onClick={() =>
-                            setShots((current) => current.filter((_, i) => i !== index))
-                          }
-                        >
-                          <X className="h-3 w-3" />
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                ) : null}
+                <ComposerImageAttachments
+                  className="mb-0 px-0"
+                  images={shots.map((shot, index) => ({
+                    id: `${shot.url}-${index}`,
+                    name: shot.name,
+                    contentPath: shot.url,
+                    status: "attached" as const,
+                  }))}
+                  disabled={Boolean(working)}
+                  onRemove={(id) =>
+                    setShots((current) =>
+                      current.filter((shot, index) => `${shot.url}-${index}` !== id),
+                    )
+                  }
+                />
                 <input
                   ref={fileInputRef}
                   type="file"
