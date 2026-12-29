@@ -7383,6 +7383,19 @@ export async function recoverPluginRunnerCheckpoint(input: {
     ) {
       if (!journalUnchanged()) return deny("journal_changed");
       if (quarantined) {
+        const priorStopped = await remoteExecutionHasStopped(
+          input.db,
+          input.execution.binding.companyId,
+          identity.runId,
+        );
+        const priorLeasesEnded = await priorRemoteSandboxLeasesEnded(input.db, {
+          companyId: input.execution.binding.companyId,
+          runId: identity.runId,
+          currentProviderLeaseId: target.sandboxLeaseAcquisition?.providerLeaseId,
+        });
+        if (!priorStopped || !priorLeasesEnded) {
+          return deny("quarantined_owner_unstopped");
+        }
         const retired = resolve(dirname(root), `${basename(scoped)}.retired_unavailable.${Date.now()}.${process.pid}.${randomUUID()}`);
         renameSync(root, retired);
         return { checkpointUnavailable: true, quarantinedOwnerRetired: true };
