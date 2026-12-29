@@ -108,6 +108,7 @@ export function createStorageService(provider: StorageProvider): StorageService 
   return {
     provider: provider.id,
     ...(provider.immutableObjectNamespace ? { immutableObjectNamespace: provider.immutableObjectNamespace } : {}),
+    ...(provider.destinationCacheKey ? { destinationCacheKey: provider.destinationCacheKey } : {}),
 
     async putFile(input: PutFileInput): Promise<PutFileResult> {
       assertPutFileInput(input);

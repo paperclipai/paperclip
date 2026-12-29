@@ -87,6 +87,10 @@ company tailnet and select its machines in SSH environments.
 outside clouds, such as AWS, verify a company's connections without stored
 cloud keys.
 
+[Company storage backends](storage-backends.md) let instance administrators
+configure and probe per-company BYO S3 or Azure Blob object storage when
+`enableByocStorage` is enabled.
+
 ## Health Endpoint
 
 `GET /api/health` returns instance liveness and database readiness (`200` when ready or starting, `503` with `error: "database_unreachable"` when the database probe fails).
