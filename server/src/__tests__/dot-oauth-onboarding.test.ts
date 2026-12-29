@@ -30,7 +30,6 @@ import { accessService } from "../services/access.js";
 import { grokRoutineService } from "../services/grok-bot/routine.js";
 import { uncollectedDuetRunSql } from "../modules/external-agents/index.js";
 import { availableDuetBindings } from "../services/external-bot-authority.js";
-import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { agentHarnessVerificationService } from "../services/agent-harness-verification.js";
 import { createQueuedRunRedriveSchedule, listUndispatchedQueuedRuns, QUEUED_RUN_NOT_DISPATCHED } from "../services/queued-run-dispatch-liveness.js";
 import { createOwnershipReportState, runOwnershipReconciliationPass } from "../services/recovery/ownership-invariant-report.js";
