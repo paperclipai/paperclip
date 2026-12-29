@@ -2076,12 +2076,12 @@ html[data-fixed-task-viewport] #root {
 :where([data-ui-refresh]) .tc-question-icon { color: var(--interactive); }
 .tc-question-option { transition-duration: var(--motion-duration-instant); }
 .tc-question-page { animation: tc-fade-in var(--motion-question-page-enter) var(--motion-ease-standard) both; }
-.tc-question-markdown {
+.paperclip-markdown.tc-question-markdown {
   font-size: inherit;
   line-height: inherit;
   color: inherit;
 }
-.tc-question-markdown :where(p, ul, ol, li, blockquote) {
+.paperclip-markdown.tc-question-markdown :where(p, ul, ol, li, blockquote) {
   font-size: inherit;
   line-height: inherit;
   color: inherit;
@@ -2095,13 +2095,13 @@ html[data-fixed-task-viewport] #root {
   object-fit: contain;
   margin-block: var(--question-markdown-image-margin-y);
 }
-.tc-question-markdown-inline {
+.paperclip-markdown.tc-question-markdown-inline {
   display: inline;
   font-size: inherit;
   line-height: inherit;
   color: inherit;
 }
-.tc-question-markdown-inline p {
+.paperclip-markdown.tc-question-markdown-inline p {
   display: inline;
   margin: 0;
   font-size: inherit;
