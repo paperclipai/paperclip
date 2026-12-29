@@ -115,7 +115,9 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
     if(provider==="openai_dot") {
       const [grant]=b.grantId?await database.select().from(mcpOauthGrants).where(and(eq(mcpOauthGrants.id,b.grantId),isNull(mcpOauthGrants.revokedAt))):[];
       if(!grant||grant.companyId!==b.companyId||grant.agentId!==b.agentId||grant.userId!==b.operatorId)throw forbidden("External agent grant authority is unavailable.");
-      if(actualProvider==="grok_bot"||actualProvider==="claude_duet")await authorizeExternalBotOperator(database as Db,b.companyId,b.operatorId);
+      if (actualProvider === "grok_bot" || actualProvider === "claude_duet") {
+        await authorizeExternalBotOperator(database as Db, b.companyId, b.operatorId, actualProvider === "claude_duet" ? b.agentId : undefined);
+      }
     }
     if(await budgetServiceInTransaction(database as Db).getInvocationBlock(b.companyId,b.agentId))throw forbidden("External execution budget is exhausted.");
   }

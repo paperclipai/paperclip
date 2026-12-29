@@ -6,7 +6,7 @@ import express from "express";
 import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { createDb, authUsers, channels, companies, companyMemberships, agents, dotAgentBindings, dotMailboxItems, heartbeatRuns, instanceSettings, issues, mcpEventSubscriptions, mcpOauthClientMirrorState, mcpOauthDeviceRequests, mcpOauthGrants, mcpOauthRequests, mcpOauthTokens, plugins } from "@paperclipai/db";
+import { createDb, authUsers, channels, companies, companyMemberships, agents, agentAccessMembers, dotAgentBindings, dotMailboxItems, heartbeatRuns, instanceSettings, issues, mcpEventSubscriptions, mcpOauthClientMirrorState, mcpOauthDeviceRequests, mcpOauthGrants, mcpOauthRequests, mcpOauthTokens, plugins, teamMembers, teams } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { createPublicMcpOAuth, publicMcpConfig, hashMcpSecret, DEVICE_GRANT } from "../services/public-mcp/oauth.js";
@@ -139,6 +139,55 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
     await expect(f.oauth.authenticate(tokens.access_token)).resolves.toMatchObject({ actor: { agentId: f.agent.id } });
     await broker.revoke(f.company.id, f.agent.id, f.userId, undefined, f.pairing.bindingId);
     await expect(f.oauth.authenticate(tokens.access_token)).rejects.toMatchObject({ code: "invalid_token" });
+  });
+
+  it("rechecks a paired Duet operator's private agent access on every use", async () => {
+    const f = await fixture(undefined, "ready", "claude_duet");
+    const companyId = f.company.id, agentId = f.agent.id, bindingId = f.pairing.bindingId;
+    const tokens = await connect(f);
+    const broker = dotRunnerBroker(db);
+    const harness = agentHarnessVerificationService(db, {} as PluginWorkerManager);
+    const available = () => availableDuetBindings(db, companyId, [agentId]);
+    const snapshot = () => broker.snapshot(companyId, agentId, bindingId, "claude_duet");
+    const principal = await f.oauth.authenticate(tokens.access_token);
+    await createDotRunnerMcpTools(db).callTool(principal, "paperclip_duet_connect", { companyId, agentId });
+    const other = randomUUID();
+    await db.insert(authUsers).values({ id: other, name: "New owner", email: other + "@example.test", createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: other, membershipRole: "owner", status: "active" });
+
+    await db.update(agents).set({ visibility: "private", privacyOwnerUserId: f.userId }).where(eq(agents.id, agentId));
+    const refresh = (refresh_token: string) => f.oauth.token({ grant_type: "refresh_token", client_id: f.client.client_id,
+      resource: config.resource, refresh_token });
+    const renewed = await refresh(tokens.refresh_token!);
+    const current = await f.oauth.authenticate(renewed.access_token);
+    expect(await broker.tasks(current)).toEqual([]);
+    expect((await available()).get(agentId)).toBe(bindingId);
+    expect(await snapshot()).toMatchObject({ bindingId });
+    expect(await harness.verify(f.agent)).toBe("complete");
+
+    // Keep company membership and all configure permissions intact. Only private access changes.
+    await db.update(agents).set({ privacyOwnerUserId: other }).where(eq(agents.id, agentId));
+    await expect(broker.tasks(current)).rejects.toMatchObject({ code: "access_denied" });
+    expect((await available()).has(agentId)).toBe(false);
+    expect(await broker.bindingForAgent(companyId, agentId)).toMatchObject({ connected: false });
+    await expect(snapshot()).rejects.toMatchObject({ code: "access_denied" });
+    expect(await harness.verify(f.agent)).toBe("waiting");
+    await expect(f.oauth.authenticate(renewed.access_token)).rejects.toMatchObject({ code: "invalid_token" });
+    await expect(refresh(renewed.refresh_token!)).rejects.toMatchObject({ code: "invalid_grant" });
+
+    // Private agents also support active team access and explicit user access.
+    const teamId = randomUUID();
+    await db.insert(teams).values({ companyId, id: teamId, slug: "review", name: "Review" });
+    await db.insert(teamMembers).values({ companyId, teamId, subjectType: "user", subjectId: f.userId });
+    await db.update(agents).set({ ownerTeamId: teamId }).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    await expect(broker.tasks(current)).resolves.toEqual([]);
+    await db.update(agents).set({ ownerTeamId: null }).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    await db.insert(agentAccessMembers).values({ companyId, agentId, subjectType: "team", subjectId: teamId });
+    expect((await available()).get(agentId)).toBe(bindingId);
+    await db.update(teams).set({ archivedAt: new Date() }).where(and(eq(teams.companyId, companyId), eq(teams.id, teamId)));
+    await expect(broker.tasks(current)).rejects.toMatchObject({ code: "access_denied" });
+    await db.insert(agentAccessMembers).values({ companyId, agentId, subjectType: "user", subjectId: f.userId });
+    await expect(broker.tasks(current)).resolves.toEqual([]);
   });
 
   it("parks unfinished Duet verification until a connector check signals the lifecycle worker", async () => {
