@@ -13,6 +13,7 @@ mod acpx_tool_failure_feedback;
 mod acpx_turn_dispatch;
 mod attachment_download;
 pub mod aws_agentcore_provider;
+pub mod azure_foundry_provider;
 pub mod claude_managed_provider;
 pub mod codex_provider;
 mod codex_startup_trust;
@@ -23,6 +24,7 @@ mod credential_write_back;
 mod cursor_cloud_proxy;
 pub mod dot_provider_backend;
 pub mod durable;
+mod earlier_turn_answers;
 pub mod external_provider_backend;
 pub mod fake_harness;
 mod generated_acpx_profiles;
@@ -389,3 +391,5 @@ mod tests {
 
 #[cfg(unix)]
 pub mod runtime_notifications;
+#[cfg(unix)]
+pub mod runtime_skills;

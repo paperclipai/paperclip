@@ -23,16 +23,26 @@ function files(root, dir) {
   }).sort();
 }
 
+function isLiteralProperty(property) {
+  if (property?.type === "ObjectProperty") return !property.computed;
+  return property?.type === "Property" && property.kind === "init" && !property.method && !property.computed;
+}
+
+function isScalarLiteral(node) {
+  if (["StringLiteral", "BooleanLiteral", "NumericLiteral"].includes(node.type)) return true;
+  return node.type === "Literal" && !node.regex && node.bigint === undefined && ["string", "boolean", "number"].includes(typeof node.value);
+}
+
 function literal(node, label) {
   if (!node) throw new Error(`${label}: expected literal metadata`);
   if (["TSAsExpression", "TSSatisfiesExpression"].includes(node.type)) return literal(node.expression, label);
-  if (["StringLiteral", "BooleanLiteral", "NumericLiteral"].includes(node.type)) return node.value;
+  if (isScalarLiteral(node)) return node.value;
   if (node.type === "ArrayExpression") return node.elements.map(element => literal(element, label));
   if (node.type === "ObjectExpression") {
     const result = {};
     for (const property of node.properties) {
       const key = property.key?.name ?? property.key?.value;
-      if (property.type !== "ObjectProperty" || property.computed || typeof key !== "string" || Object.hasOwn(result, key) || key === "__proto__") {
+      if (!isLiteralProperty(property) || typeof key !== "string" || Object.hasOwn(result, key) || key === "__proto__") {
         throw new Error(`${label}: metadata must use unique literal properties`);
       }
       result[key] = literal(property.value, label);
@@ -42,13 +52,13 @@ function literal(node, label) {
   throw new Error(`${label}: metadata must be literal; expressions are not executed`);
 }
 
-function annotation(csf, file) {
+export function annotation(csf, file) {
   const parameters = csf._metaAnnotations.parameters;
   if (parameters?.type !== "ObjectExpression") throw new Error(`${file}: declare parameters.paperclip as literal metadata`);
   const matches = parameters.properties.filter(property => (property.key?.name ?? property.key?.value) === "paperclip");
   if (matches.length !== 1) throw new Error(`${file}: expected one parameters.paperclip annotation`);
   const property = matches[0];
-  if (property.type !== "ObjectProperty" || property.computed) throw new Error(`${file}: paperclip must be a literal property`);
+  if (!isLiteralProperty(property)) throw new Error(`${file}: paperclip must be a literal property`);
   if (parameters.properties.slice(parameters.properties.indexOf(property) + 1).some(property => property.type === "SpreadElement" || property.computed)) {
     throw new Error(`${file}: paperclip metadata must follow parameter spreads and computed properties`);
   }

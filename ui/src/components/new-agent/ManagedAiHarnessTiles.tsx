@@ -4,11 +4,14 @@ import { Check } from "lucide-react";
 import type { Agent, AgentAppearance } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { buildNewAgentRuntimeConfig } from "@/lib/new-agent-runtime-config";
 import { cn } from "@/lib/utils";
 import { AppLogo } from "@/pages/apps/AppLogo";
 import {
   buildManagedAiHarnessAdapterConfig,
+  findOnboardingAutoAssignManagedHarness,
+  isManagedPluginConnection,
   listManagedAiHarnesses,
   managedAiHarnessBinding,
   type ManagedAiHarnessOption,
@@ -30,6 +33,71 @@ export function useManagedAiHarnessChoices({
     const allowed = new Set(availableBaseHarnesses);
     return listManagedAiHarnesses(aiConnectionsQuery.data?.pluginProviders, allowed);
   }, [aiConnectionsQuery.data?.pluginProviders, availableBaseHarnesses]);
+}
+
+export function useOnboardingAutoAssignManagedHarness({
+  companyId,
+  open,
+  availableBaseHarnesses,
+  excludeAgentId,
+  otherCompaniesExist = false,
+}: {
+  companyId: string | null | undefined;
+  open: boolean;
+  availableBaseHarnesses: readonly string[];
+  excludeAgentId?: string | null;
+  otherCompaniesExist?: boolean;
+}): {
+  harness: ManagedAiHarnessOption | null;
+  hasUserAiConnection: boolean;
+  hasExistingAgents: boolean;
+  isLoading: boolean;
+} {
+  const aiConnectionsQuery = useQuery(
+    aiConnectionsQueryOptions(companyId, { enabled: open && !otherCompaniesExist }),
+  );
+  const agentsQuery = useQuery({
+    ...companyAgentsQuery(companyId ?? ""),
+    enabled: open && Boolean(companyId) && !otherCompaniesExist,
+  });
+  const isLoading =
+    Boolean(companyId) &&
+    open &&
+    !otherCompaniesExist &&
+    (aiConnectionsQuery.isPending || agentsQuery.isPending);
+  return useMemo(() => {
+    const pluginProviders = aiConnectionsQuery.data?.pluginProviders;
+    const connections = aiConnectionsQuery.data?.connections ?? [];
+    const hasUserAiConnection = connections.some(
+      (connection) =>
+        connection.status === "connected" &&
+        !isManagedPluginConnection(connection, pluginProviders),
+    );
+    const agentsResolved = !otherCompaniesExist && agentsQuery.isSuccess;
+    const hasExistingAgents =
+      otherCompaniesExist ||
+      !agentsResolved ||
+      agentsQuery.data.some(
+        (agent) =>
+          agent.id !== excludeAgentId &&
+          agent.status !== "terminated" &&
+          agent.pauseReason !== "setup",
+      );
+    const allowed = new Set(availableBaseHarnesses);
+    const harness = hasExistingAgents
+      ? null
+      : findOnboardingAutoAssignManagedHarness(pluginProviders, allowed);
+    return { harness, hasUserAiConnection, hasExistingAgents, isLoading };
+  }, [
+    aiConnectionsQuery.data?.connections,
+    aiConnectionsQuery.data?.pluginProviders,
+    agentsQuery.data,
+    agentsQuery.isSuccess,
+    availableBaseHarnesses,
+    excludeAgentId,
+    isLoading,
+    otherCompaniesExist,
+  ]);
 }
 
 export function ManagedAiHarnessTiles({

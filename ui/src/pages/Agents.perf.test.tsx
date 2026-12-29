@@ -8,8 +8,8 @@ import type { Agent, Environment, InstanceSettings } from "@paperclipai/shared";
 import { experimentalSettingsQueryOptions, liveRunsQueryOptions } from "../api/companies-query";
 import { companyAgentsQuery } from "../lib/company-agents-query";
 import { queryKeys } from "../lib/queryKeys";
-import { Agents } from "./Agents";
-import { Agents as ProductionAgents } from "./Agents.production";
+import { readPageContentGates, resetPageContentGatesForTest } from "@/lib/browser-tracing/page-content-gates";
+import { Agents, resolveAgentEnvironment } from "./Agents";
 import { useAgentsPageQueries, type InstanceDefaultEnvironmentStatus } from "./agents-page-queries";
 
 const mockAgentsList = vi.hoisted(() => vi.fn());
@@ -192,10 +192,8 @@ async function flush() {
   });
 }
 
-describe.each([
-  { label: "Agents", renderPage: () => <Agents initialView="list" /> },
-  { label: "Agents.production", renderPage: () => <ProductionAgents /> },
-])("$label cache reuse and experimental gate", ({ label, renderPage }) => {
+describe("Agents cache reuse and experimental gate", () => {
+  const renderPage = () => <Agents initialView="list" />;
   let container: HTMLDivElement;
   let root: ReturnType<typeof createRoot> | null = null;
   let queryClient: QueryClient;
@@ -276,10 +274,11 @@ describe.each([
     expect(mockInstanceSettingsGetExperimental).toHaveBeenCalledTimes(0);
     expect(mockAgentsList).toHaveBeenCalledTimes(0);
     expect(mockLiveRunsForCompany).toHaveBeenCalledTimes(0);
-    expect(container.querySelector('[data-testid="live-run-indicator"]')?.getAttribute("data-run-id")).toBe("run-1");
+    // Status column is hidden by default in List view; enabling it renders the cached live run.
+    expect(container.querySelector('[data-testid="live-run-indicator"]')).toBeNull();
   });
 
-  it("skips /api/instance/settings completely when experimental flags are disabled", async () => {
+  it("skips builtInAgents when enableBuiltInAgents is disabled while loading environments in wave 1", async () => {
     const now = Date.now();
     queryClient.setQueryData(
       experimentalSettingsQueryOptions.queryKey,
@@ -299,11 +298,11 @@ describe.each([
     });
     await flush();
 
-    expect(mockInstanceSettingsGet).toHaveBeenCalledTimes(0);
+    expect(mockInstanceSettingsGet).toHaveBeenCalledTimes(1);
     expect(mockInstanceSettingsGetExperimental).toHaveBeenCalledTimes(0);
     expect(mockBuiltInAgentsList).toHaveBeenCalledTimes(0);
-    expect(mockEnvironmentsList).toHaveBeenCalledTimes(0);
-    expect(mockEnvironmentsCapabilities).toHaveBeenCalledTimes(0);
+    expect(mockEnvironmentsList).toHaveBeenCalledTimes(1);
+    expect(mockEnvironmentsCapabilities).toHaveBeenCalledTimes(1);
     expect(mockAgentsList).toHaveBeenCalledTimes(0);
     expect(mockLiveRunsForCompany).toHaveBeenCalledTimes(0);
   });
@@ -318,16 +317,18 @@ describe.each([
     queryClient.setQueryData(companyAgentsQuery(COMPANY_ID).queryKey, [makeAgent()], { updatedAt: now });
     queryClient.setQueryData(liveRunsQueryOptions(COMPANY_ID).queryKey, [], { updatedAt: now });
 
+    container.classList.add("paperclip-app-shell");
     root = createRoot(container);
     await act(async () => {
       root!.render(
         <QueryClientProvider client={queryClient}>
-          {label === "Agents" ? <Agents initialView="org" /> : renderPage()}
+          <Agents initialView="org" />
         </QueryClientProvider>,
       );
     });
     await flush();
 
+    expect(container.hasAttribute("data-layout-org")).toBe(true);
     expect(mockBuiltInAgentsList).toHaveBeenCalledTimes(1);
     expect(mockEnvironmentsList).toHaveBeenCalledTimes(1);
     expect(mockEnvironmentsCapabilities).toHaveBeenCalledTimes(1);
@@ -344,19 +345,17 @@ describe.each([
       );
     });
     await flush();
-    if (label === "Agents.production") {
-      expect(container.querySelector('[data-testid="live-run-indicator"]')?.getAttribute("data-run-id")).toBe("run-live-2");
-    }
 
     // Remount and confirm 0 redundant fetches while staleTime is fresh.
     await act(async () => {
       root!.unmount();
     });
+    expect(container.hasAttribute("data-layout-org")).toBe(false);
     root = createRoot(container);
     await act(async () => {
       root!.render(
         <QueryClientProvider client={queryClient}>
-          {label === "Agents" ? <Agents initialView="org" /> : renderPage()}
+          <Agents initialView="org" />
         </QueryClientProvider>,
       );
     });
@@ -488,13 +487,14 @@ describe.each([
     expect(container.querySelector('[title="Local - Paperclip host"]')).toBeNull();
   });
 
-  it("holds feature queries until cold experimentalSettings resolves, then starts them in parallel and shares the live-runs polling channel across leader and follower tabs", async () => {
+  it("starts environments in wave 1 while holding builtInAgents until cold experimentalSettings resolves, and shares the live-runs polling channel across leader and follower tabs", async () => {
     let resolveExperimental!: (value: { enableBuiltInAgents: boolean; enableEnvironments: boolean }) => void;
     mockInstanceSettingsGetExperimental.mockReturnValue(
       new Promise<{ enableBuiltInAgents: boolean; enableEnvironments: boolean }>((resolve) => {
         resolveExperimental = resolve;
       }),
     );
+    mockInstanceSettingsGet.mockReturnValue(new Promise(() => {}));
 
     // Follower tab must subscribe to the canonical live-runs channel without issuing /live-runs.
     mockSharedPollingLeader.isLeader = false;
@@ -520,10 +520,10 @@ describe.each([
     );
     expect(mockLiveRunsForCompany).toHaveBeenCalledTimes(0);
     expect(mockInstanceSettingsGetExperimental).toHaveBeenCalledTimes(1);
-    expect(mockInstanceSettingsGet).toHaveBeenCalledTimes(0);
+    expect(mockInstanceSettingsGet).toHaveBeenCalledTimes(1);
     expect(mockBuiltInAgentsList).toHaveBeenCalledTimes(0);
-    expect(mockEnvironmentsList).toHaveBeenCalledTimes(0);
-    expect(mockEnvironmentsCapabilities).toHaveBeenCalledTimes(0);
+    expect(mockEnvironmentsList).toHaveBeenCalledTimes(1);
+    expect(mockEnvironmentsCapabilities).toHaveBeenCalledTimes(1);
 
     await act(async () => {
       resolveExperimental({ enableBuiltInAgents: true, enableEnvironments: true });
@@ -536,13 +536,7 @@ describe.each([
     expect(mockEnvironmentsCapabilities).toHaveBeenCalledTimes(1);
   });
 
-  it("never flashes Local when /agents resolves before cold /instance/settings/experimental and surfaces experimental-settings errors", async () => {
-    let resolveExperimental!: (value: { enableBuiltInAgents: boolean; enableEnvironments: boolean }) => void;
-    mockInstanceSettingsGetExperimental.mockReturnValue(
-      new Promise<{ enableBuiltInAgents: boolean; enableEnvironments: boolean }>((resolve) => {
-        resolveExperimental = resolve;
-      }),
-    );
+  it("never flashes Local when /agents resolves before /api/instance/settings", async () => {
     mockEnvironmentsList.mockResolvedValue([
       { ...makeEnvironment("env-1", "Remote Sandbox"), driver: "sandbox", config: { provider: "daytona" } },
       makeEnvironment("env-2", "Secondary Host"),
@@ -572,16 +566,8 @@ describe.each([
     });
     await flush();
 
-    // /agents resolved while /instance/settings/experimental is still in flight:
+    // /agents and /environments resolved while /api/instance/settings is still in flight:
     // status must stay "loading" (never prematurely "resolved") and never show Local.
-    expect(observedStatuses.at(-1)).toBe("loading");
-    expect(container.querySelector('[title="Local - Paperclip host"]')).toBeNull();
-
-    await act(async () => {
-      resolveExperimental({ enableBuiltInAgents: false, enableEnvironments: true });
-    });
-    await flush();
-
     expect(observedStatuses.at(-1)).toBe("loading");
     expect(container.textContent).toContain("Loading environment");
     expect(container.querySelector('[title="Local - Paperclip host"]')).toBeNull();
@@ -598,8 +584,8 @@ describe.each([
     expect(container.textContent).toContain("Remote Sandbox");
   });
 
-  it("reports error status for inherited environments when cold /instance/settings/experimental fails", async () => {
-    mockInstanceSettingsGetExperimental.mockRejectedValue(new Error("experimental settings failed"));
+  it("reports error status for inherited environments when /api/instance/settings fails", async () => {
+    mockInstanceSettingsGet.mockRejectedValue(new Error("instance settings failed"));
 
     let lastStatus: InstanceDefaultEnvironmentStatus | undefined;
     function StatusProbe() {
@@ -620,8 +606,230 @@ describe.each([
     await flush();
 
     expect(lastStatus).toBe("error");
-    expect(mockInstanceSettingsGet).toHaveBeenCalledTimes(0);
-    expect(mockEnvironmentsList).toHaveBeenCalledTimes(0);
+    expect(mockInstanceSettingsGet).toHaveBeenCalledTimes(1);
+    expect(mockEnvironmentsList).toHaveBeenCalledTimes(1);
     expect(container.querySelector('[title="Local - Paperclip host"]')).toBeNull();
+  });
+
+  it("holds the list skeleton and readiness gate until environments settle so neither single-env nor multi-env rows shift height", async () => {
+    resetPageContentGatesForTest();
+    let resolveEnvironments!: (value: unknown[]) => void;
+    mockEnvironmentsList.mockReturnValue(new Promise((resolve) => { resolveEnvironments = resolve; }));
+
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={queryClient}>
+          {renderPage()}
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    // While /environments is pending, rows must not render prematurely and page readiness must remain pending.
+    expect(readPageContentGates().pendingContentCount).toBeGreaterThan(0);
+    expect(container.textContent).not.toContain("Loading environment");
+    expect(container.textContent).not.toContain("Ada");
+
+    // Once a delayed multi-environment response arrives, rows paint once with their environment details and readiness clears.
+    await act(async () => {
+      resolveEnvironments([
+        { id: "env-1", name: "Remote Sandbox", driver: "daytona" },
+        { id: "env-2", name: "Secondary Host", driver: "ssh" },
+      ]);
+    });
+    await flush();
+
+    await vi.waitFor(() => {
+      expect(readPageContentGates().pendingContentCount).toBe(0);
+    });
+    expect(container.textContent).toContain("Ada");
+    expect(container.textContent).toContain("Remote Sandbox");
+  });
+
+  it("renders Microsoft Foundry and Cursor Cloud as Provider-hosted instead of falling back to instanceDefaultEnvironmentId (e.g. Paperclip Sandbox (Legacy))", async () => {
+    const now = Date.now();
+    const inheritedLocalAgent = makeAgent("agent-local", "Ada");
+    const foundryAgent: Agent = {
+      ...makeAgent("agent-foundry", "Foundry Triage"),
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "azure_foundry", foundryAgentName: "triage-bot" },
+      defaultEnvironmentId: null,
+    };
+    const cursorCloudAgent: Agent = {
+      ...makeAgent("agent-cursor", "Cursor Cloud Bot"),
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "cursor_cloud", model: "gpt-5" },
+      defaultEnvironmentId: null,
+    };
+    const legacySandbox: Environment = {
+      ...makeEnvironment("env-legacy", "Paperclip Sandbox (Legacy)"),
+      driver: "sandbox",
+      metadata: { managedByPaperclip: true },
+    };
+    const environmentsById = new Map<string, Environment>([
+      [legacySandbox.id, legacySandbox],
+      ["env-2", makeEnvironment("env-2", "Secondary Host")],
+    ]);
+
+    for (const status of ["resolved", "loading", "error"] as const) {
+      expect(resolveAgentEnvironment(foundryAgent, environmentsById, "env-legacy", status)).toEqual({
+        label: "Microsoft Foundry",
+        detail: "Provider-hosted",
+        title: "Microsoft Foundry - Provider-hosted",
+      });
+      expect(resolveAgentEnvironment(cursorCloudAgent, environmentsById, "env-legacy", status)).toEqual({
+        label: "Cursor Cloud",
+        detail: "Provider-hosted",
+        title: "Cursor Cloud - Provider-hosted",
+      });
+    }
+    expect(
+      resolveAgentEnvironment(
+        { ...foundryAgent, defaultEnvironmentId: "env-legacy" },
+        environmentsById,
+        "env-legacy",
+        "resolved",
+      ),
+    ).toEqual({
+      label: "Microsoft Foundry",
+      detail: "Provider-hosted",
+      title: "Microsoft Foundry - Provider-hosted",
+    });
+
+    queryClient.setQueryData(
+      experimentalSettingsQueryOptions.queryKey,
+      { enableBuiltInAgents: false, enableEnvironments: true },
+      { updatedAt: now },
+    );
+    queryClient.setQueryData(
+      companyAgentsQuery(COMPANY_ID).queryKey,
+      [inheritedLocalAgent, foundryAgent, cursorCloudAgent],
+      { updatedAt: now },
+    );
+    queryClient.setQueryData(liveRunsQueryOptions(COMPANY_ID).queryKey, [], { updatedAt: now });
+    mockAgentsOrg.mockResolvedValue([
+      { id: inheritedLocalAgent.id, name: inheritedLocalAgent.name, role: "engineer", status: "active", reports: [] },
+      { id: foundryAgent.id, name: foundryAgent.name, role: "engineer", status: "active", reports: [] },
+      { id: cursorCloudAgent.id, name: cursorCloudAgent.name, role: "engineer", status: "active", reports: [] },
+    ]);
+    mockEnvironmentsList.mockResolvedValue([
+      legacySandbox,
+      makeEnvironment("env-2", "Secondary Host"),
+    ]);
+    mockInstanceSettingsGet.mockResolvedValue({
+      defaultEnvironmentId: "env-legacy",
+      experimental: { enableBuiltInAgents: false, enableEnvironments: true },
+    });
+
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={queryClient}>
+          {renderPage()}
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    expect(container.querySelector('[title="Microsoft Foundry - Provider-hosted"]')).not.toBeNull();
+    expect(container.querySelector('[title="Cursor Cloud - Provider-hosted"]')).not.toBeNull();
+    expect(container.querySelectorAll('[title="Paperclip Sandbox (Legacy)"]')).toHaveLength(1);
+    expect(container.textContent).not.toContain("Managed by Paperclip");
+  });
+
+  it("shows only Live (not both Live and Running) for a running agent while preserving paused status alongside queued live runs", async () => {
+    localStorage.clear();
+    const now = Date.now();
+    const runningAgent: Agent = {
+      ...makeAgent("agent-running", "Runner"),
+      status: "running",
+      lastHeartbeatAt: new Date(now - 120_000),
+    };
+    const pausedAgent: Agent = {
+      ...makeAgent("agent-paused", "Paused Bot"),
+      status: "paused",
+      lastHeartbeatAt: null,
+    };
+    const idleAgent: Agent = {
+      ...makeAgent("agent-idle", "Idle Bot"),
+      status: "idle",
+      lastHeartbeatAt: null,
+    };
+
+    queryClient.setQueryData(
+      experimentalSettingsQueryOptions.queryKey,
+      { enableBuiltInAgents: false, enableEnvironments: true },
+      { updatedAt: now },
+    );
+    queryClient.setQueryData(
+      companyAgentsQuery(COMPANY_ID).queryKey,
+      [runningAgent, pausedAgent, idleAgent],
+      { updatedAt: now },
+    );
+    queryClient.setQueryData(
+      liveRunsQueryOptions(COMPANY_ID).queryKey,
+      [
+        { id: "run-1", agentId: runningAgent.id, status: "running" },
+        { id: "run-2", agentId: pausedAgent.id, status: "queued" },
+      ],
+      { updatedAt: now },
+    );
+    mockEnvironmentsList.mockResolvedValue([makeEnvironment("env-1", "Paperclip Sandbox (Legacy)")]);
+    mockInstanceSettingsGet.mockResolvedValue({
+      defaultEnvironmentId: "env-1",
+      experimental: { enableBuiltInAgents: false, enableEnvironments: true },
+    });
+
+    root = createRoot(container);
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={queryClient}>
+          {renderPage()}
+        </QueryClientProvider>,
+      );
+    });
+    await flush();
+
+    const listViewButton = container.querySelector<HTMLButtonElement>("button[aria-label='List view']");
+    if (listViewButton && listViewButton.getAttribute("aria-pressed") !== "true") {
+      await act(async () => {
+        listViewButton.click();
+      });
+      await flush();
+    }
+
+    // Status and Last run are hidden by default.
+    const defaultHeaders = [...container.querySelectorAll("thead th[scope='col']")].map((th) => th.textContent?.trim());
+    expect(defaultHeaders).not.toContain("Status");
+    expect(defaultHeaders).not.toContain("Last run");
+    expect(defaultHeaders).toContain("Environment");
+
+    // Enable Status and Last run via the Columns picker.
+    const columnsTrigger = container.querySelector<HTMLButtonElement>("button[aria-label='Columns']")!;
+    expect(columnsTrigger).not.toBeNull();
+    await act(async () => {
+      columnsTrigger.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, ctrlKey: false }));
+      columnsTrigger.click();
+    });
+    const menuItems = [...document.body.querySelectorAll<HTMLElement>("[role='menuitemcheckbox']")];
+    const statusItem = menuItems.find((el) => el.textContent?.trim() === "Status")!;
+    const lastRunItem = menuItems.find((el) => el.textContent?.trim() === "Last run")!;
+    await act(async () => {
+      statusItem.click();
+    });
+    await act(async () => {
+      lastRunItem.click();
+    });
+
+    const rows = [...container.querySelectorAll("tbody tr")];
+    const runnerRow = rows.find((row) => row.textContent?.includes("Runner"))!;
+    expect(runnerRow.textContent).toContain("live");
+    expect(runnerRow.textContent).not.toContain("running");
+    expect(runnerRow.textContent).toContain("2m ago");
+    const pausedRow = rows.find((row) => row.textContent?.includes("Paused Bot"))!;
+    expect(pausedRow.textContent).toContain("live");
+    expect(pausedRow.textContent).toContain("paused");
+    localStorage.clear();
   });
 });

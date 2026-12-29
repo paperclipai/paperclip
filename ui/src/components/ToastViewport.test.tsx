@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
 import { act, useEffect } from "react";
 import { createRoot } from "react-dom/client";
+import { MemoryRouter } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
+import { DialogProvider, useDialogActions } from "../context/DialogContext";
 import { ToastProvider, useToastActions, type ToastInput } from "../context/ToastContext";
 import { ToastViewport } from "./ToastViewport";
 import { replayLeaks } from "@/lib/analytics/replay-recording.test-utils";
@@ -66,6 +68,162 @@ describe("toast session replay", () => {
   });
 });
 
+describe("toast markdown rendering", () => {
+  it("renders markdown formatting, links, headings, lists, code blocks, and inert image references when bodyFormat is markdown", () => {
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    try {
+      act(() => root.render(
+        <ToastProvider>
+          <Notify
+            toast={{
+              title: "Alex Example",
+              body: "## Ready **for review**\nSee [the plan](/plan), [docs](https://example.com/docs), and [record](/PAP/records/item/r1).\n\n- Check `pnpm verify`\n- ~~Old item~~ *updated*\n\n```ts\nconst ok = true;\n```\n\n![Preview](https://example.com/preview.png)",
+              bodyFormat: "markdown",
+            }}
+          />
+        </ToastProvider>,
+      ));
+
+      expect(Array.from(container.querySelectorAll("strong")).map((el) => el.textContent)).toEqual(["for review"]);
+      expect(Array.from(container.querySelectorAll("code")).map((el) => el.textContent)).toEqual([
+        "pnpm verify",
+        "const ok = true;\n",
+      ]);
+      expect(container.querySelector(".paperclip-markdown-codeblock-actions")).toBeNull();
+      expect(container.querySelector("h2")?.textContent).toBe("Ready for review");
+      expect(container.querySelector("del")?.textContent).toBe("Old item");
+      expect(container.querySelector("em")?.textContent).toBe("updated");
+      expect(container.querySelectorAll("ul li")).toHaveLength(2);
+
+      const links = Array.from(container.querySelectorAll("a"));
+      expect(links.map((a) => [a.textContent, a.getAttribute("href")])).toEqual([
+        ["the plan", "/plan"],
+        ["docs", "https://example.com/docs"],
+        ["record", "/PAP/records/item/r1"],
+      ]);
+      expect(links[1]?.getAttribute("target")).toBe("_blank");
+
+      expect(container.querySelector("img")).toBeNull();
+      expect(container.querySelector("[data-markdown-image-reference]")?.textContent).toContain("Image: Preview");
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  it("wraps markdown tables in a horizontally scrollable container", () => {
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    try {
+      act(() => root.render(
+        <ToastProvider>
+          <Notify
+            toast={{
+              title: "Report",
+              body: "| Col A | Col B | Col C |\n| --- | --- | --- |\n| one | two | three |",
+              bodyFormat: "markdown",
+            }}
+          />
+        </ToastProvider>,
+      ));
+
+      const scrollWrapper = container.querySelector(".paperclip-markdown-table-scroll");
+      expect(scrollWrapper).not.toBeNull();
+      expect(scrollWrapper?.className).toContain("overflow-x-auto");
+      expect(scrollWrapper?.querySelector("table")).not.toBeNull();
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  it("keeps /api attachment links as native anchors and preserves table scroll DOM nodes across sibling toast updates", () => {
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    let pushRef: ((toast: ToastInput) => string | null) | null = null;
+    function Harness() {
+      const { pushToast } = useToastActions();
+      pushRef = pushToast;
+      return <ToastViewport />;
+    }
+    try {
+      act(() => root.render(<ToastProvider><Harness /></ToastProvider>));
+      act(() => {
+        pushRef?.({
+          title: "Files",
+          body: "Download [report.pdf](/api/attachments/att-1/content)\n\n| A | B |\n| - | - |\n| 1 | 2 |",
+          bodyFormat: "markdown",
+          ttlMs: 0,
+        });
+      });
+
+      const link = container.querySelector("a");
+      expect(link?.getAttribute("href")).toBe("/api/attachments/att-1/content");
+      const scrollWrapperBefore = container.querySelector(".paperclip-markdown-table-scroll");
+      expect(scrollWrapperBefore).not.toBeNull();
+
+      act(() => {
+        pushRef?.({ title: "Second toast", body: "Ping", ttlMs: 0 });
+      });
+
+      const scrollWrapperAfter = container.querySelector(".paperclip-markdown-table-scroll");
+      expect(scrollWrapperAfter).toBe(scrollWrapperBefore);
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  it("preserves literal markdown characters in toast titles and plain-text toasts", () => {
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    try {
+      act(() => root.render(
+        <ToastProvider>
+          <Notify
+            toast={{
+              title: "Fix [UI](https://evil.example) *regression* in `toast`",
+              body: "Keep [label](https://example.com), **stars**, and `backticks` literal",
+            }}
+          />
+        </ToastProvider>,
+      ));
+
+      expect(container.querySelector("a")).toBeNull();
+      expect(container.querySelector("strong")).toBeNull();
+      expect(container.querySelector("em")).toBeNull();
+      expect(container.querySelector("code")).toBeNull();
+      expect(container.textContent).toContain("Fix [UI](https://evil.example) *regression* in `toast`");
+      expect(container.textContent).toContain("Keep [label](https://example.com), **stars**, and `backticks` literal");
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
+  it("neutralizes unsafe markdown link protocols and preserves session replay masking", () => {
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    try {
+      act(() => root.render(
+        <ToastProvider>
+          <Notify
+            toast={{
+              title: "Secret title",
+              body: "Check [bad link](javascript:alert(1)) for **secret-body**",
+              bodyFormat: "markdown",
+            }}
+          />
+        </ToastProvider>,
+      ));
+
+      expect(container.querySelector("a")).toBeNull();
+      expect(container.textContent).toContain("bad link");
+      expect(replayLeaks("Secret title", container)).toEqual({ rendered: true, recorded: false });
+      expect(replayLeaks("secret-body", container)).toEqual({ rendered: true, recorded: false });
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+});
+
 describe("mobile bottom nav clearance and viewport fit", () => {
   it("lifts toasts above MobileBottomNav on mobile and constrains width inside narrow viewports", () => {
     const container = document.createElement("div");
@@ -82,6 +240,64 @@ describe("mobile bottom nav clearance and viewport fit", () => {
       expect(classes).toContain("bottom-(--mobile-nav-overlay-bottom)");
       expect(classes).toContain("md:bottom-3");
       expect(classes).not.toContain("w-full");
+    } finally { act(() => root.unmount()); }
+  });
+});
+
+describe("onboarding toast suppression", () => {
+  it("hides toasts on /onboarding until the onboarding route overlay is dismissed", () => {
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    let dismissRoute!: () => void;
+    function Controls() {
+      const { setOnboardingRouteDismissed } = useDialogActions();
+      dismissRoute = () => setOnboardingRouteDismissed(true);
+      return null;
+    }
+    try {
+      act(() => root.render(
+        <MemoryRouter initialEntries={["/PAP/onboarding"]}>
+          <DialogProvider>
+            <ToastProvider>
+              <Controls />
+              <Notify toast={{ title: "Ava is ready", tone: "success" }} />
+            </ToastProvider>
+          </DialogProvider>
+        </MemoryRouter>,
+      ));
+      expect(container.querySelector("aside")).toBeNull();
+      act(() => dismissRoute());
+      expect(container.textContent).toContain("Ava is ready");
+    } finally { act(() => root.unmount()); }
+  });
+
+  it("hides toasts while the onboarding modal is open on another route", () => {
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    let openModal!: () => void;
+    let closeModal!: () => void;
+    function Controls() {
+      const { openOnboarding, closeOnboarding } = useDialogActions();
+      openModal = () => openOnboarding();
+      closeModal = () => closeOnboarding();
+      return null;
+    }
+    try {
+      act(() => root.render(
+        <MemoryRouter initialEntries={["/PAP/dashboard"]}>
+          <DialogProvider>
+            <ToastProvider>
+              <Controls />
+              <Notify toast={{ title: "Ava is ready", tone: "success" }} />
+            </ToastProvider>
+          </DialogProvider>
+        </MemoryRouter>,
+      ));
+      expect(container.textContent).toContain("Ava is ready");
+      act(() => openModal());
+      expect(container.querySelector("aside")).toBeNull();
+      act(() => closeModal());
+      expect(container.textContent).toContain("Ava is ready");
     } finally { act(() => root.unmount()); }
   });
 });

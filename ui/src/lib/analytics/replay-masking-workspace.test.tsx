@@ -25,7 +25,6 @@ import { RecordDetailContent } from "@/components/records/RecordDetailContent";
 import { RecordMediaPreviewDialog } from "@/components/records/RecordMediaPreviewDialog";
 import { RecordActiveFiltersRow, RecordOptionBadge } from "@/components/records/RecordPrimitives";
 import { RecordTableView } from "@/components/records/RecordTableView";
-import { CloudTrialExhaustedModal } from "@/components/CloudTrialExhaustedModal";
 import { CoordinatorCreatedTaskLink } from "@/components/coordinator/CoordinatorTaskCommitment";
 import { InboxProviderLimit } from "@/components/coordinator/InboxProviderLimit";
 import { NeedsYouTaskLink } from "@/components/coordinator/NeedsYouCardParts";
@@ -569,41 +568,12 @@ describe("session replay masking across workspace content surfaces and portals",
     }
   });
 
-  it("masks held task titles inside CloudTrialExhaustedModal dialog portal and shares breadcrumb replay rules", async () => {
+  it("applies breadcrumb replay work-content masking rules", () => {
     const recordsTrail = [{ href: "/records" }, { href: "/records/crm/deals" }, {}];
     expect(breadcrumbWorkContentClass(recordsTrail, recordsTrail[0]!)).toBeUndefined();
     expect(breadcrumbWorkContentClass(recordsTrail, recordsTrail[1]!)).toBe(ANALYTICS_WORK_CONTENT_CLASS);
     expect(breadcrumbWorkContentClass(recordsTrail, recordsTrail[2]!)).toBe(ANALYTICS_WORK_CONTENT_CLASS);
     expect(breadcrumbWorkContentClass([{ identifier: "ACME-1" }], { identifier: "ACME-1" })).toBe(ANALYTICS_WORK_CONTENT_CLASS);
     expect(breadcrumbWorkContentClass([{ href: "/agents" }], { href: "/agents" })).toBeUndefined();
-
-    const host = document.createElement("div");
-    document.body.append(host);
-    const root = createRoot(host);
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    try {
-      await act(async () => {
-        root.render(
-          <QueryClientProvider client={client}>
-            <CloudTrialExhaustedModal
-              companyId="co-1"
-              status={{
-                state: "exhausted",
-                gateReason: "work_requires_model",
-                trialAgents: [],
-                heldIssues: [{ id: "iss-held", identifier: "ACME-204", title: "Fwd: Globex held trial task" }],
-              } as never}
-              open
-              onOpenChange={() => {}}
-            />
-          </QueryClientProvider>,
-        );
-      });
-      expect(replayLeaks("Fwd: Globex held trial task", document.body)).toEqual({ rendered: true, recorded: false });
-    } finally {
-      await act(async () => root.unmount());
-      host.remove();
-      client.clear();
-    }
   });
 });

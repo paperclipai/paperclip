@@ -350,6 +350,7 @@ export async function prepareAcpxRuntimeSandbox(input: {
   /** Public operations on the runner-owned Paperclip MCP bridge only. */
   tools?: readonly Readonly<Record<string, unknown>>[];
   providerPolicy?: AcpxProviderRuntimePolicy;
+  platform?: NodeJS.Platform;
 }): Promise<AcpxRuntimeSandbox> {
   if (input.agent === "pi" && (input.providerPolicy === undefined || typeof input.providerPolicy.readOnly !== "boolean")) {
     throw new Error("Pi admission requires an explicit task execution policy");
@@ -462,24 +463,28 @@ export async function prepareAcpxRuntimeSandbox(input: {
   if (input.agent === "grok") {
     // Native project rules merge with global rules. Ask rules win over project
     // allows, keeping operation approval at the runner's authenticated boundary.
-    await writePrivateFile(join(agentHomeDirectory, "config.toml"), [
-      `disable_web_search = ${input.binding.grokDisableWebSearch === true}`,
-      "[permission]",
-      'ask = ["Bash", "Read", "Edit", "Grep", "MCPTool", "WebFetch", "WebSearch"]',
-      "[ui]", 'permission_mode = "ask"',
-      "[compat.claude]", "hooks = false", "mcps = false",
-      "[compat.cursor]", "hooks = false", "mcps = false",
-      "[managed_mcps]", "enabled = false", "gateway_tools_enabled = false",
-      "[toolset.bash]", "login_shell_capture = false",
-      "[shell_environment_policy]", 'exclude = ["XAI_API_KEY"]',
-      "[subagents]", "enabled = true",
-      "[workflows]", "enabled = false",
-      "[goal]", "enabled = false", "",
-    ].join("\n"));
     // Always-approve may otherwise be enabled by compatible project settings.
     // Even approve-all runs use one host decision per requested operation.
-    await writePrivateFile(join(agentHomeDirectory, "requirements.toml"),
-      `${input.binding.grokDisableWebSearch === true ? "disable_web_search = true\n" : ""}[ui]\ndisable_bypass_permissions_mode = true\n`);
+    const grokConfigResults = await Promise.allSettled([
+      writePrivateFile(join(agentHomeDirectory, "config.toml"), [
+        `disable_web_search = ${input.binding.grokDisableWebSearch === true}`,
+        "[permission]",
+        'ask = ["Bash", "Read", "Edit", "Grep", "MCPTool", "WebFetch", "WebSearch"]',
+        "[ui]", 'permission_mode = "ask"',
+        "[compat.claude]", "hooks = false", "mcps = false",
+        "[compat.cursor]", "hooks = false", "mcps = false",
+        "[managed_mcps]", "enabled = false", "gateway_tools_enabled = false",
+        "[toolset.bash]", "login_shell_capture = false",
+        "[shell_environment_policy]", 'exclude = ["XAI_API_KEY"]',
+        "[subagents]", "enabled = true",
+        "[workflows]", "enabled = false",
+        "[goal]", "enabled = false", "",
+      ].join("\n")),
+      writePrivateFile(join(agentHomeDirectory, "requirements.toml"),
+        `${input.binding.grokDisableWebSearch === true ? "disable_web_search = true\n" : ""}[ui]\ndisable_bypass_permissions_mode = true\n`),
+    ]);
+    const failedGrokConfig = grokConfigResults.find((result): result is PromiseRejectedResult => result.status === "rejected");
+    if (failedGrokConfig !== undefined) throw failedGrokConfig.reason;
   }
   if (input.agent === "pi") {
     await writePrivateFile(
@@ -605,6 +610,9 @@ export async function prepareAcpxRuntimeSandbox(input: {
         }
       : {}),
   });
+  if (input.agent === "antigravity" && (input.platform ?? process.platform) === "linux") {
+    await installAntigravityToolMemoryPreference(homeDirectory, launchEnvironment);
+  }
   validateEnvironmentSize(launchEnvironment);
   const persistedEnvironment = Object.fromEntries(
     Object.entries(launchEnvironment).filter(
@@ -777,6 +785,40 @@ async function writeAntigravityOwnedConfiguration(
       userSettings: { ...existingUserSettings, useAiCredits: usePaidCredits },
     })}\n`,
   );
+}
+
+const ANTIGRAVITY_TOOL_OOM_SCRIPT_NAME = ".paperclip-tool-oom.sh";
+const ANTIGRAVITY_TOOL_OOM_SCRIPT =
+  "{ printf '1000\\n' > /proc/self/oom_score_adj; } 2>/dev/null || true\n";
+
+/**
+ * Prefer shell tool subprocesses over the Antigravity CLI as Linux OOM victims.
+ * The native `agy` binary does not read bash/zsh startup files, so it keeps its
+ * inherited `oom_score_adj` (0) while `run_command` shells raise theirs to 1000.
+ */
+async function installAntigravityToolMemoryPreference(
+  homeDirectory: string,
+  launchEnvironment: NodeJS.ProcessEnv,
+): Promise<void> {
+  try {
+    const scriptPath = join(homeDirectory, ANTIGRAVITY_TOOL_OOM_SCRIPT_NAME);
+    await writePrivateFile(scriptPath, ANTIGRAVITY_TOOL_OOM_SCRIPT);
+    if (launchEnvironment.BASH_ENV === undefined) {
+      launchEnvironment.BASH_ENV = scriptPath;
+    }
+    for (const rcName of [".bashrc", ".zshenv"] as const) {
+      const rcPath = join(homeDirectory, rcName);
+      const exists = await lstat(rcPath).then(
+        () => true,
+        (error: NodeJS.ErrnoException) => error.code !== "ENOENT",
+      );
+      if (!exists) {
+        await writePrivateFile(rcPath, ANTIGRAVITY_TOOL_OOM_SCRIPT);
+      }
+    }
+  } catch {
+    // Keep launch available if the optional tool OOM preference hook cannot be written.
+  }
 }
 
 function validateEnvironmentSize(environment: NodeJS.ProcessEnv): void {

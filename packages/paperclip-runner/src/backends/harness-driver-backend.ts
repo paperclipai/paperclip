@@ -16,7 +16,11 @@ import type {
   OpenNativeSessionInput,
   PersistedNativeSession,
 } from "../contracts/native-session-backend.js";
-import { NativeSessionProtocolIntegrityError } from "../contracts/native-session-backend.js";
+import {
+  NATIVE_RESTART_INTERRUPTION_CODE,
+  NativeSessionProtocolIntegrityError,
+} from "../contracts/native-session-backend.js";
+import { forwardSessionConsumptionFailureCause } from "../native-session-consumption-cause.js";
 import type { NativeRunRuntimeGrant } from "../contracts/runtime-context.js";
 import type {
   PrpEvent,
@@ -201,6 +205,7 @@ export class HarnessDriverBackend implements NativeSessionBackend {
         recoveredTerminal,
         (await this.#driver.descriptor()).capabilities.steering,
         this.terminalDrainTimeoutMs,
+        options.normalizeReplayPayload,
       ),
     };
   }
@@ -461,6 +466,7 @@ class HarnessNativeSession implements NativeSession {
     terminal?: PrpTerminalState | null,
     steeringSupported = false,
     private readonly terminalDrainTimeoutMs?: number,
+    private readonly normalizeReplayPayload?: NativeSessionRecoveryOptions["normalizeReplayPayload"],
   ) {
     this.#steeringSupported = steeringSupported;
     this.#input = structuredClone(input);
@@ -664,24 +670,29 @@ class HarnessNativeSession implements NativeSession {
           const disposition =
             snapshot.semanticResult?.result.reportedWorkDisposition ??
             "yielded";
-          if (event.payload.awaitingProviderTurn !== true) this.#terminal = {
-            schema: "paperclip.prp.terminal.v1",
-            turnTerminalState:
-              event.eventType === "turn.completed"
-                ? "completed"
-                : event.eventType === "turn.failed"
-                  ? "failed"
-                  : event.eventType === "turn.interrupted"
-                    ? "interrupted"
+          if (
+            event.payload.awaitingProviderTurn !== true &&
+            !isEventConsumptionRestoreFailure(event)
+          ) {
+            this.#terminal = {
+              schema: "paperclip.prp.terminal.v1",
+              turnTerminalState:
+                event.eventType === "turn.completed"
+                  ? "completed"
+                  : event.eventType === "turn.failed"
+                    ? "failed"
+                    : event.eventType === "turn.interrupted"
+                      ? "interrupted"
+                      : "cancelled",
+              runTerminalState:
+                event.eventType === "turn.completed"
+                  ? "succeeded"
+                  : event.eventType === "turn.failed"
+                    ? "failed"
                     : "cancelled",
-            runTerminalState:
-              event.eventType === "turn.completed"
-                ? "succeeded"
-                : event.eventType === "turn.failed"
-                  ? "failed"
-                  : "cancelled",
-            reportedWorkDisposition: disposition,
-          };
+              reportedWorkDisposition: disposition,
+            };
+          }
         }
         yield structuredClone(event);
       }
@@ -829,6 +840,7 @@ class HarnessNativeSession implements NativeSession {
         input.signal.reason ?? new Error("native session cancellation aborted")
       );
     }
+    forwardSessionConsumptionFailureCause(this, this.#session);
     // This flag is the adapter's synchronous publication boundary. Provider
     // interruption happens afterward as passive cleanup, so a slow or broken
     // transport cannot synthesize or publish new accepted output for the turn.
@@ -908,6 +920,37 @@ class HarnessNativeSession implements NativeSession {
   async snapshot(options?: NativeSessionSnapshotOptions): Promise<PersistedNativeSession> {
     this.#assertProtocolIntegrity();
     const snapshot = await this.#harnessSnapshot(options?.sourceSeq);
+    return this.#projectSnapshot(snapshot);
+  }
+
+  recoverySnapshot(saved: PersistedNativeSession) {
+    return this.#withProtocolIntegrity(async () => this.#verifyRecovery(saved, await this.#harnessSnapshot()));
+  }
+
+  #verifyRecovery(saved: PersistedNativeSession, snapshot: PersistedHarnessSession) {
+    const checkpoint = this.#projectSnapshot(snapshot);
+    if (!this.#session.replaysSettledResult || !saved.semanticResult ||
+        saved.terminal?.turnTerminalState !== "completed" || saved.activeTurnId !== null ||
+        saved.terminalTurns?.length !== 1) {
+      return { checkpoint, settledResultTurnId: null };
+    }
+    const savedTurn = saved.terminalTurns[0]!;
+    const replayedTurn = checkpoint.terminalTurns?.[0];
+    const normalizedResult = (result: PrpEvent["payload"]) => canonicalJson(this.normalizeReplayPayload?.(result) ?? result);
+    if (!snapshot.semanticResult || !checkpoint.semanticResult) {
+      throw new NativeSessionProtocolIntegrityError("source_event_replay_conflict", "Successful replay of a settled turn omitted its required result.");
+    }
+    if (!savedTurn.turnId || snapshot.semanticResult.turnId !== savedTurn.turnId ||
+        checkpoint.activeTurnId !== null || checkpoint.terminalTurns?.length !== 1 ||
+        replayedTurn?.turnId !== savedTurn.turnId || replayedTurn.fingerprint !== savedTurn.fingerprint ||
+        normalizedResult(checkpoint.semanticResult) !== normalizedResult(saved.semanticResult) ||
+        canonicalJson(checkpoint.terminal) !== canonicalJson(saved.terminal)) {
+      throw new NativeSessionProtocolIntegrityError("source_event_replay_conflict", "Recovered completion differs from the saved terminal turn.");
+    }
+    return { checkpoint, settledResultTurnId: savedTurn.turnId };
+  }
+
+  #projectSnapshot(snapshot: PersistedHarnessSession): PersistedNativeSession {
     return {
       backendKind: "runner",
       driverKind: snapshot.driverKind,
@@ -964,6 +1007,7 @@ class HarnessNativeSession implements NativeSession {
   }
 
   close(input: { reason: string }) {
+    forwardSessionConsumptionFailureCause(this, this.#session);
     return this.#session.close({ ...input, retainUnsettledRemoteRunner: !this.#stopRequested && this.#protocolIntegrityFailure === null });
   }
 }
@@ -972,6 +1016,15 @@ function plainRecord(value: unknown): Record<string, unknown> | null {
   return typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null;
+}
+
+function isEventConsumptionRestoreFailure(event: PrpEvent): boolean {
+  if (event.eventType !== "turn.failed") return false;
+  const err = plainRecord(event.payload.error);
+  return (
+    err?.code === NATIVE_RESTART_INTERRUPTION_CODE &&
+    err.eventConsumptionFailure === true
+  );
 }
 
 export function createHarnessDriverBackend(

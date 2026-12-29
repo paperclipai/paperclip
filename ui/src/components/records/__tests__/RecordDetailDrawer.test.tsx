@@ -6,6 +6,7 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CompanyRecordDetail, RecordColumn, RecordDatabase } from "@paperclipai/shared";
 import { RecordDetailDrawer } from "@/components/records/RecordDetailContent";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;

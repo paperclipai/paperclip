@@ -1,0 +1,46 @@
+// @vitest-environment jsdom
+import { expect, it } from "vitest";
+import { bindTaskViewport } from "./task-viewport";
+
+it("tracks mobile and keyboard changes across overlapping task mounts without watching descendants", async () => {
+  const root = document.documentElement;
+  const shell = document.createElement("div");
+  shell.className = "paperclip-app-shell";
+  const chat = document.createElement("div");
+  chat.dataset.taskChatShell = "";
+  const classic = document.createElement("div");
+  classic.dataset.classicTaskShell = "";
+  shell.append(chat, classic);
+  document.body.append(shell);
+  const fixed = () => root.hasAttribute("data-fixed-task-viewport");
+  const releaseChat = bindTaskViewport(chat);
+  const releaseClassic = bindTaskViewport(classic);
+  expect(fixed()).toBe(false);
+  expect(shell.hasAttribute("data-layout-chat")).toBe(true);
+  expect(shell.hasAttribute("data-layout-classic")).toBe(true);
+  shell.dataset.mobile = "true";
+  await Promise.resolve();
+  expect(fixed()).toBe(true);
+  classic.dataset.taskChatShell = "";
+  await Promise.resolve();
+  releaseChat?.();
+  expect(shell.hasAttribute("data-layout-chat")).toBe(true);
+  expect(fixed()).toBe(true);
+  delete classic.dataset.taskChatShell;
+  await Promise.resolve();
+  expect(shell.hasAttribute("data-layout-chat")).toBe(false);
+  expect(fixed()).toBe(false);
+  shell.dataset.keyboardOpen = "true";
+  await Promise.resolve();
+  expect(fixed()).toBe(true);
+  delete shell.dataset.keyboardOpen;
+  await Promise.resolve();
+  expect(fixed()).toBe(false);
+  shell.dataset.keyboardOpen = "true";
+  await Promise.resolve();
+  expect(fixed()).toBe(true);
+  releaseClassic?.();
+  expect(shell.hasAttribute("data-layout-classic")).toBe(false);
+  expect(fixed()).toBe(false);
+  shell.remove();
+});

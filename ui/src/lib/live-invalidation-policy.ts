@@ -189,6 +189,10 @@ const VISIBLE_ROW_DETAIL_DIRECT_ACTIVITY_ACTIONS = new Set([
   "issue.approval_unlinked",
   "issue.monitor_scheduled",
   "issue.monitor_cleared",
+  "issue.timer_scheduled",
+  "issue.timer_rescheduled",
+  "issue.timer_cancelled",
+  "issue.timer_triggered",
   "board.task.handed_off",
 ]);
 
@@ -493,8 +497,9 @@ export function shouldRefreshOnboardingFirstTask(
   queryClient: QueryClient,
   companyId: string,
   action: string | null,
+  entityId?: string | null,
 ): boolean {
-  const cached = queryClient.getQueryData<Array<{ originKind?: string | null; status?: string | null }>>(
+  const cached = queryClient.getQueryData<Array<{ id: string; originKind?: string | null; status?: string | null }>>(
     queryKeys.issues.onboardingFirstTask(companyId),
   );
   if (!cached) return false;
@@ -503,6 +508,7 @@ export function shouldRefreshOnboardingFirstTask(
   }
   const hasUnfinished = cached.some(
     (issue) =>
+      (!entityId || issue.id === entityId) &&
       issue.originKind === ONBOARDING_FIRST_TASK_ORIGIN_KIND &&
       issue.status !== "done" &&
       issue.status !== "cancelled",
@@ -601,6 +607,9 @@ const NON_PARTICIPATION_UNTRACKED_ISSUE_ACTIONS = new Set([
   "issue.released",
   "issue.deleted",
   "issue.comment_cancelled",
+  "issue.comment_reaction_added",
+  "issue.comment_reaction_removed",
+  "issue.chat_settings_updated",
   "issue.thread_interaction_updated",
   "issue.thread_interaction_resolved",
   "issue.thread_interaction_expired",

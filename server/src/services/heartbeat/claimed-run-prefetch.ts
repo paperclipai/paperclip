@@ -1,7 +1,8 @@
 import { and, eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agents, chatActions, heartbeatRuns, issues } from "@paperclipai/db";
+import { agents, chatActions, heartbeatRuns, issues, projectWorkspaces } from "@paperclipai/db";
 import { CHAT_COMPLETION_WAKE_REASON } from "../chat-completion-delivery.js";
+import { retryIdempotentDatabaseOperation, retryIdempotentDatabaseWave } from "../../database-retry.js";
 import { parseObject } from "../../adapters/utils.js";
 
 function readNonEmptyString(value: unknown): string | null {
@@ -85,14 +86,16 @@ export async function readIssueConversationIdentity(
   companyId: string,
   issueId: string,
 ): Promise<ConversationIdentityRow | null> {
-  return db
-    .select({
-      conversationAgentId: issues.conversationAgentId,
-      conversationUserId: issues.conversationUserId,
-    })
-    .from(issues)
-    .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))
-    .then((rows) => rows[0] ?? null);
+  return retryIdempotentDatabaseOperation(() =>
+    db
+      .select({
+        conversationAgentId: issues.conversationAgentId,
+        conversationUserId: issues.conversationUserId,
+      })
+      .from(issues)
+      .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))
+      .then((rows) => rows[0] ?? null),
+  );
 }
 
 export async function readWakeupActionIsFailedRunRetry(
@@ -100,12 +103,14 @@ export async function readWakeupActionIsFailedRunRetry(
   wakeupRequestId: string | null,
 ): Promise<boolean> {
   if (!wakeupRequestId) return false;
-  return db
-    .select({ kind: chatActions.kind })
-    .from(chatActions)
-    .where(eq(chatActions.id, wakeupRequestId))
-    .limit(1)
-    .then((rows) => rows[0]?.kind === "failed_run_retry");
+  return retryIdempotentDatabaseOperation(() =>
+    db
+      .select({ kind: chatActions.kind })
+      .from(chatActions)
+      .where(eq(chatActions.id, wakeupRequestId))
+      .limit(1)
+      .then((rows) => rows[0]?.kind === "failed_run_retry"),
+  );
 }
 
 export type InitialRunAttemptResult =
@@ -142,15 +147,17 @@ export async function loadInitialRunAttempt(params: {
     const hintedIssueId = readNonEmptyString(hintedContext.issueId);
     const hintedHasChatFailedRunRetryKey = Object.hasOwn(hintedContext, "chatFailedRunRetry");
     const [suppressionRes, runRes, conversationIdentityRes, failedRetryRes] = await params.timeInitialWave(() =>
-      Promise.allSettled([
-        params.getSchedulingSuppression(),
-        params.getRun(params.runId),
-        hintedIssueId
-          ? readIssueConversationIdentity(params.db, prefetched.run.companyId, hintedIssueId)
-          : Promise.resolve(null),
-        !hintedHasChatFailedRunRetryKey
-          ? readWakeupActionIsFailedRunRetry(params.db, prefetched.run.wakeupRequestId)
-          : Promise.resolve(false),
+      retryIdempotentDatabaseWave([
+        () => params.getSchedulingSuppression(),
+        () => params.getRun(params.runId),
+        () =>
+          hintedIssueId
+            ? readIssueConversationIdentity(params.db, prefetched.run.companyId, hintedIssueId)
+            : Promise.resolve(null),
+        () =>
+          !hintedHasChatFailedRunRetryKey
+            ? readWakeupActionIsFailedRunRetry(params.db, prefetched.run.wakeupRequestId)
+            : Promise.resolve(false),
       ]),
     );
     if (suppressionRes.status === "rejected") throw suppressionRes.reason;
@@ -181,7 +188,7 @@ export async function loadInitialRunAttempt(params: {
   }
 
   const [suppressionRes, runRes] = await params.timeInitialWave(() =>
-    Promise.allSettled([params.getSchedulingSuppression(), params.getRun(params.runId)]),
+    retryIdempotentDatabaseWave([() => params.getSchedulingSuppression(), () => params.getRun(params.runId)]),
   );
   if (suppressionRes.status === "rejected") throw suppressionRes.reason;
   if (suppressionRes.value.suppressed) {
@@ -213,13 +220,17 @@ export async function settleWorkspaceAndContextWave<TWorkspace, TIssue, TDeps, T
   experimentalInstanceSettings: TSettings;
   taskSession: TTaskSession;
 }> {
-  const [workspaceRes, issueContextRes, dependencyRes, settingsRes, taskSessionRes] = await Promise.allSettled([
-    params.loadWorkspaceSelection(),
-    params.loadIssueContext(),
-    params.loadDependencyReadiness(),
-    params.loadExperimentalSettings(),
-    params.loadTaskSession ? params.loadTaskSession() : Promise.resolve(null as TTaskSession),
-  ]);
+  const [workspaceRes, issueContextRes, dependencyRes, settingsRes, taskSessionRes] =
+    await retryIdempotentDatabaseWave(
+      [
+        params.loadWorkspaceSelection,
+        params.loadIssueContext,
+        params.loadDependencyReadiness,
+        params.loadExperimentalSettings,
+        params.loadTaskSession ? params.loadTaskSession : () => Promise.resolve(null as TTaskSession),
+      ],
+      { nonRetriedIndices: [0] },
+    );
   if (workspaceRes.status === "rejected") throw workspaceRes.reason;
   if (issueContextRes.status === "rejected") throw issueContextRes.reason;
   if (dependencyRes.status === "rejected") throw dependencyRes.reason;
@@ -228,7 +239,7 @@ export async function settleWorkspaceAndContextWave<TWorkspace, TIssue, TDeps, T
 
   let issueContext = issueContextRes.value;
   if (params.shouldRefetchIssueContext()) {
-    issueContext = await params.loadIssueContext();
+    issueContext = await retryIdempotentDatabaseOperation(() => params.loadIssueContext());
   }
   return {
     freshWorkspace: workspaceRes.value,
@@ -299,5 +310,166 @@ export async function executePostCheckoutPreparationWave<
     identity: identityRes.value,
     workspaceAndTrust: workspaceAndTrustRes.value,
     earlySshAuth: earlySshAuthRes.value,
+  };
+}
+
+export interface PostCheckoutReadPrefetchScope {
+  taskProjectId: string | null;
+  executionWorkspaceId: string | null | undefined;
+  projectWorkspaceId: string | null | undefined;
+  taskEnvironmentId: string | null;
+}
+
+export interface PostCheckoutReadPrefetch<TRoutineEnv, TWorkspaceReads, TSshAuth> {
+  scope: PostCheckoutReadPrefetchScope;
+  routineEnvPromise: Promise<TRoutineEnv>;
+  workspaceReadsPromise: Promise<TWorkspaceReads>;
+  earlySshAuthPromise: Promise<TSshAuth> | undefined;
+  drain: () => Promise<unknown>;
+}
+
+/** Starts read-only post-checkout preparation queries in parallel with issue
+ * checkout. Attaches rejection handlers immediately so aborting before the wave
+ * consumes them never emits an unhandled rejection; callers must drain on error
+ * or scope mismatch. */
+export function startReadOnlyPostCheckoutPrefetch<TRoutineEnv, TWorkspaceReads, TSshAuth>(params: {
+  scope: PostCheckoutReadPrefetchScope;
+  loadRoutineEnv: () => Promise<TRoutineEnv>;
+  loadWorkspaceReads: () => Promise<TWorkspaceReads>;
+  loadEarlySshAuth?: () => Promise<TSshAuth>;
+}): PostCheckoutReadPrefetch<TRoutineEnv, TWorkspaceReads, TSshAuth> {
+  const routineEnvPromise = params.loadRoutineEnv();
+  const workspaceReadsPromise = params.loadWorkspaceReads();
+  const earlySshAuthPromise = params.loadEarlySshAuth ? params.loadEarlySshAuth() : undefined;
+  routineEnvPromise.catch(() => {});
+  workspaceReadsPromise.catch(() => {});
+  earlySshAuthPromise?.catch(() => {});
+  return {
+    scope: params.scope,
+    routineEnvPromise,
+    workspaceReadsPromise,
+    earlySshAuthPromise,
+    drain: () => Promise.allSettled([routineEnvPromise, workspaceReadsPromise, earlySshAuthPromise]),
+  };
+}
+
+export async function selectReusablePostCheckoutPrefetch<TRoutineEnv, TWorkspaceReads, TSshAuth>(
+  prefetch: PostCheckoutReadPrefetch<TRoutineEnv, TWorkspaceReads, TSshAuth> | null,
+  currentScope: PostCheckoutReadPrefetchScope,
+): Promise<PostCheckoutReadPrefetch<TRoutineEnv, TWorkspaceReads, TSshAuth> | null> {
+  if (!prefetch) return null;
+  const matches =
+    prefetch.scope.taskProjectId === currentScope.taskProjectId &&
+    prefetch.scope.executionWorkspaceId === currentScope.executionWorkspaceId &&
+    prefetch.scope.projectWorkspaceId === currentScope.projectWorkspaceId &&
+    prefetch.scope.taskEnvironmentId === currentScope.taskEnvironmentId;
+  if (matches) return prefetch;
+  await prefetch.drain();
+  return null;
+}
+
+export function loadPostCheckoutWorkspaceReads<TBoundWorkspace, TProjectContext>(params: {
+  db: Db;
+  companyId: string;
+  issueId: string | null;
+  externalProvider: unknown;
+  scope: {
+    taskProjectId: string | null;
+    executionWorkspaceId: string | null | undefined;
+    projectWorkspaceId: string | null | undefined;
+  };
+  timeWorkspaceContext: <T>(work: () => Promise<T>) => Promise<T>;
+  getStoredExecutionWorkspace: (companyId: string, executionWorkspaceId: string) => Promise<TBoundWorkspace | null>;
+  loadProjectContext: (projectId: string | null | undefined) => Promise<TProjectContext>;
+}) {
+  const { db, companyId, issueId, externalProvider, scope, timeWorkspaceContext, getStoredExecutionWorkspace, loadProjectContext } = params;
+  return Promise.all([
+    issueId && !externalProvider
+      ? timeWorkspaceContext(() =>
+          retryIdempotentDatabaseOperation(() =>
+            db
+              .select({ intent: issues.workspaceSelection })
+              .from(issues)
+              .where(and(eq(issues.id, issueId), eq(issues.companyId, companyId))),
+          ),
+        )
+      : Promise.resolve([]),
+    !externalProvider && scope.executionWorkspaceId
+      ? timeWorkspaceContext(() =>
+          retryIdempotentDatabaseOperation(() =>
+            getStoredExecutionWorkspace(companyId, scope.executionWorkspaceId!),
+          ),
+        )
+      : Promise.resolve(null as TBoundWorkspace | null),
+    !externalProvider && !scope.executionWorkspaceId && scope.projectWorkspaceId
+      ? timeWorkspaceContext(() =>
+          retryIdempotentDatabaseOperation(() =>
+            db
+              .select({ projectId: projectWorkspaces.projectId })
+              .from(projectWorkspaces)
+              .where(and(eq(projectWorkspaces.id, scope.projectWorkspaceId!), eq(projectWorkspaces.companyId, companyId))),
+          ),
+        )
+      : Promise.resolve([]),
+    loadProjectContext(scope.taskProjectId),
+  ]);
+}
+
+export async function runTaskWorkspaceSelectionAtAdmission<TReadiness extends { mode?: string } | null>(params: {
+  db: Db;
+  companyId: string;
+  issueId: string | null;
+  processLossRetryCount: number;
+  canApplyWorkspaceSelection: boolean;
+  readReadiness: () => Promise<TReadiness>;
+  applyPendingSelection: () => Promise<boolean>;
+  releaseAncestorBinding: () => Promise<boolean>;
+  reconcileStaleProjectWorkspace: () => Promise<boolean>;
+}): Promise<{ readiness: TReadiness; selectionChanged: boolean }> {
+  const [readiness, issueWorkspaceProbe] = await Promise.all([
+    params.readReadiness(),
+    params.canApplyWorkspaceSelection && params.issueId
+      ? params.db
+          .select({
+            projectId: issues.projectId,
+            executionWorkspaceId: issues.executionWorkspaceId,
+            projectWorkspaceId: issues.projectWorkspaceId,
+            workspaceSelection: issues.workspaceSelection,
+            workspacePendingSelection: issues.workspacePendingSelection,
+          })
+          .from(issues)
+          .where(and(eq(issues.id, params.issueId), eq(issues.companyId, params.companyId)))
+          .limit(1)
+          .then((rows) => rows[0] ?? null)
+      : Promise.resolve(null),
+  ]);
+  if (!params.canApplyWorkspaceSelection || !params.issueId) {
+    return { readiness, selectionChanged: false };
+  }
+  const changed =
+    issueWorkspaceProbe?.workspacePendingSelection != null
+      ? await params.applyPendingSelection()
+      : false;
+  const needsAncestorReleaseCheck =
+    params.processLossRetryCount === 0 &&
+    !(readiness && readiness.mode !== "fresh_isolated_workspace") &&
+    (changed || issueWorkspaceProbe?.executionWorkspaceId != null);
+  const released = needsAncestorReleaseCheck ? await params.releaseAncestorBinding() : false;
+  const probeNeedsProjectReconcile =
+    issueWorkspaceProbe != null &&
+    issueWorkspaceProbe.executionWorkspaceId == null &&
+    issueWorkspaceProbe.workspacePendingSelection == null &&
+    ((issueWorkspaceProbe.projectId != null &&
+      issueWorkspaceProbe.projectWorkspaceId == null &&
+      issueWorkspaceProbe.workspaceSelection == null) ||
+      (issueWorkspaceProbe.workspaceSelection?.source === "project" &&
+        issueWorkspaceProbe.workspaceSelection.selection.kind === "configured_source"));
+  const reconciledProjectWorkspace =
+    params.processLossRetryCount === 0 && (changed || released || probeNeedsProjectReconcile)
+      ? await params.reconcileStaleProjectWorkspace()
+      : false;
+  return {
+    readiness,
+    selectionChanged: changed || released || reconciledProjectWorkspace,
   };
 }

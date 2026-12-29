@@ -55,7 +55,7 @@ export function resolveQualifiedAcpxProfile(
   return { ...structuredClone(profile), qualificationModel: requestedModel, reportedModelId: requestedModel };
 }
 
-const HOST_PARKABLE_ACPX_AGENTS: ReadonlySet<QualifiedAcpxAgent> = new Set(["codex", "claude", "antigravity"]);
+const HOST_PARKABLE_ACPX_AGENTS: ReadonlySet<QualifiedAcpxAgent> = new Set(["codex", "claude", "antigravity", "grok"]);
 
 export type AcpxHostParkingProfileInput = Pick<
   NativeAcpxProfileSnapshot,

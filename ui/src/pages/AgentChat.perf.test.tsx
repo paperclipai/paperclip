@@ -213,7 +213,6 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
     mocks.getSession.mockReset().mockResolvedValue({
       session: { id: "s1", userId: USER_ID },
       user: { id: USER_ID, email: "user@example.test", name: "User", image: null },
-      sentryDsn: null,
     });
     mocks.chatBootstrap.mockReset().mockResolvedValue({ items: [] });
 
@@ -865,7 +864,7 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
     let resolveBatch!: (value: unknown) => void;
     mocks.chatBootstrap.mockImplementationOnce(() => new Promise((resolve) => { resolveBatch = resolve; }));
 
-    client.setQueryData(queryKeys.auth.session, { session: { id: "s1", userId: USER_ID }, user: { id: USER_ID, email: "user@example.test", name: "User", image: null }, sentryDsn: null });
+    client.setQueryData(queryKeys.auth.session, { session: { id: "s1", userId: USER_ID }, user: { id: USER_ID, email: "user@example.test", name: "User", image: null } });
     client.setQueryData(queryKeys.agents.list(COMPANY_ID), roster);
     client.setQueryData(queryKeys.agentChats.list(COMPANY_ID, USER_ID), [firstChat, secondChat, thirdChat]);
     client.setQueryData(queryKeys.resourceMemberships.mine(COMPANY_ID), { projectMemberships: {}, agentMemberships: {}, starredProjectIds: [], starredAgentIds: [], starredDocumentIds: [], projectStarredAt: {}, agentStarredAt: {}, documentStarredAt: {}, updatedAt: null });
@@ -967,7 +966,7 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
     const pinnedEntries = [agentChatPinKey(COMPANY_ID, "agent-250"), agentChatPinKey(COMPANY_ID, "agent-180")];
     mocks.pins = pinnedEntries;
     mocks.pinKeys = new Set(pinnedEntries);
-    client.setQueryData(queryKeys.auth.session, { session: { id: "s1", userId: USER_ID }, user: { id: USER_ID, email: "user@example.test", name: "User", image: null }, sentryDsn: null });
+    client.setQueryData(queryKeys.auth.session, { session: { id: "s1", userId: USER_ID }, user: { id: USER_ID, email: "user@example.test", name: "User", image: null } });
     client.setQueryData(queryKeys.agents.list(COMPANY_ID), agents);
     client.setQueryData(queryKeys.agentChats.list(COMPANY_ID, USER_ID), chats);
     client.setQueryData(queryKeys.resourceMemberships.mine(COMPANY_ID), { projectMemberships: {}, agentMemberships: {}, starredProjectIds: [], starredAgentIds: [], starredDocumentIds: [], projectStarredAt: {}, agentStarredAt: {}, documentStarredAt: {}, updatedAt: null });
@@ -1210,7 +1209,6 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
     client.setQueryData(queryKeys.auth.session, {
       session: { id: "s1", userId: USER_ID },
       user: { id: USER_ID, email: "user@example.test", name: "User", image: null },
-      sentryDsn: null,
     });
     client.setQueryData(queryKeys.agents.list(COMPANY_ID), [agentA, agentB, agentC]);
     client.setQueryData(queryKeys.agentChats.list(COMPANY_ID, USER_ID), [chatA, chatB, chatC]);
@@ -1299,7 +1297,6 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
     client.setQueryData(queryKeys.auth.session, {
       session: { id: "s1", userId: USER_ID },
       user: { id: USER_ID, email: "user@example.test", name: "User", image: null },
-      sentryDsn: null,
     });
     client.setQueryData(queryKeys.agents.list(COMPANY_ID), [AGENT]);
     client.setQueryData(queryKeys.agentChats.list(COMPANY_ID, USER_ID), [historyChat]);
@@ -1364,7 +1361,6 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
     client.setQueryData(queryKeys.auth.session, {
       session: { id: "s1", userId: USER_ID },
       user: { id: USER_ID, email: "user@example.test", name: "User", image: null },
-      sentryDsn: null,
     });
     client.setQueryData(queryKeys.agents.list(COMPANY_ID), [agentA, agentB]);
     client.setQueryData(queryKeys.agentChats.list(COMPANY_ID, USER_ID), [chatA, chatB]);
@@ -1491,7 +1487,6 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
       resolveSession({
         session: { id: "s1", userId: USER_ID },
         user: { id: USER_ID, email: "user@example.test", name: "User", image: null },
-        sentryDsn: null,
       });
       await Promise.resolve();
       await new Promise((r) => setTimeout(r, 10));
@@ -1547,7 +1542,6 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
     client.setQueryData(queryKeys.auth.session, {
       session: { id: "s1", userId: USER_ID },
       user: { id: USER_ID, email: "user@example.test", name: "User", image: null },
-      sentryDsn: null,
     });
     client.setQueryData(queryKeys.agentChats.list(COMPANY_ID, USER_ID), [chatIssue]);
 
@@ -1610,7 +1604,6 @@ describe("/chats duplicate read elimination, instant thread switch, and compact 
     client.setQueryData(queryKeys.auth.session, {
       session: { id: "s1", userId: USER_ID },
       user: { id: USER_ID, email: "user@example.test", name: "User", image: null },
-      sentryDsn: null,
     });
     client.setQueryData(queryKeys.agentChats.list(COMPANY_ID, USER_ID), [otherChat]);
 

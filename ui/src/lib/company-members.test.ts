@@ -83,10 +83,24 @@ describe("company-members helpers", () => {
     ]);
   });
 
+  it("preserves custom project icons on markdown mention options", () => {
+    const options = buildMarkdownMentionOptions({
+      projects: [
+        { id: "project-1", name: "Paperclip", color: "#22c55e", icon: "flame" },
+        { id: "project-2", name: "Cloud", color: "#ec4899", icon: null },
+      ],
+    });
+
+    expect(options).toEqual([
+      { id: "project:project-2", name: "Cloud", kind: "project", projectId: "project-2", projectColor: "#ec4899", projectIcon: null },
+      { id: "project:project-1", name: "Paperclip", kind: "project", projectId: "project-1", projectColor: "#22c55e", projectIcon: "flame" },
+    ]);
+  });
+
   it("builds issue mention options with identifier + title search text", () => {
     const options = buildIssueMentionOptions([
-      { id: "issue-1", identifier: "PAP-102", title: "@task references" },
-      { id: "issue-2", identifier: "PAP-7", title: "" },
+      { id: "issue-1", identifier: "PAP-102", title: "@task references", assigneeAgentId: "iris" },
+      { id: "issue-2", identifier: "PAP-7", title: "", assigneeUserId: "local-board" },
     ]);
 
     expect(options).toEqual([
@@ -96,6 +110,7 @@ describe("company-members helpers", () => {
         kind: "issue",
         issueId: "issue-1",
         issueIdentifier: "PAP-102",
+        issueAssigneeKey: "agent:iris",
       },
       {
         id: "issue:issue-2",
@@ -103,6 +118,7 @@ describe("company-members helpers", () => {
         kind: "issue",
         issueId: "issue-2",
         issueIdentifier: "PAP-7",
+        issueAssigneeKey: "user:local-board",
       },
     ]);
   });

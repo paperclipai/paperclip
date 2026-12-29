@@ -13,7 +13,7 @@ import {
 } from "../adapter-execution-control.js";
 import { AdapterStopTimeoutError } from "../adapter-stop-timeout.js";
 import { HttpError } from "../../errors.js";
-import { captureException } from "../../sentry.js";
+import { reportServerError } from "../../error-reporter.js";
 import { terminateLocalService } from "../local-service-supervisor.js";
 import { publishLiveEvent } from "../live-events.js";
 import { createHeartbeatRunState } from "./run-state.js";
@@ -934,6 +934,31 @@ describe.skipIf(!runControlPostgresSupport.supported)("heartbeat run-control dat
     expect(terminateLocalService).toHaveBeenCalledWith({ pid: 424242, processGroupId: 424242 }, { forceAfterMs: 100, signal: "SIGINT" });
   });
 
+  it("joins concurrent Stop requests when a second Stop arrives while the first getAgent read is pending", async () => {
+    const { company, agent } = await fixture();
+    const run = await liveRun(company.id, agent.id);
+    const deps = callbacks(db);
+    const baseGetAgent = deps.getAgent;
+    let releaseAgentRead!: () => void;
+    const agentReadGate = new Promise<void>(resolve => { releaseAgentRead = resolve; });
+    deps.getAgent = vi.fn(async (id: string) => {
+      await agentReadGate;
+      return baseGetAgent(id);
+    });
+    const cancellationLookup = vi.spyOn(deps.processRunCancellationSettlements, "get");
+    const first = createHeartbeatRunControl(db, deps).cancelRunInternal(run.id, "Stop");
+    await vi.waitFor(() => expect(deps.getAgent).toHaveBeenCalledTimes(1));
+    expect(deps.processRunCancellationSettlements.has(run.id)).toBe(true);
+    const second = createHeartbeatRunControl(db, deps).cancelRunInternal(run.id, "Stop again");
+    await vi.waitFor(() => expect(cancellationLookup).toHaveBeenCalledTimes(2));
+    expect(deps.getAgent).toHaveBeenCalledTimes(1);
+    releaseAgentRead();
+    const results = await Promise.all([first, second]);
+    expect(results.map(result => result?.status)).toEqual(["cancelled", "cancelled"]);
+    expect(terminateLocalService).toHaveBeenCalledTimes(1);
+    expect(deps.setRunStatusFromLive).toHaveBeenCalledTimes(1);
+  });
+
   it("settles every joined Stop caller with the same termination failure", async () => {
     const { company, agent } = await fixture();
     const run = await liveRun(company.id, agent.id);
@@ -1004,7 +1029,7 @@ describe.skipIf(!runControlPostgresSupport.supported)("heartbeat run-control dat
       });
       expect(control.controller.signal.aborted).toBe(true);
       // Only a Stop that never settles is reported, from the same execution.
-      expect(reportAdapterStopIfUnsettled).toHaveBeenCalledWith(control.settled, captureException,
+      expect(reportAdapterStopIfUnsettled).toHaveBeenCalledWith(control.settled, reportServerError,
         expect.objectContaining({ runId: run.id, adapterType: "codex_local", runtimeMode: "legacy", abortRequested: true }), control,
         { stopRequestedAt: expect.any(Number) });
       // Its report bound runs from the Stop request, before the response wait.

@@ -6,14 +6,15 @@ import { basename, join } from "node:path";
 import { and, asc, eq, inArray, or, sql } from "drizzle-orm";
 import { agentTaskSessions, companySkillRepositorySnapshots, companySkillVersions, environmentLeases,
   heartbeatRuns, issues, nativeHarnessBackups, nativeRunnerCheckpoints, nativeRunFinalizations, type Db } from "@paperclipai/db";
-import type { StorageService } from "../../storage/types.js";
+import { isCompanyStorageRouter } from "../../storage/company-storage-router.js";
+import { isRemoteObjectStorageProvider, type StorageService } from "../../storage/types.js";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import { adapterExecutionControls } from "../adapter-execution-control.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { hasRemoteTerminationReceipt, resolveRemoteTerminationLease } from "../remote-execution-termination.js";
 import { verifyFileManifest, type FileManifestEntry } from "../file-manifest-cache.js";
 import { skillPackageStore, skillVersionFileMap } from "../skill-package-store.js";
-import { skillPackageManifest } from "../skill-package-files.js";
+import { mappedSkillPackageFiles, skillPackageManifest } from "../skill-package-files.js";
 import { assertSkillSnapshotPath, skillSnapshotHash } from "../skill-snapshot.js";
 import { repositoryRuntimeFiles } from "../skill-package-runtime.js";
 import { REPOSITORY_CONTENT_DIR, repositorySkillWrapper } from "../skill-repository-package.js";
@@ -155,7 +156,8 @@ async function databaseFacts(db: Db, input: Scope, lock: boolean, webOnly = fals
 // Conversion deadlines are mutable, even at first preservation. Older v1
 // proofs omit the wrapper. The runtime digest still checks projected bytes.
 function versionDigest(version: typeof companySkillVersions.$inferSelect, previous?: string) {
-  const { repositoryWrapper, ...row } = version;
+  // A receipt backfill must preserve pre-migration recovery proofs.
+  const { repositoryWrapper, runtimeReceipt: _receipt, ...row } = version;
   const stable = { ...row, migrationAt: null };
   const original = digest(stable);
   return repositoryWrapper == null || previous === original ? original : digest({ ...stable, repositoryWrapper });
@@ -195,7 +197,7 @@ async function assetBindings(db: Db, anchor: Run, sourceRunId: string) {
           packageSnapshotId: row?.contentHash ?? skillSnapshotHash(version.fileInventory),
           packageFileMap: row ? version.packageFileMap : skillVersionFileMap(version.fileInventory) });
         if (!prior.has(version.id) || prior.get(version.id) === proof) {
-          if (row && (row.storage?.provider !== "s3" || !row.storage.durable)) fail();
+          if (row && (!isRemoteObjectStorageProvider(row.storage?.provider) || !row.storage.durable)) fail();
           inlineProofs.set(version.id, proof);
           versions.push(version);
           continue;
@@ -206,7 +208,7 @@ async function assetBindings(db: Db, anchor: Run, sourceRunId: string) {
       if (prior.has(version.id) && version.releaseId && !version.repositorySnapshotId && version.fileInventory.length) {
         const inline = { ...version, packageSnapshotId: null, packageFileMap: null, migrationAt: null };
         if (prior.get(version.id) === versionDigest(inline)) {
-          if (row && (row.storage?.provider !== "s3" || !row.storage.durable || row.contentHash !== skillSnapshotHash(inline.fileInventory)
+          if (row && (!isRemoteObjectStorageProvider(row.storage?.provider) || !row.storage.durable || row.contentHash !== skillSnapshotHash(inline.fileInventory)
             || digest(version.packageFileMap) !== digest(skillVersionFileMap(inline.fileInventory)))) fail();
           versions.push(inline);
           continue;
@@ -223,7 +225,7 @@ async function assetBindings(db: Db, anchor: Run, sourceRunId: string) {
     }
   }
   }
-  for (const row of packages.values()) if (row.storage?.provider !== "s3" || row.storage.durable !== true) fail();
+  for (const row of packages.values()) if (!isRemoteObjectStorageProvider(row.storage?.provider) || row.storage.durable !== true) fail();
   return { versions, packages, preservation,
     bindings: { versions: versions.map(row => ({ id: row.id, digest: inlineProofs.get(row.id) ?? versionDigest(row, prior.get(row.id)) })).sort((a, b) => a.id.localeCompare(b.id)),
       packages: [...packages.values()].map(row => ({ id: row.id, digest: digest({ id: row.id, companyId: row.companyId,
@@ -748,9 +750,10 @@ async function localFacts(facts: Awaited<ReturnType<typeof databaseFacts>>, asse
             } finally { await handle.close(); }
           }
           projectedFiles = repositoryRuntimeFiles(manifest, version.repositorySkillPath, wrapper);
-        } else if (version.packageFileMap) projectedFiles = version.packageFileMap.map(mapping => {
-          const file = manifest.files.find(file => file.path === mapping.sourcePath); if (!file) fail(); return { ...file, path: mapping.path };
-        });
+        } else if (version.packageFileMap) {
+          try { projectedFiles = mappedSkillPackageFiles(manifest, version.packageFileMap); }
+          catch { fail(); }
+        }
         files = projectedFiles.map(file => ({ path: file.path, size: file.size, sha256: file.sha256, executable: file.executable, mode: file.executable ? 0o555 : 0o444 }));
         const runtimeManifest = files.map(({ path, size, sha256, mode }) => ({ path, sha256, mode, size })).sort((a, b) => a.path.localeCompare(b.path));
         if (sha(JSON.stringify(runtimeManifest)) !== skill.bundle.digest || files.length !== skill.bundle.fileCount
@@ -826,7 +829,10 @@ export async function preserveNativeHarnessFilesystemIndependence(db: Db, input:
   source: OriginalHarnessVolumeCapability; storage: StorageService; signal: AbortSignal; mode?: "web_evidence";
 }) {
   await assertOriginalHarnessVolumeSource(input.source); input.signal.throwIfAborted();
-  if (input.storage.provider !== "s3") fail();
+  const effectiveProvider = isCompanyStorageRouter(input.storage)
+    ? await input.storage.effectiveProviderIdForCompany(input.companyId)
+    : input.storage.provider;
+  if (!isRemoteObjectStorageProvider(effectiveProvider)) fail();
   if (input.mode === "web_evidence") return preserveWebEvidence(db, input);
   const facts = await databaseFacts(db, input, false), assets = await assetBindings(db, facts.anchor, facts.source.id);
   const previous = facts.anchor.runnerProfileJson?.[KEY] as Receipt | undefined;

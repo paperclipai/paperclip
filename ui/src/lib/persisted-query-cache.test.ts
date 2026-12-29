@@ -41,6 +41,26 @@ function seed(client: QueryClient, userId = "alice", companyId = "company-one") 
 afterEach(() => { for (const dispose of handles.splice(0)) dispose(); vi.useRealTimers(); vi.clearAllMocks(); });
 
 describe("persisted read cache", () => {
+  it("does not restore employee access or a legacy enabled decision inbox", () => {
+    const scope = (data: unknown) => persistedQueryScope(queryKeys.instance.experimentalSettings, data, "owner", []);
+    expect(scope({ enableThreeColumnDecisionInbox: true })).toBeUndefined();
+    expect(scope({ canUseThreeColumnDecisionInbox: true })).toBeUndefined();
+    expect(scope({ enableThreeColumnDecisionInbox: false })).toBeNull();
+  });
+
+  it("rechecks a restored denial when a staff session opens under the same user ID", () => {
+    const first = setup();
+    seed(first.client);
+    const key = queryKeys.instance.experimentalSettings;
+    first.client.setQueryData(key, { enableThreeColumnDecisionInbox: false });
+    first.handle.flush();
+    const restored = setup(first.storage);
+    expect(restored.client.getQueryState(key)).toMatchObject({
+      data: { enableThreeColumnDecisionInbox: false },
+      isInvalidated: true,
+    });
+  });
+
   it("restores learned PR status and negative reads without invalidating their demand-driven freshness", () => {
     const first = setup(); seed(first.client);
     const key = queryKeys.linkPreview("company-one", "alice", "https://github.com/acme/web/pull/241");
@@ -597,6 +617,13 @@ describe("persisted read cache", () => {
     expect(restored.client.getQueryData([...queryKeys.issues.detail("foreign"), "core"])).toBeUndefined();
     expect(persistedQueryScope(["agents", "company-one", "keys"], [], "alice", ["company-one"])).toBeUndefined();
     expect(persistedQueryScope(["agent-chats", "company-one", "bob"], [], "alice", ["company-one"])).toBeUndefined();
+  });
+
+  it("keeps sidebar pins for the same user and one of their companies only", () => {
+    const pins = { pins: ["/apps"], updatedAt: null };
+    expect(persistedQueryScope(queryKeys.sidebarPreferences.pinnedNavigation("company-one", "alice"), pins, "alice", ["company-one"])).toBe("company-one");
+    expect(persistedQueryScope(queryKeys.sidebarPreferences.pinnedNavigation("company-one", "bob"), pins, "alice", ["company-one"])).toBeUndefined();
+    expect(persistedQueryScope(queryKeys.sidebarPreferences.pinnedNavigation("other-company", "alice"), pins, "alice", ["company-one"])).toBeUndefined();
   });
 
   it("restores Mine's reveal sources for the same user and company only", () => {

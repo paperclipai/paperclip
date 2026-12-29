@@ -7,7 +7,8 @@ import type { IssueRecoveryAction } from "@paperclipai/shared";
 import { ApiError } from "../api/client";
 import { queryKeys } from "../lib/queryKeys";
 import { writePendingSend } from "../lib/pending-send";
-import { WorkspaceExportRecovery } from "./WorkspaceExportRecovery";
+import { WorkspaceExportRecovery, isWorkspaceExportRecoverySuperseded } from "./WorkspaceExportRecovery";
+import { selectCurrentLiveRunIds } from "../lib/recovery-reconcile";
 
 const api = vi.hoisted(() => ({ inspect: vi.fn(), recover: vi.fn(), resume: vi.fn(), confirmController: vi.fn(), confirmOwnerGone: vi.fn() }));
 vi.mock("../api/issues", () => ({ issuesApi: { recoveryActions: api.inspect, recoverWorkspace: api.recover,
@@ -605,6 +606,152 @@ describe("governed retained-file recovery", () => {
       expect(button("Confirm the previous server stopped")).toBeUndefined();
       expect(container.textContent).toContain("waiting to confirm that the previous server stopped");
       expect(api.resume).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("task-top banner styling and clearing on re-run", () => {
+    it("styles retained-file recovery errors (including historical_source_missing) with padding and a tinted background", async () => {
+      api.inspect.mockResolvedValue({
+        ...inspection(),
+        sourceInspection: {
+          ...inspection().sourceInspection,
+          status: "blocked",
+          failureCode: "historical_source_missing",
+        },
+      });
+      await mount();
+      const banner = container.querySelector('[data-testid="retained-file-recovery"]');
+      expect(banner).not.toBeNull();
+      expect(banner?.className).toMatch(/\bp-4\b/);
+      expect(banner?.className).toMatch(/\brounded-lg\b/);
+      expect(banner?.className).toMatch(/\bbg-destructive\/10\b/);
+      expect(banner?.parentElement?.className).toMatch(/\bpt-4\b/);
+    });
+
+    it("styles previous-server stop confirmation and fallback recovery status with padding and a background", async () => {
+      const ownerAction = {
+        ...action,
+        cause: "native_workspace_finalization_owner_unverified",
+        ownerType: "board",
+        evidence: { runId: "run-1", owner: { token: "owner-1" } },
+      } as unknown as IssueRecoveryAction;
+      await mount(ownerAction);
+      const stopBanner = container.querySelector('[data-testid="previous-server-stop"]');
+      expect(stopBanner).not.toBeNull();
+      expect(stopBanner?.className).toMatch(/\bp-4\b/);
+      expect(stopBanner?.className).toMatch(/\brounded-lg\b/);
+      expect(stopBanner?.className).toMatch(/\bbg-destructive\/10\b/);
+
+      const resumingAction = {
+        ...ownerAction,
+        evidence: { ...ownerAction.evidence, workspaceOwnerRecovery: { state: "resuming" } },
+      } as unknown as IssueRecoveryAction;
+      await mount(resumingAction);
+      const statusBanner = container.querySelector('[role="status"]');
+      expect(statusBanner).not.toBeNull();
+      expect(statusBanner?.className).toMatch(/\bp-4\b/);
+      expect(statusBanner?.className).toMatch(/\bbg-muted\/50\b/);
+    });
+
+    it("clears the recovery banner when the task is retried, re-running with a new run, or terminal", () => {
+      expect(isWorkspaceExportRecoverySuperseded(action, {
+        issueStatus: "in_progress",
+        hasLiveRuns: false,
+        liveRunIds: [],
+        retryOptimistic: false,
+      })).toBe(false);
+
+      // Still waiting on the same run that triggered recovery: do not hide.
+      expect(isWorkspaceExportRecoverySuperseded(action, {
+        issueStatus: "in_progress",
+        hasLiveRuns: true,
+        liveRunIds: ["run-1"],
+        retryOptimistic: false,
+      })).toBe(false);
+
+      // Task was retried optimistically: clear immediately.
+      expect(isWorkspaceExportRecoverySuperseded(action, {
+        issueStatus: "in_progress",
+        hasLiveRuns: false,
+        liveRunIds: [],
+        retryOptimistic: true,
+      })).toBe(true);
+
+      // Task is now re-running with a new live run: clear the stale recovery banner.
+      expect(isWorkspaceExportRecoverySuperseded(action, {
+        issueStatus: "in_progress",
+        hasLiveRuns: true,
+        liveRunIds: ["run-2"],
+        retryOptimistic: false,
+      })).toBe(true);
+
+      // Execution run moved to a newer run: clear.
+      expect(isWorkspaceExportRecoverySuperseded(action, {
+        issueStatus: "in_progress",
+        hasLiveRuns: true,
+        liveRunIds: [],
+        executionRunId: "run-2",
+        retryOptimistic: false,
+      })).toBe(true);
+
+      // Fresh attempt already recorded on the recovery action: clear.
+      const withFreshAttempt = {
+        ...action,
+        evidence: {
+          ...action.evidence,
+          systemRecovery: { ...(action.evidence.systemRecovery as object), freshAttemptRunId: "run-2" },
+        },
+      } as unknown as IssueRecoveryAction;
+      expect(isWorkspaceExportRecoverySuperseded(withFreshAttempt, {
+        issueStatus: "in_progress",
+        hasLiveRuns: false,
+        liveRunIds: [],
+        retryOptimistic: false,
+      })).toBe(true);
+
+      // Terminal tasks never show active workspace export recovery banners.
+      expect(isWorkspaceExportRecoverySuperseded(action, {
+        issueStatus: "done",
+        hasLiveRuns: false,
+        liveRunIds: [],
+        retryOptimistic: false,
+      })).toBe(true);
+      expect(isWorkspaceExportRecoverySuperseded(action, {
+        issueStatus: "cancelled",
+        hasLiveRuns: false,
+        liveRunIds: [],
+        retryOptimistic: false,
+      })).toBe(true);
+
+      // A stale cached activeRun from an older run must not supersede the
+      // current live run's own recovery banner.
+      const currentRunAction = {
+        ...action,
+        evidence: { ...action.evidence, runId: "run-new" },
+      } as unknown as IssueRecoveryAction;
+      const currentLiveIds = selectCurrentLiveRunIds({
+        liveRunIds: ["run-new"],
+        activeRunIds: ["run-old"],
+        hasActiveRun: true,
+        executionRunId: "run-new",
+      });
+      expect(currentLiveIds).toEqual(["run-new"]);
+      expect(isWorkspaceExportRecoverySuperseded(currentRunAction, {
+        issueStatus: "in_progress",
+        hasLiveRuns: true,
+        liveRunIds: currentLiveIds,
+        executionRunId: "run-new",
+        retryOptimistic: false,
+      })).toBe(false);
+
+      // When liveRuns is empty, a stale cached activeRun that does not match
+      // executionRunId is filtered out.
+      expect(selectCurrentLiveRunIds({
+        liveRunIds: [],
+        activeRunIds: ["run-old"],
+        hasActiveRun: true,
+        executionRunId: "run-new",
+      })).toEqual([]);
     });
   });
 });

@@ -1,6 +1,9 @@
-import { classifyNativeWorkspaceFailure } from "./native-workspace-failure.js";
+import {
+  boundedRemoteWorkspaceCause,
+  classifyNativeWorkspaceFailure,
+  pluginWorkspaceFailureCause,
+} from "./native-workspace-failure.js";
 import { readRemoteWorkspaceAuthority, saveRemoteWorkspace } from "../remote-workspaces.js";
-import { remoteWorkspaceFailureCause } from "../remote-workspace-transport.js";
 import { recordNativeFinalizationFailure } from "./native-run-finalizer.js";
 import { inspectPluginWorkspaceForFinalization, isPluginWorkspaceFinalizationError } from "./native-plugin-workspace-finalization.js";
 import { resolvePluginWorkspaceFinalization, type WorkspaceWorkers } from "../plugin-workspaces.js";
@@ -52,6 +55,59 @@ function workspaceSyncFailure(
     stderr: cause ? `${code}\n${cause}\n` : `${code}\n`,
     metadata: { workspaceSync: cause ? { code, cause } : { code } },
   };
+}
+
+function validateFinalizationLeaseAndEnvironment(input: {
+  lease: Awaited<ReturnType<ReturnType<typeof environmentService>["getLeaseById"]>>;
+  environment: Awaited<ReturnType<ReturnType<typeof environmentService>["getById"]>>;
+  bindingMatches: boolean;
+}) {
+  if (!input.lease) {
+    return workspaceSyncFailure("workspace_sync_out_unrecoverable", "remote_workspace_lease_missing");
+  }
+  if (!input.environment) {
+    return workspaceSyncFailure("workspace_sync_out_unrecoverable", "remote_workspace_environment_missing");
+  }
+  if (!input.bindingMatches) {
+    return workspaceSyncFailure("workspace_sync_out_unrecoverable", "remote_workspace_lease_binding_mismatch");
+  }
+  if (["expired", "failed", "pending_cleanup"].includes(input.lease.status)) {
+    return workspaceSyncFailure("workspace_sync_out_unrecoverable", `remote_workspace_lease_inactive: status=${input.lease.status}`);
+  }
+  return null;
+}
+
+async function resolveFinalizationExecutionTarget(input: {
+  db: Db;
+  companyId: string;
+  environment: NonNullable<Awaited<ReturnType<ReturnType<typeof environmentService>["getById"]>>>;
+  lease: NonNullable<Awaited<ReturnType<ReturnType<typeof environmentService>["getLeaseById"]>>>;
+  environmentRuntime: EnvironmentRuntimeService;
+  assertHeld: () => Promise<void>;
+}) {
+  try {
+    const target = await resolveEnvironmentExecutionTarget({
+      db: input.db,
+      companyId: input.companyId,
+      adapterType: "paperclip_runner",
+      environment: input.environment,
+      leaseId: input.lease.id,
+      leaseMetadata: input.lease.metadata,
+      lease: input.lease,
+      environmentRuntime: input.environmentRuntime,
+    });
+    await input.assertHeld();
+    return { ok: true as const, target };
+  } catch (error) {
+    await input.assertHeld();
+    const code = classifyNativeWorkspaceFailure(error).code === "workspace_sync_out_unrecoverable"
+      ? "workspace_sync_out_unrecoverable" as const
+      : "workspace_sync_out_failed" as const;
+    return {
+      ok: false as const,
+      failure: workspaceSyncFailure(code, boundedRemoteWorkspaceCause(error, "remote_workspace_target_failed")),
+    };
+  }
 }
 
 /**
@@ -178,9 +234,20 @@ export async function attemptNativeWorkspaceFinalization(input: {
       pluginFinalizationPlan = await resolvePluginWorkspaceFinalization(input.db, workspace, {
         runId: input.runId, agentId: bound.agentId, taskLease,
       });
-    } catch {
+    } catch (error) {
       await ownership.assertHeld();
-      return { kind: "failed", operation: { stderrExcerpt: "plugin_workspace_inspection_failed" } } as const;
+      return {
+        kind: "failed",
+        operation: {
+          stderrExcerpt: "plugin_workspace_inspection_failed",
+          metadata: {
+            workspaceSync: {
+              code: "workspace_sync_out_failed",
+              cause: pluginWorkspaceFailureCause("plugin_workspace_inspection_failed", error),
+            },
+          },
+        },
+      } as const;
     }
   }
   const recordedTaskLease = pluginFinalizationPlan?.kind === "finalize" ? pluginFinalizationPlan.taskLease : undefined;
@@ -210,28 +277,43 @@ export async function attemptNativeWorkspaceFinalization(input: {
       if (hasNoWorkspace) return { status: "succeeded", exitCode: 0, system: "The external run had no workspace files to restore.\n" };
       const remoteAuthority = readRemoteWorkspaceAuthority(workspace?.metadata);
       if (remoteAuthority && workspace) {
-        if (!input.environmentRuntime || !remoteAuthority.location) {
-          return workspaceSyncFailure("workspace_sync_out_unrecoverable");
+        if (!input.environmentRuntime) {
+          return workspaceSyncFailure("workspace_sync_out_unrecoverable", "remote_workspace_environment_runtime_unavailable");
+        }
+        if (!remoteAuthority.location) {
+          return workspaceSyncFailure("workspace_sync_out_unrecoverable", "remote_workspace_location_missing");
         }
         const location = remoteAuthority.location;
         const environmentsSvc = environmentService(input.db);
         const lease = await environmentsSvc.getLeaseById(location.leaseId);
         const environment = lease?.environmentId ? await environmentsSvc.getById(lease.environmentId) : null;
-        if (!lease || !environment || lease.companyId !== bound.companyId
-          || lease.heartbeatRunId !== input.runId || lease.executionWorkspaceId !== workspace.id
-          || lease.providerLeaseId !== location.providerLeaseId || environment.id !== location.environmentId
-          || ["expired", "failed", "pending_cleanup"].includes(lease.status)) {
-          return workspaceSyncFailure("workspace_sync_out_unrecoverable");
-        }
-        const target = await resolveEnvironmentExecutionTarget({
-          db: input.db, companyId: bound.companyId, adapterType: "paperclip_runner",
-          environment, leaseId: lease.id, leaseMetadata: lease.metadata, lease,
-          environmentRuntime: input.environmentRuntime,
+        const leaseFailure = validateFinalizationLeaseAndEnvironment({
+          lease,
+          environment,
+          bindingMatches: Boolean(
+            lease && environment
+            && lease.companyId === bound.companyId
+            && lease.heartbeatRunId === input.runId
+            && lease.executionWorkspaceId === workspace.id
+            && lease.providerLeaseId === location.providerLeaseId
+            && environment.id === location.environmentId,
+          ),
         });
-        if (!target) return workspaceSyncFailure("workspace_sync_out_unrecoverable");
+        if (leaseFailure) return leaseFailure;
+        const resolvedTarget = await resolveFinalizationExecutionTarget({
+          db: input.db,
+          companyId: bound.companyId,
+          environment: environment!,
+          lease: lease!,
+          environmentRuntime: input.environmentRuntime,
+          assertHeld: ownership.assertHeld,
+        });
+        if (!resolvedTarget.ok) return resolvedTarget.failure;
+        const target = resolvedTarget.target;
+        if (!target) return workspaceSyncFailure("workspace_sync_out_unrecoverable", "remote_workspace_target_unavailable");
         try {
           const saved = await saveRemoteWorkspace({
-            db: input.db, workspace, runId: input.runId, lease, target,
+            db: input.db, workspace, runId: input.runId, lease: lease!, target,
             assertOwned: ownership.assertHeld,
           });
           await ownership.assertHeld();
@@ -241,20 +323,16 @@ export async function attemptNativeWorkspaceFinalization(input: {
         } catch (error) {
           await ownership.assertHeld();
           // The code keeps the retry policy. The redacted remote cause (for
-          // example a full sandbox disk or the failed capture step) is named on
-          // the operation; other error text stays off the record.
+          // example a full sandbox disk, failed capture step, or closed transport
+          // label) is named on the operation; other error text stays off the record.
           return workspaceSyncFailure(classifyNativeWorkspaceFailure(error).code === "workspace_sync_out_unrecoverable"
-            ? "workspace_sync_out_unrecoverable" : "workspace_sync_out_failed", remoteWorkspaceFailureCause(error) ?? undefined);
+            ? "workspace_sync_out_unrecoverable" : "workspace_sync_out_failed",
+          boundedRemoteWorkspaceCause(error, "remote_workspace_save_failed"));
         }
       }
       if (nativeWorkspaceSync) {
         if (!input.environmentRuntime) {
-          return {
-            status: "failed",
-            exitCode: 1,
-            stderr:
-              "Native workspace finalization cannot access the environment runtime.\n",
-          };
+          return workspaceSyncFailure("workspace_sync_out_failed", "remote_workspace_environment_runtime_unavailable");
         }
         const environmentsSvc = environmentService(input.db);
         const lease = await environmentsSvc.getLeaseById(
@@ -263,39 +341,30 @@ export async function attemptNativeWorkspaceFinalization(input: {
         const environment = lease?.environmentId
           ? await environmentsSvc.getById(lease.environmentId)
           : null;
-        if (
-          !lease ||
-          !environment ||
-          lease.companyId !== bound.companyId ||
-          environment.id !== lease.environmentId
-        ) {
-          return workspaceSyncFailure("workspace_sync_out_unrecoverable");
-        }
-        if (
-          lease.status === "expired" ||
-          lease.status === "failed" ||
-          lease.status === "pending_cleanup" ||
-          !lease.providerLeaseId ||
-          lease.providerLeaseId !== nativeWorkspaceSync.providerLeaseId
-        ) {
-          return workspaceSyncFailure("workspace_sync_out_unrecoverable");
-        }
-        const target = await resolveEnvironmentExecutionTarget({
+        const leaseFailure = validateFinalizationLeaseAndEnvironment({
+          lease,
+          environment,
+          bindingMatches: Boolean(
+            lease && environment
+            && lease.companyId === bound.companyId
+            && environment.id === lease.environmentId
+            && lease.providerLeaseId
+            && lease.providerLeaseId === nativeWorkspaceSync.providerLeaseId,
+          ),
+        });
+        if (leaseFailure) return leaseFailure;
+        const resolvedTarget = await resolveFinalizationExecutionTarget({
           db: input.db,
           companyId: bound.companyId,
-          adapterType: "paperclip_runner",
-          environment,
-          leaseId: lease.id,
-          leaseMetadata: lease.metadata,
-          lease,
+          environment: environment!,
+          lease: lease!,
           environmentRuntime: input.environmentRuntime,
+          assertHeld: ownership.assertHeld,
         });
+        if (!resolvedTarget.ok) return resolvedTarget.failure;
+        const target = resolvedTarget.target;
         if (!target) {
-          return {
-            status: "failed",
-            exitCode: 1,
-            stderr: "Native workspace finalization target is unavailable.\n",
-          };
+          return workspaceSyncFailure("workspace_sync_out_failed", "remote_workspace_target_unavailable");
         }
         try {
           const restored = await restoreNativeWorkspaceBestEffort({
@@ -309,7 +378,7 @@ export async function attemptNativeWorkspaceFinalization(input: {
           });
           await ownership.assertHeld();
           if (restored === false) {
-            return workspaceSyncFailure("workspace_sync_out_unrecoverable");
+            return workspaceSyncFailure("workspace_sync_out_unrecoverable", "native_workspace_sync_reference_missing");
           }
           return {
             status: "succeeded",
@@ -330,7 +399,7 @@ export async function attemptNativeWorkspaceFinalization(input: {
           await ownership.assertHeld();
           const code = classifyNativeWorkspaceFailure(error).code === "workspace_sync_out_unrecoverable"
             ? "workspace_sync_out_unrecoverable" : "workspace_sync_out_failed";
-          return workspaceSyncFailure(code, remoteWorkspaceFailureCause(error) ?? undefined);
+          return workspaceSyncFailure(code, boundedRemoteWorkspaceCause(error, "native_workspace_sync_failed"));
         }
       }
       let pluginWorkspace: Record<string, unknown> | null;
@@ -350,9 +419,15 @@ export async function attemptNativeWorkspaceFinalization(input: {
           status: "failed",
           exitCode: 1,
           stderr: `${code}\n`,
-          ...(isPluginWorkspaceFinalizationError(error)
-            ? { metadata: { pluginWorkspaceFailure: { code: error.code, ...error.details } } }
-            : {}),
+          metadata: {
+            ...(isPluginWorkspaceFinalizationError(error)
+              ? { pluginWorkspaceFailure: { code: error.code, ...error.details } }
+              : {}),
+            workspaceSync: {
+              code: "workspace_sync_out_failed",
+              cause: pluginWorkspaceFailureCause(code, error),
+            },
+          },
         };
       }
       await ownership.assertHeld();
@@ -364,6 +439,12 @@ export async function attemptNativeWorkspaceFinalization(input: {
           status: "failed",
           exitCode: 1,
           stderr: "Native workspace finalization cannot resolve the persisted workspace path.\n",
+          metadata: {
+            workspaceSync: {
+              code: "workspace_sync_out_failed",
+              cause: "native_workspace_path_missing",
+            },
+          },
         };
       }
       const isDirectory = await fs.stat(cwd).then((stat) => stat.isDirectory()).catch(() => false);
@@ -373,6 +454,12 @@ export async function attemptNativeWorkspaceFinalization(input: {
           status: "failed",
           exitCode: 1,
           stderr: `Native workspace finalization could not access workspace directory ${cwd}.\n`,
+          metadata: {
+            workspaceSync: {
+              code: "workspace_sync_out_failed",
+              cause: "native_workspace_directory_unavailable",
+            },
+          },
         };
       }
       if (workspace?.strategyType === "git_worktree") {
@@ -381,11 +468,20 @@ export async function attemptNativeWorkspaceFinalization(input: {
           expectedBranchName: workspace.branchName,
         });
         if (!inspection.valid) {
+          const reasonCode = typeof inspection.reasonCode === "string" && /^[a-z0-9_]{1,64}$/.test(inspection.reasonCode)
+            ? inspection.reasonCode
+            : "unknown";
           return {
             status: "failed",
             exitCode: 1,
             stderr: `Managed git worktree validation failed: ${inspection.reason ?? "unknown failure"}.\n`,
-            metadata: { managedGitWorktreeBranch: inspection },
+            metadata: {
+              managedGitWorktreeBranch: inspection,
+              workspaceSync: {
+                code: "workspace_sync_out_failed",
+                cause: `native_workspace_git_worktree_invalid: reason=${reasonCode}`,
+              },
+            },
           };
         }
         return {

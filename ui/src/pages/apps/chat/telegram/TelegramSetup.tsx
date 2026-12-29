@@ -112,7 +112,7 @@ export function TelegramSetup() {
   }, [resumeEndpointId, preselectedAgent]);
 
   useEffect(() => {
-    if (!resumeQuery.data) return;
+    if (!resumeQuery.data || resumeQuery.data.provider !== "telegram") return;
     setEndpoint(resumeQuery.data);
     setAgentId(resumeQuery.data.assignedAgentId);
     setAvatarDone(
@@ -168,7 +168,7 @@ export function TelegramSetup() {
         1,
         "rest",
       )
-    : endpoint?.assignedAgentId
+    : !agentsQuery.isPending && endpoint?.assignedAgentId
       ? agentAvatarUrl(
           resolveAgentAppearance(null, endpoint.assignedAgentId),
           512,
@@ -250,11 +250,14 @@ export function TelegramSetup() {
     reconnectRequested,
   );
 
+  const allowIdentitySkip = Boolean(endpoint?.activatedAt);
+
   const navState = telegramSetupState({
     endpoint,
     repairing,
     avatarDone,
     identityReady,
+    allowIdentitySkip,
   });
 
   const step =
@@ -269,9 +272,14 @@ export function TelegramSetup() {
     queryKey: ["chat-endpoint-setup-test-status", endpoint?.id],
     queryFn: () => chatEndpointsApi.setupTestStatus(endpoint!.id),
     enabled: Boolean(
-      endpoint?.id && step === 4 && identityReady && !setupAlreadyComplete,
+      endpoint?.id &&
+        step === 4 &&
+        identityReady &&
+        !setupAlreadyComplete,
     ),
-    refetchInterval: 2_000,
+    refetchInterval: (query) =>
+      query.state.data?.messageReceivedAt ? false : 2_000,
+    refetchIntervalInBackground: false,
   });
 
   const tokenValidation = validateTelegramBotToken(botToken);
@@ -334,11 +342,31 @@ export function TelegramSetup() {
     );
   }
 
+  if (
+    resumeEndpointId &&
+    resumeQuery.data &&
+    resumeQuery.data.provider !== "telegram"
+  ) {
+    return (
+      <div className="max-w-2xl space-y-4">
+        <div
+          role="alert"
+          className="rounded-lg border border-destructive/30 bg-destructive/10 p-4 text-sm text-destructive"
+        >
+          This connection is not a Telegram bot endpoint and cannot be resumed
+          in Telegram setup.
+        </div>
+        <Button variant="outline" onClick={() => navigate("/apps")}>
+          Back to Plugins
+        </Button>
+      </div>
+    );
+  }
+
   const hasPersistedCredentials = Boolean(
-    endpoint?.providerAccountId &&
-      (endpoint.status !== "attention" ||
-        endpoint.setup?.webhookVerifiedAt ||
-        endpoint.botUsername),
+    endpoint?.setup?.botTokenConfigured ??
+      (endpoint?.providerAccountId &&
+        (endpoint.status !== "attention" || endpoint.setup?.webhookVerifiedAt)),
   );
   const credentialsSaved = hasPersistedCredentials;
   const canContinueWithSavedCredentials =
@@ -386,7 +414,11 @@ export function TelegramSetup() {
             onSaveExit={handleSaveExitFromAgent}
           >
             <Button
-              disabled={!agentId || createEndpoint.isPending}
+              disabled={
+                !agentId ||
+                (!endpoint && !selectedCompanyId) ||
+                createEndpoint.isPending
+              }
               onClick={handleContinueFromAgent}
             >
               {createEndpoint.isPending && (
@@ -607,9 +639,9 @@ export function TelegramSetup() {
           endpointId={endpoint.id}
           botUsername={endpoint.botUsername}
           testStartedAt={endpoint.setup?.testStartedAt}
+          allowSkipForReconnect={allowIdentitySkip}
           onLinkedChange={setIdentityReady}
           onConnected={() => {
-            setIdentityReady(true);
             setViewedStep(4);
           }}
           onSaveExit={() => navigate("/apps")}
@@ -695,6 +727,15 @@ export function TelegramSetup() {
                   : "Message received from your Telegram account. Your connection is working."}
               </span>
             </div>
+          ) : !identityReady ? (
+            <p
+              role="status"
+              className="rounded-lg border border-border bg-muted/40 p-3 text-sm text-muted-foreground"
+            >
+              Live message detection is skipped because your personal Telegram
+              account is not linked. You can finish setup now, or go back to
+              link your Telegram account to test a message here.
+            </p>
           ) : (
             <p
               role="status"

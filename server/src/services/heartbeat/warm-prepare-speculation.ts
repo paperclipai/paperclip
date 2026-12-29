@@ -21,8 +21,11 @@ import { createHeartbeatPreparationTiming } from "./preparation-timing.js";
 import type { HeartbeatWorkspacePreparationInput } from "./workspace-preparation.js";
 import {
   computeWarmTurnPrepareInputDigest,
+  computeWarmTurnWorkspacePolicyScope,
   defaultWarmTurnPrepareCache,
   getWarmTurnPrepareCacheIneligibilityReason,
+  type WarmTurnAgentSnapshotKey,
+  type WarmTurnEarlyFingerprintPrefetch,
   type WarmTurnPrepareCache,
   type WarmTurnPrepareCacheKey,
   type WarmTurnPrepareCacheLookupResult,
@@ -49,6 +52,7 @@ export function startWarmPrepareSpeculation(params: {
   db: Db;
   warmCache: WarmTurnPrepareCache;
   key: WarmTurnPrepareCacheKey;
+  agentKey?: WarmTurnAgentSnapshotKey;
   inputDigest: string;
   wakeCommentIds: readonly string[];
   selectedEnvironmentId: string | null;
@@ -67,10 +71,12 @@ export function startWarmPrepareSpeculation(params: {
   prepareAiRuntime?: typeof prepareManagedAiRuntime;
   resolveObservability?: () => Promise<ResolvedAgentObservability | null>;
   requirePeekHit?: boolean;
+  earlyFingerprintPrefetch?: WarmTurnEarlyFingerprintPrefetch | null;
 }): WarmPrepareSpeculation | null {
   const peeked = params.warmCache.peekCandidate(params.key, params.inputDigest, {
     storedSkillVersions: params.storedSkillVersions,
     savedShadowedSkills: params.savedShadowedSkills,
+    agentKey: params.agentKey,
   });
   if (params.requirePeekHit && !peeked) {
     return null;
@@ -84,6 +90,8 @@ export function startWarmPrepareSpeculation(params: {
       selectedEnvironmentId: params.selectedEnvironmentId,
       storedSkillVersions: params.storedSkillVersions,
       savedShadowedSkills: params.savedShadowedSkills,
+      agentKey: params.agentKey,
+      earlyFingerprintPrefetch: params.earlyFingerprintPrefetch,
     })
     .finally(() => {
       lookupEndedAtMs = Date.now();
@@ -283,6 +291,23 @@ export function resolveWarmPrepareInputState(input: {
         routineEnv: input.routineEnvContext.env,
       })
     : "";
+  const agentSnapshotKey: WarmTurnAgentSnapshotKey | null = warmEligible
+    ? {
+        companyId: agent.companyId,
+        agentId: agent.id,
+        actingUserId: responsibleUserId,
+        adapterType: agent.adapterType,
+        workspacePolicyScope: computeWarmTurnWorkspacePolicyScope({
+          projectId: input.taskProjectContext?.id ?? null,
+          selectedEnvironmentId,
+          trustPreset: input.policy.trustPreset,
+          requestedExecutionWorkspaceMode: input.policy.requestedExecutionWorkspaceMode,
+          useIsolatedTaskDirectory: input.policy.useIsolatedTaskDirectory,
+          explicitTaskDirectory: input.policy.explicitTaskDirectory,
+          routineId: input.routineEnvContext.routineId,
+        }),
+      }
+    : null;
   return {
     storedVersions,
     hasStoredVersions,
@@ -293,6 +318,7 @@ export function resolveWarmPrepareInputState(input: {
     warmEligible,
     wakeCommentIds,
     warmInputDigest,
+    agentSnapshotKey,
   };
 }
 
@@ -320,6 +346,7 @@ export function prefetchHeartbeatWarmExecutionConfiguration(
     >;
     pluginWorkerManager?: PluginWorkerManager;
     warmPrepareCache?: WarmTurnPrepareCache;
+    earlyFingerprintPrefetch?: WarmTurnEarlyFingerprintPrefetch | null;
     bindHomeMode: (config: Record<string, unknown>, persistedExecution: unknown) => Record<string, unknown>;
   },
 ): WarmPrepareSpeculation | null {
@@ -327,7 +354,7 @@ export function prefetchHeartbeatWarmExecutionConfiguration(
   if (!issueId) return null;
   const warmCache = input.warmPrepareCache ?? defaultWarmTurnPrepareCache;
   const warmCacheKey: WarmTurnPrepareCacheKey = { companyId: agent.companyId, agentId: agent.id, issueId };
-  if (!warmCache.has(warmCacheKey)) return null;
+  if (!warmCache.has(warmCacheKey) && !warmCache.hasAgent(agent.companyId, agent.id)) return null;
 
   const { selectedEnvironmentId, selectedEnvironmentForConfig, persistedNativeExecutionInput } = input.environment;
   const useSshHostAuth =
@@ -399,6 +426,7 @@ export function prefetchHeartbeatWarmExecutionConfiguration(
     db,
     warmCache,
     key: warmCacheKey,
+    agentKey: warmState.agentSnapshotKey ?? undefined,
     inputDigest: warmState.warmInputDigest,
     wakeCommentIds: warmState.wakeCommentIds,
     selectedEnvironmentId,
@@ -415,5 +443,6 @@ export function prefetchHeartbeatWarmExecutionConfiguration(
     unsupportedObservability,
     time: createHeartbeatPreparationTiming(run.id),
     requirePeekHit: true,
+    earlyFingerprintPrefetch: input.earlyFingerprintPrefetch,
   });
 }

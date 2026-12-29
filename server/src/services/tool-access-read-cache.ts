@@ -1,20 +1,34 @@
 import { types as utilTypes } from "node:util";
-import { desc, eq, inArray } from "drizzle-orm";
-import { toolApplications, toolConnections, type Db } from "@paperclipai/db";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { toolApplications, toolConnections, toolProfileEntries, type Db } from "@paperclipai/db";
 import {
   cacheInvalidationBus,
   installDrizzleTableSettlementHooks,
   publishCacheInvalidation,
 } from "./cache-invalidation-bus.js";
+import { preparedStatement, supportsPreparedStatements } from "./prepared-statements.js";
 import { agentAccessConfiguredSql } from "./tool-access/connection-access-boundary.js";
 
 const TOOL_ACCESS_READ_CACHE_TTL_MS = 15_000;
 const MAX_TOOL_APPLICATION_BY_ID_ENTRIES = 2048;
 const MAX_TOOL_APPLICATIONS_BY_COMPANY_ENTRIES = 512;
 const MAX_TOOL_CONNECTION_POLICY_ENTRIES = 2048;
+const MAX_TOOL_PROFILE_ENTRIES_BY_PROFILE = 2048;
 
 const TOOL_APPLICATIONS_WATCHED_TABLES = new Set<unknown>([toolApplications]);
 const TOOL_CONNECTIONS_WATCHED_TABLES = new Set<unknown>([toolConnections]);
+const TOOL_PROFILE_ENTRIES_WATCHED_TABLES = new Set<unknown>([toolProfileEntries]);
+
+const selectToolProfileEntriesByProfileIdsStatement = preparedStatement((db: Db) =>
+  db
+    .select()
+    .from(toolProfileEntries)
+    .where(and(
+      eq(toolProfileEntries.companyId, sql.placeholder("companyId")),
+      sql`${toolProfileEntries.profileId} = any(${sql.placeholder("profileIds")}::uuid[])`,
+    ))
+    .prepare("tool_access_cache_profile_entries_by_profile_ids"),
+);
 
 /**
  * Health-check updates on `tool_connections` only touch health/timestamp columns
@@ -29,6 +43,7 @@ const TOOL_CONNECTION_POLICY_IGNORED_UPDATE_COLUMNS = new Set<string>([
 ]);
 
 export type ToolApplicationRow = typeof toolApplications.$inferSelect;
+export type ToolProfileEntryRow = typeof toolProfileEntries.$inferSelect;
 
 export type ToolConnectionPolicySummary = {
   id: string;
@@ -60,6 +75,13 @@ type CachedConnectionPolicyEntry = {
   peerEpoch: number;
 };
 
+type CachedProfileEntriesEntry = {
+  companyId: string;
+  rows: ToolProfileEntryRow[];
+  expiresAtMs: number;
+  peerEpoch: number;
+};
+
 type InFlightEntry<T> = {
   promise: Promise<T>;
   version: number;
@@ -69,20 +91,25 @@ type InFlightEntry<T> = {
 type ToolAccessReadCacheState = {
   appVersion: number;
   connectionVersion: number;
+  profileEntriesVersion: number;
   applicationsById: Map<string, CachedApplicationByIdEntry>;
   applicationsByIdInFlight: Map<string, InFlightEntry<ToolApplicationRow | null>>;
   applicationsByCompany: Map<string, CachedCompanyApplicationsEntry>;
   applicationsByCompanyInFlight: Map<string, InFlightEntry<ToolApplicationRow[]>>;
   connectionPoliciesById: Map<string, CachedConnectionPolicyEntry>;
   connectionPoliciesByIdInFlight: Map<string, InFlightEntry<ToolConnectionPolicySummary | null>>;
+  profileEntriesByKey: Map<string, CachedProfileEntriesEntry>;
+  profileEntriesByKeyInFlight: Map<string, InFlightEntry<ToolProfileEntryRow[]>>;
 };
 
 let globalToolApplicationsPeerEpoch = 0;
 let globalToolConnectionsPeerEpoch = 0;
+let globalToolProfileEntriesPeerEpoch = 0;
 
 const toolAccessReadCaches = new WeakMap<object, ToolAccessReadCacheState>();
 const hookedToolApplicationsDbs = new WeakSet<object>();
 const hookedToolConnectionsDbs = new WeakSet<object>();
+const hookedToolProfileEntriesDbs = new WeakSet<object>();
 
 cacheInvalidationBus.subscribe(
   "tool_applications",
@@ -99,6 +126,16 @@ cacheInvalidationBus.subscribe(
   (_event, meta) => {
     if (meta.source === "remote") {
       globalToolConnectionsPeerEpoch += 1;
+    }
+  },
+  { includeLocal: false },
+);
+
+cacheInvalidationBus.subscribe(
+  "tool_profile_entries",
+  (_event, meta) => {
+    if (meta.source === "remote") {
+      globalToolProfileEntriesPeerEpoch += 1;
     }
   },
   { includeLocal: false },
@@ -198,6 +235,20 @@ function invalidateConnectionsState(cache: ToolAccessReadCacheState, companyId?:
   }
 }
 
+function invalidateProfileEntriesState(cache: ToolAccessReadCacheState, companyId?: string): void {
+  cache.profileEntriesVersion += 1;
+  cache.profileEntriesByKeyInFlight.clear();
+  if (!companyId) {
+    cache.profileEntriesByKey.clear();
+    return;
+  }
+  for (const [key, entry] of cache.profileEntriesByKey) {
+    if (entry.companyId === companyId) {
+      cache.profileEntriesByKey.delete(key);
+    }
+  }
+}
+
 function getToolAccessReadCache(db: unknown): ToolAccessReadCacheState | null {
   if (!isCacheableDrizzleDbHandle(db)) return null;
   let cache = toolAccessReadCaches.get(db);
@@ -205,12 +256,15 @@ function getToolAccessReadCache(db: unknown): ToolAccessReadCacheState | null {
     cache = {
       appVersion: 0,
       connectionVersion: 0,
+      profileEntriesVersion: 0,
       applicationsById: new Map(),
       applicationsByIdInFlight: new Map(),
       applicationsByCompany: new Map(),
       applicationsByCompanyInFlight: new Map(),
       connectionPoliciesById: new Map(),
       connectionPoliciesByIdInFlight: new Map(),
+      profileEntriesByKey: new Map(),
+      profileEntriesByKeyInFlight: new Map(),
     };
     toolAccessReadCaches.set(db, cache);
     const cacheRef = cache;
@@ -241,6 +295,19 @@ function getToolAccessReadCache(db: unknown): ToolAccessReadCacheState | null {
         });
       },
     });
+
+    installDrizzleTableSettlementHooks(db, {
+      watchedTables: TOOL_PROFILE_ENTRIES_WATCHED_TABLES,
+      hookedDbs: hookedToolProfileEntriesDbs,
+      onSettled: (hint) => {
+        invalidateProfileEntriesState(cacheRef, hint.companyId);
+        publishCacheInvalidation({
+          scope: "tool_profile_entries",
+          ...(hint.companyId ? { companyId: hint.companyId } : {}),
+          ...(hint.reason ? { reason: hint.reason } : {}),
+        });
+      },
+    });
   }
   return cache;
 }
@@ -255,12 +322,13 @@ export function ensureToolAccessReadCacheHooks(db: unknown): void {
 
 export function invalidateToolAccessReadCache(
   db?: unknown,
-  scope?: "tool_applications" | "tool_connections",
+  scope?: "tool_applications" | "tool_connections" | "tool_profile_entries",
   companyId?: string,
 ): void {
   if (!db) {
     if (!scope || scope === "tool_applications") globalToolApplicationsPeerEpoch += 1;
     if (!scope || scope === "tool_connections") globalToolConnectionsPeerEpoch += 1;
+    if (!scope || scope === "tool_profile_entries") globalToolProfileEntriesPeerEpoch += 1;
     return;
   }
   if (typeof db !== "object") return;
@@ -268,6 +336,7 @@ export function invalidateToolAccessReadCache(
   if (!cache) return;
   if (!scope || scope === "tool_applications") invalidateApplicationsState(cache, companyId);
   if (!scope || scope === "tool_connections") invalidateConnectionsState(cache, companyId);
+  if (!scope || scope === "tool_profile_entries") invalidateProfileEntriesState(cache, companyId);
 }
 
 function getFreshApplicationById(
@@ -723,6 +792,148 @@ export async function readCachedToolConnectionPoliciesByIds(
   if (fetchedById) {
     for (const [id, row] of fetchedById) {
       result.set(id, cloneConnectionPolicySummary(row));
+    }
+  }
+  return result;
+}
+
+function getFreshProfileEntriesByKey(
+  cache: ToolAccessReadCacheState,
+  key: string,
+  nowMs: number,
+): { hit: true; rows: ToolProfileEntryRow[] } | { hit: false } {
+  const entry = cache.profileEntriesByKey.get(key);
+  if (!entry) return { hit: false };
+  if (entry.peerEpoch !== globalToolProfileEntriesPeerEpoch || entry.expiresAtMs <= nowMs) {
+    cache.profileEntriesByKey.delete(key);
+    return { hit: false };
+  }
+  cache.profileEntriesByKey.delete(key);
+  cache.profileEntriesByKey.set(key, entry);
+  return { hit: true, rows: entry.rows };
+}
+
+export async function readCachedToolProfileEntriesByProfileIds(
+  db: Pick<Db, "select">,
+  companyId: string,
+  profileIds: readonly string[],
+): Promise<ToolProfileEntryRow[]> {
+  const uniqueIds = [...new Set(profileIds.filter(Boolean))];
+  if (uniqueIds.length === 0) return [];
+
+  const cache = getToolAccessReadCache(db);
+  if (!cache) {
+    return supportsPreparedStatements(db)
+      ? selectToolProfileEntriesByProfileIdsStatement(db as Db).execute({ companyId, profileIds: uniqueIds })
+      : db
+        .select()
+        .from(toolProfileEntries)
+        .where(and(
+          eq(toolProfileEntries.companyId, companyId),
+          inArray(toolProfileEntries.profileId, uniqueIds),
+        ));
+  }
+
+  const nowMs = Date.now();
+  const readVersion = cache.profileEntriesVersion;
+  const readPeerEpoch = globalToolProfileEntriesPeerEpoch;
+  const cachedByProfile = new Map<string, ToolProfileEntryRow[]>();
+  const joinedInFlight: Array<readonly [string, Promise<ToolProfileEntryRow[]>]> = [];
+  const missingIds: string[] = [];
+
+  for (const profileId of uniqueIds) {
+    const key = `${companyId}:${profileId}`;
+    const hit = getFreshProfileEntriesByKey(cache, key, nowMs);
+    if (hit.hit) {
+      cachedByProfile.set(profileId, hit.rows);
+      continue;
+    }
+    const existing = getFreshInFlight(
+      cache.profileEntriesByKeyInFlight,
+      key,
+      readVersion,
+      readPeerEpoch,
+    );
+    if (existing) {
+      joinedInFlight.push([profileId, existing]);
+    } else {
+      missingIds.push(profileId);
+    }
+  }
+
+  let batchPromise: Promise<Map<string, ToolProfileEntryRow[]>> | null = null;
+  if (missingIds.length > 0) {
+    batchPromise = selectToolProfileEntriesByProfileIdsStatement(db as Db)
+      .execute({ companyId, profileIds: missingIds })
+      .then((rows) => {
+        const fetchedByProfile = new Map<string, ToolProfileEntryRow[]>(missingIds.map((id) => [id, []]));
+        for (const row of rows) {
+          let list = fetchedByProfile.get(row.profileId);
+          if (!list) {
+            list = [];
+            fetchedByProfile.set(row.profileId, list);
+          }
+          list.push(row);
+        }
+        if (cache.profileEntriesVersion === readVersion && globalToolProfileEntriesPeerEpoch === readPeerEpoch) {
+          const expiresAtMs = Date.now() + TOOL_ACCESS_READ_CACHE_TTL_MS;
+          for (const profileId of missingIds) {
+            const profileRows = fetchedByProfile.get(profileId) ?? [];
+            setBoundedLruEntry(
+              cache.profileEntriesByKey,
+              `${companyId}:${profileId}`,
+              {
+                companyId,
+                rows: profileRows,
+                expiresAtMs,
+                peerEpoch: readPeerEpoch,
+              },
+              MAX_TOOL_PROFILE_ENTRIES_BY_PROFILE,
+            );
+          }
+        }
+        return fetchedByProfile;
+      });
+
+    for (const profileId of missingIds) {
+      const key = `${companyId}:${profileId}`;
+      let flightEntry: InFlightEntry<ToolProfileEntryRow[]>;
+      const perProfilePromise = batchPromise
+        .then((fetchedByProfile) => fetchedByProfile.get(profileId) ?? [])
+        .finally(() => {
+          if (cache.profileEntriesByKeyInFlight.get(key) === flightEntry) {
+            cache.profileEntriesByKeyInFlight.delete(key);
+          }
+        });
+      void perProfilePromise.catch(() => {});
+      flightEntry = { promise: perProfilePromise, version: readVersion, peerEpoch: readPeerEpoch };
+      cache.profileEntriesByKeyInFlight.set(key, flightEntry);
+    }
+  }
+
+  const [joinedRows, fetchedByProfile] = await Promise.all([
+    joinedInFlight.length > 0
+      ? Promise.all(joinedInFlight.map(async ([profileId, promise]) => [profileId, await promise] as const))
+      : Promise.resolve([] as Array<readonly [string, ToolProfileEntryRow[]]>),
+    batchPromise ?? Promise.resolve(null),
+  ]);
+
+  for (const [profileId, rows] of joinedRows) {
+    cachedByProfile.set(profileId, rows);
+  }
+  if (fetchedByProfile) {
+    for (const [profileId, rows] of fetchedByProfile) {
+      cachedByProfile.set(profileId, rows);
+    }
+  }
+
+  const result: ToolProfileEntryRow[] = [];
+  for (const profileId of uniqueIds) {
+    const rows = cachedByProfile.get(profileId);
+    if (rows) {
+      for (let i = 0; i < rows.length; i += 1) {
+        result.push(rows[i]!);
+      }
     }
   }
   return result;
