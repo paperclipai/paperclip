@@ -89,15 +89,17 @@ export async function followTaskFromChat(tx: Connection, task: Pick<Issue, "id" 
   const turn = await turnConversation(tx, task.companyId, actor.agentId, actor.runId);
   if (!turn) return false;
   const { run, source } = turn;
-  const sourceCommentId = await handoffSourceMessage(tx, { companyId: source.companyId, issueId: source.id }, run, task);
+  const [handoff] = await tx.select().from(handoffs).where(eq(handoffs.taskId, task.id));
+  const answered = handoff?.conversationId === source.id ? handoff.latestSourceCommentId ?? handoff.sourceCommentId : null;
+  const sourceCommentId = await handoffSourceMessage(tx, { companyId: source.companyId, issueId: source.id }, run, task, answered);
   const link = { taskId: task.id, companyId: task.companyId, conversationId: source.id, agentId: actor.agentId, sourceCommentId };
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatCompletion);
   const added = await tx.insert(handoffs).values({ ...link, sessionGeneration: source.conversationSessionGeneration, origin: "followed" })
     .onConflictDoNothing().returning({ taskId: handoffs.taskId });
   if (added.length) return true;
-  const [handoff] = await tx.select({ conversationId: handoffs.conversationId }).from(handoffs).where(eq(handoffs.taskId, task.id));
-  if (handoff && handoff.conversationId !== source.id) await tx.insert(chatTaskFollows).values(link).onConflictDoNothing();
-  else if (handoff && sourceCommentId) await tx.update(handoffs).set({ latestSourceCommentId: sourceCommentId }).where(eq(handoffs.taskId, task.id));
+  const [owner] = handoff ? [handoff] : await tx.select().from(handoffs).where(eq(handoffs.taskId, task.id));
+  if (owner && owner.conversationId !== source.id) await tx.insert(chatTaskFollows).values(link).onConflictDoNothing();
+  else if (owner && sourceCommentId) await tx.update(handoffs).set({ latestSourceCommentId: sourceCommentId }).where(eq(handoffs.taskId, task.id));
   return false;
 }
 

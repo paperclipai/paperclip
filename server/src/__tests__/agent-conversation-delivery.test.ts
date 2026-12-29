@@ -418,6 +418,24 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(work.wakeup).toHaveBeenCalledOnce();
     });
 
+    it("takes the later message when a follow-up reaches the turn that started the task", async () => {
+      const { companyId, agentId, chat, comment } = await fixture("idle");
+      await db.update(issueComments).set({ body: "Write a guide for the pottery museum with opening hours.", authorType: "user", createdAt: minutesAgo(3) }).where(eq(issueComments.id, comment.id));
+      const [intro, prices] = await db.insert(issueComments).values(["Add a short intro.", "And the pottery museum ticket prices."].map((body, index) => ({
+        companyId, issueId: chat.id, authorUserId: "local-board", authorType: "user" as const, body, createdAt: minutesAgo(2 - index) }))).returning();
+      const [task] = await db.insert(issues).values({ companyId, title: "Write the pottery museum guide", description: "With opening hours.", status: "todo", assigneeAgentId: agentId }).returning();
+      await db.insert(chatTaskHandoffs).values({ taskId: task!.id, companyId, conversationId: chat.id, agentId, sessionGeneration: 0, sourceCommentId: comment.id });
+      const [turn] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", invocationSource: "automation",
+        contextSnapshot: { issueId: chat.id, conversationSessionGeneration: 0, wakeCommentId: comment.id } }).returning();
+      for (const [steered, latest] of [[[], comment.id], [[intro!.id], intro!.id], [[intro!.id], intro!.id], [[intro!.id, prices!.id], prices!.id]] as const) {
+        await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: Object.fromEntries(steered.map(id => [id, { status: "acknowledged" }])) } })
+          .where(eq(heartbeatRuns.id, turn!.id));
+        await db.transaction(tx => followTaskFromChat(tx, task!, { agentId, runId: turn!.id }));
+        expect(await db.select().from(chatTaskHandoffs).where(eq(chatTaskHandoffs.taskId, task!.id)))
+          .toMatchObject([{ sourceCommentId: comment.id, latestSourceCommentId: latest }]);
+      }
+    });
+
     it("holds a result while the follow-up still waits for its run", async () => {
       const work = await handedOffWork();
       await followUp(work, [work.finished.id]);
