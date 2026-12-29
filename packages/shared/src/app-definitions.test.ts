@@ -932,6 +932,7 @@ describe("AppDefinition catalog", () => {
           app.slug === "kitful" ||
           app.slug === "lovable" ||
           app.slug === "greptile" ||
+          app.slug === "adplug" ||
           (app.slug === "gmail" && method.capabilityProfile?.key === "archive")
         ) {
           expect(recommendedDefaultsForApp(app, method.key)).toEqual({
@@ -1035,7 +1036,7 @@ describe("AppDefinition catalog", () => {
       "similarweb",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(335);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(336);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -6651,6 +6652,49 @@ it("exposes Adspirer in the app store with hosted MCP OAuth (DCR), reviewed tool
   expect(recommendedDefaultsForApp(app!)).toEqual({
     access: "all_agents",
     askFirstRiskLevels: [],
+  });
+});
+
+it("exposes AdPlug in the app store with hosted MCP OAuth (DCR), reviewed tools, and Ask-first write/destructive defaults", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "adplug");
+  expect(app).toBeDefined();
+  expect(app!.categories[0]).toBe("analytics");
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/adplug.png");
+  expect(getAppDefinitionForUrl("https://api.adplug.app/mcp")?.slug).toBe("adplug");
+  expect(app!.methods.map((method) => method.key)).toEqual(["mcp-oauth"]);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    ownershipModes: ["dcr"],
+    grantKinds: ["user"],
+    riskTier: "S4",
+    defaults: {
+      serverUrl: "https://api.adplug.app/mcp",
+      discoveryUrl: "https://api.adplug.app/.well-known/oauth-protected-resource/mcp",
+    },
+  });
+  expect(app!.methods[0]!.defaults?.scopesHint).toBeUndefined();
+  expect(app!.reviewedTools?.read).toHaveLength(45);
+  expect(app!.reviewedTools?.write).toEqual([]);
+  expect(app!.reviewedTools?.destructive).toEqual([
+    "google_ads_execute_add_negatives",
+    "google_ads_execute_mutation",
+    "linkedin_ads_execute_mutation",
+    "linkedin_ads_send_conversion_event",
+    "meta_ads_execute_mutation",
+    "microsoft_ads_bulk_upload",
+    "microsoft_ads_execute_mutation",
+    "reddit_ads_execute_mutation",
+  ]);
+  expect(app!.reviewedTools).toMatchObject({
+    quarantineNewEntries: true,
+    unlisted: "write",
+  });
+  expect(app!.agentInstructions?.id).toBe("adplug-default-v1");
+  expect(recommendedDefaultsForApp(app!, "mcp-oauth")).toEqual({
+    access: "all_agents",
+    askFirstRiskLevels: ["write", "destructive"],
   });
 });
 

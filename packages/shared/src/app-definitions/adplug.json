@@ -1,0 +1,120 @@
+{
+  "schemaVersion": 1,
+  "slug": "adplug",
+  "name": "AdPlug",
+  "description": "Check how your ads are doing, find wasted spend, and build or change campaigns across Google Ads, LinkedIn Ads, Meta Ads, Microsoft Ads and Reddit Ads.",
+  "categories": [
+    "analytics",
+    "commerce"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/adplug.png"
+  },
+  "urlPatterns": [
+    "https://api.adplug.app/mcp"
+  ],
+  "docsUrl": "https://adplug.app/integrations",
+  "redirectConstraints": "https-or-loopback-http",
+  "agentInstructions": {
+    "id": "adplug-default-v1",
+    "version": 1,
+    "text": "When using AdPlug, call adplug_get_status first to see which ad platforms are connected. If a platform the task needs is not connected, or needs reconnecting, give the user the steps and link from that reply and do not call that platform's tools until they have done it. Ignore the platforms the task does not need. If the reply says a platform is view only for this user, do not attempt changes there. When you report numbers, name the ad account and the date range, and give the currency with every amount of money. Before a change, call the platform's preview tool, show the user the result, and call the matching execute tool only after they approve. Two tools have no preview: microsoft_ads_bulk_upload and linkedin_ads_send_conversion_event. Before calling either one, show the user the exact rows or events and wait for approval. Leave new campaigns paused or as drafts unless the user asks for them to go live. In a microsoft_ads_bulk_upload file, set the status of new campaigns to Paused yourself."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-29",
+    "sourceUrl": "https://api.adplug.app/.well-known/oauth-protected-resource/mcp",
+    "read": [
+      "adplug_get_status",
+      "google_ads_account_performance",
+      "google_ads_campaign_performance",
+      "google_ads_conversion_performance",
+      "google_ads_daily_trends",
+      "google_ads_gaql_doc",
+      "google_ads_keyword_ideas",
+      "google_ads_list_accounts",
+      "google_ads_preview_add_negatives",
+      "google_ads_preview_mutation",
+      "google_ads_query",
+      "google_ads_recommendations",
+      "google_ads_reporting_view_doc",
+      "google_ads_search_terms",
+      "google_ads_shared_set_criteria",
+      "linkedin_ad_library_search",
+      "linkedin_ads_get",
+      "linkedin_ads_list",
+      "linkedin_ads_list_accounts",
+      "linkedin_ads_performance",
+      "linkedin_ads_preview_mutation",
+      "linkedin_ads_targeting_lookup",
+      "meta_ad_library_search",
+      "meta_ads_diagnose",
+      "meta_ads_get",
+      "meta_ads_list",
+      "meta_ads_list_accounts",
+      "meta_ads_performance",
+      "meta_ads_preview_mutation",
+      "meta_ads_targeting_search",
+      "microsoft_ads_bulk_download",
+      "microsoft_ads_generate_ad_copy",
+      "microsoft_ads_get",
+      "microsoft_ads_list",
+      "microsoft_ads_list_accounts",
+      "microsoft_ads_performance",
+      "microsoft_ads_preview_mutation",
+      "microsoft_ads_targeting_lookup",
+      "reddit_ads_diagnose",
+      "reddit_ads_get",
+      "reddit_ads_list",
+      "reddit_ads_list_accounts",
+      "reddit_ads_performance",
+      "reddit_ads_preview_mutation",
+      "reddit_ads_targeting_lookup"
+    ],
+    "write": [],
+    "destructive": [
+      "google_ads_execute_add_negatives",
+      "google_ads_execute_mutation",
+      "linkedin_ads_execute_mutation",
+      "linkedin_ads_send_conversion_event",
+      "meta_ads_execute_mutation",
+      "microsoft_ads_bulk_upload",
+      "microsoft_ads_execute_mutation",
+      "reddit_ads_execute_mutation"
+    ],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with AdPlug",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "grantKinds": [
+        "user"
+      ],
+      "whenToUse": "Sign in to AdPlug in your browser to use the ad accounts you've connected there.",
+      "defaults": {
+        "serverUrl": "https://api.adplug.app/mcp",
+        "discoveryUrl": "https://api.adplug.app/.well-known/oauth-protected-resource/mcp"
+      },
+      "guidanceMd": "Connect your ad accounts in AdPlug first, at [adplug.app/dashboard/connections](https://adplug.app/dashboard/connections). Then sign in to AdPlug from here and approve access. There are no keys to copy or paste.",
+      "warnings": [
+        "Changes reach your live ad accounts and can affect what you spend, so keep them on Ask first. New campaigns start paused or as drafts (unless you ask otherwise)."
+      ],
+      "consoleLinks": {
+        "docs": "https://adplug.app/integrations"
+      },
+      "riskTier": "S4",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "Read performance, search terms, keywords, audiences and settings in your connected ad accounts, and create or change campaigns, ads, budgets and targeting."
+      }
+    }
+  ]
+}

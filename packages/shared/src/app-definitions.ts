@@ -281,6 +281,7 @@ export const CONNECTABLE_APP_SLUGS = new Set([
   "hightouch",
   "activecampaign",
   "supermetrics",
+  "adplug",
 ]);
 
 export const CONNECTABLE_APP_DEFINITIONS = APP_DEFINITIONS.filter((app) =>
@@ -598,7 +599,8 @@ export function recommendedDefaultsForApp(app: AppDefinition, methodKey?: string
     app.slug === "okara" ||
     app.slug === "kitful" ||
     app.slug === "lovable" ||
-    app.slug === "greptile"
+    app.slug === "greptile" ||
+    app.slug === "adplug"
   ) {
     return {
       access: "all_agents",

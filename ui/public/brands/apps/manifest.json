@@ -49,6 +49,12 @@
       ]
     },
     {
+      "slug": "adplug",
+      "provider": "AdPlug",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/adplug.png"
+    },
+    {
       "slug": "adspirer",
       "provider": "Adspirer",
       "catalogVisible": true,
