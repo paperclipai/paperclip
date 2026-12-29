@@ -44,7 +44,7 @@ export function ProjectChatRecipientPicker({ compact = false, onOpenChange }: {
       renderTriggerValue={() => (
         <>
           {identity(recipient.value, 16)}
-          <span className="max-w-40 truncate">To {recipient.label}</span>
+          <span className="max-w-40 truncate">{recipient.value === PROJECT_CHAT_PEOPLE ? "Only people" : `To ${recipient.label}`}</span>
           <ChevronDown aria-hidden className="size-3 shrink-0 text-muted-foreground" />
         </>
       )}

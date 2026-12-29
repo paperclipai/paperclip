@@ -827,7 +827,10 @@ export function TaskChatComposer({
       changeBody([bodyRef.current.trimEnd(), text].filter(Boolean).join("\n\n"));
       requestAnimationFrame(() => editorRef.current?.focus());
     },
-    focus: () => editorRef.current?.focus(),
+    focus() {
+      editorRef.current?.focus();
+      return inputWrapRef.current?.contains(document.activeElement) ?? false;
+    },
   };
   const projectChatHandleRef = useRef(projectChatHandle);
   projectChatHandleRef.current = projectChatHandle;

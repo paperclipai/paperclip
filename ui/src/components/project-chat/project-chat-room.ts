@@ -29,7 +29,7 @@ export interface ProjectChatComposerHandle {
   refuse: (reason: string) => void;
   takeText: () => string;
   addText: (text: string) => void;
-  focus: () => void;
+  focus: () => boolean;
 }
 
 export interface ProjectChatRecipient {

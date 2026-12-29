@@ -4296,7 +4296,9 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                           </div>
                         ) : null}
                         <div role={historyPending ? "status" : undefined} className="px-3 py-10 text-center text-sm text-muted-foreground">
-                          {historyPending ? "Loading task history…" : emptyMessage}
+                          {historyPending ? "Loading task history…" : projectRecipient
+                            ? "Everyone in this project can read this chat. Pick who each message goes to."
+                            : emptyMessage}
                         </div>
                         {bottomBlockerLinks ? (
                           <div
@@ -4497,7 +4499,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                     >
                       {noticeInDock && assigneeNotice}
                       {!conversationMode ? queuedMessages : null}
-                      {projectRecipient ? <ProjectChatActivity showRecipient={Boolean(composerTakeover)} /> : null}
+                      {projectRecipient ? <ProjectChatActivity /> : null}
                       {projectRecipient?.value === PROJECT_CHAT_PEOPLE ? null : <ComposerReplyTarget />}
                       <div className="relative z-10">
                         {projectRecipient?.value === PROJECT_CHAT_PEOPLE ? <ProjectChatPeopleComposer key={projectRecipient.draftKey} mobile={isMobile} /> : <ThreadComposer

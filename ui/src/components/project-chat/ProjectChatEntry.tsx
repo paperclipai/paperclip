@@ -8,7 +8,6 @@ import { TaskChatMessageBody } from "@/components/task-chat/TaskChatBubble";
 import type { TaskChatMessageItem } from "@/components/task-chat/task-chat-model";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
-import { ProjectChatRecipientPicker } from "./ProjectChatRecipientPicker";
 import {
   PROJECT_CHAT_PEOPLE,
   projectChatQuote,
@@ -79,18 +78,31 @@ export const ProjectChatEntry = memo(function ProjectChatEntry({ entry }: { entr
       data-lane={entry.laneId ?? undefined}
       className={cn("group/entry flex w-full min-w-0 flex-col gap-1", own && "items-end")}
     >
-      <div className="flex max-w-full items-center gap-2 px-1 text-xs text-muted-foreground">
+      <div className="flex max-w-full items-center gap-2 text-xs text-muted-foreground">
         {own ? null : entry.author.type === "agent" ? (
-          <AgentAvatar agent={identity?.agentById.get(entry.author.id) ?? { id: entry.author.id }} name={name} size={24} />
+          <AgentAvatar agent={identity?.agentById.get(entry.author.id) ?? { id: entry.author.id }} name={name} size={20} />
         ) : (
-          <Identity name={name} size="sm" className="font-semibold text-foreground" />
+          <Identity name={name} size="sm" className="font-label text-foreground" />
         )}
         <span className="min-w-0 truncate">
-          {entry.author.type === "agent" ? <span className="text-sm font-semibold text-foreground">{name} </span> : null}
+          {entry.author.type === "agent" ? <span className="mr-1 text-label font-label text-foreground">{name}</span> : null}
           <span data-testid="project-chat-recipient-label">{own ? "To" : "to"} {target}</span>
         </span>
         {entry.recipient.type === "people" ? <Users aria-hidden className="size-3.5 shrink-0" /> : null}
-        <CoordinatorRelativeTime value={entry.createdAt} />
+        <span className="opacity-0 transition-opacity group-hover/entry:opacity-100 pointer-coarse:opacity-100">
+          <CoordinatorRelativeTime value={entry.createdAt} />
+        </span>
+        {recipient ? (
+          <button
+            type="button"
+            title="Reply"
+            aria-label={`Reply to ${name}`}
+            className="inline-flex size-6 shrink-0 items-center justify-center rounded-md opacity-0 transition-opacity hover:bg-accent hover:text-foreground focus-visible:opacity-100 group-hover/entry:opacity-100 pointer-coarse:opacity-100"
+            onClick={() => recipient.select(replyRecipient(entry), projectChatQuote(entry.author.name, entry.body))}
+          >
+            <CornerUpLeft aria-hidden className="size-3.5" />
+          </button>
+        ) : null}
       </div>
       {entry.replyTo ? (
         <p className="max-w-full truncate border-l-2 border-border pl-2 text-xs text-muted-foreground">
@@ -114,36 +126,24 @@ export const ProjectChatEntry = memo(function ProjectChatEntry({ entry }: { entr
           ))}
         </div>
       ) : null}
-      {recipient ? (
-        <button
-          type="button"
-          title="Reply"
-          aria-label={`Reply to ${name}`}
-          className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground focus-visible:opacity-100 group-hover/entry:opacity-100 pointer-coarse:opacity-100"
-          onClick={() => recipient.select(replyRecipient(entry), projectChatQuote(entry.author.name, entry.body))}
-        >
-          <CornerUpLeft aria-hidden className="size-3.5" />
-        </button>
-      ) : null}
     </div>
   );
 });
 
-export function ProjectChatActivity({ showRecipient }: { showRecipient: boolean }) {
+export function ProjectChatActivity() {
   const timeline = useProjectChatTimeline();
   const recipient = useProjectChatRecipient();
   if (!timeline || !recipient) return null;
   const working = timeline.otherLanes.filter((lane) => lane.working);
   const asking = timeline.otherLanes.filter((lane) => lane.mine && lane.pendingQuestions > 0
     && recipient.agents.some((agent) => agent.id === lane.agentId));
-  if (!showRecipient && !timeline.failed && working.length === 0 && asking.length === 0) return null;
+  if (!timeline.failed && working.length === 0 && asking.length === 0) return null;
   return (
     <div
       role="status"
       data-testid="project-chat-activity"
       className="mb-1 flex flex-wrap items-center gap-x-3 gap-y-1 px-3 text-xs text-muted-foreground"
     >
-      {showRecipient ? <ProjectChatRecipientPicker compact /> : null}
       {timeline.failed ? (
         <span className="text-destructive">
           Messages to other agents and people could not be loaded.{" "}

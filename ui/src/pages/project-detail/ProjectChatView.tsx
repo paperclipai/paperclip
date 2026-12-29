@@ -389,13 +389,18 @@ export function ProjectChatView({
 
   const registerComposer = useCallback((handle: RefObject<ProjectChatComposerHandle>) => {
     composerRef.current = handle;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    if (focusNextComposer.current) {
+    let frame: number | null = null;
+    let attempts = focusNextComposer.current ? 60 : 0;
+    const focus = () => {
+      attempts -= 1;
+      frame = !handle.current.focus() && attempts > 0 ? requestAnimationFrame(focus) : null;
+    };
+    if (attempts > 0) {
       focusNextComposer.current = false;
-      timer = setTimeout(() => handle.current.focus(), 0);
+      frame = requestAnimationFrame(focus);
     }
     return () => {
-      if (timer) clearTimeout(timer);
+      if (frame !== null) cancelAnimationFrame(frame);
       if (composerRef.current === handle) composerRef.current = null;
     };
   }, []);
@@ -426,9 +431,19 @@ export function ProjectChatView({
         leading: <ProjectTile color={project.color ?? null} icon={project.icon ?? null} size="sm" />,
         leadingKey: `${project.id}:${project.color ?? ""}:${project.icon ?? ""}`,
         documentTitle: project.name,
+        ...(isMobile ? {
+          trailing: (
+            <ProjectChatActionsMenu
+              canonicalProjectRef={canonicalProjectRef}
+              projectName={project.name}
+              activeAgent={activeAgent}
+            />
+          ),
+          trailingKey: `${canonicalProjectRef}:${activeAgent?.id ?? ""}`,
+        } : {}),
       },
     ]);
-  }, [setBreadcrumbs, project.id, project.name, project.color, project.icon]);
+  }, [setBreadcrumbs, project.id, project.name, project.color, project.icon, isMobile, canonicalProjectRef, activeAgent]);
 
   const desktopToolbarActions = useMemo(
     () =>
@@ -530,16 +545,6 @@ export function ProjectChatView({
     return () => closePanel();
   }, [noActiveAgents, isMobile, openPanel, closePanel, companyId, project.id, coordinatorWorkspaceEnabled]);
 
-  const mobileActions = isMobile ? (
-    <div className="-mx-(--main-content-gutter) -mt-(--main-content-gutter) mb-3 flex justify-end border-b border-border bg-background py-1 pr-2">
-      <ProjectChatActionsMenu
-        canonicalProjectRef={canonicalProjectRef}
-        projectName={project.name}
-        activeAgent={activeAgent}
-      />
-    </div>
-  ) : null;
-
   const projectPageContext = useMemo(
     () => buildProjectChatPageContext(project, canonicalProjectRef),
     [project.id, project.name, project.urlKey, canonicalProjectRef],
@@ -568,34 +573,26 @@ export function ProjectChatView({
 
   if (agents.isPending || session.isPending || waitingForDefaultAgent || reconnecting) {
     return (
-      <>
-        {mobileActions}
-        <p className="py-4 text-sm text-muted-foreground">Loading project chat…</p>
-      </>
+      <p className="py-4 text-sm text-muted-foreground">Loading project chat…</p>
     );
   }
 
   const failed = [agentsView, sessionView, chatView].find((view) => view.kind === "error");
   if (failed) {
     return (
-      <>
-        {mobileActions}
-        <QueryErrorState
+      <QueryErrorState
           size="page"
           error={failed.error}
           action="load this project chat"
           onRetry={failed.retry}
           retrying={failed.isFetching}
         />
-      </>
     );
   }
 
   if (!activeAgent) {
     return (
-      <>
-        {mobileActions}
-        <div className="mx-auto flex max-w-md flex-col items-start gap-3 py-12">
+      <div className="mx-auto flex max-w-md flex-col items-start gap-3 py-12">
           <p className="text-sm font-medium text-foreground">No active agents available for this project.</p>
           <p className="text-sm text-muted-foreground">
             Create or resume an agent to start chatting in {project.name}.
@@ -609,22 +606,17 @@ export function ProjectChatView({
             </Button>
           </div>
         </div>
-      </>
     );
   }
 
   if (chat.isPending || timelinePending) {
     return (
-      <>
-        {mobileActions}
-        <p className="py-4 text-sm text-muted-foreground">Loading conversation…</p>
-      </>
+      <p className="py-4 text-sm text-muted-foreground">Loading conversation…</p>
     );
   }
 
   return (
     <ProjectChatRoom identity={identity} timeline={timeline} recipient={recipient} laneAgentName={activeAgent.name}>
-      {mobileActions}
       <div
         className="contents"
         onFocusCapture={handleComposerEngage}
