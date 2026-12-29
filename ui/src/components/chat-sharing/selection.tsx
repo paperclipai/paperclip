@@ -37,6 +37,11 @@ export interface ChatShareSelection {
   selectAll: () => void;
   clear: () => void;
   cancel: () => void;
+  /**
+   * Names the selection in progress. Cancel starts a new one, so work that
+   * finishes later can tell whether the selection it began in is still open.
+   */
+  attempt: () => number;
   setStage: (stage: ChatShareStage) => void;
   /** Kept from the first Share until Cancel or a completed send. */
   draft: ChatShareDraft;
@@ -58,6 +63,8 @@ export function ChatShareSelectionProvider({ items, children }: { items: readonl
   const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set());
   const [draft, setDraft] = useState<ChatShareDraft>(EMPTY_DRAFT);
   const anchor = useRef<string | null>(null);
+  const attemptRef = useRef(0);
+  const attempt = useCallback(() => attemptRef.current, []);
 
   const toggle = useCallback(
     (id: string, range = false) => {
@@ -90,6 +97,7 @@ export function ChatShareSelectionProvider({ items, children }: { items: readonl
     setSelected(new Set());
     setDraft(EMPTY_DRAFT);
     anchor.current = null;
+    attemptRef.current += 1;
   }, []);
   const selectAll = useCallback(() => setSelected(new Set(ids)), [ids]);
   const clear = useCallback(() => setSelected(new Set()), []);
@@ -108,11 +116,12 @@ export function ChatShareSelectionProvider({ items, children }: { items: readonl
       selectAll,
       clear,
       cancel,
+      attempt,
       setStage,
       draft,
       setDraft,
     };
-  }, [stage, rows, idSet, selected, draft, begin, toggle, selectAll, clear, cancel]);
+  }, [stage, rows, idSet, selected, draft, begin, toggle, selectAll, clear, cancel, attempt]);
 
   return <ChatShareSelectionContext.Provider value={value}>{children}</ChatShareSelectionContext.Provider>;
 }
