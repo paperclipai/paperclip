@@ -33,9 +33,9 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@/context/CompanyContext", () => ({
   useCompany: () => ({ selectedCompanyId: "company-1" }),
 }));
-vi.mock("@/hooks/useCloudInstance", () => ({ useCloudInstance: () => null }));
-vi.mock("@/hooks/useCloudHarnessPolicy", () => ({
-  useCloudHarnessPolicy: () => ({
+vi.mock("@/hooks/useDeploymentHealth", () => ({ useDeploymentHealth: () => null }));
+vi.mock("@/hooks/useHarnessPolicy", () => ({
+  useHarnessPolicy: () => ({
     isCloudRunnerProviderAllowed: () => true,
     isCloudHarnessAllowed: () => true,
   }),

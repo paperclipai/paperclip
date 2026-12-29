@@ -149,7 +149,7 @@ describePostgres("cloud inference internal proxy middleware order", () => {
         const okRes = await fetch(`${baseUrl}/api/internal/cloud-inference/v1/chat/completions`, {
           method: "POST",
           headers: {
-            authorization: `Bearer ${runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN}`,
+            authorization: `Bearer ${runtime.env.PAPERCLIP_AI_PROXY_TOKEN}`,
             "content-type": "application/json",
           },
           body: JSON.stringify({
@@ -169,7 +169,7 @@ describePostgres("cloud inference internal proxy middleware order", () => {
         const migratedRes = await fetch(`${baseUrl}/api/internal/cloud-inference/v1/chat/completions`, {
           method: "POST",
           headers: {
-            authorization: `Bearer ${runtime.env.PAPERCLIP_OPENROUTER_PROXY_TOKEN}`,
+            authorization: `Bearer ${runtime.env.PAPERCLIP_AI_PROXY_TOKEN}`,
             "content-type": "application/json",
           },
           body: JSON.stringify({

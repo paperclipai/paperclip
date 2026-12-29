@@ -245,7 +245,7 @@ export interface HeartbeatLifecycleDependencies extends Pick<ReturnType<typeof c
   enqueueWakeup: ReturnType<typeof createHeartbeatQueue>["enqueueWakeup"];
   getCurrentUserRedactionOptions: () => Promise<CurrentUserRedactionOptions>;
   budgetHooks: BudgetServiceHooks;
-  emitTerminalAgentTaskRun: (run: HeartbeatRun, previousStatus: string | null, failureReport?: RunFailureReportOptions) => void;
+  emitTerminalAgentTaskRun: (run: HeartbeatRun, before: HeartbeatRun | null, failureReport?: RunFailureReportOptions) => void;
 }
 
 export function redactDetectedSuccessfulRunProgressSummaryForBoard(
@@ -1205,7 +1205,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         payload: buildHeartbeatRunStatusLiveEventPayload(updated),
       });
       publishRunLifecyclePluginEvent(updated);
-      emitTerminalAgentTaskRun(updated, previousStatus?.status ?? null);
+      emitTerminalAgentTaskRun(updated, previousStatus);
     }
 
     return updated;
@@ -1414,7 +1414,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         });
       }
       publishRunLifecyclePluginEvent(updated);
-      emitTerminalAgentTaskRun(updated, previousStatus?.status ?? null, failureReport);
+      emitTerminalAgentTaskRun(updated, previousStatus, failureReport);
       return { run: updated, updated: true as const };
     }
 

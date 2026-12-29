@@ -1605,13 +1605,16 @@ it("does not dispatch after the authenticated owner changes during checkpoint pe
   try {
     await core.start();
     const client = (await authenticate(core, core.issueBootstrapTicket()))!;
+    await vi.waitFor(() => expect(core.checkProtocolIntegrityIfIdle()).toBe(true));
     sendSecure(client, semanticInputEvent());
     await vi.waitFor(() => expect(entered).toBe(true));
+    expect(core.checkProtocolIntegrityIfIdle()).toBe(false);
     owner = "replacement-owner"; release();
     const ack = await receiveSecure(client);
     expect(dispatch).not.toHaveBeenCalled();
     expect(ack!.kind).toBe("ack");
     expect(core.store.state.commands).toEqual([]);
+    expect(core.checkProtocolIntegrityIfIdle()).toBe(false);
     client.socket.destroy();
   } finally { release(); await core.stop(); rmSync(root, { recursive: true, force: true }); }
 });
@@ -2366,6 +2369,43 @@ it("commits credential updates before ACK and preserves replay identity", async 
     expect(core.store.state.committedEvents[0].deliveryCount).toBe(2);
     expect(core.store.state.committedEvents[0].logicalEffectCount).toBe(1);
     client.socket.destroy();
+  } finally {
+    release();
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it("probes the local integrity latch only with an idle authenticated owner", async () => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-idle-integrity-"));
+  let release!: () => void;
+  const barrier = new Promise<void>(resolveCommit => { release = resolveCommit; });
+  const fault = new NativeSessionProtocolIntegrityError("source_event_replay_conflict");
+  const commits = vi.fn(async () => {
+    await barrier;
+    throw fault;
+  });
+  const onProtocolIntegrityError = vi.fn();
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity,
+    expectedRunnerVersion, expectedRunnerDigest, onCommittedEvent: commits, onProtocolIntegrityError });
+  const envelope = semanticInputEvent(1);
+  const event = envelope.payload as Record<string, unknown>;
+  event.sourceEventId = "idle-integrity-1";
+  event.eventType = "auth.credentials.updated";
+  event.payload = { schema: "paperclip.auth.credentials.updated.v1", provider: "codex",
+    bindingId: "harness-auth", revision: 1, detection: "credential_store" };
+  try {
+    expect(core.checkProtocolIntegrityIfIdle()).toBe(false);
+    await core.start();
+    const client = (await authenticate(core, core.issueBootstrapTicket()))!;
+    await vi.waitFor(() => expect(core.checkProtocolIntegrityIfIdle()).toBe(true));
+    sendSecure(client, envelope);
+    await vi.waitFor(() => expect(commits).toHaveBeenCalledOnce());
+    expect(core.checkProtocolIntegrityIfIdle()).toBe(false);
+    release();
+    await vi.waitFor(() => expect(onProtocolIntegrityError).toHaveBeenCalledWith(fault));
+    expect(() => core.checkProtocolIntegrityIfIdle()).toThrow(fault);
+    expect(core.store.state.commands).toHaveLength(0);
   } finally {
     release();
     await core.stop();

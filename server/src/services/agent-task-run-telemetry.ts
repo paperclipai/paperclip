@@ -1,3 +1,5 @@
+import { finishRunTrace } from "../task-run-trace.js";
+import { isHeartbeatRunTerminalStatus } from "./heartbeat/terminal-status.js";
 import { and, eq, sql } from "drizzle-orm";
 import { agents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import {
@@ -36,7 +38,7 @@ type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
 type TelemetryRun = Pick<HeartbeatRun,
   "id" | "companyId" | "agentId" | "status" | "startedAt" | "finishedAt" | "usageJson" | "contextSnapshot"
   | "errorCode" | "resultJson">
-  & Partial<Pick<HeartbeatRun, "issueId" | "nativeIssueId" | "responsibleUserId" | "error" | "stderrExcerpt" | "driverKind" | "runtimeMode" | "nativePhase">>;
+  & Partial<Pick<HeartbeatRun, "createdAt" | "issueId" | "nativeIssueId" | "responsibleUserId" | "error" | "stderrExcerpt" | "driverKind" | "runtimeMode" | "nativePhase">>;
 
 export type RunFailureStatus = "failed" | "timed_out" | "cancelled";
 export type RunFailureTransitionState = Pick<HeartbeatRun, "status" | "runtimeMode" | "nativePhase">;
@@ -337,6 +339,9 @@ export function agentRunFailureCause(input: {
   gitAuthFailure?: boolean;
 }): AgentRunFailureCause {
   const code = input.errorCode ?? null;
+  if (code === "acpx_stalled_tool") {
+    return "agent_error";
+  }
   if (code && (code === "execution_reconciliation_required" || requiresExecutionReconciliation(code))) {
     return "waiting_for_person";
   }
@@ -419,7 +424,7 @@ function resolveDurationSeconds(
  * the caller's return on the slower of the two promises, so it does not
  * remove the delay.
  */
-export async function emitAgentTaskRun(db: Db, run: TelemetryRun): Promise<void> {
+export async function emitAgentTaskRun(db: Db, run: TelemetryRun, before?: RunFailureTransitionState | null): Promise<void> {
   if (
     isPendingNativeRetry({
       status: run.status,
@@ -429,6 +434,8 @@ export async function emitAgentTaskRun(db: Db, run: TelemetryRun): Promise<void>
   ) {
     return;
   }
+  const wasTerminal = before && isHeartbeatRunTerminalStatus(before.status) && !isPendingNativeRetry(before);
+  if (!wasTerminal && isHeartbeatRunTerminalStatus(run.status)) finishRunTrace(run);
   void reportFinalizedRunDiagnostics(db, run);
   try {
     const client = getTelemetryClient();
@@ -529,6 +536,7 @@ export async function emitAgentTaskRunById(
         issueId: heartbeatRuns.issueId,
         nativeIssueId: heartbeatRuns.nativeIssueId,
         status: heartbeatRuns.status,
+        createdAt: heartbeatRuns.createdAt,
         startedAt: heartbeatRuns.startedAt,
         finishedAt: heartbeatRuns.finishedAt,
         usageJson: heartbeatRuns.usageJson,

@@ -18,6 +18,7 @@ import {
 } from "./harness-env.js";
 import { runnerExecutionById, runnerMatrix } from "./catalog.js";
 import { CHAT_ANNOUNCEMENT_SCENARIO } from "./chat-announcement-fixture.js";
+import { DEFAULT_RUNNER_E2E_HISTORY_ORIGIN } from "./history-origin.js";
 import { assertEmbeddedDatabaseIsolation } from "./instance-isolation.js";
 import { evaluateMatchers, persistedFinalRunMessage } from "./matchers.js";
 import {
@@ -250,7 +251,10 @@ describe("runner E2E provider environment", () => {
 
   it("disables announcements through the server boundary except the isolated dismissal fixture", () => {
     for (const execution of runnerMatrix) {
-      const source = { PAPERCLIP_ANNOUNCEMENTS_ENABLED: "true" };
+      const source = {
+        PAPERCLIP_ANNOUNCEMENTS_ENABLED: "true",
+        RUNNER_E2E_HISTORY_PUBLIC_BASE_URL: DEFAULT_RUNNER_E2E_HISTORY_ORIGIN,
+      };
       const env = buildRunnerE2EProcessEnvironment(source, [execution]);
       expect(buildPaperclipServerEnvironment(env).PAPERCLIP_ANNOUNCEMENTS_ENABLED).toBe(execution.suite.id === "chat-features" && execution.task.id === CHAT_ANNOUNCEMENT_SCENARIO ? "true" : "false");
       expect(source.PAPERCLIP_ANNOUNCEMENTS_ENABLED).toBe("true");

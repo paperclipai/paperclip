@@ -4099,6 +4099,28 @@ export class DurablePrpControlPlane {
     for (const connection of connections) connection.close();
   }
 
+  /** Plain snapshot replies can overtake queued events. Use the local latch
+   * only while the authenticated owner has no wire work already in flight. */
+  checkProtocolIntegrityIfIdle(): boolean {
+    if (this.#protocolIntegrityError !== null) throw this.#protocolIntegrityError;
+    const owner = this.#eventOwner;
+    return owner !== null &&
+      this.#connections.has(owner) &&
+      this.#hasAuthenticatedFrameAuthority(owner) &&
+      !owner.replayOnly &&
+      owner.terminalLifecycleCommandId === null &&
+      !this.#retainsSourceInputs() &&
+      this.#store.state.warmTransition === undefined &&
+      this.#connectionProcessing.size === 0 &&
+      this.#sendQueues.size === 0 &&
+      this.#queuedRevision === -1 &&
+      !this.#checkpointPersistenceFailed &&
+      (!this.#persistCheckpoint || this.#persistedRevision === this.#store.revision) &&
+      this.#nextPendingCommand().length === 0 &&
+      this.#pendingSemanticCalls.size === 0 &&
+      this.semanticToolResultsSettled();
+  }
+
   activeRunnerProtocolVersion(): number | null {
     return this.#eventOwner?.lease?.protocolVersion ?? null;
   }
@@ -5197,6 +5219,15 @@ export class DurablePrpControlPlane {
     return true;
   }
 
+  #hasAuthenticatedFrameAuthority(connection: AuthorityConnection): boolean {
+    const lease = connection.lease;
+    return connection.secureChannel !== null &&
+      lease !== null &&
+      canonicalJson(this.#store.state.leases[lease.credentialId]) === canonicalJson(lease) &&
+      lease.revokedAt === null &&
+      lease.expiresAtUnixMs > Date.now();
+  }
+
   /**
    * Admit every post-handshake frame against persisted authority before
    * dispatch, including lease_renew. Renewal cannot revive a revoked or
@@ -5204,14 +5235,7 @@ export class DurablePrpControlPlane {
    * lease is recorded so the owner can report why the runner left.
    */
   #admitAuthenticatedFrame(connection: AuthorityConnection): boolean {
-    if (
-      connection.secureChannel === null ||
-      connection.lease === null ||
-      canonicalJson(this.#store.state.leases[connection.lease.credentialId]) !==
-        canonicalJson(connection.lease) ||
-      connection.lease.revokedAt !== null ||
-      connection.lease.expiresAtUnixMs <= Date.now()
-    ) {
+    if (!this.#hasAuthenticatedFrameAuthority(connection)) {
       this.#recordLeaseFailureIfLapsed(connection);
       connection.close();
       return false;
@@ -6771,6 +6795,7 @@ const runnerExplicitProviderEnvironmentKeys = [
   "PAPERCLIP_AI_PROXY_TOKEN",
   "PAPERCLIP_OPENROUTER_PROXY_URL",
   "PAPERCLIP_OPENROUTER_PROXY_TOKEN",
+  "PAPERCLIP_RUNNER_OPENROUTER_IGNORED_HOSTS",
   "PAPERCLIP_CURSOR_CLOUD_CONFIG_PATH",
   "PAPERCLIP_CURSOR_CLOUD_ARTIFACT_ROOT",
   "PAPERCLIP_CURSOR_CLOUD_RELAY_SOCKET_PATH",

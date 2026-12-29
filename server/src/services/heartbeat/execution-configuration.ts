@@ -216,6 +216,8 @@ async function prepareHeartbeatExecutionConfigurationInner(
     preconfiguredHome,
     hasAiBinding: Boolean(input.config.aiBinding),
     runtimeConfig: agent.runtimeConfig,
+    adapterConfig: sourceWorkspaceConfig,
+    environmentEnvVars: selectedEnvironmentForConfig?.envVars,
   }) && selectedEnvironmentForConfig && await retryIdempotentDatabaseOperation(() => pluginEnvironmentRunnerTaskDriver(db, selectedEnvironmentForConfig))) {
     throw new ConfigurationIncompleteFailure(pluginRunnerAiConnectionRequiredMessage(preconfiguredHome), {
       configurationIncomplete: { reason: PLUGIN_RUNNER_AI_CONNECTION_REQUIRED, actionUrl: `/agents/${agent.id}/runtime`,
@@ -292,6 +294,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
     warmEligible,
     wakeCommentIds,
     warmInputDigest,
+    omitStandingConnectionInstructions,
     agentSnapshotKey,
   } = resolveWarmPrepareInputState({
     run,
@@ -882,7 +885,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
           aiRuntimePreparation,
           skillsPreparation,
           assignmentsPreparation,
-          assignmentsPreparation.then(() => time("configuration_connection_instructions", () => resolveAssignedConnectionInstructionsForRun(db, {
+          omitStandingConnectionInstructions ? Promise.resolve(null) : assignmentsPreparation.then(() => time("configuration_connection_instructions", () => resolveAssignedConnectionInstructionsForRun(db, {
             companyId: agent.companyId,
             agentId: agent.id,
             runId: run.id,

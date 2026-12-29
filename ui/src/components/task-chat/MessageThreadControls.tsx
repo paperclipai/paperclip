@@ -1,29 +1,33 @@
 import { createContext, useCallback, useContext, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent, type ReactNode, type RefObject } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type { CommentReaction } from "@paperclipai/shared";
-import { CornerUpLeft, SmilePlus, X } from "lucide-react";
+import { CornerUpLeft, MessageCircle, SmilePlus, X } from "lucide-react";
 import { issuesApi } from "@/api/issues";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { useToastActions } from "@/context/ToastContext";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import { loadDraftReplyTarget, saveDraftReplyTarget } from "@/lib/composer-draft";
 import { patchCommentReactions, toggleReaction } from "@/lib/message-thread";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import { MessageConnector } from "./TaskLinkRows";
+import { useIsSeenMessage } from "./SeenMessage";
 import type { TaskChatReplyTarget } from "./task-chat-model";
 
 const QUICK_REACTIONS = ["👍", "❤️", "🎉", "😄", "👀", "✅", "🙏", "👎"] as const;
 const ACTION_BUTTON = "inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground";
 
-export function createReplyDraft() {
-  let target: TaskChatReplyTarget | null = null;
+export function createReplyDraft(draftKey?: string) {
+  let target: TaskChatReplyTarget | null = draftKey ? loadDraftReplyTarget(draftKey) : null;
   const attempts = new Map<string, TaskChatReplyTarget | null>();
   const replayed = new Map<string, string | undefined>();
+  const assigned = new Set<string>();
   const listeners = new Set<() => void>();
   const set = (next: TaskChatReplyTarget | null) => {
     target = next;
+    if (draftKey) saveDraftReplyTarget(draftKey, next);
     listeners.forEach((listener) => listener());
   };
   return {
@@ -43,6 +47,7 @@ export function createReplyDraft() {
     },
     assign(attemptId: string, taken: TaskChatReplyTarget | null) {
       attempts.set(attemptId, taken);
+      assigned.add(attemptId);
     },
     replay(attemptId: string, replyToCommentId: string | undefined) {
       if (!attempts.has(attemptId)) replayed.set(attemptId, replyToCommentId);
@@ -56,6 +61,9 @@ export function createReplyDraft() {
       return attempts.get(attemptId)?.id;
     },
     fail(attemptId: string) {
+      if (!assigned.has(attemptId)) this.restoreAttempt(attemptId);
+    },
+    restoreAttempt(attemptId: string) {
       const failed = attempts.get(attemptId);
       if (failed && !target) set(failed);
     },
@@ -85,7 +93,7 @@ export function useMessageThreadControl({ issueRefs, currentUserId, agentMap, us
   const { pushToast } = useToastActions();
   const composerRef = useRef<HTMLDivElement>(null);
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  const draft = useMemo(createReplyDraft, [scope]);
+  const draft = useMemo(() => createReplyDraft(scope), [scope]);
   const react = useCallback((messageId: string, reactions: CommentReaction[], emoji: string) => {
     if (!currentUserId) return;
     const remove = reactions.some((entry) => entry.emoji === emoji && entry.actors.some((actor) => actor.id === currentUserId));
@@ -161,21 +169,60 @@ export function MessageReactButton({ messageId, reactions }: { messageId: string
   );
 }
 
-export function MessageReactions({ messageId, reactions, className }: { messageId: string; reactions?: CommentReaction[]; className?: string }) {
+export function MessageReactions({
+  messageId,
+  reactions,
+  className,
+  overlapBubble = false,
+}: {
+  messageId: string;
+  reactions?: CommentReaction[];
+  className?: string;
+  overlapBubble?: boolean;
+}) {
   const control = useContext(MessageThreadContext);
-  if (!reactions?.length) return null;
+  const seen = useIsSeenMessage(messageId);
+  if (!reactions?.length && !seen) return null;
   return (
-    <div className={cn("flex flex-wrap gap-1 px-1", className)} data-testid="task-chat-reactions">
-      {reactions.map(({ emoji, actors }) => {
+    <div
+      className={cn(
+        "flex flex-wrap gap-1.5 px-1",
+        overlapBubble && "relative z-10 -mt-3.5 justify-end pr-2",
+        className,
+      )}
+      data-testid="task-chat-reactions"
+      data-overlap-bubble={overlapBubble ? "true" : undefined}
+    >
+      {seen ? (
+        <span role="img" aria-label="Seen, the answer is on its way" title="Seen, the answer is on its way" data-testid="task-chat-seen"
+          className={cn("inline-flex h-7 items-center rounded-full border border-border bg-background px-2.5 text-base leading-none", overlapBubble && "shadow-xs ring-2 ring-background")}>
+          👀
+        </span>
+      ) : null}
+      {reactions?.map(({ emoji, actors }) => {
         const mine = actors.some((actor) => actor.id === control?.currentUserId);
         const names = control ? actors.map(control.nameOf).join(", ") : "";
         return (
-          <button key={emoji} type="button" aria-pressed={mine} disabled={!control?.currentUserId}
-            title={names} aria-label={`${emoji} ${names}`}
-            className={cn("inline-flex h-6 items-center gap-1 rounded-full border px-2 text-xs transition-colors hover:bg-accent",
-              mine ? "border-primary/40 bg-accent text-foreground" : "border-border text-muted-foreground")}
-            onClick={() => control?.react(messageId, reactions, emoji)}>
-            <span>{emoji}</span>{actors.length > 1 ? <span>{actors.length}</span> : null}
+          <button
+            key={emoji}
+            type="button"
+            aria-pressed={mine}
+            disabled={!control?.currentUserId}
+            title={names}
+            aria-label={`${emoji} ${names}`}
+            className={cn(
+              "inline-flex h-7 items-center gap-1 rounded-full border px-2.5 transition-colors hover:bg-accent",
+              mine
+                ? "border-primary/40 bg-accent text-foreground"
+                : "border-border bg-background text-muted-foreground hover:text-foreground",
+              overlapBubble && "ring-2 ring-background shadow-xs",
+            )}
+            onClick={() => control?.react(messageId, reactions, emoji)}
+          >
+            <span className="text-base leading-none">{emoji}</span>
+            {actors.length > 1 ? (
+              <span className="text-xs font-medium leading-none tabular-nums">{actors.length}</span>
+            ) : null}
           </button>
         );
       })}
@@ -186,9 +233,11 @@ export function MessageReactions({ messageId, reactions, className }: { messageI
 export function MessageReplyLine({ target, side = "left" }: { target: TaskChatReplyTarget; side?: "left" | "right" }) {
   const threadHref = useContext(MessageThreadContext)?.threadHref;
   const anchor = `#comment-${target.id}`;
+  const isCurrentUser = Boolean(target.isCurrentUser);
   const props = {
     "data-testid": "task-chat-reply-line",
-    className: "flex min-h-7 min-w-0 items-center gap-1.5 rounded-sm text-sm text-muted-foreground no-underline transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+    ...(isCurrentUser ? { "aria-label": `Reply to your message: ${target.excerpt}` } : {}),
+    className: "flex h-7 min-w-0 items-center gap-1.5 rounded-sm text-sm text-muted-foreground no-underline transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
     onClick: (event: MouseEvent<HTMLAnchorElement>) => {
       const message = document.getElementById(`comment-${target.id}`);
       if (!message) return;
@@ -198,7 +247,11 @@ export function MessageReplyLine({ target, side = "left" }: { target: TaskChatRe
   };
   const content = (
     <>
-      {target.authorName ? <span className="shrink-0 font-medium">{target.authorName}</span> : null}
+      {isCurrentUser ? (
+        <MessageCircle className="size-3.5 shrink-0" aria-hidden="true" data-testid="task-chat-reply-author-icon" />
+      ) : target.authorName ? (
+        <span className="shrink-0 whitespace-nowrap font-medium">{target.authorName}</span>
+      ) : null}
       <span className={cn("truncate", ANALYTICS_WORK_CONTENT_CLASS)}>{target.excerpt}</span>
     </>
   );
@@ -206,7 +259,7 @@ export function MessageReplyLine({ target, side = "left" }: { target: TaskChatRe
     ? <Link to={`${threadHref}${anchor}`} disableIssueQuicklook {...props}>{content}</Link>
     : <a href={anchor} {...props}>{content}</a>;
   return (
-    <div className={cn("relative -mb-1 flex max-w-(--pct-85) min-w-0", side === "left" ? "pl-6.5" : "mb-0 pr-10")}>
+    <div className={cn("relative flex max-w-(--pct-85) min-w-0", side === "left" ? "pl-7" : "pr-9")}>
       <MessageConnector direction="down" side={side} />
       {target.preview ? (
         <TooltipProvider delayDuration={300}>
