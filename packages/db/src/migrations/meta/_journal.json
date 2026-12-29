@@ -4152,6 +4152,20 @@
       "when": 1798504384411,
       "tag": "0594_greedy_aqueduct",
       "breakpoints": true
+    },
+    {
+      "idx": 595,
+      "version": "7",
+      "when": 1798505169327,
+      "tag": "0595_quiet_manta",
+      "breakpoints": true
+    },
+    {
+      "idx": 596,
+      "version": "7",
+      "when": 1798516202612,
+      "tag": "0596_amusing_randall",
+      "breakpoints": true
     }
   ]
 }

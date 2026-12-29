@@ -14,6 +14,10 @@ import { skillPackageManifest } from "./skill-package-files.js";
 import { assertSkillSnapshotPath, MAX_SKILL_SNAPSHOT_BYTES, MAX_SKILL_SNAPSHOT_FILES, skillSnapshotHash, snapshotFile } from "./skill-snapshot.js";
 import { protectedVersions } from "./skill-version-pins.js";
 import { readPinnedCatalogSkillFiles } from "./skills-catalog.js";
+import {
+  isCompanyStorageRouter,
+  resolveEffectiveStorageProvider,
+} from "../storage/company-storage-router.js";
 import { getStorageService, type StorageService } from "../storage/index.js";
 
 type Page = { companyId?: string; after?: string; id?: string; limit?: number; signal?: AbortSignal };
@@ -106,7 +110,7 @@ async function pinnedCatalogFiles(skill: typeof companySkills.$inferSelect, sign
 export function skillInstallationMaintenance(db: Db, storage?: StorageService) {
   const store = skillPackageStore(db, storage);
   const content = skillPublisher(db, db, storage);
-  const provider = () => (storage ?? getStorageService()).provider;
+  const storageSvc = () => storage ?? getStorageService();
   function storedContentFiles(skill: typeof companySkills.$inferSelect, saved: CompanySkillVersionFileInventoryEntry[] | null) {
     const kept = saved ?? [];
     const savedEntry = kept.find(file => file.path === "SKILL.md" && file.encoding !== "base64");
@@ -321,10 +325,20 @@ export function skillInstallationMaintenance(db: Db, storage?: StorageService) {
       let status = "missing_package";
       try {
         if (packageId) {
+          const svc = storageSvc();
+          const effectiveProvider = await resolveEffectiveStorageProvider(svc, version.companyId);
+          const custom = isCompanyStorageRouter(svc)
+            ? await svc.resolveProviderForCompany(version.companyId)
+            : null;
           const receipt = await store.descriptor(version.companyId, packageId);
-          status = !receipt.storage ? "no_durable_receipt" : receipt.storage.provider !== provider() ? "provider_mismatch"
+          const providerMatches = Boolean(
+            receipt.storage &&
+              (receipt.storage.provider === effectiveProvider ||
+                (custom?.fallbackReadDefault && receipt.storage.provider === svc.provider)),
+          );
+          status = !receipt.storage ? "no_durable_receipt" : !providerMatches ? "provider_mismatch"
             : receipt.storage.provider === "local_disk" ? "local_storage" : "remote_storage";
-          if (receipt.storage && receipt.storage.provider === provider()
+          if (receipt.storage && providerMatches
             && !await store.verifyDurable(version.companyId, packageId, options.signal)) status = "corrupt_package";
           if (!receipt.storage && receipt.restorable && version.repositorySnapshotId === packageId) {
             const active = await protectedVersions(db, version.companyId);
