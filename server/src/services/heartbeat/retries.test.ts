@@ -864,6 +864,24 @@ describePostgres("heartbeat retry module database wiring", () => {
     expect(wake!.payload).toMatchObject({ mutation: "interaction", interactionId: "interaction-1", retryReason: "storage_unavailable_wait" });
   });
 
+  it("consumes the failed chat retry selector only on the scheduled successor", async () => {
+    const { run, agent } = await fixture();
+    const snapshot = {
+      ...run.contextSnapshot, taskRetryRequestId: randomUUID(),
+      chatFailedRunRetry: { version: 1, actionId: randomUUID(), failedRunId: randomUUID() },
+    };
+    await db.update(heartbeatRuns).set({ contextSnapshot: snapshot }).where(eq(heartbeatRuns.id, run.id));
+    const result = await boundRetries().retries.scheduleBoundedRetryForRun(
+      { ...run, contextSnapshot: snapshot }, agent, { now, random: () => 0 },
+    );
+    expect(result.outcome).toBe("scheduled");
+    const [successor] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, run.id));
+    expect(successor!.contextSnapshot).not.toHaveProperty("chatFailedRunRetry");
+    expect(successor!.contextSnapshot).toMatchObject({ taskRetryRequestId: snapshot.taskRetryRequestId });
+    const [history] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+    expect(history!.contextSnapshot).toEqual(snapshot);
+  });
+
   it("resolves current skills on a retry while retaining the failed attempt snapshot", async () => {
     const {run,agent}=await fixture();
     const snapshot={...run.contextSnapshot,skillVersions:{"company/review":"v1"},skillSelectionSnapshot:true,shadowedSkills:[{key:"old",shadowedBy:"company/review"}]};
