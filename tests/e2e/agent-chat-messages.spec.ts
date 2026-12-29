@@ -62,6 +62,16 @@ test("a routine delivers a first digest, unread state, source link and replyable
     await expect(sourceLink).toBeVisible();
     await expect.poll(async () => (await json(await request.get(f.chatPath))).isUnreadForMe).toBe(false);
     await sourceLink.click();
+    const beside = page.locator("[data-right-task-panel]");
+    await expect(beside.getByText("Digest delivered.", { exact: true })).toBeVisible();
+    await expect(page).toHaveURL(new RegExp(`${f.route}$`));
+    const trail = page.getByRole("navigation", { name: "Right panel breadcrumb" });
+    await expect(trail.getByText(source.identifier, { exact: true })).toBeVisible();
+    await trail.getByRole("button", { name: "Tasks", exact: true }).click();
+    await expect(beside).toHaveCount(0);
+    await expect(page.getByRole("region", { name: "Tasks from this conversation" })).toBeVisible();
+    await sourceLink.click();
+    await beside.getByRole("link", { name: "Open task", exact: true }).click();
     await expect(page).toHaveURL(new RegExp(`/issues/${source.identifier}`));
     await expect(page.getByText("Digest delivered.", { exact: true })).toBeVisible();
     const identity = page.getByTestId("task-chat-agent-identity").filter({ hasText: f.agent.name }).first();

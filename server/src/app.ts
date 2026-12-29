@@ -185,7 +185,6 @@ import { responsibilityMetricRoutes } from "./routes/responsibility-metrics.js";
 import { responsibilityRunRoutes } from "./routes/responsibility-runs.js";
 import { onboardingSeedRoutes } from "./routes/onboarding-seed.js";
 import { onboardingChatRoutes } from "./routes/onboarding-chat.js";
-import { boardChatRoutes } from "./routes/board-chat.js";
 import { approvalRoutes } from "./routes/approvals.js";
 import { secretRoutes } from "./routes/secrets.js";
 import { toolAccessRoutes } from "./routes/tool-access.js";
@@ -1027,7 +1026,6 @@ export async function createApp(
   apiDispatch.use(responsibilityRunRoutes(db));
   apiDispatch.use(onboardingSeedRoutes(db));
   apiDispatch.use(onboardingChatRoutes(db));
-  apiDispatch.use(boardChatRoutes(db, { deploymentMode: opts.deploymentMode }));
   apiDispatch.use(voiceSessionRoutes(db, chatChannels.voice));
   apiDispatch.use(approvalRoutes(db, { pluginWorkerManager: workerManager }));
   apiDispatch.use(secretRoutes(db));

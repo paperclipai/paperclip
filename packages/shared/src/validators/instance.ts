@@ -78,7 +78,6 @@ export const instanceExperimentalSettingsSchema = z.object({
   enableAgentChat: z.boolean().default(true),
   enableCombinedInboxTasks: z.boolean().default(false),
   enableArtifactsV1: z.boolean().default(true),
-  enableConferenceRoomChat: z.boolean().default(false),
   enableClassicTaskInterface: z.boolean().default(false),
   enableLegacyComposerSubmit: z.boolean().default(false),
   enableIssuePlanDecompositions: z.boolean().default(false),
@@ -131,7 +130,7 @@ export const instanceExperimentalSettingsSchema = z.object({
   // and clients may still send it.
   enableInteractiveDecisionViews: z.boolean().default(true),
   enableCodeMode: z.boolean().default(false),
-  enableDottasRightTask: z.boolean().default(false),
+  enableDottasRightTask: z.boolean().default(true),
   enableTeams: z.boolean().default(false),
   worktreeRunExecutionActivatedAt: z.string().datetime().nullable().default(null),
   worktreeRunExecutionActivationInstanceId: z.string().min(1).nullable().default(null),

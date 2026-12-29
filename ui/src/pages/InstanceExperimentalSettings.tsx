@@ -67,8 +67,6 @@ function formatActivationTimestamp(iso: string): string {
   return parsed.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 }
 
-// PAP-11233: keep Conference Room code intact, but hide the user-facing opt-in for now.
-const SHOW_CONFERENCE_ROOM_EXPERIMENTAL_SETTING = false;
 
 function ManagedByCloudBadge() {
   return (
@@ -268,7 +266,6 @@ export function InstanceExperimentalSettings() {
     experimentalQuery.data?.enableIsolatedWorkspacesByDefault === true;
   // Streamlined left navigation and Streamlined UI are now standard;
   // their experimental opt-outs were retired, so neither surfaces a toggle here.
-  const enableConferenceRoomChat = experimentalQuery.data?.enableConferenceRoomChat === true;
   const enableClassicTaskInterface = experimentalQuery.data?.enableClassicTaskInterface === true;
   const enableIssuePlanDecompositions =
     experimentalQuery.data?.enableIssuePlanDecompositions === true;
@@ -391,19 +388,6 @@ export function InstanceExperimentalSettings() {
           ariaLabel="Toggle combined inbox and task list experimental setting"
         />
 
-        {SHOW_CONFERENCE_ROOM_EXPERIMENTAL_SETTING ? (
-          <ExperimentalToggleCard
-            title="Conference Room Chat"
-            description="Adds a Conference Room — one chat where you and your whole team work together — plus the live activity feed and the redesigned onboarding. Also restyles task threads as chat bubbles. Turn off anytime to restore the classic UI."
-            checked={enableConferenceRoomChat}
-            onCheckedChange={(checked) => toggleMutation.mutate({ enableConferenceRoomChat: checked })}
-            disabled={toggleMutation.isPending}
-            settingKey="enableConferenceRoomChat"
-            managed={managedKeys.enableConferenceRoomChat}
-            ariaLabel="Toggle conference room chat experimental setting"
-          />
-        ) : null}
-
         <ExperimentalToggleCard
           title="Command/Ctrl+Enter to Submit"
           description="Restore the previous keyboard shortcut for task replies and new tasks: Command/Ctrl+Enter submits, and Enter adds a new line."
@@ -414,18 +398,6 @@ export function InstanceExperimentalSettings() {
           settingKey="enableLegacyComposerSubmit"
           managed={managedKeys.enableLegacyComposerSubmit}
           ariaLabel="Toggle Command/Ctrl+Enter to submit"
-        />
-
-        <ExperimentalToggleCard
-          title="Dotta's Right Task"
-          description="Open tasks in the right side panel using the full task view — the same header, conversation thread, and bottom-aligned composer as the center pane — with an Open task button up top and breadcrumbs when drilling into documents, properties, files, or nested tasks."
-          footnote="Turning this off restores the read-only task preview in the right side panel."
-          checked={experimentalQuery.data?.enableDottasRightTask === true}
-          onCheckedChange={(checked) => toggleMutation.mutate({ enableDottasRightTask: checked })}
-          disabled={toggleMutation.isPending}
-          settingKey="enableDottasRightTask"
-          managed={managedKeys.enableDottasRightTask}
-          ariaLabel="Toggle Dotta's Right Task experimental setting"
         />
 
         {experimentalQuery.data?.canUseThreeColumnDecisionInbox === true && (

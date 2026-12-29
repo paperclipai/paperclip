@@ -1,4 +1,5 @@
 import { index, integer, pgTable, text, timestamp, uniqueIndex, uuid } from "drizzle-orm/pg-core";
+import type { ChatTaskOutcome } from "@paperclipai/shared";
 import { companies } from "./companies.js";
 import { issues } from "./issues.js";
 import { agents } from "./agents.js";
@@ -12,6 +13,7 @@ export const chatTaskHandoffs = pgTable("chat_task_handoffs", {
   conversationId: uuid("conversation_id").notNull().references(() => issues.id, { onDelete: "cascade" }),
   agentId: uuid("agent_id").notNull().references(() => agents.id, { onDelete: "cascade" }),
   sessionGeneration: integer("session_generation").notNull(),
+  sourceCommentId: uuid("source_comment_id").references(() => issueComments.id, { onDelete: "set null" }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 }, t => ({ sourceIdx: index("chat_task_handoffs_source_idx").on(t.companyId, t.conversationId) }));
 
@@ -21,6 +23,8 @@ export const chatCompletionDeliveries = pgTable("chat_completion_deliveries", {
   companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
   taskId: uuid("task_id").notNull().references(() => chatTaskHandoffs.taskId, { onDelete: "cascade" }),
   statusVersion: integer("status_version").notNull(),
+  outcome: text("outcome").$type<ChatTaskOutcome>().notNull().default("done"),
+  eventKey: text("event_key").notNull().default(""),
   status: text("status").$type<"pending" | "queued" | "delivered" | "superseded" | "exhausted">().notNull().default("pending"),
   attempts: integer("attempts").notNull().default(0),
   nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true }).notNull().defaultNow(),

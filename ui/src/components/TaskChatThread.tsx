@@ -161,6 +161,7 @@ import {
 } from "@/lib/issue-thread-interactions";
 import { isOnboardingWelcomeChoice, isOverviewVerificationPlaceholder } from "@/lib/onboarding-chat";
 import { markdownToPlainText } from "@/lib/markdown-plain-text";
+import { ComposerReplyTarget, useThreadComposerRef } from "@/components/task-chat/MessageThreadControls";
 import { TaskChatBubbleActions } from "@/components/task-chat/TaskChatBubbleActions";
 import type {
   FeedbackVoteValue,
@@ -737,6 +738,7 @@ function buildPendingQueueItems(
  * folded row. flag-OFF remains byte-for-byte IssueChatThread.
  */
 export function TaskChatThread(props: TaskChatThreadProps) {
+  const threadComposerRef = useThreadComposerRef();
   const coordinatorEnabled = useCoordinatorPresentation();
   const { status: connectionStatus } = useConnectivity();
   const { enabled: streamlinedPreference } = useStreamlinedUiEnabled();
@@ -3491,6 +3493,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       return (
         <TaskChatBubbleActions
           copyText={replyCopyText(item)}
+          message={item.origin === "fast_response" ? undefined : item}
           fastResponse={item.origin === "fast_response" || Boolean(item.fastReplyText)}
           feedback={
             onVote && item.origin !== "fast_response"
@@ -4421,11 +4424,13 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                     ) : null}
                     <RunnerGoalWidget control={runnerGoal} />
                     <div
+                      ref={threadComposerRef}
                       className="relative isolate flex flex-col"
                       data-testid="task-chat-composer-stack"
                     >
                       {noticeInDock && assigneeNotice}
                       {!conversationMode ? queuedMessages : null}
+                      <ComposerReplyTarget />
                       <div className="relative z-10">
                         <TaskChatComposer
                           currentIssueId={issueId}

@@ -49,6 +49,7 @@ import {
 } from "./task-chat-attachments";
 import { TaskChatBubbleActions } from "./TaskChatBubbleActions";
 import { UndoMessageButton } from "./UndoMessage";
+import { MessageReactions, MessageReplyLine } from "./MessageThreadControls";
 import { TaskChatSystemNotice } from "./TaskChatSystemNotice";
 import { RunFileCardsContext } from "./RunFileCardsContext";
 import { ActorProfileIdentity, CommentKvLabelsBar } from "../CommentStructuredMeta";
@@ -384,6 +385,7 @@ function TaskChatBubbleContent({
           agent={item.agent}
         />
       ) : null}
+      {item.replyTo ? <MessageReplyLine target={item.replyTo} /> : null}
       {bodyText.length > 0 ? (
         <TaskChatMessageBody item={item} text={bodyText} onImageClick={openImage} replayPartial={replayPartial}>
           <StandaloneSchemaBlockList markdown={item.text} schemaBlocks={item.schemaBlocks} />
@@ -514,6 +516,7 @@ function TaskChatBubbleContent({
           </ul>
         </div>
       ) : null}
+      <MessageReactions messageId={item.id} reactions={item.reactions} className={isOwnMessage ? "justify-end" : undefined} />
       {afterBody && <div className="self-stretch">{afterBody}</div>}
       {coordinator && recordedTimestamp && attachedTurn ? <span className="px-1 text-(length:--text-micro) text-muted-foreground"><CoordinatorRelativeTime value={recordedTimestamp!} /></span> : null}
       {item.hasContinuation ? null : item.optimistic ? (
@@ -537,7 +540,7 @@ function TaskChatBubbleContent({
         <div className="group/message-toolbar flex items-center gap-1">
           <div className="flex items-center gap-0.5 transition-opacity motion-reduce:transition-none sm:opacity-0 sm:group-hover/message-toolbar:opacity-100 sm:group-focus-within/message-toolbar:opacity-100 pointer-coarse:opacity-100">
             <UndoMessageButton messageId={item.id} />
-            <TaskChatBubbleActions copyText={item.text} />
+            <TaskChatBubbleActions copyText={item.text} message={item} />
           </div>
           {item.pageContext ? (
             <SentFromContextBadge context={item.pageContext} />
