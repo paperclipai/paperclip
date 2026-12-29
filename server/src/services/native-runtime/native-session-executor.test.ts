@@ -28656,7 +28656,7 @@ describe("runnerd provider runtime wiring", () => {
     },
   );
 
-  it.each(["runner-stopped", "runner-abandoned", "runner-abandoned-with-thread", "runner-abandoned-with-stuck-provider", "runner-abandoned-with-late-diagnostic", "runner-abandoned-with-unsent-output", "runner-of-other-start", "runner-alive"] as const)(
+  it.each(["runner-stopped", "runner-stopped-during-attach", "runner-stopped-during-turn-start", "runner-alive-during-attach", "runner-abandoned", "runner-abandoned-with-thread", "runner-abandoned-with-stuck-provider", "runner-abandoned-with-late-diagnostic", "runner-abandoned-with-unsent-output", "runner-of-other-start", "runner-alive"] as const)(
     "starts the next local turn after a killed controller left a finished warm owner only once its Runner is stopped: %s",
     async mode => {
       const stuckProvider = mode === "runner-abandoned-with-stuck-provider";
@@ -28708,7 +28708,9 @@ describe("runnerd provider runtime wiring", () => {
       await mkdir(join(scoped, "runner"), { recursive: true });
       await writeFile(join(scoped, "control-plane/control-plane-state.json"), JSON.stringify({
         ...durableControlPlaneState(identity),
-        commands: [{ type: "turn.start", status: "completed" }],
+        commands: [{ type: "turn.start", status: "completed" },
+          ...(mode.endsWith("-during-attach") ? [{ type: "run.attach", status: "pending" }, { type: "runner.drain", status: "pending" }] : []),
+          ...(mode === "runner-stopped-during-turn-start" ? [{ type: "turn.start", status: "pending" }] : [])],
         committedEvents: [{ eventType: "run.terminal", envelope: { ...identity, payload: { reportedWorkDisposition: "done" } } }],
       }));
       const runnerState = {
@@ -28729,7 +28731,7 @@ describe("runnerd provider runtime wiring", () => {
       } } : {}) };
       const { currentNativeControllerIdentity } = await import("./native-restart-recovery.js");
       const controller = await currentNativeControllerIdentity();
-      const processPid = abandoned?.pid ?? (mode === "runner-alive" ? process.pid : 2_000_000_031);
+      const processPid = abandoned?.pid ?? (mode.startsWith("runner-alive") ? process.pid : 2_000_000_031);
       const abandonedStart = abandoned ? new Date((await observedProcessStartedAt(abandoned.pid!))!) : null;
       if (mode === "runner-of-other-start") abandonedStart!.setMilliseconds(abandonedStart!.getMilliseconds() + 300);
       const committedPrior = {
@@ -28780,7 +28782,7 @@ describe("runnerd provider runtime wiring", () => {
         expect(existsSync(join(scoped, "continuity-breaks"))).toBe(false);
         expect(JSON.parse(await readFile(join(scoped, "runner/runner-state.json"), "utf8"))).toMatchObject({ lifecycle: "suspended", outbox: [] });
         expect(JSON.parse(await readFile(join(scoped, "runner/codex-provider-state.json"), "utf8"))).toMatchObject({ threadId: "warm-thread" });
-      } else if (mode === "runner-stopped" || mode === "runner-abandoned" || unsentOutput) {
+      } else if (mode === "runner-stopped" || mode === "runner-stopped-during-attach" || mode === "runner-abandoned" || unsentOutput) {
         await expect(launch).resolves.toBeDefined();
         if (abandoned) expect(abandoned.signalCode).toBe("SIGTERM");
         expect(state.createBackend).toHaveBeenCalledOnce();
@@ -28789,7 +28791,8 @@ describe("runnerd provider runtime wiring", () => {
           .toMatchObject({ runId: identity.runId, lifecycle: "ready" });
       } else {
         await expect(launch).rejects.toThrow(`prior_owner_terminal_state_indeterminate; retirement_refused=${
-          abandoned ? "runner_process_identity_unverifiable" : "runner_process_alive"}`);
+          mode === "runner-stopped-during-turn-start" ? "journal_commands_unsettled(turn.start.pending)"
+            : abandoned ? "runner_process_identity_unverifiable" : "runner_process_alive"}`);
         if (abandoned) expect(abandoned.signalCode).toBeNull();
         expect(state.createBackend).not.toHaveBeenCalled();
       }
