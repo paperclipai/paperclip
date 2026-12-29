@@ -1978,6 +1978,167 @@ describe("warm runner attach -> turn.submit under simulated 80ms remote RPC + 50
       } finally {
         await stagedCodexBundle.transport.close().catch(() => undefined);
       }
+
+      // 4. Fresh ownership check before warm turn submission: if another controller takes
+      // ownership while `prepareWakeAttachmentPrompt` / `getFirstTurnQueuedInput` waits
+      // (after the early deferred checkpoint has already settled), `executeNativeSession`
+      // performs a fresh fenced checkpoint right before `session.startTurn` and refuses to submit!
+      let warmTurnStartDispatches = 0;
+      const ownerFenceBundle = createCapabilityRunnerdCodexTransport({
+        provider: "codex",
+        runnerArtifact: { version: TEST_RUNNER_VERSION, digest: TEST_RUNNER_DIGEST },
+        stateDirectory: join(root, "state-owner-fence"),
+        prpIdentity: {
+          runnerInstanceId: "runner-owner-fence",
+          environmentLeaseId: "lease-owner-fence",
+          runId: "run-fence-1",
+          normalizedSessionId: "session-owner-fence",
+          turnId: "turn-fence-1",
+          itemId: "item-fence-1",
+        },
+        lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 },
+        controlPlaneRegistration: async (authority) => {
+          activeAuthority = authority;
+          const orig = authority.queueCommand.bind(authority);
+          authority.queueCommand = ((type, payload, commandId, deliverImmediately) => {
+            if (type === "turn.start") warmTurnStartDispatches += 1;
+            return orig(type, payload, commandId, deliverImmediately);
+          }) as typeof authority.queueCommand;
+          return {
+            connectUrl: `ws://127.0.0.1:${address.port}/runner`,
+            release: vi.fn(),
+            checkpoint: vi.fn(),
+          };
+        },
+        runnerProcessLauncher: (spec) =>
+          startSimulatedRemoteRunnerd(spec, {
+            harness: "codex",
+            onRemoteCommandRpc: async () => undefined,
+          }),
+      });
+      let retainedFenceSession = null as NativeSession | null;
+      const fenceCommitted: PrpEvent[] = [];
+      try {
+        const exec1 = buildExecutionInput(
+          "codex",
+          root,
+          "company-fence",
+          "run-fence-1",
+          "session-owner-fence",
+          "Prime turn 1",
+        );
+        const backend1 = createNativeSessionBackend(exec1, {
+          codexTransportFactory: () => ownerFenceBundle.transport,
+          environment: { PAPERCLIP_WORKSPACE_CWD: root },
+          dynamicTools: [],
+        });
+        await executeNativeSession({
+          input: exec1,
+          backend: backend1,
+          keepSessionOpen: true,
+          onSession: (next) => {
+            retainedFenceSession = next;
+          },
+          resolveMissingResult: async () => makeStructuredRunResult("Prime turn 1 ok"),
+          controlPlane: {
+            async openRun() {},
+            async checkpointSession() {},
+            async appendEvent(event) {
+              return storeSourceEvent(fenceCommitted, event as PrpEvent);
+            },
+            async replayEvents({ runId: replayRunId, sourceInstanceId, afterSourceSeq, limit }) {
+              const events = fenceCommitted
+                .filter(
+                  (event) =>
+                    event.runId === replayRunId &&
+                    event.sourceInstanceId === sourceInstanceId &&
+                    event.sourceSeq > afterSourceSeq,
+                )
+                .slice(0, limit);
+              return {
+                events,
+                highestContiguousSourceSeq: events.at(-1)?.sourceSeq ?? afterSourceSeq,
+              };
+            },
+            async completeRun() {},
+          },
+          runnerInstanceId: "runner-owner-fence",
+          controlPlaneInstanceId: "control-owner-fence",
+          turnTimeoutMs: 5_000,
+        });
+        expect(warmTurnStartDispatches).toBe(1);
+        expect(retainedFenceSession).not.toBeNull();
+
+        let takenOverDuringInputPrep = false;
+        let run2Checkpoints = 0;
+        const exec2 = buildExecutionInput(
+          "codex",
+          root,
+          "company-fence",
+          "run-fence-2",
+          "session-owner-fence",
+          "Warm turn 2 after takeover",
+        );
+        const backend2 = createNativeSessionBackend(exec2, {
+          codexTransportFactory: () => ownerFenceBundle.transport,
+          environment: { PAPERCLIP_WORKSPACE_CWD: root },
+          dynamicTools: [],
+        });
+        await expect(
+          executeNativeSession({
+            input: exec2,
+            backend: backend2,
+            existingSession: retainedFenceSession!,
+            keepSessionOpen: true,
+            onSession: (next) => {
+              retainedFenceSession = next;
+            },
+            prepareWakeAttachmentPrompt: async () => {
+              await delay(20);
+              takenOverDuringInputPrep = true;
+              return "";
+            },
+            resolveMissingResult: async () => makeStructuredRunResult("Should not submit"),
+            controlPlane: {
+              async openRun() {},
+              async checkpointSession() {
+                run2Checkpoints += 1;
+                if (takenOverDuringInputPrep) {
+                  throw new Error("native_runner_checkpoint_owner_lost");
+                }
+              },
+              async appendEvent(event) {
+                return storeSourceEvent(fenceCommitted, event as PrpEvent);
+              },
+              async replayEvents({ runId: replayRunId, sourceInstanceId, afterSourceSeq, limit }) {
+                const events = fenceCommitted
+                  .filter(
+                    (event) =>
+                      event.runId === replayRunId &&
+                      event.sourceInstanceId === sourceInstanceId &&
+                      event.sourceSeq > afterSourceSeq,
+                  )
+                  .slice(0, limit);
+                return {
+                  events,
+                  highestContiguousSourceSeq: events.at(-1)?.sourceSeq ?? afterSourceSeq,
+                };
+              },
+              async completeRun() {},
+            },
+            runnerInstanceId: "runner-owner-fence",
+            controlPlaneInstanceId: "control-owner-fence",
+            turnTimeoutMs: 5_000,
+          }),
+        ).rejects.toThrow("native_runner_checkpoint_owner_lost");
+        expect(takenOverDuringInputPrep).toBe(true);
+        expect(run2Checkpoints).toBe(2);
+        // The stale owner NEVER submitted `turn.start` to the warm runner!
+        expect(warmTurnStartDispatches).toBe(1);
+      } finally {
+        await retainedFenceSession?.close({ reason: "done" }).catch(() => undefined);
+        await ownerFenceBundle.transport.close().catch(() => undefined);
+      }
     } finally {
       await recoveredStandardAcpxBundle?.transport.close().catch(() => undefined);
       await standardAcpxBundle?.transport.close().catch(() => undefined);

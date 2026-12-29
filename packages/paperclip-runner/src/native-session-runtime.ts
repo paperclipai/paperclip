@@ -3704,7 +3704,9 @@ export async function executeNativeSession(
           // A recovered session from a persisted checkpoint is shared provider
           // state: prove ownership with the fenced checkpoint right before the
           // submit. Live in-memory warm sessions pipeline their single pre-turn
-          // checkpoint and settle it before the active-turn checkpoint commits.
+          // checkpoint when no async input callbacks intervened, and run a
+          // fresh fenced ownership checkpoint whenever async input callbacks
+          // waited before submission.
           if (recovered && !deferLiveWarmPreTurnCheckpoint) {
             await checkpoint();
           } else if (
@@ -3713,6 +3715,7 @@ export async function executeNativeSession(
               options.getFirstTurnQueuedInput !== undefined)
           ) {
             await settleDeferredWarmCheckpoint();
+            await checkpoint();
           }
           const startedTaskTurn = await session.startTurn({
             message: { role: "user", text: JSON.stringify(modelEnvelope) },
