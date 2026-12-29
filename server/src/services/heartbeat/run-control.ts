@@ -285,10 +285,13 @@ export async function cancelHeartbeatNativeRun(input: {
   cancellationRequestId?: string;
   /** See CancelRunOptions.nativeStopRecovery. */
   localExecutorExitedBeforeDispatch?: boolean;
+  /** See CancelRunOptions.nativeStopRecovery. */
+  localExecutorExitedBeforeProviderTurn?: boolean;
   cancel?: (
     runId: string,
     reason: string,
-    options: { db: Db; scope: "run"; cancellationRequestId?: string; localExecutorExitedBeforeDispatch?: boolean },
+    options: { db: Db; scope: "run"; cancellationRequestId?: string; localExecutorExitedBeforeDispatch?: boolean;
+      localExecutorExitedBeforeProviderTurn?: boolean },
   ) => Promise<{ decision: unknown | null; auditId: string | null }>;
 }) {
   if (input.runtimeMode !== "native") {
@@ -299,6 +302,7 @@ export async function cancelHeartbeatNativeRun(input: {
     scope: "run" as const,
     ...(input.cancellationRequestId ? { cancellationRequestId: input.cancellationRequestId } : {}),
     ...(input.localExecutorExitedBeforeDispatch ? { localExecutorExitedBeforeDispatch: true } : {}),
+    ...(input.localExecutorExitedBeforeProviderTurn ? { localExecutorExitedBeforeProviderTurn: true } : {}),
   };
   const cancellation = input.cancel
     ? await input.cancel(input.runId, input.reason, options)
@@ -746,6 +750,7 @@ export async function steerRunViaPeer(
 }
 
 export type CancelRunOptions = {
+    beforeNativeCancellationFence?: (tx: Parameters<Parameters<Db["transaction"]>[0]>[0]) => Promise<void>;
     /** Cancel only the run in the state the caller authorized. */
     expectedStatus?: "scheduled_retry" | "running";
     budgetEnforcement?: BudgetEnforcementScope;
@@ -760,9 +765,11 @@ export type CancelRunOptions = {
     terminationGraceMs?: number;
     /** Caller is immediately scheduling an explicit successor path. */
     suppressImmediateRecovery?: boolean;
-    /** Settle a durable Stop. Only a fresh executor that exited before dispatch
-     * can acknowledge it without waiting for another controller. */
-    nativeStopRecovery?: { exitedBeforeDispatch: boolean };
+    /** Settle a durable Stop. Only a fresh executor that exited before dispatch,
+     * or one whose startup the Stop aborted before any provider turn while this
+     * process still coordinates the run, can acknowledge it without waiting for
+     * another controller. */
+    nativeStopRecovery?: { exitedBeforeDispatch: boolean; exitedBeforeProviderTurn?: boolean };
   };
 
 /** The same durable fence protects both individual Stop and budget fan-out.
@@ -1934,6 +1941,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     };
     const stopIssueId = run.nativeIssueId ?? run.issueId ?? (typeof run.contextSnapshot?.issueId === "string" ? run.contextSnapshot.issueId : null);
     const revokesTaskRunWrites = options.resultJson?.cancelledByActorType === "user" || options.errorCode === "issue_reassigned";
+    if (options.beforeNativeCancellationFence && (run.runtimeMode !== "native" || options.expectedStatus !== "running" ||
+      revokesTaskRunWrites || options.cancellationRequestId || options.budgetEnforcement || committedBudgetCancellation || options.nativeStopRecovery)) {
+      throw conflict("A conditional native cancellation requires an active run and an independent cancellation request.");
+    }
     let cancellationClaimed = false;
     let stopRetryClaimed = false;
     if (stopIssueId && revokesTaskRunWrites) {
@@ -2117,13 +2128,17 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         }).where(and(eq(heartbeatRuns.id, runId), inArray(heartbeatRuns.status,
           options.expectedStatus ? [options.expectedStatus] : pendingNativeRetry ? [...CANCELLABLE_HEARTBEAT_RUN_STATUSES, "failed"] : [...CANCELLABLE_HEARTBEAT_RUN_STATUSES],
         ))).returning();
+        if (!fenced && options.beforeNativeCancellationFence) throw conflict("Run changed before cancellation.");
         return fenced ?? null;
       };
       let fenced: typeof run | null;
       try {
         fenced = options.budgetEnforcement
           ? await withCurrentBudgetEnforcement(db, options.budgetEnforcement, fence)
-          : await db.transaction(tx => fence(tx as unknown as Db));
+          : await db.transaction(async tx => {
+            await options.beforeNativeCancellationFence?.(tx);
+            return fence(tx as unknown as Db);
+          });
       } catch (error) {
         stopOwnership?.release();
         throw error;
@@ -2250,6 +2265,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
                   runtimeMode: run.runtimeMode,
                   ...(options.cancellationRequestId ? { cancellationRequestId: options.cancellationRequestId } : {}),
                   ...(options.nativeStopRecovery?.exitedBeforeDispatch ? { localExecutorExitedBeforeDispatch: true } : {}),
+                  ...(options.nativeStopRecovery?.exitedBeforeProviderTurn ? { localExecutorExitedBeforeProviderTurn: true } : {}),
                 });
               } catch (error) {
                 // The durable Stop intent is recorded, but its owner (a native

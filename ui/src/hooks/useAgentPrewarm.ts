@@ -6,6 +6,7 @@ import {
   companySkillsAutocompleteQueryOptions,
   type CompanySkillAutocompleteItem,
 } from "../lib/companySkillsAutocompleteQuery";
+import { subscribeToQueryState } from "@/lib/query-cache-events";
 
 export const DEFAULT_PREWARM_SKILL_DEBOUNCE_MS = 400;
 const MAX_PREWARM_MENTIONED_SKILL_KEYS = 20;
@@ -88,9 +89,12 @@ export function useMentionedSkillKeys(
   const subscribe = useCallback(
     (onStoreChange: () => void) => {
       if (!queryClient || !companyId) return () => {};
-      return queryClient.getQueryCache().subscribe(onStoreChange);
+      const [root] = queryKey;
+      return subscribeToQueryState(queryClient, (event) => {
+        if (event.query.queryKey[0] === root) onStoreChange();
+      });
     },
-    [queryClient, companyId],
+    [queryClient, companyId, queryKey],
   );
   const getSnapshot = useCallback(
     () =>

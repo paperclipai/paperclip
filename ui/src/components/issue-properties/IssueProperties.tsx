@@ -41,8 +41,7 @@ import { queryKeys } from "../../lib/queryKeys";
 import { ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS, nativeTaskModelCatalogOptions } from "../../lib/native-model-catalog";
 import { buildCompanyUserInlineOptions, buildCompanyUserLabelMap, buildCompanyUserProfileMap, isAgentTaskTarget } from "../../lib/company-members";
 import { ISSUE_OVERRIDE_ADAPTER_TYPES, type IssueModelLane } from "../../lib/issue-assignee-overrides";
-import { useCloudInstance } from "@/hooks/useCloudInstance";
-import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
+import { useHarnessPolicy } from "@/hooks/useHarnessPolicy";
 import { useProjectOrder } from "../../hooks/useProjectOrder";
 import {
   getRecentAssigneeIds,
@@ -139,6 +138,7 @@ import { PropertyPicker } from "./property-picker";
 import { PropertyChip, PropertyRow, PropertySection } from "./primitives";
 import { IssueContextUsageRow } from "./context-usage-row";
 import { IssuePrivacySection } from "./IssuePrivacySection";
+import { IssueTimersPropertyRow } from "../IssueTimersSurface";
 import type { ShareSheetImplicitPrincipal } from "../IssueShareSheet";
 import {
   buildWorkspaceSelectionUpdate,
@@ -839,10 +839,9 @@ export function IssueProperties({
   const assigneeAdapterType = assignee?.adapterType ?? null;
   const assigneeAdapterOverrides = issue.assigneeAdapterOverrides ?? null;
   const showAssigneeAdapterOptions = assigneeAdapterOverrides !== null;
-  const cloud = Boolean(useCloudInstance());
-  const harnessPolicy = useCloudHarnessPolicy();
+  const harnessPolicy = useHarnessPolicy();
   const supportsAssigneeOverrides = Boolean(
-    assigneeAdapterType && (!cloud || harnessPolicy.isCloudHarnessAllowed(assigneeAdapterType, assignee?.adapterConfig))
+    assigneeAdapterType && harnessPolicy.isCloudHarnessAllowed(assigneeAdapterType, assignee?.adapterConfig)
       && (ISSUE_OVERRIDE_ADAPTER_TYPES.has(assigneeAdapterType) || nativeCatalog),
   );
   const assigneeOverrideLane = overrideLane(assigneeAdapterOverrides);
@@ -2812,6 +2811,8 @@ export function IssueProperties({
         >
           {watchdogContent}
         </PropertyPicker>
+
+        <IssueTimersPropertyRow issueId={issue.id} inline={inline} />
 
         {contextUsage !== undefined
           ? contextUsage ? <PropertyRow label="Context">{contextUsage}</PropertyRow> : null

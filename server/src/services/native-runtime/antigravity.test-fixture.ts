@@ -19,7 +19,7 @@ function strict<T extends object>(target: T, label: string): T {
   });
 }
 
-export function emptyDb(): AntigravityFixtureDb {
+export function emptyDb(rows: Record<string, unknown[]> = {}): AntigravityFixtureDb {
   const reads: AntigravityDbRead[] = [];
   const select = () => strict({
     from: (table: Table) => {
@@ -35,7 +35,7 @@ export function emptyDb(): AntigravityFixtureDb {
           return query;
         },
         then: (resolve: (rows: never[]) => unknown, reject?: (error: unknown) => unknown) =>
-          Promise.resolve([] as never[]).then(resolve, reject),
+          Promise.resolve((rows[read.table] ?? []) as never[]).then(resolve, reject),
       }, `select from ${read.table}`);
       return query;
     },

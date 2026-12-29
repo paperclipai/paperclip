@@ -9,12 +9,14 @@ use crate::acpx_provider_state::{
     PRP_COMPLETION_TOOL_NAME,
 };
 use crate::acpx_sidecar_transport::{
-    AcpxSidecarTransport, AcpxSidecarTransportConfig, ACPX_SIDECAR_MAX_FRAME_BYTES,
+    AcpxSidecarTransport, AcpxSidecarTransportConfig, ObservationOutcome,
+    ACPX_SIDECAR_MAX_FRAME_BYTES,
 };
 use crate::acpx_tool_failure_feedback::{semantic_failure_feedback, GENERIC_SEMANTIC_FAILURE};
 use crate::generated_acpx_sidecar_contract::{
     GeneratedAcpxSidecarCommand, GeneratedAcpxSidecarEventType,
-    GENERATED_ACPX_SIDECAR_PROTOCOL_VERSION,
+    GENERATED_ACPX_QUEUED_FOLLOW_UP_AGENTS, GENERATED_ACPX_SIDECAR_PROTOCOL_VERSION,
+    GENERATED_ACPX_STEERING_AGENTS,
 };
 use crate::local_runner::LocalRunnerError;
 use crate::provider_bridge::{
@@ -369,12 +371,11 @@ fn verified_turn_controls(
     };
     let controls: AcpxTurnControlCapabilities = serde_json::from_value(value.clone())
         .map_err(|_| LocalRunnerError::invalid("ACPX negotiated turn controls are malformed"))?;
-    if agent != "pi" && (controls.steering || controls.queued_follow_up) {
-        return Err(LocalRunnerError::invalid(
-            "ACPX profile cannot advertise these turn controls",
-        ));
-    }
-    Ok(controls)
+    Ok(AcpxTurnControlCapabilities {
+        steering: controls.steering && GENERATED_ACPX_STEERING_AGENTS.contains(&agent),
+        queued_follow_up: controls.queued_follow_up
+            && GENERATED_ACPX_QUEUED_FOLLOW_UP_AGENTS.contains(&agent),
+    })
 }
 
 pub struct AcpxProviderSession {
@@ -426,6 +427,12 @@ pub(crate) fn goal_is_dormant(projection: &Value) -> bool {
                         | "complete"
                 )
             ))
+}
+
+pub(crate) enum LiveRequestSnapshot {
+    Requests(std::collections::BTreeMap<String, String>),
+    TurnChanged,
+    TimedOut(LocalRunnerError),
 }
 
 impl AcpxProviderSession {
@@ -631,23 +638,40 @@ impl AcpxProviderSession {
     pub fn verify_live_request_snapshot(
         &mut self,
     ) -> Result<std::collections::BTreeMap<String, String>, LocalRunnerError> {
-        self.read_live_request_snapshot()?.ok_or_else(|| {
-            LocalRunnerError::invalid("ACPX request snapshot changed session or turn")
-        })
+        match self.read_live_request_snapshot(None)? {
+            LiveRequestSnapshot::Requests(requests) => Ok(requests),
+            LiveRequestSnapshot::TurnChanged => Err(LocalRunnerError::invalid(
+                "ACPX request snapshot changed session or turn",
+            )),
+            LiveRequestSnapshot::TimedOut(error) => Err(error),
+        }
     }
 
     pub(crate) fn read_live_request_snapshot(
         &mut self,
-    ) -> Result<Option<std::collections::BTreeMap<String, String>>, LocalRunnerError> {
+        deadline: Option<Instant>,
+    ) -> Result<LiveRequestSnapshot, LocalRunnerError> {
         self.ensure_open()?;
         if self.runtime_retired || self.transport_terminated {
             return Err(LocalRunnerError::invalid(
                 "ACPX request snapshot requires a live provider",
             ));
         }
-        let snapshot = self
-            .transport
-            .request(GeneratedAcpxSidecarCommand::SessionSnapshot, json!({}))?;
+        let snapshot = match deadline {
+            Some(deadline) => match self
+                .transport
+                .observe_within(GeneratedAcpxSidecarCommand::SessionSnapshot, deadline)?
+            {
+                ObservationOutcome::Success(snapshot) => snapshot,
+                ObservationOutcome::Rejected(error) => return Err(error),
+                ObservationOutcome::TimedOut(error) => {
+                    return Ok(LiveRequestSnapshot::TimedOut(error))
+                }
+            },
+            None => self
+                .transport
+                .request(GeneratedAcpxSidecarCommand::SessionSnapshot, json!({}))?,
+        };
         let identity: AcpxProviderSessionIdentity =
             serde_json::from_value(snapshot["identity"].clone()).map_err(|_| {
                 LocalRunnerError::invalid("ACPX request snapshot identity is invalid")
@@ -660,13 +684,18 @@ impl AcpxProviderSession {
             ));
         }
         if snapshot["turnId"].as_str() != self.state.active_turn_id() {
-            return Ok(None);
+            return Ok(LiveRequestSnapshot::TurnChanged);
         }
-        live_snapshot_requests(&snapshot, self.state.active_turn_id()).map(Some)
+        live_snapshot_requests(&snapshot, self.state.active_turn_id())
+            .map(LiveRequestSnapshot::Requests)
     }
 
     pub fn catalog_revision(&self) -> u64 {
         self.catalog_revision
+    }
+
+    pub(crate) fn bound_requests_by(&mut self, deadline: Option<Instant>) -> Option<Instant> {
+        self.transport.bound_requests_by(deadline)
     }
 
     /// Session controls are independent of a prompt's receipt epoch.
@@ -684,6 +713,16 @@ impl AcpxProviderSession {
                 | GeneratedAcpxSidecarCommand::SessionGoalClear
         ) {
             return Err(LocalRunnerError::invalid("not an ACPX goal control"));
+        }
+        if command == GeneratedAcpxSidecarCommand::SessionGoalGet {
+            if let Some(deadline) = self.transport.request_deadline() {
+                return match self.transport.observe_within(command, deadline)? {
+                    ObservationOutcome::Success(value) => Ok(value),
+                    ObservationOutcome::Rejected(error) | ObservationOutcome::TimedOut(error) => {
+                        Err(error)
+                    }
+                };
+            }
         }
         self.transport.request(command, payload)
     }
@@ -1203,7 +1242,7 @@ impl AcpxProviderSession {
                     && self.state.active_turn_id() == Some(turn_id.as_str());
                 self.quiet_turn_observed = self.completed_turn_observed
                     && terminal_quiet
-                    && self.config.agent == "claude"
+                    && self.config.mode.as_deref() != Some("swarm")
                     && self.cancelled_turn_id.as_deref() != Some(turn_id.as_str());
             }
         }
@@ -2422,7 +2461,7 @@ mod tests {
     }
 
     #[test]
-    fn turn_controls_require_exact_live_pi_capability_fields() {
+    fn turn_controls_require_an_admitted_agent_and_exact_live_capability_fields() {
         use super::*;
         assert_eq!(
             verified_turn_controls(None, "pi").unwrap(),
@@ -2441,12 +2480,62 @@ mod tests {
         ] {
             assert!(verified_turn_controls(Some(&value), "pi").is_err());
         }
-        for agent in ["codex", "claude", "cursor", "copilot"] {
-            assert!(verified_turn_controls(
+        assert_eq!(
+            verified_turn_controls(
                 Some(&json!({"steering":true,"queuedFollowUp":false})),
-                agent
+                "claude"
             )
-            .is_err());
+            .unwrap(),
+            AcpxTurnControlCapabilities {
+                steering: true,
+                queued_follow_up: false,
+            }
+        );
+        assert_eq!(
+            verified_turn_controls(
+                Some(&json!({"steering":true,"queuedFollowUp":true})),
+                "claude"
+            )
+            .unwrap(),
+            AcpxTurnControlCapabilities {
+                steering: true,
+                queued_follow_up: false,
+            }
+        );
+        assert_eq!(
+            verified_turn_controls(
+                Some(&json!({"steering":true,"queuedFollowUp":true})),
+                "grok"
+            )
+            .unwrap(),
+            AcpxTurnControlCapabilities {
+                steering: true,
+                queued_follow_up: false,
+            }
+        );
+        assert_eq!(
+            verified_turn_controls(
+                Some(&json!({"steering":true,"queuedFollowUp":false})),
+                "grok"
+            )
+            .unwrap(),
+            AcpxTurnControlCapabilities {
+                steering: true,
+                queued_follow_up: false,
+            }
+        );
+        for agent in ["codex", "cursor", "copilot"] {
+            assert_eq!(
+                verified_turn_controls(
+                    Some(&json!({"steering":true,"queuedFollowUp":true})),
+                    agent
+                )
+                .unwrap(),
+                AcpxTurnControlCapabilities {
+                    steering: false,
+                    queued_follow_up: false,
+                }
+            );
         }
     }
 

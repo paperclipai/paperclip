@@ -98,8 +98,8 @@ vi.mock("../adapters/use-adapter-capabilities", () => ({
   useAdapterCapabilities: () => () => ({}),
 }));
 
-vi.mock("../hooks/useCloudInstance", () => ({
-  useCloudInstance: () => ({ stackId: "stack-1" }),
+vi.mock("../hooks/useDeploymentHealth", () => ({
+  useDeploymentHealth: () => ({ status: "ok", features: { companyCreation: { mode: "external", externalUrl: "https://app.paperclip.app/stacks/new" }, managedRuntime: true, trialInferenceAvailable: true } }),
 }));
 
 vi.mock("./onboarding/OnboardingCharacter", () => ({
@@ -481,7 +481,19 @@ describe("OnboardingWizard managed AI harness", () => {
     expect(document.body.textContent).not.toContain("Use an API key");
   });
 
-  it("skips Connect a model and hires directly into Step 5 when onboardingAutoAssign and hideFromProviderPicker are set", async () => {
+  it.each([
+    { starterTrial: "not offered", status: null },
+    {
+      starterTrial: "offered",
+      status: {
+        enabled: true,
+        onboardingVariant: "free_inference_1",
+        status: "active",
+        defaultModel: "openrouter/openai/gpt-6-luna",
+      },
+    },
+  ])("skips Connect a model and hires directly into Step 5 when onboardingAutoAssign and hideFromProviderPicker are set (starter trial $starterTrial)", async ({ status }) => {
+    if (status) mockCloudInferenceGetStatus.mockResolvedValue(status);
     mockAiConnectionsList.mockResolvedValue({
       currentUserId: "u1",
       pools: [],

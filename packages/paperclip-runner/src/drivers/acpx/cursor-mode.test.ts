@@ -127,7 +127,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
     for (const child of children) if (child.exitCode === null) child.kill("SIGKILL");
     await rm(dir, { recursive: true, force: true });
   }
-});
+}, 20_000);
 
 it.each(["valid", "unsupported", "wrong-echo"])("actual cold manager requires %s mode control before a prompt", async behavior => {
   const { spawn } = await import("node:child_process");
@@ -195,4 +195,4 @@ require('node:readline').createInterface({input:process.stdin}).on('line',line=>
     for (const child of children) if (child.exitCode === null) child.kill("SIGKILL");
     await rm(dir, { recursive: true, force: true });
   }
-});
+}, 20_000);

@@ -4,6 +4,7 @@ import { runnerMatrix, runnerProfiles } from "./catalog.js";
 import { CHAT_NATIVE_TIMEOUT_POLICY } from "./chat-native-timeout-policy.js";
 import { chatFeatureProfile } from "./chat-feature-cases.js";
 import type { RunnerProfileFixture } from "./types.js";
+import { buildPaperclipServerEnvironment, buildRunnerE2EProcessEnvironment } from "./harness-env.js";
 import { setupLiveFixtures } from "./live-fixtures.js";
 import type { RunnerApi } from "./api.js";
 import { missingTeamAccountEnvironment } from "./chat-catalog-domains/external-team-configure.js";
@@ -74,4 +75,13 @@ it("posts the reviewed routing configuration through the ordinary agent fixture 
     expect(config.env.OPENROUTER_API_KEY).toEqual({type:"secret_ref",secretId:"encrypted-account",version:"latest"});
     expect(JSON.parse(config.env.OPENCODE_CONFIG_CONTENT as string)).toEqual({provider:{openrouter:{models:{"deepseek/deepseek-v4.1-flash-1017":{options:{provider:{sort:"throughput"}}}}}}});
   } finally { await fixtures.teardown(); }
+});
+
+it("excludes OpenInference only for the DeepSeek chat cells and never from the ambient environment", () => {
+  const key = "PAPERCLIP_RUNNER_OPENROUTER_IGNORED_HOSTS";
+  const chat = runnerMatrix.find(cell => cell.suite.id === "chat-features" && cell.profile.id === "runner-opencode")!;
+  const other = runnerMatrix.find(cell => cell.suite.id !== "chat-features" && cell.profile.id === "runner-opencode")!;
+  const server = (cell: typeof chat) => buildPaperclipServerEnvironment(buildRunnerE2EProcessEnvironment({ [key]: "ambient" }, [cell]));
+  expect(server(chat)[key]).toBe("open-inference");
+  expect(server(other)).not.toHaveProperty(key);
 });

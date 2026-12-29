@@ -6,7 +6,7 @@ import { updateAgentConfigurationInTransaction } from "./agent-configuration-tra
 import { createHash } from "node:crypto";
 import { adoptAgentFiles, agentFileToken, isAgentFileSaveRecorded } from "./agent-file-store.js";
 import { createDurableGenerationCache, hasLocalAgentFileProjection, readDurableAgentFileBytes, readDurableAgentRoot, resolveDurableAgentFileEntry, tagSnapshotDurableGeneration, withAgentFilesRestoredBeforeLock, withSharedAgentFileProjectionRead } from "./agent-file-durability.js";
-import { invalidateAgentFileProjection, persistDurableAgentFiles } from "./agent-file-durability.js";
+import { invalidateAgentFileProjection, notifyManagedAgentInstructionsChanged, persistDurableAgentFiles } from "./agent-file-durability.js";
 import { and, desc, eq, getTableColumns, inArray, sql } from "drizzle-orm";
 import {
   activityLog,
@@ -506,6 +506,7 @@ export function agentInstructionRevisionService(db: Db) {
     });
     if (result.changed) {
       saveRecordCache.invalidateAgent(input.companyId, input.agentId);
+      notifyManagedAgentInstructionsChanged(input.companyId, input.agentId);
     }
     return { ...snapshot(result.row), changed: result.changed, materialization: "current" };
   }

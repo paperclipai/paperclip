@@ -78,7 +78,7 @@ export function CompanyAiBillingPolicyCard({
               {isLocked && <Badge variant="secondary">Active</Badge>}
             </div>
             <p className="mt-1.5 text-xs text-muted-foreground">
-              Agents may only run on connected ChatGPT / Claude subscriptions. Paid API keys, paid Google credits, and Cloud hosted / OpenRouter credits are blocked. If the subscription hits a limit, runs fail closed with zero overages.
+              Agents may only run on connected ChatGPT / Claude subscriptions. Paid API keys, provider credits, and hosted starter/managed credits are blocked. If the subscription hits a limit, runs fail closed with zero overages.
             </p>
           </button>
 
@@ -88,8 +88,6 @@ export function CompanyAiBillingPolicyCard({
             onClick={() => {
               if (isLocked) {
                 setConfirmRelax(true);
-              } else {
-                onChangePolicy?.("allow_paid");
               }
             }}
             className={cn(
@@ -153,7 +151,7 @@ export function CompanyAiBillingPolicyCard({
             </Badge>
           </div>
           <div className="flex items-center justify-between px-4 py-2.5">
-            <span className="text-muted-foreground">Cloud hosted / OpenRouter trial &amp; paid Google credits</span>
+            <span className="text-muted-foreground">Hosted starter credits &amp; metered provider credits</span>
             <Badge variant="outline" className={cn(isLocked && "border-destructive/40 bg-destructive/10 text-destructive")}>
               {isLocked ? "Blocked by policy" : "Allowed"}
             </Badge>

@@ -21,6 +21,7 @@ import {
   hydrateAzureFoundryEnvironmentConfigForPersistence,
   hydrateAzureFoundryLinkedConnectionConfig,
   stampPersistedFoundryBindingAuthority,
+  withPersistedFoundryConnectionValidationHint,
 } from "./microsoft-foundry/environment-hydration.js";
 import { secretService } from "./secrets.js";
 import {
@@ -30,6 +31,7 @@ import {
 } from "./plugin-environment-driver.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 import {
+  canonicalizeSecretRefValue,
   collectSecretRefPaths,
   isUuidSecretRef,
   parseSecretRefBindingObject,
@@ -264,25 +266,6 @@ async function createEnvironmentSecret(input: {
     secretId: created.id,
     version: "latest" as const,
   };
-}
-
-/**
- * Secret pickers submit `{ type: "secret_ref", secretId, version }` binding
- * objects for `format: "secret-ref"` fields, while persisted configs store the
- * bare secret id. Collapse binding objects to the secret id so every consumer
- * downstream deals with one shape. Sandbox provider references always resolve
- * the latest version, so pinned bindings are rejected rather than silently
- * resolved to a different version than the caller asked for.
- */
-function canonicalizeSecretRefValue(value: unknown, path: string): unknown {
-  const binding = parseSecretRefBindingObject(value);
-  if (!binding) return value;
-  if (binding.version !== "latest") {
-    throw unprocessable(
-      `Secret binding at ${path} pins version ${binding.version}; sandbox provider secret references always resolve the latest version.`,
-    );
-  }
-  return binding.secretId;
 }
 
 async function persistConfigSecretRefs(input: {
@@ -699,7 +682,10 @@ export async function normalizeEnvironmentConfigForPersistence(input: {
       config: stripSandboxProviderEnvelope(parsed.data), actor: input.actor,
     });
     const validated = await validatePluginSandboxProviderConfig({
-      db: input.db, workerManager: input.pluginWorkerManager, provider: parsed.data.provider, config: hydratedForPersistence,
+      db: input.db,
+      workerManager: input.pluginWorkerManager,
+      provider: parsed.data.provider,
+      config: withPersistedFoundryConnectionValidationHint(parsed.data.provider, hydratedForPersistence),
     });
     const persisted = await persistConfigSecretRefs({
       db: input.db,

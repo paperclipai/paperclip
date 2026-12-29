@@ -45,6 +45,8 @@ import { describeError, errorStatus } from "@/api/errors";
 import { useAutoResend } from "@/hooks/useDurableSubmit";
 import { useDraftOwner } from "@/hooks/useDraftOwner";
 import { useRequestOwnerBinding } from "@/hooks/useRequestOwnerBinding";
+import { useReplyDraft } from "./MessageThreadControls";
+import type { TaskChatReplyTarget } from "./task-chat-model";
 import { PendingSendNotice } from "@/components/PendingSendNotice";
 import {
   ArrowUp,
@@ -88,7 +90,7 @@ import type { IssueAttachment, IssueWorkMode } from "@paperclipai/shared";
 import type { RunnerGoalCapability } from "@paperclipai/shared";
 import { antigravitySwarmAvailable, SWARM_REQUEST_MAX_CHARS } from "@paperclipai/shared";
 import { useAntigravitySwarmSetting } from "@/hooks/useAntigravitySwarmSetting";
-import { parseRunnerGoalCommand, parseSwarmCommand, planSubmission, swarmRunSettingsRefusal, type RunnerGoalComposerCommand } from "./composer-commands";
+import { parseRunnerGoalCommand, parseSwarmCommand, planSubmission, startsComposerCommand, swarmRunSettingsRefusal, type RunnerGoalComposerCommand } from "./composer-commands";
 import type { ActionCommandOption } from "@/context/EditorAutocompleteContext";
 import { TaskChatComposerTakeoverActionsContext } from "./TaskChatComposerTakeoverContext";
 import { useTakeoverScrollScrub } from "./useTakeoverScrollScrub";
@@ -121,6 +123,8 @@ export interface TaskChatComposerTakeover {
   /** The composer owns the deep link while the mobile timeline omits its duplicate. */
   anchoredInteractionId?: string;
   id: string;
+  /** Changes each time the person asks to open this request, so a folded card unfolds even when it is already current. */
+  openRequest?: number;
   label: string;
   pendingCount: number;
   /** 0-based index of the active item in the pending batch, when applicable. */
@@ -139,6 +143,13 @@ export interface TaskChatComposerTakeover {
   hideLabel?: boolean;
   /** Some decision surfaces already provide a non-accept path of their own. */
   hideSkip?: boolean;
+  /** Content manages its own internal scroll region so the outer takeover pins chrome without double-scrolling. */
+  selfScrolling?: boolean;
+}
+
+interface HeldMessage {
+  body: string;
+  replyTo: TaskChatReplyTarget | null;
 }
 
 interface TaskChatComposerProps {
@@ -495,6 +506,10 @@ export function TaskChatComposer({
     useState<HTMLElement | null>(null);
   const [pendingModeOverride, setPendingMode] = useState<IssueWorkMode | null>(null);
   const modeChoiceGeneration = useRef(0);
+  const sentModeGeneration = useRef(0);
+  const sentAssignee = useRef<string | null>(null);
+  const sentRunSettings = useRef<ComposerRunSettings | null>(null);
+  const replyDraft = useReplyDraft();
   const sentModeChoice = useRef<{ attemptId: string; generation: number } | null>(null);
   const pendingMode = creation ? workMode : pendingModeOverride ?? workMode;
   const [pendingAssignee, setPendingAssignee] = useState<string | null>(null);
@@ -571,6 +586,52 @@ export function TaskChatComposer({
   const markRequestUnbound = useRequestOwnerBinding({
     draftKey, owner: draftOwner, uncertainSubmission, setUncertainSubmission, pendingDraftRef,
   });
+  const [heldMessages, setHeldMessages] = useState<readonly HeldMessage[]>([]);
+  const heldMessagesRef = useRef(heldMessages);
+  function updateHeldMessages(next: readonly HeldMessage[]) {
+    if (!next.length && !heldMessagesRef.current.length) return;
+    heldMessagesRef.current = next;
+    setHeldMessages(next);
+  }
+  const [heldBehindFailure, setHeldBehindFailure] = useState(false);
+  const failedTextRef = useRef<string | null>(null);
+  function holdBehindFailure(failedText: string | null) {
+    failedTextRef.current = failedText;
+    setHeldBehindFailure(failedText !== null);
+  }
+  function heldText() {
+    return heldMessagesRef.current.map(message => message.body);
+  }
+  function unsentText() {
+    const text = draftText();
+    const failedText = failedTextRef.current ?? "";
+    const failedLength = text.startsWith(failedText) ? failedText.length : text.length;
+    return [text.slice(0, failedLength), ...heldText(), text.slice(failedLength).replace(/^\n\n/, "")]
+      .filter(Boolean).join("\n\n");
+  }
+  function heldReplyTarget() {
+    return heldMessagesRef.current.find(message => message.replyTo)?.replyTo ?? null;
+  }
+  function moveHeldToDraft() {
+    const target = heldReplyTarget();
+    const text = unsentText();
+    updateHeldMessages([]);
+    holdBehindFailure(null);
+    replyDraft?.restore(target);
+    setDraftText(text);
+  }
+  function draftText() {
+    return queuedEditBackupRef.current?.body ?? bodyRef.current;
+  }
+  function setDraftText(value: string) {
+    if (queuedEditBackupRef.current) queuedEditBackupRef.current.body = value;
+    else setBody(value);
+  }
+  function setDraftFiles(update: (previous: ComposerAttachment[]) => ComposerAttachment[]) {
+    const edit = queuedEditBackupRef.current;
+    if (edit) edit.attachments = update(edit.attachments);
+    else setAttachments(update);
+  }
   function changeBody(value: string) {
     bodyRef.current = value;
     if (creation) {
@@ -583,12 +644,13 @@ export function TaskChatComposer({
         loadDraftSubmission(pending.draftKey)?.attemptId !== pending.attemptId) return;
     // Keep text typed during delivery durable too. Navigation may happen before
     // either the request promise or the matching live server receipt arrives.
+    const unsent = unsentText();
     saveDraft(pending.draftKey,
-      value ? `${pending.submittedBody}\n\n${value}` : pending.submittedBody,
+      unsent ? `${pending.submittedBody}\n\n${unsent}` : pending.submittedBody,
       pending.attemptId);
     saveDraftSubmission(pending.draftKey, {
       attemptId: pending.attemptId, reviewed: false,
-      nextDraftOffset: pending.submittedBody.length + (value ? 2 : 0),
+      nextDraftOffset: pending.submittedBody.length + (unsent ? 2 : 0),
       submittedAttachmentIds: pending.submittedAttachmentIds,
       request: pending.request,
       requestOwner: pending.requestOwner,
@@ -621,7 +683,7 @@ export function TaskChatComposer({
           pendingMode: pendingModeOverride,
           pendingAssignee: pendingAssigneeRef.current,
         };
-        if (draftKey) saveDraft(draftKey, bodyRef.current);
+        if (draftKey) saveDraft(draftKey, unsentText());
       }
       if (draftTimer.current) {
         clearTimeout(draftTimer.current);
@@ -639,7 +701,7 @@ export function TaskChatComposer({
         setAttachments(backup.attachments);
         setPendingMode(backup.pendingMode);
         setPendingAssignee(backup.pendingAssignee);
-        if (draftKey) saveDraft(draftKey, backup.body);
+        if (draftKey) saveDraft(draftKey, unsentText());
       }
       queuedEditBackupRef.current = null;
       requestAnimationFrame(() => editorRef.current?.focus());
@@ -648,8 +710,17 @@ export function TaskChatComposer({
     previousQueuedEditIdRef.current = nextId;
   }, [draftKey, pendingModeOverride, queuedEdit]);
 
+  const loadedDraftKeyRef = useRef<string | null>(null);
+
   useEffect(() => {
-    if (!draftKey || queuedEdit) return;
+    updateHeldMessages([]);
+    holdBehindFailure(null);
+    loadedDraftKeyRef.current = null;
+  }, [draftKey]);
+
+  useEffect(() => {
+    if (!draftKey || queuedEdit || loadedDraftKeyRef.current === draftKey) return;
+    loadedDraftKeyRef.current = draftKey;
     bodyRef.current = loadDraft(draftKey);
     setBody(bodyRef.current);
   }, [draftKey, queuedEdit]);
@@ -700,7 +771,7 @@ export function TaskChatComposer({
     const scheduleSave = () => {
       if (draftTimer.current) clearTimeout(draftTimer.current);
       draftTimer.current = setTimeout(() => {
-        saveDraft(draftKey, bodyRef.current);
+        saveDraft(draftKey, unsentText());
       }, DRAFT_DEBOUNCE_MS);
     };
     scheduleSave();
@@ -711,7 +782,7 @@ export function TaskChatComposer({
     return () => {
       if (draftTimer.current) clearTimeout(draftTimer.current);
       if (draftKey && !queuedEditRef.current && !submittingRef.current)
-        saveDraft(draftKey, bodyRef.current);
+        saveDraft(draftKey, unsentText());
     };
   }, [draftKey]);
 
@@ -719,7 +790,7 @@ export function TaskChatComposer({
     if (!draftKey) return;
     const flushDraft = () => {
       if (!queuedEditRef.current && !submittingRef.current)
-        saveDraft(draftKey, bodyRef.current);
+        saveDraft(draftKey, unsentText());
     };
     window.addEventListener("beforeunload", flushDraft);
     window.addEventListener("pagehide", flushDraft);
@@ -744,9 +815,9 @@ export function TaskChatComposer({
       return;
     }
     const body = mergeRestoredText(restored.text, bodyRef.current);
-    setBody(body);
+    changeBody(body);
     setAttachments(withFiles);
-    if (draftKey) saveDraft(draftKey, body);
+    if (draftKey && !pendingDraftRef.current) saveDraft(draftKey, unsentText());
     requestAnimationFrame(() => editorRef.current?.focus());
   };
   useEffect(() => {
@@ -1049,6 +1120,7 @@ export function TaskChatComposer({
     canShowStop && !showStop;
   const uploadPending = attachments.some((item) => item.status === "uploading");
   const uploadFailed = attachments.some((item) => item.status === "error");
+  const canSendNext = hasText && canHoldMessage();
   const takeoverVisible = Boolean(takeover && !pause);
   const { element: takeoverElement, playing: revealChoices } = useVisibleWelcomeEntry<HTMLElement>(
     Boolean(onWelcomeChoicesRevealed), takeoverVisible,
@@ -1066,6 +1138,14 @@ export function TaskChatComposer({
     headerRef: takeoverHeaderRef,
     bodyRef: takeoverBodyRef,
   });
+  const previousOpenRequestRef = useRef(takeover?.openRequest);
+  useLayoutEffect(() => {
+    if (previousOpenRequestRef.current === takeover?.openRequest) return;
+    previousOpenRequestRef.current = takeover?.openRequest;
+    if (takeover?.openRequest === undefined) return;
+    setTakeoverCollapsed(false);
+    expandFromScrub();
+  }, [takeover?.openRequest, expandFromScrub]);
   useLayoutEffect(() => {
     if (revealChoices && reducedMotion) onWelcomeChoicesRevealed?.();
   }, [revealChoices, reducedMotion, onWelcomeChoicesRevealed]);
@@ -1083,6 +1163,37 @@ export function TaskChatComposer({
   const handleOverlayOpenChange = (open: boolean) => {
     openOverlayCountRef.current = Math.max(0, openOverlayCountRef.current + (open ? 1 : -1));
   };
+  const pointerInsideSurfaceRef = useRef(false);
+  const clearPointerInsideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const markPointerInsideSurface = () => {
+    if (clearPointerInsideTimerRef.current) {
+      clearTimeout(clearPointerInsideTimerRef.current);
+      clearPointerInsideTimerRef.current = null;
+    }
+    pointerInsideSurfaceRef.current = true;
+  };
+  useEffect(() => {
+    const scheduleClearPointerInside = () => {
+      if (!pointerInsideSurfaceRef.current) return;
+      if (clearPointerInsideTimerRef.current) clearTimeout(clearPointerInsideTimerRef.current);
+      clearPointerInsideTimerRef.current = setTimeout(() => {
+        clearPointerInsideTimerRef.current = null;
+        pointerInsideSurfaceRef.current = false;
+      }, 0);
+    };
+    window.addEventListener("pointerup", scheduleClearPointerInside, true);
+    window.addEventListener("pointercancel", scheduleClearPointerInside, true);
+    window.addEventListener("mouseup", scheduleClearPointerInside, true);
+    return () => {
+      if (clearPointerInsideTimerRef.current) {
+        clearTimeout(clearPointerInsideTimerRef.current);
+        clearPointerInsideTimerRef.current = null;
+      }
+      window.removeEventListener("pointerup", scheduleClearPointerInside, true);
+      window.removeEventListener("pointercancel", scheduleClearPointerInside, true);
+      window.removeEventListener("mouseup", scheduleClearPointerInside, true);
+    };
+  }, []);
   useEffect(() => {
     setCompactExpanded(false);
   }, [draftKey]);
@@ -1126,8 +1237,34 @@ export function TaskChatComposer({
     captureCompactFlip();
     setCompactExpanded(false);
   }
+  useEffect(() => {
+    if (!compactExpanded || !canBeCompact) return;
+    const handleOutsidePointerDown = (event: PointerEvent | MouseEvent) => {
+      const target = event.target as Node | null;
+      if (target && surfaceRef.current?.contains(target)) return;
+      collapseCompactComposer();
+    };
+    document.addEventListener("pointerdown", handleOutsidePointerDown, true);
+    document.addEventListener("mousedown", handleOutsidePointerDown, true);
+    return () => {
+      document.removeEventListener("pointerdown", handleOutsidePointerDown, true);
+      document.removeEventListener("mousedown", handleOutsidePointerDown, true);
+    };
+  }, [compactExpanded, canBeCompact]);
 
-  async function submit() {
+  function canHoldMessage() {
+    return submitting && !creation && !queuedEdit && !uncertainSubmission && Boolean(onAdd) &&
+      Boolean(bodyRef.current.trim()) &&
+      (!draftKey || pendingDraftRef.current?.draftKey === draftKey) &&
+      !bodyRef.current.trimStart().startsWith("/") &&
+      !startsComposerCommand(bodyRef.current) &&
+      attachmentsRef.current.every((item) => sendingAttachmentIds?.has(item.id)) &&
+      sentModeGeneration.current === modeChoiceGeneration.current &&
+      pendingAssigneeRef.current === sentAssignee.current &&
+      runSettings === sentRunSettings.current;
+  }
+
+  async function submit(held?: HeldMessage) {
     if (disabled || (pause && !canResetPausedConversation)) return;
     if (creation) {
       // A swarm is started from a comment on an existing task; never create an ordinary task from it.
@@ -1160,16 +1297,24 @@ export function TaskChatComposer({
       return;
     }
     if (!onAdd) return;
+    if (held === undefined && canHoldMessage()) {
+      updateHeldMessages([...heldMessagesRef.current, { body: bodyRef.current, replyTo: replyDraft?.take() ?? null }]);
+      changeBody("");
+      editorRef.current?.clear();
+      return;
+    }
     const retained =
       draftKey && !queuedEdit ? loadDraftSubmission(draftKey) : null;
     if (retained && !submitting) {
       setUncertainSubmission(retained);
       return;
     }
-    const submittedBody = bodyRef.current;
-    const submittedAttachments = attachmentsRef.current;
+    const submittedBody = held?.body ?? bodyRef.current;
+    const submittedAttachments = held === undefined ? attachmentsRef.current : [];
+    const submittedRefs = held === undefined ? attachedRefs : [];
+    const submittedRunSettings = held === undefined ? runSettings : null;
     const submittedAssignee = pendingAssigneeRef.current;
-    const submittedModeGeneration = modeChoiceGeneration.current;
+    const submittedModeGeneration = held === undefined ? modeChoiceGeneration.current : sentModeGeneration.current;
     // Plan mode belongs to tasks; a queued edit keeps its exact text.
     const planCommand = queuedEdit || conversationMode || !onWorkModeChange
       ? ({ kind: "none" } as const)
@@ -1182,7 +1327,7 @@ export function TaskChatComposer({
       editorRef.current?.clear();
       return;
     }
-    const sendMode = planCommand.kind === "send" ? "planning" : pendingMode;
+    const sendMode = held !== undefined ? workMode : planCommand.kind === "send" ? "planning" : pendingMode;
     // A queued edit keeps its exact text; everywhere else a leading /swarm is a request.
     const swarmCommand = queuedEdit ? null : parseSwarmCommand(submittedBody);
     if (swarmCommand && !swarmCommand.request) {
@@ -1266,16 +1411,15 @@ export function TaskChatComposer({
       return;
     }
     if (
-      (!trimmed && attachedRefs.length === 0) ||
-      uploadPending ||
-      uploadFailed ||
+      (!trimmed && submittedRefs.length === 0) ||
+      (held === undefined && (uploadPending || uploadFailed)) ||
       submitting ||
       uncertainSubmission ||
       disabled
     )
       return;
 
-    const refLines = attachedRefs
+    const refLines = submittedRefs
       .map((item) => `${isImage(item) ? "!" : ""}[${escapeMarkdownLabel(item.name)}](${item.contentPath})`)
       .join("\n");
     // A queued edit must preserve the complete Markdown source. Normal sends
@@ -1284,7 +1428,7 @@ export function TaskChatComposer({
       ? submittedBody
       : [trimmed, refLines].filter(Boolean).join("\n\n");
     const hasReassignment =
-      showAssignee && assigneeValue !== currentAssigneeValue;
+      held === undefined && showAssignee && assigneeValue !== currentAssigneeValue;
     const reassignment = hasReassignment
       ? parseAssigneeValue(assigneeValue)
       : undefined;
@@ -1295,7 +1439,9 @@ export function TaskChatComposer({
     // The thread renders the outgoing comment optimistically, so remove its
     // text from the composer at the same time. The editor remains writable for
     // the next draft while the request is pending.
-    bodyRef.current = "";
+    if (!queuedEdit) holdBehindFailure(null);
+    if (held === undefined) setBody("");
+    const replyTo = held ? held.replyTo : queuedEdit ? null : replyDraft?.take() ?? null;
     if (draftTimer.current) {
       clearTimeout(draftTimer.current);
       draftTimer.current = null;
@@ -1307,9 +1453,13 @@ export function TaskChatComposer({
         )
       )
         saveDraft(draftKey, submittedBody);
-      else clearDraft(draftKey);
+      else if (held === undefined) clearDraft(draftKey);
     }
-    setBody("");
+    if (held === undefined) {
+      sentModeGeneration.current = submittedModeGeneration;
+      sentAssignee.current = submittedAssignee;
+      sentRunSettings.current = runSettings;
+    }
     setSendingAttachmentIds(new Set(submittedAttachments.map(item => item.id)));
     setSubmitting(true);
     // A new send replaces the previous refusal.
@@ -1338,7 +1488,10 @@ export function TaskChatComposer({
       const retainedAfterMode = draftKey ? loadDraftSubmission(draftKey) : null;
       if (retainedAfterMode) {
         setUncertainSubmission(retainedAfterMode);
-        setBody(submittedBody);
+        const unsent = unsentText();
+        replyDraft?.restore(replyTo ?? heldReplyTarget());
+        updateHeldMessages([]);
+        setDraftText(unsent ? `${submittedBody}\n\n${unsent}` : submittedBody);
         return;
       }
       attemptId = createUuid();
@@ -1359,6 +1512,8 @@ export function TaskChatComposer({
             .map((item) => item.attachmentId!),
         ),
       ];
+      const replyToCommentId = replyTo?.id;
+      replyDraft?.assign(attemptId, replyTo);
       // The exact request is stored before it is sent, so a lost response or
       // an outage can resend it with the same ID instead of losing it.
       request = {
@@ -1366,8 +1521,9 @@ export function TaskChatComposer({
         ...(reopen === undefined ? {} : { reopen }),
         ...(reassignment ? { reassignment } : {}),
         ...(attachmentIds.length ? { attachmentIds } : {}),
-        ...(runSettings ? { runSettings: runSettings as unknown as Record<string, unknown> } : {}),
+        ...(submittedRunSettings ? { runSettings: submittedRunSettings as unknown as Record<string, unknown> } : {}),
         ...(swarmCommand ? { nativeCommand: "swarm" as const } : {}),
+        ...(replyToCommentId ? { replyToCommentId } : {}),
       };
       if (draftKey) {
         saveDraft(draftKey, submittedBody);
@@ -1378,25 +1534,27 @@ export function TaskChatComposer({
       sentModeChoice.current = { attemptId, generation: submittedModeGeneration };
       if (swarmCommand) {
         await onAdd(fullBody, reopen, reassignment, attachmentIds.length ? attachmentIds : undefined, attemptId, undefined, "swarm");
-      } else if (runSettings) {
-        await onAdd(fullBody, reopen, reassignment, attachmentIds.length ? attachmentIds : undefined, attemptId, runSettings);
+      } else if (submittedRunSettings) {
+        await onAdd(fullBody, reopen, reassignment, attachmentIds.length ? attachmentIds : undefined, attemptId, submittedRunSettings);
       } else {
         await onAdd(fullBody, reopen, reassignment, attachmentIds.length ? attachmentIds : undefined, attemptId);
       }
       // Navigation does not invalidate the server receipt. Settle the captured
       // task before checking whether this composer is still on screen.
       if (draftKey) settleDraftSubmission(draftKey, attemptId,
-        mountedTaskKey.current === draftKey ? bodyRef.current : undefined);
+        mountedTaskKey.current === draftKey ? unsentText() : undefined);
       if (mountedTaskKey.current !== draftKey) return;
       settleSentMode(attemptId);
       const submittedIds = new Set(submittedAttachments.map((item) => item.id));
-      setAttachments((current) =>
+      setDraftFiles((current) =>
         current.filter((item) => !submittedIds.has(item.id)),
       );
-      if (pendingAssigneeRef.current === submittedAssignee) {
-        updatePendingAssignee(null);
+      if (held === undefined) {
+        if (pendingAssigneeRef.current === submittedAssignee) updatePendingAssignee(null);
+        setRunSettings(null);
+        sentAssignee.current = null;
+        sentRunSettings.current = null;
       }
-      setRunSettings(null);
       if (
         !bodyRef.current.trim() &&
         !inputWrapRef.current?.contains(document.activeElement)
@@ -1406,13 +1564,27 @@ export function TaskChatComposer({
       }
     } catch (error) {
       if (mountedTaskKey.current !== draftKey) return;
-      const nextDraft = bodyRef.current;
+      if (queuedEdit) {
+        const typed = bodyRef.current;
+        setBody(typed ? `${submittedBody}\n\n${typed}` : submittedBody);
+        return;
+      }
+      const nextDraft = draftText();
+      const waiting = heldText();
+      const resendable = Boolean(attemptId && request && classifySendFailure(error) === "pending");
+      const draftTarget = replyDraft?.get() ?? null;
+      const plainMessage = !submittedAttachments.length && !swarmCommand && !submittedRunSettings &&
+        !hasReassignment && sendMode === workMode;
+      const keepApart = !resendable && (held !== undefined
+        ? Boolean(nextDraft || (draftTarget && draftTarget.id !== replyTo?.id))
+        : plainMessage && draftTarget !== null && draftTarget.id !== replyTo?.id);
+      if (!resendable && !keepApart) replyDraft?.restore(replyTo);
       // Not delivered, or not known to be: keep it and resend with the same
       // ID when the connection allows. The server dedupes by that ID.
       if (attemptId && request && classifySendFailure(error) === "pending") {
         const uncertain = {
           attemptId, reviewed: false,
-          nextDraftOffset: submittedBody.length + (nextDraft ? 2 : 0),
+          nextDraftOffset: submittedBody.length + (nextDraft || waiting.length ? 2 : 0),
           submittedAttachmentIds: submittedAttachments.flatMap(item => item.attachmentId ? [item.attachmentId] : []),
           request,
           requestOwner,
@@ -1429,24 +1601,37 @@ export function TaskChatComposer({
       if (status !== null && status >= 400 && status < 500 && classifySendFailure(error) === "rejected") {
         setActionError(describeError(error).body);
       }
+      if (keepApart) {
+        updateHeldMessages([held ?? { body: submittedBody, replyTo }, ...heldMessagesRef.current]);
+        holdBehindFailure("");
+        if (draftKey) saveDraft(draftKey, unsentText(), attemptId ?? undefined);
+        return;
+      }
       // Restore the failed message for retry without discarding a next draft
       // that was entered while the request was pending.
       const restoredBody = nextDraft
         ? `${submittedBody}\n\n${nextDraft}`
         : submittedBody;
-      bodyRef.current = restoredBody;
       if (draftTimer.current) {
         clearTimeout(draftTimer.current);
         draftTimer.current = null;
       }
-      if (draftKey) saveDraft(draftKey, restoredBody, attemptId ?? undefined);
-      setBody(restoredBody);
+      if (draftKey) saveDraft(draftKey, [submittedBody, ...waiting, nextDraft].filter(Boolean).join("\n\n"), attemptId ?? undefined);
+      setDraftText(restoredBody);
+      if (waiting.length) holdBehindFailure(submittedBody);
     } finally {
       if (pendingDraftRef.current?.attemptId === attemptId) pendingDraftRef.current = null;
       setSendingAttachmentIds(null);
       setSubmitting(false);
     }
   }
+
+  useEffect(() => {
+    if (!heldMessages.length || submitting || disabled || pause || queuedEdit || uncertainSubmission || heldBehindFailure) return;
+    const [next, ...rest] = heldMessages;
+    updateHeldMessages(rest);
+    void submit(next);
+  });
 
   /** A confirmed receipt for the retained send: drop its text, keep any next draft. */
   const settledSubmissionIds = useRef(new Set<string>());
@@ -1456,14 +1641,15 @@ export function TaskChatComposer({
     settledSubmissionIds.current.add(settlementKey);
     settleSentMode(submission.attemptId);
     const nextDraft = submission.nextDraftOffset === undefined
-      ? "" : bodyRef.current.slice(submission.nextDraftOffset);
-    if (draftKey) settleDraftSubmission(draftKey, submission.attemptId, nextDraft);
+      ? "" : draftText().slice(submission.nextDraftOffset);
+    if (draftKey) settleDraftSubmission(draftKey, submission.attemptId,
+      [...heldText(), nextDraft].filter(Boolean).join("\n\n"));
+    holdBehindFailure(null);
     setUncertainSubmission(null);
     setActionError(null);
-    bodyRef.current = nextDraft;
-    setBody(nextDraft);
+    setDraftText(nextDraft);
     const submittedIds = submission.submittedAttachmentIds;
-    setAttachments(current => submittedIds
+    setDraftFiles(current => submittedIds
       ? current.filter(item => !item.attachmentId || !submittedIds.includes(item.attachmentId))
       : []);
   }
@@ -1479,6 +1665,7 @@ export function TaskChatComposer({
     const request = replayableRequest(submission, draftOwner);
     if (!submission || !request || !onAdd) return "rejected";
     const taskKey = draftKey;
+    replyDraft?.replay(submission.attemptId, request.replyToCommentId);
     const args = [
       request.body,
       request.reopen,
@@ -1498,6 +1685,7 @@ export function TaskChatComposer({
         // A definitive answer: the text is already back in the editor.
         if (taskKey) clearDraftSubmission(taskKey, submission.attemptId);
         if (mountedTaskKey.current === taskKey) {
+          replyDraft?.restoreAttempt(submission.attemptId);
           setUncertainSubmission(null);
           setActionError(describeError(error, { action: "send this message" }).body);
         }
@@ -1521,6 +1709,7 @@ export function TaskChatComposer({
     if (!uncertainSubmission) return;
     settledSubmissionIds.current.add(JSON.stringify([draftKey, uncertainSubmission.attemptId]));
     if (draftKey) clearDraftSubmission(draftKey, uncertainSubmission.attemptId);
+    replyDraft?.restoreAttempt(uncertainSubmission.attemptId);
     setUncertainSubmission(null);
   }
 
@@ -1592,7 +1781,7 @@ export function TaskChatComposer({
             mobileSummary ? "px-3 py-2" : "p-(--sz-18px)",
             scrubbedCompact && "cursor-pointer hover:border-foreground/25",
             onWelcomeChoicesRevealed && (revealChoices ? "tc-onboarding-choices" : "invisible"),
-            mobile ? "flex flex-col overflow-hidden" : "overflow-y-auto scrollbar-auto-hide",
+            mobile || takeover.selfScrolling ? "flex flex-col overflow-hidden" : "overflow-y-auto scrollbar-auto-hide",
             mobile ? "max-h-(--tc-mobile-interaction-card-max-h) overscroll-y-contain" : "max-h-(--tc-interaction-card-max-h) overscroll-y-contain",
           )}
           ref={takeoverElement}
@@ -1745,8 +1934,10 @@ export function TaskChatComposer({
             </div>
           ) : null}
           <div ref={takeoverBodyRef} id={takeoverBodyId} className={cn(
-            !mobile && takeover.hideLabel && takeover.pendingCount === 1 ? "pr-8" : "pr-1",
-            mobile && "min-h-0 overflow-y-auto overscroll-y-contain pb-1",
+            takeover.selfScrolling
+              ? "flex min-h-0 flex-initial flex-col"
+              : !mobile && takeover.hideLabel && takeover.pendingCount === 1 ? "pr-8" : "pr-1",
+            mobile && !takeover.selfScrolling && "min-h-0 overflow-y-auto overscroll-y-contain pb-1",
             takeoverCollapsed && "hidden",
           )}
             data-testid="task-chat-composer-takeover-body">
@@ -1779,17 +1970,36 @@ export function TaskChatComposer({
           {creation.contextBar}
         </TaskChatComposerBar>
       ) : null}
+      {heldMessages.length ? (
+        <ul aria-label={heldBehindFailure ? "Messages waiting to be sent" : "Messages being sent"} className="mb-2 flex flex-col items-end gap-1" data-testid="task-chat-composer-held">
+          {heldMessages.map((message, index) => (
+            <li key={index} className="max-w-full truncate rounded-md bg-muted px-3 py-1.5 text-sm text-muted-foreground">
+              {message.body}
+            </li>
+          ))}
+          {heldBehindFailure && !uncertainSubmission ? (
+            <li className="flex gap-1">
+              <Button type="button" size="sm" variant="ghost" onClick={moveHeldToDraft}>Move to draft</Button>
+              <Button type="button" size="sm" variant="ghost" onClick={() => holdBehindFailure(null)}>Send now</Button>
+            </li>
+          ) : null}
+        </ul>
+      ) : null}
       <div
         ref={surfaceRef}
         data-editor-autocomplete-anchor=""
         data-composer-compact={isCompact ? "true" : undefined}
         className={taskChatComposerSurfaceClasses(mobile, streamlined, isCompact)}
+        onPointerDownCapture={markPointerInsideSurface}
+        onMouseDownCapture={markPointerInsideSurface}
         onBlurCapture={(e) => {
+          if (pointerInsideSurfaceRef.current) return;
           const nextTarget = e.relatedTarget as Node | null;
           if (nextTarget && surfaceRef.current?.contains(nextTarget)) return;
           collapseCompactComposer();
         }}
         onKeyDownCapture={(e) => {
+        if (e.target instanceof Node && !surfaceRef.current?.contains(e.target)) return;
         if (e.key === "Escape" && compactExpanded && canBeCompact && openOverlayCountRef.current === 0) {
           e.preventDefault();
           collapseCompactComposer();
@@ -1855,6 +2065,7 @@ export function TaskChatComposer({
           <ComposerImageAttachments
             images={creation?.images ?? imageAttachments}
             disabled={disabled || !!uncertainSubmission || submitting || creation?.readOnly}
+            onPreviewOpenChange={handleOverlayOpenChange}
             onRemove={(id) => {
               if (creation) creation.onRemoveImage?.(id);
               else setAttachments(current => current.filter(item => item.id !== id));
@@ -2073,16 +2284,18 @@ export function TaskChatComposer({
                 allowAssigneeChange={showAssignee && !conversationMode}
                 compactAvatarOnly={isCompact}
                 onOpenChange={handleOverlayOpenChange}
-                renderAssigneeIdentity={(value, label, placement) => (
-                  <AssigneeIdentityAvatar
-                    assigneeValue={value}
-                    label={label}
-                    agentMap={agentMap}
-                    userProfileMap={userProfileMap}
-                    placement={placement}
-                    size={isCompact && placement === "trigger" ? 24 : 16}
-                  />
-                )}
+                renderAssigneeIdentity={(value, label, placement) =>
+                  value ? (
+                    <AssigneeIdentityAvatar
+                      assigneeValue={value}
+                      label={label}
+                      agentMap={agentMap}
+                      userProfileMap={userProfileMap}
+                      placement={placement}
+                      size={isCompact && placement === "trigger" ? 24 : 16}
+                    />
+                  ) : null
+                }
                 disabled={disabled}
                 mobile={mobile}
               />
@@ -2095,6 +2308,7 @@ export function TaskChatComposer({
                 noneLabel="No assignee"
                 searchPlaceholder="Search assignees…"
                 emptyMessage="No matches."
+                onOpenChange={handleOverlayOpenChange}
                 onChange={(value) => {
                   if (value && companyId) trackRecentAssigneeSelection(value, companyId);
                   updatePendingAssignee(value);
@@ -2197,7 +2411,7 @@ export function TaskChatComposer({
                   ? disabled || stopControl.stopping
                   : disabled ||
                     (Boolean(pause) && !canResetPausedConversation) ||
-                    submitting ||
+                    (submitting && !canSendNext) ||
                     !!uncertainSubmission ||
                     uploadPending ||
                     uploadFailed ||
@@ -2230,7 +2444,7 @@ export function TaskChatComposer({
                       : "Save queued message"
                     : creation?.submitLabel ?? "Send"
               }
-              aria-busy={submitting}
+              aria-busy={submitting && !canSendNext}
               className={cn(
                 "flex size-8 min-h-8 min-w-8 shrink-0 aspect-square items-center justify-center rounded-full transition-transform hover:scale-105 disabled:scale-100",
                 streamlined
@@ -2242,7 +2456,7 @@ export function TaskChatComposer({
               }
               data-slot="icon-button"
             >
-              {submitting || (showStop && stopControl.stopping) ? (
+              {(submitting && !canSendNext) || (showStop && stopControl.stopping) ? (
                 <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
               ) : showStop ? (
                 <Square className="h-4 w-4 fill-current" aria-hidden />

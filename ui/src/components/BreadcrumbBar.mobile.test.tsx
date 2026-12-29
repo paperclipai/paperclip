@@ -4,7 +4,6 @@ import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BreadcrumbBar } from "./BreadcrumbBar";
-import { BreadcrumbBar as ProductionBreadcrumbBar } from "./BreadcrumbBar.production";
 import { BreadcrumbProvider, useBreadcrumbs, type Breadcrumb, type BreadcrumbPanelControl } from "../context/BreadcrumbContext";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -194,12 +193,7 @@ describe("BreadcrumbBar mobile behavior", () => {
     expect(items[1]!.className).toContain("min-w-0");
   });
 
-  it.each([
-    ["BreadcrumbBar", BreadcrumbBar],
-    ["ProductionBreadcrumbBar", ProductionBreadcrumbBar],
-  ] as const)(
-    "preserves the Open sidebar menu button when a custom mobileToolbar is rendered in %s",
-    (_label, BarComponent) => {
+  it("preserves the Open sidebar menu button when a custom mobileToolbar is rendered in BreadcrumbBar", () => {
       act(() => {
         root.render(
           <MemoryRouter>
@@ -208,7 +202,7 @@ describe("BreadcrumbBar mobile behavior", () => {
                 crumbs={[{ label: "Task" }]}
                 mobileToolbar={<div data-testid="custom-mobile-toolbar">Back to inbox</div>}
               />
-              <BarComponent />
+              <BreadcrumbBar />
             </BreadcrumbProvider>
           </MemoryRouter>,
         );
@@ -222,8 +216,7 @@ describe("BreadcrumbBar mobile behavior", () => {
         menuButton!.click();
       });
       expect(mockState.toggleSidebar).toHaveBeenCalledTimes(1);
-    },
-  );
+    });
 
   it("matches single-crumb section heading typography with titleAddon and places toolbarAction to the left of Support", () => {
     mockState.isMobile = false;
@@ -249,6 +242,7 @@ describe("BreadcrumbBar mobile behavior", () => {
     expect(heading?.className).toContain("tracking-title");
     expect(heading?.className).toContain("text-foreground");
     expect(heading?.className).not.toContain("text-muted-foreground");
+    expect(heading?.parentElement?.className).toContain("h-full");
 
     const moreActions = container.querySelector<HTMLButtonElement>('button[aria-label="More actions for Mayer"]');
     const support = [...container.querySelectorAll<HTMLButtonElement>("button")].find(
@@ -259,5 +253,34 @@ describe("BreadcrumbBar mobile behavior", () => {
     expect(
       Boolean(moreActions!.compareDocumentPosition(support!) & Node.DOCUMENT_POSITION_FOLLOWING),
     ).toBe(true);
+  });
+  it("keeps the compact Live badge inside a meta slot that exists before a run starts", () => {
+    mockState.isMobile = false;
+    let header: HTMLElement | null = null;
+    const taskHeaderRef = (node: HTMLElement | null) => { header = node; };
+    const crumbs = (live: boolean): Breadcrumb[] => [
+      { label: "Tasks", href: "/issues" },
+      {
+        label: "Unify Core task run tracing",
+        identifier: "PAP-15427",
+        taskHeaderRef,
+        ...(live ? { trailing: <span data-testid="live-badge">Live</span>, trailingKey: "live" } : {}),
+      },
+    ];
+    const render = (live: boolean) => root.render(
+      <MemoryRouter>
+        <BreadcrumbProvider>
+          <SeedBreadcrumbs crumbs={crumbs(live)} />
+          <BreadcrumbBar taskDetailLayout />
+        </BreadcrumbProvider>
+      </MemoryRouter>,
+    );
+    act(() => render(false));
+    const metaAtMount = [...header!.querySelectorAll('[data-slot="task-compact-meta"]')];
+
+    act(() => render(true));
+    const live = container.querySelector('[data-testid="live-badge"]');
+    expect(live).not.toBeNull();
+    expect(metaAtMount).toContain(live!.closest('[data-slot="task-compact-meta"]'));
   });
 });

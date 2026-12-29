@@ -128,10 +128,8 @@ export const RELIABILITY_PLAN_PROFILE_ID = "runner-opencode-deepseek-1017";
  * exercise control-plane queue, interrupt, reassignment and tree-hold paths that
  * behave the same with a local runner.
  *
- * `queue-steer` is the exception to DeepSeek: it must steer an active turn, and
- * the OpenCode server driver declares `steering: false`, so the queued-comment
- * route answers `steering_unsupported`. The plan uses the existing native Codex
- * Daytona cell for it, which supports steering.
+ * `queue-steer` is the exception to DeepSeek: it uses the existing native
+ * Codex Daytona cell. The plan was made before OpenCode could steer a turn.
  */
 export const reliabilityPlanCells: Readonly<Record<EverydayReliabilityCaseId,
   { profile: typeof RELIABILITY_PLAN_PROFILE_ID | typeof RELIABILITY_NATIVE_PROFILE_ID; environment: "local" | "daytona" }>> = {

@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ThemeProvider } from "@/context/ThemeContext";
 import { TaskChatBubble } from "./TaskChatBubble";
+import { TaskChatRunnerReply } from "./TaskChatRunnerTurn";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -189,5 +190,121 @@ describe("TaskChatBubble media preview thumbnails", () => {
     expect(mediaGrid).not.toBeNull();
     const alts = Array.from(mediaGrid!.querySelectorAll("img")).map((img) => img.getAttribute("alt"));
     expect(alts).toEqual(["01-first.png", "02-second.png", "03-third.png"]);
+  });
+
+  it("renders extensionless cross-task image links as thumbnail gallery using item.referencedAttachments while keeping non-images as file cards", async () => {
+    const darkId = "2db7d97b-23ba-4015-a714-ef6881bc9926";
+    const lightId = "659dd6a3-3995-475e-806b-0f08bb3b0b68";
+    const logId = "77777777-7777-4777-8777-777777777777";
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={new QueryClient()}>
+          <ThemeProvider>
+            <TaskChatBubble
+              item={{
+                kind: "message",
+                id: "msg-cross-task",
+                author: "agent",
+                authorName: "Mayer",
+                text: `Here are the screenshots ([dark mode](/api/attachments/${darkId}/content), [light mode](/api/attachments/${lightId}/content)) and the [\`build log\`](/api/attachments/${logId}/content).`,
+                timestamp: "12:05 PM",
+                referencedAttachments: [
+                  {
+                    id: darkId,
+                    contentType: "image/png",
+                    byteSize: 4096,
+                    originalFilename: "dark-mode.png",
+                    contentPath: `/api/attachments/${darkId}/content`,
+                    openPath: `/api/attachments/${darkId}/content`,
+                    downloadPath: `/api/attachments/${darkId}/content?download=1`,
+                  },
+                  {
+                    id: lightId,
+                    contentType: "image/png",
+                    byteSize: 4096,
+                    originalFilename: "light-mode.png",
+                    contentPath: `/api/attachments/${lightId}/content`,
+                    openPath: `/api/attachments/${lightId}/content`,
+                    downloadPath: `/api/attachments/${lightId}/content?download=1`,
+                  },
+                  {
+                    id: logId,
+                    contentType: "text/plain",
+                    byteSize: 512,
+                    originalFilename: null,
+                    contentPath: `/api/attachments/${logId}/content`,
+                    openPath: `/api/attachments/${logId}/content`,
+                    downloadPath: `/api/attachments/${logId}/content?download=1`,
+                  },
+                ],
+              }}
+              attachments={[]}
+            />
+          </ThemeProvider>
+        </QueryClientProvider>,
+      );
+    });
+
+    const mediaGrid = container.querySelector('[data-testid="task-chat-bubble-media"]');
+    expect(mediaGrid).not.toBeNull();
+    const imgs = Array.from(mediaGrid!.querySelectorAll("img"));
+    expect(imgs).toHaveLength(2);
+    expect(imgs[0]?.getAttribute("src")).toBe(`/api/attachments/${darkId}/content?size=512`);
+    expect(imgs[1]?.getAttribute("src")).toBe(`/api/attachments/${lightId}/content?size=512`);
+
+    const fileGroup = container.querySelector('[data-testid="task-chat-bubble-attachments"]');
+    expect(fileGroup).not.toBeNull();
+    expect(fileGroup!.textContent).toContain("build log");
+    expect(fileGroup!.textContent).not.toContain("`build log`");
+    expect(fileGroup!.textContent).not.toContain("dark mode");
+    expect(fileGroup!.textContent).not.toContain("light mode");
+  });
+
+  it("threads attachments through TaskChatRunnerReply so runner final responses render linked images as thumbnails", async () => {
+    const imgId = "11111111-1111-4111-8111-111111111111";
+    await act(async () => {
+      root!.render(
+        <QueryClientProvider client={new QueryClient()}>
+          <ThemeProvider>
+            <TaskChatRunnerReply
+              item={{
+                kind: "message",
+                id: "runner-final-1",
+                author: "agent",
+                authorName: "Builder",
+                text: `Preview: [dark mode](/api/attachments/${imgId}/content)`,
+                timestamp: "12:10 PM",
+              }}
+              attachments={[
+                {
+                  id: imgId,
+                  companyId: "co-1",
+                  issueId: "iss-1",
+                  issueCommentId: null,
+                  assetId: "asset-1",
+                  provider: "local",
+                  objectKey: "k1",
+                  contentType: "image/png",
+                  byteSize: 2048,
+                  sha256: "s1",
+                  originalFilename: "dark-mode.png",
+                  createdByAgentId: "agent-1",
+                  createdByUserId: null,
+                  createdAt: new Date("2026-12-26T20:22:15.000Z"),
+                  updatedAt: new Date("2026-12-26T20:22:15.000Z"),
+                  contentPath: `/api/attachments/${imgId}/content`,
+                },
+              ]}
+            />
+          </ThemeProvider>
+        </QueryClientProvider>,
+      );
+    });
+
+    const mediaGrid = container.querySelector('[data-testid="task-chat-bubble-media"]');
+    expect(mediaGrid).not.toBeNull();
+    const img = mediaGrid!.querySelector("img");
+    expect(img?.getAttribute("src")).toBe(`/api/attachments/${imgId}/content?size=512`);
+    expect(container.querySelector('[data-testid="task-chat-bubble-attachments"]')).toBeNull();
   });
 });

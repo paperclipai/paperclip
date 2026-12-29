@@ -132,6 +132,13 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
+  enableClaudeDuet: {
+    title: "Claude Duet",
+    description: "Connect an existing Claude Duet to a named Paperclip agent. Requires an authenticated public HTTPS instance. Claude manages the model and does not report spending.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enableGrokBot: {
     title: "Grok Bot",
     description: "Connect an existing Grok Bot as a Paperclip agent. Requires Paperclip Runner and an authenticated public HTTPS instance. Provider spending is not reported.",
@@ -196,6 +203,14 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
+  enableByocStorage: {
+    title: "Company BYO Object Storage",
+    description:
+      "Route company attachments, artifacts, skill packages, runner checkpoints, workspace snapshots, and run logs to a company-configured AWS S3 / S3-compatible bucket or Azure Blob container.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enableMcpAggregators: {
     title: "MCP aggregators (compatibility)",
     description: "Deprecated compatibility key. MCP aggregators are always enabled; stored and managed values are ignored.",
@@ -213,10 +228,10 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
   enableCombinedInboxTasks: {
     title: "Combined Inbox + Task List",
     description:
-      "Inbox becomes a set of views inside Tasks: one Tasks row in the nav carries the unread badge, and a Views menu reaches every inbox and task view.",
+      "Enabled by default: Inbox is a set of views inside Tasks, one Tasks row in the nav carries the unread badge, and a Views menu reaches every inbox and task view. Set to false to restore the legacy separate Inbox.",
     tier: "managed",
-    cloudDefault: false,
-    selfHostedDefault: false,
+    cloudDefault: true,
+    selfHostedDefault: true,
   },
   enableArtifactsV1: {
     title: "Artifacts V1",
@@ -225,14 +240,6 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     tier: "managed",
     cloudDefault: true,
     selfHostedDefault: true,
-  },
-  enableConferenceRoomChat: {
-    title: "Conference Room Chat",
-    description:
-      "Add the Conference Room team chat, the live activity feed, and the redesigned onboarding; restyles task threads as chat bubbles.",
-    tier: "managed",
-    cloudDefault: false,
-    selfHostedDefault: false,
   },
   enableClassicTaskInterface: {
     title: "Classic Task Interface",
@@ -282,12 +289,12 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     selfHostedDefault: false,
   },
   enableRecords: {
-    title: "Record Databases",
+    title: "Record Databases (compatibility)",
     description:
-      "Show the experimental Record Databases web UI (/records) for browsing and editing typed company databases, Table and Board views, two-way relations, files, and Markdown record pages. Agent APIs, CLI commands, and Runner access remain available when hidden.",
+      "Deprecated compatibility key. Record Databases are always enabled; stored and managed values are ignored.",
     tier: "managed",
-    cloudDefault: false,
-    selfHostedDefault: false,
+    cloudDefault: true,
+    selfHostedDefault: true,
   },
   enableInstallableRoutines: {
     title: "Installable routines",
@@ -316,6 +323,13 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
   enableBetaSkills: {
     title: "Beta skills",
     description: "Allow agents to pin beta releases of the Paperclip core skill.",
+    tier: "preference",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
+  enableThreeColumnDecisionInbox: {
+    title: "3-column decision inbox",
+    description: "Show navigation, the decision list and the selected card side by side. On smaller screens, open one decision at a time.",
     tier: "preference",
     cloudDefault: false,
     selfHostedDefault: false,
@@ -370,7 +384,7 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
   enablePaperclipDeveloperMode: {
     title: "Paperclip Developer Mode",
     description:
-      "Show internal Paperclip maintainer tools and observability links, including Honeycomb trace queries on run pages.",
+      "Show internal Paperclip maintainer tools and observability links on run pages.",
     tier: "preference",
     cloudDefault: false,
     selfHostedDefault: false,
@@ -450,7 +464,7 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
   enableCloudTrialInference: {
     title: "Cloud starter inference",
     description:
-      "Lets new Cloud workspaces start their first agent right away (OpenCode / GPT-6 Luna via server proxy) before asking the user to connect a model provider.",
+      "Lets new workspaces start their first agent right away via an authorized starter-inference plugin before asking the user to connect a model provider.",
     tier: "managed",
     cloudDefault: false,
     selfHostedDefault: false,
@@ -464,12 +478,12 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     selfHostedDefault: false,
   },
   enableDottasRightTask: {
-    title: "Dotta's Right Task",
+    title: "Dotta's Right Task (compatibility)",
     description:
-      "Render tasks opened in the right side panel with the full task view (header, thread, and bottom-aligned composer), an Open task button up top, and in-panel breadcrumb drill-down for documents, files, properties, and nested tasks.",
-    tier: "preference",
-    cloudDefault: false,
-    selfHostedDefault: false,
+      "Deprecated compatibility key. The right side panel always shows tasks in the full task view; stored and managed values are ignored.",
+    tier: "managed",
+    cloudDefault: true,
+    selfHostedDefault: true,
   },
   enableTeams: {
     title: "Teams",

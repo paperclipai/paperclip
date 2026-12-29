@@ -93,6 +93,33 @@ export function clearDraft(draftKey: string, attemptId?: string) {
   }
 }
 
+export interface DraftReplyTarget { id: string; authorName: string; excerpt: string; preview?: string }
+
+export function saveDraftReplyTarget(draftKey: string, target: DraftReplyTarget | null) {
+  try {
+    const key = `${draftKey}:reply:v1`;
+    if (target) draftStorage(draftKey).setItem(key, JSON.stringify(target));
+    else draftStorage(draftKey).removeItem(key);
+  } catch {
+    return;
+  }
+}
+
+export function loadDraftReplyTarget(draftKey: string): DraftReplyTarget | null {
+  try {
+    if (!loadDraft(draftKey).trim() && !loadDraftAttachments(draftKey).length) {
+      saveDraftReplyTarget(draftKey, null);
+      return null;
+    }
+    const value = JSON.parse(draftStorage(draftKey).getItem(`${draftKey}:reply:v1`) ?? "null");
+    const valid = value && [value.id, value.authorName, value.excerpt].every((entry) => typeof entry === "string")
+      && (value.preview === undefined || typeof value.preview === "string");
+    return valid ? { id: value.id, authorName: value.authorName, excerpt: value.excerpt, ...(value.preview ? { preview: value.preview } : {}) } : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The exact comment request, kept so a send that failed transiently or lost
  * its receipt can be resent with the same `attemptId`. The server dedupes by
@@ -108,6 +135,7 @@ export interface ComposerSendRequest {
   runSettings?: Record<string, unknown>;
   /** A structured native command ("swarm"), resent unchanged so a retry stays a swarm request. */
   nativeCommand?: "swarm";
+  replyToCommentId?: string;
 }
 
 export interface ComposerDraftSubmission {
@@ -140,8 +168,9 @@ function isNullableString(value: unknown): value is string | null {
 export function isComposerSendRequest(value: unknown): value is ComposerSendRequest {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const row = value as Record<string, unknown>;
-  if (!Object.keys(row).every((key) => ["body", "reopen", "reassignment", "attachmentIds", "runSettings", "nativeCommand"].includes(key))) return false;
+  if (!Object.keys(row).every((key) => ["body", "reopen", "reassignment", "attachmentIds", "runSettings", "nativeCommand", "replyToCommentId"].includes(key))) return false;
   if (typeof row.body !== "string") return false;
+  if (row.replyToCommentId !== undefined && (typeof row.replyToCommentId !== "string" || row.replyToCommentId.length > 128)) return false;
   if (row.nativeCommand !== undefined && row.nativeCommand !== "swarm") return false;
   if (row.reopen !== undefined && typeof row.reopen !== "boolean") return false;
   if (row.reassignment !== undefined) {

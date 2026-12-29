@@ -13,8 +13,10 @@ import {
   issueComments,
   issues,
   toolApplications,
+  toolActionRequests,
   toolCatalogEntries,
   toolConnections,
+  toolInvocations,
   toolPolicies,
   toolProfileBindings,
   toolProfileEntries,
@@ -742,6 +744,189 @@ describeEmbeddedPostgres("round 4: tool_profile_entries and chat_actions scan el
       }
     } finally {
       await fresh.cleanup();
+    }
+  }, 60_000);
+
+  async function explainAutoPlan(planDb: ReturnType<typeof createDb>, captured: { query: string; params: unknown[] }) {
+    const client = planDb.$client as unknown as {
+      reserve: () => Promise<{
+        unsafe: (q: string) => Promise<Array<Record<string, unknown>>>;
+        (strings: TemplateStringsArray, ...values: unknown[]): Promise<Array<Record<string, unknown>>>;
+        release: () => void;
+      }>;
+    };
+    const stmtName = `auto_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    const conn = await client.reserve();
+    try {
+      await conn.unsafe("SET plan_cache_mode = auto");
+      try {
+        await conn.unsafe(`PREPARE ${stmtName} AS ${captured.query}`);
+        const [meta] = await conn`select parameter_types::text[] as parameter_types from pg_prepared_statements where name = ${stmtName}`;
+        const paramTypes = (meta?.parameter_types as string[] | undefined) ?? [];
+        const argsSql = captured.params.map((val, idx) => {
+          const typ = paramTypes[idx] ?? "text";
+          if (val === null || val === undefined) return `NULL::${typ}`;
+          if (val instanceof Date) return `'${val.toISOString()}'::${typ}`;
+          if (Array.isArray(val)) return `ARRAY[${val.map((v) => `'${String(v).replace(/'/g, "''")}'`).join(",")}]::${typ}`;
+          return `'${String(val).replace(/'/g, "''")}'::${typ}`;
+        }).join(", ");
+        const execSql = captured.params.length > 0 ? `EXECUTE ${stmtName}(${argsSql})` : `EXECUTE ${stmtName}`;
+        const [explained] = await conn.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${execSql}`);
+        return flattenPlan((explained!["QUERY PLAN"] as Array<{ Plan: Record<string, unknown> }>)[0]!.Plan);
+      } finally {
+        await conn.unsafe(`DEALLOCATE ${stmtName}`).catch(() => {});
+        await conn.unsafe("RESET plan_cache_mode").catch(() => {});
+      }
+    } finally {
+      conn.release();
+    }
+  }
+
+  it("bounds listAppsNeedingAttention and listProfileSummaries to company-managed indexed reads without Seq Scan on tool_profile_entries or tool_invocations", async () => {
+    const { companyId, agentId, applicationId, connectionId, catalogEntryId, profileId } =
+      await seedBaseFixtures("attention-and-summaries");
+
+    const extraManagedIds = Array.from({ length: 29 }, () => randomUUID());
+    await db.insert(toolProfiles).values(extraManagedIds.map((id, idx) => ({
+      id, companyId, profileKey: `app:managed-${idx}`, name: `Managed Profile ${idx}`,
+      status: idx === 28 ? ("archived" as const) : ("active" as const),
+      defaultAction: idx === 27 ? ("allow" as const) : ("deny" as const),
+    })));
+    await db.insert(toolProfileEntries).values(extraManagedIds.slice(0, 27).map((id) => ({
+      companyId, profileId: id, selectorType: "catalog_entry" as const, effect: "include" as const,
+      applicationId, connectionId, catalogEntryId,
+    })));
+
+    await db.insert(toolCatalogEntries).values([
+      {
+        id: randomUUID(), companyId, applicationId, connectionId, name: "brand_new_tool", toolName: "brand_new_tool",
+        versionHash: "v2", status: "active", riskLevel: "write", firstSeenAt: new Date("2099-01-01T00:00:00.000Z"),
+      },
+      {
+        id: randomUUID(), companyId, applicationId, connectionId, name: "quarantined_tool", toolName: "quarantined_tool",
+        versionHash: "v3", status: "quarantined", riskLevel: "destructive",
+      },
+    ]);
+
+    const nativeProfileIds = Array.from({ length: 300 }, () => randomUUID());
+    await db.insert(toolProfiles).values(nativeProfileIds.map((id, idx) => ({
+      id, companyId, profileKey: idx % 2 === 0 ? `native:${agentId}:snap-${idx}` : `legacy-runner-snap-${idx}`,
+      name: `Native Snapshot ${idx}`, status: "active" as const, defaultAction: "deny" as const,
+      metadata: idx % 2 === 0 ? {} : { source: "paperclip_runner" },
+    })));
+    const nativeEntries: Array<typeof toolProfileEntries.$inferInsert> = [];
+    for (const npId of nativeProfileIds) {
+      for (let j = 0; j < 35; j++) {
+        nativeEntries.push({
+          companyId, profileId: npId, selectorType: "catalog_entry", effect: "include",
+          applicationId, connectionId, catalogEntryId,
+        });
+      }
+    }
+    for (let i = 0; i < nativeEntries.length; i += 2000) {
+      await db.insert(toolProfileEntries).values(nativeEntries.slice(i, i + 2000));
+    }
+
+    const pendingInvocationId = randomUUID();
+    await db.insert(toolInvocations).values([
+      { id: pendingInvocationId, companyId, applicationId, connectionId, catalogEntryId, toolName: "list_items", status: "pending" },
+      ...Array.from({ length: 400 }, (_, idx) => ({
+        companyId, applicationId, connectionId, catalogEntryId, toolName: `historical_tool_${idx}`, status: "succeeded" as const,
+      })),
+    ]);
+    await db.insert(toolActionRequests).values([
+      {
+        companyId, invocationId: pendingInvocationId, status: "pending", canonicalArgumentsHash: "hash-pending",
+        canonicalArgumentsSummary: { summary: "{}" }, signedArguments: "signed-payload",
+      },
+      {
+        companyId, invocationId: pendingInvocationId, status: "pending", canonicalArgumentsHash: "hash-unsigned",
+        canonicalArgumentsSummary: { summary: "{}" }, signedArguments: null,
+      },
+    ]);
+
+    await db.execute(sql`ANALYZE tool_profiles, tool_profile_entries, tool_invocations, tool_action_requests, tool_catalog_entries`);
+
+    const svc = toolAccessService(db);
+    const attCaptured = await captureClientQueries(db, () => svc.listAppsNeedingAttention(companyId));
+    expect(attCaptured.result.totals).toEqual({
+      connections: 1, health: 0, quarantinedCatalogEntries: 1, pendingActionRequests: 1,
+      newToolsPendingReview: 27, newToolsPendingProfiles: 27,
+    });
+    expect(attCaptured.result.apps[0]?.newToolsPendingProfiles.some((p) => p.profileName.startsWith("Native Snapshot"))).toBe(false);
+
+    const attEntryQueries = attCaptured.queries.filter((q) => q.query.includes('"tool_profile_entries"'));
+    expect(attEntryQueries.length).toBeGreaterThan(0);
+    for (const q of attEntryQueries) {
+      for (const [mode, nodes] of [
+        ["auto", await explainAutoPlan(db, q)],
+        ["generic", await explainGenericPlan(db, q)],
+      ] as const) {
+        const entryNodes = nodes.filter((n) => n.relation === "tool_profile_entries");
+        expect(
+          entryNodes.filter((n) => n.type === "Seq Scan" && (n.loops ?? 0) > 0),
+          `listAppsNeedingAttention (${mode}) must not Seq Scan tool_profile_entries`,
+        ).toHaveLength(0);
+        expect(
+          entryNodes.some((n) => n.index === "tool_profile_entries_company_profile_idx"),
+          `listAppsNeedingAttention (${mode}) must use tool_profile_entries_company_profile_idx`,
+        ).toBe(true);
+      }
+    }
+
+    const attInvocationQueries = attCaptured.queries.filter((q) => q.query.includes('"tool_invocations"'));
+    expect(attInvocationQueries.length).toBeGreaterThan(0);
+    for (const q of attInvocationQueries) {
+      for (const [mode, nodes] of [
+        ["auto", await explainAutoPlan(db, q)],
+        ["generic", await explainGenericPlan(db, q)],
+      ] as const) {
+        const invSeq = nodes.filter(
+          (n) => n.relation === "tool_invocations" && n.type === "Seq Scan" && (n.loops ?? 0) > 0,
+        );
+        expect(invSeq, `listAppsNeedingAttention (${mode}) must not Seq Scan tool_invocations`).toHaveLength(0);
+      }
+    }
+
+    // 2. Verify listProfileSummaries preserves exact summaries and never Seq Scans tool_profile_entries under auto or generic plan.
+    const sumCaptured = await captureClientQueries(db, () => svc.listProfileSummaries(companyId));
+    expect(sumCaptured.result).toHaveLength(30);
+    const baseSummary = sumCaptured.result.find((p) => p.id === profileId);
+    expect(baseSummary).toMatchObject({
+      id: profileId,
+      newToolsPendingCount: 0,
+      summary: {
+        accessMode: "selected",
+        allowedToolCount: 2,
+        totalToolCount: 2,
+      },
+    });
+    const catalogScopedSummary = sumCaptured.result.find((p) => p.id === extraManagedIds[0]);
+    expect(catalogScopedSummary).toMatchObject({
+      id: extraManagedIds[0],
+      newToolsPendingCount: 1,
+      summary: {
+        accessMode: "selected",
+        allowedToolCount: 1,
+        totalToolCount: 2,
+      },
+    });
+
+    const sumEntryQueries = sumCaptured.queries.filter((q) => q.query.includes('"tool_profile_entries"'));
+    expect(sumEntryQueries).toHaveLength(1);
+    for (const [mode, nodes] of [
+      ["auto", await explainAutoPlan(db, sumEntryQueries[0]!)],
+      ["generic", await explainGenericPlan(db, sumEntryQueries[0]!)],
+    ] as const) {
+      const entryNodes = nodes.filter((n) => n.relation === "tool_profile_entries");
+      expect(
+        entryNodes.filter((n) => n.type === "Seq Scan" && (n.loops ?? 0) > 0),
+        `listProfileSummaries (${mode}) must not Seq Scan tool_profile_entries`,
+      ).toHaveLength(0);
+      expect(
+        entryNodes.some((n) => n.index === "tool_profile_entries_company_profile_idx"),
+        `listProfileSummaries (${mode}) must use tool_profile_entries_company_profile_idx`,
+      ).toBe(true);
     }
   }, 60_000);
 });

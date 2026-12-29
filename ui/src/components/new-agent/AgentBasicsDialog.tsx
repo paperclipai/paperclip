@@ -16,8 +16,8 @@ import { environmentsApi } from "@/api/environments";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { useCompany } from "@/context/CompanyContext";
 import { useAgentAppearanceDraft } from "@/hooks/useAgentAppearanceDraft";
-import { useCloudHarnessPolicy } from "@/hooks/useCloudHarnessPolicy";
-import { useCloudInstance } from "@/hooks/useCloudInstance";
+import { useHarnessPolicy } from "@/hooks/useHarnessPolicy";
+import { useDeploymentHealth } from "@/hooks/useDeploymentHealth";
 import {
   resolveAdapterTestEnvironmentId,
   resolveLocalDefaultEnvironmentId,
@@ -100,7 +100,6 @@ export function AgentBasicsDialog({
   setupAgentId,
   initialStep,
   onInvite,
-  onHireFoundry,
 }: {
   open: boolean;
   onClose: () => void;
@@ -111,7 +110,6 @@ export function AgentBasicsDialog({
   setupAgentId?: string;
   initialStep?: AgentBasicsStep;
   onInvite?: () => void;
-  onHireFoundry?: () => void;
 }) {
   const id = useId();
   const { selectedCompanyId: companyId } = useCompany();
@@ -135,8 +133,9 @@ export function AgentBasicsDialog({
   const [advancedBinding, setAdvancedBinding] = useState<AiConnectionBinding | undefined>();
   const [retryingLoginComputer, setRetryingLoginComputer] = useState(false);
 
-  const cloud = Boolean(useCloudInstance());
-  const harnessPolicy = useCloudHarnessPolicy();
+  const health = useDeploymentHealth();
+  const managedRuntime = health?.features?.managedRuntime === true;
+  const harnessPolicy = useHarnessPolicy();
   const experimental = useQuery({
     queryKey: queryKeys.instance.experimentalSettings,
     queryFn: instanceSettingsApi.getExperimental,
@@ -160,7 +159,6 @@ export function AgentBasicsDialog({
     candidate: antigravityCandidate,
     available: antigravityAvailable,
   } = getAntigravityAvailability(adapters, {
-    cloud,
     harnessPolicy,
     requireQualifiedOrCandidate: false,
   });
@@ -168,11 +166,11 @@ export function AgentBasicsDialog({
     Boolean(nativeRunner) &&
     (!nativeRunner?.supportedAdapters || nativeRunner.supportedAdapters.includes(harness));
   const copilotAvailable =
-    (!cloud || harnessPolicy.isCloudRunnerProviderAllowed("copilot")) &&
+    harnessPolicy.isCloudRunnerProviderAllowed("copilot") &&
     wrapperSupports("copilot_runtime") &&
     PAPERCLIP_RUNNER_ACPX_PROFILES.some((profile) => profile.value === "copilot" && profile.qualified);
   const kimiAvailable =
-    (!cloud || harnessPolicy.isCloudRunnerProviderAllowed("kimi")) &&
+    harnessPolicy.isCloudRunnerProviderAllowed("kimi") &&
     wrapperSupports("kimi_local") &&
     PAPERCLIP_RUNNER_ACPX_PROFILES.some((profile) => profile.value === "kimi" && profile.qualified);
   const choices = useMemo(
@@ -184,11 +182,10 @@ export function AgentBasicsDialog({
           adapter.supportedRunners?.length !== 0 &&
           adapter.type !== "paperclip_runner" &&
           isNewAgentAdapterAllowed(adapter.type, {
-            cloud,
             harnessPolicy,
             nativeRunnerEnabled: true,
           }) &&
-          (!cloud || adapter.type !== "cursor_cloud" || adapter.supportedRunners?.includes("paperclip")) &&
+          (!managedRuntime || adapter.type !== "cursor_cloud" || adapter.supportedRunners?.includes("paperclip")) &&
           !["process", "http"].includes(adapter.type) &&
           !getAdapterDisplay(adapter.type).comingSoon,
       ),
@@ -196,7 +193,7 @@ export function AgentBasicsDialog({
       ...(antigravityAvailable ? [{ ...nativeRunner!, type: "antigravity_runtime" }] : []),
       ...(kimiAvailable ? [{ ...nativeRunner!, type: "kimi_runtime" }] : []),
     ],
-    [adapters, antigravityAvailable, cloud, copilotAvailable, harnessPolicy, kimiAvailable, nativeRunner],
+    [adapters, antigravityAvailable, managedRuntime, copilotAvailable, harnessPolicy, kimiAvailable, nativeRunner],
   );
   const baseChoiceTypes = useMemo(() => choices.map((adapter) => adapter.type), [choices]);
   const managedHarnesses = useManagedAiHarnessChoices({
@@ -403,7 +400,7 @@ export function AgentBasicsDialog({
 
     const { nextAdapter, nextProvider, nextRunner, adapterConfig } = resolveWireAdapterSelection(
       targetAdapter,
-      cloud,
+      managedRuntime,
     );
     const pendingAntigravity = nextProvider === "antigravity" && !antigravityQualified;
     const { setupAdapterChoice: _previousChoice, ...metadata } = agent.metadata ?? {};
@@ -560,7 +557,7 @@ export function AgentBasicsDialog({
       } else if (onContinue) {
         const { nextAdapter, nextProvider, nextRunner } = resolveWireAdapterSelection(
           adapterType,
-          cloud,
+          managedRuntime,
         );
         onContinue({
           name: agent.name,
@@ -819,19 +816,15 @@ export function AgentBasicsDialog({
                     onChange={(event) => setName(event.target.value)}
                     className="h-12 text-base"
                   />
-                  {(onInvite || (onHireFoundry && experimental.data?.enableAzureFoundry === true)) && (
-                    <div className="flex flex-wrap items-center gap-4 pt-1">
-                      {onHireFoundry && experimental.data?.enableAzureFoundry === true && (
-                        <Button type="button" variant="link" className="px-0 text-foreground" onClick={onHireFoundry}>
-                          Hire from Microsoft Foundry
-                        </Button>
-                      )}
-                      {onInvite && (
-                        <Button type="button" variant="link" className="px-0 text-muted-foreground" onClick={onInvite}>
-                          Invite an external agent
-                        </Button>
-                      )}
-                    </div>
+                  {onInvite && (
+                    <Button
+                      type="button"
+                      variant="link"
+                      className="px-0 text-muted-foreground"
+                      onClick={onInvite}
+                    >
+                      Invite an external agent
+                    </Button>
                   )}
                 </div>
               ) : (

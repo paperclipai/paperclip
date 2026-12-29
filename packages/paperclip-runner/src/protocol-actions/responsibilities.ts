@@ -330,7 +330,7 @@ export const createCoordinatedTasksAction = coordinationAction({
     additionalProperties: false,
     required: ["tasks"],
     properties: {
-      tasks: openObjectArray("Tasks: each { key?, title, description?, assigneeAgentId?, projectId?, responsibilityId?, parentId?, priority?, status?, records?: [{ recordId, relationship? }], fulfillsRecordRequirementIds?, blockedByRecordRequirementIds?, blockedByIssueIds?, blockedByKeys?, dedupeOnOpenFulfillment? }."),
+      tasks: openObjectArray("Tasks: each { key?, title, description?, assigneeAgentId?, projectId?, responsibilityId?, parentId?, priority?, status?, model?, modelTier?: 'default'|'frontier', reasoningEffort?: 'low'|'medium'|'high'|'xhigh'|'max'|'ultra', records?: [{ recordId, relationship? }], fulfillsRecordRequirementIds?, blockedByRecordRequirementIds?, blockedByIssueIds?, blockedByKeys?, dedupeOnOpenFulfillment? }."),
     },
   },
   example: {

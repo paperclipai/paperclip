@@ -29,9 +29,11 @@ import {
   heartbeatRuns,
   instanceSettings,
   issues,
+  plugins,
   projects,
   teams,
 } from "@paperclipai/db";
+import { RETIRED_BUNDLED_PLUGIN_ALIASES } from "./bundled-plugins.js";
 import {
   ENVIRONMENT_DRIVERS,
   ENVIRONMENT_LEASE_CLEANUP_STATUSES,
@@ -89,7 +91,7 @@ export const KEPT_SANDBOX_LEASE_POLICIES = ["reuse_by_environment", "retain_on_f
  * `attach` must therefore only write through `tx`.
  */
 export async function attachSandboxCreation(db: Db, id: string, scope: { companyId: string; environmentId: string; heartbeatRunId?: string | null },
-  attach: (tx: Db) => Promise<EnvironmentLease>): Promise<EnvironmentLease> {
+  attach: (tx: Db, operation: typeof sandboxCreationOperations.$inferSelect) => Promise<EnvironmentLease>): Promise<EnvironmentLease> {
   return retryTransientLockContention(() => db.transaction(async tx => {
     await assertEnvironmentCompanyBinding(tx as unknown as Db, scope.environmentId, scope.companyId);
     const [operation] = await tx.select().from(sandboxCreationOperations)
@@ -106,7 +108,7 @@ export async function attachSandboxCreation(db: Db, id: string, scope: { company
       if (existing?.status === "active") return existing;
     }
     if (!operation || operation.state !== "pending") throw new Error("Sandbox creation ownership has already transferred");
-    const lease = await attach(tx as unknown as Db);
+    const lease = await attach(tx as unknown as Db, operation);
     await notifyEnvironmentCleanup(tx, { companyId: scope.companyId, runId: operation.runId });
     await tx.update(sandboxCreationOperations).set({ state: "attached", leaseId: lease.id, updatedAt: new Date() })
       .where(eq(sandboxCreationOperations.id, id));
@@ -120,28 +122,14 @@ export async function assertEnvironmentCompanyBinding(
   companyId: string,
   options?: { inTransaction?: boolean },
 ): Promise<void> {
-  let envExists: boolean;
-  let bindings: Array<{ companyId: string }>;
-  if (options?.inTransaction) {
-    // Only pipeline when the caller already supplies a single transaction
-    // connection so environments FOR UPDATE executes strictly before the
-    // built_in_managed_resources read on the same backend.
-    const [envRows, bindingRows] = await Promise.all([
-      db.select({ id: environments.id }).from(environments)
-        .where(eq(environments.id, environmentId)).for("update"),
-      db.select({ companyId: builtInManagedResources.companyId }).from(builtInManagedResources)
-        .where(and(eq(builtInManagedResources.resourceKind, "environment"), eq(builtInManagedResources.resourceId, environmentId))),
-    ]);
-    envExists = Boolean(envRows[0]);
-    bindings = bindingRows;
-  } else {
-    const [environment] = await db.select({ id: environments.id }).from(environments)
-      .where(eq(environments.id, environmentId)).for("update");
-    envExists = Boolean(environment);
-    if (!envExists) throw new Error("Sandbox creation environment no longer exists");
-    bindings = await db.select({ companyId: builtInManagedResources.companyId }).from(builtInManagedResources)
-      .where(and(eq(builtInManagedResources.resourceKind, "environment"), eq(builtInManagedResources.resourceId, environmentId)));
-  }
+  const [envRows, bindingRows] = await Promise.all([
+    db.select({ id: environments.id }).from(environments)
+      .where(eq(environments.id, environmentId)).for("update"),
+    db.select({ companyId: builtInManagedResources.companyId }).from(builtInManagedResources)
+      .where(and(eq(builtInManagedResources.resourceKind, "environment"), eq(builtInManagedResources.resourceId, environmentId))),
+  ]);
+  const envExists = Boolean(envRows[0]);
+  const bindings = bindingRows;
   if (!envExists) throw new Error("Sandbox creation environment no longer exists");
   if (bindings.length && !bindings.some(binding => binding.companyId === companyId)) {
     throw forbidden("The selected environment belongs to another company.", { code: "environment_company_mismatch" });
@@ -1949,6 +1937,13 @@ export function environmentService(db: Db) {
        */
       replacesReusableLeaseId?: string | null;
       /**
+       * Known `heartbeatRunId` of `replacesReusableLeaseId` from the caller's
+       * candidate scan. Allows retiring the predecessor (with its successor
+       * handoff pointer) and inserting the replacement lease in a single
+       * pipelined write wave while verifying `heartbeatRunId` in the WHERE clause.
+       */
+      replacesReusableLeasePreviousRunId?: string | null;
+      /**
        * Reactivate the exact lease row already owned by this heartbeat run.
        * Native same-run recovery re-enters environment startup after the
        * provider process is interrupted; it must not manufacture a second
@@ -1969,8 +1964,85 @@ export function environmentService(db: Db) {
     }): Promise<EnvironmentLease> => {
       if (input.creationOperationId) {
         const { creationOperationId, ...leaseInput } = input;
-        return attachSandboxCreation(db, creationOperationId, { companyId: input.companyId, environmentId: input.environmentId, heartbeatRunId: input.heartbeatRunId },
-          tx => environmentService(tx).acquireLease({ ...leaseInput, assertCompanyBinding: true }));
+        return attachSandboxCreation(
+          db,
+          creationOperationId,
+          { companyId: input.companyId, environmentId: input.environmentId, heartbeatRunId: input.heartbeatRunId },
+          (tx, operation) => {
+            let metadata = leaseInput.metadata;
+            if (
+              metadata &&
+              metadata.sandboxProviderPlugin === true &&
+              operation.pluginId &&
+              metadata.pluginId !== operation.pluginId
+            ) {
+              const handedOverKey =
+                typeof operation.metadata?.pluginKey === "string" && operation.metadata.pluginKey.trim()
+                  ? operation.metadata.pluginKey
+                  : metadata.pluginKey;
+              metadata = {
+                ...metadata,
+                pluginId: operation.pluginId,
+                ...(handedOverKey ? { pluginKey: handedOverKey } : {}),
+              };
+            }
+            return environmentService(tx).acquireLease({
+              ...leaseInput,
+              metadata,
+              assertCompanyBinding: true,
+            });
+          },
+        );
+      }
+      let normalizedInputMetadata = input.metadata;
+      if (
+        normalizedInputMetadata &&
+        normalizedInputMetadata.sandboxProviderPlugin === true &&
+        typeof db.select === "function"
+      ) {
+        const providerKey =
+          typeof input.provider === "string" && input.provider.trim()
+            ? input.provider.trim()
+            : typeof normalizedInputMetadata.provider === "string"
+              ? normalizedInputMetadata.provider.trim()
+              : "";
+        const alias = Object.values(RETIRED_BUNDLED_PLUGIN_ALIASES).find(
+          (entry) =>
+            entry.driverKey === providerKey ||
+            entry.retiredPluginKey === normalizedInputMetadata?.pluginKey,
+        );
+        if (alias && normalizedInputMetadata.pluginKey !== alias.replacementPluginKey) {
+          const candidateRows = await db
+            .select({
+              id: plugins.id,
+              pluginKey: plugins.pluginKey,
+              status: plugins.status,
+              manifestJson: plugins.manifestJson,
+            })
+            .from(plugins)
+            .where(inArray(plugins.pluginKey, [alias.retiredPluginKey, alias.replacementPluginKey]));
+          const retiredRow = candidateRows.find((row) => row.pluginKey === alias.retiredPluginKey);
+          const replacementRow = candidateRows.find(
+            (row) =>
+              row.pluginKey === alias.replacementPluginKey &&
+              row.status === "ready" &&
+              row.manifestJson?.environmentDrivers?.some(
+                (driver) => driver.driverKey === alias.driverKey && driver.kind === "sandbox_provider",
+              ),
+          );
+          if (
+            replacementRow &&
+            (!retiredRow || retiredRow.status === "uninstalled") &&
+            (normalizedInputMetadata.pluginKey === alias.retiredPluginKey ||
+              (retiredRow && normalizedInputMetadata.pluginId === retiredRow.id))
+          ) {
+            normalizedInputMetadata = {
+              ...normalizedInputMetadata,
+              pluginId: replacementRow.id,
+              pluginKey: replacementRow.pluginKey,
+            };
+          }
+        }
       }
       const now = new Date();
       const replacementLeaseId = input.replacesReusableLeaseId ? randomUUID() : null;
@@ -1992,7 +2064,7 @@ export function environmentService(db: Db) {
         failureReason: null,
         cleanupStatus: null,
         // The holder stamp is written with the row that makes the lease active.
-        metadata: withEnvironmentLeaseController(withoutReusableLeaseHandoff(withoutCleanupVerification(input.metadata))),
+        metadata: withEnvironmentLeaseController(withoutReusableLeaseHandoff(withoutCleanupVerification(normalizedInputMetadata))),
         createdAt: now,
         updatedAt: now,
       };
@@ -2019,6 +2091,64 @@ export function environmentService(db: Db) {
         input.replacesReusableLeaseId ||
         input.reusesReusableLeaseId
           ? await db.transaction(async (tx) => {
+              if (input.replacesReusableLeaseId && input.replacesReusableLeasePreviousRunId !== undefined && !input.assertCompanyBinding) {
+                const handoff = createReusableLeaseHandoff(
+                  { ...values, id: input.replacesReusableLeaseId, heartbeatRunId: input.replacesReusableLeasePreviousRunId },
+                  { ...values, id: replacementLeaseId! },
+                );
+                values.metadata = { ...values.metadata, reusableLeasePredecessor: handoff };
+                const [, , retired, insertedRows] = await Promise.all([
+                  input.heartbeatRunId
+                    ? notifyNativeEnvironmentSettlement(tx, { companyId: input.companyId, runId: input.heartbeatRunId })
+                    : Promise.resolve(),
+                  notifyChatInboundWakeNotices(tx, { companyId: input.companyId }),
+                  tx
+                    .update(environmentLeases)
+                    .set({
+                      status: "expired",
+                      releasedAt: now,
+                      lastUsedAt: now,
+                      updatedAt: now,
+                      cleanupStatus: "success",
+                      metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ reusableLeaseSuccessor: handoff })}::jsonb`,
+                    })
+                    .where(
+                      and(
+                        eq(environmentLeases.id, input.replacesReusableLeaseId),
+                        eq(environmentLeases.companyId, input.companyId),
+                        eq(environmentLeases.environmentId, input.environmentId),
+                        sql`${environmentLeases.heartbeatRunId} is not distinct from ${input.replacesReusableLeasePreviousRunId}::uuid`,
+                        sql`${environmentLeases.provider} is not distinct from ${input.provider ?? null}`,
+                        input.executionWorkspaceId
+                          ? eq(environmentLeases.executionWorkspaceId, input.executionWorkspaceId)
+                          : and(
+                              isNull(environmentLeases.executionWorkspaceId),
+                              eq(environmentLeases.issueId, input.issueId!),
+                              sql`${environmentLeases.metadata}->>'agentId' = ${input.metadata!.agentId}`,
+                            ),
+                        eq(environmentLeases.leasePolicy, "reuse_by_environment"),
+                        eq(
+                          environmentLeases.providerLeaseId,
+                          input.providerLeaseId!,
+                        ),
+                        inArray(environmentLeases.status, [
+                          "released",
+                          "retained",
+                        ]),
+                        sql`not (coalesce(${environmentLeases.metadata}, '{}'::jsonb) ? ${SUPERSEDED_REUSABLE_SANDBOX_KEY})`,
+                        sql`not (coalesce(${environmentLeases.metadata}, '{}'::jsonb) ? 'portableTaskSuccessor')`,
+                      ),
+                    )
+                    .returning({ id: environmentLeases.id }),
+                  tx.insert(environmentLeases).values(values).returning(),
+                ]);
+                if (retired.length !== 1) {
+                  throw conflict(
+                    "Reusable sandbox lease ownership changed during acquisition.",
+                  );
+                }
+                return insertedRows[0] ?? null;
+              }
               await Promise.all([
                 input.heartbeatRunId
                   ? notifyNativeEnvironmentSettlement(tx, { companyId: input.companyId, runId: input.heartbeatRunId })
@@ -2030,6 +2160,60 @@ export function environmentService(db: Db) {
                   ? notifyChatInboundWakeNotices(tx, { companyId: input.companyId })
                   : Promise.resolve(),
               ]);
+              if (input.replacesReusableLeaseId && input.replacesReusableLeasePreviousRunId !== undefined) {
+                const handoff = createReusableLeaseHandoff(
+                  { ...values, id: input.replacesReusableLeaseId, heartbeatRunId: input.replacesReusableLeasePreviousRunId },
+                  { ...values, id: replacementLeaseId! },
+                );
+                values.metadata = { ...values.metadata, reusableLeasePredecessor: handoff };
+                const [retired, insertedRows] = await Promise.all([
+                  tx
+                    .update(environmentLeases)
+                    .set({
+                      status: "expired",
+                      releasedAt: now,
+                      lastUsedAt: now,
+                      updatedAt: now,
+                      cleanupStatus: "success",
+                      metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ reusableLeaseSuccessor: handoff })}::jsonb`,
+                    })
+                    .where(
+                      and(
+                        eq(environmentLeases.id, input.replacesReusableLeaseId),
+                        eq(environmentLeases.companyId, input.companyId),
+                        eq(environmentLeases.environmentId, input.environmentId),
+                        sql`${environmentLeases.heartbeatRunId} is not distinct from ${input.replacesReusableLeasePreviousRunId}::uuid`,
+                        sql`${environmentLeases.provider} is not distinct from ${input.provider ?? null}`,
+                        input.executionWorkspaceId
+                          ? eq(environmentLeases.executionWorkspaceId, input.executionWorkspaceId)
+                          : and(
+                              isNull(environmentLeases.executionWorkspaceId),
+                              eq(environmentLeases.issueId, input.issueId!),
+                              sql`${environmentLeases.metadata}->>'agentId' = ${input.metadata!.agentId}`,
+                            ),
+                        eq(environmentLeases.leasePolicy, "reuse_by_environment"),
+                        eq(
+                          environmentLeases.providerLeaseId,
+                          input.providerLeaseId!,
+                        ),
+                        inArray(environmentLeases.status, [
+                          "released",
+                          "retained",
+                        ]),
+                        sql`not (coalesce(${environmentLeases.metadata}, '{}'::jsonb) ? ${SUPERSEDED_REUSABLE_SANDBOX_KEY})`,
+                        sql`not (coalesce(${environmentLeases.metadata}, '{}'::jsonb) ? 'portableTaskSuccessor')`,
+                      ),
+                    )
+                    .returning({ id: environmentLeases.id }),
+                  tx.insert(environmentLeases).values(values).returning(),
+                ]);
+                if (retired.length !== 1) {
+                  throw conflict(
+                    "Reusable sandbox lease ownership changed during acquisition.",
+                  );
+                }
+                return insertedRows[0] ?? null;
+              }
               if (input.replacesReusableLeaseId) {
                 const retired = await tx
                   .update(environmentLeases)

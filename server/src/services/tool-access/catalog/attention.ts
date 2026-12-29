@@ -1,10 +1,20 @@
-import { pendingNewToolsForProfile, profileCatalogColumns } from "../profiles/projection.js";
-import { and, eq, isNotNull, ne } from "drizzle-orm";
+import {
+  createCatalogById,
+  pendingNewToolsForProfile,
+  profileCatalogColumns,
+} from "../profiles/projection.js";
+import { isCompanyManagedProfile } from "../profiles/native-assignment.js";
+import {
+  readIndexedProfileSummaryEntries,
+  type ProfileSummaryEntryProjection,
+} from "../profiles/summary-entries.js";
+import { and, eq, isNotNull, ne, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { toolActionRequests, toolCatalogEntries, toolConnections, toolInvocations, toolProfileEntries, toolProfiles } from "@paperclipai/db";
+import { toolActionRequests, toolCatalogEntries, toolConnections, toolInvocations, toolProfiles } from "@paperclipai/db";
 import type { ToolConnectionHealthStatus, ToolAppsAttentionResponse } from "@paperclipai/shared";
 import { isToolConnectionAttentionHealth } from "@paperclipai/shared";
 import { toConnection } from "../connections/projection.js";
+
 function isAttentionHealthStatus(
   status: ToolConnectionHealthStatus,
 ): boolean {
@@ -18,11 +28,9 @@ export function createToolAppAttention(db: Db, now: () => Date) {
     const generatedAt = now();
     const [
       connections,
-      quarantinedEntries,
-      pendingActionRequests,
-      invocations,
+      quarantinedCounts,
+      pendingActionRequestCounts,
       profiles,
-      profileEntries,
       activeCatalog,
     ] = await Promise.all([
       db
@@ -35,77 +43,97 @@ export function createToolAppAttention(db: Db, now: () => Date) {
           ),
         ),
       db
-        .select({ connectionId: toolCatalogEntries.connectionId })
+        .select({
+          connectionId: toolCatalogEntries.connectionId,
+          count: sql<number>`count(*)::int`,
+        })
         .from(toolCatalogEntries)
         .where(
           and(
             eq(toolCatalogEntries.companyId, companyId),
             eq(toolCatalogEntries.status, "quarantined"),
           ),
-        ),
+        )
+        .groupBy(toolCatalogEntries.connectionId),
       db
-        .select({ invocationId: toolActionRequests.invocationId })
+        .select({
+          connectionId: toolInvocations.connectionId,
+          count: sql<number>`count(*)::int`,
+        })
         .from(toolActionRequests)
+        .innerJoin(
+          toolInvocations,
+          and(
+            eq(toolInvocations.id, toolActionRequests.invocationId),
+            eq(toolInvocations.companyId, toolActionRequests.companyId),
+          ),
+        )
         .where(
           and(
             eq(toolActionRequests.companyId, companyId),
-            eq(toolActionRequests.status, "pending"),
+            sql`${toolActionRequests.status} = 'pending'`,
             isNotNull(toolActionRequests.signedArguments),
+            isNotNull(toolInvocations.connectionId),
+          ),
+        )
+        .groupBy(toolInvocations.connectionId),
+      db
+        .select({
+          id: toolProfiles.id,
+          name: toolProfiles.name,
+          status: toolProfiles.status,
+          defaultAction: toolProfiles.defaultAction,
+          newToolsReviewedAt: toolProfiles.newToolsReviewedAt,
+          createdAt: toolProfiles.createdAt,
+        })
+        .from(toolProfiles)
+        .where(
+          and(
+            eq(toolProfiles.companyId, companyId),
+            isCompanyManagedProfile,
+            eq(toolProfiles.status, "active"),
+            eq(toolProfiles.defaultAction, "deny"),
           ),
         ),
-      db
-        .select({ id: toolInvocations.id, connectionId: toolInvocations.connectionId })
-        .from(toolInvocations)
-        .where(eq(toolInvocations.companyId, companyId)),
-      db
-        .select()
-        .from(toolProfiles)
-        .where(eq(toolProfiles.companyId, companyId)),
-      db
-        .select()
-        .from(toolProfileEntries)
-        .where(eq(toolProfileEntries.companyId, companyId)),
       db
         .select(profileCatalogColumns)
         .from(toolCatalogEntries)
         .where(
           and(
             eq(toolCatalogEntries.companyId, companyId),
-            eq(toolCatalogEntries.status, "active"),
+            sql`${toolCatalogEntries.status} = 'active'`,
           ),
         ),
     ]);
+
+    const profileIds = profiles.map((profile) => profile.id);
+    const profileEntries =
+      profileIds.length > 0 && activeCatalog.length > 0
+        ? await readIndexedProfileSummaryEntries(db, companyId, profileIds)
+        : [];
+
     const quarantinedCountByConnection = new Map<string, number>();
-    for (const entry of quarantinedEntries) {
-      quarantinedCountByConnection.set(
-        entry.connectionId,
-        (quarantinedCountByConnection.get(entry.connectionId) ?? 0) + 1,
-      );
+    for (const row of quarantinedCounts) {
+      quarantinedCountByConnection.set(row.connectionId, Number(row.count));
     }
-    const invocationConnectionById = new Map(
-      invocations.map((invocation) => [invocation.id, invocation.connectionId]),
-    );
     const pendingActionRequestCountByConnection = new Map<string, number>();
-    for (const request of pendingActionRequests) {
-      const connectionId = invocationConnectionById.get(request.invocationId);
-      if (!connectionId) continue;
-      pendingActionRequestCountByConnection.set(
-        connectionId,
-        (pendingActionRequestCountByConnection.get(connectionId) ?? 0) + 1,
-      );
+    for (const row of pendingActionRequestCounts) {
+      if (!row.connectionId) continue;
+      pendingActionRequestCountByConnection.set(row.connectionId, Number(row.count));
     }
-    const entriesByProfile = new Map<
-      string,
-      Array<typeof toolProfileEntries.$inferSelect>
-    >();
-    for (const entry of profileEntries) {
-      const list = entriesByProfile.get(entry.profileId) ?? [];
-      list.push(entry);
-      entriesByProfile.set(entry.profileId, list);
+    const entriesByProfile = new Map<string, ProfileSummaryEntryProjection[]>();
+    for (const { profileId, ...entry } of profileEntries) {
+      const list = entriesByProfile.get(profileId);
+      if (list) {
+        list.push(entry);
+      } else {
+        entriesByProfile.set(profileId, [entry]);
+      }
     }
     const connectionsById = new Map(
       connections.map((connection) => [connection.id, connection]),
     );
+    const getCatalogById = createCatalogById(activeCatalog);
     const pendingProfilesByConnection = new Map<
       string,
       Map<
@@ -118,6 +146,7 @@ export function createToolAppAttention(db: Db, now: () => Date) {
         profile,
         entries: entriesByProfile.get(profile.id) ?? [],
         catalog: activeCatalog,
+        catalogById: getCatalogById,
         connectionsById,
       });
       for (const tool of tools) {

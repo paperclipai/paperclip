@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "packageName": "@paperclipai/routines-catalog",
   "packageVersion": "0.1.0",
-  "generatedAt": "2026-12-24T18:37:32.841Z",
+  "generatedAt": "2026-12-29T16:16:04.102Z",
   "templates": [
     {
       "id": "paperclipai:routines:morning-open-loops",
@@ -65,7 +65,7 @@
       "kind": "bundled",
       "slug": "hourly-pr-followup",
       "name": "Hourly PR follow-up",
-      "tagline": "Keeps your open GitHub PRs moving — fixes failing CI, addresses review feedback, and merges when green.",
+      "tagline": "Fixes CI and review issues and automatically merges eligible GitHub PRs linked to your work.",
       "category": "engineering",
       "icon": "git-pull-request",
       "tags": [
@@ -108,6 +108,14 @@
           "required": true
         },
         {
+          "key": "repositories",
+          "label": "Repositories",
+          "type": "text",
+          "hint": "Use the selected project's linked repositories or enter a comma-separated list of owner/repo names.",
+          "required": true,
+          "default": "Selected project"
+        },
+        {
           "key": "merge_mode",
           "label": "When checks & review pass",
           "type": "select",
@@ -116,16 +124,16 @@
           "options": [
             {
               "value": "auto_merge",
-              "label": "Merge automatically when green"
+              "label": "Automatically merge eligible PRs"
             },
             {
               "value": "ask_first",
-              "label": "Notify me in chat before merging"
+              "label": "Ask for approval before merging or queuing"
             }
           ]
         }
       ],
-      "estimatedReadMinutes": 1,
+      "estimatedReadMinutes": 4,
       "path": "catalog/bundled/hourly-pr-followup",
       "entrypoint": "ROUTINE.md",
       "sampleOutputPath": "sample-output.md",
@@ -134,17 +142,17 @@
         {
           "path": "ROUTINE.md",
           "kind": "routine",
-          "sizeBytes": 2473,
-          "sha256": "10f2caf594c2177cdf8770d0b845b1c38be325729f983a237cefa74b78c55a66"
+          "sizeBytes": 6545,
+          "sha256": "3736c89bfec69eaa0f0739988daeb5cd09c9d134098b9ffee1fb1392c494a61e"
         },
         {
           "path": "sample-output.md",
           "kind": "sample-output",
-          "sizeBytes": 322,
-          "sha256": "d32488e673868571546aaa2fd1efe88b99557f8738841cdabd9b4f2ca5f997e9"
+          "sizeBytes": 399,
+          "sha256": "bad6eacd691737583e632eac23196ccb2323f62d149a7ad7329e4bf36dae6909"
         }
       ],
-      "contentHash": "sha256:7df0fd869c70d176320105a3d710552e9c0010f1c91df749c49fbfa17e371849"
+      "contentHash": "sha256:fccef8b84bf6fd9435e0fd738093d2b4c6549dee564ac5cb71d9065a411f0e0c"
     },
     {
       "id": "paperclipai:routines:daily-staging-qa-smoke",

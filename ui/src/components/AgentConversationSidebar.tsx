@@ -107,7 +107,7 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
       size="sm"
       data-desktop-contextual-nav="agent-chat"
       aria-label={activeAgent ? `Switch agent. Currently ${activeAgent.name}` : "Choose an agent"}
-      className="h-11 max-w-full justify-between gap-2 rounded-nav px-2 text-left text-foreground hover:bg-accent/60"
+      className="-ml-1.5 sm:-ml-2 h-11 max-w-full justify-between gap-2 rounded-nav pl-1.5 pr-2 text-left text-foreground hover:bg-accent/60"
     >
       <span className="flex min-w-0 items-center gap-2">
         {activeAgent ? (
@@ -132,6 +132,7 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
         </span>
       </span>
       <span className="flex shrink-0 items-center gap-1.5 text-muted-foreground">
+        <ChevronsUpDown className="size-3.5 shrink-0" aria-hidden="true" />
         {otherUnreadCount > 0 ? (
           <Badge
             variant="ghost"
@@ -141,7 +142,6 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
             {otherUnreadCount > 99 ? "99+" : otherUnreadCount}
           </Badge>
         ) : null}
-        <ChevronsUpDown className="size-3.5 shrink-0" aria-hidden="true" />
       </span>
     </Button>
   ) : mobileSwitcher ? (
@@ -161,15 +161,16 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
         <span className="truncate">{activeAgent ? activeAgent.name : "Choose an agent"}</span>
       </span>
       <span className="flex shrink-0 items-center gap-1.5 text-muted-foreground">
+        <ChevronsUpDown className="size-3.5 shrink-0" aria-hidden="true" />
         {otherUnreadCount > 0 ? (
           <Badge
             variant="ghost"
+            aria-label={`${otherUnreadCount} unread ${otherUnreadCount === 1 ? "message" : "messages"} in other chats`}
             className={uiStyle("bg-primary px-1.5 py-0 text-(length:--text-nano) leading-tight font-mono tabular-nums text-primary-foreground", "count-unread")}
           >
             {otherUnreadCount > 99 ? "99+" : otherUnreadCount}
           </Badge>
         ) : null}
-        <ChevronsUpDown className="size-3.5 shrink-0" aria-hidden="true" />
       </span>
     </Button>
   ) : undefined;

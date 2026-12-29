@@ -23,6 +23,7 @@ import {
   settledCompactionMarkers,
   settledRunChildren,
   splitTranscriptAtAnchors,
+  steeredTimelineMs,
   toolDisplayName,
   transcriptToTaskChatItems,
   runtimeRequestSegmentContext,
@@ -52,6 +53,7 @@ describe("runtime requests across steering sections", () => {
     const tail = reconcileSegmentRuntimeRequests(transcriptToTaskChatItems([newer], options), [newer], context, true);
     expect(tail.map(item => item.id)).toEqual(["run-steering:runtime-request:older-permission", "run-steering:runtime-request:newer-permission"]);
     expect(latestPendingRuntimeRequest(tail)?.requestId).toBe("newer-permission");
+    expect(tail.map(item => "carried" in item && item.carried === true)).toEqual([true, false]);
   });
 
   it.each(["pending", "resolved", "cancelled"] as const)("keeps one %s permission under whole-run authority", status => {
@@ -287,6 +289,17 @@ describe("omitProgressRepeatedByResponseAcrossSegments", () => {
     expect(
       omitProgressRepeatedByResponseAcrossSegments([[work, answer]], "Two items need you: COM-2 and COM-1.\n\nAnswered above."),
     ).toEqual([[work]]);
+    expect(
+      omitProgressRepeatedByResponseAcrossSegments(
+        [[progress("start", "Bravo begins")], [progress("one", "Bravo step 1\n\n5 × 9 = 45."), progress("two", "Bravo step 2")]],
+        "Bravo begins\n\nBravo step 1\n5 × 9 = 45.\nBravo step 2\n\nBoth commands finished.",
+      ),
+    ).toEqual([[], []]);
+    expect(omitProgressRepeatedByResponseAcrossSegments([[progress("one", "First line\n\nSecond line")]], "First line\nSecond line")).toEqual([[]]);
+    const code = [[progress("code", "if ready:\n    start()\nstop()")]];
+    expect(omitProgressRepeatedByResponseAcrossSegments(code, "if ready:\n    start()\n    stop()\n\nI fixed the nesting.")).toBe(code);
+    const start = [[progress("start", "Bravo")]];
+    expect(omitProgressRepeatedByResponseAcrossSegments(start, "Bravo begins\nBravo ends")).toBe(start);
     // A long unrelated history is not hidden.
     const history = [Array.from({ length: 500 }, (_, index) => progress(`p${index}`, `Step ${index} of a long run.`))];
     expect(omitProgressRepeatedByResponseAcrossSegments(history, "Short reply.")).toBe(history);
@@ -294,6 +307,19 @@ describe("omitProgressRepeatedByResponseAcrossSegments", () => {
     expect(
       omitProgressRepeatedByResponseAcrossSegments(segments, "Something else.\n\nTwo items need you: COM-2 and COM-1."),
     ).toBe(segments);
+  });
+
+  it("lets the response own its progress messages when another message came between them", () => {
+    const answer = progress("a", "The build passed.");
+    const aside = progress("b", "Filing the report.");
+    const coda = progress("c", "Nothing else is open.");
+    const reply = "The build passed.\n\nNothing else is open.";
+    expect(omitProgressRepeatedByResponseAcrossSegments([[answer, aside, coda]], reply)).toEqual([[aside]]);
+    expect(omitProgressRepeatedByResponseAcrossSegments([[answer, aside]], reply)).toEqual([[aside]]);
+    const partial = [[progress("x", "Something else."), aside, coda]];
+    expect(omitProgressRepeatedByResponseAcrossSegments(partial, reply)).toBe(partial);
+    const steered = [[answer], [aside, progress("d", "Still working.")]];
+    expect(omitProgressRepeatedByResponseAcrossSegments(steered, reply)).toBe(steered);
   });
 
   it("preserves segment identity when there is no durable-response match", () => {
@@ -345,6 +371,40 @@ describe("splitTranscriptAtAnchors", () => {
         ),
       ),
     ).toEqual([["before"], ["first boundary", "between"], ["second boundary"]]);
+  });
+});
+
+describe("steeredTimelineMs", () => {
+  const at = (second: number) => `2026-08-25T18:00:0${second}.000Z`;
+  const split = (entries: TranscriptEntry[], running: boolean) => splitTranscriptAtAnchors(entries, Date.parse(at(0)),
+    [Date.parse(at(4))], steeredTimelineMs(entries, running)).map(segment => segment.entries.map(entry => entry.kind));
+  const call = { kind: "tool_call", ts: at(2), name: "Bash", input: { command: "sleep 25" }, toolUseId: "tool-1" } as TranscriptEntry;
+  const result = (second: number) => ({ kind: "tool_result", ts: at(second), toolUseId: "tool-1", content: "done", isError: false }) as TranscriptEntry;
+  const partial = { ...result(3), delta: true } as TranscriptEntry;
+
+  it("keeps a running tool in the live work after a steered message", () => {
+    expect(split([call, partial], true)).toEqual([[], ["tool_call", "tool_result"]]);
+    expect(split([call, partial, result(6)], true)).toEqual([[], ["tool_call", "tool_result", "tool_result"]]);
+    expect(split([call, result(6)], false)).toEqual([[], ["tool_call", "tool_result"]]);
+  });
+
+  it("moves an edit's patch with its tool", () => {
+    const patch = { kind: "diff", ts: at(2), changeType: "add", text: "+line", toolUseId: "tool-1" } as TranscriptEntry;
+    expect(split([call, patch], true)).toEqual([[], ["tool_call", "diff"]]);
+    expect(split([call, patch, result(6)], false)).toEqual([[], ["tool_call", "diff", "tool_result"]]);
+    expect(split([call, patch, result(3)], true)).toEqual([["tool_call", "diff", "tool_result"], []]);
+  });
+
+  it("keeps a message whole where the agent began to write it", () => {
+    const text = (second: number, itemId: string) => ({ kind: "assistant", ts: at(second), text: `${itemId}${second}`, delta: true, channel: "unknown", itemId }) as TranscriptEntry;
+    expect(split([text(2, "story"), text(6, "story"), text(7, "reply")], true)).toEqual([["assistant", "assistant"], ["assistant"]]);
+    const saved = { kind: "assistant", ts: at(6), startedTs: at(2), text: "story", channel: "progress", itemId: "story" } as TranscriptEntry;
+    expect(split([saved, text(7, "reply")], false)).toEqual([["assistant"], ["assistant"]]);
+  });
+
+  it("leaves a finished or cut off tool where it ran", () => {
+    expect(split([call, result(3)], true)).toEqual([["tool_call", "tool_result"], []]);
+    expect(split([call], false)).toEqual([["tool_call"], []]);
   });
 });
 

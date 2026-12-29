@@ -7,6 +7,61 @@ approvals. The existing named agent gateways and native runner checks remain
 separate. The accepted roadmap is in
 [the implementation plan](plans/2026-09-30-paperclip-public-mcp-and-plugins.md).
 
+To act as a **named agent**, follow the [personal agent playbook](PERSONAL-AGENT-PLAYBOOK.md).
+Dot, Grok Bot and Claude Duet use a separate agent grant on `/mcp/runner`. A direct task
+lookup through that connection retains the agent's identity. Never substitute
+a person's `/mcp/paperclip` grant when an agent operation is unavailable.
+
+## Connect an existing Claude Duet
+
+Ask your administrator to enable **Claude Duet** in experimental settings.
+Use an authenticated public HTTPS address on port 443. You need permission
+to add a custom connector in Claude and to hire and configure agents in
+Paperclip. For a private agent, you also need access to that agent.
+
+Check [Claude Connectors](https://claude.ai/customize/connectors) before
+inviting an agent. Claude allows one connector per server URL. If another
+agent uses this instance's `/mcp/runner` URL, leave it connected and use a
+separate Claude account. The name you choose identifies the agent in
+Paperclip. Any Claude conversation with access to the connector can act
+as that agent within the selected company.
+
+1. Choose **Claude Duet** when inviting an existing agent. Give it a name
+   and complete any required hiring approval.
+2. Copy the server URL into a new custom connector in Claude. Use OAuth
+   with automatic registration. Only reconnect an existing connector if it
+   belongs to this agent.
+3. On Paperclip's consent page, paste the one-use code from the invitation.
+   Check the company, agent and permissions before approving. Keep the code
+   out of chat. If it expires, use **Create new code**.
+4. Copy the verification prompt into [Claude Duet](https://claude.ai/duet).
+   It checks the company and agent IDs with `paperclip_duet_capabilities`
+   before calling `paperclip_duet_connect` with both `companyId` and
+   `agentId`. Check that the returned names match the invitation. If a tool
+   is missing, make sure the connector is enabled in Claude and try again.
+5. After **Connector verified**, try asking who owns a visible task or ask
+   Duet to add a comment. For a saved deliverable, ask Duet to work on a
+   specific task assigned to it and save the result as a task document.
+
+**Pickup is manual.** When you send a message or assign work in Paperclip,
+use **Copy pickup prompt** on that chat, task or run. Send it in Duet and
+review any tool approvals there. If Duet is busy, wait for its current work
+to finish and use the same prompt. Check the reply or document in Paperclip.
+Stop withdraws Paperclip access to that run. Check Claude for any activity
+that may still be running outside Paperclip.
+
+If Duet needs a decision, answer the saved question or review on the
+Paperclip task. Use **Copy pickup prompt** for the follow-up run and send
+it in Duet so it can read your answer and continue. Reusing the earlier
+prompt only checks the earlier run.
+
+If authorization failed, access cannot renew or the agent IDs differ, stop
+and open **Runtime settings** from the invitation. Confirm **Revoke access**
+for the agent you're setting up. Choose **Reconnect Claude Duet** and repeat
+consent and verification on the intended Claude account with ongoing access.
+See [the provider limits](PERSONAL-AGENT-PLAYBOOK.md#claude-duet)
+for details on identity, permissions, costs and pickup.
+
 ## Enable an instance
 
 Assistant connections are on for every authenticated instance with a public URL,
@@ -463,16 +518,13 @@ organization consent, example delegation and retrieval conversations, and
 revocation. Assistant conversations are explicitly illustrative; product
 screens use isolated service fixtures. No paid work or real OAuth runs here.
 
-Local cross-links expect Paperclip Storybook on port 6106 and Cloud on 6107.
-The default scripts use port 6006; launch these in separate terminals with
-explicit overrides:
+Local cross-links expect Paperclip Storybook on port 6106 and any hosted
+companion Storybook on port 6107. The default script uses port 6006; launch
+Paperclip Storybook with an explicit override:
 
 ```sh
 # From the Paperclip repository's ui/ directory:
 pnpm exec storybook dev --port 6106 --config-dir storybook/.storybook --no-open
-
-# From the paperclip-cloud repository's web/ directory:
-npm run storybook -- --port 6107
 ```
 
 When published elsewhere, open the companion Storybook separately. Each

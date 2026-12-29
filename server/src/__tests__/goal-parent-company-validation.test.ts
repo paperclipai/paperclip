@@ -6,7 +6,8 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { HttpError } from "../errors.js";
-import { goalService } from "../services/goals.js";
+import { getDefaultCompanyGoal, goalService } from "../services/goals.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { buildHostServices } from "../services/plugin-host-services.js";
 import { createPluginEventBus } from "../services/plugin-event-bus.js";
 import { createHostClientHandlers } from "../../../packages/plugins/sdk/src/host-client-factory.js";
@@ -285,6 +286,68 @@ describeDatabase("goal parent company validation", () => {
       await Promise.allSettled([gate, ...(edits ? [edits] : [])]);
       await db.execute(sql`drop trigger goal_parent_test_gate on goals`);
       await db.execute(sql`drop function goal_parent_test_gate()`);
+    }
+  });
+
+  it("resolves the default company goal in one statement with active-root precedence", async () => {
+    const companyId = await company();
+    const service = goalService(db);
+    const meteredDb = createDb(database!.connectionString, { maxConnections: 2 });
+    const meter = meterDatabaseStatements(meteredDb, database!.connectionString);
+
+    try {
+      const teamGoal = await service.create(companyId, { title: "Team goal", level: "team", status: "active" });
+
+      const beforeEmpty = meter.read();
+      expect(await getDefaultCompanyGoal(meteredDb, companyId)).toBeNull();
+      const afterEmpty = meter.read();
+      expect(afterEmpty.statements - beforeEmpty.statements).toBe(1);
+      expect(afterEmpty.waits - beforeEmpty.waits).toBe(1);
+
+      const childCompanyOlder = await service.create(companyId, {
+        title: "Child company older",
+        level: "company",
+        status: "active",
+        parentId: teamGoal.id,
+      });
+      await service.create(companyId, {
+        title: "Child company newer",
+        level: "company",
+        status: "active",
+        parentId: teamGoal.id,
+      });
+      expect((await getDefaultCompanyGoal(meteredDb, companyId))?.id).toBe(childCompanyOlder.id);
+
+      const plannedRootOlder = await service.create(companyId, {
+        title: "Planned root older",
+        level: "company",
+        status: "planned",
+      });
+      await service.create(companyId, {
+        title: "Planned root newer",
+        level: "company",
+        status: "planned",
+      });
+      expect((await getDefaultCompanyGoal(meteredDb, companyId))?.id).toBe(plannedRootOlder.id);
+
+      const activeRootOlder = await service.create(companyId, {
+        title: "Active root older",
+        level: "company",
+        status: "active",
+      });
+      await service.create(companyId, {
+        title: "Active root newer",
+        level: "company",
+        status: "active",
+      });
+      const beforeHit = meter.read();
+      expect((await getDefaultCompanyGoal(meteredDb, companyId))?.id).toBe(activeRootOlder.id);
+      const afterHit = meter.read();
+      expect(afterHit.statements - beforeHit.statements).toBe(1);
+      expect(afterHit.waits - beforeHit.waits).toBe(1);
+    } finally {
+      meter.uninstall();
+      await meteredDb.$client.end({ timeout: 1 });
     }
   });
 });

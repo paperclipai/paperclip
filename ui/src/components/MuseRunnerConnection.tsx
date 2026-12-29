@@ -1,8 +1,8 @@
 import { describeError } from "@/api/errors";
 import { Bot } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { museDetectorCleanupAttestationSchema } from "@paperclipai/shared";
+import { isMuseDetectorHookScript, museDetectorCleanupAttestationSchema } from "@paperclipai/shared";
 import type { MuseConnection, MusePairing, MuseAttestStopInput, MuseDetectorCleanupAttestationInput } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { useMuseConnection, useMuseConnectionState } from "@/hooks/useMuseConnection";
@@ -34,13 +34,20 @@ export function MuseConnectionDetails({ connection, pairing, busy, error, offlin
   const [attestation, setAttestation] = useState<MuseAttestStopInput | null>(null);
   const [confirmed, setConfirmed] = useState(false);
   const [detectorSnapshot, setDetectorSnapshot] = useState<Omit<MuseDetectorCleanupAttestationInput, "observation" | "detectorRemoved"> | null>(null);
+  const [detectorScriptSuffix, setDetectorScriptSuffix] = useState("");
   const [detectorHookId, setDetectorHookId] = useState("");
   const [observationDigest, setObservationDigest] = useState("");
   const [detectorObservedAt, setDetectorObservedAt] = useState("");
   const detectorObservedAtValid = museDetectorCleanupAttestationSchema.shape.observation.shape.observedAt.safeParse(detectorObservedAt).success;
   const [detectorConfirmed, setDetectorConfirmed] = useState(false);
+  const detectorSuffixHintId = useId();
+  const detectorScriptCandidate = detectorSnapshot && (detectorScriptSuffix
+    ? `~/hooks/scripts/paperclip-muse-${detectorSnapshot.bindingId}-${detectorScriptSuffix}.sh`
+    : detectorSnapshot.hookScript);
+  const detectorScript = detectorSnapshot && isMuseDetectorHookScript(detectorSnapshot.bindingId, detectorScriptCandidate)
+    ? detectorScriptCandidate : null;
   const detectorIdentity = JSON.stringify([b?.id, b?.generation, b?.revision, b?.qualification?.id, b?.cleanup.hookScript, b?.cleanup.attestationEligible, offline]);
-  useEffect(() => { setDetectorSnapshot(null); setObservationDigest(""); setDetectorObservedAt(""); setDetectorHookId(""); setDetectorConfirmed(false); }, [detectorIdentity]);
+  useEffect(() => { setDetectorSnapshot(null); setDetectorScriptSuffix(""); setObservationDigest(""); setDetectorObservedAt(""); setDetectorHookId(""); setDetectorConfirmed(false); }, [detectorIdentity]);
   const boundaryIdentity = JSON.stringify(b?.stop.boundary);
   const stopBindingRevision = b?.stop.bindingRevision;
   useEffect(() => { setAttestation(null); setConfirmed(false); }, [boundaryIdentity, stopBindingRevision]);
@@ -58,7 +65,7 @@ export function MuseConnectionDetails({ connection, pairing, busy, error, offlin
       <dl className="space-y-2 text-xs">
         {[
           ["Last persisted public receiver contact", timestamp(b.lastReceiverContactAt)],
-          ["Authenticated worker activity", timestamp(b.lastWorkerActivityAt)],
+          ["Last authorization or worker activity", timestamp(b.lastWorkerActivityAt)],
           ["Last verified reply", timestamp(b.lastVerifiedReplyAt)],
           ["Credential status", b.credentialState],
           ["Refresh credential expires", timestamp(b.refreshExpiresAt)],
@@ -78,7 +85,7 @@ export function MuseConnectionDetails({ connection, pairing, busy, error, offlin
         {b.cleanup.expiresAt && <p className="text-xs">Cleanup capability expires {formatDateTime(b.cleanup.expiresAt)}.</p>}
         {b.cleanup.detectorEvidence && <p>Recorded {timestamp(b.cleanup.detectorEvidence.recordedAt)}: {b.cleanup.detectorEvidence.source === "operator_runtime_attestation" ? "operator attestation from a supported runtime hook listing" : "authenticated worker report"}. This is not independent provider confirmation.</p>}
         {b.cleanup.attestationEligible && onAttestDetectorCleanup && !detectorSnapshot && <Button type="button" variant="outline" disabled={busy || offline} onClick={() => {
-          if (!b.cleanup.hookScript) return;
+          if (!isMuseDetectorHookScript(b.id, b.cleanup.hookScript)) return;
           setDetectorSnapshot({ bindingId: b.id, generation: b.generation, expectedRevision: b.revision, qualificationId: b.qualification?.id ?? null, hookScript: b.cleanup.hookScript });
         }}>Record detector removal observation</Button>}
         <p>Detector removal, worker stopping, and sandbox cleanup are separate. Paperclip cannot verify every private Muse tool or stop all personal Muse conversations.</p>
@@ -97,15 +104,32 @@ export function MuseConnectionDetails({ connection, pairing, busy, error, offlin
     </>}
     {detectorSnapshot && <section aria-label="Record exact Muse detector removal" className="space-y-3 rounded-md border border-border p-3">
       <p className="text-sm font-medium">Record an observation of this exact detector</p>
-      <p className="break-all font-mono text-xs">{detectorSnapshot.hookScript}</p>
+      <label className="block space-y-2 text-sm">Script filename suffix (optional)
+        <Input aria-label="Detector script suffix" aria-describedby={detectorSuffixHintId} aria-invalid={!detectorScript}
+          inputMode="numeric" value={detectorScriptSuffix} onChange={event => {
+            setDetectorScriptSuffix(event.target.value); setDetectorConfirmed(false);
+          }} autoComplete="off" />
+      </label>
+      <p id={detectorSuffixHintId} className="text-xs text-muted-foreground">Enter the number from the registered filename, such as 2 for a script ending in <code>-2.sh</code>. Leave blank for the standard filename.</p>
+      {detectorScript
+        ? <p aria-live="polite" className="break-all font-mono text-xs">{detectorScript}</p>
+        : <p role="alert" className="text-sm text-destructive">Enter up to nine digits, starting with 1–9.</p>}
       <p className="text-sm text-muted-foreground">Use Muse’s supported <code>{"hooks.list({ include_disabled: true })"}</code> after revocation to verify this exact registered script is absent. Disabled checks, silence, or a removal request are insufficient. The retained hook ID and observation are your report. Paperclip does not verify installation, query Muse, or remove the hook.</p>
       <label className="block space-y-2 text-sm">Registered hook ID<Input aria-label="Registered Muse hook ID" value={detectorHookId} onChange={event => { setDetectorHookId(event.target.value); setDetectorConfirmed(false); }} autoComplete="off" /></label>
       <label className="block space-y-2 text-sm">Observation SHA-256<Input aria-label="Detector removal observation SHA-256" value={observationDigest} onChange={event => { setObservationDigest(event.target.value); setDetectorConfirmed(false); }} autoComplete="off" /></label>
       <p className="text-xs text-muted-foreground">Use the digest of the secret-free runtime observation. Do not paste the listing, a URL, credentials, or private tool output.</p>
       <label className="block space-y-2 text-sm">Observed at (UTC)<Input aria-label="Detector removal observed at (UTC)" value={detectorObservedAt} onChange={event => { setDetectorObservedAt(event.target.value); setDetectorConfirmed(false); }} placeholder="YYYY-MM-DDTHH:mm:ss.sssZ" autoComplete="off" /></label>
       <p className="text-xs text-muted-foreground">Enter the actual runtime listing time, not the time you submit this form. Paperclip checks it against revocation and the qualification deadline.</p>
-      <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={detectorConfirmed} onChange={event => setDetectorConfirmed(event.target.checked)} className="mt-1 accent-primary" /><span>I observed this exact hook absent in the supported runtime listing after revocation. This attests detector removal only, not worker stopping or private effects.</span></label>
-      <div className="flex items-center justify-between gap-3"><Button type="button" variant="ghost" onClick={() => setDetectorSnapshot(null)}>Cancel</Button><Button type="button" disabled={!detectorConfirmed || !detectorObservedAtValid || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(detectorHookId) || !/^[a-f0-9]{64}$/.test(observationDigest) || busy || offline} onClick={() => onAttestDetectorCleanup?.({ ...detectorSnapshot, detectorRemoved: true, observation: { method: "hooks.list", includeDisabled: true, hookId: detectorHookId, outcome: "exact_hook_absent", observedAt: detectorObservedAt, sha256: observationDigest } })}>Confirm detector observation</Button></div>
+      <label className="flex items-start gap-2 text-sm"><input type="checkbox" checked={detectorConfirmed} disabled={!detectorScript} onChange={event => setDetectorConfirmed(event.target.checked)} className="mt-1 accent-primary" /><span>I observed this exact hook absent in the supported runtime listing after revocation. This attests detector removal only, not worker stopping or private effects.</span></label>
+      <div className="flex items-center justify-between gap-3">
+        <Button type="button" variant="ghost" onClick={() => {
+          setDetectorSnapshot(null); setDetectorScriptSuffix(""); setDetectorConfirmed(false);
+        }}>Cancel</Button>
+        <Button type="button" disabled={!detectorScript || !detectorConfirmed || !detectorObservedAtValid || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(detectorHookId) || !/^[a-f0-9]{64}$/.test(observationDigest) || busy || offline} onClick={() => {
+          if (detectorScript) onAttestDetectorCleanup?.({ ...detectorSnapshot, hookScript: detectorScript, detectorRemoved: true,
+            observation: { method: "hooks.list", includeDisabled: true, hookId: detectorHookId, outcome: "exact_hook_absent", observedAt: detectorObservedAt, sha256: observationDigest } });
+        }}>Confirm detector observation</Button>
+      </div>
     </section>}
     {attestation && <section aria-label="Attest this Muse worker stopped" className="space-y-3 rounded-md border border-border p-3">
       <p className="text-sm font-medium">Confirm the worker for this exact assignment stopped</p>
@@ -123,7 +147,7 @@ export function MuseConnectionDetails({ connection, pairing, busy, error, offlin
       <p className="text-xs text-muted-foreground">One-use setup expires {formatDateTime(pairing.expiresAt)}. Muse keeps the connection credential in its secure vault. Hostname permission applies to future requests to this Paperclip hostname.</p>
     </div>}
     <div className="flex flex-wrap items-center gap-2">
-      {live && <Button type="button" variant="outline" disabled={!configure || b.credentialState !== "active" || !b.paired || busy || testing} onClick={onTest}>{testing ? "Testing background reply…" : "Test background reply"}</Button>}
+      {live && <Button type="button" variant="outline" disabled={!configure || b.credentialState !== "active" || !b.paired || !b.receiverDetected || busy || testing} onClick={onTest}>{testing ? "Testing background reply…" : "Test background reply"}</Button>}
       <Button type="button" variant="outline" disabled={!configure || busy} onClick={onRepair}>{b?.credentialState === "expired" ? "Reconnect Muse" : live ? "Repair connection" : "Connect Muse"}</Button>
       {connection.agentStatus !== "paused" && connection.agentStatus !== "terminated" && <Button type="button" variant="outline" disabled={busy} onClick={onPause}>Pause agent</Button>}
       {live && <Button type="button" variant="outline" disabled={busy} onClick={onDisconnect}>Disconnect</Button>}

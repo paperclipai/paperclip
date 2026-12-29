@@ -107,7 +107,7 @@ afterEach(() => {
 });
 
 describe("useMobileNavVisibility with a bottom-anchored task thread", () => {
-  it("tucks the chrome away when reading back from the latest message and restores it heading back", () => {
+  it("tucks the chrome away when reading back and keeps it hidden over text until reaching the latest message", () => {
     act(() => root.render(<Host />));
     scrollThread(0);
     expect(visible).toBe(true);
@@ -128,10 +128,18 @@ describe("useMobileNavVisibility with a bottom-anchored task thread", () => {
     scrollThread(600);
     expect(visible).toBe(false);
 
-    // A deliberate drag back toward the latest message reveals it.
+    // Scrolling back down mid-thread to read text never brings the bottom
+    // chrome back up over the text.
     scrollThread(590);
     expect(visible).toBe(false);
     scrollThread(580);
+    expect(visible).toBe(false);
+    scrollThread(100);
+    expect(visible).toBe(false);
+
+    // Returning to the latest message (inside the resting bottom zone where
+    // bottom padding clears the chrome) restores it cleanly.
+    scrollThread(20);
     expect(visible).toBe(true);
 
     // The viewport shrinking back is not a swipe away from the latest message.
@@ -233,11 +241,18 @@ describe("useMobileNavVisibility with a bottom-anchored task thread", () => {
     expect(thread.clientHeight).toBe(initialClientHeight);
     expect(fromBottom()).toBe(60);
 
-    // Scrolling back toward the latest message reveals the chrome with zero
-    // change to clientHeight or scroll position.
+    // Scrolling downward mid-thread keeps the chrome hidden so it never rises
+    // over the text, and never mutates scroller geometry.
     scrollThread(40);
-    expect(visible).toBe(true);
+    expect(visible).toBe(false);
     expect(thread.clientHeight).toBe(initialClientHeight);
     expect(fromBottom()).toBe(40);
+
+    // Reaching the latest message resting zone restores the chrome with zero
+    // change to clientHeight or scroll position.
+    scrollThread(20);
+    expect(visible).toBe(true);
+    expect(thread.clientHeight).toBe(initialClientHeight);
+    expect(fromBottom()).toBe(20);
   });
 });
