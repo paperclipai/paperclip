@@ -199,7 +199,8 @@ import { createNativeGitHubAccess, type NativeGitHubAccess } from "./native-gith
 import { resolveGitHubOperationCredentials } from "../github-operation-credentials.js";
 import type { ManagedAiCredentialWritebackBinding } from "../managed-ai-credential-writeback.js";
 import { prepareNativeCredentialWriteback } from "./native-credential-writeback.js";
-import { completeManagedNativeCredentialTurn } from "./managed-native-credentials.js";
+import { createNativeCredentialStore } from "./native-credential-store.js";
+import { completeManagedNativeCredentialTurn, removeLaunchCredentialsOnClose } from "./managed-native-credentials.js";
 import { createLocalNativeQuestionBridge } from "./local-native-question-bridge.js";
 import { createArtifactInstaller, createPluginArtifactInstaller } from "./artifact-transfer.js";
 import { imageGenerationBindingForRun } from "./generate-image-tool.js";
@@ -26702,6 +26703,9 @@ async function createRunnerdBackendWithinSessionClaim(
     if (credentials?.bindTurn && !boundManagedSessions.has(session)) {
       boundManagedSessions.add(session);
       return credentials.bindTurn(session);
+    }
+    if (!credentials?.bindTurn && !remoteTarget && !preconfiguredHome && input.execution.provider.kind === "codex") {
+      removeLaunchCredentialsOnClose(session, createNativeCredentialStore({ filename: "auth.json", localHome: join(root, "codex-home") }).remove);
     }
     return session;
   };
