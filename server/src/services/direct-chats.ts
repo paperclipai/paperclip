@@ -285,6 +285,7 @@ export function directChatService(db: Db) {
       userId: string,
       otherUserId: string,
       input: MarkDirectChatReadInput = {},
+      onChanged?: (tx: DbTransaction) => Promise<void>,
     ): Promise<{ changed: boolean }> {
       await shares.assertEnabled();
       const [chat] = await db.select().from(directChats).where(pairCondition(companyId, userId, otherUserId));
@@ -299,12 +300,15 @@ export function directChatService(db: Db) {
       const readAt = sql`greatest(coalesce(${mine}, '-infinity'::timestamptz), ${boundary})`;
       // One transaction: the conversation and its shares are read together or
       // not at all, so the chat list and the Inbox never disagree.
-      const readShares = await db.transaction(async (tx) => {
+      // `onChanged` runs in it too: what it writes, such as the activity
+      // entry, is saved with the read, so a retry after a failure still finds
+      // something to read and writes it again.
+      return db.transaction(async (tx) => {
         await tx
           .update(directChats)
           .set(mineIsLow ? { userLowLastReadAt: readAt } : { userHighLastReadAt: readAt })
           .where(eq(directChats.id, chat.id));
-        return tx
+        const readShares = await tx
           .update(chatShareRecipients)
           .set({ readAt: sql`now()` })
           .where(
@@ -329,10 +333,12 @@ export function directChatService(db: Db) {
             ),
           )
           .returning({ id: chatShareRecipients.id });
+        const movedForward = lastReadAt === null
+          || (lastReadAt < chat.lastMessageAt && (!through || lastReadAt < through));
+        const changed = readShares.length > 0 || movedForward;
+        if (changed && onChanged) await onChanged(tx);
+        return { changed };
       });
-      const movedForward = lastReadAt === null
-        || (lastReadAt < chat.lastMessageAt && (!through || lastReadAt < through));
-      return { changed: readShares.length > 0 || movedForward };
     },
   };
 }

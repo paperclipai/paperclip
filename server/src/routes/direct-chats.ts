@@ -73,11 +73,13 @@ export function directChatRoutes(db: Db) {
     // A request with no body reads the conversation up to now.
     const input = markDirectChatReadSchema.safeParse(req.body ?? {});
     if (!input.success) throw badRequest("Invalid read request", input.error.issues);
-    const { changed } = await svc.markRead(companyId, userId, otherUserId, input.data);
-    if (changed) {
-      const actor = getActorInfo(req);
+    const actor = getActorInfo(req);
+    const publications: ActivityPublication[] = [];
+    // The activity entry is saved with the read. If it fails, the read is not
+    // saved either, so a retry writes both.
+    const { changed } = await svc.markRead(companyId, userId, otherUserId, input.data, async (tx) => {
       // Names both people: the reader's other tabs, and the sender whose shares were just read.
-      await logActivity(db, {
+      await logActivity(tx as unknown as Db, {
         companyId,
         actorType: actor.actorType,
         actorId: actor.actorId,
@@ -88,8 +90,10 @@ export function directChatRoutes(db: Db) {
         entityType: "direct_chat",
         entityId: otherUserId,
         details: { recipientUserIds: [userId, otherUserId] },
-      });
-    }
+      }, publications);
+    });
+    // Announced only after the commit, so a reader that refetches finds the read state.
+    for (const publication of publications) publishActivity(publication);
     res.json({ changed });
   });
 
