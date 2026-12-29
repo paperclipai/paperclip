@@ -46,6 +46,15 @@ type TaskCommand = Extract<
   MuseCommand,
   { command: "task.create" | "task.comment" | "task.update" | "work.request" | "turn.request" }
 >;
+
+class MuseAdmissionContended extends HttpError {
+  constructor() {
+    super(503, "Muse connection is busy. Retry with the same request ID.", {
+      code: "muse_admission_contended",
+      retryable: true,
+    });
+  }
+}
 type Task = typeof issues.$inferSelect;
 type TaskAuthority = {
   connectionResource(): string;
@@ -184,10 +193,7 @@ export async function admitMuseTask(
     // only lead to a retry, never to admission using the unlocked snapshot.
     const [current] = await tx.select().from(bindings).where(scope).for("share", { skipLocked: true });
     if (!current && (await tx.select({ id: bindings.id }).from(bindings).where(scope)).length) {
-      throw new HttpError(503, "Muse connection is busy. Retry with the same request ID.", {
-        code: "muse_admission_contended",
-        retryable: true,
-      });
+      throw new MuseAdmissionContended();
     }
     if (!current || !(await identity.enabled(tx))) throw forbidden("Muse connection authority is unavailable.");
     await assertMuseSubjectCredential(tx, s, s.credentialSource === "oauth" ? connectionResource() : undefined);
@@ -479,9 +485,8 @@ export async function admitMuseTask(
     try {
       // The existing wake receipt PK reserves identity in the same transaction
       // as its queued run, including requests competing under different issues.
-      await (
-        await heartbeat()
-      ).wakeup(s.agentId, {
+      const scheduler = await heartbeat();
+      const options: NonNullable<Parameters<typeof scheduler.wakeup>[1]> = {
         source: "assignment",
         triggerDetail: "system",
         reason: "issue_assigned",
@@ -513,7 +518,22 @@ export async function admitMuseTask(
             assertWorkTarget(s, beforeSkip ?? current);
           },
         },
-      });
+      };
+      // Another copy of the same turn may briefly hold the binding while
+      // reading its intake. Wait only after the queue transaction rolled back,
+      // never under recipient locks or on an unknown dispatch outcome.
+      const delays = [20, 50, 100, 200, 400];
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await scheduler.wakeup(s.agentId, options);
+          break;
+        } catch (error) {
+          if (!(error instanceof MuseAdmissionContended) || attempt >= delays.length) throw error;
+          await new Promise<void>((resolve) => setTimeout(resolve, delays[attempt]));
+          const winner = await receipt();
+          if (winner) return replay(winner);
+        }
+      }
       const reserved = await receipt();
       if (reserved) return replay(reserved);
       throw new HttpError(503, "Muse admission is unresolved. Retry with the same request ID.", {

@@ -2498,6 +2498,29 @@ describe("personal Muse control plane",()=>{
       await settings.updateExperimental({ enableIsolatedWorkspaces: previous });
     }
   });
+  it("retries a rolled-back Muse admission after binding contention using the original receipt", async () => {
+    const f = await fixture();
+    const service = heartbeatService(db, { runtimeEnv: {} });
+    await db.update(bindings).set({ receiverContactAt: new Date(Date.now() - 120_000) }).where(eq(bindings.id, f.binding.id));
+    await db.update(companies).set({ defaultResponsibleUserId: f.operatorId }).where(eq(companies.id, f.company.id));
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true } } }).where(eq(agents.id, f.agent.id));
+    const wakeup = vi.fn(service.wakeup).mockImplementationOnce((agentId, options) => db.transaction(async owner => {
+      await owner.select({ id: bindings.id }).from(bindings).where(eq(bindings.id, f.binding.id)).for("update");
+      return service.wakeup(agentId, options);
+    }));
+    museRunnerBroker(db, { heartbeat: { wakeup, cancelRun: service.cancelRun } });
+    const command = { version: 1, command: "turn.request", requestId: randomUUID(), prompt: "Contended intake" } as const;
+    const result = await f.broker.act(f.subject, command);
+    expect(result).toMatchObject({ status: "requested", runId: expect.any(String) });
+    expect(wakeup).toHaveBeenCalledTimes(2);
+    const first = wakeup.mock.calls[0][1]!.durableMuseRequest!;
+    expect(wakeup.mock.calls[1][1]!.durableMuseRequest).toMatchObject({ id: first.id, idempotencyKey: first.idempotencyKey,
+      requestedAt: first.requestedAt, requestDigest: first.requestDigest });
+    await expect(f.broker.act(f.subject, command)).resolves.toEqual(result);
+    expect(await db.select().from(issues).where(eq(issues.companyId, f.company.id))).toHaveLength(1);
+    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, f.agent.id))).toMatchObject([{ id: first.id, runId: result.runId }]);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agent.id))).toHaveLength(1);
+  }, 30000);
   it("keeps concurrent turn retries on one assigned intake and one durable wake",async()=>{
     // This fixture exercises ordinary admission independently of a managed worktree env.
     const f=await fixture(),heartbeat=heartbeatService(db,{runtimeEnv:{}}),wakeup=vi.fn(heartbeat.wakeup);
