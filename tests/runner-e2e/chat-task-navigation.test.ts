@@ -8,7 +8,7 @@ const task = { id: "11111111-1111-4111-8111-111111111111", identifier: "COM-1" }
 let browser: Browser;
 
 /** A chat whose task link opens the side panel, as the product does, or navigates. */
-async function chat(opens: "panel" | "page" | "wrong-panel" | "nothing"): Promise<Page> {
+async function chat(opens: "panel" | "document" | "wrong-document" | "page" | "wrong-panel" | "nothing"): Promise<Page> {
   const page = await browser.newPage();
   await page.route(`${origin}/**`, route => route.fulfill({ contentType: "text/html", body: route.request().url().includes("/issues/")
     ? "<h1>Website task</h1>"
@@ -16,9 +16,12 @@ async function chat(opens: "panel" | "page" | "wrong-panel" | "nothing"): Promis
         document.querySelector("#reply").onclick = event => {
           if (${JSON.stringify(opens)} === "page") return;
           event.preventDefault();
-          const ref = { panel: "COM-1", "wrong-panel": "COM-10" }[${JSON.stringify(opens)}];
+          const opens = ${JSON.stringify(opens)};
+          const ref = { panel: "COM-1", document: "COM-1", "wrong-panel": "COM-10", "wrong-document": "COM-10" }[opens];
+          const link = opens.endsWith("document") ? '<a href="/COM/issues/' + ref + '">Open source task <svg aria-hidden="true"></svg></a>'
+            : '<a data-testid="right-task-open-full" href="/COM/issues/' + ref + '">Open task</a>';
           if (ref) setTimeout(() => { document.querySelector("aside").innerHTML =
-            '<div data-right-task-panel="true"><a data-testid="right-task-open-full" href="/COM/issues/' + ref + '">Open task</a><h1>Website task</h1></div>'; }, 50);
+            '<div data-right-task-panel="true">' + link + '<h1>Website task</h1></div>'; }, 50);
         };</script>` }));
   await page.goto(`${origin}/COM/chats/ceo`);
   await page.locator("#reply").click();
@@ -36,13 +39,13 @@ describe.skipIf(!executablePath && process.env.CI)("following a chat task link",
   beforeAll(async () => { browser = await chromium.launch({ headless: true, ...(executablePath ? { executablePath } : {}) }); });
   afterAll(async () => { await browser?.close(); });
 
-  it.each(["panel", "page"] as const)("reaches the full task when the link opens a %s", async opens => {
+  it.each(["panel", "document", "page"] as const)("reaches the full task when the link opens a %s", async opens => {
     const page = await chat(opens);
     await settleOpenedTask(page, task, { timeout: 5000 });
     expect(page.url()).toBe(`${origin}/COM/issues/COM-1`);
     await page.close();
   });
-  it.each([["wrong-panel", "COM-10"], ["nothing", "no task"]] as const)("rejects a link that opens %s, even with the same title", async (opens, shown) => {
+  it.each([["wrong-panel", "COM-10"], ["wrong-document", "COM-10"], ["nothing", "no task"]] as const)("rejects a link that opens %s, even with the same title", async (opens, shown) => {
     const page = await chat(opens);
     await expect(settleOpenedTask(page, task, { timeout: 700 })).rejects.toThrow(`did not open COM-1; the side panel showed ${shown}`);
     expect(page.url()).toBe(`${origin}/COM/chats/ceo`);

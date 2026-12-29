@@ -12,7 +12,8 @@ export function taskRefFromHref(href: string, base: string): string | undefined 
 /**
  * Finish following a chat's task link. A task link clicked in a chat opens the
  * task beside the conversation and leaves the address alone; its "Open task"
- * control leads to the full page. Wait until the panel (or the address, when
+ * control leads to the full page. A link to one of the task's documents opens
+ * that document instead, with an "Open source task" link. Wait until the panel (or the address, when
  * the link navigated) names the expected task, then land on that full page.
  * A panel that shows any other task never satisfies this.
  */
@@ -20,7 +21,8 @@ export async function settleOpenedTask(page: Page, task: { id: string; identifie
   const expected = [task.id, task.identifier].filter((ref): ref is string => !!ref);
   const names = (href: string) => expected.includes(taskRefFromHref(href, page.url()) ?? "");
   const deadline = Date.now() + (options.timeout ?? 30_000);
-  const openTask = page.getByTestId("right-task-open-full").filter({ visible: true }).first();
+  const openTask = page.getByTestId("right-task-open-full")
+    .or(page.getByRole("link", { name: "Open source task", exact: true })).filter({ visible: true }).first();
   let shown = "no task";
   while (!names(page.url())) {
     const remaining = deadline - Date.now();
