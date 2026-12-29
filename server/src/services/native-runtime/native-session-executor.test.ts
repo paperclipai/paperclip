@@ -16388,6 +16388,42 @@ describe("native warm session supervision", () => {
       },
     );
 
+    it.each(["reaped", "unproven", "unsettled-tool"] as const)(
+      "continues a local session whose previous Runner did not suspend only once that Runner is proven stopped (%s)", async mode => {
+        const { base } = fixture(`local-reaped-${mode}`);
+        const failure = new NativeSessionCloseUnrecoverableError({ runnerSuspended: false,
+          localRunnerReaped: mode !== "unproven" }, mode !== "unsettled-tool");
+        const close = vi.fn(async (): Promise<void> => { throw failure; });
+        const collectStopped = vi.fn(async () => {});
+        const retirementFailed = vi.fn(async () => {});
+        state.execute.mockReset().mockImplementationOnce(async options => {
+          await options.onSession?.({ close }); return result;
+        }).mockImplementationOnce(async options => {
+          expect(options.existingSession).toBeUndefined();
+          expect(collectStopped).toHaveBeenCalledOnce();
+          return result;
+        });
+        try {
+          await executePaperclipNativeSession({ db: leaseDb(base), execution: base, runnerInstanceId: "runner",
+            instructionWorkingCopy: { hasChanges: async () => false, collectStopped, retirementFailed } });
+          const followUp = { ...base, binding: { ...base.binding, runId: `${base.binding.runId}-follow-up` } };
+          const attempt = executePaperclipNativeSession({ db: leaseDb(followUp), execution: followUp,
+            runnerInstanceId: "runner", refreshTools: true });
+          if (mode === "reaped") {
+            await attempt;
+            expect(retirementFailed).not.toHaveBeenCalled();
+          } else {
+            await expect(attempt).rejects.toThrow(failure.message);
+            expect(collectStopped).not.toHaveBeenCalled();
+          }
+          expect(state.execute).toHaveBeenCalledTimes(mode === "reaped" ? 2 : 1);
+        } finally {
+          close.mockResolvedValue(undefined);
+          await closeIdleWarmNativeSessionsForRestart();
+        }
+      },
+    );
+
     it.each(["contained", "handoff-unconfirmed"] as const)(
       "stops an idle warm owner whose close cannot settle when its environment is deleted (%s)", async mode => {
         const { base } = fixture(`idle-unsettled-${mode}`);
