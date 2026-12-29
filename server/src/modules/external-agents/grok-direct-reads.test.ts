@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { McpApiError, type ApiDispatch } from "../../services/public-mcp/contracts.js";
 import type { McpPrincipal } from "../../services/public-mcp/oauth.js";
-import { grokDirectReads } from "./grok-direct-reads.js";
+import { directTaskReads } from "./direct-task-reads.js";
 
 const companyId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const taskId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
@@ -24,7 +24,7 @@ const ordinaryTask = {
 };
 
 function run(name: string, args: Record<string, unknown>, api: ApiDispatch) {
-  const tool = grokDirectReads.find((entry) => entry.name === "paperclip_grok_" + name)!;
+  const tool = directTaskReads("paperclip_grok").find((entry) => entry.name === "paperclip_grok_" + name)!;
   return tool.run(principal, tool.schema.parse(args), api, origin);
 }
 

@@ -20,6 +20,10 @@ export class SteeredInputReads {
     this.#waiting.push({ needsNextCall: !betweenCalls });
   }
 
+  get pending(): boolean {
+    return this.#waiting.length > 0;
+  }
+
   output(): void {
     const before = this.#waiting.length;
     this.#waiting = this.#waiting.filter((entry) => entry.needsNextCall);

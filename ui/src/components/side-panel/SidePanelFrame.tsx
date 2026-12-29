@@ -3,6 +3,7 @@ import { Maximize2, Minimize2, PanelRightClose, PanelRightOpen, X } from "lucide
 import { Button } from "@/components/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
+import { COMPOSER_DROP_PANE_ATTRIBUTE } from "@/lib/file-drop-target";
 import type { SidePanelContentMode, SidePanelPresentation } from "./types";
 import { useScrollbarWhileScrolling } from "./use-scrollbar-while-scrolling";
 
@@ -44,6 +45,7 @@ export function SidePanelFrame({
     <section
       aria-label={label}
       aria-hidden={!open}
+      {...{ [COMPOSER_DROP_PANE_ATTRIBUTE]: "" }}
       data-presentation={presentation}
       data-open={open ? "true" : "false"}
       data-maximized={maximized ? "true" : "false"}
@@ -60,7 +62,7 @@ export function SidePanelFrame({
     >
       {(header || trailingControls) ? (
         <header className={cn(
-          "flex h-(--side-panel-header-height) min-w-0 shrink-0 items-center gap-1 px-2",
+          "flex h-(--side-panel-header-height) min-w-0 shrink-0 items-center gap-1 border-b border-border px-2",
         )}>
           <div className="flex min-w-0 flex-1 self-stretch">{header}</div>
           {trailingControls ? (
