@@ -25,7 +25,7 @@ import { canConfigureAgentConnection, requestAgentLifecycleRecheckInTransaction 
 import { authorizationService, canActorReadIssuePrivacy, issueReadSqlCondition, type AuthorizationActor } from "../../services/authorization.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../../services/activity-log.js";
 import { issueService } from "../../services/issues.js";
-import { assertMuseDirectRead, requireTaskClient } from "./muse-direct-access.js";
+import { assertMuseDirectRead, musePauseRecovery, requireTaskClient } from "./muse-direct-access.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "../../services/native-runtime/native-review-participant.js";
 import { withExternalAdmissionGuard, type ExternalAdmissionTransaction } from "./admission.js";
 import { createNativeExternalBroker } from "./native-broker.js";
@@ -651,7 +651,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
       if (c.command === "task.create" || c.command === "task.update" || c.command === "task.comment" ||
           c.command === "work.request" || c.command === "turn.request") {
         const { admitMuseTask } = await import("./muse-task-admission.js");
-        return admitMuseTask(db, s, c, { connectionResource, subjectBinding, directTask, taskUrl, heartbeat });
+        return admitMuseTask(db, s, c, { connectionResource, subjectContext, directTask, taskUrl, heartbeat });
       }
       if(c.command==="feedback.consume") return nativeBroker.feedbackConsume(s,c);
       const input=c.command==="accept"?{}:c.command==="tool"?{name:c.name,arguments:c.arguments}:c.command==="progress"?{text:c.text}:c.command==="finish"?{result:c.result}:c.command==="renew"?{expiresAtUnixMs:c.expiresAtUnixMs}:c.command==="request_user_input"?{requestId:c.nativeRequestId,questionSet:c.questionSet}:{requestId:c.nativeRequestId,inputDigest:c.inputDigest};
@@ -728,8 +728,12 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
       if (q.query === "task.read") {
         const { id, companyId, identifier, title, description, status, priority, parentId, projectId,
           assigneeAgentId, assigneeUserId, createdAt, updatedAt, completedAt } = issue;
+        // An empty execution lock can also mean work is between attempts.
+        const needsGuidance = status === "in_progress" && assigneeAgentId === s.agentId &&
+          !issue.checkoutRunId && !issue.executionRunId;
         return { task: { id, companyId, identifier, title, description, status, priority, parentId, projectId,
-          assigneeAgentId, assigneeUserId, createdAt, updatedAt, completedAt, url } };
+          assigneeAgentId, assigneeUserId, createdAt, updatedAt, completedAt, url,
+          ...(needsGuidance ? { recovery: "Use Paperclip to change an In Progress task's status. " + musePauseRecovery } : {}) } };
       }
       if(q.query==="task.history") {
         const comments=await issueService(db).listComments(issue.id,{limit:100});

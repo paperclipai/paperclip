@@ -1,4 +1,4 @@
-import { subscribeDatabaseWork } from "@paperclipai/db";
+import { issueTreeHoldMembers, issueTreeHolds, subscribeDatabaseWork } from "@paperclipai/db";
 import { DATABASE_WORK_CHANNEL, enableDatabaseWorkNotifications, receiveDatabaseWorkNotification } from "@paperclipai/db/work-signals";
 import { renderAgentChatDirective } from "../services/agent-conversations.js";
 import { trace } from "@opentelemetry/api";
@@ -2591,6 +2591,44 @@ describe("personal Muse control plane",()=>{
     await expect(f.broker.act(f.subject, command)).rejects.toMatchObject({ status: change === "backlog" ? 409 : 403 });
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agent.id))).toHaveLength(0);
     expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, f.agent.id))).toHaveLength(0);
+  });
+  it("explains Muse pause recovery without releasing ownership, changing review or retrying work", async () => {
+    const f = await fixture();
+    await f.broker.inspect(f.subject, { version: 1, query: "identify", clientVersion: "11" });
+    const heartbeat = heartbeatService(db, { runtimeEnv: {} });
+    const wakeup = vi.fn(heartbeat.wakeup);
+    museRunnerBroker(db, { heartbeat: { wakeup, cancelRun: heartbeat.cancelRun } });
+    const companyId = f.company.id;
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true } } }).where(eq(agents.id, f.agent.id));
+    const [task] = await db.insert(issues).values({ companyId, title: "Paused work", status: "todo",
+      responsibleUserId: f.operatorId }).returning();
+    const issueId = task.id, holdId = randomUUID();
+    await db.insert(issueTreeHolds).values({ id: holdId, companyId, rootIssueId: issueId, mode: "pause", status: "active" });
+    await db.insert(issueTreeHoldMembers).values({ companyId, holdId, issueId, depth: 0, issueTitle: task.title, issueStatus: task.status });
+    const url = `https://paperclip.example/${f.company.issuePrefix}/issues/${issueId}`;
+    const assign = { version: 1, command: "task.update", requestId: randomUUID(), issueId, assigneeAgentId: f.agent.id } as const;
+    const saved = await f.broker.act(f.subject, assign);
+    expect(saved).toMatchObject({ status: "updated", url, assigneeAgentId: f.agent.id,
+      wakeAdmission: { status: "failed", reason: "issue_tree_hold_active", recovery: expect.stringContaining("Resume task") } });
+    // A pause can also leave the same agent's task In Progress with no live locks.
+    await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, issueId));
+    const move = { version: 1, command: "task.update", requestId: randomUUID(), issueId, status: "backlog" } as const;
+    await expect(f.broker.act(f.subject, move)).rejects.toMatchObject({ status: 409, details: { code: "MUSE_ACTIVE_EXECUTION" } });
+    const command = { version: 1, command: "work.request", issueId, requestId: randomUUID() } as const;
+    const receipt = await f.broker.act(f.subject, command);
+    expect(receipt).toMatchObject({ status: "admission_failed", issueId, admissionStatus: "skipped", runId: null,
+      reason: "issue_tree_hold_active", url, recovery: expect.stringContaining("Resume subtree") });
+    const read = { version: 1, query: "task.read", issueId } as const;
+    await expect(f.broker.inspect(f.subject, read)).resolves.toMatchObject({ task: { url, recovery: expect.stringContaining("Resume work") } });
+    await db.update(issueTreeHolds).set({ status: "released", releasedAt: new Date() }).where(eq(issueTreeHolds.id, holdId));
+    const [review] = await db.insert(approvals).values({ companyId, type: "approve_plan", status: "pending", payload: {} }).returning();
+    await db.insert(issueApprovals).values({ companyId, issueId, approvalId: review.id });
+    await expect(f.broker.act(f.subject, { ...move, requestId: randomUUID() })).rejects.toMatchObject({ status: 409 });
+    await expect(f.broker.act(f.subject, command)).resolves.toEqual(receipt);
+    await expect(f.broker.act(f.subject, assign)).resolves.toEqual(saved);
+    expect(wakeup).toHaveBeenCalledTimes(2);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId))).toHaveLength(0);
+    expect(await db.select().from(issues).where(eq(issues.companyId, companyId))).toMatchObject([{ id: issueId, status: "in_progress" }]);
   });
   it("retains the workspace refusal for an eligible Muse work request", async () => {
     const f = await fixture();
