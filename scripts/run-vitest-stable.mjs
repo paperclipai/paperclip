@@ -17,7 +17,7 @@ import {
 } from "./ci/nightly-only-suites.mjs";
 import { runUnderSharedPostgres, shouldWrapWithSharedPostgres } from "./ci/vitest-shared-postgres.mjs";
 import { resolveServerParallelWorkers, resolveWorkspaceParallelWorkers } from "./ci/vitest-workers.mjs";
-import { selectWorkspaceProjectsShard } from "./ci/workspaces-b-shard.mjs";
+import { selectWorkspacesBShardPlan } from "./ci/workspaces-b-shard.mjs";
 import { loadSelection, selectedShard } from "./ci/test-selection-manifest.mjs";
 
 const repoRoot = process.cwd();
@@ -702,12 +702,15 @@ async function runGeneralGroup(routeTests, groupName, shardIndex = null, shardCo
   }
 
   if (groupName === generalWorkspacesBGroupName) {
-    const projects = selectWorkspaceProjectsShard(generalWorkspacesBProjects, shardIndex, shardCount);
-    if (projects.length === 0) {
-      console.log(`\n[test:run] ${groupName} shard ${shardIndex + 1}/${shardCount}: 0 projects; skipping`);
+    const plan = selectWorkspacesBShardPlan(generalWorkspacesBProjects, shardIndex, shardCount, repoRoot);
+    if (plan.runs.length === 0) {
+      console.log(`\n[test:run] ${groupName} shard ${shardIndex + 1}/${shardCount}: 0 suites; skipping`);
       return;
     }
-    await runProjectGroup(projects, groupName);
+    const maxWorkersArgs = shardCount !== null && shardCount > 1 ? [`--maxWorkers=${resolveWorkspaceParallelWorkers()}`] : [];
+    for (const step of plan.runs) {
+      await runProjectGroup(step.projects, groupName, null, null, step.excludedFiles, maxWorkersArgs);
+    }
     return;
   }
 
@@ -925,7 +928,7 @@ if (options.dryRun) {
           options.group === generalWorkspacesAGroupName
             ? generalWorkspacesAProjects
             : options.group === generalWorkspacesBGroupName
-              ? selectWorkspaceProjectsShard(generalWorkspacesBProjects, options.shardIndex, options.shardCount)
+              ? selectWorkspacesBShardPlan(generalWorkspacesBProjects, options.shardIndex, options.shardCount, repoRoot).projects
               : options.group === generalWorkspacesCGroupName
                 ? generalWorkspacesCProjects
                 : null,

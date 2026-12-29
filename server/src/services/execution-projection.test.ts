@@ -175,6 +175,45 @@ describe("execution truth projection", () => {
     }, now).nextAction).toBe(action.nextAction);
   });
 
+  it("projects acpx_stalled_tool through the same checking-recovery window as native_provider_terminal_failed", () => {
+    const failed = run({
+      id: "stalled-run",
+      status: "failed",
+      errorCode: "acpx_stalled_tool",
+      finishedAt: new Date(now.getTime() - 10_000),
+    });
+    expect(
+      projectExecution(
+        failed,
+        coordinator({ phase: "terminal_failure", failureCode: "acpx_stalled_tool" }),
+        [],
+        undefined,
+        now,
+      ),
+    ).toMatchObject({
+      phase: "reconnecting",
+      label: "Checking recovery",
+      recoveryOwner: "agent",
+    });
+    expect(
+      projectExecution(
+        failed,
+        coordinator({
+          phase: "terminal_failure",
+          failureCode: "acpx_stalled_tool",
+          failureDetail: { replacementDenied: "uncertain_external_action" },
+        }),
+        [],
+        undefined,
+        now,
+      ),
+    ).toMatchObject({
+      phase: "recovery_needed",
+      recoveryOwner: "board",
+      cause: "uncertain_external_action",
+    });
+  });
+
   it("keeps cleanup quarantine visible without a coordinator or recovery row", () => {
     const stopped = run({ id: "stopped", status: "failed", errorCode: "native_session_cleanup_quarantined" });
     expect(projectExecution(stopped, undefined, [], undefined, now)).toMatchObject({
