@@ -452,7 +452,7 @@ export class WarmTurnPrepareCache {
     db: Db,
     params: {
       key: WarmTurnPrepareCacheKey;
-      selectedEnvironmentId: string | null;
+      selectedEnvironmentId?: string | null;
       wakeCommentIds?: readonly string[];
     },
   ): WarmTurnEarlyFingerprintPrefetch | null {
@@ -477,7 +477,10 @@ export class WarmTurnPrepareCache {
       }
     }
     if (!candidate) return null;
-    const selectedEnvironmentId = params.selectedEnvironmentId ?? null;
+    const selectedEnvironmentId =
+      params.selectedEnvironmentId !== undefined
+        ? params.selectedEnvironmentId
+        : (candidate.snapshot.configSnapshot?.environmentId ?? null);
     const wakeCommentIdsKey = canonicalWakeCommentIdsKey(params.wakeCommentIds);
     const startedAtMs = Date.now();
     const validationPromise = readWarmTurnPrepareRevisionFingerprintDetailed(db, {
@@ -887,15 +890,13 @@ export function resolveWarmPrepareCacheStoreSkipReason(
       detail: beforeFp.errorCode ? `${beforeFp.errorCode}:${beforeFp.errorMessage ?? ""}` : beforeFp.errorMessage,
     };
   }
-  if (beforeFp.wakeCommentSkillMentions > 0) return { reason: "wake_comment_skill_mentions" };
   if (!afterFp) return { reason: "after_fp_missing" };
   if (!afterFp.ok) {
     return {
       reason: `after_fp_failed:${afterFp.reason}`,
-      detail: afterFp.errorCode ? `${afterFp.errorCode}:${afterFp.errorMessage ?? ""}` : afterFp.errorMessage,
+      detail: beforeFp.ok && afterFp.errorCode ? `${afterFp.errorCode}:${afterFp.errorMessage ?? ""}` : afterFp.errorMessage,
     };
   }
-  if (afterFp.wakeCommentSkillMentions > 0) return { reason: "wake_comment_skill_mentions" };
   const subParts = beforeFp.fingerprint.toolAuthPoliciesRev !== afterFp.fingerprint.toolAuthPoliciesRev
     ? diffToolAuthPoliciesSubParts(beforeFp.fingerprint.toolAuthPoliciesRev, afterFp.fingerprint.toolAuthPoliciesRev)
     : [];
