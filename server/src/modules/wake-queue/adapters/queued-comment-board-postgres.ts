@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { withReplyContext } from "../../../services/comment-replies.js";
 import { agentWakeupRequests, agents, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import type { IssueQueuedCommentQueue } from "@paperclipai/shared";
@@ -455,9 +456,9 @@ export function createQueuedCommentSteeringAdapter(db: Db): QueuedCommentSteerin
     rejectIdentity: (identity) => rejectSteeredIdentity(db, identity),
     isDeliveryUncertain: steeringDeliveryIsUncertain,
 
-    withLockedTarget(input, apply) {
+    async withLockedTarget(input, apply) {
       let delivered: Awaited<ReturnType<typeof deliverSteeredMessage>> | null = null;
-      return retryDeadlockVictim(() => db.transaction(async (tx) => {
+      const outcome = await retryDeadlockVictim(() => db.transaction(async (tx) => {
         const { issue, wake } = await lockBoardQueueRows({ ...input, tx });
         const { companyId } = issue;
         const { targetRunId, commentId, actor } = input;
@@ -468,6 +469,16 @@ export function createQueuedCommentSteeringAdapter(db: Db): QueuedCommentSteerin
         const [candidate] = runScope ? await tx.select().from(heartbeatRuns).where(runScope) : [];
         const run = candidate && runTargetsIssue(candidate, issue.id) ? candidate : null;
         const previousAcknowledgements = parseObject(parseObject(run?.resultJson).queuedSteeringAcknowledgements);
+        const sent = parseObject(run?.contextSnapshot?.queuedSteeringInputs);
+        let updatedAt: string | undefined;
+        let bodyHash: string | undefined;
+        const withSentInput = (context: Record<string, unknown> | null) => ({
+          ...context,
+          queuedSteeringInputs: {
+            ...parseObject(context?.queuedSteeringInputs),
+            [commentId]: { runId: targetRunId, bodyHash, updatedAt },
+          },
+        });
         return apply({
           previousAcknowledgement: parseObject(previousAcknowledgements[commentId]),
           readReplayQueue: () => readBoardQueuedComments({
@@ -475,6 +486,7 @@ export function createQueuedCommentSteeringAdapter(db: Db): QueuedCommentSteerin
           }),
           async readPendingQueue() {
             const { queue } = await readLockedBoardQueue({ ...input, tx, issue }, wake, run);
+            updatedAt = queue.entries.find(entry => entry.comment.id === commentId)?.comment.updatedAt.toISOString();
             return queue;
           },
           async assertDeliveryAllowed() {
@@ -485,9 +497,19 @@ export function createQueuedCommentSteeringAdapter(db: Db): QueuedCommentSteerin
           },
           async deliver(message, identity) {
             const [withContext] = await withReplyContext(tx, { companyId }, [{ id: commentId, body: message }]);
+            if (!queuedInteractionId(wake?.payload)) {
+              const digest = createHash("sha256").update(message).digest("hex");
+              const prior = parseObject(sent[commentId]);
+              if (prior.runId === targetRunId && (prior.bodyHash !== digest || prior.updatedAt !== updatedAt)) {
+                throw new QueuedCommentMutationError("queued_comment_revision_conflict",
+                  "An earlier version was sent to this turn. The edited message is still queued.");
+              }
+              bodyHash = digest;
+            }
             delivered ??= await deliverSteeredMessage(db, {
               executor: tx, companyId, runId: targetRunId, messageId: commentId, message: withContext!.body, identity,
             });
+            if ("replayed" in delivered) bodyHash = undefined;
             return delivered;
           },
           async acceptAcknowledgement({ identity, turnId, remainingIds }) {
@@ -512,10 +534,13 @@ export function createQueuedCommentSteeringAdapter(db: Db): QueuedCommentSteerin
               }).where(wakeScope).returning();
               nextWake = updated ?? wake;
             }
+            const advanceConversation = issue.conversationAgentId && !queuedInteractionId(wake.payload);
             await tx.update(heartbeatRuns).set({
-              ...(issue.conversationAgentId && !queuedInteractionId(wake.payload) ? { contextSnapshot: {
-                ...parseObject(acknowledgedRun.contextSnapshot),
-                conversationReplyBoundaryCommentId: commentId, conversationReplayThroughCommentId: commentId,
+              ...(bodyHash || advanceConversation ? { contextSnapshot: {
+                ...(bodyHash ? withSentInput(acknowledgedRun.contextSnapshot) : acknowledgedRun.contextSnapshot),
+                ...(advanceConversation ? {
+                  conversationReplyBoundaryCommentId: commentId, conversationReplayThroughCommentId: commentId,
+                } : {}),
               } } : {}),
               resultJson: {
                 ...result,
@@ -531,8 +556,19 @@ export function createQueuedCommentSteeringAdapter(db: Db): QueuedCommentSteerin
               queueState: nextWake ? { wake: nextWake, state: "deferred", queueRun: null } : null,
             });
           },
+        }).then(value => ({ value }), async (error: unknown) => {
+          if (!bodyHash || !runScope) throw error;
+          if (delivered) {
+            if (!(error instanceof QueuedCommentMutationError && error.code === "queued_comment_stale_target")) throw error;
+          } else if (!steeringDeliveryIsUncertain(error, true)) throw error;
+          const [current] = await tx.select().from(heartbeatRuns).where(runScope).for("no key update");
+          if (!current || !runTargetsIssue(current, issue.id) || (delivered && current.status !== "succeeded")) throw error;
+          await tx.update(heartbeatRuns).set({ contextSnapshot: withSentInput(current.contextSnapshot) }).where(runScope);
+          return { error };
         });
       }));
+      if ("error" in outcome) throw outcome.error;
+      return outcome.value;
     },
   };
 }

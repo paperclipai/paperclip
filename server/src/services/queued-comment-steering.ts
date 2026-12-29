@@ -173,7 +173,7 @@ export async function deliverSteeredMessage(db: Db, input: {
   const existing = await storedSteeringAcknowledgement(input.executor ?? db, input.identity ?? {
     companyId: input.companyId, runId: input.runId, messageId: input.messageId,
   });
-  if (existing) return existing;
+  if (existing) return { ...existing, replayed: true };
 
   const onAcknowledged = input.onAcknowledged ?? (input.identity ? () => reconcileSteeredIdentity(db, input.identity!) : undefined);
   try {

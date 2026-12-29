@@ -31,7 +31,8 @@ import { isGovernancePauseStop } from "../../../services/governance-pause-stop.j
 import { agentRunSupersededByFreshContinuation } from "../../../agent-run-cancellation.js";
 import { freshContinuationIsolatesRun } from "../../../services/fresh-continuation-fallback.js";
 import type { Db } from "@paperclipai/db";
-import { deliveredQueuedCommentIds, EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION, EXTERNAL_CHAT_MESSAGE_WAKE_REASON, undeliveredLegacyUserCommentIds } from "../../../services/queued-comment-delivery.js";
+import { inUuidArray } from "../../../database-id-filter.js";
+import { steeredCommentDeliveredSql, deliveredQueuedCommentIds, EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION, EXTERNAL_CHAT_MESSAGE_WAKE_REASON, undeliveredLegacyUserCommentIds } from "../../../services/queued-comment-delivery.js";
 import { extractIssueReferenceIdentifiers, isUuidLike } from "@paperclipai/shared";
 import {
   activityLog,
@@ -1824,7 +1825,17 @@ export function createFreshIssueRunStore(
           ? getExecutionBlocker(tx, companyId, issueId, { conversationResetCommentId })
           : getExecutionBlocker(tx, companyId, issueId)
       );
-      return { handoffAgentId: handoff?.agentId ?? null, candidates: blocked ? [] : candidates };
+      const pending = blocked ? [] : candidates;
+      const ids = pending.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)).filter(isUuidLike);
+      const steered = ids.length ? await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+        eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), inUuidArray(issueComments.id, ids),
+        steeredCommentDeliveredSql(companyId, issueId, agentId),
+      )) : [];
+      return {
+        handoffAgentId: handoff?.agentId ?? null,
+        candidates: pending,
+        ...(steered.length ? { steeredCommentIds: new Set(steered.map(row => row.id)) } : {}),
+      };
     },
     readUndeliveredLegacyCommentIds(issueId, agentId, commentIds) {
       return undeliveredLegacyUserCommentIds(tx, companyId, issueId, agentId, commentIds);
