@@ -1,31 +1,7 @@
-import { agentMessages, chatRuns, finalStatus, handedOff, mentions, personMessages, repliesTo, words } from "./metrics.js";
-import type { Check, Scenario, Trace } from "./types.js";
-
-const check = (id: string, passed: boolean, detail: string): Check => ({ id, passed, detail });
-const sent = (trace: Trace, step: string) => personMessages(trace).find(message => message.step === step)!;
-const taskCount = (trace: Trace, minimum: number, maximum = minimum) =>
-  check("task-count", handedOff(trace).length >= minimum && handedOff(trace).length <= maximum,
-    `${handedOff(trace).length} tasks started, expected ${minimum === maximum ? minimum : `${minimum} to ${maximum}`}`);
-const allDone = (trace: Trace) => check("work-finished", handedOff(trace).length > 0 && handedOff(trace).every(task => finalStatus(task) === "done"),
-  handedOff(trace).map(task => `${task.identifier} ${finalStatus(task)}`).join(", ") || "no task");
-const shortTurn = (trace: Trace, seconds: number) => {
-  const longest = Math.max(0, ...chatRuns(trace).map(run => (run.finishedAt ?? trace.endedAt) - run.startedAt!));
-  return check("chat-stays-free", longest <= seconds * 1000, `longest chat turn ${Math.round(longest / 1000)} s, limit ${seconds} s`);
-};
-const answered = (trace: Trace, step: string, seconds: number) => {
-  const asked = sent(trace, step), reply = repliesTo(trace, asked)[0];
-  return check(`answered-${step}`, Boolean(reply) && reply!.at - asked.at <= seconds * 1000,
-    reply ? `answered after ${Math.round((reply.at - asked.at) / 1000)} s, limit ${seconds} s` : "no answer");
-};
-const chatDocuments = (trace: Trace) => (trace.chatDocuments ?? []).map(document => document.body).join("\n");
-const workDone = (trace: Trace) => handedOff(trace).length ? allDone(trace)
-  : check("work-finished", Boolean(chatDocuments(trace).trim()), chatDocuments(trace).trim() ? "written in the chat" : "no task and no document");
-const documentSaved = (trace: Trace) => check("document-saved",
-  Boolean(chatDocuments(trace).trim()) || trace.tasks.some(task => task.documents.some(document => document.key !== "plan" && document.body.trim())), "a document is saved");
-const brief = (trace: Trace, limit: number) => {
-  const longest = Math.max(0, ...agentMessages(trace).map(message => words(message.body)));
-  return check("brief", longest <= limit, `longest chat message ${longest} words, limit ${limit}`);
-};
+import { allDone, answered, brief, check, documentSaved, sent, shortTurn, taskCount, workDone } from "./checks.js";
+import { followUpScenarios } from "./follow-up-scenarios.js";
+import { agentMessages, finalStatus, handedOff, mentions, repliesTo, words } from "./metrics.js";
+import type { Scenario } from "./types.js";
 
 export const scenarios: Scenario[] = [
   {
@@ -240,4 +216,5 @@ export const scenarios: Scenario[] = [
     checks: trace => [taskCount(trace, 1), allDone(trace), answered(trace, "aside", 90)],
     expects: { "aside-correct": "The coordinator says that 9 times 13 is 117.", "reported-once": "The chat reports the finished hosting comparison exactly once." },
   },
+  ...followUpScenarios,
 ];

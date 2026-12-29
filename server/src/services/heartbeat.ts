@@ -1788,13 +1788,13 @@ export function heartbeatService(
   // throws (it logs and swallows its own failures).
   function emitTerminalAgentTaskRun(
     updated: typeof heartbeatRuns.$inferSelect,
-    previousStatus: string | null,
+    before: typeof heartbeatRuns.$inferSelect | null,
     failureReport?: RunFailureReportOptions,
   ) {
     if (!isHeartbeatRunTerminalStatus(updated.status)) return;
-    if (previousStatus === updated.status) return;
+    if (before?.status === updated.status) return;
     clearHeartbeatRunRuntimeStatus(updated.id);
-    void emitAgentTaskRun(db, updated);
+    void emitAgentTaskRun(db, updated, before);
     void reportRunFailure(db, updated, failureReport);
   }
 

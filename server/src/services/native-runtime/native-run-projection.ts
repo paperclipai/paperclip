@@ -258,10 +258,10 @@ export async function projectCommittedRun(input: {
 
 
   if (projected && projected.after.status !== projected.before.status) {
-    await emitAgentTaskRun(input.db, projected.after);
+    await emitAgentTaskRun(input.db, projected.after, projected.before);
     void reportRunFailure(input.db, projected.after);
   } else if (projected && isNewTerminalRunFailure(projected.before, projected.after)) {
-    void emitAgentTaskRun(input.db, projected.after);
+    void emitAgentTaskRun(input.db, projected.after, projected.before);
     void reportRunFailure(input.db, projected.after);
   }
 }
