@@ -1,3 +1,4 @@
+import { ENVIRONMENT_TASK_PROVIDER_CREDENTIAL_KEY_SETS } from "@paperclipai/plugin-sdk";
 import { CONFIGURED_ENVIRONMENT_KEYS, configuredEnvironment } from "../../vendor/paperclip-runner/index.js";
 
 const CODEX_PLUGIN_ROUTING_ENVIRONMENT_KEYS = [
@@ -11,13 +12,21 @@ const OPENCODE_PLUGIN_LIMIT_ENVIRONMENT_KEYS = [
   "PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT",
 ] as const;
 
+const PI_PLUGIN_CREDENTIAL_KEYS: ReadonlySet<string> = new Set(
+  ENVIRONMENT_TASK_PROVIDER_CREDENTIAL_KEY_SETS.pi.flat(),
+);
+
 export function pluginTaskConfiguredEnvironment(
   environment: NodeJS.ProcessEnv | undefined,
   harness?: string,
 ): Record<string, string> {
   const resolved = Object.fromEntries(
     Object.entries(configuredEnvironment(environment)).flatMap(([key, value]) =>
-      key !== CONFIGURED_ENVIRONMENT_KEYS && typeof value === "string" ? [[key, value]] : [],
+      key !== CONFIGURED_ENVIRONMENT_KEYS
+      && typeof value === "string"
+      && !(harness === "pi" && PI_PLUGIN_CREDENTIAL_KEYS.has(key))
+        ? [[key, value]]
+        : [],
     ),
   );
   if (harness === "codex" && environment?.PAPERCLIP_AI_PROVIDER_URL?.trim()) {

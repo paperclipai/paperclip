@@ -485,9 +485,25 @@ async function dispatch(
     };
   }
   if (request.command === "run.attach") {
-    requireHost();
+    const activeHost = requireHost();
     if (turnId) throw new Error("cannot attach a run during an active turn");
-    if (turnStartedInProcess) throw new Error("cannot attach another run after this sidecar started a turn");
+    if (turnStartedInProcess) {
+      const hostOpen = typeof activeHost.isClosed === "function" ? !activeHost.isClosed() : true;
+      const quietIdle =
+        hostOpen &&
+        providerTurnId === null &&
+        !providerTurnArmed &&
+        providerTurnOffer === null &&
+        tools.size === 0 &&
+        normalizingTools.size === 0 &&
+        abortedTools.size < MAX_PENDING_TOOLS &&
+        inputs.size === 0 &&
+        permissions.size === 0 &&
+        sidecarBackgroundTasks(activeHost)?.live === 0;
+      if (!quietIdle) {
+        throw new Error("cannot attach another run after this sidecar started a turn");
+      }
+    }
     const attachedTools = parseTools(request.params.tools);
     if (
       canonicalJson(attachedTools) !== canonicalJson(openParams?.tools ?? [])
@@ -496,6 +512,9 @@ async function dispatch(
     }
     const attachment = parseAcpxRunAttachment(request.params);
     if (initializedCandidateAdmission) parseAcpxCandidateStartupAdmission(initializedCandidateAdmission, { agent: initializedAgent!, model: initializedModel!, runId: attachment.runId, normalizedSessionId: openParams!.normalizedSessionId });
+    if (turnStartedInProcess && !toolUseAdmission) {
+      callIdNamespace = `r${randomUUID().replaceAll("-", "").slice(0, 12)}`;
+    }
     runId = attachment.runId;
     return {
       runId: attachment.runId,
@@ -1134,7 +1153,7 @@ function emitTurnTerminal(
   } catch {
     // The terminal stays authoritative even if the optional observation fails.
   }
-  const backgroundTasks = terminal.status === "completed" && !declinedPlan ? claudeBackgroundTasks(activeHost) : null;
+  const backgroundTasks = terminal.status === "completed" && !declinedPlan ? sidecarBackgroundTasks(activeHost) : null;
   providerTurnArmed = false;
   providerTurnOffer = initializedAgent === "claude" && (backgroundTasks?.live ?? 0) > 0 ? currentTurnId : null;
   if (providerTurnOffer === null) providerTurnArming?.();
@@ -1262,14 +1281,18 @@ async function pumpProviderTurn(currentTurnId: string, cycles: AcpxProviderCycle
 }
 
 function optionalBackgroundTasks(activeHost: AcpxRuntimeHost): { backgroundTasks?: GeneratedAcpxBackgroundTasks } {
-  const backgroundTasks = claudeBackgroundTasks(activeHost);
+  const backgroundTasks = sidecarBackgroundTasks(activeHost);
   return backgroundTasks ? { backgroundTasks } : {};
 }
 
-function claudeBackgroundTasks(activeHost: AcpxRuntimeHost): GeneratedAcpxBackgroundTasks | null {
-  if (initializedAgent !== "claude" || !toolUseAdmission?.hasRoomForAnotherTurn()) return null;
+function sidecarBackgroundTasks(activeHost: AcpxRuntimeHost): GeneratedAcpxBackgroundTasks | null {
+  if (initializedAgent === null) return null;
+  if (initializedAgent === "claude" && !toolUseAdmission?.hasRoomForAnotherTurn()) return null;
   try {
-    return readGeneratedAcpxBackgroundTasks(activeHost.backgroundTaskState());
+    const state = readGeneratedAcpxBackgroundTasks(activeHost.backgroundTaskState());
+    if (state === null) return null;
+    if (initializedAgent !== "claude" && state.live !== 0) return null;
+    return state;
   } catch {
     return null;
   }

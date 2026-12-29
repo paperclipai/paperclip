@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { DEFERRED_WAKE_CONTEXT_KEY, withQueuedCommentIdsInWakePayload } from "../../../lib/queued-comment-context.js";
 import { createAdmitWakeBehindIssueExecution, createReleaseIssueExecution } from "./use-cases.js";
 import type { AdmitWakeBehindIssueExecutionInput } from "./use-cases.js";
 import { WakeQueueApplicationError } from "./types.js";
@@ -99,6 +100,7 @@ function createFakeTransaction(overrides: Partial<WakeQueueTransaction> = {}): W
   return {
     findInvokableAgent: vi.fn(async () => AGENT),
     isCompletedOnboardingHandoffWake: vi.fn(async () => false),
+    isAuthorizedIssueTimerWake: vi.fn(async () => false),
     skipAlreadyReportedChatWake: vi.fn(async () => false),
     findNextDeferredWake: vi.fn(async () => null),
     getQueuedCommentLiveness: vi.fn(async () => ({ liveNonSelfCommentIds: [], containedSelfAuthoredComment: false })),
@@ -149,6 +151,100 @@ function createFakeRecovery(): RecoveryEscalationPort {
 }
 
 describe("releaseIssueExecution", () => {
+  const original = "original-comment";
+  const earlier = "earlier-correction";
+  const correction = "target-correction";
+
+  it.each([
+    { scenario: "intended wake", promotedIds: [original, correction] },
+    { scenario: "different wake", otherWake: true, promotedIds: [correction] },
+    { scenario: "different agent", otherAgent: true, promotedIds: [correction] },
+    {
+      scenario: "delivered correction",
+      commentIds: [original, earlier, correction],
+      deliveredIds: [original, correction],
+      promotedIds: null,
+    },
+    {
+      scenario: "discarded correction",
+      commentIds: [original, earlier, correction],
+      liveIds: [original, earlier],
+      promotedIds: null,
+    },
+    { scenario: "discard retargeted to an earlier correction", commentIds: [original, earlier], promotedIds: null },
+    { scenario: "discard left just one earlier correction", commentIds: [earlier], promotedIds: null },
+    {
+      scenario: "one of two targets remains unread after the later one was delivered",
+      commentIds: [original, earlier, correction],
+      deliveredIds: [original, correction],
+      targetIds: [earlier, correction],
+      promotedIds: [original, earlier, correction],
+    },
+  ])("releases a deferred reply with the correct context for $scenario", async ({
+    otherWake, otherAgent, commentIds = [original, correction], liveIds = commentIds,
+    deliveredIds = [original], targetIds = [correction], promotedIds,
+  }) => {
+    const wakeId = "deferred-reply-wake";
+    const candidateId = otherWake ? "another-wake" : wakeId;
+    const agentId = otherAgent ? AGENT.id : RUN.agentId;
+    const run: RunSnapshot = { ...RUN, status: "succeeded", runtimeMode: "native",
+      contextSnapshot: { issueId: ISSUE.id, skipIssueComment: true, deferredReplyWakeId: wakeId, deferredReplyCommentIds: targetIds } };
+    const payload = withQueuedCommentIdsInWakePayload({
+      issueId: ISSUE.id,
+      [DEFERRED_WAKE_CONTEXT_KEY]: { issueId: ISSUE.id, wakeReason: "issue_commented" },
+    }, commentIds);
+    const candidate = wakeCandidate({ id: candidateId, agentId, source: "on_demand", triggerDetail: "manual",
+      reason: "issue_execution_deferred", payload, queuedCommentIds: commentIds,
+      deferredContextSeed: payload[DEFERRED_WAKE_CONTEXT_KEY] as Record<string, unknown>, deferredCommentIds: commentIds });
+    const queue = [candidate];
+    const transaction = createFakeTransaction({
+      findNextDeferredWake: vi.fn(async () => queue.shift() ?? null),
+      findInvokableAgent: vi.fn(async input => ({ ...AGENT, id: input.agentId })),
+      getQueuedCommentLiveness: vi.fn(async input => ({
+        liveNonSelfCommentIds: input.retainDeliveredCommentBindings ? liveIds : liveIds.filter(id => !deliveredIds.includes(id)),
+        containedSelfAuthoredComment: false,
+        deliveredCommentIds: deliveredIds,
+      })),
+      normalizeDeferredWakeCommentIds: vi.fn(async input => {
+        const normalizedPayload = withQueuedCommentIdsInWakePayload(input.payload, input.liveCommentIds);
+        return { ...candidate, payload: normalizedPayload, queuedCommentIds: input.liveCommentIds,
+          deferredContextSeed: normalizedPayload[DEFERRED_WAKE_CONTEXT_KEY] as Record<string, unknown>,
+          deferredCommentIds: input.liveCommentIds };
+      }),
+    });
+    const release = createReleaseIssueExecution({
+      issueLock: createFakeIssueLock(createFakeHost(), transaction, { ...ISSUE, assigneeAgentId: agentId }, run),
+      recovery: createFakeRecovery(),
+    });
+
+    const result = await release({ companyId: RUN.companyId, runId: RUN.id, now: new Date() });
+
+    expect(transaction.getQueuedCommentLiveness).toHaveBeenCalledExactlyOnceWith({
+      companyId: RUN.companyId, issueId: ISSUE.id, wakeAgentId: agentId, finishingRunId: RUN.id,
+      finishingRunAgentId: RUN.agentId, queuedCommentIds: commentIds,
+      ...(!otherAgent && !otherWake ? { retainDeliveredCommentBindings: true } : {}),
+    });
+    if (!promotedIds) {
+      expect(result.outcome.kind).toBe("released");
+      expect(transaction.cancelDeferredWake).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ wakeId }));
+      expect(transaction.claimDeferredWakeForPromotion).not.toHaveBeenCalled();
+      expect(transaction.finalizePromotedWake).not.toHaveBeenCalled();
+      expect(transaction.reopenIssue).not.toHaveBeenCalled();
+      return;
+    }
+
+    expect(result.outcome.kind).toBe("promoted");
+    expect(transaction.cancelDeferredWake).not.toHaveBeenCalled();
+    expect(transaction.finalizePromotedWake).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      wakeId: candidateId,
+      deferredAgent: expect.objectContaining({ id: agentId }),
+      contextSnapshot: expect.objectContaining({
+        wakeCommentId: promotedIds.at(-1),
+        wakeCommentIds: promotedIds,
+      }),
+    }));
+  });
+
   it.each([true, false])("settles an already-reported chat wake without a run (%s)", async reported => {
     const completion = wakeCandidate({ id: "completion-wake", reason: "chat_task_completed", wakeReason: "chat_task_completed" });
     const queue = [completion];
@@ -583,6 +679,26 @@ describe("releaseIssueExecution", () => {
     const release = createReleaseIssueExecution({
       issueLock: createFakeIssueLock(createFakeHost(), transaction, { ...ISSUE,
         originKind: scenario === "ordinary-task" ? "manual" : "onboarding_first_task",
+        status: scenario === "cancelled" ? "cancelled" : "done" }),
+      recovery: createFakeRecovery(),
+    });
+    const result = await release({ companyId: RUN.companyId, runId: RUN.id, now: new Date() });
+    expect(result.outcome.kind).toBe(scenario === "verified" ? "promoted" : "released");
+    expect(transaction.reopenIssue).not.toHaveBeenCalled();
+    expect(transaction.finalizePromotedWake).toHaveBeenCalledTimes(scenario === "verified" ? 1 : 0);
+    expect(transaction.cancelDeferredWake).toHaveBeenCalledTimes(scenario === "verified" ? 0 : 1);
+  });
+
+  it.each(["verified", "unverified", "cancelled"])("handles a deferred issue timer wake on a terminal task: %s", async scenario => {
+    const queue = [wakeCandidate({ agentId: ISSUE.assigneeAgentId!, requestedByActorType: "system",
+      reason: "issue_timer_due", wakeReason: "issue_timer_due",
+      deferredContextSeed: { source: "issue.timer", taskTimer: { timerId: "timer-1" } } })];
+    const transaction = createFakeTransaction({
+      findNextDeferredWake: vi.fn(async () => queue.shift() ?? null),
+      isAuthorizedIssueTimerWake: vi.fn(async () => scenario !== "unverified"),
+    });
+    const release = createReleaseIssueExecution({
+      issueLock: createFakeIssueLock(createFakeHost(), transaction, { ...ISSUE,
         status: scenario === "cancelled" ? "cancelled" : "done" }),
       recovery: createFakeRecovery(),
     });

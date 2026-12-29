@@ -723,21 +723,23 @@ describe("a source whose provider session ended with a failed terminal", () => {
   // to that owner's state root and fail every later message the same way.
   it("continues the task in a fresh provider session with the same workspace", () => {
     const current = execution(currentRunId);
-    const source = { ...previousRun(), errorCode: "native_provider_terminal_failed" };
-    expect(rebindNativeSessionCheckpoint({ previousRun: source, currentExecution: current })).toBeNull();
-    const buildExecution = vi.fn(({ normalizedSessionId: sessionId, resumedSession }) => {
-      const built = execution(currentRunId);
-      built.session.normalizedSessionId = sessionId;
-      built.task.prompt = resumedSession ? "wake delta" : "original goal and complete handoff";
-      return built;
-    });
-    const result = buildNativeExecutionWithCheckpoint({ previousRun: source, normalizedSessionId, buildExecution });
-    expect(result.checkpoint).toBeNull();
-    expect(result.normalizedSessionId).not.toBe(normalizedSessionId);
-    expect(result.execution.session.normalizedSessionId).toBe(result.normalizedSessionId);
-    expect(result.execution.task.prompt).toContain("complete handoff");
-    expect(result.execution.binding.executionWorkspaceId).toBe(current.binding.executionWorkspaceId);
-    expect(result.execution.workspace).toEqual(current.workspace);
+    for (const errorCode of ["native_provider_terminal_failed", "acpx_stalled_tool"]) {
+      const source = { ...previousRun(), errorCode };
+      expect(rebindNativeSessionCheckpoint({ previousRun: source, currentExecution: current }), errorCode).toBeNull();
+      const buildExecution = vi.fn(({ normalizedSessionId: sessionId, resumedSession }) => {
+        const built = execution(currentRunId);
+        built.session.normalizedSessionId = sessionId;
+        built.task.prompt = resumedSession ? "wake delta" : "original goal and complete handoff";
+        return built;
+      });
+      const result = buildNativeExecutionWithCheckpoint({ previousRun: source, normalizedSessionId, buildExecution });
+      expect(result.checkpoint).toBeNull();
+      expect(result.normalizedSessionId).not.toBe(normalizedSessionId);
+      expect(result.execution.session.normalizedSessionId).toBe(result.normalizedSessionId);
+      expect(result.execution.task.prompt).toContain("complete handoff");
+      expect(result.execution.binding.executionWorkspaceId).toBe(current.binding.executionWorkspaceId);
+      expect(result.execution.workspace).toEqual(current.workspace);
+    }
   });
 
   it("still resumes a source whose provider terminal is not a failed session", () => {
@@ -3937,7 +3939,10 @@ describe("buildNativeExecutionInput wake projection", () => {
     ["a task comment", { conversationMode: false }, false],
     ["another chat wake", { wakePayload: { reason: "issue_children_completed" } }, false],
     ["a chat plan turn", { issue: { id: issueId, identifier: "DOT-146", title: "Chat", description: null, workMode: "planning" }, planningContext: { documentId: null, baseRevisionId: null, baseRevisionNumber: 0, markdown: "", sha256: `sha256:${"b".repeat(64)}`, reviewContext: {} } }, false],
-    ["another provider", { provider: "opencode", model: "openrouter/z-ai/glm-5.2" }, false],
+    ["an OpenCode chat message", { provider: "opencode", model: "openrouter/z-ai/glm-5.2" }, true],
+    ["a Grok chat message", { provider: "acpx", acpxAgent: "grok", model: "grok-4.7" }, true],
+    ["an Antigravity chat message", { provider: "acpx", acpxAgent: "antigravity", model: "gemini-3.1-pro-low" }, true],
+    ["another provider", { provider: "acpx", acpxAgent: "pi", model: "openrouter/z-ai/glm-5.2" }, false],
   ] as const)("allows a direct reply without a report for %s only when it is safe", (_name, overrides, expected) => {
     const input = buildNativeExecutionInput({
       companyId,

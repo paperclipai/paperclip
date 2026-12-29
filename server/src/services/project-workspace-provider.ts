@@ -359,3 +359,23 @@ export function evaluateRetainedPluginTaskWorkspaceOwnership(input: {
   }
   return "compatible";
 }
+
+/**
+ * The environment that holds a retained plugin task workspace when it is not
+ * the run's environment. Only a complete Runner owner record proves where the
+ * files are; anything else stays an ownership refusal.
+ */
+export function readRetainedPluginTaskWorkspaceElsewhere(input: {
+  workspace: { providerType: string; metadata?: Record<string, unknown> | null };
+  agentId: string;
+  environmentId: string;
+}): { environmentId: string; byAnotherAgent: boolean } | null {
+  if (input.workspace.providerType !== "adapter_managed") return null;
+  const owner = parseObject(input.workspace.metadata?.runnerTaskWorkspaceOwner);
+  const ownerAgentId = nonEmptyTrimmedString(owner.agentId);
+  const ownerEnvironmentId = nonEmptyTrimmedString(owner.environmentId);
+  if (!ownerAgentId || !ownerEnvironmentId
+    || !nonEmptyTrimmedString(owner.pluginKey) || !nonEmptyTrimmedString(owner.driverKey)) return null;
+  if (ownerEnvironmentId === input.environmentId) return null;
+  return { environmentId: ownerEnvironmentId, byAnotherAgent: ownerAgentId !== input.agentId };
+}

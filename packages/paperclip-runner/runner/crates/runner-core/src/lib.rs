@@ -24,6 +24,7 @@ mod credential_write_back;
 mod cursor_cloud_proxy;
 pub mod dot_provider_backend;
 pub mod durable;
+mod earlier_turn_answers;
 pub mod external_provider_backend;
 pub mod fake_harness;
 mod generated_acpx_profiles;

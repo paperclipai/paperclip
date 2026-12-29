@@ -31,6 +31,9 @@ const ACTIONS_BY_ENDPOINT: Record<string, Record<string, CloudControlAction>> = 
     POST: "task-drain:start",
     DELETE: "task-drain:stop",
   },
+  "/api/instance/managed-config": {
+    PUT: "managed-config:apply",
+  },
   "/api/instance/lifecycle": {
     GET: "lifecycle:read",
   },

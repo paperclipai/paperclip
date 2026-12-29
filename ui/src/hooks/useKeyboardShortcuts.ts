@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import {
   focusPageSearchShortcutTarget,
   hasBlockingShortcutDialog,
+  isShortcutBlockedByDialog,
   isKeyboardShortcutTextInputTarget,
   isMacPlatform,
   resolveIssueDetailGoKeyAction,
@@ -64,7 +65,7 @@ export function useKeyboardShortcuts({
           ctrlKey: e.ctrlKey,
           altKey: e.altKey,
           target: e.target,
-          hasOpenDialog: hasBlockingShortcutDialog(),
+          hasOpenDialog: isShortcutBlockedByDialog(e.target),
         });
         if (chordAction === "arm") {
           armGoChord();

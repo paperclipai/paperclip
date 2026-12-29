@@ -44,7 +44,7 @@ describe("index.css mobile toolbar wrapping and bottom-nav clearance", () => {
     const mobileBlocks = readMediaBlocks(css, "width\\s*<\\s*48rem");
     const combined = mobileBlocks.map((block) => block.body).join("\n");
     expect(combined).toMatch(/\.design-toolbar-actions\s*\{[^}]*flex-wrap:\s*wrap;[^}]*min-width:\s*0;[^}]*max-width:\s*100%;/s);
-    expect(combined).toMatch(/\[data-canonical-toolbar="inbox"\]\s*\[data-toolbar-search\]\s*\{[^}]*width:\s*100%;/s);
+    expect(combined).toMatch(/\[data-canonical-toolbar="inbox"\]\s*\[data-toolbar-search\]:not\(\[data-toolbar-search-expandable="true"\]\),\s*\[data-canonical-toolbar="inbox"\]\s*\[data-toolbar-search\]\[data-toolbar-search-expandable="true"\]\[data-expanded="true"\]\s*\{[^}]*width:\s*100%;/s);
   });
 
   it("collapses hidden .agents-org-controls-reveal on mobile list view", () => {

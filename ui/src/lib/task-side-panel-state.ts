@@ -35,7 +35,7 @@ export type TaskSidePanelTabPayload =
   | { kind: "properties" }
   | { kind: "subtasks" }
   | { kind: "artifacts" }
-  | { kind: "agent-tasks" }
+  | { kind: "agent-tasks"; taskRef?: string; taskTitle?: string | null }
   | { kind: "attachment"; attachmentId: string }
   | { kind: "skill"; skillId: string }
   | { kind: "record"; recordId: string }
@@ -100,7 +100,11 @@ function parsePayload(value: unknown): TaskSidePanelTabPayload | null {
   if (kind === "properties") return { kind };
   if (kind === "subtasks") return { kind };
   if (kind === "artifacts") return { kind };
-  if (kind === "agent-tasks") return { kind };
+  if (kind === "agent-tasks") {
+    return typeof input.taskRef === "string" && input.taskRef.length > 0
+      ? { kind, taskRef: input.taskRef, taskTitle: nullableString(input.taskTitle) ?? null }
+      : { kind };
+  }
   if (kind === "attachment") {
     return typeof input.attachmentId === "string" && input.attachmentId.length > 0 ? { kind, attachmentId: input.attachmentId } : null;
   }

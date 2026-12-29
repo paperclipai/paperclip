@@ -2,6 +2,7 @@ import { and, asc, eq, gte, inArray, notInArray, sql } from "drizzle-orm";
 import { agents, companies, heartbeatRuns, type Db } from "@paperclipai/db";
 import { instanceSettingsService, isTruthyRuntimeEnvValue, resolveWorktreeRunExecutionActivation } from "./instance-settings.js";
 import { maxConcurrentRunsSql } from "./heartbeat/timer-policy.js";
+import { excludeWaitingMuseRuns } from "../modules/external-agents/index.js";
 
 export const QUEUED_RUN_REDRIVE_AFTER_MS = 60_000;
 export const QUEUED_RUN_REDRIVE_MAX_INTERVAL_MS = 15 * 60_000;
@@ -24,7 +25,7 @@ type PageCursor = UndispatchedQueuedRunCursor;
 
 /** One page of undispatched queued runs. Live runs are counted once per agent. */
 export function undispatchedQueuedRunPageQuery(db: Db, companyId: string | undefined, createdAfter: Date | null | undefined,
-  after: PageCursor | null, limit: number) {
+  after: PageCursor | null, limit: number, forRedrive = false) {
   const liveRuns = db.select({ companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
     count: sql<number>`count(*)`.as("live_count") }).from(heartbeatRuns)
     .where(and(inArray(heartbeatRuns.status, ["running", "scheduled_retry"]),
@@ -43,6 +44,7 @@ export function undispatchedQueuedRunPageQuery(db: Db, companyId: string | undef
     .leftJoin(liveRuns, and(eq(liveRuns.companyId, heartbeatRuns.companyId), eq(liveRuns.agentId, heartbeatRuns.agentId)))
     .where(and(
       eq(heartbeatRuns.status, "queued"),
+      forRedrive ? excludeWaitingMuseRuns(db) : undefined,
       companyId ? eq(heartbeatRuns.companyId, companyId) : undefined,
       createdAfter ? gte(heartbeatRuns.createdAt, createdAfter) : undefined,
       eq(companies.status, "active"),
@@ -59,24 +61,19 @@ export function undispatchedQueuedRunPageQuery(db: Db, companyId: string | undef
     .limit(limit);
 }
 
-async function listUndispatchedQueuedRunPage(db: Db, companyId: string | undefined, createdAfter: Date | null | undefined,
-  after: PageCursor | null, limit: number): Promise<Array<UndispatchedQueuedRun & { cursorAt: string }>> {
-  return undispatchedQueuedRunPageQuery(db, companyId, createdAfter, after, limit);
-}
-
-/** Every undispatched queued run, read page by page with no cap; one
+/** Every queued run eligible for redrive, read page by page with no cap; one
  * company's runs when `companyId` is given. `createdAfter` is the worktree
  * execution cutoff: dispatch never starts a run created before it. */
 export async function listUndispatchedQueuedRuns(db: Db,
   options: { companyId?: string; createdAfter?: Date | null; pageSize?: number } = {}):
   Promise<UndispatchedQueuedRun[]> {
-  return (await readUndispatchedQueuedRuns(db, options)).runs;
+  return (await readUndispatchedQueuedRuns(db, { ...options, forRedrive: true })).runs;
 }
 
 /** Reads from `after` until the set ends or `maxRuns` rows were read. `next`
  * is where a later read continues, or null when the set was read to its end. */
 export async function readUndispatchedQueuedRuns(db: Db, options: { companyId?: string; createdAfter?: Date | null;
-  pageSize?: number; after?: UndispatchedQueuedRunCursor | null; maxRuns?: number } = {}):
+  pageSize?: number; after?: UndispatchedQueuedRunCursor | null; maxRuns?: number; forRedrive?: boolean } = {}):
   Promise<{ runs: UndispatchedQueuedRun[]; next: UndispatchedQueuedRunCursor | null }> {
   const pageSize = options.pageSize ?? UNDISPATCHED_PAGE_SIZE;
   const maxRuns = options.maxRuns ?? Number.POSITIVE_INFINITY;
@@ -84,7 +81,8 @@ export async function readUndispatchedQueuedRuns(db: Db, options: { companyId?: 
   let after: PageCursor | null = options.after ?? null;
   for (;;) {
     const want = Math.min(pageSize, maxRuns - runs.length);
-    const page = await listUndispatchedQueuedRunPage(db, options.companyId, options.createdAfter, after, want);
+    // A connection awaiting repair must remain visible in ownership diagnostics.
+    const page = await undispatchedQueuedRunPageQuery(db, options.companyId, options.createdAfter, after, want, options.forRedrive);
     runs.push(...page.map(({ cursorAt: _cursorAt, ...run }) => run));
     if (page.length < want) return { runs, next: null };
     const last = page[page.length - 1]!;
