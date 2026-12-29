@@ -11,8 +11,6 @@ import { Search } from "./Search";
 import { Approvals } from "./Approvals";
 import { ApprovalDetail } from "./ApprovalDetail";
 import { Companies } from "./Companies";
-import { BoardChat } from "./BoardChat";
-import { resolveActiveBoardIssueId } from "./board-chat-readiness";
 import { Responsibilities } from "./Responsibilities";
 import { ResponsibilityDetail } from "./ResponsibilityDetail";
 import { queryKeys } from "../lib/queryKeys";
@@ -85,7 +83,7 @@ vi.mock("../context/DialogContext", () => ({
   useDialogState: () => ({ onboardingOpen: false }),
 }));
 vi.mock("../context/SidebarContext", () => ({ useSidebar: () => ({ isMobile: false }) }));
-vi.mock("../hooks/useCloudInstance", () => ({ useCloudInstance: () => null }));
+vi.mock("../hooks/useDeploymentHealth", () => ({ useDeploymentHealth: () => null }));
 vi.mock("../hooks/useCompanyLifecycleAccess", () => ({
   useCompanyLifecycleAccess: () => ({ accessFor: () => ({ canArchive: false, canDelete: false }) }),
 }));
@@ -203,7 +201,7 @@ function never<T>() {
   return new Promise<T>(() => {});
 }
 
-describe("Search, Approvals, ApprovalDetail, Companies, BoardChat, Responsibilities, and ResponsibilityDetail readiness", () => {
+describe("Search, Approvals, ApprovalDetail, Companies, Responsibilities, and ResponsibilityDetail readiness", () => {
   let container: HTMLDivElement;
   let root: Root;
   let queryClient: QueryClient;
@@ -417,78 +415,6 @@ describe("Search, Approvals, ApprovalDetail, Companies, BoardChat, Responsibilit
     expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(true);
   });
 
-  it("gates BoardChat on agents, issues, and comments, caches goals 60s, and renders error UI on failure", async () => {
-    const agentsReq = deferred<Array<Record<string, unknown>>>();
-    const issuesReq = deferred<Array<Record<string, unknown>>>();
-    const commentsReq = deferred<Array<Record<string, unknown>>>();
-    state.listAgents.mockReturnValue(agentsReq.promise);
-    state.listCompactIssues.mockReturnValue(issuesReq.promise);
-    state.listIssueComments.mockReturnValue(commentsReq.promise);
-
-    await renderPage(<TooltipProvider><BoardChat /></TooltipProvider>);
-    expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(false);
-    const goalsEntry = queryClient.getQueryCache().find({ queryKey: queryKeys.goals.list("company-1") });
-    expect((goalsEntry?.options as { staleTime?: number } | undefined)?.staleTime).toBe(60_000);
-
-    await act(async () => {
-      agentsReq.resolve([{ id: "ceo-1", name: "CEO", role: "ceo", status: "active" }]);
-      issuesReq.resolve([{ id: "board-1", title: "Conference Room Operations", status: "in_progress" }]);
-      await Promise.all([agentsReq.promise, issuesReq.promise]);
-    });
-    expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(false);
-
-    await act(async () => {
-      commentsReq.resolve([{ id: "c-1", body: "Hello", authorUserId: "user-1", authorAgentId: null, createdAt: "2026-01-01T00:00:00Z" }]);
-      await commentsReq.promise;
-    });
-    await vi.waitFor(() => {
-      expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(true);
-    });
-
-    vi.useFakeTimers();
-    try {
-      state.listAgents.mockResolvedValue([{ id: "ceo-1", name: "CEO", role: "ceo", status: "active" }]);
-      state.listCompactIssues.mockResolvedValue([]);
-      queryClient.clear();
-      await act(async () => root.unmount());
-      root = createRoot(container);
-      await renderPage(<TooltipProvider><BoardChat /></TooltipProvider>);
-      await act(async () => { await Promise.resolve(); });
-      expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(false);
-      await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
-      expect(container.textContent).toContain("Welcome to");
-      expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(true);
-    } finally {
-      vi.useRealTimers();
-    }
-
-    state.listAgents.mockResolvedValue([]);
-    state.listCompactIssues.mockRejectedValue(new Error("issues failed"));
-    queryClient.clear();
-    await act(async () => root.unmount());
-    root = createRoot(container);
-    await renderPage(<TooltipProvider><BoardChat /></TooltipProvider>);
-    await vi.waitFor(() => {
-      expect(container.querySelector('[data-query-view="error"]')).not.toBeNull();
-      expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(true);
-    });
-
-    state.selectedCompanyId = null;
-    state.companiesLoading = true;
-    await renderPage(<TooltipProvider><BoardChat /></TooltipProvider>);
-    expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(false);
-    state.companiesLoading = false;
-    await renderPage(<TooltipProvider><BoardChat /></TooltipProvider>);
-    expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(true);
-
-    const streamed = { companyId: "company-1", issueId: "board-streamed", createdAtFetchStartSeq: 2 };
-    expect(resolveActiveBoardIssueId("company-1", null, streamed, 1)).toBe("board-streamed");
-    expect(resolveActiveBoardIssueId("company-1", null, streamed, 2)).toBe("board-streamed");
-    expect(resolveActiveBoardIssueId("company-1", null, streamed, 3)).toBeNull();
-    expect(resolveActiveBoardIssueId("company-2", null, streamed, 2)).toBeNull();
-    expect(resolveActiveBoardIssueId("company-1", "board-live", streamed, 2)).toBe("board-live");
-  });
-
   it("gates Responsibilities without parent/child collisions and renders error UI on viewer or overview failure", async () => {
     const overviewReq = deferred<Record<string, unknown>>();
     state.responsibilitiesOverview.mockReturnValue(overviewReq.promise);
@@ -514,55 +440,9 @@ describe("Search, Approvals, ApprovalDetail, Companies, BoardChat, Responsibilit
     expect(state.usePageContentReady.mock.calls.at(-1)?.[2]).toEqual({ enabled: true });
   });
 
-  it("gates ResponsibilityDetail across experimental settings, legacy detail/error, and coordination delegation", async () => {
-    const experimentalReq = deferred<{ enableRecords: boolean }>();
-    const detailReq = deferred<Record<string, unknown>>();
-    state.getExperimental.mockReturnValue(experimentalReq.promise);
-    state.getResponsibility.mockReturnValue(detailReq.promise);
-    await renderPage(
-      <MemoryRouter initialEntries={["/responsibilities/resp-1"]}>
-        <Routes><Route path="/responsibilities/:responsibilityId" element={<ResponsibilityDetail />} /></Routes>
-      </MemoryRouter>,
-    );
-    expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(false);
-
-    await act(async () => {
-      experimentalReq.resolve({ enableRecords: false });
-      await experimentalReq.promise;
-    });
-    await vi.waitFor(() => expect(state.getResponsibility).toHaveBeenCalledWith("resp-1"));
-    expect(state.usePageContentReady.mock.calls.filter((c) => c[2]?.enabled !== false).at(-1)?.[0]).toBe(false);
-
-    await act(async () => {
-      detailReq.resolve({ id: "resp-1", companyId: "company-1", ownerUserId: "user-1", title: "Release quality", status: "active" });
-      await detailReq.promise;
-    });
-    await vi.waitFor(() => {
-      expect(container.querySelector('[data-testid="responsibility-detail-body"]')?.textContent).toBe("Release quality");
-      expect(state.usePageContentReady.mock.calls.filter((c) => c[2]?.enabled !== false).at(-1)?.[0]).toBe(true);
-    });
-
-    state.getExperimental.mockResolvedValue({ enableRecords: false });
-    state.getResponsibility.mockRejectedValue(new ApiError("boom", 500, { error: "boom" }));
-    queryClient.clear();
-    await act(async () => root.unmount());
-    root = createRoot(container);
-    await renderPage(
-      <MemoryRouter initialEntries={["/responsibilities/resp-err"]}>
-        <Routes><Route path="/responsibilities/:responsibilityId" element={<ResponsibilityDetail />} /></Routes>
-      </MemoryRouter>,
-    );
-    await vi.waitFor(() => {
-      expect(container.querySelector('[data-query-view="error"]')).not.toBeNull();
-      expect(state.usePageContentReady.mock.calls.filter((c) => c[2]?.enabled !== false).at(-1)?.[0]).toBe(true);
-    });
-
+  it("delegates ResponsibilityDetail readiness to coordination view", async () => {
     const coordinationReq = deferred<Record<string, unknown>>();
-    state.getExperimental.mockResolvedValue({ enableRecords: true });
     state.getCoordinationOverview.mockReturnValue(coordinationReq.promise);
-    queryClient.clear();
-    await act(async () => root.unmount());
-    root = createRoot(container);
     await renderPage(
       <MemoryRouter initialEntries={["/responsibilities/resp-1"]}>
         <Routes><Route path="/responsibilities/:responsibilityId" element={<ResponsibilityDetail />} /></Routes>

@@ -2,7 +2,7 @@ import { AcpxRecoveryIdentityMismatch, assertAcpxProviderSessionIds } from "./re
 import { admitAcpxSessionContext } from "./session-context-admission.js";
 import { createKimiInstructionAdmission } from "./kimi-instructions.js";
 import { kimiReadOnlyPermissionAllowed } from "./kimi-config.js";
-import { createGrokLiveSteering, grokInterjectRequest, type GrokLiveSteering } from "./grok-live-steering.js";
+import { createGrokLiveSteering, grokBackgroundCommandRequest, grokInterjectRequest, type GrokLiveSteering } from "./grok-live-steering.js";
 import { createGrokPromptUsageCollector } from "./grok-usage.js";
 import { resolveGrokDisableWebSearch } from "./grok-web-search.js";
 import { resolveGrokEffort, createGrokEffortAdmission } from "./grok-effort.js";
@@ -11,6 +11,8 @@ import { createGrokSubagentProtocolGuard } from "./grok-subagent-protocol.js";
 import { resolveClaudeEffort, createClaudeEffortAdmission } from "./claude-effort.js";
 import { CLAUDE_ASYNC_TASKS_CAPABILITY } from "./claude-background-tasks.js";
 import { ClaudeProviderCycles } from "./claude-provider-turns.js";
+import { createAcpxInlineImageTracker, type AcpxInlineImageTracker } from "./acp-inline-images.js";
+import { createAcpxProviderBackgroundTracker, type AcpxProviderBackgroundTracker } from "./provider-background-work.js";
 import { ANTIGRAVITY_MODEL_UNAVAILABLE, acpxProviderFailure, acpxTypedSessionFailureClientCapabilities, acpxTypedTerminalSessionFailure, type AcpxTerminalSessionFailure } from "./provider-failure.js";
 import type { QualifiedAcpxAgent } from "./qualified-profiles.js";
 import { AcpxTurnSettledError, type AcpxTurnControlMode } from "./turn-controls.js";
@@ -135,11 +137,12 @@ interface AcpxRuntimeExtensionBoundary {
   active: AcpxRuntimeExtensionTurn | null;
   sessionIds: Set<string>;
   steering: AcpxRuntimeSteeringCapability | null;
+  backgroundCommand?: (sessionId: string, toolCallId: string) => void;
   /** The started turn whose first session/prompt request is not yet written. */
   promptDispatch: { turn: AcpxRuntimeExtensionTurn; journal: AcpxTurnDispatchJournal; failure?: { error: unknown } } | null;
 }
 
-const CLAUDE_STEERING_REMINDER = "<system-reminder>The user sent this message while you work. Before your next tool call, write one short message to the user that says what you understood or changed. Then continue. If a command moved to the background, its result arrives by itself: do not start another command only to wait for it, and do not tell the user about background commands or their notices.</system-reminder>";
+const CLAUDE_STEERING_REMINDER = "<system-reminder>The user sent this message while you work. Before your next tool call, write one short message to the user that says what you understood or changed. Then continue. The person keeps only your final response of this turn; the messages before it fold away with the work. If you already answered an earlier message in this turn, put that answer into the final response again, complete. If a command moved to the background, its result arrives by itself: do not start another command only to wait for it, and do not tell the user about background commands or their notices.</system-reminder>";
 
 function activeTurnControlRequest(agent: QualifiedAcpxAgent, mode: AcpxTurnControlMode, sessionId: string, text: string): {
   method: string;
@@ -521,10 +524,13 @@ export async function openQualifiedAcpxRuntime(
   const extensionRequests = new Set(extensionProfile.extensionRequests);
   const extensionNotifications = new Set(extensionProfile.extensionNotifications);
   const promptUsage = options.profile.agent === "grok" ? createGrokPromptUsageCollector() : undefined;
-  const grokSteering = options.profile.agent === "grok" ? createGrokLiveSteering((sessionId) => {
+  const grokSteering = options.profile.agent === "grok" ? createGrokLiveSteering({
     // ACPX can cancel only its own prompt, and this turn has none.
-    const input = agentProcess?.stdin;
-    if (input?.writable) input.write(`${JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } })}\n`);
+    cancelStrayTurn: (sessionId) => {
+      const input = agentProcess?.stdin;
+      if (input?.writable) input.write(`${JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } })}\n`);
+    },
+    backgroundCommand: (sessionId, toolCallId) => extensionBoundary.backgroundCommand?.(sessionId, toolCallId),
   }) : null;
   let agentProcess: ChildProcess | null = null;
   const promptReceipts = createAcpxPromptReceiptCollector(options.profile.agent);
@@ -543,9 +549,15 @@ export async function openQualifiedAcpxRuntime(
   const extensionBoundary: AcpxRuntimeExtensionBoundary = {
     active: null, sessionIds: new Set(), steering: null, promptDispatch: null,
   };
+  const inlineImages = createAcpxInlineImageTracker(options.cwd);
+  const providerBackgroundWork =
+    options.profile.agent !== "claude" && options.profile.agent !== "grok"
+      ? createAcpxProviderBackgroundTracker(options.profile.agent)
+      : null;
   const providerCycles = options.profile.agent === "claude" ? new ClaudeProviderCycles({
     sessionId: () => extensionBoundary.sessionIds.values().next().value ?? null,
     promptActive: () => extensionBoundary.active !== null && extensionBoundary.active !== providerCycleTurn.active,
+    cwd: options.cwd,
   }) : null;
   const ownsExtensionTurn = (active: AcpxRuntimeExtensionTurn, params: Record<string, unknown>): boolean =>
     extensionBoundary.active === active && !active.signal.aborted
@@ -643,6 +655,7 @@ export async function openQualifiedAcpxRuntime(
       ? "approve-reads"
       : options.permissionMode,
     elicitationModes: ["form"],
+    ...(options.profile.agent === "grok" ? { terminal: false } : {}),
     clientCapabilities: acpxTypedSessionFailureClientCapabilities(
       options.clientCapabilities,
       providerCycles ? [CLAUDE_ASYNC_TASKS_CAPABILITY] : [],
@@ -773,6 +786,8 @@ export async function openQualifiedAcpxRuntime(
       }
       permissionReplies.observe(direction, message);
       grokSteering?.observe(direction, message);
+      providerBackgroundWork?.observe(direction, message);
+      inlineImages.observe(direction, message);
       const active = extensionBoundary.active;
       // ACPX calls this synchronously before it writes an outbound message to
       // the provider stream, so the record is durable before the prompt leaves.
@@ -801,6 +816,7 @@ export async function openQualifiedAcpxRuntime(
       commandLaunches.count += 1;
       // Each stdio connection starts with fresh Copilot admission state.
       copilotPolicy?.connect();
+      providerBackgroundWork?.connect();
       modelGate.connect();
       bootRpcStartedAt.clear();
       claudePlanModeTracker?.connect();
@@ -1052,6 +1068,8 @@ export async function openQualifiedAcpxRuntime(
       promptReceipts,
       providerCycles ? { cycles: providerCycles, turn: providerCycleTurn } : null,
       grokSteering,
+      inlineImages,
+      providerBackgroundWork,
     );
   } catch (error) {
     const cleanupReason = "ACPX runtime identity validation failed";
@@ -1514,10 +1532,18 @@ function runtimePort(
   promptReceipts?: ReturnType<typeof createAcpxPromptReceiptCollector>,
   providerCycles?: { cycles: ClaudeProviderCycles; turn: { active: AcpxRuntimeExtensionTurn | null } } | null,
   grokSteering?: GrokLiveSteering | null,
+  inlineImages?: AcpxInlineImageTracker | null,
+  providerBackgroundWork?: AcpxProviderBackgroundTracker | null,
 ): AcpxRuntimePort {
   extensionBoundary.sessionIds = new Set([identity.backendSessionId]);
   let cycleStream: AcpxProviderCycleStream | null = null;
   let extensionControls: Promise<void> = Promise.resolve();
+  extensionBoundary.backgroundCommand = (sessionId, toolCallId) => {
+    if (!extensionBoundary.active || extensionBoundary.active.signal.aborted) return;
+    void runtime.requestExtension?.({
+      handle, ...grokBackgroundCommandRequest(sessionId, toolCallId), sessionMode: "persistent",
+    }).catch(() => undefined);
+  };
   const controlActiveTurn = (mode: AcpxTurnControlMode, text: string, requestId: string): Promise<void> => {
     const active = extensionBoundary.active;
     const supported = mode === "steer"
@@ -1815,7 +1841,27 @@ function runtimePort(
         : structuredClone(goalState.capability);
     },
     backgroundTaskState() {
-      return providerCycles?.cycles.backgroundTasks() ?? null;
+      if (
+        providerProcessLost ||
+        runtimeClosed ||
+        runtimeCloseAttempt !== undefined ||
+        extensionBoundary.active !== null
+      ) {
+        return null;
+      }
+      if (agent === "claude") {
+        return providerCycles?.cycles.backgroundTasks() ?? null;
+      }
+      if (agent === "grok") {
+        return grokSteering && !grokSteering.hasBackgroundedWork() ? { live: 0 } : null;
+      }
+      if (agent === "copilot" && copilotPolicy?.violation) {
+        return null;
+      }
+      if (providerBackgroundWork && !providerBackgroundWork.isQuiet()) {
+        return null;
+      }
+      return { live: 0 };
     },
     providerCycles() {
       providerCycles?.cycles.subscribe();
@@ -1935,6 +1981,7 @@ function runtimePort(
       promptUsage?.begin(input.requestId, identity.backendSessionId);
       promptReceipts?.begin(input.requestId, identity.backendSessionId);
       grokSteering?.begin(identity.backendSessionId);
+      inlineImages?.begin(identity.backendSessionId);
       // A guardian can outlive the provider while ACP awaits a callback.
       // Native exit or a typed ACP agent disconnect retires this turn; losing
       // the controller connection must preserve deliverable input instead.
@@ -2031,13 +2078,27 @@ function runtimePort(
         },
         events: (async function* () {
           const iterator = guarded.events[Symbol.asyncIterator]();
+          let yieldedTextChunkCount = 0;
           try {
             for (;;) {
               const next = await abortableExtensionResult(iterator.next(), providerDeath.signal);
               if (next.done) break;
               approval.signal.throwIfAborted();
+              if (inlineImages) {
+                for (const imageEvent of await inlineImages.drainReady(yieldedTextChunkCount)) {
+                  yield imageEvent;
+                }
+              }
               if (grokSteering) yield* grokSteering.takeReads();
               yield next.value;
+              if (next.value.type === "text_delta" && next.value.stream !== "thought") {
+                yieldedTextChunkCount += 1;
+              }
+            }
+            if (inlineImages) {
+              for (const imageEvent of await inlineImages.drainRemaining()) {
+                yield imageEvent;
+              }
             }
           } catch (error) {
             approval.signal.throwIfAborted();

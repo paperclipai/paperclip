@@ -31,10 +31,10 @@ export function ExperimentalDecChatLayoutSetting() {
       }
     >
       <p id="experimental-dec-chat-layout-description">
-        Replace the desktop agent chat sidebar list with a top-navigation agent picker, while keeping the 3D agent watching your cursor for the active conversation.
+        Show a pinned agent avatar grid at the top of the sidebar above New task (pin agents, drag to reorder, auto-surface unread, or add with +), and replace the desktop agent chat sidebar list with a top-navigation agent picker while keeping the 3D agent watching your cursor for the active conversation.
       </p>
       <p className="text-xs">
-        Applies immediately in this browser. Clicking Chat still opens your default agent first.
+        Applies immediately in this browser. Uses your existing pinned agent chats, and clicking Chat still opens your default agent first.
       </p>
       {failed && (
         <p role="alert" className="mt-3 text-sm text-destructive">

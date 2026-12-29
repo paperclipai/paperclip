@@ -10,6 +10,7 @@ export { instanceUserRoles } from "./instance_user_roles.js";
 export { chatVoiceCallbacks } from "./chat_voice_callbacks.js";
 export { userSidebarPreferences } from "./user_sidebar_preferences.js";
 export { agents } from "./agents.js";
+export { agentAccessMembers } from "./agent_access_members.js";
 export { builtInManagedResources } from "./built_in_managed_resources.js";
 export { agentMemberships } from "./agent_memberships.js";
 export { boardApiKeys } from "./board_api_keys.js";
@@ -67,6 +68,7 @@ export {
 } from "./responsibility_reporting.js";
 export { folders } from "./folders.js";
 export { issues } from "./issues.js";
+export { issueTimers, type IssueTimerRow, type NewIssueTimerRow } from "./issue_timers.js";
 export { issueAccessGrants } from "./issue_access_grants.js";
 export { issueWatchdogs } from "./issue_watchdogs.js";
 export { issuePlanDecompositions } from "./issue_plan_decompositions.js";
@@ -90,6 +92,7 @@ export {
 } from "./chat_channels.js";
 export { issueRelations } from "./issue_relations.js";
 export { routines, routineRevisions, routineTriggers, routineWebhookTestReceipts, routineRuns } from "./routines.js";
+export { routineAccessMembers } from "./routine_access_members.js";
 export { companyRoutineTemplates } from "./company_routine_templates.js";
 export {
   cases,
@@ -236,7 +239,10 @@ export { aiConnectionDefaults } from "./ai_connection_defaults.js";
 export { aiProviderDefaults } from "./ai_provider_defaults.js";
 export * from "./email.js";
 export { announcementDismissals, announcementPublications } from "./announcement_dismissals.js";
-export { chatTaskHandoffs, chatCompletionDeliveries } from "./chat_completion_deliveries.js";
+export { chatTaskHandoffs, chatTaskFollows, chatCompletionDeliveries } from "./chat_completion_deliveries.js";
+export { userPresence } from "./user_presence.js";
+export { chatUpdatePreferences } from "./chat_update_preferences.js";
+export { issueCommentReactions } from "./issue_comment_reactions.js";
 
 export { agentInstructionRevisions, agentInstructionHeads, agentInstructionWorkingCopies } from "./agent_instruction_revisions.js";
 export { agentFileRoots, type DurableAgentFileEntry } from "./agent_file_roots.js";
@@ -306,6 +312,8 @@ export { boardEvents, scheduledBoardPosts, issueBatchIdempotencyKeys } from "./h
 export { pluginAvailabilityNotifications } from "./plugin_availability_notifications.js";
 export {
   recordDatabases,
+  recordDatabaseNamespaces,
+  recordDatabaseNamespacePermissions,
   recordColumns,
   records,
   recordRelations,
@@ -316,6 +324,10 @@ export {
   recordChanges,
   type RecordDatabaseRow,
   type NewRecordDatabaseRow,
+  type RecordDatabaseNamespaceRow,
+  type NewRecordDatabaseNamespaceRow,
+  type RecordDatabaseNamespacePermissionRow,
+  type NewRecordDatabaseNamespacePermissionRow,
   type RecordColumnRow,
   type NewRecordColumnRow,
   type CompanyRecordRow,
@@ -376,3 +388,9 @@ export {
   type TeamMemberRow,
   type NewTeamMemberRow,
 } from "./teams.js";
+export {
+  companyStorageBackends,
+  type CompanyStorageBackendRow,
+  type CompanyStorageDeletionSecretMaterial,
+  type NewCompanyStorageBackendRow,
+} from "./company_storage_backends.js";

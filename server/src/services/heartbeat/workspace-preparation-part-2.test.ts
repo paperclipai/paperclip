@@ -1084,6 +1084,12 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     };
 
     // Safety: explicit selection, immutable recovery, different plugin, and malformed fresh metadata still fail closed.
+    // An ordinary run that cannot take over the workspace saved in env1 names the owner repair.
+    const savedInEnv1 = (env: typeof env2) => ({
+      code: "configuration_incomplete",
+      resultJson: { configurationIncomplete: { reason: "retained_workspace_environment_incompatible",
+        executionWorkspaceId: freshId, environmentId: env.id, retainedEnvironmentId: env1.id, retainedByAnotherAgent: true } },
+    });
     await expect(prepareHeartbeatWorkspace(db, await makeAgentBInput({
       workspaceSelection: { version: 1, source: "explicit", selection: { kind: "existing", workspaceId: freshId } },
     }))).rejects.toMatchObject({ resultJson: { reason: "plugin_workspace_owner_mismatch" } });
@@ -1092,7 +1098,7 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     }))).rejects.toMatchObject({ resultJson: { reason: "plugin_workspace_owner_mismatch" } });
     await expect(prepareHeartbeatWorkspace(db, await makeAgentBInput({
       env: otherPluginEnv,
-    }))).rejects.toMatchObject({ resultJson: { reason: "plugin_workspace_owner_mismatch" } });
+    }))).rejects.toMatchObject(savedInEnv1(otherPluginEnv));
     await expect(prepareHeartbeatWorkspace(db, await makeAgentBInput({
       workspace: {
         ...toExecutionWorkspace(freshWs),
@@ -1101,7 +1107,7 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
           runnerTaskFreshWorkspace: { attemptId: randomUUID(), sourceRunId: input.run.id, previousWorkspaceId: null, recoverySnapshots: [] },
         },
       },
-    }))).rejects.toMatchObject({ resultJson: { reason: "plugin_workspace_owner_mismatch" } });
+    }))).rejects.toMatchObject(savedInEnv1(env2));
     expect(acquire).not.toHaveBeenCalled();
 
     // Reviewer case on env2 via selectHeartbeatEnvironment: Agent B gets an isolated task directory; Agent A's workspace remains active and bound to the issue.

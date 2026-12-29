@@ -221,7 +221,6 @@ vi.mock("@/pages/IssueDetail", () => ({
         browsersError: false,
         tasksTab: {
           count: 1,
-          browsable: true,
           content: <SubtasksPeekStub targetRef="PAP-303" targetTitle="Child task" />,
         },
         onCheckMonitorNow: vi.fn(),
@@ -397,6 +396,23 @@ describe("RightTaskPanel", () => {
     )!;
     await act(async () => rootCrumb.click());
     expect(container.querySelector('[data-testid="right-task-open-full"]')?.getAttribute("href")).toBe("/issues/PAP-302");
+  });
+
+  it("starts the breadcrumb at the list a task was opened from", async () => {
+    const onSelect = vi.fn();
+    await renderPanel({ parentCrumb: { label: "Tasks", onSelect } });
+    const breadcrumb = () => container.querySelector('[data-testid="right-task-breadcrumb"]')!;
+    const back = () => container.querySelector<HTMLButtonElement>('button[aria-label^="Back to"]')!;
+    expect(breadcrumb().textContent).toBe("TasksPAP-302");
+
+    await act(async () => container.querySelector<HTMLButtonElement>('button[aria-label="Artifacts"]')!.click());
+    expect(breadcrumb().textContent).toBe("TasksPAP-302Artifacts");
+    expect(back().getAttribute("aria-label")).toBe("Back to PAP-302");
+    await act(async () => back().click());
+    expect(onSelect).not.toHaveBeenCalled();
+    expect(back().getAttribute("aria-label")).toBe("Back to Tasks");
+    await act(async () => back().click());
+    expect(onSelect).toHaveBeenCalledTimes(1);
   });
 
   it("drills from Artifacts into a document with a 3-level breadcrumb", async () => {

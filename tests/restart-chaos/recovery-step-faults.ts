@@ -56,8 +56,10 @@ export function validateRecoveryStep(options: { env: EnvironmentKind; faults: re
     throw new Error(`--fail-recovery-step fails a step of the recovery after a restart; add one of ${RECOVERY_STEP_FAULTS.join(", ")} to --faults`);
   }
   const environments = CRASH_POINTS[spec.point].environments as readonly string[];
-  if (!environments.includes(options.env)) {
-    throw new Error(`--fail-recovery-step ${spec.point} is reached only with --env ${environments.join(" or ")}`);
+  const targetEnv = options.env === "local" ? "local" : "sandbox";
+  if (!environments.includes(targetEnv)) {
+    const cliEnvs = environments.map(env => (env === "sandbox" ? "daytona" : env));
+    throw new Error(`--fail-recovery-step ${spec.point} is reached only with --env ${cliEnvs.join(" or ")}`);
   }
   return { failRecoveryStep: `${spec.point}:${spec.nth}` };
 }

@@ -538,7 +538,9 @@ export function createHeartbeatScheduling(
           issue: input.claimed, policy: input.policy, clearReason: input.clearReason, clearedAt: input.now,
         })),
         updatedAt: input.now,
-      }).where(issueMonitorClaimCondition(input.claimed)).returning({ id: issues.id });
+      }).where(issueMonitorClaimCondition(input.claimed, {
+        allowConversationActivation: input.recoveryPolicy === "wake_owner",
+      })).returning({ id: issues.id });
       if (rows.length && input.recoveryPolicy === "escalate_to_board") {
         await insertIssueComment(tx, {
           companyId: input.claimed.companyId,
@@ -605,10 +607,17 @@ export function createHeartbeatScheduling(
     };
   }
 
-  function issueMonitorClaimCondition(claimed: IssueMonitorDispatchRow) {
+  function issueMonitorClaimCondition(
+    claimed: IssueMonitorDispatchRow,
+    opts?: { allowConversationActivation?: boolean },
+  ) {
+    const allowedStatuses =
+      opts?.allowConversationActivation && claimed.status === "in_review"
+        ? ["in_review", "in_progress"]
+        : [claimed.status];
     return and(eq(issues.id, claimed.id), eq(issues.companyId, claimed.companyId),
       eq(issues.assigneeAgentId, claimed.assigneeAgentId!), isNull(issues.assigneeUserId),
-      eq(issues.status, claimed.status), eq(issues.monitorNextCheckAt, claimed.monitorNextCheckAt!),
+      inArray(issues.status, allowedStatuses), eq(issues.monitorNextCheckAt, claimed.monitorNextCheckAt!),
       eq(issues.monitorWakeRequestedAt, claimed.monitorWakeRequestedAt!));
   }
 
@@ -896,7 +905,7 @@ export function createHeartbeatScheduling(
           })),
           updatedAt: new Date(),
         })
-        .where(issueMonitorClaimCondition(claimed))
+        .where(issueMonitorClaimCondition(claimed, { allowConversationActivation: true }))
         .returning({ id: issues.id });
       });
       if (consumed.length === 0) return { outcome: "triggered" as const };

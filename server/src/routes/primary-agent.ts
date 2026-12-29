@@ -3,6 +3,7 @@ import { agents, companies, type Db } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import { updatePrimaryAgentSchema } from "@paperclipai/shared";
 import { forbidden, notFound } from "../errors.js";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { validate } from "../middleware/validate.js";
 import { accessService } from "../services/access.js";
 import { primaryAgentService } from "../services/primary-agent.js";
@@ -23,7 +24,10 @@ export function primaryAgentRoutes(db: Db) {
       && !req.actor.memberships?.some(membership => membership.companyId === companyId && membership.status === "active")) {
       throw forbidden("User does not have active company access");
     }
-    if (!await db.query.companies.findFirst({ where: eq(companies.id, req.params.companyId as string) })) {
+    // Read-only existence check: replay it when a pooled socket drops (for example `write EPIPE`).
+    const company = await retryIdempotentDatabaseOperation(() =>
+      db.query.companies.findFirst({ where: eq(companies.id, companyId), columns: { id: true } }));
+    if (!company) {
       throw notFound("Company not found");
     }
     next();

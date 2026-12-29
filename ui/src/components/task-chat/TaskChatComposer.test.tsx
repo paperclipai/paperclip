@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 
+import { createReplyDraft, MessageThreadProvider } from "./MessageThreadControls";
 import { act, StrictMode, useState, type ComponentProps, type ReactElement } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
@@ -32,6 +33,7 @@ import {
   saveDraftSubmission,
 } from "../../lib/composer-draft";
 import { CommentSubmissionUnknownError } from "../../lib/comment-submit-result";
+import { classifySendFailure } from "@/lib/pending-send";
 import { ApiError } from "../../api/api-error";
 import { queryKeys } from "../../lib/queryKeys";
 import { useAccountBoundMutation } from "../../hooks/useAccountBoundMutation";
@@ -353,6 +355,31 @@ beforeEach(() => {
       expect(new Set(onAdd.mock.calls.map(call => call[4])).size).toBe(5);
     });
 
+    it("resends an unconfirmed reply to the same message after a reload", async () => {
+      let threads = 0;
+      const inThread = (onAdd: ComponentProps<typeof TaskChatComposer>["onAdd"]) => {
+        const draft = createReplyDraft();
+        const control = { draft, composerRef: { current: null }, currentUserId: null, react: vi.fn(), nameOf: () => "" };
+        render(<MessageThreadProvider control={control}><TaskChatComposer key={String(threads += 1)} onAdd={onAdd} workMode="standard" draftKey="http-reply" /></MessageThreadProvider>);
+        return draft;
+      };
+      const lost = vi.fn().mockRejectedValue(new CommentSubmissionUnknownError());
+      const first = inThread(lost);
+      first.set({ id: "asked", authorName: "Agent", excerpt: "Which date?" });
+      typeText("Friday");
+      await act(async () => sendButton().click());
+      const attemptId = lost.mock.calls[0]![4] as string;
+      expect(loadDraftSubmission("http-reply")?.request?.replyToCommentId).toBe("asked");
+      const onAdd = vi.fn().mockResolvedValue(undefined);
+      const second = inThread(onAdd);
+      second.set({ id: "other", authorName: "Agent", excerpt: "Something else" });
+      const resend = Array.from(container.querySelectorAll("button")).find(button => button.textContent === "Resend now")!;
+      await act(async () => resend.click());
+      expect(onAdd.mock.calls[0]![4]).toBe(attemptId);
+      expect(second.begin(attemptId)).toBe("asked");
+      expect(second.get()?.id).toBe("other");
+    });
+
     it("keeps the request identity and next draft after a lost receipt", async () => {
       let rejectSend!: (error: Error) => void;
       const onAdd = vi.fn()
@@ -638,6 +665,33 @@ beforeEach(() => {
     expect(localStorage.getItem(key)).toBe("Keep the unsent next request");
   });
 
+  it("sends each held reply to the message it was written for", async () => {
+    const settle: Array<() => void> = [];
+    const draft = createReplyDraft();
+    const sentTo: (string | undefined)[] = [];
+    const onAdd = vi.fn((...args: unknown[]) => new Promise<void>(resolve => { sentTo.push(draft.begin(args[4] as string)); settle.push(resolve); }));
+    const control = { draft, composerRef: { current: null }, currentUserId: null, react: vi.fn(), nameOf: () => "" };
+    render(<MessageThreadProvider control={control}><TaskChatComposer onAdd={onAdd} workMode="standard" draftKey="held-replies" /></MessageThreadProvider>);
+    for (const id of ["one", "two", null]) {
+      act(() => draft.set(id ? { id, authorName: "Agent", excerpt: id } : null));
+      typeText(`To ${id}`);
+      pressKey("Enter", { metaKey: true });
+      await flushAsync();
+      expect(draft.get()).toBeNull();
+    }
+    act(() => draft.set({ id: "next", authorName: "Agent", excerpt: "next" }));
+    for (const count of [2, 3]) {
+      settle[count - 2]!();
+      await flushAsync();
+      await flushAsync();
+      expect(onAdd).toHaveBeenCalledTimes(count);
+    }
+    settle[2]!();
+    await flushAsync();
+    expect(sentTo).toEqual(["one", "two", undefined]);
+    expect(draft.get()?.id).toBe("next");
+  });
+
   it("sends messages entered while one is saving, separately and in order", async () => {
     const settle: Array<() => void> = [];
     const onAdd = vi.fn((..._args: unknown[]) => new Promise<void>(resolve => { settle.push(resolve); }));
@@ -829,7 +883,8 @@ beforeEach(() => {
     } else {
       expect(onAdd).toHaveBeenCalledTimes(1);
       expect(localStorage.getItem("held-edit")).toBe("First\n\nSecond\n\nNext");
-      for (const text of ["First", "Second", "Next"]) expect(editable().textContent).toContain(text);
+      for (const text of ["First", "Next"]) expect(editable().textContent).toContain(text);
+      expect(container.querySelector('[data-testid="task-chat-composer-held"]')?.textContent).toContain("Second");
     }
   });
 
@@ -876,21 +931,184 @@ beforeEach(() => {
     expect(localStorage.getItem("held-early")).toBe("First\n\nSecond");
   });
 
-  it("returns waiting messages to the draft when the one before them is refused", async () => {
-    let reject!: (error: Error) => void;
-    const onAdd = vi.fn(() => new Promise<void>((_resolve, fail) => { reject = fail; }));
-    render(<TaskChatComposer onAdd={onAdd} workMode="standard" draftKey="rapid-refused" />);
-    for (const text of ["First", "Second"]) {
+  describe("when a send fails while replies wait", () => {
+    const key = "rapid-failed";
+    const heldList = () => container.querySelector('[data-testid="task-chat-composer-held"]');
+    const press = async (label: string) => {
+      const button = [...container.querySelectorAll("button")].find(item => item.textContent === label)!;
+      flushSync(() => button.click());
+      await flushAsync();
+      await flushAsync();
+    };
+    const send = async (text: string) => {
       typeText(text);
       pressKey("Enter", { metaKey: true });
       await flushAsync();
+      await flushAsync();
+    };
+    async function failFirst(error: Error, nextTarget?: string) {
+      const draft = createReplyDraft();
+      const sent: { body: unknown; id: unknown; to: string | undefined }[] = [];
+      const settle: Array<{ resolve: () => void; reject: (error: Error) => void }> = [];
+      const onAdd = vi.fn((...args: unknown[]) => new Promise<void>((resolve, reject) => {
+        sent.push({ body: args[0], id: args[4], to: draft.begin(args[4] as string) });
+        settle.push({ resolve, reject: reason => {
+          if (classifySendFailure(reason) === "rejected") draft.fail(args[4] as string);
+          reject(reason);
+        } });
+      }));
+      const control = { draft, composerRef: { current: null }, currentUserId: null, react: vi.fn(), nameOf: () => "" };
+      const view = (confirmed: string[] = []) => render(<MessageThreadProvider control={control}>
+        <TaskChatComposer onAdd={onAdd} workMode="standard" draftKey={key}
+          confirmedSubmissionIds={new Set(confirmed)} />
+      </MessageThreadProvider>);
+      view();
+      for (const id of ["one", "two", "three"]) {
+        act(() => draft.set({ id, authorName: "Agent", excerpt: id }));
+        await send(`To ${id}`);
+      }
+      if (nextTarget) act(() => draft.set({ id: nextTarget, authorName: "Agent", excerpt: nextTarget }));
+      typeText("Next");
+      settle[0]!.reject(error);
+      await flushAsync();
+      await flushAsync();
+      return { draft, sent, settle, view };
     }
-    reject(new ApiError("Refused", 422, {}));
-    await flushAsync();
-    await flushAsync();
-    expect(onAdd).toHaveBeenCalledTimes(1);
-    expect(localStorage.getItem("rapid-refused")).toBe("First\n\nSecond");
-    expect(container.querySelector('[data-testid="task-chat-composer-held"]')).toBeNull();
+
+    it("sends each one to its own message after the refused one is sent again", async () => {
+      const { draft, sent, settle } = await failFirst(new ApiError("Refused", 422, {}));
+      expect(sent).toHaveLength(1);
+      expect(draft.get()?.id).toBe("one");
+      expect(heldList()?.textContent).toContain("To twoTo three");
+      expect(localStorage.getItem(key)).toBe("To one\n\nTo two\n\nTo three\n\nNext");
+      await send("To one, fixed");
+      for (const index of [1, 2, 3]) {
+        settle[index]!.resolve();
+        await flushAsync();
+        await flushAsync();
+      }
+      expect(sent.slice(1).map(({ body, to }) => [body, to])).toEqual([
+        ["To one, fixed", "one"], ["To two", "two"], ["To three", "three"],
+      ]);
+      expect(heldList()).toBeNull();
+    });
+
+    it("sends them without the refused one on request", async () => {
+      const { sent, settle } = await failFirst(new ApiError("Refused", 422, {}));
+      await press("Send now");
+      settle[1]!.resolve();
+      await flushAsync();
+      await flushAsync();
+      settle[2]!.resolve();
+      await flushAsync();
+      expect(sent.slice(1).map(({ body, to }) => [body, to])).toEqual([["To two", "two"], ["To three", "three"]]);
+      expect(editable().textContent).toContain("To one");
+      expect(localStorage.getItem(key)).toBe("To one\n\nNext");
+    });
+
+    it("keeps a second refused reply apart from the first one", async () => {
+      const { draft, sent, settle } = await failFirst(new ApiError("Refused", 422, {}));
+      await press("Send now");
+      settle[1]!.reject(new ApiError("Refused", 422, {}));
+      await flushAsync();
+      await flushAsync();
+      expect(draft.get()?.id).toBe("one");
+      expect(editable().textContent).not.toContain("To two");
+      expect(heldList()?.textContent).toContain("To twoTo three");
+      expect(localStorage.getItem(key)).toBe("To two\n\nTo three\n\nTo one\n\nNext");
+      await send("To one, fixed");
+      for (const index of [2, 3, 4]) {
+        settle[index]!.resolve();
+        await flushAsync();
+        await flushAsync();
+      }
+      expect(sent.slice(2).map(({ body, to }) => [body, to])).toEqual([
+        ["To one, fixed", "one"], ["To two", "two"], ["To three", "three"],
+      ]);
+    });
+
+    it("keeps the refused reply apart from a next draft that answers another message", async () => {
+      const { draft, sent, settle } = await failFirst(new ApiError("Refused", 422, {}), "next");
+      expect(draft.get()?.id).toBe("next");
+      expect(editable().textContent).toBe("Next");
+      await press("Send now");
+      for (const index of [1, 2, 3]) {
+        settle[index]!.resolve();
+        await flushAsync();
+        await flushAsync();
+      }
+      expect(sent.slice(1).map(({ body, to }) => [body, to])).toEqual([
+        ["To one", "one"], ["To two", "two"], ["To three", "three"],
+      ]);
+      expect(localStorage.getItem(key)).toBe("Next");
+    });
+
+    it("does not turn an ordinary draft into a reply when a waiting reply is refused", async () => {
+      const { draft, sent, settle } = await failFirst(new ApiError("Refused", 422, {}));
+      await send("To one, fixed");
+      typeText("An ordinary message");
+      settle[1]!.resolve();
+      await flushAsync();
+      await flushAsync();
+      settle[2]!.reject(new ApiError("Refused", 422, {}));
+      await flushAsync();
+      await flushAsync();
+      expect(draft.get()).toBeNull();
+      expect(editable().textContent).toBe("An ordinary message");
+      expect(heldList()?.textContent).toContain("To twoTo three");
+      await send("An ordinary message");
+      for (const index of [3, 4, 5]) {
+        settle[index]!.resolve();
+        await flushAsync();
+        await flushAsync();
+      }
+      expect(sent.slice(3).map(({ body, to }) => [body, to])).toEqual([
+        ["An ordinary message", undefined], ["To two", "two"], ["To three", "three"],
+      ]);
+    });
+
+    it("restores the reply target when a resend is refused", async () => {
+      const { draft, sent, settle } = await failFirst(new TypeError("Failed to fetch"));
+      expect(draft.get()).toBeNull();
+      await press("Resend now");
+      expect(sent).toHaveLength(2);
+      settle[1]!.reject(new ApiError("Refused", 422, {}));
+      await flushAsync();
+      await flushAsync();
+      expect(draft.get()?.id).toBe("one");
+      expect(heldList()?.textContent).toContain("To twoTo three");
+      expect(sent).toHaveLength(2);
+    });
+
+    it("moves them to the draft on request", async () => {
+      const { sent } = await failFirst(new ApiError("Refused", 422, {}));
+      await press("Move to draft");
+      expect(sent).toHaveLength(1);
+      expect(heldList()).toBeNull();
+      expect(localStorage.getItem(key)).toBe("To one\n\nTo two\n\nTo three\n\nNext");
+      for (const text of ["To one", "To two", "To three", "Next"]) expect(editable().textContent).toContain(text);
+    });
+
+    it("sends them in order once a send with an unknown result is confirmed", async () => {
+      const { sent, settle, view } = await failFirst(new TypeError("Failed to fetch"));
+      expect(heldList()?.textContent).toBe("To twoTo three");
+      expect(localStorage.getItem(key)).toBe("To one\n\nTo two\n\nTo three\n\nNext");
+      const submission = loadDraftSubmission(key)!;
+      expect(localStorage.getItem(key)!.slice(submission.nextDraftOffset)).toBe("To two\n\nTo three\n\nNext");
+      view([submission.attemptId]);
+      await flushAsync();
+      await flushAsync();
+      for (const index of [sent.length - 1, sent.length]) {
+        settle[index]!.resolve();
+        await flushAsync();
+        await flushAsync();
+      }
+      expect(sent.filter(({ id }) => id !== submission.attemptId).map(({ body, to }) => [body, to]))
+        .toEqual([["To two", "two"], ["To three", "three"]]);
+      expect(editable().textContent).toBe("Next");
+      expect(localStorage.getItem(key)).toBe("Next");
+      expect(loadDraftSubmission(key)).toBeNull();
+    });
   });
 
   it("does not send to the previous agent when another agent is selected while messages are waiting", async () => {
@@ -3351,7 +3569,6 @@ beforeEach(() => {
       await flushAsync();
       expect(container.querySelector('[aria-label="Select assignee"]')).toBeNull();
       await act(async () => container.querySelector<HTMLButtonElement>('[aria-label="Select model and effort"]')!.click());
-      await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Choose exact model"]')!.click());
       const option = [...document.querySelectorAll<HTMLButtonElement>('button[role="option"]')].find(item => item.textContent?.startsWith("GPT-6 Astra"))!;
       await act(async () => option.click());
       const range = document.querySelector<HTMLInputElement>('input[aria-label="Effort"]')!;
@@ -3408,7 +3625,6 @@ beforeEach(() => {
       act(async () => document.querySelector<HTMLButtonElement>(selector)!.click());
     const chooseModel = async (label: string) => {
       await click('[aria-label="Select model and effort"]');
-      await click('[aria-label="Choose exact model"]');
       const option = [...document.querySelectorAll<HTMLButtonElement>('button[role="option"]')]
         .find((item) => item.textContent?.startsWith(label))!;
       await act(async () => option.click());
@@ -3502,6 +3718,7 @@ beforeEach(() => {
 
       paint("reset");
       await click('[aria-label="Select model and effort"]');
+      await click('[aria-label="Back to selection"]');
       await click('[aria-label="Reset to agent default"]');
       expect(getLastComposerEffort("task-company")).toBeNull();
       paint("after-reset");
@@ -4636,6 +4853,37 @@ beforeEach(() => {
 
       expect(onDismiss).toHaveBeenCalledTimes(1);
       expect(onSkip).not.toHaveBeenCalled();
+    });
+
+    it("uses flex overflow-hidden on desktop takeover when selfScrolling is true so outer card does not double-scroll", () => {
+      renderComposer({
+        onAdd: vi.fn(),
+        workMode: "standard",
+        takeover: {
+          id: "decision-view-1",
+          label: "Review 5 ready social posts",
+          pendingCount: 1,
+          content: <div data-testid="self-scrolling-child">Dynamic view</div>,
+          onDismiss: vi.fn(),
+          onSkip: vi.fn(),
+          hideSkip: true,
+          selfScrolling: true,
+        },
+      });
+
+      const section = container.querySelector<HTMLElement>(
+        '[data-testid="task-chat-composer-takeover"]',
+      );
+      const body = container.querySelector<HTMLElement>(
+        '[data-testid="task-chat-composer-takeover-body"]',
+      );
+      expect(section?.className).toContain("flex");
+      expect(section?.className).toContain("flex-col");
+      expect(section?.className).toContain("overflow-hidden");
+      expect(section?.className).not.toContain("overflow-y-auto");
+      expect(body?.className).toContain("min-h-0");
+      expect(body?.className).toContain("flex-col");
+      expect(body?.className).not.toContain("overflow-y-auto");
     });
   });
 });

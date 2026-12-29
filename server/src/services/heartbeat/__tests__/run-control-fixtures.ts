@@ -1,6 +1,5 @@
 import type { Db } from "@paperclipai/db";
 import { agents, companies, createDb, applyPendingMigrations, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns } from "@paperclipai/db";
-import { sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, vi, type Mock } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../../__tests__/helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "../../../__tests__/helpers/external-test-database.js";
@@ -10,6 +9,7 @@ import { createHeartbeatRunState } from "../run-state.js";
 import { createHeartbeatRunPreparation } from "../run-preparation.js";
 import { createHeartbeatLifecycle, type HeartbeatLifecycleDependencies } from "../run-lifecycle.js";
 import type { HeartbeatRunControlDependencies } from "../run-control.js";
+import { resetTables } from "../../../__tests__/helpers/reset-tables.js";
 
 type TestCallbacks = HeartbeatRunControlDependencies & ReturnType<typeof createHeartbeatLifecycle> & {
   getRun: Mock<HeartbeatRunControlDependencies["getRun"]>;
@@ -86,7 +86,7 @@ export function setupRunControlDatabase(name: string, ready: (db: Db) => void) {
   });
   beforeEach(async () => {
     vi.mocked(terminateLocalService).mockReset().mockResolvedValue(undefined);
-    await db.execute(sql`truncate table companies restart identity cascade`);
+    await resetTables(db, "companies");
   });
   afterEach(() => runningProcesses.clear());
 
