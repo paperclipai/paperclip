@@ -334,9 +334,46 @@ export function dedupeWorkProductTextMatchCondition(pattern: string): SQL<boolea
 }
 
 export function dedupeWorkProductNotExistsCondition(options?: {
+  companyId?: string;
+  materializeCompanyWide?: boolean;
+  scopedToIssues?: boolean;
   kindCondition?: SQL;
   pattern?: string;
 }): SQL<boolean> {
+  // On large grouped non-search attachment reads, materialize attachment-backed
+  // work product keys once (`OFFSET 0`), bounded to issues that actually own
+  // non-comment attachments in the company, so generic plans use a single-pass
+  // Hash Anti Join instead of hundreds of correlated Nested Loop probes while
+  // small ungrouped/picker pages retain bounded correlated index lookups.
+  if (options?.companyId && options.materializeCompanyWide && !options.scopedToIssues && !options.pattern) {
+    const innerConditions: SQL[] = [
+      sql`"dedupe_work_product"."company_id" = ${options.companyId}`,
+      sql`"dedupe_work_product"."type" = 'artifact'`,
+      sql`"dedupe_work_product"."provider" = 'paperclip'`,
+      sql`("dedupe_work_product"."metadata"->>'attachmentId') IS NOT NULL`,
+      sql`"dedupe_work_product"."issue_id" IN (
+        SELECT "ia_cand"."issue_id"
+        FROM ${issueAttachments} AS "ia_cand"
+        WHERE "ia_cand"."company_id" = ${options.companyId}
+          AND "ia_cand"."issue_comment_id" IS NULL
+      )`,
+    ];
+    if (options.kindCondition) innerConditions.push(options.kindCondition);
+    return sql<boolean>`NOT EXISTS (
+      SELECT 1
+      FROM (
+        SELECT
+          "dedupe_work_product"."issue_id" AS "wp_issue_id",
+          ("dedupe_work_product"."metadata"->>'attachmentId') AS "wp_attachment_id"
+        FROM ${issueWorkProducts} AS "dedupe_work_product"
+        WHERE ${sql.join(innerConditions, sql` AND `)}
+        OFFSET 0
+      ) AS "dedupe_wp"
+      WHERE "dedupe_wp"."wp_issue_id" = ${issueAttachments.issueId}
+        AND "dedupe_wp"."wp_attachment_id" = ${issueAttachments.id}::text
+    )`;
+  }
+
   const conditions: SQL[] = [
     sql`"dedupe_work_product"."company_id" = ${issueAttachments.companyId}`,
     sql`"dedupe_work_product"."issue_id" = ${issueAttachments.issueId}`,

@@ -28,7 +28,6 @@ import { EmptyState } from "@/components/EmptyState";
 import { ToolbarSearch } from "@/components/ToolbarSearch";
 import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import { RecordDetailContent } from "@/components/records/RecordDetailContent";
-import { RecordsExperimentalGate } from "@/components/records/RecordsExperimentalGate";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -72,8 +71,6 @@ import {
   recordMembersDirectoryQueryOptions,
   recordsDatabasesQueryOptions,
 } from "./records/records-queries";
-
-export { RecordsExperimentalGate };
 
 export interface RecordDatabasesProps {
   folderPrefix?: string | null;
