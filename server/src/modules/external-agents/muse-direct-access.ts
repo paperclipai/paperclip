@@ -14,6 +14,10 @@ import {
 
 type Readiness = { lifecycleState: string; noLifecycleHolds: boolean };
 
+export const musePauseRecovery =
+  "If work is paused, open the task in Paperclip. Choose Resume task or Resume work for one task, or Resume subtree for a group. " +
+  "Check for resumed work before requesting another run.";
+
 // Private to the database receipt. Never return wake details to the worker.
 // Old receipts with no pending field represent already completed operations.
 const pendingWake = z.object({
