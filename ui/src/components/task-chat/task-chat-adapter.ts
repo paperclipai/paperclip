@@ -78,13 +78,16 @@ export function isConversationSessionStartComment(
   );
 }
 
+const REPLY_PREVIEW_LENGTH = 400;
+
 function replyTargetFor(id: string, target: IssueChatComment | undefined, ctx: TaskChatAdapterContext): TaskChatReplyTarget {
   if (!target || target.deletedAt) return { id, authorName: "", excerpt: "Earlier message" };
   const agentId = effectiveAgentId(target);
   const authorName = agentId ? ctx.agentMap?.get(agentId)?.name ?? "Agent"
     : target.authorUserId && target.authorUserId === ctx.currentUserId ? "You"
     : (target.authorUserId && ctx.userLabelMap?.get(target.authorUserId)) || "Someone";
-  return { id, authorName, excerpt: messageExcerpt(target.body) || "Attachment" };
+  const preview = messageExcerpt(target.body, REPLY_PREVIEW_LENGTH);
+  return { id, authorName, excerpt: messageExcerpt(target.body) || "Attachment", ...(preview ? { preview } : {}) };
 }
 
 export function commentsToTaskChatItems(
