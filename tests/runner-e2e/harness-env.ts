@@ -8,6 +8,7 @@ import { assertInstalledCliSelection, installedCliKeys, usesInstalledCli } from 
 import path from "node:path";
 import { isEvalRemoteOrigin } from "./eval-remote-gateway.js";
 import { chatNeedsApiTools, isManagedHiringCase } from "./chat-cases.js";
+import { CHAT_OPENCODE_MODEL, CHAT_OPENCODE_PROFILE, CHAT_OPENROUTER_IGNORED_HOSTS } from "./chat-runtime-profile.js";
 import { CREDENTIAL_NAMES } from "./types.js";
 import { isAntigravityAdmittedExecution } from "./antigravity-admission.js";
 import type { MatrixExecution } from "./types.js";
@@ -167,6 +168,12 @@ export function buildRunnerE2EProcessEnvironment(
   result.PAPERCLIP_ANNOUNCEMENTS_ENABLED = announcement ? "true" : "false";
   if (announcement) result.PAPERCLIP_ANNOUNCEMENTS_FEED_URL = resolveChatAnnouncementFeedUrl(source);
   delete result.OPENCODE_ALLOW_ALL_MODELS;
+  // A declared condition of the DeepSeek chat cells, never an ambient setting.
+  delete result.PAPERCLIP_RUNNER_OPENROUTER_IGNORED_HOSTS;
+  if (executions.some(({ suite, profile }) => suite.id === "chat-features"
+    && profile.id === CHAT_OPENCODE_PROFILE && profile.model === CHAT_OPENCODE_MODEL)) {
+    result.PAPERCLIP_RUNNER_OPENROUTER_IGNORED_HOSTS = CHAT_OPENROUTER_IGNORED_HOSTS;
+  }
   // Discard ambient admission. Only explicit candidate cells authorize the
   // exact model in their isolated server; credentials still use company secrets.
   delete result.PAPERCLIP_RUNNER_ACPX_QUALIFICATION;
