@@ -176,12 +176,15 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
             const accessibleLabel = [crumb.label, crumb.identifier].filter(Boolean).join(" ");
             if (taskHeader && isLast) {
               return (
-                <BreadcrumbItem key={i} aria-current="page" className="min-w-0 flex-1">
+                // Size from content (flex-auto, not flex-1) so the parent crumb and the
+                // identifier give up space before the task title does. The heading
+                // clips horizontally so its status icon cannot overlap the meta.
+                <BreadcrumbItem key={i} aria-current="page" className="min-w-0 flex-auto">
                   <div
                     ref={taskHeader}
-                    className="flex min-w-0 flex-1 items-center gap-2.5"
+                    className="flex min-w-0 flex-auto items-center gap-2.5 pr-2"
                   >
-                    <span data-slot="task-compact-heading" className="invisible flex min-w-0 flex-1 items-center gap-2">
+                    <span data-slot="task-compact-heading" className="invisible flex min-w-0 flex-auto items-center gap-2 overflow-x-clip">
                       <ChevronRight aria-hidden className="size-3.5 shrink-0" />
                       <span className="flex shrink-0 text-foreground">{crumb.leading}</span>
                       <span
@@ -194,9 +197,11 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
                         {crumb.label}
                       </span>
                     </span>
-                    <span data-slot="task-compact-meta" className="invisible flex min-w-0 shrink-0 items-center gap-3 pr-2 text-label">
-                      <span data-slot="task-title-identifier" className="truncate font-mono">{crumb.identifier}</span>
-                      {crumb.trailing}
+                    {/* `contents` lets the identifier shrink first while the trailing
+                        badge (Live) keeps its full width; visibility still inherits. */}
+                    <span data-slot="task-compact-meta" className="invisible contents text-label">
+                      <span data-slot="task-title-identifier" className="min-w-0 shrink-100 truncate font-mono">{crumb.identifier}</span>
+                      {crumb.trailing ? <span className="flex shrink-0 items-center">{crumb.trailing}</span> : null}
                     </span>
                   </div>
                 </BreadcrumbItem>
@@ -209,7 +214,7 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
                   className={cn(
                     isLast || isTask || isMobile ? "min-w-0" : "shrink-0",
                     !isLast && isMobile && (isTask ? "shrink max-w-24" : "shrink max-w-28"),
-                    isTask && !isLast && !isMobile && "max-w-(--breadcrumb-parent-max-width)",
+                    isTask && !isLast && !isMobile && "min-w-12 max-w-(--breadcrumb-parent-max-width) shrink-100",
                     (pinnedIdentifier || (isMobile && isLast)) && "flex-1",
                   )}
                 >
