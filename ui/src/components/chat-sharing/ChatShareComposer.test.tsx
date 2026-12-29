@@ -57,8 +57,9 @@ describe("chat share composer", () => {
     await type(needle);
     await click([...container.querySelectorAll("li button")].find((button) => button.textContent?.includes(name)));
   };
-  const mount = async (visibility: "open" | "private") => {
-    api.issue.mockResolvedValue({ id: "i1", identifier: "ACM-3", title: "Brand deck", visibility });
+  const mount = async (visibility: "open" | "private", taskLoads = true) => {
+    if (taskLoads) api.issue.mockResolvedValue({ id: "i1", identifier: "ACM-3", title: "Brand deck", visibility });
+    else api.issue.mockRejectedValue(new Error("offline"));
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
@@ -152,6 +153,18 @@ describe("chat share composer", () => {
     api.agents.mockResolvedValue([{ id: "buyer", name: "Print Buyer", status: "idle" }]);
     await click(container.querySelector("[data-testid=chat-share-agents-error] button"));
     expect(container.querySelector("[data-testid=chat-share-agents-error]")).toBeNull();
+  });
+
+  it("says when the source task could not be loaded, and keeps the form usable", async () => {
+    await mount("open", false);
+    await settle();
+    expect(container.querySelector("[data-testid=chat-share-task-error]")?.textContent).toContain("Couldn't load the task");
+    await add("may", "Maya Okafor");
+    expect(container.querySelector("[data-blocked]")).toBeNull();
+    api.issue.mockResolvedValue({ id: "i1", identifier: "ACM-3", title: "Brand deck", visibility: "open" });
+    await click(container.querySelector("[data-testid=chat-share-task-error] button"));
+    await settle();
+    expect(container.querySelector("[data-testid=chat-share-task-error]")).toBeNull();
   });
 
   it("treats a failed access check as no permission to send", async () => {
