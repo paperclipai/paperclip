@@ -1783,8 +1783,6 @@ export class PaperclipRunnerToolAuthority {
         try {
           return await this.#requestHumanInput(input, identity.context?.id ?? null);
         } catch (error) {
-          // This particular conflict rolls back before a card is created. A rejected
-          // dispatch would leave Grok waiting for an uncertain write indefinitely.
           if (!this.binding.firstPartyOnly || !(error instanceof HttpError) || error.status !== 409
             || record(error.details).reason !== "newer_comment_not_delivered") throw error;
           return {

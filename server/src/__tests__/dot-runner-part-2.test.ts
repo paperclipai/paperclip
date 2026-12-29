@@ -295,8 +295,6 @@ describe("durable Dot Runner integration (part 2)", () => {
       expect(editedQueue.entries).toContainEqual(expect.objectContaining({
         comment: expect.objectContaining({ id: correction.id, body: editedBody, updatedAt: editedAt }),
       }));
-      // A question prepared before the edit can race the user's correction.
-      // Refusing it must settle the operation, leaving this assignment usable.
       const question = {
         assignmentId, requestId: randomUUID(), name: "request_human_input",
         arguments: {
