@@ -1,7 +1,8 @@
-import { mcpMutationReceipts as receipts, mcpOauthGrants as grants, type Db } from "@paperclipai/db";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { dotAgentBindings, mcpMutationReceipts as receipts, mcpOauthGrants as grants, type Db } from "@paperclipai/db";
+import { and, eq, isNull, or, sql } from "drizzle-orm";
 import type { Request } from "express";
 import { forbidden } from "../../errors.js";
+import { dotDirectReadySql } from "../../modules/external-agents/dot-direct-readiness.js";
 
 const fresh = sql`${receipts.createdAt} > statement_timestamp() - interval '5 minutes'`;
 
@@ -36,7 +37,15 @@ export async function lockAgentMcpMutation(
     .innerJoin(grants, eq(grants.id, receipts.grantId))
     .where(and(
       eq(receipts.id, actor.mcpMutationReceiptId), reservedForAgent(companyId, actor.agentId),
-      eq(receipts.operation, `paperclip_grok_${action}:${actor.agentId}`),
+      or(eq(receipts.operation, `paperclip_grok_${action}:${actor.agentId}`), and(
+        eq(receipts.operation, `paperclip_dot_${action}:${actor.agentId}`),
+        sql`exists (
+          select 1 from ${dotAgentBindings}
+          where ${dotAgentBindings.grantId} = ${grants.id} and ${dotAgentBindings.companyId} = ${companyId}
+            and ${dotAgentBindings.agentId} = ${actor.agentId} and ${dotAgentBindings.operatorId} = ${actor.authorizingUserId}
+            and ${dotDirectReadySql(dotAgentBindings.id, grants.id)}
+        )`,
+      )),
       eq(receipts.userId, actor.authorizingUserId), isNull(grants.revokedAt),
     )).for("update", { of: receipts, skipLocked: true });
   if (!receipt) throw forbidden("The task change reservation is no longer active.");
