@@ -8,12 +8,12 @@ import type { ConversationTaskHandoff } from "@paperclipai/shared";
 import { MemoryRouter } from "@/lib/router";
 import { TaskPanelPeekContext } from "@/context/TaskPanelPeekContext";
 import { ToastProvider } from "@/context/ToastContext";
-import { CoordinatorConversationTasksPanel } from "./CoordinatorConversationTasksPanel";
+import { CHAT_TASKS_GROUP_PAGE_SIZE, CoordinatorConversationTasksPanel } from "./CoordinatorConversationTasksPanel";
 import { CoordinatorCreatedTaskLink } from "./CoordinatorTaskCommitment";
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
-const mockHandoffs: ConversationTaskHandoff[] = [
+const defaultMockHandoffs: ConversationTaskHandoff[] = [
   {
     id: "task-waiting",
     issueId: "task-waiting",
@@ -21,10 +21,11 @@ const mockHandoffs: ConversationTaskHandoff[] = [
     title: "Approve rollout plan",
     status: "in_review",
     group: "waiting_on_you",
-    groupReason: "Needs approval",
+    groupReason: "Ready for your review",
     sourceRunId: null,
     suggestionInteractionId: null,
     createdAt: "2026-12-28T12:00:00.000Z",
+    updatedAt: "2026-12-28T12:30:00.000Z",
   },
   {
     id: "task-1",
@@ -33,10 +34,11 @@ const mockHandoffs: ConversationTaskHandoff[] = [
     title: "Refactor billing webhook",
     status: "in_progress",
     group: "working",
-    groupReason: "Working",
+    groupReason: "Running",
     sourceRunId: null,
     suggestionInteractionId: null,
     createdAt: "2026-12-28T10:00:00.000Z",
+    updatedAt: "2026-12-28T11:45:00.000Z",
   },
   {
     id: "task-2",
@@ -49,6 +51,7 @@ const mockHandoffs: ConversationTaskHandoff[] = [
     sourceRunId: null,
     suggestionInteractionId: null,
     createdAt: "2026-12-28T11:00:00.000Z",
+    updatedAt: "2026-12-28T11:15:00.000Z",
   },
   {
     id: "task-resolved",
@@ -61,21 +64,27 @@ const mockHandoffs: ConversationTaskHandoff[] = [
     sourceRunId: null,
     suggestionInteractionId: null,
     createdAt: "2026-12-28T09:00:00.000Z",
+    updatedAt: "2026-12-28T09:30:00.000Z",
   },
 ];
 
+let currentHandoffs: ConversationTaskHandoff[] = defaultMockHandoffs;
+let currentHasNextPage = false;
+let currentIsFetchingNextPage = false;
+const fetchNextPageMock = vi.fn();
+
 vi.mock("./CoordinatorChatTaskHandoffs", () => ({
   useCoordinatorChatTaskHandoffs: () => ({
-    handoffs: mockHandoffs,
+    handoffs: currentHandoffs,
     status: "success",
     fetchStatus: "idle",
     isPending: false,
     isError: false,
     error: null,
-    data: { pages: [{ items: mockHandoffs, nextCursor: null }], pageParams: [null] },
-    hasNextPage: false,
-    isFetchingNextPage: false,
-    fetchNextPage: vi.fn(),
+    data: { pages: [{ items: currentHandoffs, nextCursor: currentHasNextPage ? "next-cursor" : null }], pageParams: [null] },
+    hasNextPage: currentHasNextPage,
+    isFetchingNextPage: currentIsFetchingNextPage,
+    fetchNextPage: fetchNextPageMock,
     refetch: vi.fn(),
   }),
 }));
@@ -104,6 +113,10 @@ describe("CoordinatorConversationTasksPanel", () => {
   let queryClient: QueryClient;
 
   beforeEach(() => {
+    currentHandoffs = defaultMockHandoffs;
+    currentHasNextPage = false;
+    currentIsFetchingNextPage = false;
+    fetchNextPageMock.mockReset();
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
@@ -192,13 +205,21 @@ describe("CoordinatorConversationTasksPanel", () => {
     expect(search?.getAttribute("data-expanded")).toBe("false");
   });
 
-  it("renders borderless compact list rows across all status sections without card wrappers", async () => {
+  it("renders muted group headers with right-side carets, borderless list rows without status copy, aligned status icons, and compact timestamps", async () => {
     await render(<CoordinatorConversationTasksPanel conversationIssueId="chat-1" />);
+
+    const groupsWrapper = container.querySelector('[data-testid="conversation-tasks-groups"]');
+    expect(groupsWrapper?.className).toContain("space-y-5");
 
     const resolvedTrigger = container.querySelector<HTMLButtonElement>(
       '[data-testid="conversation-tasks-resolved"] button',
     );
     expect(resolvedTrigger).not.toBeNull();
+    expect(resolvedTrigger!.className).toContain("text-muted-foreground");
+    expect(resolvedTrigger!.className).toContain("justify-between");
+    // Caret sits on the right (last element inside the trigger).
+    expect(resolvedTrigger!.lastElementChild?.tagName.toLowerCase()).toBe("svg");
+
     await act(async () => {
       resolvedTrigger!.click();
     });
@@ -211,14 +232,29 @@ describe("CoordinatorConversationTasksPanel", () => {
       expect(link!.classList.contains("coordinator-created-task-list")).toBe(true);
       expect(link!.closest(".border-border")).toBeNull();
       expect(link!.closest(".bg-card")).toBeNull();
+      // Status icon sits inside a title-line-height slot.
+      const iconSlot = link!.querySelector('[data-status-icon-slot="true"]');
+      expect(iconSlot).not.toBeNull();
+      expect(iconSlot!.className).toContain("h-5");
+      // Right side renders a compact relative time element and no trailing caret icon.
+      const timeEl = link!.querySelector("time");
+      expect(timeEl).not.toBeNull();
+      expect(link!.lastElementChild).toBe(timeEl);
     }
+
+    const waitingLink = container.querySelector<HTMLAnchorElement>('a[href="/PAP/issues/PAP-100"]')!;
+    expect(waitingLink.textContent).toContain("Approve rollout plan");
+    expect(waitingLink.textContent).toContain("PAP-100");
+    expect(waitingLink.textContent).not.toContain("Ready for your review");
 
     const workingLink = container.querySelector<HTMLAnchorElement>('a[href="/PAP/issues/PAP-101"]')!;
     expect(workingLink.textContent).toContain("Refactor billing webhook");
-    expect(workingLink.textContent).toContain("PAP-101 · Working");
+    expect(workingLink.textContent).toContain("PAP-101");
+    expect(workingLink.textContent).not.toContain("Running");
+    expect(workingLink.querySelector("time")?.getAttribute("datetime")).toBe("2026-12-28T11:45:00.000Z");
   });
 
-  it("keeps search results borderless and compact across matched sections", async () => {
+  it("keeps search results borderless and compact without redundant status text", async () => {
     await render(<CoordinatorConversationTasksPanel conversationIssueId="chat-1" />);
 
     const trigger = container.querySelector<HTMLButtonElement>("[data-toolbar-search-trigger]")!;
@@ -241,13 +277,65 @@ describe("CoordinatorConversationTasksPanel", () => {
     expect(link!.classList.contains("coordinator-created-task-list")).toBe(true);
     expect(link!.closest(".border-border")).toBeNull();
     expect(link!.textContent).toContain("Ship chat search bar");
-    expect(link!.textContent).toContain("PAP-103 · Done");
+    expect(link!.textContent).toContain("PAP-103");
+    expect(link!.textContent).not.toContain("PAP-103 · Done");
+  });
+
+  it("paginates large groups like Resolved incrementally and triggers server pagination at the end", async () => {
+    const resolvedTasks: ConversationTaskHandoff[] = Array.from({ length: CHAT_TASKS_GROUP_PAGE_SIZE + 5 }, (_, index) => ({
+      id: `task-resolved-${index}`,
+      issueId: `task-resolved-${index}`,
+      identifier: `PAP-${200 + index}`,
+      title: `Resolved task ${index + 1}`,
+      status: "done",
+      group: "resolved",
+      groupReason: "Done",
+      sourceRunId: null,
+      suggestionInteractionId: null,
+      createdAt: new Date(Date.parse("2026-12-28T12:00:00.000Z") - index * 60_000).toISOString(),
+      updatedAt: new Date(Date.parse("2026-12-28T12:00:00.000Z") - index * 60_000).toISOString(),
+    }));
+    currentHandoffs = [defaultMockHandoffs[0]!, ...resolvedTasks];
+    currentHasNextPage = true;
+
+    await render(<CoordinatorConversationTasksPanel conversationIssueId="chat-1" />);
+
+    const resolvedTrigger = container.querySelector<HTMLButtonElement>(
+      '[data-testid="conversation-tasks-resolved"] button',
+    )!;
+    await act(async () => {
+      resolvedTrigger.click();
+    });
+
+    const resolvedSection = container.querySelector('[data-testid="conversation-tasks-resolved"]')!;
+    expect(resolvedSection.querySelectorAll("a.coordinator-created-task")).toHaveLength(CHAT_TASKS_GROUP_PAGE_SIZE);
+
+    const loadMoreBtn = resolvedSection.querySelector<HTMLButtonElement>('[data-testid="conversation-tasks-resolved-load-more"]')!;
+    expect(loadMoreBtn).not.toBeNull();
+    expect(loadMoreBtn.textContent).toContain("Show more (5+ remaining)");
+
+    await act(async () => {
+      loadMoreBtn.click();
+    });
+    expect(resolvedSection.querySelectorAll("a.coordinator-created-task")).toHaveLength(CHAT_TASKS_GROUP_PAGE_SIZE + 5);
+    expect(fetchNextPageMock).not.toHaveBeenCalled();
+
+    // Now all loaded resolved items are visible, and server has more pages: clicking triggers fetchNextPage.
+    const serverLoadMoreBtn = resolvedSection.querySelector<HTMLButtonElement>('[data-testid="conversation-tasks-resolved-load-more"]')!;
+    expect(serverLoadMoreBtn).not.toBeNull();
+    expect(serverLoadMoreBtn.textContent).toBe("Load more");
+    await act(async () => {
+      serverLoadMoreBtn.click();
+    });
+    expect(fetchNextPageMock).toHaveBeenCalledTimes(1);
   });
 
   it("preserves the default card variant of CoordinatorCreatedTaskLink for chat thread cards", async () => {
-    await render(<CoordinatorCreatedTaskLink task={mockHandoffs[1]!} />);
+    await render(<CoordinatorCreatedTaskLink task={defaultMockHandoffs[1]!} />);
     const link = container.querySelector<HTMLAnchorElement>("a.coordinator-created-task");
     expect(link).not.toBeNull();
     expect(link!.classList.contains("coordinator-created-task-list")).toBe(false);
+    expect(link!.textContent).toContain("PAP-101 · Running");
+    expect(link!.lastElementChild?.tagName.toLowerCase()).toBe("svg");
   });
 });
