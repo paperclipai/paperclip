@@ -16,7 +16,10 @@ import { notifyInstructionCommit } from "./instruction-commit-notifications.js";
 import { notifyScheduledRetryCancellation } from "./scheduled-retry-cancellation-notifications.js";
 import { notifyToolConnectionHealth } from "./tool-connection-health-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
-import { setResolvedCloudTrialInferenceEnabled } from "./cloud-onboarding-state.js";
+import {
+  getResolvedCloudTrialInferenceEnabled,
+  setResolvedCloudTrialInferenceEnabled,
+} from "./cloud-onboarding-state.js";
 import type { Db } from "@paperclipai/db";
 import { companies, instanceSettings } from "@paperclipai/db";
 
@@ -51,16 +54,25 @@ import {
   applyOperatorGeneralDefaults,
   stripOperatorGeneralEchoes,
 } from "@paperclipai/shared";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import {
+  commitLiveManagedInstanceConfig,
   getLiveManagedConfigGeneration,
   getManagedInstanceConfig,
+  restoreLiveManagedInstanceConfig,
+  snapshotLiveManagedInstanceConfig,
+  type LiveManagedConfigApplyResult,
   type ManagedInstanceConfig,
+  type PreparedLiveManagedConfig,
 } from "./managed-config.js";
 import { getOperatorSettingDefaults } from "./setting-defaults.js";
-import { resolveVisibleExperimentalSettings } from "./settings-visibility.js";
+import { resolveVisibleExperimentalSettingsForManagedConfig } from "./settings-visibility.js";
 import { forbidden } from "../errors.js";
-import { announceInstanceSettingsChange, readThroughInstanceSettings } from "./instance-settings-cache.js";
+import {
+  announceInstanceSettingsChange,
+  invalidateInstanceSettingsCache,
+  readThroughInstanceSettings,
+} from "./instance-settings-cache.js";
 import { isDatabaseTransaction } from "./membership-read-cache.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 
@@ -532,13 +544,86 @@ export function stripCloudCatalogDefaultEchoes(
   return result as Partial<InstanceExperimentalSettings>;
 }
 
+let liveManagedConfigApplyTail: Promise<void> = Promise.resolve();
+
+function serializeLiveManagedConfigApply<T>(work: () => Promise<T>): Promise<T> {
+  const next = liveManagedConfigApplyTail.then(work, work);
+  liveManagedConfigApplyTail = next.then(() => undefined, () => undefined);
+  return next;
+}
+
+function hasExperimentalFlagDiff(
+  before: InstanceExperimentalSettings,
+  after: InstanceExperimentalSettings,
+): boolean {
+  const beforeRecord = before as unknown as Record<string, unknown>;
+  const afterRecord = after as unknown as Record<string, unknown>;
+  const keys = new Set([...Object.keys(beforeRecord), ...Object.keys(afterRecord)]);
+  for (const key of keys) {
+    if (key === "managedKeys") continue;
+    if (beforeRecord[key] !== afterRecord[key]) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function notifyExperimentalFlagSideEffects(
+  tx: InstanceSettingsTransaction,
+  beforeExperimental: InstanceExperimentalSettings,
+  afterExperimental: InstanceExperimentalSettings,
+  options: {
+    forceMcpTasks?: boolean;
+    forceWorktreeRunExecution?: boolean;
+  } = {},
+) {
+  await notifyPluginAvailability(tx);
+  if (options.forceMcpTasks || beforeExperimental.enableMcpTasks !== afterExperimental.enableMcpTasks) {
+    await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpTasks);
+  }
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpIngressHandoffs);
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpClientMirror);
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpRevocationIndex, "*");
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpEvents, "*");
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, "*");
+  await notifyDeliveryWork(tx, DELIVERY_QUEUES.grokDispatch);
+  if (beforeExperimental.enableMuse !== afterExperimental.enableMuse) {
+    await notifyMuseContactVerification(tx);
+  }
+  if (
+    options.forceWorktreeRunExecution
+    || beforeExperimental.enableWorktreeRunExecution !== afterExperimental.enableWorktreeRunExecution
+  ) {
+    await notifyScheduledRetryCancellation(tx);
+    await notifyRunDispatch(tx);
+    await notifyDeferredExecutionEligibility(tx);
+    await notifyLiveRunRecovery(tx);
+    await notifyLiveResourceRecovery(tx);
+    await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
+    await notifyExternalAgentSettlement(tx);
+    await notifyInstructionCommit(tx);
+    await notifyDirectoryCleanup(tx);
+    await notifyInstructionCollection(tx);
+    await notifyCancelledWorkspacePreservation(tx);
+    await notifyExternalConversationSettlement(tx);
+    await notifyNativeRecoveryNotices(tx);
+    await notifyNativeRunProjection(tx);
+    await notifyNativeEnvironmentSettlement(tx);
+    await notifyNativeResultCommit(tx);
+    await notifyNativeWorkspaceFinalization(tx);
+  }
+  await notifyToolConnectionHealth(tx, "*");
+}
+
 export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "update" | "transaction">, options: InstanceSettingsServiceOptions = {}) {
   // Fail closed: a malformed PAPERCLIP_MANAGED_CONFIG throws here (and at
   // boot in index.ts) rather than silently running without the overlay.
   const runtimeEnv = options.runtimeEnv ?? process.env;
-  const computeManagedState = () => {
-    const managedConfig = getManagedInstanceConfig(runtimeEnv);
-    const explicitVisible = resolveVisibleExperimentalSettings(runtimeEnv);
+  const computeManagedStateFor = (
+    managedConfig: ManagedInstanceConfig | null,
+    generation: number,
+  ) => {
+    const explicitVisible = resolveVisibleExperimentalSettingsForManagedConfig(managedConfig, runtimeEnv);
     const hasVisibleExperimentalOverrides = explicitVisible.configured && explicitVisible.keys.size > 0;
     const enforcedManagedConfig = hasVisibleExperimentalOverrides && managedConfig
       ? {
@@ -548,12 +633,16 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       }
       : managedConfig;
     return {
-      generation: runtimeEnv === process.env ? getLiveManagedConfigGeneration() : -1,
+      generation,
       managedConfig,
       hasVisibleExperimentalOverrides,
       enforcedManagedConfig,
     };
   };
+  const computeManagedState = () => computeManagedStateFor(
+    getManagedInstanceConfig(runtimeEnv),
+    runtimeEnv === process.env ? getLiveManagedConfigGeneration() : -1,
+  );
   let managedState = computeManagedState();
   const resolveManagedState = () => {
     if (runtimeEnv === process.env && managedState.generation !== getLiveManagedConfigGeneration()) {
@@ -571,19 +660,27 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
     return applyOperatorGeneralDefaults(normalizeGeneralSettings(raw), operatorDefaults);
   }
 
-  function toExperimentalView(raw: unknown): InstanceExperimentalSettingsWithManaged {
-    const { managedConfig, hasVisibleExperimentalOverrides, enforcedManagedConfig } = resolveManagedState();
+  function toExperimentalViewForState(
+    raw: unknown,
+    state: ReturnType<typeof computeManagedStateFor>,
+    viewOptions: { syncTrialInference?: boolean } = {},
+  ): InstanceExperimentalSettingsWithManaged {
+    const { managedConfig, hasVisibleExperimentalOverrides, enforcedManagedConfig } = state;
     const stored = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
     const defaults = hasVisibleExperimentalOverrides ? { ...managedConfig?.features, ...stored } : raw;
     const { experimental, managedKeys } = applyManagedExperimentalOverlay(
       applyCloudCatalogDefaults(normalizeExperimentalSettings(defaults), defaults, managedConfig),
       enforcedManagedConfig,
     );
-    if (!options.runtimeEnv) {
+    if (viewOptions.syncTrialInference !== false && !options.runtimeEnv) {
       setResolvedCloudTrialInferenceEnabled(experimental.enableCloudTrialInference === true);
     }
     // Self-hosted responses stay byte-identical: no managedKeys field at all.
     return managedConfig ? { ...experimental, managedKeys } : experimental;
+  }
+
+  function toExperimentalView(raw: unknown): InstanceExperimentalSettingsWithManaged {
+    return toExperimentalViewForState(raw, resolveManagedState());
   }
 
   function toInstanceSettings(row: typeof instanceSettings.$inferSelect): InstanceSettings {
@@ -787,35 +884,15 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       const now = new Date();
       const [updated] = await db.transaction(async tx => {
         await announceInstanceSettingsChange(tx);
-        await notifyPluginAvailability(tx);
-        if (patch.enableMcpTasks !== undefined) await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpTasks);
-        await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpIngressHandoffs);
-        await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpClientMirror);
-        await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpRevocationIndex, "*");
-        await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpEvents, "*");
-        await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, "*");
-        await notifyDeliveryWork(tx, DELIVERY_QUEUES.grokDispatch);
-        if (toExperimentalView(current.experimental).enableMuse !== toExperimentalView(nextExperimental).enableMuse) await notifyMuseContactVerification(tx);
-        if (patch.enableWorktreeRunExecution !== undefined) await notifyScheduledRetryCancellation(tx);
-        if (patch.enableWorktreeRunExecution !== undefined) {
-          await notifyRunDispatch(tx);
-          await notifyDeferredExecutionEligibility(tx);
-          await notifyLiveRunRecovery(tx);
-          await notifyLiveResourceRecovery(tx);
-          await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
-          await notifyExternalAgentSettlement(tx);
-          await notifyInstructionCommit(tx);
-          await notifyDirectoryCleanup(tx);
-          await notifyInstructionCollection(tx);
-          await notifyCancelledWorkspacePreservation(tx);
-          await notifyExternalConversationSettlement(tx);
-          await notifyNativeRecoveryNotices(tx);
-          await notifyNativeRunProjection(tx);
-          await notifyNativeEnvironmentSettlement(tx);
-          await notifyNativeResultCommit(tx);
-          await notifyNativeWorkspaceFinalization(tx);
-        }
-        await notifyToolConnectionHealth(tx, "*");
+        await notifyExperimentalFlagSideEffects(
+          tx,
+          toExperimentalView(current.experimental),
+          toExperimentalView(nextExperimental),
+          {
+            forceMcpTasks: patch.enableMcpTasks !== undefined,
+            forceWorktreeRunExecution: patch.enableWorktreeRunExecution !== undefined,
+          },
+        );
         return tx
           .update(instanceSettings)
           .set({
@@ -827,6 +904,86 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       });
       return toInstanceSettings(updated ?? current);
     },
+
+    /**
+     * Atomically applies a validated live `PAPERCLIP_MANAGED_CONFIG` overlay:
+     * diffs effective experimental flags against read-only `instance_settings`,
+     * invalidates connector runtimes in `company_id` order when connector flags
+     * flip, fires experimental/cache notifications + `beforeCommit`, and
+     * activates the in-memory overlay before `COMMIT` (rolling back on error).
+     */
+    applyLiveManagedConfig: (
+      prepared: Extract<PreparedLiveManagedConfig, { ok: true }>,
+      hooks?: {
+        beforeCommit?: (tx: InstanceSettingsTransaction) => Promise<void>;
+      },
+    ): Promise<Extract<LiveManagedConfigApplyResult, { applied: true }>> =>
+      serializeLiveManagedConfigApply(async () => {
+        const previousOverlay = snapshotLiveManagedInstanceConfig();
+        const previousTrialInference = getResolvedCloudTrialInferenceEnabled();
+        let overlayActivated = false;
+        let committed: Extract<LiveManagedConfigApplyResult, { applied: true }> | undefined;
+        try {
+          await db.transaction(async (tx) => {
+            const [row] = await tx
+              .select({ experimental: instanceSettings.experimental })
+              .from(instanceSettings)
+              .where(eq(instanceSettings.singletonKey, DEFAULT_SINGLETON_KEY));
+            const storedExperimental = row?.experimental ?? {};
+            const beforeExperimental = toExperimentalViewForState(
+              storedExperimental,
+              resolveManagedState(),
+              { syncTrialInference: false },
+            );
+            const afterExperimental = toExperimentalViewForState(
+              storedExperimental,
+              computeManagedStateFor(prepared.config, -1),
+              { syncTrialInference: false },
+            );
+            const connectorFlagsChanged =
+              beforeExperimental.enablePublicMcp !== afterExperimental.enablePublicMcp
+              || beforeExperimental.enableChatConnectors !== afterExperimental.enableChatConnectors
+              || beforeExperimental.enableMicrosoftTeamsBot !== afterExperimental.enableMicrosoftTeamsBot;
+            if (connectorFlagsChanged) {
+              await tx.execute(sql`
+                DO $$
+                DECLARE company uuid;
+                BEGIN
+                  FOR company IN SELECT DISTINCT company_id FROM agents ORDER BY company_id LOOP
+                    PERFORM paperclip_invalidate_connector_company(company);
+                  END LOOP;
+                END;
+                $$
+              `);
+            }
+            if (hasExperimentalFlagDiff(beforeExperimental, afterExperimental)) {
+              await notifyExperimentalFlagSideEffects(tx, beforeExperimental, afterExperimental);
+            }
+            if (hooks?.beforeCommit) {
+              await hooks.beforeCommit(tx);
+            }
+            committed = commitLiveManagedInstanceConfig(prepared, runtimeEnv);
+            if (!options.runtimeEnv) {
+              setResolvedCloudTrialInferenceEnabled(afterExperimental.enableCloudTrialInference === true);
+            }
+            overlayActivated = true;
+            await announceInstanceSettingsChange(tx);
+          });
+        } catch (error) {
+          if (overlayActivated) {
+            restoreLiveManagedInstanceConfig(previousOverlay, runtimeEnv);
+            if (!options.runtimeEnv) {
+              setResolvedCloudTrialInferenceEnabled(previousTrialInference);
+            }
+            invalidateInstanceSettingsCache();
+          }
+          throw error;
+        }
+        if (!committed) {
+          throw new Error("Live managed config transaction completed without committing overlay");
+        }
+        return committed;
+      }),
 
     listCompanyIds: async (): Promise<string[]> => {
       const read = () => db

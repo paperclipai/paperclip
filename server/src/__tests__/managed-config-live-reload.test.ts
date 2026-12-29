@@ -9,6 +9,10 @@ import {
   resetLiveManagedInstanceConfigForTests,
 } from "../services/managed-config.js";
 import { getHiddenSettings, HIDDEN_SETTINGS_ENV_KEY } from "../services/settings-visibility.js";
+import {
+  getResolvedCloudTrialInferenceEnabled,
+  resetResolvedCloudTrialInferenceEnabledForTests,
+} from "../services/cloud-onboarding-state.js";
 import { instanceSettingsService as createRealInstanceSettingsService } from "../services/instance-settings.js";
 import {
   CLOUD_CONTROL_AUDIENCE,
@@ -32,7 +36,8 @@ vi.mock("../services/index.js", () => ({
     readUpgradeReadiness: vi.fn(),
     resumeQueuedRunsAfterDrain: vi.fn(),
   }),
-  instanceSettingsService: () => ({
+  instanceSettingsService: (db: never) => ({
+    ...createRealInstanceSettingsService(db),
     listCompanyIds: vi.fn(async () => ["11111111-1111-1111-1111-111111111111"]),
   }),
   logActivity: mockLogActivity,
@@ -62,6 +67,7 @@ describe("live managed-config reload", () => {
   afterEach(() => {
     resetLiveManagedInstanceConfigForTests();
     resetCloudControlReplayFenceForTests();
+    resetResolvedCloudTrialInferenceEnabledForTests();
     vi.unstubAllEnvs();
   });
 
@@ -169,11 +175,26 @@ describe("live managed-config reload", () => {
 
     function createApp(
       actor: Record<string, unknown> = { type: "none" },
-      dbOverrides: { transaction?: (fn: (tx: unknown) => Promise<unknown>) => Promise<unknown> } = {},
+      dbOverrides: {
+        transaction?: (fn: (tx: unknown) => Promise<unknown>) => Promise<unknown>;
+        execute?: ReturnType<typeof vi.fn>;
+        storedExperimental?: Record<string, unknown>;
+      } = {},
     ) {
+      const execute = dbOverrides.execute ?? vi.fn(async () => []);
+      const storedExperimental = dbOverrides.storedExperimental ?? {};
+      const makeSelect = () => vi.fn(() => ({
+        from: vi.fn(() => ({
+          where: vi.fn(async () => [{ experimental: storedExperimental }]),
+        })),
+      }));
+      const txHandle = {
+        select: makeSelect(),
+        execute,
+      };
       const mockDb = {
-        select: vi.fn(() => ({ from: vi.fn(async () => []) })),
-        transaction: dbOverrides.transaction ?? vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => fn({})),
+        select: makeSelect(),
+        transaction: dbOverrides.transaction ?? vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => fn(txHandle)),
       };
       const app = express();
       app.use(
@@ -303,6 +324,153 @@ describe("live managed-config reload", () => {
         .expect(500);
 
       expect(getManagedInstanceConfig()?.features.enableTeams).toBe(false);
+    });
+
+    it("invalidates connector runtimes on connector-flag live reload and skips invalidation for unrelated flags", async () => {
+      const executedSql: string[] = [];
+      const execute = vi.fn(async (query: { queryChunks?: unknown[] }) => {
+        const text = (query?.queryChunks ?? [])
+          .map((chunk) => {
+            if (typeof chunk === "string") return chunk;
+            if (chunk && typeof chunk === "object" && "value" in chunk && Array.isArray(chunk.value)) {
+              return chunk.value.join("");
+            }
+            return "";
+          })
+          .join("");
+        executedSql.push(text);
+        return [];
+      });
+      const app = createApp({ type: "none" }, { execute });
+
+      const unrelatedDoc = makeDoc({ features: { enableTeams: true } });
+      const unrelatedBody = JSON.stringify({ serialized: unrelatedDoc });
+      await request(app)
+        .put("/api/instance/managed-config")
+        .set("content-type", "application/json")
+        .set("x-paperclip-cloud-control", signAssertion(unrelatedBody))
+        .send(unrelatedBody)
+        .expect(200);
+      expect(executedSql.some((stmt) => stmt.includes("paperclip_invalidate_connector_company"))).toBe(false);
+      expect(executedSql.some((stmt) => stmt.includes("paperclip_plugin_availability"))).toBe(true);
+
+      executedSql.length = 0;
+      const connectorDoc = makeDoc({ features: { enableTeams: true, enableMicrosoftTeamsBot: true } });
+      const connectorBody = JSON.stringify({ serialized: connectorDoc });
+      await request(app)
+        .put("/api/instance/managed-config")
+        .set("content-type", "application/json")
+        .set("x-paperclip-cloud-control", signAssertion(connectorBody))
+        .send(connectorBody)
+        .expect(200);
+      expect(executedSql.filter((stmt) => stmt.includes("paperclip_invalidate_connector_company"))).toHaveLength(1);
+    });
+
+    it("syncs trial-inference state on live reload and rolls back in-memory state if COMMIT fails", async () => {
+      const app = createApp();
+      const enableTrialDoc = makeDoc({ features: { enableTeams: false, enableCloudTrialInference: true } });
+      const enableBody = JSON.stringify({ serialized: enableTrialDoc });
+      await request(app)
+        .put("/api/instance/managed-config")
+        .set("content-type", "application/json")
+        .set("x-paperclip-cloud-control", signAssertion(enableBody))
+        .send(enableBody)
+        .expect(200);
+      expect(getResolvedCloudTrialInferenceEnabled()).toBe(true);
+
+      const failingCommitApp = createApp(
+        { type: "none" },
+        {
+          transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => {
+            await fn({
+              select: vi.fn(() => ({
+                from: vi.fn(() => ({
+                  where: vi.fn(async () => [{ experimental: {} }]),
+                })),
+              })),
+              execute: vi.fn(async () => []),
+            });
+            throw new Error("commit_failed");
+          }),
+        },
+      );
+      const nextDoc = makeDoc({ features: { enableTeams: true, enableCloudTrialInference: false } });
+      const nextBody = JSON.stringify({ serialized: nextDoc });
+      await request(failingCommitApp)
+        .put("/api/instance/managed-config")
+        .set("content-type", "application/json")
+        .set("x-paperclip-cloud-control", signAssertion(nextBody))
+        .send(nextBody)
+        .expect(500);
+
+      expect(getManagedInstanceConfig()?.features.enableTeams).toBe(false);
+      expect(getManagedInstanceConfig()?.features.enableCloudTrialInference).toBe(true);
+      expect(getResolvedCloudTrialInferenceEnabled()).toBe(true);
+    });
+
+    it("serializes overlapping live managed-config reloads so a failed commit cannot clobber a queued update", async () => {
+      let releaseFirstCommit!: () => void;
+      let firstEnteredTx!: () => void;
+      const firstInsideTx = new Promise<void>((resolve) => { firstEnteredTx = resolve; });
+      const holdFirstCommit = new Promise<void>((resolve) => { releaseFirstCommit = resolve; });
+      let txCount = 0;
+
+      const app = createApp(
+        { type: "none" },
+        {
+          transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => {
+            txCount += 1;
+            const current = txCount;
+            const tx = {
+              select: vi.fn(() => ({
+                from: vi.fn(() => ({
+                  where: vi.fn(async () => [{ experimental: {} }]),
+                })),
+              })),
+              execute: vi.fn(async () => []),
+            };
+            const result = await fn(tx);
+            if (current === 1) {
+              firstEnteredTx();
+              await holdFirstCommit;
+              throw new Error("first_commit_failed");
+            }
+            return result;
+          }),
+        },
+      );
+
+      const firstBody = JSON.stringify({ serialized: makeDoc({ features: { enableTeams: true } }) });
+      const secondBody = JSON.stringify({
+        serialized: makeDoc({ features: { enableTeams: false, enableMicrosoftTeamsBot: true } }),
+      });
+
+      const firstReq = Promise.resolve(
+        request(app)
+          .put("/api/instance/managed-config")
+          .set("content-type", "application/json")
+          .set("x-paperclip-cloud-control", signAssertion(firstBody))
+          .send(firstBody),
+      );
+      await firstInsideTx;
+
+      const secondReq = Promise.resolve(
+        request(app)
+          .put("/api/instance/managed-config")
+          .set("content-type", "application/json")
+          .set("x-paperclip-cloud-control", signAssertion(secondBody))
+          .send(secondBody),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(txCount).toBe(1);
+      releaseFirstCommit();
+
+      const [firstRes, secondRes] = await Promise.all([firstReq, secondReq]);
+      expect(txCount).toBe(2);
+      expect(firstRes.status).toBe(500);
+      expect(secondRes.status).toBe(200);
+      expect(getManagedInstanceConfig()?.features.enableTeams).toBe(false);
+      expect(getManagedInstanceConfig()?.features.enableMicrosoftTeamsBot).toBe(true);
     });
 
     it("refreshes managed values and write enforcement on an existing instanceSettingsService after live reload", async () => {

@@ -29,7 +29,7 @@ export function cloudTrialInferenceCohort(enabled: boolean): CloudTrialInference
   return enabled ? "treatment" : "control";
 }
 
-export function setResolvedCloudTrialInferenceEnabled(enabled: boolean): void {
+export function setResolvedCloudTrialInferenceEnabled(enabled: boolean | null): void {
   resolvedCloudTrialInferenceEnabled = enabled;
 }
 
