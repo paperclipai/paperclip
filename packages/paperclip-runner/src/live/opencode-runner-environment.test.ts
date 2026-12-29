@@ -1,4 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
+import { configuredEnvironmentProjection } from "../configured-environment.js";
+import { OPENROUTER_IGNORED_HOSTS_ENV } from "../drivers/opencode/provider-proxy.js";
 import { createSanitizedOpenCodeRunnerEnvironment } from "./runnerd-codex-transport.js";
 
 afterEach(() => { vi.unstubAllEnvs(); });
@@ -20,4 +22,11 @@ it.each([true, false])("uses the controller's proxy and certificate settings onl
 it("keeps the controller's settings by default", () => {
   vi.stubEnv("HTTPS_PROXY", "controller-value");
   expect(createSanitizedOpenCodeRunnerEnvironment({}).HTTPS_PROXY).toBe("controller-value");
+});
+
+it("passes the operator's ignored OpenRouter hosts to the runner without showing them to the agent", () => {
+  expect(createSanitizedOpenCodeRunnerEnvironment({})).not.toHaveProperty(OPENROUTER_IGNORED_HOSTS_ENV);
+  vi.stubEnv(OPENROUTER_IGNORED_HOSTS_ENV, "open-inference");
+  expect(createSanitizedOpenCodeRunnerEnvironment({})[OPENROUTER_IGNORED_HOSTS_ENV]).toBe("open-inference");
+  expect(configuredEnvironmentProjection({ [OPENROUTER_IGNORED_HOSTS_ENV]: "open-inference" })).not.toHaveProperty(OPENROUTER_IGNORED_HOSTS_ENV);
 });
