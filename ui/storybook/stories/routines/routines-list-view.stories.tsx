@@ -40,7 +40,7 @@ const meta = {
   },
   beforeEach: ({ parameters }) => {
     const withFolders = Boolean(parameters.withFolders);
-    const storyRoutines = routinesForStory(withFolders);
+    const storyRoutines = parameters.noRoutines ? [] : routinesForStory(withFolders);
     const folders = withFolders ? [...routineFolders, ...(parameters.emptyFolder ? [emptyFolder] : [])] : [];
     localStorage.removeItem(routineViewStorageKey("company-storybook", "user-board"));
     return prepareFixtureApi([
@@ -60,4 +60,5 @@ type Story = StoryObj<typeof meta>;
 export const Default: Story = {};
 export const GroupedByFolder: Story = { parameters: { withFolders: true } };
 export const DirectoryAndEmptyFolder: Story = { parameters: { withFolders: true, emptyFolder: true, directory: true } };
+export const NoRoutines: Story = { parameters: { noRoutines: true } };
 export const LinkedFilters: Story = { parameters: { initialEntries: [`/PAP/routines?projects=${storybookProjects[0].id}&responsibleUsers=person-alex&statuses=active`] } };

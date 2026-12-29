@@ -698,6 +698,11 @@ export function Routines() {
   const showStarterShelf = enableInstallableRoutines && (noRoutines || starterInspectorOpen);
   const showTable = routineSections.length > 0 && (!noRoutines || effectiveGroupBy === "folder") && !(showStarterShelf && !noRoutines);
   const showEmptyState = !showTable && !showStarterShelf;
+  const newFolderButton = routineViewState.groupBy === "folder" && routineFolders ? (
+    <Button variant="ghost" size="sm" className="text-muted-foreground" onClick={() => openCreateFolder()}>
+      <Plus aria-hidden />New folder
+    </Button>
+  ) : null;
   return (
     <div className={cn("min-w-0 max-w-full space-y-4", showEmptyState && "empty-state-page")}>
       <h1 className="sr-only">Routines</h1>
@@ -782,7 +787,7 @@ export function Routines() {
           ) : null}
           {showEmptyState ? (
             noRoutines
-              ? <EmptyState placement="upper" message="No active routines." action="New routine" onAction={() => openCreateRoutine()} />
+              ? <EmptyState placement="upper" message="No active routines." action="New routine" onAction={() => openCreateRoutine()} secondaryAction={newFolderButton} />
               : <EmptyState placement="upper" message={query.trim() ? "No routines match your search." : "No routines match this view."} />
           ) : null}
           {showTable ? (
@@ -862,11 +867,7 @@ export function Routines() {
               })}
             </RoutineTable>
           ) : null}
-          {routineViewState.groupBy === "folder" && routineFolders && showTable ? (
-            <Button variant="ghost" size="sm" className="text-muted-foreground" onClick={() => openCreateFolder()}>
-              <Plus aria-hidden />New folder
-            </Button>
-          ) : null}
+          {showTable || (showStarterShelf && !starterInspectorOpen) ? newFolderButton : null}
         </div>
       ) : null}
 

@@ -228,6 +228,7 @@ describe("Routines list with folder sections", () => {
   let root: Root;
   let client: QueryClient;
   const scrolledTo: string[] = [];
+  const originalScrollIntoView = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollIntoView");
 
   beforeEach(() => {
     localStorage.clear();
@@ -263,10 +264,12 @@ describe("Routines list with folder sections", () => {
     });
     client.clear();
     container.remove();
+    if (originalScrollIntoView) Object.defineProperty(HTMLElement.prototype, "scrollIntoView", originalScrollIntoView);
+    else Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
     vi.clearAllMocks();
   });
 
-  async function renderPage(initialEntry = "/routines") {
+  async function renderPage(initialEntry = "/routines", ready: () => unknown = () => container.querySelector('[role="table"]')) {
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
@@ -278,7 +281,7 @@ describe("Routines list with folder sections", () => {
       );
     });
     await vi.waitFor(() => {
-      expect(container.querySelector('[role="table"]')).not.toBeNull();
+      expect(ready()).toBeTruthy();
     });
   }
 
@@ -360,6 +363,15 @@ describe("Routines list with folder sections", () => {
     await renderPage();
     expect(sectionLabels()).toEqual(["Engineering", "Operations"]);
     expect(buttonNamed("Folder actions for Engineering")).toBeTruthy();
+  });
+
+  it("offers the first folder when there are no routines or folders", async () => {
+    vi.mocked(routinesApi.list).mockResolvedValue([]);
+    vi.mocked(foldersApi.list).mockResolvedValue({ ...mockFolders, folders: [], unfiledCount: 0 });
+    await renderPage("/routines", () => container.textContent?.includes("No active routines."));
+    await vi.waitFor(() => expect(buttonNamed("New folder")).toBeTruthy());
+    await click(buttonNamed("New folder")!);
+    expect(document.querySelector('[role="dialog"]')).not.toBeNull();
   });
 
   it("lists a filed built-in routine in its folder", async () => {
