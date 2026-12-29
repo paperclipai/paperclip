@@ -156,6 +156,39 @@ describe("plugin-provided Runner execution", () => {
     await expect(settleDispatchedEnvironmentTask(fixture.db, workers as never, { companyId: "company", id: leaseId }, { executionStopObserved: true })).resolves.toBe("completed");
     expect(operations).toEqual(preparationStopped ? ["status", "complete"] : ["status", "stop", "status", "complete"]);
   });
+  it("tells the plugin on every status call that the host accepts a provider errorCode", async () => {
+    const value = row();
+    Object.assign(value.lease.metadata, { runnerTaskDispatched: false,
+      runnerTaskStartupCleanup: { contextId: "startup", requiresPreparationStop: true } });
+    const fixture = database(value), workers = worker();
+    fixture.db.select = ((...args: unknown[]) => (database(value).db.select as (...values: unknown[]) => unknown)(...args)) as Db["select"];
+    Object.assign(workers, { drainStartup: vi.fn(async () => undefined) });
+    const statusParams: Record<string, unknown>[] = [];
+    workers.call.mockImplementation(async (...args: any[]) => {
+      if (args[2].operation.kind !== "status") return { kind: "accepted", taskId: "attempt-1" };
+      statusParams.push(args[2]);
+      return { kind: "status", taskId: "attempt-1", phase: "failed", exitCode: 1, errorCode: "task_root_checkin_failed",
+        executionStopped: true, preparationStopped: true };
+    });
+    await expect(settleDispatchedEnvironmentTask(fixture.db, workers as never, { companyId: "company", id: leaseId }, { executionStopObserved: true })).resolves.toBe("completed");
+    expect(statusParams.length).toBeGreaterThan(0);
+    for (const params of statusParams) expect(params).toMatchObject({ statusErrorCodeSupported: 1 });
+
+    const reused = row();
+    Object.assign(reused.lease.metadata, { runnerTaskReused: true });
+    const describeWorkers = worker();
+    const reusedStatusParams: Record<string, unknown>[] = [];
+    describeWorkers.call.mockImplementation(async (...args: any[]) => {
+      if (args[2].operation.kind === "status") {
+        reusedStatusParams.push(args[2]);
+        return { kind: "status", taskId: "attempt-1", phase: "running", executionStopped: false };
+      }
+      return { kind: "description", taskId: "attempt-1", runner: { version: "fixture", digest: `sha256:${"a".repeat(64)}` } };
+    });
+    await executeEnvironmentTask(database(reused).db, describeWorkers as never, { companyId: "company", leaseId, operation: { kind: "describe" } });
+    expect(reusedStatusParams).toHaveLength(1);
+    expect(reusedStatusParams[0]).toMatchObject({ statusErrorCodeSupported: 1 });
+  });
   it("lets the task's plugin report a startup stage only while its operation runs", async () => {
     beginRunStartupStages({ id: "run", companyId: "company", agentId: "agent", issueId: "issue" });
     const workers = worker();

@@ -697,7 +697,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
         : parseEnvironmentTaskResult({kind:"status"}, taskId, await callWorker("environmentTask", {
             driverKey: metadata.driverKey, companyId: input.companyId, environmentId: environment?.id ?? null,
             issueId: lease.issueId, config: driverConfig, taskId, runId: run?.id ?? null, agentId: run?.agentId ?? null,
-            projectIds, lease: {providerLeaseId: taskId, metadata}, operation:{kind:"status"},
+            projectIds, lease: {providerLeaseId: taskId, metadata}, operation:{kind:"status"}, statusErrorCodeSupported: 1 as const,
           }));
       if (alreadyStoppedAndCompleted || (state?.kind === "status" && state.executionStopped === true &&
           (metadata.runnerTaskReused === true || stoppedPredecessorSession || state.sessionStateAvailable !== true))) {
@@ -873,7 +873,7 @@ export async function executeEnvironmentTask(db: Db, workers: Pick<PluginWorkerM
       lease: { providerLeaseId: lease.providerLeaseId, metadata: lease.metadata ?? undefined },
       ...(workspaceBinding ? { workspace: workspaceBinding } : {}),
       ...(freshWorkspace && (scopesProjects || retainedTask) ? { fresh: freshWorkspace } : {}), operation,
-      executionContextSupported: 1 as const,
+      executionContextSupported: 1 as const, statusErrorCodeSupported: 1 as const,
       ...(executionContext ? { executionContext } : {}),
     };
     const timeout = operation.kind === "copilot_metadata" ? Math.max(1, Math.min(40_000, Number(probe?.expiresAtMs) - Date.now()))
