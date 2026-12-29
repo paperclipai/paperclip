@@ -22867,6 +22867,23 @@ describe("runnerd provider runtime wiring", () => {
     await expect(access(authPath)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
+  it.each([["isolated", false], ["preconfigured", true]] as const)("removes an API key login without a managed account from an %s home when the session closes", async (homeMode, kept) => {
+    const run = { ...scopedNativeExecution(`unmanaged-login-${homeMode}`), ...(kept ? { homeMode } : {}) } as NativeExecutionInput;
+    state.createBackend.mockReturnValueOnce({ kind: "test", openSession: async () => ({ close: vi.fn(async () => undefined) }) } as never);
+    const backend = await createRunnerdBackend({ db: leaseDb(run), execution: run, runnerInstanceId: `runner-unmanaged-login-${homeMode}` });
+    state.createBackend.mock.calls.at(-1)![1].codexTransportFactory!();
+    const home = join(state.createTransport.mock.calls.at(-1)![0].stateDirectory!, "codex-home");
+    await mkdir(home, { recursive: true });
+    await writeFile(join(home, "auth.json"), JSON.stringify({ OPENAI_API_KEY: "synthetic-fixture" }));
+    await writeFile(join(home, "history.jsonl"), "kept");
+    const session = await backend.openSession({} as never);
+    await expect(access(join(home, "auth.json"))).resolves.toBeUndefined();
+    await session.close({ reason: "warm native session idle timeout" });
+    if (kept) await expect(access(join(home, "auth.json"))).resolves.toBeUndefined();
+    else await expect(access(join(home, "auth.json"))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(access(join(home, "history.jsonl"))).resolves.toBeUndefined();
+  });
+
   it("binds attachment staging to the remote lease before provider startup", async () => {
     const stagedExecution = scopedNativeExecution("remote-attachment-staging");
     const execute = vi.fn();
