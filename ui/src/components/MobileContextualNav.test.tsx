@@ -222,6 +222,11 @@ describe("Mobile contextual section switchers", () => {
     expect(trigger?.getAttribute("aria-label")).toBe("Browse chats");
     expect(trigger?.textContent).toContain("Chief of Staff");
     expect(trigger?.textContent).toContain("5");
+    const unreadBadge = trigger?.querySelector<HTMLElement>('[aria-label="5 unread messages in other chats"]');
+    expect(unreadBadge).not.toBeNull();
+    const carets = unreadBadge?.parentElement?.querySelector("svg");
+    expect(carets).not.toBeNull();
+    expect(carets!.compareDocumentPosition(unreadBadge!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
   it("renders chat history error and retry button in AgentConversationSidebar mobileSwitcher mode", () => {
