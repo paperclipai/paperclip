@@ -23,6 +23,18 @@ import { STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from 
 import { PENDING_TASK_WORKSPACE_RECOVERY_SETTLING_CODE } from "./execution-workspace-policy.js";
 
 describe("continuation-cause dedicated wait-retry classification", () => {
+  it("excludes oversized provider input from automatic recovery", () => {
+    const run = {
+      status: "failed",
+      errorCode: "provider_input_limit_exceeded",
+      retryOfRunId: "11111111-1111-4111-8111-111111111111",
+      scheduledRetryReason: "transient_failure",
+      contextSnapshot: { wakeReason: "transient_failure_retry" },
+    };
+    expect(canContinueRecoveryRunAutomatically(run)).toBe(false);
+    expect(continuesAutomatically(run)).toBe(false);
+  });
+
   it.each([
     { code: RUNNER_REVISION_MISMATCH_CODE, retryReason: RUNNER_REVISION_WAIT_RETRY_REASON, wakeReason: "runner_revision_retry", attempt: 10 },
     { code: WORKSPACE_RUNTIME_UPDATING_CODE, retryReason: WORKSPACE_RUNTIME_UPDATING_RETRY.retryReason, wakeReason: "runtime_update_retry", attempt: 30 },

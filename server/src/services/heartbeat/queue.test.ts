@@ -25,6 +25,7 @@ import { callbacks as runControlCallbacks } from "./__tests__/run-control-fixtur
 
 import { createHeartbeatQueueTestDependencies as callbacks } from "../../__tests__/helpers/heartbeat-queue.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../delivery-work-notifications.js";
+import { resetTables } from "../../__tests__/helpers/reset-tables.js";
 
 function guardedDatabase() {
   const access = vi.fn(() => { throw new Error("Unexpected queue database access"); });
@@ -140,7 +141,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     await database?.cleanup();
   });
   beforeEach(async () => {
-    await db.execute(sql`truncate table companies restart identity cascade`);
+    await resetTables(db, "companies");
   });
 
   it.each([

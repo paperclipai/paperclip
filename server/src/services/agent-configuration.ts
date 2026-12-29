@@ -154,6 +154,9 @@ export async function prepareAgentConfiguration(db: Db, existing: AgentConfigura
       });
     }
   }
+  if (options?.beforeUpdate) {
+    await options.beforeUpdate(db, existing, normalizedPatch);
+  }
   assertEphemeralAgentInstructions({ ...existing, ...normalizedPatch });
   return normalizedPatch;
 }
@@ -251,6 +254,9 @@ export async function completeAgentConfiguration(txDb: Db, existing: AgentConfig
         afterConfig: afterConfig as unknown as Record<string, unknown>,
       });
     }
+  }
+  if (options?.afterUpdate) {
+    await options.afterUpdate(txDb, normalizedUpdated);
   }
 }
 

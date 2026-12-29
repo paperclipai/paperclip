@@ -77,6 +77,7 @@ import { NativePredecessorRetirementUnprovenError } from "../native-runtime/pred
 import { createUnconfirmedPluginCheckpointError } from "../environment-task-runtime.js";
 import { pluginTaskResumeRefused } from "../plugin-task-resume.js";
 import { executionWorkspaceService } from "../execution-workspaces.js";
+import { resetTables } from "../../__tests__/helpers/reset-tables.js";
 
 vi.mock("../live-events.js", () => ({ publishLiveEvent: vi.fn() }));
 vi.mock("../../error-reporter.js", async importOriginal => {
@@ -208,7 +209,7 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
       await database?.cleanup();
     }
   }, 2 * EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
-  beforeEach(async () => { await db.execute(sql`truncate table companies restart identity cascade`); });
+  beforeEach(async () => { await resetTables(db, "companies"); });
 
   async function fixture(patch: Partial<typeof heartbeatRuns.$inferInsert> = {}, issuePrefix = "CMP") {
     const [company] = await db.insert(companies).values({ name: "Completion", issuePrefix }).returning();

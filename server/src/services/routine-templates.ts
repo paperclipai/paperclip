@@ -37,6 +37,7 @@ import {
   type RoutineTemplateSummary,
 } from "@paperclipai/shared";
 import { trackRoutineCreated } from "@paperclipai/shared/telemetry";
+import { isDirectSubordinateAgent } from "./agent-privacy.js";
 import { inTextArray, inUuidArray } from "../database-id-filter.js";
 import { forbidden, notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
@@ -84,6 +85,7 @@ export interface RoutineTemplateActor {
   agentId?: string | null;
   agentCompanyId?: string;
   actorResponsibleUserId?: string | null;
+  canDelegateSubordinateRoutines?: boolean;
   runId?: string | null;
 }
 
@@ -831,7 +833,13 @@ export function routineTemplatesService(
         : (actor.agentId ?? suggestedAgent?.id ?? null);
 
       if (actor.agentId && !actor.userId && assigneeAgentId !== actor.agentId) {
-        throw forbidden("Agents can only manage routines assigned to themselves");
+        const canManageSubordinate =
+          actor.canDelegateSubordinateRoutines === true &&
+          Boolean(assigneeAgentId) &&
+          (await isDirectSubordinateAgent(db, companyId, actor.agentId, assigneeAgentId));
+        if (!canManageSubordinate) {
+          throw forbidden("Agents can only manage routines assigned to themselves");
+        }
       }
 
       const startPaused = Boolean(input.startPaused);

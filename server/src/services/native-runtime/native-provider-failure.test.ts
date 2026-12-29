@@ -20,6 +20,23 @@ const terminal: PrpTerminalState = {
 const observation = () => createNativeProviderFailureObservation({ kind: "codex", model });
 
 describe("native provider failure observation", () => {
+  it.each([
+    [{ kind: "acpx", agent: "claude" }, { message: "Prompt is too long" }],
+    [{ kind: "codex" }, { code: "input_too_large", message: "Invalid input" }],
+  ])("classifies a committed input rejection for $kind", (provider, error) => {
+    const observed = createNativeProviderFailureObservation(provider);
+    const failed = { ...event, payload: { status: "failed", error } };
+    observed.observe({ ...failed, sourceKind: "control_plane" });
+    observed.observe({ ...failed, payload: { ...failed.payload, recoverable: true } });
+    expect(observed.forTerminal("turn", terminal)).toBeNull();
+    observed.observe(failed);
+    expect(observed.forTerminal("turn", terminal)).toMatchObject({
+      errorCode: "provider_input_limit_exceeded",
+    });
+    expect(observed.forTerminal("other-turn", terminal)).toBeNull();
+    expect(observed.forTerminal("turn", { ...terminal, runTerminalState: "succeeded" })).toBeNull();
+  });
+
   it.each(["acpx", "codex", "opencode"])("retains a typed explanation for %s without granting recovery authority", kind => {
     const observed = createNativeProviderFailureObservation({ kind });
     const providerFailure = { schema: "paperclip.provider-failure.v1", provider: "new-provider", phase: "turn",
