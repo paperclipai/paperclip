@@ -23,6 +23,7 @@ import {
   joinRequests,
   principalPermissionGrants,
   userAttentionScores,
+  userDecisionBehaviorEvents,
   userDecisionProfiles,
   userInboxAgentPolicies,
 } from "@paperclipai/db";
@@ -54,6 +55,7 @@ describeEmbeddedPostgres("agent read access to user decisions, prioritization, a
 
   afterEach(async () => {
     await db.delete(userAttentionScores);
+    await db.delete(userDecisionBehaviorEvents);
     await db.delete(userDecisionProfiles);
     await db.delete(companyDecisionModels);
     await db.delete(userInboxAgentPolicies);
@@ -192,7 +194,6 @@ describeEmbeddedPostgres("agent read access to user decisions, prioritization, a
       source: "agent_key",
       companyId,
       agentId,
-      runId: null,
       onBehalfOfUserId: ownerUserId,
       onBehalfOfMemberships: [{ companyId, status: "active", membershipRole: "owner" }],
     };
@@ -201,7 +202,6 @@ describeEmbeddedPostgres("agent read access to user decisions, prioritization, a
       source: "agent_key",
       companyId,
       agentId: joinApproverAgentId,
-      runId: null,
       onBehalfOfUserId: ownerUserId,
       onBehalfOfMemberships: [{ companyId, status: "active", membershipRole: "owner" }],
     };
@@ -270,11 +270,39 @@ describeEmbeddedPostgres("agent read access to user decisions, prioritization, a
     await db.insert(userDecisionProfiles).values({
       companyId,
       userId: ownerUserId,
-      profileText: "Prioritizes customer-facing launch blockers over routine maintenance.",
+      profileText: "Prioritizes customer-facing launch blockers; SECRET_PRIVATE_PROJECT_DO_NOT_LEAK.",
       profileSource: "llm",
       profileVersion: 3,
       sourceActionCount: 14,
     });
+    await db.insert(userDecisionBehaviorEvents).values([
+      {
+        companyId,
+        userId: ownerUserId,
+        sourceKind: "issue_thread_interaction",
+        sourceId: interactionId,
+        action: "resolved",
+        cardType: "question",
+        title: "Pick launch tier",
+        projectName: "Public Launch",
+        requesterLabel: "Chief of Staff",
+        skippedAboveCount: 0,
+        latencySeconds: 120,
+      },
+      {
+        companyId,
+        userId: ownerUserId,
+        sourceKind: "issue_thread_interaction",
+        sourceId: interactionId,
+        action: "claimed",
+        cardType: "question",
+        title: "Pick launch tier",
+        projectName: "Public Launch",
+        requesterLabel: "Chief of Staff",
+        skippedAboveCount: 0,
+        latencySeconds: 60,
+      },
+    ]);
 
     await db.insert(inboxDismissals).values({
       companyId,
@@ -351,12 +379,32 @@ describeEmbeddedPostgres("agent read access to user decisions, prioritization, a
       .where(eq(userAttentionScores.sourceId, secondInteractionId));
     expect(pendingScores).toHaveLength(0);
 
-    // Agent reads prioritization profile.
+    // Board reads full distilled prioritization profile; agent receives a scoped digest
+    // built strictly from behavior events whose sources the agent can read.
+    const boardProfileRes = await request(appFor(boardOwner))
+      .get(`/api/companies/${companyId}/attention/prioritization`)
+      .expect(200);
+    expect(boardProfileRes.body.userId).toBe(ownerUserId);
+    expect(boardProfileRes.body.status).toEqual({
+      active: true,
+      experimentalEnabled: true,
+      decisionModelReady: true,
+    });
+    expect(boardProfileRes.body.profile?.profileSource).toBe("llm");
+    expect(boardProfileRes.body.profile?.profileText).toContain("SECRET_PRIVATE_PROJECT_DO_NOT_LEAK");
+
     const profileRes = await request(appFor(agentForOwner))
       .get(`/api/companies/${companyId}/attention/prioritization`)
       .expect(200);
     expect(profileRes.body.userId).toBe(ownerUserId);
-    expect(profileRes.body.profile?.profileText).toContain("customer-facing launch blockers");
+    expect(profileRes.body.status).toEqual({
+      active: true,
+      experimentalEnabled: true,
+      decisionModelReady: true,
+    });
+    expect(profileRes.body.profile?.profileSource).toBe("scoped");
+    expect(profileRes.body.profile?.profileText).toContain("Public Launch");
+    expect(profileRes.body.profile?.profileText).not.toContain("SECRET_PRIVATE_PROJECT_DO_NOT_LEAK");
     expect(profileRes.body.profile?.profileVersion).toBe(3);
 
     // Agent reads summary, tasks, history, run-history.
@@ -522,6 +570,96 @@ describeEmbeddedPostgres("agent read access to user decisions, prioritization, a
       companyId,
     });
 
+    // Seed a decision receipt for ownerUserId handled by otherUserId on privateDecisionId
+    // (public originIssueId, private target issue) and behavior events on both public & private items.
+    await db.insert(activityLog).values({
+      companyId,
+      actorType: "user",
+      actorId: otherUserId,
+      action: "attention.closed",
+      entityType: "decision",
+      entityId: privateDecisionId,
+      details: {
+        handledForUserId: ownerUserId,
+        receipt: {
+          outcome: "answered",
+          sourceKind: "decision",
+          sourceId: privateDecisionId,
+          title: "SECRET_DECISION_RECEIPT",
+          reason: "Private comp change approved",
+          actorUserId: otherUserId,
+          issueId: publicIssueId,
+        },
+      },
+    });
+    await db.insert(userDecisionBehaviorEvents).values([
+      {
+        companyId,
+        userId: ownerUserId,
+        sourceKind: "issue_thread_interaction",
+        sourceId: publicInteractionId,
+        action: "resolved",
+        cardType: "confirmation",
+        title: "Public confirmation",
+        projectName: "Visible Project",
+        requesterLabel: "Chief of Staff",
+        skippedAboveCount: 0,
+        latencySeconds: 60,
+      },
+      {
+        companyId,
+        userId: ownerUserId,
+        sourceKind: "issue_thread_interaction",
+        sourceId: publicInteractionId,
+        action: "claimed",
+        cardType: "confirmation",
+        title: "Public confirmation",
+        projectName: "Visible Project",
+        requesterLabel: "Chief of Staff",
+        skippedAboveCount: 0,
+        latencySeconds: 45,
+      },
+      {
+        companyId,
+        userId: ownerUserId,
+        sourceKind: "issue_thread_interaction",
+        sourceId: privateInteractionId,
+        action: "resolved",
+        cardType: "confirmation",
+        title: "SECRET_COMP_TITLE",
+        projectName: "Secret Comp Project",
+        requesterLabel: "HR Lead",
+        skippedAboveCount: 0,
+        latencySeconds: 30,
+      },
+      {
+        companyId,
+        userId: ownerUserId,
+        sourceKind: "issue_thread_interaction",
+        sourceId: privateInteractionId,
+        action: "claimed",
+        cardType: "confirmation",
+        title: "SECRET_COMP_TITLE",
+        projectName: "Secret Comp Project",
+        requesterLabel: "HR Lead",
+        skippedAboveCount: 0,
+        latencySeconds: 25,
+      },
+      {
+        companyId,
+        userId: ownerUserId,
+        sourceKind: "decision",
+        sourceId: privateDecisionId,
+        action: "resolved",
+        cardType: "decision",
+        title: "SECRET_DECISION_EVENT",
+        projectName: "Secret Target Project",
+        requesterLabel: "HR Lead",
+        skippedAboveCount: 0,
+        latencySeconds: 45,
+      },
+    ]);
+
     await db.insert(invites).values({
       id: inviteId,
       companyId,
@@ -540,7 +678,7 @@ describeEmbeddedPostgres("agent read access to user decisions, prioritization, a
       requestEmailSnapshot: "candidate@example.com",
     });
 
-    invalidateAttentionSummaryCache(companyId);
+    invalidateAttentionSummaryCache(db, companyId);
 
     // Regular agent without joins:approve and without access to otherUserId's private issue
     // sees ONLY the public interaction.
@@ -579,6 +717,24 @@ describeEmbeddedPostgres("agent read access to user decisions, prioritization, a
       .get(`/api/companies/${companyId}/attention/summary`)
       .expect(200);
     expect(approverSummary.body.totalCount).toBe(2);
+
+    // Agent's view=mine receipts must not leak private-target decision receipts, and
+    // prioritization profile must only summarize events whose sources the agent can read.
+    const agentMineFeed = await request(appFor(agentForOwner))
+      .get(`/api/companies/${companyId}/attention?view=mine`)
+      .expect(200);
+    expect(JSON.stringify(agentMineFeed.body.receipts ?? [])).not.toContain("SECRET_DECISION_RECEIPT");
+    expect(JSON.stringify(agentMineFeed.body.receipts ?? [])).not.toContain(privateDecisionId);
+
+    const agentScopedProfile = await request(appFor(agentForOwner))
+      .get(`/api/companies/${companyId}/attention/prioritization`)
+      .expect(200);
+    expect(agentScopedProfile.body.profile?.profileSource).toBe("scoped");
+    expect(agentScopedProfile.body.profile?.sourceActionCount).toBe(2);
+    expect(agentScopedProfile.body.profile?.profileText).toContain("Visible Project");
+    expect(agentScopedProfile.body.profile?.profileText).not.toContain("Secret Comp Project");
+    expect(agentScopedProfile.body.profile?.profileText).not.toContain("Secret Target Project");
+    expect(agentScopedProfile.body.profile?.profileText).not.toContain("SECRET_COMP_TITLE");
 
     // Board owner sees join_request too.
     const boardSummary = await request(appFor(boardOwner))
@@ -668,6 +824,17 @@ describeEmbeddedPostgres("agent read access to user decisions, prioritization, a
     ]) {
       expect(paths[path]?.get?.["x-paperclip-authorization"], `GET ${path}`).toEqual({ actor: "board_or_agent" });
     }
+
+    // Verify /attention/prioritization OpenAPI status schema matches runtime response.
+    const prioritizationStatusProps =
+      paths["/api/companies/{companyId}/attention/prioritization"]?.get?.responses?.["200"]?.content?.[
+        "application/json"
+      ]?.schema?.properties?.status?.properties;
+    expect(Object.keys(prioritizationStatusProps ?? {}).sort()).toEqual([
+      "active",
+      "decisionModelReady",
+      "experimentalEnabled",
+    ]);
 
     // Mutations remain board-only in the OpenAPI spec.
     for (const path of [

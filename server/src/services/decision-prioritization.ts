@@ -10,6 +10,7 @@ import {
   companySecrets,
   decisionInvocations,
   decisions,
+  decisionTargetIssues,
   issues,
   issueThreadInteractions,
   projects,
@@ -31,6 +32,7 @@ import {
 } from "@paperclipai/shared";
 import { withOperationAccountingTransaction } from "./accounting-transaction.js";
 import { aiConnectionService } from "./ai-connections.js";
+import { approvalReadSqlCondition, issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import { queueBudgetEvaluation } from "./budget-evaluation-work.js";
 import { budgetServiceInTransaction } from "./budgets.js";
 import { createCostEventInTransaction } from "./costs.js";
@@ -1598,7 +1600,13 @@ export function decisionPrioritizationService(
     return { distilled, nextWakeAt };
   }
 
-  async function getUserProfile(companyId: string, userId: string) {
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+  async function getUserProfile(
+    companyId: string,
+    userId: string,
+    options: { actor?: AuthorizationActor; canReadJoinRequests?: boolean } = {},
+  ) {
     const [prioritizationStatus, row] = await Promise.all([
       status(companyId),
       db
@@ -1608,6 +1616,7 @@ export function decisionPrioritizationService(
           profileVersion: userDecisionProfiles.profileVersion,
           sourceActionCount: userDecisionProfiles.sourceActionCount,
           distilledAt: userDecisionProfiles.distilledAt,
+          resetAt: userDecisionProfiles.resetAt,
           updatedAt: userDecisionProfiles.updatedAt,
         })
         .from(userDecisionProfiles)
@@ -1620,19 +1629,192 @@ export function decisionPrioritizationService(
         .limit(1)
         .then((rows) => rows[0] ?? null),
     ]);
+
+    if (options.actor?.type !== "agent") {
+      return {
+        userId,
+        status: prioritizationStatus,
+        profile: row
+          ? {
+              profileText: row.profileText,
+              profileSource: row.profileSource,
+              profileVersion: row.profileVersion,
+              sourceActionCount: row.sourceActionCount,
+              distilledAt: row.distilledAt?.toISOString() ?? null,
+              updatedAt: row.updatedAt.toISOString(),
+            }
+          : null,
+      };
+    }
+
+    // Never return the user-wide distilled profile to an agent, because it may
+    // summarize private tasks, projects, or requesters the agent cannot read.
+    // Instead, build a deterministic digest strictly from behavior events whose
+    // underlying sources are readable by this agent.
+    const windowStart = new Date(nowFn().getTime() - DISTILL_WINDOW_MS);
+    const cutoff = row?.resetAt && row.resetAt > windowStart ? row.resetAt : windowStart;
+    const rawEvents = await db
+      .select({
+        sourceKind: userDecisionBehaviorEvents.sourceKind,
+        sourceId: userDecisionBehaviorEvents.sourceId,
+        action: userDecisionBehaviorEvents.action,
+        cardType: userDecisionBehaviorEvents.cardType,
+        title: userDecisionBehaviorEvents.title,
+        projectName: userDecisionBehaviorEvents.projectName,
+        requesterLabel: userDecisionBehaviorEvents.requesterLabel,
+        skippedAboveCount: userDecisionBehaviorEvents.skippedAboveCount,
+        latencySeconds: userDecisionBehaviorEvents.latencySeconds,
+        createdAt: userDecisionBehaviorEvents.createdAt,
+      })
+      .from(userDecisionBehaviorEvents)
+      .where(
+        and(
+          eq(userDecisionBehaviorEvents.companyId, companyId),
+          eq(userDecisionBehaviorEvents.userId, userId),
+          gte(userDecisionBehaviorEvents.createdAt, cutoff),
+        ),
+      )
+      .orderBy(desc(userDecisionBehaviorEvents.createdAt))
+      .limit(DISTILL_MAX_EVENTS);
+
+    if (rawEvents.length === 0) {
+      return { userId, status: prioritizationStatus, profile: null };
+    }
+
+    const interactionIds = [...new Set(
+      rawEvents
+        .filter((e) => e.sourceKind === "issue_thread_interaction" && UUID_RE.test(e.sourceId))
+        .map((e) => e.sourceId),
+    )];
+    const approvalIds = [...new Set(
+      rawEvents
+        .filter((e) => e.sourceKind === "approval" && UUID_RE.test(e.sourceId))
+        .map((e) => e.sourceId),
+    )];
+    const decisionIds = [...new Set(
+      rawEvents
+        .filter((e) => e.sourceKind === "decision" && UUID_RE.test(e.sourceId))
+        .map((e) => e.sourceId),
+    )];
+    const directIssueIds = [...new Set(
+      rawEvents
+        .filter(
+          (e) =>
+            e.sourceKind !== "issue_thread_interaction" &&
+            e.sourceKind !== "approval" &&
+            e.sourceKind !== "decision" &&
+            e.sourceKind !== "join_request" &&
+            UUID_RE.test(e.sourceId),
+        )
+        .map((e) => e.sourceId),
+    )];
+
+    const needsIssueRead = interactionIds.length > 0 || decisionIds.length > 0 || directIssueIds.length > 0;
+    const [issueRead, approvalRead] = await Promise.all([
+      needsIssueRead ? issueReadSqlCondition(db, options.actor) : Promise.resolve(null),
+      approvalIds.length > 0 ? approvalReadSqlCondition(db, options.actor) : Promise.resolve(null),
+    ]);
+
+    const [readableInteractionRows, readableApprovalRows, readableDecisionRows, readableIssueRows] = await Promise.all([
+      interactionIds.length > 0
+        ? db
+            .select({ id: issueThreadInteractions.id })
+            .from(issueThreadInteractions)
+            .innerJoin(
+              issues,
+              and(
+                eq(issues.id, issueThreadInteractions.issueId),
+                eq(issues.companyId, issueThreadInteractions.companyId),
+              ),
+            )
+            .where(
+              and(
+                eq(issueThreadInteractions.companyId, companyId),
+                inArray(issueThreadInteractions.id, interactionIds),
+                issueRead!,
+              ),
+            )
+        : Promise.resolve([]),
+      approvalIds.length > 0
+        ? db
+            .select({ id: approvals.id })
+            .from(approvals)
+            .where(
+              and(
+                eq(approvals.companyId, companyId),
+                inArray(approvals.id, approvalIds),
+                approvalRead!,
+              ),
+            )
+        : Promise.resolve([]),
+      decisionIds.length > 0
+        ? db
+            .select({ id: decisions.id })
+            .from(decisions)
+            .innerJoin(
+              issues,
+              and(
+                eq(issues.id, decisions.originIssueId),
+                eq(issues.companyId, decisions.companyId),
+              ),
+            )
+            .where(
+              and(
+                eq(decisions.companyId, companyId),
+                inArray(decisions.id, decisionIds),
+                issueRead!,
+                sql`not exists (
+                  select 1 from ${decisionTargetIssues} dti
+                  inner join ${issues} on ${issues.id} = dti.issue_id and ${issues.companyId} = dti.company_id
+                  where dti.decision_id = ${decisions.id}
+                    and dti.company_id = ${decisions.companyId}
+                    and not (${issueRead!})
+                )`,
+              ),
+            )
+        : Promise.resolve([]),
+      directIssueIds.length > 0
+        ? db
+            .select({ id: issues.id })
+            .from(issues)
+            .where(
+              and(
+                eq(issues.companyId, companyId),
+                inArray(issues.id, directIssueIds),
+                issueRead!,
+              ),
+            )
+        : Promise.resolve([]),
+    ]);
+
+    const readableInteractions = new Set(readableInteractionRows.map((r) => r.id));
+    const readableApprovals = new Set(readableApprovalRows.map((r) => r.id));
+    const readableDecisions = new Set(readableDecisionRows.map((r) => r.id));
+    const readableIssues = new Set(readableIssueRows.map((r) => r.id));
+
+    const permittedEvents = rawEvents.filter((event) => {
+      if (event.sourceKind === "issue_thread_interaction") return readableInteractions.has(event.sourceId);
+      if (event.sourceKind === "approval") return readableApprovals.has(event.sourceId);
+      if (event.sourceKind === "decision") return readableDecisions.has(event.sourceId);
+      if (event.sourceKind === "join_request") return options.canReadJoinRequests === true;
+      return readableIssues.has(event.sourceId);
+    });
+
+    if (permittedEvents.length === 0) {
+      return { userId, status: prioritizationStatus, profile: null };
+    }
+
     return {
       userId,
       status: prioritizationStatus,
-      profile: row
-        ? {
-            profileText: row.profileText,
-            profileSource: row.profileSource,
-            profileVersion: row.profileVersion,
-            sourceActionCount: row.sourceActionCount,
-            distilledAt: row.distilledAt?.toISOString() ?? null,
-            updatedAt: row.updatedAt.toISOString(),
-          }
-        : null,
+      profile: {
+        profileText: buildDeterministicProfileDigest(permittedEvents),
+        profileSource: "scoped",
+        profileVersion: row?.profileVersion ?? 0,
+        sourceActionCount: permittedEvents.length,
+        distilledAt: row?.distilledAt?.toISOString() ?? null,
+        updatedAt: (row?.updatedAt ?? permittedEvents[0]!.createdAt).toISOString(),
+      },
     };
   }
 

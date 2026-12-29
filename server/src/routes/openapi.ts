@@ -7359,7 +7359,7 @@ registry.registerPath({
   tags: ["inbox"],
   summary: "Read learned /decisions prioritization profile and status",
   description:
-    "Returns the target user's learned /decisions priority profile (plain-English summary distilled from recent decision behavior) and whether personalized prioritization is enabled and configured. Board users read their own profile; company agents may read their responsible user's profile (or another user via userId when authorized by their inbox agent policy or an inbox:manage grant).",
+    "Returns the target user's learned /decisions priority profile and whether personalized prioritization is active. Board users read their own full distilled profile; company agents may read their responsible user's profile (or another user via userId when authorized by their inbox agent policy or an inbox:manage grant) and receive a permission-scoped digest built strictly from decision behavior events whose sources the agent can read.",
   request: {
     params: z.object({ companyId: z.string() }),
     query: z.object({ userId: z.string().min(1).optional() }),
@@ -7369,9 +7369,9 @@ registry.registerPath({
       z.object({
         userId: z.string(),
         status: z.object({
-          enabled: z.boolean(),
-          configured: z.boolean(),
-          reason: z.string().nullable(),
+          active: z.boolean(),
+          experimentalEnabled: z.boolean(),
+          decisionModelReady: z.boolean(),
         }),
         profile: z.object({
           profileText: z.string(),

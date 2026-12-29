@@ -104,7 +104,12 @@ export function attentionRoutes(
     const companyId = req.params.companyId as string;
     const requestedUserId = optionalQueryString(req.query.userId, "userId");
     const ctx = await resolveUserInboxReadContext(db, req, companyId, { requestedUserId });
-    res.json(await prioritization.getUserProfile(companyId, ctx.userId));
+    res.json(
+      await prioritization.getUserProfile(companyId, ctx.userId, {
+        actor: req.actor,
+        canReadJoinRequests: ctx.canReadJoinRequests,
+      }),
+    );
   });
 
   router.get("/companies/:companyId/attention/run-history", async (req, res) => {
