@@ -1099,18 +1099,22 @@ function createBroker(db: Db) {
         if (!current || current.revokedAt || current.generation !== b.generation || current.status !== "ready") throw fail("Binding changed before admission.");
         const [company] = await tx.select().from(companies).where(eq(companies.id, b.companyId));
         const [agent] = await tx.select().from(agents).where(eq(agents.id, b.agentId));
-        if (company?.status !== "active" || !agent || ["paused", "terminated", "pending_approval"].includes(agent.status)
-          || await budgetServiceInTransaction(tx as unknown as Db).getInvocationBlock(b.companyId, b.agentId, { projectId })) throw fail("Company, agent, or budget authority is unavailable.");
+        if (company?.status !== "active" || !agent || ["paused", "terminated", "pending_approval"].includes(agent.status)) {
+          throw fail("Company or agent authority is unavailable.");
+        }
         const access = authorizationService(tx as unknown as Db);
         const actor = { type: "agent", source: "agent_jwt", companyId: b.companyId, agentId: b.agentId, onBehalfOfUserId: b.operatorId,
           ...(b.providerKind === "claude_duet" ? { authorizingUserId: b.operatorId } : {}) } as const;
-        // Task assignment does not establish visibility of a caller-supplied project.
+        // Hide inaccessible projects before looking up their budget or replaying a receipt.
         if (projectId) {
           const [target] = await tx.select({ id: projects.id }).from(projects)
             .where(and(eq(projects.companyId, b.companyId), eq(projects.id, projectId))).for("share");
           if (!target || !(await access.decide({
             actor, action: "project:read", resource: { type: "project", companyId: b.companyId, projectId },
           })).allowed) throw fail("Project not found");
+        }
+        if (await budgetServiceInTransaction(tx as unknown as Db).getInvocationBlock(b.companyId, b.agentId, { projectId })) {
+          throw fail("Company, agent, or budget authority is unavailable.");
         }
         const decision = await access.decide({
           actor, action: "tasks:assign", resource: { type: "issue", companyId: b.companyId, assigneeAgentId: b.agentId, assigneeUserId: null, projectId: projectId ?? null, parentIssueId: null },
