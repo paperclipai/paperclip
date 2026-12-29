@@ -3,11 +3,16 @@ import type { Meta, StoryObj } from "@storybook/react-vite";
 import { expect, within } from "storybook/test";
 import { ArrowUpRight } from "lucide-react";
 import type { PaperclipQuestionSet } from "@paperclipai/adapter-utils";
+import type { AttentionItem } from "@paperclipai/shared";
+import type { DecisionOutcome } from "@/api/decisions";
+import { AttentionQueueRow } from "@/components/AttentionQueueRow";
+import { DecisionResolver } from "@/components/DecisionResolver";
 import { IssueThreadInteractionCard } from "@/components/IssueThreadInteractionCard";
 import { TaskChatComposer } from "@/components/task-chat/TaskChatComposer";
 import { TaskChatCompactInteractionCard } from "@/components/task-chat/TaskChatCompactInteractionCard";
 import { TaskChatInteractionCard } from "@/components/task-chat/TaskChatInteractionCard";
 import { QuestionForm } from "@/components/task-chat/QuestionForm";
+import { ToastProvider } from "@/context/ToastContext";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import type { AskUserQuestionsInteraction } from "@/lib/issue-thread-interactions";
 import {
@@ -200,6 +205,118 @@ const multiSelectInteraction: AskUserQuestionsInteraction = {
   },
 };
 
+const attentionQueueQuestionItem: AttentionItem = {
+  id: "attention-question-row-1",
+  companyId: "company-storybook",
+  sourceKind: "issue_thread_interaction",
+  subject: {
+    kind: "issue",
+    id: planQuestionInteraction.id,
+    companyId: "company-storybook",
+    title: planQuestionInteraction.title ?? "Confirm task-page Tasks panel plan",
+    identifier: null,
+    status: "pending",
+    href: "/PAP/issues/TASK-104",
+    metadata: {
+      kind: "ask_user_questions",
+      issueId: planQuestionInteraction.issueId,
+    },
+  },
+  whyNow: "Mayer needs your answers before implementing the task-page Tasks panel.",
+  decisionVerbs: [{ id: "answer", label: "Answer", description: null }],
+  inlineResolvable: true,
+  entryRule: "interaction.pending",
+  exitRule: "interaction.resolved",
+  dedupKey: `interaction:${planQuestionInteraction.id}`,
+  dismissalKey: `attention:interaction:${planQuestionInteraction.id}`,
+  severity: "high",
+  rank: 1,
+  activityAt: "2026-07-09T12:00:00.000Z",
+  createdAt: "2026-07-09T12:00:00.000Z",
+  updatedAt: "2026-07-09T12:00:00.000Z",
+  relatedIssue: {
+    kind: "issue",
+    id: planQuestionInteraction.issueId,
+    companyId: "company-storybook",
+    title: "Fix task list semantics on task page",
+    identifier: "TASK-104",
+    status: "in_progress",
+    href: "/PAP/issues/TASK-104",
+    metadata: {},
+  },
+  project: null,
+  workspace: null,
+  detail: null,
+  dismissal: null,
+  audience: { kind: "user", userId: issueThreadInteractionFixtureMeta.currentUserId, reason: "assignee" },
+  stale: null,
+  changeFingerprint: "fixture.question",
+  closeModes: ["archive", "snooze"],
+  obligationKey: null,
+  obligationLeadId: null,
+  required: true,
+  expiresAt: null,
+  ruleKey: null,
+  originAgentName: "Mayer",
+  queues: [],
+  shelf: false,
+  retentionDays: 30,
+  keep: false,
+  archivedAt: null,
+  retentionVersion: 1,
+  decideBy: null,
+  decideByAttribution: null,
+  snoozedUntil: null,
+  trainingExampleId: null,
+  interaction: planQuestionInteraction,
+};
+
+const compactDecisionFixture: DecisionOutcome = {
+  id: "decision-compact-alignment-1",
+  companyId: "company-storybook",
+  bundleId: null,
+  originAgentId: Array.from(storybookAgentMap.keys())[0] ?? "agent-mayer",
+  originIssueId: "issue-task-104",
+  originRunId: "run-104",
+  ruleKey: null,
+  title: "Choose rollout strategy for the flattened question cards",
+  body: "Select how to ship the updated question container framing and indicator alignment across the web app.",
+  options: [
+    {
+      id: "ship-now",
+      label: "Ship directly to all workspaces",
+      description: "Enable the flattened layout and first-line indicator alignment immediately for every surface.",
+      effects: [],
+    },
+    {
+      id: "canary-first",
+      label: "Roll out to internal staging first with long wrapping option text to verify first-line radio centering",
+      description: "Run one verification pass on staging before promoting to production.",
+      effects: [],
+    },
+    {
+      id: "defer",
+      label: "Defer until next release",
+      effects: [],
+    },
+  ],
+  inputs: null,
+  status: "open",
+  executionStatus: null,
+  chosenOptionId: null,
+  inputValues: null,
+  decidedByUserId: null,
+  decidedAt: null,
+  expiresAt: "2027-01-01T00:00:00.000Z",
+  idempotencyKey: null,
+  targetSnapshots: {},
+  continuationPolicy: "wake_origin_agent",
+  metadata: {},
+  createdAt: "2026-07-09T12:00:00.000Z",
+  updatedAt: "2026-07-09T12:00:00.000Z",
+  executions: [],
+};
+
 function TaskFooterLink({ identifier, title }: { identifier: string; title: string }) {
   return (
     <a
@@ -386,6 +503,41 @@ function RadioAndCheckboxAlignmentView() {
   );
 }
 
+function ExpandedAttentionQueueRowView() {
+  const [expanded, setExpanded] = useState(true);
+  return (
+    <ToastProvider>
+      <div className="mx-auto max-w-2xl p-6">
+        <AttentionQueueRow
+          item={attentionQueueQuestionItem}
+          companyId="company-storybook"
+          expanded={expanded}
+          onToggleExpand={() => setExpanded((current) => !current)}
+          onDismiss={() => undefined}
+          agentMap={storybookAgentMap}
+          currentUserId={issueThreadInteractionFixtureMeta.currentUserId}
+        />
+      </div>
+    </ToastProvider>
+  );
+}
+
+function CompactDecisionResolverView() {
+  return (
+    <div className="mx-auto max-w-2xl p-6">
+      <article className="coordinator-decision-card space-y-4 rounded-xl border border-border bg-card p-6">
+        <DecisionResolver
+          companyId="company-storybook"
+          decisionId={compactDecisionFixture.id}
+          recordedDecision={compactDecisionFixture}
+          agentMap={storybookAgentMap}
+          leading={<TaskFooterLink identifier="TASK-104" title="Fix task list semantics on task page" />}
+        />
+      </article>
+    </div>
+  );
+}
+
 function AllQuestionSurfacesGallery() {
   return (
     <div className="space-y-10 pb-12">
@@ -403,19 +555,31 @@ function AllQuestionSurfacesGallery() {
       </section>
       <section>
         <h2 className="px-6 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-          3. Docked composer question card
+          3. Expanded Attention Queue row (ask_user_questions)
+        </h2>
+        <ExpandedAttentionQueueRowView />
+      </section>
+      <section>
+        <h2 className="px-6 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+          4. Compact Decision Resolver (radio indicator alignment)
+        </h2>
+        <CompactDecisionResolverView />
+      </section>
+      <section>
+        <h2 className="px-6 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+          5. Docked composer question card
         </h2>
         <DockedComposerQuestionView />
       </section>
       <section>
         <h2 className="px-6 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-          4. Inline chat / task timeline question card
+          6. Inline chat / task timeline question card
         </h2>
         <InlineTimelineQuestionView />
       </section>
       <section>
         <h2 className="px-6 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-          5. Classic task detail question cards (pending &amp; answered)
+          7. Classic task detail question cards (pending &amp; answered)
         </h2>
         <ClassicTaskDetailQuestionView />
       </section>
@@ -465,6 +629,31 @@ export const InboxNeedsYouQuestions: Story = {
     await expect(canvas.getByRole("radio", { name: "Other" })).toBeVisible();
     await expect(canvas.getByRole("checkbox", { name: /Unit and component tests/ })).toBeVisible();
     await expect(canvasElement.querySelector("[data-needs-you-panel]")).toBeNull();
+  },
+};
+
+export const ExpandedAttentionQueueRow: Story = {
+  render: () => <ExpandedAttentionQueueRowView />,
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(canvasElement.querySelector("[data-attention-row]")).not.toBeNull();
+    await expect(canvasElement.querySelector("[data-needs-you-panel]")).toBeNull();
+    await expect(canvas.getByRole("button", { name: "Collapse decision" })).toBeVisible();
+    await expect(canvas.getByRole("radio", { name: /Keep Tasks visible/ })).toBeVisible();
+  },
+};
+
+export const CompactDecisionResolver: Story = {
+  render: () => <CompactDecisionResolverView />,
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const radios = canvas.getAllByRole("radio");
+    await expect(radios.length).toBe(3);
+    for (const radio of radios) {
+      const slot = radio.firstElementChild as HTMLElement | null;
+      await expect(slot?.className).toContain("h-5");
+      await expect(slot?.className).toContain("items-center");
+    }
   },
 };
 
