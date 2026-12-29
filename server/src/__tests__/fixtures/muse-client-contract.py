@@ -521,7 +521,7 @@ class ClientContract(unittest.TestCase):
                     self.client.answer(ASSIGNMENT, "question-one")
                 self.assertFalse((self.client.directory / "input-receipts" / (ASSIGNMENT + ".json")).exists())
 
-    def run_detector(self, response=None, status=200, dry=True, wrapper=False):
+    def run_detector(self, response=None, status=200, dry=True, wrapper=False, managed=False):
         root = Path(self.temporary.name)
         runtime = root / "hook-runtime.sh"
         runtime.write_text('silent() { printf "SILENT:%s\\n" "$1"; }\nwake() { printf "WAKE:%s\\n" "$1"; }\ndisable_after_run() { printf "DISABLE\\n"; }\n')
@@ -556,6 +556,8 @@ urllib.request.build_opener = lambda *args: Opener()
             installed = client_module.ROOT / "detector.sh"
             installed.write_bytes(detector.read_bytes())
             invocation = [str(client_module.HOOK_ROOT / ("paperclip-muse-" + BINDING + ".sh") if wrapper is True else wrapper)]
+            if managed:
+                invocation.insert(0, "bash")
         else:
             invocation = ['bash', str(detector), BINDING]
         result = subprocess.run(invocation,
@@ -1922,7 +1924,7 @@ class TaskAccessClient(unittest.TestCase):
         previous_spec.loader.exec_module(previous)
         return previous
 
-    def configure_real_v10(self):
+    def configure_real_v10(self, *, settled=False):
         self.client.close()
         shutil.rmtree(self.client.directory)
         previous_root = client_module.ROOT.with_name("v10")
@@ -1937,8 +1939,12 @@ class TaskAccessClient(unittest.TestCase):
                 old.configure(ORIGIN, SCOPE)
                 old.remember_identity(identity())
                 old_body = {"command": "task.create", "title": "Prepared before upgrade"}
-                with patch.object(previous, "http", side_effect=TimeoutError()), self.assertRaises(TimeoutError):
-                    old.command("create:original", old_body)
+                if settled:
+                    with patch.object(previous, "http", return_value={"status": "created", "issueId": ASSIGNMENT}):
+                        old.command("create:original", old_body)
+                else:
+                    with patch.object(previous, "http", side_effect=TimeoutError()), self.assertRaises(TimeoutError):
+                        old.command("create:original", old_body)
                 previous.save_text(old.directory / "work-continuations" / (ASSIGNMENT + ".json"), '{"workState":"saved before upgrade"}')
                 previous.save(old.directory / "mailbox.json", {"bindingId": BINDING, "generation": 1, "ackedThrough": 12})
                 return old.directory, old_body, old.journal_path("create:original")
@@ -1996,6 +2002,46 @@ class TaskAccessClient(unittest.TestCase):
             self.assertEqual(body, json.loads(original)["command"])
             return {"status": "created", "issueId": ASSIGNMENT}
         self.assertEqual(self.cli(["command", "--key", "create:original"], command, reconcile)["status"], "created")
+
+    def test_managed_inline_detector_upgrade_keeps_the_registered_copy_and_private_source_distinct(self):
+        previous, _, journal = self.configure_real_v10(settled=True)
+        original = journal.read_bytes()
+        source = client_module.HOOK_ROOT / ("paperclip-muse-" + BINDING + ".sh")
+        registered = source.with_name(source.stem + "-2.sh")
+        registered.write_bytes(source.read_bytes())
+        registered.chmod(0o660)
+        transport = Mock(return_value=identity())
+        with self.assertRaisesRegex(RuntimeError, "registered detector"):
+            self.cli(["upgrade", "--hook-script", str(registered)], {}, transport)
+        transport.assert_not_called()
+        self.assertFalse((previous / "v11-upgrade.json").exists())
+        script = Path(__file__).resolve().parents[4] / "scripts/muse-managed-upgrade.mjs"
+        args = ["node", str(script), ORIGIN, BINDING, "1", SCOPE["companyId"], SCOPE["agentId"]]
+        for index, invalid in ((2, ORIGIN + "/?code=private"), (3, BINDING + "-2"), (4, "0"), (5, "x\ny"), (6, "")):
+            rejected = subprocess.run([*args[:index], invalid, *args[index + 1:]], capture_output=True, timeout=5)
+            self.assertEqual((rejected.returncode, rejected.stdout), (2, b""))
+            self.assertNotIn(b"private", rejected.stderr)
+        plan = subprocess.check_output(args, text=True, timeout=5)
+        self.assertIn(hashlib.sha256(registered.read_bytes()).hexdigest(), plan)
+        for asset in client_module.REQUIRED_ASSETS:
+            self.assertIn(hashlib.sha256((client_module.ROOT / asset).read_bytes()).hexdigest(), plan)
+        replacement = json.loads(next(line for line in plan.splitlines() if line.startswith('{"script":')))["script"]
+        self.assertIn(hashlib.sha256(replacement.encode()).hexdigest(), plan)
+        registered.write_text(replacement)
+        with self.assertRaisesRegex(RuntimeError, "upgrade command first"):
+            self.cli(["pickup", "--brief"], {}, transport)
+        transport.assert_not_called()
+        upgrade = ["upgrade", "--hook-script", str(source)]
+        for mode in (upgrade, upgrade, ["status"]):
+            self.assertEqual(self.cli(mode, {}, transport)["detectorScriptPath"], str(source))
+            self.assertEqual(source.read_bytes(), registered.read_bytes())
+            self.assertEqual(stat.S_IMODE(registered.stat().st_mode), 0o660)
+            self.assertEqual(stat.S_IMODE(source.stat().st_mode), 0o700)
+        self.assertEqual(journal.read_bytes(), original)
+        output, requests = self.run_detector(response={"version": 1, "signal": {"reference": "sha256:" + "a" * 64}},
+                                             wrapper=registered, managed=True)
+        self.assert_public_request(requests)
+        self.assertIn('v11/client.py" --binding ' + BINDING + " pickup --brief", output)
 
     def test_legacy_worker_cannot_open_upgraded_binding_after_reconfigure(self):
         previous, _, journal = self.configure_real_v10()
