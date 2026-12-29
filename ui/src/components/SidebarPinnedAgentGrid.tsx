@@ -49,9 +49,6 @@ import { useScrollbarWhileScrolling } from "./side-panel/use-scrollbar-while-scr
 export const PIN_PICKER_PAGE_SIZE = 24;
 export const PINNED_AGENT_GRID_PAGE_SIZE = 24;
 
-// Outlives @dnd-kit/core's 50ms post-drop document click-capture cleanup so a
-// native <a> click synthesized after mouseup always gets preventDefault()
-// before @dnd-kit's stopPropagation() blocks React Router's NavLink handler.
 const POST_DRAG_CLICK_GUARD_MS = 100;
 
 interface GridMotionTiming {

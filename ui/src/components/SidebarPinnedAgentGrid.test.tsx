@@ -301,7 +301,6 @@ describe("SidebarPinnedAgentGrid", () => {
       const avatarImgs = Array.from(container.querySelectorAll<HTMLImageElement>('[data-slot="pinned-agent-tile"] img'));
       expect(wrappers).toHaveLength(3);
 
-      // Every pinned link and avatar image disables native HTML5 dragging so pointer/mouse drag isn't hijacked.
       for (const link of links) {
         expect(link.getAttribute("draggable")).toBe("false");
       }
@@ -348,10 +347,6 @@ describe("SidebarPinnedAgentGrid", () => {
         document.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, clientX: 36, clientY: 36 }));
       });
 
-      // Browser synthesizes a native click on the dragged <a> right after mouseup.
-      // Because @dnd-kit stops click propagation at document capture without
-      // calling preventDefault(), we must prevent default at window capture so
-      // the browser does not follow <a href> and trigger a full page reload.
       const postDropClick = new MouseEvent("click", { bubbles: true, cancelable: true });
       act(() => {
         links[2]!.dispatchEvent(postDropClick);
@@ -365,22 +360,39 @@ describe("SidebarPinnedAgentGrid", () => {
         agentChatPinKey(COMPANY_ID, "agent-codie"),
       ]);
 
-      // + Add tile remains the last child in the grid and is not a sortable tile wrapper.
       const gridChildren = Array.from(wrappers[0]!.parentElement!.children);
       expect(gridChildren[gridChildren.length - 1]?.getAttribute("data-slot")).toBe("pin-agent-tile");
 
-      // Flush dnd-kit's 50ms post-drag document click-suppression timer.
       act(() => {
         vi.advanceTimersByTime(120);
       });
 
-      // A normal click after the drag settles still navigates cleanly via React Router.
       const normalClick = new MouseEvent("click", { bubbles: true, cancelable: true });
       act(() => {
         links[0]!.dispatchEvent(normalClick);
       });
       expect(normalClick.defaultPrevented).toBe(true);
       expect(currentPath).toBe("/PAP/chats/agent-mayer");
+
+      act(() => {
+        wrappers[1]!.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0, clientX: 116, clientY: 36 }));
+      });
+      act(() => {
+        document.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX: 100, clientY: 36 }));
+      });
+      act(() => {
+        document.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, clientX: 100, clientY: 36 }));
+      });
+      act(() => {
+        vi.advanceTimersByTime(120);
+      });
+
+      const postTimeoutClick = new MouseEvent("click", { bubbles: true, cancelable: true });
+      act(() => {
+        links[1]!.dispatchEvent(postTimeoutClick);
+      });
+      expect(postTimeoutClick.defaultPrevented).toBe(true);
+      expect(currentPath).toBe("/PAP/chats/agent-codie");
     } finally {
       vi.useRealTimers();
     }
