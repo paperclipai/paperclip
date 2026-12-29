@@ -5229,7 +5229,7 @@
       "user-actions.ts",
       "chat-scenarios/steering.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.runtime.approval-delivery.v10",
+    "oracleVersion": "paperclip.chat-catalog.runtime.approval-delivery.v11",
     "coverageGaps": [],
     "expectedRunCount": 7,
     "minimumRunCount": 4,
