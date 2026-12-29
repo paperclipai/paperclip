@@ -135,6 +135,7 @@ export {
 export { selectRunnerDirectTools } from "./live/direct-tool-selection.js";
 export * from "./live/workspace-file-reference.js";
 export { readLinuxProcessStartedAt, type LinuxProcessStartOptions } from "./live/linux-process-start.js";
+export { reapExitedRunnerLineage } from "./live/runner-lineage-reap.js";
 export * from "./protocol/replay-contract.js";
 export * from "./protocol/replay-loader.js";
 export * from "./protocol/result-normalization.js";

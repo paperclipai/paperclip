@@ -1,12 +1,16 @@
 import { randomUUID } from "node:crypto";
-import { hostname } from "node:os";
+import { existsSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { hostname, tmpdir } from "node:os";
+import { join } from "node:path";
 import { eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, companies, createDb, heartbeatRuns } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { currentProcessSpaceHash, currentProcessStartedAtMs } from "./controller-process-identity.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { inheritedLocalExecutionsStopped, PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, recordedLocalExecutionStopped } from "./native-local-process-stop.js";
+import { provenStoppedOwnNativeSession, scopedRunnerdStateRoot } from "./native-runtime/native-session-executor.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 
@@ -98,5 +102,50 @@ const support = await getEmbeddedPostgresTestSupport();
     ["the run never asked for a runner", async () => ({ launched: false })],
   ])("proves no inherited stop when %s", async (_label, input) => {
     expect(await inheritedLocalExecutionsStopped(db, [await reusedRunner(await input())])).toEqual(new Set());
+  });
+
+  it.each([
+    ["the lineage was already proven stopped", { marker: false, verified: false, preview: false }, true],
+    ["the lineage is proven stopped now", { marker: true, verified: true, preview: false }, true],
+    ["a tool of the reused runner is still alive", { marker: true, verified: false, preview: false }, false],
+    ["a preview finds an unproven lineage", { marker: true, verified: true, preview: true }, false],
+    ["the runner kept no lineage journal", { marker: null, verified: true, preview: false }, false],
+  ] as const)("needs proof that a reused runner's tools stopped: %s", async (_label, input, expected) => {
+    const base = await mkdtemp(join(tmpdir(), "reused-runner-lineage-"));
+    try {
+      const reaped = join(base, "reaped"), binary = join(base, "runnerd");
+      await writeFile(binary, `#!/bin/sh\ntouch '${reaped}'\necho '${JSON.stringify({
+        schema: "paperclip.runner.process-lineage-reap.v1", verified: input.verified,
+        reason: input.verified ? null : "unattributed_orphan", journals: 1, signalled: 0, remaining: input.verified ? [] : [4242],
+      })}'\n`);
+      await chmod(binary, 0o755);
+      vi.stubEnv("PAPERCLIP_RUNNER_STATE_DIR", base);
+      vi.stubEnv("PAPERCLIP_RUNNER_BINARY", binary);
+      const run = await reusedRunner({});
+      const execution = {
+        schema: "paperclip.native-execution-input.v1", provider: { kind: "codex", model: null },
+        binding: { companyId, issueId: randomUUID(), agentId, runId: run.id, executionWorkspaceId: "workspace" },
+        task: { identifier: "TEST", title: "Continue", description: null, prompt: "Continue", workMode: "standard" },
+        workspace: { cwd: base, repoUrl: null, repoRef: null, branchName: null },
+        session: { normalizedSessionId: run.nativeSessionId!, driverKind: "codex_app_server", protocolVersion: 1,
+          lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } },
+        completionContract: { id: "contract", sha256: "sha", schemaVersion: "paperclip.completion-contract.v1",
+          contract: { revision: "1", objective: "Continue", criteria: [{ id: "objective", requirement: "Continue" }] } },
+        interactionResponses: [], credentialBindings: [],
+      };
+      const root = scopedRunnerdStateRoot(execution as never), runner = join(root, "runner");
+      await mkdir(input.marker === null ? runner : join(runner, "process-lineage"), { recursive: true });
+      await mkdir(join(root, "control-plane"));
+      for (const file of ["control-plane/control-plane-state.json", "runner/runner-state.json", "runner/codex-provider-state.json"])
+        await writeFile(join(root, file), "{}");
+      if (input.marker) await writeFile(join(runner, "process-lineage", `writer-${deadPid}.json`), "{}");
+      const stopped = await provenStoppedOwnNativeSession(db, { ...run, runnerProfileJson: { nativeExecutionInput: execution } },
+        { preview: input.preview });
+      expect(stopped).toEqual(expected ? { processPid: deadPid, processGroupId: deadPid, providerPids: [] } : null);
+      expect(existsSync(reaped)).toBe(input.marker === true && !input.preview);
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(base, { recursive: true, force: true });
+    }
   });
 });

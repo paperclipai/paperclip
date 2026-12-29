@@ -602,7 +602,7 @@ export async function admitExplicitNativeContinuation(input: {
       // The run's own session (s9107 t04): its saved state may be past the
       // states the inventory proof reads, but its exact runner and every
       // provider process it recorded are durably proven stopped.
-      const ownStop = stopped || retainedCleanup === "pending" ? null : await provenStoppedOwnNativeSession(db, run);
+      const ownStop = stopped || retainedCleanup === "pending" ? null : await provenStoppedOwnNativeSession(db, run, { preview: input.dryRun });
       if (ownStop && run.runnerInstanceId) {
         const runnerInstanceId = run.runnerInstanceId;
         stopped = { evidence: { schema: "paperclip.stopped_own_native_session.v1", runId: run.id,
