@@ -143,8 +143,9 @@ function denySkillPolicy(action = "skills.import") {
 }
 
 function registerModuleMocks() {
-  vi.doMock("../services/run-identity.js", async () => ({
-    ...await vi.importActual<typeof import("../services/run-identity.js")>("../services/run-identity.js"),
+  // Importing the real module here reaches project-skill-source-bindings
+  // through task-retry and projects before the mock is ready.
+  vi.doMock("../services/run-identity.js", () => ({
     captureRunIdentity: mockCaptureRunIdentity,
   }));
   vi.doMock("../services/skill-sources.js", () => ({ skillSourceService: () => mockSkillSourceService }));
@@ -296,6 +297,8 @@ function createSkillTestRunDetails(overrides: Record<string, unknown> = {}) {
 
 describe("company skill mutation permissions", () => {
   const routeModules = hoistModuleGraph(registerModuleMocks, async () => {
+    // Exercise the import order where identity loads before skill setup.
+    await import("../services/run-identity.js");
     const [{ companySkillRoutes }, { errorHandler }] = await Promise.all([
       vi.importActual<typeof import("../routes/company-skills.js")>("../routes/company-skills.js"),
       vi.importActual<typeof import("../middleware/index.js")>("../middleware/index.js"),
@@ -1338,8 +1341,8 @@ describe("company skill mutation permissions", () => {
       onBehalfOfMemberships: [{ companyId: "company-1", membershipRole: "member", status: "active" }] };
     const response = await request(createApp(agent)).post("/api/companies/company-1/skills/import")
       .send({ source: "https://github.com/acme/public-skills" });
-    expect(response.status, JSON.stringify(response.body)).toBe(201);
     expect(mockCaptureRunIdentity).toHaveBeenCalledWith(expect.anything(), { companyId: "company-1", agentId: agent.agentId, runId: "run-1" }, { readScope: "identity" });
+    expect(response.status, JSON.stringify(response.body)).toBe(201);
     expect(mockSkillSourceService.importFromUrl).toHaveBeenCalledWith("company-1", expect.anything(),
       expect.objectContaining({ setup: { userId: "validated-owner", agentId: agent.agentId, localTrusted: false } }));
   });
