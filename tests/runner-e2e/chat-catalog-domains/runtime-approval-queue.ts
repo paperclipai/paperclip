@@ -140,7 +140,7 @@ export const runtimeApprovalQueueCases = [runtimeDefinition("steering.approval-d
     humanId: session.user.id, ordinaryQueueOwned: true, ordinaryQueuedBeforeAnswer: true };
 }, gradeApprovalQueue, {
   setupPolicy: runtimeQueueCases[0]!.setupPolicy, verifySetup: runtimeQueueCases[0]!.verifySetup,
-  authentication: "human-session", expectedRunCount: 7, minimumRunCount: 4, attemptTimeoutMs: 900_000, oracleVersion: "paperclip.chat-catalog.runtime.approval-delivery.v10",
+  authentication: "human-session", expectedRunCount: 7, minimumRunCount: 4, attemptTimeoutMs: 900_000, oracleVersion: "paperclip.chat-catalog.runtime.approval-delivery.v11",
   sourceFiles: ["chat-catalog-domains/runtime-approval-queue.ts", "chat-catalog-domains/runtime-queue.ts", "chat-catalog-domains/runtime-busy-worker.ts", "chat-catalog-domains/runtime-support.ts", "chat-catalog-domains/runtime-task-reports.ts", "chat-catalog-run-policy.ts", "user-actions.ts", "chat-scenarios/steering.yaml"],
   async act(ctx, state) {
     const canonicalPhase = await pollUntil({ label: "Canonical naming answer guidance while real worker remains active", deadlineAt: Date.now() + 150_000,
@@ -251,7 +251,8 @@ export const runtimeApprovalQueueCases = [runtimeDefinition("steering.approval-d
     state.sourceId = ctx.issue()!.id;
     type Settling = Awaited<ReturnType<typeof successors>> & { queue: IssueQueuedCommentQueue; task: Entity };
     const settled = settledQueue((v: Settling) => v.split.bound.length === 1 && v.runs.every(row => row.status === "succeeded") && v.queue.entries.length === 0 && v.task.status === "done", TASK_REPORT_QUIET_MS);
-    const done = await pollUntil({ label: "One normal successor receives actual immutable name response", deadlineAt: Date.now() + 300_000,
+    // Up to three worker turns run one after another here: the settling turn, the lead's relayed message, then the saved answer.
+    const done = await pollUntil({ label: "One normal successor receives actual immutable name response", deadlineAt: Date.now() + 480_000,
       load: async () => ({ ...(await successors()), queue: await ctx.input.api.get<IssueQueuedCommentQueue>(endpoint), task: await ctx.input.api.get<Entity>(`/api/issues/${task.id}`) }),
       accept: settled,
       reject: v => splitTaskReports(v.runs, { leadId, sourceId: state.sourceId, taskId: task.id }).work.length > 5 || v.split.bound.length > 1 || v.split.other.length > 0 || v.runs.some(row => ["failed", "cancelled", "timed_out"].includes(row.status)) ? "Accepted decision delivery failed or replayed work" : undefined });

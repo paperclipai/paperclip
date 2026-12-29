@@ -4,6 +4,7 @@ import { alias } from "drizzle-orm/pg-core";
 import { z } from "zod";
 import { forbidden } from "../../errors.js";
 import { logActivity } from "../../services/activity-log.js";
+import { agentVisibleToUserSql } from "../../services/agent-privacy.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-work-notifications.js";
 import { authorizeExternalBotBinding } from "../../services/external-bot-authority.js";
 import { McpOAuthError, type McpPrincipal } from "../../services/public-mcp/oauth.js";
@@ -23,6 +24,7 @@ export function duetDirectReadySql(bindingId: string | SQLWrapper, grantId: stri
       and ${binding.providerKind} = 'claude_duet' and ${binding.status} = 'ready'
       and ${binding.readyAt} is not null and ${binding.revokedAt} is null
       and ${companies.status} = 'active' and ${agents.lifecycleState} = 'ready'
+      and ${agentVisibleToUserSql(binding.operatorId)}
       and ${agents.status} not in ('paused', 'terminated', 'pending_approval')
       and ${agents.adapterType} = 'paperclip_runner'
       and ${agents.adapterConfig}->>'provider' = 'claude_duet'

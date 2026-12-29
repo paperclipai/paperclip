@@ -62,7 +62,7 @@ export function SeenMessageProvider({ items, live, startedTasks, waiting, sentAt
 }
 
 export function showsOwnChatProgress(agent: { adapterType: string; adapterConfig?: Record<string, unknown> | null } | undefined) {
-  return agent?.adapterType === "paperclip_runner" && ["openai_dot", "grok_bot", "muse"].includes(String(agent.adapterConfig?.provider));
+  return agent?.adapterType === "paperclip_runner" && ["openai_dot", "grok_bot", "claude_duet", "muse"].includes(String(agent.adapterConfig?.provider));
 }
 
 export function useIsSeenMessage(messageId: string) {
