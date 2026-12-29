@@ -4068,7 +4068,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     }
 
 
-    let agent = opts.prefetchedAgent ?? (await getAgent(agentId));
+    let agent = await getAgent(agentId);
     if (!agent) throw notFound("Agent not found");
     // Mentions only annotate comments. Ignore legacy callers before creating
     // a run or deferred request; assignment and review have their own wakes.
@@ -4096,8 +4096,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       prefetchedIssueIdForPauseHold &&
       opts.requestedByActorType === "user" &&
       Boolean(opts.requestedByActorId) &&
-      (directClaimHeartbeatPolicy.maxDailyRuns ?? 0) <= 0 &&
-      (directClaimHeartbeatPolicy.maxDailyCostCents ?? 0) <= 0 &&
+      directClaimHeartbeatPolicy.maxDailyRuns == null &&
+      directClaimHeartbeatPolicy.maxDailyCostCents == null &&
       !durableRequest &&
       !opts.durableDotRequest &&
       !opts.durableMuseRequest &&
@@ -7644,8 +7644,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const policy = parseHeartbeatPolicy(agent);
     if (
       !policy.wakeOnDemand ||
-      (policy.maxDailyRuns ?? 0) > 0 ||
-      (policy.maxDailyCostCents ?? 0) > 0 ||
+      policy.maxDailyRuns != null ||
+      policy.maxDailyCostCents != null ||
       isAgentAwaitingSetup(agent) ||
       isRunAdmissionClosed() ||
       schedulingSuppression.suppressed ||
@@ -7723,60 +7723,70 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     if (!prefetched.eligible) return Promise.resolve(null);
     const { agent, pregeneratedRunId } = prefetched;
     const companyId = agent.companyId;
+    const xidPromise = tx.execute<{ xid: string }>(sql`select pg_current_xact_id()::text as xid`);
+    const recoveryRowsPromise = tx
+      .select({ id: issueRecoveryActions.id })
+      .from(issueRecoveryActions)
+      .where(
+        and(
+          eq(issueRecoveryActions.companyId, companyId),
+          eq(issueRecoveryActions.sourceIssueId, input.issueId),
+        ),
+      )
+      .limit(1)
+      .execute();
+    const ownershipBlockerPromise = getExecutionOwnershipBlocker(tx, companyId, input.issueId);
+    const activeLegacyRunsPromise = tx
+      .select({ id: heartbeatRuns.id })
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.companyId, companyId),
+          inArray(heartbeatRuns.status, [...EXECUTION_PATH_HEARTBEAT_RUN_STATUSES]),
+          sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${input.issueId}`,
+        ),
+      )
+      .limit(1)
+      .execute();
+    const sessionIdBeforePromise = resolveSessionBeforeForWakeup(agent, input.taskKey, tx);
+    const deferredCandidatesPromise = input.isConversation
+      ? Promise.resolve([] as Array<{ id: string }>)
+      : tx
+          .select({ id: agentWakeupRequests.id })
+          .from(agentWakeupRequests)
+          .where(
+            and(
+              eq(agentWakeupRequests.companyId, companyId),
+              eq(agentWakeupRequests.agentId, agent.id),
+              eq(agentWakeupRequests.status, "deferred_issue_execution"),
+              sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`,
+            ),
+          )
+          .limit(1)
+          .execute();
+    const slotCheckPromise = pipelineExternalAdmissionGuardAndRunSlotCheck(
+      tx as unknown as Parameters<Parameters<Db["transaction"]>[0]>[0],
+      {
+        id: pregeneratedRunId,
+        companyId,
+        agentId: agent.id,
+        retryOfRunId: null,
+        contextSnapshot: { issueId: input.issueId },
+      },
+    ).catch((err: unknown) => {
+      if (err instanceof AgentRunSlotsFull || err instanceof HttpError) {
+        return { slotAvailable: false, runningCount: 0, agentLimit: null };
+      }
+      throw err;
+    });
     return Promise.all([
-      tx.execute<{ xid: string }>(sql`select pg_current_xact_id()::text as xid`),
-      tx
-        .select({ id: issueRecoveryActions.id })
-        .from(issueRecoveryActions)
-        .where(
-          and(
-            eq(issueRecoveryActions.companyId, companyId),
-            eq(issueRecoveryActions.sourceIssueId, input.issueId),
-          ),
-        )
-        .limit(1),
-      getExecutionOwnershipBlocker(tx, companyId, input.issueId),
-      tx
-        .select({ id: heartbeatRuns.id })
-        .from(heartbeatRuns)
-        .where(
-          and(
-            eq(heartbeatRuns.companyId, companyId),
-            inArray(heartbeatRuns.status, [...EXECUTION_PATH_HEARTBEAT_RUN_STATUSES]),
-            sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${input.issueId}`,
-          ),
-        )
-        .limit(1),
-      resolveSessionBeforeForWakeup(agent, input.taskKey, tx),
-      input.isConversation
-        ? Promise.resolve([] as Array<{ id: string }>)
-        : tx
-            .select({ id: agentWakeupRequests.id })
-            .from(agentWakeupRequests)
-            .where(
-              and(
-                eq(agentWakeupRequests.companyId, companyId),
-                eq(agentWakeupRequests.agentId, agent.id),
-                eq(agentWakeupRequests.status, "deferred_issue_execution"),
-                sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`,
-              ),
-            )
-            .limit(1),
-      pipelineExternalAdmissionGuardAndRunSlotCheck(
-        tx as unknown as Parameters<Parameters<Db["transaction"]>[0]>[0],
-        {
-          id: pregeneratedRunId,
-          companyId,
-          agentId: agent.id,
-          retryOfRunId: null,
-          contextSnapshot: { issueId: input.issueId },
-        },
-      ).catch((err: unknown) => {
-        if (err instanceof AgentRunSlotsFull || err instanceof HttpError) {
-          return { slotAvailable: false, runningCount: 0, agentLimit: null };
-        }
-        throw err;
-      }),
+      xidPromise,
+      recoveryRowsPromise,
+      ownershipBlockerPromise,
+      activeLegacyRunsPromise,
+      sessionIdBeforePromise,
+      deferredCandidatesPromise,
+      slotCheckPromise,
     ]).then(
       ([
         xidRows,

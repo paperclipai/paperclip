@@ -48,6 +48,9 @@ describe.skipIf(!support.supported)("chat comment -> direct warm-run dispatch E2
   let baseDatabaseUrl: string;
   let meter: ReturnType<typeof meterDatabaseStatements>;
   let cleanupDb: (() => Promise<void>) | undefined;
+  let initialExperimentalSettings: Awaited<
+    ReturnType<ReturnType<typeof instanceSettingsService>["getExperimental"]>
+  > | null = null;
   const createdCompanyIds: string[] = [];
   const createdUserIds: string[] = [];
 
@@ -63,34 +66,46 @@ describe.skipIf(!support.supported)("chat comment -> direct warm-run dispatch E2
     }
     baseDatabaseUrl = databaseUrl;
     db = createDb(databaseUrl);
+    initialExperimentalSettings = await instanceSettingsService(db).getExperimental();
     meter = meterDatabaseStatements(db, databaseUrl);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   afterAll(async () => {
-    if (externalDatabaseUrl && createdCompanyIds.length > 0 && db) {
-      await db.update(issues).set({ executionRunId: null, checkoutRunId: null }).where(inArray(issues.companyId, createdCompanyIds));
-      await db.delete(fastResponseRequests).where(inArray(fastResponseRequests.companyId, createdCompanyIds));
-      await db.delete(issueCommentReactions).where(inArray(issueCommentReactions.companyId, createdCompanyIds));
-      await db.delete(activityLog).where(inArray(activityLog.companyId, createdCompanyIds));
-      await db.delete(issueTreeHolds).where(inArray(issueTreeHolds.companyId, createdCompanyIds));
-      await db.delete(costEvents).where(inArray(costEvents.companyId, createdCompanyIds));
-      await db.delete(issueComments).where(inArray(issueComments.companyId, createdCompanyIds));
-      await db.delete(heartbeatRuns).where(inArray(heartbeatRuns.companyId, createdCompanyIds));
-      await db.delete(agentWakeupRequests).where(inArray(agentWakeupRequests.companyId, createdCompanyIds));
-      await db.delete(budgetPolicies).where(inArray(budgetPolicies.companyId, createdCompanyIds));
-      await db.delete(issues).where(inArray(issues.companyId, createdCompanyIds));
-      await db.delete(projects).where(inArray(projects.companyId, createdCompanyIds));
-      await db.delete(agents).where(inArray(agents.companyId, createdCompanyIds));
-      await db.delete(principalPermissionGrants).where(inArray(principalPermissionGrants.companyId, createdCompanyIds));
-      await db.delete(companyMemberships).where(inArray(companyMemberships.companyId, createdCompanyIds));
-      await db.delete(companies).where(inArray(companies.id, createdCompanyIds));
+    try {
+      if (initialExperimentalSettings && db) {
+        const {
+          worktreeRunExecutionActivatedAt: _ignoredActivatedAt,
+          worktreeRunExecutionActivationInstanceId: _ignoredActivationInstanceId,
+          ...restorableExperimental
+        } = initialExperimentalSettings;
+        await instanceSettingsService(db).updateExperimental(restorableExperimental);
+      }
+      if (externalDatabaseUrl && createdCompanyIds.length > 0 && db) {
+        await db.update(issues).set({ executionRunId: null, checkoutRunId: null }).where(inArray(issues.companyId, createdCompanyIds));
+        await db.delete(fastResponseRequests).where(inArray(fastResponseRequests.companyId, createdCompanyIds));
+        await db.delete(issueCommentReactions).where(inArray(issueCommentReactions.companyId, createdCompanyIds));
+        await db.delete(activityLog).where(inArray(activityLog.companyId, createdCompanyIds));
+        await db.delete(issueTreeHolds).where(inArray(issueTreeHolds.companyId, createdCompanyIds));
+        await db.delete(costEvents).where(inArray(costEvents.companyId, createdCompanyIds));
+        await db.delete(issueComments).where(inArray(issueComments.companyId, createdCompanyIds));
+        await db.delete(heartbeatRuns).where(inArray(heartbeatRuns.companyId, createdCompanyIds));
+        await db.delete(agentWakeupRequests).where(inArray(agentWakeupRequests.companyId, createdCompanyIds));
+        await db.delete(budgetPolicies).where(inArray(budgetPolicies.companyId, createdCompanyIds));
+        await db.delete(issues).where(inArray(issues.companyId, createdCompanyIds));
+        await db.delete(projects).where(inArray(projects.companyId, createdCompanyIds));
+        await db.delete(agents).where(inArray(agents.companyId, createdCompanyIds));
+        await db.delete(principalPermissionGrants).where(inArray(principalPermissionGrants.companyId, createdCompanyIds));
+        await db.delete(companyMemberships).where(inArray(companyMemberships.companyId, createdCompanyIds));
+        await db.delete(companies).where(inArray(companies.id, createdCompanyIds));
+      }
+      if (externalDatabaseUrl && createdUserIds.length > 0 && db) {
+        await db.delete(authUsers).where(inArray(authUsers.id, createdUserIds));
+      }
+    } finally {
+      meter?.uninstall();
+      await (db?.$client as unknown as { end?: (opts?: { timeout?: number }) => Promise<void> } | undefined)?.end?.({ timeout: 0 });
+      if (cleanupDb) await cleanupDb();
     }
-    if (externalDatabaseUrl && createdUserIds.length > 0 && db) {
-      await db.delete(authUsers).where(inArray(authUsers.id, createdUserIds));
-    }
-    meter?.uninstall();
-    await (db?.$client as unknown as { end?: (opts?: { timeout?: number }) => Promise<void> } | undefined)?.end?.({ timeout: 0 });
-    if (cleanupDb) await cleanupDb();
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   async function seedConversationFixture(opts: { maxConcurrentRuns?: number; paused?: boolean } = {}) {
@@ -1491,6 +1506,26 @@ describe.skipIf(!support.supported)("chat comment -> direct warm-run dispatch E2
       await request(app)
         .post(`/api/issues/${fixture.taskIssueId}/comments`)
         .send({ body: "Task follow-up blocked by budget hard-stop" })
+        .expect(201);
+      await hb.drainActiveRunExecutions();
+      expect(attemptedRunIds).toHaveLength(taskAttemptsBeforeBudgetStop);
+
+      // 8. Board user request passing spoofed authorType ("agent") still returns 422 when agent is idle,
+      // and maxDailyRuns = 0 blocks direct claim without executing.
+      await db.delete(budgetPolicies).where(eq(budgetPolicies.companyId, fixture.companyId));
+      await request(app)
+        .post(`/api/issues/${fixture.taskIssueId}/comments`)
+        .send({ body: "Spoofed authorType probe", authorType: "agent" })
+        .expect(422);
+      await db
+        .update(agents)
+        .set({
+          runtimeConfig: { heartbeat: { enabled: true, maxConcurrentRuns: 1, maxDailyRuns: 0 } },
+        })
+        .where(eq(agents.id, fixture.taskAgentId));
+      await request(app)
+        .post(`/api/issues/${fixture.taskIssueId}/comments`)
+        .send({ body: "Task follow-up blocked by maxDailyRuns = 0" })
         .expect(201);
       await hb.drainActiveRunExecutions();
       expect(attemptedRunIds).toHaveLength(taskAttemptsBeforeBudgetStop);

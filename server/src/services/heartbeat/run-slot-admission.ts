@@ -105,17 +105,16 @@ export async function pipelineExternalAdmissionGuardAndRunSlotCheck(
   run: ClaimingRun,
 ): Promise<{ slotAvailable: boolean; runningCount: number; agentLimit: number | null }> {
   const lockKey = `paperclip:external-admission:${run.companyId}:${run.agentId}`;
-  const [, rows] = await Promise.all([
-    tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`),
-    tx.execute<{
-      hasDirectWrite: boolean;
-      hasHold: boolean;
-      hasMuse: boolean;
-      dotBindingId: string | null;
-      hasClaimed: boolean;
-      runningCount: number;
-      agentLimit: number | null;
-    }>(sql`
+  const lockPromise = tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${lockKey}, 0))`);
+  const slotQueryPromise = tx.execute<{
+    hasDirectWrite: boolean;
+    hasHold: boolean;
+    hasMuse: boolean;
+    dotBindingId: string | null;
+    hasClaimed: boolean;
+    runningCount: number;
+    agentLimit: number | null;
+  }>(sql`
       SELECT
         ${externalOverlapSubqueriesSql(run.companyId, run.agentId)},
         (
@@ -126,8 +125,8 @@ export async function pipelineExternalAdmissionGuardAndRunSlotCheck(
           SELECT ${maxConcurrentRunsSql()} FROM ${agents}
           WHERE ${agents.id} = ${run.agentId} AND ${agents.companyId} = ${run.companyId}
         ) AS "agentLimit"
-    `),
-  ]);
+    `);
+  const [, rows] = await Promise.all([lockPromise, slotQueryPromise]);
   const row = extractSingleSqlRow<{
     hasDirectWrite: boolean;
     hasHold: boolean;

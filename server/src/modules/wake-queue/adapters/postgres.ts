@@ -1468,17 +1468,26 @@ export function createPostgresIssueWakeAdmission(db: Db) {
                 ]);
                 const verifiedReset = Boolean(resetComment && isConversationReset(resetComment.body));
                 if (!recovery) {
-                  return {
+                  const fastResult = {
                     blocker: verifiedReset && isConversation(issue) ? null : ownershipBlocker,
                     verifiedReset,
-                    hasAnyRecoveryAction: false,
                   };
+                  Object.defineProperty(fastResult, "hasAnyRecoveryAction", {
+                    value: false,
+                    enumerable: false,
+                  });
+                  return fastResult;
                 }
                 const blocker = await getExecutionBlocker(tx as unknown as Db, companyId, issueId, {
                   conversationResetCommentId: verifiedReset ? userComment : null,
                   lockedIssue: issue ?? undefined,
                 });
-                return { blocker, verifiedReset, hasAnyRecoveryAction: true };
+                const fullResult = { blocker, verifiedReset };
+                Object.defineProperty(fullResult, "hasAnyRecoveryAction", {
+                  value: true,
+                  enumerable: false,
+                });
+                return fullResult;
               }
               const [resetComment] = isConversation(issue) && userComment && requestedByActorId
                 ? await tx.select({ body: issueComments.body }).from(issueComments).where(and(

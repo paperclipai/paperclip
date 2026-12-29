@@ -71,11 +71,7 @@ import {
   withConversationReadState,
 } from "../services/agent-chat-read-state.js";
 import { markIssueReadSchema } from "@paperclipai/shared";
-import {
-  enqueueFastResponse,
-  prefetchBoardFastResponseEligibility,
-  prepareVerifiedBoardFastResponseWrite,
-} from "../services/fast-responses.js";
+import { enqueueFastResponse } from "../services/fast-responses.js";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../services/workspace-restore-recovery-state.js";
 import { hasUnverifiedNativeWorkspaceFinalizationOwner } from "../services/native-runtime/native-workspace-finalization-recovery-state.js";
 import { monitorPoliciesEqual, applyActorMonitorScheduledBy, assertCanManageIssueMonitor, summarizeIssueMonitor } from "../services/issue-monitors.js";
@@ -315,7 +311,7 @@ import { getTelemetryClient } from "../telemetry.js";
 import { resolveTelemetryPerson, withTelemetryActor } from "../telemetry-company-scope.js";
 import {
   emitArtifactCreatedAfterCommit,
-  emitVerifiedFirstChatOwnerTurnStarted,
+  emitChatStartedIfFirstOwnerTurn,
 } from "../services/product-telemetry.js";
 import { isUniqueViolation } from "../db-errors.js";
 import type { StorageService } from "../storage/types.js";
@@ -4065,6 +4061,16 @@ export function issueRoutes(
     ...opts.heartbeatOptions,
     pluginWorkerManager: opts.pluginWorkerManager,
   });
+  const supportsTransactionalDirectCommentClaim =
+    typeof db?.transaction === "function" &&
+    typeof db?.select === "function" &&
+    typeof svc.prepareFastLockedBoardUserCommentWrite === "function" &&
+    typeof svc.validateExistingBoardUserCommentRetry === "function" &&
+    typeof heartbeat.prefetchInteractiveCommentWake === "function" &&
+    typeof heartbeat.readInteractiveCommentDirectClaimWaveInTx === "function" &&
+    typeof heartbeat.buildInteractiveCommentDirectClaimWriteInTx === "function" &&
+    typeof createActivityDetailsRedactor === "function" &&
+    typeof prepareTransactionalIssueActivityWrite === "function";
   const commentWasCreatedByAssigneeRun = async (
     comment: { companyId: string; createdByRunId?: string | null },
     assigneeAgentId: string | null | undefined,
@@ -22753,6 +22759,85 @@ export function issueRoutes(
           throw unprocessable("Chat messages require a clientRequestId for safe retries");
         }
         const isChatReset = isConversationReset(req.body.body);
+        if (!supportsTransactionalDirectCommentClaim) {
+          await trialBlockCheckPromise;
+          if (!(await assertAgentIssueCommentAllowed(req, res, issue))) return;
+          if (!isChatReset && !(await assertBoardCommentNotPaused(req, res, issue))) return;
+          const actor = getActorInfo(req);
+          const userId = req.actor.userId;
+          const publications: ActivityPublication[] = [];
+          const chatCommentMetadata = mergeCommentPageContextMetadata(
+            undefined,
+            req.body.pageContext,
+          );
+          const comment =
+            typeof db?.transaction === "function"
+              ? await db.transaction(async (tx) => {
+                  const saved = await svc.addComment(
+                    issue.id,
+                    req.body.body,
+                    { userId },
+                    {
+                      clientRequestId: req.body.clientRequestId,
+                      authorType: "user",
+                      attachmentIds: req.body.attachmentIds,
+                      replyToCommentId: req.body.replyToCommentId,
+                      ...(chatCommentMetadata ? { metadata: chatCommentMetadata } : {}),
+                      ...(validatedCommentKvLabels !== undefined
+                        ? { kvLabels: validatedCommentKvLabels }
+                        : {}),
+                      ...(validatedCommentSchemaBlocks.length > 0 ||
+                      req.body.schemaBlocks !== undefined
+                        ? { schemaBlocks: validatedCommentSchemaBlocks }
+                        : {}),
+                    },
+                    tx,
+                  );
+                  await logActivity(
+                    tx as unknown as Db,
+                    {
+                      companyId: issue.companyId,
+                      actorType: actor.actorType,
+                      actorId: actor.actorId,
+                      action: "issue.comment_added",
+                      entityType: "issue",
+                      entityId: issue.id,
+                      details: { commentId: saved.id, identifier: issue.identifier },
+                    },
+                    publications,
+                  );
+                  return saved;
+                })
+              : await svc.addComment(
+                  issue.id,
+                  req.body.body,
+                  { userId },
+                  {
+                    clientRequestId: req.body.clientRequestId,
+                    authorType: "user",
+                    attachmentIds: req.body.attachmentIds,
+                    replyToCommentId: req.body.replyToCommentId,
+                    ...(chatCommentMetadata ? { metadata: chatCommentMetadata } : {}),
+                    ...(validatedCommentKvLabels !== undefined
+                      ? { kvLabels: validatedCommentKvLabels }
+                      : {}),
+                    ...(validatedCommentSchemaBlocks.length > 0 ||
+                    req.body.schemaBlocks !== undefined
+                      ? { schemaBlocks: validatedCommentSchemaBlocks }
+                      : {}),
+                  },
+                );
+          for (const publication of publications) publishActivity(publication);
+          const chatPostCommitResults = await Promise.allSettled([
+            issueReferencesSvc.syncComment(comment.id),
+            deliverConversationComments(db, issue, heartbeat.wakeup),
+          ]);
+          for (const result of chatPostCommitResults) {
+            if (result.status === "rejected") throw result.reason;
+          }
+          res.status(201).json(comment);
+          return;
+        }
         const hasChatAttachments = (req.body.attachmentIds?.length ?? 0) > 0;
         const hasChatReplyTarget = Boolean(req.body.replyToCommentId);
         const actor = getActorInfo(req);
@@ -22829,93 +22914,94 @@ export function issueRoutes(
         const pregeneratedChatCommentId = randomUUID();
         const chatTxOutcome = await db.transaction(async (tx) => {
           const txDb = tx as unknown as Db;
-          const [
-            lockedRows,
-            existingRows,
-            deliveryLockRows,
-            undeliveredRows,
-            directWave,
-          ] = await Promise.all([
-            tx
-              .select({
-                id: issueRows.id,
-                companyId: issueRows.companyId,
-                status: issueRows.status,
-                assigneeAgentId: issueRows.assigneeAgentId,
-                conversationAgentId: issueRows.conversationAgentId,
-                conversationUserId: issueRows.conversationUserId,
-                executionRunId: issueRows.executionRunId,
-                workspacePendingSelection: issueRows.workspacePendingSelection,
-                originKind: issueRows.originKind,
-                projectId: issueRows.projectId,
-                projectWorkspaceId: issueRows.projectWorkspaceId,
-                executionWorkspaceSettings: issueRows.executionWorkspaceSettings,
-                hasUnadmittedChatWakeup: sql<boolean>`(${unadmittedChatWakeupCondition(
-                  issueRows.id,
-                  issueRows.companyId,
-                )})`,
-                hasExternalChatConversation: sql<boolean>`exists (
-                  select 1 from ${chatConversations} cc
-                  where cc.company_id = ${issueRows.companyId}
-                    and cc.issue_id = ${issueRows.id}
-                )`,
-                hasPendingThreadInteraction: sql<boolean>`exists (
-                  select 1 from ${issueThreadInteractions} pending_ti
-                  where pending_ti.company_id = ${issueRows.companyId}
-                    and pending_ti.issue_id = ${issueRows.id}
-                    and pending_ti.status = 'pending'
-                )`,
-                hasPriorChatOwnerTurn: sql<boolean>`(
-                  exists (
-                    select 1 from ${issueComments} prior_c
-                    where prior_c.company_id = ${issueRows.companyId}
-                      and prior_c.issue_id = ${issueRows.id}
-                      and prior_c.author_type = 'user'
-                      and prior_c.author_user_id = ${userId}
-                      and not exists (
-                        select 1 from ${issueThreadInteractions} skipped
-                        where skipped.company_id = ${issueRows.companyId}
-                          and skipped.issue_id = ${issueRows.id}
-                          and skipped.kind = 'ask_user_questions'
-                          and skipped.status = 'rejected'
-                          and skipped.result->>'commentId' = prior_c.id::text
-                      )
-                  )
-                  or exists (
-                    select 1 from ${issueThreadInteractions} prior_i
-                    where prior_i.company_id = ${issueRows.companyId}
-                      and prior_i.issue_id = ${issueRows.id}
-                      and prior_i.status = 'answered'
-                      and prior_i.resolved_by_user_id = ${userId}
-                  )
-                )`,
-              })
-              .from(issueRows)
-              .where(
-                and(
-                  eq(issueRows.id, issue.id),
-                  eq(issueRows.companyId, issue.companyId),
-                ),
-              )
-              .for("update"),
-            tx
-              .select()
-              .from(issueComments)
-              .where(
-                and(
-                  eq(issueComments.issueId, issue.id),
-                  eq(issueComments.authorUserId, userId),
-                  eq(issueComments.clientRequestId, req.body.clientRequestId),
-                ),
+          // Dispatch `issues FOR UPDATE` onto `tx` synchronously BEFORE starting
+          // `readInteractiveCommentDirectClaimWaveInTx` (which acquires the per-agent
+          // advisory lock), preserving the canonical `issue lock -> agent lock` order.
+          const lockedRowsPromise = tx
+            .select({
+              id: issueRows.id,
+              companyId: issueRows.companyId,
+              status: issueRows.status,
+              assigneeAgentId: issueRows.assigneeAgentId,
+              conversationAgentId: issueRows.conversationAgentId,
+              conversationUserId: issueRows.conversationUserId,
+              executionRunId: issueRows.executionRunId,
+              workspacePendingSelection: issueRows.workspacePendingSelection,
+              originKind: issueRows.originKind,
+              projectId: issueRows.projectId,
+              projectWorkspaceId: issueRows.projectWorkspaceId,
+              executionWorkspaceSettings: issueRows.executionWorkspaceSettings,
+              hasUnadmittedChatWakeup: sql<boolean>`(${unadmittedChatWakeupCondition(
+                issueRows.id,
+                issueRows.companyId,
+              )})`,
+              hasExternalChatConversation: sql<boolean>`exists (
+                select 1 from ${chatConversations} cc
+                where cc.company_id = ${issueRows.companyId}
+                  and cc.issue_id = ${issueRows.id}
+              )`,
+              hasPendingThreadInteraction: sql<boolean>`exists (
+                select 1 from ${issueThreadInteractions} pending_ti
+                where pending_ti.company_id = ${issueRows.companyId}
+                  and pending_ti.issue_id = ${issueRows.id}
+                  and pending_ti.status = 'pending'
+              )`,
+              hasPriorChatOwnerTurn: sql<boolean>`(
+                exists (
+                  select 1 from ${issueComments} prior_c
+                  where prior_c.company_id = ${issueRows.companyId}
+                    and prior_c.issue_id = ${issueRows.id}
+                    and prior_c.author_type = 'user'
+                    and prior_c.author_user_id = ${userId}
+                    and not exists (
+                      select 1 from ${issueThreadInteractions} skipped
+                      where skipped.company_id = ${issueRows.companyId}
+                        and skipped.issue_id = ${issueRows.id}
+                        and skipped.kind = 'ask_user_questions'
+                        and skipped.status = 'rejected'
+                        and skipped.result->>'commentId' = prior_c.id::text
+                    )
+                )
+                or exists (
+                  select 1 from ${issueThreadInteractions} prior_i
+                  where prior_i.company_id = ${issueRows.companyId}
+                    and prior_i.issue_id = ${issueRows.id}
+                    and prior_i.status = 'answered'
+                    and prior_i.resolved_by_user_id = ${userId}
+                )
+              )`,
+            })
+            .from(issueRows)
+            .where(
+              and(
+                eq(issueRows.id, issue.id),
+                eq(issueRows.companyId, issue.companyId),
               ),
+            )
+            .for("update")
+            .execute();
+          const existingRowsPromise = tx
+            .select()
+            .from(issueComments)
+            .where(
+              and(
+                eq(issueComments.issueId, issue.id),
+                eq(issueComments.authorUserId, userId),
+                eq(issueComments.clientRequestId, req.body.clientRequestId),
+              ),
+            )
+            .execute();
+          const deliveryLockRowsPromise =
             !isChatReset && chatWakePrefetch.eligible
               ? tx.execute(
                   sql`select pg_try_advisory_xact_lock(hashtextextended(${"conversation-delivery:" + issue.id}, 0)) as acquired`,
                 )
-              : Promise.resolve([] as Array<{ acquired?: boolean }>),
+              : Promise.resolve([] as Array<{ acquired?: boolean }>);
+          const undeliveredRowsPromise =
             !isChatReset && chatWakePrefetch.eligible
               ? undeliveredConversationComments(txDb, issue.companyId, issue.id)
-              : Promise.resolve([] as Array<{ id: string }>),
+              : Promise.resolve([] as Array<{ id: string }>);
+          const directWavePromise =
             !isChatReset && chatWakePrefetch.eligible
               ? heartbeat.readInteractiveCommentDirectClaimWaveInTx(
                   txDb,
@@ -22926,7 +23012,19 @@ export function issueRoutes(
                     isConversation: true,
                   },
                 )
-              : Promise.resolve(null),
+              : Promise.resolve(null);
+          const [
+            lockedRows,
+            existingRows,
+            deliveryLockRows,
+            undeliveredRows,
+            directWave,
+          ] = await Promise.all([
+            lockedRowsPromise,
+            existingRowsPromise,
+            deliveryLockRowsPromise,
+            undeliveredRowsPromise,
+            directWavePromise,
           ]);
           const lockedChat = lockedRows[0] ?? null;
           if (!lockedChat) throw notFound("Issue not found");
@@ -23033,6 +23131,20 @@ export function issueRoutes(
               )
             : null;
 
+          // On warm follow-up turns (`hasPriorChatOwnerTurn === true`), a prior owner
+          // turn was already committed before this statement began, so skip the
+          // post-lock first-turn check completely (0 queries). When `false` (cold
+          // first turn or concurrent racing first turns), re-verify under a fresh
+          // post-lock snapshot via `emitChatStartedIfFirstOwnerTurn` so concurrent
+          // first messages never double-count `chat.started`.
+          if (!lockedChat.hasPriorChatOwnerTurn) {
+            await emitChatStartedIfFirstOwnerTurn(tx, {
+              issueId: issue.id,
+              actor: { userId },
+              commentIds: [pregeneratedChatCommentId],
+            });
+          }
+
           const [preparedChatComment, preparedChatActivity] = await Promise.all([
             svc.prepareFastLockedBoardUserCommentWrite(txDb, {
               id: pregeneratedChatCommentId,
@@ -23084,19 +23196,11 @@ export function issueRoutes(
           return {
             comment: saved,
             wasExisting: false,
-            firstOwnerTurn: !lockedChat.hasPriorChatOwnerTurn,
+            firstOwnerTurn: false,
             directClaimResult,
           };
         });
         for (const publication of publications) publishActivity(publication);
-        if (chatTxOutcome.firstOwnerTurn) {
-          emitVerifiedFirstChatOwnerTurnStarted({
-            companyId: issue.companyId,
-            originKind: issue.originKind,
-            conversationAgentId: issue.conversationAgentId,
-            conversationUserId: issue.conversationUserId,
-          });
-        }
         const comment = chatTxOutcome.comment;
         const hasChatBodyIssueReferences =
           extractIssueReferenceMatches(req.body.body).length > 0;
@@ -23112,9 +23216,7 @@ export function issueRoutes(
         } else {
           const chatPostCommitResults = await Promise.allSettled([
             issueReferencesSvc.syncComment(comment.id),
-            deliverConversationComments(db, issue, heartbeat.wakeup, {
-              prefetchedAgent: chatWakePrefetch.agent,
-            }),
+            deliverConversationComments(db, issue, heartbeat.wakeup),
           ]);
           for (const result of chatPostCommitResults) {
             if (result.status === "rejected") throw result.reason;
@@ -23733,9 +23835,11 @@ export function issueRoutes(
         const needsFastResponse = actor.actorType === "user" && currentIssue.assigneeAgentId && !["done", "cancelled", "backlog"].includes(currentIssue.status);
         const followsTask = resumeRequested && actor.actorType === "agent";
         const canTryFastBoardTaskDirectClaim = Boolean(
+          supportsTransactionalDirectCommentClaim &&
           req.actor.type === "board" &&
           actor.actorType === "user" &&
           actor.actorId &&
+          (req.body.authorType === undefined || req.body.authorType === "user") &&
           !isConversation(currentIssue) &&
           currentIssue.assigneeAgentId &&
           (currentIssue.status === "todo" || currentIssue.status === "in_progress") &&
@@ -23752,13 +23856,24 @@ export function issueRoutes(
           req.body.presentation === undefined &&
           commentPresentation == null,
         );
+        let fastBoardTaskFallbackComment: Awaited<ReturnType<typeof add>> | null = null;
         if (canTryFastBoardTaskDirectClaim) {
           const targetAssigneeId = currentIssue.assigneeAgentId!;
+          const precheckedExternalConversationStatePromise =
+            (currentIssue as { externalConversationState?: "active" | "waiting" | null })
+              .externalConversationState !== undefined
+              ? Promise.resolve(
+                  (currentIssue as { externalConversationState?: "active" | "waiting" | null })
+                    .externalConversationState ?? null,
+                )
+              : typeof svc.getExternalConversationStateById === "function"
+                ? svc.getExternalConversationStateById(currentIssue.id)
+                : Promise.resolve(null);
           const [
             taskWakePrefetch,
-            fastResponsePrefetch,
             generalSettings,
             activityRedactor,
+            precheckedExternalStateAndGoal,
           ] = await Promise.all([
             heartbeat.prefetchInteractiveCommentWake({
               agentId: targetAssigneeId,
@@ -23769,19 +23884,44 @@ export function issueRoutes(
               executionWorkspaceSettings: currentIssue.executionWorkspaceSettings,
               actorUserId: actor.actorId,
             }),
-            prefetchBoardFastResponseEligibility(db, {
-              companyId: currentIssue.companyId,
-              pluginWorkerManager: opts.pluginWorkerManager,
-            }),
             instanceSettings.getGeneral(),
             createActivityDetailsRedactor(db),
+            precheckedExternalConversationStatePromise.then(async (extState) => {
+              if (extState) {
+                return { externalConversationState: extState, hasSteerableGoal: false };
+              }
+              const goalProjection =
+                typeof runnerGoals?.projection === "function"
+                  ? await runnerGoals.projection(
+                      currentIssue.companyId,
+                      currentIssue.id,
+                      targetAssigneeId,
+                    )
+                  : null;
+              return {
+                externalConversationState: extState,
+                hasSteerableGoal: Boolean(
+                  goalProjection?.goal && goalProjection.goal.status !== "complete",
+                ),
+              };
+            }),
           ]);
-          const taskDirectPublications: ActivityPublication[] = [];
-          const pregeneratedTaskCommentId = randomUUID();
-          const taskTxOutcome = await db.transaction(async (tx) => {
-            const txDb = tx as unknown as Db;
-            const [lockedRows, directWave] = await Promise.all([
-              tx
+          (
+            currentIssue as { externalConversationState?: "active" | "waiting" | null }
+          ).externalConversationState =
+            precheckedExternalStateAndGoal.externalConversationState;
+          if (
+            !precheckedExternalStateAndGoal.externalConversationState &&
+            !precheckedExternalStateAndGoal.hasSteerableGoal
+          ) {
+            const taskDirectPublications: ActivityPublication[] = [];
+            const pregeneratedTaskCommentId = randomUUID();
+            const taskTxOutcome = await db.transaction(async (tx) => {
+              const txDb = tx as unknown as Db;
+              // Dispatch `issues FOR UPDATE` onto `tx` synchronously BEFORE starting
+              // `readInteractiveCommentDirectClaimWaveInTx` (which acquires the per-agent
+              // advisory lock), preserving the canonical `issue lock -> agent lock` order.
+              const lockedRowsPromise = tx
                 .select({
                   id: issueRows.id,
                   companyId: issueRows.companyId,
@@ -23808,7 +23948,7 @@ export function issueRoutes(
                     select 1 from ${issueThreadInteractions} pending_ti
                     where pending_ti.company_id = ${issueRows.companyId}
                       and pending_ti.issue_id = ${issueRows.id}
-                      and pending_ti.status = 'pending'
+                    and pending_ti.status = 'pending'
                   )`,
                 })
                 .from(issueRows)
@@ -23818,8 +23958,9 @@ export function issueRoutes(
                     eq(issueRows.companyId, currentIssue.companyId),
                   ),
                 )
-                .for("update"),
-              heartbeat.readInteractiveCommentDirectClaimWaveInTx(
+                .for("update")
+                .execute();
+              const directWavePromise = heartbeat.readInteractiveCommentDirectClaimWaveInTx(
                 txDb,
                 taskWakePrefetch,
                 {
@@ -23827,205 +23968,218 @@ export function issueRoutes(
                   taskKey: currentIssue.id,
                   isConversation: false,
                 },
-              ),
-            ]);
-            const lockedTask = lockedRows[0] ?? null;
-            if (
-              !lockedTask ||
-              lockedTask.hasExternalChatConversation ||
-              lockedTask.hasPendingThreadInteraction
-            ) {
-              const saved = await add(txDb);
-              if (
-                needsFastResponse &&
-                actor.actorType === "user" &&
-                currentIssue.assigneeAgentId &&
-                !["done", "cancelled", "backlog"].includes(currentIssue.status)
-              ) {
-                await enqueueFastResponse(txDb, {
-                  companyId: currentIssue.companyId,
-                  issueId: currentIssue.id,
-                  agentId: currentIssue.assigneeAgentId,
-                  responsibleUserId: actor.actorId,
-                  sourceCommentId: saved.id,
-                  sourceKey: `comment:${saved.id}`,
-                  acceptedAt: new Date(saved.createdAt),
-                });
-                fastResponseEnqueued = true;
-              }
-              return { comment: saved, directClaimResult: null };
-            }
-
-            const wakeProjectContext = lockedTask.projectId
-              ? { projectId: lockedTask.projectId }
-              : {};
-            const wakeReason = reopened
-              ? ("issue_reopened_via_comment" as const)
-              : ("issue_commented" as const);
-            const directClaimPlan =
-              heartbeat.buildInteractiveCommentDirectClaimWriteInTx(
-                txDb,
-                taskWakePrefetch,
-                directWave,
-                lockedTask,
-                {
-                  commentId: pregeneratedTaskCommentId,
-                  actorUserId: actor.actorId,
-                  isConversation: false,
-                  source: "automation",
-                  triggerDetail: "system",
-                  reason: wakeReason,
-                  payload: {
-                    issueId: currentIssue.id,
-                    commentId: pregeneratedTaskCommentId,
-                    ...(reopened ? { reopenedFrom: reopenFromStatus } : {}),
-                    mutation: "comment",
-                    ...(resumeRequested === true
-                      ? { resumeIntent: true, followUpRequested: true }
-                      : {}),
-                  },
-                  contextSnapshot: {
-                    issueId: currentIssue.id,
-                    ...wakeProjectContext,
-                    taskId: currentIssue.id,
-                    commentId: pregeneratedTaskCommentId,
-                    wakeCommentId: pregeneratedTaskCommentId,
-                    source: reopened ? "issue.comment.reopen" : "issue.comment",
-                    wakeReason,
-                    ...(reopened ? { reopenedFrom: reopenFromStatus } : {}),
-                    ...(resumeRequested === true
-                      ? { resumeIntent: true, followUpRequested: true }
-                      : {}),
-                  },
-                },
               );
-            if (!directClaimPlan) {
-              const saved = await add(txDb);
+              const [lockedRows, directWave] = await Promise.all([
+                lockedRowsPromise,
+                directWavePromise,
+              ]);
+              const lockedTask = lockedRows[0] ?? null;
               if (
-                needsFastResponse &&
-                actor.actorType === "user" &&
-                currentIssue.assigneeAgentId &&
-                !["done", "cancelled", "backlog"].includes(currentIssue.status)
+                !lockedTask ||
+                lockedTask.hasExternalChatConversation ||
+                lockedTask.hasPendingThreadInteraction
               ) {
-                await enqueueFastResponse(txDb, {
-                  companyId: currentIssue.companyId,
-                  issueId: currentIssue.id,
-                  agentId: currentIssue.assigneeAgentId,
-                  responsibleUserId: actor.actorId,
-                  sourceCommentId: saved.id,
-                  sourceKey: `comment:${saved.id}`,
-                  acceptedAt: new Date(saved.createdAt),
-                });
-                fastResponseEnqueued = true;
-              }
-              return { comment: saved, directClaimResult: null };
-            }
-
-            const [
-              preparedTaskComment,
-              preparedTaskActivity,
-              preparedFastResponse,
-            ] = await Promise.all([
-              svc.prepareFastLockedBoardUserCommentWrite(txDb, {
-                id: pregeneratedTaskCommentId,
-                companyId: currentIssue.companyId,
-                issueId: currentIssue.id,
-                userId: actor.actorId,
-                body: req.body.body,
-                censorUsernameInLogs: generalSettings.censorUsernameInLogs,
-                metadata: commentOptions.metadata,
-                ...(validatedCommentKvLabels !== undefined
-                  ? { kvLabels: validatedCommentKvLabels }
-                  : {}),
-                ...(validatedCommentSchemaBlocks.length > 0 ||
-                req.body.schemaBlocks !== undefined
-                  ? { schemaBlocks: validatedCommentSchemaBlocks }
-                  : {}),
-                isConversation: false,
-                updateIssueRecency: false,
-              }),
-              prepareTransactionalIssueActivityWrite(
-                txDb,
-                {
-                  companyId: currentIssue.companyId,
-                  actorType: actor.actorType,
-                  actorId: actor.actorId,
-                  agentId: actor.agentId,
-                  runId: actor.runId,
-                  agentApiKeyId: actor.agentApiKeyId,
-                  responsibleUserIdOverride:
-                    authenticatedActorResponsibleUserId(req),
-                  action: "issue.comment_added",
-                  entityType: "issue",
-                  entityId: currentIssue.id,
-                  details: {
-                    commentId: pregeneratedTaskCommentId,
-                    bodySnippet: String(req.body.body ?? "").slice(0, 120),
-                    identifier: currentIssue.identifier,
-                    issueTitle: currentIssue.title,
-                    authorizationReason: commentAuthorizationReason,
-                    ...(resumeRequested === true
-                      ? { resumeIntent: true, followUpRequested: true }
-                      : {}),
-                    ...(reopened
-                      ? {
-                          reopened: true,
-                          reopenedFrom: reopenFromStatus,
-                          source: "comment",
-                        }
-                      : {}),
-                    ...summarizeIssueReferenceActivityDetails({
-                      addedReferencedIssues: [],
-                      removedReferencedIssues: [],
-                      currentReferencedIssues: [],
-                    }),
-                  },
-                },
-                taskDirectPublications,
-                { redactor: activityRedactor },
-              ),
-              fastResponsePrefetch.eligible && !/^\s*\//.test(req.body.body)
-                ? prepareVerifiedBoardFastResponseWrite(txDb, {
+                const saved = await add(txDb);
+                if (
+                  needsFastResponse &&
+                  actor.actorType === "user" &&
+                  currentIssue.assigneeAgentId &&
+                  !["done", "cancelled", "backlog"].includes(currentIssue.status)
+                ) {
+                  await enqueueFastResponse(txDb, {
                     companyId: currentIssue.companyId,
                     issueId: currentIssue.id,
-                    agentId: targetAssigneeId,
+                    agentId: currentIssue.assigneeAgentId,
                     responsibleUserId: actor.actorId,
-                    sourceCommentId: pregeneratedTaskCommentId,
-                    sourceKey: `comment:${pregeneratedTaskCommentId}`,
-                    acceptedAt: new Date(),
-                  })
-                : Promise.resolve({ executeInsert: () => Promise.resolve() }),
-              directClaimPlan.prepareNotifications(),
-            ]);
-            const [saved, , , directClaimResult] = await Promise.all([
-              preparedTaskComment.executeInsert(),
-              preparedTaskActivity.executeInsert(),
-              preparedFastResponse.executeInsert(),
-              directClaimPlan.executeWriteWave(),
-            ]);
-            fastResponseEnqueued = true;
-            return { comment: saved, directClaimResult };
-          });
-          comment = taskTxOutcome.comment;
-          if (taskTxOutcome.directClaimResult) {
-            for (const publication of taskDirectPublications) {
-              publishActivity(publication);
+                    sourceCommentId: saved.id,
+                    sourceKey: `comment:${saved.id}`,
+                    acceptedAt: new Date(saved.createdAt),
+                  });
+                  fastResponseEnqueued = true;
+                }
+                return { comment: saved, directClaimResult: null };
+              }
+
+              const wakeProjectContext = lockedTask.projectId
+                ? { projectId: lockedTask.projectId }
+                : {};
+              const wakeReason = reopened
+                ? ("issue_reopened_via_comment" as const)
+                : ("issue_commented" as const);
+              const directClaimPlan =
+                heartbeat.buildInteractiveCommentDirectClaimWriteInTx(
+                  txDb,
+                  taskWakePrefetch,
+                  directWave,
+                  lockedTask,
+                  {
+                    commentId: pregeneratedTaskCommentId,
+                    actorUserId: actor.actorId,
+                    isConversation: false,
+                    source: "automation",
+                    triggerDetail: "system",
+                    reason: wakeReason,
+                    payload: {
+                      issueId: currentIssue.id,
+                      commentId: pregeneratedTaskCommentId,
+                      ...(reopened ? { reopenedFrom: reopenFromStatus } : {}),
+                      mutation: "comment",
+                      ...(resumeRequested === true
+                        ? { resumeIntent: true, followUpRequested: true }
+                        : {}),
+                    },
+                    contextSnapshot: {
+                      issueId: currentIssue.id,
+                      ...wakeProjectContext,
+                      taskId: currentIssue.id,
+                      commentId: pregeneratedTaskCommentId,
+                      wakeCommentId: pregeneratedTaskCommentId,
+                      source: reopened ? "issue.comment.reopen" : "issue.comment",
+                      wakeReason,
+                      ...(reopened ? { reopenedFrom: reopenFromStatus } : {}),
+                      ...(resumeRequested === true
+                        ? { resumeIntent: true, followUpRequested: true }
+                        : {}),
+                    },
+                  },
+                );
+              if (!directClaimPlan) {
+                const saved = await add(txDb);
+                if (
+                  needsFastResponse &&
+                  actor.actorType === "user" &&
+                  currentIssue.assigneeAgentId &&
+                  !["done", "cancelled", "backlog"].includes(currentIssue.status)
+                ) {
+                  await enqueueFastResponse(txDb, {
+                    companyId: currentIssue.companyId,
+                    issueId: currentIssue.id,
+                    agentId: currentIssue.assigneeAgentId,
+                    responsibleUserId: actor.actorId,
+                    sourceCommentId: saved.id,
+                    sourceKey: `comment:${saved.id}`,
+                    acceptedAt: new Date(saved.createdAt),
+                  });
+                  fastResponseEnqueued = true;
+                }
+                return { comment: saved, directClaimResult: null };
+              }
+
+              const [
+                preparedTaskComment,
+                preparedTaskActivity,
+              ] = await Promise.all([
+                svc.prepareFastLockedBoardUserCommentWrite(txDb, {
+                  id: pregeneratedTaskCommentId,
+                  companyId: currentIssue.companyId,
+                  issueId: currentIssue.id,
+                  userId: actor.actorId,
+                  body: req.body.body,
+                  censorUsernameInLogs: generalSettings.censorUsernameInLogs,
+                  metadata: commentOptions.metadata,
+                  ...(validatedCommentKvLabels !== undefined
+                    ? { kvLabels: validatedCommentKvLabels }
+                    : {}),
+                  ...(validatedCommentSchemaBlocks.length > 0 ||
+                  req.body.schemaBlocks !== undefined
+                    ? { schemaBlocks: validatedCommentSchemaBlocks }
+                    : {}),
+                  isConversation: false,
+                  updateIssueRecency: false,
+                }),
+                prepareTransactionalIssueActivityWrite(
+                  txDb,
+                  {
+                    companyId: currentIssue.companyId,
+                    actorType: actor.actorType,
+                    actorId: actor.actorId,
+                    agentId: actor.agentId,
+                    runId: actor.runId,
+                    agentApiKeyId: actor.agentApiKeyId,
+                    responsibleUserIdOverride:
+                      authenticatedActorResponsibleUserId(req),
+                    action: "issue.comment_added",
+                    entityType: "issue",
+                    entityId: currentIssue.id,
+                    details: {
+                      commentId: pregeneratedTaskCommentId,
+                      bodySnippet: String(req.body.body ?? "").slice(0, 120),
+                      identifier: currentIssue.identifier,
+                      issueTitle: currentIssue.title,
+                      authorizationReason: commentAuthorizationReason,
+                      ...(resumeRequested === true
+                        ? { resumeIntent: true, followUpRequested: true }
+                        : {}),
+                      ...(reopened
+                        ? {
+                            reopened: true,
+                            reopenedFrom: reopenFromStatus,
+                            source: "comment",
+                          }
+                        : {}),
+                      ...summarizeIssueReferenceActivityDetails({
+                        addedReferencedIssues: [],
+                        removedReferencedIssues: [],
+                        currentReferencedIssues: [],
+                      }),
+                    },
+                  },
+                  taskDirectPublications,
+                  { redactor: activityRedactor },
+                ),
+                directClaimPlan.prepareNotifications(),
+              ]);
+              const [saved, , directClaimResult] = await Promise.all([
+                preparedTaskComment.executeInsert(),
+                preparedTaskActivity.executeInsert(),
+                directClaimPlan.executeWriteWave(),
+              ]);
+              return { comment: saved, directClaimResult };
+            });
+            if (taskTxOutcome.directClaimResult) {
+              const directComment = taskTxOutcome.comment;
+              for (const publication of taskDirectPublications) {
+                publishActivity(publication);
+              }
+              issueReferencesSvc.noteNewPlainComment?.(directComment.id);
+              const postDirectResults = await Promise.allSettled([
+                taskTxOutcome.directClaimResult.dispatchAfterCommit(),
+                needsFastResponse
+                  ? db
+                      .transaction((tx) =>
+                        enqueueFastResponse(tx as unknown as Db, {
+                          companyId: currentIssue.companyId,
+                          issueId: currentIssue.id,
+                          agentId: targetAssigneeId,
+                          responsibleUserId: actor.actorId,
+                          sourceCommentId: directComment.id,
+                          sourceKey: `comment:${directComment.id}`,
+                          acceptedAt: new Date(directComment.createdAt),
+                        }),
+                      )
+                      .catch(() =>
+                        logger.warn(
+                          { issueId: currentIssue.id },
+                          "fast response admission unavailable",
+                        ),
+                      )
+                  : Promise.resolve(),
+                issueReferencesSvc.syncComment(directComment.id),
+                externalObjectsSvc.syncCommentSafely(directComment.id),
+                queueTaskWatchdogEvaluation(currentIssue, actor.runId),
+              ]);
+              for (const result of postDirectResults) {
+                if (result.status === "rejected") throw result.reason;
+              }
+              res.status(201).json(directComment);
+              return;
             }
-            issueReferencesSvc.noteNewPlainComment?.(comment.id);
-            const postDirectResults = await Promise.allSettled([
-              taskTxOutcome.directClaimResult.dispatchAfterCommit(),
-              issueReferencesSvc.syncComment(comment.id),
-              externalObjectsSvc.syncCommentSafely(comment.id),
-              queueTaskWatchdogEvaluation(currentIssue, actor.runId),
-            ]);
-            for (const result of postDirectResults) {
-              if (result.status === "rejected") throw result.reason;
-            }
-            res.status(201).json(comment);
-            return;
+            fastBoardTaskFallbackComment = taskTxOutcome.comment;
           }
-        } else {
-          comment = needsFastResponse || swarmRequested || followsTask ? await db.transaction(async tx => {
+        }
+        comment =
+          fastBoardTaskFallbackComment ??
+          (needsFastResponse || swarmRequested || followsTask ? await db.transaction(async tx => {
             const saved = await add(tx as unknown as Db);
             if (followsTask) await followTaskFromChat(tx, currentIssue, actor);
             // The swarm request commits with its comment or not at all.
@@ -24040,8 +24194,7 @@ export function issueRoutes(
               fastResponseEnqueued = true;
             }
             return saved;
-          }) : await add();
-        }
+          }) : await add());
       }
 
       if (!fastResponseEnqueued && actor.actorType === "user" && currentIssue.assigneeAgentId && !["done", "cancelled", "backlog"].includes(currentIssue.status)) {

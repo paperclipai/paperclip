@@ -137,26 +137,6 @@ export async function emitChatStartedIfFirstOwnerTurn(
   });
 }
 
-export function emitVerifiedFirstChatOwnerTurnStarted(chat: {
-  companyId: string;
-  originKind: string | null;
-  conversationAgentId: string | null;
-  conversationUserId: string | null;
-}): void {
-  if (!chat.conversationAgentId || !chat.conversationUserId) return;
-  const person = resolveTelemetryPerson({ taskCreatedByUserId: chat.conversationUserId });
-  if (!person) return;
-  const surface: AgentChatSurface =
-    chat.originKind === ONBOARDING_CHAT_ORIGIN_KIND ? "onboarding_chat" : "agent_chat";
-  const properties = { surface, agent_id: chat.conversationAgentId };
-  const context = { userId: person.userId, companyId: chat.companyId };
-  try {
-    void emitServerTelemetryPluginEvent(CHAT_STARTED_EVENT, properties, context);
-  } catch (err) {
-    logger.warn({ err, event: CHAT_STARTED_EVENT }, "failed to emit product telemetry");
-  }
-}
-
 export function emitTaskCreatedAfterCommit(issue: {
   companyId: string;
   originKind: string | null;
