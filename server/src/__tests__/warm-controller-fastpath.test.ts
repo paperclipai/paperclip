@@ -45,6 +45,7 @@ import {
   bindStagedNativeRuntimeSkillAssets,
   stageNativeRuntimeSkillAssets,
 } from "../services/native-runtime/runtime-skill-preservation.js";
+import * as agentFileDurability from "../services/agent-file-durability.js";
 import { agentInstructionsService } from "../services/agent-instructions.js";
 import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
@@ -466,6 +467,69 @@ describePg("warm controller & post-environment fast-path (embedded postgres + st
       appTools: "disabled",
     });
     expect(ctx3.instructions.bundle.digest).not.toBe(ctx1.instructions.bundle.digest);
+
+    // Mid-commit race regression: begin an instruction save whose pre-commit
+    // `invalidateAgentFileProjection` has already fired, perform a concurrent
+    // `buildNativeRuntimeContext` read BEFORE the `fileStorageDb` save transaction
+    // commits (which caches pre-commit v2), then let the save commit v3 and assert
+    // the next `buildNativeRuntimeContext` read serves v3 rather than stale v2!
+    const head2 = (await revisions.readCurrent({ companyId, agentId }, editorActor))!;
+    let enteredMidCommit!: () => void;
+    let releaseMidCommit!: () => void;
+    const midCommitReached = new Promise<void>((r) => {
+      enteredMidCommit = r;
+    });
+    const midCommitGate = new Promise<void>((r) => {
+      releaseMidCommit = r;
+    });
+    const realPersistDurable = agentFileDurability.persistDurableAgentFiles;
+    const persistSpy = vi
+      .spyOn(agentFileDurability, "persistDurableAgentFiles")
+      .mockImplementationOnce(async (...args) => {
+        const persisted = await realPersistDurable(...args);
+        enteredMidCommit();
+        await midCommitGate;
+        return persisted;
+      });
+    try {
+      const pendingCommitV3 = revisions.commit(
+        {
+          companyId,
+          agentId,
+          entryFile: "AGENTS.md",
+          content: "# Warm Agent Instructions v3\n",
+          baseRevisionId: head2.revision.id,
+          source: "api",
+        },
+        editorActor,
+      );
+      await midCommitReached;
+      // Concurrent reader runs AFTER pre-commit invalidation, BEFORE v3 commits:
+      const midCommitCtx = await buildNativeRuntimeContext({
+        db,
+        agent: agentRow!,
+        runId: run2Id,
+        runtimeConfig: {},
+        runtimeSkillEntries: [],
+        appTools: "disabled",
+      });
+      expect(midCommitCtx.instructions.bundle.digest).toBe(ctx3.instructions.bundle.digest);
+      releaseMidCommit();
+      await pendingCommitV3;
+    } finally {
+      releaseMidCommit();
+      persistSpy.mockRestore();
+    }
+
+    const ctx4 = await buildNativeRuntimeContext({
+      db,
+      agent: agentRow!,
+      runId: run2Id,
+      runtimeConfig: {},
+      runtimeSkillEntries: [],
+      appTools: "disabled",
+    });
+    expect(ctx4.instructions.bundle.digest).not.toBe(ctx3.instructions.bundle.digest);
 
     // Stage a runtime skill on remote S3-like storage on Turn 1, then verify Turn 2 does 0 DB queries 10m later.
     const skillBundle = await materializeAsset([

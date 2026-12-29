@@ -1,4 +1,4 @@
-import { activityLog, agentFileRoots, agentInstructionRevisions, agents, type Db } from "@paperclipai/db";
+import { activityLog, agentFileRoots, agentInstructionRevisions, agents, fileStorageDb, type Db } from "@paperclipai/db";
 import type { NativeRuntimeAssetReference } from "../../vendor/paperclip-runner/index.js";
 import { onManagedAgentInstructionsChanged } from "../agent-file-durability.js";
 import {
@@ -89,7 +89,7 @@ export function managedAgentInstructionBundleMap(db: Db) {
     map = new Map();
     cachedManagedAgentInstructionBundlesByDb.set(db, map);
     allManagedAgentInstructionBundleCaches.add(map);
-    installDrizzleTableSettlementHooks(db, {
+    const hookOptions: Parameters<typeof installDrizzleTableSettlementHooks>[1] = {
       hookedDbs: managedInstructionHookedDbs,
       watchedTables: MANAGED_INSTRUCTION_WATCHED_TABLES,
       shouldIgnoreMutation: ({ method, table, payload }) => {
@@ -98,13 +98,16 @@ export function managedAgentInstructionBundleMap(db: Db) {
         }
         if (table === activityLog && method === "insert" && payload && typeof payload === "object" && !Array.isArray(payload)) {
           const action = (payload as Record<string, unknown>).action;
-          return typeof action === "string" && !action.startsWith("agent.instructions");
+          return (
+            typeof action === "string" &&
+            !action.startsWith("agent.instructions") &&
+            !action.startsWith("agent.files")
+          );
         }
         return false;
       },
       onSettled: ({ companyId, reason }) => {
-        managedAgentInstructionCacheGeneration += 1;
-        map?.clear();
+        evictManagedAgentInstructionBundles(companyId);
         publishCacheInvalidation(
           {
             scope: "agent_instructions",
@@ -114,7 +117,18 @@ export function managedAgentInstructionBundleMap(db: Db) {
           { skipLocalSubscribers: true },
         );
       },
-    });
+    };
+    installDrizzleTableSettlementHooks(db, hookOptions);
+    if (typeof (db as { $client?: unknown }).$client === "function") {
+      try {
+        const writerDb = fileStorageDb(db);
+        if (writerDb && writerDb !== db) {
+          installDrizzleTableSettlementHooks(writerDb, hookOptions);
+        }
+      } catch {
+        // Non-pool test fixtures do not expose a separate fileStorageDb pool.
+      }
+    }
   }
   return map;
 }
