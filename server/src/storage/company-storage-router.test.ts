@@ -387,7 +387,8 @@ describe("createCompanyStorageRouter", () => {
     expect((await objectStore.read(historicalHandle)).content).toContain("pre-byo-segment");
 
     // 3. Mid-run BYO activation between retry attempts preserves attempt #1's log prefix
-    // even when fallbackReadDefault is false!
+    // when fallbackReadDefault is true (and removes the migration marker once complete so
+    // future reads work even after fallbackReadDefault is turned off)!
     companyAByoActive = false;
     const retryAttempt1 = await objectStore.begin({
       companyId: companyA,
@@ -404,8 +405,8 @@ describe("createCompanyStorageRouter", () => {
     });
     await objectStore.flush!(retryAttempt1);
 
-    let fallbackReadsEnabled = false;
-    const strictByoStore = createObjectRunLogStore({
+    let fallbackReadsEnabled = true;
+    const byoMigrationStore = createObjectRunLogStore({
       provider: defaultObjProvider,
       keyPrefix: "run-logs",
       resolveCompanyBackend: async (cid) =>
@@ -414,7 +415,7 @@ describe("createCompanyStorageRouter", () => {
           : null,
       assertWriterAuthority: async () => {},
     });
-    const retryAttempt2 = await strictByoStore.begin({
+    const retryAttempt2 = await byoMigrationStore.begin({
       companyId: companyA,
       agentId: "agent-1",
       runId: "run-mid-flight-byo",
@@ -423,19 +424,22 @@ describe("createCompanyStorageRouter", () => {
     });
     expect(retryAttempt2.initialBytes).toBeGreaterThan(0);
     expect(retryAttempt2.initialSequence).toBe(1);
-    await strictByoStore.append(retryAttempt2, {
+    await byoMigrationStore.append(retryAttempt2, {
       stream: "stdout",
       chunk: "attempt-2-after-byo\n",
       ts: "2026-12-28T00:02:05.000Z",
       seq: 2,
     });
-    await strictByoStore.finalize(retryAttempt2);
-    const mergedLog = (await strictByoStore.read(retryAttempt2)).content;
+    await byoMigrationStore.finalize(retryAttempt2);
+    fallbackReadsEnabled = false;
+    const mergedLog = (await byoMigrationStore.read(retryAttempt2)).content;
     expect(mergedLog).toContain("attempt-1-before-byo");
     expect(mergedLog).toContain("attempt-2-after-byo");
 
-    // 4. Interrupted migration recovery: if a prior migration claimed an empty (end: 0) head in
-    // primaryStore before crashing, the next retry completes copying defaultJournal's prefix!
+    // 4. Interrupted migration recovery: if a prior migration wrote pending-default-migration-v1.json
+    // and claimed an empty (end: 0) head in primaryStore before crashing, the next retry completes
+    // copying defaultJournal's prefix and clears the pending marker!
+    fallbackReadsEnabled = true;
     const interruptedRunId = "run-interrupted-migration";
     const interruptedAttempt1 = await objectStore.begin({
       companyId: companyA,
@@ -452,14 +456,20 @@ describe("createCompanyStorageRouter", () => {
     });
     await objectStore.flush!(interruptedAttempt1);
 
-    // Pre-claim an empty head (end: 0) in companyAByoObjProvider to simulate crash mid-migration
+    const pendingMarkerKey = `${companyA}/run-logs/segments-v1/${companyA}/agent-1/${interruptedRunId}/pending-default-migration-v1.json`;
+    await companyAByoObjProvider.putObject({
+      objectKey: pendingMarkerKey,
+      body: Buffer.from('{"v":1}', "utf8"),
+      contentType: "application/json",
+      contentLength: 7,
+    });
     const byoPartialJournal = createObjectByteJournal({
       provider: companyAByoObjProvider,
       prefix: `${companyA}/run-logs/segments-v1/${companyA}/agent-1/${interruptedRunId}`,
     });
     await byoPartialJournal.claim({ assertAuthority: async () => {}, newRun: false });
 
-    const recoveredAttempt = await strictByoStore.begin({
+    const recoveredAttempt = await byoMigrationStore.begin({
       companyId: companyA,
       agentId: "agent-1",
       runId: interruptedRunId,
@@ -467,16 +477,88 @@ describe("createCompanyStorageRouter", () => {
       assertWriterAuthority: async () => {},
     });
     expect(recoveredAttempt.initialBytes).toBeGreaterThan(0);
-    await strictByoStore.append(recoveredAttempt, {
+    expect((await companyAByoObjProvider.headObject({ objectKey: pendingMarkerKey })).exists).toBe(false);
+    await byoMigrationStore.append(recoveredAttempt, {
       stream: "stdout",
       chunk: "resumed-after-interrupted-claim\n",
       ts: "2026-12-28T00:03:05.000Z",
       seq: 2,
     });
-    await strictByoStore.finalize(recoveredAttempt);
-    const recoveredText = (await strictByoStore.read(recoveredAttempt)).content;
+    await byoMigrationStore.finalize(recoveredAttempt);
+    const recoveredText = (await byoMigrationStore.read(recoveredAttempt)).content;
     expect(recoveredText).toContain("legacy-before-interrupted-claim");
     expect(recoveredText).toContain("resumed-after-interrupted-claim");
+
+    // 5. Healthy open BYO journals remain 100% readable live and resumable even if the instance
+    // default bucket returns AccessDenied / 503!
+    const brokenDefaultProvider: StorageProvider = {
+      id: "s3",
+      async putObject() {
+        throw Object.assign(new Error("AccessDenied"), { name: "AccessDenied" });
+      },
+      async getObject() {
+        throw Object.assign(new Error("AccessDenied"), { name: "AccessDenied" });
+      },
+      async headObject() {
+        throw Object.assign(new Error("AccessDenied"), { name: "AccessDenied" });
+      },
+      async deleteObject() {
+        throw Object.assign(new Error("AccessDenied"), { name: "AccessDenied" });
+      },
+    };
+    const isolatedStoreA = createObjectRunLogStore({
+      provider: brokenDefaultProvider,
+      keyPrefix: "run-logs",
+      resolveCompanyBackend: async (cid) =>
+        cid === companyA
+          ? { provider: companyAByoObjProvider, fallbackReadDefault: true }
+          : null,
+      assertWriterAuthority: async () => {},
+    });
+    const isolatedStoreB = createObjectRunLogStore({
+      provider: brokenDefaultProvider,
+      keyPrefix: "run-logs",
+      resolveCompanyBackend: async (cid) =>
+        cid === companyA
+          ? { provider: companyAByoObjProvider, fallbackReadDefault: true }
+          : null,
+      assertWriterAuthority: async () => {},
+    });
+    const healthyHandle1 = await isolatedStoreA.begin({
+      companyId: companyA,
+      agentId: "agent-1",
+      runId: "run-healthy-byo-while-default-down",
+      newRun: true,
+      assertWriterAuthority: async () => {},
+    });
+    await isolatedStoreA.append(healthyHandle1, {
+      stream: "stdout",
+      chunk: "live-byo-chunk-1\n",
+      ts: "2026-12-28T00:04:00.000Z",
+      seq: 1,
+    });
+    await isolatedStoreA.flush!(healthyHandle1);
+    // Live read from another replica (isolatedStoreB, no in-memory writer) while journal is unclosed
+    // MUST NOT touch brokenDefaultProvider!
+    expect((await isolatedStoreB.read(healthyHandle1)).content).toContain("live-byo-chunk-1");
+    // Resuming the open BYO journal on isolatedStoreB MUST NOT touch brokenDefaultProvider!
+    const healthyHandle2 = await isolatedStoreB.begin({
+      companyId: companyA,
+      agentId: "agent-1",
+      runId: "run-healthy-byo-while-default-down",
+      newRun: false,
+      assertWriterAuthority: async () => {},
+    });
+    await isolatedStoreB.append(healthyHandle2, {
+      stream: "stdout",
+      chunk: "live-byo-chunk-2\n",
+      ts: "2026-12-28T00:04:05.000Z",
+      seq: 2,
+    });
+    await isolatedStoreB.finalize(healthyHandle2);
+    const healthyFinal = (await isolatedStoreB.read(healthyHandle2)).content;
+    expect(healthyFinal).toContain("live-byo-chunk-1");
+    expect(healthyFinal).toContain("live-byo-chunk-2");
   });
 
   it("prevents invalidated in-flight lookups from refilling stale results, switches immediately on durable generation change, and skips local_disk instruction bundle writes when disabled", async () => {

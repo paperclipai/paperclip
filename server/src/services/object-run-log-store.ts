@@ -85,6 +85,13 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
       readPriority,
     });
   }
+  function normalizedKeyPrefix(): string {
+    return options.keyPrefix.replace(/^\/+/, "").replace(/\/+$/, "") || "run-logs";
+  }
+  function pendingMigrationMarkerKey(companyId: string, logRef: string): string {
+    extractCompanyIdFromLogRef(logRef);
+    return `${companyId}/${normalizedKeyPrefix()}/segments-v1/${logRef}/pending-default-migration-v1.json`;
+  }
   function companyByoJournal(
     companyProvider: StorageProvider,
     companyId: string,
@@ -92,12 +99,116 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
     readPriority?: ObjectJournalIOPriority,
   ) {
     extractCompanyIdFromLogRef(logRef);
-    const normalizedPrefix = options.keyPrefix.replace(/^\/+/, "").replace(/\/+$/, "") || "run-logs";
     return createObjectByteJournal({
       provider: companyProvider,
-      prefix: `${companyId}/${normalizedPrefix}/segments-v1/${logRef}`,
+      prefix: `${companyId}/${normalizedKeyPrefix()}/segments-v1/${logRef}`,
       readPriority,
     });
+  }
+  async function migrateFromDefaultJournal(
+    input: RunLogBeginInput,
+    logRef: string,
+    companyProvider: StorageProvider,
+    primaryStore: ReturnType<typeof createObjectByteJournal>,
+    fallbackStore: ReturnType<typeof createObjectByteJournal>,
+    markerKey: string,
+  ): Promise<{
+    store: ReturnType<typeof createObjectByteJournal>;
+    writer: ObjectJournalWriter;
+    sourcePrefixVerified: boolean;
+  }> {
+    // Fence any prior writer on the default bucket before migrating its committed prefix.
+    const fencedLegacy = await fallbackStore.claim({
+      assertAuthority: () => options.assertWriterAuthority(input),
+      newRun: false,
+      signal: input.signal,
+    });
+    const legacyPrefixVerified =
+      fencedLegacy.head.generation > 1 &&
+      (await fallbackStore.hasVerifiedSourcePrefix(fencedLegacy.head, input.signal));
+
+    // Persist the unfinished-migration marker in the company's BYO bucket BEFORE claiming
+    // primaryStore so interrupted migrations are tracked explicitly without making healthy
+    // BYO journals depend on the instance default bucket.
+    const markerBody = Buffer.from(
+      JSON.stringify({ v: 1, legacyBytes: fencedLegacy.head.end }),
+      "utf8",
+    );
+    await companyProvider.putObject({
+      objectKey: markerKey,
+      body: markerBody,
+      contentType: "application/json",
+      contentLength: markerBody.byteLength,
+      signal: input.signal,
+    });
+
+    let migratedWriter = await primaryStore.claim({
+      assertAuthority: () => options.assertWriterAuthority(input),
+      newRun: false,
+      signal: input.signal,
+    });
+    if (migratedWriter.head.end <= fencedLegacy.head.end) {
+      if (migratedWriter.head.end > 0) {
+        const primaryDigest = createHash("sha256");
+        const legacyDigest = createHash("sha256");
+        for (let off = 0; off < migratedWriter.head.end; off += segmentBytes) {
+          const len = Math.min(segmentBytes, migratedWriter.head.end - off);
+          primaryDigest.update(
+            await primaryStore.readRange(migratedWriter.head, off, len, input.signal),
+          );
+          legacyDigest.update(
+            await fallbackStore.readRange(fencedLegacy.head, off, len, input.signal),
+          );
+        }
+        if (primaryDigest.digest("hex") !== legacyDigest.digest("hex")) {
+          throw new Error("Interrupted run log migration prefix digest mismatch");
+        }
+      }
+      for (
+        let start = migratedWriter.head.end;
+        start < fencedLegacy.head.end;
+        start += segmentBytes
+      ) {
+        const length = Math.min(segmentBytes, fencedLegacy.head.end - start);
+        const isLast = start + length >= fencedLegacy.head.end;
+        const chunk = await fallbackStore.readRange(
+          fencedLegacy.head,
+          start,
+          length,
+          input.signal,
+        );
+        if (chunk.byteLength !== length) {
+          throw new Error(
+            "Incomplete prefix read while migrating resumed run log to company BYO storage",
+          );
+        }
+        migratedWriter = await primaryStore.append(
+          migratedWriter,
+          chunk,
+          input.signal,
+          isLast ? fencedLegacy.head.sequence : migratedWriter.head.sequence,
+          isLast ? fencedLegacy.head.sourceCursor : migratedWriter.head.sourceCursor,
+        );
+      }
+      if (
+        migratedWriter.head.end === fencedLegacy.head.end &&
+        legacyPrefixVerified &&
+        !(await primaryStore.hasVerifiedSourcePrefix(migratedWriter.head, input.signal))
+      ) {
+        migratedWriter = await primaryStore.recordVerifiedSourcePrefix(
+          migratedWriter,
+          fencedLegacy.head.sourceCursor,
+          input.signal,
+        );
+      }
+    }
+
+    // Migration complete: remove the marker so future resumes and live reads stay 100% on the BYO bucket.
+    await companyProvider.deleteObject({ objectKey: markerKey, signal: input.signal });
+    const sourcePrefixVerified =
+      migratedWriter.head.generation > 1 &&
+      (await primaryStore.hasVerifiedSourcePrefix(migratedWriter.head, input.signal));
+    return { store: primaryStore, writer: migratedWriter, sourcePrefixVerified };
   }
   async function claimWriteJournal(
     input: RunLogBeginInput,
@@ -132,99 +243,42 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
       return { store: primaryStore, writer, sourcePrefixVerified: false };
     }
 
-    // Resumed/retried run: if BYO storage was activated between attempts (including when a
-    // prior migration attempt was interrupted after claiming or partially copying into primaryStore),
-    // compare primaryStore against defaultJournal and complete any remaining prefix bytes so earlier
-    // log output is never lost!
-    const existingPrimaryHead = await primaryStore.head(input.signal);
-    if (!existingPrimaryHead || (!existingPrimaryHead.head.closed && !existingPrimaryHead.head.deleted)) {
-      const fallbackStore = defaultJournal(logRef);
-      const existingFallbackHead = await fallbackStore.head(input.signal);
-      const primaryEnd =
-        existingPrimaryHead && !existingPrimaryHead.head.deleted
-          ? existingPrimaryHead.head.end
-          : 0;
-      if (
-        existingFallbackHead &&
-        !existingFallbackHead.head.deleted &&
-        (existingFallbackHead.head.end > primaryEnd ||
-          (!existingPrimaryHead && existingFallbackHead.head.generation > 0))
-      ) {
-        // Fence any prior writer on the default bucket before migrating its committed prefix.
-        const fencedLegacy = await fallbackStore.claim({
-          assertAuthority: () => options.assertWriterAuthority(input),
-          newRun: false,
-          signal: input.signal,
-        });
-        const legacyPrefixVerified =
-          fencedLegacy.head.generation > 1 &&
-          (await fallbackStore.hasVerifiedSourcePrefix(fencedLegacy.head, input.signal));
-        let migratedWriter = await primaryStore.claim({
-          assertAuthority: () => options.assertWriterAuthority(input),
-          newRun: false,
-          signal: input.signal,
-        });
-        if (migratedWriter.head.end <= fencedLegacy.head.end) {
-          // Verify any already-copied prefix from an interrupted migration matches byte-for-byte.
-          if (migratedWriter.head.end > 0) {
-            const primaryDigest = createHash("sha256");
-            const legacyDigest = createHash("sha256");
-            for (let off = 0; off < migratedWriter.head.end; off += segmentBytes) {
-              const len = Math.min(segmentBytes, migratedWriter.head.end - off);
-              primaryDigest.update(
-                await primaryStore.readRange(migratedWriter.head, off, len, input.signal),
-              );
-              legacyDigest.update(
-                await fallbackStore.readRange(fencedLegacy.head, off, len, input.signal),
-              );
-            }
-            if (primaryDigest.digest("hex") !== legacyDigest.digest("hex")) {
-              throw new Error("Interrupted run log migration prefix digest mismatch");
-            }
-          }
-          for (let start = migratedWriter.head.end; start < fencedLegacy.head.end; start += segmentBytes) {
-            const length = Math.min(segmentBytes, fencedLegacy.head.end - start);
-            const isLast = start + length >= fencedLegacy.head.end;
-            const chunk = await fallbackStore.readRange(
-              fencedLegacy.head,
-              start,
-              length,
-              input.signal,
-            );
-            if (chunk.byteLength !== length) {
-              throw new Error("Incomplete prefix read while migrating resumed run log to company BYO storage");
-            }
-            migratedWriter = await primaryStore.append(
-              migratedWriter,
-              chunk,
-              input.signal,
-              isLast ? fencedLegacy.head.sequence : migratedWriter.head.sequence,
-              isLast ? fencedLegacy.head.sourceCursor : migratedWriter.head.sourceCursor,
-            );
-          }
-          if (
-            migratedWriter.head.end === fencedLegacy.head.end &&
-            legacyPrefixVerified &&
-            !(await primaryStore.hasVerifiedSourcePrefix(migratedWriter.head, input.signal))
-          ) {
-            migratedWriter = await primaryStore.recordVerifiedSourcePrefix(
-              migratedWriter,
-              fencedLegacy.head.sourceCursor,
-              input.signal,
-            );
-          }
-          return {
-            store: primaryStore,
-            writer: migratedWriter,
-            sourcePrefixVerified:
-              migratedWriter.head.generation > 1 &&
-              (await primaryStore.hasVerifiedSourcePrefix(migratedWriter.head, input.signal)),
-          };
+    // Only consult defaultJournal when fallbackReadDefault is enabled AND either:
+    // (a) no BYO journal exists yet for this resumed run, or
+    // (b) a pending-default-migration marker exists in the BYO bucket from an interrupted migration.
+    // Open BYO journals without an unfinished migration never touch the instance default bucket!
+    if (custom.fallbackReadDefault) {
+      const markerKey = pendingMigrationMarkerKey(input.companyId, logRef);
+      const existingPrimaryHead = await primaryStore.head(input.signal);
+      if (!existingPrimaryHead || existingPrimaryHead.head.deleted) {
+        const fallbackStore = defaultJournal(logRef);
+        const existingFallbackHead = await fallbackStore.head(input.signal);
+        if (existingFallbackHead && !existingFallbackHead.head.deleted) {
+          return migrateFromDefaultJournal(
+            input,
+            logRef,
+            custom.provider,
+            primaryStore,
+            fallbackStore,
+            markerKey,
+          );
         }
-        const sourcePrefixVerified =
-          migratedWriter.head.generation > 1 &&
-          (await primaryStore.hasVerifiedSourcePrefix(migratedWriter.head, input.signal));
-        return { store: primaryStore, writer: migratedWriter, sourcePrefixVerified };
+      } else if (!existingPrimaryHead.head.closed) {
+        const pendingMarker = await custom.provider.headObject({
+          objectKey: markerKey,
+          signal: input.signal,
+        });
+        if (pendingMarker.exists) {
+          const fallbackStore = defaultJournal(logRef);
+          return migrateFromDefaultJournal(
+            input,
+            logRef,
+            custom.provider,
+            primaryStore,
+            fallbackStore,
+            markerKey,
+          );
+        }
       }
     }
 
@@ -260,14 +314,21 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
       const primarySnap = await primaryStore.head(opts.signal);
       if (primarySnap && !primarySnap.head.deleted) {
         if (!primarySnap.head.closed && custom.fallbackReadDefault) {
-          const fallbackStore = defaultJournal(handle.logRef, priority);
-          const fallbackSnap = await fallbackStore.head(opts.signal);
-          if (
-            fallbackSnap &&
-            !fallbackSnap.head.deleted &&
-            fallbackSnap.head.end > primarySnap.head.end
-          ) {
-            return { store: fallbackStore, snapshot: fallbackSnap };
+          const markerKey = pendingMigrationMarkerKey(companyId, handle.logRef);
+          const pendingMarker = await custom.provider.headObject({
+            objectKey: markerKey,
+            signal: opts.signal,
+          });
+          if (pendingMarker.exists) {
+            const fallbackStore = defaultJournal(handle.logRef, priority);
+            const fallbackSnap = await fallbackStore.head(opts.signal);
+            if (
+              fallbackSnap &&
+              !fallbackSnap.head.deleted &&
+              fallbackSnap.head.end > primarySnap.head.end
+            ) {
+              return { store: fallbackStore, snapshot: fallbackSnap };
+            }
           }
         }
         return { store: primaryStore, snapshot: primarySnap };
@@ -603,6 +664,12 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
         ? await options.resolveCompanyBackend(companyId)
         : null;
       if (custom) {
+        await custom.provider
+          .deleteObject({
+            objectKey: pendingMigrationMarkerKey(companyId, handle.logRef),
+            signal,
+          })
+          .catch(() => {});
         await companyByoJournal(custom.provider, companyId, handle.logRef, "background").remove(signal);
         if (!custom.fallbackReadDefault) return;
       }
