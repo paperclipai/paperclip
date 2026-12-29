@@ -5437,6 +5437,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     await waitForWarmAttachmentReadiness({
       graceMs: Math.max(reconnectGraceMs, Math.min(WARM_PROVIDER_PREPARATION_GRACE_MS,
         this.#sourceAttachmentDeadline === null ? Infinity : Math.max(0, this.#sourceAttachmentDeadline - Date.now()))),
+      confirmationGraceMs: this.#sourceAttachmentDeadline === null ? reconnectGraceMs : 0,
       waitForConnection: (deadline) => this.#awaitWarmRunnerConnection(Math.min(deadline, Date.now() + reconnectGraceMs)),
       snapshot: (deadline) => this.#commandResult(
         "session.snapshot",
