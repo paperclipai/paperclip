@@ -533,10 +533,10 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
             const [run]=await tx.select({contextSnapshot:heartbeatRuns.contextSnapshot}).from(heartbeatRuns).where(eq(heartbeatRuns.id,runId));
             if(!isGrokProactiveRequest(run?.contextSnapshot,binding))await grokRoutineService(tx as unknown as Db).reserve({companyId:binding.companyId,agentId:binding.agentId,bindingId:binding.id,assignmentId:a.id,sourceEventId:event.sourceEventId,kind:"mailbox_updated"});
           }
-          return (provider === "muse" || binding.providerKind === "grok_bot") && !old;
+          return old ? undefined : { providerKind: binding.providerKind };
         }));
         if (offered) {
-          if (provider === "openai_dot") grokIntakeOfferSignals(db).committed(runId);
+          if (offered.providerKind === "grok_bot") grokIntakeOfferSignals(db).committed(runId);
           publishAssignmentProgress();
         }
       },
@@ -601,7 +601,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
           // committed transition once, including when a receipt is replayed.
           const refresh = accepted && (provider === "muse"
             ? a.status === "claimed" && outcome.status === "accepted"
-            : binding.providerKind === "grok_bot" && a.status === "offered");
+            : a.status === "offered");
           const finished = action === "finish" && a.status === "accepted" && outcome.status === "completed";
           return { refresh, finished, offeredAt: a.offeredAt, receiptId: op.id };
           });

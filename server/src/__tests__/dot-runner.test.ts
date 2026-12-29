@@ -26,6 +26,7 @@ import { createPublicMcpEvents } from "../services/public-mcp/events.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { createDotRunnerMcpTools, dotRunnerBroker } from "../services/dot-runner-broker.js";
 import { grokIntakeOfferSignals } from "../modules/external-agents/grok-intake-offer-wait.js";
+import { pickUpDuetRun } from "../modules/external-agents/duet-pickup.js";
 import { resolveLocalRuntimeApiUrl } from "../runtime-api.js";
 import { explicitlyRequestsFileOutput } from "../services/native-runtime/native-deliverable-feedback.js";
 import { deliverConversationComments } from "../services/agent-conversations.js";
@@ -1609,6 +1610,51 @@ describe("durable Dot Runner integration", () => {
     await expect(f.broker.read(f.principal, assignment.id)).rejects.toThrow("execution authority");
     await f.events.unsubscribe(f.principal, f.subscription); await f.events.stop();
   }, 30000);
+
+  it.each(["openai_dot", "claude_duet"] as const)("refreshes chat once per committed %s offer and acceptance", async provider => {
+    const f = await fixture({ provider });
+    const companyId = f.company.id, agentId = f.agent.id;
+    const [task] = await db.insert(issues).values({
+      companyId, title: "Check assignment progress", assigneeAgentId: agentId, status: "in_progress",
+    }).returning({ id: issues.id });
+    const issueId = task!.id, runId = randomUUID(), normalizedSessionId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId, companyId, agentId, issueId, scopeKind: "issue", invocationSource: "assignment", status: "queued",
+    });
+    if (provider === "claude_duet") await pickUpDuetRun(db, f.principal, runId);
+    await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
+    await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date(), runtimeMode: "native",
+      nativeIssueId: issueId, nativeSessionId: normalizedSessionId, driverKind: `${provider}_mcp` }).where(eq(heartbeatRuns.id, runId));
+    await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "observed",
+      controllerGeneration: 1, leaseExpiresAt: new Date(Date.now() + 60_000) });
+    const port = f.broker.port({ binding: { companyId, agentId, runId, issueId }, provider: { kind: provider, binding: f.snapshot } });
+    const binding = { ...f.snapshot, runId, normalizedSessionId, turnId: randomUUID(), assignmentRevision: 1 };
+    const offer = { sourceEventId: randomUUID(), payload: { binding, tools: [],
+      acceptByUnixMs: Date.now() + 60_000, expiresAtUnixMs: Date.now() + 120_000 } };
+    const updates: Array<Promise<string | undefined>> = [];
+    const unsubscribe = subscribeCompanyLiveEvents(companyId, event => {
+      if (event.type !== "heartbeat.run.progress" || event.payload.executionProjectionChanged !== true) return;
+      expect(event.payload).toMatchObject({ issueId, runId, agentId });
+      updates.push(executionProjectionsForRuns(db, companyId, [runId]).then(rows => rows.get(runId)?.phase));
+    });
+    try {
+      await port.dispatch(offer);
+      expect.soft(await Promise.all(updates)).toEqual(["waiting_for_provider"]);
+      await port.dispatch(offer);
+      expect.soft(updates).toHaveLength(1);
+      const [assignment] = await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.runId, runId));
+      const requestId = randomUUID();
+      await f.broker.operation(f.principal, assignment!.id, requestId, "accept", {});
+      const acceptance = { sourceEventId: randomUUID(), payload: { binding, requestId, outcome: { status: "accepted" } } };
+      await port.settle(acceptance);
+      expect(await Promise.all(updates)).toEqual(["waiting_for_provider", "working"]);
+      await port.settle(acceptance);
+      expect(updates).toHaveLength(2);
+    } finally {
+      unsubscribe();
+      await f.events.stop();
+    }
+  }, 30_000);
 
   it("keeps a pending Grok acceptance fenced and recoverable through controller handoff", async () => {
     const f = await fixture({ provider: "grok_bot" });
