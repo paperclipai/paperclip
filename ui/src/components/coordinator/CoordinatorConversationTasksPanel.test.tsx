@@ -435,7 +435,6 @@ describe("CoordinatorConversationTasksPanel", () => {
     expect(indicator?.getAttribute("title")).toBe("Assigned to Antigravity");
     expect(indicator?.textContent).toContain("Antigravity");
     expect(indicator?.querySelector('[data-slot="agent-avatar"]')).not.toBeNull();
-    // Task ID must not appear in right-sidebar list rows; assignee occupies its slot below the title.
     expect(link.textContent).not.toContain("PAP-101");
     const timeEl = link.querySelector("time");
     expect(link.lastElementChild).toBe(timeEl);
@@ -574,10 +573,8 @@ describe("CoordinatorConversationTasksPanel", () => {
       expect(container.querySelector('[data-testid="conversation-tasks-working"] a[href="/PAP/issues/PAP-301"]')).not.toBeNull();
       expect(container.querySelector('[data-testid="conversation-tasks-waiting_on_you"] a[href="/PAP/issues/PAP-302"]')).not.toBeNull();
     });
-    // Blocked-on-task must NOT appear under Waiting on you.
     expect(container.querySelector('[data-testid="conversation-tasks-waiting_on_you"] a[href="/PAP/issues/PAP-301"]')).toBeNull();
 
-    // Load page 2 and verify older tasks merge into the Working group.
     const loadMoreBtn = Array.from(container.querySelectorAll("button")).find((btn) =>
       btn.textContent?.includes("Load more tasks"),
     );
@@ -589,7 +586,6 @@ describe("CoordinatorConversationTasksPanel", () => {
       expect(container.querySelector('[data-testid="conversation-tasks-working"] a[href="/PAP/issues/PAP-050"]')).not.toBeNull();
     });
 
-    // Server-side search finds an older task outside loaded pages.
     const trigger = container.querySelector<HTMLButtonElement>("[data-toolbar-search-trigger]")!;
     await act(async () => {
       trigger.click();
@@ -641,8 +637,6 @@ describe("CoordinatorConversationTasksPanel", () => {
       nextCursor: null,
     });
 
-    // Deterministic counter bounding grouping visits (proves single-pass O(N) grouping)
-    // and proving per-group pagination caps initial DOM mounts at CHAT_TASKS_GROUP_PAGE_SIZE per open group.
     let visitCount = 0;
     const grouped = groupSidebarTasks(largeTasks, () => {
       visitCount += 1;
@@ -655,7 +649,6 @@ describe("CoordinatorConversationTasksPanel", () => {
       TASK_GROUPS.map((group) => [group, TASK_COUNT / TASK_GROUPS.length]),
     );
 
-    // Deterministic counter bounding agent-lookup getter reads on large task lists.
     let agentIdReads = 0;
     const MAX_AGENT_ID_READS = TASK_COUNT * 4 + AGENT_COUNT * 2;
     const instrumentedTasks = largeTasks.map((task) => {
@@ -692,7 +685,6 @@ describe("CoordinatorConversationTasksPanel", () => {
       expect(workingHeader?.textContent).toContain(expectedPerGroup);
     });
 
-    // Per-group pagination keeps initial DOM mounts bounded to CHAT_TASKS_GROUP_PAGE_SIZE per open group.
     const waitingSection = container.querySelector('[data-testid="conversation-tasks-waiting_on_you"]')!;
     expect(waitingSection.querySelectorAll("a.coordinator-created-task")).toHaveLength(CHAT_TASKS_GROUP_PAGE_SIZE);
 

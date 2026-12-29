@@ -33,8 +33,6 @@ describe("LiveUpdatesProvider project chat tasks run-change invalidation", () =>
     client.setQueryData(projectBTasksKey, { pages: [{ items: [], nextCursor: null }], pageParams: [null] });
     client.setQueryData(otherProjectListKey, []);
 
-    // Terminal run status without a projectId invalidates all active project chat-task queries for the company,
-    // without touching unrelated project issue lists.
     __liveUpdatesTestUtils.handleLiveEvent(
       client,
       "company-1",
@@ -55,7 +53,6 @@ describe("LiveUpdatesProvider project chat tasks run-change invalidation", () =>
     expect(client.getQueryState(projectBTasksKey)?.isInvalidated).toBe(true);
     expect(client.getQueryState(otherProjectListKey)?.isInvalidated).toBe(false);
 
-    // Reset and verify projectId-scoped run.queued only invalidates the matching project.
     client.setQueryData(projectATasksKey, { pages: [{ items: [], nextCursor: null }], pageParams: [null] });
     client.setQueryData(projectBTasksKey, { pages: [{ items: [], nextCursor: null }], pageParams: [null] });
 
@@ -78,7 +75,6 @@ describe("LiveUpdatesProvider project chat tasks run-change invalidation", () =>
     expect(client.getQueryState(projectATasksKey)?.isInvalidated).toBe(true);
     expect(client.getQueryState(projectBTasksKey)?.isInvalidated).toBe(false);
 
-    // Verify unchanged active run status tick does NOT redundantly invalidate project chat-tasks.
     client.setQueryData(queryKeys.liveRuns("company-1"), [
       { id: "run-3", status: "running", issueId: "issue-3", agentId: "agent-1" },
     ]);

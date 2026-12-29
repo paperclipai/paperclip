@@ -87,7 +87,6 @@ const support = await getEmbeddedPostgresTestSupport();
 
     const baseTime = new Date("2026-12-28T10:00:00.000Z").getTime();
 
-    // 1. Open blocker task (running) -> group: "working"
     const [blockerTask] = await db
       .insert(issues)
       .values({
@@ -108,7 +107,6 @@ const support = await getEmbeddedPostgresTestSupport();
       invocationSource: "assignment",
     });
 
-    // 2. Task blocked on PCT-1 -> server loadTaskGroups must group under "working" (not "waiting_on_you")
     const [blockedOnTask] = await db
       .insert(issues)
       .values({
@@ -128,7 +126,6 @@ const support = await getEmbeddedPostgresTestSupport();
       type: "blocks",
     });
 
-    // 3. Task with a pending question -> server loadTaskGroups must group under "waiting_on_you"
     const [questionTask] = await db
       .insert(issues)
       .values({
@@ -154,7 +151,6 @@ const support = await getEmbeddedPostgresTestSupport();
       createdByAgentId: agentId,
     });
 
-    // 4. Older completed task -> group: "resolved", also tests pagination + search
     await db.insert(issues).values({
       companyId,
       projectId,
@@ -165,7 +161,6 @@ const support = await getEmbeddedPostgresTestSupport();
       updatedAt: new Date(baseTime + 2_000),
     });
 
-    // 5. Oldest unstarted task -> group: "not_started"
     await db.insert(issues).values({
       companyId,
       projectId,
@@ -176,7 +171,6 @@ const support = await getEmbeddedPostgresTestSupport();
       updatedAt: new Date(baseTime + 1_000),
     });
 
-    // 6. Hidden task and conversation issue must be excluded
     await db.insert(issues).values([
       {
         companyId,
@@ -253,7 +247,6 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(body3.items.map((item) => item.identifier)).toEqual(["PCT-5"]);
     expect(body3.nextCursor).toBeNull();
 
-    // Server-side search finds an older task outside page 1 and escapes LIKE wildcards.
     const searchByTitle = await request(app)
       .get(`/api/projects/${projectId}/chat-tasks`)
       .query({ companyId, limit: 2, q: "100%_complete" })

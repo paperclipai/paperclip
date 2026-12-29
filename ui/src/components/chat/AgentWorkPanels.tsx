@@ -220,7 +220,6 @@ export function AgentTasksPanel({
 }: {
   companyId: string;
   agentId: string;
-  /** Optional project scope for project-based chats. */
   projectId?: string | null;
   /** The conversation issue itself, which is not one of the agent's tasks. */
   excludeIssueId?: string;

@@ -8,7 +8,6 @@ export interface ProjectChatPreference {
 
 const STORAGE_KEY_PREFIX = "paperclip.projectChatPrefs";
 const memoryFallback = new Map<string, ProjectChatPreference>();
-/** Keys whose latest write failed to persist to browser storage; in-memory state takes precedence until a later write succeeds. */
 const dirtyMemoryKeys = new Set<string>();
 
 function storageKey(companyId: string, userId: string | null | undefined, projectId: string): string {
@@ -76,7 +75,6 @@ export function saveProjectChatPreference(
     window.localStorage.setItem(key, JSON.stringify(next));
     dirtyMemoryKeys.delete(key);
   } catch {
-    // Prefer the pending in-memory value on subsequent reads when storage writes fail.
     dirtyMemoryKeys.add(key);
   }
   return next;
@@ -91,12 +89,6 @@ export function isSelectableChatAgent(agent: Agent): boolean {
   return agent.status !== "terminated" && agent.status !== "pending_approval";
 }
 
-/**
- * Resolve which agent should be active in a project chat:
- * 1. Saved per-project agent (if still available and not terminated)
- * 2. The current user's primary agent (if selectable)
- * 3. First selectable agent in the company roster
- */
 export function resolveProjectChatAgentId({
   agents,
   primaryAgentId,
@@ -118,7 +110,6 @@ export function resolveProjectChatAgentId({
   return fallback?.id ?? null;
 }
 
-/** Right tasks sidebar defaults to open unless the user closed it for this project. */
 export function resolveProjectChatSidebarOpen(pref: ProjectChatPreference): boolean {
   return pref.sidebarOpen ?? true;
 }

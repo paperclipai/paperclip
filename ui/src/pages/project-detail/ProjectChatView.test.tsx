@@ -409,7 +409,6 @@ describe("ProjectChatView", () => {
       );
     });
 
-    // Close right sidebar on Project A.
     const toggleBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Hide properties"]')!;
     expect(toggleBtn).not.toBeNull();
     act(() => {
@@ -423,7 +422,6 @@ describe("ProjectChatView", () => {
       sidebarOpen: false,
     });
 
-    // Navigate to Project B: should default to primary agent (Mayer) and right sidebar open!
     renderProject(PROJECT_B, "agent-mayer");
     await vi.waitFor(() => {
       expect(container.querySelector('[data-testid="mock-task-detail-surface"]')?.getAttribute("data-agent-id")).toBe(
@@ -434,7 +432,6 @@ describe("ProjectChatView", () => {
     expect(container.querySelector("h1")?.textContent).toContain("Cloud Console");
     expect(mockPanelState.panelVisible).toBe(true);
 
-    // Return to Project A: should restore Alpha and right sidebar closed!
     renderProject(PROJECT_A, "agent-mayer");
     await vi.waitFor(() => {
       expect(container.querySelector('[data-testid="mock-task-detail-surface"]')?.getAttribute("data-agent-id")).toBe(
@@ -619,7 +616,6 @@ describe("ProjectChatView", () => {
       const before = surfaceSpy.mock.calls.at(-1)?.[0]?.conversation;
       expect(before).toBeTruthy();
 
-      // Trigger a PanelContext re-render (as openPanel() does when TaskDetailSurface mounts the right sidebar).
       act(() => {
         for (const listener of mockPanelState.listeners) listener();
       });

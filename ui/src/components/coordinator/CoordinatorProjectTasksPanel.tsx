@@ -133,11 +133,6 @@ function TaskGroupSection({
   </Collapsible>;
 }
 
-/**
- * Project-scoped task list matching the native CoordinatorConversationTasksPanel structure.
- * Uses server-computed task groups (reading real pending questions, blockers, runs, retries,
- * scheduled checks, and subtasks), cursor pagination across older pages, and server-side search.
- */
 export function CoordinatorProjectTasksPanel({
   companyId,
   projectId,

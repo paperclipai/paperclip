@@ -567,6 +567,7 @@ export function TaskChatComposer({
   }
   const submittingRef = useRef(submitting);
   submittingRef.current = submitting;
+  const sendDeliveredRef = useRef(false);
   const pendingAssigneeRef = useRef(pendingAssignee);
   pendingAssigneeRef.current = pendingAssignee;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -1306,7 +1307,7 @@ export function TaskChatComposer({
   function canHoldMessage() {
     return submitting && !creation && !queuedEdit && !uncertainSubmission && Boolean(onAdd) &&
       Boolean(bodyRef.current.trim()) &&
-      (!draftKey || pendingDraftRef.current?.draftKey === draftKey) &&
+      (!draftKey || sendDeliveredRef.current || pendingDraftRef.current?.draftKey === draftKey) &&
       !bodyRef.current.trimStart().startsWith("/") &&
       !startsComposerCommand(bodyRef.current) &&
       attachmentsRef.current.every((item) => sendingAttachmentIds?.has(item.id)) &&
@@ -1512,6 +1513,7 @@ export function TaskChatComposer({
       sentRunSettings.current = runSettings;
     }
     setSendingAttachmentIds(new Set(submittedAttachments.map(item => item.id)));
+    sendDeliveredRef.current = false;
     setSubmitting(true);
     // A new send replaces the previous refusal.
     setActionError(null);
@@ -1595,6 +1597,7 @@ export function TaskChatComposer({
       if (draftKey) settleDraftSubmission(draftKey, attemptId,
         mountedTaskKey.current === draftKey ? unsentText() : undefined);
       if (mountedTaskKey.current !== draftKey) return;
+      sendDeliveredRef.current = true;
       settleSentMode(attemptId);
       const submittedIds = new Set(submittedAttachments.map((item) => item.id));
       setDraftFiles((current) =>
