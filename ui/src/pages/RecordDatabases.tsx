@@ -87,6 +87,12 @@ const RECORD_DATABASE_LIST_SORT_OPTIONS: readonly {
   { value: "created", label: "Recently created" },
 ];
 
+function databaseUpdatedTime(db: RecordDatabase): string {
+  return db.lastRecordAt && Date.parse(db.lastRecordAt) > Date.parse(db.updatedAt)
+    ? db.lastRecordAt
+    : db.updatedAt;
+}
+
 export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
   const { selectedCompanyId } = useCompany();
   const { setBreadcrumbs } = useBreadcrumbs();
@@ -177,7 +183,7 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
     if (sortBy === "updated" || sortBy === "created") {
       const decorated = matched.map((db) => ({
         db,
-        timestamp: Date.parse(sortBy === "updated" ? db.updatedAt : db.createdAt),
+        timestamp: Date.parse(sortBy === "updated" ? databaseUpdatedTime(db) : db.createdAt),
       }));
       decorated.sort((a, b) => {
         const diff = b.timestamp - a.timestamp;
@@ -523,7 +529,7 @@ export function RecordDatabases({ folderPrefix = null }: RecordDatabasesProps) {
                           {formatNumber(recCount)}
                         </td>
                         <td className="hidden px-3.5 py-2.5 text-right align-middle font-mono text-xs text-muted-foreground whitespace-nowrap sm:table-cell">
-                          {relativeTime(db.updatedAt)}
+                          {relativeTime(databaseUpdatedTime(db))}
                         </td>
                         <td className="px-2 py-2 text-right align-middle">
                           <DropdownMenu>

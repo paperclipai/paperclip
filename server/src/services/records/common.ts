@@ -553,6 +553,7 @@ export function mapDatabaseRow(
     views?: RecordView[];
     defaultViewId?: string | null;
     recordCount?: number;
+    lastRecordAt?: string | null;
     columnCount?: number;
     effectivePermissions?: Record<RecordPermissionAction, boolean>;
   },
@@ -580,6 +581,7 @@ export function mapDatabaseRow(
     ...(extras?.views !== undefined ? { views: extras.views } : {}),
     ...(extras?.defaultViewId !== undefined ? { defaultViewId: extras.defaultViewId } : {}),
     ...(extras?.recordCount !== undefined ? { recordCount: extras.recordCount } : {}),
+    ...(extras?.lastRecordAt !== undefined ? { lastRecordAt: extras.lastRecordAt } : {}),
     ...(extras?.columnCount !== undefined ? { columnCount: extras.columnCount } : {}),
     ...(extras?.effectivePermissions !== undefined
       ? { effectivePermissions: extras.effectivePermissions }

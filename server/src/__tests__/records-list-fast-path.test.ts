@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { drizzle } from "drizzle-orm/postgres-js";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents,
@@ -545,5 +545,52 @@ describeEmbeddedPostgres("recordsService.listDatabases fast path", () => {
     } as any;
     const resolvedActor = await resolveRecordServiceActor(db, req, companyId);
     expect(resolvedActor.membershipRole).toBe("member");
+  });
+it("returns the latest active record update time in filtered and unfiltered lists", async () => {
+    const service = recordsService(db);
+    const [accounts] = await db
+      .select()
+      .from(recordDatabases)
+      .where(and(eq(recordDatabases.companyId, companyId), eq(recordDatabases.path, "crm/accounts")));
+    const databaseId = accounts!.id;
+    const original = await db.select().from(records).where(eq(records.databaseId, databaseId));
+    try {
+      await db.update(records)
+        .set({ updatedAt: new Date("2026-01-01T00:00:00.000Z") })
+        .where(and(eq(records.databaseId, databaseId), eq(records.title, "Acme")));
+      await db.update(records)
+        .set({ updatedAt: new Date("2026-01-03T00:00:00.000Z") })
+        .where(and(eq(records.databaseId, databaseId), eq(records.title, "Beta")));
+      await db.update(records)
+        .set({ updatedAt: new Date("2026-01-05T00:00:00.000Z") })
+        .where(and(eq(records.databaseId, databaseId), eq(records.title, "Archived Co")));
+
+      for (const query of [{}, { prefix: "crm" }, { search: "accounts" }]) {
+        const result = await service.listDatabases(companyId, query);
+        expect(result.databases.find((d) => d.id === databaseId)).toMatchObject({
+          updatedAt: accounts!.updatedAt.toISOString(),
+          lastRecordAt: "2026-01-03T00:00:00.000Z",
+        });
+      }
+
+      for (const query of [{}, { prefix: "finance" }]) {
+        const result = await service.listDatabases(companyId, query);
+        expect(result.databases.find((d) => d.id === emptyDbId)).toMatchObject({
+          lastRecordAt: null,
+        });
+      }
+
+      await db.update(records)
+        .set({ updatedAt: new Date("2026-01-04T00:00:00.000Z") })
+        .where(and(eq(records.databaseId, databaseId), eq(records.title, "Acme")));
+      const changed = await service.listDatabases(companyId, {});
+      expect(changed.databases.find((d) => d.id === databaseId)).toMatchObject({
+        lastRecordAt: "2026-01-04T00:00:00.000Z",
+      });
+    } finally {
+      for (const row of original) {
+        await db.update(records).set({ updatedAt: row.updatedAt }).where(eq(records.id, row.id));
+      }
+    }
   });
 });

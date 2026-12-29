@@ -1,4 +1,4 @@
-import { and, asc, eq, exists, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, eq, exists, inArray, isNull, max, or, sql } from "drizzle-orm";
 import {
   recordColumns,
   recordDatabaseNamespaces,
@@ -34,13 +34,19 @@ import { isLowTrustRecordActor } from "./trust-policy.js";
 import { enrichColumnRows } from "./columns.js";
 import { annotateFolderNodesWithNamespaceAccess } from "./namespaces.js";
 
+type DatabaseCountRow = {
+  databaseId: string;
+  cnt: number;
+  lastRecordAt: Date | null;
+};
+
 async function assembleDatabaseSummariesInTx(
   tx: DbOrTx,
   companyId: string,
   dbRows: readonly RecordDatabaseRow[],
   activeColRows: readonly RecordColumnRow[],
   viewRows: readonly RecordViewRow[],
-  countRows: ReadonlyArray<{ databaseId: string; cnt: number }>,
+  countRows: ReadonlyArray<DatabaseCountRow>,
   opts?: {
     effectivePermsByDbId?: ReadonlyMap<string, Record<RecordPermissionAction, boolean>>;
     preloadedTargetDbById?: ReadonlyMap<string, { path: string; name: string }>;
@@ -74,8 +80,12 @@ async function assembleDatabaseSummariesInTx(
   }
 
   const countsByDb = new Map<string, number>();
+  const lastRecordByDb = new Map<string, string>();
   for (const row of countRows) {
     countsByDb.set(row.databaseId, row.cnt);
+    if (row.lastRecordAt) {
+      lastRecordByDb.set(row.databaseId, new Date(row.lastRecordAt).toISOString());
+    }
   }
 
   return dbRows.map((dbRow) => {
@@ -89,6 +99,7 @@ async function assembleDatabaseSummariesInTx(
       views,
       defaultViewId,
       recordCount,
+      lastRecordAt: lastRecordByDb.get(dbRow.id) ?? null,
       columnCount: cols.length,
       effectivePermissions: opts?.effectivePermsByDbId?.get(dbRow.id),
     });
@@ -131,6 +142,7 @@ export async function hydrateDatabaseSummariesInTx(
       .select({
         databaseId: records.databaseId,
         cnt: sql<number>`count(*)::int`,
+        lastRecordAt: max(records.updatedAt),
       })
       .from(records)
       .where(
@@ -286,7 +298,7 @@ export async function listDatabases(
   let namespaceRows: RecordDatabaseNamespaceRow[] = [];
   let preloadedActiveColRows: RecordColumnRow[] | null = null;
   let preloadedViewRows: RecordViewRow[] | null = null;
-  let preloadedCountRows: Array<{ databaseId: string; cnt: number }> | null = null;
+  let preloadedCountRows: Array<DatabaseCountRow> | null = null;
 
   if (hasFilter) {
     [allRows, permRows] = await Promise.all([databasesQuery, permissionsQuery]);
@@ -326,6 +338,7 @@ export async function listDatabases(
         .select({
           databaseId: records.databaseId,
           cnt: sql<number>`count(*)::int`,
+          lastRecordAt: max(records.updatedAt),
         })
         .from(records)
         .innerJoin(recordDatabases, eq(records.databaseId, recordDatabases.id))
