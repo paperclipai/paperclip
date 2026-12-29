@@ -46,6 +46,7 @@ interface GroupCountEvent {
   nonce: number;
   delta: number;
   tone: "resolved" | "needs_you" | "working";
+  parity: 0 | 1;
 }
 
 function initialOpenGroups(): Record<TaskGroup, boolean> {
@@ -140,8 +141,9 @@ function AnimatedGroupCount({
         />
       ) : null}
       <span
-        className="relative z-10 inline-grid overflow-hidden leading-5"
+        className="chat-tasks-count-digits relative z-10 inline-grid overflow-hidden leading-5"
         data-animated-count="true"
+        data-count-text-flash={countEvent && countEvent.delta > 0 ? `${countEvent.tone}-${countEvent.parity}` : undefined}
       >
         <AnimatePresence initial={false} mode="popLayout" custom={direction}>
           <motion.span
@@ -749,7 +751,8 @@ export function CoordinatorConversationTasksPanel({ conversationIssueId }: { con
           for (const [group, delta] of newCountEvents) {
             cueNonceRef.current += 1;
             const nonce = cueNonceRef.current;
-            updated[group] = { nonce, delta, tone: countFlashTone(group) };
+            const parity: 0 | 1 = current[group]?.parity === 0 ? 1 : 0;
+            updated[group] = { nonce, delta, tone: countFlashTone(group), parity };
             const existingTimer = countEventTimersRef.current[group];
             if (existingTimer) clearTimeout(existingTimer);
             countEventTimersRef.current[group] = setTimeout(() => {

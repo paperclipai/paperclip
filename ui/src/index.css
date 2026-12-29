@@ -7196,6 +7196,24 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
 .chat-tasks-count-pill-flash[data-count-flash="working"] {
   animation: chat-tasks-count-flash-working calc(var(--chat-tasks-motion-group-pulse, 680ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
 }
+.chat-tasks-count-digits[data-count-text-flash="resolved-0"] {
+  animation: chat-tasks-count-text-resolved-a calc(var(--chat-tasks-motion-group-pulse, 680ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-count-digits[data-count-text-flash="resolved-1"] {
+  animation: chat-tasks-count-text-resolved-b calc(var(--chat-tasks-motion-group-pulse, 680ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-count-digits[data-count-text-flash="needs_you-0"] {
+  animation: chat-tasks-count-text-needs-you-a calc(var(--chat-tasks-motion-group-pulse, 680ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-count-digits[data-count-text-flash="needs_you-1"] {
+  animation: chat-tasks-count-text-needs-you-b calc(var(--chat-tasks-motion-group-pulse, 680ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-count-digits[data-count-text-flash="working-0"] {
+  animation: chat-tasks-count-text-working-a calc(var(--chat-tasks-motion-group-pulse, 680ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-count-digits[data-count-text-flash="working-1"] {
+  animation: chat-tasks-count-text-working-b calc(var(--chat-tasks-motion-group-pulse, 680ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
 .chat-tasks-count-delta {
   position: absolute;
   left: 100%;
@@ -7267,19 +7285,49 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
   100% { background-color: transparent; }
 }
 @keyframes chat-tasks-count-flash-resolved {
-  0% { background-color: transparent; color: var(--muted-foreground); }
-  22% { background-color: color-mix(in oklab, var(--success) 22%, transparent); color: var(--success); }
-  100% { background-color: transparent; color: var(--muted-foreground); }
+  0% { background-color: transparent; }
+  22% { background-color: color-mix(in oklab, var(--success) 22%, transparent); }
+  100% { background-color: transparent; }
 }
 @keyframes chat-tasks-count-flash-needs-you {
-  0% { background-color: transparent; color: var(--muted-foreground); }
-  22% { background-color: color-mix(in oklab, var(--warning) 24%, transparent); color: var(--warning); }
-  100% { background-color: transparent; color: var(--muted-foreground); }
+  0% { background-color: transparent; }
+  22% { background-color: color-mix(in oklab, var(--warning) 24%, transparent); }
+  100% { background-color: transparent; }
 }
 @keyframes chat-tasks-count-flash-working {
-  0% { background-color: transparent; color: var(--muted-foreground); }
-  22% { background-color: color-mix(in oklab, var(--interactive) 18%, transparent); color: var(--interactive); }
-  100% { background-color: transparent; color: var(--muted-foreground); }
+  0% { background-color: transparent; }
+  22% { background-color: color-mix(in oklab, var(--interactive) 18%, transparent); }
+  100% { background-color: transparent; }
+}
+@keyframes chat-tasks-count-text-resolved-a {
+  0% { color: var(--muted-foreground); }
+  22% { color: var(--success); }
+  100% { color: var(--muted-foreground); }
+}
+@keyframes chat-tasks-count-text-resolved-b {
+  0% { color: var(--muted-foreground); }
+  22% { color: var(--success); }
+  100% { color: var(--muted-foreground); }
+}
+@keyframes chat-tasks-count-text-needs-you-a {
+  0% { color: var(--muted-foreground); }
+  22% { color: var(--warning); }
+  100% { color: var(--muted-foreground); }
+}
+@keyframes chat-tasks-count-text-needs-you-b {
+  0% { color: var(--muted-foreground); }
+  22% { color: var(--warning); }
+  100% { color: var(--muted-foreground); }
+}
+@keyframes chat-tasks-count-text-working-a {
+  0% { color: var(--muted-foreground); }
+  22% { color: var(--interactive); }
+  100% { color: var(--muted-foreground); }
+}
+@keyframes chat-tasks-count-text-working-b {
+  0% { color: var(--muted-foreground); }
+  22% { color: var(--interactive); }
+  100% { color: var(--muted-foreground); }
 }
 @keyframes chat-tasks-delta-float {
   0% { opacity: 0; transform: translate3d(0, -30%, 0) scale(0.75); }
@@ -7307,6 +7355,7 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
 [data-reduced-motion="true"] .chat-tasks-group-pulse,
 [data-reduced-motion="true"] .chat-tasks-group-pulse::before,
 [data-reduced-motion="true"] .chat-tasks-count-pill-flash,
+[data-reduced-motion="true"] .chat-tasks-count-digits,
 [data-reduced-motion="true"] .chat-tasks-count-delta,
 [data-reduced-motion="true"] .chat-tasks-detail-enter,
 [data-reduced-motion="true"] .chat-tasks-list-return { animation: none; }
@@ -7330,6 +7379,7 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
   .chat-tasks-group-pulse,
   .chat-tasks-group-pulse::before,
   .chat-tasks-count-pill-flash,
+  .chat-tasks-count-digits,
   .chat-tasks-count-delta,
   .chat-tasks-detail-enter,
   .chat-tasks-list-return { animation: none; }

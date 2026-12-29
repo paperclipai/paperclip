@@ -463,8 +463,11 @@ describe("CoordinatorConversationTasksPanel", () => {
       expect(countContainerAfter).toBe(countContainerBefore);
       const firstFlashLayer = container.querySelector('[data-testid="conversation-tasks-working"] .chat-tasks-count-pill-flash');
       expect(firstFlashLayer).not.toBeNull();
+      const firstTextFlash = countContainerAfter?.getAttribute("data-count-text-flash");
+      expect(firstTextFlash).toMatch(/^working-[01]$/);
 
-      // A second rapid arrival before the first flash clears must remount only the decorative flash layer.
+      // A second rapid arrival before the first flash clears must remount only the decorative flash layer
+      // and toggle the text-color flash parity on the mounted digit container.
       const secondArrival: ConversationTaskHandoff = {
         ...arrivedTask,
         id: "task-focus-check-2",
@@ -480,7 +483,10 @@ describe("CoordinatorConversationTasksPanel", () => {
       const secondFlashLayer = container.querySelector('[data-testid="conversation-tasks-working"] .chat-tasks-count-pill-flash');
       expect(secondFlashLayer).not.toBeNull();
       expect(secondFlashLayer).not.toBe(firstFlashLayer);
-      expect(container.querySelector('[data-testid="conversation-tasks-working"] [data-animated-count="true"]')).toBe(countContainerBefore);
+      const countContainerSecond = container.querySelector('[data-testid="conversation-tasks-working"] [data-animated-count="true"]');
+      expect(countContainerSecond).toBe(countContainerBefore);
+      expect(countContainerSecond?.getAttribute("data-count-text-flash")).toMatch(/^working-[01]$/);
+      expect(countContainerSecond?.getAttribute("data-count-text-flash")).not.toBe(firstTextFlash);
 
       const link = container.querySelector<HTMLAnchorElement>('a[href="/PAP/issues/PAP-199"]')!;
       expect(link).not.toBeNull();
