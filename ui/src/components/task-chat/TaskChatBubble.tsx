@@ -114,20 +114,27 @@ export function AgentReplyReference({
   sourceTask?: TaskChatLinkedTask;
   reserveSpace?: boolean;
 }) {
-  if (reportedTasks?.length) return <ReportedTaskRows tasks={reportedTasks} />;
-  if (replyTo) return <MessageReplyLine target={replyTo} side="left" />;
-  if (fromTasks?.length) return <FromTaskLines tasks={fromTasks} />;
-  if (sourceTask) return <FromTaskLine task={sourceTask} />;
-  if (reserveSpace) {
-    return (
-      <div
-        className="h-7 shrink-0"
-        aria-hidden="true"
-        data-testid="task-chat-reply-slot-spacer"
-      />
-    );
-  }
-  return null;
+  const content = reportedTasks?.length ? (
+    <ReportedTaskRows tasks={reportedTasks} />
+  ) : replyTo ? (
+    <MessageReplyLine target={replyTo} side="left" />
+  ) : fromTasks?.length ? (
+    <FromTaskLines tasks={fromTasks} />
+  ) : sourceTask ? (
+    <FromTaskLine task={sourceTask} />
+  ) : reserveSpace ? (
+    <div
+      className="h-7 shrink-0"
+      aria-hidden="true"
+      data-testid="task-chat-reply-slot-spacer"
+    />
+  ) : null;
+  if (!content) return null;
+  return (
+    <div className="w-full min-w-0 pb-1.5" data-testid="task-chat-reply-slot">
+      {content}
+    </div>
+  );
 }
 
 export function TaskChatAgentIdentity({

@@ -1226,7 +1226,7 @@ function TaskSidePanelForScope({
     <div className="flex h-full min-h-0 flex-col">
       <span className="sr-only" role="status" aria-live="polite">{artifactUploads.announcement}</span>
       {paneHeaderSlot ? createPortal(header, paneHeaderSlot) : (
-        <div className="flex h-(--side-panel-header-height) shrink-0 items-center gap-1 px-2">
+        <div className="flex h-(--side-panel-header-height) shrink-0 items-center gap-1 border-b border-border px-2">
           {header}
           {onRequestClose ? (
             mobile ? (

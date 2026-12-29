@@ -3,6 +3,9 @@
 **December 22, 2026. The goal is production-level performance and reliability. This work leaves deployment and rollout settings unchanged.**
 The candidate needs an installed client 10, a rebuilt Runner, and a fresh personal Muse account journey on the same Cloud image. The [operator guide](../muse-personal-agent.md) describes setup, the bounded probe and teardown. This plan covers the product decision.
 
+See the [personal-agent playbook](../PERSONAL-AGENT-PLAYBOOK.md) for the shared
+request and verification journeys.
+
 ## What a user should be able to rely on
 
 - **Set up once.** Hire a named agent from Agents, approve the indicated scope, leave and resume setup. Know which company and operator are connected. A returning user can tell whether Muse can answer now and what to repair if it cannot.
@@ -36,6 +39,13 @@ One returning personal account reconnected on a staging build that predates this
 Treat stalled acceptance as a release blocker. The current protocol cannot convey a private safety decision before acceptance. The candidate points to the personal main chat after 30 seconds. As a follow-up, evaluate an authenticated, idempotent refusal scoped to the exact offer, generation and operator. It must preserve safety checks, contain no private prompt or model output, prevent stale workers from settling newer tasks and leave an explicit user action. Test simultaneous Stop, refusal and acceptance, delivery loss and delayed receipts. Never attempt automatic resubmission to get past a safety decision.
 
 Investigate the three successful handoffs first. All took over a minute between dispatch and native acceptance. Compare their timestamps against first authenticated read and claim before changing the polling interval. The local test for cancelling an unclaimed offer also reproduced a 403 on cleanup inspection with valid OAuth, no hold and successful subsequent work. Compare the original assignment’s actual claim and boundary records before classifying a live denial. Never attest worker shutdown from a status code.
+
+## December 23–24 receiver qualification
+
+The 24-hour receiver probe passed 3 of 21 eligible hourly
+slots. Three attempts failed before pickup and 15 slots were missed. The
+detector gap reached 5 hours 35 minutes, the post-idle attempt failed, and
+the deployed build changed during the window. The probe failed qualification.
 
 ## Bottlenecks and regression checks
 
