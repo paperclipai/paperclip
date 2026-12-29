@@ -143,6 +143,14 @@ POST /api/companies/{companyId}/direct-chats/{userId}/messages
 
 `body` is 1 to 10000 characters. Returns `201` with the message. A repeat of a request with the same `clientRequestId` returns `200` with the message it already made and changes nothing. Returns `404` when the other person is not an active member of the company, or is the caller.
 
+### Count Unread Conversations
+
+```
+GET /api/companies/{companyId}/direct-chats/unread-count
+```
+
+Returns `{ "count": 2 }`: the number of the caller's conversations that hold an unread message or share. The count covers every conversation, not only one page of the list.
+
 ### Mark a Conversation Read
 
 ```

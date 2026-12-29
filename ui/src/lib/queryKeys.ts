@@ -787,6 +787,8 @@ export const queryKeys = {
   directChats: {
     all: (companyId: string) => ["direct-chats", companyId] as const,
     list: (companyId: string) => ["direct-chats", companyId, "list"] as const,
+    /** Under `list`, so whatever refreshes the list refreshes the count. */
+    unreadCount: (companyId: string) => ["direct-chats", companyId, "list", "unread-count"] as const,
     thread: (companyId: string, userId: string) => ["direct-chats", companyId, "thread", userId] as const,
   },
   activity: (companyId: string) => ["activity", companyId] as const,
