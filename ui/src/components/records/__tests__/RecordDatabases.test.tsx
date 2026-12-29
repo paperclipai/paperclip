@@ -10,10 +10,12 @@ import type {
   ListRecordDatabasesResponse,
   RecordColumn,
   RecordDatabase,
+  RecordDatabaseFolderPermissionsResponse,
   RecordDatabasePermissionsResponse,
   RecordHydratedAttachment,
 } from "@paperclipai/shared";
 import { DatabaseShareDialog } from "@/components/records/DatabaseShareDialog";
+import { NamespaceShareDialog } from "@/components/records/NamespaceShareDialog";
 import { RecordBoardView } from "@/components/records/RecordBoardView";
 import {
   AddViewDialog,
@@ -27,9 +29,10 @@ import {
   RecordDatabases,
   RecordDetail,
   RecordPathRoute,
-  RecordsExperimentalGate,
 } from "@/pages/RecordDatabases";
 import { queryKeys } from "@/lib/queryKeys";
+import { currentBoardAccessQueryOptions } from "@/lib/issuePrivacy";
+import { teamsListQueryOptions } from "@/lib/teams-query";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -47,6 +50,8 @@ const mockRecordsApi = vi.hoisted(() => ({
   getRecord: vi.fn(),
   createDatabase: vi.fn(),
   renameFolder: vi.fn(),
+  getFolderPermissions: vi.fn(),
+  putFolderPermissions: vi.fn(),
   updateDatabase: vi.fn(),
   listRecords: vi.fn(),
   getPermissions: vi.fn(),
@@ -401,30 +406,6 @@ describe("Record Databases Web UI", () => {
     });
     await flushAsync();
   };
-
-  it("gates routes behind enableRecords experimental flag", async () => {
-    mockInstanceSettingsApi.getExperimental.mockResolvedValueOnce({ enableRecords: false });
-
-    await renderWithProviders(
-      <RecordsExperimentalGate>
-        <div data-testid="records-protected">Records Surface</div>
-      </RecordsExperimentalGate>,
-    );
-
-    expect(container.querySelector('[data-testid="company-home-redirect"]')).not.toBeNull();
-    expect(container.querySelector('[data-testid="records-protected"]')).toBeNull();
-
-    queryClient.clear();
-    mockInstanceSettingsApi.getExperimental.mockResolvedValueOnce({ enableRecords: true });
-
-    await renderWithProviders(
-      <RecordsExperimentalGate>
-        <div data-testid="records-protected">Records Surface</div>
-      </RecordsExperimentalGate>,
-    );
-
-    expect(container.querySelector('[data-testid="records-protected"]')).not.toBeNull();
-  });
 
   it("sorts databases in Records by Name (default, independent of path), Recently updated, and Recently created", async () => {
     const response: ListRecordDatabasesResponse = {
@@ -2377,5 +2358,245 @@ describe("Record UI safeguards (share loading guard, document draft preservation
     expect(urlInputClasses).toContain("border");
     expect(urlInputClasses).toContain("px-1.5");
     expect(urlInputClasses).toContain("py-0.5");
+  });
+});
+
+describe("NamespaceShareDialog & folder privacy UI", () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    container = document.createElement("div");
+    document.body.appendChild(container);
+    root = createRoot(container);
+    mockAccessApi.listUserDirectory.mockResolvedValue({ users: [] });
+    mockAgentsApi.list.mockResolvedValue([]);
+  });
+
+  afterEach(async () => {
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
+
+  it("renders namespace share controls, custom-access notice, and toggles privacy", async () => {
+    const folderPayload: RecordDatabaseFolderPermissionsResponse = {
+      prefix: "f500",
+      namespaceId: null,
+      accessMode: "company_open",
+      permissions: [],
+      canManage: true,
+      managedDatabaseCount: 3,
+      customDatabaseCount: 1,
+    };
+    mockRecordsApi.getFolderPermissions.mockResolvedValue(folderPayload);
+    mockRecordsApi.putFolderPermissions.mockResolvedValue({
+      ...folderPayload,
+      namespaceId: "ns-1",
+      accessMode: "restricted",
+      customDatabaseCount: 0,
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <NamespaceShareDialog
+              companyId="company-1"
+              folderPrefix="f500"
+              open
+              onOpenChange={() => {}}
+            />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+
+    expect(mockRecordsApi.getFolderPermissions).toHaveBeenCalledWith("company-1", "f500");
+    expect(document.body.textContent).toContain(
+      "Applies to all 3 databases in f500 and any new databases created here.",
+    );
+    expect(document.body.textContent).toContain("1 database in f500 has custom access");
+
+    const makePrivateBtn = Array.from(document.body.querySelectorAll("button")).find((btn) =>
+      btn.textContent?.includes("Make private"),
+    ) as HTMLButtonElement | undefined;
+    expect(makePrivateBtn).toBeDefined();
+
+    await act(async () => {
+      makePrivateBtn!.click();
+    });
+
+    expect(mockRecordsApi.putFolderPermissions).toHaveBeenCalledWith("company-1", {
+      prefix: "f500",
+      accessMode: "restricted",
+      permissions: [],
+    });
+  });
+
+  it("renders a populated roster of users, agents, and teams with O(n) option derivation work", async () => {
+    const USER_COUNT = 120;
+    const AGENT_COUNT = 80;
+    const TEAM_COUNT = 40;
+    const TOTAL_ROSTER = USER_COUNT + AGENT_COUNT + TEAM_COUNT;
+
+    let rosterReadOps = 0;
+    const users = Array.from({ length: USER_COUNT }, (_, idx) => {
+      const id = `user-${idx}`;
+      const record = {
+        user: {
+          id,
+          name: `User ${idx}`,
+          email: `user${idx}@example.com`,
+          image: null,
+        },
+      };
+      return new Proxy(record, {
+        get(target, prop, receiver) {
+          if (prop === "user") rosterReadOps += 1;
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+    });
+
+    const agents = Array.from({ length: AGENT_COUNT }, (_, idx) => {
+      const record = {
+        id: `agent-${idx}`,
+        name: `Agent ${idx}`,
+        role: "engineer",
+        status: "idle",
+        icon: null,
+        permissions: {},
+        runtimeConfig: {},
+      };
+      return new Proxy(record, {
+        get(target, prop, receiver) {
+          if (prop === "id") rosterReadOps += 1;
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+    });
+
+    const teams = Array.from({ length: TEAM_COUNT }, (_, idx) => {
+      const record = {
+        id: `team-${idx}`,
+        companyId: "company-1",
+        name: `Team ${idx}`,
+        slug: `team-${idx}`,
+        archivedAt: null,
+      };
+      return new Proxy(record, {
+        get(target, prop, receiver) {
+          if (prop === "id") rosterReadOps += 1;
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+    });
+
+    const permissions = [
+      ...Array.from({ length: 10 }, (_, idx) => ({
+        id: `perm-u-${idx}`,
+        companyId: "company-1",
+        namespaceId: "ns-populated",
+        principalType: "user" as const,
+        principalId: `user-${idx}`,
+        canRead: true,
+        canCreate: true,
+        canUpdate: true,
+        canDelete: true,
+        canManageSchema: false,
+        createdAt: "2026-12-28T00:00:00.000Z",
+        updatedAt: "2026-12-28T00:00:00.000Z",
+      })),
+      ...Array.from({ length: 10 }, (_, idx) => ({
+        id: `perm-a-${idx}`,
+        companyId: "company-1",
+        namespaceId: "ns-populated",
+        principalType: "agent" as const,
+        principalId: `agent-${idx}`,
+        canRead: true,
+        canCreate: true,
+        canUpdate: true,
+        canDelete: false,
+        canManageSchema: false,
+        createdAt: "2026-12-28T00:00:00.000Z",
+        updatedAt: "2026-12-28T00:00:00.000Z",
+      })),
+      ...Array.from({ length: 5 }, (_, idx) => ({
+        id: `perm-t-${idx}`,
+        companyId: "company-1",
+        namespaceId: "ns-populated",
+        principalType: "team" as const,
+        principalId: `team-${idx}`,
+        canRead: true,
+        canCreate: true,
+        canUpdate: true,
+        canDelete: true,
+        canManageSchema: false,
+        createdAt: "2026-12-28T00:00:00.000Z",
+        updatedAt: "2026-12-28T00:00:00.000Z",
+      })),
+    ];
+
+    mockInstanceSettingsApi.getExperimental.mockResolvedValue({ enableTeams: true });
+    mockAccessApi.listUserDirectory.mockResolvedValue({ users });
+    mockAgentsApi.list.mockResolvedValue(agents);
+    mockRecordsApi.getFolderPermissions.mockResolvedValue({
+      prefix: "f500",
+      namespaceId: "ns-populated",
+      accessMode: "restricted",
+      permissions,
+      canManage: true,
+      managedDatabaseCount: 6,
+      customDatabaseCount: 0,
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    queryClient.setQueryData(queryKeys.instance.experimentalSettings, { enableTeams: true });
+    queryClient.setQueryData(teamsListQueryOptions("company-1").queryKey, { teams } as never);
+    queryClient.setQueryData(
+      currentBoardAccessQueryOptions({ enabled: true }).queryKey,
+      {
+        isInstanceAdmin: true,
+        companyMemberships: [{ companyId: "company-1", membershipRole: "owner" }],
+      } as never,
+    );
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter>
+            <NamespaceShareDialog
+              companyId="company-1"
+              folderPrefix="f500"
+              initialAccessMode="restricted"
+              open
+              onOpenChange={() => {}}
+            />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+
+    expect(document.body.textContent).toContain("User 0");
+    expect(document.body.textContent).toContain("Agent 0");
+    expect(document.body.textContent).toContain("Team 0");
+    // Ensure option and lookup derivation stays proportional to roster size (no O(n^2) scans).
+    expect(rosterReadOps).toBeGreaterThan(0);
+    expect(rosterReadOps).toBeLessThan(TOTAL_ROSTER * 15);
   });
 });

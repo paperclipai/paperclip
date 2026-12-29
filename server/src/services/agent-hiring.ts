@@ -122,6 +122,9 @@ export async function initializeAgentHire(txDb: Db, created: AgentHireRecord, op
   if (!options?.setupOnly && options?.createdByUserId && !readBuiltInAgentMarker(created.metadata)) {
     await initializePrimaryAgent(txDb, companyId, options.createdByUserId, created.id);
   }
+  if (options?.afterCreate) {
+    await options.afterCreate(txDb, created);
+  }
 }
 
 export async function prepareAgentHireApproval(txDb: Db, existing: AgentHireRecord, approvedPayload?: Record<string, unknown> | null): Promise<AgentConfigurationPatch> {

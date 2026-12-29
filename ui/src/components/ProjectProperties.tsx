@@ -3,7 +3,7 @@ import { authApi } from "@/api/auth";
 import { accessApi } from "@/api/access";
 import { canManageProjectPrivacy } from "@/lib/issuePrivacy";
 import { useWorkspaceIsolationControls } from "@/hooks/useWorkspaceIsolationControls";
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Project, SharedWorkspaceConcurrency } from "@paperclipai/shared";
 import { ProjectGitAuthorization } from "./ProjectGitAuthorization";
@@ -304,6 +304,16 @@ export function ProjectProperties({
   const [workspaceMode, setWorkspaceMode] = useState<"local" | null>(null);
   const [workspaceCwd, setWorkspaceCwd] = useState("");
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
+  const [nameDraft, setNameDraft] = useState(project.name);
+  const syncedProjectRef = useRef({ id: project.id, name: project.name });
+
+  useEffect(() => {
+    const prev = syncedProjectRef.current;
+    if (prev.id !== project.id || prev.name !== project.name) {
+      syncedProjectRef.current = { id: project.id, name: project.name };
+      setNameDraft(project.name);
+    }
+  }, [project.id, project.name]);
 
   const commitField = (field: ProjectConfigFieldKey, data: Record<string, unknown>) => {
     if (onFieldUpdate) {
@@ -508,6 +518,16 @@ export function ProjectProperties({
   };
 
   const canEdit = Boolean(onUpdate || onFieldUpdate);
+  const nameSaveState = fieldState("name");
+  const isNameSaving = nameSaveState === "saving";
+  const trimmedNameDraft = nameDraft.trim();
+  const canSaveName = trimmedNameDraft.length > 0 && trimmedNameDraft !== project.name && !isNameSaving;
+
+  const handleSaveName = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!canSaveName) return;
+    commitField("name", { name: trimmedNameDraft });
+  };
 
   return (
     <div className="space-y-8">
@@ -574,22 +594,40 @@ export function ProjectProperties({
       {showGeneral && (
         <>
           <SettingsSection title="Identity">
-            <SettingsField label="Name" state={fieldState("name")}>
-              <div className="flex items-center gap-3">
-                {iconPicker}
-                {canEdit ? (
-                  <DraftInput
-                    value={project.name}
-                    onCommit={(name) => commitField("name", { name })}
-                    immediate
+            <SettingsField label="Name" state={nameSaveState}>
+              {canEdit ? (
+                <form className="flex items-center gap-3" onSubmit={handleSaveName}>
+                  {iconPicker}
+                  <input
+                    type="text"
+                    value={nameDraft}
+                    onChange={(event) => setNameDraft(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Escape") {
+                        event.preventDefault();
+                        setNameDraft(project.name);
+                      }
+                    }}
+                    disabled={isNameSaving}
                     aria-label="Project name"
                     className={cn(FIELD_INPUT_CLASS, "min-w-0 flex-1")}
                     placeholder="Project name"
                   />
-                ) : (
+                  <Button
+                    type="submit"
+                    size="sm"
+                    className="h-9 shrink-0"
+                    disabled={!canSaveName}
+                  >
+                    {isNameSaving ? "Saving..." : "Save"}
+                  </Button>
+                </form>
+              ) : (
+                <div className="flex items-center gap-3">
+                  {iconPicker}
                   <span className="text-sm text-foreground">{project.name}</span>
-                )}
-              </div>
+                </div>
+              )}
             </SettingsField>
 
             <SettingsField label="Description" state={fieldState("description")}>

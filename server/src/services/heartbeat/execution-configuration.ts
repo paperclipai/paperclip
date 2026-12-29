@@ -216,6 +216,8 @@ async function prepareHeartbeatExecutionConfigurationInner(
     preconfiguredHome,
     hasAiBinding: Boolean(input.config.aiBinding),
     runtimeConfig: agent.runtimeConfig,
+    adapterConfig: sourceWorkspaceConfig,
+    environmentEnvVars: selectedEnvironmentForConfig?.envVars,
   }) && selectedEnvironmentForConfig && await retryIdempotentDatabaseOperation(() => pluginEnvironmentRunnerTaskDriver(db, selectedEnvironmentForConfig))) {
     throw new ConfigurationIncompleteFailure(pluginRunnerAiConnectionRequiredMessage(preconfiguredHome), {
       configurationIncomplete: { reason: PLUGIN_RUNNER_AI_CONNECTION_REQUIRED, actionUrl: `/agents/${agent.id}/runtime`,

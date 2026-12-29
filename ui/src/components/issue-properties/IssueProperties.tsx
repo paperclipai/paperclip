@@ -138,6 +138,7 @@ import { PropertyPicker } from "./property-picker";
 import { PropertyChip, PropertyRow, PropertySection } from "./primitives";
 import { IssueContextUsageRow } from "./context-usage-row";
 import { IssuePrivacySection } from "./IssuePrivacySection";
+import { IssueTimersPropertyRow } from "../IssueTimersSurface";
 import type { ShareSheetImplicitPrincipal } from "../IssueShareSheet";
 import {
   buildWorkspaceSelectionUpdate,
@@ -2810,6 +2811,8 @@ export function IssueProperties({
         >
           {watchdogContent}
         </PropertyPicker>
+
+        <IssueTimersPropertyRow issueId={issue.id} inline={inline} />
 
         {contextUsage !== undefined
           ? contextUsage ? <PropertyRow label="Context">{contextUsage}</PropertyRow> : null

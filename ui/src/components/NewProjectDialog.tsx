@@ -45,7 +45,11 @@ import {
 } from "./ProjectContextPickers";
 import { ProjectGitConnectionChoice } from "./ProjectGitConnectionChoice";
 import { ProjectIconColorPicker } from "./ProjectIconColorPicker";
-import { repositoryOptionsKey, useProjectRepositoryOptions } from "./ProjectRepositoryInput";
+import {
+  repositoryOptionsKey,
+  useProjectRepositoryOptions,
+  useRefreshProjectRepositoryOptions,
+} from "./ProjectRepositoryInput";
 import { QueryErrorState, useQueryView } from "./QueryView";
 import { SearchableSelect } from "./SearchableSelect";
 import { Button } from "./ui/button";
@@ -242,6 +246,7 @@ export function NewProjectForm({
   }, [options?.groups]);
 
   const repoQuery = useProjectRepositoryOptions(companyId);
+  const repoRefresh = useRefreshProjectRepositoryOptions(companyId);
   const repoView = useQueryView(repoQuery);
   const availableRepos = useMemo(() => repoView.data?.repositories ?? [], [repoView.data?.repositories]);
   const repoState: RepoPickerState =
@@ -1046,10 +1051,8 @@ export function NewProjectForm({
                           setRepoPopoverOpen(false);
                           setConnecting(true);
                         }}
-                        onRefresh={() => {
-                          void repoView.retry();
-                        }}
-                        refreshing={repoView.isFetching}
+                        onRefresh={repoRefresh.refresh}
+                        refreshing={repoView.isFetching || repoRefresh.isRefreshing}
                         onRetry={() => {
                           void repoView.retry();
                         }}
