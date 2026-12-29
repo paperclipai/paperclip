@@ -12,6 +12,7 @@ import { RunFileCardsContext } from "./task-chat/RunFileCardsContext";
 import { SteeringReceiptLabels } from "./task-chat/TaskChatBubble";
 import { steeringReceiptLabels } from "@/lib/steering-receipts";
 import type { ScrollingHistory } from "@/components/task-chat/TaskMessageScroller";
+import { useProgressiveHistoryItems } from "@/components/task-chat/useProgressiveHistoryItems";
 import { TaskChatShimmerScope } from "@/components/task-chat/TaskChatShimmer";
 import { useRunnerSubmission } from "@/hooks/useRunnerSubmission";
 import { TaskChatLoadingShell } from "@/components/task-chat/TaskChatLoadingShell";
@@ -4098,46 +4099,15 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   // tail synchronously so MarkdownBody parsing for dozens of offscreen older
   // messages never blocks frame 0; hydrate the older items after first paint
   // in a non-urgent transition while TaskMessageScroller remains pinned.
-  const INITIAL_CONVERSATION_TAIL_ITEMS = 16;
-  const [expandedTailHistoryKey, setExpandedTailHistoryKey] = useState<string | null | undefined>(undefined);
-  const olderConversationItemsDeferred = Boolean(
-    conversationMode &&
-    !scrollNavigation.hash &&
-    !scrollNavigation.hasSavedPosition &&
-    displayedItems.length > INITIAL_CONVERSATION_TAIL_ITEMS &&
-    expandedTailHistoryKey !== historyKey,
-  );
-  useEffect(() => {
-    if (!olderConversationItemsDeferred || !historyRevealed) return;
-    let cancelled = false;
-    let frameId: number | null = null;
-    let timerId: ReturnType<typeof setTimeout> | null = null;
-    const expand = () => {
-      if (cancelled) return;
-      startTransition(() => {
-        setExpandedTailHistoryKey(historyKey);
-      });
-    };
-    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
-      frameId = window.requestAnimationFrame(() => {
-        frameId = null;
-        expand();
-      });
-    } else {
-      timerId = setTimeout(expand, 0);
-    }
-    return () => {
-      cancelled = true;
-      if (frameId !== null && typeof window !== "undefined" && typeof window.cancelAnimationFrame === "function") {
-        window.cancelAnimationFrame(frameId);
-      }
-      if (timerId !== null) clearTimeout(timerId);
-    };
-  }, [olderConversationItemsDeferred, historyRevealed, historyKey]);
-  const initialPaintItems = useMemo(
-    () => (olderConversationItemsDeferred ? displayedItems.slice(-INITIAL_CONVERSATION_TAIL_ITEMS) : displayedItems),
-    [displayedItems, olderConversationItemsDeferred],
-  );
+  const { items: initialPaintItems, pending: olderConversationItemsDeferred } = useProgressiveHistoryItems(displayedItems, {
+    enabled: Boolean(conversationMode && !scrollNavigation.hash),
+    startComplete: scrollNavigation.hasSavedPosition,
+    historyKey,
+    revealed: historyRevealed,
+  });
+  const visibleScrollingHistory = scrollingHistory && olderConversationItemsDeferred
+    ? { ...scrollingHistory, loading: true }
+    : scrollingHistory;
   const retryHistory = () => {
     onRetryInitialHistory?.();
     retryLogs?.();
@@ -4319,7 +4289,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                         items={initialPaintItems}
                         historyVisible={historyRevealed}
                         onboardingWelcomeAnimation={props.onboardingWelcomeAnimation}
-                        scrollingHistory={scrollingHistory}
+                        scrollingHistory={visibleScrollingHistory}
                         transcriptKind={conversationMode ? "agent" : "task"}
                         entryFocusBlocked={Boolean(composerTakeover || composerPause || props.onboardingWelcomeAnimation)}
                         attachments={attachments}
