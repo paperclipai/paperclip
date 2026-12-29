@@ -337,12 +337,14 @@ export function directChatService(db: Db) {
       const boundary = through ? sql`least(now(), ${through.toISOString()}::timestamptz)` : sql`now()`;
       const mine = mineIsLow ? directChats.userLowLastReadAt : directChats.userHighLastReadAt;
       const readAt = sql`greatest(coalesce(${mine}, '-infinity'::timestamptz), ${boundary})`;
-      const [, readShares] = await Promise.all([
-        db
+      // One transaction: the conversation and its shares are read together or
+      // not at all, so the chat list and the Inbox never disagree.
+      const readShares = await db.transaction(async (tx) => {
+        await tx
           .update(directChats)
           .set(mineIsLow ? { userLowLastReadAt: readAt } : { userHighLastReadAt: readAt })
-          .where(eq(directChats.id, chat.id)),
-        db
+          .where(eq(directChats.id, chat.id));
+        return tx
           .update(chatShareRecipients)
           .set({ readAt: sql`now()` })
           .where(
@@ -353,7 +355,7 @@ export function directChatService(db: Db) {
               isNull(chatShareRecipients.readAt),
               inArray(
                 chatShareRecipients.shareId,
-                db
+                tx
                   .select({ id: sql<string>`${directChatMessages.chatShareId}` })
                   .from(directChatMessages)
                   .where(
@@ -366,8 +368,8 @@ export function directChatService(db: Db) {
               ),
             ),
           )
-          .returning({ id: chatShareRecipients.id }),
-      ]);
+          .returning({ id: chatShareRecipients.id });
+      });
       const movedForward = lastReadAt === null
         || (lastReadAt < chat.lastMessageAt && (!through || lastReadAt < through));
       return { changed: readShares.length > 0 || movedForward };
