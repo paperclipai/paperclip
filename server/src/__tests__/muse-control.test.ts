@@ -4833,6 +4833,81 @@ describe("personal Muse control plane",()=>{
     } finally { await f.detach(); }
   });
 
+  it("batches v11 correction wake consumption while preserving unread corrections", async () => {
+    const f = await active(await oauthFixture(true));
+    const url = externalDatabaseUrl ?? temporary!.connectionString;
+    const client = createDb(url);
+    const meter = meterDatabaseStatements(client, url);
+    try {
+      await f.broker.inspect(f.subject, { version: 1, query: "identify", clientVersion: "11" });
+      await f.broker.act(f.subject, { version: 1, command: "accept", assignmentId: f.assignment.id, requestId: randomUUID() });
+      const [read, firstUnread, secondUnread] = await db.insert(issueComments).values([
+        "Use the revised requirement.", "Record the measurements.", "Include a link to the results.",
+      ].map((body, index) => ({ companyId: f.company.id, issueId: f.issue.id, authorType: "user" as const,
+        authorUserId: f.operatorId, body, createdAt: new Date(f.assignment.createdAt.getTime() + index + 1) }))).returning();
+      const historyRequestId = randomUUID();
+      const revision = read.updatedAt.toISOString();
+      await db.insert(operations).values({ companyId: f.company.id, assignmentId: f.assignment.id,
+        requestId: historyRequestId, digest: "history-receipt", command: { action: "tool", input: { name: "get_task_history" } },
+        status: "settled", outcome: { status: "completed", result: { comments: [{ id: read.id, body: read.body, updatedAt: revision }] } } });
+
+      const wakePayload = (assignmentId: string, commentIds: string[], sequence: number) => {
+        const commentId = commentIds.at(-1);
+        return { issueId: f.issue.id, museAssignmentFollowUp: assignmentId, commentId, sequence,
+          _paperclipWakeContext: { wakeCommentIds: commentIds, wakeCommentId: commentId, commentId, source: "issue.comment" } };
+      };
+      const fullyConsumed = Array.from({ length: 6 }, (_, index) => wakePayload(f.assignment.id, [read.id], index));
+      const unreadIds = [[firstUnread.id], [secondUnread.id], [firstUnread.id, secondUnread.id]];
+      const partiallyConsumed = Array.from({ length: 6 }, (_, index) =>
+        wakePayload(f.assignment.id, [...unreadIds[index % unreadIds.length], read.id], index + 6));
+      const untouched = [wakePayload(f.assignment.id, [firstUnread.id], 12), wakePayload(randomUUID(), [read.id], 13)];
+      const wakes = await db.insert(agentWakeupRequests).values([...fullyConsumed, ...partiallyConsumed, ...untouched].map(payload => ({
+        companyId: f.company.id, agentId: f.agent.id, source: "issue_comment", reason: "issue_commented",
+        status: "deferred_issue_execution", updatedAt: new Date(0), payload,
+      }))).returning();
+      const broker = museRunnerBroker(client, { publicOrigin: oauthOrigin });
+      const comments = [{ commentId: read.id, commentUpdatedAt: revision }];
+      const consume = { version: 1, command: "feedback.consume", assignmentId: f.assignment.id, requestId: randomUUID(),
+        historyRequestId, continuationPersisted: true, comments } as const;
+      meter.startLog();
+      const outcome = await broker.act(f.subject, consume);
+      const statements = meter.stopLog();
+      const wakeUpdates = statements.filter(({ sql }) => /\bupdate\s+(?:"[^".]+"\.)?"?agent_wakeup_requests"?\s/i.test(sql));
+      const wakeLock = statements.find(({ sql }) => /from\s+"agent_wakeup_requests".*museAssignmentFollowUp.*for update/is.test(sql));
+      expect(outcome).toEqual({ status: "consumed", comments, superseded: [] });
+
+      const persisted = await db.select().from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, f.company.id), eq(agentWakeupRequests.agentId, f.agent.id)));
+      const byId = new Map(persisted.map(wake => [wake.id, wake]));
+      expect(persisted).toHaveLength(wakes.length);
+      for (const [index, wake] of wakes.entries()) {
+        const saved = byId.get(wake.id)!;
+        if (index < fullyConsumed.length) {
+          expect(saved).toEqual({ ...wake, status: "coalesced", runId: f.runId, finishedAt: saved.updatedAt, updatedAt: expect.any(Date) });
+          expect(saved.updatedAt.getTime()).toBeGreaterThan(wake.updatedAt.getTime());
+        } else if (index < fullyConsumed.length + partiallyConsumed.length) {
+          const remaining = unreadIds[(index - fullyConsumed.length) % unreadIds.length];
+          expect(saved).toEqual({ ...wake, payload: wakePayload(f.assignment.id, remaining, index), updatedAt: expect.any(Date) });
+          expect(saved.updatedAt.getTime()).toBeGreaterThan(wake.updatedAt.getTime());
+        } else {
+          expect(saved).toEqual(wake);
+        }
+      }
+      expect(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.company.id)))
+        .toEqual([{ id: f.runId }]);
+      expect(wakeUpdates).toHaveLength(1);
+      expect(wakeUpdates[0].parameters).toBeLessThanOrEqual(5);
+      expect(wakeLock?.rows).toBe(fullyConsumed.length + partiallyConsumed.length);
+      meter.startLog();
+      expect(await broker.act(f.subject, consume)).toEqual(outcome);
+      expect(meter.stopLog().some(({ sql }) => /\bupdate\s+"?agent_wakeup_requests"?\s/i.test(sql))).toBe(false);
+    } finally {
+      meter.uninstall();
+      await f.detach();
+      await client.$client.end({ timeout: 2 });
+    }
+  });
+
   it.each([
     { clientVersion: MUSE_CLIENT_VERSION, recoverReservation: false },
     { clientVersion: MUSE_CLIENT_VERSION, recoverReservation: true },

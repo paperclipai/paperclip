@@ -221,7 +221,7 @@ type FeedbackState = {
   wakes: Array<Pick<typeof agentWakeupRequests.$inferSelect, "id" | "payload">>;
 };
 
-async function withFeedbackState<T>(db: Db, source: FeedbackScope,
+async function withFeedbackState<T>(db: Db, source: FeedbackScope, commentIds: string[],
   handle: (tx: ExternalAdmissionTransaction, state: FeedbackState) => Promise<T>): Promise<T | undefined> {
   const { withExternalAdmissionGuard } = await import("../modules/external-agents/index.js");
   return db.transaction(async tx => {
@@ -238,7 +238,8 @@ async function withFeedbackState<T>(db: Db, source: FeedbackScope,
     const wakes = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, source.companyId), eq(agentWakeupRequests.agentId, source.agentId),
       isNull(agentWakeupRequests.runId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
-      sql`${agentWakeupRequests.payload}->>'museAssignmentFollowUp' = ${source.id}`))
+      sql`${agentWakeupRequests.payload}->>'museAssignmentFollowUp' = ${source.id}`,
+      sql`(${agentWakeupRequests.payload} #> '{_paperclipWakeContext,wakeCommentIds}') ?| ${sql.param(commentIds)}::text[]`))
       .orderBy(agentWakeupRequests.createdAt, agentWakeupRequests.id).for("update");
     const [locked] = await tx.select({ issueId: heartbeatRuns.nativeIssueId, sessionId: heartbeatRuns.nativeSessionId })
       .from(heartbeatRuns).where(and(runScope, eq(heartbeatRuns.status, "running"), eq(heartbeatRuns.runtimeMode, "native"))).for("update");
@@ -311,18 +312,27 @@ async function applyFeedbackConsumption(tx: ExternalAdmissionTransaction, { bind
           and ${museMailboxItems.references}->>'consumedCommentUpdatedAt' = excluded."references"->>'consumedCommentUpdatedAt'
           and ${museMailboxItems.references}->>'consumedCommentBodySha256' = excluded."references"->>'consumedCommentBodySha256'
         then jsonb_build_object('consumedAt', ${museMailboxItems.references}->'consumedAt') else '{}'::jsonb end` } });
-    const now = new Date();
+    // Keep the existing lock order and update the entire acknowledged set in
+    // one statement. A null replacement keeps the original payload for audit.
+    const changes: Array<{ id: string; payload: Record<string, unknown> | null }> = [];
     for (const wake of wakes) {
       const queued = queuedCommentIdsFromWakePayload(wake.payload);
       const remaining = queued.filter(id => !consumed.has(id));
       if (remaining.length === queued.length) continue;
-      await tx.update(agentWakeupRequests).set({
-        ...(remaining.length ? { payload: withQueuedCommentIdsInWakePayload(wake.payload, remaining) }
-          : { status: "coalesced", runId: assignment.runId, finishedAt: now }),
-        updatedAt: now,
-      }).where(and(eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, assignment.companyId),
-        eq(agentWakeupRequests.status, "deferred_issue_execution")));
+      changes.push({ id: wake.id, payload: remaining.length ? withQueuedCommentIdsInWakePayload(wake.payload, remaining) : null });
     }
+    if (changes.length) await tx.execute(sql`
+      update ${agentWakeupRequests} as wake
+      set payload = coalesce(change.payload, wake.payload),
+          status = case when change.payload is null then 'coalesced' else wake.status end,
+          run_id = case when change.payload is null then ${assignment.runId}::uuid else wake.run_id end,
+          finished_at = case when change.payload is null then statement_timestamp() else wake.finished_at end,
+          updated_at = statement_timestamp()
+      from jsonb_to_recordset(${JSON.stringify(changes)}::jsonb) as change(id uuid, payload jsonb)
+      where wake.id = change.id and wake.company_id = ${assignment.companyId} and wake.agent_id = ${assignment.agentId}
+        and wake.run_id is null and wake.status = 'deferred_issue_execution'
+        and wake.payload->>'museAssignmentFollowUp' = ${assignment.id}
+    `);
   }
   return { comments: comments.map(reference), superseded: rows.filter(row => !consumed.has(row.id)).map(reference) };
 }
@@ -339,7 +349,7 @@ export async function consumeMuseHistoryReceipt(db: Db, operation: typeof museRu
   }).from(museRunnerAssignments).where(and(eq(museRunnerAssignments.id, operation.assignmentId),
     eq(museRunnerAssignments.companyId, operation.companyId)));
   if (!source) return;
-  await withFeedbackState(db, source, async (tx, state) => {
+  await withFeedbackState(db, source, [...delivered.keys()], async (tx, state) => {
     if (state.binding.clientVersion !== MUSE_TASK_ACCESS_CLIENT_VERSION) await applyFeedbackConsumption(tx, state, delivered);
   });
 }
@@ -349,7 +359,7 @@ export async function consumeMuseHistoryReceipt(db: Db, operation: typeof museRu
  */
 export async function acknowledgeMuseFeedback(db: Db, source: FeedbackScope, command: FeedbackConfirmation,
   authorize: (tx: ExternalAdmissionTransaction, state: FeedbackState) => Promise<void>) {
-  const result = await withFeedbackState(db, source, async (tx, state) => {
+  const result = await withFeedbackState(db, source, command.comments.map(comment => comment.commentId), async (tx, state) => {
     if (state.binding.clientVersion !== MUSE_TASK_ACCESS_CLIENT_VERSION) throw forbidden("Muse v11 registration is required for correction acknowledgement.");
     await authorize(tx, state);
     const { requestId, ...input } = command;
