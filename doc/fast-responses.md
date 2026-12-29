@@ -10,7 +10,9 @@ The direct Vercel AI SDK service supports OpenAI Responses, Anthropic Messages, 
 
 Task creation, task comments (including comments submitted with updates), steering and queued follow-ups enqueue at human acceptance boundaries. Shared external chat intake covers the existing Slack, GitHub and other chat connectors; email has its own authorization and publication adapter. Experimental board chat uses the same inference service.
 
-Agent chats do not use fast responses. When Paperclip accepts a person's message in an agent chat, it puts 👀 on the message in the agent's name, in the same transaction. This needs no model or connection. The first text in the chat is the agent's own answer. Paperclip does not add 👀 to slash commands, or when the agent is paused. In personal chats with Dot, Grok Bot and Muse, Paperclip shows run progress while the paired agent prepares its own reply.
+Agent chats do not use fast responses. The first text in the chat is the agent's own answer. While a turn is starting or running, the chat page shows 👀 on the person's latest message after 2 seconds without a sign from the agent. A reply, a reaction, a card or a new task is a sign. The 👀 goes away when the first sign arrives or the turn ends. The page works it out from the thread, so Paperclip stores nothing, calls no model, and shows the same state after a reload. In personal chats with Dot, Grok Bot and Muse, Paperclip shows run progress while the paired agent prepares its own reply.
+
+See the [personal agent playbook](PERSONAL-AGENT-PLAYBOOK.md) for how to verify one saved answer after a correction or retry.
 
 The durable request is unique by `(company_id, source_key)`. The worker runs at most eight pending requests per sweep, receives database work signals, and expires excess work. A claimed request is never regenerated after a restart. A stale claimed request becomes an unknown billing outcome with its reservation retained.
 

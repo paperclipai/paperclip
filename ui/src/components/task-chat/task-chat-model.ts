@@ -551,6 +551,7 @@ export interface TaskChatRuntimeRequestItem {
   id: string;
   kind: "protocol";
   surface: "runtime_request";
+  carried?: boolean;
   runId: string;
   requestId: string;
   requestKind:
