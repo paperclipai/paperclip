@@ -1,0 +1,119 @@
+{
+  "schemaVersion": 1,
+  "slug": "dns-doctor",
+  "name": "DNS Doctor",
+  "description": "Check a domain's email authentication (SPF, DKIM, DMARC), DNS records and propagation, blacklists, and domain and certificate expiry, and get validated fix records, through DNS Doctor's hosted MCP server.",
+  "categories": [
+    "developer",
+    "communication"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/dns-doctor.svg"
+  },
+  "urlPatterns": [
+    "https://dnsdoctor.dev/mcp"
+  ],
+  "docsUrl": "https://dnsdoctor.dev/learn/dmarc-mcp-server",
+  "redirectConstraints": "https-or-loopback-http",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-28",
+    "sourceUrl": "https://dnsdoctor.dev/.well-known/mcp/server-card.json",
+    "read": [
+      "audit_spf_includes",
+      "build_parked_domain_records",
+      "check_bimi",
+      "check_dkim_selector",
+      "check_domain_names",
+      "check_lookalikes",
+      "check_propagation",
+      "check_record",
+      "check_reverse_dns",
+      "count_spf_lookups",
+      "generate_dmarc_record",
+      "get_alerts",
+      "get_domain_records",
+      "get_email_test",
+      "get_lookalikes",
+      "get_readiness",
+      "list_email_tests",
+      "list_my_domains",
+      "lookup_registration",
+      "parse_dmarc_report",
+      "review_senders",
+      "start_monitoring_signup",
+      "validate_dmarc_record"
+    ],
+    "write": [
+      "add_monitored_domain",
+      "build_dmarc_upgrade",
+      "check_domain_verification",
+      "close_alerts",
+      "get_report",
+      "join_agent_mailbox_waitlist",
+      "mark_senders",
+      "scan_domain",
+      "start_email_test",
+      "watch_record_change"
+    ],
+    "destructive": [],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "dns-doctor-default-v1",
+    "version": 1,
+    "text": "When using DNS Doctor, start with scan_domain or get_report and read the verdicts failing-first. A temperror status is transient, not a failure. Present every returned record exactly as returned. When a tool returns record: null, relay its rationale and do not compose a record. SPF findings are diagnose-only: do not propose SPF edits of your own. A person must approve and publish every DNS change; DNS Doctor applies nothing automatically. Monitored domains, alerts, readiness and sender review need the sign-in method. Never ask a person to paste a token or an email address for DNS Doctor."
+  },
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with DNS Doctor",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "whenToUse": "Use browser sign-in when agents need the account's monitored domains, alerts, DMARC readiness and sender review as well as the checks.",
+      "defaults": {
+        "serverUrl": "https://dnsdoctor.dev/mcp",
+        "scopesHint": [
+          "domains:manage",
+          "monitoring:read"
+        ]
+      },
+      "guidanceMd": "Sign in to DNS Doctor and approve access to the account's monitored domains. Paperclip identifies itself to DNS Doctor with its Client ID Metadata Document, so this method needs a Paperclip instance on a public HTTPS address. DNS Doctor does not offer dynamic client registration and has no client ID or secret to enter. On a local instance, use the method without sign-in.",
+      "warnings": [
+        "Browser sign-in needs a Paperclip instance on a public HTTPS address. A local instance can use the method without sign-in.",
+        "DNS Doctor issues no refresh token. The access token is valid for 365 days; sign in again after it ends.",
+        "add_monitored_domain adds a domain to the signed-in account, and watch_record_change sends one email to the account's address. No tool changes a DNS record; a person publishes every record."
+      ],
+      "consoleLinks": {
+        "docs": "https://dnsdoctor.dev/learn/dmarc-mcp-server"
+      },
+      "riskTier": "S2"
+    },
+    {
+      "key": "public-mcp",
+      "label": "Use DNS Doctor without sign-in",
+      "transport": "mcp_remote",
+      "auth": "none",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Use the hosted MCP server without an account for domain checks, record lookups, propagation checks and fix records.",
+      "defaults": {
+        "serverUrl": "https://dnsdoctor.dev/mcp"
+      },
+      "guidanceMd": "This method needs no account and no API key. The domain checks, record lookups, propagation checks, registration lookups, DMARC record tools and the email test work without sign-in and are rate-limited. The server also lists the account tools; they return a sign-in request until you connect with the sign-in method.",
+      "warnings": [
+        "Requests without sign-in are rate-limited by DNS Doctor.",
+        "A scan stores a report for the scanned domain on dnsdoctor.dev. Account tools such as list_my_domains and get_alerts need the sign-in method."
+      ],
+      "consoleLinks": {
+        "docs": "https://dnsdoctor.dev/learn/dmarc-mcp-server"
+      },
+      "riskTier": "S1"
+    }
+  ]
+}
