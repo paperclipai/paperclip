@@ -1543,6 +1543,7 @@ describeEmbeddedPostgres("access service", () => {
   });
 
   it("batches connection grant updates and reauthorization activity logging with constant Postgres statements and waits", async () => {
+    const { secretService } = await import("../services/secrets.js");
     const secrets = secretService(db);
     const measureCleanup = async (sharedGrantCount: number) => {
       const { company, owner } = await createCompanyWithOwner(db);
