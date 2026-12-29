@@ -2578,11 +2578,21 @@ function inlineAgentFileMimeType(filename: string): string | null {
     return Number.isFinite(parsed) ? parsed : null;
   }
 
-  function parseSchedulerHeartbeatPolicy(runtimeConfig: unknown) {
+    function parseSchedulerHeartbeatPolicy(runtimeConfig: unknown) {
     const heartbeat = asRecord(asRecord(runtimeConfig)?.heartbeat) ?? {};
+    const enabled = parseBooleanLike(heartbeat.enabled) ?? false;
+    const rawInterval = heartbeat.intervalSec;
+    const intervalUnset =
+      rawInterval === undefined ||
+      rawInterval === null ||
+      (typeof rawInterval === "string" && rawInterval.trim() === "");
+    const intervalSec = intervalUnset
+      ? enabled ? 300 : 0
+      : parseNumberLike(rawInterval) ?? 0;
+
     return {
-      enabled: parseBooleanLike(heartbeat.enabled) ?? false,
-      intervalSec: Math.max(0, parseNumberLike(heartbeat.intervalSec) ?? 0),
+      enabled,
+      intervalSec: Math.max(0, intervalSec),
     };
   }
 

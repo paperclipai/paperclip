@@ -10,6 +10,7 @@ const HEARTBEAT_MAX_CONCURRENT_RUNS_MIN = 1;
 const HEARTBEAT_MAX_CONCURRENT_RUNS_MAX = 50;
 const TIMER_ACTIONABLE_ISSUE_STATUSES = ["todo", "in_progress"] as const;
 const SINGLE_RUN_RUNNER_PROVIDERS = ["openai_dot", "grok_bot", "muse"];
+const HEARTBEAT_INTERVAL_SEC_DEFAULT = 300;
 
 function normalizeMaxConcurrentRuns(value: unknown) {
   const parsed = Math.floor(
@@ -46,6 +47,7 @@ export function heartbeatTimerPolicyIsWellFormed(agent: typeof agents.$inferSele
   for (const key of ["intervalSec", "maxConcurrentRuns", "maxDailyRuns", "dailyRunLimit", "dailyRunCap", "maxRunsPerDay",
     "maxDailyCostCents", "dailyCostCentsLimit", "dailySpendCentsLimit", "dailyBudgetCents"]) {
     const v = heartbeat[key];
+    if (key === "intervalSec" && typeof v === "string" && v.trim() === "") continue;
     if (v !== undefined && v !== null && v !== "" && (typeof v !== "number" || !Number.isFinite(v) || v < 0)) return false;
   }
   return true;
@@ -59,10 +61,18 @@ export function isHeartbeatConcurrencyConfigurable(agent: Pick<typeof agents.$in
 export function parseHeartbeatPolicy(agent: typeof agents.$inferSelect) {
   const runtimeConfig = parseObject(agent.runtimeConfig);
   const heartbeat = parseObject(runtimeConfig.heartbeat);
+  const enabled = asBoolean(heartbeat.enabled, false);
+  const rawInterval = heartbeat.intervalSec;
+  const intervalUnset =
+    rawInterval === undefined ||
+    rawInterval === null ||
+    (typeof rawInterval === "string" && rawInterval.trim() === "");
+  const fallbackIntervalSec =
+    enabled && intervalUnset ? HEARTBEAT_INTERVAL_SEC_DEFAULT : 0;
 
   return {
-    enabled: asBoolean(heartbeat.enabled, false),
-    intervalSec: Math.max(0, asNumber(heartbeat.intervalSec, 0)),
+    enabled,
+    intervalSec: Math.max(0, asNumber(rawInterval, fallbackIntervalSec)),
     wakeOnDemand: isHeartbeatWakeOnDemandEnabled(agent),
     maxConcurrentRuns: isHeartbeatConcurrencyConfigurable(agent) ? normalizeMaxConcurrentRuns(heartbeat.maxConcurrentRuns) : 1,
     skipTimerWhenNoActionableWork: asBoolean(
