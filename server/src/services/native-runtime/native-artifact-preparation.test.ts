@@ -22,13 +22,14 @@ const metadata = {
 async function fixture(input: {
   concurrent?: boolean;
   imageBinInPath?: boolean;
+  workspaceName?: string;
   before?: (request: Request) => Promise<void>;
 } = {}) {
   const root = await mkdtemp(join(tmpdir(), "native-artifact-preparation-"));
   roots.push(root);
   const home = join(root, "home");
   const bin = join(home, ".local", "bin");
-  const cwd = join(root, "workspace");
+  const cwd = join(root, input.workspaceName ?? "workspace");
   await mkdir(bin, { recursive: true });
   await mkdir(cwd);
   const runnerSource = join(bin, "paperclip-runnerd");
@@ -215,7 +216,7 @@ describe("remote external Runner artifact preparation", () => {
   it.each(["grok_bot_mcp", "openai_dot_mcp", "muse_external_v1"] as const)(
     "keeps the exact retained runnerd for %s without uploading",
     async requiredProvider => {
-      const f = await externalFixture();
+      const f = await externalFixture({ workspaceName: "workspace with 'quotes' and $shell" });
       await rm(f.runnerSource);
       const bin = dirname(f.remoteBinary);
       await mkdir(bin, { recursive: true });
@@ -224,6 +225,7 @@ describe("remote external Runner artifact preparation", () => {
       const original = await lstat(f.remoteBinary);
       await prepareRemoteExternalRunnerArtifact({ ...f.options, requiredProvider });
       expect(f.requests.some(request => request.stdin)).toBe(false);
+      expect(f.requests).toHaveLength(2);
       expect((await lstat(f.remoteBinary)).ino).toBe(original.ino);
     },
   );
@@ -309,20 +311,35 @@ describe("remote external Runner artifact preparation", () => {
       .rejects.toThrow("runner_remote_dot_capability_missing");
     expect(f.requests.some(request => request.stdin)).toBe(false);
 
-    await writeFile(f.runnerSource, f.script);
-    await writeFile(f.options.runnerBinary, f.script);
-    const original = f.options.runner.execute;
+    const changingScript = `${f.script}printf '%s\\n' 'changed after metadata' > "$0"\n`;
+    await writeFile(f.runnerSource, changingScript);
+    await writeFile(f.options.runnerBinary, changingScript);
+    const changingDigest = `sha256:${createHash("sha256").update(changingScript).digest("hex")}`;
+    await expect(prepareRemoteExternalRunnerArtifact({ ...f.options, expectedDigest: changingDigest })).rejects.toThrow("digest mismatch");
+    expect(f.requests.some(request => request.stdin)).toBe(false);
+  });
+
+  it("rejects malformed metadata even when the final digest matches", async () => {
+    const f = await externalFixture();
+    const invalidScript = f.script.replace("printf '%s\\n'", "printf '%b\\n'")
+      .replace("runnerd-build-metadata", "runnerd-\\000build-metadata");
+    await writeFile(f.runnerSource, invalidScript);
+    await writeFile(f.options.runnerBinary, invalidScript);
+    const expectedDigest = `sha256:${createHash("sha256").update(invalidScript).digest("hex")}`;
+    await expect(prepareRemoteExternalRunnerArtifact({ ...f.options, expectedDigest })).rejects.toThrow(SyntaxError);
+  });
+
+  it("rejects truncated metadata with its original digest footer", async () => {
+    const f = await externalFixture();
     const runner = {
       ...f.options.runner,
       async execute(request: Request) {
-        if (request.args?.[2] === "paperclip-dot-artifact") {
-          await writeFile(f.remoteBinary, "changed after metadata");
-        }
-        return original(request);
+        const result = await f.options.runner.execute(request);
+        if (request.args?.[2] !== "paperclip-dot-artifact") return result;
+        return { ...result, stdout: result.stdout.replace("\n\npaperclip-artifact-v1", "\npaperclip-artifact-v1") };
       },
     };
-    await expect(prepareRemoteExternalRunnerArtifact({ ...f.options, runner })).rejects.toThrow("digest mismatch");
-    expect(f.requests.some(request => request.stdin)).toBe(false);
+    await expect(prepareRemoteExternalRunnerArtifact({ ...f.options, runner })).rejects.toThrow("runner_remote_artifact_metadata_invalid");
   });
 
   it("keeps the existing SSH staging path when the image binary matches", async () => {
@@ -344,6 +361,8 @@ describe("remote external Runner artifact preparation", () => {
     await prepareRemoteExternalRunnerArtifact({ ...f.options, recovery: "reattach_verified" });
     expect(f.requests).toEqual([]);
     await expect(prepareRemoteExternalRunnerArtifact({ ...f.options, recovery: "reattach_unverified" })).rejects.toBeDefined();
-    expect(f.requests.map(request => request.command)).toEqual([f.remoteBinary]);
+    expect(f.requests).toHaveLength(1);
+    expect(f.requests[0]?.stdin).toBeUndefined();
+    await expect(lstat(f.remoteBinary)).rejects.toMatchObject({ code: "ENOENT" });
   });
 });
