@@ -1,5 +1,6 @@
 import type { AdapterBillingType } from "@paperclipai/adapter-utils";
 import { parseObject } from "@paperclipai/adapter-utils/server-utils";
+import { isClaudeModelId } from "./model-order.js";
 
 export function resolveManagedApiKeyBilling(
   config: Record<string, unknown>,
@@ -36,4 +37,26 @@ export function resolveEnvBillingIdentity(
     biller: bedrock ? "aws_bedrock" : "anthropic",
     billingType,
   };
+}
+
+interface ServedRecord {
+  provider?: string | null;
+  biller?: string | null;
+  model?: string | null;
+  usageByModel?: Array<{ model: string }>;
+  resultJson?: Record<string, unknown> | null;
+}
+
+/**
+ * Claude Code can point at an Anthropic-compatible gateway that serves other
+ * models. When no model the session reports is a Claude model, Paperclip cannot
+ * tell who served the run, so it records the provider and biller as unknown.
+ */
+export function labelServedProvider<T extends ServedRecord>(record: T): T {
+  if (record.provider !== "anthropic") return record;
+  const reported = record.usageByModel?.map((part) => part.model)
+    ?? Object.keys(parseObject(record.resultJson?.modelUsage));
+  const models = reported.length > 0 ? reported : [record.model ?? ""];
+  const servedByOther = models.every((model) => model.trim() && model !== "mixed" && !isClaudeModelId(model));
+  return servedByOther ? { ...record, provider: "unknown", biller: "unknown" } : record;
 }

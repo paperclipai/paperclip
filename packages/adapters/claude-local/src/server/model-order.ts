@@ -64,6 +64,15 @@ export function parseClaudeModelId(id: string): ClaudeModelKey | null {
   return null;
 }
 
+const ALIAS_RE = new RegExp(`^(${FAMILY_PATTERN})$`);
+
+/** True for a Claude model id or a Claude Code family alias (`opus`, `sonnet[1m]`). */
+export function isClaudeModelId(id: string): boolean {
+  // Vertex ids pin a snapshot with `@`: claude-opus-4-1@20250805.
+  const bare = id.trim().toLowerCase().replace(/@\d{8}$/, "");
+  return parseClaudeModelId(bare) !== null || ALIAS_RE.test(bare.replace(/\[1m\]$/, ""));
+}
+
 function compareVersions(a: ClaudeModelKey, b: ClaudeModelKey): number {
   return a.major - b.major || a.minor - b.minor;
 }
