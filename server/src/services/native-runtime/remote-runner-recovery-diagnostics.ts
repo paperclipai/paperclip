@@ -433,6 +433,7 @@ export interface StoppedPluginTaskStatusSummary {
   phase: string;
   exitCode?: number;
   sessionStateAvailable?: boolean;
+  errorCode?: string;
 }
 
 export function formatStoppedPluginTaskStatus(
@@ -444,6 +445,7 @@ export function formatStoppedPluginTaskStatus(
     `phase=${status.phase}`,
     `exitCode=${status.exitCode ?? "unreported"}`,
     `sessionStateAvailable=${status.sessionStateAvailable ?? "unreported"}`,
+    ...(status.errorCode ? [`providerErrorCode=${status.errorCode}`] : []),
     `durableState=${durableState}`,
   ].join("\n");
 }
@@ -520,6 +522,7 @@ export function formatStoppedPluginTaskCompletionDiagnostic(input: {
     `exitCode=${typeof input.status.exitCode === "number" ? String(input.status.exitCode) : "unreported"}`,
     `sessionStateAvailable=${typeof input.status.sessionStateAvailable === "boolean" ? String(input.status.sessionStateAvailable) : "unknown"}`,
   ];
+  if (input.status.errorCode) parts.push(`providerErrorCode=${input.status.errorCode}`);
   if (input.durableState !== "not_retained" && input.durableState !== "read") {
     parts.push(`durableState=${input.durableState}`);
   }
