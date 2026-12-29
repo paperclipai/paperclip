@@ -767,9 +767,21 @@ export const resolveIssueRecoveryActionSchema = z
     outcome: z.enum(RESOLVE_ISSUE_RECOVERY_ACTION_OUTCOMES),
     sourceIssueStatus: z.enum(ISSUE_STATUSES),
     resolutionNote: multilineTextSchema.optional().nullable(),
+    legacyHoldOnly: z.literal(true).optional(),
   })
   .strict()
   .superRefine((value, ctx) => {
+    if (value.legacyHoldOnly) {
+      if (!value.actionId || value.outcome !== "restored" || !value.executionReconciliation) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["legacyHoldOnly"],
+          message:
+            "Legacy hold reconciliation requires the exact recovery action, a restored outcome, and recorded execution evidence",
+        });
+      }
+      return;
+    }
     if (value.workspaceBaseRef && (!value.actionId || value.outcome !== "restored" || value.sourceIssueStatus !== "todo" || value.executionReconciliation)) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["workspaceBaseRef"], message: "Branch repair must retry the exact recovery action" });
     }
