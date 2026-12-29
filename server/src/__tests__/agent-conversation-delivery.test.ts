@@ -6,7 +6,7 @@ import { conflict } from "../errors.js";
 import { saveChatSettings } from "../services/chat-settings.js";
 import { deliverConversationComments, heldConversationComments, undeliveredConversationComments } from "../services/agent-conversations.js";
 import { conversationDecisionReceiptsService } from "../services/conversation-decision-receipts.js";
-import { chatCompletionDeliveryService, chatCompletionInstruction, followTaskFromChat, prepareChatCompletionTurn } from "../services/chat-completion-delivery.js";
+import { chatCompletionDeliveryService, chatCompletionInstruction, followTaskFromChat, prepareChatCompletionTurn, recordChatCompletion } from "../services/chat-completion-delivery.js";
 import { agentReplyTarget } from "../services/comment-replies.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -343,6 +343,36 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(await f.links()).toEqual([]);
       expect(await f.reports()).toEqual([]);
     }
+  });
+
+  it("keeps a private subtask out of the chat's reports", async () => {
+    const f = await handedOffWithSubtask("in_progress");
+    const [owner] = await db.insert(agents).values({ companyId: f.companyId, name: "Private worker", adapterType: "process" }).returning();
+    await db.update(issues).set({ visibility: "private", assigneeAgentId: owner!.id, responsibleUserId: "someone-else" }).where(eq(issues.id, f.subtask.id));
+    await issueService(db).update(f.task.id, { status: "done" });
+    const [report] = await db.select().from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.taskId, f.task.id));
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "queued", contextSnapshot: { issueId: f.chat.id,
+      wakeReason: "chat_task_completed", chatCompletionDeliveryIds: [report!.id], conversationSessionGeneration: 0 } }).returning();
+    const { contextSnapshot } = await prepareChatCompletionTurn(db, run!);
+    expect(JSON.stringify(contextSnapshot)).toContain(f.task.identifier!);
+    expect(JSON.stringify(contextSnapshot)).not.toContain(f.subtask.identifier!);
+    await issueService(db).update(f.subtask.id, { status: "done" });
+    expect(await f.links()).toEqual([]);
+    expect(await f.reports()).toEqual([]);
+  });
+
+  it("reports a subtask that finishes while its parent's completion is being saved", async () => {
+    const f = await handedOffWithSubtask("in_progress");
+    let subtaskDone: Promise<unknown> = Promise.resolve();
+    await db.transaction(async tx => {
+      const [done] = await tx.update(issues).set({ status: "done" }).where(eq(issues.id, f.task.id)).returning();
+      await recordChatCompletion(tx, f.task, done!);
+      subtaskDone = issueService(db).update(f.subtask.id, { status: "done" });
+      await vi.waitFor(async () => expect(Array.from(await db.execute(
+        sql`select 1 from pg_locks where locktype = 'advisory' and not granted`))).toHaveLength(1), { timeout: 5_000 });
+    });
+    await subtaskDone;
+    expect(await f.reports()).toMatchObject([{ outcome: "done", status: "pending" }]);
   });
 
   it("reports a subtask that stops after its parent finished", async () => {

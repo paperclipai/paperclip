@@ -9,6 +9,7 @@ import { chatUpdateIsDue, DEFAULT_CHAT_UPDATE_LEVEL, extractIssueReferenceMatche
 import { appendHeartbeatRunEventBatch } from "./heartbeat-run-events.js";
 import { inUuidArray } from "../database-id-filter.js";
 import { conflict, forbidden, notFound } from "../errors.js";
+import { issueReadSqlCondition } from "./authorization.js";
 import { handoffSourceMessage } from "./comment-replies.js";
 import { loadTaskGroupFacts } from "./task-groups.js";
 import { chatUpdateTiming, findCheckIns, isHandedOffRun, loadChatPace, loadRunningTaskIds, loadTaskIdsWithWaitingWake, workRunsCondition } from "./chat-update-timing.js";
@@ -117,16 +118,33 @@ const REPORTED_STATUSES: Partial<Record<string, ChatTaskOutcome>> = {
   done: "done", blocked: "blocked", in_review: "in_review", cancelled: "cancelled",
 };
 
+type ChatReader = { companyId: string; agentId: string; userId: string | null };
+
+async function readableInChat(tx: Connection, { companyId, agentId, userId }: ChatReader) {
+  return and(await issueReadSqlCondition(tx, { type: "agent", agentId, companyId }),
+    userId ? await issueReadSqlCondition(tx, { type: "board", userId }) : undefined);
+}
+
+async function lockSubtaskReports(tx: Connection, parentId: string) {
+  await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`paperclip:chat-subtask-reports:${parentId}`}, 0))`);
+}
+
 async function followLateSubtasks(tx: Connection, subtasks: SQL | undefined) {
-  const parent = alias(issues, "finished_parent"), own = alias(handoffs, "own_handoff");
-  const rows = await tx.select({ taskId: issues.id, companyId: issues.companyId, conversationId: handoffs.conversationId, agentId: handoffs.agentId,
-    sessionGeneration: handoffs.sessionGeneration, sourceCommentId: handoffs.sourceCommentId }).from(issues)
+  const parent = alias(issues, "finished_parent"), own = alias(handoffs, "own_handoff"), chat = alias(issues, "following_chat");
+  const candidates = await tx.select({ taskId: issues.id, companyId: issues.companyId, conversationId: handoffs.conversationId, agentId: handoffs.agentId,
+    sessionGeneration: handoffs.sessionGeneration, sourceCommentId: handoffs.sourceCommentId, userId: chat.conversationUserId }).from(issues)
     .innerJoin(parent, and(eq(parent.id, issues.parentId), eq(parent.companyId, issues.companyId), eq(parent.status, "done")))
     .innerJoin(handoffs, and(eq(handoffs.taskId, parent.id), eq(handoffs.companyId, parent.companyId)))
+    .innerJoin(chat, and(eq(chat.id, handoffs.conversationId), eq(chat.companyId, handoffs.companyId)))
     .where(and(subtasks, isNull(issues.conversationAgentId), isNull(issues.hiddenAt),
       notExists(tx.select({ taskId: own.taskId }).from(own).where(eq(own.taskId, issues.id)))));
-  if (!rows.length) return [];
-  return tx.insert(handoffs).values(rows.map(row => ({ ...row, origin: "followed" as const }))).onConflictDoNothing().returning();
+  const rows: (typeof handoffs.$inferInsert)[] = [];
+  for (const { userId, ...link } of candidates) {
+    const [readable] = await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.id, link.taskId), eq(issues.companyId, link.companyId),
+      await readableInChat(tx, { ...link, userId })));
+    if (readable) rows.push({ ...link, origin: "followed" });
+  }
+  if (rows.length) await tx.insert(handoffs).values(rows).onConflictDoNothing();
 }
 
 /** Must run on the same transaction as status projection (including native arbitration). */
@@ -138,10 +156,15 @@ export async function recordChatCompletion(tx: Connection, before: Issue, after:
     eq(deliveries.companyId, after.companyId), inArray(deliveries.status, [...pending])));
   const outcome = REPORTED_STATUSES[after.status];
   if (!outcome) return false;
-  const [own] = await tx.select().from(handoffs).where(and(eq(handoffs.taskId, after.id), eq(handoffs.companyId, after.companyId)));
-  const handoff = own ?? (after.parentId
-    ? (await followLateSubtasks(tx, and(eq(issues.id, after.id), eq(issues.companyId, after.companyId))))[0] : undefined);
+  const findHandoff = () => tx.select().from(handoffs).where(and(eq(handoffs.taskId, after.id), eq(handoffs.companyId, after.companyId))).then(rows => rows[0]);
+  let handoff = await findHandoff();
+  if (!handoff && after.parentId) {
+    await lockSubtaskReports(tx, after.parentId);
+    await followLateSubtasks(tx, and(eq(issues.id, after.id), eq(issues.companyId, after.companyId)));
+    handoff = await findHandoff();
+  }
   if (!handoff) return false;
+  if (outcome === "done") await lockSubtaskReports(tx, after.id);
   if (outcome !== "done" && (actor.userId || await isConversationRun(tx, handoff, actor.runId))) return false;
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatCompletion);
   await tx.insert(deliveries).values({ companyId: after.companyId, taskId: after.id, statusVersion: after.statusVersion, outcome,
@@ -258,8 +281,9 @@ async function supersede(tx: Connection, deliveryIds: string[]) {
   if (deliveryIds.length) await tx.update(deliveries).set({ status: "superseded" }).where(inArray(deliveries.id, deliveryIds));
 }
 
-async function taskResults(tx: Connection, { companyId, conversationUserId: viewerUserId }: Pick<Issue, "companyId" | "conversationUserId">, entries: readonly { task: Issue; outcome: ChatTaskOutcome }[]) {
+async function taskResults(tx: Connection, reader: ChatReader, entries: readonly { task: Issue; outcome: ChatTaskOutcome }[]) {
   if (!entries.length) return [];
+  const { companyId, userId: viewerUserId } = reader;
   const taskIds = entries.map(entry => entry.task.id);
   // Never copy worker-authored titles, comments or document bodies into the
   // source agent's instructions. These links and lifecycle facts are generated
@@ -283,7 +307,8 @@ async function taskResults(tx: Connection, { companyId, conversationUserId: view
       .innerJoin(ranked, eq(ranked.id, issueThreadInteractions.id)).where(lte(ranked.position, 20))
       .orderBy(desc(issueThreadInteractions.resolvedAt), desc(issueThreadInteractions.id)),
     finishedIds.length ? tx.select({ id: issues.id, identifier: issues.identifier, status: issues.status, parentId: issues.parentId }).from(issues)
-      .where(and(eq(issues.companyId, companyId), inArray(issues.parentId, finishedIds), notInArray(issues.status, ["done", "cancelled"]), isNull(issues.hiddenAt)))
+      .where(and(eq(issues.companyId, companyId), inArray(issues.parentId, finishedIds), notInArray(issues.status, ["done", "cancelled"]), isNull(issues.hiddenAt),
+        await readableInChat(tx, reader)))
       .orderBy(asc(issues.createdAt), asc(issues.id)).limit(OPEN_SUBTASK_LIMIT) : [],
   ]);
   const subtaskFacts = await loadTaskGroupFacts(tx, { companyId, viewerUserId, taskIds: openSubtasks.map(subtask => subtask.id) });
@@ -436,10 +461,11 @@ export async function prepareChatCompletionTurn(db: Db, run: Run): Promise<Run> 
   return db.transaction(async tx => {
     const [source] = await tx.select().from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId))).for("update");
     if (!source) return run;
+    const reader = { companyId: run.companyId, agentId: run.agentId, userId: source.conversationUserId };
     if (source.originKind === "onboarding_first_task" && run.contextSnapshot?.wakeReason === "issue_children_completed") {
       const children = await tx.select().from(issues).where(and(eq(issues.companyId, run.companyId), eq(issues.parentId, source.id), eq(issues.status, "done"))).orderBy(issues.createdAt).limit(20);
       const contextSnapshot = { ...run.contextSnapshot, onboardingCompletion: true,
-        chatCompletionUpdates: await taskResults(tx, source, children.map(task => ({ task, outcome: "done" as const }))) };
+        chatCompletionUpdates: await taskResults(tx, reader, children.map(task => ({ task, outcome: "done" as const }))) };
       await tx.update(heartbeatRuns).set({ contextSnapshot }).where(eq(heartbeatRuns.id, run.id));
       return { ...run, contextSnapshot };
     }
@@ -467,7 +493,7 @@ export async function prepareChatCompletionTurn(db: Db, run: Run): Promise<Run> 
       else news.push(row);
     }
     const accepted = news.map(row => row.delivery.id);
-    const updates = await taskResults(tx, source, news.map(row => ({ task: row.task, outcome: row.delivery.outcome })));
+    const updates = await taskResults(tx, reader, news.map(row => ({ task: row.task, outcome: row.delivery.outcome })));
     if (accepted.length) await tx.update(deliveries).set({ status: "queued", targetRunId: run.id }).where(inArray(deliveries.id, accepted));
     if (accepted.length === 0 && reported.length > 0) {
       const contextSnapshot = { ...run.contextSnapshot, chatCompletionDeliveryIds: [], chatCompletionAlreadyReported: reported };
@@ -479,7 +505,7 @@ export async function prepareChatCompletionTurn(db: Db, run: Run): Promise<Run> 
     const catchUp = news.some(row => row.delivery.heldFor === "away") && chatUpdateIsDue(preference?.level ?? DEFAULT_CHAT_UPDATE_LEVEL, "still_running");
     const stillRunning = catchUp ? await runningHandoffs(tx, source, news.map(row => row.task.id)) : [];
     const contextSnapshot = { ...run.contextSnapshot, chatCompletionDeliveryIds: accepted, chatCompletionUpdates: updates,
-      chatStillRunning: await taskResults(tx, source, stillRunning.map(task => ({ task, outcome: "still_running" as const }))),
+      chatStillRunning: await taskResults(tx, reader, stillRunning.map(task => ({ task, outcome: "still_running" as const }))),
       chatUpdateNote: preference?.note ?? null };
     await tx.update(heartbeatRuns).set({ contextSnapshot }).where(eq(heartbeatRuns.id, run.id));
     return { ...run, contextSnapshot };
