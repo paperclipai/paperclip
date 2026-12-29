@@ -365,7 +365,7 @@ async function recordedRequest(
         eq(activityLog.entityId, input.issueId),
         eq(activityLog.actorType, "user"),
         eq(activityLog.actorId, issueComments.authorUserId),
-        sql`${activityLog.details}->>'commentId' = ${issueComments.id}::text`,
+        sql`${activityLog.details} @> jsonb_build_object('commentId', ${issueComments.id})`,
       ),
     )
     .where(
