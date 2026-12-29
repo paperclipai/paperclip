@@ -708,6 +708,7 @@ describe("agentRunFailureCause", () => {
     [{ errorCode: "provider_request_timeout", providerFailureCategory: null }, "provider_error"],
     [{ errorCode: "provider_request_protocol_error", providerFailureCategory: null }, "provider_error"],
     [{ errorCode: "provider_frame_too_large", providerFailureCategory: null }, "provider_error"],
+    [{ errorCode: "provider_input_limit_exceeded", providerFailureCategory: null }, "provider_error"],
     [{ errorCode: "provider_session_open_timeout", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "workspace_worktree_requires_project", providerFailureCategory: null }, "platform_error"],
     [{ errorCode: "workspace_verification_cleanup_pending", providerFailureCategory: null }, "platform_error"],

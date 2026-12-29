@@ -514,55 +514,9 @@ describe("Search, Approvals, ApprovalDetail, Companies, BoardChat, Responsibilit
     expect(state.usePageContentReady.mock.calls.at(-1)?.[2]).toEqual({ enabled: true });
   });
 
-  it("gates ResponsibilityDetail across experimental settings, legacy detail/error, and coordination delegation", async () => {
-    const experimentalReq = deferred<{ enableRecords: boolean }>();
-    const detailReq = deferred<Record<string, unknown>>();
-    state.getExperimental.mockReturnValue(experimentalReq.promise);
-    state.getResponsibility.mockReturnValue(detailReq.promise);
-    await renderPage(
-      <MemoryRouter initialEntries={["/responsibilities/resp-1"]}>
-        <Routes><Route path="/responsibilities/:responsibilityId" element={<ResponsibilityDetail />} /></Routes>
-      </MemoryRouter>,
-    );
-    expect(state.usePageContentReady.mock.calls.at(-1)?.[0]).toBe(false);
-
-    await act(async () => {
-      experimentalReq.resolve({ enableRecords: false });
-      await experimentalReq.promise;
-    });
-    await vi.waitFor(() => expect(state.getResponsibility).toHaveBeenCalledWith("resp-1"));
-    expect(state.usePageContentReady.mock.calls.filter((c) => c[2]?.enabled !== false).at(-1)?.[0]).toBe(false);
-
-    await act(async () => {
-      detailReq.resolve({ id: "resp-1", companyId: "company-1", ownerUserId: "user-1", title: "Release quality", status: "active" });
-      await detailReq.promise;
-    });
-    await vi.waitFor(() => {
-      expect(container.querySelector('[data-testid="responsibility-detail-body"]')?.textContent).toBe("Release quality");
-      expect(state.usePageContentReady.mock.calls.filter((c) => c[2]?.enabled !== false).at(-1)?.[0]).toBe(true);
-    });
-
-    state.getExperimental.mockResolvedValue({ enableRecords: false });
-    state.getResponsibility.mockRejectedValue(new ApiError("boom", 500, { error: "boom" }));
-    queryClient.clear();
-    await act(async () => root.unmount());
-    root = createRoot(container);
-    await renderPage(
-      <MemoryRouter initialEntries={["/responsibilities/resp-err"]}>
-        <Routes><Route path="/responsibilities/:responsibilityId" element={<ResponsibilityDetail />} /></Routes>
-      </MemoryRouter>,
-    );
-    await vi.waitFor(() => {
-      expect(container.querySelector('[data-query-view="error"]')).not.toBeNull();
-      expect(state.usePageContentReady.mock.calls.filter((c) => c[2]?.enabled !== false).at(-1)?.[0]).toBe(true);
-    });
-
+  it("delegates ResponsibilityDetail readiness to coordination view", async () => {
     const coordinationReq = deferred<Record<string, unknown>>();
-    state.getExperimental.mockResolvedValue({ enableRecords: true });
     state.getCoordinationOverview.mockReturnValue(coordinationReq.promise);
-    queryClient.clear();
-    await act(async () => root.unmount());
-    root = createRoot(container);
     await renderPage(
       <MemoryRouter initialEntries={["/responsibilities/resp-1"]}>
         <Routes><Route path="/responsibilities/:responsibilityId" element={<ResponsibilityDetail />} /></Routes>
