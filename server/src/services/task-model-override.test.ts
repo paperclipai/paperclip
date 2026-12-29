@@ -268,7 +268,9 @@ describe("resolveTaskAssigneeAdapterOverrides", () => {
           provider: "acpx",
           acpxAgent: "antigravity",
           model: "gemini-3.1-pro-low",
-          managedAiConnection: { method: "subscription" },
+        },
+        runtimeConfig: {
+          aiConnection: { provider: "google", method: "subscription", mode: "delegated" },
         },
       },
       { reasoningEffort: "high" },
@@ -279,6 +281,27 @@ describe("resolveTaskAssigneeAdapterOverrides", () => {
       },
     });
     expect(proLowHigh?.applied.reasoningEffort).toBe("high");
+
+    const flashLegacyMax = await resolveTaskAssigneeAdapterOverrides(
+      {
+        adapterType: "paperclip_runner",
+        adapterConfig: {
+          provider: "acpx",
+          acpxAgent: "antigravity",
+          model: "gemini-3.5-flash-low",
+        },
+        runtimeConfig: {
+          aiConnection: { provider: "google", method: "subscription", mode: "delegated" },
+        },
+      },
+      { reasoningEffort: "max" },
+    );
+    expect(flashLegacyMax?.assigneeAdapterOverrides).toEqual({
+      adapterConfig: {
+        model: "gemini-3-flash-agent",
+      },
+    });
+    expect(flashLegacyMax?.applied.reasoningEffort).toBe("high");
 
     const effortSuffix = await resolveTaskAssigneeAdapterOverrides(
       {

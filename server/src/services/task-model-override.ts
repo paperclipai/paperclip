@@ -18,6 +18,7 @@ import { listAdapterModels } from "../adapters/registry.js";
 export interface AgentModelRuntimeTarget {
   adapterType: string;
   adapterConfig?: Record<string, unknown> | null;
+  runtimeConfig?: Record<string, unknown> | null;
 }
 
 export interface AgentModelRuntimeSummary {
@@ -167,12 +168,16 @@ const ANTIGRAVITY_LEGACY_FAMILY_LEVELS: Readonly<Record<string, readonly Antigra
   "gemini-3.5-flash": ["low", "medium", "high"],
 };
 
-function resolveAntigravityCatalog(config: Record<string, unknown>): "server" | "account" | null {
-  const managed = config.managedAiConnection;
-  if (managed && typeof managed === "object" && !Array.isArray(managed)) {
-    const method = readTrimmedString((managed as Record<string, unknown>).method);
-    if (method === "subscription") return "account";
-    if (method === "api_key") return "server";
+function resolveAntigravityCatalog(
+  config: Record<string, unknown>,
+  runtimeConfig: Record<string, unknown>,
+): "server" | "account" | null {
+  for (const source of [runtimeConfig.aiConnection, config.managedAiConnection]) {
+    if (source && typeof source === "object" && !Array.isArray(source)) {
+      const method = readTrimmedString((source as Record<string, unknown>).method);
+      if (method === "subscription") return "account";
+      if (method === "api_key") return "server";
+    }
   }
   return null;
 }
@@ -261,6 +266,7 @@ export async function resolveTaskAssigneeAdapterOverrides(
   }
 
   const config = asConfigRecord(agent?.adapterConfig);
+  const runtimeConfig = asConfigRecord(agent?.runtimeConfig);
   const adapterType = agent?.adapterType ?? "paperclip_runner";
   const catalogAdapter = resolveCatalogAdapterType(adapterType, config);
   const currentModel = readTrimmedString(config.model);
@@ -285,7 +291,7 @@ export async function resolveTaskAssigneeAdapterOverrides(
       const resolvedAg = resolveAntigravityModelForEffort(
         baseModel,
         requestedEffort,
-        resolveAntigravityCatalog(config),
+        resolveAntigravityCatalog(config, runtimeConfig),
       );
       if (resolvedAg) {
         resolvedModel = resolvedAg.model;

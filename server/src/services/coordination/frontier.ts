@@ -686,16 +686,29 @@ export async function createCoordinatedTasks(
       .filter((t) => t.assigneeAgentId && (t.model || t.modelTier === "frontier" || t.reasoningEffort))
       .map((t) => t.assigneeAgentId as string),
   )];
-  const agentById = new Map<string, { adapterType: string; adapterConfig: Record<string, unknown> | null }>();
+  const agentById = new Map<
+    string,
+    {
+      adapterType: string;
+      adapterConfig: Record<string, unknown> | null;
+      runtimeConfig: Record<string, unknown> | null;
+    }
+  >();
   if (overrideAssigneeIds.length > 0) {
     const rows = await db
-      .select({ id: agents.id, adapterType: agents.adapterType, adapterConfig: agents.adapterConfig })
+      .select({
+        id: agents.id,
+        adapterType: agents.adapterType,
+        adapterConfig: agents.adapterConfig,
+        runtimeConfig: agents.runtimeConfig,
+      })
       .from(agents)
       .where(and(eq(agents.companyId, companyId), inArray(agents.id, overrideAssigneeIds)));
     for (const row of rows) {
       agentById.set(row.id, {
         adapterType: row.adapterType,
         adapterConfig: (row.adapterConfig as Record<string, unknown> | null) ?? null,
+        runtimeConfig: (row.runtimeConfig as Record<string, unknown> | null) ?? null,
       });
     }
   }
