@@ -6,6 +6,7 @@ import {
   applyLiveManagedInstanceConfig,
   getManagedInstanceConfig,
   MANAGED_CONFIG_ENV_KEY,
+  prepareLiveManagedInstanceConfig,
   resetLiveManagedInstanceConfigForTests,
 } from "../services/managed-config.js";
 import { getHiddenSettings, HIDDEN_SETTINGS_ENV_KEY } from "../services/settings-visibility.js";
@@ -13,7 +14,12 @@ import {
   getResolvedCloudTrialInferenceEnabled,
   resetResolvedCloudTrialInferenceEnabledForTests,
 } from "../services/cloud-onboarding-state.js";
-import { instanceSettingsService as createRealInstanceSettingsService } from "../services/instance-settings.js";
+import {
+  instanceSettingsService as createRealInstanceSettingsService,
+  registerManagedConfigRefreshWork,
+} from "../services/instance-settings.js";
+import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
+import { installDatabaseWorkSignals } from "../../../packages/db/src/work-signals.js";
 import {
   CLOUD_CONTROL_AUDIENCE,
   CLOUD_CONTROL_JWS_TYPE,
@@ -492,6 +498,174 @@ describe("live managed-config reload", () => {
         .send(connectorBody)
         .expect(200);
       expect(executedSql.some((stmt) => stmt.includes("paperclip_invalidate_connector_company"))).toBe(false);
+    });
+
+    it("automatically retries failed post-activation refreshes through the delivery-work coordinator without another PUT", async () => {
+      const executedSql: string[] = [];
+      let txAttempts = 0;
+      const fakeDb = {
+        select: vi.fn(),
+        insert: vi.fn(),
+        update: vi.fn(),
+        transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => {
+          txAttempts += 1;
+          const attempt = txAttempts;
+          const tx = {
+            select: vi.fn(() => ({
+              from: vi.fn(() => ({
+                where: vi.fn(async () => [{ experimental: {} }]),
+              })),
+            })),
+            execute: vi.fn(async (query: { queryChunks?: unknown[] }) => {
+              const text = (query?.queryChunks ?? [])
+                .map((chunk) => {
+                  if (typeof chunk === "string") return chunk;
+                  if (chunk && typeof chunk === "object" && "value" in chunk && Array.isArray(chunk.value)) {
+                    return chunk.value.join("");
+                  }
+                  return "";
+                })
+                .join("");
+              executedSql.push(text);
+              return [];
+            }),
+          };
+          const result = await fn(tx);
+          // Tx 1 (audit) succeeds; Tx 2 (inline post-activation) and Tx 3 (first worker retry) fail; Tx 4 succeeds.
+          if (attempt === 2 || attempt === 3) {
+            throw new Error("db_temporarily_unavailable");
+          }
+          return result;
+        }),
+      };
+
+      const workerErrors: unknown[] = [];
+      const coordinatorOwner = installDatabaseWorkSignals({
+        execute: vi.fn(async () => []),
+        transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => fn({ execute: vi.fn(async () => [{ xid: "1" }]) })),
+      });
+      const coordinator = createDeliveryWorkCoordinator({
+        owner: coordinatorOwner,
+        canRun: () => true,
+        onError: (err) => { workerErrors.push(err); },
+      });
+      const refreshWork = registerManagedConfigRefreshWork(coordinator, fakeDb as never, { retryMs: 25 });
+      try {
+        await refreshWork.ready;
+        const svc = createRealInstanceSettingsService(fakeDb as never);
+        const prepared = prepareLiveManagedInstanceConfig(
+          makeDoc({ features: { enableTeams: false, enableMicrosoftTeamsBot: true } }),
+        );
+        expect(prepared.ok).toBe(true);
+        if (!prepared.ok) throw new Error("expected prepared live config");
+
+        await expect(svc.applyLiveManagedConfig(prepared)).rejects.toThrow("db_temporarily_unavailable");
+        expect(getManagedInstanceConfig()?.features.enableMicrosoftTeamsBot).toBe(true);
+
+        // No second PUT is sent: the coordinator retries automatically until Tx 4 commits.
+        await vi.waitFor(() => {
+          expect(txAttempts).toBe(4);
+          expect(executedSql.filter((stmt) => stmt.includes("paperclip_invalidate_connector_company")).length).toBeGreaterThanOrEqual(3);
+        }, { timeout: 5_000 });
+        expect(workerErrors.length).toBeGreaterThanOrEqual(1);
+        expect(await svc.flushPendingLiveManagedConfigSideEffects()).toBe(false);
+      } finally {
+        await refreshWork.stop();
+        await coordinator.stop();
+      }
+    });
+
+    it("serializes concurrent updateExperimental writes with live managed-config reload so hiding a toggle cannot race", async () => {
+      process.env[MANAGED_CONFIG_ENV_KEY] = makeDoc({
+        features: { enableTeams: false, enableMicrosoftTeamsBot: false },
+        visibleExperimentalSettings: ["enableMicrosoftTeamsBot"],
+      });
+      resetLiveManagedInstanceConfigForTests();
+
+      const storedRow = {
+        id: "00000000-0000-0000-0000-000000000001",
+        singletonKey: "default",
+        defaultEnvironmentId: null,
+        general: {},
+        experimental: { enableMicrosoftTeamsBot: false } as Record<string, unknown>,
+        createdAt: new Date("2026-01-01T00:00:00.000Z"),
+        updatedAt: new Date("2026-01-01T00:00:00.000Z"),
+      };
+      const order: string[] = [];
+      let enteredBeforeCommit!: () => void;
+      let releaseBeforeCommit!: () => void;
+      const beforeCommitEntered = new Promise<void>((resolve) => { enteredBeforeCommit = resolve; });
+      const holdBeforeCommit = new Promise<void>((resolve) => { releaseBeforeCommit = resolve; });
+
+      const fakeDb = {
+        select: vi.fn(() => ({
+          from: vi.fn(() => ({
+            where: vi.fn(async () => [storedRow]),
+          })),
+        })),
+        insert: vi.fn(),
+        update: vi.fn(),
+        transaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => {
+          const tx = {
+            select: vi.fn(() => ({
+              from: vi.fn(() => ({
+                where: vi.fn(() => {
+                  const rows = Promise.resolve([storedRow]);
+                  return Object.assign(rows, {
+                    for: vi.fn(async () => [storedRow]),
+                  });
+                }),
+              })),
+            })),
+            execute: vi.fn(async () => []),
+            update: vi.fn(() => ({
+              set: vi.fn((values: { experimental: Record<string, unknown> }) => ({
+                where: vi.fn(() => ({
+                  returning: vi.fn(async () => {
+                    order.push("update_experimental_tx");
+                    storedRow.experimental = { ...values.experimental };
+                    return [storedRow];
+                  }),
+                })),
+              })),
+            })),
+          };
+          return fn(tx);
+        }),
+      };
+
+      const svc = createRealInstanceSettingsService(fakeDb as never);
+      const prepared = prepareLiveManagedInstanceConfig(
+        makeDoc({
+          features: { enableTeams: false, enableMicrosoftTeamsBot: false },
+          visibleExperimentalSettings: [],
+        }),
+      );
+      expect(prepared.ok).toBe(true);
+      if (!prepared.ok) throw new Error("expected prepared live config");
+
+      const reloadPromise = svc.applyLiveManagedConfig(prepared, {
+        beforeCommit: async () => {
+          order.push("reload_before_commit");
+          enteredBeforeCommit();
+          await holdBeforeCommit;
+        },
+        afterCommit: () => {
+          order.push("reload_activated");
+        },
+      });
+      await beforeCommitEntered;
+
+      const patchPromise = svc.updateExperimental({ enableMicrosoftTeamsBot: true });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(order).toEqual(["reload_before_commit"]);
+
+      releaseBeforeCommit();
+      await Promise.all([reloadPromise, patchPromise]);
+
+      expect(order).toEqual(["reload_before_commit", "reload_activated", "update_experimental_tx"]);
+      const effective = await svc.getExperimentalReadOnly(fakeDb as never);
+      expect(effective.enableMicrosoftTeamsBot).toBe(false);
     });
 
     it("serializes overlapping live managed-config reloads so a failed commit cannot clobber a queued update", async () => {

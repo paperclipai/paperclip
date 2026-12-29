@@ -1,9 +1,15 @@
 import {
+  getActivePendingLiveSideEffects,
   hasConnectorFlagDiff,
   hasExperimentalFlagDiff,
   invalidateConnectorRuntimes,
   notifyExperimentalFlagSideEffects,
+  notifyLiveManagedConfigRefreshListeners,
+  registerManagedConfigRefreshWorker,
+  setPendingLiveSideEffects,
+  type PendingLiveManagedSideEffects,
 } from "./instance-settings-notifications.js";
+import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 import { setResolvedCloudTrialInferenceEnabled } from "./cloud-onboarding-state.js";
 import type { Db } from "@paperclipai/db";
 import { companies, instanceSettings } from "@paperclipai/db";
@@ -527,23 +533,30 @@ export function stripCloudCatalogDefaultEchoes(
   return result as Partial<InstanceExperimentalSettings>;
 }
 
-let liveManagedConfigApplyTail: Promise<void> = Promise.resolve();
+let experimentalSettingsMutationTail: Promise<void> = Promise.resolve();
 
-type PendingLiveSideEffects = {
-  generation: number;
-  connectorInvalidation: boolean;
-  experimentalChanged: boolean;
-  mcpTasksChanged: boolean;
-  museChanged: boolean;
-  worktreeChanged: boolean;
-};
-
-let pendingLiveSideEffects: PendingLiveSideEffects | null = null;
-
-function serializeLiveManagedConfigApply<T>(work: () => Promise<T>): Promise<T> {
-  const next = liveManagedConfigApplyTail.then(work, work);
-  liveManagedConfigApplyTail = next.then(() => undefined, () => undefined);
+function serializeExperimentalSettingsMutation<T>(work: () => Promise<T>): Promise<T> {
+  const next = experimentalSettingsMutationTail.then(work, work);
+  experimentalSettingsMutationTail = next.then(() => undefined, () => undefined);
   return next;
+}
+
+/**
+ * Registers the server's delivery-work retry loop for failed post-activation
+ * managed-config refreshes. Runs zero timers or DB queries while idle and holds
+ * idle-sleep readiness until pending refreshes succeed.
+ */
+export function registerManagedConfigRefreshWork(
+  coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
+  db: Pick<Db, "select" | "insert" | "update" | "transaction">,
+  options?: { retryMs?: number },
+) {
+  const svc = instanceSettingsService(db);
+  return registerManagedConfigRefreshWorker(
+    coordinator,
+    () => svc.flushPendingLiveManagedConfigSideEffects(),
+    options,
+  );
 }
 
 export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "update" | "transaction">, options: InstanceSettingsServiceOptions = {}) {
@@ -675,6 +688,34 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
     return readThroughInstanceSettings(runner, () => loadRowForRead(runner), { clone: false });
   }
 
+  const runPendingLiveSideEffects = async (pending: PendingLiveManagedSideEffects): Promise<void> => {
+    await db.transaction(async (tx) => {
+      const [latestRow] = await tx
+        .select({ experimental: instanceSettings.experimental })
+        .from(instanceSettings)
+        .where(eq(instanceSettings.singletonKey, DEFAULT_SINGLETON_KEY));
+      const latestStored = latestRow?.experimental ?? {};
+      const latestBefore = toExperimentalViewForState(latestStored, pending.beforeManagedState, {
+        syncTrialInference: false,
+      });
+      const latestAfter = toExperimentalViewForState(latestStored, pending.afterManagedState, {
+        syncTrialInference: false,
+      });
+      if (pending.connectorInvalidation || hasConnectorFlagDiff(latestBefore, latestAfter)) {
+        await invalidateConnectorRuntimes(tx);
+      }
+      if (pending.experimentalChanged || hasExperimentalFlagDiff(latestBefore, latestAfter)) {
+        await notifyExperimentalFlagSideEffects(tx, pending.beforeExperimental, pending.afterExperimental, {
+          forceMcpTasks: pending.mcpTasksChanged || latestBefore.enableMcpTasks !== latestAfter.enableMcpTasks,
+          forceMuse: pending.museChanged || latestBefore.enableMuse !== latestAfter.enableMuse,
+          forceWorktreeRunExecution:
+            pending.worktreeChanged || latestBefore.enableWorktreeRunExecution !== latestAfter.enableWorktreeRunExecution,
+        });
+      }
+      await announceInstanceSettingsChange(tx);
+    });
+  };
+
   return {
     get: async (): Promise<InstanceSettings> => toInstanceSettings(await getCachedRow()),
 
@@ -747,7 +788,8 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       return toInstanceSettings(updated ?? current);
     },
 
-    updateExperimental: async (patch: PatchInstanceExperimentalSettings): Promise<InstanceSettings> => {
+    updateExperimental: (patch: PatchInstanceExperimentalSettings): Promise<InstanceSettings> =>
+      serializeExperimentalSettingsMutation(async () => {
       const { managedConfig, hasVisibleExperimentalOverrides, enforcedManagedConfig } = resolveManagedState();
       for (const [key, enabled] of Object.entries(managedConfig?.features ?? {})) {
         // Retired keys are ignored on read, so an old client's write must not be rejected.
@@ -834,18 +876,17 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
           .returning();
       });
       return toInstanceSettings(updated ?? current);
-    },
+      }),
 
     /**
      * Applies a validated live `PAPERCLIP_MANAGED_CONFIG` overlay without
-     * exposing uncommitted flags:
-     * 1. Commits `beforeCommit` (audit rows) while reading `instance_settings`
-     *    read-only and computing the effective experimental diff.
-     * 2. Activates the in-memory overlay, trial-inference state, and settings
-     *    cache invalidation strictly after that commit succeeds.
-     * 3. Runs post-activation connector runtime invalidation (in `company_id`
-     *    order) and experimental/cache wakes, retaining pending flags for retry
-     *    if the post-activation transaction fails.
+     * exposing uncommitted flags or racing `updateExperimental`:
+     * 1. Serializes with `updateExperimental`, locks `instance_settings`
+     *    `FOR SHARE`, computes the effective diff, and commits `beforeCommit`.
+     * 2. Activates the overlay, trial-inference state, and cache invalidation
+     *    strictly post-commit.
+     * 3. Runs post-activation connector invalidation and worker wakes; on
+     *    failure, retains pending flags and wakes the coordinator retry worker.
      */
     applyLiveManagedConfig: (
       prepared: Extract<PreparedLiveManagedConfig, { ok: true }>,
@@ -854,41 +895,32 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
         afterCommit?: () => void;
       },
     ): Promise<Extract<LiveManagedConfigApplyResult, { applied: true }>> =>
-      serializeLiveManagedConfigApply(async () => {
+      serializeExperimentalSettingsMutation(async () => {
         const useProcessOverlay = runtimeEnv === process.env;
-        const activePending =
-          useProcessOverlay
-          && pendingLiveSideEffects !== null
-          && pendingLiveSideEffects.generation === getLiveManagedConfigGeneration()
-            ? pendingLiveSideEffects
-            : null;
+        const activePending = useProcessOverlay ? getActivePendingLiveSideEffects() : null;
+        const beforeManagedState = resolveManagedState();
+        const afterManagedState = computeManagedStateFor(prepared.config, -1);
 
         let beforeExperimental!: InstanceExperimentalSettings;
         let afterExperimental!: InstanceExperimentalSettings;
         await db.transaction(async (tx) => {
-          const [row] = await tx
+          const query = tx
             .select({ experimental: instanceSettings.experimental })
             .from(instanceSettings)
             .where(eq(instanceSettings.singletonKey, DEFAULT_SINGLETON_KEY));
+          const [row] = await ("for" in query && typeof query.for === "function" ? query.for("share") : query);
           const storedExperimental = row?.experimental ?? {};
-          beforeExperimental = toExperimentalViewForState(
-            storedExperimental,
-            resolveManagedState(),
-            { syncTrialInference: false },
-          );
-          afterExperimental = toExperimentalViewForState(
-            storedExperimental,
-            computeManagedStateFor(prepared.config, -1),
-            { syncTrialInference: false },
-          );
+          beforeExperimental = toExperimentalViewForState(storedExperimental, beforeManagedState, {
+            syncTrialInference: false,
+          });
+          afterExperimental = toExperimentalViewForState(storedExperimental, afterManagedState, {
+            syncTrialInference: false,
+          });
           if (hooks?.beforeCommit) {
             await hooks.beforeCommit(tx);
           }
         });
 
-        // Commit succeeded: activate the in-memory overlay strictly post-commit
-        // so concurrent requests never observe uncommitted flags and subsequent
-        // worker/connector wakes always read the committed overlay.
         const committed = commitLiveManagedInstanceConfig(prepared, runtimeEnv);
         if (!options.runtimeEnv) {
           setResolvedCloudTrialInferenceEnabled(afterExperimental.enableCloudTrialInference === true);
@@ -896,51 +928,48 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
         invalidateInstanceSettingsCache();
         hooks?.afterCommit?.();
 
-        const connectorInvalidation =
-          Boolean(activePending?.connectorInvalidation)
-          || hasConnectorFlagDiff(beforeExperimental, afterExperimental);
-        const experimentalChanged =
-          Boolean(activePending?.experimentalChanged)
-          || hasExperimentalFlagDiff(beforeExperimental, afterExperimental);
-        const mcpTasksChanged =
-          Boolean(activePending?.mcpTasksChanged)
-          || beforeExperimental.enableMcpTasks !== afterExperimental.enableMcpTasks;
-        const museChanged =
-          Boolean(activePending?.museChanged)
-          || beforeExperimental.enableMuse !== afterExperimental.enableMuse;
-        const worktreeChanged =
-          Boolean(activePending?.worktreeChanged)
-          || beforeExperimental.enableWorktreeRunExecution !== afterExperimental.enableWorktreeRunExecution;
+        const pending: PendingLiveManagedSideEffects = {
+          generation: getLiveManagedConfigGeneration(),
+          connectorInvalidation:
+            Boolean(activePending?.connectorInvalidation)
+            || hasConnectorFlagDiff(beforeExperimental, afterExperimental),
+          experimentalChanged:
+            Boolean(activePending?.experimentalChanged)
+            || hasExperimentalFlagDiff(beforeExperimental, afterExperimental),
+          mcpTasksChanged:
+            Boolean(activePending?.mcpTasksChanged)
+            || beforeExperimental.enableMcpTasks !== afterExperimental.enableMcpTasks,
+          museChanged:
+            Boolean(activePending?.museChanged)
+            || beforeExperimental.enableMuse !== afterExperimental.enableMuse,
+          worktreeChanged:
+            Boolean(activePending?.worktreeChanged)
+            || beforeExperimental.enableWorktreeRunExecution !== afterExperimental.enableWorktreeRunExecution,
+          beforeExperimental,
+          afterExperimental,
+          beforeManagedState,
+          afterManagedState,
+        };
+        if (useProcessOverlay) setPendingLiveSideEffects(pending);
 
-        if (useProcessOverlay) {
-          pendingLiveSideEffects = {
-            generation: getLiveManagedConfigGeneration(),
-            connectorInvalidation,
-            experimentalChanged,
-            mcpTasksChanged,
-            museChanged,
-            worktreeChanged,
-          };
+        try {
+          await runPendingLiveSideEffects(pending);
+        } catch (error) {
+          if (useProcessOverlay) notifyLiveManagedConfigRefreshListeners();
+          throw error;
         }
-
-        await db.transaction(async (tx) => {
-          if (connectorInvalidation) {
-            await invalidateConnectorRuntimes(tx);
-          }
-          if (experimentalChanged) {
-            await notifyExperimentalFlagSideEffects(tx, beforeExperimental, afterExperimental, {
-              forceMcpTasks: mcpTasksChanged,
-              forceMuse: museChanged,
-              forceWorktreeRunExecution: worktreeChanged,
-            });
-          }
-          await announceInstanceSettingsChange(tx);
-        });
-
-        if (useProcessOverlay) {
-          pendingLiveSideEffects = null;
-        }
+        if (useProcessOverlay) setPendingLiveSideEffects(null);
         return committed;
+      }),
+
+    flushPendingLiveManagedConfigSideEffects: (): Promise<boolean> =>
+      serializeExperimentalSettingsMutation(async () => {
+        if (runtimeEnv !== process.env) return false;
+        const pending = getActivePendingLiveSideEffects();
+        if (!pending) return false;
+        await runPendingLiveSideEffects(pending);
+        setPendingLiveSideEffects(null);
+        return true;
       }),
 
     listCompanyIds: async (): Promise<string[]> => {

@@ -2,6 +2,9 @@ import { sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import type { InstanceExperimentalSettings } from "@paperclipai/shared";
 import { DELIVERY_QUEUES, notifyDeliveryWork, notifyPluginAvailability } from "./delivery-work-notifications.js";
+import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
+import { registerIdleLocalWorkProbe } from "./idle-local-work.js";
+import { getLiveManagedConfigGeneration, type ManagedInstanceConfig } from "./managed-config.js";
 import { notifyLiveRunRecovery, notifyLiveResourceRecovery } from "./live-run-recovery-notifications.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
@@ -111,4 +114,72 @@ export async function notifyExperimentalFlagSideEffects(
     await notifyNativeWorkspaceFinalization(tx);
   }
   await notifyToolConnectionHealth(tx, "*");
+}
+
+export type ManagedStateSnapshot = {
+  generation: number;
+  managedConfig: ManagedInstanceConfig | null;
+  hasVisibleExperimentalOverrides: boolean;
+  enforcedManagedConfig: ManagedInstanceConfig | null;
+};
+
+export type PendingLiveManagedSideEffects = {
+  generation: number;
+  connectorInvalidation: boolean;
+  experimentalChanged: boolean;
+  mcpTasksChanged: boolean;
+  museChanged: boolean;
+  worktreeChanged: boolean;
+  beforeExperimental: InstanceExperimentalSettings;
+  afterExperimental: InstanceExperimentalSettings;
+  beforeManagedState: ManagedStateSnapshot;
+  afterManagedState: ManagedStateSnapshot;
+};
+
+let pendingLiveSideEffects: PendingLiveManagedSideEffects | null = null;
+const liveManagedConfigRefreshListeners = new Set<() => void>();
+
+export function getActivePendingLiveSideEffects(): PendingLiveManagedSideEffects | null {
+  if (pendingLiveSideEffects === null) return null;
+  if (pendingLiveSideEffects.generation !== getLiveManagedConfigGeneration()) {
+    pendingLiveSideEffects = null;
+    return null;
+  }
+  return pendingLiveSideEffects;
+}
+
+export function setPendingLiveSideEffects(pending: PendingLiveManagedSideEffects | null): void {
+  pendingLiveSideEffects = pending;
+}
+
+export function notifyLiveManagedConfigRefreshListeners(): void {
+  for (const listener of liveManagedConfigRefreshListeners) listener();
+}
+
+export function registerManagedConfigRefreshWorker(
+  coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
+  flushPending: () => Promise<boolean>,
+  options?: { retryMs?: number },
+) {
+  const worker = coordinator.register(DELIVERY_QUEUES.managedConfigRefresh, {
+    retryMs: options?.retryMs ?? 5_000,
+    runDuringDrain: true,
+    bypassConcurrencyLimit: true,
+    run: async () => {
+      await flushPending();
+    },
+    hasPending: async () => getActivePendingLiveSideEffects() !== null,
+  });
+  liveManagedConfigRefreshListeners.add(worker.wake);
+  const unregisterIdle = registerIdleLocalWorkProbe(() =>
+    getActivePendingLiveSideEffects() !== null ? "present" : "none",
+  );
+  return {
+    ready: worker.ready,
+    async stop() {
+      liveManagedConfigRefreshListeners.delete(worker.wake);
+      unregisterIdle();
+      await worker.stop();
+    },
+  };
 }
