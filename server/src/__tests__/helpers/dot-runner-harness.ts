@@ -96,7 +96,7 @@ export function useDotRunnerHarness(dbPrefix = "paperclip-dot-runner-") {
       await runTest();
     } finally {
       dotRunnerBroker(db, { heartbeat: heartbeatService(db) });
-      await instanceSettingsService(db).updateExperimental({ enableGrokBot: false, enableNativeRunner: false });
+      await instanceSettingsService(db).updateExperimental({ enableGrokBot: false, enableClaudeDuet: false, enableNativeRunner: false });
     }
   });
   afterAll(async () => {
@@ -122,7 +122,7 @@ export function removeDotFixtureSubscriptions(principal: McpPrincipal, bindingId
   ));
 }
 
-export async function fixture(options: { cloudOrigin?: string; provider?: "openai_dot" | "grok_bot"; now?: () => number } = {}, database = db) {
+export async function fixture(options: { cloudOrigin?: string; provider?: "openai_dot" | "grok_bot" | "claude_duet"; now?: () => number } = {}, database = db) {
   const db = database;
   const provider = options.provider ?? "openai_dot";
   let fixtureFinished = false;
@@ -134,29 +134,35 @@ export async function fixture(options: { cloudOrigin?: string; provider?: "opena
     });
   }
   if (provider === "grok_bot") await instanceSettingsService(db).updateExperimental({ enableGrokBot: true, enableNativeRunner: true });
+  if (provider === "claude_duet") await instanceSettingsService(db).updateExperimental({ enableClaudeDuet: true, enableNativeRunner: true });
   const userId = randomUUID();
   await db.insert(authUsers).values({ id: userId, name: "Dot operator", email: userId + "@example.test", createdAt: new Date(), updatedAt: new Date() });
   const [company] = await db.insert(companies).values({ name: "Dot test", issuePrefix: uniqueIssuePrefix("DT") }).returning();
   await db.insert(companyMemberships).values({ companyId: company!.id, principalType: "user", principalId: userId, membershipRole: "owner", status: "active" });
   await accessService(db).setPrincipalPermission(company!.id, "user", userId, "agents:create", true, userId);
-  const [agent] = await db.insert(agents).values({ companyId: company!.id, name: provider === "grok_bot" ? "Grok Bot" : "Dot", adapterType: "paperclip_runner", status: "active", adapterConfig: { provider, allowUnmeteredProvider: true } }).returning();
+  if (provider === "claude_duet") await accessService(db).setPrincipalPermission(company!.id, "user", userId, "agents:configure", true, userId);
+  const [agent] = await db.insert(agents).values({ companyId: company!.id, name: provider === "claude_duet" ? "Leo" : provider === "grok_bot" ? "Grok Bot" : "Dot", adapterType: "paperclip_runner", status: "active", adapterConfig: { provider, allowUnmeteredProvider: true } }).returning();
   const config = { origin: "https://paperclip.example", resource: "https://paperclip.example/mcp/runner" };
   const oauth = createPublicMcpOAuth(db, config);
-  const client = await oauth.register({ client_name: "Dedicated Dot", redirect_uris: ["https://chatgpt.com/connector_platform/oauth/callback"] }, randomUUID());
+  const callback = provider === "claude_duet" ? "https://claude.ai/api/mcp/auth_callback" : "https://chatgpt.com/connector_platform/oauth/callback";
+  const client = await oauth.register({ client_name: "Dedicated agent", redirect_uris: [callback] }, randomUUID());
   const verifier = randomBytes(32).toString("base64url");
-  const input = { client_id: client.client_id, redirect_uri: "https://chatgpt.com/connector_platform/oauth/callback", response_type: "code", resource: config.resource,
+  const input = { client_id: client.client_id, redirect_uri: callback, response_type: "code", resource: config.resource,
     scope: "paperclip:agent offline_access", code_challenge: createHash("sha256").update(verifier).digest("base64url"), code_challenge_method: "S256" };
   const requestId = (await oauth.authorize(input)).split("/").at(-1)!;
-  const consent = await oauth.consent(requestId, { type: "board", source: "session", userId }, { decision: "approve", companyId: company!.id, allowWrites: false });
-  const tokens = await oauth.token({ grant_type: "authorization_code", client_id: client.client_id, redirect_uri: input.redirect_uri,
-    resource: config.resource, code: new URL(consent.redirectUrl).searchParams.get("code"), code_verifier: verifier });
-  const unpaired = await oauth.authenticate(tokens.access_token);
-  expect(unpaired.actor.type).toBe("none");
   const broker = dotRunnerBroker(db);
   const pairing = await broker.createPairing({ companyId: company!.id, agentId: agent!.id, operatorId: userId, provider });
-  await broker.pair(unpaired, pairing.pairingCode);
-  expect((await db.select().from(agents).where(eq(agents.id, agent!.id)))[0]!.adapterConfig[provider === "grok_bot" ? "externalBindingId" : "dotBindingId"]).toBe(pairing.bindingId);
-  await expect(broker.pair(unpaired, pairing.pairingCode)).rejects.toThrow();
+  const consent = provider === "claude_duet" ? await oauth.consentDotPairing(requestId, pairing.pairingCode)
+    : await oauth.consent(requestId, { type: "board", source: "session", userId }, { decision: "approve", companyId: company!.id, allowWrites: false });
+  const tokens = await oauth.token({ grant_type: "authorization_code", client_id: client.client_id, redirect_uri: input.redirect_uri,
+    resource: config.resource, code: new URL(consent.redirectUrl).searchParams.get("code"), code_verifier: verifier });
+  if (provider !== "claude_duet") {
+    const unpaired = await oauth.authenticate(tokens.access_token);
+    expect(unpaired.actor.type).toBe("none");
+    await broker.pair(unpaired, pairing.pairingCode);
+    expect((await db.select().from(agents).where(eq(agents.id, agent!.id)))[0]!.adapterConfig[provider === "grok_bot" ? "externalBindingId" : "dotBindingId"]).toBe(pairing.bindingId);
+    await expect(broker.pair(unpaired, pairing.pairingCode)).rejects.toThrow();
+  }
   const principal = await oauth.authenticate(tokens.access_token);
   expect(principal.actor).toMatchObject({ type: "agent", agentId: agent!.id, companyId: company!.id });
   const personal = createPublicMcpOAuth(db, { ...config, resource: config.origin + "/mcp/paperclip" });
@@ -175,6 +181,12 @@ export async function fixture(options: { cloudOrigin?: string; provider?: "opena
   const events = createPublicMcpEvents(db, oauth, async () => { throw new Error("personal API dispatch forbidden"); }, { enableDotRunner: true, fetch: fetcher, ...options });
   const subscription = { name: "paperclip.dot.mailbox_updated", arguments: { companyId: company!.id, bindingId: pairing.bindingId }, delivery: { mode: "webhook", url: "https://example.com/dot-hook", secret } };
   const tickDotEvents = () => events.tick({ after: null, ids: [`binding:${pairing.bindingId}`] });
+  if (provider === "claude_duet") {
+    await createDotRunnerMcpTools(db).callTool(principal, "paperclip_duet_connect", { companyId: company!.id, agentId: agent!.id });
+    const snapshot = await broker.snapshot(company!.id, agent!.id, pairing.bindingId, provider);
+    const [fresh] = await db.select().from(agents).where(eq(agents.id, agent!.id));
+    return { db, company: company!, agent: fresh!, userId, broker, principal, oauth, events, subscription, received, snapshot, tokens, client, tickDotEvents, verifications: () => verifications };
+  }
   if (provider === "grok_bot") {
     const routines = grokRoutineService(db, async () => ({ delivery: "accepted", httpStatus: 200 }));
     await routines.configure({ companyId: company!.id, agentId: agent!.id, bindingId: pairing.bindingId, operatorId: userId,
@@ -338,7 +350,7 @@ export async function receiveGrokOffer(f: Awaited<ReturnType<typeof fixture>>, a
   return { work, acknowledge };
 }
 
-type ExternalChatOrigin = "paperclip" | "grok" | "task";
+type ExternalChatOrigin = "paperclip" | "grok" | "task" | "duet";
 type GrokChatAssignmentOptions = {
   origin?: ExternalChatOrigin;
   acceptId?: ReturnType<typeof randomUUID>;
@@ -355,13 +367,13 @@ export function startGrokChatAssignment(
 }
 
 export function startExternalChatAssignment(
-  provider: "grok_bot" | "openai_dot", prompt: string,
+  provider: "grok_bot" | "openai_dot" | "claude_duet", prompt: string,
   origin: ExternalChatOrigin = "paperclip", acceptId = randomUUID(),
   includeAssignment: boolean | "default" = false, accept = true, offerTimeoutMs = 25_000,
   install?: GrokChatAssignmentOptions["install"],
 ) {
-  const prefix = provider === "grok_bot" ? "paperclip_grok" : "paperclip_dot";
-  const providerName = provider === "grok_bot" ? "Grok Bot" : "Dot";
+  const prefix = provider === "claude_duet" ? "paperclip_duet" : provider === "grok_bot" ? "paperclip_grok" : "paperclip_dot";
+  const providerName = provider === "claude_duet" ? "Claude Duet" : provider === "grok_bot" ? "Grok Bot" : "Dot";
   const dotDb = provider === "openai_dot" ? createDb(externalUrl ?? temporary.connectionString) : undefined;
   const fixtureDb = dotDb ?? db;
   const heartbeat = heartbeatService(fixtureDb);
@@ -387,6 +399,7 @@ export function startExternalChatAssignment(
       for (const run of f ? await runs() : []) {
         await heartbeat.waitForRunExecutionDrain(run.id, { timeoutMs: 15_000 });
       }
+      if (provider === "claude_duet") await heartbeat.drainActiveRunExecutions();
     } finally {
       try {
         await Promise.all([listener?.close(), f?.events.stop()]);
@@ -440,10 +453,16 @@ export function startExternalChatAssignment(
       if (previousSecret === undefined) delete process.env.PAPERCLIP_AGENT_JWT_SECRET;
       else process.env.PAPERCLIP_AGENT_JWT_SECRET = previousSecret;
     };
+    const submitted = performance.now();
+    let collected: number | undefined;
     let issueId: string;
     let wakeCommentId: string | undefined;
-    if (origin === "grok") {
-      const intake = await call("paperclip_grok_request_turn", { prompt, requestId: randomUUID() });
+    if (origin === "grok" || origin === "duet") {
+      const request = { prompt, requestId: randomUUID() };
+      const intake = await call(`${prefix}_request_turn`, request);
+      if (origin === "duet") {
+        expect(await call(`${prefix}_request_turn`, request)).toMatchObject({ issueId: intake.issueId, runId: intake.runId });
+      }
       issueId = intake.issueId;
     } else if (origin === "task") {
       const service = issueService(fixtureDb);
@@ -472,6 +491,18 @@ export function startExternalChatAssignment(
       issueId = chat.id;
       wakeCommentId = message.id;
     }
+    if (provider === "claude_duet" && origin !== "duet") {
+      const inbox = await call("paperclip_duet_inbox", {});
+      expect(inbox.pendingPickup).toMatchObject({ runId: expect.any(String) });
+      const runId: string = inbox.pendingPickup.runId;
+      expect(await heartbeat.getRun(runId)).toMatchObject({ status: "queued", startedAt: null });
+      expect(inbox.items).toEqual([]);
+      const pickup = () => call("paperclip_duet_pick_up", { runId });
+      collected = performance.now();
+      await Promise.all([pickup(), pickup()]);
+      expect(await fixtureDb.select({ id: dotMailboxItems.id }).from(dotMailboxItems).where(and(
+        eq(dotMailboxItems.bindingId, fixtureState.snapshot.bindingId), eq(dotMailboxItems.kind, "pickup")))).toHaveLength(1);
+    }
     const assignment = await vi.waitFor(async () => {
       if (shutdown.signal.aborted) return null;
       const [run] = await fixtureDb.select({ id: heartbeatRuns.id, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns)
@@ -492,14 +523,14 @@ export function startExternalChatAssignment(
       expect(JSON.stringify(fixtureState.received)).not.toContain(prompt);
       expect((await call("paperclip_dot_inbox", { after: 0 })).items).toContainEqual(expect.objectContaining({ kind: "assignment", assignmentId: assignment.id }));
     }
-    const work = origin === "grok" || provider === "openai_dot"
+    const work = origin === "grok" || provider !== "grok_bot"
       ? await call(`${prefix}_read`, { assignmentId: assignment.id })
       : (await receiveGrokOffer(fixtureState, assignment.id, call, includeAssignment)).work;
     expect(work).toMatchObject({
       text: expect.stringContaining(prompt),
     });
-    if (origin === "grok") {
-      expect(work.requestOrigin).toBe("grok_conversation");
+    if (origin === "grok" || origin === "duet") {
+      expect(work.requestOrigin).toBe(`${origin}_conversation`);
     } else {
       expect((await heartbeat.getRun(assignment.runId))?.contextSnapshot?.wakeCommentId).toBe(wakeCommentId);
       if (origin === "task") expect(work).not.toHaveProperty("directChatReply");
@@ -515,8 +546,14 @@ export function startExternalChatAssignment(
       await vi.waitFor(async () => expect(await status(acceptId)).toMatchObject({ status: "accepted" }));
     }
 
+    const readAt = performance.now();
+    const recordTiming = () => {
+      if (provider !== "claude_duet" || !process.env.PAPERCLIP_DUET_TEST_TIMING) return;
+      console.info("Duet synthetic client", { origin, pickupMs: collected && Math.round(collected - submitted),
+        offerAndInitialCallsMs: Math.round(readAt - submitted), savedResultMs: Math.round(performance.now() - submitted) });
+    };
     shutdown.signal.throwIfAborted();
-    return { f: fixtureState, heartbeat, issueId, assignment, assignmentId, acceptance, call, status, work, close };
+    return { f: fixtureState, heartbeat, issueId, assignment, assignmentId, acceptance, call, status, work, close, recordTiming };
   }
 }
 

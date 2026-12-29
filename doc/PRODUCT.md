@@ -645,12 +645,15 @@ decision request can bring a task back.
 
 ### Combined Inbox + Task List
 
-In the Classic workspace, an opt-in setting (`enableCombinedInboxTasks`, off by default)
-folds Inbox into Tasks. The Inbox nav row goes away and its unread badge moves
-to Tasks. A Views menu on the task list covers the inbox views (Mine, Unread,
-Blocked, Recent, Everything) and the task-status views (All, Active, Backlog,
-Done). Bare `/issues` opens the last-used view, defaulting to Mine; links that
-carry a task filter open All. Old `/inbox` links redirect to the matching view.
+In the Classic workspace, Combined Inbox + Task List is enabled by default
+(`enableCombinedInboxTasks`, on by default), folding Inbox into Tasks. The Inbox
+nav row goes away and its unread badge moves to Tasks. A Views menu on the task
+list covers the inbox views (Mine, Unread, Blocked, Recent, Everything) and the
+task-status views (All, Active, Backlog, Done). Bare `/issues` opens the
+last-used view, defaulting to Mine; links that carry a task filter open All. Old
+`/inbox` links redirect to the matching view. Instances that want the legacy
+separate Inbox nav item and pages can re-enable **Separate Inbox + Task List**
+under **Settings → Experimental → Legacy** (`enableCombinedInboxTasks: false`).
 
 ### CSV file previews
 

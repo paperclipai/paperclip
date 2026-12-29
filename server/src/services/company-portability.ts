@@ -123,6 +123,7 @@ import {
   PaperclipRunnerProviderProfileError,
   resolvePaperclipRunnerProviderProfile,
   validatePaperclipRunnerDotConfig,
+  validatePaperclipRunnerDuetConfig,
   validatePaperclipRunnerMuseConfig,
 } from "./native-runtime/provider-profile.js";
 import { managedAgentProfileService } from "./managed-agent-profiles.js";
@@ -2262,7 +2263,7 @@ function normalizePortableConfig(
       key === "bootstrapPromptTemplate" || // deprecated — kept for backward compat
       key === "paperclipSkillSync"
     ) continue;
-    if (key === "env") continue;
+    if (key === "env" || (input.provider === "claude_duet" && key === "externalBindingId")) continue;
     next[key] = entry;
   }
 
@@ -3613,6 +3614,10 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       try {
         if (adapterConfig.provider === "muse") {
           validatePaperclipRunnerMuseConfig(adapterConfig, false);
+          return;
+        }
+        if (adapterConfig.provider === "claude_duet") {
+          validatePaperclipRunnerDuetConfig(adapterConfig, false);
           return;
         }
         if (adapterConfig.provider === "openai_dot") {
@@ -5422,6 +5427,10 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           const config = input.adapterOverrides?.[agent.slug]?.adapterConfig ?? agent.adapterConfig;
           if (config.provider === "muse") {
             if (experimental.enableMuse !== true) throw unprocessable("Muse must be enabled before importing a Muse agent.", {code:"paperclip_runner_muse_disabled"});
+          } else if (config.provider === "claude_duet") {
+            if (!experimental.enableClaudeDuet) throw unprocessable("Enable Claude Duet before importing this agent.", {
+              code: "paperclip_runner_duet_disabled",
+            });
           } else if (config.provider === "openai_dot") {
             if (experimental.enableOpenAiDot !== true) throw unprocessable(
               "OpenAI Dot is experimental and disabled on this instance.",
@@ -5779,6 +5788,15 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             selectedAdapterType = "paperclip_runner";
             for (const field of ["provider", "acpxAgent", "acpxMode"]) {
               if (retainedNative.adapterConfig[field] !== undefined) baseAdapterConfig[field] = retainedNative.adapterConfig[field];
+            }
+          }
+          // A connector belongs to the target agent. A manifest cannot supply or replace it.
+          if (selectedAdapterType === "paperclip_runner" && baseAdapterConfig.provider === "claude_duet") {
+            delete baseAdapterConfig.externalBindingId;
+            if (existingImportAgent?.adapterType === "paperclip_runner" &&
+                existingImportAgent.adapterConfig.provider === "claude_duet" &&
+                typeof existingImportAgent.adapterConfig.externalBindingId === "string") {
+              baseAdapterConfig.externalBindingId = existingImportAgent.adapterConfig.externalBindingId;
             }
           }
           const normalizedAdapter = await prepareImportedAgentAdapter(

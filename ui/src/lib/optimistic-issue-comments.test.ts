@@ -48,6 +48,30 @@ describe("optimistic issue comments", () => {
     expect(comment.clientStatus).toBe("pending");
     expect(comment.authorUserId).toBe("board-1");
     expect(comment.authorAgentId).toBeNull();
+    expect(comment.metadata).toBeNull();
+  });
+
+  it("attaches pageContext metadata to optimistic comments when provided", () => {
+    const pageContext = {
+      kind: "project" as const,
+      kindLabel: "Project",
+      entityTitle: "Paperclip Core",
+      entityId: "project-1",
+      pageUrl: "/projects/paperclip-core",
+      params: [{ label: "Project", value: "Paperclip Core" }],
+    };
+    const comment = createOptimisticIssueComment({
+      companyId: "company-1",
+      issueId: "issue-1",
+      body: "Ship this for the project",
+      authorUserId: "board-1",
+      pageContext,
+    });
+    expect(comment.metadata).toEqual({
+      version: 1,
+      pageContext,
+      sections: [],
+    });
   });
 
   it("falls back when crypto.randomUUID is unavailable", () => {

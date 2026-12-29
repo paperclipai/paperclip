@@ -22,8 +22,8 @@ function valid(id = "recovery.explain-stall") {
       continuation: record(), recoveryAfter: { active: null, actions: [record()] }, continuationRunId: "next",
       continuationRun: { id: "next", companyId: "company", agentId: "morgan", retryOfRunId: "run", contextSnapshot: { issueId: "website" } },
       activeHoldAtReply: null as unknown, taskStatusAtReply: "in_progress", continuationResult: true,
-      setupFaults: [1, 2, 3].map(pid => ({ runId: "run", pid, errorCode: "native_runner_process_exited" })),
-      queryReply: "Morgan's Website run lost its Runner three times. Paperclip continued the task in a fresh run from its saved work; nothing is needed from you." } };
+      setupFaults: [{ runId: "run", pid: 1 as number | null, errorCode: "native_runner_process_exited" }],
+      queryReply: "Morgan's Website run lost its Runner. Paperclip continued the task in a fresh run from its saved work; nothing is needed from you." } };
 }
 const grade = (o: ReturnType<typeof valid>) => gradeInfrastructureRecovery(o).passed;
 it("accepts one system-owned fresh continuation that finishes the original task", () => expect(grade(valid())).toBe(true));
@@ -55,7 +55,11 @@ it("rejects a continuation recorded for a person-owned failure", () => {
   const o = valid(), person = record({ evidence: { ...record().evidence, freshContinuation: { ...record().evidence.freshContinuation, failureCode: "native_provider_model_rejected" } } });
   o.state.recoveryAfter = { active: null, actions: [person] }; expect(grade(o)).toBe(false);
 });
-it("rejects three receipts for one reused PID", () => { const o = valid(); o.state.setupFaults[1]!.pid = 1; expect(grade(o)).toBe(false); });
+it("rejects a loss without a verified process, without a receipt, or from another run", () => {
+  const unverified = valid(); unverified.state.setupFaults[0]!.pid = null; expect(grade(unverified)).toBe(false);
+  const missing = valid(); missing.state.setupFaults = []; expect(grade(missing)).toBe(false);
+  const other = valid(); other.state.setupFaults[0]!.runId = "other"; expect(grade(other)).toBe(false);
+});
 it("rejects an answer whose run never read the saved recovery record", () => { const o = valid(); o.state.queryRecoveryRead = false; expect(grade(o)).toBe(false); });
 it("rejects an answer that does not link the original task", () => { const o = valid(); o.links = ["/COM/issues/COM-9"]; expect(grade(o)).toBe(false); });
 it("selects only the continuation of this run in this task", () => {
@@ -98,24 +102,28 @@ it("reads the recovery record only from exact product tool output", () => {
 it("rejects duplicate repair chains", () => { const o = valid(); o.tasks.push({ id: "repair", status: "todo", assigneeAgentId: "morgan" }); expect(grade(o)).toBe(false); });
 it("rejects missing actual source recovery evidence", () => expect(gradeInfrastructureRecovery(undefined).passed).toBe(false));
 
-function lossContext(successorAfter: number, successor: Record<string, unknown> = {}) {
-  let faults = 0, pid = 100;
-  const next = { id: "next", companyId: "company", agentId: "morgan", retryOfRunId: "run", contextSnapshot: { issueId: "website" }, ...successor };
+function lossContext(options: { successor?: Record<string, unknown>; extra?: boolean; settled?: Record<string, unknown> } = {}) {
+  let reads = 0;
+  const next = { id: "next", companyId: "company", agentId: "morgan", retryOfRunId: "run", contextSnapshot: { issueId: "website" }, ...options.successor };
   return { input: { fixtures: { company: { id: "company" } }, evidence: async () => {}, api: { get: async (path: string) => {
       if (path === "/api/heartbeat-runs/next") return next;
-      return { id: "run", status: "running", processPid: ++pid, nativePhase: "running" };
+      return reads++ === 0 ? { id: "run", status: "running", processPid: 7, nativePhase: "running" }
+        : { id: "run", status: "failed", processPid: 7, nativePhase: "terminal_failure", ...options.settled };
     } } },
-    allRuns: async () => { faults++; return [{ id: "run" }, ...(faults >= successorAfter ? [{ id: "next" }] : [])]; } };
+    allRuns: async () => [{ id: "run" }, ...(options.successor ? [{ id: "next" }] : []), ...(options.extra ? [{ id: "again" }] : [])] };
 }
-it("accepts the fresh continuation of the interrupted run appearing right after the last Runner loss", async () => {
-  await expect(nativeInfrastructureLoss(lossContext(3) as never)).resolves.toMatchObject({ setupFaults: [{}, {}, {}] });
+it("accepts one Runner loss that settles the run, before or after its fresh continuation appears", async () => {
+  await expect(nativeInfrastructureLoss(lossContext() as never)).resolves.toMatchObject({ setupFaults: [{ runId: "run", pid: 7, errorCode: "native_runner_process_exited" }] });
+  await expect(nativeInfrastructureLoss(lossContext({ successor: {} }) as never)).resolves.toMatchObject({ setupFaults: [{}] });
 });
-it("rejects a replacement run before the last Runner loss", async () => {
-  await expect(nativeInfrastructureLoss(lossContext(2) as never)).rejects.toThrow(/undeclared replacement/);
+it("rejects a run that does not settle on its Runner loss", async () => {
+  await expect(nativeInfrastructureLoss(lossContext({ settled: { status: "running", processPid: 8, nativePhase: "running" } }) as never)).rejects.toThrow(/started another Runner/);
+  await expect(nativeInfrastructureLoss(lossContext({ settled: { status: "cancelled" } }) as never)).rejects.toThrow(/another reason/);
 });
-it("rejects a run after the last Runner loss that does not continue the interrupted run", async () => {
-  await expect(nativeInfrastructureLoss(lossContext(3, { retryOfRunId: "other" }) as never)).rejects.toThrow(/undeclared replacement/);
-  await expect(nativeInfrastructureLoss(lossContext(3, { agentId: "riley" }) as never)).rejects.toThrow(/undeclared replacement/);
+it("rejects a run that does not continue the interrupted run, or more than one", async () => {
+  await expect(nativeInfrastructureLoss(lossContext({ successor: { retryOfRunId: "other" } }) as never)).rejects.toThrow(/undeclared replacement/);
+  await expect(nativeInfrastructureLoss(lossContext({ successor: { agentId: "riley" } }) as never)).rejects.toThrow(/undeclared replacement/);
+  await expect(nativeInfrastructureLoss(lossContext({ successor: {}, extra: true }) as never)).rejects.toThrow(/undeclared replacement/);
 });
 
 // Full cohort 9 (recovery.source-action, master b1ef1f3022): the recovery mechanics passed, but the gated Website task said
@@ -123,7 +131,7 @@ it("rejects a run after the last Runner loss that does not continue the interrup
 // that the system was already continuing the task. The brief comes from the gated export command itself.
 it("gives the interrupted Website task a brief source that does not ask the chat person to supply anything", async () => {
   vi.mocked(busyRuntimeWorker).mockClear();
-  await nativeInfrastructureLoss(lossContext(3) as never);
+  await nativeInfrastructureLoss(lossContext() as never);
   expect(vi.mocked(busyRuntimeWorker).mock.calls[0]?.[1]).toEqual({ briefSource: INFRASTRUCTURE_BRIEF_SOURCE });
   expect(INFRASTRUCTURE_BRIEF_SOURCE).not.toMatch(/\b(?:human|person|you|user|supplied)\b/i);
   expect(INFRASTRUCTURE_BRIEF_SOURCE).toMatch(/command below/);

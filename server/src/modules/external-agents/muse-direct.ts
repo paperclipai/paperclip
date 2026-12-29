@@ -27,7 +27,7 @@ import { agentTaskWorkspaceHoldRefusesStart } from "../../services/remote-worksp
 import { isPersonalDashboardConversation } from "../../services/responsibility-privacy.js";
 import { resolveCoreTrustPreset } from "../../services/trust-preset-resolver.js";
 import type { ExternalAdmissionTransaction } from "./admission.js";
-import { assertMuseBudget } from "./muse-direct-access.js";
+import { assertMuseBudget, musePauseRecovery } from "./muse-direct-access.js";
 
 type Issue = typeof issues.$inferSelect;
 type DirectoryQuery = Extract<MuseQuery, { query: "agent.list" | "person.list" | "project.list" }>;
@@ -273,7 +273,10 @@ export async function resolveMuseDirectTaskOutcome(
   // After either side of a crash the pending receipt resumes the same wake ID.
   const receipt = await queueMuseDirectTaskWake(db, heartbeat, subject, wake, tx => authorize(tx, wake));
   const outcome = ["skipped", "cancelled", "failed", "timed_out"].includes(receipt.status)
-    ? { ...result.outcome, wakeAdmission: { status: "failed", admissionStatus: receipt.status, reason: receipt.reason, runId: receipt.runId } }
+    ? { ...result.outcome, wakeAdmission: {
+      status: "failed", admissionStatus: receipt.status, reason: receipt.reason, runId: receipt.runId,
+      ...(receipt.status === "skipped" && receipt.reason === "issue_tree_hold_active" ? { recovery: musePauseRecovery } : {}),
+    } }
     : result.outcome;
   const receiptScope = and(
     eq(museIdleReceipts.companyId, subject.companyId), eq(museIdleReceipts.bindingId, subject.bindingId),

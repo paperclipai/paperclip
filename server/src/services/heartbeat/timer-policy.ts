@@ -9,7 +9,7 @@ const HEARTBEAT_MAX_CONCURRENT_RUNS_DEFAULT = AGENT_DEFAULT_MAX_CONCURRENT_RUNS;
 const HEARTBEAT_MAX_CONCURRENT_RUNS_MIN = 1;
 const HEARTBEAT_MAX_CONCURRENT_RUNS_MAX = 50;
 const TIMER_ACTIONABLE_ISSUE_STATUSES = ["todo", "in_progress"] as const;
-const SINGLE_RUN_RUNNER_PROVIDERS = ["openai_dot", "grok_bot", "muse"];
+const SINGLE_RUN_RUNNER_PROVIDERS = ["openai_dot", "grok_bot", "claude_duet", "muse"];
 
 function normalizeMaxConcurrentRuns(value: unknown) {
   const parsed = Math.floor(

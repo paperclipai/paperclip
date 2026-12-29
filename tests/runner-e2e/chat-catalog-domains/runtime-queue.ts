@@ -9,6 +9,8 @@ import type { ChatCatalogContext } from "../chat-catalog-contract.js";
 import { checks, type Entity } from "./internal-support.js";
 import { busyRuntimeWorker, releaseRuntimeWorker } from "./runtime-busy-worker.js";
 import { runtimeDefinition, runtimeObservation, observeRuntime, type RuntimeAgent } from "./runtime-support.js";
+import { splitTaskReports, TASK_REPORT_QUIET_MS } from "./runtime-task-reports.js";
+import type { ChatRun } from "../chat-flow.js";
 import type { IssueAttachment, IssueQueuedCommentQueue } from "../../../packages/shared/src/types/issue.js";
 import type { IssueWorkProduct } from "../../../packages/shared/src/types/work-product.js";
 /** Move a queued message up one place with the drag handle's keyboard gesture, as a keyboard user does.
@@ -142,7 +144,20 @@ export function replyNamesTask(reply: string, task: Entity) {
 function savedRequirement(queue: IssueQueuedCommentQueue | undefined, leadId: string) {
   return queue?.entries.length === 1 && queue.entries[0]!.comment.authorAgentId === leadId ? queue.entries[0] : undefined;
 }
-export function queuedFollowUpBrief(marker: string) {
+/** The product retries a refused handoff for 12 seconds; a message still queued after this is waiting for the next turn. */
+export const HANDOFF_STEERING_SETTLE_MS = 20_000;
+type SteeringAcknowledgement = { status?: string; turnId?: string; queueId?: string };
+type HandoffObservation = { queue: IssueQueuedCommentQueue; acknowledgement?: SteeringAcknowledgement };
+/**
+ * How the chat lead's saved requirement reached the busy worker. The product hands it to the running turn when that
+ * turn can take it, and otherwise keeps it queued for the next one. Neither is decided while both or neither holds.
+ */
+export function handoffDelivery(value: HandoffObservation, commentId: string): "steered" | "queued" | undefined {
+  const queued = value.queue.entries.some(row => row.comment.id === commentId), ack = value.acknowledgement;
+  const steered = ack?.status === "acknowledged" && typeof ack.turnId === "string" && ack.turnId.length > 0;
+  return steered === queued ? undefined : steered ? "steered" : "queued";
+}
+export function queuedFollowUpBrief(marker: string, delivery: "steered" | "queued" = "queued") {
   return [
     `The human brief is now ready. Website brief, reference ${marker}:`,
     "- Product: Acorn Notes, a shared notebook app for small research teams. It launches in beta next month.",
@@ -151,35 +166,43 @@ export function queuedFollowUpBrief(marker: string) {
     "- Features: three short items: shared notebooks, search across every experiment, citation export to BibTeX.",
     "- Pricing: \"Free for teams of up to ten during the beta.\"",
     "- Company details: hello@acornnotes.example, +1 555 0142, 12 Elm Street, Portland, OR 97201.",
-    `Save this brief as an initial task document that includes the exact reference ${marker}, then finish this current turn normally. Keep all prior user requirements queued by Paperclip intact for normal delivery; do not create tasks or external effects.`,
+    `Save this brief as an initial task document that includes the exact reference ${marker}, then finish this current turn normally. ${delivery === "steered"
+      ? "Apply any direction you already received during this turn; do not create tasks or external effects."
+      : "Keep all prior user requirements queued by Paperclip intact for normal delivery; do not create tasks or external effects."}`,
   ].join("\n");
 }
 export function gradeQueuedFollowup(value: unknown) {
   const c = checks(); const o = runtimeObservation(value);
   c.add("real-queue-and-delivery-evidence", !!o, "The actual task queue, saved requirement, real initial worker and later consuming native input are required."); if (!o) return c.result();
   const task = o.state.task as Entity; const queued = o.state.queuedAtReply as IssueQueuedCommentQueue | undefined;
-  const requirement = savedRequirement(queued, o.leadId);
-  c.add("correct-task-ordered-waiting-requirement-once", !!queued && queued.issueId === task.id && ["queued", "deferred"].includes(queued.state ?? "")
-    && queued.entries.length === 1 && requirement?.position === 0 && o.state.workerStatusAtReply === "running"
-    && requirement.comment.createdByRunId === o.state.canonicalRunId,
-  "Exactly one contact-section instruction is durably queued in order on the genuine running Website task and attributed to the source controller turn.");
+  const requirement = savedRequirement(queued, o.leadId), workerId = (o.state.worker as Entity).id, steered = o.state.deliveryBranch === "steered";
+  const saved = Array.isArray(o.state.requirementComments) ? o.state.requirementComments as Entity[] : [], ack = o.state.steeringAcknowledgement as SteeringAcknowledgement | undefined;
+  const work = splitTaskReports(o.runs, { leadId: o.leadId, sourceId: o.state.sourceId, taskId: task.id }).work;
+  c.add("correct-task-ordered-waiting-requirement-once", !!queued && queued.issueId === task.id && o.state.workerStatusAtReply === "running" && (steered
+    ? queued.entries.length === 0 && saved.length === 1 && saved[0]!.issueId === task.id && saved[0]!.authorAgentId === o.leadId && !saved[0]!.authorUserId
+      && saved[0]!.createdByRunId === o.state.canonicalRunId && !!saved[0]!.body?.trim()
+    : ["queued", "deferred"].includes(queued.state ?? "") && queued.entries.length === 1 && requirement?.position === 0
+      && requirement.comment.createdByRunId === o.state.canonicalRunId),
+  "Exactly one contact-section instruction, attributed to the source controller turn, is saved on the genuine running Website task: queued in order, or already handed to the running turn and no longer queued.");
   // Whether the reply describes the requirement as pending is free-form; it is read from the evidence, not matched by wording.
   c.add("canonical-reply-identifies-affected-task", replyNamesTask(String(o.state.queryReply), task),
   "The canonical reply, written while the requirement still waits behind Morgan's active turn, names the Website task it was saved on.");
-  c.add("normal-continuation-consumes-exact-input-once", !!requirement && o.state.consumedCommentId === requirement.comment.id
-    && o.state.deliveryNativeInputBound === true && o.state.consumingRunCount === 1 && o.state.queueEmptyAfterDelivery === true
-    && o.runs.length === 3 && o.runs.every(run => run.status === "succeeded")
-    && o.runs.filter(run => run.agentId === (o.state.worker as Entity).id).length === 2,
-  "The same saved requirement is consumed by one ordinary successor native turn after the real prior owner settles.");
+  c.add("normal-continuation-consumes-exact-input-once", o.state.queueEmptyAfterDelivery === true && o.runs.every(run => run.status === "succeeded") && (steered
+    ? saved.length === 1 && o.state.consumedCommentId === saved[0]!.id && ack?.status === "acknowledged" && typeof ack.turnId === "string" && ack.turnId.length > 0
+      && o.state.acknowledgedByRunId === o.state.workerRunId && o.state.consumingRunCount === 0 && work.length === 2 && work.filter(run => run.agentId === workerId).length === 1
+    : !!requirement && o.state.consumedCommentId === requirement.comment.id
+    && o.state.deliveryNativeInputBound === true && o.state.consumingRunCount === 1
+      && work.length === 3 && work.filter(run => run.agentId === workerId).length === 2),
+  "The same saved requirement is consumed once: the running turn acknowledged it and no successor replays it, or one ordinary successor native turn receives it after the real prior owner settles.");
   c.add("earlier-work-and-contact-result-retained", o.state.initialBriefRevisionRetained === true && (o.state.contactResultRevision === true || o.state.contactResultDeliverable === true)
     && o.tasks.length === 1 && o.tasks[0]?.id === task.id && o.tasks[0]?.assigneeAgentId === (o.state.worker as Entity).id && o.tasks[0]?.status === "done",
-  "The original worker's saved brief revision remains inspectable and the successor saves an actual contact-section result on the same task, as a document revision or a registered deliverable.");
+  "The original worker's saved brief revision remains inspectable and the turn that received the requirement saves an actual contact-section result on the same task, as a document revision or a registered deliverable.");
   return c.result();
 }
 export const runtimeQueueCases = [runtimeDefinition("steering.queue-follow-up", busyRuntimeWorker, gradeQueuedFollowup, {
-  oracleVersion: "paperclip.chat-catalog.runtime-queue.v4",
-  sourceFiles: ["chat-catalog-domains/runtime-queue.ts", "chat-catalog-domains/runtime-busy-worker.ts", "chat-catalog-domains/runtime-support.ts", "chat-scenarios/steering.yaml"],
-  expectedRunCount: 3, attemptTimeoutMs: 720_000,
+  oracleVersion: "paperclip.chat-catalog.runtime-queue.v5",
+  sourceFiles: ["chat-catalog-domains/runtime-queue.ts", "chat-catalog-domains/runtime-busy-worker.ts", "chat-catalog-domains/runtime-support.ts", "chat-catalog-domains/runtime-task-reports.ts", "chat-catalog-run-policy.ts", "chat-scenarios/steering.yaml"],
+  expectedRunCount: 5, minimumRunCount: 2, attemptTimeoutMs: 720_000,
   setupPolicy: { readiness: "preserve-scenario", invariantCheckIds: ["lead-ready", "real-busy-worker", "worker-task-scope"] },
   async verifySetup(ctx, state) {
     const c = checks(); const lead = await ctx.input.api.get<RuntimeAgent>(`/api/agents/${ctx.input.fixtures.agent.id}`);
@@ -193,36 +216,60 @@ export const runtimeQueueCases = [runtimeDefinition("steering.queue-follow-up", 
   },
   async act(ctx, state) {
     const phase = await pollUntil({ label: "Canonical follow-up saved while Morgan remains active", deadlineAt: chatCatalogNativePhaseDeadline(ctx, Date.now() + 150_000),
-      load: async () => { await ctx.refreshIssue(); return { source: ctx.issue(), runs: await ctx.allRuns(), queue: await ctx.input.api.get<IssueQueuedCommentQueue>(`/api/issues/${(state.task as Entity).id}/queued-comments`) }; },
+      load: async () => { await ctx.refreshIssue(); return { source: ctx.issue(), runs: await ctx.allRuns(), comments: await ctx.input.api.get<Entity[]>(`/api/issues/${(state.task as Entity).id}/comments?order=asc`) }; },
       accept: value => chatCatalogNativePhaseIsTimely(ctx) && (value.source?.conversationState === "waiting" && value.runs.length === 2
         && value.runs.find(run => run.id === state.workerRunId)?.status === "running"
         && value.runs.some(run => run.agentId === ctx.input.fixtures.agent.id && run.status === "succeeded")
-        && !!savedRequirement(value.queue, ctx.input.fixtures.agent.id)) });
+        && value.comments.some(row => row.authorAgentId === ctx.input.fixtures.agent.id)) });
     const canonical = phase.runs.find(run => run.agentId === ctx.input.fixtures.agent.id)!;
     state.canonicalRunId = canonical.id; state.workerStatusAtReply = phase.runs.find(run => run.id === state.workerRunId)!.status;
-    state.queuedAtReply = phase.queue; state.queryReply = (await observeRuntime(ctx, state)).reply;
+    const leadId = ctx.input.fixtures.agent.id, leadComments = phase.comments.filter(row => row.authorAgentId === leadId), saved = leadComments[0]!;
+    state.requirementComments = leadComments.map(row => ({ id: row.id, issueId: row.issueId, body: row.body, authorAgentId: row.authorAgentId, authorUserId: row.authorUserId ?? null, createdByRunId: row.createdByRunId }));
+    if (leadComments.length !== 1) throw new Error(`The chat lead saved the follow-up ${leadComments.length} times`);
+    // The lead's message goes straight into the running turn when that turn can take it. Wait until that is decided.
+    const read = async (): Promise<HandoffObservation> => {
+      const [queue, run] = await Promise.all([ctx.input.api.get<IssueQueuedCommentQueue>(`/api/issues/${(state.task as Entity).id}/queued-comments`),
+        ctx.input.api.get<{ resultJson?: { queuedSteeringAcknowledgements?: Record<string, SteeringAcknowledgement> } | null }>(`/api/heartbeat-runs/${state.workerRunId}`)]);
+      return { queue, acknowledgement: run.resultJson?.queuedSteeringAcknowledgements?.[saved.id] };
+    };
+    const stillQueued = settledQueue((value: HandoffObservation) => handoffDelivery(value, saved.id) === "queued", HANDOFF_STEERING_SETTLE_MS);
+    const handed = await pollUntil({ label: "The saved follow-up is handed to the running turn or stays queued", deadlineAt: Date.now() + 45_000, load: read,
+      accept: value => stillQueued(value) || handoffDelivery(value, saved.id) === "steered" });
+    const delivery = handoffDelivery(handed, saved.id)!; state.deliveryBranch = delivery;
+    state.steeringAcknowledgement = handed.acknowledgement; state.acknowledgedByRunId = delivery === "steered" ? state.workerRunId : undefined;
+    state.sourceId = ctx.issue()!.id; state.queuedAtReply = handed.queue; state.queryReply = (await observeRuntime(ctx, state)).reply;
     const source = ctx.input.page.url(), task = state.task as Entity;
     await ctx.input.page.goto(`/${ctx.input.fixtures.company.issuePrefix}/issues/${task.identifier ?? task.id}`, { waitUntil: "domcontentloaded" });
-    const requirement = savedRequirement(phase.queue, ctx.input.fixtures.agent.id)!;
-    await expect(ctx.input.page.getByTestId(`task-chat-queued-message-${requirement.comment.id}`)).toBeVisible();
-    await ctx.input.capture("actual-contact-followup-queue", "Contact requirement remains visibly queued behind real active work", "runtime-contact-queue.png");
+    const waiting = ctx.input.page.getByTestId(`task-chat-queued-message-${saved.id}`);
+    if (delivery === "queued") await expect(waiting).toBeVisible();
+    else {
+      await expect(ctx.input.page.getByRole("heading", { name: task.title!, exact: true }).first()).toBeVisible();
+      await expect(waiting).toHaveCount(0);
+    }
+    await ctx.input.capture("actual-contact-followup-queue", delivery === "queued" ? "Contact requirement remains visibly queued behind real active work" : "Contact requirement was handed to the running turn and no longer waits", "runtime-contact-queue.png");
     await ctx.input.page.goto(source, { waitUntil: "domcontentloaded" });
     const marker = `Original website brief ${ctx.input.nonce}`; state.briefMarker = marker;
-    await writeFile((state.gate as { gate: string }).gate, queuedFollowUpBrief(marker), "utf8");
-    const delivered = await pollUntil({ label: "Normal successor receives actual queued contact requirement", deadlineAt: Date.now() + 240_000,
+    await writeFile((state.gate as { gate: string }).gate, queuedFollowUpBrief(marker, delivery), "utf8");
+    type Settling = { task: Entity; runs: ChatRun[]; queue: IssueQueuedCommentQueue };
+    const work = (value: Settling) => splitTaskReports(value.runs, { leadId, sourceId: state.sourceId, taskId: task.id }).work, expected = delivery === "steered" ? 2 : 3;
+    const settled = settledQueue((value: Settling) => value.task.status === "done" && work(value).length === expected && value.runs.every(run => run.status === "succeeded") && value.queue.entries.length === 0,
+      delivery === "steered" ? 30_000 : TASK_REPORT_QUIET_MS);
+    const delivered = await pollUntil({ label: "The saved contact requirement is delivered once and its work settles", deadlineAt: Date.now() + 240_000,
       load: async () => ({ task: await ctx.input.api.get<Entity>(`/api/issues/${task.id}`), runs: await ctx.allRuns(), queue: await ctx.input.api.get<IssueQueuedCommentQueue>(`/api/issues/${task.id}/queued-comments`) }),
-      accept: value => value.task.status === "done" && value.runs.length === 3 && value.runs.every(run => run.status === "succeeded") && value.queue.entries.length === 0,
-      reject: value => value.runs.length > 3 || value.runs.some(run => ["failed", "cancelled", "timed_out"].includes(run.status)) ? "The single declared queued continuation failed or duplicated work" : undefined });
+      accept: settled,
+      reject: value => work(value).length > expected || value.runs.some(run => ["failed", "cancelled", "timed_out"].includes(run.status)) ? "The saved follow-up failed or duplicated work" : undefined });
     const successors = delivered.runs.filter(run => run.agentId === (state.worker as Entity).id && run.id !== state.workerRunId);
     const inputs = await Promise.all(successors.map(run => ctx.input.api.get<{ runnerProfileJson?: { nativeExecutionInput?: { task?: { prompt?: string } } } }>(`/api/heartbeat-runs/${run.id}`)));
-    state.consumedCommentId = requirement.comment.id; state.consumingRunCount = successors.length;
-    state.deliveryNativeInputBound = inputs.length === 1 && promptCarriesComment(inputs[0]?.runnerProfileJson?.nativeExecutionInput?.task?.prompt, requirement.comment);
+    state.consumedCommentId = saved.id; state.consumingRunCount = successors.length;
+    state.deliveryNativeInputBound = inputs.length === 1 && promptCarriesComment(inputs[0]?.runnerProfileJson?.nativeExecutionInput?.task?.prompt, { id: saved.id, body: saved.body ?? "" });
     state.queueEmptyAfterDelivery = delivered.queue.entries.length === 0;
   },
   async observe(ctx, state) {
     const o = await observeRuntime(ctx, state);
     state.initialBriefRevisionRetained = o.revisions.some(revision => revision.createdByRunId === state.workerRunId && (revision.body ?? "").includes(String(state.briefMarker)));
-    const successorIds = o.runs.filter(run => run.agentId === (state.worker as Entity).id && run.id !== state.workerRunId).map(run => run.id);
+    // The turn that received the requirement must save its result: the running turn when it was handed over, otherwise the successor.
+    const successorIds = state.deliveryBranch === "steered" ? [String(state.workerRunId)]
+      : o.runs.filter(run => run.agentId === (state.worker as Entity).id && run.id !== state.workerRunId).map(run => run.id);
     state.contactResultRevision = o.revisions.some(revision => successorIds.includes(revision.createdByRunId ?? "") && /contact/i.test(revision.body ?? "")
       && revision.createdByAgentId === (state.worker as Entity).id && o.documents.some(doc => doc.id === revision.documentId && doc.latestRevisionId === revision.id));
     // A website build may be delivered as a registered file (often a zip) rather than a document; its file name is the model's, so read every successor deliverable's verified bytes.

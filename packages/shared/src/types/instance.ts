@@ -75,6 +75,7 @@ export interface InstanceExperimentalSettings {
   enableOpenAiDot: boolean;
   /** Allow Grok Bot agents on this instance. Requires Paperclip Runner. */
   enableGrokBot: boolean;
+  enableClaudeDuet: boolean;
   enableMuse: boolean;
   /** @deprecated Compatibility key only. MCP aggregators are always enabled. */
   enableMcpAggregators: boolean;
