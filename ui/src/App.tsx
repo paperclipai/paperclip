@@ -40,6 +40,7 @@ import { isLikelyMineRoute, saveTasksBareRouteContext, TASK_VIEW_PARAM, taskView
 import {
   isOnboardingWizardActive,
   onboardingStepForCompany,
+  resolveRouteOnboardingOptions,
   shouldRedirectCompanylessRouteToOnboarding,
 } from "./lib/onboarding-route";
 import { filterHiddenInstanceSettingsPath, normalizeRememberedInstanceSettingsPath } from "./lib/instance-settings";
@@ -519,12 +520,14 @@ function legacyToolsRedirectTarget(tab?: string) {
 }
 
 export function OnboardingRoutePage() {
-  const { companies } = useCompany();
+  const { companies, loading: companiesLoading } = useCompany();
   const { openOnboarding } = useDialogActions();
   const { t } = useTranslation();
+  const location = useLocation();
   const health = useDeploymentHealth();
   const companyCreation = health?.features?.companyCreation;
   const companyCreationMode = companyCreation?.mode ?? "local";
+  const companyCreationLocalDisabled = companyCreationMode !== "local";
   const createCompanyUrl =
     companyCreationMode === "external" ? sanitizeExternalHttpUrl(companyCreation?.externalUrl) : null;
   const companyCreationUnavailable =
@@ -534,12 +537,33 @@ export function OnboardingRoutePage() {
   const matchedCompany = companyPrefix
     ? companies.find((company) => company.issuePrefix.toUpperCase() === companyPrefix.toUpperCase()) ?? null
     : null;
-  // The OnboardingWizard auto-opens on this route (and can also be opened
-  // explicitly). While it is showing it covers the whole screen, so the
-  // launcher card below must not stay interactive behind it — otherwise users
-  // can tab/click through to the form behind the modal (PAP-52). The launcher
-  // only needs to render as a re-entry point once the wizard is dismissed.
-  if (isOnboardingWizardActive({ onboardingOpen, routeDismissed: onboardingRouteDismissed })) {
+  const routeOnboardingOptions =
+    companyPrefix && companiesLoading
+      ? null
+      : resolveRouteOnboardingOptions({
+          pathname: location.pathname,
+          companyPrefix,
+          companies,
+          cloudManaged: companyCreationLocalDisabled,
+        });
+  // The OnboardingWizard auto-opens on this route when routeOnboardingOptions
+  // resolves (and can also be opened explicitly). While it is showing it covers
+  // the whole screen, so the launcher card below must not stay interactive
+  // behind it — otherwise users can tab/click through to the form behind the
+  // modal (PAP-52). When local company creation is disabled and no existing
+  // company resolves (e.g. 0 organizations on an external-creation host), the
+  // wizard does not open, so render the external-creation link or unavailable
+  // message immediately instead of a blank page.
+  if (
+    isOnboardingWizardActive({
+      onboardingOpen,
+      routeDismissed: onboardingRouteDismissed,
+      routeWizardWillOpen: routeOnboardingOptions !== null,
+    })
+  ) {
+    return null;
+  }
+  if (companyCreationLocalDisabled && companiesLoading && companies.length === 0) {
     return null;
   }
 
