@@ -20,6 +20,24 @@ export interface ChatShareDraft {
 
 const EMPTY_DRAFT: ChatShareDraft = { recipients: [], note: "" };
 
+/**
+ * What a send has already delivered, so a retry after a partial failure sends
+ * only what is still owed. It lives with the selection so Back keeps it.
+ * Each agent keeps one request id, which the chat route uses to drop a repeat
+ * of the same message.
+ */
+export interface ChatShareDelivery {
+  people: Set<string>;
+  agents: Set<string>;
+  requestIds: Map<string, string>;
+}
+
+const newDelivery = (): ChatShareDelivery => ({
+  people: new Set(),
+  agents: new Set(),
+  requestIds: new Map(),
+});
+
 export type ChatShareStage = "rest" | "selecting" | "share";
 
 export interface ChatShareSelection {
@@ -46,6 +64,11 @@ export interface ChatShareSelection {
   /** Kept from the first Share until Cancel or a completed send. */
   draft: ChatShareDraft;
   setDraft: (update: (current: ChatShareDraft) => ChatShareDraft) => void;
+  /**
+   * The delivery record of the selection in progress. Cancel starts a new
+   * one, so a send that began earlier keeps writing to its own.
+   */
+  delivery: () => ChatShareDelivery;
 }
 
 const ChatShareSelectionContext = createContext<ChatShareSelection | null>(null);
@@ -65,6 +88,8 @@ export function ChatShareSelectionProvider({ items, children }: { items: readonl
   const anchor = useRef<string | null>(null);
   const attemptRef = useRef(0);
   const attempt = useCallback(() => attemptRef.current, []);
+  const deliveryRef = useRef<ChatShareDelivery | null>(null);
+  const delivery = useCallback(() => (deliveryRef.current ??= newDelivery()), []);
 
   const toggle = useCallback(
     (id: string, range = false) => {
@@ -98,6 +123,7 @@ export function ChatShareSelectionProvider({ items, children }: { items: readonl
     setDraft(EMPTY_DRAFT);
     anchor.current = null;
     attemptRef.current += 1;
+    deliveryRef.current = null;
   }, []);
   const selectAll = useCallback(() => setSelected(new Set(ids)), [ids]);
   const clear = useCallback(() => setSelected(new Set()), []);
@@ -120,8 +146,9 @@ export function ChatShareSelectionProvider({ items, children }: { items: readonl
       setStage,
       draft,
       setDraft,
+      delivery,
     };
-  }, [stage, rows, idSet, selected, draft, begin, toggle, selectAll, clear, cancel, attempt]);
+  }, [stage, rows, idSet, selected, draft, begin, toggle, selectAll, clear, cancel, attempt, delivery]);
 
   return <ChatShareSelectionContext.Provider value={value}>{children}</ChatShareSelectionContext.Provider>;
 }

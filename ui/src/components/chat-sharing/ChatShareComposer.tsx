@@ -172,11 +172,6 @@ export function ChatShareComposer({
   const tooManyItems = refs.length > CHAT_SHARE_MAX_ITEMS;
   const recipientsFull = recipients.length >= CHAT_SHARE_MAX_RECIPIENTS;
 
-  // What this composer has already delivered, so a retry after a partial
-  // failure sends only what is still owed. Each agent keeps one request id,
-  // which the chat route uses to drop a repeat of the same message.
-  const delivered = useRef({ people: new Set<string>(), agents: new Set<string>(), requestIds: new Map<string, string>() });
-
   const { companies } = useCompany();
   const sentSharesHref = applyCompanyPrefix("/shares", companies.find((company) => company.id === companyId)?.issuePrefix);
 
@@ -192,7 +187,8 @@ export function ChatShareComposer({
         await access.refetch();
         throw new Error("Some recipients can no longer be sent this. Check the list and try again.");
       }
-      const done = delivered.current;
+      // Read once: Cancel during this send starts a new delivery record.
+      const done = selection.delivery();
       const toPeople = reachable.filter((person) => person.kind === "user" && !done.people.has(person.id));
       const toAgents = reachable.filter((person) => person.kind === "agent" && !done.agents.has(person.id));
       if (toPeople.length) {
