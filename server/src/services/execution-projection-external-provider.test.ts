@@ -118,12 +118,13 @@ const now = new Date("2026-10-13T18:36:00Z");
     expect((await f.project()).get(f.runId)?.phase).toBe(status === "offered" ? "waiting_for_provider" : "working");
   });
 
-  it.each(["revoked", "stopped", "expired", "different session", "lost task", "stale handoff", "no handoff", "Dot"] as const)(
+  it.each(["revoked", "stopped", "expired", "different session", "malformed session", "lost task", "stale handoff", "no handoff", "Dot"] as const)(
     "does not claim that an accepted run is reconnecting with %s", async scenario => {
       const f = await fixture(scenario === "Dot" ? "openai_dot" : "grok_bot", { revoked: scenario === "revoked" });
       await db.update(dotRunnerAssignments).set({ status: "accepted", acceptedAt: now,
         ...(scenario === "expired" ? { expiresAt: new Date(now.getTime() - 1) } : {}),
         ...(scenario === "different session" ? { normalizedSessionId: randomUUID() } : {}),
+        ...(scenario === "malformed session" ? { normalizedSessionId: "invalid-session-id" } : {}),
       }).where(eq(dotRunnerAssignments.id, f.assignmentId));
       if (scenario === "stopped") await db.update(heartbeatRuns).set({ nativePhase: "turn_stopped" }).where(eq(heartbeatRuns.id, f.runId));
       if (scenario === "lost task") await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, f.issueId));

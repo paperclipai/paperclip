@@ -183,11 +183,7 @@ const GROK_FEEDBACK_REQUIRED =
 const GROK_INLINE_FEEDBACK_REQUIRED =
   "Revise your reply to incorporate these comments. Retry this same call with the same IDs and echo feedbackReceipt in arguments. Skip history and operation status for this feedback response.";
 const GROK_INLINE_FEEDBACK_MAX_COMMENTS = 8;
-class GrokRunnerReconnecting extends McpOAuthError {
-  constructor() {
-    super("temporarily_unavailable", "Paperclip is reconnecting this assignment. Wait for the original operation before continuing.", 409);
-  }
-}
+const GROK_RUNNER_RECONNECTING = "grok_runner_reconnecting";
 
 class GrokLateCorrectionPending extends Error {}
 const GROK_PAGED_FEEDBACK_MAX_BYTES = 128 * 1024;
@@ -299,8 +295,10 @@ function createBroker(db: Db) {
       phase: nativeRunFinalizations.phase, recoveryState: nativeRunFinalizations.recoveryState,
       resultId: nativeRunFinalizations.resultId, failureCode: nativeRunFinalizations.failureCode,
       coordinatorIssueId: nativeRunFinalizations.issueId,
-      lastRecoveryAt: sql<string | null>`(${nativeRunFinalizations.recoveryHistory} -> -1) ->> 'at'`,
-      lastRecoveryDisposition: sql<string | null>`${nativeRunFinalizations.recoveryHistory} -> -1 ->> 'disposition'`,
+      lastRecoveryAt: sql<string | null>`case when ${nativeRunFinalizations.recoveryState} = 'awaiting_runner_reattach'
+        then ${nativeRunFinalizations.recoveryHistory} -> -1 ->> 'at' end`,
+      lastRecoveryDisposition: sql<string | null>`case when ${nativeRunFinalizations.recoveryState} = 'awaiting_runner_reattach'
+        then ${nativeRunFinalizations.recoveryHistory} -> -1 ->> 'disposition' end`,
     }).from(heartbeatRuns)
       .innerJoin(companies, eq(companies.id, heartbeatRuns.companyId))
       .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, heartbeatRuns.companyId)))
@@ -333,7 +331,8 @@ function createBroker(db: Db) {
         || await budgetServiceInTransaction(queryDb).getInvocationBlock(a.companyId, a.agentId, { issueId: run.nativeIssueId })) {
       throw fail("The run no longer owns this task or its execution authority.");
     }
-    if (reconnecting) throw new GrokRunnerReconnecting();
+    if (reconnecting) throw new McpOAuthError("temporarily_unavailable",
+      "Paperclip is reconnecting this assignment. Wait for the original operation before continuing.", 409, GROK_RUNNER_RECONNECTING);
     return { binding, assignment: a, issue, run };
   }
 
@@ -1472,7 +1471,7 @@ export function createDotRunnerMcpTools(
             : await broker.operationStatus(principal, assignmentId, String(input.requestId));
           return { outcome: "completed", result };
         } catch (error) {
-          if (!(error instanceof GrokRunnerReconnecting)) throw error;
+          if (!(error instanceof McpOAuthError) || error.reason !== GROK_RUNNER_RECONNECTING) throw error;
           return { outcome: "completed", result: {
             status: "pending", phase: "reconnecting", retryAfterMs: 5000,
             message: "Paperclip is reconnecting this assignment. Wait 5 seconds and repeat this same call with the same IDs. " +
