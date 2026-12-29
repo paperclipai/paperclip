@@ -5,7 +5,7 @@ const BASE_URL = process.env.PAPERCLIP_E2E_BASE_URL ?? `http://127.0.0.1:${PORT}
 
 export default defineConfig({
   testDir: ".",
-  testMatch: "multi-user-authenticated.spec.ts",
+  testMatch: ["multi-user-authenticated.spec.ts", "multi-user-project-chat.spec.ts"],
   timeout: 180_000,
   expect: {
     timeout: 20_000,

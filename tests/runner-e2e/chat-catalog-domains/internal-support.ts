@@ -60,6 +60,7 @@ export async function observeInternal(ctx: ChatCatalogContext, state: Record<str
   const collected = source ? await collectConversationLinksWithDiagnostics(ctx.input.page, {
     origin: api.baseURL, companyId: fixtures.company.id, companyPrefix: fixtures.company.issuePrefix,
     sourceId: source.id, leadId: fixtures.agent.id, comments: chat, runs, projects, activity,
+    ...(Array.isArray(state.pluginPagePaths) && { pluginPagePaths: state.pluginPagePaths.map(String) }),
   }) : { links: [] };
   const renderedLinkEvidence = collected.links;
   const links = [...new Set(renderedLinkEvidence.map(link => link.href))];

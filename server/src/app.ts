@@ -150,6 +150,7 @@ import {
 } from "./services/setup-token-transport-binding.js";
 import { environmentService } from "./services/environments.js";
 import { environmentRuntimeService } from "./services/environment-runtime.js";
+import { projectChatConversationGuard } from "./middleware/project-chat-conversation-guard.js";
 import { projectRoutes } from "./routes/projects.js";
 import { issueDetailEtagMiddleware, issueRoutes } from "./routes/issues.js";
 import { headlessIdentityRoutes } from "./routes/headless-identity.js";
@@ -868,6 +869,7 @@ export async function createApp(
   const api = Router();
   api.use(apiDefaultSecurityHeadersMiddleware());
   api.use(boardMutationGuard());
+  api.use(projectChatConversationGuard(db));
   const apiDispatch = createPrefixDispatchRouter({ deepSplitPrefixes: ["companies", "issues"] });
   app.locals.apiDispatch = apiDispatch;
   apiDispatch.use("/health", health);
