@@ -398,13 +398,19 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(await agentReplyTarget(db, { companyId: work.companyId, issueId: work.chat.id }, report!.id)).toBe(message.id);
     });
 
-    it("waits for both tasks when one follow-up went to both", async () => {
+    it.each(["running", "still waiting for its run"])("waits for both tasks when one follow-up went to both and the other is %s", async other => {
       const work = await handedOffWork();
       await followUp(work, [work.finished.id, work.running.id]);
+      if (other !== "running") {
+        await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, work.run.id));
+        await db.insert(agentWakeupRequests).values({ companyId: work.companyId, agentId: work.agentId, source: "automation",
+          status: "deferred_issue_execution", payload: { issueId: work.running.id } });
+      }
       await work.finish(work.finished.id);
       await work.service.sweepPending();
       expect(work.wakeup).not.toHaveBeenCalled();
       await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, work.run.id));
+      await db.delete(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, work.companyId));
       await work.finish(work.running.id);
       await db.update(chatCompletionDeliveries).set({ nextAttemptAt: minutesAgo(1) }).where(eq(chatCompletionDeliveries.companyId, work.companyId));
       await work.service.sweepPending({ companyId: work.companyId, taskId: work.running.id });

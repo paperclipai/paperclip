@@ -76,11 +76,14 @@ export async function loadRunningTaskIds(db: Connection, companyId: string, task
   return new Set(rows.map(row => row.id));
 }
 
+const wakeWaitsCondition = (task: { id: SQL; companyId: SQL }) => sql`exists (select 1 from agent_wakeup_requests wake
+  where wake.company_id = ${task.companyId} and wake.status in ('queued', 'deferred_issue_execution') and wake.payload ->> 'issueId' = ${task.id}::text)`;
+const TASK_WAITS_FOR_RUN = wakeWaitsCondition({ id: sql`task.id`, companyId: sql`task.company_id` });
+
 export async function loadTaskIdsWithWaitingWake(db: Connection, companyId: string, taskIds: readonly string[]) {
   if (!taskIds.length) return new Set<string>();
-  const rows = Array.from(await db.execute(sql`select distinct wake.payload ->> 'issueId' as id from agent_wakeup_requests wake
-    where wake.company_id = ${companyId} and wake.status in ('queued', 'deferred_issue_execution')
-      and wake.payload ->> 'issueId' in (select unnest(${uuidArrayParam(taskIds)})::text)`) as unknown as Iterable<{ id: string }>);
+  const rows = Array.from(await db.execute(sql`select task.id from issues task where task.company_id = ${companyId}
+    and task.id = any(${uuidArrayParam(taskIds)}) and ${TASK_WAITS_FOR_RUN}`) as unknown as Iterable<{ id: string }>);
   return new Set(rows.map(row => row.id));
 }
 
@@ -110,7 +113,7 @@ export async function loadChatPace(db: Connection, chat: { id: string; companyId
         where handoff.company_id = ${chat.companyId} and handoff.conversation_id = ${chat.id}
           and task.status not in ('done', 'cancelled') and task.hidden_at is null
           and task.id <> all(${uuidArrayParam(reportedTaskIds)})
-          and ${TASK_RUNS}) as other_running
+          and (${TASK_RUNS} or (handoff.latest_source_comment_id = message.id and ${TASK_WAITS_FOR_RUN}))) as other_running
     from (select 1) one
     left join lateral (select comment.id, comment.created_at from issue_comments comment
       where comment.company_id = ${chat.companyId} and comment.issue_id = ${chat.id}
