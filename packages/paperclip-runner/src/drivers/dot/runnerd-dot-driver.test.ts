@@ -169,11 +169,13 @@ it.each(["local", "local pending finish", "custom local directory", "external la
       attach: async callback => { send = callback; return async () => { send = undefined; }; } },
   };
   const runnerState = launch === "local" || pendingFinish ? join(root, "state/runner") : join(root, "external-runtime/runner");
+  let providerReads = 0;
   if (launch === "custom local directory") options.runnerStateDirectory = runnerState;
   if (launch.includes("external launcher")) {
     await mkdir(runnerState, { recursive: true });
     options.runnerStateDirectory = runnerState;
     options.readProviderState = async () => {
+      providerReads++;
       try { return JSON.parse(await readFile(join(runnerState, "dot-provider-state.json"), "utf8")); }
       catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
     };
@@ -224,9 +226,18 @@ Current request: Read the synthetic counter.`;
       await vi.waitFor(() => expect(firstCompletion).toHaveBeenCalledOnce(), { timeout: 10000 });
       expect(settlements.has(finish.requestId)).toBe(false);
     }
+    const readsBeforeProbe = providerReads;
+    if (input.provider.kind === "grok_bot") {
+      await vi.waitFor(() => expect(session.checkProtocolIntegrityIfIdle?.()).toBe(true));
+      expect(providerReads).toBe(readsBeforeProbe);
+    }
     const snapshot = await session.snapshot();
     expect(snapshot).toMatchObject({ providerSessionId: null, activeTurnId: options.identity.turnId, providerRecoveryPolicy: "same_session_only" });
     await session.detachControllerForRestart!();
+    if (input.provider.kind === "grok_bot") {
+      expect(providerReads).toBe(readsBeforeProbe + 1);
+      expect(session.checkProtocolIntegrityIfIdle?.()).toBe(false);
+    }
     if (emptyController) {
       await rm(options.stateDirectory, { recursive: true });
       checkpoint!.restoreSessionDirectory(options.stateDirectory);

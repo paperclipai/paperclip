@@ -3992,9 +3992,12 @@ export async function executeNativeSession(
         if (!completionAdmissionStarted) {
           // Replay/appends can yield after the prepared result's last snapshot.
           // Observe the driver's latched integrity fault once more before
-          // admitting completion; Codex snapshots inspect local state only.
+          // admitting completion. A driver without a conclusive local check
+          // still probes with a snapshot.
           try {
-            await session.snapshot({ signal });
+            if (session.checkProtocolIntegrityIfIdle?.() !== true) {
+              await session.snapshot({ signal });
+            }
           } catch (error) {
             if (error instanceof NativeSessionProtocolIntegrityError) throw error;
             // Generic snapshot failures remain checkpoint enrichment failures,
