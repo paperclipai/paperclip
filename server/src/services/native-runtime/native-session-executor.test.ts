@@ -15427,6 +15427,124 @@ describe("native warm session supervision", () => {
         Object.assign(warmSessionReleaseWait, original);
       }
     });
+
+    it("waits for an in-flight closingWarmNativeSessions sweep when retiring a superseded warm session identity", async () => {
+      const name = "managed-superseded-session-close-wait";
+      let closeStarted!: () => void, finishClose!: () => void;
+      const closing = new Promise<void>(resolve => { closeStarted = resolve; });
+      const closeGate = new Promise<void>(resolve => { finishClose = resolve; });
+      const close = vi.fn(async () => { closeStarted(); await closeGate; });
+      const session = { close };
+      const current = {
+        ...execution,
+        binding: { ...execution.binding, runId: `${name}-one`, executionWorkspaceId: name },
+        session: { ...execution.session, normalizedSessionId: `${name}-session-one`, lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 60_000 } },
+      } as NativeExecutionInputV1;
+      const target = {
+        kind: "remote" as const,
+        transport: "sandbox" as const,
+        environmentId: name,
+        remoteCwd: `/tmp/${name}`,
+        sandboxLeaseAcquisition: { outcome: "created" as const, providerLeaseId: `${name}-lease-1` },
+      };
+      state.execute.mockReset()
+        .mockImplementationOnce(async options => { await options.onSession?.(session); return result; })
+        .mockImplementationOnce(async options => {
+          expect(options.existingSession).toBeUndefined();
+          return result;
+        });
+      const original = { ...warmSessionReleaseWait };
+      warmSessionReleaseWait.closeTimeoutMs = 5_000;
+      try {
+        await executePaperclipNativeSession({
+          db: leaseDb(current),
+          execution: current,
+          runnerInstanceId: name,
+          runnerExecutionTarget: target,
+        });
+        const sweep = closeWarmNativeSessionsForEnvironment({ environmentId: name, reason: "superseded session sweep" });
+        await closing;
+        setTimeout(finishClose, 60);
+        const followUp = {
+          ...current,
+          binding: { ...current.binding, runId: `${name}-two` },
+          session: { ...current.session, normalizedSessionId: `${name}-session-two` },
+        };
+        await expect(executePaperclipNativeSession({
+          db: leaseDb(followUp),
+          execution: followUp,
+          runnerInstanceId: name,
+          runnerExecutionTarget: {
+            ...target,
+            sandboxLeaseAcquisition: { outcome: "created" as const, providerLeaseId: `${name}-lease-2` },
+          },
+        })).resolves.toMatchObject({ exitCode: 0 });
+        await sweep;
+      } finally {
+        finishClose();
+        Object.assign(warmSessionReleaseWait, original);
+      }
+    });
+
+    it("fails closed with native_session_supervisor_busy if a superseded warm session close exceeds closeTimeoutMs", async () => {
+      const name = "managed-superseded-session-close-timeout";
+      let closeStarted!: () => void, finishClose!: () => void;
+      const closing = new Promise<void>(resolve => { closeStarted = resolve; });
+      const closeGate = new Promise<void>(resolve => { finishClose = resolve; });
+      const close = vi.fn(async () => { closeStarted(); await closeGate; });
+      const session = { close };
+      const current = {
+        ...execution,
+        binding: { ...execution.binding, runId: `${name}-one`, executionWorkspaceId: name },
+        session: { ...execution.session, normalizedSessionId: `${name}-session-one`, lifecyclePolicy: { mode: "warm" as const, idleTimeoutMs: 60_000 } },
+      } as NativeExecutionInputV1;
+      const target = {
+        kind: "remote" as const,
+        transport: "sandbox" as const,
+        environmentId: name,
+        remoteCwd: `/tmp/${name}`,
+        sandboxLeaseAcquisition: { outcome: "created" as const, providerLeaseId: `${name}-lease-1` },
+      };
+      state.execute.mockReset()
+        .mockImplementationOnce(async options => { await options.onSession?.(session); return result; });
+      const original = { ...warmSessionReleaseWait };
+      warmSessionReleaseWait.closeTimeoutMs = 40;
+      try {
+        await executePaperclipNativeSession({
+          db: leaseDb(current),
+          execution: current,
+          runnerInstanceId: name,
+          runnerExecutionTarget: target,
+        });
+        const sweep = closeWarmNativeSessionsForEnvironment({ environmentId: name, reason: "stalled close sweep" });
+        await closing;
+        const followUp = {
+          ...current,
+          binding: { ...current.binding, runId: `${name}-two` },
+          session: { ...current.session, normalizedSessionId: `${name}-session-two` },
+        };
+        const busy = await executePaperclipNativeSession({
+          db: leaseDb(followUp),
+          execution: followUp,
+          runnerInstanceId: name,
+          runnerExecutionTarget: {
+            ...target,
+            sandboxLeaseAcquisition: { outcome: "created" as const, providerLeaseId: `${name}-lease-2` },
+          },
+        }).then(() => null, error => error);
+        expect((busy as Error | null)?.message).toBe("native_session_supervisor_busy");
+        expect(readNativeSupervisorBusyError(busy)).toEqual({
+          stage: "warm_retirement",
+          owner: "task",
+          reasons: ["busy"],
+        });
+        finishClose();
+        await sweep;
+      } finally {
+        finishClose();
+        Object.assign(warmSessionReleaseWait, original);
+      }
+    });
   });
   it.each([
     { changed: false, closeFails: false },
