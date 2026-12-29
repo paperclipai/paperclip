@@ -181,21 +181,25 @@ export function BreadcrumbBar({ taskDetailLayout = false, showPropertiesToggle =
                     ref={taskHeader}
                     className="flex min-w-0 flex-auto items-center gap-2.5 pr-2"
                   >
-                    <span data-slot="task-compact-heading" className="invisible flex min-w-0 flex-auto items-center gap-2 overflow-x-clip">
-                      <ChevronRight aria-hidden className="size-3.5 shrink-0" />
-                      <span className="flex shrink-0 text-foreground">{crumb.leading}</span>
-                      <span
-                        role="heading"
-                        aria-level={2}
-                        data-slot="task-compact-title"
-                        title={crumb.label}
-                        className={cn("truncate text-base font-semibold tracking-title text-foreground", workClass)}
-                      >
-                        {crumb.label}
+                    <span data-slot="task-compact-fit" className="flex h-lh min-w-0 flex-auto flex-wrap content-start items-center gap-x-2.5 overflow-hidden text-base">
+                      <span data-slot="task-compact-heading" className="invisible flex min-w-0 flex-auto items-center gap-2 overflow-x-clip">
+                        <ChevronRight aria-hidden className="size-3.5 shrink-0" />
+                        <span className="flex shrink-0 text-foreground">{crumb.leading}</span>
+                        <span
+                          role="heading"
+                          aria-level={2}
+                          data-slot="task-compact-title"
+                          title={crumb.label}
+                          className={cn("truncate font-semibold tracking-title text-foreground", workClass)}
+                        >
+                          {crumb.label}
+                        </span>
+                      </span>
+                      <span data-slot="task-compact-meta" className="invisible contents">
+                        <span data-slot="task-title-identifier" className="whitespace-nowrap font-mono text-label">{crumb.identifier}</span>
                       </span>
                     </span>
                     <span data-slot="task-compact-meta" className="invisible contents text-label">
-                      <span data-slot="task-title-identifier" className="min-w-0 shrink-100 truncate font-mono">{crumb.identifier}</span>
                       {crumb.trailing ? <span className="flex shrink-0 items-center">{crumb.trailing}</span> : null}
                     </span>
                   </div>

@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { compressedUiAssets } from "../middleware/compressed-ui-assets.js";
 import { staticUiCompression } from "../middleware/static-ui-compression.js";
 
 const source = "export const message = 'synthetic static UI fixture';\n".repeat(2000);
@@ -19,6 +20,7 @@ beforeAll(async () => {
   const app = express();
   app.get("/mcp/runner", (_req, res) => res.status(401).json({ error: "invalid_token" }));
   const ui = express.Router();
+  ui.use("/assets", compressedUiAssets(root));
   ui.use(staticUiCompression());
   ui.use("/assets", express.static(root, { maxAge: "1y", immutable: true }));
   app.use(ui);
@@ -55,6 +57,27 @@ describe("built UI compression", () => {
     expect(res.body.length).toBeLessThan(Buffer.byteLength(source) / 4);
     expect((encoding === "br" ? brotliDecompressSync(res.body) : gunzipSync(res.body)).toString()).toBe(source);
   });
+  it("sends a Brotli asset in one piece from memory and revalidates it", async () => {
+    const first = await get("/assets/app.js", { "Accept-Encoding": "br" });
+    expect(first.headers["content-length"]).toBe(String(first.body.length));
+    await writeFile(path.join(root, "once.js"), source);
+    const before = await get("/assets/once.js", { "Accept-Encoding": "br" });
+    await rm(path.join(root, "once.js"));
+    const after = await get("/assets/once.js", { "Accept-Encoding": "br" });
+    expect(after.body.equals(before.body)).toBe(true);
+    const fresh = await get("/assets/app.js", { "Accept-Encoding": "br", "If-None-Match": first.headers.etag! });
+    expect(fresh.status).toBe(304);
+    expect(fresh.body.length).toBe(0);
+    const unchanged = await get("/assets/app.js", { "Accept-Encoding": "br", "If-Modified-Since": first.headers["last-modified"]! });
+    expect(unchanged.status).toBe(304);
+    const changed = await get("/assets/app.js", { "Accept-Encoding": "br", "If-Modified-Since": new Date(0).toUTCString() });
+    expect(changed.status).toBe(200);
+  });
+  it.each(["/assets/missing.js", "/assets/%2e%2e/secret.js", "/assets/..%2fsecret.js", "/assets/%00.js", "/assets/%zz.js"])(
+    "does not serve %s", async url => {
+      const res = await get(url, { "Accept-Encoding": "br" });
+      expect(res.status).toBeGreaterThanOrEqual(400);
+    });
   it("keeps an uncompressed response for clients requesting identity", async () => {
     const res = await get("/assets/app.js", { "Accept-Encoding": "identity" });
     expect(res.headers["content-encoding"]).toBeUndefined();

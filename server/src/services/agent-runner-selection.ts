@@ -461,7 +461,7 @@ export async function resolveNewAgentRunnerForCompany(db: Db, companyId: string,
   const runnerProfile = paperclipRunnerProfileForHarness(harnessType);
   let managedDefaultId: string | undefined;
   if (input.defaultEnvironmentId === undefined && input.runner !== "legacy") {
-    if (input.adapterType === "paperclip_runner" && (harnessType === "openai_dot" || harnessType === "grok_bot" || harnessType === "muse")) {
+    if (input.adapterType === "paperclip_runner" && (harnessType === "openai_dot" || harnessType === "grok_bot" || harnessType === "claude_duet" || harnessType === "muse")) {
       if (getManagedInstanceConfig()?.pluginEnvironments.length) {
         managedDefaultId = await resolveExternalRunnerEnvironmentId(db, companyId, harnessType, input.pluginWorkers);
       }
@@ -599,7 +599,7 @@ async function findQualifiedManagedPluginEnvironment(db: Db, companyId: string, 
 }
 
 export async function resolveExternalRunnerEnvironmentId(db: Db, companyId: string,
-  provider: "openai_dot" | "grok_bot" | "muse", workers?: PluginRunnerTaskWorkers) {
+  provider: "openai_dot" | "grok_bot" | "claude_duet" | "muse", workers?: PluginRunnerTaskWorkers) {
   const { instanceSettingsService } = await import("./instance-settings.js");
   const settings = await instanceSettingsService(db).get();
   if (settings.general.executionMode !== "kubernetes") {

@@ -1,7 +1,7 @@
 import { and, eq, sql } from "drizzle-orm";
 import { agents, budgetReservations, companies, heartbeatRuns, nativeRunFinalizations, projects, type Db } from "@paperclipai/db";
 import { centsToUnits, unitsToCents } from "@paperclipai/shared";
-import { conflict, notFound } from "../errors.js";
+import { conflict, HttpError, notFound } from "../errors.js";
 import { withOperationAccountingTransaction } from "./accounting-transaction.js";
 import { queueBudgetEvaluation } from "./budget-evaluation-work.js";
 import { lockBudgetAdmissionControls } from "./budget-admission-controls.js";
@@ -10,6 +10,12 @@ import { withBudgetSpan } from "./budget-tracing.js";
 import type { ActivityPublication } from "./activity-log.js";
 import { readClaimedNativeStopRecovery } from "./native-runtime/native-cancellation-request.js";
 import { extendOwnNativeRecoveryClaimInTransaction, readOwnNativeRecoveryClaimLease } from "./native-runtime/native-execution-lease.js";
+
+const RUN_CANCELLATION_REQUESTED = "Run cancellation already requested";
+
+export function isRunCancellationRefusal(error: unknown): boolean {
+  return error instanceof HttpError && error.status === 409 && error.message === RUN_CANCELLATION_REQUESTED;
+}
 
 /** Native finalization takes its coordinator before issue/run locks. Recovery
  * admission uses the same order after the company accounting lock, so its
@@ -39,7 +45,7 @@ export async function recheckRunBudgetReservationInTransaction(
 ): Promise<string | null> {
   const stopRecovery = await readClaimedNativeStopRecovery(tx, run, recoveryLeaseOwner);
   if ((run.resultJson?.cancellation || run.resultJson?.startupCancellation) && !stopRecovery)
-    return "Run cancellation already requested";
+    return RUN_CANCELLATION_REQUESTED;
   if (run.costAccountedAt || !["queued", "running"].includes(run.status))
     return "Run can no longer start provider work";
   const retainedAgent = retainedScopeRows?.agent
@@ -190,7 +196,7 @@ export async function reserveRunBudget(db: Db, companyId: string, runId: string,
     }
     const stopRecovery = await readClaimedNativeStopRecovery(tx, run, recoveryLeaseOwner);
     if ((run.resultJson?.cancellation || run.resultJson?.startupCancellation) && !stopRecovery) {
-      if (run.runtimeMode !== "native") throw conflict("Run cancellation already requested");
+      if (run.runtimeMode !== "native") throw conflict(RUN_CANCELLATION_REQUESTED);
       const { NativeCancellationPendingRecoveryError } = await import("./native-runtime/native-session-executor.js");
       throw new NativeCancellationPendingRecoveryError();
     }

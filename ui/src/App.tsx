@@ -1,7 +1,7 @@
 import { TranscriptEntryFocusProvider } from "@/components/task-chat/TranscriptEntryFocus";
 import { AnnouncementVisitProvider } from "./context/AnnouncementVisitContext";
 import { useCoordinatorWorkspaceEnabled } from "./hooks/useCoordinatorWorkspaceEnabled";
-import { lazy, Suspense, useContext, useEffect } from "react";
+import { lazy, Suspense, useContext, useEffect, type ReactNode } from "react";
 import { Navigate, Outlet, Route, Routes, useActiveCompanyPrefix, useLocation, useParams } from "@/lib/router";
 import { Button } from "@/components/ui/button";
 import { useTranslation } from "@/i18n";
@@ -145,8 +145,7 @@ const JoinRequestQueue = lazy(() => import("./pages/JoinRequestQueue").then((mod
 
 const CompanyExport = lazy(() => import("./pages/CompanyExport").then((module) => ({ default: module.CompanyExport })));
 
-function boardRoutes(combinedInboxTasksEnabled: boolean) {
-  const mergedTasks = combinedInboxTasksEnabled;
+function boardRoutes() {
   return (
     <>
       <Route index element={<CompanyHomeRedirect />} />
@@ -311,24 +310,12 @@ function boardRoutes(combinedInboxTasksEnabled: boolean) {
       <Route path="issues" element={<Issues />} />
       <Route path="tasks" element={<Navigate to="/issues" replace />} />
       <Route path="search" element={<Search />} />
-      {mergedTasks ? (
-        <>
-          {/* Combined Inbox + Task List: the status presets are real views, not aliases of /issues. */}
-          <Route path="issues/all" element={<TaskViewRedirect view="all" />} />
-          <Route path="issues/active" element={<TaskViewRedirect view="active" />} />
-          <Route path="issues/backlog" element={<TaskViewRedirect view="backlog" />} />
-          <Route path="issues/done" element={<TaskViewRedirect view="done" />} />
-          <Route path="issues/recent" element={<TaskViewRedirect view="recent" />} />
-        </>
-      ) : (
-        <>
-          <Route path="issues/all" element={<Navigate to="/issues" replace />} />
-          <Route path="issues/active" element={<Navigate to="/issues" replace />} />
-          <Route path="issues/backlog" element={<Navigate to="/issues" replace />} />
-          <Route path="issues/done" element={<Navigate to="/issues" replace />} />
-          <Route path="issues/recent" element={<Navigate to="/issues" replace />} />
-        </>
-      )}
+      {/* Combined Inbox + Task List: the status presets are real views, not aliases of /issues. */}
+      <Route path="issues/all" element={<CombinedTasksRoute view="all" legacyElement={<Navigate to="/issues" replace />} />} />
+      <Route path="issues/active" element={<CombinedTasksRoute view="active" legacyElement={<Navigate to="/issues" replace />} />} />
+      <Route path="issues/backlog" element={<CombinedTasksRoute view="backlog" legacyElement={<Navigate to="/issues" replace />} />} />
+      <Route path="issues/done" element={<CombinedTasksRoute view="done" legacyElement={<Navigate to="/issues" replace />} />} />
+      <Route path="issues/recent" element={<CombinedTasksRoute view="recent" legacyElement={<Navigate to="/issues" replace />} />} />
       <Route path="chats" element={<AgentChats />} />
       <Route path="chats/:agentRef" element={<AgentChat />} />
       <Route path="issues/:issueId" element={<IssueDetail />} />
@@ -385,27 +372,13 @@ function boardRoutes(combinedInboxTasksEnabled: boolean) {
           resolves — it redirects into the matching view — and with the flag off
           (or in the legacy shell) the standalone pages stay. /inbox/requests
           stays its own page either way; Settings → Members links straight to it. */}
-      {mergedTasks ? (
-        <>
-          <Route path="inbox" element={<InboxRootRedirect />} />
-          <Route path="inbox/mine" element={<TaskViewRedirect view="mine" />} />
-          <Route path="inbox/recent" element={<TaskViewRedirect view="recent" />} />
-          <Route path="inbox/unread" element={<TaskViewRedirect view="unread" />} />
-          <Route path="inbox/blocked" element={<TaskViewRedirect view="blocked" />} />
-          <Route path="inbox/all" element={<TaskViewRedirect view="everything" />} />
-          <Route path="inbox/new" element={<TaskViewRedirect view="mine" />} />
-        </>
-      ) : (
-        <>
-          <Route path="inbox" element={<InboxRootRedirect />} />
-          <Route path="inbox/mine" element={<Inbox />} />
-          <Route path="inbox/recent" element={<Inbox />} />
-          <Route path="inbox/unread" element={<Inbox />} />
-          <Route path="inbox/blocked" element={<Inbox />} />
-          <Route path="inbox/all" element={<Inbox />} />
-          <Route path="inbox/new" element={<Navigate to="/inbox/mine" replace />} />
-        </>
-      )}
+      <Route path="inbox" element={<InboxRootRedirect />} />
+      <Route path="inbox/mine" element={<CombinedTasksRoute view="mine" legacyElement={<Inbox />} />} />
+      <Route path="inbox/recent" element={<CombinedTasksRoute view="recent" legacyElement={<Inbox />} />} />
+      <Route path="inbox/unread" element={<CombinedTasksRoute view="unread" legacyElement={<Inbox />} />} />
+      <Route path="inbox/blocked" element={<CombinedTasksRoute view="blocked" legacyElement={<Inbox />} />} />
+      <Route path="inbox/all" element={<CombinedTasksRoute view="everything" legacyElement={<Inbox />} />} />
+      <Route path="inbox/new" element={<CombinedTasksRoute view="mine" legacyElement={<Navigate to="/inbox/mine" replace />} />} />
       <Route path="inbox/requests" element={<JoinRequestQueue />} />
       <Route path="u/:userSlug" element={<UserProfile />} />
       <Route path="design-guide" element={<DesignGuide />} />
@@ -416,8 +389,21 @@ function boardRoutes(combinedInboxTasksEnabled: boolean) {
   );
 }
 
+function CombinedTasksRoute({
+  view,
+  legacyElement,
+}: {
+  view: TaskViewKey;
+  legacyElement: ReactNode;
+}) {
+  const { enabled: combinedInboxTasksEnabled, loaded: combinedInboxTasksLoaded } = useCombinedInboxTasksEnabled();
+  if (!combinedInboxTasksLoaded) return <PaperclipLoading />;
+  return combinedInboxTasksEnabled ? <TaskViewRedirect view={view} /> : <>{legacyElement}</>;
+}
+
 function InboxRootRedirect() {
-  const { enabled: combinedInboxTasksEnabled } = useCombinedInboxTasksEnabled();
+  const { enabled: combinedInboxTasksEnabled, loaded: combinedInboxTasksLoaded } = useCombinedInboxTasksEnabled();
+  if (!combinedInboxTasksLoaded) return <PaperclipLoading />;
   return combinedInboxTasksEnabled
     ? <TaskViewRedirect view={taskViewForInboxTab(loadLastInboxTab())} />
     : <Navigate to={`/inbox/${loadLastInboxTab()}`} replace />;
@@ -923,7 +909,7 @@ export function App() {
           <Route path="execution-workspaces/:workspaceId/issues" element={<UnprefixedExecutionWorkspaceRedirect />} />
           <Route path="execution-workspaces/:workspaceId/routines" element={<UnprefixedExecutionWorkspaceRedirect />} />
           <Route path=":companyPrefix" element={<Layout />}>
-            {boardRoutes(combinedInboxTasksEnabled)}
+            {boardRoutes()}
           </Route>
           <Route path="*" element={<NotFoundPage scope="global" />} />
           </Route>

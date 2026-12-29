@@ -1,5 +1,6 @@
 import { RUN_STARTUP_STAGES, type HeartbeatRunStartupStageEvent, type RunStartupStage } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
+import { shouldResetTaskSessionForWake } from "./heartbeat/task-session-reset.js";
 import { publishLiveEvent } from "./live-events.js";
 
 /**
@@ -62,7 +63,13 @@ function shownStage(entry: RunStartupEntry): RunStartupStage | null {
   return entry.stage === null ? null : entry.pluginStage ?? entry.stage;
 }
 
-export function runStartupStageForStep(stepName: string): RunStartupStage | "started" | null {
+export function runStartupStageForStep(
+  stepName: string,
+  options: { sessionResumed?: boolean } = {},
+): RunStartupStage | "started" | null {
+  if (options.sessionResumed && stepName === "heartbeat.prepare.workspace_environment_acquire") {
+    return "getting_ready";
+  }
   const mapped = STAGE_BY_STEP.get(stepName);
   if (mapped) return mapped;
   if (STARTUP_END_STEPS.has(stepName)) return "started";
@@ -86,19 +93,57 @@ function publish(runId: string, entry: RunStartupEntry, stage: RunStartupStage |
   }
 }
 
+function hasNonEmptyString(value: unknown): boolean {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function inferInitialSessionResumed(run: {
+  sessionResumed?: boolean;
+  sessionIdBefore?: string | null;
+  nativeSessionId?: string | null;
+  contextSnapshot?: Record<string, unknown> | null;
+}): boolean {
+  if (typeof run.sessionResumed === "boolean") return run.sessionResumed;
+  const hasPriorSession = hasNonEmptyString(run.sessionIdBefore) || hasNonEmptyString(run.nativeSessionId);
+  if (!hasPriorSession) return false;
+  if (
+    shouldResetTaskSessionForWake(run.contextSnapshot) ||
+    run.contextSnapshot?.workspaceSelectionChanged === true ||
+    run.contextSnapshot?.resetTaskSession === true ||
+    run.contextSnapshot?.conversationReset === true
+  ) {
+    return false;
+  }
+  return true;
+}
+
 /**
  * Starts tracking one execution attempt of a run. A new attempt of the same
  * run starts over, because its startup repeats every step.
  */
-export function beginRunStartupStages(run: { id: string; companyId: string; agentId: string; issueId: string | null }) {
+export function beginRunStartupStages(run: {
+  id: string;
+  companyId: string;
+  agentId: string;
+  issueId: string | null;
+  sessionResumed?: boolean;
+  sessionIdBefore?: string | null;
+  nativeSessionId?: string | null;
+  contextSnapshot?: Record<string, unknown> | null;
+}) {
   if (!entriesByRunId.has(run.id) && entriesByRunId.size >= MAX_TRACKED_RUN_STARTUPS) {
     const oldest = entriesByRunId.keys().next().value;
     if (oldest !== undefined) entriesByRunId.delete(oldest);
   }
   entriesByRunId.delete(run.id);
   const entry: RunStartupEntry = {
-    companyId: run.companyId, agentId: run.agentId, issueId: run.issueId,
-    stage: "getting_ready", pluginStage: null, sessionResumed: false, updatedAt: new Date(),
+    companyId: run.companyId,
+    agentId: run.agentId,
+    issueId: run.issueId,
+    stage: "getting_ready",
+    pluginStage: null,
+    sessionResumed: inferInitialSessionResumed(run),
+    updatedAt: new Date(),
   };
   entriesByRunId.set(run.id, entry);
   publish(run.id, entry);
@@ -108,7 +153,7 @@ export function beginRunStartupStages(run: { id: string; companyId: string; agen
 export function noteRunStartupStep(runId: string, stepName: string) {
   const entry = entriesByRunId.get(runId);
   if (!entry || entry.stage === null) return;
-  const next = runStartupStageForStep(stepName);
+  const next = runStartupStageForStep(stepName, { sessionResumed: entry.sessionResumed });
   if (next === null) return;
   if (next === "started") {
     endRunStartup(runId);
@@ -121,13 +166,18 @@ export function noteRunStartupStep(runId: string, stepName: string) {
   if (shownStage(entry) !== shown) publish(runId, entry);
 }
 
-/** The provider confirmed it resumed a saved session for this run. */
-export function noteRunStartupSessionResumed(runId: string) {
+/** Updates whether this startup attempt is resuming an existing session or starting fresh. */
+export function setRunStartupSessionResumed(runId: string, sessionResumed: boolean) {
   const entry = entriesByRunId.get(runId);
-  if (!entry || entry.sessionResumed) return;
-  entry.sessionResumed = true;
+  if (!entry || entry.sessionResumed === sessionResumed) return;
+  entry.sessionResumed = sessionResumed;
   entry.updatedAt = new Date();
   publish(runId, entry);
+}
+
+/** The provider confirmed it resumed a saved session for this run. */
+export function noteRunStartupSessionResumed(runId: string) {
+  setRunStartupSessionResumed(runId, true);
 }
 
 /**

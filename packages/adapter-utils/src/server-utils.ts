@@ -4732,7 +4732,7 @@ export function normalizePaperclipRunnerAdapterConfig(
     rest.enablePaperclipMcp = rest.foundryProtocol !== "a2a";
     return normalizePaperclipOperationalSkillPreference(adapterType, { lifecycleMode: "per_turn", ...rest });
   }
-  if (config.provider === "openai_dot" || config.provider === "muse" || config.provider === "cursor_cloud") {
+  if (config.provider === "openai_dot" || config.provider === "claude_duet" || config.provider === "muse" || config.provider === "cursor_cloud") {
     return normalizePaperclipOperationalSkillPreference(adapterType, { lifecycleMode: "per_turn", ...config });
   }
   const next: Record<string, unknown> = {

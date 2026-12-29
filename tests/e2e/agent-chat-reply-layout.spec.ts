@@ -1,4 +1,4 @@
-import { expect, test, type APIResponse, type Page } from "@playwright/test";
+import { expect, test, type APIResponse, type Locator, type Page } from "@playwright/test";
 
 async function json(response: APIResponse) {
   const body = await response.text();
@@ -187,13 +187,15 @@ for (const viewport of VIEWPORTS) {
       await expect(header).toBeVisible({ timeout: 20_000 });
       const prevHuman = p.locator('[data-conversation-message="human"]').last();
       await expect(prevHuman).toBeVisible();
-      const [headerBox, prevHumanBox] = await Promise.all([header.boundingBox(), prevHuman.boundingBox()]);
-      expect(headerBox).toBeTruthy();
-      expect(prevHumanBox).toBeTruthy();
-      return {
-        headerBox: headerBox!,
-        offsetFromPrevMessage: headerBox!.y - (prevHumanBox!.y + prevHumanBox!.height),
-      };
+      return { offsetFromPrevMessage: await gapAboveHeader(prevHuman, headerTestId) };
+    }
+
+    async function gapAboveHeader(above: Locator, headerTestId: string) {
+      return above.evaluate((element, testId) => {
+        const header = document.querySelector(`[data-testid="${testId}"]`);
+        if (!header) throw new Error(`No element with test id ${testId}`);
+        return header.getBoundingClientRect().top - element.getBoundingClientRect().bottom;
+      }, headerTestId);
     }
 
     // 1. Baseline: spacer reserved above agent identity when no reply reference exists yet.
@@ -203,7 +205,7 @@ for (const viewport of VIEWPORTS) {
     const spacerBox = await spacer.boundingBox();
     expect(spacerBox).toBeTruthy();
     expect(Math.abs(spacerBox!.height - 28)).toBeLessThanOrEqual(1);
-    expect(spacerBox!.y + spacerBox!.height).toBeLessThanOrEqual(baseline.headerBox.y + 1);
+    expect(await gapAboveHeader(spacer, "task-chat-agent-identity")).toBeGreaterThanOrEqual(-1);
 
     // 2. User-message reply reference (MessageReplyLine) replaces spacer with 0px shift.
     mockComments = [
@@ -215,9 +217,7 @@ for (const viewport of VIEWPORTS) {
     const replyLine = page.getByTestId("task-chat-reply-line").first();
     await expect(replyLine).toBeVisible();
     await expect(page.getByTestId("task-chat-reply-slot-spacer")).toHaveCount(0);
-    const replyLineBox = await replyLine.boundingBox();
-    expect(replyLineBox).toBeTruthy();
-    expect(replyLineBox!.y + replyLineBox!.height).toBeLessThanOrEqual(replyLineMetrics.headerBox.y + 1);
+    expect(await gapAboveHeader(replyLine, "task-chat-agent-identity")).toBeGreaterThanOrEqual(-1);
     expect(Math.abs(replyLineMetrics.offsetFromPrevMessage - baseline.offsetFromPrevMessage)).toBeLessThanOrEqual(1);
     const replyAvatarBox = await page.getByTestId("task-chat-agent-avatar").first().boundingBox();
     const replyConnectorBox = await page.getByTestId("message-connector").first().boundingBox();
@@ -235,9 +235,7 @@ for (const viewport of VIEWPORTS) {
     const reportedSingle = page.getByTestId("reported-task-rows").first();
     await expect(reportedSingle).toBeVisible();
     await expect(page.getByTestId("task-chat-reply-slot-spacer")).toHaveCount(0);
-    const reportedSingleBox = await reportedSingle.boundingBox();
-    expect(reportedSingleBox).toBeTruthy();
-    expect(reportedSingleBox!.y + reportedSingleBox!.height).toBeLessThanOrEqual(reportedSingleMetrics.headerBox.y + 1);
+    expect(await gapAboveHeader(reportedSingle, "task-chat-agent-identity")).toBeGreaterThanOrEqual(-1);
     expect(Math.abs(reportedSingleMetrics.offsetFromPrevMessage - baseline.offsetFromPrevMessage)).toBeLessThanOrEqual(1);
 
     // 4. Grouped reported tasks (TaskCountToggle) replaces spacer with 0px shift.
@@ -269,9 +267,7 @@ for (const viewport of VIEWPORTS) {
     const fromTaskLine = page.getByTestId("from-task-line").first();
     await expect(fromTaskLine).toBeVisible();
     await expect(page.getByTestId("task-chat-reply-slot-spacer")).toHaveCount(0);
-    const fromTaskBox = await fromTaskLine.boundingBox();
-    expect(fromTaskBox).toBeTruthy();
-    expect(fromTaskBox!.y + fromTaskBox!.height).toBeLessThanOrEqual(sourceTaskMetrics.headerBox.y + 1);
+    expect(await gapAboveHeader(fromTaskLine, "task-chat-agent-identity")).toBeGreaterThanOrEqual(-1);
     expect(Math.abs(sourceTaskMetrics.offsetFromPrevMessage - baseline.offsetFromPrevMessage)).toBeLessThanOrEqual(1);
 
     // 6. Live runner header -> FromTaskLine -> saved reply handoff preserves vertical header alignment.
@@ -297,9 +293,7 @@ for (const viewport of VIEWPORTS) {
     const liveBefore = await loadAndMeasureHeaderOffset(page, "task-chat-runner-identity-row");
     const liveSpacer = page.getByTestId("task-chat-reply-slot-spacer").first();
     await expect(liveSpacer).toBeVisible();
-    const liveSpacerBox = await liveSpacer.boundingBox();
-    expect(liveSpacerBox).toBeTruthy();
-    expect(liveSpacerBox!.y + liveSpacerBox!.height).toBeLessThanOrEqual(liveBefore.headerBox.y + 1);
+    expect(await gapAboveHeader(liveSpacer, "task-chat-runner-identity-row")).toBeGreaterThanOrEqual(-1);
 
     // Live run picks up a reporting task (FromTaskLine replaces spacer above runner header).
     mockHandoffs = [{ ...baseHandoffA, reportingRunId: liveRunId }];
@@ -307,9 +301,7 @@ for (const viewport of VIEWPORTS) {
     const liveFrom = page.getByTestId("from-task-line").first();
     await expect(liveFrom).toBeVisible();
     await expect(page.getByTestId("task-chat-reply-slot-spacer")).toHaveCount(0);
-    const liveFromBox = await liveFrom.boundingBox();
-    expect(liveFromBox).toBeTruthy();
-    expect(liveFromBox!.y + liveFromBox!.height).toBeLessThanOrEqual(liveWithFrom.headerBox.y + 1);
+    expect(await gapAboveHeader(liveFrom, "task-chat-runner-identity-row")).toBeGreaterThanOrEqual(-1);
     expect(Math.abs(liveWithFrom.offsetFromPrevMessage - liveBefore.offsetFromPrevMessage)).toBeLessThanOrEqual(1);
 
     // Saved handoff: run settles and saved agent bubble with replyTo replaces the live tail.

@@ -370,6 +370,8 @@ export async function getFolderPermissions(
     }
   }
 
+  const isLocalImplicit =
+    !actor || (actor.actorType === "user" && Boolean(actor.isLocalImplicit));
   const isPrivileged = isPrivilegedCompanyActor(actor);
   const explicitNsPerms =
     actor && explicitNs
@@ -382,13 +384,13 @@ export async function getFolderPermissions(
     const canReadViaExplicitRestrictedNs = Boolean(
       explicitNs && explicitNs.accessMode === "restricted" && explicitNsPerms?.read,
     );
-    if (!hasReadableSubtreeDb && !isPrivileged && !canReadViaExplicitRestrictedNs) {
+    if (!hasReadableSubtreeDb && !isLocalImplicit && !canReadViaExplicitRestrictedNs) {
       throw forbidden(`Permission denied: missing "read" permission on namespace "${prefix}"`, {
         code: "record_database_permission_denied",
         action: "read",
       });
     }
-  } else if (actor && explicitNs && !isPrivileged && !explicitNsPerms?.read) {
+  } else if (actor && explicitNs && !isLocalImplicit && !explicitNsPerms?.read) {
     throw forbidden(`Permission denied: missing "read" permission on namespace "${prefix}"`, {
       code: "record_database_permission_denied",
       action: "read",
@@ -669,18 +671,39 @@ export async function putFolderPermissions(
       } else if (
         actor?.actorType === "user" &&
         actor.userId &&
-        !isPrivilegedCompanyActor(actor) &&
+        !actor.isLocalImplicit &&
         !seenPrincipals.has(`user:${actor.userId}`)
       ) {
-        grantsToInsert.push({
-          principalType: "user",
-          principalId: actor.userId,
-          canRead: true,
-          canCreate: true,
-          canUpdate: true,
-          canDelete: true,
-          canManageSchema: true,
-        });
+        const candidateRows: EvaluableRecordDatabasePermission[] = grantsToInsert.map((grant) => ({
+          principalType: grant.principalType,
+          principalId: grant.principalId.trim(),
+          canRead: grant.canRead ?? true,
+          canCreate: grant.canCreate ?? true,
+          canUpdate: grant.canUpdate ?? true,
+          canDelete: grant.canDelete ?? true,
+          canManageSchema: grant.canManageSchema ?? false,
+        }));
+        const wouldLockOutSelf =
+          !evaluateEffectivePermissions(actor, savedNs, candidateRows).manage_schema ||
+          managedDbs.some(
+            (dbRow) =>
+              !evaluateEffectivePermissions(
+                actor,
+                { ...dbRow, accessMode: nextAccessMode },
+                candidateRows,
+              ).manage_schema,
+          );
+        if (wouldLockOutSelf) {
+          grantsToInsert.push({
+            principalType: "user",
+            principalId: actor.userId,
+            canRead: true,
+            canCreate: true,
+            canUpdate: true,
+            canDelete: true,
+            canManageSchema: true,
+          });
+        }
       }
     }
 

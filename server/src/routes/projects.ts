@@ -72,7 +72,6 @@ import { trackProjectCreated } from "@paperclipai/shared/telemetry";
 import { validate } from "../middleware/validate.js";
 import { accessService, projectService, logActivity, teamService, workspaceOperationService } from "../services/index.js";
 import { assetService } from "../services/assets.js";
-import { authorizeAndAuditTeamBreakGlass, isBreakGlassRequested } from "../services/team-break-glass.js";
 import { badRequest, conflict, forbidden, unprocessable } from "../errors.js";
 import { externalObjectService } from "../services/external-objects.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
@@ -221,19 +220,6 @@ export function projectRoutes(db: Db, storage?: StorageService) {
       resource: { type: "project", companyId: project.companyId, projectId: project.id },
     });
     if (decision.allowed) return true;
-    if (
-      (req.method === "GET" || req.method === "HEAD") &&
-      isBreakGlassRequested(req.query as Record<string, unknown>)
-    ) {
-      await authorizeAndAuditTeamBreakGlass(db, {
-        companyId: project.companyId,
-        teamId: project.ownerTeamId ?? null,
-        actor: req.actor,
-        resourceType: "project",
-        resourceId: project.id,
-      });
-      return true;
-    }
     res.status(404).json({ error: "Project not found" });
     return false;
   }
