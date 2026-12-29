@@ -277,8 +277,10 @@ export function projectPaperclipRunnerTaskConfig(
   // The server resolves a connection's model namespace after task overrides.
   // Carry that model into durable input without allowing routing to change the harness.
   const model = optionalString(managedModel) ?? optionalString(task.model);
-  const grok = backend === "acpx_runtime" && agentHarnessType("paperclip_runner", base) === "grok_local";
-  const supportsEffort = backend === "codex_app_server" || grok || (backend === "acpx_runtime" && agentHarnessType("paperclip_runner", base) === "claude_local");
+  const harness = agentHarnessType("paperclip_runner", base);
+  const grok = backend === "acpx_runtime" && harness === "grok_local";
+  const pi = backend === "acpx_runtime" && harness === "pi_local";
+  const supportsEffort = backend === "codex_app_server" || grok || (backend === "acpx_runtime" && harness === "claude_local");
   const effortKey = supportsEffort
     ? ["modelReasoningEffort", "reasoningEffort", "effort"].find((key) => key in task)
     : undefined;
@@ -289,6 +291,9 @@ export function projectPaperclipRunnerTaskConfig(
   }
   if (model !== null) config.model = model;
   if (effortKey !== undefined) config[grok ? "reasoningEffort" : "modelReasoningEffort"] = task[effortKey];
+  if (pi && "piThinkingLevel" in task && task.piThinkingLevel !== undefined) {
+    config.piThinkingLevel = task.piThinkingLevel;
+  }
   return config;
 }
 

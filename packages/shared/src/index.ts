@@ -3324,6 +3324,18 @@ export { antigravitySwarmAvailable, antigravitySwarmWorkModeAllows, isAntigravit
 export * from "./cloud-inference.js";
 export * from "./onboarding-telemetry.js";
 export * from "./connection-error-telemetry.js";
+export {
+  TASK_MODEL_TIERS,
+  TASK_REASONING_EFFORTS,
+  taskModelOverrideFieldsSchema,
+  taskModelOverrideSchema,
+  resolveFrontierModel,
+  selectSupportedReasoningEffort,
+  type TaskModelTier,
+  type TaskReasoningEffort,
+  type TaskModelOverrideInput,
+  type FrontierModelResolution,
+} from "./task-model-override.js";
 export * from "./upstream-failure-codes.js";
 export * from "./headless/index.js";
 export * from "./unified-labels.js";
