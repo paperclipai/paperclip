@@ -1,7 +1,7 @@
 # Personal Muse in Paperclip
 
 **December 22, 2026. The goal is production-level performance and reliability. This work leaves deployment and rollout settings unchanged.**
-The candidate needs an installed client 10, a rebuilt Runner, and a fresh personal Muse account journey on the same Cloud image. The [operator guide](../muse-personal-agent.md) describes setup, the bounded probe and teardown. This plan covers the product decision.
+The December 22 baseline used client 10. The next candidate needs a verified client 11 installation, a rebuilt Runner and a fresh personal Muse account journey on the same Cloud image. The [operator guide](../muse-personal-agent.md) describes setup, the bounded probe and teardown. This plan covers the product decision.
 
 See the [personal-agent playbook](../PERSONAL-AGENT-PLAYBOOK.md) for the shared
 request and verification journeys.
@@ -115,6 +115,23 @@ Chaos mode uses fixed fault injections inside tests, then varies order with Vite
 | Real controller failure | Kill the isolated controller separately after offer, acceptance, document commit and accepted result. Keep one turn open past 30 minutes. Record changed controller identity plus run, assignment, session, remote process, lease and receipts before and after. Require verified continuation or an explicit safe stop. Then drain the next turn. |
 | Rejection and scope | Deny a tool, revoke the operator grant, remove membership, hit the budget limit and reassign mid-run. Try a foreign company, stale generation, private task and quarantined revision. No leaked text, late write or false completion. Surface the reason and a safe recovery action. |
 | Stop and teardown | Stop queued and claimed work, revoke access with a poll in flight and reconnect from an old tab. Check immediate local denial, outstanding effects, actual worker state and detector removal separately. A disabled hook or a reconnect cannot prove quiescence. |
+
+## Next candidate after the failed unattended run
+
+Keep the v10 failure in the release record. Qualify the v11 client and matching
+Core, Runner and Cloud revisions together. Record build changes, each attempt,
+operator intervention and missing observation privately. The following checks
+are independent gates.
+
+| Case | Test on a dedicated staging connection | Release evidence |
+| --- | --- | --- |
+| C01 and C02 | Complete setup, reload and assign a marked task without a nudge. | Exact installed versions, verified background reply, accepted assignment, one saved document and released resources. |
+| C11 | Change the owner, latest comment and plan after setup. Ask about each by title and by ID, including during an accepted assignment. | Current answer and working link. No new task, run, workspace or wake. Private chats and foreign tasks remain inaccessible. |
+| C12 | Create an unassigned Todo, add a comment, resolve a human and an agent, assign a Backlog item, then edit and promote it to Todo. Drop responses at task commit and queue admission. | One effect per request, no extra intake, no Backlog wake, one eligible assignment wake. Replays after access loss disclose nothing. |
+| C03 and C04 | Delegate a deliverable, then request existing work. Include an authorized synthetic source accessible only through Muse. | One intake for new work, reuse for existing work, one report, saved artifact, correct attribution. |
+| C05, C13 and C15 | Race direct changes against claim in both orders. Send corrections across acceptance and report, then restart the controller. | New overlapping writes fail. Each consumed ID and revision has a matching history receipt and an explicit v11 acknowledgement after a durable save. Unread input survives. Reload shows a single corrected answer. |
+| C06 and C14 | Exercise Stop, consent loss, session expiry, restricted access, an approval hold, a same-turn question and an actual handoff. | No late effect or workaround. Check the remote stop and cleanup evidence separately. |
+| Background delivery | Test cold pickup, sleep and expiry after all short journeys pass, then run the bounded campaign below. | Track contact, authenticated mailbox read, claim, native acceptance, result, persistence and cleanup separately. Require slot 9 after the full verified idle interval. |
 
 ## Measurement and promotion
 

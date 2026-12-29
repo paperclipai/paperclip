@@ -1,4 +1,4 @@
-import type { Issue } from "@paperclipai/shared";
+import { deriveTaskGroup, type Issue, type TaskGroup, type TaskGroupState } from "@paperclipai/shared";
 
 export type TaskPanelBrowseTask = Pick<
   Issue,
@@ -11,6 +11,107 @@ export type TaskPanelBrowseTask = Pick<
   projectId?: string | null;
   project?: Issue["project"];
 };
+
+export type RelatedTaskGroupInput = Pick<
+  Issue,
+  | "status"
+  | "displayStatus"
+  | "taskGroup"
+  | "activeRun"
+  | "activeRecoveryAction"
+  | "scheduledRetry"
+  | "executionPolicy"
+  | "executionState"
+  | "monitorNextCheckAt"
+  | "executionRunId"
+  | "checkoutRunId"
+  | "assigneeAgentId"
+  | "assigneeUserId"
+  | "blockedBy"
+  | "blockerAttention"
+  | "liveDescendantCount"
+  | "runningDescendantCount"
+  | "startedAt"
+>;
+
+export function classifyRelatedTaskGroup(
+  task: RelatedTaskGroupInput,
+  viewerUserId?: string | null,
+): TaskGroup {
+  if (task.taskGroup) return task.taskGroup;
+  const openBlockers = (task.blockedBy ?? [])
+    .filter((blocker) => blocker.status !== "done")
+    .map((blocker) => ({
+      identifier: blocker.identifier ?? null,
+      cancelled: blocker.status === "cancelled",
+    }));
+
+  const runStatus = task.activeRun?.status;
+  const run = runStatus === "running" || runStatus === "queued" ? runStatus : null;
+
+  const recovery = task.activeRecoveryAction;
+  const recoveryActive = recovery?.status === "active" || recovery?.status === "escalated";
+  const stopped =
+    (recoveryActive && recovery?.ownerType === "board") ||
+    task.blockerAttention?.state === "needs_attention" ||
+    task.blockerAttention?.state === "stalled";
+  const retrying = Boolean(task.scheduledRetry) || (recoveryActive && recovery?.ownerType !== "board");
+
+  const hasScheduledMonitor =
+    (task.executionPolicy?.monitor != null &&
+      (task.executionState?.monitor?.status ?? "scheduled") === "scheduled" &&
+      task.monitorNextCheckAt != null) ||
+    (task.status === "in_progress" && task.displayStatus === "monitoring");
+  const nextCheckAt = hasScheduledMonitor
+    ? task.monitorNextCheckAt != null
+      ? new Date(task.monitorNextCheckAt).toISOString()
+      : "monitoring"
+    : null;
+
+  const agentReview =
+    task.executionState?.status === "pending" &&
+    task.executionState.currentParticipant?.type === "agent";
+
+  const assignee = task.assigneeUserId
+    ? viewerUserId && task.assigneeUserId === viewerUserId
+      ? "viewer"
+      : "other_person"
+    : task.assigneeAgentId
+      ? "agent"
+      : null;
+
+  const subtasks: TaskGroupState[] = [];
+  if ((task.runningDescendantCount ?? 0) > 0) {
+    subtasks.push({ group: "working", reason: "A subtask is running" });
+  } else if ((task.liveDescendantCount ?? 0) > 0) {
+    subtasks.push({ group: "working", reason: "Waits for a subtask" });
+  }
+
+  const { group } = deriveTaskGroup(
+    {
+      status: task.status,
+      request: null,
+      run,
+      stopped,
+      retrying,
+      nextCheckAt,
+      agentReview,
+      openBlockers,
+      assignee,
+      everRan: Boolean(
+        task.startedAt ||
+          task.activeRun ||
+          task.executionRunId ||
+          task.checkoutRunId ||
+          task.status === "in_progress" ||
+          task.status === "in_review" ||
+          task.status === "blocked",
+      ),
+    },
+    subtasks,
+  );
+  return group;
+}
 
 export const TASK_PANEL_STATUS_ORDER = [
   "in_progress",

@@ -5,6 +5,7 @@ import {
   getLiveManagedConfigGeneration,
   getManagedInstanceConfig,
   MANAGED_CONFIG_ENV_KEY,
+  type ManagedInstanceConfig,
 } from "./managed-config.js";
 
 /**
@@ -61,23 +62,15 @@ function parseCommaSeparatedKeys(raw: string): string[] {
   return keys;
 }
 
-export function resolveVisibleExperimentalSettings(
+export function resolveVisibleExperimentalSettingsForManagedConfig(
+  managedConfig: ManagedInstanceConfig | null,
   env: HiddenSettingsEnv = process.env,
 ): ResolvedVisibleExperimentalSettings {
-  const rawManaged = env[MANAGED_CONFIG_ENV_KEY];
-  const hasLiveOverlay = env === process.env && getLiveManagedConfigGeneration() > 0;
-  if ((rawManaged !== undefined && rawManaged.trim().length > 0) || hasLiveOverlay) {
-    try {
-      const managedConfig = getManagedInstanceConfig(env);
-      if (managedConfig?.visibleExperimentalSettings !== undefined) {
-        return {
-          configured: true,
-          keys: new Set(managedConfig.visibleExperimentalSettings),
-        };
-      }
-    } catch {
-      // Malformed PAPERCLIP_MANAGED_CONFIG fails closed at startup/instanceSettingsService.
-    }
+  if (managedConfig?.visibleExperimentalSettings !== undefined) {
+    return {
+      configured: true,
+      keys: new Set(managedConfig.visibleExperimentalSettings),
+    };
   }
 
   const rawVisible = env[VISIBLE_EXPERIMENTAL_SETTINGS_ENV_KEY];
@@ -89,6 +82,22 @@ export function resolveVisibleExperimentalSettings(
   }
 
   return { configured: false };
+}
+
+export function resolveVisibleExperimentalSettings(
+  env: HiddenSettingsEnv = process.env,
+): ResolvedVisibleExperimentalSettings {
+  const rawManaged = env[MANAGED_CONFIG_ENV_KEY];
+  const hasLiveOverlay = env === process.env && getLiveManagedConfigGeneration() > 0;
+  let managedConfig: ManagedInstanceConfig | null = null;
+  if ((rawManaged !== undefined && rawManaged.trim().length > 0) || hasLiveOverlay) {
+    try {
+      managedConfig = getManagedInstanceConfig(env);
+    } catch {
+      // Malformed PAPERCLIP_MANAGED_CONFIG fails closed at startup/instanceSettingsService.
+    }
+  }
+  return resolveVisibleExperimentalSettingsForManagedConfig(managedConfig, env);
 }
 
 let cache: {

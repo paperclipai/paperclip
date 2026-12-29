@@ -541,8 +541,12 @@
   --side-panel-tab-label-expanded-max-width: calc(var(--side-panel-tab-label-max-width) + var(--sz-18px));
   --side-panel-tab-label-fade-width: var(--sz-32px);
   --sidebar-nav-action-fade-width: calc(var(--spacing) * 4);
-  --sidebar-pinned-agent-tile-min: calc(var(--spacing) * 17);
-  --sidebar-pinned-agent-grid-cols: repeat(auto-fill, minmax(min(100%, var(--sidebar-pinned-agent-tile-min)), 1fr));
+  --sidebar-pinned-agent-grid-cols: repeat(3, minmax(0, 1fr));
+  --sidebar-agent-tile-working-bg: color-mix(in srgb, var(--interactive) 6%, transparent);
+  --sidebar-agent-tile-working-ring: color-mix(in srgb, var(--interactive) 20%, transparent);
+  --sidebar-agent-tile-working-glow: 0 0 14px color-mix(in srgb, var(--interactive) 16%, transparent), inset 0 0 0 1px var(--sidebar-agent-tile-working-ring);
+  --sidebar-agent-tile-working-aura: radial-gradient(circle, color-mix(in srgb, var(--interactive) 22%, transparent) 0%, transparent 70%);
+  --motion-sidebar-agent-working-aura: 2.6s;
   --side-panel-tab-radius: var(--radius-xl);
   --side-panel-control-radius: var(--radius-xl);
   --side-panel-launcher-width: var(--sz-320px);
@@ -942,6 +946,10 @@
   --status-task-icon-done: #34d06f;
   --status-task-icon-cancelled: #9a958a;
   --skill-mention-foreground: var(--color-violet-300);
+  --sidebar-agent-tile-working-bg: color-mix(in srgb, var(--interactive) 10%, transparent);
+  --sidebar-agent-tile-working-ring: color-mix(in srgb, var(--interactive) 28%, transparent);
+  --sidebar-agent-tile-working-glow: 0 0 16px color-mix(in srgb, var(--interactive) 22%, transparent), inset 0 0 0 1px var(--sidebar-agent-tile-working-ring);
+  --sidebar-agent-tile-working-aura: radial-gradient(circle, color-mix(in srgb, var(--interactive) 26%, transparent) 0%, transparent 70%);
 }
 
 .dark:where([data-ui-refresh]),
@@ -2110,12 +2118,12 @@ html[data-fixed-task-viewport] #root {
 :where([data-ui-refresh]) .tc-question-icon { color: var(--interactive); }
 .tc-question-option { transition-duration: var(--motion-duration-instant); }
 .tc-question-page { animation: tc-fade-in var(--motion-question-page-enter) var(--motion-ease-standard) both; }
-.tc-question-markdown {
+.paperclip-markdown.tc-question-markdown {
   font-size: inherit;
   line-height: inherit;
   color: inherit;
 }
-.tc-question-markdown :where(p, ul, ol, li, blockquote) {
+.paperclip-markdown.tc-question-markdown :where(p, ul, ol, li, blockquote) {
   font-size: inherit;
   line-height: inherit;
   color: inherit;
@@ -2129,13 +2137,13 @@ html[data-fixed-task-viewport] #root {
   object-fit: contain;
   margin-block: var(--question-markdown-image-margin-y);
 }
-.tc-question-markdown-inline {
+.paperclip-markdown.tc-question-markdown-inline {
   display: inline;
   font-size: inherit;
   line-height: inherit;
   color: inherit;
 }
-.tc-question-markdown-inline p {
+.paperclip-markdown.tc-question-markdown-inline p {
   display: inline;
   margin: 0;
   font-size: inherit;
@@ -3963,7 +3971,6 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
 [class*="_dialogContent_"],
 [class*="_largeDialogContent_"],
 [class*="_popoverContent_"],
-[class*="_linkDialogPopoverContent_"],
 [class*="_tableColumnEditorPopoverContent_"],
 [class*="_toolbarButtonDropdownContainer_"],
 [class*="_toolbarNodeKindSelectContainer_"] {
@@ -8481,8 +8488,38 @@ html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
   animation: pinned-agent-tile-settle var(--motion-duration-slow) var(--motion-ease-out-expo) var(--motion-duration-instant) both;
 }
 
+@layer components {
+  .pinned-agent-tile-working {
+    background-color: var(--sidebar-agent-tile-working-bg);
+  }
+
+  .pinned-agent-tile-working::before {
+    content: "";
+    pointer-events: none;
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    box-shadow: var(--sidebar-agent-tile-working-glow);
+  }
+}
+
+@keyframes pinned-agent-working-aura-pulse {
+  0%, 100% { opacity: 0.65; }
+  50% { opacity: 1; }
+}
+
+.pinned-agent-working-aura {
+  background: var(--sidebar-agent-tile-working-aura);
+  animation: pinned-agent-working-aura-pulse var(--motion-sidebar-agent-working-aura) var(--motion-ease-in-out) infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .pinned-agent-tile-settle {
     animation: none;
+  }
+
+  .pinned-agent-working-aura {
+    animation: none;
+    opacity: 0.85;
   }
 }

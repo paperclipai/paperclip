@@ -63,7 +63,6 @@ import {
 import { getConfiguredSecretProvider } from "../secrets/configured-provider.js";
 import { listPluginLoginTargets } from "../services/login-environment.js";
 import { assertBoard, assertBoardOrgAccess, assertCompanyAccess, boardAccessRequired, getActorInfo } from "./authz.js";
-import { authorizeAndAuditTeamBreakGlass, isBreakGlassRequested } from "../services/team-break-glass.js";
 import { z } from "zod";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { environmentService } from "../services/environments.js";
@@ -800,18 +799,7 @@ export function environmentRoutes(
       isManagedSandboxOnlyInstance(),
     ]);
     const baseVisible = managedSandboxOnly ? rows.filter((row) => row.driver !== "local") : rows;
-    let visible = baseVisible;
-    if (isBreakGlassRequested(req.query as Record<string, unknown>)) {
-      await authorizeAndAuditTeamBreakGlass(db, {
-        companyId,
-        teamId: null,
-        actor: req.actor,
-        resourceType: "environment",
-        resourceId: companyId,
-      });
-    } else {
-      visible = await svc.filterAccessibleEnvironments(companyId, baseVisible, environmentActorFromReq(req));
-    }
+    const visible = await svc.filterAccessibleEnvironments(companyId, baseVisible, environmentActorFromReq(req));
     res.json(visible.map((row) => presentEnvironmentForRead(req, row)));
   });
 
@@ -1287,20 +1275,8 @@ export function environmentRoutes(
       assertCompanyAccess(req, queryCompanyId);
       const allowed = await svc.canActorAccessEnvironment(queryCompanyId, environment.id, environmentActorFromReq(req));
       if (!allowed) {
-        if (isBreakGlassRequested(req.query as Record<string, unknown>)) {
-          const members = await svc.listAccessMembers(queryCompanyId, environment.id);
-          const teamMember = members.find((m) => m.subjectType === "team");
-          await authorizeAndAuditTeamBreakGlass(db, {
-            companyId: queryCompanyId,
-            teamId: teamMember?.subjectId ?? null,
-            actor: req.actor,
-            resourceType: "environment",
-            resourceId: environment.id,
-          });
-        } else {
-          res.status(404).json({ error: "Environment not found" });
-          return;
-        }
+        res.status(404).json({ error: "Environment not found" });
+        return;
       }
     }
     res.json(presentEnvironmentForRead(req, environment));
