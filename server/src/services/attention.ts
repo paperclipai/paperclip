@@ -1,10 +1,10 @@
 import { runsHiddenFromSupportSession, withoutAgentErrorForSupportSession, withoutRecoveryTextForSupportSession } from "./cloud-support-session.js";
 import { comparePriorityItems, decisionPrioritizationService } from "./decision-prioritization.js";
 import { attachProviderRetryChains, groupProviderLimits, recoveredProviderRuns, providerLimitForHold } from "./attention-provider-limits.js";
-import { shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert, shouldInvalidateAttentionSummaryForLiveEvent } from "./attention-live-invalidation.js";
+import { shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert, shouldInvalidateAttentionSummaryForHeartbeatRunUpdate, shouldInvalidateAttentionSummaryForLiveEvent } from "./attention-live-invalidation.js";
 import { ATTENTION_BUDGET_WARNING_PERCENT, readRunIssueId, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
 import { firstApprovalIssueId } from "./approval-visibility.js";
-import { Param, SQL, StringChunk, and, asc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
+import { Param, SQL, StringChunk, and, asc, eq, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import {
@@ -20,6 +20,7 @@ import {
   chatEndpoints,
   chatGitHubReviews,
   companies,
+  chatTaskHandoffs,
   companyMemberships,
   decisionBundles,
   decisionRetention,
@@ -88,6 +89,7 @@ import {
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
 import { isProspectiveBlockedTransition } from "./routable-blocked.js";
 import {
+  approvalReadSqlCondition,
   authorizationService,
   canActorReadApproval,
   issueReadSqlCondition,
@@ -137,6 +139,7 @@ import {
   type BlockedAttentionIssue,
   type InteractionLaneRow,
 } from "./attention-source-lanes.js";
+import { redactUnreadablePrivateAgentsOnAttentionItems } from "./attention-agent-budget-lanes.js";
 import {
   ATTENTION_STALE_AFTER_DAYS,
   ATTENTION_UNOWNED_ESCALATE_AFTER_DAYS,
@@ -548,6 +551,7 @@ function hookSummaryMutationBuilder(
       value(this: unknown, ...args: unknown[]) {
         const next = origChain.apply(this, args);
         if (table === heartbeatRunEvents && method === "insert" && chainMethod === "values" && !shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert(args[0])) return next;
+        if (table === heartbeatRuns && method === "update" && !shouldInvalidateAttentionSummaryForHeartbeatRunUpdate(args[0])) return next;
         return hookExecutableSummaryMutation(table, method, next, notify);
       },
     });
@@ -1458,10 +1462,12 @@ export async function resolveIssueAudienceContextMap(
     frontier = nextFrontier;
   }
 
-  const result = new Map<string, IssueAudienceContext>();
+  const instigatorByStart = new Map<string, string | null>();
+  const agentOnlyPathByStart = new Map<string, string[]>();
   for (const start of starts) {
     let cursor: string | null = start;
     let instigatorUserId: string | null = null;
+    const path: string[] = [];
     for (let steps = 0; cursor && steps <= MAX_INSTIGATOR_CHAIN_DEPTH; steps += 1) {
       const node = chain.get(cursor);
       if (!node) break;
@@ -1469,13 +1475,58 @@ export async function resolveIssueAudienceContextMap(
         instigatorUserId = node.instigatorSelf;
         break;
       }
+      path.push(cursor);
       cursor = node.parentId;
     }
+    instigatorByStart.set(start, instigatorUserId);
+    if (!instigatorUserId && path.length > 0) agentOnlyPathByStart.set(start, path);
+  }
+
+  // A task an agent created from a chat has no human creator. Its nearest
+  // handed-off ancestor names the chat, and the chat names its person
+  // (PAP-15194). Only an active member counts, like a project owner.
+  const handoffTaskIds = [...new Set([...agentOnlyPathByStart.values()].flat())];
+  const chatUserByTaskId = new Map<string, string>();
+  if (handoffTaskIds.length > 0) {
+    const chat = alias(issues, "audience_handoff_chat");
+    const handoffBatches = await Promise.all(
+      chunkValues(handoffTaskIds, 1_000).map((chunk) =>
+        db
+          .select({ taskId: chatTaskHandoffs.taskId, userId: chat.conversationUserId })
+          .from(chatTaskHandoffs)
+          .innerJoin(chat, and(
+            eq(chat.id, chatTaskHandoffs.conversationId),
+            eq(chat.companyId, companyId),
+            isNotNull(chat.conversationAgentId),
+          ))
+          .innerJoin(companyMemberships, and(
+            eq(companyMemberships.companyId, companyId),
+            eq(companyMemberships.principalType, "user"),
+            eq(companyMemberships.principalId, chat.conversationUserId),
+            eq(companyMemberships.status, "active"),
+          ))
+          .where(and(
+            eq(chatTaskHandoffs.companyId, companyId),
+            sql`${chatTaskHandoffs.taskId} = any(${sql.param(chunk)}::uuid[])`,
+          )),
+      ),
+    );
+    for (const rows of handoffBatches) {
+      for (const row of rows) if (row.userId) chatUserByTaskId.set(row.taskId, row.userId);
+    }
+  }
+
+  const result = new Map<string, IssueAudienceContext>();
+  for (const start of starts) {
+    const instigatorUserId = instigatorByStart.get(start) ?? null;
+    const handoffPath = agentOnlyPathByStart.get(start) ?? [];
+    const chatHandoffUserId = handoffPath.map((id) => chatUserByTaskId.get(id)).find(Boolean) ?? null;
     const context = starterContext.get(start);
     result.set(start, {
       conversationUserId: context?.conversationUserId ?? null,
       assigneeUserId: context?.assigneeUserId ?? null,
       instigatorUserId,
+      chatHandoffUserId,
       issueStatus: context?.issueStatus ?? null,
       projectOwnerUserId: context?.projectOwnerUserId ?? null,
     });
@@ -1541,7 +1592,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
 
       // Wave 0: actor read condition, company config, and viewer dismissals are
       // independent; fetch in one wave before fanning out the source lanes.
-      const [readCondition, companyConfig, dismissals] = await timing.time(
+      const [readCondition, approvalReadCondition, companyConfig, dismissals] = await timing.time(
         "bootstrap",
         () =>
           Promise.all([
@@ -1550,6 +1601,9 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
               : options.actor
                 ? issueReadSqlCondition(readDb, options.actor)
                 : Promise.resolve(sql<boolean>`true`),
+            options.actor && !options.excludeSources?.includes("approval")
+              ? approvalReadSqlCondition(readDb, options.actor)
+              : Promise.resolve(undefined),
             loadCompanyAttentionConfig(readDb, companyId),
             dismissalByKey(readDb, companyId, options.userId),
           ]),
@@ -1619,7 +1673,9 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         readDb,
         cacheDb: db,
         companyId,
+        actor: options.actor,
         readCondition,
+        approvalReadCondition,
         dismissals,
         timing,
         summaryOnly,
@@ -1640,11 +1696,18 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       };
       const getInteractionIssue = (issueId: string): IssueSummaryRow | IssueSubjectRow | null =>
         fetchedIssues.get(issueId) ?? reviewRowById.get(issueId) ?? blockedRowById.get(issueId) ?? null;
+      // A request the agent asks in a 1:1 chat (a question, an approval, or a
+      // decision) is a card for the chat's person, like the same request on a
+      // task (PAP-15194). Run, recovery, blocker, and review cards still skip chats.
+      const getRequestIssue = (issueId: string | null | undefined): IssueSummaryRow | IssueSubjectRow | null =>
+        issueId ? getInteractionIssue(issueId) : null;
 
       if (includeApprovals) {
         for (const approval of pendingApprovals) {
           const linkedIssueId = approval.linkedIssueId ?? null;
-          if (linkedIssueId && !getExecutionIssue(linkedIssueId)) continue;
+          const linkedIssue = getRequestIssue(linkedIssueId);
+          if (linkedIssueId && !linkedIssue) continue;
+          const chatIssue = linkedIssue?.conversationAgentId ? linkedIssue : null;
           const dedupKey = `approval:${approval.id}`;
           const title = approvalTitle(approval.type, approval.payload);
           add(createItem({
@@ -1680,7 +1743,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             activityAt: toIso(approval.updatedAt),
             createdAt: toIso(approval.createdAt),
             updatedAt: toIso(approval.updatedAt),
-            relatedIssue: null,
+            relatedIssue: chatIssue ? issueSubject(prefix, chatIssue) : null,
             detail: approvalDetail(approval.type, approval.payload),
           }), { issueId: linkedIssueId, requestedByUserId: approval.requestedByUserId }, {
             // `updatedAt` moves only when the request (re)enters pending, e.g. a
@@ -1724,7 +1787,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       if (includeAllSources) {
         const bundleTitleMap = new Map(bundleRows.map((row) => [row.id, row.title]));
         for (const decision of openDecisions) {
-          const issue = getExecutionIssue(decision.originIssueId);
+          const issue = getRequestIssue(decision.originIssueId);
           if (decision.originIssueId && !issue) continue;
           const dedupKey = `decision:${decision.id}`;
           if (!summaryOnly && issue) {
@@ -1760,7 +1823,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             activityAt: toIso(decision.updatedAt),
             createdAt: toIso(decision.createdAt),
             updatedAt: toIso(decision.updatedAt),
-            relatedIssue: issue ? issueSubject(prefix, issue) : null,
+            relatedIssue: issue ? issueSubject(prefix, issue, `decision-${decision.id}`) : null,
             ...issueContext(issue),
             detail: { kind: "generic", summaryExcerpt: decision.body.slice(0, DETAIL_EXCERPT_LENGTH), images: [] },
           }), { issueId: decision.originIssueId }, {
@@ -2655,9 +2718,12 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           readMetadataAgentId,
           readMetadataRequesterUserId,
         });
+        if (options.actor) {
+          await redactUnreadablePrivateAgentsOnAttentionItems(readDb, companyId, options.actor, items);
+        }
       }
 
-      if (prioritizationSvc && attachedPrioritization && options.userId && items.length > 0) {
+      if (prioritizationSvc && attachedPrioritization && options.userId && items.length > 0 && options.actor?.type !== "agent") {
         prioritization = await timing.time("prioritization", () =>
           prioritizationSvc.enqueueUnscoredForRead(companyId, options.userId!, items, attachedPrioritization),
         );
@@ -2708,7 +2774,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           issueImages,
         },
       ),
-    summary: async (companyId: string, options: Pick<AttentionListOptions, "userId" | "actor" | "timing"> = {}): Promise<AttentionSummary> => {
+    summary: async (companyId: string, options: Pick<AttentionListOptions, "userId" | "actor" | "timing" | "excludeSources"> = {}): Promise<AttentionSummary> => {
       const loadColdSummary = async ({ background }: { background: boolean }): Promise<AttentionSummary> => {
         const { items: _items, nextCursor: _cursor, ...summary } = await list(companyId, {
           ...options,
@@ -2749,7 +2815,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         },
       );
     },
-    taskIndex: async (companyId: string, options: Pick<AttentionListOptions, "userId" | "actor" | "timing"> = {}): Promise<AttentionTaskIndex> => {
+    taskIndex: async (companyId: string, options: Pick<AttentionListOptions, "userId" | "actor" | "timing" | "excludeSources"> = {}): Promise<AttentionTaskIndex> => {
       const { items, nextCursor: _cursor, ...summary } = await list(companyId, {
         ...options, all: true, allowUnscopedAll: true, summaryOnly: true,
       });

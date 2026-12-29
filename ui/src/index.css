@@ -1,5 +1,6 @@
 @import "./motion-tokens.css";
-@import "tailwindcss";
+@import "tailwindcss" source("./");
+@source "../index.html";
 @plugin "@tailwindcss/typography";
 
 /* offline-recovery:start */
@@ -469,13 +470,11 @@
      hardcoded ms / cubic-bezier in components (enforced by a check script).
      ──────────────────────────────────────────────────────────────────────── */
 
-  /* Shared easing and instant/fast duration primitives are in the imported
-     motion-tokens.css so JavaScript motion uses the same defaults.
+  /* Shared easing and instant/fast/base/slow duration primitives are in the
+     imported motion-tokens.css so JavaScript motion uses the same defaults.
      --motion-ease-out is declared by the decision/quicklook block below. */
 
   /* Duration primitives (tunable) */
-  --motion-duration-base: 240ms;
-  --motion-duration-slow: 360ms;
   --motion-duration-deliberate: 520ms;
 
   /* State/component-scoped — grouped for the tweak panel (tunable) */
@@ -542,6 +541,12 @@
   --side-panel-tab-label-expanded-max-width: calc(var(--side-panel-tab-label-max-width) + var(--sz-18px));
   --side-panel-tab-label-fade-width: var(--sz-32px);
   --sidebar-nav-action-fade-width: calc(var(--spacing) * 4);
+  --sidebar-pinned-agent-grid-cols: repeat(3, minmax(0, 1fr));
+  --sidebar-agent-tile-working-bg: color-mix(in srgb, var(--interactive) 6%, transparent);
+  --sidebar-agent-tile-working-ring: color-mix(in srgb, var(--interactive) 20%, transparent);
+  --sidebar-agent-tile-working-glow: 0 0 14px color-mix(in srgb, var(--interactive) 16%, transparent), inset 0 0 0 1px var(--sidebar-agent-tile-working-ring);
+  --sidebar-agent-tile-working-aura: radial-gradient(circle, color-mix(in srgb, var(--interactive) 22%, transparent) 0%, transparent 70%);
+  --motion-sidebar-agent-working-aura: 2.6s;
   --side-panel-tab-radius: var(--radius-xl);
   --side-panel-control-radius: var(--radius-xl);
   --side-panel-launcher-width: var(--sz-320px);
@@ -932,6 +937,10 @@
   --status-task-icon-done: #34d06f;
   --status-task-icon-cancelled: #9a958a;
   --skill-mention-foreground: var(--color-violet-300);
+  --sidebar-agent-tile-working-bg: color-mix(in srgb, var(--interactive) 10%, transparent);
+  --sidebar-agent-tile-working-ring: color-mix(in srgb, var(--interactive) 28%, transparent);
+  --sidebar-agent-tile-working-glow: 0 0 16px color-mix(in srgb, var(--interactive) 22%, transparent), inset 0 0 0 1px var(--sidebar-agent-tile-working-ring);
+  --sidebar-agent-tile-working-aura: radial-gradient(circle, color-mix(in srgb, var(--interactive) 26%, transparent) 0%, transparent 70%);
 }
 
 .dark:where([data-ui-refresh]),
@@ -1773,6 +1782,9 @@ html[data-fixed-task-viewport] #root {
   scrollbar-width: thin;
   scrollbar-color: transparent transparent;
 }
+:where(.scrollbar-while-scrolling > *) {
+  scrollbar-color: transparent transparent;
+}
 .scrollbar-while-scrolling::-webkit-scrollbar {
   width: var(--scrollbar-size);
   height: var(--scrollbar-size);
@@ -1830,7 +1842,7 @@ html[data-fixed-task-viewport] #root {
 /* The task-chat shell owns its desktop scroll viewport. Release Layout's
    otherwise-useful reserved main scrollbar gutter so that viewport can meet
    the properties-pane border instead of stopping one scrollbar-width early. */
-#main-content:has([data-task-chat-shell]) {
+.paperclip-app-shell[data-layout-chat] #main-content {
   scrollbar-gutter: auto;
 }
 
@@ -2073,12 +2085,12 @@ html[data-fixed-task-viewport] #root {
 :where([data-ui-refresh]) .tc-question-icon { color: var(--interactive); }
 .tc-question-option { transition-duration: var(--motion-duration-instant); }
 .tc-question-page { animation: tc-fade-in var(--motion-question-page-enter) var(--motion-ease-standard) both; }
-.tc-question-markdown {
+.paperclip-markdown.tc-question-markdown {
   font-size: inherit;
   line-height: inherit;
   color: inherit;
 }
-.tc-question-markdown :where(p, ul, ol, li, blockquote) {
+.paperclip-markdown.tc-question-markdown :where(p, ul, ol, li, blockquote) {
   font-size: inherit;
   line-height: inherit;
   color: inherit;
@@ -2092,13 +2104,13 @@ html[data-fixed-task-viewport] #root {
   object-fit: contain;
   margin-block: var(--question-markdown-image-margin-y);
 }
-.tc-question-markdown-inline {
+.paperclip-markdown.tc-question-markdown-inline {
   display: inline;
   font-size: inherit;
   line-height: inherit;
   color: inherit;
 }
-.tc-question-markdown-inline p {
+.paperclip-markdown.tc-question-markdown-inline p {
   display: inline;
   margin: 0;
   font-size: inherit;
@@ -3017,8 +3029,13 @@ a.paperclip-mention-chip::before {
 }
 
 /* Keep the editor's Markdown label intact under the visible chip. */
+.paperclip-mdxeditor-content a.paperclip-mention-chip:has(> [data-mention-display]:not(:empty)) {
+  --mention-label-display: none;
+}
+.paperclip-mdxeditor-content a.paperclip-mention-chip > :not([data-mention-display]) {
+  display: var(--mention-label-display, inline);
+}
 .paperclip-mdxeditor-content [data-mention-display]:empty,
-.paperclip-mdxeditor-content a.paperclip-mention-chip:has(> [data-mention-display]:not(:empty)) > :not([data-mention-display]),
 .paperclip-mdxeditor-content a.paperclip-mention-chip:is([data-mention-kind="issue"], [data-mention-kind="user"])::before {
   display: none;
 }
@@ -3921,7 +3938,6 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
 [class*="_dialogContent_"],
 [class*="_largeDialogContent_"],
 [class*="_popoverContent_"],
-[class*="_linkDialogPopoverContent_"],
 [class*="_tableColumnEditorPopoverContent_"],
 [class*="_toolbarButtonDropdownContainer_"],
 [class*="_toolbarNodeKindSelectContainer_"] {
@@ -4037,7 +4053,6 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
    - components/FileViewerSheet.tsx — half-migrated var(--paperclip-code-highlight-*, fallback) pattern at the time of Batch 1; RESOLVED in Batch 4 via *-resolved wrapper tokens (see the Batch 4 MISC token block below) — no longer allowlisted.
 */
 :root {
-  --hex-959596: #959596; /* Muted feed actor/verb/title text (ActivityFeed.tsx, FeedCard.tsx) — PRIOR-ART-flagged gap cluster, no existing token match. */
   --hex-1d1d1d: #1d1d1d; /* OnboardingWizard.tsx dark decorative panel background, singleton. */
   --hex-22d3ee: #22d3ee; /* OrgChart.tsx agent status dot — 'running' (independent palette from --status-agent-*, see TOKEN-AUDIT.md 1.2). */
   --hex-4ade80: #4ade80; /* OrgChart.tsx agent status dot — 'active'. */
@@ -4105,6 +4120,13 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   --text-nano: 10px;
   --text-micro: 11px;
   --text-compact: 13px;
+  --minichat-width: 24.25rem;
+  --minichat-height: 32.25rem;
+  --minichat-inset: 1rem;
+  --minichat-spring-stiffness: 420;
+  --minichat-spring-damping: 32;
+  --minichat-spring-mass: 0.85;
+  --minichat-fade-duration: 0.2;
   /* The onboarding arc's question. A quarter larger than the 36px it was, so
      the step's one question carries the screen it is alone on. Off Tailwind's
      scale (text-4xl is 36, text-5xl 48), hence a token rather than a step. */
@@ -4147,8 +4169,6 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   --sz-390px: 390px;
   --sz-64px: 64px;
   --sz-3px: 3px; /* Extracted from ui/src/components/ActivityCharts.tsx (gap-[3px]). */
-  --sz-calc-1: calc(100% - 1.5rem); /* Extracted from ui/src/components/ActivityFeed.tsx (w-[calc(100%-1.5rem)]). */
-  --sz-calc-2: calc(100% - 0.75rem); /* Extracted from ui/src/components/ActivityFeed.tsx (w-[calc(100%-0.75rem)]). */
   --sz-16rem: 16rem; /* Extracted from ui/src/components/ActivityFeed.tsx (max-w-[16rem]). */
   --sz-20rem: 20rem; /* AgentSkillReleasePicker.tsx release menu width cap. */
   --sz-18px: 18px; /* Extracted from ui/src/components/ActivityFeed.tsx (p-[18px]). */
@@ -4172,7 +4192,6 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   --sz-5_75rem: 5.75rem; /* Extracted from ui/src/components/BlockedInboxView.tsx (w-[5.75rem]). */
   --sz-12rem: 12rem; /* Extracted from ui/src/components/BlockedInboxView.tsx (max-w-[12rem]). */
   --sz-200px: 200px; /* Extracted from ui/src/components/ChatComposer.test.tsx (max-h-[200px]). */
-  --sz-22px: 22px; /* Extracted from ui/src/components/ChatComposer.test.tsx (max-h-[22px]). */
   --sz-60px: 60px; /* Extracted from ui/src/components/CommentThread.tsx (min-h-[60px]). */
   --sz-220px: 220px; /* Extracted from ui/src/components/CompanySwitcher.tsx (w-[220px]). */
   --sz-88vh: 88vh; /* Extracted from ui/src/components/DocumentAnnotationPanel.tsx (max-h-[88vh]). */
@@ -4262,7 +4281,6 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   --sz-30rem: 30rem; /* Extracted from ui/src/pages/AgentDetail.tsx (w-[30rem]). */
   --sz-38rem: 38rem; /* Extracted from ui/src/pages/AgentDetail.tsx (max-h-[38rem]). */
   --sz-7rem: 7rem; /* Extracted from ui/src/pages/Agents.test.tsx (min-w-[7rem]). */
-  --sz-calc-29: calc(100% + 3rem); /* Extracted from ui/src/pages/BoardChat.tsx (h-[calc(100%+3rem)]). */
   --sz-22rem: 22rem; /* Extracted from ui/src/pages/CompanyEnvironments.tsx (h-[22rem]). */
   --sz-560px: 560px; /* Extracted from ui/src/pages/CompanyExport.tsx (min-h-[560px]). */
   --sz-520px: 520px; /* Extracted from ui/src/pages/CompanyExport.tsx (min-h-[520px]). */
@@ -4492,7 +4510,6 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
    * allow ui/src/components/ui/scroll-area.tsx — rounded-[inherit] is a CSS keyword, not a literal value; nothing to extract
    * allow ui/src/components/ui/dialog.tsx — tw-animate-css plugin utilities (zoom-in-[0.97], zoom-out-[0.97], slide-in-from-top-[1%], slide-out-to-top-[1%], animate-in, animate-out, fade-in-0, fade-out-0) are dead/no-op classes today (the tw-animate-css plugin is not installed and no matching @utility exists in this file; confirmed via grep of the built storybook-static CSS — none of these class names emit any rule); nothing to tokenize without visually changing a currently-inert class
    * allow ui/src/components/ui/alert-dialog.tsx — same tw-animate-css dead-class situation as dialog.tsx (zoom-out-[0.97], zoom-in-[0.97])
-   * allow ui/src/components/ProjectWorkspaceSummaryCard.tsx — min-[420px]: is a Tailwind arbitrary BREAKPOINT variant (responsive container-query-style prefix), not a value applied to a property; the variant position cannot reference a CSS custom property, so it cannot be tokenized without changing Tailwind's own variant syntax
    * allow ui/src/components/FileTree.tsx — max-[480px]: arbitrary breakpoint variant (x2), same reasoning as min-[420px] above
 
    Test-fixture hex-literal policy (Batch 4, resolving TOKEN-AUDIT.md section
@@ -4608,6 +4625,9 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   overflow-anchor: none;
   scrollbar-gutter: stable;
 }
+.task-chat-scroll-viewport [data-thread-anchor] { contain-intrinsic-block-size: auto none; }
+.group\/runner:has([data-work-disclosure]) .runner-turn-status { display: none; }
+.task-chat-scroll-viewport [data-offscreen-row] { content-visibility: auto; }
 
 .task-chat-loading-shell .animate-pulse {
   animation: none;
@@ -5593,6 +5613,7 @@ html[data-design-proposal] [data-slot="card-title"] { color: var(--foreground); 
   grid-row: 1;
   padding-inline-start: calc(var(--task-row-depth) * var(--task-row-indent-step));
 }
+.task-row-refreshed[data-status-hidden="true"] [data-slot="task-row-status-slot"] { display: none; }
 .task-row-refreshed[data-title-hidden="true"] [data-slot="task-row-content"] { display: none; }
 .task-row-refreshed[data-title-hidden="true"] [data-slot="task-row-leading"] { flex: 1; }
 .task-row-refreshed[data-columns="all"] [data-slot="task-row-trailing"]:empty { display: none; }
@@ -5962,8 +5983,12 @@ html[data-design-proposal] .design-navigation-group-label {
   > .design-sidebar-pinned-item { padding-inline-end: calc(var(--spacing) * 16); background: var(--design-sidebar-item-highlight); }
   > button:not(.design-sidebar-item) { opacity: 1; pointer-events: auto; }
 }
+.design-sidebar-pinned-row[data-has-quick-action="true"]:is(:hover, :focus-within) > .design-sidebar-pinned-item {
+  padding-inline-end: calc(var(--spacing) * 23);
+}
 @media (pointer: coarse) {
   .design-sidebar-pinned-row > .design-sidebar-pinned-item { padding-inline-end: calc(var(--spacing) * 16); }
+  .design-sidebar-pinned-row[data-has-quick-action="true"] > .design-sidebar-pinned-item { padding-inline-end: calc(var(--spacing) * 23); }
   .design-sidebar-pinned-row > button:not(.design-sidebar-item) { pointer-events: auto; }
 }
 .design-sidebar-new-task { display: flex; justify-content: flex-start; width: calc(100% - var(--design-sidebar-item-inset) * 2); height: var(--design-sidebar-item-height); margin-inline: var(--design-sidebar-item-inset); padding-inline: var(--design-sidebar-item-inset); gap: calc(var(--spacing) * 2.5); font-size: var(--design-sidebar-label-size); line-height: var(--design-sidebar-label-leading); font-weight: var(--font-weight-medium); color: var(--design-sidebar-item-foreground); }
@@ -6074,6 +6099,9 @@ html[data-design-proposal] .design-navigation-group-label {
 .design-task-search input { min-width: 0; height: 100%; padding: 0; border: none; border-radius: 0; background: transparent; color: var(--foreground); box-shadow: none; font-size: var(--design-page-type-size); line-height: var(--design-page-type-leading); }
 .design-task-search input:focus-visible { outline: none; box-shadow: none; }
 .design-task-search input::-webkit-search-cancel-button { display: none; }
+@media (pointer: coarse) {
+  .design-task-search input { font-size: var(--text-base); }
+}
 .design-view-toggle { display: flex; border: var(--task-row-rule-width) solid var(--design-page-control-border); border-radius: var(--design-page-control-radius); }
 .design-view-toggle .design-toolbar-button { height: calc(var(--design-page-control-height) - var(--task-row-rule-width) * 2); border-radius: 0; background: transparent; }
 .design-view-toggle .design-toolbar-button:first-child { border-start-start-radius: var(--design-page-control-radius); border-end-start-radius: var(--design-page-control-radius); }
@@ -6185,6 +6213,9 @@ html[data-design-proposal] .design-navigation-group-label {
 [data-canonical-toolbar] button:not([data-toolbar-clear], [data-toolbar-search-trigger]):is([data-size="icon"], [data-size="icon-sm"], [data-size="icon-xs"], .design-toolbar-icon) {
   width: var(--collection-toolbar-height);
   padding-inline: 0;
+  border-color: transparent;
+  background-color: transparent;
+  box-shadow: none;
 }
 [data-canonical-toolbar] button[data-toolbar-icon-bare]:not([data-toolbar-search-trigger]) {
   border-color: transparent;
@@ -6195,7 +6226,7 @@ html[data-design-proposal] .design-navigation-group-label {
   color: var(--foreground);
   background-color: var(--muted-highlight);
 }
-[data-canonical-toolbar] button[data-toolbar-icon-bare]:not([data-toolbar-search-trigger]):is(:hover, [aria-pressed="true"], [data-active="true"], [data-state="open"]) {
+[data-canonical-toolbar] button:not([data-toolbar-clear], [data-toolbar-search-trigger]):is([data-size="icon"], [data-size="icon-sm"], [data-size="icon-xs"], .design-toolbar-icon, [data-toolbar-icon-bare]):is(:hover, [aria-pressed="true"], [data-active="true"], [data-state="open"]) {
   border-color: transparent;
 }
 [data-canonical-toolbar] button:is([data-toolbar-primary], .design-new-task) {
@@ -6307,7 +6338,7 @@ html[data-design-proposal] .design-navigation-group-label {
     transition: none;
   }
 }
-:where([data-ui-refresh]) [data-canonical-toolbar] button:focus-visible,
+[data-canonical-toolbar] button:not([data-toolbar-search-trigger]):focus-visible,
 :where([data-ui-refresh]) [data-inbox-folders] button:focus-visible,
 :where([data-ui-refresh]) .task-filter-option [data-slot="checkbox"]:focus-visible {
   outline: var(--focus-ring-stroke-width) solid var(--ring);
@@ -6319,6 +6350,12 @@ html[data-design-proposal] .design-navigation-group-label {
 }
 [data-canonical-toolbar] [data-toolbar-search] input {
   background: transparent;
+}
+[data-toolbar-search][data-toolbar-search-size="compact"] {
+  --collection-toolbar-height: calc(var(--spacing) * 6);
+  --design-page-control-height: calc(var(--spacing) * 6);
+  --design-page-icon-size: calc(var(--spacing) * 3.5);
+  --design-page-search-width: calc(var(--spacing) * 44);
 }
 [data-toolbar-search][data-toolbar-search-expandable="true"] {
   overflow: hidden;
@@ -6652,7 +6689,6 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
   height: calc(var(--spacing) * 4.5);
 }
 .coordinator-workspace [data-conversation-text] { font-size: var(--coordinator-body-size); line-height: var(--coordinator-body-leading); }
-.coordinator-workspace [data-conversation-text="progress"] { font-size: var(--text-sm); line-height: var(--text-sm--line-height); }
 .coordinator-workspace [data-conversation-text] .paperclip-markdown { font-size: inherit; line-height: inherit; }
 .coordinator-workspace [data-conversation-text="human"] { background: var(--bubble-human-bg); color: var(--bubble-human-fg); }
 .coordinator-workspace [data-question-answer] { background: var(--card); }
@@ -6733,17 +6769,12 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
 .coordinator-decision-card :is(h2,h3) { font-size: var(--text-base); line-height: var(--text-base--line-height); font-weight: var(--font-weight-medium); }
 .coordinator-decision-card :is(p, label) { font-size: var(--text-sm); line-height: var(--text-sm--line-height); }
 .coordinator-decision-card [data-attention-context] :is(p, span, button, time) { font-size: var(--text-xs); line-height: var(--text-xs--line-height); }
-:where([data-ui-refresh]) [data-inbox-folders] nav {
-  border-bottom: var(--task-row-rule-width) solid var(--border);
-}
 :where([data-ui-refresh]) [data-inbox-folders] nav button {
   color: var(--muted-foreground);
 }
+:where([data-ui-refresh]) [data-inbox-folders] nav a[aria-current="page"],
 :where([data-ui-refresh]) [data-inbox-folders] nav button[aria-current="page"] {
-  background: transparent;
-  border-radius: 0;
   color: var(--foreground);
-  box-shadow: inset 0 calc(-1 * var(--focus-ring-stroke-width)) var(--foreground);
 }
 :where([data-ui-refresh]) .coordinator-decision-card [data-attention-requester] {
   color: var(--foreground);
@@ -6760,14 +6791,54 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
     min-height: calc(var(--spacing) * 11);
   }
 }
-/* The Needs You toolbar fits one row: the search takes what the filters leave. */
-[data-canonical-toolbar="inbox"] { justify-content: space-between; }
-[data-canonical-toolbar="inbox"] .design-toolbar-actions { margin-inline-start: 0; }
+/* The Needs You toolbar fits one row: folder tabs on the left, search and controls on the right. */
+[data-canonical-toolbar="inbox"] { justify-content: space-between; align-items: center; gap: calc(var(--spacing) * 3); }
+[data-ui-refresh] [data-canonical-toolbar="inbox"] .design-toolbar-actions,
+[data-canonical-toolbar="inbox"] > .design-toolbar-actions { margin-inline-start: auto; flex-wrap: nowrap; }
 @media (width < 48rem) {
-  [data-canonical-toolbar="inbox"] [data-toolbar-search] { width: 100%; }
+  [data-canonical-toolbar="inbox"] { flex-wrap: wrap; }
+  [data-ui-refresh] [data-canonical-toolbar="inbox"] .design-toolbar-actions,
+  [data-canonical-toolbar="inbox"] > .design-toolbar-actions { flex-wrap: wrap; }
+  [data-canonical-toolbar="inbox"] [data-toolbar-search]:not([data-toolbar-search-expandable="true"]),
+  [data-canonical-toolbar="inbox"] [data-toolbar-search][data-toolbar-search-expandable="true"][data-expanded="true"] { width: 100%; }
 }
-.coordinator-needs-you:not([data-coordinator-decision-history]) > :not([role="toolbar"], [data-inbox-folders]) { max-width: var(--container-4xl); margin-inline: auto; }
-[data-coordinator-decision-history] > :not([data-decision-history]),
+.coordinator-needs-you[data-three-column="true"] {
+  height: calc(100% + var(--main-content-gutter));
+  margin-bottom: calc(var(--main-content-gutter) * -1);
+  margin-inline: calc(var(--main-content-gutter) * -1);
+  width: auto;
+}
+.coordinator-needs-you[data-three-column="true"] > [data-inbox-folders] {
+  padding-inline: var(--main-content-gutter);
+}
+[data-canonical-toolbar="inbox"] [aria-label="Inbox views"] a[data-slot="button"] {
+  border-color: transparent;
+  background-color: transparent;
+  color: var(--muted-foreground);
+  box-shadow: none;
+}
+[data-canonical-toolbar="inbox"] [aria-label="Inbox views"] a[data-slot="button"]:hover {
+  color: var(--foreground);
+  background-color: var(--muted-highlight);
+}
+[data-canonical-toolbar="inbox"] [aria-label="Inbox views"] a[data-slot="button"][aria-current="page"] {
+  color: var(--foreground);
+  background-color: var(--muted-highlight);
+  font-weight: var(--font-weight-medium);
+}
+.coordinator-needs-you [data-decision-columns] .coordinator-decision-motion,
+.coordinator-needs-you [data-decision-columns] .coordinator-decision-motion:has(.coordinator-decision-card[data-keyboard-selected="true"]),
+.coordinator-needs-you [data-decision-columns] .coordinator-decision-card,
+.coordinator-needs-you [data-decision-columns] .coordinator-decision-card[data-keyboard-selected="true"] {
+  border: 0;
+  border-color: transparent;
+  border-radius: 0;
+  padding: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.coordinator-needs-you:not([data-coordinator-decision-history]) > :not([role="toolbar"], [data-inbox-folders], [data-decision-columns]) { max-width: var(--container-4xl); margin-inline: auto; }
+[data-coordinator-decision-history]:not([data-three-column="true"]) > :not([data-decision-history]),
 [data-coordinator-decision-history] > [data-decision-history] > :not([role="toolbar"], [data-inbox-folders]) { max-width: var(--container-4xl); }
 .coordinator-needs-you [data-toolbar-search] input { flex: 1; width: auto; }
 .inbox-run-table {
@@ -6939,7 +7010,9 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
 .coordinator-task-light::before { content: ""; position: absolute; inset: 0; background: linear-gradient(110deg, transparent 15%, color-mix(in oklab, var(--coordinator-task-light-cool) 18%, transparent) 37%, color-mix(in oklab, var(--foreground) 20%, transparent) 50%, color-mix(in oklab, var(--coordinator-task-light-warm) 18%, transparent) 63%, transparent 85%); animation: coordinator-task-light-pass var(--coordinator-task-light-duration) var(--coordinator-task-ease) both; }
 :where([data-ui-refresh]) .coordinator-task-light::before { background: linear-gradient(110deg, transparent 15%, color-mix(in oklab, var(--interactive) 18%, transparent) 37%, color-mix(in oklab, var(--foreground) 20%, transparent) 50%, color-mix(in oklab, var(--interactive) 18%, transparent) 63%, transparent 85%); }
 .coordinator-created-task, .coordinator-decision-receipt { display: flex; align-items: center; gap: calc(var(--spacing) * 3); padding: calc(var(--spacing) * 4); color: var(--foreground); transition: background-color var(--motion-fast, 120ms); }
+.coordinator-created-task-list { align-items: flex-start; gap: calc(var(--spacing) * 2); padding: calc(var(--spacing) * 1.5) calc(var(--spacing) * 2); border-radius: var(--radius-md); }
 .coordinator-created-task:hover, .coordinator-decision-receipt:hover { background: var(--accent); }
+.coordinator-created-task-list:active { background: var(--selected, var(--accent)); }
 .coordinator-created-task:focus-visible, .coordinator-decision-receipt:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
 .coordinator-decision-receipt { border: 1px solid var(--border); border-radius: 14px; background: var(--card); padding-block: calc(var(--spacing) * 3); }
 @keyframes coordinator-task-arrive { from { opacity: 0; transform: translateY(var(--coordinator-task-arrive-distance)); } to { opacity: 1; transform: none; } }
@@ -7175,6 +7248,32 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
   box-shadow: var(--focus-ring-shadow);
   color: var(--ring);
 }
+[data-ui-refresh] [data-toolbar-search][data-toolbar-search-size="compact"] {
+  --collection-toolbar-height: calc(var(--spacing) * 6);
+  --design-page-control-height: calc(var(--spacing) * 6);
+  --design-page-icon-size: calc(var(--spacing) * 3.5);
+  --design-page-search-width: calc(var(--spacing) * 44);
+}
+[data-ui-refresh] [data-toolbar-search][data-toolbar-search-expandable="true"][data-expanded="false"] {
+  padding-inline: 0;
+  background-color: transparent;
+  border-color: transparent;
+}
+[data-ui-refresh] [data-toolbar-search][data-toolbar-search-expandable="true"][data-expanded="false"]:hover {
+  background-color: var(--muted-highlight);
+  border-color: transparent;
+  color: var(--foreground);
+}
+[data-ui-refresh] [data-toolbar-search][data-toolbar-search-expandable="true"][data-expanded="true"] {
+  padding-inline: var(--collection-toolbar-padding);
+  background-color: var(--muted);
+}
+[data-ui-refresh] [data-toolbar-search][data-toolbar-search-expandable="true"][data-expanded="true"]:focus-within {
+  background-color: var(--muted);
+  border-color: var(--ring);
+  box-shadow: var(--focus-ring-shadow);
+  color: var(--ring);
+}
 [data-ui-refresh] [data-toolbar-search] input {
   border-radius: 0;
   flex: 1;
@@ -7196,7 +7295,7 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
     margin-inline-end: calc(-1 * var(--collection-toolbar-padding));
   }
 }
-[data-ui-refresh] :is([data-slot="collection-toolbar-search"], [data-side-panel-launcher]) [data-toolbar-search] {
+[data-ui-refresh] :is([data-slot="collection-toolbar-search"], [data-side-panel-launcher]) [data-toolbar-search]:not([data-toolbar-search-expandable="true"]) {
   width: 100%;
 }
 [data-ui-refresh] [data-page="search"] [data-toolbar-search] {
@@ -7230,7 +7329,7 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
     --task-list-column-title-min: calc(var(--spacing) * 40);
   }
 }
-[data-ui-refresh] [data-canonical-toolbar]:not([data-canonical-toolbar="agent-skills"]):has([data-toolbar-search]) {
+[data-ui-refresh] [data-canonical-toolbar]:not([data-canonical-toolbar="agent-skills"], [data-canonical-toolbar="responsibilities"]):has([data-toolbar-search]) {
   container: list-tools / inline-size;
 }
 [data-ui-refresh] [data-canonical-toolbar="agent-skills"] {
@@ -7242,7 +7341,7 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
 [data-ui-refresh] [data-canonical-toolbar="skills"] > button[data-toolbar-primary] {
   margin-inline-start: auto;
 }
-[data-ui-refresh] [data-canonical-toolbar="inbox"] [data-toolbar-search] {
+[data-ui-refresh] [data-canonical-toolbar="inbox"] [data-toolbar-search]:not([data-toolbar-search-expandable="true"]) {
   width: var(--design-page-search-width);
 }
 [data-ui-refresh] [data-canonical-toolbar="routines"] .design-toolbar-controls {
@@ -7264,13 +7363,13 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
   }
 }
 @container list-tools (max-width: 36rem) {
-  [data-ui-refresh] [data-canonical-toolbar="tasks"] > :first-child:not([data-toolbar-search]) {
+  [data-ui-refresh] [data-canonical-toolbar="tasks"] > :first-child:not([data-toolbar-search], .design-toolbar-actions) {
     max-width: 46%;
   }
-  [data-ui-refresh] [data-canonical-toolbar="tasks"]:has(> :first-child:not([data-toolbar-search])) [data-toolbar-search] {
+  [data-ui-refresh] [data-canonical-toolbar="tasks"]:has(> :first-child:not([data-toolbar-search], .design-toolbar-actions)) [data-toolbar-search]:not([data-toolbar-search-expandable="true"]) {
     flex-basis: calc(54% - var(--collection-toolbar-gap));
   }
-  [data-ui-refresh] [data-canonical-toolbar="inbox"] [data-toolbar-search] {
+  [data-ui-refresh] [data-canonical-toolbar="inbox"] [data-toolbar-search]:not([data-toolbar-search-expandable="true"]) {
     flex-basis: 40%;
   }
 }
@@ -7582,6 +7681,89 @@ html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
   }
 }
 
+/* Mobile task list rows match the Tasks (Inbox) compact layout below Tailwind's
+   sm breakpoint: flush leading status glyph, single-line title + relative time,
+   no column header, no extra detail columns, and no horizontal scrolling. */
+@media (width < 40rem) {
+  .coordinator-task-list .design-task-list-panel {
+    margin-inline: calc(var(--spacing) * -2);
+  }
+  .task-list-viewport::before,
+  .task-list-viewport::after {
+    display: none;
+  }
+  .task-list-columns-scroll {
+    overflow-x: visible;
+  }
+  .task-list-columns-content {
+    min-width: 0;
+  }
+  .task-list-column-header,
+  .task-list-header-controls {
+    display: none;
+  }
+  .task-list-viewport .task-row-group {
+    border-block: 0;
+  }
+  .task-row-refreshed[data-columns="all"] {
+    display: flex;
+    align-items: center;
+    padding-inline: calc(var(--spacing) * 2);
+    border-radius: var(--task-row-radius);
+  }
+  .task-row-refreshed[data-columns="all"] [data-slot="task-row-leading"] {
+    flex: 0 0 auto;
+    align-items: center;
+    padding-top: 0;
+    gap: var(--spacing);
+  }
+  .task-row-refreshed[data-columns="all"][data-status-hidden="true"] [data-slot="task-row-status-slot"] {
+    display: contents;
+  }
+  .task-row-refreshed[data-columns="all"] [data-slot="task-row-leading-control"]:empty {
+    display: none;
+  }
+  .task-row-refreshed[data-columns="all"] [data-slot="task-row-tree-guide"] {
+    width: calc(var(--spacing) * 3);
+  }
+  .task-row-refreshed[data-columns="all"] [data-slot="task-row-tree-connector"] {
+    left: calc(var(--spacing) * 1.5);
+  }
+  .task-row-refreshed[data-columns="all"] [data-slot="task-row-content"] {
+    display: flex;
+    min-width: 0;
+    flex: 1 1 0%;
+    padding-inline-start: 0;
+  }
+  .task-row-refreshed[data-columns="all"] [data-slot="task-row-title-cluster"] {
+    align-items: center;
+    gap: calc(var(--spacing) * 1.5);
+  }
+  .task-row-refreshed[data-columns="all"] [data-slot="task-row-title"] {
+    width: auto;
+    flex: 1 1 0%;
+  }
+  .task-row-refreshed[data-columns="all"] [data-slot="task-row-mobile-meta"] {
+    font-size: var(--text-xs);
+    line-height: var(--text-xs--line-height);
+  }
+  .task-row-refreshed[data-columns="all"] [data-slot="task-row-trailing"] {
+    display: none;
+  }
+  .task-row-refreshed[data-columns="all"] [data-slot="task-row-archive"] {
+    position: static;
+    transform: none;
+    translate: none;
+    flex-shrink: 0;
+  }
+  .task-row-refreshed[data-columns="all"] [data-slot="task-row-archive"] [data-task-archive] {
+    max-width: none;
+    padding-inline: 0;
+    margin-inline-start: 0;
+    opacity: 1;
+  }
+}
+
 /* Compact hierarchy: leadership leads, report groups wrap to the viewport. */
 :root {
   --org-leader-width: 280px;
@@ -7667,8 +7849,7 @@ html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
   --org-mask-open: white;
   --org-mask-card: black;
 }
-#main-content:has(.agents-surface) { scrollbar-gutter: stable; }
-#main-content:has(.agents-org-surface) { padding: 0; overflow: hidden; }
+.paperclip-app-shell[data-layout-org] #main-content { padding: 0; overflow: hidden; }
 /* Reserve camera-control space in both views so only opacity changes. */
 .agents-org-controls-reveal { opacity: 0; visibility: hidden; pointer-events: none; transition: opacity var(--motion-duration-exit) var(--motion-ease-in), visibility 0s var(--motion-duration-exit); }
 .agents-org-controls-reveal[data-visible="true"] { opacity: 1; visibility: visible; pointer-events: auto; transition: opacity var(--motion-duration-enter) var(--motion-ease-out), visibility 0s; }
@@ -7696,7 +7877,7 @@ html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
   .paperclip-app-shell[data-layout-org] :is(.app-main-row, .app-content-row) { display: flex; flex: 1; min-height: 0; overflow: hidden; }
   .paperclip-app-shell[data-layout-org] .app-content-column { flex: 1; min-height: 0; }
   .paperclip-app-shell[data-layout-org] .app-breadcrumb { flex-shrink: 0; }
-  #main-content:has(.agents-org-surface) { min-height: 0; padding-bottom: var(--tc-composer-visible-nav-offset); }
+  .paperclip-app-shell[data-layout-org] #main-content { min-height: 0; padding-bottom: var(--tc-composer-visible-nav-offset); }
   .agents-org-toolbar [data-toolbar-search] { flex: 1; min-width: 0; }
   .agents-org-toolbar .design-toolbar-actions { width: 100%; justify-content: flex-end; gap: var(--spacing); }
   .agents-org-toolbar .org-chart-controls { gap: var(--spacing); }
@@ -8258,4 +8439,52 @@ html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
 
 .unified-label-dot {
   background-color: var(--ul-dot);
+}
+
+@keyframes pinned-agent-tile-settle {
+  0% { transform: scale(1); }
+  28% { transform: scale(1.07, 0.92); }
+  62% { transform: scale(0.97, 1.04); }
+  84% { transform: scale(1.02, 0.99); }
+  100% { transform: scale(1); }
+}
+
+.pinned-agent-tile-settle {
+  animation: pinned-agent-tile-settle var(--motion-duration-slow) var(--motion-ease-out-expo) var(--motion-duration-instant) both;
+}
+
+@layer components {
+  .pinned-agent-tile-working {
+    background-color: var(--sidebar-agent-tile-working-bg);
+  }
+
+  .pinned-agent-tile-working::before {
+    content: "";
+    pointer-events: none;
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    box-shadow: var(--sidebar-agent-tile-working-glow);
+  }
+}
+
+@keyframes pinned-agent-working-aura-pulse {
+  0%, 100% { opacity: 0.65; }
+  50% { opacity: 1; }
+}
+
+.pinned-agent-working-aura {
+  background: var(--sidebar-agent-tile-working-aura);
+  animation: pinned-agent-working-aura-pulse var(--motion-sidebar-agent-working-aura) var(--motion-ease-in-out) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pinned-agent-tile-settle {
+    animation: none;
+  }
+
+  .pinned-agent-working-aura {
+    animation: none;
+    opacity: 0.85;
+  }
 }

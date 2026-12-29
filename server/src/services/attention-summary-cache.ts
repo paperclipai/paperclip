@@ -26,6 +26,7 @@ const SUMMARY_ACTOR_KEY_REGISTRY = {
   isInstanceAdmin: true,
   ignoreInstanceAdmin: true,
   canManageExperimentalSettings: true,
+  experimentalFeatureGrants: true,
   supportSession: true,
   keyId: true,
   keyScope: true,
@@ -243,7 +244,7 @@ function canonicalizeCompanyMemberships(
 
 export function buildAttentionSummaryCacheKey(
   companyId: string,
-  options: { userId?: string | null; actor?: AuthorizationActor },
+  options: { userId?: string | null; actor?: AuthorizationActor; excludeSources?: readonly string[] },
 ): string | null {
   try {
     const actor = options.actor;
@@ -264,6 +265,7 @@ export function buildAttentionSummaryCacheKey(
         isInstanceAdmin: Boolean(actorRecord.isInstanceAdmin),
         ignoreInstanceAdmin: Boolean(actorRecord.ignoreInstanceAdmin),
         supportSession: Boolean(actorRecord.supportSession),
+        experimentalFeatureGrants: actorRecord.experimentalFeatureGrants ?? null,
         onBehalfOfUserId: actorRecord.onBehalfOfUserId ?? null,
         authorizingUserId: actorRecord.authorizingUserId ?? null,
         mcpMutationReceiptId: actorRecord.mcpMutationReceiptId ?? null,
@@ -288,6 +290,7 @@ export function buildAttentionSummaryCacheKey(
       companyId,
       privacyMode: issuePrivacyMode(),
       userId: options.userId ?? null,
+      excludeSources: options.excludeSources ? [...options.excludeSources].sort() : null,
       actor: canonicalActor,
     });
   } catch {
@@ -321,7 +324,7 @@ function pruneCompanySummaryBucket(
 export async function readAttentionSummaryWithSwr(params: {
   db: object;
   companyId: string;
-  options: { userId?: string | null; actor?: AuthorizationActor };
+  options: { userId?: string | null; actor?: AuthorizationActor; excludeSources?: readonly string[] };
   now?: () => number;
   onStoreCreate?: (db: object, store: AttentionSummaryCacheStore) => void;
   loadColdSummary: (callOptions: { background: boolean }) => Promise<AttentionSummary>;
@@ -359,7 +362,7 @@ export async function readAttentionSummaryWithSwr(params: {
           const freshUntilMs = baseTimeMs + ttlMs;
           const staleUntilMs = freshUntilMs + swrWindowMs;
           const nextSnoozeAtMs = value.nextSnoozeAt ? Date.parse(value.nextSnoozeAt) : NaN;
-          if (freshUntilMs > writeNowMs) {
+          if (staleUntilMs > writeNowMs) {
             pruneCompanySummaryBucket(store, bucket, writeNowMs);
             bucket.entries.set(actorCacheKey, {
               value: structuredClone(value),

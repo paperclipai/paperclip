@@ -56,6 +56,7 @@ export interface RunForIssue {
   usageJson: Record<string, unknown> | null;
   resultJson: Record<string, unknown> | null;
   logBytes?: number | null;
+  hasLog?: boolean;
   retryOfRunId?: string | null;
   scheduledRetryAt?: string | null;
   scheduledRetryAttempt?: number;

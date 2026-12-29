@@ -166,6 +166,7 @@ jobs:
           PAPERCLIP_RUNNER_E2E_SOURCE_REF: refs/heads/codex/chat-catalog-master-integration
           PAPERCLIP_PLAYWRIGHT_CHANNEL: chrome
           PAPERCLIP_RUNNER_E2E_SELECTED_ID: ${{ fromJSON(inputs.cell).executionId }}
+          RUNNER_E2E_HISTORY_PUBLIC_BASE_URL: ${{ vars.RUNNER_E2E_HISTORY_PUBLIC_BASE_URL }}
         run: |
           # Agents can read any process's argv in /proc; keep the case id off the command line.
           selector=(--id "$PAPERCLIP_RUNNER_E2E_SELECTED_ID")

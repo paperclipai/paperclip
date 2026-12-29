@@ -1,7 +1,7 @@
 import type { Db } from "@paperclipai/db";
 import { githubLatestTaskResponseUrl, githubRunReplyState } from "../../chat-run-publications.js";
 import { baseThreadId, isMainPullThread } from "./response-target.js";
-import { FINISHED_RUN_STATUSES, readGitHubResponseRun, type GitHubResponseRunRead, type GitHubResponseRunState } from "./response-run-state.js";
+import { FINISHED_RUN_STATUSES, readGitHubResponseRun, runReachedOnlyAsObjective, type GitHubResponseRunRead, type GitHubResponseRunState } from "./response-run-state.js";
 export { responseRunColumns as githubResponseRunColumns } from "./response-run-state.js";
 
 export type GitHubResponseExecutionInput = {
@@ -66,8 +66,11 @@ export async function githubResponseExecution(db: Db, input: GitHubResponseExecu
   const run = requestRun ?? (terminal && (ownsLatestRequest || input.issueStatus === "blocked") ? latestRun : null);
   const answersRequest = ownsLatestRequest || !!requestRun;
 
+  // A run that reached this request only as its objective may have replied on
+  // another thread. Only a reply in this request's thread answers it here.
   const reply = run && answersRequest ? await githubRunReplyState(db, {
     companyId: input.companyId, endpointId: input.endpointId, issueId: input.issueId, runId: run.id,
+    threadId: runReachedOnlyAsObjective(run.contextSnapshot, input.sourceMessageId) ? input.threadId : undefined,
   }) : "none";
   const paused = !!run ? input.issueStatus === "blocked" && !answersRequest
     : input.issueStatus === "blocked" && latestRun?.status !== "running";

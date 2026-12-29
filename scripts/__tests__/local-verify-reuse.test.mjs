@@ -67,10 +67,10 @@ test("stale SDK public input pins stop verification before selection; fresh pins
   const outputSha256 = "a".repeat(64);
   f.write(sdkInputs, readFileSync(path.join(repository, sdkInputs), "utf8"));
   f.write("tests/runner-e2e/report-lock.json", `${JSON.stringify({ inputSha256: "b".repeat(64), outputSha256 })}\n`);
-  f.write("packages/shared/src/schema.ts", "export const schema = 1;\n");
+  f.write("tsconfig.base.json", "{}\n");
   const writeRegistry = schema => f.write(registry, `${JSON.stringify({ lockSha256: outputSha256, inputs: {
-    "package.json": blob(readFileSync(path.join(f.root, "package.json"), "utf8")), "packages/shared/src/schema.ts": blob(schema) } }, null, 2)}\n`);
-  writeRegistry("export const schema = 1;\n");
+    "package.json": blob(readFileSync(path.join(f.root, "package.json"), "utf8")), "tsconfig.base.json": blob(schema) } }, null, 2)}\n`);
+  writeRegistry("{}\n");
   f.git("add", "."); f.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "sdk pin baseline");
   const base = f.git("rev-parse", "HEAD");
   const run = args => {
@@ -81,8 +81,8 @@ test("stale SDK public input pins stop verification before selection; fresh pins
   };
   // Unrelated change: the pin check does not run, even with a stale registry in the tree.
   f.write("ui/src/leaf.ts", "export const value = 3;\n");
-  f.write("packages/shared/src/schema.ts", "export const schema = 2;\n");
-  f.git("add", "packages/shared/src/schema.ts"); f.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "untracked drift");
+  f.write("tsconfig.base.json", "{ }\n");
+  f.git("add", "tsconfig.base.json"); f.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "untracked drift");
   const unrelatedBase = f.git("rev-parse", "HEAD");
   const unrelated = spawnSync(process.execPath, [path.join(f.root, "scripts/local-verify.mjs"), "--base", unrelatedBase, "--explain"], {
     cwd: f.root, env: f.env, encoding: "utf8", timeout: 120_000, maxBuffer: 8 * 1024 * 1024 });
@@ -91,12 +91,12 @@ test("stale SDK public input pins stop verification before selection; fresh pins
   const before = readFileSync(path.join(f.root, registry));
   const stale = run(["--explain"]);
   assert.equal(stale.status, 1, stale.text);
-  assert.match(stale.text, /source-sdk-public-inputs\.json is stale for 1 pinned input\(s\): packages\/shared\/src\/schema\.ts \(changed\)/);
+  assert.match(stale.text, /source-sdk-public-inputs\.json is stale for 1 pinned input\(s\): tsconfig\.base\.json \(changed\)/);
   assert.match(stale.text, /source-sdk-public-inputs\.mjs \$\(git rev-parse HEAD\) --write/);
   assert.doesNotMatch(stale.text, /Vitest test files selected|Broader verification required/);
   assert.deepEqual(readFileSync(path.join(f.root, registry)), before);
   // Refreshed pins: verification continues to selection.
-  writeRegistry("export const schema = 2;\n");
+  writeRegistry("{ }\n");
   const fresh = run(["--explain"]);
   assert.doesNotMatch(fresh.text, /is stale/);
   assert.match(fresh.text, /Vitest test files selected|Broader verification required/);

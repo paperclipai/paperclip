@@ -42,13 +42,10 @@ vi.mock("@/hooks/useWorkspaceIsolationControls", () => ({
   useWorkspaceIsolationControls: () => ({ visible: false }),
 }));
 
-vi.mock("@/hooks/useCloudInstance", () => ({
-  useCloudInstance: () => ({ isCloud: false }),
-}));
-
-vi.mock("@/hooks/useCloudHarnessPolicy", () => ({
-  useCloudHarnessPolicy: () => ({ policy: null }),
-}));
+vi.mock("@/hooks/useHarnessPolicy", async () => {
+  const { unrestrictedCloudHarnessPolicy } = await import("@/lib/cloud-harness-policy");
+  return { useHarnessPolicy: () => unrestrictedCloudHarnessPolicy };
+});
 
 vi.mock("@/hooks/useProjectOrder", () => ({
   useProjectOrder: ({ projects }: { projects: unknown[] }) => ({ orderedProjects: projects }),
@@ -263,9 +260,10 @@ describe("IssueProperties lazy query gating", () => {
         </QueryClientProvider>,
       );
     });
+    await vi.waitFor(() => {
+      expect(issuesApi.listAcceptedPlanDecompositions).toHaveBeenCalledTimes(1);
+    });
     await flush();
-
-    expect(issuesApi.listAcceptedPlanDecompositions).toHaveBeenCalledTimes(1);
     expect(agentsApi.runtimeState).not.toHaveBeenCalled();
   });
 
@@ -290,10 +288,10 @@ describe("IssueProperties lazy query gating", () => {
     await act(async () => {
       root.render(renderProps());
     });
-    await flush();
-
-    expect(agentsApi.runtimeState).toHaveBeenCalledTimes(1);
-    expect(agentsApi.runtimeState).toHaveBeenCalledWith("agent-1", "company-1");
+    await vi.waitFor(() => {
+      expect(agentsApi.runtimeState).toHaveBeenCalledTimes(1);
+      expect(agentsApi.runtimeState).toHaveBeenCalledWith("agent-1", "company-1");
+    });
   });
 
   it("fetches assignee runtime-state when rendered inline even if panelVisible is false", async () => {
@@ -307,10 +305,10 @@ describe("IssueProperties lazy query gating", () => {
         </QueryClientProvider>,
       );
     });
-    await flush();
-
-    expect(agentsApi.runtimeState).toHaveBeenCalledTimes(1);
-    expect(agentsApi.runtimeState).toHaveBeenCalledWith("agent-1", "company-1");
+    await vi.waitFor(() => {
+      expect(agentsApi.runtimeState).toHaveBeenCalledTimes(1);
+      expect(agentsApi.runtimeState).toHaveBeenCalledWith("agent-1", "company-1");
+    });
   });
 
   it("keeps the Plan tab reachable when cached accepted plan decompositions exist without a plan document", async () => {
@@ -327,9 +325,9 @@ describe("IssueProperties lazy query gating", () => {
         </QueryClientProvider>,
       );
     });
-    await flush();
-
-    expect(container.querySelector('[data-testid="plans-tab-stub"]')).not.toBeNull();
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="plans-tab-stub"]')).not.toBeNull();
+    });
   });
 
   it("does not refetch warm company-level queries when Show properties mounts", async () => {
@@ -379,14 +377,14 @@ describe("IssueProperties lazy query gating", () => {
     await act(async () => {
       parentTrigger!.click();
     });
-    await flush();
-
-    expect(issuesApi.list).toHaveBeenCalledTimes(1);
-    expect(issuesApi.list).toHaveBeenCalledWith(
-      "company-1",
-      undefined,
-      expect.objectContaining({ signal: expect.any(AbortSignal) }),
-    );
+    await vi.waitFor(() => {
+      expect(issuesApi.list).toHaveBeenCalledTimes(1);
+      expect(issuesApi.list).toHaveBeenCalledWith(
+        "company-1",
+        undefined,
+        expect.objectContaining({ signal: expect.any(AbortSignal) }),
+      );
+    });
   });
 
   it("reuses warm cache across close and reopen for Parent, searched Parent, and Blocked-by pickers", async () => {
@@ -502,21 +500,24 @@ describe("IssueProperties privacy section", () => {
         </QueryClientProvider>,
       );
     });
-    await flush();
-
-    const section = container.querySelector('[data-testid="issue-privacy-section"]');
-    expect(section?.textContent).toContain("Public");
-    const makePrivateBtn = Array.from(section?.querySelectorAll("button") ?? []).find(
-      (b) => b.textContent?.includes("Make private"),
-    ) as HTMLButtonElement;
-    expect(makePrivateBtn).toBeDefined();
+    let makePrivateBtn: HTMLButtonElement | undefined;
+    await vi.waitFor(() => {
+      const section = container.querySelector('[data-testid="issue-privacy-section"]');
+      expect(section?.textContent).toContain("Public");
+      makePrivateBtn = Array.from(section?.querySelectorAll("button") ?? []).find(
+        (b) => b.textContent?.includes("Make private"),
+      ) as HTMLButtonElement | undefined;
+      expect(makePrivateBtn).toBeDefined();
+      expect(makePrivateBtn?.disabled).toBe(false);
+    });
 
     await act(async () => {
-      makePrivateBtn.click();
+      makePrivateBtn!.click();
     });
-    await flush();
 
-    expect(issuesApi.setVisibility).toHaveBeenCalledWith("issue-uuid-1", "private");
+    await vi.waitFor(() => {
+      expect(issuesApi.setVisibility).toHaveBeenCalledWith("issue-uuid-1", "private");
+    });
   });
 
   it("shows Private visibility, compact access summary, Share…, and Make public for owners/admins", async () => {
@@ -569,24 +570,24 @@ describe("IssueProperties privacy section", () => {
         </QueryClientProvider>,
       );
     });
-    await flush();
+    await vi.waitFor(() => {
+      const section = container.querySelector('[data-testid="issue-privacy-section"]');
+      expect(section?.textContent).toContain("Private");
+      const summary = container.querySelector('[data-testid="issue-privacy-access-summary"]');
+      expect(summary?.textContent).toContain("1 shared");
 
-    const section = container.querySelector('[data-testid="issue-privacy-section"]');
-    expect(section?.textContent).toContain("Private");
-    const summary = container.querySelector('[data-testid="issue-privacy-access-summary"]');
-    expect(summary?.textContent).toContain("1 shared");
+      const shareBtn = Array.from(section?.querySelectorAll("button") ?? []).find(
+        (b) => b.textContent?.includes("Share…"),
+      ) as HTMLButtonElement | undefined;
+      expect(shareBtn).toBeDefined();
+      expect(shareBtn?.disabled).toBe(false);
 
-    const shareBtn = Array.from(section?.querySelectorAll("button") ?? []).find(
-      (b) => b.textContent?.includes("Share…"),
-    ) as HTMLButtonElement;
-    expect(shareBtn).toBeDefined();
-    expect(shareBtn.disabled).toBe(false);
-
-    const makePublicBtn = Array.from(section?.querySelectorAll("button") ?? []).find(
-      (b) => b.textContent?.includes("Make public"),
-    ) as HTMLButtonElement;
-    expect(makePublicBtn).toBeDefined();
-    expect(makePublicBtn.disabled).toBe(false);
+      const makePublicBtn = Array.from(section?.querySelectorAll("button") ?? []).find(
+        (b) => b.textContent?.includes("Make public"),
+      ) as HTMLButtonElement | undefined;
+      expect(makePublicBtn).toBeDefined();
+      expect(makePublicBtn?.disabled).toBe(false);
+    });
   });
 
   it("disables Share… and Make public and skips grants/constraints queries for non-setters", async () => {
@@ -607,6 +608,11 @@ describe("IssueProperties privacy section", () => {
           </MemoryRouter>
         </QueryClientProvider>,
       );
+    });
+    await vi.waitFor(() => {
+      expect(authApi.getSession).toHaveBeenCalled();
+      expect(accessApi.getCurrentBoardAccess).toHaveBeenCalled();
+      expect(container.querySelector('[data-testid="issue-privacy-access-restricted"]')).not.toBeNull();
     });
     await flush();
 
@@ -652,10 +658,10 @@ describe("IssueProperties privacy section", () => {
         </QueryClientProvider>,
       );
     });
-    await flush();
-
-    expect(container.querySelector('[data-testid="issue-privacy-access-summary"]')).toBeNull();
-    const unavailable = container.querySelector('[data-testid="issue-privacy-access-unavailable"]');
-    expect(unavailable?.textContent).toContain("Access list unavailable");
+    await vi.waitFor(() => {
+      expect(container.querySelector('[data-testid="issue-privacy-access-summary"]')).toBeNull();
+      const unavailable = container.querySelector('[data-testid="issue-privacy-access-unavailable"]');
+      expect(unavailable?.textContent).toContain("Access list unavailable");
+    });
   });
 });

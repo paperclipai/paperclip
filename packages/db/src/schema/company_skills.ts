@@ -85,7 +85,7 @@ export const companySkillMutationReceipts = pgTable("company_skill_mutation_rece
 export type SkillPackageStorageReceipt = {
   durable?: boolean;
   format: "tar-gzip-v1";
-  provider: "local_disk" | "s3";
+  provider: "local_disk" | "s3" | "azure_blob";
   archiveKey: string;
   archiveSha256: string;
   archiveBytes: number;
@@ -107,7 +107,7 @@ export type SkillPackageUploadOwnerStamp = {
 export type SkillPackageUpload = {
   token: string;
   legacy?: boolean;
-  provider: "local_disk" | "s3";
+  provider: "local_disk" | "s3" | "azure_blob";
   archiveKey: string;
   manifestKey: string;
   expiresAt: string;

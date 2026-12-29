@@ -17,6 +17,7 @@ import { AgentIdentity } from "@/components/AgentIdentity";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { memo, startTransition, useCallback, useEffect, useMemo, useRef, useState, type SVGProps } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "@/lib/router";
+import { MinichatTrigger } from "@/components/minichat/MinichatTrigger";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type {
   AgentDesiredSkillEntry,
@@ -3433,6 +3434,26 @@ export function SkillDetailPage({
               "Installs" counts agents that currently have this skill attached
               (PAP-10907); stars and fork are interactive. */}
           <div className="flex flex-wrap items-center justify-end gap-1">
+            <MinichatTrigger
+              context={{
+                kind: "skill",
+                kindLabel: "Skill",
+                entityTitle: detail.name,
+                entityId: detail.key,
+                pageUrl:
+                  typeof window !== "undefined"
+                    ? `${window.location.pathname}${window.location.search}`
+                    : `/skills/${detail.slug}`,
+                params: [
+                  { label: "Skill", value: detail.name },
+                  { label: "Source", value: source.label },
+                  {
+                    label: "Assigned",
+                    value: `${detail.attachedAgentCount} ${detail.attachedAgentCount === 1 ? "agent" : "agents"}`,
+                  },
+                ],
+              }}
+            />
             <Button variant="outline" size="sm" asChild>
               <Link to={resolvedStudioHref}>
                 <FlaskConical className="mr-1.5 h-3.5 w-3.5" />

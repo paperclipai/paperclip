@@ -102,4 +102,42 @@ describe("local report preview boundaries", () => {
     expect(await missing.text()).toContain(`Not cached: ${missingPath}`);
     expect(download).not.toHaveBeenCalled();
   });
+
+  it("requires an explicit history origin env var to download uncached artifacts and uses it when configured", async () => {
+    const cacheRoot = await cacheDirectory();
+    await expect(createRunnerReportPreview({ cacheRoot, env: {} }))
+      .rejects.toThrow(/PAPERCLIP_EVALS_HISTORY_ORIGIN/);
+
+    const fetched: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      fetched.push(String(input));
+      return new Response(files.get("history.json"), { status: 200 });
+    });
+    const { campaignCount } = await createRunnerReportPreview({
+      cacheRoot,
+      env: { RUNNER_E2E_HISTORY_PUBLIC_BASE_URL: "https://cdn.example.test" },
+    });
+    expect(campaignCount).toBe(1);
+    expect(fetched).toEqual(["https://cdn.example.test/runner-e2e/history.json"]);
+  });
+
+  it("uses --origin (publicRoot) for the global catalog link even when origin env vars are unset", async () => {
+    const cacheRoot = await cacheDirectory();
+    const download = vi.fn(async (relative: string) => {
+      if (relative === "history.json") {
+        return Buffer.from(JSON.stringify({
+          schema: "paperclip.runner-e2e.history/v1",
+          updatedAt: "2026-10-27T12:00:00Z",
+          campaigns: [],
+        }));
+      }
+      throw new Error(`Unexpected download: ${relative}`);
+    });
+    const origin = await listen({ cacheRoot, publicRoot: "https://cdn.example.test", env: {}, download });
+    const response = await fetch(origin);
+    expect(response.status).toBe(200);
+    const html = await response.text();
+    expect(html).toContain('href="https://cdn.example.test/runner-e2e/campaigns/chat-catalog-overview-20261029-175400z/" data-nav-catalog');
+    expect(html).not.toContain("history.example.test");
+  });
 });

@@ -420,7 +420,7 @@ export function createCloudTrialInferenceController(opts: CloudTrialInferenceOpt
       limitUsdCents: 0,
       spentUsdCents: 0,
       remainingUsdCents: 0,
-      defaultModel: state.configuredDefaultModel(),
+      defaultModel: null,
       canMigrate,
       trialAgentIds,
       trialAgents,

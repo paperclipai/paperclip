@@ -43,7 +43,6 @@ import { authApi } from "@/api/auth";
 import { describeError, isTransientError } from "@/api/errors";
 import { queryViewKind } from "@/components/QueryView";
 import { queryKeys } from "@/lib/queryKeys";
-import { rememberPluginModuleUrl } from "@/lib/plugin-module-origins";
 import { cn } from "@/lib/utils";
 import { PluginBridgeContext } from "./bridge";
 import { slotContextToHostContext, type PluginSlotContext } from "./slotContext";
@@ -448,9 +447,6 @@ async function importPluginModule(url: string, pluginKey: string): Promise<Recor
   // Create a blob URL from the rewritten source and import it
   const blob = new Blob([rewritten], { type: "application/javascript" });
   const blobUrl = URL.createObjectURL(blob);
-  // Stack frames from this module name only the blob URL. Keep its plugin
-  // key so an error report from the module can say which plugin raised it.
-  rememberPluginModuleUrl(blobUrl, pluginKey);
 
   try {
     const mod = await import(/* @vite-ignore */ blobUrl);

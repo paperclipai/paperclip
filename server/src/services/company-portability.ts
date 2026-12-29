@@ -1,4 +1,6 @@
-import { publishActivity, type ActivityPublication } from "./activity-log.js";
+import { persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { reconcileAgentsBudgetHolds } from "./budgets.js";
+import { logger } from "../middleware/logger.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
@@ -121,6 +123,7 @@ import {
   PaperclipRunnerProviderProfileError,
   resolvePaperclipRunnerProviderProfile,
   validatePaperclipRunnerDotConfig,
+  validatePaperclipRunnerDuetConfig,
   validatePaperclipRunnerMuseConfig,
 } from "./native-runtime/provider-profile.js";
 import { managedAgentProfileService } from "./managed-agent-profiles.js";
@@ -2260,7 +2263,7 @@ function normalizePortableConfig(
       key === "bootstrapPromptTemplate" || // deprecated — kept for backward compat
       key === "paperclipSkillSync"
     ) continue;
-    if (key === "env") continue;
+    if (key === "env" || (input.provider === "claude_duet" && key === "externalBindingId")) continue;
     next[key] = entry;
   }
 
@@ -3611,6 +3614,10 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
       try {
         if (adapterConfig.provider === "muse") {
           validatePaperclipRunnerMuseConfig(adapterConfig, false);
+          return;
+        }
+        if (adapterConfig.provider === "claude_duet") {
+          validatePaperclipRunnerDuetConfig(adapterConfig, false);
           return;
         }
         if (adapterConfig.provider === "openai_dot") {
@@ -5331,7 +5338,11 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         });
       });
       for (const publication of publications) publishActivity(publication);
-      for (const agent of result.agents) if (agent.action === "created" && agent.id) scheduleAgentLifecycle(db, agent.id);
+      const createdAgentIds = result.agents.flatMap(agent => agent.action === "created" && agent.id ? [agent.id] : []);
+      for (const agentId of createdAgentIds) scheduleAgentLifecycle(db, agentId);
+      if (createdAgentIds.length > 0) await reconcileAgentsBudgetHolds(db, result.company.id, createdAgentIds).catch((err) => {
+        logger.warn({ err, companyId: result.company.id }, "Budget holds for imported agents remain pending");
+      });
       return result;
     }
     // The importing board user brings a CEO's recorded hiring denial with the
@@ -5416,6 +5427,10 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           const config = input.adapterOverrides?.[agent.slug]?.adapterConfig ?? agent.adapterConfig;
           if (config.provider === "muse") {
             if (experimental.enableMuse !== true) throw unprocessable("Muse must be enabled before importing a Muse agent.", {code:"paperclip_runner_muse_disabled"});
+          } else if (config.provider === "claude_duet") {
+            if (!experimental.enableClaudeDuet) throw unprocessable("Enable Claude Duet before importing this agent.", {
+              code: "paperclip_runner_duet_disabled",
+            });
           } else if (config.provider === "openai_dot") {
             if (experimental.enableOpenAiDot !== true) throw unprocessable(
               "OpenAI Dot is experimental and disabled on this instance.",
@@ -5775,6 +5790,15 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
               if (retainedNative.adapterConfig[field] !== undefined) baseAdapterConfig[field] = retainedNative.adapterConfig[field];
             }
           }
+          // A connector belongs to the target agent. A manifest cannot supply or replace it.
+          if (selectedAdapterType === "paperclip_runner" && baseAdapterConfig.provider === "claude_duet") {
+            delete baseAdapterConfig.externalBindingId;
+            if (existingImportAgent?.adapterType === "paperclip_runner" &&
+                existingImportAgent.adapterConfig.provider === "claude_duet" &&
+                typeof existingImportAgent.adapterConfig.externalBindingId === "string") {
+              baseAdapterConfig.externalBindingId = existingImportAgent.adapterConfig.externalBindingId;
+            }
+          }
           const normalizedAdapter = await prepareImportedAgentAdapter(
             targetCompany.id,
             selectedAdapterType,
@@ -5870,6 +5894,13 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             ...automationPausePatch,
             status: pauseAutomations ? "paused" : "idle",
           }, { createdByUserId: actorUserId, createdByAgentId: actorAgentId, createdByAgentCompanyId: actorAgentCompanyId ?? undefined });
+          if (actorAgentId) {
+            const { publication } = await persistActivity(db, {
+              companyId: targetCompany.id, actorType: "agent", actorId: actorAgentId, action: "agent.created",
+              entityType: "agent", entityId: created.id, details: { name: created.name, role: created.role, imported: true },
+            });
+            options?.interactionPublications?.push(publication);
+          }
           created = await applyImportedCeoHiringDenial(targetCompany.id, created, manifestAgent.permissions) ?? created;
           await access.ensureMembership(targetCompany.id, "agent", created.id, "member", "active");
           await access.setPrincipalPermission(

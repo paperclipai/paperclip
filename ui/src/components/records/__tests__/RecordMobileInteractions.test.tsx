@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act } from "react";
+import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -142,6 +142,12 @@ const SAMPLE_RECORD: CompanyRecord = {
   updatedAt: "2026-01-02T00:00:00Z",
 };
 
+const flushPopoverCloseTimers = async () => {
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+};
+
 describe("Records iOS mobile interactions & sorting", () => {
   let container: HTMLDivElement;
   let root: Root;
@@ -152,10 +158,11 @@ describe("Records iOS mobile interactions & sorting", () => {
     root = createRoot(container);
   });
 
-  afterEach(() => {
-    act(() => {
+  afterEach(async () => {
+    await act(async () => {
       root.unmount();
     });
+    await flushPopoverCloseTimers();
     container.remove();
   });
 
@@ -450,6 +457,8 @@ describe("Records iOS mobile interactions & sorting", () => {
       valueInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
     });
     expect(document.body.contains(filterPopover)).toBe(false);
+    await flushPopoverCloseTimers();
+    expect(document.activeElement).toBe(filterTrigger);
 
     // 2. Sort listbox: ArrowDown / ArrowUp / End / Home move focus between options
     const sortTrigger = container.querySelector('button[aria-label="Sort records"]') as HTMLButtonElement;
@@ -476,6 +485,8 @@ describe("Records iOS mobile interactions & sorting", () => {
     await act(async () => {
       sortTrigger.click();
     });
+    await flushPopoverCloseTimers();
+    expect(document.activeElement).toBe(sortTrigger);
 
     // 3. View Settings radiogroup: ArrowRight / ArrowLeft change value and move focus
     const settingsBtn = container.querySelector('button[aria-label="View settings"]') as HTMLButtonElement;
@@ -499,6 +510,94 @@ describe("Records iOS mobile interactions & sorting", () => {
     });
     expect(document.activeElement).toBe(openModeRadios[1]);
     expect(onUpdateSettings).toHaveBeenCalledWith({ openMode: "full_page" });
+  });
+
+  it("keeps Sort and Filter popovers open when handed off from View Settings without close auto-focus dismissing them", async () => {
+    function Harness() {
+      const [filterOpen, setFilterOpen] = useState(false);
+      const [sortOpen, setSortOpen] = useState(false);
+      return (
+        <div>
+          <RecordViewToolbarActions
+            columns={SAMPLE_COLUMNS}
+            search=""
+            onSearchChange={vi.fn()}
+            filters={[]}
+            onFiltersChange={vi.fn()}
+            sorts={[{ field: "position", direction: "asc" }]}
+            onSortsChange={vi.fn()}
+            filterOpen={filterOpen}
+            onFilterOpenChange={setFilterOpen}
+            sortOpen={sortOpen}
+            onSortOpenChange={setSortOpen}
+          />
+          <RecordViewSettingsPopover
+            viewName="Board"
+            isSavedView
+            canDeleteView={false}
+            layout="board"
+            allColumns={SAMPLE_COLUMNS}
+            visibleColumns={SAMPLE_COLUMNS}
+            groupableColumns={[SAMPLE_COLUMNS[0]!]}
+            groupByColumn={SAMPLE_COLUMNS[0]!}
+            settings={normalizeRecordViewSettings({})}
+            filterCount={0}
+            hasCustomSort={false}
+            onChangeLayout={vi.fn()}
+            onChangeGroupByColumn={vi.fn()}
+            onChangeVisibleColumnIds={vi.fn()}
+            onUpdateSettings={vi.fn()}
+            onOpenFilters={() => setFilterOpen(true)}
+            onOpenSorts={() => setSortOpen(true)}
+          />
+        </div>
+      );
+    }
+
+    act(() => {
+      root.render(<Harness />);
+    });
+
+    const settingsBtn = container.querySelector('button[aria-label="View settings"]') as HTMLButtonElement;
+    await act(async () => {
+      settingsBtn.click();
+    });
+
+    const settingsPopover = document.body.querySelector('[data-slot="popover-content"]') as HTMLElement;
+    const sortMenuItem = Array.from(settingsPopover.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "Sort",
+    ) as HTMLButtonElement;
+    expect(sortMenuItem).toBeDefined();
+
+    await act(async () => {
+      sortMenuItem.click();
+    });
+    await flushPopoverCloseTimers();
+
+    const sortListbox = document.body.querySelector('[role="listbox"][aria-label="Sort records by"]');
+    expect(sortListbox).not.toBeNull();
+
+    const sortTrigger = container.querySelector('button[aria-label="Sort records"]') as HTMLButtonElement;
+    await act(async () => {
+      sortTrigger.click();
+    });
+    await flushPopoverCloseTimers();
+
+    await act(async () => {
+      settingsBtn.click();
+    });
+    const settingsPopoverForFilter = document.body.querySelector('[data-slot="popover-content"]') as HTMLElement;
+    const filterMenuItem = Array.from(settingsPopoverForFilter.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "Filter",
+    ) as HTMLButtonElement;
+    expect(filterMenuItem).toBeDefined();
+
+    await act(async () => {
+      filterMenuItem.click();
+    });
+    await flushPopoverCloseTimers();
+
+    expect(document.body.querySelector("#record-filter-field")).not.toBeNull();
   });
 
   it("prevents iOS Safari auto-zoom on NativeSelect and uses pointer-coarse for touch actions on any viewport width", () => {

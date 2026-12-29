@@ -45,6 +45,8 @@ import {
   microsoftFoundryConnectionSummarySchema,
   microsoftFoundryDiscoveredModelSchema,
   microsoftFoundryDiscoveredAgentSchema,
+  probeCompanyStorageBackendSchema,
+  upsertCompanyStorageBackendSchema,
   updateDecisionModelSchema,
   updatePromptInjectionPreventionSchema,
   updateAgentObservabilitySchema,
@@ -91,7 +93,9 @@ import {
   updateAgentPermissionGrantSchema,
   updateAgentInteractionPermissionsSchema,
   agentInteractionPermissionsSchema,
+  addAgentAccessMemberSchema,
   addAgentProjectAccessSchema,
+  setAgentAccessMembersSchema,
   updateAgentInstructionsPathSchema,
   updateAgentInstructionsBundleSchema,
   upsertAgentInstructionsFileSchema,
@@ -113,10 +117,14 @@ import {
   createIssueLabelSchema,
   updateIssueLabelSchema,
   addIssueCommentSchema,
+  changeCommentReactionSchema,
+  updateChatSettingsSchema,
   checkoutIssueSchema,
   linkIssueApprovalSchema,
   createIssueWorkProductSchema,
   updateIssueWorkProductSchema,
+  createIssueTimerSchema,
+  updateIssueTimerSchema,
   issueDocumentKeySchema,
   upsertIssueDocumentSchema,
   restoreIssueDocumentRevisionSchema,
@@ -127,6 +135,7 @@ import {
   prepareWorkspaceRepositorySchema,
   // Project
   createProjectSchema,
+  projectContextInputSchema,
   updateProjectSchema,
   addProjectAccessMemberSchema,
   createProjectWorkspaceSchema,
@@ -151,6 +160,7 @@ import {
   // Routine
   createRoutineSchema,
   updateRoutineSchema,
+  addRoutineAccessMemberSchema,
   createRoutineTriggerSchema,
   updateRoutineTriggerSchema,
   rotateRoutineTriggerSecretSchema,
@@ -1541,10 +1551,6 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "GET /api/issues/{id}/pending-questions",
   "GET /api/issues/{id}/decision-receipts",
   "GET /api/issues/{id}/chat-handoffs",
-  "GET /api/companies/{companyId}/attention/history",
-  "GET /api/companies/{companyId}/attention/run-history",
-  "GET /api/companies/{companyId}/attention/summary",
-  "GET /api/companies/{companyId}/attention/tasks",
   "POST /api/companies/{companyId}/attention/prioritization/reset",
   "POST /api/companies/{companyId}/attention/{sourceKind}/{sourceId}/claim",
   "POST /api/companies/{companyId}/attention/{sourceKind}/{sourceId}/close",
@@ -1621,8 +1627,9 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "PUT /api/companies/{companyId}/resource-memberships/me/agents/{agentId}",
   "PUT /api/companies/{companyId}/resource-memberships/me/documents/{documentId}",
   "PUT /api/companies/{companyId}/resource-memberships/me/projects/{projectId}",
-  "POST /api/projects/{id}/access-members",
   "DELETE /api/projects/{id}/access-members/{memberId}",
+  "POST /api/routines/{id}/access-members",
+  "DELETE /api/routines/{id}/access-members/{memberId}",
   "GET /api/companies/{companyId}/secret-provider-configs",
   "POST /api/companies/{companyId}/secret-provider-configs",
   "GET /api/companies/{companyId}/secret-providers/health",
@@ -1756,6 +1763,7 @@ const CREATED_OPERATIONS = new Set([
   "POST /api/companies/{companyId}/issues/{issueId}/attachments",
   "POST /api/companies/{companyId}/projects",
   "POST /api/projects/{id}/access-members",
+  "POST /api/routines/{id}/access-members",
   "POST /api/projects/{id}/workspaces",
   "POST /api/companies/{companyId}/routines",
   "POST /api/companies/{companyId}/folders",
@@ -2060,12 +2068,62 @@ registry.registerPath({
   responses: {
     200: r.ok(
       z.object({
-        status: z.enum(["ok", "unhealthy"]),
+        status: z.enum(["ok", "starting", "unhealthy"]),
         version: z.string().optional(),
         // Running build commit (full git SHA), or null when git metadata is
         // unavailable. Present on every response shape, including redacted ones.
         commit: z.string().nullable(),
         deploymentMode: z.string().optional(),
+        availableHarnesses: z.array(z.string()).optional(),
+        runtimeIdentity: z
+          .object({
+            canonicalOrigin: z.string(),
+            stackSlug: z.string(),
+          })
+          .strict()
+          .optional(),
+        auth: z
+          .object({
+            externalSignInUrl: z
+              .string()
+              .nullable()
+              .optional()
+              .describe(
+                "External sign-in handoff URL. Omitted for local sign-in; null when external sign-in is required by the host but currently unavailable (fail closed).",
+              ),
+            externalSignOutUrl: z.string().nullable().optional(),
+            providerLabel: z.string().nullable().optional(),
+          })
+          .strict()
+          .optional(),
+        features: z
+          .object({
+            companyDeletionEnabled: z.boolean().optional(),
+            interactiveDecisionViewsEnabled: z.boolean().optional(),
+            companyCreation: z
+              .object({
+                mode: z.enum(["local", "external", "unavailable"]),
+                externalUrl: z.string().nullable().optional(),
+                unavailableMessage: z.string().nullable().optional(),
+              })
+              .strict()
+              .optional(),
+            organizationPortfolioUrl: z.string().nullable().optional(),
+            companyRenameRenumbersPrefix: z.boolean().optional(),
+            managedByLabel: z.string().nullable().optional(),
+            managedRuntime: z.boolean().optional(),
+            managedOAuthBroker: z.boolean().optional(),
+            trialInferenceAvailable: z.boolean().optional(),
+          })
+          .strict()
+          .optional(),
+        connectorPolicy: z
+          .object({
+            yieldCustomerOAuthToAggregators: z.boolean().optional(),
+            yieldOverrides: z.record(z.string(), z.enum(["native", "yield"])).optional(),
+          })
+          .strict()
+          .optional(),
         cloud: z
           .object({
             managed: z.literal(true),
@@ -2073,6 +2131,15 @@ registry.registerPath({
             stackSlug: z.string().nullable(),
             stackDisplayName: z.string().optional(),
             cloudBaseUrl: z.string().nullable(),
+            availableHarnesses: z.array(z.string()).optional(),
+            nativeConnectorYieldOverrides: z.record(z.string(), z.enum(["native", "yield"])).optional(),
+            runtimeIdentity: z
+              .object({
+                canonicalOrigin: z.string(),
+                stackSlug: z.string(),
+              })
+              .strict()
+              .optional(),
           })
           .strict()
           .optional(),
@@ -2142,6 +2209,13 @@ registry.registerPath({
             serverVersion: z.string().optional(),
             commit: z.string().nullable(),
             error: z.literal("database_unreachable"),
+            runtimeIdentity: z
+              .object({
+                canonicalOrigin: z.string(),
+                stackSlug: z.string(),
+              })
+              .strict()
+              .optional(),
             serverInfo: healthServerInfoSchema.optional(),
             processRole: z.enum(["all", "web", "worker"]).optional(),
             bootId: z.string().optional(),
@@ -2286,7 +2360,7 @@ registry.registerPath({
   tags: ["cloud"],
   summary: "Record Cloud starter inference onboarding exposure or prompt telemetry",
   description:
-    "Requires an authenticated user session with access to companyId. Emits Cloud-only PostHog funnel events (no-op on self-hosted instances).",
+    "Requires an authenticated user session with access to companyId. Dispatches starter-inference funnel events to active server telemetry plugin subscribers (no-op when no telemetry plugin is active).",
   request: {
     params: z.object({ companyId: z.string().uuid() }),
     body: jsonBody(cloudTrialTelemetryEventSchema),
@@ -2304,7 +2378,7 @@ registry.registerPath({
   tags: ["cloud"],
   summary: "Record server-side onboarding funnel telemetry",
   description:
-    "Requires an authenticated user session (and company access when companyId is supplied). Validates strict allowlisted event fields and forwards Cloud-only PostHog funnel events server-side. Sets X-Paperclip-Telemetry-Delivered to 1 when direct PostHog delivery is active, or 0 otherwise.",
+    "Requires an authenticated user session (and company access when companyId is supplied). Validates strict allowlisted event fields and dispatches onboarding funnel events to active server telemetry plugin subscribers. Sets X-Paperclip-Telemetry-Delivered to 1 when a subscriber accepts the event or delivery times out with an uncertain result (preventing a possible duplicate browser send), and 0 when server-side delivery is inactive or refused.",
   request: {
     body: jsonBody(onboardingTelemetryEventSchema),
   },
@@ -4102,15 +4176,24 @@ registry.registerPath({
   path: "/api/agents/{id}",
   tags: ["agents"],
   summary: "Update an agent",
+  description:
+    "Update agent configuration or pause, resume, or terminate an agent. Manage instruction files through PUT /api/agents/{id}/instructions-bundle/file.",
   request: {
     params: z.object({ id: z.string() }),
-    body: jsonBody(updateAgentSchema.omit({ permissions: true, spentMonthlyCents: true })),
+    body: jsonBody(
+      updateAgentSchema.omit({
+        permissions: true,
+        spentMonthlyCents: true,
+        instructionsBundle: true,
+      }),
+    ),
   },
   responses: {
     200: r.ok(),
     400: r.badRequest,
     401: r.unauthorized,
     404: r.notFound,
+    409: r.conflict,
   },
 });
 
@@ -4183,6 +4266,68 @@ registry.registerPath({
   request: { params: z.object({ id: z.string() }), body: jsonBody(addAgentProjectAccessSchema) },
   responses: { 200: r.ok(agentProjectAccessResponse), 400: r.badRequest, 401: r.unauthorized,
     403: r.forbidden, 404: r.notFound, 409: r.conflict },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/agents/{id}/access-members",
+  tags: ["agents"],
+  summary: "List private agent access members",
+  request: { params: z.object({ id: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/agents/{id}/access-members",
+  tags: ["agents"],
+  summary: "Add an access member to an agent",
+  request: {
+    params: z.object({ id: z.string() }),
+    body: jsonBody(addAgentAccessMemberSchema),
+  },
+  responses: {
+    201: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    422: r.unprocessable,
+  },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/agents/{id}/access-members",
+  tags: ["agents"],
+  summary: "Atomically set agent visibility and access members without self-lockout",
+  request: {
+    params: z.object({ id: z.string() }),
+    body: jsonBody(setAgentAccessMembersSchema),
+  },
+  responses: {
+    200: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    422: r.unprocessable,
+  },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/api/agents/{id}/access-members/{memberId}",
+  tags: ["agents"],
+  summary: "Remove an access member from an agent",
+  request: { params: z.object({ id: z.string(), memberId: z.string() }) },
+  responses: {
+    200: r.ok(),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    422: r.unprocessable,
+  },
 });
 
 registry.registerPath({
@@ -5316,6 +5461,36 @@ registry.registerPath({
 
 registry.registerPath({
   method: "post",
+  path: "/api/issues/{id}/comment-reactions",
+  tags: ["issues"],
+  summary: "Add or remove your emoji reaction on a message",
+  description: "Adds one emoji to a message of this task or chat, or removes it with remove: true. An agent may leave out commentId to react to the message its current turn answers. A reaction wakes nobody.",
+  request: { params: z.object({ id: z.string() }), body: jsonBody(changeCommentReactionSchema) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/issues/{id}/chat-settings",
+  tags: ["issues"],
+  summary: "Read how much this chat reports about handed-off tasks",
+  description: "For the owner of the chat and its agent.",
+  request: { params: z.object({ id: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/issues/{id}/chat-settings",
+  tags: ["issues"],
+  summary: "Set how much this chat reports about handed-off tasks",
+  description: "For the owner of the chat, and for its agent from a turn in that chat. Questions, approvals and failures are always reported.",
+  request: { params: z.object({ id: z.string() }), body: jsonBody(updateChatSettingsSchema) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "post",
   path: "/api/issues/{id}/comments/{commentId}/undo",
   tags: ["issues"],
   summary: "Undo your last message",
@@ -5670,7 +5845,10 @@ registry.registerPath({
   summary: "Discover GitHub repositories available to the current user",
   description:
     "Deduplicates repositories across usable personal and company-shared GitHub connections. Failed connections are reported without discarding successful results.",
-  request: { params: z.object({ companyId: z.string() }) },
+  request: {
+    params: z.object({ companyId: z.string() }),
+    query: z.object({ refresh: z.enum(["true", "false", "1", "0"]).optional() }),
+  },
   responses: {
     200: r.ok(
       z.object({
@@ -5847,6 +6025,70 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/project-context/uploads",
+  tags: ["projects"],
+  summary: "Upload a draft project context file",
+  description: "Upload a file or folder entry as a draft project context asset before creating a project. Attach the returned assetId via POST /api/companies/{companyId}/projects (context.fileUploads) or POST /api/projects/{id}/context/links.",
+  request: {
+    params: z.object({ companyId: z.string() }),
+  },
+  responses: { 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/projects/{id}/context",
+  tags: ["projects"],
+  summary: "List project context items",
+  description: "Returns uploaded files, linked chats/tasks, and linked artifacts attached to the project that the caller is authorized to read.",
+  request: { params: z.object({ id: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/projects/{id}/context/files",
+  tags: ["projects"],
+  summary: "Upload and attach a file to project context",
+  request: { params: z.object({ id: z.string() }) },
+  responses: { 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/projects/{id}/context/links",
+  tags: ["projects"],
+  summary: "Attach uploaded files, chats, or artifacts to project context",
+  request: {
+    params: z.object({ id: z.string() }),
+    body: jsonBody(projectContextInputSchema),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/api/projects/{id}/context/folders",
+  tags: ["projects"],
+  summary: "Remove all uploaded files in a project context folder",
+  request: {
+    params: z.object({ id: z.string() }),
+    query: z.object({ folder: z.string() }),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/api/projects/{id}/context/{itemId}",
+  tags: ["projects"],
+  summary: "Remove a project context item",
+  request: { params: z.object({ id: z.string(), itemId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
   method: "get",
   path: "/api/projects/{id}/workspaces",
   tags: ["projects"],
@@ -5976,6 +6218,49 @@ registry.registerPath({
     body: jsonBody(updateRoutineSchema),
   },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/routines/{id}/access-members",
+  tags: ["routines"],
+  summary: "List routine access members",
+  request: { params: z.object({ id: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/routines/{id}/access-members",
+  tags: ["routines"],
+  summary: "Add a routine access member",
+  request: {
+    params: z.object({ id: z.string() }),
+    body: jsonBody(addRoutineAccessMemberSchema),
+  },
+  responses: {
+    201: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    422: r.unprocessable,
+  },
+});
+
+registry.registerPath({
+  method: "delete",
+  path: "/api/routines/{id}/access-members/{memberId}",
+  tags: ["routines"],
+  summary: "Remove a routine access member",
+  request: { params: z.object({ id: z.string(), memberId: z.string() }) },
+  responses: {
+    200: r.ok(),
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    422: r.unprocessable,
+  },
 });
 
 registry.registerPath({
@@ -6791,6 +7076,16 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/budgets/agents/{agentId}/unpriced-usage",
+  tags: ["costs"],
+  summary: "Get the unpriced usage that pauses an agent",
+  description: "Lists the models with no known price and the company or team budget policies that block them.",
+  request: { params: z.object({ companyId: z.string(), agentId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
   method: "patch",
   path: "/api/companies/{companyId}/budgets",
   tags: ["costs"],
@@ -7008,9 +7303,12 @@ registry.registerPath({
   path: "/api/companies/{companyId}/attention",
   tags: ["inbox"],
   summary: "List decision-only attention feed items",
+  description:
+    "Reads the decision inbox (/decisions) feed for a user, including personalized priority scores when sort=priority or view=mine. Board users read their own feed; company agents may read their responsible user's feed (or another user via userId when authorized by that user's inbox agent policy or an inbox:manage grant), with every task, approval, decision, and join-request item strictly filtered by the agent's own read permissions. Grants no resolution authority.",
   request: {
     params: z.object({ companyId: z.string() }),
     query: z.object({
+      userId: z.string().min(1).optional().describe("Optional target user ID for authorized agents; defaults to the agent's responsible user."),
       includeDismissed: z.enum(["true", "false"]).optional(),
       archived: z.enum(["true", "false"]).optional(),
       all: z.enum(["true", "false"]).optional(),
@@ -7053,11 +7351,49 @@ for (const [projection, responseSchema] of [
     path: `/api/companies/{companyId}/attention/${projection}`,
     tags: ["inbox"],
     summary: projection === "summary" ? "Get canonical attention counts" : "Get complete attention task membership",
-    description: "Requires a user with company access. Reads the complete canonical attention set with current task privacy, addressee, dismissal, snooze, and archive rules. Returns counts without decision cards, images, plan bodies, or pagination. The tasks projection also returns distinct accessible task IDs. This read grants no resolution authority.",
-    request: { params: z.object({ companyId: z.string() }) },
+    description: "Requires a user with company access, or an authorized agent reading its responsible user's inbox (optional userId). Reads the canonical attention set with the caller's task, approval, decision, and join-request permissions plus the target user's addressee, dismissal, snooze, and archive rules. Returns counts without decision cards, images, plan bodies, or pagination. The tasks projection also returns distinct accessible task IDs. This read grants no resolution authority.",
+    request: {
+      params: z.object({ companyId: z.string() }),
+      query: z.object({ userId: z.string().min(1).optional() }),
+    },
     responses: { 200: r.ok(responseSchema), 401: r.unauthorized, 403: r.forbidden },
   });
 }
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/attention/prioritization",
+  tags: ["inbox"],
+  summary: "Read learned /decisions prioritization profile and status",
+  description:
+    "Returns the target user's learned /decisions priority profile and whether personalized prioritization is active. Board users read their own full distilled profile; company agents may read their responsible user's profile (or another user via userId when authorized by their inbox agent policy or an inbox:manage grant) and receive a permission-scoped digest built strictly from decision behavior events whose sources the agent can read.",
+  request: {
+    params: z.object({ companyId: z.string() }),
+    query: z.object({ userId: z.string().min(1).optional() }),
+  },
+  responses: {
+    200: r.ok(
+      z.object({
+        userId: z.string(),
+        status: z.object({
+          active: z.boolean(),
+          experimentalEnabled: z.boolean(),
+          decisionModelReady: z.boolean(),
+        }),
+        profile: z.object({
+          profileText: z.string(),
+          profileSource: z.string(),
+          profileVersion: z.number().int(),
+          sourceActionCount: z.number().int(),
+          distilledAt: z.string().datetime().nullable(),
+          updatedAt: z.string().datetime(),
+        }).nullable(),
+      }),
+    ),
+    401: r.unauthorized,
+    403: r.forbidden,
+  },
+});
 registry.registerPath({
   method: "post",
   path: "/api/companies/{companyId}/attention/prioritization/reset",
@@ -7143,10 +7479,10 @@ registry.registerPath({
   path: "/api/companies/{companyId}/attention/run-history",
   tags: ["inbox"],
   summary: "List recent failures in inbox run history",
-  description: "Requires a user. Returns up to 100 recent failed runs on tasks visible to the caller, newest first. For the next page, pass the last row’s recordedAt and runId as at and id together. Limited to 60 requests per minute per user and company.",
+  description: "Requires a user or an authorized agent reading its responsible user's inbox (optional userId). Returns up to 100 recent failed runs on tasks visible to the caller, newest first. For the next page, pass the last row’s recordedAt and runId as at and id together. Limited to 60 requests per minute per caller and company.",
   request: {
     params: z.object({ companyId: z.string() }),
-    query: z.object({ at: z.string().datetime().optional(), id: z.string().uuid().optional() }).strict(),
+    query: z.object({ at: z.string().datetime().optional(), id: z.string().uuid().optional(), userId: z.string().min(1).optional() }).strict(),
   },
   responses: {
     200: r.ok(z.array(z.object({
@@ -7165,9 +7501,9 @@ registry.registerPath({
   method: "get",
   path: "/api/companies/{companyId}/attention/history",
   tags: ["inbox"],
-  summary: "List recorded decisions visible to the current user",
+  summary: "List recorded decisions visible to the caller",
   description:
-    "Requires a user with company access. Returns a DecisionHistoryPage of closed interactions, decisions and approvals, with current task and decision audience access enforced. Only the declared filters are accepted. The default page size is 40, sorted newest first.",
+    "Requires a user with company access, or an authorized agent reading its responsible user's decision history (optional userId). Returns a DecisionHistoryPage of closed interactions, decisions and approvals, with the caller's task and approval read permissions enforced. Only the declared filters are accepted. The default page size is 40, sorted newest first.",
   request: {
     params: z.object({ companyId: z.string() }),
     query: z.object({
@@ -7183,6 +7519,7 @@ registry.registerPath({
       handledForMe: z.enum(["true", "false"]).optional().describe("Only cards for you that a different person answered, withdrew or transferred."),
       scope: z.enum(["mine", "all"]).optional()
         .describe("Whose history (PAP-768). `mine` is \"Handled by me or for me\": what you answered, withdrew or transferred, what a different person handled for you, and cards whose audience is you (addressee or requester, else the task's chat user, human assignee or instigator). `all` (default) is every person's history. Outcome filters apply within either scope."),
+      userId: z.string().min(1).max(200).optional().describe("Optional target user ID for authorized agents; defaults to the agent's responsible user."),
     }).strict(),
   },
   responses: {
@@ -7761,12 +8098,25 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/presence",
+  tags: ["sidebar"],
+  summary: "Report that you are active in a company, so chat updates wait for you while you are away",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: { 204: { description: "Recorded" }, 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
   method: "get",
   path: "/api/companies/{companyId}/sidebar-preferences/me",
   tags: ["sidebar"],
-  summary: "Get sidebar preferences for company",
-  request: { params: z.object({ companyId: z.string() }) },
-  responses: { 200: r.ok(), 401: r.unauthorized },
+  summary: "Get sidebar project ordering for a user in a company",
+  description: "Board users read their own sidebar project ordering; authorized agents may read their responsible user's ordering (or another user via userId when authorized by their inbox agent policy or an inbox:manage grant).",
+  request: {
+    params: z.object({ companyId: z.string() }),
+    query: z.object({ userId: z.string().min(1).optional() }),
+  },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
 });
 
 registry.registerPath({
@@ -7785,8 +8135,12 @@ registry.registerPath({
   method: "get",
   path: "/api/companies/{companyId}/sidebar-preferences/me/pins",
   tags: ["sidebar"],
-  summary: "Get your ordered sidebar pins for a company (pins is null until first saved)",
-  request: { params: z.object({ companyId: z.string() }) },
+  summary: "Get ordered sidebar pins for a user in a company (pins is null until first saved)",
+  description: "Board users read their own sidebar pins; authorized agents may read their responsible user's pins (or another user via userId when authorized by their inbox agent policy or an inbox:manage grant).",
+  request: {
+    params: z.object({ companyId: z.string() }),
+    query: z.object({ userId: z.string().min(1).optional() }),
+  },
   responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
 });
 
@@ -7962,9 +8316,13 @@ registry.registerPath({
   method: "get",
   path: "/api/companies/{companyId}/inbox-dismissals",
   tags: ["inbox"],
-  summary: "List inbox dismissals",
-  request: { params: z.object({ companyId: z.string() }) },
-  responses: { 200: r.ok(), 401: r.unauthorized },
+  summary: "List inbox dismissals and snoozes",
+  description: "Board users read their own dismissals and snoozes; authorized agents may read their responsible user's dismissals (or another user via userId when authorized by their inbox agent policy or an inbox:manage grant).",
+  request: {
+    params: z.object({ companyId: z.string() }),
+    query: z.object({ userId: z.string().min(1).optional() }),
+  },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
 });
 
 registry.registerPath({
@@ -8116,6 +8474,29 @@ registry.registerPath({
 });
 
 registry.registerPath({
+  method: "put",
+  path: "/api/instance/managed-config",
+  tags: ["instance"],
+  summary: "Live-reload Cloud managed feature flags and experimental visibility without restarting",
+  description:
+    "Requires a body-bound managed-config:apply Cloud control assertion. Applies feature and visibleExperimentalSettings updates in memory without persisting to the database, or returns 409 Conflict when boot-time sections changed.",
+  request: {
+    body: jsonBody(
+      z.object({
+        serialized: z.string().min(1).describe("Serialized PAPERCLIP_MANAGED_CONFIG JSON document"),
+      }).strict(),
+    ),
+  },
+  responses: {
+    200: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    409: r.conflict,
+  },
+});
+
+registry.registerPath({
   method: "get",
   path: "/api/instance/lifecycle",
   tags: ["instance"],
@@ -8131,31 +8512,6 @@ registry.registerPath({
   summary:
     "Unarchive the Cloud-pinned primary company (idempotent); used by the Cloud control plane while restoring an archived stack",
   responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
-});
-
-// ─── Board chat (Conference Room Chat, experimental) ──────────────────────────
-
-registry.registerPath({
-  method: "post",
-  path: "/api/board/chat/stream",
-  tags: ["instance"],
-  summary:
-    "Stream a board-level chat response (requires enableConferenceRoomChat)",
-  request: {
-    body: jsonBody(
-      z.object({
-        companyId: z.string(),
-        message: z.string(),
-        taskId: z.string().optional(),
-      }),
-    ),
-  },
-  responses: {
-    200: r.ok(),
-    400: r.badRequest,
-    401: r.unauthorized,
-    403: r.forbidden,
-  },
 });
 
 // ─── Access / invites / members ───────────────────────────────────────────────
@@ -8797,7 +9153,7 @@ registry.registerPath({
   tags: ["issues"],
   summary: "Edit a queued issue comment",
   request: {
-    params: z.object({ id: z.string(), commentId: z.string() }),
+    params: z.object({ id: z.string(), commentId: z.string().uuid() }),
     body: jsonBody(
       z.object({
         queueId: z.string().min(1),
@@ -8845,7 +9201,7 @@ registry.registerPath({
   tags: ["issues"],
   summary: "Delete a queued issue comment",
   request: {
-    params: z.object({ id: z.string(), commentId: z.string() }),
+    params: z.object({ id: z.string(), commentId: z.string().uuid() }),
     body: jsonBody(
       z.object({
         queueId: z.string().min(1),
@@ -8873,7 +9229,7 @@ registry.registerPath({
       z.object({
         queueId: z.string().min(1),
         revision: z.string().min(1),
-        targetRunId: z.string().min(1),
+        targetRunId: z.string().uuid().nullable(),
       }),
     ),
   },
@@ -8893,12 +9249,12 @@ registry.registerPath({
   tags: ["issues"],
   summary: "Steer a queued issue comment into the active native run",
   request: {
-    params: z.object({ id: z.string(), commentId: z.string() }),
+    params: z.object({ id: z.string(), commentId: z.string().uuid() }),
     body: jsonBody(
       z.object({
         queueId: z.string().min(1),
         revision: z.string().min(1),
-        targetRunId: z.string().min(1),
+        targetRunId: z.string().uuid(),
       }),
     ),
   },
@@ -9238,7 +9594,7 @@ registry.registerPath({
   tags: ["issues"],
   summary: "List pending task questions for your conversation",
   description:
-    "Requires a user who owns and can read the conversation. Returns AttentionItem[] containing canonical pending ask_user_questions from readable tasks handed off in the current session, plus ordinary tasks created by this user and currently assigned to this conversation's agent. Ordinary-task questions remain current obligations across chat resets. Tasks linked to any chat handoff never enter through the ordinary-task scope. Excludes the conversation's own questions. Uses the same audience, dismissal, snooze and archive rules as Needs You. Accepts no query parameters. Reads one complete authorized company attention snapshot and filters it to these tasks, so cost scales with company attention; it retains existing attention queue/retention bookkeeping and creates no copied questions or agent turns. This endpoint is intended for event-driven refresh, not polling.",
+    "Requires a user who owns and can read the conversation. Returns AttentionItem[] containing every pending request to this user (questions, confirmations, approvals and other open cards) from readable tasks handed off from this conversation in any session, plus ordinary tasks created by this user and currently assigned to this conversation's agent. Ordinary-task questions remain current obligations across chat resets. Tasks linked to any chat handoff never enter through the ordinary-task scope. Excludes the conversation's own questions. Uses the same audience, dismissal, snooze and archive rules as Needs You. Accepts no query parameters. Reads one complete authorized company attention snapshot and filters it to these tasks, so cost scales with company attention; it retains existing attention queue/retention bookkeeping and creates no copied questions or agent turns. This endpoint is intended for event-driven refresh, not polling.",
   request: { params: z.object({ id: z.string() }) },
   responses: { 200: r.ok(z.array(conversationPendingQuestionSchema)), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
@@ -9272,7 +9628,7 @@ registry.registerPath({
   tags: ["issues"],
   summary: "List tasks created from your conversation",
   description:
-    "Requires a user who owns the conversation and has current issue read access. Returns a ConversationTaskHandoffPage for the current conversation session, newest first, omitting tasks the user can no longer read. Accepts only cursor and limit; the default page size is 40. This read does not create tasks or wake agents.",
+    "Requires a user who owns the conversation and has current issue read access. Returns a ConversationTaskHandoffPage of the tasks handed off from this conversation in any session, newest first, omitting tasks the user can no longer read. Accepts only cursor and limit; the default page size is 40. This read does not create tasks or wake agents.",
   request: {
     params: z.object({ id: z.string() }),
     query: z.object({
@@ -12540,6 +12896,51 @@ registerCurrentRoute({
 });
 
 registerCurrentRoute({
+  method: "get",
+  path: "/api/issues/{id}/timers",
+  tags: ["issues"],
+  summary: "List scheduled and completed timers on an issue or agent chat",
+  query: z.object({
+    includeCompleted: z.enum(["true", "false"]).optional(),
+  }),
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registerCurrentRoute({
+  method: "post",
+  path: "/api/issues/{id}/timers",
+  tags: ["issues"],
+  summary: "Schedule a non-blocking one-shot timer on an issue or agent chat",
+  body: createIssueTimerSchema,
+  responses: { 200: r.ok(), 201: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable },
+});
+
+registerCurrentRoute({
+  method: "patch",
+  path: "/api/issues/{id}/timers/{timerId}",
+  tags: ["issues"],
+  summary: "Reschedule or update a scheduled timer on an issue or agent chat",
+  body: updateIssueTimerSchema,
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable },
+});
+
+registerCurrentRoute({
+  method: "post",
+  path: "/api/issues/{id}/timers/{timerId}/cancel",
+  tags: ["issues"],
+  summary: "Cancel a scheduled timer on an issue or agent chat",
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable },
+});
+
+registerCurrentRoute({
+  method: "post",
+  path: "/api/issues/{id}/timers/{timerId}/run-now",
+  tags: ["issues"],
+  summary: "Trigger a scheduled timer immediately on an issue or agent chat",
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable },
+});
+
+registerCurrentRoute({
   method: "post",
   path: "/api/issues/{id}/interactions/{interactionId}/cancel",
   tags: ["issues"],
@@ -13007,6 +13408,67 @@ registerCurrentRoute({
     401: r.unauthorized,
     403: r.forbidden,
     404: r.notFound,
+    422: r.unprocessable,
+  },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  method: "get",
+  path: "/api/companies/{companyId}/storage-backend",
+  tags: ["environments"],
+  summary: "Get company BYO object storage backend status",
+  responses: {
+    200: r.ok(),
+    401: r.unauthorized,
+    403: r.forbidden,
+    422: r.unprocessable,
+  },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  method: "put",
+  path: "/api/companies/{companyId}/storage-backend",
+  tags: ["environments"],
+  summary: "Configure or update a company BYO object storage backend",
+  body: upsertCompanyStorageBackendSchema,
+  responses: {
+    200: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    422: r.unprocessable,
+  },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  method: "post",
+  path: "/api/companies/{companyId}/storage-backend/probe",
+  tags: ["environments"],
+  summary: "Run a round-trip write, SHA-256 read verification, and delete probe against a company storage backend",
+  body: probeCompanyStorageBackendSchema,
+  responses: {
+    200: r.ok(),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    422: r.unprocessable,
+  },
+});
+
+registerCurrentRoute({
+  "x-paperclip-transport": "rest",
+  method: "delete",
+  path: "/api/companies/{companyId}/storage-backend",
+  tags: ["environments"],
+  summary: "Remove a company BYO object storage backend configuration",
+  responses: {
+    200: r.ok(z.object({ deleted: z.boolean() })),
+    401: r.unauthorized,
+    403: r.forbidden,
     422: r.unprocessable,
   },
 });

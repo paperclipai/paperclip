@@ -15,31 +15,26 @@ const page = (redirectAfterMs: number, closePickerOnce: boolean) => `<main id="m
   let pickerClosed = false;
   const draw = () => {
     const main = document.querySelector("#main");
-    main.innerHTML = '<button id="manage">Manage access</button><div id="dialogs"></div>';
-    document.querySelector("#manage").onclick = () => {
-      const dialogs = document.querySelector("#dialogs");
-      dialogs.innerHTML = '<div role="dialog" aria-label="Private project access"><button role="combobox" id="picker">Add a person or agent</button>'
-        + '<button id="add" disabled>Add</button><div id="panel-host"></div></div>';
-      const picker = document.querySelector("#picker"); const add = document.querySelector("#add");
-      const openPanel = () => {
-        const host = document.querySelector("#panel-host");
-        host.innerHTML = '<div role="dialog" aria-label="Add a person or agent"><input placeholder="Search people and agents" id="search"><div id="options"></div></div>';
-        document.querySelector("#search").oninput = event => {
-          const value = event.target.value; const options = document.querySelector("#options"); options.innerHTML = "";
-          setTimeout(() => {
-            if (!value.includes("Riley") || !document.body.contains(options)) return;
-            const option = document.createElement("div"); option.setAttribute("role", "option"); option.textContent = "Riley";
-            option.onclick = () => { picker.textContent = "Riley"; add.disabled = false; host.innerHTML = ""; };
-            // The first results are still animating in (not yet visible) when the panel closes and detaches them.
-            if (${closePickerOnce} && !pickerClosed) { pickerClosed = true; option.style.visibility = "hidden"; setTimeout(() => { host.innerHTML = ""; }, 200); }
-            options.append(option);
-          }, 600);
-        };
+    main.innerHTML = '<div data-testid="project-access-members"><button role="combobox" id="picker">Add a person or agent</button>'
+      + '<button id="add" disabled>Add</button><div id="panel-host"></div></div>';
+    const picker = document.querySelector("#picker"); const add = document.querySelector("#add");
+    const openPanel = () => {
+      const host = document.querySelector("#panel-host");
+      host.innerHTML = '<div role="dialog" aria-label="Add a person or agent"><input placeholder="Search people and agents" id="search"><div id="options"></div></div>';
+      document.querySelector("#search").oninput = event => {
+        const value = event.target.value; const options = document.querySelector("#options"); options.innerHTML = "";
+        setTimeout(() => {
+          if (!value.includes("Riley") || !document.body.contains(options)) return;
+          const option = document.createElement("div"); option.setAttribute("role", "option"); option.textContent = "Riley";
+          option.onclick = () => { picker.textContent = "Riley"; add.disabled = false; host.innerHTML = ""; };
+          // The first results are still animating in (not yet visible) when the panel closes and detaches them.
+          if (${closePickerOnce} && !pickerClosed) { pickerClosed = true; option.style.visibility = "hidden"; setTimeout(() => { host.innerHTML = ""; }, 200); }
+          options.append(option);
+        }, 600);
       };
-      picker.onclick = () => { if (document.querySelector("#search")) document.querySelector("#panel-host").innerHTML = ""; else openPanel(); };
-      add.onclick = () => { document.title = "added:" + location.pathname; };
-      openPanel();
     };
+    picker.onclick = () => { if (document.querySelector("#search")) document.querySelector("#panel-host").innerHTML = ""; else openPanel(); };
+    add.onclick = () => { document.title = "added:" + location.pathname; };
   };
   draw();
   setTimeout(() => { history.replaceState(null, "", "/COM/projects/acquisition-research/configuration"); draw(); }, ${redirectAfterMs});
@@ -59,7 +54,6 @@ it.skipIf(!existsSync(executablePath))("adds Riley only after the project settle
       await tab.route("**/*", route => route.fulfill({ contentType: "text/html; charset=utf-8", body: page(redirectAfterMs, closePickerOnce) }));
       await tab.goto(`/COM/projects/${project.id}/configuration`);
       await settleProjectRoute(tab, project);
-      await tab.getByRole("button", { name: "Manage access", exact: true }).click();
       await addProjectAccessMember(tab, "Riley", { timeout: 10_000 });
       expect(await tab.title(), label).toBe("added:/COM/projects/acquisition-research/configuration");
       await tab.close();

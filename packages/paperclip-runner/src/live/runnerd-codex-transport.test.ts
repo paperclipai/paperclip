@@ -6495,6 +6495,65 @@ it.each([
   }
 }, 30_000);
 
+it("stops the provider and tool job of a runner that it had to force-stop", async () => {
+  const stateDirectory = await mkdtemp(join(tmpdir(), "runnerd-forced-stop-"));
+  const jobPidFile = join(stateDirectory, "escaped-tool-job.pid");
+  const diagnostics: string[] = [];
+  const bundle = createCapabilityRunnerdCodexTransport({
+    runnerBinary: defaultCapabilityRunnerdBinary(),
+    codexCommand: fakeCodex,
+    codexArgs: fakeCodexArgs(stateDirectory, "--linger-after-turn-start", "--spawn-escaped-tool-job", jobPidFile),
+    stateDirectory,
+    closeGraceMs: 400,
+    onDiagnostic: (message) => diagnostics.push(message),
+  });
+  bundle.transport.setServerRequestHandler(async () => ({ success: true, contentItems: [] }));
+  let jobPid: number | null = null;
+  let providerPid: number | null = null;
+  let runnerPid: number | null = null;
+  try {
+    await bundle.transport.request("initialize", {});
+    await bundle.transport.request("thread/start", {
+      cwd: tmpdir(),
+      dynamicTools: [{
+        name: "get_task_context",
+        description: "Read the active task.",
+        inputSchema: { type: "object", properties: {}, additionalProperties: false },
+      }],
+    });
+    await bundle.transport.request("turn/start", {
+      input: [{ type: "text", text: "Wait for another instruction." }],
+    });
+    await expectTurnStarted(bundle.transport.notifications()[Symbol.asyncIterator]());
+    await vi.waitFor(async () => {
+      jobPid = Number((await readFile(jobPidFile, "utf8")).trim());
+      expect(processAlive(jobPid)).toBe(true);
+    }, { timeout: 10_000, interval: 20 });
+    const lineage = join(stateDirectory, "runner", "process-lineage");
+    await vi.waitFor(async () => {
+      const [journal] = (await readdir(lineage)).filter((name) => name.startsWith("lineage-"));
+      const recorded = JSON.parse(await readFile(join(lineage, journal!), "utf8"));
+      providerPid = recorded.root[0];
+      expect(recorded.members.map((member: [number, number]) => member[0])).toContain(jobPid);
+    }, { timeout: 10_000, interval: 50 });
+    runnerPid = bundle.evidence().runnerPid;
+    process.kill(runnerPid!, "SIGSTOP");
+    await expect(bundle.transport.close()).rejects.toThrow("runner did not durably suspend before checkpoint");
+    expect(processAlive(runnerPid)).toBe(false);
+    expect(processAlive(providerPid)).toBe(false);
+    expect(processAlive(jobPid)).toBe(false);
+    const report = diagnostics.find((message) => message.startsWith("native_session_runner_loss_lineage "));
+    expect(JSON.parse(report!.slice("native_session_runner_loss_lineage ".length))).toMatchObject({
+      verified: true, remaining: [],
+    });
+  } finally {
+    for (const pid of [runnerPid, jobPid, providerPid]) {
+      if (pid && processAlive(pid)) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+    }
+    await rm(stateDirectory, { recursive: true, force: true });
+  }
+}, 30_000);
+
 it.each([
   ["acpx", "claude"], ["acpx", "codex"], ["acpx", "pi"], ["acpx", "cursor"], ["acpx", "copilot"], ["acpx", "kimi"], ["opencode", undefined],
 ] as const)("drops a previous-release gateway binding from the %s %s runner environment", (provider, agent) => {
@@ -6533,14 +6592,18 @@ it("resolves explicit skills to the remote provider home and rejects unassigned 
   expect(() => resolveRunnerdCodexSkillInputs([skill], null, "/runner/codex-home")).toThrow("assigned runtime skill");
 });
 
-it("admits only exact live Pi turn controls", () => {
+it("admits only exact live turn controls of agents that declare them", () => {
   expect(parseAcpxTurnControlCapabilities(undefined, "pi")).toEqual({ steering: false, queuedFollowUp: false });
   expect(parseAcpxTurnControlCapabilities({ steering: true, queuedFollowUp: true }, "pi")).toEqual({ steering: true, queuedFollowUp: true });
   for (const value of [null, [], {}, { steering: 1, queuedFollowUp: false }, { steering: true, queuedFollowUp: "true" }, { steering: true, queuedFollowUp: true, arbitrary: true }]) {
     expect(() => parseAcpxTurnControlCapabilities(value, "pi")).toThrow("malformed");
   }
-  for (const agent of ["cursor", "copilot", "codex", "claude", undefined]) {
-    expect(() => parseAcpxTurnControlCapabilities({ steering: true, queuedFollowUp: false }, agent)).toThrow("cannot advertise");
+  expect(parseAcpxTurnControlCapabilities({ steering: true, queuedFollowUp: false }, "claude")).toEqual({ steering: true, queuedFollowUp: false });
+  expect(parseAcpxTurnControlCapabilities({ steering: true, queuedFollowUp: true }, "claude")).toEqual({ steering: true, queuedFollowUp: false });
+  expect(parseAcpxTurnControlCapabilities({ steering: true, queuedFollowUp: true }, "grok")).toEqual({ steering: true, queuedFollowUp: false });
+  expect(parseAcpxTurnControlCapabilities({ steering: true, queuedFollowUp: false }, "grok")).toEqual({ steering: true, queuedFollowUp: false });
+  for (const agent of ["cursor", "copilot", "codex", undefined]) {
+    expect(parseAcpxTurnControlCapabilities({ steering: true, queuedFollowUp: true }, agent)).toEqual({ steering: false, queuedFollowUp: false });
   }
 });
 
@@ -6576,18 +6639,18 @@ describe("cold process admission budget", () => {
   });
   it("bounds a cold ACPX Claude session.open at 60 seconds", () => {
     expect(coldAdmissionTimeoutMs("acpx", "claude", true)).toBe(60_000);
-    expect(coldAdmissionTimeoutMs("acpx", "claude", false)).toBe(30_000);
+    expect(coldAdmissionTimeoutMs("acpx", "claude", false)).toBe(60_000);
   });
   it("bounds a cold ACPX Antigravity session.open at 60 seconds", () => {
     expect(coldAdmissionTimeoutMs("acpx", "antigravity", true)).toBe(60_000);
-    expect(coldAdmissionTimeoutMs("acpx", "antigravity", false)).toBe(30_000);
+    expect(coldAdmissionTimeoutMs("acpx", "antigravity", false)).toBe(60_000);
   });
   it("bounds a cold OpenCode restore at 60 seconds", () => {
     expect(coldAdmissionTimeoutMs("opencode", undefined, true)).toBe(60_000);
   });
   it("preserves live adoption and every other provider at 30 seconds", () => {
-    expect(coldAdmissionTimeoutMs("acpx", "pi", false)).toBe(30_000);
-    expect(coldAdmissionTimeoutMs("opencode", undefined, false)).toBe(30_000);
+    expect(coldAdmissionTimeoutMs("acpx", "pi", false)).toBe(60_000);
+    expect(coldAdmissionTimeoutMs("opencode", undefined, false)).toBe(60_000);
     for (const agent of ["codex", "cursor", "copilot", "grok", undefined]) {
       expect(coldAdmissionTimeoutMs("acpx", agent, true)).toBe(30_000);
     }

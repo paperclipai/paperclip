@@ -27,7 +27,6 @@ import { TASK_PANEL_PEEK_SHORTCUT, takeTaskPanelPeekClick, useTaskPanelPeek } fr
 /*  Single-flight quicklook store                                      */
 /*                                                                     */
 /*  Every issue link renders its own Radix Popover. In a dense list    */
-/*  (e.g. the Conference Room agent feed) independent per-card open     */
 /*  state lets popovers overlap, linger, and stack — two flyouts at    */
 /*  once, sometimes showing the wrong card. This module-level store    */
 /*  enforces exactly one open quicklook across the whole tree: opening  */
@@ -115,10 +114,17 @@ export type IssueQuicklookIssue = Pick<Issue, "id" | "title" | "updatedAt"> & {
 };
 
 const SUMMARY_SOURCE_LIMIT = 2_048;
+const RECORD_ID = "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}";
+const RECORD_ID_IN_PARENTHESES = new RegExp(`\\s*\\((?:[\\w-]+:?\\s+){0,3}${RECORD_ID}\\)`, "gi");
+const BARE_RECORD_ID = new RegExp(`(?:\\s*[:#])?\\s*(?<![\\w/=-])${RECORD_ID}(?![\\w/-])`, "gi");
+
+function withoutRecordIds(text: string) {
+  return text.replace(RECORD_ID_IN_PARENTHESES, "").replace(BARE_RECORD_ID, "").trim();
+}
 
 function summarizeIssueDescription(description: string | null | undefined) {
   if (!description) return null;
-  const plain = markdownToPlainText(description.slice(0, SUMMARY_SOURCE_LIMIT));
+  const plain = withoutRecordIds(markdownToPlainText(description.slice(0, SUMMARY_SOURCE_LIMIT)));
 
   if (!plain) return null;
   const sourceCut = description.length > SUMMARY_SOURCE_LIMIT;
@@ -179,12 +185,16 @@ export function IssueQuicklookCard({
   linkState,
   compact = false,
   sidePanelAction,
+  titleOpensInSidePanel = false,
+  onTitleClick,
 }: {
   issue: IssueQuicklookIssue;
   linkTo: RouterDom.To;
   linkState?: unknown;
   compact?: boolean;
   sidePanelAction?: { shown: boolean; onSelect: () => void };
+  titleOpensInSidePanel?: boolean;
+  onTitleClick?: React.MouseEventHandler<HTMLAnchorElement>;
 }) {
   const appearance = useFlyoutAppearance();
   const selectedCompanyId = useOptionalCompany()?.selectedCompanyId;
@@ -221,8 +231,10 @@ export function IssueQuicklookCard({
 
       <RouterDom.Link
         data-slot="task-preview-title"
+        data-side-panel-click={titleOpensInSidePanel ? "" : undefined}
         to={linkTo}
         state={linkState ?? withIssueDetailHeaderSeed(null, issue)}
+        onClick={onTitleClick}
         className={cn(
           "block text-sm font-medium leading-snug hover:underline line-clamp-2",
           workContentClassForCompany(issue.companyId, selectedCompanyId),
@@ -258,6 +270,10 @@ export function IssueQuicklookCard({
 }
 
 export { ISSUE_HISTORY_HOVER_PREFETCH_DELAY_MS };
+
+function linksToPartOfTask(to: RouterDom.To) {
+  return typeof to === "string" ? to.includes("#") : Boolean(to.hash);
+}
 
 export const IssueLinkQuicklook = React.forwardRef<
   HTMLAnchorElement,
@@ -410,6 +426,7 @@ export const IssueLinkQuicklook = React.forwardRef<
     && !peek!.currentTaskRefs.includes(issuePathId)
     && !peek!.currentTaskRefs.includes(peekRef)
     && !(data && peek!.currentTaskRefs.includes(data.id));
+  const autoOpensInSidePanel = peekable && Boolean(peek?.opensOnClick) && !linksToPartOfTask(to) && props.target !== "_blank";
   const prefetchHandlers = useIssueNavigationPrefetch(issuePathId, issuePrefetch);
   const link = (
     <RouterDom.Link
@@ -417,6 +434,7 @@ export const IssueLinkQuicklook = React.forwardRef<
       to={to}
       state={prefetchedState}
       className={className}
+      data-side-panel-click={autoOpensInSidePanel ? "" : undefined}
       onMouseEnter={(event) => {
         prefetchHandlers.onMouseEnter(event);
         onMouseEnter?.(event);
@@ -450,7 +468,14 @@ export const IssueLinkQuicklook = React.forwardRef<
       }}
       onClick={(event) => {
         close();
-        if (peekable && takeTaskPanelPeekClick(event, peek, { taskRef: peekRef, title: peekTitle })) return;
+        if (
+          peekable
+          && props.target !== "_blank"
+          && (event.altKey || !linksToPartOfTask(to))
+          && takeTaskPanelPeekClick(event, peek, { taskRef: peekRef, title: peekTitle })
+        ) {
+          return;
+        }
         onClick?.(event);
       }}
       {...props}
@@ -498,7 +523,13 @@ export const IssueLinkQuicklook = React.forwardRef<
             linkTo={detailPath}
             linkState={prefetchedState}
             compact
-            sidePanelAction={peek && peekable ? {
+            titleOpensInSidePanel={peekable && Boolean(peek?.opensOnClick)}
+            onTitleClick={peek && peekable ? (event) => {
+              if (takeTaskPanelPeekClick(event, peek, { taskRef: peekRef, title: peekTitle })) {
+                close();
+              }
+            } : undefined}
+            sidePanelAction={peek && peekable && !peek.opensOnClick ? {
               shown: peek.isOpen(peekRef),
               onSelect: () => {
                 close();

@@ -1,3 +1,7 @@
+import { deriveTaskKey } from "./task-session-reset.js";
+export { deriveTaskKey };
+import type { DurableIssueWake } from "../durable-issue-wakeup.js";
+import { withReplyContext } from "../comment-replies.js";
 import { ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { skillPackageStore, skillVersionMetadataColumns } from "../skill-package-store.js";
@@ -7,7 +11,7 @@ import { buildReviewPathRecoveryDisposition } from "../recovery/review-path-reco
 import { readByEarlierTurnCommentIds } from "../queued-comment-delivery.js";
 import type { AuthorizationActor } from "../authorization.js";
 import { spekoToolsForSession } from "../voice/speko-agent-tools.js";
-import { githubConfiguredInstructionSources } from "../chat-github-review-policy.js";
+import { githubCommentGuidanceBoundaries, githubConfiguredInstructionSources } from "../chat-github-review-policy.js";
 import { resolveGitHubReviewInstructions } from "../chat-channels/github/review-instructions.js";
 import { CONFIGURED_ENVIRONMENT_KEYS } from "../../vendor/paperclip-runner/index.js";
 import { ASSIGNED_MCP_SERVER_NAME } from "../mcp-tool-names.js";
@@ -892,6 +896,14 @@ export interface WakeupOptions {
     bindingId: string;
     bindingGeneration: number;
     requestDigest: string;
+    /** A skipped admission can itself block the task. Check its original locked target in that case. */
+    authorize(tx: Parameters<Parameters<Db["transaction"]>[0]>[0],
+      beforeSkip?: { status: string; assigneeAgentId: string | null }): Promise<void>;
+  };
+  /** Server-owned admission receipt for the wake from a committed task change. */
+  durableIssueWake?: DurableIssueWake & {
+    /** Recheck the first admission with the issue locked. Never supplied by clients. */
+    authorize(tx: Parameters<Parameters<Db["transaction"]>[0]>[0]): Promise<void>;
   };
   source?: "timer" | "assignment" | "on_demand" | "automation";
   triggerDetail?: "manual" | "ping" | "callback" | "system";
@@ -1698,21 +1710,6 @@ export async function createManagedMcpRunConfig(input: {
   };
 }
 
-export function deriveTaskKey(
-  contextSnapshot: Record<string, unknown> | null | undefined,
-  payload: Record<string, unknown> | null | undefined,
-) {
-  return (
-    readNonEmptyString(contextSnapshot?.taskKey) ??
-    readNonEmptyString(contextSnapshot?.taskId) ??
-    readNonEmptyString(contextSnapshot?.issueId) ??
-    readNonEmptyString(payload?.taskKey) ??
-    readNonEmptyString(payload?.taskId) ??
-    readNonEmptyString(payload?.issueId) ??
-    null
-  );
-}
-
 function mergeWakeCommentIds(...values: Array<unknown>): string[] {
   const merged: string[] = [];
   const append = (value: unknown) => {
@@ -2032,6 +2029,29 @@ export function mergeCoalescedContextSnapshot(
   }
   if (existing.refreshTools === true || incoming.refreshTools === true) {
     merged.refreshTools = true;
+  }
+  const collectTaskTimers = (sourceObj: Record<string, unknown>) => {
+    const collected: Record<string, unknown>[] = [];
+    if (Array.isArray(sourceObj.taskTimers)) {
+      for (const item of sourceObj.taskTimers) {
+        const parsed = parseObject(item);
+        if (readNonEmptyString(parsed.timerId)) collected.push(parsed);
+      }
+    }
+    const single = parseObject(sourceObj.taskTimer);
+    if (readNonEmptyString(single.timerId)) collected.push(single);
+    return collected;
+  };
+  const mergedTimersById = new Map<string, Record<string, unknown>>();
+  for (const timer of [...collectTaskTimers(existing), ...collectTaskTimers(incoming)]) {
+    const id = readNonEmptyString(timer.timerId);
+    if (id && !mergedTimersById.has(id)) mergedTimersById.set(id, timer);
+  }
+  if (mergedTimersById.size > 0) {
+    const mergedTimers = Array.from(mergedTimersById.values());
+    merged.taskTimers = mergedTimers;
+    merged.taskTimer = mergedTimers[mergedTimers.length - 1];
+    delete merged[PAPERCLIP_WAKE_PAYLOAD_KEY];
   }
   const mergedCommentIds = mergeWakeCommentIds(existing, incoming);
   if (mergedCommentIds.length > 0) {
@@ -2397,7 +2417,7 @@ export async function attestReviewedExternalChatRun(input: {
 
 export async function readHeartbeatWakeComments(db: Db, companyId: string, issueId: string | null, commentIds: string[]) {
   if (commentIds.length === 0) return [];
-  return db
+  const comments = await db
     .select({
       id: issueComments.id,
       companyId: issueComments.companyId,
@@ -2425,6 +2445,7 @@ export async function readHeartbeatWakeComments(db: Db, companyId: string, issue
         inArray(issueComments.id, commentIds),
       ),
     );
+  return withReplyContext(db, { companyId }, comments);
 }
 
 // Answer routes for interaction kinds that can be addressed to an agent.
@@ -2968,8 +2989,18 @@ export async function buildPaperclipWakePayload(input: {
   const resolvedExecutionContinuation = input.executionContinuationPromise
     ? await input.executionContinuationPromise
     : (input.contextSnapshot.executionContinuation ?? null);
+  const history = parseObject(resolvedExecutionContinuation);
+  const resumeDelta = parseObject(history.resumeDelta);
+  const commentGuidanceBoundaries = externalChatProvider === "github"
+    ? githubCommentGuidanceBoundaries([
+        ...comments,
+        ...(Array.isArray(history.messages) ? history.messages : []),
+        ...(Array.isArray(resumeDelta.messages) ? resumeDelta.messages : []),
+      ])
+    : {};
   const payload = {
     reason: readNonEmptyString(input.contextSnapshot.wakeReason),
+    ...(Object.keys(commentGuidanceBoundaries).length ? { commentGuidanceBoundaries } : {}),
     addressedInteraction,
     executionContinuation: resolvedExecutionContinuation ?? null,
     chatCompletionUpdates: input.contextSnapshot.chatCompletionUpdates ?? null,
@@ -3119,6 +3150,8 @@ export async function buildPaperclipWakePayload(input: {
     executionStage:
       Object.keys(executionStage).length > 0 ? executionStage : null,
     taskWatchdog: (input.contextSnapshot.taskWatchdog ?? null) as unknown,
+    taskTimer: (input.contextSnapshot.taskTimer ?? null) as unknown,
+    taskTimers: (input.contextSnapshot.taskTimers ?? null) as unknown,
     skillTest: (input.contextSnapshot.paperclipSkillTest ?? null) as unknown,
     continuationSummary: safeContinuationSummary
       ? {

@@ -2101,6 +2101,7 @@ describeEmbeddedPostgres("activity service", () => {
         name: "Secret Budgets",
         singularName: "Budget",
         accessMode: "restricted",
+        createdByUserId: ownerUserId,
       },
       {
         id: openDbId,

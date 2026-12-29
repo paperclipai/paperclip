@@ -510,7 +510,9 @@ export async function prepareSteeredIdentity(
     eq(issueThreadInteractions.issueId, input.issueId),
     inArray(issueThreadInteractions.status, ["accepted", "answered", "rejected"]),
   )) : [];
-  const responsibleUserId = interaction?.resolvedByUserId ?? comment?.authorUserId;
+  const agentAuthorUserId = comment?.authorAgentId && comment.onBehalfOfUserId && comment.onBehalfOfUserId === run?.responsibleUserId
+    ? comment.onBehalfOfUserId : null;
+  const responsibleUserId = interaction?.resolvedByUserId ?? comment?.authorUserId ?? agentAuthorUserId;
   if (!run || !responsibleUserId)
     throw forbidden("Steering requires an authenticated message author");
   if (

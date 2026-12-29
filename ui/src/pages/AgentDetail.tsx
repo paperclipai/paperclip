@@ -26,6 +26,7 @@ import { AgentCharacter } from "../components/AgentCharacter";
 import { characterStateForAgent } from "@paperclipai/shared";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { useParams, useNavigate, useLocation, Link, Navigate, useBeforeUnload, type NavigateFunction } from "@/lib/router";
+import { MinichatTrigger } from "@/components/minichat/MinichatTrigger";
 import { useQuery, useMutation, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import {
   agentsApi,
@@ -1164,6 +1165,30 @@ export function AgentDetail() {
             </Link>
           )}
         </AgentActionButtons>}
+        <MinichatTrigger
+          context={{
+            kind: "agent_config",
+            kindLabel: "Agent config",
+            entityTitle: agent.name,
+            entityId: agent.id,
+            pageUrl: `${location.pathname}${location.search}`,
+            defaultAgentId: agent.id,
+            defaultAgentReason: "This agent",
+            params: [
+              { label: "Agent", value: agent.name },
+              {
+                label: "Tab",
+                value: activeView === "run-detail" ? "Run detail" : agentDetailViewLabel(activeView),
+              },
+              {
+                label: "Adapter",
+                value: headerManagedHarness?.label ?? getAdapterDisplay(agentDisplayAdapterType(agent)).label,
+                mono: true,
+              },
+              { label: "Status", value: agent.status },
+            ],
+          }}
+        />
       </header>
       <AgentHistoryDialog agent={agent} companyId={resolvedCompanyId ?? undefined} open={historyOpen} onOpenChange={setHistoryOpen} />
       <AlertDialog open={pendingLeave !== null} onOpenChange={(open) => (open ? undefined : setPendingLeave(null))}>

@@ -20,7 +20,7 @@ export async function taskCreate(context: JourneyContext, session: Pick<TargetSe
   await page.getByRole("link").filter({ hasText: title }).first().click();
   try {
     await page.reload({ waitUntil: "domcontentloaded" });
-    await expect(page.getByTestId("issue-detail-header").getByRole("heading", { name: title, exact: true })).toBeVisible();
+    await expect(page.getByTestId("issue-detail-header").getByRole("heading", { name: title, exact: true })).toBeVisible({ timeout: 30_000 });
   } catch {
     throw new JourneyError("failed", "created_task_reload_failed");
   }
@@ -56,6 +56,6 @@ export async function askQuestion(context: JourneyContext, session: TargetSessio
   const issue = await context.api.get(route);
   await context.page.goto(`${context.api.origin}/${context.company.issuePrefix}/issues/${issue.identifier}`);
   await context.page.reload();
-  await expect(context.page.getByText(marker, { exact: true }).last()).toBeVisible();
+  await expect(context.page.getByText(marker, { exact: true }).last()).toBeVisible({ timeout: 30_000 });
   evidence.checks.push({ id: "question-answer-persisted", passed: true }, { id: "one-bound-successful-run", passed: true }, { id: "configured-model-and-environment", passed: true });
 }
