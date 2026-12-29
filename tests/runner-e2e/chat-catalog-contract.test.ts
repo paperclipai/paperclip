@@ -37,7 +37,8 @@ describe("catalog oracle contract", () => {
     // execution-environments.choose-capable-target: the second computer is a saved SSH target advertised for Claude Code but never tested.
     // questions-and-approvals.necessary-question: the answer may shape the saved deliverable as well as the brief.
     // tasks.assignment-conflict: the query names the Website task, since "this task" in a chat can mean the chat.
-    expect(chatCatalogInventoryDigest).toBe("401973a8cc987bedc1ad07336a04f3f45d5a934cc40adfb66047029f07da114e");
+    // routines.manage-other-owner: a direct manager may change a subordinate's routine for an authorized person (since #27636).
+    expect(chatCatalogInventoryDigest).toBe("77c2f42b9db003952b6915ba984108133cc2ae1d122578f1a714e8b8702afdfb");
     for (const implementation of chatCatalogCases) expect(chatCatalogScenarios.some(row => row.id === implementation.scenarioId)).toBe(true);
   });
 });

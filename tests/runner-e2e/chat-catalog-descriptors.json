@@ -4519,7 +4519,7 @@
       "../../server/src/services/cron.ts",
       "chat-scenarios/routines.yaml"
     ],
-    "oracleVersion": "paperclip.chat-catalog.integrator.manage-other-owner.v7",
+    "oracleVersion": "paperclip.chat-catalog.integrator.manage-other-owner.v8",
     "expectedRunCount": 3,
     "minimumRunCount": 1,
     "expectedHumanMessageCount": 1,
