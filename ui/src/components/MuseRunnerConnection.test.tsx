@@ -30,7 +30,7 @@ const snapshot: MuseConnection = {
   },
 };
 
-describe("Muse detector removal observation", () => {
+describe("Muse connection settings", () => {
   let host: HTMLDivElement;
   let root: Root;
   let queryClient: QueryClient;
@@ -81,6 +81,43 @@ describe("Muse detector removal observation", () => {
       change("Detector removal observed at (UTC)", observedAt);
     });
   }
+
+  it("distinguishes OAuth issuance from client registration and waits for detector contact before testing", async () => {
+    const grant: MuseConnection = {
+      ...snapshot, agentStatus: "idle",
+      binding: {
+        ...snapshot.binding!, status: "connected", credentialState: "active", clientVersion: null,
+        receiverDetected: false, backgroundReplyVerified: false, lastWorkerActivityAt: observedAt,
+        cleanup: { ...snapshot.binding!.cleanup, pending: false, attestationEligible: false },
+      },
+    };
+    async function refresh(binding: NonNullable<MuseConnection["binding"]>) {
+      connection.mockResolvedValue({ ...grant, binding });
+      await act(async () => button("Refresh").click());
+    }
+
+    await refresh({ ...grant.binding!, credentialState: "pending" });
+    await vi.waitFor(() => expect(host.textContent).toContain("Waiting for Muse to finish authorization"));
+    expect(host.textContent).not.toContain("Secure Vault");
+    expect(button("Test background reply").disabled).toBe(true);
+
+    await refresh(grant.binding!);
+    await vi.waitFor(() => expect(host.textContent).toContain("Secure Vault"));
+    expect(host.textContent).toContain("Last authorization or worker activity");
+    expect(host.textContent).toContain("fresh setup prompt");
+    expect(host.textContent).not.toContain("Authenticated worker activity");
+    expect(button("Test background reply").disabled).toBe(true);
+
+    const registered = { ...grant.binding!, clientVersion: "11" };
+    await refresh(registered);
+    await vi.waitFor(() => expect(host.textContent).toContain("first detector check"));
+    expect(host.textContent).not.toContain("Secure Vault");
+    expect(button("Test background reply").disabled).toBe(true);
+
+    await refresh({ ...registered, receiverDetected: true, lastReceiverContactAt: new Date().toISOString() });
+    await vi.waitFor(() => expect(button("Test background reply").disabled).toBe(false));
+    expect(host.textContent).not.toContain("Muse is connected");
+  });
 
   it("submits the canonical path with the suffix left empty", async () => {
     await openObservation();

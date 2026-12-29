@@ -442,6 +442,21 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     expect(Array.from(document.body.querySelectorAll("button")).some(button => button.textContent === "Reconnect Muse")).toBe(true);
   });
 
+  it("links an authorized Muse invitation to its own runtime without reusing the spent prompt", () => {
+    root = createRoot(host);
+    const replace = vi.fn();
+    flushSync(() => root!.render(<Dialog open onOpenChange={vi.fn()}>
+      <ExternalAgentInviteContent preset="muse" prompt="" companyName="Acme" museAgentId="maia"
+        museConnection={{ paired: true, waitingFor: "client", receiverDetected: false, backgroundReplyVerified: false, ready: false }}
+        connection={{ phase: "waiting" }} onSelect={vi.fn()} onBack={vi.fn()} onClose={vi.fn()}
+        onCopied={vi.fn()} onRetry={vi.fn()} onNewPrompt={replace} />
+    </Dialog>));
+    expect(document.querySelector('a[href="/agents/maia/runtime"]')?.textContent).toBe("Runtime settings");
+    expect(document.body.textContent).not.toContain("Paste the setup prompt");
+    expect(document.body.textContent).not.toContain("Muse is connected");
+    expect(replace).not.toHaveBeenCalled();
+  });
+
   it("shows receiver recovery in an otherwise completed Muse invitation", () => {
     root = createRoot(host);
     flushSync(() => root!.render(<Dialog open onOpenChange={vi.fn()}>

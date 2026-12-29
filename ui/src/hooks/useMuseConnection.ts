@@ -28,6 +28,10 @@ export function museConnectionState(connection: MuseConnection | undefined,
   return {
     paired: b?.paired ?? false, receiverDetected: b?.receiverDetected ?? false,
     backgroundReplyVerified: b?.backgroundReplyVerified ?? false, ready, finishing, testing,
+    // OAuth issuance updates lastWorkerActivityAt before the installed client identifies itself.
+    waitingFor: !b?.paired || b.receiverDetected ? undefined
+      : b.credentialState === "pending" ? "authorization"
+      : b.credentialState === "active" && !b.clientVersion ? "client" : undefined,
     receiverContactStale: !offline && now >= receiverStaleAt(connection),
     problem: offline ? "offline" : b?.status === "revoked" ? "disconnected" : b?.credentialState === "expired" ? "connection_expired" : b?.credentialState === "revoked" ? "disconnected" : connection && !connection.enabled ? "disabled" : promptUnavailable && !b?.paired ? "prompt_unavailable"
       : passed && !ready && !finishing ? "agent_unavailable" : expiredTest ? "no_recent_response" : undefined,
