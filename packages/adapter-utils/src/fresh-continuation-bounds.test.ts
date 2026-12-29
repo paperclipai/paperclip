@@ -94,6 +94,32 @@ describe("fresh task history rendering", () => {
     expect(wake.executionContinuation.messages).toHaveLength(583);
   });
 
+  it("reserves large required metadata before sharing body space", () => {
+    const wake = fixture();
+    wake.executionContinuation.originCommentIds = wake.executionContinuation.messages.map(({ id }) => id);
+    const withPageContext = { ...wake.executionContinuation.messages[100]!,
+      pageContext: { kind: "task" as const, kindLabel: "Task", entityTitle: "t".repeat(2_000),
+        pageUrl: "/issues/issue-1", params: [], trust: "untrusted_ui_context" as const } };
+    wake.executionContinuation.messages[100] = withPageContext;
+    const history = section(renderPaperclipWakePrompt(wake));
+    expect(Buffer.byteLength(history)).toBeLessThan(60_000);
+    expect(history).toContain("LATEST HUMAN REQUEST");
+    expect(history).toContain("WAKE REQUEST");
+    expect(history).toContain('"pageContext":');
+  });
+
+  it("keeps complete accepted external-chat requests when history clips them", () => {
+    const base = fixture("x".repeat(50_000));
+    const request = { ...base.executionContinuation.messages[100]!, bodyTruncated: false };
+    const wake = { ...base, reason: "External chat message received", externalChatProvider: "github",
+      checkedOutByHarness: true, comments: [request], commentIds: [request.id], latestCommentId: request.id,
+      commentWindow: { requestedCount: 1, includedCount: 1, missingCount: 0 }, fallbackFetchNeeded: false };
+    const prompt = renderPaperclipWakePrompt(wake);
+    expect(prompt).toContain("Make zero Paperclip API calls");
+    expect(prompt).toContain(request.body);
+    expect(section(prompt)).toContain('"bodyTruncated":true');
+  });
+
   it("leaves small fresh histories and resume deltas intact", () => {
     const wake = createPromptContextFixture().paperclipWake;
     const fresh = section(renderPaperclipWakePrompt(wake));

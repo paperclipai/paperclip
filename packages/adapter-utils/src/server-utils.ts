@@ -2813,8 +2813,7 @@ function renderPaperclipWakePromptBody(
     const { resumeDelta, ...snapshot } = normalized.executionContinuation;
     const selected: ExecutionContinuationEnvelope = resumedSession && resumeDelta ? { ...snapshot, messages: resumeDelta.messages,
       coverage: { ...snapshot.coverage, kind: "task_history_delta", baseRunId: resumeDelta.baseRunId },
-    } : boundFreshContinuation(snapshot, normalized.comments.flatMap((comment) => comment.id ? [comment.id] : []));
-    renderedFreshHistoryBounded = selected.coverage?.kind === "bounded_task_history";
+    } : snapshot;
     const shortenedMessages = Array.isArray(selected.messages) && normalized.commentGuidanceBoundaries
       ? (() => {
           const result = [...selected.messages];
@@ -2827,10 +2826,16 @@ function renderPaperclipWakePromptBody(
           return result;
         })()
       : selected.messages;
-    const prepared = shortenedMessages === selected.messages
+    const shortened = shortenedMessages === selected.messages
       ? selected
       : { ...selected, messages: shortenedMessages };
     const runnerBound = options.boundContinuationForRunnerTurn;
+    // Deduplicate repeated guidance before selecting history. Runner already
+    // budgets its serialized command and reports that final selection.
+    const prepared = runnerBound || (resumedSession && resumeDelta)
+      ? shortened
+      : boundFreshContinuation(shortened, normalized.comments.flatMap((comment) => comment.id ? [comment.id] : []));
+    renderedFreshHistoryBounded = prepared.coverage?.kind === "bounded_task_history";
     const continuation = runnerBound
       ? boundExecutionContinuationForPrompt(prepared, typeof runnerBound === "object" ? runnerBound : {})
       : prepared;
@@ -3543,7 +3548,9 @@ function renderPaperclipWakePromptBody(
       const message = continuationMessages.find(
         (candidate) => candidate.id === comment.id && !candidate.deleted,
       );
-      if (renderedFreshHistoryBounded && continuation.messages.some((candidate) => candidate.id === comment.id && !candidate.deleted)) return false;
+      if (renderedFreshHistoryBounded && message && !externalChatContract) return false;
+      // A direct chat contract forbids API retrieval. If history shortened its
+      // accepted request, retain the complete request in the comment section.
       return !message || message.body.trim() !== renderCommentBody(comment.body, comment.id, false).trim();
     })
     .map((comment, index) => ({

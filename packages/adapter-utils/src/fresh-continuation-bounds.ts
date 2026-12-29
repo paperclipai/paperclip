@@ -62,10 +62,28 @@ export function boundFreshContinuation(
     remaining -= size;
     return true;
   };
-  // Reserve space for each required source before filling with recent history.
-  // Latest human direction has priority when even source references cannot fit.
-  const perRequired = Math.max(512, Math.min(16_000, Math.floor(remaining / Math.max(1, required.length)) - 128));
-  for (const message of required) keep(message, perRequired);
+  // Reserve actual metadata and an excerpt in priority order before sharing
+  // body space. A fixed per-message allowance can reject the latest human
+  // request solely because its page context is larger than that allowance.
+  const reservations: Array<{ message: Message; minimum: number }> = [];
+  let reserved = 0;
+  for (const message of required) {
+    const reference = { ...message, bodyTruncated: true,
+      body: "\n[content omitted; fetch the full comment]\n" };
+    const candidate = clipMessage(message, encodedBytes(reference) + 256);
+    if (!candidate) continue;
+    const minimum = encodedBytes(candidate) + encodedBytes(message.id) + 2;
+    if (reserved + minimum > remaining) continue;
+    reservations.push({ message, minimum });
+    reserved += minimum;
+  }
+  for (const [index, { message, minimum }] of reservations.entries()) {
+    reserved -= minimum;
+    const spare = Math.floor((remaining - reserved - minimum) / (reservations.length - index));
+    const overhead = encodedBytes(message.id) + 2;
+    // Never spend a later required message's metadata reservation.
+    keep(message, minimum - overhead + Math.min(16_000, spare));
+  }
   for (let index = all.length - 1; index >= 0; index -= 1) {
     const message = all[index]!;
     if (kept.has(message.id)) continue;

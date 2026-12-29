@@ -887,7 +887,7 @@ describe("shared ACPX engine runtime behavior", () => {
     expect(promptMetrics?.runtimeNoteChars).toBeGreaterThan(0);
   });
 
-  it("keeps large continuation history in ACP turns and preserves resume deltas", async () => {
+  it("bounds fresh ACP history and preserves resume deltas and stored context", async () => {
     const root = await makeTempRoot();
     const config = {
       agent: "claude", cwd: root, stateDir: path.join(root, "state"), mode: "persistent",
@@ -932,7 +932,14 @@ describe("shared ACPX engine runtime behavior", () => {
       expect(prompt).not.toContain("prior-run");
     }
     const freshPrompt = String(fresh.turnInputs[0]?.text);
-    for (const message of messages) expect(freshPrompt).toContain(JSON.stringify(message));
+    const freshHistory = freshPrompt.split("## Current request and continuation context")[1]!
+      .split("### Untrusted continuation evidence")[0]!;
+    expect(Buffer.byteLength(freshHistory)).toBeLessThan(60_000);
+    expect(freshPrompt).toContain(JSON.stringify(messages[49]));
+    expect(freshPrompt).not.toContain(messages[0]!.body);
+    expect(freshPrompt).toContain('"kind":"bounded_task_history"');
+    expect(continuation.messages).toEqual(messages);
+    expect(continuation.coverage.kind).toBe("full_task_history");
     const resumedPrompt = String(resumed.turnInputs[0]?.text);
     expect(resumedPrompt).toContain(JSON.stringify(changedMessage));
     expect(resumedPrompt).not.toContain(messages[0]!.body);
