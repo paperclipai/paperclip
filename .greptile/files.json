@@ -241,8 +241,10 @@
         "server/src/storage/**",
         "ui/src/adapters/**",
         "ui/src/api/**",
+        "ui/src/features/connections/**",
         "ui/src/hooks/**",
         "ui/src/lib/**",
+        "ui/src/plugins/**",
         "ui/src/components/AgentConfigForm*.tsx",
         "ui/src/components/NewAgentDialog.tsx",
         "ui/src/components/OnboardingWizard*.tsx",
@@ -253,12 +255,15 @@
         "ui/src/components/onboarding/**",
         "ui/src/components/provider-auth/**",
         "ui/src/pages/Agent*.tsx",
+        "ui/src/pages/agent-detail/**",
+        "ui/src/pages/agent-skills/**",
+        "ui/src/pages/apps/**",
         "ui/src/pages/CompanyConnections*.tsx",
         "ui/src/pages/CompanyEnvironments*.tsx",
         "ui/src/pages/CompanySettings*.tsx",
         "ui/src/pages/Instance*.tsx",
         "ui/src/pages/NewAgent*.tsx",
-        "ui/src/pages/PluginSettings*.tsx"
+        "ui/src/pages/Plugin*.tsx"
       ]
     }
   ]
