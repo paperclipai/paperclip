@@ -178,12 +178,14 @@ export function IssueQuicklookCard({
   linkState,
   compact = false,
   sidePanelAction,
+  onTitleClick,
 }: {
   issue: IssueQuicklookIssue;
   linkTo: RouterDom.To;
   linkState?: unknown;
   compact?: boolean;
   sidePanelAction?: { shown: boolean; onSelect: () => void };
+  onTitleClick?: React.MouseEventHandler<HTMLAnchorElement>;
 }) {
   const appearance = useFlyoutAppearance();
   const selectedCompanyId = useOptionalCompany()?.selectedCompanyId;
@@ -222,6 +224,7 @@ export function IssueQuicklookCard({
         data-slot="task-preview-title"
         to={linkTo}
         state={linkState ?? withIssueDetailHeaderSeed(null, issue)}
+        onClick={onTitleClick}
         className={cn(
           "block text-sm font-medium leading-snug hover:underline line-clamp-2",
           workContentClassForCompany(issue.companyId, selectedCompanyId),
@@ -413,6 +416,7 @@ export const IssueLinkQuicklook = React.forwardRef<
     && !peek!.currentTaskRefs.includes(issuePathId)
     && !peek!.currentTaskRefs.includes(peekRef)
     && !(data && peek!.currentTaskRefs.includes(data.id));
+  const autoOpensInSidePanel = peekable && Boolean(peek?.opensOnClick) && !linksToPartOfTask(to) && props.target !== "_blank";
   const prefetchHandlers = useIssueNavigationPrefetch(issuePathId, issuePrefetch);
   const link = (
     <RouterDom.Link
@@ -420,6 +424,7 @@ export const IssueLinkQuicklook = React.forwardRef<
       to={to}
       state={prefetchedState}
       className={className}
+      data-side-panel-click={autoOpensInSidePanel ? "" : undefined}
       onMouseEnter={(event) => {
         prefetchHandlers.onMouseEnter(event);
         onMouseEnter?.(event);
@@ -453,7 +458,14 @@ export const IssueLinkQuicklook = React.forwardRef<
       }}
       onClick={(event) => {
         close();
-        if (peekable && (event.altKey || !linksToPartOfTask(to)) && takeTaskPanelPeekClick(event, peek, { taskRef: peekRef, title: peekTitle })) return;
+        if (
+          peekable
+          && props.target !== "_blank"
+          && (event.altKey || !linksToPartOfTask(to))
+          && takeTaskPanelPeekClick(event, peek, { taskRef: peekRef, title: peekTitle })
+        ) {
+          return;
+        }
         onClick?.(event);
       }}
       {...props}
@@ -501,6 +513,11 @@ export const IssueLinkQuicklook = React.forwardRef<
             linkTo={detailPath}
             linkState={prefetchedState}
             compact
+            onTitleClick={peek && peekable ? (event) => {
+              if (takeTaskPanelPeekClick(event, peek, { taskRef: peekRef, title: peekTitle })) {
+                close();
+              }
+            } : undefined}
             sidePanelAction={peek && peekable && !peek.opensOnClick ? {
               shown: peek.isOpen(peekRef),
               onSelect: () => {
