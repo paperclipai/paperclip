@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { isMuseDetectorHookScript } from "@paperclipai/shared";
 import type { MuseConnection, MuseBinding, MusePairing, MusePairingInput, MuseAttestStopInput, MuseDetectorCleanupAttestationInput } from "@paperclipai/shared";
 import { museInvitationsApi } from "@/api/museInvitations";
 import { useAccountIdentity } from "@/api/companies-query";
@@ -85,7 +86,12 @@ export function useMuseConnection(companyId: string | undefined, agentId: string
     const requestScope = scope;
     const current = await state.refetch({ throwOnError: true });
     const b = current.data?.binding;
-    if (currentScope.current !== requestScope || !b || !b.cleanup.attestationEligible || b.id !== input.bindingId || b.generation !== input.generation || b.revision !== input.expectedRevision || (b.qualification?.id ?? null) !== input.qualificationId || b.cleanup.hookScript !== input.hookScript) throw new Error("Connection changed. Refresh before recording detector cleanup.");
+    if (currentScope.current !== requestScope || !b || !b.cleanup.attestationEligible || b.id !== input.bindingId
+      || b.generation !== input.generation || b.revision !== input.expectedRevision
+      || (b.qualification?.id ?? null) !== input.qualificationId
+      || !isMuseDetectorHookScript(b.id, b.cleanup.hookScript) || !isMuseDetectorHookScript(b.id, input.hookScript)) {
+      throw new Error("Connection changed. Refresh before recording detector cleanup.");
+    }
     await museInvitationsApi.attestDetectorCleanup(companyId!, agentId!, input);
     await state.refetch({ throwOnError: true });
   }, onError: () => { void state.refetch(); } });

@@ -1056,6 +1056,57 @@ describe("personal Muse control plane",()=>{
       expect(JSON.stringify(rows)).not.toContain(f.tokens!.access_token);expect(JSON.stringify(rows)).not.toContain(f.tokens!.refresh_token);
     }finally{await instanceSettingsService(db).updateExperimental({enableMuse:true});}
   });
+  it.each(["", "-2"])("records and replays the exact Muse detector script with suffix %j", async suffix => {
+    const f = await detectorCleanupFixture();
+    const hookScript = f.input.hookScript.replace(/\.sh$/, `${suffix}.sh`);
+    const input = { ...f.input, hookScript };
+    const result = await request(f.app).post(f.path).send(input);
+    expect(result.status).toBe(200);
+    expect(result.body).toMatchObject({ revision: f.binding.revision + 1, evidence: {
+      source: "operator_runtime_attestation", bindingId: f.binding.id, generation: f.binding.generation,
+      qualificationId: f.input.qualificationId, operatorId: f.operatorId, hookId: f.input.observation.hookId, hookScript,
+    } });
+
+    const replay = await request(f.app).post(f.path).send(input);
+    expect(replay.status).toBe(200);
+    expect(replay.body).toEqual(result.body);
+    const otherScript = f.input.hookScript.replace(/\.sh$/, suffix ? ".sh" : "-2.sh");
+    expect((await request(f.app).post(f.path).send({ ...input, hookScript: otherScript })).status).toBe(409);
+
+    const binding = await f.broker.bindingForAgent(f.company.id, f.agent.id);
+    expect(binding).toMatchObject({ revision: f.binding.revision + 1, cleanup: {
+      detectorRemoved: true, attestationEligible: false, hookScript, detectorEvidence: result.body.evidence,
+    } });
+    const evidence = await f.broker.readQualificationEvidence(f.company.id, f.agent.id, f.binding.id, f.input.qualificationId);
+    expect(evidence.detectorCleanup).toEqual(result.body.evidence);
+    const activity = await db.select({ details: activityLog.details }).from(activityLog).where(and(
+      eq(activityLog.companyId, f.company.id), eq(activityLog.entityId, f.agent.id), eq(activityLog.action, "muse.detector_cleanup_attested"),
+    ));
+    expect(activity).toMatchObject([{ details: { hookScript } }]);
+  });
+  it("rejects copied detector paths outside the exact Muse binding and suffix rules", async () => {
+    const f = await detectorCleanupFixture();
+    const base = f.input.hookScript.slice(0, -3);
+    const paths = {
+      otherBinding: `~/hooks/scripts/paperclip-muse-${randomUUID()}-2.sh`,
+      leadingZero: `${base}-02.sh`,
+      oversized: `${base}-1234567890.sh`,
+      newline: `${base}-2.sh\n`,
+      arbitrary: "~/hooks/scripts/other-2.sh",
+      doubleDash: `${base}--2.sh`,
+      nonnumeric: `${base}-2extra.sh`,
+      extraExtension: `${base}-2.sh.bak`,
+    };
+    for (const [kind, hookScript] of Object.entries(paths)) {
+      const response = await request(f.app).post(f.path).send({ ...f.input, hookScript });
+      expect([400, 409], kind).toContain(response.status);
+    }
+    const binding = await f.broker.bindingForAgent(f.company.id, f.agent.id);
+    expect(binding).toMatchObject({ revision: f.binding.revision, cleanup: { detectorRemoved: false, detectorEvidence: null } });
+    expect(await db.select({ id: activityLog.id }).from(activityLog).where(and(
+      eq(activityLog.companyId, f.company.id), eq(activityLog.entityId, f.agent.id), eq(activityLog.action, "muse.detector_cleanup_attested"),
+    ))).toHaveLength(0);
+  });
   it.each(["generation","revision","qualification","script","binding"])("rejects stale detector cleanup %s",async field=>{
     const f=await detectorCleanupFixture(),input=structuredClone(f.input);
     if(field==="generation")input.generation++;if(field==="revision")input.expectedRevision++;if(field==="qualification")input.qualificationId=randomUUID();if(field==="binding")input.bindingId=randomUUID();if(field==="script")input.hookScript="~/hooks/scripts/other.sh";
