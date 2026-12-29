@@ -356,7 +356,7 @@ describe("native external-chat response wait", () => {
     };
   }
 
-  async function seedBoardAnsweredTurn(withLink = true, provider: "github" | "slack" | "imessage-photon" | "telegram" = "github", oversized = false, nativeSlackForm = false, delivered = true) {
+  async function seedBoardAnsweredTurn(withLink = true, provider: "github" | "slack" | "imessage-photon" | "telegram" = "github", oversized = false, nativeSlackForm = false, delivered = true, telegramChoice: { multi?: boolean; other?: boolean } = {}) {
     const fixture = await seedWaitTurn(provider);
     if (provider === "slack") {
       await db.update(chatEndpointResources).set({ type: "channel" }).where(eq(chatEndpointResources.id, fixture.resourceId));
@@ -422,6 +422,19 @@ describe("native external-chat response wait", () => {
               schema: "paperclip.question_set.v1",
               questions: [{ id: "color", prompt: "Name a color", required: true, answerMode: "text" }],
             },
+          } : telegramChoice.other ? {
+            version: 1,
+            questionSet: {
+              schema: "paperclip.question_set.v1",
+              questions: [{
+                id: "color",
+                prompt: "Choose a color",
+                required: true,
+                answerMode: "single_select",
+                options: [{ id: "cobalt", label: "Cobalt" }, { id: "amber", label: "Amber" }],
+                customAnswer: { enabled: true, label: "Other" },
+              }],
+            },
           } : {
             version: 1,
             questions: [
@@ -429,7 +442,7 @@ describe("native external-chat response wait", () => {
                 id: "color",
                 prompt: "Choose a color",
                 // Multi-select plus a custom answer intentionally needs Board.
-                selectionMode: provider === "slack" ? "multi" : "single",
+                selectionMode: provider === "slack" || telegramChoice.multi ? "multi" : "single",
                 required: true,
                 allowOther: provider === "slack" && !oversized,
                 options: [
@@ -640,14 +653,19 @@ describe("native external-chat response wait", () => {
     expect(responses[0]!.interactionId).toBe(fixture.interactionId);
   });
 
-  it("attests a Telegram question answered in Paperclip after its answer buttons were published", async () => {
-    const fixture = await seedBoardAnsweredTurn(true, "telegram");
+  it.each([
+    ["answer buttons", {}, ["question_answer"]],
+    ["an Other button", { other: true }, ["question_answer", "telegram_card_control"]],
+    ["several choices", { multi: true }, ["telegram_card_control"]],
+  ] as const)("attests a Telegram question answered in Paperclip after a card with %s was published", async (_label, choice, kinds) => {
+    const fixture = await seedBoardAnsweredTurn(true, "telegram", false, false, true, choice);
     const [publication] = await db.select().from(chatPublications).where(eq(chatPublications.id, fixture.publicationId));
-    expect(publication!.payload.card?.actions).toEqual(expect.arrayContaining([
+    if ("multi" in choice) expect(publication!.payload.card?.selection).toMatchObject({ multiple: true });
+    else expect(publication!.payload.card?.actions).toEqual(expect.arrayContaining([
       expect.objectContaining({ type: "callback" }),
     ]));
     const tokens = await db.select().from(chatActions).where(eq(chatActions.companyId, fixture.companyId));
-    expect(tokens.map(token => token.kind)).toEqual(expect.arrayContaining(["question_answer"]));
+    expect(tokens.map(token => token.kind)).toEqual(expect.arrayContaining([...kinds]));
     expect(tokens.every(token => token.status === "expired")).toBe(true);
     const denials: string[] = [];
     await attestReviewedExternalChatRun({ db, ...fixture, contextSnapshot: { ...fixture.context }, onDenied: reason => denials.push(reason) });

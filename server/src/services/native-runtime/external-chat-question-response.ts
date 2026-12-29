@@ -804,7 +804,7 @@ async function resolveQuestionResponseChain(
                   eq(chatActions.companyId, binding.companyId),
                   eq(chatActions.endpointId, endpoint.id),
                   eq(chatActions.conversationId, conversation.id),
-                  inArray(chatActions.kind, ["question_answer", "question_form_open"]),
+                  inArray(chatActions.kind, ["question_answer", "question_form_open", "telegram_card_control"]),
                   eq(chatActions.status, "expired"),
                   sql`${chatActions.result}->>'code' = 'interaction_resolved_elsewhere'`,
                   sql`${chatActions.payload}->>'interactionId' = ${interaction.id}`,
