@@ -804,10 +804,8 @@ export function evaluateEffectivePermissions(
   const isPrivilegedBoardOwner =
     actor.actorType === "user" &&
     (Boolean(actor.isLocalImplicit) ||
-      Boolean(actor.isInstanceAdmin) ||
       (!isTeamOwnedRestricted &&
-        (actor.membershipRole === "owner" ||
-          Boolean(actor.userId && database.createdByUserId === actor.userId))));
+        Boolean(actor.userId && database.createdByUserId === actor.userId)));
 
   if (database.accessMode === "restricted" && isPrivilegedBoardOwner) {
     return finalize({ ...ALL_PERMS });
