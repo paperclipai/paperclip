@@ -96,10 +96,12 @@ describe("resolveCanonicalWorktreeSeedSource", () => {
     })).toThrow(/Registered source Paperclip config does not exist/);
   });
 
-  it("fails closed when the declared config cannot be inspected", () => {
+  it.each(["file", "link to file"])("rejects a .paperclip %s before falling back to a named source", (kind) => {
     const baseCwd = makePlainCheckout();
-    // `.paperclip` as a regular file makes lstat report ENOTDIR, not ENOENT.
-    fs.writeFileSync(path.join(baseCwd, ".paperclip"), "not a directory\n");
+    const entry = path.join(baseCwd, ".paperclip");
+    const file = kind === "file" ? entry : path.join(baseCwd, "plain-file");
+    fs.writeFileSync(file, "not a directory\n");
+    if (file !== entry) fs.symlinkSync(file, entry);
     const source = makeInstanceRoot("default");
     const target = makeInstance("paperclip-seed-unreadable-target-", "target-instance");
 
@@ -131,13 +133,14 @@ describe("resolveCanonicalWorktreeSeedSource", () => {
     })).toThrow(/cannot be inspected \(ENOENT on its \.paperclip symlink target\)/);
   });
 
-  it("takes the named source when .paperclip is a symlink to a directory with no config", () => {
+  it.each(["directory", "link to directory"])("takes the named source for a .paperclip %s with no config", (kind) => {
     const baseCwd = makePlainCheckout();
-    const linked = path.join(baseCwd, "linked-config-dir");
-    fs.mkdirSync(linked, { recursive: true });
-    fs.symlinkSync(linked, path.join(baseCwd, ".paperclip"));
+    const entry = path.join(baseCwd, ".paperclip");
+    const dir = kind === "directory" ? entry : path.join(baseCwd, "linked-config-dir");
+    fs.mkdirSync(dir);
+    if (dir !== entry) fs.symlinkSync(dir, entry, "dir");
     const source = makeInstanceRoot("default");
-    const target = makeInstance("paperclip-seed-linked-empty-target-", "target-instance");
+    const target = makeInstance("paperclip-seed-empty-target-", "target-instance");
 
     const resolved = resolveCanonicalWorktreeSeedSource({
       registeredBaseWorkspaceCwd: baseCwd,
