@@ -534,6 +534,7 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
           ).length;
         };
         const externalRunsBeforeFault = await countExternalRuns();
+        let faultIntercepted = false;
         const session = (faultDb as unknown as { session: { prepareQuery: (...args: unknown[]) => { execute: (...args: unknown[]) => Promise<unknown> } } }).session;
         const origPrepare = session.prepareQuery;
         session.prepareQuery = (query: unknown, ...rest: unknown[]) => {
@@ -543,12 +544,14 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
             const origExec = prepared.execute.bind(prepared);
             void origExec;
             prepared.execute = async () => {
+              faultIntercepted = true;
               throw new Error("simulated chat_conversations lookup failure");
             };
           }
           return prepared;
         };
         faultMeter.startLog();
+        const faultBefore = faultMeter.read();
         try {
           const faultRes = await request(faultBoardApp)
             .post(`/api/issues/${externalIssueId}/comments`)
@@ -557,7 +560,11 @@ describeEmbeddedPostgres("issue mutation enrichment and reference fast paths", (
         } finally {
           session.prepareQuery = origPrepare;
         }
+        const faultAfter = faultMeter.read();
         const faultLog = faultMeter.stopLog();
+        expect(faultIntercepted).toBe(true);
+        expect(faultAfter.statements - faultBefore.statements).toBeGreaterThan(0);
+        expect(faultLog.some((s) => s.sql.includes('from "issues"'))).toBe(true);
         expect(faultLog.some((s) => s.sql.includes('left join "agents"'))).toBe(false);
         await new Promise((resolve) => setTimeout(resolve, 50));
         const externalRunsAfterFault = await countExternalRuns();
