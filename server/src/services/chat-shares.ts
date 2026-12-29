@@ -1,5 +1,6 @@
 import { and, asc, desc, eq, inArray, isNull, lt, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
 import {
   agents,
   assets,
@@ -74,6 +75,8 @@ const emptySnapshot = (): ChatShareItemSnapshot => ({
 export function chatShareService(db: Db) {
   const settings = instanceSettingsService(db);
   const access = authorizationService(db);
+
+  const runRedactions = createRunSecretRedactionRegistry(db);
 
   async function assertEnabled() {
     const experimental = await settings.getExperimental();
@@ -295,7 +298,11 @@ export function chatShareService(db: Db) {
       if (!snapshot) throw unprocessable("Some selected items are no longer in this task");
       items.push({ type: ref.type, sourceId: ref.id, snapshot });
     }
-    return items;
+    // The task's chat masks the secrets registered for the task; so does what
+    // is shared from it. Read after the items, so a secret registered before
+    // a comment was written is always seen.
+    const maskSecrets = await runRedactions.prepareRedactorForIssues(issue.companyId, [issue.id]);
+    return items.map((item) => ({ ...item, snapshot: maskSecrets(issue.id, item.snapshot) }));
   }
 
   async function hydrate(rows: ShareRow[]): Promise<ChatShare[]> {
@@ -315,6 +322,15 @@ export function chatShareService(db: Db) {
     // Applied again on the way out, so a share stored before the setting was
     // turned on is masked like the chat it came from.
     const redaction = await redactionOptions();
+    // Secrets are masked again on the way out: one registered after the share
+    // was made is masked in the share as it is in the task's chat.
+    const issueIdsByCompany = new Map<string, string[]>();
+    for (const row of rows) issueIdsByCompany.set(row.companyId, [...(issueIdsByCompany.get(row.companyId) ?? []), row.issueId]);
+    const maskSecretsByCompany = new Map(
+      await Promise.all(
+        [...issueIdsByCompany].map(async ([companyId, ids]) => [companyId, await runRedactions.prepareRedactorForIssues(companyId, ids)] as const),
+      ),
+    );
     return rows.map((row) => ({
       id: row.id,
       companyId: row.companyId,
@@ -332,7 +348,10 @@ export function chatShareService(db: Db) {
             type: item.itemType,
             sourceId: item.sourceId,
             position: item.position,
-            snapshot: item.snapshot.body ? { ...item.snapshot, body: redactCurrentUserText(item.snapshot.body, redaction) } : item.snapshot,
+            snapshot: maskSecretsByCompany.get(row.companyId)!(
+              row.issueId,
+              item.snapshot.body ? { ...item.snapshot, body: redactCurrentUserText(item.snapshot.body, redaction) } : item.snapshot,
+            ),
           }),
         ),
       recipients: recipientRows

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import express from "express";
 import { eq } from "drizzle-orm";
 import request from "supertest";
@@ -7,11 +7,13 @@ import {
   activityLog,
   agents,
   authUsers,
+  chatShareItems,
   chatShareRecipients,
   chatShares,
   companies,
   companyMemberships,
   createDb,
+  heartbeatRuns,
   instanceSettings,
   issueComments,
   issues,
@@ -22,6 +24,7 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { chatShareRoutes } from "../routes/chat-shares.js";
 import { chatShareService } from "../services/chat-shares.js";
+import { createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
 import { activityService } from "../services/activity.js";
 import { agentActionAuditService } from "../services/agent-action-audit.js";
 import type { AuthorizationActor } from "../services/authorization.js";
@@ -73,6 +76,7 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
     await db.delete(activityLog);
     await db.delete(chatShares);
     await db.delete(issueComments);
+    await db.delete(heartbeatRuns);
     await db.delete(issues);
     await db.delete(projects);
     await db.delete(principalPermissionGrants);
@@ -181,6 +185,48 @@ describeEmbeddedPostgres("chat shares", { concurrent: false }, () => {
 
     const [logged] = await db.select().from(activityLog).where(eq(activityLog.action, "chat_share.created"));
     expect(logged?.entityId).toBe(created.body.id);
+  });
+
+  it("masks a secret registered for the task in what is shared, also one registered after the share", async () => {
+    const previousKey = process.env.PAPERCLIP_SECRETS_MASTER_KEY;
+    process.env.PAPERCLIP_SECRETS_MASTER_KEY = randomBytes(32).toString("base64");
+    try {
+      const ctx = await seed();
+      const { issue } = await ctx.task("open");
+      const early = "early-secret-4f9a1c77d2";
+      const late = "late-secret-8b3e6d05a1";
+      const [comment] = await db
+        .insert(issueComments)
+        .values({ companyId: ctx.companyId, issueId: issue.id, authorUserId: ctx.sender, authorType: "user", body: `Keys: ${early} and ${late}.` })
+        .returning();
+      const [agent] = await db.insert(agents).values({ companyId: ctx.companyId, name: "Runner", adapterType: "process" }).returning();
+      const [run] = await db
+        .insert(heartbeatRuns)
+        .values({ companyId: ctx.companyId, agentId: agent!.id, scopeKind: "issue", issueId: issue.id, contextSnapshot: { issueId: issue.id }, status: "running" })
+        .returning();
+      const registry = createRunSecretRedactionRegistry(db);
+      await registry.register(ctx.companyId, run!.id, early);
+
+      const created = await ctx
+        .as(ctx.sender)
+        .post(`/api/companies/${ctx.companyId}/chat-shares`)
+        .send({ issueId: issue.id, items: [{ type: "comment", id: comment!.id }], recipients: [{ type: "user", id: ctx.recipient }] });
+      expect(created.status).toBe(201);
+      expect(created.body.items[0].snapshot.body).not.toContain(early);
+      // The stored snapshot does not hold the secret either.
+      const [stored] = await db.select().from(chatShareItems).where(eq(chatShareItems.shareId, created.body.id));
+      expect(stored!.snapshot.body).not.toContain(early);
+      expect(stored!.snapshot.body).toContain(late);
+
+      await registry.register(ctx.companyId, run!.id, late);
+      const opened = await ctx.as(ctx.recipient).get(`/api/companies/${ctx.companyId}/chat-shares/${created.body.id}`);
+      expect(opened.status).toBe(200);
+      expect(opened.body.items[0].snapshot.body).not.toContain(early);
+      expect(opened.body.items[0].snapshot.body).not.toContain(late);
+    } finally {
+      if (previousKey === undefined) delete process.env.PAPERCLIP_SECRETS_MASTER_KEY;
+      else process.env.PAPERCLIP_SECRETS_MASTER_KEY = previousKey;
+    }
   });
 
   it("names and refuses a recipient who cannot open a private task", async () => {
