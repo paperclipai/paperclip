@@ -745,7 +745,7 @@
     "packages/shared/src/types/instance.ts": "d4c1d5d177f9865f30cf200f0714b028b96a5e6d",
     "packages/shared/src/types/issue-timer.ts": "7a53938095df0c503ac3ee7d80eb16ebc1b9a480",
     "packages/shared/src/types/issue-tree-control.ts": "75489fffd491b8350b05caf57d7796419797d9df",
-    "packages/shared/src/types/issue.ts": "be54fad5e923aabfa15aec9facc328d920ed2b8c",
+    "packages/shared/src/types/issue.ts": "21518fa055590644eea49d1092d2a6213fe2f823",
     "packages/shared/src/types/live.ts": "b90e55e4de8600c6fc17d7fa8d89079d4ae655ec",
     "packages/shared/src/types/native-finalization.ts": "c026a73003ae232fea4f7624d561493b383df358",
     "packages/shared/src/types/plugin.ts": "e3ebb49ea95c003d560f44af3282dd6be9646223",
