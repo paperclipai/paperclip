@@ -8,6 +8,8 @@ import { drizzle } from "drizzle-orm/postgres-js";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { Db } from "@paperclipai/db";
 import { createSystemRecovery } from "../../../services/system-recovery-state.js";
+import { recordAgentSelfHandoff } from "../../../services/agent-self-handoff.js";
+import { readAgentSelfHandoff } from "../../../run-task-ownership.js";
 import {
   activityLog,
   agentWakeupRequests,
@@ -1995,6 +1997,26 @@ describeEmbeddedPostgres("wake-queue postgres adapter", () => {
         }));
       expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0].contextSnapshot)
         .toEqual({ taskKey: "issue-1", commentId: "fresh-input", ...history });
+    });
+
+    it("keeps an agent self-handoff recorded after the wake read the run", async () => {
+      const companyId = await seedCompany();
+      const agentId = await seedAgent({ companyId });
+      const recipientAgentId = await seedAgent({ companyId });
+      const issueId = await seedIssue({ companyId, assigneeAgentId: agentId });
+      const runId = await seedRun({ companyId, agentId, status: "running", contextSnapshot: { issueId } });
+      // The wake reads the run first; the run hands its task off before the wake writes.
+      const [staleRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      expect(await recordAgentSelfHandoff(db, { companyId, runId, agentId, issueId, assigneeAgentId: recipientAgentId })).toBe(true);
+      await db.transaction(async (tx) => createWakeAdmissionWriter(tx, companyId).coalesceIntoActiveExecutionRun({
+          companyId, agentId, activeExecutionRunId: runId, activeExecutionRunStatus: "running",
+          mergedContextSnapshot: { ...staleRun.contextSnapshot, commentId: "fresh-input" },
+          source: "on_demand", triggerDetail: null, payload: null,
+          requestedByActorType: "user", requestedByActorId: null, idempotencyKey: null,
+        }));
+      const [merged] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      expect(merged.contextSnapshot).toMatchObject({ issueId, commentId: "fresh-input" });
+      expect(readAgentSelfHandoff(merged.contextSnapshot)).toEqual({ issueId, fromAgentId: agentId });
     });
 
     // Review test (b), the coalesce write: a foreign company affects no row

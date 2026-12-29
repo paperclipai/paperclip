@@ -28,6 +28,7 @@ import { and, asc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql } fro
 import { readReleaseRun, type ReleaseRun } from "./release-run-read.js";
 import { isGovernancePauseStop } from "../../../services/governance-pause-stop.js";
 import { agentRunSupersededByFreshContinuation } from "../../../agent-run-cancellation.js";
+import { withAgentSelfHandoff } from "../../../run-task-ownership.js";
 import { freshContinuationIsolatesRun } from "../../../services/fresh-continuation-fallback.js";
 import type { Db } from "@paperclipai/db";
 import { deliveredQueuedCommentIds, EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION, EXTERNAL_CHAT_MESSAGE_WAKE_REASON, undeliveredLegacyUserCommentIds } from "../../../services/queued-comment-delivery.js";
@@ -1152,7 +1153,11 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
         eq(agentWakeupRequests.agentId, input.agentId), eq(agentWakeupRequests.runId, current.id), eq(agentWakeupRequests.status, primary.status)));
       const mergedRun = await tx
         .update(heartbeatRuns)
-        .set({ contextSnapshot: withRunRedactionHistory(input.mergedContextSnapshot, current.contextSnapshot), updatedAt: now })
+        .set({
+          contextSnapshot: withAgentSelfHandoff(
+            withRunRedactionHistory(input.mergedContextSnapshot, current.contextSnapshot), current.contextSnapshot),
+          updatedAt: now,
+        })
         .where(
           and(
             eq(heartbeatRuns.id, input.activeExecutionRunId),

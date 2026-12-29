@@ -45,3 +45,15 @@ export function readAgentSelfHandoff(contextSnapshot: Record<string, unknown> | 
   const { issueId, fromAgentId } = record as Record<string, unknown>;
   return typeof issueId === "string" && typeof fromAgentId === "string" ? { issueId, fromAgentId } : null;
 }
+
+/**
+ * Keep the locked run's hand-off record when a write replaces the run's whole
+ * snapshot from an earlier read. Without it, a wake that read the run before
+ * the hand-off would erase the record and give the task back to the outgoing run.
+ */
+export function withAgentSelfHandoff<T extends Record<string, unknown>>(
+  next: T,
+  locked: Record<string, unknown> | null | undefined,
+): T {
+  return locked && readAgentSelfHandoff(locked) ? { ...next, [AGENT_SELF_HANDOFF_KEY]: locked[AGENT_SELF_HANDOFF_KEY] } : next;
+}
