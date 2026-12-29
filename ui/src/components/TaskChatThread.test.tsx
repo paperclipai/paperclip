@@ -5425,6 +5425,24 @@ describe.each([true, false])("Unanswered question history (conversationMode=%s)"
     expect(props.onSubmitInteractionAnswers).toHaveBeenCalledWith(old, [{ questionId: "old-question", optionIds: ["yes"] }]);
   });
 
+  it("unfolds the docked question when its row is clicked again, and keeps the chosen answer", async () => {
+    render(<TaskChatThread {...props} comments={movedOn} interactions={[old]} />);
+    const row = () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-unanswered-question"]')!;
+    const fold = () => takeover()!.querySelector<HTMLButtonElement>('button[aria-label^="Collapse "], button[aria-label^="Expand "]')!;
+    await act(async () => row().click());
+    await click("Yes");
+    for (let round = 0; round < 2; round += 1) {
+      await act(async () => fold().click());
+      expect(fold().getAttribute("aria-expanded")).toBe("false");
+      // An ordinary refresh leaves it folded; only the person's click opens it.
+      await act(async () => render(<TaskChatThread {...props} comments={movedOn} interactions={[{ ...old }]} />));
+      expect(fold().getAttribute("aria-expanded")).toBe("false");
+      await act(async () => row().click());
+      expect(fold().getAttribute("aria-expanded")).toBe("true");
+    }
+    expect(takeover()!.querySelector('[role="radio"][aria-checked="true"]')?.textContent).toContain("Yes");
+  });
+
   it("collapses a displayed question when a new user message arrives", async () => {
     render(<TaskChatThread {...props} comments={[]} interactions={[old]} />);
     expect(takeover()).not.toBeNull();
