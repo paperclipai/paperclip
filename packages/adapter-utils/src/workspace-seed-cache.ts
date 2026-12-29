@@ -98,7 +98,6 @@ async function removeCacheEntry(directory: string) {
   await fs.rm(retired, { recursive: true, force: true });
 }
 
-// Limit open directories. Wait for each batch even on failure and preserve the order of eviction ties.
 async function* readCacheEntries<T>(paths: string[], read: (entry: string) => Promise<T>) {
   const batchSize = 64;
   for (let i = 0; i < paths.length; i += batchSize) {
