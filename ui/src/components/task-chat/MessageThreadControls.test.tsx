@@ -9,9 +9,14 @@ import { ComposerReplyTarget, createReplyDraft, MessageReactions, MessageReplyBu
 import { TaskChatBubble } from "./TaskChatBubble";
 import { TaskChatBubbleActions } from "./TaskChatBubbleActions";
 
+const mockState = vi.hoisted(() => ({ artifactsV1: false }));
+
 vi.mock("@/context/ToastContext", () => ({ useToastActions: () => ({ pushToast: vi.fn() }) }));
 vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ companies: [], selectedCompany: null }), useOptionalCompany: () => null }));
 vi.mock("@/context/ThemeContext", () => ({ useTheme: () => ({ theme: "dark", resolvedTheme: "dark", setTheme: vi.fn() }) }));
+vi.mock("@/hooks/useArtifactsV1Enabled", () => ({
+  useArtifactsV1Enabled: () => ({ enabled: mockState.artifactsV1, loaded: true }),
+}));
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -42,6 +47,7 @@ let container: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;
 
 beforeEach(() => {
+  mockState.artifactsV1 = false;
   vi.stubGlobal("requestAnimationFrame", (callback: () => void) => { callback(); return 0; });
   container = document.body.appendChild(document.createElement("div"));
   root = createRoot(container);
@@ -144,4 +150,33 @@ it("does not overlap reactions when MessageReactions is rendered standalone with
   const bar = container.querySelector<HTMLElement>('[data-testid="task-chat-reactions"]')!;
   expect(bar.getAttribute("data-overlap-bubble")).toBeNull();
   expect(bar.querySelector("button")?.className).toContain("h-7");
+});
+
+it.each([
+  { label: "text + image with artifactsV1 off", artifactsV1: false, text: "Look at this\n\n![shot](/api/attachments/a1/content)", expectedOverlap: false },
+  { label: "text + file with artifactsV1 off", artifactsV1: false, text: "See attached\n\n[notes.pdf](/api/attachments/a2/content)", expectedOverlap: false },
+  { label: "text + image with artifactsV1 on", artifactsV1: true, text: "Look at this\n\n![shot](/api/attachments/a1/content)", expectedOverlap: true },
+  { label: "text + file with artifactsV1 on", artifactsV1: true, text: "See attached\n\n[notes.pdf](/api/attachments/a2/content)", expectedOverlap: true },
+  { label: "image-only with artifactsV1 off", artifactsV1: false, text: "![shot](/api/attachments/a1/content)", expectedOverlap: false },
+  { label: "image-only with artifactsV1 on", artifactsV1: true, text: "![shot](/api/attachments/a1/content)", expectedOverlap: false },
+])("sets reaction bubble overlap appropriately for own message ($label)", async ({ artifactsV1, text, expectedOverlap }) => {
+  mockState.artifactsV1 = artifactsV1;
+  const control = createThreadControl();
+  const reactions = [{ emoji: "👀", actors: [{ type: "agent" as const, id: "agent-1", createdAt: "2026-12-29T04:00:00.000Z" }] }];
+  await act(async () => root.render(
+    <MemoryRouter><QueryClientProvider client={new QueryClient()}><MessageThreadProvider control={control}>
+      <TaskChatBubble item={{
+        id: "msg-media", kind: "message", author: "human", isCurrentUser: true, text, timestamp: "1m ago", reactions,
+      }} />
+    </MessageThreadProvider></QueryClientProvider></MemoryRouter>,
+  ));
+
+  const bar = container.querySelector<HTMLElement>('[data-testid="task-chat-reactions"]')!;
+  if (expectedOverlap) {
+    expect(bar.getAttribute("data-overlap-bubble")).toBe("true");
+    expect(bar.className).toContain("-mt-3.5");
+  } else {
+    expect(bar.getAttribute("data-overlap-bubble")).toBeNull();
+    expect(bar.className).not.toContain("-mt-3.5");
+  }
 });
