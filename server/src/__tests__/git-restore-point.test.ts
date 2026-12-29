@@ -329,6 +329,36 @@ describe("git restore points", () => {
       await write(work, ".env", "TOKEN=never-saved\n");
     }
 
+    it("checks ignored files in bounded groups and preserves their Git tree", async () => {
+      await write(work, ".gitignore", "evidence/\n");
+      const files = Array.from({ length: 270 }, (_, i) => "evidence/file-" + i);
+      await Promise.all(files.map(file => write(work, file, file)));
+      const original = fs.lstat;
+      let active = 0;
+      let peak = 0;
+      const stat = vi.spyOn(fs, "lstat").mockImplementation(async (file, options) => {
+        if (path.basename(path.dirname(String(file))) !== "evidence") return original(file, options);
+        peak = Math.max(peak, ++active);
+        try {
+          return await original(file, options);
+        } finally {
+          active--;
+        }
+      });
+      try {
+        const captured = await captureRestorePoint({ cwd: work, upstreamCommits: upstream() });
+        expect(peak).toBeGreaterThan(1);
+        expect(peak).toBeLessThan(files.length);
+        expect(active).toBe(0);
+        const restored = await freshClone("restored-batch");
+        const manifest = await importRestorePoint({ repositoryCwd: restored, payload: captured!.payload });
+        await applyRestorePoint({ cwd: restored, manifest });
+        expect(await read(restored, files.at(-1)!)).toBe(files.at(-1));
+      } finally {
+        stat.mockRestore();
+      }
+    });
+
     it("saves ignored files that are not regenerable, as a v2 payload", async () => {
       await ignoredWork();
       const captured = await captureRestorePoint({ cwd: work, upstreamCommits: upstream() });
