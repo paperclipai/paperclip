@@ -535,7 +535,7 @@ export function taskSearchContextMaskQueries(
         FROM issue_documents d
         WHERE d.company_id = ${companyId}
           AND d.issue_id = ANY(${sql.param([...literalCandidateIds])}::uuid[])
-        LIMIT ${CANDIDATE_DOC_DIRECT_CAP + 1}
+        LIMIT ${sql.raw(String(CANDIDATE_DOC_DIRECT_CAP + 1))}
       ),
       candidate_doc_stats AS MATERIALIZED (
         SELECT count(*)::int AS cnt FROM candidate_issue_docs
