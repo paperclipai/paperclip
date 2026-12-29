@@ -433,4 +433,189 @@ describe("CoordinatorConversationTasksPanel", () => {
     expect(section?.querySelector("[data-status-burst]")).toBeNull();
     expect(section?.querySelector('[data-testid="conversation-tasks-waiting_on_you"] a[href="/PAP/issues/PAP-101"]')).not.toBeNull();
   });
+
+  it("preserves keyboard focus on a highlighted task row and keeps the count pill container mounted across updates", async () => {
+    vi.useFakeTimers();
+    try {
+      await render(<CoordinatorConversationTasksPanel conversationIssueId="chat-1" />);
+
+      const countContainerBefore = container.querySelector('[data-testid="conversation-tasks-working"] [data-animated-count="true"]');
+      expect(countContainerBefore).not.toBeNull();
+
+      // Arrive a new live task into Working.
+      const arrivedTask: ConversationTaskHandoff = {
+        id: "task-focus-check",
+        issueId: "task-focus-check",
+        identifier: "PAP-199",
+        title: "Keep keyboard focus intact",
+        status: "in_progress",
+        group: "working",
+        groupReason: "Running",
+        sourceRunId: null,
+        suggestionInteractionId: null,
+        createdAt: "2026-12-28T14:00:00.000Z",
+        updatedAt: "2026-12-28T14:00:00.000Z",
+      };
+      currentHandoffs = [arrivedTask, ...defaultMockHandoffs];
+      await render(<CoordinatorConversationTasksPanel conversationIssueId="chat-1" />);
+
+      const countContainerAfter = container.querySelector('[data-testid="conversation-tasks-working"] [data-animated-count="true"]');
+      expect(countContainerAfter).toBe(countContainerBefore);
+
+      const link = container.querySelector<HTMLAnchorElement>('a[href="/PAP/issues/PAP-199"]')!;
+      expect(link).not.toBeNull();
+      link.focus();
+      expect(document.activeElement).toBe(link);
+
+      // Advance past the wash/settle cleanup window; the link node must stay mounted and focused.
+      await act(async () => {
+        vi.advanceTimersByTime(1500);
+        await Promise.resolve();
+      });
+
+      expect(container.querySelector('[data-task-row-id="task-focus-check"]')?.getAttribute("data-task-cue")).toBeNull();
+      expect(container.querySelector('a[href="/PAP/issues/PAP-199"]')).toBe(link);
+      expect(document.activeElement).toBe(link);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("handles hundreds of tasks with bounded style reads and timers, and ignores historical server pages as live activity", async () => {
+    vi.useFakeTimers();
+    const MAX_STYLE_READS = 20;
+    const MAX_CUE_TIMERS = 16;
+    let styleReadCount = 0;
+    let panelTimerCreates = 0;
+    let activePanelTimers = 0;
+
+    const origGetComputedStyle = window.getComputedStyle.bind(window);
+    const styleSpy = vi.spyOn(window, "getComputedStyle").mockImplementation((el, pseudo) => {
+      if (el === document.documentElement) {
+        styleReadCount += 1;
+        if (styleReadCount > MAX_STYLE_READS) {
+          throw new Error(`Excessive root getComputedStyle calls: ${styleReadCount} > ${MAX_STYLE_READS}`);
+        }
+      }
+      return origGetComputedStyle(el, pseudo);
+    });
+
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const trackedHandles = new Set<ReturnType<typeof setTimeout>>();
+    const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: TimerHandler, delay?: number, ...args: unknown[]) => {
+      const handle = origSetTimeout(
+        (...cbArgs: unknown[]) => {
+          if (trackedHandles.delete(handle)) activePanelTimers -= 1;
+          if (typeof fn === "function") fn(...cbArgs);
+        },
+        delay,
+        ...args,
+      );
+      if (typeof delay === "number" && delay >= 400 && delay <= 2500) {
+        panelTimerCreates += 1;
+        activePanelTimers += 1;
+        trackedHandles.add(handle);
+        if (panelTimerCreates > MAX_CUE_TIMERS) {
+          throw new Error(`Excessive cue/pulse timers created for large conversation: ${panelTimerCreates} > ${MAX_CUE_TIMERS}`);
+        }
+      }
+      return handle;
+    }) as unknown as typeof setTimeout);
+    const clearTimeoutSpy = vi.spyOn(globalThis, "clearTimeout").mockImplementation(((handle?: ReturnType<typeof setTimeout>) => {
+      if (handle !== undefined && trackedHandles.delete(handle)) {
+        activePanelTimers -= 1;
+      }
+      return origClearTimeout(handle);
+    }) as typeof clearTimeout);
+
+    try {
+      const baseMs = Date.parse("2026-12-28T12:00:00.000Z");
+      const initial300: ConversationTaskHandoff[] = Array.from({ length: 300 }, (_, i) => ({
+        id: `bulk-task-${i}`,
+        issueId: `bulk-task-${i}`,
+        identifier: `PAP-${1000 + i}`,
+        title: `Bulk conversation task ${i}`,
+        status: i < 20 ? "in_progress" : "done",
+        group: i < 20 ? "working" : "resolved",
+        groupReason: i < 20 ? "Running" : "Done",
+        sourceRunId: null,
+        suggestionInteractionId: null,
+        createdAt: new Date(baseMs - i * 60_000).toISOString(),
+        updatedAt: new Date(baseMs - i * 60_000).toISOString(),
+      }));
+      currentHandoffs = initial300;
+      await render(<CoordinatorConversationTasksPanel conversationIssueId="chat-bulk" />);
+
+      // Initial mount of 300 tasks must read root styles once (O(1)), not per row, and emit zero cues.
+      expect(styleReadCount).toBeLessThanOrEqual(3);
+      expect(panelTimerCreates).toBe(0);
+      expect(container.querySelector("[data-task-cue]")).toBeNull();
+
+      // Loading an older historical server page of 50 tasks must NOT emit cues, pulses, or deltas.
+      const historicalPage: ConversationTaskHandoff[] = Array.from({ length: 50 }, (_, i) => ({
+        id: `hist-task-${i}`,
+        issueId: `hist-task-${i}`,
+        identifier: `PAP-${2000 + i}`,
+        title: `Historical archived task ${i}`,
+        status: "done",
+        group: "resolved",
+        groupReason: "Done",
+        sourceRunId: null,
+        suggestionInteractionId: null,
+        createdAt: new Date(baseMs - (400 + i) * 60_000).toISOString(),
+        updatedAt: new Date(baseMs - (400 + i) * 60_000).toISOString(),
+      }));
+      currentHandoffs = [...initial300, ...historicalPage];
+      await render(<CoordinatorConversationTasksPanel conversationIssueId="chat-bulk" />);
+
+      expect(container.querySelector("[data-task-cue]")).toBeNull();
+      expect(container.querySelector("[data-group-pulse]")).toBeNull();
+      expect(container.querySelector(".chat-tasks-count-delta")).toBeNull();
+      expect(panelTimerCreates).toBe(0);
+
+      // Now apply 2 real live changes (1 arrival + 1 cross-section resolve) across the 350-task list.
+      const liveArrival: ConversationTaskHandoff = {
+        id: "live-arrival-1",
+        issueId: "live-arrival-1",
+        identifier: "PAP-3000",
+        title: "Fresh live task",
+        status: "in_progress",
+        group: "working",
+        groupReason: "Running",
+        sourceRunId: null,
+        suggestionInteractionId: null,
+        createdAt: new Date(baseMs + 60_000).toISOString(),
+        updatedAt: new Date(baseMs + 60_000).toISOString(),
+      };
+      currentHandoffs = [
+        liveArrival,
+        ...currentHandoffs.map((task) =>
+          task.id === "bulk-task-0"
+            ? { ...task, status: "done" as const, group: "resolved" as const, updatedAt: new Date(baseMs + 60_000).toISOString() }
+            : task,
+        ),
+      ];
+      await render(<CoordinatorConversationTasksPanel conversationIssueId="chat-bulk" />);
+
+      expect(container.querySelector('[data-task-row-id="live-arrival-1"]')?.getAttribute("data-task-cue")).toBe("arrived");
+      expect(container.querySelector('[data-testid="conversation-tasks-resolved"] button')?.getAttribute("data-group-pulse")).toBe("resolved");
+      expect(container.querySelector('[data-testid="conversation-tasks-resolved"] .chat-tasks-count-delta')?.textContent).toBe("+1");
+      expect(styleReadCount).toBeLessThanOrEqual(MAX_STYLE_READS);
+      expect(panelTimerCreates).toBeLessThanOrEqual(MAX_CUE_TIMERS);
+
+      // Unmounting while cues are active must clear every pending timer cleanly.
+      await act(async () => {
+        root.unmount();
+      });
+      expect(activePanelTimers).toBe(0);
+      // Re-create root so afterEach unmount succeeds cleanly.
+      root = createRoot(container);
+    } finally {
+      styleSpy.mockRestore();
+      setTimeoutSpy.mockRestore();
+      clearTimeoutSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
 });

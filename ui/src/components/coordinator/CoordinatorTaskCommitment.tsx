@@ -14,8 +14,7 @@ import { resolveTaskStatusPresentation, taskStatusIconProps } from "@/lib/task-s
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 import {
-  readChatTasksMotionTimings,
-  useChatTasksMotionScale,
+  useChatTasksMotionTimings,
   useChatTasksReducedMotion,
 } from "./chat-tasks-motion";
 
@@ -139,8 +138,7 @@ function AnimatedListStatusIcon({
   transitionCue?: { kind: "arrived" | "needs_you" | "working" | "resolved" | "updated"; nonce: number };
 }) {
   const reducedMotion = useChatTasksReducedMotion();
-  const motionScale = useChatTasksMotionScale();
-  const timings = readChatTasksMotionTimings(motionScale, reducedMotion);
+  const timings = useChatTasksMotionTimings();
   const presentation = taskStatusIconProps({ ...task, status });
   const { glyphStatus } = resolveTaskStatusPresentation(presentation);
 
@@ -172,12 +170,12 @@ function AnimatedListStatusIcon({
     burstNonceRef.current += 1;
     const nonce = burstNonceRef.current;
     setBurst({ kind, nonce });
-    const clearDelay = Math.max(timings.burstMs + 140, 320);
+    const clearDelay = timings.burstMs + timings.cleanupBufferMs;
     const timer = setTimeout(() => {
       setBurst((current) => (current?.nonce === nonce ? null : current));
     }, clearDelay);
     return () => clearTimeout(timer);
-  }, [glyphStatus, transitionCue, reducedMotion, timings.burstMs]);
+  }, [glyphStatus, transitionCue, reducedMotion, timings.burstMs, timings.cleanupBufferMs]);
 
   if (reducedMotion) {
     return <StatusIcon {...presentation} size="md" />;
@@ -209,17 +207,25 @@ function AnimatedListStatusIcon({
       <AnimatePresence mode="popLayout" initial={false}>
         <motion.span
           key={burst?.kind === "done" ? `${glyphStatus}-${burst.nonce}` : glyphStatus}
-          initial={{ opacity: 0, scale: 0.45, rotate: glyphStatus === "done" ? -18 : -8 }}
+          initial={{
+            opacity: 0,
+            scale: timings.statusEnterScale,
+            rotate: glyphStatus === "done" ? timings.statusDoneStartRotate : timings.statusEnterRotate,
+          }}
           animate={
             glyphStatus === "done"
-              ? { opacity: 1, scale: [0.45, 1.28, 0.95, 1], rotate: [-18, 6, 0] }
+              ? {
+                  opacity: 1,
+                  scale: [timings.statusEnterScale, timings.statusDoneOvershootScale, timings.statusDoneSettleScale, 1],
+                  rotate: [timings.statusDoneStartRotate, timings.statusDoneOvershootRotate, 0],
+                }
               : { opacity: 1, scale: 1, rotate: 0 }
           }
-          exit={{ opacity: 0, scale: 0.55 }}
+          exit={{ opacity: 0, scale: timings.statusExitScale }}
           transition={
             glyphStatus === "done"
               ? {
-                  duration: Math.max(timings.statusDuration * 1.45, 0.24),
+                  duration: timings.statusDoneDuration,
                   ease: timings.easeOutExpo,
                 }
               : timings.statusSpring

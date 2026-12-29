@@ -122,6 +122,7 @@ export function installTasksPanelFixtures(conversationId: string, initial: Conve
   return prepareFixtureApi([
     {
       path: "/api/workspace-preferences/me",
+      method: "GET",
       read: () => ({
         userId: STORY_USER_ID,
         coordinatorWorkspaceEnabled: true,
@@ -130,6 +131,7 @@ export function installTasksPanelFixtures(conversationId: string, initial: Conve
     },
     {
       path: new RegExp(`/api/issues/${conversationId}/chat-handoffs$`),
+      method: "GET",
       read: () => ({
         items: fixtureStore.get(conversationId) ?? [],
         nextCursor: null,
@@ -137,6 +139,7 @@ export function installTasksPanelFixtures(conversationId: string, initial: Conve
     },
     {
       path: new RegExp(`/api/issues/${conversationId}/chat-settings$`),
+      method: "GET",
       read: () => ({
         updateLevel: storyChatUpdateLevel,
         updateNote: null,
