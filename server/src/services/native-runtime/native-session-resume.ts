@@ -1,3 +1,4 @@
+import { liveAppContext, usesLiveApps } from "./app-tool-contract.js";
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { and, desc, eq, exists, inArray, isNotNull, ne, not, notInArray, or, sql } from "drizzle-orm";
@@ -16,6 +17,7 @@ import {
 } from "../../vendor/paperclip-runner/index.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
 import { nativeRunNeverOpened } from "./native-never-opened-run.js";
+import { ACPX_STALLED_TOOL_ERROR_CODE } from "./native-provider-failure.js";
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../../agent-run-cancellation.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
 import { NATIVE_PRE_DISPATCH_FAILURE_CODE } from "../heartbeat/run-failure-cause.js";
@@ -43,13 +45,20 @@ export function nativeRuntimeContractForProvider(
 export function nativeToolContractFingerprintForTarget(
   executionTargetKind: NativeToolExecutionTargetKind,
   providerKind?: NativeExecutionInput["provider"]["kind"],
-  options?: { codeModeEnabled?: boolean },
+  options?: {
+    codeModeEnabled?: boolean;
+    installableRoutinesEnabled?: boolean;
+    interactiveDecisionViewsEnabled?: boolean;
+    liveApps?: boolean;
+  },
 ): string {
   const codeModeEnabled = options?.codeModeEnabled === true;
+  const installableRoutinesEnabled = options?.installableRoutinesEnabled === true;
+  const interactiveDecisionViewsEnabled = options?.interactiveDecisionViewsEnabled === true;
   return `sha256:${createHash("sha256")
     .update(
       JSON.stringify({
-        schema: "paperclip.native-tool-contract.v22",
+        schema: options?.liveApps ? "paperclip.native-tool-contract.v23" : "paperclip.native-tool-contract.v22",
         executionTargetKind,
         advertisementPolicy: {
           // Direct provider threads retain declarations from thread/start.
@@ -68,6 +77,8 @@ export function nativeToolContractFingerprintForTarget(
           semanticCompletion: "finish_accessible_deliverable_evidence.v4",
           runPaperclipScript: "experimental_enable_code_mode_gated.v1",
           codeModeEnabled,
+          ...(installableRoutinesEnabled ? { installableRoutinesEnabled: true } : {}),
+          ...(interactiveDecisionViewsEnabled ? { interactiveDecisionViewsEnabled: true } : {}),
           ...(providerKind === "opencode"
             ? { opencodeAssignedMcpTools: "server_gateway_prp_on_demand_exact_names.v2" }
             : {}),
@@ -195,14 +206,18 @@ export function resolveValidLockedToolContractFingerprint(input: {
   if (typeof input.lockedFingerprint !== "string" || input.lockedFingerprint.length === 0) {
     return undefined;
   }
-  const allowed = new Set<string>([
-    nativeToolContractFingerprintForTarget(input.executionTargetKind, input.providerKind, {
-      codeModeEnabled: false,
-    }),
-    nativeToolContractFingerprintForTarget(input.executionTargetKind, input.providerKind, {
-      codeModeEnabled: true,
-    }),
-  ]);
+  const allowed = new Set<string>();
+  for (const liveApps of [false, true]) {
+    for (const codeModeEnabled of [false, true]) {
+      for (const installableRoutinesEnabled of [false, true]) {
+        for (const interactiveDecisionViewsEnabled of [false, true]) {
+          allowed.add(nativeToolContractFingerprintForTarget(input.executionTargetKind, input.providerKind, {
+            codeModeEnabled, installableRoutinesEnabled, interactiveDecisionViewsEnabled, liveApps,
+          }));
+        }
+      }
+    }
+  }
   if (input.providerKind === "codex") {
     allowed.add(legacyV21CodexToolContractFingerprintForTarget(input.executionTargetKind));
   }
@@ -528,6 +543,7 @@ async function selectNativeSessionResumeBarrier(db: Db, input: NativeSessionResu
       processPid: heartbeatRuns.processPid,
       processGroupId: heartbeatRuns.processGroupId,
       processStartedAt: heartbeatRuns.processStartedAt,
+      processHostHash: heartbeatRuns.processHostHash,
       runnerProfileJson: sql<{
         nativeToolContractFingerprint: unknown;
         nativeExecutionInput: unknown;
@@ -712,6 +728,8 @@ export function buildNativeExecutionWithCheckpoint(input: {
   toolRefreshOnResume?: boolean;
   refreshTools?: boolean;
   codeModeEnabled?: boolean;
+  installableRoutinesEnabled?: boolean;
+  interactiveDecisionViewsEnabled?: boolean;
   buildExecution: (options: {
     normalizedSessionId: string;
     resumedSession: boolean;
@@ -731,7 +749,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
   if (input.previousRun && (execution.schema === "paperclip.native-execution-input.v4" || execution.schema === "paperclip.native-execution-input.v5")) {
     const previousSchema = record(record(input.previousRun.runnerProfileJson).nativeExecutionInput).schema;
     if ((previousSchema === "paperclip.native-execution-input.v4" || previousSchema === "paperclip.native-execution-input.v5") && previousSchema !== execution.schema) {
-      const { completionSources: _sources, ...common } = execution as typeof execution & { completionSources?: unknown };
+      const { completionSources: _sources, directReply: _directReply, ...common } = execution as typeof execution & { completionSources?: unknown; directReply?: true };
       const retainedFormat = parseNativeExecutionInput({ ...common, schema: previousSchema });
       const retainedCheckpoint = rebindNativeSessionCheckpoint({
         previousRun: input.previousRun,
@@ -740,6 +758,8 @@ export function buildNativeExecutionWithCheckpoint(input: {
         toolRefreshOnResume: input.toolRefreshOnResume,
         refreshTools: input.refreshTools,
         codeModeEnabled: input.codeModeEnabled,
+        interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled,
+        installableRoutinesEnabled: input.installableRoutinesEnabled,
       });
       if (retainedCheckpoint) return { execution: retainedFormat, checkpoint: retainedCheckpoint, normalizedSessionId: input.normalizedSessionId };
     }
@@ -752,6 +772,8 @@ export function buildNativeExecutionWithCheckpoint(input: {
         toolRefreshOnResume: input.toolRefreshOnResume,
         refreshTools: input.refreshTools,
         codeModeEnabled: input.codeModeEnabled,
+        interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled,
+        installableRoutinesEnabled: input.installableRoutinesEnabled,
       })
     : null;
   if (checkpoint)
@@ -778,6 +800,10 @@ export function nativeRuntimeContextsMatch(
   current: NativeRuntimeContextSnapshot,
   toolRefreshOnResume?: boolean,
 ): boolean {
+  if (liveAppContext(previous) !== liveAppContext(current)) return false;
+  // A live snapshot pins the contract only. A driver that retains yesterday's
+  // declarations cannot safely resume it without refreshing the tools.
+  if (liveAppContext(current) && !toolRefreshOnResume) return false;
   return previous.aggregateDigest === current.aggregateDigest ||
     (toolRefreshOnResume === true && canonicalNativeRuntimeContextDigest({ ...previous, mcp: current.mcp }) === current.aggregateDigest);
 }
@@ -802,6 +828,8 @@ export function rebindNativeSessionCheckpoint(input: {
   toolRefreshOnResume?: boolean;
   refreshTools?: boolean;
   codeModeEnabled?: boolean;
+  installableRoutinesEnabled?: boolean;
+  interactiveDecisionViewsEnabled?: boolean;
   lockedCurrentToolContractFingerprint?: unknown;
 }): PersistedNativeSession | null {
   if (input.refreshTools && input.toolRefreshOnResume !== true) return null;
@@ -818,7 +846,10 @@ export function rebindNativeSessionCheckpoint(input: {
   // result, so per-turn retirement can never release its runner state either.
   // Resuming would fail every later follow-up, so start fresh in the same
   // workspace, as that recovery does.
-  if (input.previousRun.errorCode === NATIVE_PROVIDER_TERMINAL_FAILED) return null;
+  if (
+    input.previousRun.errorCode === NATIVE_PROVIDER_TERMINAL_FAILED
+    || input.previousRun.errorCode === ACPX_STALLED_TOOL_ERROR_CODE
+  ) return null;
   if (input.previousRun.errorCode === GITHUB_REVIEW_SUPERSEDED) return null;
   if (input.previousRun.errorCode === NATIVE_RESTART_RECOVERY_BLOCKED) return null;
   if (input.previousRun.supersededByFreshContinuation === true) return null;
@@ -836,7 +867,12 @@ export function rebindNativeSessionCheckpoint(input: {
     nativeToolContractFingerprintForTarget(
       executionTargetKind,
       input.currentExecution.provider.kind,
-      { codeModeEnabled: input.codeModeEnabled === true },
+      {
+        codeModeEnabled: input.codeModeEnabled === true,
+        installableRoutinesEnabled: input.installableRoutinesEnabled === true,
+        interactiveDecisionViewsEnabled: input.interactiveDecisionViewsEnabled === true,
+        liveApps: usesLiveApps(input.currentExecution),
+      },
     );
   if (previousProfile.nativeToolContractFingerprint !== expectedToolContractFingerprint) {
     return null;

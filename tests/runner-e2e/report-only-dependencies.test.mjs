@@ -8,6 +8,10 @@ import { execFileSync } from 'node:child_process';
 import { parse } from 'yaml';
 import { prepareReportLock } from './prepare-report-lock.mjs';
 import { withReportingDependencies, reportingPnpmArguments } from './report-only-dependencies.mjs';
+// A Dependabot lockfile is not in tests/runner-e2e/report-lock.json yet. The pr-trusted
+// policy job verifies that it comes from a verified Dependabot commit, and the lockfile
+// refresh renews the proof after it merges. See .github/scripts/lockfile-trust.mjs.
+const pendingDependabotLock = process.env.PAPERCLIP_CI_PR_AUTHOR === 'dependabot[bot]';
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const grpc = '@grpc/grpc-js@1.14.5', photon = '@photon-ai/advanced-imessage@2.2.0';
 const canonical = { 'postgres@3.4.9': 'patches/postgres@3.4.9.patch' };
@@ -183,7 +187,7 @@ test('Server drizzle peer mismatch refuses before any reporting projection', () 
   const policyPath = path.join(root, 'tests/runner-e2e/report-lock.json'), policy = JSON.parse(await readFile(policyPath, 'utf8'));
   policy.outputSha256 = digest(lock); await writeFile(policyPath, JSON.stringify(policy));
 }));
-test('actual repository canonical reporting profile projects and restores real Source manifests', () => fixture(async root => {
+test.skipIf(pendingDependabotLock)('actual repository canonical reporting profile projects and restores real Source manifests', () => fixture(async root => {
   const lock = parse(await readFile(path.join(root, 'pnpm-lock.yaml'), 'utf8'));
   const inventory = Object.fromEntries(Object.entries(lock.patchedDependencies).map(([name, item]) => [name, item.path]));
   let entered = false;

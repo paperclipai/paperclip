@@ -4,7 +4,6 @@ import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import type { Agent, DecisionHistoryScope } from "@paperclipai/shared";
 import { attentionApi } from "@/api/attention";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
-import { useNavigate } from "@/lib/router";
 import { queryKeys } from "@/lib/queryKeys";
 import { DECISION_HISTORY_OUTCOME_OPTIONS, DECISION_HISTORY_SCOPE_OPTIONS, DEFAULT_DECISION_HISTORY_SCOPE } from "@/lib/coordinator-attention";
 import { CoordinatorDecisionReceipt as Receipt } from "@/components/coordinator/CoordinatorDecisionReceipt";
@@ -39,7 +38,6 @@ export function DecisionHistoryPanel({
   afterControls?: ReactNode;
   onReadyChange?: (ready: boolean) => void;
 }) {
-  const navigate = useNavigate();
   const [search, setSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [outcome, setOutcome] = useState("");
@@ -112,7 +110,7 @@ export function DecisionHistoryPanel({
     />}
     <div className="space-y-4">{[...groups].map(([label, entries]) => <section key={label} className="space-y-3">
       {label && <h3 className="text-sm font-medium text-muted-foreground">{label}</h3>}
-      {entries.map(item => <Receipt key={item.id} item={item} onOpen={navigate} userLabelMap={userLabelMap} showTimestamp />)}
+      {entries.map(item => <Receipt key={item.id} item={item} userLabelMap={userLabelMap} showTimestamp />)}
     </section>)}</div>
     {history.hasNextPage ? <Button variant="outline" disabled={history.isFetchingNextPage} onClick={() => void history.fetchNextPage()}>{history.isFetchingNextPage ? "Loading…" : "Load more decisions"}</Button> : null}
   </div>;

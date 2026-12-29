@@ -5,7 +5,7 @@ import { Link } from "@/lib/router";
 import type { Issue, ExecutionWorkspace } from "@paperclipai/shared";
 import { useQuery } from "@tanstack/react-query";
 import { executionWorkspacesApi } from "../api/execution-workspaces";
-import { environmentsApi } from "../api/environments";
+import { companyEnvironmentsQuery } from "../lib/company-environments-query";
 import { instanceSettingsApi } from "../api/instanceSettings";
 import { useCompany } from "../context/CompanyContext";
 import { queryKeys } from "../lib/queryKeys";
@@ -204,7 +204,6 @@ export function IssueWorkspaceCard({
     queryFn: () => instanceSettingsApi.getExperimental(),
   });
 
-  const environmentsEnabled = experimentalSettings?.enableEnvironments === true;
   // Managed-sandbox-only policy: the workspace path is a host filesystem path,
   // so the card omits it and keeps branch, repo, and environment. The gate fails
   // closed whenever the policy is unknown — in flight and also on a failed read
@@ -216,13 +215,7 @@ export function IssueWorkspaceCard({
     && Boolean(project?.executionWorkspacePolicy?.enabled);
 
   const workspace = issue.currentExecutionWorkspace as ExecutionWorkspace | null | undefined;
-  const { data: environments } = useQuery({
-    queryKey: queryKeys.environments.list(companyId!),
-    queryFn: () => environmentsApi.list(companyId!),
-    enabled: Boolean(companyId) && environmentsEnabled,
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
-  });
+  const { data: environments } = useQuery(companyEnvironmentsQuery(companyId));
 
   const {
     data: reusableExecutionWorkspaces,
@@ -256,12 +249,10 @@ export function IssueWorkspaceCard({
   const [draftSelection, setDraftSelection] = useState(currentSelection);
   const [draftExecutionWorkspaceId, setDraftExecutionWorkspaceId] = useState(issue.executionWorkspaceId ?? "");
   const currentReusableEnvironmentId = selectedReusableExecutionWorkspace?.config?.environmentId ?? null;
-  const currentEnvironmentId = environmentsEnabled
-    ? (
-        (currentSelection === "reuse_existing" && currentReusableEnvironmentId)
-        ?? workspace?.config?.environmentId
-      )
-    : null;
+  const currentEnvironmentId =
+    (currentSelection === "reuse_existing" && currentReusableEnvironmentId)
+    ?? workspace?.config?.environmentId
+    ?? null;
   const currentEnvironment =
     environments?.find((environment) => environment.id === currentEnvironmentId)
     ?? null;
@@ -403,7 +394,7 @@ export function IssueWorkspaceCard({
               <CopyableInline value={workspace.repoUrl} mono />
             </div>
           )}
-          {environmentsEnabled && currentEnvironmentId && (
+          {currentEnvironmentId && (
             <div className="text-muted-foreground" style={{ overflowWrap: "anywhere" }}>
               Environment: <span className="text-foreground">{currentEnvironment?.name ?? currentEnvironmentId}</span>
               {currentSelection === "reuse_existing" && currentReusableEnvironmentId === currentEnvironmentId

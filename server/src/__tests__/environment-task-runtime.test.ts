@@ -33,7 +33,7 @@ function database(value: ReturnType<typeof row> | null = row(), projectRows = [{
   const sets: Record<string, unknown>[] = [];
   const update: any = { set: (value: Record<string, unknown>) => { sets.push(value); return update; }, where: () => update,
     returning: async () => [{ id: leaseId, metadata: value?.lease.metadata, heartbeatRunId: value?.lease.heartbeatRunId }], then: (resolve: (value: unknown) => unknown) => Promise.resolve([]).then(resolve) };
-  const db = { select: () => query, update: () => update,
+  const db = { select: () => query, update: () => update, execute: async () => ({ rows: ownerRows }),
     transaction: vi.fn(async (write: (tx: Db) => Promise<unknown>) => write(db as unknown as Db)) };
   return { db: db as unknown as Db, query, sets, transaction: db.transaction };
 }
@@ -360,6 +360,85 @@ describe("plugin-provided Runner execution", () => {
     expect(environmentTaskOperationSchema.safeParse({ ...operation, path: "/arbitrary" }).success).toBe(false);
     expect(environmentTaskOperationSchema.safeParse({ kind: "archive_state", priorIdentity: identity, archiveKey: "../escape", resumeFrom: "prior" }).success).toBe(false);
   });
+  it("allows read_state without resumeFrom on an active reused lease while runnerTaskIdentity still holds a prior run identity, and accepts verified predecessor identities in the chain", async () => {
+    const prevLeaseId = "10000000-0000-4000-8000-000000000099";
+    const priorIdentity = {
+      runnerInstanceId: "runner",
+      environmentLeaseId: prevLeaseId,
+      runId: "prior-run",
+      normalizedSessionId: "session",
+      turnId: "prior-turn",
+      itemId: "prior-item",
+    };
+    const savedPriorIdentity = {
+      runnerId: priorIdentity.runnerInstanceId,
+      leaseId: prevLeaseId,
+      runId: "prior-run",
+      sessionId: "session",
+      turnId: "prior-turn",
+      itemId: "prior-item",
+    };
+    const value = row();
+    Object.assign(value.lease, { leasePolicy: "reuse_by_environment", issueId: "issue", executionWorkspaceId: null });
+    Object.assign(value.lease.metadata, {
+      agentId: "agent",
+      runnerTaskReused: true,
+      runnerTaskPreviousLeaseId: prevLeaseId,
+      runnerTaskIdentity: savedPriorIdentity,
+    });
+    const currentIdentity = {
+      runnerInstanceId: "runner",
+      environmentLeaseId: leaseId,
+      runId: "run",
+      normalizedSessionId: "session",
+      turnId: "turn-2",
+      itemId: "item-2",
+    };
+    const operation = { kind: "read_state" as const, identity: currentIdentity };
+    const result = { kind: "state", taskId: "attempt-1", state: { schema: "paperclip.runner.durable.state.v1", ...currentIdentity, lifecycle: "suspended" } };
+    const workers = worker(result);
+    await expect(executeEnvironmentTask(database(value).db, workers as never, { companyId: "company", leaseId, operation })).resolves.toEqual(result);
+    expect(workers.call).toHaveBeenCalledOnce();
+
+    // Reading an earlier run identity from a verified predecessor lease in the reusable-lease chain also succeeds.
+    const nextValue = row();
+    Object.assign(nextValue.lease, { leasePolicy: "reuse_by_environment", provider: "plugin:original:tasks", issueId: "issue", executionWorkspaceId: null });
+    Object.assign(nextValue.lease.metadata, {
+      agentId: "agent",
+      runnerTaskReused: true,
+      runnerTaskPreviousLeaseId: prevLeaseId,
+      runnerTaskIdentity: { ...submit.runner, runnerId: "runner", leaseId, sessionId: "session" },
+    });
+    const prevLeaseRow = {
+      id: prevLeaseId,
+      companyId: "company",
+      environmentId: "environment",
+      provider: "plugin:original:tasks",
+      providerLeaseId: "attempt-1",
+      leasePolicy: "reuse_by_environment",
+      issueId: "issue",
+      executionWorkspaceId: null,
+      metadata: { agentId: "agent", runnerTaskIdentity: savedPriorIdentity },
+    };
+    const chainWorkers = worker({ kind: "state", taskId: "attempt-1", state: { schema: "paperclip.runner.durable.state.v1", ...priorIdentity, lifecycle: "suspended" } });
+    await expect(executeEnvironmentTask(database(nextValue, undefined, [], [prevLeaseRow]).db, chainWorkers as never, {
+      companyId: "company",
+      leaseId,
+      operation: { kind: "read_state", identity: priorIdentity },
+    })).resolves.toMatchObject({ kind: "state" });
+
+    // Mismatched session or foreign run not in chain is still rejected.
+    await expect(executeEnvironmentTask(database(value).db, worker(result) as never, {
+      companyId: "company",
+      leaseId,
+      operation: { kind: "read_state", identity: { ...currentIdentity, normalizedSessionId: "other-session" } },
+    })).rejects.toThrow("identity mismatch");
+    await expect(executeEnvironmentTask(database(nextValue, undefined, [], [prevLeaseRow]).db, worker(result) as never, {
+      companyId: "company",
+      leaseId,
+      operation: { kind: "read_state", identity: { ...priorIdentity, runId: "foreign-run" } },
+    })).rejects.toThrow("identity mismatch");
+  });
   it.each(["retained", "expired"])("reads the exact successful warm owner's state during %s cleanup", async status => {
     const value = row();
     value.lease.status = status;
@@ -641,7 +720,7 @@ describe("plugin-provided Runner execution", () => {
     const value = row(); value.lease.status = "released"; value.environment!.config.pluginKey = "replacement";
     const workers = worker();
     await executeEnvironmentTask(database(value).db, workers as never, { companyId: "company", leaseId, operation: { kind: "stop" } });
-    expect(workers.call).toHaveBeenCalledWith("original", "environmentTask", expect.objectContaining({ config: {}, operation: { kind: "stop" } }), 15_000);
+    expect(workers.call).toHaveBeenCalledWith("original", "environmentTask", expect.objectContaining({ config: {}, operation: { kind: "stop" } }), 30_000);
   });
   it("keeps cleanup available after environment, run, and issue deletion", async () => {
     const value = row(); value.environment = null; value.run = null;
@@ -650,7 +729,7 @@ describe("plugin-provided Runner execution", () => {
       await executeEnvironmentTask(database(value).db, workers as never, { companyId: "company", leaseId, operation: { kind } });
       expect(workers.call).toHaveBeenCalledWith("original", "environmentTask", expect.objectContaining({
         config: {}, environmentId: null, runId: null, agentId: null, projectIds: [],
-      }), 15_000);
+      }), kind === "stop" ? 30_000 : 15_000);
     }
     await expect(executeEnvironmentTask(database(value).db, worker() as never, { companyId: "company", leaseId, operation: submit })).rejects.toThrow("not active");
   });
@@ -796,7 +875,7 @@ describe("plugin-provided Runner execution", () => {
     workers.call.mockRejectedValue(Object.assign(new JsonRpcCallError({ code: -32002, message: "private-credential",
       data: environmentTaskErrorCodeData(new PluginEnvironmentTaskError("runner_revision_mismatch")) }), { extra: "private-credential" }));
     const error = await executeEnvironmentTask(database().db, workers as never, { companyId: "company", leaseId, operation: submit }).catch(caught => caught);
-    expect(error.message).toBe("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying");
+    expect(error.message).toBe("The remote Runner is being updated to match this Paperclip version. Paperclip will check again automatically.");
     expect(readEnvironmentTaskErrorCode(error)).toBe("runner_revision_mismatch");
     expect(JSON.stringify({ ...error, message: error.message })).not.toContain("private-credential");
     expect(error.cause).toBeUndefined();
@@ -808,7 +887,12 @@ describe("plugin-provided Runner execution", () => {
     workers.call.mockRejectedValueOnce(new JsonRpcCallError({ code: -32003, message: "secret-provider-token-123" }));
     const timeoutError = await executeEnvironmentTask(database().db, workers as never, { companyId: "company", leaseId, operation: submit }).catch(caught => caught);
     expect(timeoutError.message).toBe("Plugin-provided Runner execution operation unavailable; reconcile the same task before retrying");
-    expect(timeoutError.pluginTaskError).toEqual({ operation: "submit", rpcErrorCode: "timeout" });
+    expect(timeoutError.pluginTaskError).toEqual({
+      operation: "submit",
+      rpcErrorCode: "timeout",
+      cause: "rpc_timeout",
+      retryable: true,
+    });
     expect(JSON.stringify({ ...timeoutError, message: timeoutError.message })).not.toContain("secret-provider-token-123");
     expect(timeoutError.cause).toBeUndefined();
 
@@ -822,6 +906,7 @@ describe("plugin-provided Runner execution", () => {
       operation: "submit",
       errorCode: "runner_revision_mismatch",
       rpcErrorCode: "worker_error",
+      retryable: true,
     });
     expect(JSON.stringify({ ...mismatchError, message: mismatchError.message })).not.toContain("secret-revision-token-456");
 
@@ -837,9 +922,117 @@ describe("plugin-provided Runner execution", () => {
       operation: "submit",
       rpcErrorCode: "worker_error",
       workspaceFailureReason: "storage_grant_unavailable",
+      retryable: false,
     });
     expect(JSON.stringify({ ...grantError, message: grantError.message })).not.toContain("secret-mount-token-789");
     expect(grantError.cause).toBeUndefined();
+  });
+  it("classifies closed-enum cause and retryability for describe/prepare/read_state RPC worker errors without leaking worker text", async () => {
+    const workers = worker();
+
+    workers.call.mockRejectedValueOnce(new JsonRpcCallError({
+      code: -32002,
+      message: "describe timed out after 10084ms while sending Bearer secret-token-describe",
+    }));
+    const timeoutErr = await executeEnvironmentTask(database().db, workers as never, {
+      companyId: "company",
+      leaseId,
+      operation: { kind: "describe" },
+    }).catch(caught => caught);
+    expect(timeoutErr.pluginTaskError).toEqual({
+      operation: "describe",
+      rpcErrorCode: "worker_error",
+      cause: "worker_timeout",
+      retryable: true,
+    });
+    expect(JSON.stringify({ ...timeoutErr, message: timeoutErr.message })).not.toContain("secret-token-describe");
+    expect(timeoutErr.cause).toBeUndefined();
+
+    workers.call.mockRejectedValueOnce(new JsonRpcCallError({
+      code: -32002,
+      message: "fetch failed: ECONNREFUSED internal-secret-host.local:8443",
+    }));
+    const transportErr = await executeEnvironmentTask(database().db, workers as never, {
+      companyId: "company",
+      leaseId,
+      operation: { kind: "describe" },
+    }).catch(caught => caught);
+    expect(transportErr.pluginTaskError).toEqual({
+      operation: "describe",
+      rpcErrorCode: "worker_error",
+      cause: "upstream_transport_error",
+      retryable: true,
+    });
+    expect(JSON.stringify({ ...transportErr, message: transportErr.message })).not.toContain("internal-secret-host");
+
+    workers.call.mockRejectedValueOnce(new JsonRpcCallError({
+      code: -32002,
+      message: "403 Forbidden for api_key=secret-provider-key",
+    }));
+    const authErr = await executeEnvironmentTask(database().db, workers as never, {
+      companyId: "company",
+      leaseId,
+      operation: { kind: "describe" },
+    }).catch(caught => caught);
+    expect(authErr.pluginTaskError).toEqual({
+      operation: "describe",
+      rpcErrorCode: "worker_error",
+      cause: "upstream_auth_error",
+      retryable: false,
+    });
+    expect(authErr.message).toContain("upstream_auth_error");
+    expect(JSON.stringify({ ...authErr, message: authErr.message })).not.toContain("secret-provider-key");
+
+    workers.call.mockRejectedValueOnce(new JsonRpcCallError({
+      code: -32001,
+      message: "missing capability for secret-tenant",
+    }));
+    const capabilityErr = await executeEnvironmentTask(database().db, workers as never, {
+      companyId: "company",
+      leaseId,
+      operation: { kind: "describe" },
+    }).catch(caught => caught);
+    expect(capabilityErr.pluginTaskError).toEqual({
+      operation: "describe",
+      rpcErrorCode: "capability_denied",
+      cause: "capability_denied",
+      retryable: false,
+    });
+    expect(capabilityErr.message).toContain("capability_denied");
+    expect(JSON.stringify({ ...capabilityErr, message: capabilityErr.message })).not.toContain("secret-tenant");
+
+    // Bare numbers in ports or paths (e.g. :403, /404/) must not disable retries
+    workers.call.mockRejectedValueOnce(new JsonRpcCallError({
+      code: -32002,
+      message: "connect ECONNREFUSED 127.0.0.1:403",
+    }));
+    const port403Err = await executeEnvironmentTask(database().db, workers as never, {
+      companyId: "company",
+      leaseId,
+      operation: { kind: "describe" },
+    }).catch(caught => caught);
+    expect(port403Err.pluginTaskError).toEqual({
+      operation: "describe",
+      rpcErrorCode: "worker_error",
+      cause: "upstream_transport_error",
+      retryable: true,
+    });
+
+    workers.call.mockRejectedValueOnce(new JsonRpcCallError({
+      code: -32002,
+      message: "worker failed on task 404 in batch 400",
+    }));
+    const bareNumberErr = await executeEnvironmentTask(database().db, workers as never, {
+      companyId: "company",
+      leaseId,
+      operation: { kind: "describe" },
+    }).catch(caught => caught);
+    expect(bareNumberErr.pluginTaskError).toEqual({
+      operation: "describe",
+      rpcErrorCode: "worker_error",
+      cause: "worker_exception",
+      retryable: true,
+    });
   });
   it("accepts PRP identity characters and length limits", () => {
     for (const field of ["runnerId", "leaseId", "runId", "sessionId", "turnId", "itemId"]) {

@@ -121,10 +121,79 @@ describe("Cursor rich notifications", () => {
     expect(restored[0]!.payload).toMatchObject({ revision: 17, steps: [{ stepId: steps[0]!.stepId, body: content }, ...Array.from({ length: 255 }, () => ({ body: "Done", status: "completed" }))] });
   });
 
-  it("preserves delegation role/model/task and native duration", async () => {
+  it("preserves delegation role/model/task, prompt, consistent childId, and native duration", async () => {
     const normalize = createCursorNotificationNormalizer({ workspacePath: await workspace(), turnId: "turn" });
     const [event] = await normalize("cursor/task", { toolCallId: "call", description: "Find references", prompt: "Search src", subagentType: { custom: "research" }, model: "model-1", agentId: "child-1", durationMs: 312 });
-    expect(event).toMatchObject({ eventType: "delegation.completed", payload: { children: [{ role: "research", model: "model-1", summary: "Find references", activitySummary: "Search src\nDuration: 312 ms" }] } });
+    expect(event).toMatchObject({
+      eventType: "delegation.completed",
+      itemId: cursorDelegationId("call"),
+      payload: {
+        delegationId: cursorDelegationId("call"),
+        children: [{
+          childId: cursorDelegationId("call"),
+          role: "research",
+          model: "model-1",
+          summary: "Find references",
+          prompt: "Search src",
+          activitySummary: "Duration: 312 ms",
+          result: null,
+        }],
+      },
+    });
+    expect(() => validateAcpxRichEvent(event!)).not.toThrow();
+  });
+
+  it("handles nested unspecified and named subagentType objects in cursor/task without throwing", async () => {
+    const normalize = createCursorNotificationNormalizer({ workspacePath: await workspace(), turnId: "turn" });
+    const [nestedUnspecified] = await normalize("cursor/task", {
+      toolCallId: "call-nested-unspecified",
+      description: "Read alpha.txt",
+      prompt: "Read alpha.txt",
+      subagentType: { custom: { unspecified: {} } },
+    });
+    expect(nestedUnspecified).toMatchObject({
+      eventType: "delegation.completed",
+      payload: {
+        children: [{
+          childId: cursorDelegationId("call-nested-unspecified"),
+          role: null,
+          summary: "Read alpha.txt",
+          prompt: "Read alpha.txt",
+          activitySummary: null,
+          result: null,
+        }],
+      },
+    });
+    expect(() => validateAcpxRichEvent(nestedUnspecified!)).not.toThrow();
+
+    const [namedKey] = await normalize("cursor/task", {
+      toolCallId: "call-named-key",
+      description: "Explore repo",
+      prompt: "List files",
+      subagentType: { explore: {} },
+    });
+    expect(namedKey).toMatchObject({
+      payload: { children: [{ role: "explore" }] },
+    });
+
+    const [nestedCustom] = await normalize("cursor/task", {
+      toolCallId: "call-nested-custom",
+      description: "Custom agent",
+      prompt: "Check logs",
+      subagentType: { custom: { reviewer: {} } },
+    });
+    expect(nestedCustom).toMatchObject({
+      payload: { children: [{ role: "reviewer" }] },
+    });
+
+    const [missingSubtype] = await normalize("cursor/task", {
+      toolCallId: "call-missing",
+      description: "No subtype",
+      prompt: "Do work",
+    });
+    expect(missingSubtype).toMatchObject({
+      payload: { children: [{ role: null }] },
+    });
   });
   it("verifies generated image references and refuses symlinks, escapes, directories and missing files", async () => {
     const root = await workspace();
@@ -271,9 +340,9 @@ describe("Cursor active-turn extension adapter", () => {
     });
     expect(() => validateAcpxRichEvent(started!)).not.toThrow();
 
-    // Delta tool_call_update in_progress preserves identity.
+    // Delta tool_call_update with synthetic "tool call" title preserves existing summary.
     const inProgress = track({
-      type: "tool_call", tag: "tool_call_update", toolCallId, status: "in_progress",
+      type: "tool_call", tag: "tool_call_update", toolCallId, title: "tool call", status: "in_progress",
     });
     expect(inProgress).toMatchObject({
       eventType: "delegation.updated",
@@ -286,9 +355,9 @@ describe("Cursor active-turn extension adapter", () => {
     });
     expect(() => validateAcpxRichEvent(inProgress!)).not.toThrow();
 
-    // Completed tool_call_update settles the delegation with duration.
+    // Completed tool_call_update with synthetic "tool call" title preserves summary and settles with duration.
     const toolDone = track({
-      type: "tool_call", tag: "tool_call_update", toolCallId, status: "completed",
+      type: "tool_call", tag: "tool_call_update", toolCallId, title: "tool call", status: "completed",
       rawOutput: { durationMs: 31898, isBackground: false },
     });
     expect(toolDone).toMatchObject({
@@ -307,17 +376,27 @@ describe("Cursor active-turn extension adapter", () => {
     });
     expect(() => validateAcpxRichEvent(toolDone!)).not.toThrow();
 
-    // cursor/task arrival uses the exact same delegationId and itemId.
+    // cursor/task arrival uses the exact same delegationId, itemId, and childId, with prompt separated from activitySummary.
     const [taskDone] = await normalize("cursor/task", {
       toolCallId,
       description: "Read alpha.txt for secret word",
       prompt: "Read the file `/tmp/ws/alpha.txt` and report its secret code word and line count.",
-      subagentType: { unspecified: {} },
+      subagentType: { custom: { unspecified: {} } },
+      agentId: "native-agent-uuid",
       durationMs: 31898,
     });
     expect(taskDone!.itemId).toBe(started!.itemId);
     expect(taskDone!.payload.delegationId).toBe(started!.payload.delegationId);
     expect(taskDone!.eventType).toBe("delegation.completed");
+    expect(taskDone!.payload.children).toMatchObject([{
+      childId: cursorDelegationId(toolCallId),
+      role: null,
+      summary: "Read alpha.txt for secret word",
+      prompt: "Read the file `/tmp/ws/alpha.txt` and report its secret code word and line count.",
+      activitySummary: "Duration: 31898 ms",
+      result: null,
+    }]);
+    expect(() => validateAcpxRichEvent(taskDone!)).not.toThrow();
   });
 
   it("keeps background Cursor task tool_call running until cursor/task settles it", () => {

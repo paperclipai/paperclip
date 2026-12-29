@@ -40,6 +40,10 @@ interface AttentionInteractionResolverProps {
   presentation?: "default" | "coordinator-decision";
   /** The card's audience line already names who may answer (PAP-767). */
   audienceStated?: boolean;
+  /** Called synchronously when a terminal resolution mutation starts, for optimistic UI. */
+  onResolving?: (optimistic?: { label?: string; outcome?: string }) => void;
+  /** Called if an optimistic resolution mutation fails so the card can roll back. */
+  onResolveFailed?: (error?: unknown) => void;
   /** Successful updates include partial item reviews; inspect status before settling the whole card. */
   onResolved?: (interaction?: IssueThreadInteraction) => void;
   /** Optional hydrated interaction already loaded by a batched endpoint (e.g. pending-questions). */
@@ -146,6 +150,8 @@ export function AttentionInteractionResolver({
   footerSlot,
   artifactRow,
   shareReviseDraft,
+  onResolving,
+  onResolveFailed,
   onResolved,
   initialInteraction,
 }: AttentionInteractionResolverProps) {
@@ -228,18 +234,24 @@ export function AttentionInteractionResolver({
         selectedOptionIds: input.selectedOptionIds,
         rememberAction: input.rememberAction,
       }),
+    onMutate: () => onResolving?.({ label: "Approved", outcome: "accepted" }),
+    onError: (err) => onResolveFailed?.(err),
     onSuccess: invalidate,
   });
 
   const rejectMutation = useMutation({
     mutationFn: (input: { interactionId: string; reason?: string }) =>
       issuesApi.rejectInteraction(issueId, input.interactionId, input.reason),
+    onMutate: () => onResolving?.({ label: "Rejected", outcome: "rejected" }),
+    onError: (err) => onResolveFailed?.(err),
     onSuccess: invalidate,
   });
 
   const respondMutation = useMutation({
     mutationFn: (input: { interactionId: string; answers: AskUserQuestionsAnswer[] }) =>
       issuesApi.respondToInteraction(issueId, input.interactionId, { answers: input.answers }),
+    onMutate: () => onResolving?.({ label: "Answered", outcome: "answered" }),
+    onError: (err) => onResolveFailed?.(err),
     onSuccess: invalidate,
   });
 
@@ -256,12 +268,16 @@ export function AttentionInteractionResolver({
       interactionId: string;
       decision: { value: unknown; summary: string };
     }) => issuesApi.submitInteractionDecision(issueId, input.interactionId, input.decision),
+    onMutate: () => onResolving?.({ label: "Submitted", outcome: "answered" }),
+    onError: (err) => onResolveFailed?.(err),
     onSuccess: invalidate,
   });
 
   const cancelMutation = useMutation({
     mutationFn: (input: { interactionId: string }) =>
       issuesApi.cancelInteraction(issueId, input.interactionId),
+    onMutate: () => onResolving?.({ label: "Cancelled", outcome: "cancelled" }),
+    onError: (err) => onResolveFailed?.(err),
     onSuccess: invalidate,
   });
 

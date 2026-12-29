@@ -223,8 +223,9 @@ async function syncCredentialBindings(
     actor: ActorInfo | undefined,
     accessContext:
       { issueId?: string | null; heartbeatRunId?: string | null } | undefined,
+    dbClient: Db | DbTransaction = db,
   ) {
-    return resolveConnectionGrantSecret(db, connection, grant, ref, {
+    return resolveConnectionGrantSecret(dbClient, connection, grant, ref, {
       consumerType: "tool_connection", consumerId: connection.id,
       actorType: actor?.actorType ?? "system", actorId: actor?.actorId ?? null,
       issueId: accessContext?.issueId, heartbeatRunId: accessContext?.heartbeatRunId,

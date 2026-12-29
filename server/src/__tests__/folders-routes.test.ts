@@ -64,11 +64,15 @@ describe("folder routes", () => {
       });
 
     expect(res.status).toBe(200);
-    expect(mockFolderService.moveItem).toHaveBeenCalledWith("company-1", {
-      kind: "routine",
-      itemId: "11111111-1111-4111-8111-111111111111",
-      folderId: "22222222-2222-4222-8222-222222222222",
-    });
+    expect(mockFolderService.moveItem).toHaveBeenCalledWith(
+      "company-1",
+      {
+        kind: "routine",
+        itemId: "11111111-1111-4111-8111-111111111111",
+        folderId: "22222222-2222-4222-8222-222222222222",
+      },
+      expect.objectContaining({ type: "board" }),
+    );
     expect(mockFolderService.moveFolder).not.toHaveBeenCalled();
   });
 });

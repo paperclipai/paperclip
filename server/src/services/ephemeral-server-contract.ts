@@ -19,6 +19,40 @@ import { logger } from "../middleware/logger.js";
 
 export { ephemeralServerEnabled };
 
+export function resolveValidatedDirectDatabaseUrl(
+  databaseUrl: string | undefined,
+  candidateUrl: string | undefined,
+): string | undefined {
+  if (!databaseUrl?.trim() || !candidateUrl?.trim()) return undefined;
+  let runtime: URL, listener: URL;
+  try {
+    runtime = new URL(databaseUrl);
+    listener = new URL(candidateUrl);
+  } catch {
+    return undefined;
+  }
+  const runtimeHost = runtime.searchParams.get("host") || runtime.hostname;
+  const listenerHost = listener.searchParams.get("host") || listener.hostname;
+  const runtimePort = runtime.searchParams.get("port") || runtime.port || "5432";
+  const listenerPort = listener.searchParams.get("port") || listener.port || "5432";
+  if (![runtime, listener].every(url => ["postgres:", "postgresql:"].includes(url.protocol))
+    || runtime.username !== listener.username
+    || runtime.password !== listener.password
+    || runtime.pathname !== listener.pathname
+    || runtimePort !== listenerPort
+    || runtime.searchParams.get("hostaddr") !== listener.searchParams.get("hostaddr")
+    || runtime.searchParams.get("dbname") !== listener.searchParams.get("dbname")
+    || runtime.searchParams.get("user") !== listener.searchParams.get("user")
+    || runtime.searchParams.get("password") !== listener.searchParams.get("password")
+    || !runtimeHost
+    || !listenerHost
+    || runtimeHost.replace(/-pooler(?=\.)/, "") !== listenerHost
+    || /pooler|pgbouncer/i.test(listenerHost)) {
+    return undefined;
+  }
+  return listener.href;
+}
+
 /** Validate before consumers can generate a replacement local identity. Error
  * messages name settings only, never credential values or connection URLs. */
 export function assertEphemeralServerConfig(config: Pick<Config, "databaseUrl" | "storageProvider">, env = process.env,
@@ -34,7 +68,7 @@ export function assertEphemeralServerConfig(config: Pick<Config, "databaseUrl" |
   if ((env.PAPERCLIP_DECISION_SIGNING_SECRET?.trim().length ?? 0) < 32) {
     refuse("a stable PAPERCLIP_DECISION_SIGNING_SECRET of at least 32 characters is required; preserve the existing decision key during migration");
   }
-  let runtime: URL, listener: URL;
+  let runtime: URL;
   const waiveListener = options.allowMissingListener === true && !env.PAPERCLIP_DATABASE_LISTEN_URL?.trim();
   const runtimeRequired = waiveListener ? "an external postgres DATABASE_URL is required"
     : "external DATABASE_URL and PAPERCLIP_DATABASE_LISTEN_URL are required";
@@ -44,15 +78,13 @@ export function assertEphemeralServerConfig(config: Pick<Config, "databaseUrl" |
     if (!["postgres:", "postgresql:"].includes(runtime.protocol)) refuse(runtimeRequired);
     return null;
   }
-  try { listener = new URL(env.PAPERCLIP_DATABASE_LISTEN_URL ?? ""); }
+  try { new URL(env.PAPERCLIP_DATABASE_LISTEN_URL ?? ""); }
   catch { return refuse("external DATABASE_URL and PAPERCLIP_DATABASE_LISTEN_URL are required"); }
-  if (![runtime, listener].every(url => ["postgres:", "postgresql:"].includes(url.protocol))
-    || runtime.username !== listener.username || runtime.password !== listener.password || runtime.pathname !== listener.pathname
-    || runtime.hostname.replace(/-pooler(?=\.)/, "") !== listener.hostname
-    || /pooler|pgbouncer/i.test(listener.hostname)) {
+  const validated = resolveValidatedDirectDatabaseUrl(config.databaseUrl, env.PAPERCLIP_DATABASE_LISTEN_URL);
+  if (!validated) {
     refuse("PAPERCLIP_DATABASE_LISTEN_URL must be a direct connection to the same database using the runtime role");
   }
-  return listener.href;
+  return validated!;
 }
 
 /** Findings that describe work in progress when a server stopped, not data

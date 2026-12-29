@@ -18,21 +18,40 @@ import {
 } from "./decision-view-host";
 
 const DEFAULT_INLINE_HEIGHT = 280;
+const FIT_CONTAINER_MAX_HEIGHT = 2400;
 
-const STYLE_VARIABLES: Array<[string, string]> = [
-  ["--color-background-primary", "--background"],
-  ["--color-background-secondary", "--muted"],
-  ["--color-card", "--card"],
-  ["--color-text-primary", "--foreground"],
-  ["--color-text-secondary", "--muted-foreground"],
-  ["--color-border-primary", "--border"],
-  ["--color-accent", "--primary"],
-  ["--color-accent-foreground", "--primary-foreground"],
-  ["--color-destructive", "--destructive"],
-  ["--font-sans", "--font-sans"],
-  ["--font-size-body", "--text-sm"],
-  ["--line-height-body", "--leading-normal"],
-  ["--border-radius-md", "--radius"],
+const STYLE_VARIABLES: Array<[string, string[]]> = [
+  ["--color-background-primary", ["--background"]],
+  ["--color-background-secondary", ["--muted"]],
+  ["--color-card", ["--card"]],
+  ["--color-elevated", ["--popover", "--card"]],
+  ["--color-surface-hover", ["--muted-highlight", "--muted"]],
+  ["--color-selected", ["--selected", "--muted-highlight", "--muted"]],
+  ["--color-text-primary", ["--foreground"]],
+  ["--color-text-secondary", ["--muted-foreground"]],
+  ["--color-border-primary", ["--border"]],
+  ["--color-border-strong", ["--input", "--border"]],
+  ["--color-accent", ["--primary"]],
+  ["--color-accent-foreground", ["--primary-foreground"]],
+  ["--color-interactive", ["--interactive", "--status-task-icon-in_progress"]],
+  ["--color-success", ["--success", "--status-task-icon-done"]],
+  ["--color-warning", ["--warning", "--status-task-icon-todo"]],
+  ["--color-review", ["--review", "--status-task-icon-in_review"]],
+  ["--color-destructive", ["--destructive"]],
+  ["--color-diff-add-fg", ["--diff-add-fg", "--status-task-icon-done"]],
+  ["--color-diff-add-bg", ["--diff-add-bg"]],
+  ["--color-diff-remove-fg", ["--diff-remove-fg", "--status-task-icon-blocked"]],
+  ["--color-diff-remove-bg", ["--diff-remove-bg"]],
+  ["--shadow-segment", ["--shadow-segment"]],
+  ["--motion-duration-fast", ["--motion-duration-fast"]],
+  ["--motion-ease-standard", ["--motion-ease-standard"]],
+  ["--scrollbar-thumb", ["--scrollbar-thumb"]],
+  ["--font-sans", ["--font-sans"]],
+  ["--font-mono", ["--font-mono", "--font-paper-mono"]],
+  ["--font-size-body", ["--text-sm"]],
+  ["--line-height-body", ["--leading-normal"]],
+  ["--border-radius-md", ["--radius"]],
+  ["--border-radius-sm", ["--radius-sm"]],
 ];
 
 function resolvedTheme(): "light" | "dark" {
@@ -45,9 +64,18 @@ function hostStyleVariables(): Record<string, string> {
   if (typeof document === "undefined") return {};
   const computed = getComputedStyle(document.documentElement);
   const variables: Record<string, string> = {};
-  for (const [specName, tokenName] of STYLE_VARIABLES) {
-    const value = computed.getPropertyValue(tokenName).trim();
-    if (value) variables[specName] = value;
+  for (const [specName, tokenCandidates] of STYLE_VARIABLES) {
+    for (const tokenName of tokenCandidates) {
+      const value = computed.getPropertyValue(tokenName).trim();
+      if (value) {
+        variables[specName] = value;
+        break;
+      }
+    }
+  }
+  const bodyFont = document.body ? getComputedStyle(document.body).fontFamily.trim() : "";
+  if (bodyFont) {
+    variables["--font-sans"] = bodyFont;
   }
   return variables;
 }
@@ -62,15 +90,18 @@ export interface DecisionViewFrameProps {
   resolvedValue?: unknown;
   defaultHeight?: number | null;
   displayMode?: McpAppDisplayMode;
+  /** When true, flex-shrink inside a bounded parent (e.g. composer takeover) instead of clamping at 640px. */
+  fitContainer?: boolean;
   onRequestDisplayMode?: (mode: McpAppDisplayMode) => void;
   onDraftChange?: (draft: DecisionViewDraft) => void;
   onDraftInvalid?: (reason: string) => void;
   className?: string;
 }
 
-function clampInlineHeight(value: number): number {
+function clampInlineHeight(value: number, fitContainer = false): number {
+  const max = fitContainer ? FIT_CONTAINER_MAX_HEIGHT : REQUEST_DECISION_VIEW_MAX_HEIGHT;
   return Math.min(
-    REQUEST_DECISION_VIEW_MAX_HEIGHT,
+    max,
     Math.max(REQUEST_DECISION_VIEW_MIN_HEIGHT, Math.ceil(value)),
   );
 }
@@ -78,12 +109,16 @@ function clampInlineHeight(value: number): number {
 function containerDimensionsFor(
   iframe: HTMLIFrameElement,
   mode: McpAppDisplayMode,
+  fitContainer = false,
 ): McpAppContainerDimensions {
   if (mode === "fullscreen") {
     return { height: iframe.clientHeight, width: iframe.clientWidth };
   }
   return {
-    maxHeight: REQUEST_DECISION_VIEW_MAX_HEIGHT,
+    maxHeight:
+      fitContainer && iframe.clientHeight > 0
+        ? iframe.clientHeight
+        : REQUEST_DECISION_VIEW_MAX_HEIGHT,
     ...(iframe.clientWidth ? { width: iframe.clientWidth } : {}),
   };
 }
@@ -102,13 +137,14 @@ export function DecisionViewFrame({
   resolvedValue = null,
   defaultHeight = null,
   displayMode = "inline",
+  fitContainer = false,
   onRequestDisplayMode,
   onDraftChange,
   onDraftInvalid,
   className,
 }: DecisionViewFrameProps) {
   const iframeRef = useRef<HTMLIFrameElement>(null);
-  const initialInlineHeight = clampInlineHeight(defaultHeight ?? DEFAULT_INLINE_HEIGHT);
+  const initialInlineHeight = clampInlineHeight(defaultHeight ?? DEFAULT_INLINE_HEIGHT, fitContainer);
   const [height, setHeight] = useState(initialInlineHeight);
   const [generation, setGeneration] = useState(0);
 
@@ -142,8 +178,8 @@ export function DecisionViewFrame({
     [html, data, media, readOnly, resolvedValue, displayMode],
   );
 
-  const latest = useRef({ displayMode, onRequestDisplayMode, onDraftChange, onDraftInvalid, readOnly });
-  latest.current = { displayMode, onRequestDisplayMode, onDraftChange, onDraftInvalid, readOnly };
+  const latest = useRef({ displayMode, fitContainer, onRequestDisplayMode, onDraftChange, onDraftInvalid, readOnly });
+  latest.current = { displayMode, fitContainer, onRequestDisplayMode, onDraftChange, onDraftInvalid, readOnly };
 
   const hostRef = useRef<ReturnType<typeof createDecisionViewHost> | null>(null);
   const canChangeDisplayMode = Boolean(onRequestDisplayMode);
@@ -161,7 +197,7 @@ export function DecisionViewFrame({
       theme: resolvedTheme(),
       displayMode: latest.current.displayMode,
       availableDisplayModes: canChangeDisplayMode ? [...MCP_APP_HOST_DISPLAY_MODES] : ["inline"],
-      containerDimensions: containerDimensionsFor(iframe, latest.current.displayMode),
+      containerDimensions: containerDimensionsFor(iframe, latest.current.displayMode, latest.current.fitContainer),
       locale: navigator.language,
       timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       platform: "web",
@@ -192,7 +228,7 @@ export function DecisionViewFrame({
       },
       onSizeChanged: ({ height: next }) => {
         if (typeof next === "number" && Number.isFinite(next) && next > 0) {
-          setHeight(clampInlineHeight(next));
+          setHeight(clampInlineHeight(next, latest.current.fitContainer));
         }
       },
     });
@@ -228,9 +264,13 @@ export function DecisionViewFrame({
       typeof ResizeObserver === "undefined"
         ? null
         : new ResizeObserver(() => {
-            if (latest.current.displayMode === "fullscreen") {
+            if (latest.current.displayMode === "fullscreen" || latest.current.fitContainer) {
               host.hostContextChanged({
-                containerDimensions: containerDimensionsFor(iframe, "fullscreen"),
+                containerDimensions: containerDimensionsFor(
+                  iframe,
+                  latest.current.displayMode,
+                  latest.current.fitContainer,
+                ),
               });
             }
           });
@@ -255,10 +295,10 @@ export function DecisionViewFrame({
     if (iframe) {
       hostRef.current?.hostContextChanged({
         displayMode,
-        containerDimensions: containerDimensionsFor(iframe, displayMode),
+        containerDimensions: containerDimensionsFor(iframe, displayMode, fitContainer),
       });
     }
-  }, [displayMode]);
+  }, [displayMode, fitContainer]);
 
   return (
     <SandboxedDocumentFrame
@@ -276,6 +316,7 @@ export function DecisionViewFrame({
       className={cn(
         "block w-full border-0 bg-transparent",
         displayMode === "fullscreen" && "h-full",
+        fitContainer && displayMode !== "fullscreen" && "min-h-0 flex-initial",
         className,
       )}
     />

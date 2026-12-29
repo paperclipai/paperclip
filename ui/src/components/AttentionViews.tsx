@@ -20,6 +20,7 @@ import {
   unassignedBannerText,
 } from "@/lib/attention-views";
 import { Link } from "@/lib/router";
+import { NeedsYouAnchor } from "@/components/coordinator/NeedsYouCardKit";
 import { timeAgo } from "@/lib/timeAgo";
 import { cn } from "@/lib/utils";
 
@@ -209,10 +210,12 @@ export function AttentionReceiptList({
                 <time dateTime={receipt.createdAt}>{timeAgo(receipt.createdAt)}</time>
               </p>
             </div>
-            {href && onOpen ? (
-              <Button type="button" variant="ghost" size="xs" onClick={() => onOpen(href)}>
-                Open
-                <ArrowUpRight className="h-3 w-3" />
+            {href ? (
+              <Button asChild variant="ghost" size="xs">
+                <NeedsYouAnchor href={href} onPlainClick={onOpen ? (event) => { event.preventDefault(); onOpen(href); } : undefined}>
+                  Open
+                  <ArrowUpRight className="h-3 w-3" />
+                </NeedsYouAnchor>
               </Button>
             ) : null}
             <Button

@@ -2295,21 +2295,7 @@ export function Secrets() {
 
         <TabsContent value="secrets" className="flex flex-col gap-3">
           <div data-canonical-toolbar="secrets" role="toolbar" aria-label="Secrets controls" className="flex flex-wrap items-center gap-2">
-            {uiRefresh ? (
-              <ToolbarSearch query={search} onQueryChange={setSearch} label="Search secrets" placeholder="Search all secrets" pageSearchTarget />
-            ) : (
-              <div className="relative w-full sm:w-64 md:w-80">
-                <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-                <Input
-                  value={search}
-                  onChange={(event) => setSearch(event.target.value)}
-                  placeholder="Search all secrets"
-                  className="pl-7 text-xs sm:text-sm"
-                  aria-label="Search secrets"
-                  data-page-search-target="true"
-                />
-              </div>
-            )}
+            <ToolbarSearch expandable query={search} onQueryChange={setSearch} label="Search secrets" placeholder="Search all secrets" pageSearchTarget />
             <SecretsFiltersPopover
               statusFilter={statusFilter}
               providerFilter={providerFilter}
@@ -3677,11 +3663,32 @@ function SecretsFiltersPopover({
   onProviderChange: (value: SecretProvider | "all") => void;
   onProvidedByChange: (value: ProvidedByFilter) => void;
 }) {
+  const activeFilterCount =
+    (statusFilter !== "current" ? 1 : 0) +
+    (providerFilter !== "all" ? 1 : 0) +
+    (providedByFilter !== "all" ? 1 : 0);
+
   return (
     <Popover>
       <PopoverTrigger asChild>
-        <Button variant="outline" size="sm">
-          <Filter className="mr-1 h-3.5 w-3.5" /> Filter
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          className="relative shrink-0"
+          title={activeFilterCount > 0 ? `Filters: ${activeFilterCount}` : "Filter"}
+          aria-label={activeFilterCount > 0 ? `Filter secrets (${activeFilterCount})` : "Filter secrets"}
+          data-active={activeFilterCount > 0 || undefined}
+        >
+          <Filter className="h-3.5 w-3.5" aria-hidden="true" />
+          {activeFilterCount > 0 ? (
+            <span
+              aria-hidden="true"
+              className={`absolute -right-1 -top-1 ${uiStyle("flex size-3.5 items-center justify-center rounded-full bg-primary text-(length:--text-nano) font-semibold text-primary-foreground", "count-badge count-compact count-filter")}`}
+            >
+              {activeFilterCount}
+            </span>
+          ) : null}
         </Button>
       </PopoverTrigger>
       <PopoverContent align="start" className="flex w-64 flex-col gap-4 p-3">

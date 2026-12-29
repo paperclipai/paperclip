@@ -39,6 +39,7 @@ connecting. Loopback consent succeeded locally; HTTPS still needs live proof.
 | Action | Scope and limits | Classification |
 | --- | --- | --- |
 | Hosted project/service listing and feature-flag reads | Actual discovered schemas; provider credential scope | Read for reviewed names |
+| Hosted `get-logs` | Deployment or service logs, using the provider's discovered schema and credential scope | Read; sensitive application data |
 | Other hosted actions | Actual discovered schemas; provider credential scope | Write or destructive |
 | Hosted `railway-agent` and `accept-deploy` | Disabled at discovery and denied at dispatch, including normalized aliases | Destructive; unavailable |
 | `paperclip-railway-list-projects`, `list-services`, `list-environments` | Explicit workspace ID for projects, project ID for services/environments; 1–100 results per page, cursor ≤512 characters | Read |
@@ -63,6 +64,11 @@ Dedicated operations verify that all supplied IDs belong to the same target.
 They do not narrow a workspace-wide credential to one service. Use provider
 access controls and explicit Paperclip action policies to constrain authorization.
 Hosted tool arguments and filters do not establish authorization boundaries.
+
+Read-only scripts can call the assigned hosted `get-logs` action with the
+same permissions as a direct call. For an existing connection, use **Refresh
+actions** to update its classification. Changed provider schemas still require
+catalog review.
 
 The broad hosted Railway agent can perform multiple internal operations; a
 request to read logs does not make it read-only. Staged changes accepted by

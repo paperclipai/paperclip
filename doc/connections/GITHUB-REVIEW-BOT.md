@@ -182,24 +182,20 @@ The execution records the configuration revision and event context used.
 
 ## Paperclip task completion
 
-Set the review task's completion rule in the agent's saved instructions or the
-bot's Settings. A review score controls the configured GitHub check separately;
-it does not automatically set the Paperclip task status.
+Review bots keep findings, assessments, recommendations, and follow-up with the
+author on the originating PR. They use inline comments for findings tied to the
+diff, the summary for findings without a line, and the original GitHub thread
+for replies. Replies and follow-up to GitHub issue conversations stay on the
+originating issue. Bots make design judgments independently and record material
+assumptions and limits in the assessment. Paperclip tracks the run internally.
 
-For a review-only assignment, you can use this instruction:
-
-> After a complete assessment of the current PR head is rated 5/5 and its
-> publication is confirmed, finish the Paperclip task with
-> reportedWorkDisposition=done. Include the publication link, reviewed commit,
-> score, coverage limits, and available check evidence. Do not wait for CI,
-> merge, or human approval to complete this review assignment. If CI results
-> are unavailable, say so; do not claim they passed.
-
-The GitHub prompts explain this rule when the configured assignment permits
-completion at 5/5. They retain explicit CI or merge requirements and configured
-below-5 tracking. A queued or uncertain publication, an incomplete assessment,
-or a changed head does not satisfy the example rule. Reuse an eligible confirmed
-assessment instead of publishing it again only to change status.
+Confirmed publication of a complete assessment of the current PR head finishes
+the advisory review at any score. The score determines the configured GitHub
+check result separately. The Paperclip task can finish when the assignment has
+no further requirements. Explicit CI or merge requirements, configured follow-up
+work, and required approvals still apply. A queued or uncertain publication,
+an incomplete assessment, or a changed head does not meet the completion rule.
+Reuse an eligible confirmed assessment when only the task status needs to change.
 
 A finite discussion reply can finish after confirmed publication when no assigned
 work remains. It does not need a new assessment or score. Use a response wait

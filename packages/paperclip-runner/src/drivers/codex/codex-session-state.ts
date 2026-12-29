@@ -1,6 +1,7 @@
 import { type CodexUsageBaseline, codexRunUsage } from "./codex-usage-baseline.js";
 import type { ProviderRateLimitSnapshot } from "../provider-rate-limits.js";
 import { workspaceRootsFor } from "../../tool-file-changes.js";
+import type { CodexSubagentMetadata } from "../../provider-events.js";
 import type {
   HarnessRuntimeRequest,
   HarnessSessionRecoveryOptions,
@@ -202,6 +203,10 @@ export abstract class CodexSessionState {
   notificationIdentityDiagnostics = 0;
   readonly lineageByThread = new Map<string, HarnessThreadLineageEntry>();
   readonly descendantThreadIds = new Set<string>();
+  readonly descendantOwnerTurnByThread = new Map<string, string>();
+  readonly descendantOwnerTurnByChildTurn = new Map<string, string>();
+  readonly restoredUnownedDescendants = new Set<string>();
+  readonly codexSubagents = new Map<string, CodexSubagentMetadata>();
   currentGoal: HarnessThreadGoal | null = null;
   interruptQueued = false;
   steerSequence = 0;
@@ -230,6 +235,7 @@ export abstract class CodexSessionState {
     lostAcceptedTurnId?: string | null;
     stalePendingRuntimeRequests?: HarnessRuntimeRequest[];
     lineage?: HarnessThreadLineageEntry[];
+    descendantOwnerTurns?: Record<string, string>;
     goal?: HarnessThreadGoal | null;
     sourceSequence: number;
     now: () => Date;
@@ -315,6 +321,35 @@ export abstract class CodexSessionState {
     }
     if (this.activeTurnId && this.terminalTurns.has(this.activeTurnId)) {
       this.activeTurnId = null;
+    }
+    if (input.descendantOwnerTurns) {
+      for (const [childId, ownerTurnId] of Object.entries(input.descendantOwnerTurns)) {
+        if (
+          childId.length === 0 ||
+          childId.length > 240 ||
+          childId === input.opened.threadId ||
+          typeof ownerTurnId !== "string" ||
+          ownerTurnId.length === 0 ||
+          ownerTurnId.length > 240 ||
+          this.descendantOwnerTurnByThread.size >= 4_096
+        ) {
+          continue;
+        }
+        this.descendantThreadIds.add(childId);
+        this.descendantOwnerTurnByThread.set(childId, ownerTurnId);
+      }
+    }
+    if (input.resumed) {
+      for (const threadId of this.lineageByThread.keys()) {
+        if (threadId === input.opened.threadId || this.descendantOwnerTurnByThread.has(threadId)) {
+          continue;
+        }
+        if (this.activeTurnId !== null && this.terminalTurns.size === 0) {
+          this.descendantOwnerTurnByThread.set(threadId, this.activeTurnId);
+        } else {
+          this.restoredUnownedDescendants.add(threadId);
+        }
+      }
     }
     this.awaitingProviderTurn = input.awaitingProviderTurn === true && this.activeTurnId === null
       && this.result === null && this.terminalTurns.size > 0;

@@ -1,12 +1,12 @@
 // @vitest-environment jsdom
-import { act, Profiler, type ComponentType } from "react";
+import { act, Profiler } from "react";
 import { createRoot } from "react-dom/client";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { agentCompanySkillsListQueryOptions } from "./agent-detail/overview-queries";
 import { CompanySkills } from "./CompanySkills";
-import { CompanySkills as ProductionCompanySkills } from "./CompanySkills.production";
 
 const ERROR = "This file points outside the project, so Paperclip doesn't use it.";
 const skill = {
@@ -29,8 +29,7 @@ vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 
 afterEach(() => { document.body.innerHTML = ""; });
 
-it.each<[string, ComponentType]>([["current", CompanySkills], ["production", ProductionCompanySkills]])(
-  "shows why a link is not used, and keeps the loaded file after any other error, on the %s page", async (_name, Page) => {
+it("shows why a link is not used, and keeps the loaded file after any other error", async () => {
     let refused = false;
     let failing = false;
     let failures = 0;
@@ -62,7 +61,7 @@ it.each<[string, ComponentType]>([["current", CompanySkills], ["production", Pro
         <MemoryRouter initialEntries={["/skills/example/files/SKILL.md?tab=files"]}>
           <Navigate />
           <TooltipProvider>
-            <Routes><Route path="/skills/*" element={<Page />} /></Routes>
+            <Routes><Route path="/skills/*" element={<CompanySkills />} /></Routes>
           </TooltipProvider>
         </MemoryRouter>
       </QueryClientProvider>,
@@ -413,6 +412,195 @@ it("keeps disk-backed local_path SKILL.md reads live via /files?path=SKILL.md in
     { timeout: 5000 },
   );
   expect(requestedUrls).toContain("/api/companies/company-1/skills/skill-1/files?path=SKILL.md");
+
+  await act(async () => root.unmount());
+}, 60_000);
+
+it("keeps an in-flight /skills?view=list request alive across navigation into AgentSkillsTab", async () => {
+  let resolveList!: (response: Response) => void;
+  let listAborted = false;
+  const listUrls: string[] = [];
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+  vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+  vi.stubGlobal("fetch", async (input: string, init?: RequestInit) => {
+    const url = new URL(input, "http://localhost");
+    const reply = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+    if (url.pathname === "/api/companies/company-1/skills") {
+      listUrls.push(`${url.pathname}${url.search}`);
+      init?.signal?.addEventListener("abort", () => {
+        listAborted = true;
+      });
+      return new Promise<Response>((resolve, reject) => {
+        resolveList = resolve;
+        init?.signal?.addEventListener("abort", () => {
+          reject(new DOMException("Aborted", "AbortError"));
+        });
+      });
+    }
+    if (url.pathname.endsWith("/folders")) return reply({ folders: [], unfiledCount: 1, allCount: 1 });
+    return reply([]);
+  });
+
+  function AgentSkillsObserver() {
+    const { data } = useQuery(agentCompanySkillsListQueryOptions({ companyId: "company-1" }));
+    return <div data-testid="observer-count">{data?.length ?? "loading"}</div>;
+  }
+
+  let go: (to: string) => void = () => {};
+  const Navigate = () => { go = useNavigate(); return null; };
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  await act(async () =>
+    root.render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={["/skills?tab=installed"]}>
+          <Navigate />
+          <TooltipProvider>
+            <Routes>
+              <Route path="/skills/*" element={<CompanySkills />} />
+              <Route path="/agents/agent-1/skills" element={<AgentSkillsObserver />} />
+            </Routes>
+          </TooltipProvider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    ),
+  );
+
+  await vi.waitFor(() => {
+    expect(listUrls).toEqual(["/api/companies/company-1/skills?view=list"]);
+  });
+
+  await act(async () => go("/agents/agent-1/skills"));
+  expect(listAborted).toBe(false);
+  expect(listUrls).toEqual(["/api/companies/company-1/skills?view=list"]);
+
+  await act(async () => {
+    resolveList(new Response(JSON.stringify([skill]), { status: 200, headers: { "content-type": "application/json" } }));
+  });
+
+  await vi.waitFor(async () => {
+    await act(async () => {});
+    expect(host.querySelector('[data-testid="observer-count"]')?.textContent).toBe("1");
+  });
+  expect(listUrls).toEqual(["/api/companies/company-1/skills?view=list"]);
+
+  await act(async () => root.unmount());
+}, 60_000);
+
+it("keeps connected-app reviews off the Installed tab, shows a pending badge on the Review tab, and renders the grouped review queue on ?tab=review", async () => {
+  const mcpSkills = [
+    {
+      id: "mcp-1",
+      connectionId: "conn-1",
+      appName: "Linear",
+      name: "linear-triage",
+      description: "Triage incoming issues in Linear.",
+      skillUri: "skill://linear-triage/SKILL.md",
+      status: "pending_review",
+      statusReason: "new",
+      manifestDigest: `sha256:${"a".repeat(64)}`,
+      fileCount: 2,
+      totalBytes: 2048,
+      requestedTools: ["Bash(linear:*)"],
+      allowedToolsApproved: false,
+      nameCollision: false,
+      reviewedAt: null,
+      lastSeenAt: "2026-01-02T00:00:00.000Z",
+    },
+    {
+      id: "mcp-2",
+      connectionId: "conn-2",
+      appName: "Hugging Face",
+      name: "hf-cli",
+      description: "Hugging Face Hub CLI.",
+      skillUri: "skill://hf-cli/SKILL.md",
+      status: "pending_review",
+      statusReason: "changed",
+      manifestDigest: `sha256:${"b".repeat(64)}`,
+      fileCount: 1,
+      totalBytes: 1024,
+      requestedTools: [],
+      allowedToolsApproved: false,
+      nameCollision: false,
+      reviewedAt: null,
+      lastSeenAt: "2026-01-02T00:00:00.000Z",
+    },
+    {
+      id: "mcp-3",
+      connectionId: "conn-1",
+      appName: "Linear",
+      name: "release-notes",
+      description: "Draft release notes.",
+      skillUri: "skill://release-notes/SKILL.md",
+      status: "approved",
+      statusReason: null,
+      manifestDigest: `sha256:${"c".repeat(64)}`,
+      fileCount: 1,
+      totalBytes: 512,
+      requestedTools: [],
+      allowedToolsApproved: false,
+      nameCollision: false,
+      reviewedAt: "2026-01-01T12:00:00.000Z",
+      lastSeenAt: "2026-01-02T00:00:00.000Z",
+    },
+  ];
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  vi.stubGlobal("ResizeObserver", class { observe() {} unobserve() {} disconnect() {} });
+  vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+  vi.stubGlobal("fetch", async (input: string) => {
+    const url = new URL(input, "http://localhost");
+    const reply = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+    if (url.pathname.endsWith("/mcp-skills")) return reply({ skills: mcpSkills });
+    if (url.pathname.endsWith("/folders")) return reply({ folders: [], unfiledCount: 1, allCount: 1 });
+    if (url.pathname.endsWith("/skills")) return reply([skill]);
+    return reply([]);
+  });
+
+  let go: (to: string) => void = () => {};
+  const Navigate = () => { go = useNavigate(); return null; };
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  await act(async () =>
+    root.render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={["/skills"]}>
+          <Navigate />
+          <TooltipProvider>
+            <Routes><Route path="/skills/*" element={<CompanySkills />} /></Routes>
+          </TooltipProvider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    ),
+  );
+
+  // Installed tab shows the review badge count on the Review tab, but NOT the review list up top.
+  await vi.waitFor(
+    async () => {
+      await act(async () => {});
+      expect(host.querySelector("[data-skills-review-badge]")?.textContent).toBe("2");
+    },
+    { timeout: 5000 },
+  );
+  expect(host.textContent).not.toContain("linear-triage");
+  expect(host.textContent).not.toContain("Connected app skills");
+
+  // Navigating to the Review tab renders the redesigned grouped review view.
+  await act(async () => go("/skills?tab=review"));
+  await vi.waitFor(
+    async () => {
+      await act(async () => {});
+      expect(host.textContent).toContain("Skill reviews");
+      expect(host.textContent).toContain("linear-triage");
+      expect(host.textContent).toContain("hf-cli");
+      expect(host.textContent).toContain("release-notes");
+    },
+    { timeout: 5000 },
+  );
+  expect(host.textContent).toContain("Needs review");
+  expect(host.textContent).toContain("Reviewed");
 
   await act(async () => root.unmount());
 }, 60_000);

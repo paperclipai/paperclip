@@ -23,6 +23,7 @@ type QueuedRunSeed = {
   contextSnapshot: Record<string, unknown>;
   sessionIdBefore: string | null;
   continuationAttempt: number;
+  runnerProfileJson?: Record<string, unknown>;
   scheduledRetryAttempt?: number;
   scheduledRetryReason?: "transient_failure";
 };
@@ -79,6 +80,7 @@ type FreshIssueRunInput = {
   retryOfRunId: string | null;
   reconciledSourceRunId: string | null;
   reconciledRestoreRetryCount: number | null;
+  initialRunnerProfileJson?: Record<string, unknown>;
   resolveResponsibleUserId(): Promise<string>;
   recordContinuationDelivery(runId: string): Promise<void>;
 };
@@ -142,21 +144,41 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     const adoptedWakeIds = adopted.map((wake) => wake.id);
     if (requiredReceiptId && !adoptedWakeIds.includes(requiredReceiptId)) return undefined;
 
-    const primary = promotedPrimary ?? await store.saveReceipt({
-      kind: "insert",
-      seed: durableReceipt ? { ...receipt, id: durableReceipt.id, requestedAt: durableReceipt.requestedAt } : receipt,
-    });
+    const needsLegacyCommentFilter = Boolean(
+      input.queuedCommentRequestId || input.boardRetryReceiptId || handoffAgentId,
+    );
+    const canOverlapMilestoneNotify = Boolean(
+      !promotedPrimary && !durableReceipt && !needsLegacyCommentFilter,
+    );
+    const [primaryRes, milestoneRes, responsibleUserRes, sessionBeforeRes] = await Promise.allSettled([
+      promotedPrimary
+        ? Promise.resolve(promotedPrimary)
+        : store.saveReceipt({
+            kind: "insert",
+            seed: durableReceipt ? { ...receipt, id: durableReceipt.id, requestedAt: durableReceipt.requestedAt } : receipt,
+          }),
+      canOverlapMilestoneNotify ? store.notifyRunMilestones(issue.id) : Promise.resolve(),
+      input.resolveResponsibleUserId(),
+      input.explicitContinuationRunId ? Promise.resolve(null) : input.resolveSessionIdBefore(),
+    ]);
+    if (primaryRes.status === "rejected") throw primaryRes.reason;
+    const primary = primaryRes.value;
     if (!primary) return undefined;
+    if (milestoneRes.status === "rejected") throw milestoneRes.reason;
+    if (responsibleUserRes.status === "rejected") throw responsibleUserRes.reason;
+    if (sessionBeforeRes.status === "rejected") throw sessionBeforeRes.reason;
     let commentIds = [...new Set([
       ...adopted.flatMap((wake) => queuedCommentIdsFromWakePayload(wake.payload)),
       ...queuedCommentIdsFromRunContext(contextSnapshot),
     ])];
-    if (input.queuedCommentRequestId || input.boardRetryReceiptId || handoffAgentId) {
+    if (needsLegacyCommentFilter) {
       commentIds = await store.readUndeliveredLegacyCommentIds(issue.id, agentId, commentIds);
     }
-
-    await store.notifyRunMilestones(issue.id);
-    const responsibleUserId = await input.resolveResponsibleUserId();
+    if (!canOverlapMilestoneNotify) {
+      await store.notifyRunMilestones(issue.id);
+    }
+    const responsibleUserId = responsibleUserRes.value;
+    const sessionIdBefore = sessionBeforeRes.value;
     const scopedIssueId = readNonEmptyString(contextSnapshot.issueId);
     const run = await store.insertQueuedRun({
       ...(input.explicitContinuationRunId ? { id: input.explicitContinuationRunId } : {}),
@@ -169,8 +191,9 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       wakeupRequestId: primary.id,
       retryOfRunId: input.reconciledSourceRunId || input.retryOfRunId,
       contextSnapshot: adopted.length ? withQueuedCommentIdsInRunContext(contextSnapshot, commentIds, adoptedWakeIds) : contextSnapshot,
-      sessionIdBefore: input.explicitContinuationRunId ? null : await input.resolveSessionIdBefore(),
+      sessionIdBefore,
       continuationAttempt: input.continuationAttempt,
+      ...(input.initialRunnerProfileJson ? { runnerProfileJson: input.initialRunnerProfileJson } : {}),
       ...(input.reconciledRestoreRetryCount !== null ? {
         scheduledRetryAttempt: input.reconciledRestoreRetryCount,
         scheduledRetryReason: "transient_failure",

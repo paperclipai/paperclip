@@ -41,13 +41,17 @@ export function isLocalLoopbackOrigin(baseUrl: string | null): boolean {
 export function resolveTelegramTransportMode(
   webhookPublicBaseUrl: string | null,
   isSupportedWebhookBaseUrl: (baseUrl: string | null) => boolean,
+  hasExplicitWebhookPublicBaseUrl = true,
 ): "webhook" | "long_polling" | "unsupported_webhook_url" {
   if (!webhookPublicBaseUrl || isLocalLoopbackOrigin(webhookPublicBaseUrl)) {
     return "long_polling";
   }
-  return isSupportedWebhookBaseUrl(webhookPublicBaseUrl)
-    ? "webhook"
-    : "unsupported_webhook_url";
+  if (isSupportedWebhookBaseUrl(webhookPublicBaseUrl)) {
+    return "webhook";
+  }
+  return hasExplicitWebhookPublicBaseUrl
+    ? "unsupported_webhook_url"
+    : "long_polling";
 }
 
 type TelegramSetupOptions = {

@@ -1492,12 +1492,32 @@ Terminal states: `done`, `cancelled`
 | POST   | `/api/routine-triggers/public/:publicId/fire` | Fire webhook trigger from external system |
 | GET    | `/api/routines/:routineId/runs` | Run history (default 50) |
 | POST   | `/api/issues/:issueId/routine-suggestions` | Offer once to repeat the task you just finished as a routine (assignee agent only; experimental). See **Offer a routine after recurring work** in `SKILL.md` |
+| GET    | `/api/companies/:companyId/routine-templates` | Search the vetted installable routine template catalog with company connection readiness, suggested agent, and `alreadyInstalled` status (optional `q`, `category`, `connection`, `role`; requires `enableInstallableRoutines`) |
+| GET    | `/api/companies/:companyId/routine-templates/:ref` | Read one installable routine template in full (instructions, setup fields with auto-fill values, sample output, default policies, and connection status; `:ref` is slug or URL-encoded catalog key; requires `enableInstallableRoutines`) |
+| POST   | `/api/companies/:companyId/routine-templates/:ref/install` | Install a routine template into the company as a normal editable routine with schedule trigger (requires `enableInstallableRoutines`) |
+| POST   | `/api/issues/:issueId/routine-template-offers` | Post an inline, human-only routine template recommendation card on a task or chat (requires `enableInstallableRoutines`; prefer `recommend_routine_template` in Native Runner) |
+| POST   | `/api/issues/:issueId/routine-template-offers/:interactionId/accept` | Human-only acceptance of a routine template recommendation card (atomically installs the routine and settles the interaction) |
+| POST   | `/api/issues/:issueId/routine-template-offers/:interactionId/decline` | Human-only dismissal of a routine template recommendation card (`{ reason? }`) |
+| POST   | `/api/issues/:issueId/routine-template-offers/:interactionId/undo-decline` | Human-only reopen of a dismissed routine template recommendation card |
 
 Offer a routine after finishing recurring work (the person accepts or declines in the task conversation; you are not woken):
 
 ```
 POST /api/issues/{issueId}/routine-suggestions
 { "title": "Weekly competitor pricing summary", "instructions": "Check the pricing pages of Acme, Globex and Initech and summarize what changed since the last summary.", "cadence": { "frequency": "weekly", "dayOfWeek": "monday", "time": "09:00" }, "message": "Want me to put this summary together every Monday morning?" }
+```
+
+Recommend a vetted routine template inline (when `enableInstallableRoutines` is enabled; prefers `search_routine_templates` / `get_routine_template` / `recommend_routine_template` in Native Runner):
+
+```json
+POST /api/issues/{issueId}/routine-template-offers
+{
+  "templateRef": "hourly-pr-followup",
+  "reason": "Keeps open PR reviews and CI checks moving automatically every hour.",
+  "timezone": "America/Los_Angeles",
+  "setupValues": { "merge_mode": "ask" },
+  "idempotencyKey": "recommend:hourly-pr-followup:v1"
+}
 ```
 
 ### Areas and responsibilities
@@ -1820,7 +1840,7 @@ skill-file mutations and recovery-action resolution remain restricted.
 
 Paperclip Record Databases store persistent, company-scoped domain nouns (competitors, search queries, blog posts, candidates, leads, backlinks) inside lazy slash-path folders (`aeo/competitors`, `hiring/candidates`) — never confuse them with application PostgreSQL databases (`pnpm db:*`). Every record combines live-evolving typed columns (`text`, `number`, `boolean`, `select`, `multi_select`, `status`, `date`, `url`, `email`, `user`, `agent`, `relation` with automatic paired reverse columns, `files` backed by `assets`, `json`), idempotent `upsert` (`recordKey`, `externalRef`, or `naturalKeyColumns`), `expectedGeneration` Compare-And-Swap (`409 record_generation_conflict`), linked tasks, and a lazy-allocated revisioned Markdown page body ("Row = Page").
 
-All Record Databases REST routes, Native Runner `search_api` / `call_api` operations, and `npx paperclipai records` (`pc records`) CLI commands are **always active for agents** even when the `enableRecords` experimental Web UI toggle is off (`enableRecords` only gates the browser `/<prefix>/records/*` pages). In Native Runner `call_api`, pass the database UUID `id` as `:dbRef` whenever a database lives under a nested slash-path (`aeo/competitors`); direct HTTP/CLI callers may pass either the UUID or URL-encoded slash-path (`aeo%2Fcompetitors`).
+All Record Databases REST routes, Native Runner `search_api` / `call_api` operations, and `npx paperclipai records` (`pc records`) CLI commands are always active alongside the browser `/<prefix>/records/*` pages. In Native Runner `call_api`, pass the database UUID `id` as `:dbRef` whenever a database lives under a nested slash-path (`aeo/competitors`); direct HTTP/CLI callers may pass either the UUID or URL-encoded slash-path (`aeo%2Fcompetitors`).
 
 | Method | Path | Description |
 | ------ | ---- | ----------- |

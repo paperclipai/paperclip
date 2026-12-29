@@ -9,9 +9,9 @@ import {
   type ReactNode,
 } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import type { Issue, IssuePluginChatEmbed } from "@paperclipai/shared";
+import { isProviderApiPlacementAgent, type Issue, type IssuePluginChatEmbed } from "@paperclipai/shared";
 import { ApiError } from "@/api/client";
-import { environmentsApi } from "@/api/environments";
+import { companyEnvironmentsQuery } from "@/lib/company-environments-query";
 import { heartbeatsApi } from "@/api/heartbeats";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { pluginChatEmbedsApi } from "@/api/pluginChatEmbeds";
@@ -378,7 +378,7 @@ export function PluginChatEmbedProvider({
   if (needsDriverCheck) {
     for (const agentId of uniqueAgentIds) {
       const resolvedAgent = resolvedAgentsById.get(agentId);
-      if (!resolvedAgent) {
+      if (!resolvedAgent || isProviderApiPlacementAgent(resolvedAgent)) {
         agentEnvEntries.push(`${agentId}\t?`);
       } else if (resolvedAgent.defaultEnvironmentId == null) {
         anyAgentInherits = true;
@@ -400,13 +400,11 @@ export function PluginChatEmbedProvider({
       ? (instanceSettings.data?.defaultEnvironmentId ?? null)
       : null;
 
-  const environmentsQuery = useQuery({
-    queryKey: queryKeys.environments.list(companyId ?? "pending"),
-    queryFn: () => environmentsApi.list(companyId!),
-    enabled: Boolean(slotsReady && companyId && uniqueAgentIds.length > 0),
-    staleTime: 60_000,
-    refetchOnWindowFocus: false,
-  });
+  const environmentsQuery = useQuery(
+    companyEnvironmentsQuery(companyId, {
+      enabled: Boolean(slotsReady && uniqueAgentIds.length > 0),
+    }),
+  );
   const environmentsData =
     queryViewKind(environmentsQuery) !== "error" ? environmentsQuery.data : undefined;
 

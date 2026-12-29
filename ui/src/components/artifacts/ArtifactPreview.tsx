@@ -9,8 +9,9 @@ import { displayNameOf, subjectFromCompanyArtifact } from "@/components/artifact
 import { isCsvFile } from "@/lib/csv-preview";
 import { isHtmlPreview } from "@/lib/html-preview";
 import { isMarkdownAttachment } from "@/lib/issue-attachments";
+import { safeNavigableUrl } from "@/lib/safe-url";
 import { isPatchFile } from "@/lib/patch";
-import { loadAttachmentText } from "@/lib/text-preview";
+import { HTML_PREVIEW_MAX_BYTES, loadAttachmentText, TEXT_PREVIEW_MAX_BYTES } from "@/lib/text-preview";
 
 export type ArtifactPreviewKind = "media" | "text";
 
@@ -29,27 +30,33 @@ export function artifactPreviewKind(artifact: CompanyArtifact): ArtifactPreviewK
   return null;
 }
 
+export function artifactExternalUrl(artifact: CompanyArtifact): string | null {
+  return artifact.mediaKind === "pull_request" || artifact.mediaKind === "preview" ? safeNavigableUrl(artifact.url) : null;
+}
+
 const artifactKey = (artifact: CompanyArtifact) => `${artifact.source}:${artifact.id}`;
 
 function TextFilePreview({ artifact, name }: { artifact: CompanyArtifact; name: string }) {
   const contentPath = artifact.contentPath ?? "";
+  const contentType = artifact.contentType ?? "";
+  const isHtml = isHtmlPreview(contentType, name);
+  const maxBytes = isHtml ? HTML_PREVIEW_MAX_BYTES : TEXT_PREVIEW_MAX_BYTES;
   const content = useQuery({
     queryKey: ["artifact-text-preview", artifact.source, artifact.id, artifact.updatedAt],
-    queryFn: ({ signal }) => loadAttachmentText(contentPath, signal),
+    queryFn: ({ signal }) => loadAttachmentText(contentPath, signal, { maxBytes }),
   });
   const view = useQueryView(content);
   if (view.kind === "error") {
     return <QueryErrorState className="m-6" error={content.error} action="preview this file" onRetry={view.retry} retrying={view.isFetching} />;
   }
   if (content.data === undefined) return <p className="p-6 text-sm text-muted-foreground" role="status">Loading file…</p>;
-  const contentType = artifact.contentType ?? "";
   return (
     <TextAttachmentPreview
       title={name}
       text={content.data}
       markdown={isMarkdownAttachment({ contentType, originalFilename: name })}
       csv={isCsvFile(name, contentType)}
-      html={isHtmlPreview(contentType, name)}
+      html={isHtml}
       patch={isPatchFile(name, contentType)}
       downloadUrl={artifact.downloadPath ?? `${contentPath}?download=1`}
     />
@@ -90,8 +97,11 @@ export function useArtifactPreview() {
   }, []);
 
   const openTarget = useCallback(
-    (artifact: CompanyArtifact, siblings: CompanyArtifact[]): { to?: string; onClick?: () => void } =>
-      artifactPreviewKind(artifact) ? { onClick: () => open(artifact, siblings) } : { to: artifact.href },
+    (artifact: CompanyArtifact, siblings: CompanyArtifact[]): { to?: string; onClick?: () => void } => {
+      if (artifactPreviewKind(artifact)) return { onClick: () => open(artifact, siblings) };
+      const external = artifactExternalUrl(artifact);
+      return external ? { onClick: () => { window.open(external, "_blank", "noopener,noreferrer"); } } : { to: artifact.href };
+    },
     [open],
   );
 

@@ -1,7 +1,8 @@
 import { uiStyle } from "@/lib/ui-refresh";
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
-import { AlarmClock, Archive, ArrowRightLeft, Ban, Clock, MoreHorizontal, ExternalLink, RotateCcw, UserRound } from "lucide-react";
+import { AlarmClock, Archive, ArrowRightLeft, Ban, Clock, MoreHorizontal, ExternalLink, RotateCcw } from "lucide-react";
 import type { AttentionItem } from "@paperclipai/shared";
+import type { CompanyUserProfile } from "@/lib/company-members";
 import { Link } from "@/lib/router";
 import {
   attentionCanWithdraw,
@@ -15,6 +16,7 @@ import {
   attentionUserLabel,
   planStaleWithdraw,
 } from "@/lib/attention-close";
+import { Avatar, AvatarFallback, AvatarImage } from "./ui/avatar";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "./ui/dialog";
@@ -28,6 +30,7 @@ import {
   DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "./ui/dropdown-menu";
+import { deriveInitials } from "./Identity";
 import { IssueGroupHeader } from "./IssueGroupHeader";
 import { Textarea } from "./ui/textarea";
 
@@ -54,6 +57,7 @@ export interface AttentionCloseMenuProps {
   item: AttentionItem;
   currentUserId: string | null | undefined;
   userLabelMap?: ReadonlyMap<string, string> | null;
+  userProfileMap?: ReadonlyMap<string, CompanyUserProfile> | null;
   onWithdraw?: (item: AttentionItem, reason: string) => void;
   onArchive?: (item: AttentionItem) => void;
   onSnooze?: (item: AttentionItem, until: string) => void;
@@ -79,6 +83,7 @@ export function AttentionCloseMenu({
   item,
   currentUserId,
   userLabelMap,
+  userProfileMap,
   onWithdraw,
   onArchive,
   onSnooze,
@@ -118,6 +123,7 @@ export function AttentionCloseMenu({
             className={className ?? "text-muted-foreground"}
             aria-label="Close…"
             title="Close…"
+            data-attention-close-trigger=""
             data-attention-close-menu
             onClick={(event) => event.stopPropagation()}
           >
@@ -128,7 +134,7 @@ export function AttentionCloseMenu({
           {canWithdraw && (
             <DropdownMenuItem onSelect={() => setWithdrawOpen(true)} data-attention-close-mode="withdraw">
               <Ban className="h-4 w-4" />
-              Withdraw request…
+              Withdraw request
             </DropdownMenuItem>
           )}
           {canRestore && (
@@ -156,12 +162,18 @@ export function AttentionCloseMenu({
                 Transfer to…
               </DropdownMenuSubTrigger>
               <DropdownMenuSubContent>
-                {targets.map((target) => (
-                  <DropdownMenuItem key={target.userId} onSelect={() => transfer(target)}>
-                    <UserRound className="h-4 w-4" />
-                    @{target.label}
-                  </DropdownMenuItem>
-                ))}
+                {targets.map((target) => {
+                  const avatarUrl = userProfileMap?.get(target.userId)?.image ?? null;
+                  return (
+                    <DropdownMenuItem key={target.userId} onSelect={() => transfer(target)}>
+                      <Avatar size="xs" aria-hidden="true">
+                        {avatarUrl ? <AvatarImage src={avatarUrl} alt="" /> : null}
+                        <AvatarFallback>{deriveInitials(target.label)}</AvatarFallback>
+                      </Avatar>
+                      @{target.label}
+                    </DropdownMenuItem>
+                  );
+                })}
               </DropdownMenuSubContent>
             </DropdownMenuSub>
           )}

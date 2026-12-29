@@ -3,93 +3,83 @@ import { and, eq, isNull, sql, type SQL } from "drizzle-orm";
 import { activityLog, issueComments, issueReadStates, issueThreadInteractions, issues, routineRuns, type Db } from "@paperclipai/db";
 import { ISSUE_SUMMARIES_MAX_IDS } from "@paperclipai/shared";
 import {
+  boardIssueReadConditionForShape,
+  type BoardIssueReadShape,
+} from "./authorization.js";
+import {
   directHumanCommentCondition,
   humanCreatedIssueCondition,
   pendingUserRequestCondition,
   userParticipationActivityCondition,
 } from "./issue-participation.js";
 import { inboxVisibleForUserCondition, unreadForUserCondition } from "./issues.js";
+import { preparedStatements, supportsPreparedStatements } from "./prepared-statements.js";
 import { externalConversationStateSql } from "./slack-conversation-state.js";
 
-/** A bounded projection with the columns needed by task-read authorization. */
-export async function listIssueSummaries(
-  db: Db,
-  companyId: string,
-  ids: readonly string[],
-  readCondition: SQL<boolean>,
-) {
-  if (ids.length > ISSUE_SUMMARIES_MAX_IDS) throw new Error("Too many issue summary IDs");
-  if (ids.length === 0) return [];
-  const uniqueIds = [...new Set(ids)];
-  const rows = await db.select({
-    id: issues.id,
-    companyId: issues.companyId,
-    title: issues.title,
-    identifier: issues.identifier,
-    status: issues.status,
-    displayStatus: issueDisplayStatusSql(),
-    updatedAt: issues.updatedAt,
-    externalConversationState: externalConversationStateSql(),
-    projectId: issues.projectId,
-    parentId: issues.parentId,
-    executionRunId: issues.executionRunId,
-    assigneeAgentId: issues.assigneeAgentId,
-    assigneeUserId: issues.assigneeUserId,
-  }).from(issues).where(and(
-    eq(issues.companyId, companyId),
-    sql`${issues.id} = any(${sql.param(uniqueIds)}::uuid[])`,
-    isNull(issues.hiddenAt),
-    readCondition,
-  ));
-  const byId = new Map(rows.map((row) => [row.id, row]));
-  return uniqueIds.flatMap((id) => {
-    const row = byId.get(id);
-    return row ? [row] : [];
-  });
-}
+export type IssueSummaryReadShape = {
+  boardShape: BoardIssueReadShape;
+  userId: string;
+};
 
-/** Minimal projection for task-read authorization checks without display-status or chat subqueries. */
-export async function listIssueReadAuthzRows(
-  db: Db,
-  companyId: string,
-  ids: readonly string[],
-  readCondition: SQL<boolean>,
-) {
-  if (ids.length > ISSUE_SUMMARIES_MAX_IDS) throw new Error("Too many issue summary IDs");
-  if (ids.length === 0) return [];
-  const uniqueIds = [...new Set(ids)];
-  return db.select({
-    id: issues.id,
-    companyId: issues.companyId,
-    status: issues.status,
-    projectId: issues.projectId,
-    parentId: issues.parentId,
-    assigneeAgentId: issues.assigneeAgentId,
-    assigneeUserId: issues.assigneeUserId,
-  }).from(issues).where(and(
-    eq(issues.companyId, companyId),
-    sql`${issues.id} = any(${sql.param(uniqueIds)}::uuid[])`,
-    isNull(issues.hiddenAt),
-    readCondition,
-  ));
-}
+const issueSummariesByShapeStatement = preparedStatements(
+  (db: Db, shape: BoardIssueReadShape) =>
+    db
+      .select({
+        id: issues.id,
+        companyId: issues.companyId,
+        title: issues.title,
+        identifier: issues.identifier,
+        status: issues.status,
+        displayStatus: issueDisplayStatusSql(),
+        updatedAt: issues.updatedAt,
+        externalConversationState: externalConversationStateSql(),
+        projectId: issues.projectId,
+        parentId: issues.parentId,
+        executionRunId: issues.executionRunId,
+        assigneeAgentId: issues.assigneeAgentId,
+        assigneeUserId: issues.assigneeUserId,
+      })
+      .from(issues)
+      .where(and(
+        eq(issues.companyId, sql.placeholder("companyId")),
+        sql`${issues.id} = any(${sql.placeholder("ids")}::uuid[])`,
+        isNull(issues.hiddenAt),
+        boardIssueReadConditionForShape(shape, sql.placeholder("userId")),
+      ))
+      .prepare(`issue_summaries_list_${shape.replaceAll(":", "_")}`),
+);
 
-/** Counts stay on the server. Aggregate viewer facts once per readable task,
- * then evaluate the shared inbox rule without repeated comment/read lookups. */
-export async function listIssueNavigationState(
-  db: Db,
-  companyId: string,
-  ids: readonly string[],
+const issueReadAuthzRowsByShapeStatement = preparedStatements(
+  (db: Db, shape: BoardIssueReadShape) =>
+    db
+      .select({
+        id: issues.id,
+        companyId: issues.companyId,
+        status: issues.status,
+        projectId: issues.projectId,
+        parentId: issues.parentId,
+        assigneeAgentId: issues.assigneeAgentId,
+        assigneeUserId: issues.assigneeUserId,
+      })
+      .from(issues)
+      .where(and(
+        eq(issues.companyId, sql.placeholder("companyId")),
+        sql`${issues.id} = any(${sql.placeholder("ids")}::uuid[])`,
+        isNull(issues.hiddenAt),
+        boardIssueReadConditionForShape(shape, sql.placeholder("userId")),
+      ))
+      .prepare(`issue_read_authz_rows_${shape.replaceAll(":", "_")}`),
+);
+
+function buildIssueNavigationStateSql(
+  companyId: string | ReturnType<typeof sql.placeholder>,
+  requested: SQL,
   readCondition: SQL<boolean>,
-  userId: string,
+  userId: string | ReturnType<typeof sql.placeholder>,
 ) {
-  if (ids.length > ISSUE_SUMMARIES_MAX_IDS) throw new Error("Too many issue summary IDs");
-  const uniqueIds = [...new Set(ids)];
-  if (!uniqueIds.length) return new Map();
-  const requested = sql`${sql.param(uniqueIds)}::uuid[]`;
   const unread = unreadForUserCondition(
-    companyId,
-    userId,
+    companyId as string,
+    userId as string,
     {
       lastCommentAt: sql`issues.last_comment_at`,
       lastReadAt: sql`issues.last_read_at`,
@@ -97,14 +87,12 @@ export async function listIssueNavigationState(
     },
     { alreadyTouched: true },
   );
-  const rows = await db.execute<{
-    kind: string; id: string; unread: boolean; participant: boolean; recent_activity: boolean; archived: boolean; total: number; unread_count: number;
-  }>(sql`
+  return sql`
     with navigation_candidates as materialized (
       select ${issues.id}, ${issues.companyId}, ${issues.parentId}, ${issues.status},
         ${issues.conversationAgentId}, ${issues.createdByUserId}, ${issues.createdByAgentId},
         ${issues.assigneeUserId}, ${issues.createdAt}, ${issues.originKind}, ${issues.originRunId},
-        case when ${issues.id} = any(${requested}) then not (${inboxVisibleForUserCondition(companyId, userId)}) else false end as archived
+        case when ${issues.id} = any(${requested}) then not (${inboxVisibleForUserCondition(companyId as string, userId as string)}) else false end as archived
       from ${issues}
       where ${issues.companyId} = ${companyId} and ${issues.hiddenAt} is null
         and (${issues.id} = any(${requested}) or
@@ -141,7 +129,7 @@ export async function listIssueNavigationState(
       from non_direct_candidates as issues
       where issues.status not in ('done', 'cancelled')
         and not exists (select 1 from comment_participants cp where cp.id = issues.id)
-        and ${pendingUserRequestCondition(companyId, userId)}
+        and ${pendingUserRequestCondition(companyId as string, userId as string)}
     ), activity_participants as materialized (
       -- Skip activity_log probes for candidates that already qualified via
       -- direct ownership, direct human comments, or pending user requests.
@@ -152,7 +140,7 @@ export async function listIssueNavigationState(
         and exists (
           select 1 from ${activityLog}
           where ${activityLog.entityId} = c.id::text
-            and ${userParticipationActivityCondition(companyId, userId)}
+            and ${userParticipationActivityCondition(companyId as string, userId as string)}
         )
     ), navigation_participants as materialized (
       -- Mutually disjoint branches mirroring touchedByUserCondition /
@@ -290,7 +278,141 @@ export async function listIssueNavigationState(
     select 'children', c.parent_id, false, false, false, false, count(*)::int, count(*) filter (where s.unread)::int
       from navigation_candidates c left join navigation_state s on s.id = c.id
       where c.parent_id = any(${requested}) and c.conversation_agent_id is null group by c.parent_id
-  `);
+  `;
+}
+
+const issueNavigationStateByShapeStatement = preparedStatements(
+  (db: Db, shape: BoardIssueReadShape) => {
+    const companyIdPlaceholder = sql.placeholder("companyId");
+    const userIdPlaceholder = sql.placeholder("userId");
+    const requestedPlaceholder = sql`${sql.placeholder("ids")}::uuid[]`;
+    const body = buildIssueNavigationStateSql(
+      companyIdPlaceholder,
+      requestedPlaceholder,
+      boardIssueReadConditionForShape(shape, userIdPlaceholder),
+      userIdPlaceholder,
+    );
+    return db
+      .select({
+        kind: sql<string>`nav.kind`,
+        id: sql<string>`nav.id`,
+        unread: sql<boolean>`nav.unread`,
+        participant: sql<boolean>`nav.participant`,
+        recent_activity: sql<boolean>`nav.recent_activity`,
+        archived: sql<boolean>`nav.archived`,
+        total: sql<number>`nav.total`,
+        unread_count: sql<number>`nav.unread_count`,
+      })
+      .from(sql`(${body}) as nav`)
+      .prepare(`issue_navigation_state_${shape.replaceAll(":", "_")}`);
+  },
+);
+
+/** A bounded projection with the columns needed by task-read authorization. */
+export async function listIssueSummaries(
+  db: Db,
+  companyId: string,
+  ids: readonly string[],
+  readCondition: SQL<boolean>,
+  readShape?: IssueSummaryReadShape | null,
+) {
+  if (ids.length > ISSUE_SUMMARIES_MAX_IDS) throw new Error("Too many issue summary IDs");
+  if (ids.length === 0) return [];
+  const uniqueIds = [...new Set(ids)];
+  const rows = readShape && supportsPreparedStatements(db)
+    ? await issueSummariesByShapeStatement(db, readShape.boardShape).execute({
+        companyId,
+        ids: uniqueIds,
+        userId: readShape.userId,
+      })
+    : await db.select({
+        id: issues.id,
+        companyId: issues.companyId,
+        title: issues.title,
+        identifier: issues.identifier,
+        status: issues.status,
+        displayStatus: issueDisplayStatusSql(),
+        updatedAt: issues.updatedAt,
+        externalConversationState: externalConversationStateSql(),
+        projectId: issues.projectId,
+        parentId: issues.parentId,
+        executionRunId: issues.executionRunId,
+        assigneeAgentId: issues.assigneeAgentId,
+        assigneeUserId: issues.assigneeUserId,
+      }).from(issues).where(and(
+        eq(issues.companyId, companyId),
+        sql`${issues.id} = any(${sql.param(uniqueIds)}::uuid[])`,
+        isNull(issues.hiddenAt),
+        readCondition,
+      ));
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  return uniqueIds.flatMap((id) => {
+    const row = byId.get(id);
+    return row ? [row] : [];
+  });
+}
+
+/** Minimal projection for task-read authorization checks without display-status or chat subqueries. */
+export async function listIssueReadAuthzRows(
+  db: Db,
+  companyId: string,
+  ids: readonly string[],
+  readCondition: SQL<boolean>,
+  readShape?: IssueSummaryReadShape | null,
+) {
+  if (ids.length > ISSUE_SUMMARIES_MAX_IDS) throw new Error("Too many issue summary IDs");
+  if (ids.length === 0) return [];
+  const uniqueIds = [...new Set(ids)];
+  if (readShape && supportsPreparedStatements(db)) {
+    return issueReadAuthzRowsByShapeStatement(db, readShape.boardShape).execute({
+      companyId,
+      ids: uniqueIds,
+      userId: readShape.userId,
+    });
+  }
+  return db.select({
+    id: issues.id,
+    companyId: issues.companyId,
+    status: issues.status,
+    projectId: issues.projectId,
+    parentId: issues.parentId,
+    assigneeAgentId: issues.assigneeAgentId,
+    assigneeUserId: issues.assigneeUserId,
+  }).from(issues).where(and(
+    eq(issues.companyId, companyId),
+    sql`${issues.id} = any(${sql.param(uniqueIds)}::uuid[])`,
+    isNull(issues.hiddenAt),
+    readCondition,
+  ));
+}
+
+/** Counts stay on the server. Aggregate viewer facts once per readable task,
+ * then evaluate the shared inbox rule without repeated comment/read lookups. */
+export async function listIssueNavigationState(
+  db: Db,
+  companyId: string,
+  ids: readonly string[],
+  readCondition: SQL<boolean>,
+  userId: string,
+  readShape?: IssueSummaryReadShape | null,
+) {
+  if (ids.length > ISSUE_SUMMARIES_MAX_IDS) throw new Error("Too many issue summary IDs");
+  const uniqueIds = [...new Set(ids)];
+  if (!uniqueIds.length) return new Map();
+  const rows = readShape && readShape.userId === userId && supportsPreparedStatements(db)
+    ? await issueNavigationStateByShapeStatement(db, readShape.boardShape).execute({
+        companyId,
+        ids: uniqueIds,
+        userId,
+      })
+    : await db.execute<{
+        kind: string; id: string; unread: boolean; participant: boolean; recent_activity: boolean; archived: boolean; total: number; unread_count: number;
+      }>(buildIssueNavigationStateSql(
+        companyId,
+        sql`${sql.param(uniqueIds)}::uuid[]`,
+        readCondition,
+        userId,
+      ));
   const tasks = new Map(rows.filter(row => row.kind === "task").map(row => [row.id, row]));
   const children = new Map(rows.filter(row => row.kind === "children").map(row => [row.id, row]));
   return new Map(uniqueIds.map(id => [id, {

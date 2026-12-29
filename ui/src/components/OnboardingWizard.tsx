@@ -1,14 +1,14 @@
 import { uiStyle } from "@/lib/ui-refresh";
-import { ModelSourceMark } from "./onboarding/ModelSourceMark";
 import { selectOnboardingModel } from "../lib/onboarding-model-selection";
 import { useQueryView } from "@/components/QueryView";
 import type { AgentRunner, AgentRunnerChoice, AiConnectionBinding } from "@paperclipai/shared";
 import { needsClaudeSetupQualification, qualifyClaudeSetup } from "../lib/qualify-claude-setup";
-import { blocksAgentCreate, runOnboardingConnectionTest } from "../lib/onboarding-connection-test";
+import { blocksAgentCreate, resolveOnboardingRunner, resolveOnboardingUpdateRunner, runOnboardingConnectionTest } from "../lib/onboarding-connection-test";
 import { agentComputerAwaitsHire, agentComputerHostsLogin, useAgentComputerLogin } from "../lib/agent-computer-login";
-import { agentHarnessType, agentRunner, ANTIGRAVITY_GENERATED_MODEL_CATALOG, parseManagedAiHarnessChoiceId } from "@paperclipai/shared";
-import { PAPERCLIP_RUNNER_ACPX_PROFILES } from "@paperclipai/adapter-utils";
+import { agentHarnessType, ANTIGRAVITY_GENERATED_MODEL_CATALOG, parseManagedAiHarnessChoiceId } from "@paperclipai/shared";
+import { adapterAvailabilityQueryOptions } from "../adapters/adapters-query";
 import { adaptersApi, type AdapterInfo } from "../api/adapters";
+import { useAgentPrewarm } from "../hooks/useAgentPrewarm";
 import { healthApi } from "@/api/health";
 import { authApi } from "@/api/auth";
 import { cloudInferenceApi } from "@/api/cloud-inference";
@@ -18,15 +18,22 @@ import {
   shouldSkipEarlyOnboardingSetupDraft,
   type CloudTrialInferenceStatusCompat,
 } from "@/lib/cloud-trial-gate";
+import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
+import { companyAgentsQuery } from "@/lib/company-agents-query";
 import { aiProviderForAdapter } from "./ai-connections/AiConnectionField";
 import {
   buildManagedAiHarnessAdapterConfig,
+  findOnboardingAutoAssignManagedHarness,
+  isManagedPluginConnection,
   managedAiHarnessBinding,
   type ManagedAiHarnessOption,
 } from "./ai-connections/managed-harness";
 import { useConnectionModelsState } from "./ai-connections/useConnectionModels";
-import { useManagedAiHarnessChoices } from "./new-agent/ManagedAiHarnessTiles";
-import { OnboardingGatewaySetup } from "./onboarding/OnboardingGatewaySetup";
+import {
+  useManagedAiHarnessChoices,
+  useOnboardingAutoAssignManagedHarness,
+} from "./new-agent/ManagedAiHarnessTiles";
+import { OnboardingCloudProviderSetup, OnboardingGatewaySetup } from "./onboarding/OnboardingGatewaySetup";
 import { OnboardingManagedHarnessStep } from "./onboarding/OnboardingManagedHarnessStep";
 import { AppLogo } from "@/pages/apps/AppLogo";
 import { randomAgentAppearance, resolveAgentAppearance, agentAppearanceSchema } from "@paperclipai/shared";
@@ -76,6 +83,7 @@ import { agentsApi } from "../api/agents";
 import { approvalsApi } from "../api/approvals";
 import { agentChatsApi } from "../api/agentChats";
 import { environmentsApi } from "../api/environments";
+import { companyEnvironmentsQuery } from "../lib/company-environments-query";
 import { instanceSettingsApi } from "../api/instanceSettings";
 import {
   resolveAdapterTestEnvironmentId,
@@ -88,7 +96,6 @@ import { Dialog, DialogPortal } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { cn } from "../lib/utils";
 import { getUIAdapter, listUIAdapters } from "../adapters";
-import { isVisualAdapterChoice } from "../adapters/metadata";
 import { useDisabledAdaptersSync, useAdapterRegistryLoaded } from "../adapters/use-disabled-adapters";
 import { useAdapterCapabilities } from "../adapters/use-adapter-capabilities";
 import { getAdapterDisplay } from "../adapters/adapter-display-registry";
@@ -103,8 +110,8 @@ import {
   companyPrefixFromOnboardingPath,
   resolveRouteOnboardingOptions,
 } from "../lib/onboarding-route";
-import { useCloudInstance } from "../hooks/useCloudInstance";
-import { useCloudHarnessPolicy } from "../hooks/useCloudHarnessPolicy";
+import { useDeploymentHealth } from "../hooks/useDeploymentHealth";
+import { useHarnessPolicy } from "../hooks/useHarnessPolicy";
 import {
   AGENT_ARC_STEP_LABELS,
   AGENT_ARC_WIZARD_STEPS,
@@ -116,8 +123,13 @@ import {
 } from "./onboarding/Stepper";
 import { AgentPreview } from "./onboarding/AgentPreview";
 import { ModelSourceTiles, type CredentialMode } from "./onboarding/ModelSourceTiles";
-import { MobileDesktopNudge, useMobileOnboardingViewport } from "./onboarding/MobileDesktopNudge";
-import { cloudDesktopOnboardingUrl } from "../lib/cloud-onboarding-handoff";
+import {
+  getAntigravityAvailability,
+  resolveCoreModelSources,
+  toCoreModelSourceTile,
+} from "./onboarding/core-model-sources";
+import { useMobileOnboardingViewport } from "./onboarding/useMobileOnboardingViewport";
+import { OnboardingStepBannerSlot } from "./onboarding/OnboardingStepBannerSlot";
 import { FooterNav } from "./onboarding/FooterNav";
 import { OnboardingHeading } from "./onboarding/OnboardingPrimitives";
 import { DEFAULT_AGENT_ROLE } from "../lib/onboarding-agent-role";
@@ -400,9 +412,13 @@ function OnboardingWizardInner({
   // kept first so a future move inside the route tree needs no change here.
   const companyPrefix =
     matchedCompanyPrefix ?? companyPrefixFromOnboardingPath(location.pathname);
-  // Managed stacks create organizations on Cloud, so the route below never
-  // resolves into the create wizard there — see resolveRouteOnboardingOptions.
-  const cloudInstance = useCloudInstance();
+  // Hosts that manage company creation externally forbid POST /companies here,
+  // so the route below never resolves into the create wizard there.
+  const deploymentHealth = useDeploymentHealth();
+  const companyCreationLocalDisabled =
+    (deploymentHealth?.features?.companyCreation?.mode ?? "local") !== "local";
+  const managedRuntime = deploymentHealth?.features?.managedRuntime === true;
+  const trialInferenceAvailable = deploymentHealth?.features?.trialInferenceAvailable === true;
   const mobileOnboardingViewport = useMobileOnboardingViewport();
 
   // Support opening the wizard from a route (e.g. /onboarding or an existing
@@ -414,7 +430,7 @@ function OnboardingWizardInner({
           pathname: location.pathname,
           companyPrefix,
           companies,
-          cloudManaged: Boolean(cloudInstance),
+          cloudManaged: companyCreationLocalDisabled,
         });
   const effectiveOnboardingOpen =
     onboardingOpen || (routeOnboardingOptions !== null && !routeDismissed);
@@ -427,7 +443,7 @@ function OnboardingWizardInner({
   // expected to reject signed-out browsers.
   const disabledTypes = useDisabledAdaptersSync({ enabled: effectiveOnboardingOpen });
   const adapterRegistryLoaded = useAdapterRegistryLoaded({ enabled: effectiveOnboardingOpen });
-  const harnessPolicy = useCloudHarnessPolicy();
+  const harnessPolicy = useHarnessPolicy();
   const { data: allAdapters } = useQuery({
     queryKey: queryKeys.adapters.all,
     queryFn: () => adaptersApi.list(),
@@ -517,6 +533,7 @@ function OnboardingWizardInner({
   const [sourcePicked, setSourcePicked] = useState(Boolean(openedClaudeSessionId));
   const [selectedManagedHarnessKey, setSelectedManagedHarnessKey] = useState<string | null>(null);
   const [desktopNudgeDismissedFor, setDesktopNudgeDismissedFor] = useState<string | null>(null);
+  const [pluginStepBannerActive, setPluginStepBannerActive] = useState(false);
   const modelSourceContainer = useRef<HTMLDivElement>(null);
   const [setupNameConflict, setSetupNameConflict] = useState<string | null>(null);
   const [gatewayConnection, setGatewayConnection] = useState<{
@@ -567,13 +584,36 @@ function OnboardingWizardInner({
     string | null
   >((saved?.createdCompanyPrefix as string) ?? null);
   const [createdAgentId, setCreatedAgentId] = useState<string | null>((saved?.createdAgentId as string) ?? null);
-  const [setupAgentId, setSetupAgentId] = useState<string | null>((saved?.setupAgentId as string) ?? null);
+  useAgentPrewarm({
+    agentId: createdAgentId,
+    companyId: createdCompanyId,
+    source: "onboarding",
+    enabled: effectiveOnboardingOpen && Boolean(createdAgentId),
+  });
+  const [setupAgentId, setSetupAgentIdState] = useState<string | null>((saved?.setupAgentId as string) ?? null);
+  const setupAgentIdRef = useRef<string | null>(setupAgentId);
+  setupAgentIdRef.current = setupAgentId;
+  const setSetupAgentId = (
+    next: string | null | ((current: string | null) => string | null),
+  ) => {
+    if (typeof next === "function") {
+      setSetupAgentIdState((current) => {
+        const resolved = next(current);
+        setupAgentIdRef.current = resolved;
+        return resolved;
+      });
+    } else {
+      setupAgentIdRef.current = next;
+      setSetupAgentIdState(next);
+    }
+  };
   const [setupPrepared, setSetupPrepared] = useState(false);
   const [setupError, setSetupError] = useState(false);
   const [setupAttempt, setSetupAttempt] = useState(0);
   const preparingSetup = useRef(new Set<string>());
   const earlySetupTried = useRef(new Set<string>());
   const [restoredSetup, setRestoredSetup] = useState<Agent | null>(null);
+  const setupCreationRef = useRef<Promise<unknown>>(Promise.resolve());
   const setupSave = useRef<Promise<unknown>>(Promise.resolve());
 
   const routeCompanyIdRef = useRef<string | null>(null);
@@ -799,13 +839,12 @@ function OnboardingWizardInner({
   // managed-sandbox-only redirect (see AgentConfigForm.tsx:618-640). A render
   // must not throw, so a resolver error yields no login environment rather
   // than an error boundary.
-  const { data: loginEnvironmentList = [], isSuccess: loginEnvironmentsReady, isFetching: loginEnvironmentsFetching, isError: loginEnvironmentsFailed, refetch: refetchLoginEnvironments } = useQuery({
-    queryKey: createdCompanyId
-      ? queryKeys.environments.list(createdCompanyId)
-      : ["environments", "none"],
-    queryFn: () => environmentsApi.list(createdCompanyId!),
-    enabled: Boolean(createdCompanyId) && effectiveOnboardingOpen && step === 4,
-  });
+  const { data: loginEnvironmentList = [], isSuccess: loginEnvironmentsReady, isFetching: loginEnvironmentsFetching, isError: loginEnvironmentsFailed, refetch: refetchLoginEnvironments } = useQuery(
+    companyEnvironmentsQuery(createdCompanyId, {
+      enabled: effectiveOnboardingOpen && step === 4,
+      refetchOnWindowFocus: true,
+    }),
+  );
   const { data: instanceSettingsForLogin, isSuccess: loginSettingsReady, isFetching: loginSettingsFetching, isError: loginSettingsFailed, refetch: refetchLoginSettings } = useQuery({
     queryKey: queryKeys.instance.settings,
     queryFn: () => instanceSettingsApi.get(),
@@ -824,39 +863,62 @@ function OnboardingWizardInner({
     queryFn: () => authApi.getSession(),
     enabled: effectiveOnboardingOpen,
   });
-  const sessionOnboardingVariant =
-    (onboardingSession as { onboardingVariant?: string; browserAnalytics?: { onboardingVariant?: string } } | null | undefined)?.onboardingVariant ??
-    (onboardingSession as { browserAnalytics?: { onboardingVariant?: string } } | null | undefined)?.browserAnalytics?.onboardingVariant ??
-    null;
+  const sessionOnboardingVariant = onboardingSession?.onboardingVariant ?? null;
   const cloudTrialInferenceEnabled = experimentalSettingsForLogin?.enableCloudTrialInference === true;
   const cloudTrialStatusQueryEnabled =
     effectiveOnboardingOpen &&
     step >= 3 &&
     Boolean(createdCompanyId) &&
     (cloudTrialInferenceEnabled ||
-      Boolean(cloudInstance) ||
+      trialInferenceAvailable ||
       sessionOnboardingVariant === FREE_INFERENCE_ONBOARDING_VARIANT);
-  const { data: cloudTrialStatusRaw, isPending: cloudTrialStatusPending } = useQuery({
+  const {
+    data: cloudTrialStatusRaw,
+    isPending: cloudTrialStatusPending,
+    isError: cloudTrialStatusError,
+  } = useQuery({
     queryKey: queryKeys.cloudInference.status(createdCompanyId ?? "__none__"),
     queryFn: () => cloudInferenceApi.getStatus(createdCompanyId!),
     enabled: cloudTrialStatusQueryEnabled,
   });
-  const onboardingVariantPending =
-    (effectiveOnboardingOpen && onboardingSessionPending) ||
-    (cloudTrialStatusQueryEnabled && cloudTrialStatusPending);
   const cloudTrialStatus = cloudTrialStatusRaw as CloudTrialInferenceStatusCompat | undefined;
   const resolvedOnboardingVariant =
     cloudTrialStatus?.onboardingVariant
       ? getCloudTrialOnboardingVariant(cloudTrialStatus)
       : sessionOnboardingVariant ?? "baseline";
+  const trialConnectionsQueryEnabled =
+    cloudTrialStatusQueryEnabled &&
+    (cloudTrialInferenceEnabled ||
+      resolvedOnboardingVariant === FREE_INFERENCE_ONBOARDING_VARIANT);
+  const { data: trialConnections, isPending: trialConnectionsPending } = useQuery(
+    aiConnectionsQueryOptions(createdCompanyId, { enabled: trialConnectionsQueryEnabled }),
+  );
+  const hasModelProvider = (trialConnections?.connections ?? []).some(
+    (connection) => connection.status !== "revoked",
+  );
+  const cloudTrialStatusLoading =
+    (cloudTrialStatusQueryEnabled && cloudTrialStatusPending) ||
+    (trialConnectionsQueryEnabled && trialConnectionsPending);
+  const onboardingVariantPending =
+    (effectiveOnboardingOpen && onboardingSessionPending) ||
+    cloudTrialStatusLoading;
+  const resolvedCloudTrialModel = resolveCloudTrialModel(cloudTrialStatus?.defaultModel);
   const isFreeInferenceOnboarding =
     resolvedOnboardingVariant === FREE_INFERENCE_ONBOARDING_VARIANT &&
-    (!cloudTrialStatus ||
-      cloudTrialStatus.status === "not_issued" ||
-      cloudTrialStatus.status === "active");
+    !cloudTrialStatusError &&
+    !hasModelProvider &&
+    (!cloudTrialStatusQueryEnabled ||
+      cloudTrialStatusLoading ||
+      (cloudTrialStatus != null &&
+        (cloudTrialStatus.status === "not_issued" ||
+          cloudTrialStatus.status === "active") &&
+        Boolean(resolvedCloudTrialModel)));
   const canUseCloudTrialStarter =
     cloudTrialInferenceEnabled &&
+    !trialConnectionsPending &&
+    !hasModelProvider &&
     Boolean(cloudTrialStatus) &&
+    Boolean(resolvedCloudTrialModel) &&
     (cloudTrialStatus?.status === "not_issued" || cloudTrialStatus?.status === "active");
   const [startingCloudTrial, setStartingCloudTrial] = useState(false);
   const trackedTrialExposureCompaniesRef = useRef<Set<string>>(new Set());
@@ -886,6 +948,13 @@ function OnboardingWizardInner({
       if (!agentId) {
         const hireName = agentName.trim() || AGENT_ROLE_LABELS[agentRole];
         const trialModel = resolveCloudTrialModel(cloudTrialStatus?.defaultModel);
+        if (!trialModel) {
+          setError("Starter inference is unavailable because no trial model is configured. Connect a model provider to continue.");
+          if (step === 3) {
+            setStep(4);
+          }
+          return;
+        }
         await setupSave.current.catch(() => {});
         const hire = await agentsApi.hire(createdCompanyId, {
           ...(setupAgentId ? { setupAgentId } : {}),
@@ -967,6 +1036,7 @@ function OnboardingWizardInner({
       setStartingCloudTrial(false);
     }
   }
+  const adapterNeedsNoManagedSandbox = getCapabilities(adapterType).needsNoManagedSandbox === true;
   const loginEnvironmentResolution = useMemo(() => {
     try {
       return { environmentId: resolveAdapterTestEnvironmentId({
@@ -976,6 +1046,7 @@ function OnboardingWizardInner({
         managedSandboxOnly: experimentalSettingsForLogin?.enableManagedSandboxOnly === true,
         managedSandboxEnvironmentId: resolveManagedSandboxEnvironmentId(loginEnvironmentList),
         visibleEnvironmentIds: loginEnvironmentList.map((environment) => environment.id),
+        needsNoManagedSandbox: adapterNeedsNoManagedSandbox,
       }), error: null };
     } catch (error) {
       return { environmentId: null, error: error instanceof Error ? error.message : "Could not resolve the execution environment." };
@@ -985,12 +1056,12 @@ function OnboardingWizardInner({
     instanceSettingsForLogin?.defaultEnvironmentId,
     loginEnvironmentList,
     experimentalSettingsForLogin?.enableManagedSandboxOnly,
+    adapterNeedsNoManagedSandbox,
   ]);
   const resolvedLoginEnvironmentId = loginEnvironmentResolution.environmentId;
   const loginEnvironmentSettingsReady = loginEnvironmentsReady && loginSettingsReady && loginPolicyReady;
   const runnerDiscovery = useQuery({
-    queryKey: queryKeys.adapters.availability(createdCompanyId, resolvedLoginEnvironmentId),
-    queryFn: () => adaptersApi.list({ companyId: createdCompanyId!, environmentId: resolvedLoginEnvironmentId }),
+    ...adapterAvailabilityQueryOptions(createdCompanyId, resolvedLoginEnvironmentId),
     enabled: Boolean(createdCompanyId) && effectiveOnboardingOpen && step === 4
       && loginEnvironmentSettingsReady,
   });
@@ -1203,38 +1274,22 @@ function OnboardingWizardInner({
 
   const isAntigravity = adapterType === "antigravity_runtime";
   const requestAdapterType = isAntigravity ? "paperclip_runner" : adapterType;
-  const nativeRunnerAdapter = (runnerDiscovery.data ?? allAdapters)?.find(
-    (adapter) =>
-      adapter.type === "paperclip_runner" &&
-      adapter.loaded &&
-      !adapter.disabled &&
-      adapter.supportedRunners?.length !== 0,
-  );
-  const antigravityQualified = PAPERCLIP_RUNNER_ACPX_PROFILES.some(
-    (profile) => profile.value === "antigravity" && profile.qualified,
-  );
-  const antigravityCandidate = nativeRunnerAdapter?.candidateHarnesses?.find(
-    (candidate) => candidate.agent === "antigravity",
-  );
-  const antigravityAvailable =
-    (!cloudInstance || harnessPolicy.isCloudRunnerProviderAllowed("antigravity")) &&
-    Boolean(nativeRunnerAdapter) &&
-    (!nativeRunnerAdapter?.supportedAdapters || nativeRunnerAdapter.supportedAdapters.includes("antigravity_runtime")) &&
-    (antigravityQualified || Boolean(antigravityCandidate));
+  const {
+    candidate: antigravityCandidate,
+    available: antigravityAvailable,
+  } = getAntigravityAvailability(runnerDiscovery.data ?? allAdapters, {
+    harnessPolicy,
+  });
 
-  const recommendedAdapters = useMemo(() => {
-    const listed = listUIAdapters()
-      .filter((a) =>
-        isOnboardingAdapterType(a.type) &&
-        !disabledTypes.has(a.type) &&
-        isVisualAdapterChoice(a.type)
-      )
-      .map((a) => ({ ...getAdapterDisplay(a.type), type: a.type }));
-    if (antigravityAvailable) {
-      listed.push({ ...getAdapterDisplay("antigravity_runtime"), type: "antigravity_runtime" });
-    }
-    return listed;
-  }, [disabledTypes, antigravityAvailable]);
+  const recommendedAdapters = useMemo(
+    () =>
+      resolveCoreModelSources({
+        adapters: runnerDiscovery.data ?? allAdapters,
+        harnessPolicy,
+        disabledTypes,
+      }),
+    [runnerDiscovery.data, allAdapters, harnessPolicy, disabledTypes],
+  );
   const offeredSourceTypes = useMemo(() => new Set(recommendedAdapters.map((a) => a.type)), [recommendedAdapters]);
   const availableManagedBaseHarnesses = useMemo(() => {
     const listedAdapters = runnerDiscovery.data ?? allAdapters;
@@ -1246,7 +1301,7 @@ function OnboardingWizardInner({
             !adapter.disabled &&
             adapter.supportedRunners?.length !== 0 &&
             !disabledTypes.has(adapter.type) &&
-            (!cloudInstance || harnessPolicy.isCloudHarnessAllowed(adapter.type)),
+            harnessPolicy.isCloudHarnessAllowed(adapter.type),
         )
         .map((adapter) => adapter.type);
     }
@@ -1254,15 +1309,39 @@ function OnboardingWizardInner({
       .filter(
         (adapter) =>
           !disabledTypes.has(adapter.type) &&
-          (!cloudInstance || harnessPolicy.isCloudHarnessAllowed(adapter.type)),
+          harnessPolicy.isCloudHarnessAllowed(adapter.type),
       )
       .map((adapter) => adapter.type);
-  }, [allAdapters, cloudInstance, disabledTypes, harnessPolicy, runnerDiscovery.data]);
+  }, [allAdapters, disabledTypes, harnessPolicy, runnerDiscovery.data]);
   const managedHarnesses = useManagedAiHarnessChoices({
     companyId: createdCompanyId,
-    open: effectiveOnboardingOpen && step === 4,
+    open: effectiveOnboardingOpen && step >= 3,
     availableBaseHarnesses: availableManagedBaseHarnesses,
   });
+  const otherCompaniesExist = useMemo(
+    () => companies.some((company) => company.id !== createdCompanyId),
+    [companies, createdCompanyId],
+  );
+  const {
+    harness: autoAssignManagedHarness,
+    hasUserAiConnection: hasExistingUserAiConnection,
+    hasExistingAgents: hasExistingCompanyAgents,
+    isLoading: isManagedAutoAssignLoading,
+  } = useOnboardingAutoAssignManagedHarness({
+    companyId: createdCompanyId,
+    open: effectiveOnboardingOpen && Boolean(createdCompanyId),
+    availableBaseHarnesses: availableManagedBaseHarnesses,
+    excludeAgentId: setupAgentId,
+    otherCompaniesExist,
+  });
+  const [step4SkippedForManagedHarness, setStep4SkippedForManagedHarness] = useState(false);
+  const [step3DiscoveringManagedHarness, setStep3DiscoveringManagedHarness] = useState(false);
+  const isManagedHarnessAutoOnboarding =
+    !isFreeInferenceOnboarding &&
+    Boolean(autoAssignManagedHarness) &&
+    !hasExistingUserAiConnection &&
+    !hasExistingCompanyAgents;
+  const skipConnectStepToReview = isManagedHarnessAutoOnboarding || step4SkippedForManagedHarness;
   const activeManagedHarness = useMemo(
     () =>
       selectedManagedHarnessKey
@@ -1284,12 +1363,13 @@ function OnboardingWizardInner({
     }
   }, [activeManagedHarness, selectedManagedHarnessKey]);
 
-  const desktopOnboardingDestination = cloudInstance && mobileOnboardingViewport
-    ? cloudDesktopOnboardingUrl(cloudInstance, window.location.origin)
-    : null;
-  const mobileDesktopHandoffAvailable = Boolean(desktopOnboardingDestination
-    && createdCompanyId && !sourcePicked && !setupAgentId && !createdAgentId
-    && desktopNudgeDismissedFor !== createdCompanyId);
+  useEffect(() => {
+    if (step !== 4 || !createdCompanyId) {
+      setPluginStepBannerActive(false);
+    }
+  }, [step, createdCompanyId]);
+
+  const mobileDesktopHandoffAvailable = pluginStepBannerActive;
   const mobileDesktopHandoffAvailableRef = useRef(mobileDesktopHandoffAvailable);
   mobileDesktopHandoffAvailableRef.current = mobileDesktopHandoffAvailable;
 
@@ -1313,13 +1393,13 @@ function OnboardingWizardInner({
   useEffect(() => {
     if (step !== 3 || !createdCompanyId || !adapterRegistryLoaded || setupAgentId || createdAgentId
       || setupPrepared || preparingSetup.current.has(createdCompanyId) || earlySetupTried.current.has(createdCompanyId)
-      || setupError || mobileDesktopHandoffAvailable
+      || setupError || mobileDesktopHandoffAvailable || isManagedHarnessAutoOnboarding || isManagedAutoAssignLoading
       || shouldSkipEarlyOnboardingSetupDraft({ isFreeInferenceOnboarding, onboardingVariantPending })) return;
     const companyId = createdCompanyId;
     earlySetupTried.current.add(companyId);
     preparingSetup.current.add(companyId);
     const id = createUuid();
-    void (async () => {
+    const creation = (async () => {
       if ((await agentsApi.list(companyId)).some(agent => agent.status !== "terminated")) return null;
       const provisionalAdapter = disabledTypes.has("process") ? recommendedAdapters[0]?.type : "process";
       if (!provisionalAdapter || !stillTheSameCompany(companyId) || mobileDesktopHandoffAvailableRef.current) return null;
@@ -1344,7 +1424,8 @@ function OnboardingWizardInner({
       preparingSetup.current.delete(companyId);
       setSetupAttempt(attempt => attempt + 1);
     });
-  }, [step, createdCompanyId, adapterRegistryLoaded, setupAgentId, createdAgentId, setupPrepared, setupError, mobileDesktopHandoffAvailable, isFreeInferenceOnboarding, onboardingVariantPending]);
+    setupCreationRef.current = creation;
+  }, [step, createdCompanyId, adapterRegistryLoaded, setupAgentId, createdAgentId, setupPrepared, setupError, mobileDesktopHandoffAvailable, isFreeInferenceOnboarding, onboardingVariantPending, isManagedHarnessAutoOnboarding, isManagedAutoAssignLoading]);
 
   useEffect(() => {
     if (step !== 4 || !createdCompanyId || !agentName.trim() || !adapterRegistryLoaded
@@ -1355,7 +1436,7 @@ function OnboardingWizardInner({
     preparingSetup.current.add(companyId);
     const id = setupAgentId ?? createUuid();
     let restoring = Boolean(setupAgentId);
-    void (async () => {
+    setupCreationRef.current = (async () => {
       if (!setupAgentId) {
         // Only a persisted setup ID identifies an unfinished record for reuse.
         const sameName = (await agentsApi.list(companyId)).filter(agent =>
@@ -1507,6 +1588,7 @@ function OnboardingWizardInner({
   function reset() {
     onboardingDraftStorage.clear();
     setStep(1);
+    setStep4SkippedForManagedHarness(false);
     setLoading(false);
     setError(null);
     setCompanyName("");
@@ -1810,8 +1892,6 @@ function OnboardingWizardInner({
     }
     const selection = adapterSetupSelectionRef.current;
     const savedAgent = existingAgent ?? restoredSetup;
-    const testRunner = existingAgent && runner === "auto" && agentHarnessType(existingAgent.adapterType, existingAgent.adapterConfig) === adapterType
-      ? agentRunner(existingAgent.adapterType) : runner;
     const selectionIsCurrent = () => isCurrent() && adapterSetupSelectionRef.current === selection;
     adapterEnvErrorSelectionRef.current = null;
     setAdapterEnvLoading(true);
@@ -1824,10 +1904,7 @@ function OnboardingWizardInner({
         let managedSandboxOnly: boolean;
         try {
           const [list, generalSettings, experimentalSettings] = await Promise.all([
-            queryClient.ensureQueryData({
-              queryKey: queryKeys.environments.list(createdCompanyId),
-              queryFn: () => environmentsApi.list(createdCompanyId),
-            }),
+            queryClient.ensureQueryData(companyEnvironmentsQuery(createdCompanyId)),
             queryClient.ensureQueryData({
               queryKey: queryKeys.instance.settings,
               queryFn: () => instanceSettingsApi.get(),
@@ -1869,6 +1946,7 @@ function OnboardingWizardInner({
           // Pass the visible ids so the resolver redirects that stale local
           // default to the managed sandbox instead of sending the hidden local id.
           visibleEnvironmentIds: environmentList.map((environment) => environment.id),
+          needsNoManagedSandbox: getCapabilities(adapterType).needsNoManagedSandbox === true,
         });
         if (!testIsCurrent()) return null;
         const selectedEnvironment = environmentList.find(environment => environment.id === environmentId);
@@ -1956,6 +2034,12 @@ function OnboardingWizardInner({
           }
           testedConfig = { ...testedConfig, model: resolvedAntigravityModel };
         }
+        const testRunner = resolveOnboardingRunner({
+          runner,
+          existingAgent,
+          adapterType,
+          environmentDriver: selectedEnvironment?.driver,
+        });
         const automaticSubscription = credentialMode === "subscription"
           && isOnboardingAdapterType(adapterType);
         const tested = await selectOnboardingModel({
@@ -2085,8 +2169,23 @@ function OnboardingWizardInner({
       const managedBinding = managedBindingForStep(incomingConnection);
       const existingAgent = createdAgentId ? await agentsApi.get(createdAgentId, createdCompanyId) : undefined;
       if (!isCurrent()) return;
-      const existingRunner = existingAgent && runner === "auto" && agentHarnessType(existingAgent.adapterType, existingAgent.adapterConfig) === adapterType
-        ? agentRunner(existingAgent.adapterType) : undefined;
+      const saveEnvironment =
+        (existingAgent?.defaultEnvironmentId
+          ? loginEnvironmentList.find((environment) => environment.id === existingAgent.defaultEnvironmentId)
+          : undefined) ?? resolvedLoginEnvironment;
+      const saveRunner = resolveOnboardingRunner({
+        runner,
+        existingAgent,
+        adapterType,
+        environmentDriver: saveEnvironment?.driver,
+      });
+      const existingRunner = saveRunner === "auto" ? undefined : saveRunner;
+      const updateRunner = resolveOnboardingUpdateRunner({
+        runner,
+        existingAgent,
+        adapterType,
+        environmentDriver: saveEnvironment?.driver,
+      });
       const baseAdapterConfig = buildAdapterConfig(existingRunner, existingAgent, managedBinding);
       let storedClaudeLogin: ClaudeOAuthTokenStatusResponse | null = null;
       if (
@@ -2131,7 +2230,7 @@ function OnboardingWizardInner({
           ? result.checks.find(check => check.level === "error")?.message : undefined;
         setError(
           nativeConnectionError || (result.status === "fail"
-            ? cloudInstance
+            ? managedRuntime
               ? "Paperclip couldn't finish connecting this agent. Try connecting again."
               : "The environment test failed. Fix the reported checks before you hire this agent."
             : "No working authentication was found. Fix the reported checks before you hire this agent."),
@@ -2148,7 +2247,7 @@ function OnboardingWizardInner({
         await agentsApi.update(createdAgentId, {
           adapterType: requestAdapterType,
           adapterConfig: hireAdapterConfig,
-          ...(["codex_local", "claude_local"].includes(adapterType) && (runner !== "auto" || existingRunner) ? { runner: existingRunner ?? runner } : {}),
+          ...(updateRunner ? { runner: updateRunner } : {}),
           runtimeConfig: buildSetupRuntimeConfig(existingAgent, managedBinding),
         }, createdCompanyId);
         if (!isCurrent()) return;
@@ -2234,7 +2333,10 @@ function OnboardingWizardInner({
     }
   }
 
-  async function handleConnectManagedHarness(managed: ManagedAiHarnessOption) {
+  async function handleConnectManagedHarness(
+    managed: ManagedAiHarnessOption,
+    options?: { skippedConnectStep?: boolean },
+  ) {
     if (!createdCompanyId || loading) return;
     const companyId = createdCompanyId;
     const attempt = ++connectAttemptRef.current;
@@ -2271,14 +2373,17 @@ function OnboardingWizardInner({
           adapterType: managed.baseHarness,
           provider: managed.slug,
         });
+        setStep4SkippedForManagedHarness(Boolean(options?.skippedConnectStep));
         setStep(5);
         return;
       }
 
+      await setupCreationRef.current.catch(() => {});
       await setupSave.current.catch(() => {});
       if (!isCurrent()) return;
+      const resolvedSetupAgentId = setupAgentIdRef.current;
       const hire = await agentsApi.hire(companyId, {
-        ...(setupAgentId ? { setupAgentId } : {}),
+        ...(resolvedSetupAgentId ? { setupAgentId: resolvedSetupAgentId } : {}),
         name: hireName,
         appearance: agentAppearance,
         role: agentRole,
@@ -2306,6 +2411,7 @@ function OnboardingWizardInner({
         adapterType: managed.baseHarness,
         provider: managed.slug,
       });
+      setStep4SkippedForManagedHarness(Boolean(options?.skippedConnectStep));
       setStep(5);
     } catch (err) {
       if (!isCurrent()) return;
@@ -2392,9 +2498,12 @@ function OnboardingWizardInner({
         captureOnboardingStepSubmitted({ step: "name_org", via: "enter", companyId: createdCompanyId });
         void handleCreateCompany();
       } else if (step === 3 && agentName.trim()) {
+        if (isFreeInferenceOnboarding && cloudTrialStatusLoading) return;
         captureOnboardingStepSubmitted({ step: "create_agent", via: "enter", companyId: createdCompanyId });
         if (isFreeInferenceOnboarding) {
           void handleStartWithCloudTrial({ launchToChat: true });
+        } else if (isManagedHarnessAutoOnboarding && autoAssignManagedHarness) {
+          void handleConnectManagedHarness(autoAssignManagedHarness, { skippedConnectStep: true });
         } else {
           setStep(4);
         }
@@ -2419,6 +2528,7 @@ function OnboardingWizardInner({
   // back to step 1 rather than to a screen the customer never saw.
   function backStepFrom(current: Step): Step {
     if (current === 3) return 1;
+    if (current === 5 && skipConnectStepToReview) return 3;
     return (current - 1) as Step;
   }
 
@@ -2533,15 +2643,33 @@ function OnboardingWizardInner({
                   count would visibly skip from 1 to 3. */}
               {!showsAgentArcStepper && (
                 <Stepper
-                  step={isFreeInferenceOnboarding ? (step === 1 ? 1 : 2) : onboardingStepPositionFor(step)}
-                  total={isFreeInferenceOnboarding ? 2 : ONBOARDING_WIZARD_STEPS.length}
+                  step={
+                    isFreeInferenceOnboarding
+                      ? (step === 1 ? 1 : 2)
+                      : skipConnectStepToReview
+                        ? (step === 1 ? 1 : step === 3 ? 2 : 3)
+                        : onboardingStepPositionFor(step)
+                  }
+                  total={
+                    isFreeInferenceOnboarding
+                      ? 2
+                      : skipConnectStepToReview
+                        ? 3
+                        : ONBOARDING_WIZARD_STEPS.length
+                  }
                   labels={
                     isFreeInferenceOnboarding
                       ? (["Name your organization", "Create your first agent"] as const)
-                      : onboardingStepLabels
+                      : skipConnectStepToReview
+                        ? (["Name your organization", "Create your first agent", "Review"] as const)
+                        : onboardingStepLabels
                   }
                   canJumpToStep={(target) => {
-                    const targetSteps = isFreeInferenceOnboarding ? [1, 3] : ONBOARDING_WIZARD_STEPS;
+                    const targetSteps = isFreeInferenceOnboarding
+                      ? [1, 3]
+                      : skipConnectStepToReview
+                        ? [1, 3, 5]
+                        : ONBOARDING_WIZARD_STEPS;
                     return canJumpToOnboardingStep({
                       targetStep: targetSteps[target - 1]!,
                       currentStep: step,
@@ -2549,7 +2677,11 @@ function OnboardingWizardInner({
                     });
                   }}
                   onJumpToStep={(target) => {
-                    const targetSteps = isFreeInferenceOnboarding ? [1, 3] : ONBOARDING_WIZARD_STEPS;
+                    const targetSteps = isFreeInferenceOnboarding
+                      ? [1, 3]
+                      : skipConnectStepToReview
+                        ? [1, 3, 5]
+                        : ONBOARDING_WIZARD_STEPS;
                     navigateToStep(targetSteps[target - 1]! as Step, "step_indicator");
                   }}
                 />
@@ -2560,16 +2692,25 @@ function OnboardingWizardInner({
                   and the mission step is skipped when it did. */}
               {showsAgentArcStepper && !isFreeInferenceOnboarding && (
                 <Stepper
-                  step={agentArcStepFor(step)!}
-                  labels={agentArcStepLabels}
-                  canJumpToStep={(target) =>
-                    canJumpToOnboardingStep({
-                      targetStep: AGENT_ARC_WIZARD_STEPS[target - 1]!,
+                  step={skipConnectStepToReview ? (step === 3 ? 1 : 2) : agentArcStepFor(step)!}
+                  total={skipConnectStepToReview ? 2 : undefined}
+                  labels={
+                    skipConnectStepToReview
+                      ? (["Create your first agent", "Review"] as const)
+                      : agentArcStepLabels
+                  }
+                  canJumpToStep={(target) => {
+                    const targetSteps = skipConnectStepToReview ? [3, 5] : AGENT_ARC_WIZARD_STEPS;
+                    return canJumpToOnboardingStep({
+                      targetStep: targetSteps[target - 1]!,
                       currentStep: step,
                       entryStep,
-                    })
-                  }
-                  onJumpToStep={(target) => navigateToStep(AGENT_ARC_WIZARD_STEPS[target - 1]! as Step, "step_indicator")}
+                    });
+                  }}
+                  onJumpToStep={(target) => {
+                    const targetSteps = skipConnectStepToReview ? [3, 5] : AGENT_ARC_WIZARD_STEPS;
+                    navigateToStep(targetSteps[target - 1]! as Step, "step_indicator");
+                  }}
                 />
               )}
 
@@ -2737,7 +2878,10 @@ function OnboardingWizardInner({
                         if (e.key === "Enter" && !e.nativeEvent.isComposing && agentName.trim()) {
                           e.preventDefault();
                           if (isFreeInferenceOnboarding) {
+                            if (cloudTrialStatusLoading) return;
                             void handleStartWithCloudTrial({ launchToChat: true });
+                          } else if (isManagedHarnessAutoOnboarding && autoAssignManagedHarness) {
+                            void handleConnectManagedHarness(autoAssignManagedHarness, { skippedConnectStep: true });
                           } else {
                             setStep(4);
                           }
@@ -2762,7 +2906,7 @@ function OnboardingWizardInner({
                               Start right away
                             </span>
                             <Badge variant="secondary" className="rounded-full text-xs">
-                              {resolveCloudTrialModel(cloudTrialStatus?.defaultModel).split("/").pop() ?? "Starter"}
+                              {resolvedCloudTrialModel?.split("/").pop() ?? "Starter"}
                             </Badge>
                           </div>
                           <p className="text-xs text-muted-foreground">
@@ -2790,17 +2934,21 @@ function OnboardingWizardInner({
                       </div>
                     </div>
                   )}
-                  {mobileDesktopHandoffAvailable && createdCompanyId && desktopOnboardingDestination && (
-                    <MobileDesktopNudge
-                      key={createdCompanyId}
-                      destination={desktopOnboardingDestination}
-                      companyId={createdCompanyId}
-                      onDismiss={() => {
-                        setDesktopNudgeDismissedFor(createdCompanyId);
-                        modelSourceContainer.current?.querySelector<HTMLElement>('[role="radio"]')?.focus();
-                      }}
-                    />
-                  )}
+                  <OnboardingStepBannerSlot
+                    step={step}
+                    companyId={createdCompanyId}
+                    companyPrefix={createdCompanyPrefix}
+                    isMobile={mobileOnboardingViewport}
+                    hasSelectedSource={sourcePicked}
+                    hasSetupAgent={Boolean(setupAgentId)}
+                    hasCreatedAgent={Boolean(createdAgentId)}
+                    dismissed={Boolean(createdCompanyId && desktopNudgeDismissedFor === createdCompanyId)}
+                    onDismiss={() => {
+                      if (createdCompanyId) setDesktopNudgeDismissedFor(createdCompanyId);
+                      modelSourceContainer.current?.querySelector<HTMLElement>('[role="radio"]')?.focus();
+                    }}
+                    onActiveChange={setPluginStepBannerActive}
+                  />
                   <div ref={modelSourceContainer}>
                     <ModelSourceTiles
                       label="Model source"
@@ -2819,11 +2967,7 @@ function OnboardingWizardInner({
                             />
                           ),
                         })),
-                        ...recommendedAdapters.map((opt) => ({
-                          id: opt.type,
-                          label: CONNECT_SOURCE_NAMES[opt.type] ?? opt.label,
-                          icon: <ModelSourceMark type={opt.type} Fallback={opt.icon} />,
-                        })),
+                        ...recommendedAdapters.map((opt) => toCoreModelSourceTile(opt)),
                       ]}
                       mode={null}
                       selectedId={activeManagedHarness ? activeManagedHarness.choiceId : sourceSelected ? adapterType : null}
@@ -2878,6 +3022,34 @@ function OnboardingWizardInner({
                         Claude, Codex, Grok, and Antigravity are unavailable on this instance. Ask an administrator to enable one,
                         or exit setup and choose New Agent on the Agents page to use another provider.
                       </p>
+                    )}
+
+                    {!sourceSelected && createdCompanyId && (
+                      <OnboardingCloudProviderSetup
+                        companyId={createdCompanyId}
+                        agentId={setupAgentId ?? undefined}
+                        environmentId={resolvedLoginEnvironmentId ?? undefined}
+                        disabled={loading || adapterEnvLoading}
+                        onComplete={(binding) => {
+                          const targetAdapter: ProviderAuthAdapterType =
+                            binding.provider === "anthropic" ? "claude_local" : "codex_local";
+                          setSelectedManagedHarnessKey(null);
+                          setAdapterType(targetAdapter);
+                          setRunner("auto");
+                          setCredentialMode("api");
+                          setSourcePicked(true);
+                          setConnectPhase("ready");
+                          setGatewayConnection({
+                            companyId: createdCompanyId,
+                            adapterType: targetAdapter,
+                            binding,
+                          });
+                          setModel("");
+                          setError(null);
+                          setAdapterEnvResult(null);
+                          setAdapterEnvError(null);
+                        }}
+                      />
                     )}
                   </div>
 
@@ -3051,7 +3223,7 @@ function OnboardingWizardInner({
                                 allowDefault={false}
                                 required
                                 groupByProvider={false}
-                                creatable={connectionModels.models.length === 0}
+                                creatable
                                 presentation="native"
                               />
                             )}
@@ -3164,13 +3336,13 @@ function OnboardingWizardInner({
                                 </div>
                                 <AdapterEnvironmentResult
                                   result={adapterEnvResult}
-                                  showHints={localLoginHealth.isSuccess && !cloudInstance}
+                                  showHints={localLoginHealth.isSuccess && !managedRuntime}
                                 />
                               </div>
                             ) : adapterEnvResult ? (
                               <AdapterEnvironmentResult
                                 result={adapterEnvResult}
-                                showHints={localLoginHealth.isSuccess && !cloudInstance}
+                                showHints={localLoginHealth.isSuccess && !managedRuntime}
                               />
                             ) : null}
 
@@ -3196,7 +3368,7 @@ function OnboardingWizardInner({
                             {adapterEnvResult &&
                               adapterEnvResult.status === "fail" &&
                               localLoginHealth.isSuccess &&
-                              !cloudInstance &&
+                              !managedRuntime &&
                               !isAntigravity && (
                                 <div className="rounded-md border border-border/70 bg-muted/20 px-2.5 py-2 text-(length:--text-micro) space-y-1.5">
                                   <p className="font-medium">Manual debug</p>
@@ -3303,14 +3475,22 @@ function OnboardingWizardInner({
                       ? "Creating..."
                       : step === 3 && isFreeInferenceOnboarding
                         ? "Starting..."
-                        : "Launching..."
+                        : step === 3 && isManagedHarnessAutoOnboarding
+                          ? "Creating..."
+                          : "Launching..."
                   }
-                  loading={step === 4 ? false : step === 3 ? (isFreeInferenceOnboarding && startingCloudTrial) : loading}
+                  loading={
+                    step === 4
+                      ? false
+                      : step === 3
+                        ? (isFreeInferenceOnboarding ? (startingCloudTrial || cloudTrialStatusLoading) : (loading || step3DiscoveringManagedHarness))
+                        : loading
+                  }
                   primaryDisabled={
                     step === 1
                       ? !companyName.trim() || loading
                       : step === 3
-                        ? !agentName.trim() || (isFreeInferenceOnboarding && (startingCloudTrial || loading))
+                        ? !agentName.trim() || (isFreeInferenceOnboarding && (startingCloudTrial || cloudTrialStatusLoading)) || loading || step3DiscoveringManagedHarness
                         : step === 4
                           ? true
                           : loading || launchStateIncomplete
@@ -3320,9 +3500,58 @@ function OnboardingWizardInner({
                       captureOnboardingStepSubmitted({ step: "name_org", via: "button", companyId: createdCompanyId });
                       void handleCreateCompany();
                     } else if (step === 3) {
+                      if (isFreeInferenceOnboarding && cloudTrialStatusLoading) return;
                       captureOnboardingStepSubmitted({ step: "create_agent", via: "button", companyId: createdCompanyId });
                       if (isFreeInferenceOnboarding) {
                         void handleStartWithCloudTrial({ launchToChat: true });
+                      } else if (isManagedHarnessAutoOnboarding && autoAssignManagedHarness) {
+                        void handleConnectManagedHarness(autoAssignManagedHarness, { skippedConnectStep: true });
+                      } else if (createdCompanyId && isManagedAutoAssignLoading) {
+                        const targetCompanyId = createdCompanyId;
+                        void (async () => {
+                          setStep3DiscoveringManagedHarness(true);
+                          let resolvedHarness: ManagedAiHarnessOption | null = null;
+                          let resolvedHasUserConnection = false;
+                          let resolvedHasExistingAgents = otherCompaniesExist;
+                          try {
+                            const [discovered, companyAgents] = await Promise.all([
+                              queryClient.fetchQuery(aiConnectionsQueryOptions(targetCompanyId)),
+                              resolvedHasExistingAgents
+                                ? Promise.resolve([])
+                                : queryClient.fetchQuery(companyAgentsQuery(targetCompanyId)),
+                            ]);
+                            resolvedHasExistingAgents =
+                              resolvedHasExistingAgents ||
+                              companyAgents.some(
+                                (agent) =>
+                                  agent.id !== setupAgentId &&
+                                  agent.status !== "terminated" &&
+                                  agent.pauseReason !== "setup",
+                              );
+                            const allowed = new Set(availableManagedBaseHarnesses);
+                            resolvedHarness = resolvedHasExistingAgents
+                              ? null
+                              : findOnboardingAutoAssignManagedHarness(
+                                  discovered.pluginProviders,
+                                  allowed,
+                                );
+                            resolvedHasUserConnection = (discovered.connections ?? []).some(
+                              (connection) =>
+                                connection.status === "connected" &&
+                                !isManagedPluginConnection(connection, discovered.pluginProviders),
+                            );
+                          } catch {
+                            // Discovery failed; fall back to manual Step 4 so onboarding stays unblocked.
+                          } finally {
+                            setStep3DiscoveringManagedHarness(false);
+                          }
+                          if (createdCompanyIdRef.current !== targetCompanyId) return;
+                          if (resolvedHarness && !resolvedHasUserConnection && !resolvedHasExistingAgents) {
+                            await handleConnectManagedHarness(resolvedHarness, { skippedConnectStep: true });
+                          } else {
+                            setStep(4);
+                          }
+                        })();
                       } else {
                         setStep(4);
                       }

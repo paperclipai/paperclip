@@ -108,9 +108,35 @@ describe("Antigravity subagent lineage", () => {
     });
     expect(valid(started[0]!).ok).toBe(true);
 
-    const completed = map(acpRuntimeEventFromValidatedSessionUpdate(rawComplete) as AcpRuntimeEventShape | null);
-    expect(completed).toHaveLength(1);
-    expect(completed[0]).toMatchObject({
+    // Live `agy acp` completes the `invoke_subagent` tool call in ~50-94ms with no output while
+    // the subagent runs asynchronously for 60-157s; keep it running until turn settlement.
+    const launched = map(acpRuntimeEventFromValidatedSessionUpdate(rawComplete) as AcpRuntimeEventShape | null);
+    expect(launched).toHaveLength(1);
+    expect(launched[0]).toMatchObject({
+      eventType: "delegation.updated",
+      itemId: "call_3666495067066428043",
+      payload: {
+        schema: "paperclip.delegation.v1",
+        delegationId: "call_3666495067066428043",
+        action: "spawn",
+        status: "running",
+        children: [
+          {
+            childId: "call_3666495067066428043",
+            role: "research",
+            model: "gemini-3-flash",
+            status: "running",
+            summary: "Alpha File Reader",
+            result: null,
+          },
+        ],
+      },
+    });
+    expect(valid(launched[0]!).ok).toBe(true);
+
+    const settled = map.settle();
+    expect(settled).toHaveLength(1);
+    expect(settled[0]).toMatchObject({
       eventType: "delegation.completed",
       itemId: "call_3666495067066428043",
       payload: {
@@ -129,7 +155,182 @@ describe("Antigravity subagent lineage", () => {
         ],
       },
     });
-    expect(valid(completed[0]!).ok).toBe(true);
+    expect(valid(settled[0]!).ok).toBe(true);
+    expect(map.settle()).toEqual([]);
+  });
+
+  it("completes normal-mode invoke_subagent immediately when output is returned or when failed/cancelled", () => {
+    const map = pipeline();
+    const withOutput = map(
+      acpRuntimeEventFromValidatedSessionUpdate({
+        method: "session/update",
+        params: {
+          sessionId: "sess-1",
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "call_sync_1",
+            name: "invoke_subagent",
+            status: "completed",
+            kind: "other",
+            title: "Run invoke_subagent",
+            rawInput: { Prompt: "Check alpha", Role: "Checker", TypeName: "research" },
+            rawOutput: "Secret code: ORBIT",
+          },
+        },
+      }) as AcpRuntimeEventShape | null,
+    );
+    expect(withOutput).toHaveLength(1);
+    expect(withOutput[0]).toMatchObject({
+      eventType: "delegation.completed",
+      itemId: "call_sync_1",
+      payload: {
+        status: "completed",
+        children: [{ childId: "call_sync_1", status: "completed", result: "Secret code: ORBIT" }],
+      },
+    });
+    expect(valid(withOutput[0]!).ok).toBe(true);
+
+    const failed = map(
+      acpRuntimeEventFromValidatedSessionUpdate({
+        method: "session/update",
+        params: {
+          sessionId: "sess-1",
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "call_fail_1",
+            name: "invoke_subagent",
+            status: "failed",
+            kind: "other",
+            title: "Run invoke_subagent",
+            rawInput: { Prompt: "Check beta", Role: "Checker" },
+          },
+        },
+      }) as AcpRuntimeEventShape | null,
+    );
+    expect(failed[0]).toMatchObject({
+      eventType: "delegation.completed",
+      itemId: "call_fail_1",
+      payload: { status: "failed", children: [{ childId: "call_fail_1", status: "failed" }] },
+    });
+    expect(map.settle()).toEqual([]);
+  });
+
+  it("expands swarm(add) with n > 1 or tasks into indexed helper cards settled individually by kill", () => {
+    const workspace = "/work/task";
+    const map = pipeline();
+
+    const batchAdd = antigravitySwarmEvent(
+      {
+        sessionUpdate: "tool_call",
+        toolCallId: "call_batch_n",
+        name: "swarm",
+        args: { action: "add", name: "worker", n: 2, brief: "Inspect files in /work/task.", model: "gemini-3-pro" },
+        rawInput: { action: "add", name: "worker", n: 2, brief: "Inspect files in /work/task.", model: "gemini-3-pro" },
+        status: "in_progress",
+        kind: "other",
+        title: "Run swarm",
+      },
+      workspace,
+    ) as AcpRuntimeEventShape;
+
+    const started = map(batchAdd);
+    expect(started).toHaveLength(2);
+    expect(started[0]).toMatchObject({
+      eventType: "delegation.started",
+      itemId: "call_batch_n:1",
+      payload: {
+        delegationId: "call_batch_n:1",
+        status: "running",
+        children: [{ childId: "call_batch_n:1", role: "worker-1", model: "gemini-3-pro", status: "running" }],
+      },
+    });
+    expect(started[1]).toMatchObject({
+      eventType: "delegation.started",
+      itemId: "call_batch_n:2",
+      payload: {
+        delegationId: "call_batch_n:2",
+        status: "running",
+        children: [{ childId: "call_batch_n:2", role: "worker-2", model: "gemini-3-pro", status: "running" }],
+      },
+    });
+    expect(valid(started[0]!).ok).toBe(true);
+    expect(valid(started[1]!).ok).toBe(true);
+
+    // Completing the add tool call keeps both helpers running.
+    const launched = map(
+      antigravitySwarmEvent(
+        {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "call_batch_n",
+          name: "swarm",
+          args: { action: "add", name: "worker", n: 2, brief: "Inspect files in /work/task.", model: "gemini-3-pro" },
+          rawInput: { action: "add", name: "worker", n: 2, brief: "Inspect files in /work/task.", model: "gemini-3-pro" },
+          status: "completed",
+          kind: "other",
+          title: "Run swarm",
+        },
+        workspace,
+      ) as AcpRuntimeEventShape,
+    );
+    expect(launched).toHaveLength(2);
+    expect(launched.map((e) => e.eventType)).toEqual(["delegation.updated", "delegation.updated"]);
+
+    // Killing worker-1 settles only worker-1.
+    const kill1 = map(
+      antigravitySwarmEvent(
+        {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "call_kill_w1",
+          name: "swarm",
+          args: { action: "kill", name: "worker-1" },
+          rawInput: { action: "kill", name: "worker-1" },
+          status: "completed",
+          kind: "other",
+          title: "Run swarm",
+        },
+        workspace,
+      ) as AcpRuntimeEventShape,
+    );
+    expect(kill1).toHaveLength(2);
+    expect(kill1[1]).toMatchObject({
+      eventType: "delegation.completed",
+      itemId: "call_batch_n:1",
+      payload: {
+        delegationId: "call_batch_n:1",
+        status: "completed",
+        children: [{ childId: "call_batch_n:1", role: "worker-1", status: "completed" }],
+      },
+    });
+
+    // Sharded tasks array expands <name>-1..k with per-task slices.
+    const taskAdd = map(
+      antigravitySwarmEvent(
+        {
+          sessionUpdate: "tool_call",
+          toolCallId: "call_batch_tasks",
+          name: "swarm",
+          args: { action: "add", name: "shard", brief: "Analyze module.", tasks: ["alpha.ts", "beta.ts"] },
+          rawInput: { action: "add", name: "shard", brief: "Analyze module.", tasks: ["alpha.ts", "beta.ts"] },
+          status: "in_progress",
+          kind: "other",
+          title: "Run swarm",
+        },
+        workspace,
+      ) as AcpRuntimeEventShape,
+    );
+    expect(taskAdd).toHaveLength(2);
+    expect(taskAdd[0]).toMatchObject({
+      itemId: "call_batch_tasks:1",
+      payload: { children: [{ role: "shard-1", summary: expect.stringContaining("alpha.ts") }] },
+    });
+    expect(taskAdd[1]).toMatchObject({
+      itemId: "call_batch_tasks:2",
+      payload: { children: [{ role: "shard-2", summary: expect.stringContaining("beta.ts") }] },
+    });
+
+    // Turn settle closes worker-2, shard-1, and shard-2 (worker-1 already settled).
+    const settled = map.settle();
+    expect(settled.map((e) => e.itemId)).toEqual(["call_batch_n:2", "call_batch_tasks:1", "call_batch_tasks:2"]);
   });
 
   it("maps captured /swarm add and kill/remove/stop calls into paperclip.delegation.v1 events", () => {

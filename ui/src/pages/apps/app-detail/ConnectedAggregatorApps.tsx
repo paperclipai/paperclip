@@ -8,8 +8,12 @@ import { useAccountIdentity } from "@/api/companies-query";
 import { toolsApi } from "@/api/tools";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { Button } from "@/components/ui/button";
-import { queryKeys } from "@/lib/queryKeys";
-import { aggregatorAppsQueryOptions } from "../aggregator-apps-query";
+import {
+  aggregatorAppsQueryOptions,
+  aggregatorLastCompletedAtMs,
+  isAggregatorSyncFresh,
+  seedAggregatorAppsCache,
+} from "../aggregator-apps-query";
 import { AppLogo } from "../AppLogo";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 
@@ -29,12 +33,20 @@ export function ConnectedAggregatorApps({ connection }: { connection: ToolConnec
   const queryView = useQueryView(query);
   const refresh = useMutation({
     mutationFn: (_viewingUserId: string | null) => toolsApi.syncAggregatorApps(connection.id, true),
-    onSuccess: (result, viewingUserId) => queryClient.setQueryData(queryKeys.tools.aggregatorApps(connection.id, viewingUserId), result),
+    onSuccess: (result, viewingUserId) => seedAggregatorAppsCache(queryClient, connection.id, viewingUserId, result),
   });
   const data = settled ? query.data : undefined;
   const provider = data?.provider ?? connection.config?.sourceTemplateKey;
   const providerName = isAppAggregator(provider) ? AGGREGATOR_NAMES[provider] : "provider";
-  const waitingForFirstRefresh = settled && data?.discovery.availability === "available" && firstRefreshFor.current !== identityKey;
+  const syncAlreadyFresh =
+    data?.sync.status === "ready"
+    && isAggregatorSyncFresh(aggregatorLastCompletedAtMs(data));
+  const waitingForFirstRefresh =
+    settled
+    && data?.discovery.availability === "available"
+    && data.sync.status !== "syncing"
+    && !syncAlreadyFresh
+    && firstRefreshFor.current !== identityKey;
   const syncing = waitingForFirstRefresh || refresh.isPending || data?.sync.status === "syncing";
   const queryPending = query.isLoading || queryView.kind === "reconnecting";
   // A transient refetch failure (`stale`) keeps the last loaded apps; only a real failure counts.
@@ -50,10 +62,12 @@ export function ConnectedAggregatorApps({ connection }: { connection: ToolConnec
     return [...grouped.values()].sort((a, b) => a[0].appName.localeCompare(b[0].appName));
   }, [data?.apps]);
   useEffect(() => {
-    if (!waitingForFirstRefresh) return;
+    if (!settled || data?.discovery.availability !== "available") return;
+    if (firstRefreshFor.current === identityKey) return;
     firstRefreshFor.current = identityKey;
+    if (data.sync.status === "syncing" || syncAlreadyFresh) return;
     refresh.mutate(userId);
-  }, [waitingForFirstRefresh, identityKey, refresh.mutate, userId]);
+  }, [settled, data?.discovery.availability, data?.sync.status, syncAlreadyFresh, identityKey, refresh.mutate, userId]);
 
   return <section aria-labelledby="connected-aggregator-apps-heading" className="space-y-3">
     <div className="flex flex-wrap items-center justify-between gap-3">

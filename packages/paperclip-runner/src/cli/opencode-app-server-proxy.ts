@@ -17,6 +17,8 @@ import {
   sameOpenCodeProxyCompletionContract,
 } from "./opencode-proxy-task-envelope.js";
 import {
+  openCodeProxyCompactionNotification,
+  openCodeProxyDelegationNotification,
   openCodeProxyItemNotification,
   openCodeProxyToolNotification,
   openCodeProxyTerminalNotification,
@@ -36,7 +38,7 @@ import {
   trustedOpenCodeLaunchBinding,
   withoutAmbientOpenCodeCommand,
 } from "./opencode-proxy-command.js";
-import { OpenCodeProxyUsageLedger, openCodeProxyUpstreamUsage } from "./opencode-proxy-usage.js";
+import { OpenCodeProxyUsageLedger, openCodeProxyContextUsage, openCodeProxyUpstreamUsage } from "./opencode-proxy-usage.js";
 import { parseProviderPerformanceSpans, PROVIDER_PERFORMANCE_DIAGNOSTIC } from "../contracts/provider-performance.js";
 
 type RpcMessage = {
@@ -219,10 +221,34 @@ function announceTurnStarted(opened: HarnessSession, turnId: string): void {
 async function pumpEvents(opened: HarnessSession): Promise<void> {
   for await (const event of opened.events()) {
     const payload = record(event.payload);
-    const toolActivity = openCodeProxyToolNotification({ eventType: event.eventType,
-      threadId: opened.ids().driverSessionId, turnId: event.turnId, payload });
-    if (toolActivity) {
+    const delegationActivity = openCodeProxyDelegationNotification({
+      eventType: event.eventType,
+      threadId: opened.ids().driverSessionId,
+      turnId: event.turnId,
+      payload,
+    });
+    const toolActivity = delegationActivity
+      ? null
+      : openCodeProxyToolNotification({
+          eventType: event.eventType,
+          threadId: opened.ids().driverSessionId,
+          turnId: event.turnId,
+          payload,
+        });
+    const compactionActivity = delegationActivity || toolActivity
+      ? null
+      : openCodeProxyCompactionNotification({
+          eventType: event.eventType,
+          threadId: opened.ids().driverSessionId,
+          turnId: event.turnId,
+          payload,
+        });
+    if (delegationActivity) {
+      send(delegationActivity);
+    } else if (toolActivity) {
       send(toolActivity);
+    } else if (compactionActivity) {
+      send(compactionActivity);
     } else if (event.eventType === "turn.started") {
       if (typeof event.turnId === "string")
         announceTurnStarted(opened, event.turnId);
@@ -260,6 +286,7 @@ async function pumpEvents(opened: HarnessSession): Promise<void> {
             usage: payload.usage,
           }),
           ...openCodeProxyUpstreamUsage(payload.usage),
+          ...openCodeProxyContextUsage(payload.usage),
         };
         send({
           method: "thread/tokenUsage/updated",
@@ -420,6 +447,19 @@ async function handle(message: RpcMessage): Promise<void> {
         announceTurnStarted(session!, turn.turnId);
       });
       result = { turn: { id: turn.turnId, status: "inProgress" } };
+      break;
+    }
+    case "turn/steer": {
+      if (!session?.steer) throw new Error("OpenCode steering is unavailable");
+      const messageText = (Array.isArray(params.input) ? params.input.map(record) : [])
+        .map((entry) => text(entry.text))
+        .filter(Boolean)
+        .join("\n");
+      await session.steer({
+        turnId: text(params.expectedTurnId),
+        message: { role: "user", text: messageText },
+      });
+      result = { turnId: params.expectedTurnId };
       break;
     }
     case "turn/interrupt":

@@ -3,21 +3,21 @@
 The `Storybook Deploy` workflow publishes public static Storybook builds to the
 existing private S3 bucket behind CloudFront. It does not deploy to GitHub Pages.
 
-## Current destination
+## Destination layout
 
-- AWS account: `078455283791`, region `us-east-1`
-- Bucket: `paperclipai-runner-e2e-history-078455283791-us-east-1`
+- AWS account: `<AWS_ACCOUNT_ID>`, region `us-east-1` (or your configured `STORYBOOK_AWS_REGION`)
+- Bucket: `<STORYBOOK_S3_BUCKET>`
 - Allowed upload prefix: `storybook/branches/`
-- Distribution: `E3GTU28BBO2SFR`
-- Public origin: `https://d1p6rlowie26tp.cloudfront.net`
-- Role: `arn:aws:iam::078455283791:role/paperclip-storybook-github`
+- Distribution: `<CLOUDFRONT_DISTRIBUTION_ID>`
+- Public origin: `https://storybook.example.com`
+- Role: `arn:aws:iam::<AWS_ACCOUNT_ID>:role/paperclip-storybook-github`
 
 The distribution's default behavior disables edge caching and rewrites directory
 URLs to `index.html`. Stable branch indexes send `no-cache`; unique build objects
 send `immutable`. No invalidations or CloudFront write permissions are needed.
 
 Each publication updates a readable bookmark, such as
-`https://d1p6rlowie26tp.cloudfront.net/storybook/branches/master/`, after the
+`https://storybook.example.com/storybook/branches/master/`, after the
 immutable build upload completes. It also updates the previous hashed branch
 entry for compatibility. The run summary and Markdown artifact link the bookmark.
 Branch names use one escaped path segment, preserving case and separating slashes
@@ -38,18 +38,20 @@ Set repository variables:
 
 | Variable | Value |
 | --- | --- |
-| `STORYBOOK_AWS_ROLE_ARN` | `arn:aws:iam::078455283791:role/paperclip-storybook-github` |
+| `STORYBOOK_AWS_ROLE_ARN` | `arn:aws:iam::<AWS_ACCOUNT_ID>:role/paperclip-storybook-github` |
 | `STORYBOOK_AWS_REGION` | `us-east-1` |
-| `STORYBOOK_S3_BUCKET` | `paperclipai-runner-e2e-history-078455283791-us-east-1` |
-| `STORYBOOK_PUBLIC_BASE_URL` | `https://d1p6rlowie26tp.cloudfront.net` |
+| `STORYBOOK_S3_BUCKET` | `<STORYBOOK_S3_BUCKET>` |
+| `STORYBOOK_PUBLIC_BASE_URL` | `https://storybook.example.com` |
 
 No stored AWS access keys are needed. Leave the runner dashboard variables and
 GitHub Pages configuration unchanged.
 
 ## Operator setup
 
-Use the `paperclip-dev` operator AWS profile. Review the checked-in policies in
-`.github/storybook-deploy/` before applying them. The existing GitHub OIDC provider
+Use the `paperclip-dev` operator AWS profile. Review the checked-in policy
+templates in `.github/storybook-deploy/` and substitute `<AWS_ACCOUNT_ID>`,
+`<S3_BUCKET>`, and `<CLOUDFRONT_DISTRIBUTION_ID>` with your target account's
+values before applying them. The existing GitHub OIDC provider
 must be present in this account.
 
 ```sh
@@ -114,7 +116,7 @@ Previous build links keep working. The branch entry preserves Storybook query
 parameters and fragments when redirecting to the completed build.
 
 Bookmark URLs use `storybook/branches/<branch>/`, for example
-`https://d1p6rlowie26tp.cloudfront.net/storybook/branches/master/`.
+`https://storybook.example.com/storybook/branches/master/`.
 Copy the **stable branch URL** from the run summary when saving a bookmark;
 opening it redirects to the latest published build. Branch names preserve case.
 Characters other than letters, digits, `_`, and `-` use `~HH` UTF-8 escapes, so

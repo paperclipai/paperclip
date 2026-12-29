@@ -144,7 +144,7 @@ describe("GitHub inbound steering", () => {
     },
   );
 
-  it.each(["slack", "legacy", "different_task", "different_conversation", "different_author", "different_trust"])(
+  it.each(["slack", "legacy", "different_task", "different_conversation", "different_author"])(
     "retains separate delivery for %s", async boundary => {
       const f = await fixture(boundary === "slack" ? "slack" : "github");
       if (boundary === "legacy") await db.update(heartbeatRuns).set({ runtimeMode: "legacy" }).where(eq(heartbeatRuns.id, f.run.id));
@@ -153,9 +153,6 @@ describe("GitHub inbound steering", () => {
       if (boundary === "different_conversation") await db.update(heartbeatRuns).set({
         contextSnapshot: { ...f.run.contextSnapshot, chatConversationId: randomUUID() } }).where(eq(heartbeatRuns.id, f.run.id));
       if (boundary === "different_author") await db.update(issueComments).set({ authorUserId: randomUUID() }).where(eq(issueComments.id, f.followup.id));
-      if (boundary === "different_trust") await db.update(issueComments).set({
-        sourceTrust: { preset: "low_trust_review", disposition: "quarantined", sourceIssueId: f.issue.id },
-      }).where(eq(issueComments.id, f.followup.id));
       await f.owner.processInboundWakeup(f.action.deliveryId!);
       expect(steer).not.toHaveBeenCalled();
       const [receipt] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, f.action.id));

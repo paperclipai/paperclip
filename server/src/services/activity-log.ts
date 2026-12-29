@@ -2,17 +2,16 @@ import { isDashboardActivity } from "./responsibility-privacy.js";
 import { notifyActiveRunSilence } from "./live-run-recovery-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { beginRunPhase } from "./execution-preparation-timing.js";
-import { retryTransientLockContention } from "./transient-lock-contention.js";
+import { parentRows, writeOwnedWithParentLocks, type ParentRow } from "./parent-locked-write.js";
 import type { ActivityPublication } from "../types/activity-publication.js";
 export type { ActivityPublication } from "../types/activity-publication.js";
 import { randomUUID } from "node:crypto";
-import { and, eq, is } from "drizzle-orm";
-import { PgTransaction } from "drizzle-orm/pg-core";
+import { and, eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 
 /** Activity persistence needs query/transaction capability, not a pool client. */
 type ActivityDb = Pick<Db, "select" | "insert" | "update" | "transaction">;
-import { activityLog, agentApiKeys, companies, heartbeatRuns, issues } from "@paperclipai/db";
+import { activityLog, agentApiKeys, agents, companies, heartbeatRuns, issues } from "@paperclipai/db";
 import { isUuidLike, PLUGIN_EVENT_TYPES, type PluginEventType } from "@paperclipai/shared";
 import type { PluginEvent } from "@paperclipai/plugin-sdk";
 import { publishLiveEvent } from "./live-events.js";
@@ -190,23 +189,52 @@ export function publishActivity(publication: ActivityPublication) {
   } finally { finish(); }
 }
 
-async function prepareActivityRow(
-  db: ActivityDb,
-  input: LogActivityInput,
-  redactor?: ActivityDetailsRedactor,
-) {
-  const rawDetails = input.authorization
+function buildRawActivityDetails(input: LogActivityInput): Record<string, unknown> | null {
+  return input.authorization
     ? {
         ...input.details,
         permissionDecision: input.authorization,
         ...(input.agentApiKeyId ? { agentApiKeyId: input.agentApiKeyId } : {}),
       }
     : (input.details ?? null);
-  const redactedDetails = redactor
-    ? redactor(rawDetails)
-    : await redactActivityDetails(db, rawDetails);
-  const responsibleUserId = await resolveResponsibleUserIdForActivity(db, input);
-  return { input, redactedDetails, responsibleUserId };
+}
+
+async function prepareActivityRows(
+  db: ActivityDb,
+  inputs: readonly LogActivityInput[],
+  options?: PersistActivityOptions,
+) {
+  if (inputs.length === 0) return [];
+  const rawDetailsList = inputs.map(buildRawActivityDetails);
+  const needsRedactor = rawDetailsList.some((raw) => raw !== null);
+  const [redactor, responsibleUserIds] = await Promise.all([
+    needsRedactor
+      ? (options?.redactor
+          ? Promise.resolve(options.redactor)
+          : createActivityDetailsRedactor(db))
+      : Promise.resolve<ActivityDetailsRedactor | null>(null),
+    Promise.all(inputs.map((input) => resolveResponsibleUserIdForActivity(db, input))),
+  ]);
+  return inputs.map((input, index) => {
+    const rawDetails = rawDetailsList[index]!;
+    if (rawDetails !== null && !redactor) {
+      throw new Error("Activity details redactor is required for non-null activity details");
+    }
+    return {
+      input,
+      redactedDetails: rawDetails === null ? null : redactor!(rawDetails),
+      responsibleUserId: responsibleUserIds[index]!,
+    };
+  });
+}
+
+async function prepareActivityRow(
+  db: ActivityDb,
+  input: LogActivityInput,
+  options?: PersistActivityOptions,
+) {
+  const [prepared] = await prepareActivityRows(db, [input], options);
+  return prepared!;
 }
 
 async function notifyIssueActivitySideEffects(runner: Db, input: LogActivityInput) {
@@ -287,23 +315,25 @@ function buildActivityLogRow(
   };
 }
 
-// An activity insert takes foreign-key share locks on the referenced company,
-// agent and run rows. A concurrent writer that holds one of those rows and then
-// asks for another that this insert already share-locked makes Postgres abort
-// one side with a deadlock (40P01). When this module owns the write, the
-// rollback leaves nothing behind, so the write can safely run again. A
-// caller-owned transaction is aborted as a whole, so only its owner can retry.
-async function writeOwnedActivity<T>(
+// An activity insert share-locks the referenced company, agent and run rows.
+// When this module owns the write, the rollback leaves nothing behind, so
+// writeOwnedWithParentLocks can run it again under parent row locks. See that
+// helper for the run-then-agent lock cycle this avoids.
+function activityParents(rows: ReadonlyArray<Pick<LogActivityInput, "companyId" | "agentId" | "runId">>): ParentRow[] {
+  return [
+    ...parentRows(heartbeatRuns, rows.map(row => row.runId)),
+    ...parentRows(agents, rows.map(row => row.agentId)),
+    ...parentRows(companies, rows.map(row => row.companyId)),
+  ];
+}
+
+function writeOwnedActivity<T>(
   db: ActivityDb,
   needsTransaction: boolean,
+  parents: readonly ParentRow[],
   write: (runner: Db) => Promise<T>,
 ): Promise<T> {
-  if (is(db, PgTransaction)) return write(db as unknown as Db);
-  return retryTransientLockContention(() =>
-    needsTransaction
-      ? db.transaction(async (tx) => write(tx as unknown as Db))
-      : write(db as unknown as Db),
-  );
+  return writeOwnedWithParentLocks(db, parents, write, { needsTransaction });
 }
 
 export async function persistActivity(
@@ -312,11 +342,7 @@ export async function persistActivity(
   receipt?: { id: string },
   options?: PersistActivityOptions,
 ) {
-  const prepared = await prepareActivityRow(
-    db,
-    input,
-    options?.redactor,
-  );
+  const prepared = await prepareActivityRow(db, input, options);
   const insert = (runner: Pick<Db, "insert">) =>
     runner
       .insert(activityLog)
@@ -328,8 +354,8 @@ export async function persistActivity(
   };
   const [activity] =
     input.entityType === "issue"
-      ? await writeOwnedActivity(db, true, insertIssueActivity)
-      : await writeOwnedActivity(db, false, insert);
+      ? await writeOwnedActivity(db, true, activityParents([input]), insertIssueActivity)
+      : await writeOwnedActivity(db, false, activityParents([input]), insert);
 
   return {
     activity,
@@ -368,10 +394,7 @@ export async function logActivitiesBatch(
     return single ? [single] : [];
   }
 
-  const redactor = options?.redactor ?? (await createActivityDetailsRedactor(db));
-  const preparedRows = await Promise.all(
-    inputs.map((input) => prepareActivityRow(db, input, redactor)),
-  );
+  const preparedRows = await prepareActivityRows(db, inputs, options);
 
   const insertBatch = async (runner: Db) => {
     for (const { input } of preparedRows) {
@@ -384,7 +407,12 @@ export async function logActivitiesBatch(
   };
 
   const hasIssueEntity = preparedRows.some(({ input }) => input.entityType === "issue");
-  const insertedActivities = await writeOwnedActivity(db, hasIssueEntity, insertBatch);
+  const insertedActivities = await writeOwnedActivity(
+    db,
+    hasIssueEntity,
+    activityParents(preparedRows.map(({ input }) => input)),
+    insertBatch,
+  );
 
   for (const { input, redactedDetails, responsibleUserId } of preparedRows) {
     const publication = buildActivityPublication(

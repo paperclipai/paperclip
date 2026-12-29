@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 
 const ignoreBackgroundRefreshInvalidation = new AsyncLocalStorage<boolean>();
+const ignoreNewUnboundProfileInsertInvalidation = new AsyncLocalStorage<boolean>();
 
 /**
  * Suppresses assigned-MCP catalog cache invalidation for background OAuth
@@ -21,4 +22,23 @@ export function withIgnoredAssignedMcpBackgroundRefreshInvalidation<T>(
 
 export function isIgnoringAssignedMcpBackgroundRefreshInvalidation(): boolean {
   return ignoreBackgroundRefreshInvalidation.getStore() === true;
+}
+
+/**
+ * Suppresses assigned-MCP catalog cache invalidation strictly for inserting a
+ * brand-new, unbound native runtime `tool_profiles` row and its initial
+ * `tool_profile_entries`.
+ *
+ * Callers MUST ONLY wrap plain inserts of a newly created profile that has no
+ * existing bindings (never `onConflictDoUpdate` upserts or mutations to an
+ * already-bound profile).
+ */
+export function withIgnoredAssignedMcpNewUnboundProfileInsert<T>(
+  fn: () => Promise<T>,
+): Promise<T> {
+  return ignoreNewUnboundProfileInsertInvalidation.run(true, fn);
+}
+
+export function isIgnoringAssignedMcpNewUnboundProfileInsert(): boolean {
+  return ignoreNewUnboundProfileInsertInvalidation.getStore() === true;
 }

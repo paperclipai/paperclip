@@ -23,6 +23,28 @@ describe("reviewed connector risk dispatch", () => {
     }
   });
 
+  it("keeps Greptile's declared MCP review alongside its REST adapter risk", () => {
+    // Red before the policy merge: the REST policy shadowed the declared review,
+    // so MCP names fell through to generic verbs and MCP connections lost quarantine.
+    expect(classifyRisk({ name: "update_review_settings" }, "greptile")).toBe("destructive");
+    expect(classifyRisk({ name: "create_code_review" }, "greptile")).toBe("destructive");
+    expect(classifyRisk({ name: "create_invitation" }, "greptile")).toBe("write");
+    expect(classifyRisk({ name: "list_findings" }, "greptile")).toBe("read");
+    expect(classifyRisk({ name: "future_tool", annotations: { readOnlyHint: true } }, "greptile")).toBe("write");
+    expect(classifyRisk({ name: "greptile_create_code_review" }, "greptile")).toBe("write");
+    expect(classifyRisk({ name: "greptile_list_findings" }, "greptile")).toBe("read");
+    for (const method of ["mcp-oauth", "mcp-api-key"]) {
+      expect(connectorToolPolicy("greptile", {
+        transport: "mcp_remote",
+        config: { sourceTemplateKey: "greptile", connectionMethodKey: method, url: "https://api.greptile.com/mcp" },
+      }).quarantineNewEntries).toBe(true);
+    }
+    expect(connectorToolPolicy("greptile", {
+      transport: "rest_api",
+      config: { sourceTemplateKey: "greptile", connectionMethodKey: "rest-api-key", url: "https://api.greptile.com/v1" },
+    }).quarantineNewEntries).toBe(true);
+  });
+
   it("retains each provider's reviewed annotation precedence", () => {
     expect(classifyRisk({ name: "listProjects" }, "railway")).toBe("read");
     expect(classifyRisk({ name: "listProjects", annotations: { writeHint: true } }, "railway")).toBe("write");
@@ -560,19 +582,6 @@ const support = await getEmbeddedPostgresTestSupport();
       paperclipCloudConnector: cloudConnector as never,
     });
     const actor = { actorType: "user" as const, actorId: "dreamdata-operator" };
-    await expect(
-      service.connectGalleryApp(
-        company!.id,
-        {
-          galleryKey: "dreamdata",
-          connectionMethodKey: "managed",
-          grantKind: "user",
-        },
-        actor,
-      ),
-    ).rejects.toMatchObject({ status: 403 });
-
-    await instanceSettingsService(db).updateExperimental({ enableDreamdataConnector: true });
     const connected = await service.connectGalleryApp(
       company!.id,
       {

@@ -15,7 +15,7 @@ const TERMINAL_RUN_STATUSES = ["succeeded", "failed", "cancelled", "timed_out", 
 type Snapshot = typeof executionWorkspaceSnapshots.$inferSelect;
 
 export function retirableRemoteSnapshotLedgerCondition(): SQL {
-  return and(eq(executionWorkspaceSnapshots.status, "pending"), isNull(executionWorkspaceSnapshots.objectKey),
+  return and(sql`${executionWorkspaceSnapshots.status} = 'pending'`, isNull(executionWorkspaceSnapshots.objectKey),
     sql`not exists (select 1 from workspace_operations operation where operation.company_id = ${executionWorkspaceSnapshots.companyId}
       and operation.id = ${executionWorkspaceSnapshots.sourceOperationId} and operation.phase <> 'remote_workspace_snapshot')`,
     sql`not exists (select 1 from execution_workspaces workspace where workspace.company_id = ${executionWorkspaceSnapshots.companyId}

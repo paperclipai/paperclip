@@ -210,6 +210,8 @@ export function headlessIdentityService(
               agentIdentityPolicy: companies.agentIdentityPolicy,
               createdAt: companies.createdAt,
             });
+          const { initializeCompanySkills } = await import("./company-skills.js");
+          await initializeCompanySkills(tx, inserted!.id);
           return inserted!;
         });
         accessible = [autoCreated];

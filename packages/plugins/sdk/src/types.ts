@@ -58,6 +58,7 @@ import type {
   PrincipalPermissionGrant,
   PrincipalType,
   EnvSecretRefBinding,
+  RepositoryIdentity,
 } from "@paperclipai/shared";
 import type { PluginPerformActionContext } from "./protocol.js";
 
@@ -108,6 +109,7 @@ export type {
   PluginStatus,
   PluginCategory,
   PluginCapability,
+  WebhookBrokerChannel,
   PluginUiSlotType,
   PluginUiSlotEntityType,
   PluginLauncherPlacementZone,
@@ -425,11 +427,24 @@ export interface PluginWorkspace {
   defaultRef: string | null;
   /** Whether this is the project's primary workspace. */
   isPrimary: boolean;
+  /**
+   * Normalized repository identity derived from `repoUrl` and the host
+   * repository ID Core recorded (GitHub `metadata.githubRepositoryId`).
+   * `null` when the workspace has no recognizable remote repository URL.
+   * Absent on hosts that predate this field.
+   *
+   * `host`, `path` and `canonicalUrl` are lookup hints only. Treat two
+   * workspaces as the same repository only after verifying a `hostRepoId`.
+   */
+  repository?: PluginWorkspaceRepository | null;
   /** ISO 8601 creation timestamp. */
   createdAt: string;
   /** ISO 8601 last-updated timestamp. */
   updatedAt: string;
 }
+
+/** Repository identity on a {@link PluginWorkspace}. */
+export type PluginWorkspaceRepository = RepositoryIdentity;
 
 // ---------------------------------------------------------------------------
 // Execution workspace metadata (read-only via ctx.executionWorkspaces)
@@ -754,6 +769,22 @@ export interface PluginSecretsClient {
     secretRef: string | EnvSecretRefBinding,
     options?: { companyId?: string; configPath?: string },
   ): Promise<string>;
+}
+
+/**
+ * `ctx.storageBackends` — inspect company BYO object storage metadata and mint
+ * company-scoped presigned snapshot targets (for `$HOME` computer snapshots).
+ *
+ * Requires `storage.backends.provide` capability.
+ */
+export interface PluginStorageBackendsClient {
+  get(companyId?: string): Promise<import("@paperclipai/shared").CompanyStorageBackendStatusResponse>;
+  prepareSnapshotTarget(input: {
+    companyId?: string;
+    snapshotKey: string;
+    contentType?: string;
+    expiresInSeconds?: number;
+  }): Promise<import("@paperclipai/shared").CompanyStorageSnapshotTarget>;
 }
 
 /**
@@ -1282,6 +1313,20 @@ export interface PluginTelemetryClient {
 }
 
 /**
+ * Sanitized server-side telemetry event delivered to plugins subscribing via
+ * the `telemetry.events.subscribe` capability and `onTelemetryEvent` hook.
+ */
+export interface TelemetryPluginEvent {
+  event: string;
+  distinctId: string;
+  /** Authorized company scope for company-scoped telemetry events; omitted for instance-wide events. */
+  companyId?: string;
+  properties?: Record<string, string | number | boolean | null>;
+  groups?: Record<string, string>;
+  occurredAt?: string;
+}
+
+/**
  * `ctx.companies` — read company metadata.
  *
  * Requires `companies.read` capability.
@@ -1474,7 +1519,7 @@ export interface PluginBudgetIncidentSummary {
 export interface PluginIssueInvocationBlockSummary {
   issueId: string;
   agentId: string;
-  scopeType: "company" | "agent" | "project";
+  scopeType: "company" | "agent" | "project" | "team";
   scopeId: string;
   scopeName: string;
   reason: string;
@@ -1764,8 +1809,10 @@ export interface PluginIssuesClient {
    *
    * Company-scoped and audit-logged host-side; there is no URL surface. Returns
    * `null` for an unknown or cross-company attachment id (indistinguishable by
-   * design). Pass `maxBytes` to refuse over-cap assets — the host throws rather
-   * than partially reading when the stored size exceeds the cap.
+   * design). Buffered base64 reads are capped by the host at 10 MB; pass a
+   * smaller `maxBytes` to tighten the cap further (larger values are clamped to
+   * the 10 MB host ceiling). The host throws rather than partially reading when
+   * the stored size exceeds the effective cap.
    */
   getAttachmentContent(
     attachmentId: string,
@@ -1827,7 +1874,7 @@ export interface PluginAgentRuntimeSkill {
 }
 
 export interface PluginAgentConnectionAssignments {
-  features: { publicMcp: boolean; chatConnectors: boolean };
+  features: { publicMcp: boolean; chatConnectors: boolean; microsoftTeamsBot?: boolean };
   connections: Array<{ id: string; name: string; transport: string; enabled: boolean; status: string }>;
   profileIds: string[];
 }
@@ -2349,6 +2396,9 @@ export interface PluginContext {
   /** Write activity log entries. Requires `activity.log.write`. */
   activity: PluginActivityClient;
 
+  /** Inspect company BYO storage metadata and mint snapshot upload/download targets. Requires `storage.backends.provide`. */
+  storageBackends: PluginStorageBackendsClient;
+
   /** Report Runner task startup stages. Requires `environment.drivers.register`. */
   environmentTasks: PluginEnvironmentTasksClient;
 
@@ -2433,3 +2483,45 @@ export interface PluginContext {
    * only when tracing is on and an active host trace context is present. */
   tracer: PluginTracer;
 }
+
+export type {
+  OAuthBrokerMcpRelayConfig,
+  OAuthBrokerInstanceIdentity,
+  OAuthBrokerStatusParams,
+  OAuthBrokerStatusResult,
+  OAuthBrokerStartAuthorizationParams,
+  OAuthBrokerAuthorizationHandoff,
+  OAuthBrokerStartAuthorizationResult,
+  OAuthBrokerStartMcpOAuthRelaySessionParams,
+  OAuthBrokerStartMcpOAuthRelaySessionResult,
+  OAuthBrokerClaimCredentialsParams,
+  OAuthBrokerCredentialsPayload,
+  OAuthBrokerMcpRelayCallbackPayload,
+  OAuthBrokerClaimCredentialsResult,
+  OAuthBrokerRefreshCredentialsParams,
+  OAuthBrokerRevokeTokenParams,
+  OAuthBrokerRevokeTokenResult,
+  OAuthBrokerErrorData,
+} from "./oauth-broker.js";
+
+export type {
+  TrialMigrationModelOption,
+  TrialInferenceGetStatusParams,
+  TrialInferenceStatusResult,
+  TrialInferenceResolveCredentialsParams,
+  TrialInferenceCredentialsResult,
+  TrialInferenceMarkExhaustedParams,
+  TrialInferenceOnAgentsMigratedParams,
+  TrialInferenceAckResult,
+} from "./trial-inference.js";
+
+export type {
+  InspectionAuthorityAuditContext,
+  InspectionAuthorizeReadParams,
+  InspectionAuthorizeReadResult,
+  InspectionLivenessTarget,
+  InspectionAuthorizeLivenessParams,
+  InspectionAuthorizeLivenessResult,
+  InspectionFormatResponseParams,
+  InspectionFormatResponseResult,
+} from "./inspection-authority.js";

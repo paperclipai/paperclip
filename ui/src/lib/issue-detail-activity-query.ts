@@ -11,6 +11,7 @@ import {
   fetchRecentIssueActivity,
   recentIssueActivityQueryKey,
 } from "@/lib/issue-chat-history-queries";
+import { ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "@/lib/issueChatBootstrapCache";
 import { queryKeys } from "@/lib/queryKeys";
 
 export const ISSUE_ACTIVITY_STALE_TIME_MS = 30_000;
@@ -69,9 +70,16 @@ export async function fetchIssueActivity(
     );
     if (freshAlias) {
       const owner = captureQuerySessionOwner(queryClient);
+      const priorDataUpdateCount = state?.dataUpdateCount ?? 0;
       setTimeout(() => {
         const current = queryClient.getQueryState<ActivityEvent[]>(key);
-        if (isQueryOwnerCurrent(queryClient, owner) && current?.status === "success" && current.fetchStatus === "idle") {
+        if (
+          isQueryOwnerCurrent(queryClient, owner) &&
+          current?.status === "success" &&
+          current.fetchStatus === "idle" &&
+          !current.isInvalidated &&
+          current.dataUpdateCount === priorDataUpdateCount + 1
+        ) {
           queryClient.setQueryData(key, freshAlias.data, { updatedAt: freshAlias.updatedAt });
         }
       }, 0);
@@ -134,11 +142,12 @@ export function getIssueThreadActivityQueryOptions(
       placeholderData?: ActivityEvent[];
     };
   }
+  const extraAliases = canonicalRef && canonicalRef !== issueRef ? [canonicalRef] : undefined;
   return {
     queryKey: recentIssueActivityQueryKey(issueRef) as readonly unknown[],
     queryFn: ({ signal }: { signal?: AbortSignal }) =>
-      fetchRecentIssueActivity(queryClient, issueRef, { signal }),
-    staleTime: undefined as number | undefined,
+      fetchRecentIssueActivity(queryClient, issueRef, { signal, extraAliases }),
+    staleTime: ISSUE_CHAT_BOOTSTRAP_FRESH_MS as number | undefined,
     initialData: undefined as ActivityEvent[] | undefined,
     initialDataUpdatedAt: undefined as number | undefined,
     placeholderData: undefined as ActivityEvent[] | undefined,

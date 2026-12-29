@@ -69,7 +69,7 @@ export function MuseConnectionDetails({ connection, pairing, busy, error, offlin
           ["Usage and cost", "Unavailable"],
         ].map(([label, value]) => <div key={label} className="flex flex-wrap items-baseline justify-between gap-2"><dt className="text-muted-foreground">{label}</dt><dd className="font-mono">{value}</dd></div>)}
       </dl>
-      <p className="text-xs text-muted-foreground">Receiver contact is persisted in batches and may lag by up to {Math.ceil(b.contactPersistenceLagMs / 1000)} seconds. Public receiver checks are unverified. Only an authenticated reply confirms Muse can work.</p>
+      <p className="text-xs text-muted-foreground">Public receiver checks are unverified and may appear up to {Math.ceil(b.contactPersistenceLagMs / 1000)} seconds late. If an assignment is still waiting, the person who connected Muse can check its main chat for a request or safety notice.</p>
       {b.status === "revoked" && <p role="status" className="text-sm text-muted-foreground">Disconnected. Paperclip credentials and execution authority were revoked.</p>}
       {(b.cleanup.pending || b.status === "revoked") && <div className="space-y-2 text-sm text-muted-foreground">
         {"detectorRemovalRequested" in b.cleanup && b.cleanup.detectorRemovalRequested === true && !b.cleanup.detectorRemoved && <p>Detector removal requested; completion is not confirmed.</p>}

@@ -69,7 +69,7 @@ Two paths cover the common cases:
 1. **App-shipped catalog** (preferred when the right skill exists in the
    bundled/optional catalog) — browse it first, then install with the catalog
    install endpoint. No external network fetch happens.
-2. **External source** (skills.sh, GitHub, local path, or URL) — use the
+2. **External source** (GitHub, local path, or HTTPS URL) — use the
    import endpoint below.
 
 ### App-shipped catalog
@@ -100,40 +100,16 @@ catalog-managed skill but never bypasses hard-stop audit findings.
 
 ### External source import
 
-Import using a **skills.sh URL**, a key-style source string, a GitHub URL, or a local path.
+Import using a GitHub URL, `owner/repo` shorthand, HTTPS URL, or local path.
 
-### Source types (in order of preference)
+### Source types
 
 | Source format | Example | When to use |
 |---|---|---|
-| **skills.sh URL** | `https://skills.sh/google-labs-code/stitch-skills/design-md` | When a user gives you a `skills.sh` link. This is the managed skill registry — **always prefer it when available**. |
-| **Key-style string** | `google-labs-code/stitch-skills/design-md` | Shorthand for the same skill — `org/repo/skill-name` format. Equivalent to the skills.sh URL. |
-| **GitHub URL** | `https://github.com/vercel-labs/agent-browser` | When the skill is in a GitHub repo but not on skills.sh. |
+| **GitHub URL** | `https://github.com/vercel-labs/agent-browser` | When the skill is in a GitHub repository (repo, tree subfolder, or `SKILL.md` blob URL). |
+| **GitHub shorthand** | `vercel-labs/agent-browser` | Shorthand for `https://github.com/owner/repo`. |
+| **HTTPS URL** | `https://example.com/skills/my-skill/SKILL.md` | When importing directly from a raw HTTPS `SKILL.md` URL. |
 | **Local path** | `/abs/path/to/skill-dir` | When the skill is on disk (dev/testing only). |
-
-**Critical:** If a user gives you a `https://skills.sh/...` URL, use that URL or its key-style equivalent (`org/repo/skill-name`) as the `source`. Do **not** convert it to a GitHub URL — skills.sh is the managed registry and the source of truth for versioning, discovery, and updates.
-
-### Example: skills.sh import (preferred)
-
-```sh
-curl -sS -X POST "$PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/skills/import" \
-  -H "Authorization: Bearer $PAPERCLIP_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "source": "https://skills.sh/google-labs-code/stitch-skills/design-md"
-  }'
-```
-
-Or equivalently using the key-style string:
-
-```sh
-curl -sS -X POST "$PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/skills/import" \
-  -H "Authorization: Bearer $PAPERCLIP_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "source": "google-labs-code/stitch-skills/design-md"
-  }'
-```
 
 ### Example: GitHub import
 
@@ -146,11 +122,7 @@ curl -sS -X POST "$PAPERCLIP_API_URL/api/companies/$PAPERCLIP_COMPANY_ID/skills/
   }'
 ```
 
-You can also use source strings such as:
-
-- `google-labs-code/stitch-skills/design-md`
-- `vercel-labs/agent-browser/agent-browser`
-- `npx skills add https://github.com/vercel-labs/agent-browser --skill agent-browser`
+You can also use `owner/repo` shorthand such as `vercel-labs/agent-browser`.
 
 If the task is to discover skills from the company project workspaces first:
 

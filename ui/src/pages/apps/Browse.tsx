@@ -12,6 +12,7 @@ import {
   getConnectableAppDefinition,
   isGoogleWorkspaceConnectionConfig,
   isRetiredComposioConnection,
+  normalizeCatalogAppSlug,
   RETIRED_COMPOSIO_MESSAGE,
 } from "@paperclipai/shared";
 import { AssistantConnectionTile, useAssistantConnections } from "./AssistantConnection";
@@ -43,7 +44,6 @@ import { isConnectionAvailableToAgents } from "./connection-identity";
 import {
   getAppDefinitionForUrl,
   getAppDefinitionForApplicationKey,
-  isMemoryConnectorId,
   getAppStoreDefinition,
   isToolConnectionAttentionHealth,
   aiSubscriptionNeedsIsolatedLogin,
@@ -61,17 +61,17 @@ import { PluginPermissions } from "./PluginPermissions";
 import { PluginsHeader, type PluginsAddOption } from "./PluginsHeader";
 import { PluginConnector, PluginInformation, PluginPageHeader, pluginHost, pluginSignIn } from "./PluginPageSections";
 import { useChatConnectorsEnabled, chatProviderVisible } from "@/hooks/useChatConnectorsEnabled";
-import { useMemoryConnectorsEnabled } from "@/hooks/useMemoryConnectorsEnabled";
 import { useConnectorAvailability } from "@/hooks/useConnectorAvailability";
-import { useCloudInstance } from "@/hooks/useCloudInstance";
+import { useDeploymentHealth } from "@/hooks/useDeploymentHealth";
 import { appCopyFor } from "@/lib/app-gallery-copy";
 import { RequestPluginDialog } from "./RequestPluginDialog";
 import { useCompany } from "@/context/CompanyContext";
 import { useBreadcrumbs } from "@/context/BreadcrumbContext";
 import { useToast } from "@/context/ToastContext";
 import { queryKeys } from "@/lib/queryKeys";
-import { retryTransientOnly } from "@/lib/query-client";
+import { toolApplicationsQuery, toolConnectionsQuery } from "@/lib/tools-queries";
 import { useConnectivity } from "@/lib/connectivity";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { describeError } from "@/api/errors";
 import { aiConnectionPoolsApi } from "@/api/ai-connection-pools";
 import { toolsApi } from "@/api/tools";
@@ -136,10 +136,11 @@ import {
   type ConnectionOwnerProfile,
 } from "./connection-owner";
 import {
-  AGGREGATOR_WARM_SYNC_INTERVAL_MS,
   aggregatorAppsQueryOptions,
+  aggregatorAppsSyncQueryOptions,
   aggregatorLastCompletedAtMs,
-  isAggregatorSyncFresh,
+  seedAggregatorAppsCache,
+  shouldAutoSyncAggregatorApps,
 } from "./aggregator-apps-query";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
@@ -178,7 +179,6 @@ function createChatPluginRow(slug: string, definition?: AppGalleryDisplayEntry):
 
 export const CATALOG_PAGE_SIZE = 50;
 const BROWSE_QUERY_STALE_TIME_MS = 30_000;
-const aggregatorSyncRetry = retryTransientOnly(0);
 
 const AGGREGATOR_PROVIDERS_BY_IDENTITY: Map<string, Set<AppCatalogAggregator>> = (() => {
   const map = new Map<string, Set<AppCatalogAggregator>>();
@@ -546,13 +546,12 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
   const assistantConnections = useAssistantConnections();
   const tailscaleConnections = useTailscaleConnections(selectedCompanyId);
   const { userId: viewingUserId, settled: identitySettled } = useAccountIdentity();
-  const { enabled: chatConnectorsEnabled } = useChatConnectorsEnabled();
-  const { enabled: memoryConnectorsEnabled } = useMemoryConnectorsEnabled();
+  const { enabled: chatConnectorsEnabled, microsoftTeamsBotEnabled } = useChatConnectorsEnabled();
   const connectorAvailability = useConnectorAvailability();
   const googleWorkspaceConnectorEnabled = connectorAvailability.enabled(getConnectableAppDefinition("google-workspace"));
-  const cloudInstance = useCloudInstance();
-  const cloudManaged = cloudInstance?.managed === true;
-  const nativeConnectorYieldOverrides = cloudInstance?.nativeConnectorYieldOverrides;
+  const health = useDeploymentHealth();
+  const yieldCustomerOAuthToAggregators = health?.connectorPolicy?.yieldCustomerOAuthToAggregators === true;
+  const nativeConnectorYieldOverrides = health?.connectorPolicy?.yieldOverrides;
   const { setBreadcrumbs } = useBreadcrumbs();
   const { status: connectivityStatus } = useConnectivity();
   const [query, setQuery] = useState("");
@@ -586,16 +585,12 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
     staleTime: BROWSE_QUERY_STALE_TIME_MS,
   });
   const applicationsQuery = useQuery({
-    queryKey: queryKeys.tools.applications(selectedCompanyId ?? "__none__"),
-    queryFn: () => toolsApi.listApplications(selectedCompanyId!),
+    ...toolApplicationsQuery(selectedCompanyId ?? "__none__"),
     enabled: !!selectedCompanyId,
-    staleTime: BROWSE_QUERY_STALE_TIME_MS,
   });
   const connectionsQuery = useQuery({
-    queryKey: queryKeys.tools.connections(selectedCompanyId ?? "__none__"),
-    queryFn: () => toolsApi.listConnections(selectedCompanyId!),
+    ...toolConnectionsQuery(selectedCompanyId ?? "__none__"),
     enabled: !!selectedCompanyId,
-    staleTime: BROWSE_QUERY_STALE_TIME_MS,
   });
   const aiDefaults = useAiConnectionDefaults(selectedCompanyId, { userId: viewingUserId, settled: identitySettled },
     connectionsQuery.data?.connections.some(connection => connection.connectionPurpose === "ai" && !aiConnectionRouterPluginKey(connection)) ?? false);
@@ -625,7 +620,8 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
   const applicationsView = useQueryView(applicationsQuery);
   const connectionsView = useQueryView(connectionsQuery);
   const chatEndpointsView = useQueryView(chatEndpointsQuery);
-  const openRowSlug = pluginKey?.match(/^(?:gallery|native-chat):(.+)$/)?.[1] ?? pluginKey;
+  const rawGalleryOpenSlug = pluginKey?.match(/^(?:gallery|native-chat):(.+)$/)?.[1];
+  const openRowSlug = rawGalleryOpenSlug ? normalizeCatalogAppSlug(rawGalleryOpenSlug) : pluginKey;
   const openEntryName = useMemo(() => {
     if (!openRowSlug) return undefined;
     const galleryEntry = (galleryQuery.data?.apps ?? []).find((entry) => appDefinitionSlug(entry) === openRowSlug);
@@ -653,43 +649,16 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
         && isAggregatorGatewayRelevantToPlugin(connection, pluginKey, openRowSlug, openEntryName)
         && identitySettled
         && accountQuery?.isSuccess === true
-        && data?.discovery.availability === "available"
-        && data.sync.status !== "syncing";
+        && shouldAutoSyncAggregatorApps(data, { passiveBrowse: !pluginKey });
       return enabled ? (aggregatorLastCompletedAtMs(data) ?? 0) : -1;
     }),
   );
-  const aggregatorSyncQueryConfigs = useMemo(() => aggregatorGateways.map((connection, index) => {
-    const completedAtMs = aggregatorSyncReadyMeta[index] ?? -1;
-    const enabled = completedAtMs >= 0;
-    const nowMs = Date.now();
-    const freshCompletedAtMs = completedAtMs > 0 && isAggregatorSyncFresh(completedAtMs, nowMs)
-      ? Math.min(completedAtMs, nowMs)
-      : undefined;
-    const accountsKey = queryKeys.tools.aggregatorApps(connection.id, viewingUserId);
-    return {
-      queryKey: [...accountsKey, "sync"],
-      queryFn: async () => {
-        const cachedAccounts = queryClient.getQueryData<AggregatorAppsResponse>(accountsKey);
-        const latestCompletedAtMs = aggregatorLastCompletedAtMs(cachedAccounts);
-        if (cachedAccounts && isAggregatorSyncFresh(latestCompletedAtMs)) {
-          return cachedAccounts;
-        }
-        const result = await toolsApi.syncAggregatorApps(connection.id);
-        queryClient.setQueryData(accountsKey, result);
-        return result;
-      },
-      enabled,
-      initialData: freshCompletedAtMs !== undefined
-        ? () => queryClient.getQueryData<AggregatorAppsResponse>(accountsKey)
-        : undefined,
-      initialDataUpdatedAt: freshCompletedAtMs,
-      staleTime: AGGREGATOR_WARM_SYNC_INTERVAL_MS,
-      refetchInterval: AGGREGATOR_WARM_SYNC_INTERVAL_MS,
-      refetchOnWindowFocus: false as const,
-      // Every attempt starts an upstream account sync; the 5-minute poll already repeats it, so a backoff retry would only pile syncs on a struggling gateway.
-      retry: aggregatorSyncRetry,
-    };
-  }), [aggregatorGateways, viewingUserId, queryClient, aggregatorSyncReadyMeta]);
+  const aggregatorSyncQueryConfigs = useMemo(() => aggregatorGateways.map((connection, index) =>
+    aggregatorAppsSyncQueryOptions(connection.id, viewingUserId, {
+      completedAtMs: aggregatorSyncReadyMeta[index] ?? -1,
+      queryClient,
+    }),
+  ), [aggregatorGateways, viewingUserId, queryClient, aggregatorSyncReadyMeta]);
   const aggregatorSyncQueries = useQueries({ queries: aggregatorSyncQueryConfigs });
   // `useQueryView` cannot run inside a loop, so the per-gateway state comes from the pure
   // classifier. Only a real failure counts as a load error: a transient blip keeps the
@@ -793,15 +762,14 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
   const gallery = useMemo(() => (
     (galleryQuery.data?.apps ?? []) as AppGalleryDisplayEntry[]
   ).filter((entry) => {
-    if (!memoryConnectorsEnabled && isMemoryConnectorId(appDefinitionSlug(entry))) return false;
     if (!connectorEnabled(entry)) return false;
     const definition = getAppStoreDefinition(appDefinitionSlug(entry));
     return (
-      chatProviderVisible(appDefinitionSlug(entry), chatConnectorsEnabled) ||
+      chatProviderVisible(appDefinitionSlug(entry), chatConnectorsEnabled, microsoftTeamsBotEnabled) ||
       !definition?.methods.some((method) => method.purpose === "channel") ||
       appSupportsToolCatalogSetup(definition)
     );
-  }), [galleryQuery.data, memoryConnectorsEnabled, connectorEnabled, chatConnectorsEnabled]);
+  }), [galleryQuery.data, connectorEnabled, chatConnectorsEnabled, microsoftTeamsBotEnabled]);
   const userProfileById = useMemo(
     () => buildCompanyUserProfileMap(userDirectoryQuery.data?.users),
     [userDirectoryQuery.data],
@@ -853,7 +821,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
         slug,
         name: appDefinitionName(entry),
         description:
-          !chatProviderVisible(slug, chatConnectorsEnabled) && chatProviderForSlug(slug)
+          !chatProviderVisible(slug, chatConnectorsEnabled, microsoftTeamsBotEnabled) && chatProviderForSlug(slug)
             ? appCopyFor(slug).tagline
             : appDefinitionDescription(entry),
         brandKey: slug,
@@ -867,14 +835,18 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
     }
     for (const definition of chatPluginDefinitions) {
       const { slug } = definition;
-      if (chatProviderVisible(slug, chatConnectorsEnabled) && !rowsBySlug.has(slug)) {
+      if (
+        connectorEnabled(definition) &&
+        chatProviderVisible(slug, chatConnectorsEnabled, microsoftTeamsBotEnabled) &&
+        !rowsBySlug.has(slug)
+      ) {
         rowsBySlug.set(slug, createChatPluginRow(slug, definition));
       }
     }
 
     const customRows: ConnectorRowModel[] = [];
     for (const application of activeApplications) {
-      const applicationSlug = appApplicationSourceSlug(application);
+      const applicationSlug = normalizeCatalogAppSlug(appApplicationSourceSlug(application));
       const savedAppConnections =
         connectionsByApplicationId.get(application.id) ?? [];
       if (applicationSlug === "gateway" && savedAppConnections.length === 0) continue;
@@ -947,7 +919,10 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
     }
 
     for (const endpoint of chatEndpointsQuery.data ?? []) {
-      if (endpoint.status === "archived" || !chatProviderVisible(endpoint.provider, chatConnectorsEnabled)) continue;
+      if (
+        endpoint.status === "archived" ||
+        !chatProviderVisible(endpoint.provider, chatConnectorsEnabled, microsoftTeamsBotEnabled)
+      ) continue;
       const definition = chatPluginDefinition(endpoint.provider);
       const slug = definition?.slug ?? endpoint.provider;
       let row = rowsBySlug.get(slug);
@@ -979,7 +954,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
         // whose broker profile is unavailable, and that must not change setup routes.
         const declared = getAppStoreDefinition(slug);
         const declaredMethods = declared?.methods ?? row?.entry?.methods;
-        yields = cloudManaged && Boolean(row?.entry)
+        yields = yieldCustomerOAuthToAggregators && Boolean(row?.entry)
           && (managedCatalogIdentities.has(aggregatorAppIdentity(row!.slug)) || managedCatalogIdentities.has(aggregatorAppIdentity(row!.name)))
           && nativeConnectorYieldsToAggregators(
             {
@@ -989,6 +964,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
             },
             {
               enableChatConnectors: chatConnectorsEnabled,
+              enableMicrosoftTeamsBot: microsoftTeamsBotEnabled,
             },
             {
               overrides: nativeConnectorYieldOverrides,
@@ -1058,13 +1034,15 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
     applicationsQuery.data,
     chatEndpointsQuery.data,
     chatConnectorsEnabled,
+    microsoftTeamsBotEnabled,
+    connectorEnabled,
     connectionsQuery.data,
     tailscaleConnections.data,
     tailscaleConnections.canManage,
     gallery,
     galleryQuery.data,
     googleWorkspaceConnectorEnabled,
-    cloudManaged,
+    yieldCustomerOAuthToAggregators,
     nativeConnectorYieldOverrides,
     managedCatalog,
     managedCatalogIdentities,
@@ -1119,8 +1097,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
   const refreshAggregator = useMutation({ mutationFn: async (connectionId: string) => {
     await toolsApi.refreshCatalog(connectionId);
     const result = await toolsApi.syncAggregatorApps(connectionId, true);
-    queryClient.setQueryData(queryKeys.tools.aggregatorApps(connectionId, viewingUserId), result);
-    queryClient.setQueryData([...queryKeys.tools.aggregatorApps(connectionId, viewingUserId), "sync"], result);
+    seedAggregatorAppsCache(queryClient, connectionId, viewingUserId, result);
   } });
   const aggregatorRefreshState = new Map(aggregatorGateways.map((connection, index) => [connection.id,
     aggregatorAccountsQueries[index]?.data?.sync?.status === "syncing" || (refreshAggregator.isPending && refreshAggregator.variables === connection.id),
@@ -1181,6 +1158,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
       onRequestRemove={target => void requestConnectionRemoval(target)}
       preselectedAgentId={preselectedChatAgentId}
       chatConnectorsEnabled={chatConnectorsEnabled}
+      microsoftTeamsBotEnabled={microsoftTeamsBotEnabled}
       setupEnabled={setupEnabledFor(row)}
       onConnectAggregator={connectAggregator}
       onManageAggregator={(app, connectionId) => setAggregatorToManage({ app, connectionId })}
@@ -1196,7 +1174,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
   );
   const connectActionFor = (row: ConnectorRowModel) => {
     if (row.networkConnections || !setupEnabledFor(row)) return null;
-    const action = connectorAction(row, chatProviderVisible(row.slug, chatConnectorsEnabled), preselectedChatAgentId);
+    const action = connectorAction(row, chatProviderVisible(row.slug, chatConnectorsEnabled, microsoftTeamsBotEnabled), preselectedChatAgentId);
     const waitingForAggregatorGateways = Boolean(row.aggregatorApp) && !connectionsReady;
     return {
       label: action.label,
@@ -1236,24 +1214,11 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
     );
   };
 
-  if (!selectedCompanyId) {
-    return (
-      <div className="p-6 text-sm text-muted-foreground">
-        Select an organization to manage connectors.
-      </div>
-    );
-  }
-
   const catalogViews = [galleryView, applicationsView, connectionsView, chatEndpointsView];
   const galleryLoading = galleryQuery.isLoading || galleryView.kind === "reconnecting";
   const accountQueriesLoading =
-    applicationsQuery.isLoading ||
-    connectionsQuery.isLoading ||
-    chatEndpointsQuery.isLoading ||
-    applicationsView.kind === "reconnecting" ||
-    connectionsView.kind === "reconnecting" ||
-    chatEndpointsView.kind === "reconnecting";
-  // Only a real failure shows the notice; loaded connectors stay through a transient refetch failure.
+    applicationsQuery.isLoading || connectionsQuery.isLoading || chatEndpointsQuery.isLoading ||
+    applicationsView.kind === "reconnecting" || connectionsView.kind === "reconnecting" || chatEndpointsView.kind === "reconnecting";
   const loadFailure = catalogViews.find((view) => view.kind === "error");
   const loadFailed = loadFailure !== undefined;
   const nothingMatches = visibleRows.length === 0 && !showAssistantConnection;
@@ -1264,6 +1229,11 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
       (Boolean(pluginKey) && !openRow) ||
       (!pluginKey && nothingMatches)
     ));
+  usePageContentReady(!selectedCompanyId || (!galleryLoading && (!loading || galleryView.kind === "error")), null, { enabled: Boolean(selectedCompanyId) });
+
+  if (!selectedCompanyId) {
+    return <div className="p-6 text-sm text-muted-foreground">Select an organization to manage connectors.</div>;
+  }
 
   return (
     <div ref={catalogTop} className="mx-auto w-full max-w-6xl space-y-8 pb-12">
@@ -1348,7 +1318,7 @@ export function Browse({ renderAccountDetails = (connection) => connection.conne
               </section>
             ) : null}
             {openRow.networkConnections ? null : <PluginConnector name={openRow.name} host={pluginHost(openRow.entry?.methods)} signIn={pluginSignIn(openRow.entry?.methods)} />}
-            <PluginSkills companyId={selectedCompanyId} slug={openRow.slug} name={openRow.name} connectionIds={openRow.connections.map((connection) => connection.id)} onNavigate={navigate} />
+            <PluginSkills companyId={selectedCompanyId} slug={openRow.slug} name={openRow.name} connectionIds={openRow.connections.map((connection) => connection.id)} />
             <PluginPermissions
               companyId={selectedCompanyId}
               connections={openRow.connections}
@@ -1488,6 +1458,7 @@ export function ConnectorCard({
   onRequestRemove,
   preselectedAgentId,
   chatConnectorsEnabled,
+  microsoftTeamsBotEnabled = false,
   setupEnabled = true,
   onConnectAggregator,
   onManageAggregator,
@@ -1512,6 +1483,7 @@ export function ConnectorCard({
   onRequestRemove: (target: ConnectionRemovalTarget) => void;
   preselectedAgentId?: string | null;
   chatConnectorsEnabled: boolean;
+  microsoftTeamsBotEnabled?: boolean;
   setupEnabled?: boolean;
   onConnectAggregator?: (app: AggregatorAppCatalogEntry) => void;
   onManageAggregator?: (app: AggregatorAppCatalogEntry, connectionId?: string) => void;
@@ -1535,7 +1507,7 @@ export function ConnectorCard({
   }, [defaultExpanded, searchQuery]);
   const action = connectorAction(
     row,
-    chatProviderVisible(row.slug, chatConnectorsEnabled),
+    chatProviderVisible(row.slug, chatConnectorsEnabled, microsoftTeamsBotEnabled),
     preselectedAgentId,
   );
   const upstreamAccounts = (row.upstreamApps ?? []).flatMap(snapshot => {

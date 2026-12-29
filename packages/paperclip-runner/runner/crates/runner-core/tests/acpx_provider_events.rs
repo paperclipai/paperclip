@@ -795,6 +795,22 @@ fn claude_rate_limit_on_usage_update_becomes_an_account_notice() {
 }
 
 #[test]
+fn claude_input_read_becomes_a_user_message_item() {
+    let read = normalize(
+        AcpxRuntimeEventKind::Status,
+        json!({"type":"status", "tag":"session_info_update", "userInputRead":true}),
+    );
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0].event_type, "item.started");
+    assert_eq!(read[0].payload["kind"], "userMessage");
+    assert!(normalize(
+        AcpxRuntimeEventKind::Status,
+        json!({"type":"status", "tag":"session_info_update", "text":"title"}),
+    )
+    .is_empty());
+}
+
+#[test]
 fn claude_status_notices_pair_by_key_and_keep_details() {
     let notice = |phase: &str| {
         normalize(

@@ -1,5 +1,5 @@
 import type { QueryFunctionContext } from "@tanstack/react-query";
-import { HEARTBEAT_RUN_LIST_DEFAULT_LIMIT, type CompanySkillListItem } from "@paperclipai/shared";
+import type { CompanySkillListItem } from "@paperclipai/shared";
 import { accessApi } from "@/api/access";
 import { agentsApi } from "@/api/agents";
 import { builtInAgentsApi } from "@/api/builtInAgents";
@@ -11,6 +11,7 @@ import { queryKeys } from "@/lib/queryKeys";
 
 export const OVERVIEW_RECENT_TASKS_LIMIT = 5;
 export const OVERVIEW_ACTIVITY_LIMIT = 200;
+export const AGENT_DETAIL_HEARTBEATS_LIMIT = 50;
 const OVERVIEW_ACTIVITY_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 const OVERVIEW_ACTIVITY_BUCKET_MS = 5 * 60 * 1000;
 const OVERVIEW_QUERY_STALE_TIME_MS = 30_000;
@@ -131,7 +132,7 @@ export function agentDetailHeartbeatsQueryOptions(input: {
       listHeartbeats(
         input.companyId!,
         input.agentId ?? undefined,
-        HEARTBEAT_RUN_LIST_DEFAULT_LIMIT,
+        AGENT_DETAIL_HEARTBEATS_LIMIT,
         { summary: true },
       ),
     enabled: Boolean(input.companyId && input.agentId && input.enabled),

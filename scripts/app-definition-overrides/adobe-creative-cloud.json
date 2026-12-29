@@ -1,0 +1,103 @@
+{
+  "schemaVersion": 1,
+  "slug": "adobe-creative-cloud",
+  "name": "Adobe Creative Cloud",
+  "description": "Edit images, remove backgrounds, generate Firefly visuals, manage Creative Cloud brand assets and libraries, render layouts, and process audio or video through Adobe's official hosted MCP server.",
+  "categories": [
+    "content",
+    "productivity"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/adobe-creative-cloud.png"
+  },
+  "urlPatterns": [
+    "https://adobe-creativity.adobe.io/mcp",
+    "https://adobe-creativity.adobe.io/*",
+    "https://www.adobe.com/creativecloud*"
+  ],
+  "docsUrl": "https://www.adobe.com/creativecloud.html",
+  "redirectConstraints": "https-or-loopback-http",
+  "agentInstructions": {
+    "id": "adobe-creative-cloud-default-v1",
+    "version": 1,
+    "text": "When using Adobe Creative Cloud, call adobe_mandatory_init if required by the session and search existing Creative Cloud assets and brand kits (asset_search, asset_list_brands) before uploading new files or generating assets. Confirm before licensing Adobe Stock assets (asset_license_and_download_stock) or overwriting existing creative files, and return clear preview links or asset identifiers."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-19",
+    "sourceUrl": "https://adobe-creativity.adobe.io/.well-known/oauth-protected-resource/mcp",
+    "read": [
+      "adobe_mandatory_init",
+      "asset_get_brand",
+      "asset_get_brand_color_themes",
+      "asset_get_brand_colors",
+      "asset_get_brand_fonts",
+      "asset_get_brand_guidelines",
+      "asset_get_brand_logos",
+      "asset_inline_preview",
+      "asset_list_brands",
+      "asset_preview_file",
+      "asset_search",
+      "enhanceSpeechPoll"
+    ],
+    "write": [
+      "animate_design",
+      "asset_add_file",
+      "asset_copy_assets",
+      "asset_create_folders",
+      "asset_finalize_file_upload",
+      "asset_initialize_file_upload",
+      "asset_license_and_download_stock",
+      "change_background_color",
+      "create_firefly_board",
+      "document_convert_pdf",
+      "document_merge_data_layout",
+      "document_merge_data_vector",
+      "document_render_layout",
+      "document_render_vector",
+      "fill_text"
+    ],
+    "destructive": [],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with Adobe",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "grantKinds": [
+        "user"
+      ],
+      "whenToUse": "Use Adobe ID browser sign-in for Adobe's official hosted Creative Cloud MCP server.",
+      "defaults": {
+        "serverUrl": "https://adobe-creativity.adobe.io/mcp",
+        "discoveryUrl": "https://adobe-creativity.adobe.io/.well-known/oauth-protected-resource/mcp",
+        "scopesHint": [
+          "openid",
+          "AdobeID",
+          "offline_access",
+          "llm.assets.manage",
+          "llm.assets.upload"
+        ]
+      },
+      "guidanceMd": "Sign in with your Adobe ID (free or paid Creative Cloud plan) and approve access. Paperclip registers its own OAuth client with Adobe IMS automatically, so you do not need to create an Adobe Developer Console app.",
+      "warnings": [
+        "An Adobe ID (free or paid Creative Cloud plan) is recommended for full storage, stock, and generation limits. Stock licensing and generative tools may consume plan credits."
+      ],
+      "consoleLinks": {
+        "docs": "https://www.adobe.com/creativecloud.html"
+      },
+      "riskTier": "S3",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "Search and preview Creative Cloud assets and brand kits, upload and organize files, generate Firefly visuals, render layouts, and edit media."
+      }
+    }
+  ]
+}

@@ -9,6 +9,8 @@ import {
   readString,
   type InboxMineRefreshUrgency,
 } from "./live-invalidation-policy";
+import { startsWithQueryKey } from "./live-reconcile";
+import { queryKeys } from "./queryKeys";
 import {
   AMBIENT_INVALIDATION_SPACING_MS,
   CALM_INBOX_MINE_SPACING_MS,
@@ -122,6 +124,9 @@ export function createLiveInvalidationBatcher(
     invalidateOptions?: InvalidateOptions,
   ): Promise<void> => {
     const queryKey = filters.queryKey;
+    if (companyId && queryKey && startsWithQueryKey(queryKey, queryKeys.issues.onboardingFirstTask(companyId))) {
+      return fastLane.schedule(filters, invalidateOptions);
+    }
     if (queryKey && isAttentionQueryKey(companyId, queryKey)) {
       if (mode.useCalmAttention) {
         return calmAttentionLane.schedule(filters, { ...invalidateOptions, cancelRefetch: false });
