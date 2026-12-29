@@ -6672,7 +6672,6 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
   height: calc(var(--spacing) * 4.5);
 }
 .coordinator-workspace [data-conversation-text] { font-size: var(--coordinator-body-size); line-height: var(--coordinator-body-leading); }
-.coordinator-workspace [data-conversation-text="progress"] { font-size: var(--text-sm); line-height: var(--text-sm--line-height); }
 .coordinator-workspace [data-conversation-text] .paperclip-markdown { font-size: inherit; line-height: inherit; }
 .coordinator-workspace [data-conversation-text="human"] { background: var(--bubble-human-bg); color: var(--bubble-human-fg); }
 .coordinator-workspace [data-question-answer] { background: var(--card); }
@@ -6907,9 +6906,6 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
   --coordinator-task-radius: var(--radius-xl);
 }
 .coordinator-task-commitment-content { position: relative; min-width: 0; }
-/* A created task in the chat feed is a quiet line: the shell keeps its entry
-   light and draws no card. */
-.coordinator-task-commitment.coordinator-task-commitment-line { border: 0; border-radius: var(--radius-sm); background: transparent; }
 .coordinator-decision-motion { border-radius: var(--radius-lg); box-shadow: var(--coordinator-card-shadow); }
 :where([data-ui-refresh]) :is(.coordinator-decision-motion, .coordinator-decision-card, [data-attention-row]) {
   background-color: var(--decision-surface);

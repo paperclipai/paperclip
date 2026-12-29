@@ -127,7 +127,7 @@ const meta = {
       implementation: "production",
       boundary: "fixtures",
       notes:
-        "Production thread view on fixtures. A created task and closed requests on linked tasks render as quiet lines that stack as one list; a pending suggestion stays a card. Fixtures cover a person's answer, a verdict summary and a request that closed with its task. Live projections, navigation and the entry light need runtime verification.",
+        "Production thread view on fixtures. A created task renders as a task row, and closed requests on linked tasks as quiet lines, and they stack as one list; a pending suggestion stays a card. Fixtures cover a person's answer, a verdict summary and a request that closed with its task. Live projections, navigation and the entry light need runtime verification.",
     },
   },
   beforeEach: () => prepareFixtureApi([
@@ -143,7 +143,7 @@ export const Dark: Story = {
     const canvas = within(canvasElement);
     const receipts = canvas.getAllByTestId("coordinator-chat-decision-receipt");
     await expect(receipts).toHaveLength(5);
-    await expect(canvas.getByTestId("coordinator-chat-created-task")).toHaveAttribute("href", expect.stringContaining("/issues/PAP-15369"));
+    await expect(canvas.getByTestId("task-link-row")).toHaveAttribute("href", expect.stringContaining("/issues/PAP-15369"));
     // History is lines, not cards; the pending suggestion is still a card.
     await expect(canvasElement.querySelector(".coordinator-decision-receipt, .coordinator-created-task")).toBeNull();
     await expect(canvas.getByText("Suggested Task")).toBeVisible();

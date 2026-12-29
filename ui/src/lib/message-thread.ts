@@ -30,6 +30,6 @@ export function patchCommentReactions(data: unknown, commentId: string, reaction
   return data;
 }
 
-export function messageExcerpt(text: string) {
-  return text.replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/[*_`#>]+/g, "").replace(/\s+/g, " ").trim().slice(0, 160);
+export function messageExcerpt(text: string, limit = 160) {
+  return text.replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/[*_`#>]+/g, "").replace(/\s+/g, " ").trim().slice(0, limit);
 }
