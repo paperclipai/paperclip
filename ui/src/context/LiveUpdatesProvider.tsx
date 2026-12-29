@@ -81,9 +81,11 @@ import { authApi } from "../api/auth";
 import type { CompanyListResult } from "../api/companies-query";
 import { healthApi } from "../api/health";
 import { useCompany } from "./CompanyContext";
+import { useOptionalOnboardingDialogState } from "./DialogContext";
 import { prepareToastMarkdown } from "../lib/toast-markdown";
 import type { ToastActor, ToastInput } from "./ToastContext";
 import { useToastActions } from "./ToastContext";
+import { isOnboardingOverlayVisible, isOnboardingPath } from "../lib/onboarding-route";
 import { upsertIssueCommentInPages } from "../lib/optimistic-issue-comments";
 import {
   clearIssueExecutionRun,
@@ -91,7 +93,6 @@ import {
 } from "../lib/optimistic-issue-runs";
 import { useConnectivityStore } from "../lib/connectivity";
 import { queryKeys } from "../lib/queryKeys";
-import { isReplayWorkContentSourceChange, replayWorkContentQueryKeys } from "../lib/analytics/replay-work-content-keys";
 import { extractCompanyPrefixFromPath, toCompanyRelativePath } from "../lib/company-routes";
 import { useLocation } from "../lib/router";
 import { agentRouteRef } from "../lib/utils";
@@ -901,10 +902,10 @@ function markNonVisibleIssueRunQueriesStale(
     invalidateCachedQueriesOnly(queryClient, queryKeys.issues.liveRuns(issueRef));
     invalidateCachedQueriesOnly(queryClient, queryKeys.issues.activeRun(issueRef));
     if (status && TERMINAL_RUN_STATUSES.has(status)) {
-      invalidateCachedQueriesOnly(queryClient, queryKeys.issues.comments(issueRef));
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.comments(issueRef) });
       invalidateCachedQueriesOnly(queryClient, queryKeys.issues.activity(issueRef));
-      invalidateCachedQueriesOnly(queryClient, queryKeys.issues.attachments(issueRef));
-      invalidateCachedQueriesOnly(queryClient, queryKeys.issues.workProducts(issueRef));
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.attachments(issueRef) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.issues.workProducts(issueRef) });
       invalidateCachedQueriesOnly(queryClient, ["issues", "tree-control-state", issueRef]);
     }
   }
@@ -2410,6 +2411,16 @@ function invalidateActivityQueries(
     }
     return;
   }
+  if (action === "sidebar_preferences.pinned_navigation_updated") {
+    // Another client of this person changed pins. While a save runs here, skip
+    // the refetch so it cannot show a stale order: usePinnedNavigation reads
+    // the server again after its last save, which picks up this change.
+    const ownerId = readString(details?.userId) ?? (actorType === "user" ? actorId : null);
+    if (ownerId && currentActor.userId && ownerId === currentActor.userId) {
+      const key = queryKeys.sidebarPreferences.pinnedNavigation(companyId, ownerId);
+      if (queryClient.isMutating({ mutationKey: key }) === 0) queryClient.invalidateQueries({ queryKey: key });
+    }
+  }
   queryClient.invalidateQueries({ queryKey: queryKeys.activity(companyId) });
   if (entityType === "issue" && (action === "issue.read_marked" || action === "issue.read_unmarked")) {
     const readerId = readString(details?.userId) ?? (actorType === "user" ? actorId : null);
@@ -2531,13 +2542,6 @@ function invalidateActivityQueries(
 
   if (action?.startsWith("ai_connection.") || action?.startsWith("connection_grant.")) {
     queryClient.invalidateQueries({ queryKey: queryKeys.aiConnections.all(companyId) });
-  }
-
-  if (isReplayWorkContentSourceChange(action)) {
-    // A new Google or Slack source must mask session replay at once: the reset
-    // drops the cached lists, so work content stays masked until they reload.
-    void queryClient.resetQueries({ queryKey: replayWorkContentQueryKeys.connections(companyId) });
-    void queryClient.resetQueries({ queryKey: replayWorkContentQueryKeys.chatEndpoints(companyId) });
   }
 
   if (action?.startsWith("primary_agent.") || action?.startsWith("agent.") || action?.startsWith("resource_membership.")) {
@@ -2685,11 +2689,15 @@ function invalidateActivityQueries(
         if (action === "issue.comment_added" || action?.startsWith("issue.queued_comment")) {
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.queuedComments(ref) });
         }
+        if (action?.startsWith("issue.timer_")) {
+          queryClient.invalidateQueries({ queryKey: queryKeys.issues.timers(ref) });
+        }
         const isBoardCommentAction =
           !!action && BOARD_COMMENT_PRODUCING_ACTIONS.has(action);
         if (
           action === "issue.comment_added" ||
           isBoardCommentAction ||
+          action?.startsWith("issue.comment_reaction_") ||
           action === "issue.conversation_session_started" ||
           visibleConversation
         ) {
@@ -2703,6 +2711,9 @@ function invalidateActivityQueries(
           // visible task too, including attachments bound to an existing comment.
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.attachments(ref) });
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.workProducts(ref) });
+        }
+        if (action === "issue.chat_settings_updated") {
+          queryClient.invalidateQueries({ queryKey: queryKeys.issues.chatSettings(ref) });
         }
         if (action === "issue.conversation_session_started") {
           queryClient.invalidateQueries({ queryKey: ["issues", "tree-control-state", ref] });
@@ -2809,7 +2820,10 @@ function invalidateActivityQueries(
     const sourceIssueId = readString((payload.details as Record<string, unknown> | undefined)?.sourceIssueId);
     if (sourceIssueId) queryClient.invalidateQueries({ queryKey: queryKeys.issues.activity(sourceIssueId) });
     queryClient.invalidateQueries({ queryKey: queryKeys.projects.all(companyId) });
-    if (entityId) queryClient.invalidateQueries({ queryKey: queryKeys.projects.detail(entityId) });
+    if (entityId) {
+      queryClient.invalidateQueries({ queryKey: queryKeys.projects.detail(entityId) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.projects.context(entityId) });
+    }
     return;
   }
 
@@ -2940,34 +2954,6 @@ function invalidateActivityQueries(
     return;
   }
 
-  if (entityType === "summary_slot") {
-    // The Summarizer's authoritative PUT logs `summary_slot.write`; refresh the
-    // affected slot + its revisions so the finished summary lands instantly
-    // instead of waiting for the card's 3s generating poll tick.
-    const scopeKind = readString(details?.scopeKind);
-    const slotKey = readString(details?.slotKey);
-    const scopeId = readString(details?.scopeId);
-    if (scopeKind && slotKey) {
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.summarySlots.detail(
-          companyId,
-          scopeKind,
-          slotKey,
-          scopeId,
-        ),
-      });
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.summarySlots.revisions(
-          companyId,
-          scopeKind,
-          slotKey,
-          scopeId,
-        ),
-      });
-    }
-    return;
-  }
-
   if (entityType === "company" && !action?.startsWith("inbox.") && !action?.startsWith("attention.")) {
     queryClient.invalidateQueries({ queryKey: queryKeys.companies.all });
   }
@@ -3042,11 +3028,14 @@ function handleLiveEvent(
   options?: {
     calmAttention?: boolean;
     inboxMineUrgency?: InboxMineRefreshUrgency;
+    onboardingActive?: boolean;
   },
 ) {
   if (event.companyId !== expectedCompanyId) return;
 
   const toastEligible = typeof event.toastEligible === "boolean" ? event.toastEligible : undefined;
+  const suppressOnboardingToasts =
+    options?.onboardingActive ?? isOnboardingPath(pathname);
 
   const nameOf = (id: string) =>
     resolveAgentName(queryClient, expectedCompanyId, id);
@@ -3068,6 +3057,7 @@ function handleLiveEvent(
   const suppressRunToast =
     event.type === "heartbeat.run.status" &&
     (observeRunOutcome(gate, event) ||
+      suppressOnboardingToasts ||
       shouldSuppressRunStatusToastForVisibleIssue(queryClient, pathname, payload));
   const liveStatusPatch = readRunLiveStatusPatchFromPayload(
     payload,
@@ -3119,6 +3109,9 @@ function handleLiveEvent(
     markNonVisibleIssueRunQueriesStale(queryClient, expectedCompanyId, payload, visibleRefs);
     if (event.type === "heartbeat.run.status") {
       const runStatus = String(payload.status);
+      if (!unchangedActiveStatus) {
+        invalidateChatDecisionPanels(queryClient, expectedCompanyId, { entityType: "issue", entityId: payload.issueId, action: event.type });
+      }
       if (!unchangedActiveStatus && shouldRefreshAttentionForHeartbeatRun(queryClient, expectedCompanyId, payload)) {
         scheduleAttentionInvalidation(queryClient, expectedCompanyId, { includeHistory: false });
       }
@@ -3247,6 +3240,7 @@ function handleLiveEvent(
       ) : null) ?? buildJoinRequestToast(payload);
     if (
       toast &&
+      !suppressOnboardingToasts &&
       !shouldSuppressActivityToastForVisibleIssue(
         queryClient,
         pathname,
@@ -3382,7 +3376,15 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient();
   const connectivity = useConnectivityStore();
   const { pushToast } = useToastActions();
+  const onboardingDialog = useOptionalOnboardingDialogState();
   const location = useLocation();
+  const onboardingActive = onboardingDialog
+    ? isOnboardingOverlayVisible({
+        onboardingOpen: onboardingDialog.onboardingOpen,
+        onboardingRouteDismissed: onboardingDialog.onboardingRouteDismissed,
+        pathname: location.pathname,
+      })
+    : isOnboardingPath(location.pathname);
   const gateRef = useRef<ToastGate>({
     cooldownHits: new Map(),
     suppressUntil: 0,
@@ -3390,6 +3392,7 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
   });
   const pathnameRef = useRef(location.pathname);
   const searchRef = useRef(location.search ?? "");
+  const onboardingActiveRef = useRef(onboardingActive);
   const wasOnAttentionSurfaceRef = useRef(isAttentionSurfaceLocation(location.pathname, location.search ?? ""));
   const wasOnInboxMineRef = useRef(isInboxMineLocation(location.pathname, location.search ?? ""));
   const { data: session, status: sessionStatus } = useQuery({
@@ -3460,6 +3463,10 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
     }
     wasOnInboxMineRef.current = onInboxMine;
   }, [location.pathname, location.search, invalidationBatcher]);
+
+  useEffect(() => {
+    onboardingActiveRef.current = onboardingActive;
+  }, [onboardingActive]);
 
   useEffect(() => {
     currentActorRef.current = {
@@ -3616,7 +3623,11 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
             pushToast,
             gateRef.current,
             currentActor,
-            { calmAttention: useCalmAttention, inboxMineUrgency },
+            {
+              calmAttention: useCalmAttention,
+              inboxMineUrgency,
+              onboardingActive: onboardingActiveRef.current,
+            },
           );
           // Fan the raw event out to component subscribers after cache
           // handling so any reader sees fresh query data.

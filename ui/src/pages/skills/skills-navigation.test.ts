@@ -14,8 +14,20 @@ describe("skills navigation", () => {
       sources: "/skills/sources",
       installed: "/skills",
       discover: "/skills?tab=discover",
+      review: "/skills?tab=review",
       authored: "/skills/studio",
     });
+  });
+
+  it("maps tab=review to Review", () => {
+    expect(resolveSkillsDiscoveryView("review")).toBe("review");
+    expect(resolveSkillsNavigationView("/PAP/skills", "?tab=review")).toBe("review");
+    expect(
+      withSkillsDiscoveryView(
+        new URLSearchParams("tab=installed&folder=my&category=writing"),
+        "review",
+      ).toString(),
+    ).toBe("tab=review");
   });
 
   it.each(["discover", "all", "catalog", "bundled"])(

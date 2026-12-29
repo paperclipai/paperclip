@@ -11,14 +11,15 @@ import {
   type Db,
 } from "@paperclipai/db";
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
-import { sanitizeQuarantinedCommentForHigherTrust } from "./source-trust.js";
 import { hasConversationContinuationPolicy } from "./conversation-continuation.js";
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
 import { queuedInteractionId } from "./queued-interaction-response.js";
 import { childReviewOutcomes } from "./native-runtime/child-review-outcomes.js";
 import { isCompletedOnboardingHandoffWake } from "./chat-completion-delivery.js";
+import { isAuthorizedIssueTimerWake } from "./issue-timers.js";
 import { githubRecoveryReceipts } from "./chat-channels/github/recovery-receipts.js";
 import { readTaskRetryIntent } from "./task-retry.js";
+import { isProviderInputLimitError } from "./provider-input-limit.js";
 
 const retryWakeReasons = new Set(["task_retry", "retry_failed_run"]);
 const maxRequeueChain = 32;
@@ -330,10 +331,15 @@ export async function buildExecutionContinuation(input: {
     !issue ||
     issue.assigneeAgentId !== input.agentId ||
     issue.status === "cancelled" ||
-    (issue.status === "done" && input.prospectiveTaskStatus !== "todo" && !await isCompletedOnboardingHandoffWake(db, {
-      companyId, issueId, agentId: input.agentId,
-      reason: string(input.context.wakeReason), contextSnapshot: input.context,
-    }))
+    (issue.status === "done" && input.prospectiveTaskStatus !== "todo" &&
+      !await isCompletedOnboardingHandoffWake(db, {
+        companyId, issueId, agentId: input.agentId,
+        reason: string(input.context.wakeReason), contextSnapshot: input.context,
+      }) &&
+      !await isAuthorizedIssueTimerWake(db, {
+        companyId, issueId, agentId: input.agentId,
+        reason: string(input.context.wakeReason), contextSnapshot: input.context,
+      }))
   )
     throw new StaleExecutionContinuationError("continuation_task_ownership_changed");
   const rows = await db
@@ -434,9 +440,15 @@ export async function buildExecutionContinuation(input: {
   if (originCommentIds.some((id) => !rows.some((row) => row.id === id)))
     throw new Error("continuation_source_context_missing");
   const messages = rows.map((row) => {
-    const safe = input.exposeLowTrustRaw
-      ? row
-      : sanitizeQuarantinedCommentForHigherTrust(row);
+    const safe = row;
+    const rawPageContext =
+      !row.deletedAt &&
+      row.metadata &&
+      typeof row.metadata === "object" &&
+      "pageContext" in row.metadata &&
+      row.metadata.pageContext
+        ? row.metadata.pageContext
+        : null;
     return {
       id: row.id,
       authorType:
@@ -449,12 +461,21 @@ export async function buildExecutionContinuation(input: {
       updatedAt: row.updatedAt.toISOString(),
       deleted: row.deletedAt !== null,
       sourceTrust: row.sourceTrust,
+      ...(rawPageContext
+        ? {
+            pageContext: {
+              ...rawPageContext,
+              trust: "untrusted_ui_context" as const,
+            },
+          }
+        : {}),
     };
   });
   const previousRun = input.previousContextRunId
     ? (
         await db
-          .select({ context: heartbeatRuns.contextSnapshot })
+          .select({ context: heartbeatRuns.contextSnapshot, status: heartbeatRuns.status,
+            errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error })
           .from(heartbeatRuns)
           .where(
             and(
@@ -467,28 +488,63 @@ export async function buildExecutionContinuation(input: {
       )[0]
     : null;
   const priorEnvelope = object(previousRun?.context?.executionContinuation);
-  const deliveredMessages = Array.isArray(priorEnvelope.messages)
-    ? priorEnvelope.messages.map(object)
+  const priorInputRejected = previousRun?.status === "failed" &&
+    isProviderInputLimitError(previousRun.errorCode, previousRun.error);
+  const priorResumeDelta = object(priorEnvelope.resumeDelta);
+  const priorDelta = priorResumeDelta.messages;
+  const priorCarriedRejectedIds =
+    previousRun && previousRun.status !== "succeeded" && Array.isArray(priorResumeDelta.rejectedMessageIds)
+      ? priorResumeDelta.rejectedMessageIds.filter((id): id is string => typeof id === "string" && id.length > 0)
+      : [];
+  const priorRejectedIds = priorInputRejected || priorCarriedRejectedIds.length > 0
+    ? new Set([
+        ...priorCarriedRejectedIds,
+        ...(priorInputRejected
+          ? (Array.isArray(priorDelta)
+              ? priorDelta
+              : Array.isArray(priorEnvelope.messages)
+                ? priorEnvelope.messages
+                : [])
+              .map((message) => object(message).id)
+              .filter((id): id is string => typeof id === "string" && id.length > 0)
+          : []),
+      ])
     : null;
-  const resumeDelta =
+  const deliveredMessages = Array.isArray(priorEnvelope.messages)
+    ? priorEnvelope.messages.map(object).filter((message) =>
+        !priorRejectedIds || !priorRejectedIds.has(String(message.id ?? "")))
+    : null;
+  const deltaMessages =
     deliveredMessages && input.previousContextRunId
+      ? messages.filter(
+          (message) =>
+            originCommentIds.includes(message.id) ||
+            !deliveredMessages.some(
+              (prior) =>
+                prior.id === message.id &&
+                prior.updatedAt === message.updatedAt &&
+                prior.body === message.body &&
+                prior.deleted === message.deleted &&
+                prior.authorId === message.authorId &&
+                (prior.createdByRunId ?? null) === message.createdByRunId &&
+                JSON.stringify(prior.sourceTrust) ===
+                  JSON.stringify(message.sourceTrust) &&
+                JSON.stringify(prior.pageContext ?? null) ===
+                  JSON.stringify(message.pageContext ?? null),
+            ),
+        )
+      : null;
+  const rejectedMessageIds = priorRejectedIds && deltaMessages
+    ? deltaMessages
+        .filter((message) => !message.deleted && !message.createdByRunId && priorRejectedIds.has(message.id))
+        .map((message) => message.id)
+    : [];
+  const resumeDelta =
+    deltaMessages && input.previousContextRunId
       ? {
           baseRunId: input.previousContextRunId,
-          messages: messages.filter(
-            (message) =>
-              originCommentIds.includes(message.id) ||
-              !deliveredMessages.some(
-                (prior) =>
-                  prior.id === message.id &&
-                  prior.updatedAt === message.updatedAt &&
-                  prior.body === message.body &&
-                  prior.deleted === message.deleted &&
-                  prior.authorId === message.authorId &&
-                  (prior.createdByRunId ?? null) === message.createdByRunId &&
-                  JSON.stringify(prior.sourceTrust) ===
-                    JSON.stringify(message.sourceTrust),
-              ),
-          ),
+          messages: deltaMessages,
+          ...(rejectedMessageIds.length > 0 ? { rejectedMessageIds } : {}),
         }
       : undefined;
   const latestRequest = messages.findLast(

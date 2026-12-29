@@ -1,4 +1,9 @@
 export {
+  ISSUE_TIMER_STATUSES,
+  type IssueTimerStatus,
+  type IssueTimer,
+} from "./issue-timer.js";
+export {
   COMPUTER_FILE_UPLOAD_CONTENT_ENCODINGS,
   DEFAULT_COMPUTER_FILE_UPLOAD_MAX_BYTES,
   type ComputerFileUploadContentEncoding,
@@ -19,6 +24,7 @@ export {
 } from "./native-finalization.js";
 export type {
   ConnectionAvailabilityState,
+  ConnectionSearchSavedAiConnection,
   ConnectionSearchResultItem,
   ConnectionsSearchResult,
   ConnectionRequestResult,
@@ -35,19 +41,6 @@ export type {
   InteractionResolverGovernance,
   InteractionResolverKindGovernance,
 } from "./company.js";
-export type {
-  GenerateSummarySlotRequest,
-  GenerateSummarySlotResponse,
-  GetSummarySlotResponse,
-  ListSummarySlotRevisionsResponse,
-  SummarySlot,
-  SummarySlotDocument,
-  SummarySlotIssueRef,
-  SummarySlotRevision,
-  SummarySlotScopeSelector,
-  WriteSummarySlotRequest,
-  WriteSummarySlotResponse,
-} from "./summary-slot.js";
 export type {
   AttentionAudience,
   AttentionAudienceKind,
@@ -134,6 +127,8 @@ export type {
 export { DECISION_TRAINING_RETENTION_POLICY } from "./decision-training.js";
 export type {
   Environment,
+  EnvironmentAccessMember,
+  EnvironmentAccessSubjectType,
   EnvironmentDeleteBlastRadius,
   EnvironmentDeleteReusableLeaseHolder,
   EnvironmentDeleteBlockedReason,
@@ -147,6 +142,7 @@ export type {
   SandboxEnvironmentProvider,
   SshEnvironmentConfig,
 } from "./environment.js";
+export { ENVIRONMENT_ACCESS_SUBJECT_TYPES } from "./environment.js";
 export type {
   FeedbackVote,
   FeedbackDataSharingPreference,
@@ -169,21 +165,6 @@ export type {
   ManagedSettingMetadata,
   BackupRetentionPolicy,
 } from "./instance.js";
-export type {
-  SmokeLabServiceStatus,
-  SmokeRun,
-  SmokeRunStatus,
-  SmokeRunStep,
-  SmokeRunStepPath,
-  SmokeRunStepStatus,
-  SmokeRunTrigger,
-} from "./smoke-lab.js";
-export {
-  SMOKE_RUN_STATUSES,
-  SMOKE_RUN_STEP_PATHS,
-  SMOKE_RUN_STEP_STATUSES,
-  SMOKE_RUN_TRIGGERS,
-} from "./smoke-lab.js";
 export {
   DAILY_RETENTION_PRESETS,
   WEEKLY_RETENTION_PRESETS,
@@ -344,6 +325,9 @@ export type {
   ClearAgentErrorResponse,
   AgentPermissions,
   AgentProjectAccess,
+  AgentVisibility,
+  AgentAccessSubjectType,
+  AgentAccessMember,
   AgentPublicIdentity,
   AgentRuntimeConfig,
   AgentInstructionsBundleMode,
@@ -426,6 +410,10 @@ export type {
   ProjectGitAuthorization,
   ProjectAccessMember,
   ProjectAccessSubjectType,
+  ProjectContextArtifactSource,
+  ProjectContextItem,
+  ProjectContextItemKind,
+  ProjectContextUploadResponse,
   ProjectDiscoverySummary,
   ProjectDiscoveryPage,
   ProjectBudgetSummary,
@@ -747,6 +735,8 @@ export type {
   CompanyArtifactMediaKind,
   CompanyArtifactProjectSummary,
   CompanyArtifactSource,
+  CompanyArtifactPickerItem,
+  CompanyArtifactsPickerResponse,
   CompanyArtifactsResponse,
 } from "./artifact.js";
 
@@ -780,6 +770,10 @@ export type {
   IssueSubtreeDiagnosticEdge,
   IssueSubtreeDiagnosticsResponse,
   IssueVisibility,
+  IssuePrivacyLowTrustAssignee,
+  IssuePrivacyDescendantLowTrustAssignee,
+  IssuePrivacyReferencedPrivateIssue,
+  IssuePrivacyLinkedRestrictedDatabase,
   IssuePrivacyConstraints,
   IssueAccessGrant,
   IssueAccessGrantAgentVisibility,
@@ -832,6 +826,7 @@ export type {
   IssueReviewRequest,
   IssueExecutionDecision,
   IssueComment,
+  UndoIssueMessageResult,
   IssueRecentComments,
   IssueChatBootstrap,
   IssueChatBootstrapItem,
@@ -842,6 +837,8 @@ export type {
   IssueQueuedCommentSteeringDisposition,
   IssueCommentDerivedAuthorSource,
   IssueCommentMetadata,
+  MinichatContextParam,
+  MinichatPageContextPayload,
   IssueCommentMetadataSection,
   IssueCommentMetadataRow,
   IssueCommentMetadataTextRow,
@@ -905,6 +902,7 @@ export type {
   RequestDecisionViewInteraction,
   ConnectionIntentInteraction,
   SuggestRoutineInteraction,
+  RecommendRoutineTemplateInteraction,
   ProposeResponsibilityBarInteraction,
   ProposeAutomationInteraction,
   ProposeDashboardChangesInteraction,
@@ -979,6 +977,7 @@ export type { Approval, ApprovalComment } from "./approval.js";
 export type {
   BudgetAttemptBreakdown,
   BudgetPolicy,
+  AgentUnpricedUsage,
   BudgetPolicySummary,
   BudgetIncident,
   BudgetOverview,
@@ -1049,6 +1048,8 @@ export type {
   RoutineWebhookDelivery,
   RoutineRun,
   RoutineTriggerSecretMaterial,
+  RoutineAccessMemberSubjectType,
+  RoutineAccessMember,
   RoutineDetail,
   RoutineRunSummary,
   RoutineExecutionIssueOrigin,
@@ -1108,7 +1109,7 @@ export type {
   UserProfileWindowStats,
 } from "./user-profile.js";
 export type { SidebarBadges } from "./sidebar-badges.js";
-export type { SidebarOrderPreference } from "./sidebar-preferences.js";
+export type { SidebarOrderPreference, SidebarPinnedNavigationPreference } from "./sidebar-preferences.js";
 export { RECENT_TASKS_MAX_ENTRIES, type RecentTaskList, type RecentTaskRecord } from "./recent-tasks.js";
 export type {
   ResourceMembershipResourceType,
@@ -1262,4 +1263,13 @@ export * from "./agent-lifecycle.js";
 
 export * from "./task-workspace.js";
 export type { BoardBootstrap, BoardBootstrapSession } from "./board-bootstrap.js";
+export { AGENT_VISIBILITIES, AGENT_ACCESS_SUBJECT_TYPES } from "./agent.js";
+export { PROJECT_ACCESS_SUBJECT_TYPES, PROJECT_CONTEXT_ITEM_KINDS } from "./project.js";
+export { ISSUE_ACCESS_SUBJECT_TYPES, ISSUE_ACCESS_GRANT_SOURCES } from "./issue.js";
+export {
+  TOOL_CONNECTION_INSTALL_TARGET_TYPES,
+  CONNECTION_GRANT_KINDS,
+  CONNECTION_GRANT_MEMBER_SUBJECT_TYPES,
+} from "./tool-access.js";
 export * from "./records.js";
+export * from "./routine-templates.js";

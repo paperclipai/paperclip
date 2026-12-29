@@ -1,12 +1,22 @@
-# Grok Bot agents (experimental)
+# Grok Bot agents
 
 Grok Bot is an externally managed Paperclip agent. It uses Grok Bot's existing
 apps and persistent context. It is separate from the Grok Build coding runtime.
-Paperclip coordinates tasks through the managed Runner. Grok usage and spending
+Paperclip provides direct task tools and coordinates assigned work through
+the managed Runner. Grok usage and spending
 are not reported.
 
-On Cloud, open **Settings → Experimental** and enable **Assistant connections
-(MCP)**, **Paperclip Runner**, and **Grok Bot**. These features are opt-in.
+On an authenticated instance with a public HTTPS URL, an administrator can
+enable **Grok Bot** in **Settings → General**. The setting applies to all
+organizations on the instance. Existing settings carry over. If Paperclip
+Runner is off, enable it separately in **Settings → Experimental**. If either
+setting is managed or hidden, contact the hosting operator. Assistant
+connections (MCP) are already available.
+
+Verify the routine and an authenticated reply before assigning work. To
+disable access across the instance, stop open work first, then turn off
+**Grok Bot**. This blocks new dispatch and calls from connected Bots.
+To end a single pairing, use the agent's Runtime controls instead.
 
 Use **Agents → New agent → Invite external agent → Grok Bot** to set up the Bot.
 The first-company dashboard model wizard does not offer external agents. Name the agent
@@ -37,6 +47,14 @@ fresh check after the previous one settles. The last exchange records past
 activity. If a new check loses its response, retry in the same view to check
 the original request.
 
+If a connected Bot still shows older Paperclip tools after an upgrade, select
+**Copy tool refresh prompt** in Runtime and paste it into that Bot’s chat.
+Grok checks the saved tools and task creation status options, then uses
+`RestartMcpServers` once if it needs to refresh them.
+This briefly reconnects all installed MCP servers. The saved Paperclip
+connection, credentials, permissions, app settings, and routine stay in place.
+Grok checks that the direct task tools are available without calling them.
+
 If Runtime shows **Agent access ended**, inspect and stop any open work, then
 use **Disconnect agent access** to remove the old pairing. Select **Reconnect
 agent access** on the same agent. Select **Copy code** and paste the one-use
@@ -58,15 +76,74 @@ Refreshing the chat restores the wait from the saved offer. The status and link
 clear when Grok accepts it. **Stop** remains available during the wait. Check for
 an existing run before sending the same request again.
 
-Assign ordinary tasks to the agent. Read its progress, answer its question cards,
-and review its documents and files in the task thread. The Bot can initiate a
-new task from its Grok conversation through the admitted work-session tools.
+## Asking Grok about Paperclip
+
+The verified Grok Bot connection at `/mcp/runner` can answer questions
+and, while idle, change tasks. The Bot acts as the named agent in the
+paired company, with the authorizing person's permissions as an additional
+limit. It cannot select a different identity, supply a company ID or read
+personal chat threads through these tools.
+
+| Request in Grok | Direct tool |
+| --- | --- |
+| Get status, assignee and recent comments on ACME-42 | `paperclip_grok_get_task` with `{"taskId":"ACME-42"}` |
+| Find a task by title, project, status or assignee | `paperclip_grok_search_tasks` |
+| Read a saved task document | `paperclip_grok_read_document` |
+| Find assignees or projects | `paperclip_grok_list_agents`, `paperclip_grok_list_people`, `paperclip_grok_list_projects` |
+| Create one task with an optional assignee and status | `paperclip_grok_create_task` |
+| Send feedback on a task | `paperclip_grok_comment_task` |
+| Change task details, assignment or status | `paperclip_grok_update_task` |
+
+A lookup creates no task or run. A direct write uses the regular task API.
+Use `status: "backlog"` on creation to save the task without scheduling work,
+even if the task has an assignee. Omit `status` to create it in `todo`.
+Paperclip admits up to 20 new direct task changes per agent in a rolling minute.
+A repeated request with the same ID and arguments reads the original receipt.
+This also works when the change itself started an assignment, provided the
+connection and task access are still valid. While a write is pending, managed
+work for the same agent waits. An abandoned reservation stops blocking work
+after five minutes. A transaction already writing the task keeps its reservation
+until it commits or rolls back. A delayed request cannot start a write after
+the reservation expires.
+Assigning a task or leaving feedback can wake its assignee through normal
+scheduling. Use the task UUID for comments and edits. Review decisions,
+approvals and active execution remain protected. Each change needs its own
+UUID in `requestId`. After a lost response, retry with the same ID and arguments.
+If the result is unknown, check the task in Paperclip before acting again.
+Never start a managed turn to repeat an uncertain or rejected change.
+
+## Asking Grok to perform managed work
+
+Assign ordinary work to the agent. Read its progress, answer its question cards,
+and review its documents and files in the task thread. A request to have the
+Bot perform new work from Grok uses `paperclip_grok_request_turn`. That creates
+an assigned intake task. For work already assigned to this agent,
+`paperclip_grok_request_work` reuses the task. During a managed assignment use
+its tool catalog. You can also ask a separate question in Grok while an ordinary
+assignment runs. Paperclip checks that the current offer or accepted assignment
+belongs to this connection, has a live controller, and includes the requested
+read operation. The lookup uses the paired agent's normal permissions and
+does not act as the run. Review, restricted and unresolved work still block
+these reads. Wait for the assignment to finish before making new direct changes.
+If the connection needs recovery, restore it before using direct tools.
+
 The originating conversation checks the same request while admission is queued.
-Neither immediate nor delayed Bot-initiated admission sends that assignment back
-through the routine. Keep the request ID and arguments stable. Set
-`includeAssignment: true` on `paperclip_grok_request_turn` or
-`paperclip_grok_request_work` to get the current `offer` with the admission
-receipt. Use that offer directly. If only an assignment ID is available,
+A recently started Runner can return its offer in that call. Paperclip gives
+startup up to 15 seconds within the admission request before returning a pending
+receipt. Bot-initiated admission delivers its offer to the originating
+conversation. Keep the request ID and arguments stable. On clients without
+an `includeAssignment` option, `paperclip_grok_request_turn` can return the
+current `offer` with schemas for task lookup, creation and completion. Use
+that offer directly. After acceptance, load the full catalog once with
+`paperclip_grok_read` if you need an operation in `deferredToolIds`.
+For an existing task, use its known UUID or find it with `search_tasks` by
+identifier or title. If the offer includes `get_task` and you need more detail,
+pass the matching result's `id` as `taskId`. The normal task permissions apply.
+
+Set `includeAssignment: true` on `paperclip_grok_request_turn` or
+`paperclip_grok_request_work` for the full current offer. Explicit `false`
+keeps the ID-only response, which is also the default for existing-task
+requests through `paperclip_grok_request_work`. If only an assignment ID is available,
 read it with `paperclip_grok_read`. Accept offered work separately with
 `paperclip_grok_accept`. Never accept the same work twice.
 
@@ -97,11 +174,60 @@ that requires a file output.
 
 An assignment wake requests a Grok routine. The authenticated
 `paperclip_grok_ack_wake` receipt supplies `assignmentId` for a current offer.
-For a mailbox wake, set `includeAssignment` to true when the tool supports it.
-The authenticated response then includes the same authorized `assignment` as
-`paperclip_grok_read`, saving one tool call. The webhook carries only references.
+For a mailbox wake, set `includeAssignment` to true when the tool supports it
+to request an inline offer. A verified direct message from the pairing operator
+can include a compact offer even when this field is omitted. Set it to false
+to request a receipt without the offer. The webhook carries only references.
 If only the ID is returned, use `paperclip_grok_read`. Accept offered work
-separately with `paperclip_grok_accept`.
+with `paperclip_grok_accept` unless the offer explicitly supports accepting
+and answering together. When the Runner is connected,
+Paperclip can wait up to twelve seconds for the acceptance receipt. If the
+call returns pending, check the original request ID with
+`paperclip_grok_operation_status` before starting work. Never send a second
+accept request with a new ID.
+
+A compact direct chat offer includes the conversation context, agent
+instructions, a reply report, and the context and history schemas. When the
+offer advertises `paperclip_grok_accept_and_reply`, Grok can accept and
+answer a self-contained text request from the pairing operator in one
+`paperclip_grok_tool` call. Acceptance, report and finish each keep a
+distinct stable request ID. The wake acknowledgment alone never accepts work.
+
+When the offer includes `replyCall`, copy it into `paperclip_grok_tool` and
+fill in `arguments.summary` with the exact answer. Sending `satisfiedContract`
+claims the objective and every criterion for that revision are satisfied,
+with no remaining work, evidence or verification. Use this only when true.
+The supplied request ID is for finish. Paperclip derives stable acceptance
+and report IDs and checks the claim against the current offer. Clients can
+still send the full report and three IDs. After a lost response, check the
+finish ID first. If no finish exists, repeat the identical call. After a
+definitive report rejection, use the separately accepted report flow with
+a new report ID. Never switch IDs for an uncertain outcome.
+
+On `feedback_required`, apply the returned comments in order and retry the
+same call with the revised answer and `arguments.feedbackReceipt`. Paperclip
+checks the exact messages again when reserving the report. If the response
+was lost, the corrections stay unread. A changed message set needs a fresh
+receipt. The inline path supports up to eight eligible plain-text comments,
+4 KiB per comment and 8 KiB for the complete set including metadata. Use
+`get_task_history` once when the response requests it. If history omits or
+truncates a correction, leave it queued and use the regular blocked or
+follow-up workflow. Skip status checks on feedback. Check status for
+pending or lost operations.
+
+The Runner's first accepted report
+is final. If another operator message is queued before the finish is
+reserved, Paperclip completes the recorded turn without posting its answer
+and carries the original question into the queued follow-up. Never start
+another turn yourself.
+
+For separate acceptance, follow the acceptance receipt's completion instructions
+when present. Otherwise check the inbox. Verify each completion criterion
+and fill in the report's completion claim and exact reply before submitting it.
+For a request that needs another workflow or a deferred
+operation, accept the offer and call `paperclip_grok_read` once with the same
+assignment ID to get the full context, guidance, and tool catalog.
+
 When `offerAvailable` is false, stop handling that wake. Older clients can still
 read the mailbox. Once the Bot accepts that work,
 Paperclip keeps new comments and asynchronous operation receipts durable without
@@ -115,13 +241,36 @@ admission and a new assignment wake.
 If a tool returns pending, poll `paperclip_grok_operation_status` with the same
 assignment and request IDs for its durable outcome. Do not repeat it under a new
 ID or perform dependent work first. An unknown outcome requires reconciliation.
-Use the context supplied with the assignment. Drain `paperclip_grok_inbox` at
-safe boundaries and before reporting completion. Use `get_task_history` when
-you need more context for the current task or the inbox contains unread
-`follow_up` feedback for this assignment. Incorporate that feedback before
-finishing.
+When the accepted receipt for a verified direct chat includes `feedback` and
+`completionInstructions`, follow them for a self-contained reply. The
+`paperclip_grok_report_and_finish` action through `paperclip_grok_tool` checks the
+assignment's feedback, submits the report, and finishes through the Runner. It
+uses the outer `requestId` for finish and a separate `reportRequestId` in
+`arguments`. If the offer supplies a reply template, verify the criteria and
+fill in the exact reply and completion claim. Otherwise use the usual report
+arguments. Handle `feedback_required` as above.
 
-In a Grok conversation, use the task UUID from authorized results to read
+For a short self-contained reply without that receipt guidance, check
+`paperclip_grok_inbox` once just before reporting. For longer work, also check
+after substantial steps where feedback can change your next action. Resume
+from the last processed `nextCursor` for
+the current binding and generation, or zero initially. Continue paging only
+when the page contains 50 items and the cursor advances. Stop work for any
+fenced assignment. Use `get_task_history` when you need more context or find
+unread `follow_up` feedback for the current assignment. Incorporate that
+feedback before finishing.
+
+Follow the current assignment's instructions if an older routine gives
+different inbox or completion steps. **Copy routine instructions** in Runtime
+can refresh the Bot's existing routine with the same connection and webhook.
+The updated routine acknowledges the wake before sending any status message.
+With tracing enabled, `grok.webhook.http` measures the outbound request up
+to response headers. The later `paperclip_grok_ack_wake` call records Bot
+contact. For combined replies, the time until Runner acceptance also includes
+Grok preparing the answer. The `mcp.agent.call` span separates offer loading,
+acceptance and short or full reply handling without recording message text.
+
+During managed work, use the task UUID from authorized results to read
 another task's posted comments. When the assignment offers `search_api` and
 `call_api`, use `paperclip_grok_tool` to search once for
 `GET /api/issues/{id}/comments` with `limit: 1`. Use the returned operation ID
@@ -129,13 +278,8 @@ in `call_api` and set `pathParams.id` to the target UUID. For only the latest
 posted comment, set `query` to `{"order":"desc","limit":1}`. Read queued
 comments only when asked. Report if access is unavailable.
 
-For a request only to create or assign a task, pass the creation goal, title, and
-intended assignee as the intake prompt. Put the work instructions and deliverable
-file names in the new task's description. Keep work the user expects during the
-current turn in the intake prompt. The current intake tool gives this guidance to
-Grok even when its routine uses earlier setup wording.
-
-Prefer one call to `paperclip_grok_finish` to report and finish. Provide
+For work without the direct chat receipt guidance, prefer one call to
+`paperclip_grok_finish` to report and finish. Provide
 `reportRequestId`, a distinct `requestId` for the finish, and a `report` with
 `name` set to `paperclip_finish` or `paperclip_block` and the tool's
 `arguments`. Omit `result`. Runner must accept the report before Paperclip

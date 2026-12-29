@@ -109,6 +109,7 @@ function makeMockDb(results: unknown[][]) {
   return {
     db: {
       select: vi.fn(() => makeChain()),
+      execute: vi.fn(async () => []),
     } as unknown as Db,
     queriedTables,
     executedTables,

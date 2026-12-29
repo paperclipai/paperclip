@@ -16,6 +16,7 @@ import {
   ISSUE_EXECUTION_STATE_STATUSES,
   ISSUE_COMMENT_AUTHOR_TYPES,
   ISSUE_COMMENT_METADATA_ROW_TYPES,
+  MINICHAT_CONTEXT_KINDS,
   ISSUE_COMMENT_PRESENTATION_KINDS,
   ISSUE_COMMENT_PRESENTATION_TONES,
   ISSUE_COMMENT_PRESENTATION_DENSITIES,
@@ -1144,6 +1145,7 @@ export const updateIssueSchema = objectWithoutDefaults(
     summary: multilineTextSchema.pipe(z.string().min(1)).optional(),
     output: z.record(z.string(), z.unknown()).optional(),
     commentClientRequestId: z.string().uuid().optional(),
+    replyToCommentId: z.string().uuid().nullable().optional(),
     commentKvLabels: issueKvLabelsSchema.optional(),
     commentSchemaBlocks: issueSchemaBlocksSchema.optional(),
     /** Only valid with a comment; the route binds these in the update transaction. */
@@ -1156,6 +1158,8 @@ export const updateIssueSchema = objectWithoutDefaults(
     interrupt: z.boolean().optional(),
     /** Assignment-only handoff; the following structured goal action owns the wake. */
     deferWakeForGoal: z.boolean().optional(),
+    /** Opt-in when transitioning visibility from private to open to also publish manageable private subtasks. */
+    cascadePrivateSubtasks: z.boolean().optional(),
     hiddenAt: z.string().datetime().nullable().optional(),
   });
 
@@ -1297,6 +1301,35 @@ export const issueCommentMetadataSectionSchema = z
   })
   .strict();
 
+export const minichatContextKindSchema = z.enum(MINICHAT_CONTEXT_KINDS);
+
+export const minichatContextParamSchema = z
+  .object({
+    label: z.string().trim().min(1).max(40),
+    value: z.string().trim().min(1).max(160),
+    mono: z.boolean().optional(),
+  })
+  .strict();
+
+export const minichatPageContextSchema = z
+  .object({
+    kind: minichatContextKindSchema,
+    kindLabel: z.string().trim().min(1).max(40),
+    entityTitle: z.string().trim().min(1).max(160),
+    entityId: z.string().trim().min(1).max(120).optional(),
+    pageUrl: z
+      .string()
+      .trim()
+      .min(1)
+      .max(512)
+      .refine(
+        (value) => value.startsWith("/") && !value.startsWith("//") && !/[\r\n]/.test(value),
+        { message: "pageUrl must be a single-line app-relative path starting with /" },
+      ),
+    params: z.array(minichatContextParamSchema).max(8),
+  })
+  .strict();
+
 export const issueCommentMetadataSchema = z
   .object({
     version: z.literal(1),
@@ -1308,6 +1341,7 @@ export const issueCommentMetadataSchema = z
     }).strict().optional(),
     recoveryResponsibility: z.enum(["system", "user"]).optional(),
     onboardingWelcomeAgentId: z.uuid().optional(),
+    pageContext: minichatPageContextSchema.optional(),
     attachmentPreparation: z.object({ attachmentId: z.uuid() }).strict().optional(),
     sourceChannel: z.enum(CHAT_PROVIDERS).optional(),
     sourceRunId: z.string().guid().nullable().optional(),
@@ -1329,10 +1363,16 @@ export const issueCommentMetadataSchema = z
     sections: z.array(issueCommentMetadataSectionSchema).max(20),
   })
   .strict()
-  .refine(metadata => metadata.onboardingWelcomeAgentId !== undefined || metadata.sections.length > 0, {
-    path: ["sections"],
-    message: "Comment metadata requires at least one section",
-  });
+  .refine(
+    metadata =>
+      metadata.onboardingWelcomeAgentId !== undefined ||
+      metadata.pageContext !== undefined ||
+      metadata.sections.length > 0,
+    {
+      path: ["sections"],
+      message: "Comment metadata requires at least one section",
+    },
+  );
 
 export type IssueCommentMetadata = z.infer<typeof issueCommentMetadataSchema>;
 
@@ -1345,6 +1385,7 @@ export const markIssueReadSchema = z.object({ throughCommentId: z.uuid().optiona
 
 export const addIssueCommentSchema = z.object({
   clientRequestId: z.string().uuid().optional(),
+  replyToCommentId: z.string().uuid().nullable().optional(),
   body: multilineTextSchema.pipe(z.string().min(1)),
   attachmentIds: issueCommentAttachmentIdsSchema.optional(),
   kvLabels: issueKvLabelsSchema.optional(),
@@ -1353,6 +1394,7 @@ export const addIssueCommentSchema = z.object({
   authorType: issueCommentAuthorTypeSchema.optional(),
   presentation: issueCommentPresentationSchema.nullable().optional(),
   metadata: issueCommentMetadataSchema.nullable().optional(),
+  pageContext: minichatPageContextSchema.nullable().optional(),
   reopen: z.boolean().optional(),
   resume: z.boolean().optional(),
   interrupt: z.boolean().optional(),

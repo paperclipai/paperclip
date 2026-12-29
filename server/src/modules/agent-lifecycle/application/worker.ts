@@ -33,6 +33,25 @@ export function createLifecycleWorker(store: LifecycleStore, driver: LifecycleDr
       renewal.unref?.();
       try {
         const operation = agent.lifecycleOperation!;
+        if (operation.retryRequired === true && operation.verificationPauseNoticePending === true) {
+          // Retry only the unfinished paused-verification notice; never rerun host/plugin verification.
+          if (!driver.onVerificationPaused) {
+            await attempt({ ...context, stage: "verification_paused" }, () =>
+              store.clearVerificationPauseNotice?.(agent, owner) ?? Promise.resolve(true)).catch(() => {});
+            return;
+          }
+          try {
+            await attempt({ ...context, stage: "verification_paused" }, () => driver.onVerificationPaused!(agent));
+            await attempt({ ...context, stage: "verification_paused" }, () =>
+              store.clearVerificationPauseNotice?.(agent, owner) ?? Promise.resolve(true));
+          } catch {
+            await runStep("defer", () => store.defer(agent, owner, agent.lifecycleError, new Date(), {
+              retryRequired: true,
+              verificationPauseNoticePending: true,
+            })).catch(() => {});
+          }
+          return;
+        }
         const saved = agent.lifecycleRequiredPluginIds;
         const selecting = saved === null || (["preparing", "resuming"].includes(agent.lifecycleState)
           && !operation.hostComplete && operation.completedPluginIds.length === 0);
@@ -91,9 +110,31 @@ export function createLifecycleWorker(store: LifecycleStore, driver: LifecycleDr
         failureContext = { ...failureContext, verificationFailures };
         const message = lifecycleFailureMessage(failureContext, error);
         const retryRequired = lifecycleVerificationNeedsRetry(failureContext, error);
+        const verificationPauseNoticePending = retryRequired && Boolean(driver.onVerificationPaused);
         if (!await runStep("defer", () => retryRequired || verificationFailures !== undefined
-          ? store.defer(agent, owner, message, new Date(), { retryRequired, ...(verificationFailures !== undefined ? { verificationFailures } : {}) })
+          ? store.defer(agent, owner, message, new Date(), {
+              retryRequired,
+              ...(verificationPauseNoticePending ? { verificationPauseNoticePending: true } : {}),
+              ...(verificationFailures !== undefined ? { verificationFailures } : {}),
+            })
           : store.defer(agent, owner, message, new Date()))) continue;
+        if (verificationPauseNoticePending && !stopped && canRun() && driver.onVerificationPaused) {
+          // Only notify after retryRequired actually committed (a concurrent
+          // repair or recheck clears retryRequired inside store.defer).
+          const paused = await attempt({ ...context, stage: "verification_paused" }, () => store.get(id)).catch(() => null);
+          if (paused && paused.lifecycleVersion === agent.lifecycleVersion
+            && paused.lifecycleOperation?.retryRequired === true
+            && !stopped && canRun()) {
+            const notified = await attempt({ ...context, stage: "verification_paused", phase: paused.lifecycleState,
+              version: paused.lifecycleVersion, operationId: paused.lifecycleOperation?.id },
+            async () => { await driver.onVerificationPaused?.(paused); return true; }).catch(() => false);
+            if (notified) {
+              await attempt({ ...context, stage: "verification_paused", phase: paused.lifecycleState,
+                version: paused.lifecycleVersion, operationId: paused.lifecycleOperation?.id },
+              () => store.clearVerificationPauseNotice?.(paused) ?? Promise.resolve(true)).catch(() => {});
+            }
+          }
+        }
         return;
       } finally {
         clearInterval(renewal);

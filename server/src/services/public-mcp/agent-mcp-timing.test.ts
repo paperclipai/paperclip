@@ -1,10 +1,10 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { withAgentMcpSpan } from "./agent-mcp-timing.js";
+import { timeGrokPhase, withAgentMcpSpan } from "./agent-mcp-timing.js";
 
 const start = vi.hoisted(() => vi.fn());
 vi.mock("@opentelemetry/api", () => ({
-  trace: { getTracer: () => ({ startActiveSpan: start }) },
+  trace: { getTracer: () => ({ startActiveSpan: start }), getActiveSpan: () => undefined },
   SpanStatusCode: { ERROR: 2 },
 }));
 
@@ -48,8 +48,8 @@ it.each(["before", "after", "reject", "end"])("never repeats a tool call if trac
   await expect(withAgentMcpSpan("resolve", success)).resolves.toBe(123);
   expect(success).toHaveBeenCalledOnce();
   const error = new Error("private tool error");
-  const fail = vi.fn(async () => { throw error; });
-  await expect(withAgentMcpSpan("call", fail)).rejects.toBe(error);
+  const fail = vi.fn(async () => timeGrokPhase("dispatch", async () => { throw error; }));
+  await expect(withAgentMcpSpan("call", fail, "agent", "paperclip_grok_finish")).rejects.toBe(error);
   expect(fail).toHaveBeenCalledOnce();
   if (failure === "after" || failure === "end") {
     expect(setStatus).toHaveBeenCalledWith({ code: 2 });

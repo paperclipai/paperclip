@@ -4,9 +4,11 @@ import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, expect, vi } from "vitest";
 import {
   PRIVATE_POOL_MAX_CONNECTIONS,
+  accountingDb,
   agents,
   applyPendingMigrations,
   authUsers,
+  closeAccountingDb,
   closeCheckpointDb,
   closeLivenessDb,
   closeRunEventsDb,
@@ -23,6 +25,7 @@ import { startEmbeddedPostgresTestDatabase } from "./embedded-postgres.js";
 import { createDeliveryWorkCoordinator } from "../../services/delivery-work-coordinator.js";
 import { heartbeatService } from "../../services/heartbeat.js";
 import { idleWorkSnapshot } from "../../services/task-admission.js";
+import { resetTables } from "./reset-tables.js";
 
 let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
 export let db: ReturnType<typeof createDb>;
@@ -64,10 +67,14 @@ export function useLiveRecoveryWorkHarness() {
     await Promise.all(
       Array.from({ length: PRIVATE_POOL_MAX_CONNECTIONS.runEvents }, () => eventsDb.execute(sql`select pg_sleep(0.01)`)),
     );
+    const accountingPoolDb = accountingDb(db);
+    await Promise.all(
+      Array.from({ length: PRIVATE_POOL_MAX_CONNECTIONS.accounting }, () => accountingPoolDb.execute(sql`select pg_sleep(0.01)`)),
+    );
   });
 
   beforeEach(async () => {
-    await db.execute(sql`truncate companies cascade`);
+    await resetTables(db, "companies");
     errors.length = 0;
     deadlines.clear();
     timeline.length = 0;
@@ -120,6 +127,7 @@ export function useLiveRecoveryWorkHarness() {
       await closeLivenessDb(db, 1);
       await closeCheckpointDb(db, 1);
       await closeRunEventsDb(db, 1);
+      await closeAccountingDb(db, 1);
     }
     await db?.$client.end({ timeout: 1 });
     await temporary?.cleanup();
@@ -239,13 +247,16 @@ export async function quiet() {
   });
   const queries: string[] = [];
   const eventsClient = runEventsDb(db).$client;
+  const accountingClient = accountingDb(db).$client;
   const prior = db.$client.options.debug;
   const priorEvents = eventsClient.options.debug;
+  const priorAccounting = accountingClient.options.debug;
   const recordQuery: NonNullable<typeof db.$client.options.debug> = (_connection, query) => {
     queries.push(query);
   };
   db.$client.options.debug = recordQuery;
   if (eventsClient !== db.$client) eventsClient.options.debug = recordQuery;
+  if (accountingClient !== db.$client) accountingClient.options.debug = recordQuery;
   try {
     if (!vi.isFakeTimers()) {
       vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
@@ -256,6 +267,7 @@ export async function quiet() {
   } finally {
     db.$client.options.debug = prior;
     if (eventsClient !== db.$client) eventsClient.options.debug = priorEvents;
+    if (accountingClient !== db.$client) accountingClient.options.debug = priorAccounting;
   }
 }
 

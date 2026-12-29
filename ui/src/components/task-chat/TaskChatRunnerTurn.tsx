@@ -12,11 +12,15 @@ import { useSecondTick } from "@/hooks/useSecondTick";
 import { cn } from "@/lib/utils";
 import type {
   TaskChatItem,
+  TaskChatLinkedTask,
   TaskChatMessageItem,
+  TaskChatReplyTarget,
   TaskChatRuntimeRequestDecision,
   TaskChatRuntimeRequestItem,
 } from "./task-chat-model";
-import { TaskChatAgentIdentity, TaskChatBubble } from "./TaskChatBubble";
+import { AgentReplyReference, TaskChatAgentIdentity, TaskChatBubble } from "./TaskChatBubble";
+import { FromTaskLines } from "./TaskLinkRows";
+import { useCoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
 import { MarkdownWordStreaming } from "../MarkdownWordStreaming";
 import { TaskChatBubbleActions } from "./TaskChatBubbleActions";
 import { formatTaskChatTimestamp, replyCopyText } from "./task-chat-adapter";
@@ -42,6 +46,7 @@ import {
   isTerminalRunStatus,
   omitProgressRepeatedByResponse,
   paperclipRunnerFinalResponse,
+  unclassifiedTextAsProgress,
   paperclipRunnerTimelineItems,
 } from "./transcript-adapter";
 
@@ -125,7 +130,7 @@ function RunnerTurnStatus({
       aria-live="polite"
       aria-atomic="true"
     >
-      {continuedAfterSteering ? <span data-conversation-meta="">Continued after steering<span className={statusVisibility}> · </span></span> : null}
+      {continuedAfterSteering && terminal ? <span data-conversation-meta="">Continued after steering<span className={statusVisibility}> · </span></span> : null}
       <span className={statusVisibility}>{label}<span data-conversation-meta="">{suffix}</span></span>
     </span>
   );
@@ -186,10 +191,21 @@ function agentQueueWaitFor({ status, execution }: Pick<RunnerHeaderProps, "statu
 }
 
 /** One identity stays mounted while admission discovers the run's renderer. */
-export function TaskChatRunnerHeader({ statusContent, waitAction, ...props }: RunnerHeaderProps & {
+export function TaskChatRunnerHeader({
+  statusContent,
+  waitAction,
+  reportedTasks,
+  replyTo,
+  fromTasks,
+  ...props
+}: RunnerHeaderProps & {
   statusContent?: ReactNode;
   waitAction?: ReactNode;
+  reportedTasks?: readonly TaskChatLinkedTask[];
+  replyTo?: TaskChatReplyTarget;
+  fromTasks?: readonly TaskChatLinkedTask[];
 }) {
+  const coordinator = useCoordinatorPresentation();
   const waitingToStart = useRunnerWaitingToStart(props);
   const waitingLabel = runnerWaitingLabel(props, waitingToStart);
   const agentQueue = agentQueueWaitFor(props);
@@ -201,13 +217,28 @@ export function TaskChatRunnerHeader({ statusContent, waitAction, ...props }: Ru
   const showWaitAction = !statusContent && !agentQueue &&
     (providerPickupDelayed || (waitingToStart && waitingLabel === WAITING_TO_START_LABEL));
   const waitingAction = showWaitAction ? waitAction : null;
-  return <div className={cn("flex min-h-6 min-w-0 items-center gap-2 pb-1", !props.agentName && "px-1", waitingAction && "flex-wrap")} data-testid="task-chat-runner-identity-row">
-    {props.agentName ? <TaskChatAgentIdentity agentName={props.agentName} agentIcon={props.agentIcon} agent={props.agent} /> : null}
-    {statusContent ?? (agentQueue ? <AgentQueueWait queue={agentQueue} /> : null) ?? <RunnerTurnStatus status={props.status} startedAtMs={grokPickupWait ? pickupStartedAtMs : props.startedAtMs}
-      finishedAtMs={props.finishedAtMs} continuedAfterSteering={props.continuedAfterSteering}
-      waitingLabel={waitingLabel} waitingForProvider={waitingForProvider} />}
-    {waitingAction}
-  </div>;
+  const replySlot = props.agentName ? (
+    <AgentReplyReference
+      reportedTasks={reportedTasks}
+      replyTo={replyTo}
+      fromTasks={fromTasks}
+      reserveSpace={coordinator}
+    />
+  ) : fromTasks?.length ? (
+    <FromTaskLines tasks={fromTasks} />
+  ) : null;
+  return (
+    <>
+      {replySlot}
+      <div className={cn("flex min-h-6 min-w-0 items-center gap-2 pb-1", !props.agentName && "px-1", waitingAction && "flex-wrap")} data-testid="task-chat-runner-identity-row">
+        {props.agentName ? <TaskChatAgentIdentity agentName={props.agentName} agentIcon={props.agentIcon} agent={props.agent} /> : null}
+        {statusContent ?? (agentQueue ? <AgentQueueWait queue={agentQueue} /> : null) ?? <RunnerTurnStatus status={props.status} startedAtMs={grokPickupWait ? pickupStartedAtMs : props.startedAtMs}
+          finishedAtMs={props.finishedAtMs} continuedAfterSteering={props.continuedAfterSteering}
+          waitingLabel={waitingLabel} waitingForProvider={waitingForProvider} />}
+        {waitingAction}
+      </div>
+    </>
+  );
 }
 
 export function TaskChatRunnerReply({ item, showIdentity = false, streaming = false, afterBody }: {
@@ -245,7 +276,7 @@ export function TaskChatRunnerReply({ item, showIdentity = false, streaming = fa
           animateEntry={false}
           hideAgentIdentity={!showIdentity}
           afterBody={afterBody}
-          actions={<TaskChatBubbleActions copyText={replyCopyText(item)} fastResponse={Boolean(item.fastReplyText)} />}
+          actions={<TaskChatBubbleActions copyText={replyCopyText(item)} message={item} fastResponse={Boolean(item.fastReplyText)} />}
         />
       </MarkdownWordStreaming.Provider>
     </div>
@@ -342,15 +373,15 @@ export function TaskChatRunnerTurn({
   // always replaces a structured summary fallback, even when it is shorter;
   // within either class, displayed answer text remains monotonic.
   const finalRef = useRef<{
-    runId?: string | null;
+    turnId?: string;
     item?: TaskChatMessageItem;
     providerText?: boolean;
-  }>({ runId });
-  if (finalRef.current.runId !== runId) finalRef.current = { runId };
+  }>({ turnId });
+  if (finalRef.current.turnId !== turnId) finalRef.current = { turnId };
   // A provider final can arrive before the accepted yielded result. Clear any
   // replay latch once the control plane establishes that this turn is waiting
   // for continuation; only an authored (non-wait) final is re-latched below.
-  if (yielded || awaitingContinuation) finalRef.current = { runId };
+  if (yielded || awaitingContinuation) finalRef.current = { turnId };
   if (
     observedFinal &&
     (!finalRef.current.item ||
@@ -366,13 +397,13 @@ export function TaskChatRunnerTurn({
   const currentActivityItems = currentActivityStatusItems(timelineItems);
   const remainingItems = omitProgressRepeatedByResponse(timelineItems, final?.text);
   const timelineRows = buildTurnTimelineRows(
-    remainingItems,
+    terminal && !final ? unclassifiedTextAsProgress(remainingItems) : remainingItems,
     !terminal && !final,
   );
 
   const appendToFastReply = Boolean(fastReplyText && final);
   const timeline = <TaskChatRunnerTimeline key={turnId} turnId={turnId} rows={timelineRows} history={workHistory}
-    completed={Boolean(final) && !terminalStatusFailed(status)}
+    completed={Boolean(final) && !terminalStatusFailed(status)} keepText={continuedAfterSteering}
     renderChild={row => row.kind === "activity_phase" ? (
       <TaskChatRunnerActivityGroup item={row} />
     ) : row.kind === "plan_document" ? (

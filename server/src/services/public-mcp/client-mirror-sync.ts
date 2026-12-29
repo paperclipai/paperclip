@@ -8,11 +8,15 @@ import { installMcpDeviceCutover } from "./device-cutover.js";
 import { prepareMcpClientMirrorPolicy } from "./client-mirror-mutations.js";
 import { inArray, and, eq, gt, lte, sql } from "drizzle-orm";
 import { mcpOauthClients as clients,mcpOauthDeviceRequests as devices, mcpOauthClientMirrorState as state, mcpOauthClientChanges as changes, type Db } from "@paperclipai/db";
+import { CloudStackJwsError } from "../cloud-stack-jws.js";
 import {
-  cloudStackAuthConfigFromEnv,
-  CloudStackJwsError,
-  createCloudStackJwsClient,
-} from "../cloud-stack-jws.js";
+  getCachedMcpBrokerIdentity,
+  resolveMcpBrokerClient,
+  sameMcpBrokerIdentity,
+  subscribeMcpBrokerReadiness,
+  type McpBrokerClient,
+} from "../mcp-broker-plugin.js";
+import type { PluginWorkerManager } from "../plugin-worker-manager.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
@@ -67,39 +71,81 @@ function nextClientMirrorRetryAt(consecutiveFailures: number, error: unknown, no
 }
 
 export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<typeof createDeliveryWorkCoordinator>,"register">,
-  originSource: LiveOrigin<string | undefined>, input: {authorizationOrigin?:string;instanceId?:string;publish?:(request:McpClientMirrorRequest)=>Promise<unknown>} = {}) {
-  const config = cloudStackAuthConfigFromEnv();
-  const stackClient = config ? createCloudStackJwsClient({ config }) : undefined;
-  const instanceId = input.instanceId ?? config?.instanceId;
-  const publish = input.publish ?? (stackClient ? (request: McpClientMirrorRequest) => stackClient.syncMcpClientMirror(JSON.stringify(request)) : undefined);
-  let pending = true,refreshPublished=true,fullRecovery=false,reserveFullRevision=false;
+  originSource: LiveOrigin<string | undefined>, input: {authorizationOrigin?:string;instanceId?:string;publish?:(request:McpClientMirrorRequest)=>Promise<unknown>;workerManager?:PluginWorkerManager|null} = {}) {
+  let activeInstanceId: string | undefined = input.instanceId ?? getCachedMcpBrokerIdentity(db, { workerManager: input.workerManager, method: "syncMcpClientMirror" })?.instanceId;
+  const getInstanceId = () => {
+    if (input.instanceId) return input.instanceId;
+    const cachedPlugin = getCachedMcpBrokerIdentity(db, { workerManager: input.workerManager, method: "syncMcpClientMirror" });
+    if (cachedPlugin) return cachedPlugin.instanceId;
+    return activeInstanceId;
+  };
+  let pending = true,deferredUntilBrokerReady=false,refreshPublished=true,fullRecovery=false,reserveFullRevision=false;
   let consecutiveFailures=0,retryAt:number|null=null;
   let boundStackId=getCloudRuntimeIdentity()?.stackId;
   let unsubscribeIdentityChange: (() => void) | undefined;
+  let unsubscribeBrokerReady: (() => void) | undefined;
   const nextRunAt=()=>retryAt!==null?retryAt:pending?Date.now()+BASE_RETRY_MS:null;
   const registered=coordinator.register(DELIVERY_QUEUES.mcpClientMirror, {
     retryMs:BASE_RETRY_MS,pausePassiveMaintenance:true,onSettled:()=>{pending=true;},
-    onStop:()=>{unsubscribeIdentityChange?.();unsubscribeIdentityChange=undefined;},
+    onStop:()=>{unsubscribeIdentityChange?.();unsubscribeIdentityChange=undefined;unsubscribeBrokerReady?.();unsubscribeBrokerReady=undefined;},
     async run(signal) {
       const origin = resolveLiveOrigin(originSource);
       const managedIdentity=getCloudRuntimeIdentity();
-      if(!managedIdentity||!origin||!instanceId||!publish){
-        pending=false;consecutiveFailures=0;retryAt=null;return;
+      if(!managedIdentity||!origin){
+        pending=false;deferredUntilBrokerReady=false;consecutiveFailures=0;retryAt=null;return;
       }
       if(retryAt!==null&&Date.now()<retryAt)return;
       retryAt=null;
+      const hadPendingWork = pending || deferredUntilBrokerReady;
       pending=false;
       let enabled=false,publicationAttempted=false,beginAccepted=false;
       try {
+        let runPluginClient: McpBrokerClient | null = null;
+        let instanceId: string | undefined = input.instanceId;
+        let publish: ((request: McpClientMirrorRequest) => Promise<unknown>) | undefined = input.publish;
+        if (!publish) {
+          let pluginResolution: Awaited<ReturnType<typeof resolveMcpBrokerClient>>;
+          try {
+            pluginResolution = await resolveMcpBrokerClient(db, {
+              method: "syncMcpClientMirror",
+              workerManager: input.workerManager,
+            });
+          } catch (error) {
+            pluginResolution = { client: null, transientFailure: true, error };
+          }
+          if (pluginResolution.client) {
+            runPluginClient = pluginResolution.client;
+            instanceId = input.instanceId ?? runPluginClient.identity.instanceId;
+            publish = (request: McpClientMirrorRequest) =>
+              runPluginClient!.syncMcpClientMirror({
+                subject: "instance-client-metadata",
+                companyId: "instance-client-metadata",
+                serialized: JSON.stringify(request),
+              });
+          } else if (pluginResolution.transientFailure) {
+            throw pluginResolution.error instanceof Error
+              ? pluginResolution.error
+              : new CloudStackJwsError("MCP broker plugin is unavailable", "CONNECTOR_UNAVAILABLE");
+          }
+        } else {
+          instanceId = input.instanceId ?? getCachedMcpBrokerIdentity(db, { workerManager: input.workerManager, method: "syncMcpClientMirror" })?.instanceId ?? activeInstanceId;
+        }
+        if (!instanceId || !publish) {
+          if (hadPendingWork && !pending) deferredUntilBrokerReady = true;
+          consecutiveFailures=0;retryAt=null;return;
+        }
+        deferredUntilBrokerReady = false;
+        activeInstanceId = instanceId;
         enabled=true;
         const feature = await instanceSettingsService(db).getExperimentalReadOnly();
         const dotProfile = feature.enableOpenAiDot ? "hosted-dot-v1" as const : undefined;
         const assertCurrentAuthority=()=>{
-          const identity=getCloudRuntimeIdentity(),currentConfig=cloudStackAuthConfigFromEnv();
+          const identity=getCloudRuntimeIdentity();
           if(!identity||identity.stackId!==managedIdentity.stackId||boundStackId!==undefined&&identity.stackId!==boundStackId
-            ||identity.canonicalOrigin!==origin||config&&(!currentConfig||currentConfig.instanceId!==instanceId
-              ||currentConfig.baseUrl!==config.baseUrl||currentConfig.environment!==config.environment
-              ||currentConfig.signPrivateKey!==config.signPrivateKey||currentConfig.sealPrivateKey!==config.sealPrivateKey))throw new Error("MCP client mirror current authority changed");
+            ||identity.canonicalOrigin!==origin)throw new Error("MCP client mirror current authority changed");
+          if (runPluginClient) {
+            if (!runPluginClient.isAuthorityCurrent()) throw new Error("MCP client mirror current authority changed");
+          }
           boundStackId??=identity.stackId;
         };
         if(enabled)assertCurrentAuthority();
@@ -110,7 +156,11 @@ export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<ty
           const [row]=await tx.select().from(state).where(eq(state.id,"public")).for("update");
           if(!row)return;
           if(row.enabled===enabled){
-            if(!enabled||!reserveFullRevision&&(!refreshPublished||row.receipt===null))return row;
+            const priorReceipt = mcpClientMirrorReceiptSchema.safeParse(row.receipt);
+            const authorityChanged = priorReceipt.success
+              && priorReceipt.data.revision === row.revision
+              && (priorReceipt.data.instanceId !== instanceId || priorReceipt.data.origin !== origin);
+            if(!enabled||(!reserveFullRevision&&!authorityChanged&&(!refreshPublished||row.receipt===null)))return row;
             await prepareMcpClientMutation(tx as unknown as Db);
             return(await tx.select().from(state).where(eq(state.id,"public")))[0];
           }
@@ -192,6 +242,12 @@ export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<ty
         }
         if(!result.complete||!result.receipt.enabled||result.receipt.dotProfile!==dotProfile||JSON.stringify(result.receipt.deviceStatus)!==JSON.stringify(deviceStatus)||result.receipt.instanceId!==instanceId||result.receipt.origin!==origin||result.receipt.revision!==captured.revision||result.receipt.generation!==mcpClientMirrorGeneration(result.receipt))throw new Error("MCP client mirror was not acknowledged");
         const receipt=result.receipt;
+        if (runPluginClient) {
+          const liveIdentity = await runPluginClient.getCurrentIdentity();
+          if (!sameMcpBrokerIdentity(runPluginClient.identity, liveIdentity)) {
+            throw new Error("MCP client mirror current authority changed");
+          }
+        }
         let retained=false;
         await db.transaction(async tx=>{
           await tx.execute(sql`SELECT pg_advisory_xact_lock(736721042)`);
@@ -229,11 +285,24 @@ export function startMcpClientMirrorSync(db: Db, coordinator: Pick<ReturnType<ty
   if (registered) {
     unsubscribeIdentityChange = onCloudRuntimeIdentityChange(() => {
       pending = true;
+      deferredUntilBrokerReady = false;
       refreshPublished = true;
       retryAt = null;
       registered.wake();
     });
+    if (!input.publish) {
+      unsubscribeBrokerReady = subscribeMcpBrokerReadiness(
+        db,
+        () => {
+          pending = true;
+          deferredUntilBrokerReady = false;
+          retryAt = null;
+          registered.wake();
+        },
+        { workerManager: input.workerManager, method: "syncMcpClientMirror" },
+      );
+    }
   }
-  const worker=registered?{...registered,wake(){retryAt=null;registered.wake();}}:registered;
-  return {worker,instanceId};
+  const worker=registered?{...registered,wake(){if(deferredUntilBrokerReady){pending=true;deferredUntilBrokerReady=false;}retryAt=null;registered.wake();}}:registered;
+  return {worker,get instanceId(){return getInstanceId();},getInstanceId};
 }

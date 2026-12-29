@@ -56,6 +56,35 @@ vi.mock("@/hooks/useCloudTrialStatus", () => ({
   useCloudTrialStatus: () => mocks.cloudTrialStatus,
 }));
 
+vi.mock("@/plugins/slots", () => ({
+  usePluginSlots: () => ({
+    slots: [
+      {
+        id: "trial-gate-overlay",
+        type: "trialGateOverlay",
+        displayName: "Managed Trial Gate Overlay",
+        exportName: "TrialGateOverlay",
+        pluginId: "plugin-managed-trial",
+        pluginKey: "example.managed-trial-provider",
+        pluginDisplayName: "Managed Trial Provider",
+        pluginVersion: "0.2.0",
+      },
+    ],
+    isLoading: false,
+    hasDiscoveryFailure: false,
+    errorMessage: null,
+  }),
+  PluginSlotMount: ({
+    componentProps,
+  }: {
+    componentProps?: { trialGateOverlay?: { open?: boolean } };
+  }) => {
+    const open = Boolean(componentProps?.trialGateOverlay?.open);
+    mocks.cloudTrialModalMount(open);
+    return <div data-testid="lazy-cloud-trial-overlay" data-open={String(open)} />;
+  },
+}));
+
 vi.mock("./CommandPalette", () => ({
   CommandPalette: ({ initialOpen, onMounted }: { initialOpen?: boolean; onMounted?: () => void }) => {
     mocks.commandPaletteMount(initialOpen);
@@ -75,13 +104,6 @@ vi.mock("./NewIssueDialog", () => ({
 
 vi.mock("./GitHubStarPrompt", () => ({
   GitHubStarPrompt: () => null,
-}));
-
-vi.mock("@/components/CloudTrialExhaustedModal", () => ({
-  CloudTrialExhaustedModal: ({ open }: { open: boolean }) => {
-    mocks.cloudTrialModalMount(open);
-    return <div data-testid="lazy-cloud-trial-modal" data-open={String(open)} />;
-  },
 }));
 
 describe("Deferred shell overlays", () => {
@@ -191,13 +213,13 @@ describe("Deferred shell overlays", () => {
     expect(mocks.newIssueDialogMount).toHaveBeenCalledTimes(1);
   });
 
-  it("defers mounting CloudTrialExhaustedModal in CloudTrialGate until gated", async () => {
+  it("defers mounting trialGateOverlay plugin slot in CloudTrialGate until gated", async () => {
     await act(async () => {
       root.render(<CloudTrialGate />);
     });
 
     expect(mocks.cloudTrialModalMount).not.toHaveBeenCalled();
-    expect(container.querySelector('[data-testid="lazy-cloud-trial-modal"]')).toBeNull();
+    expect(container.querySelector('[data-testid="lazy-cloud-trial-overlay"]')).toBeNull();
 
     mocks.cloudTrialStatus = {
       status: {
@@ -228,9 +250,9 @@ describe("Deferred shell overlays", () => {
     });
 
     await vi.waitFor(() => {
-      const modal = container.querySelector('[data-testid="lazy-cloud-trial-modal"]');
-      expect(modal).not.toBeNull();
-      expect(modal?.getAttribute("data-open")).toBe("true");
+      const overlay = container.querySelector('[data-testid="lazy-cloud-trial-overlay"]');
+      expect(overlay).not.toBeNull();
+      expect(overlay?.getAttribute("data-open")).toBe("true");
     });
     expect(mocks.cloudTrialModalMount).toHaveBeenCalledWith(true);
   });

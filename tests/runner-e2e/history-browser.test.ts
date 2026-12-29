@@ -13,7 +13,7 @@ afterEach(async () => { await Promise.all(temporary.splice(0).map(root => rm(roo
 function fixture() {
   const result: RunnerE2EResult = { schema: "paperclip.runner-e2e.result/v2", executionId: "app-basics.browser.daytona.create",
     suiteId: "app-basics", suiteDefinitionHash: "recorded-definition", profileId: "browser", environmentId: "daytona", caseId: "create",
-    provider: null, model: null, runtimeMode: "none", targetUrl: "https://qa.test.paperclip.app/", attempt: 1,
+    provider: null, model: null, runtimeMode: "none", targetUrl: "https://qa.example.test/", attempt: 1,
     status: "passed", cleanup: "passed", startedAt: "2026-10-27T12:00:00Z", finishedAt: "2026-10-27T12:00:01Z", durationMs: 1000 };
   const campaign = buildRunnerCampaign({ campaignId: "qa-unchanged", generatedAt: result.finishedAt, expected: [result.executionId], results: [result] });
   return { result, campaign, record: campaignHistoryRecord(campaign, "https://reports.example.test/e2e") };
@@ -42,9 +42,9 @@ describe("E2E history organization", () => {
 
   it("records target and agent execution separately without inventing historical targets", () => {
     const { record } = fixture();
-    expect(record.executions[0]).toMatchObject({ targetUrl: "https://qa.test.paperclip.app/", runtimeMode: "none", environmentId: "daytona" });
+    expect(record.executions[0]).toMatchObject({ targetUrl: "https://qa.example.test/", runtimeMode: "none", environmentId: "daytona" });
     const row = historyBrowserCampaign(record);
-    expect(row.executions[0]).toMatchObject({ target: "https://qa.test.paperclip.app", environment: "daytona", provider: "__none__", model: "__none__" });
+    expect(row.executions[0]).toMatchObject({ target: "https://qa.example.test", environment: "daytona", provider: "__none__", model: "__none__" });
     delete record.executions[0]!.targetUrl;
     delete record.executions[0]!.runtimeMode;
     expect(historyBrowserCampaign(record).executions[0]).toMatchObject({ target: "__unknown__", model: "__unknown__" });
@@ -54,9 +54,16 @@ describe("E2E history organization", () => {
 
   it("keeps public metadata inert inside the embedded JSON script", () => {
     const { record } = fixture(); record.source.ref = "</script><script>alert(1)</script>";
-    const json = historyBrowserJson({ ...emptyRunnerHistory(), campaigns: [record] }, []);
+    const json = historyBrowserJson({ ...emptyRunnerHistory(), campaigns: [record] }, [], { env: {} });
     expect(json).not.toContain("<");
     expect(JSON.parse(json).campaigns[0].search).toContain(record.source.ref);
+    expect(JSON.parse(json).qaTargetHost).toBeUndefined();
+    const configured = JSON.parse(
+      historyBrowserJson({ ...emptyRunnerHistory(), campaigns: [record] }, [], {
+        env: { PAPERCLIP_RUNNER_E2E_QA_TARGET_HOST: "qa.example.test" },
+      }),
+    );
+    expect(configured.qaTargetHost).toBe("qa.example.test");
   });
 
   it("imports a reviewed QA measurement as an ordinary campaign and preserves original files and results", async () => {
@@ -65,13 +72,28 @@ describe("E2E history organization", () => {
     const { campaign } = fixture(); const measured = JSON.stringify(campaign);
     await writeFile(path.join(root, "history.json"), original); await writeFile(path.join(root, "campaign.json"), measured);
     const output = path.join(root, "output");
-    const history = await refreshHistoryIndex({ history: path.join(root, "history.json"), output, publicCampaign: path.join(root, "campaign.json"), publicUrl: "https://pages.paperclip.ing/evals-qa-basics/", preset: "qa-smoke" });
+    const history = await refreshHistoryIndex({ history: path.join(root, "history.json"), output, publicCampaign: path.join(root, "campaign.json"), publicUrl: "https://pages.paperclip.ing/evals-qa-basics/", preset: "qa-smoke", env: {} });
     expect(history.campaigns[0]).toMatchObject({ campaignId: campaign.campaignId, generatedAt: campaign.generatedAt, source: campaign.source,
       suites: campaign.suites, selected: campaign.selected, passed: campaign.passed, preset: "qa-smoke" });
     expect(await readFile(path.join(root, "history.json"), "utf8")).toBe(original);
     expect(await readFile(path.join(root, "campaign.json"), "utf8")).toBe(measured);
-    expect(await readFile(path.join(output, "index.html"), "utf8")).toContain('data-index-preset-link="qa-smoke"');
+    const indexHtml = await readFile(path.join(output, "index.html"), "utf8");
+    expect(indexHtml).toContain('data-index-preset-link="qa-smoke"');
+    expect(indexHtml).toContain('href="./campaigns/chat-catalog-overview-20261029-175400z/" data-nav-catalog');
+    expect(indexHtml).not.toContain("history.example.test");
     await expect(refreshHistoryIndex({ history: path.join(output, "history.json"), output, publicCampaign: path.join(root, "campaign.json"), publicUrl: "https://pages.paperclip.ing/evals-qa-basics/" })).rejects.toThrow("already exists");
+  });
+
+  it("derives the catalog link in refreshed index.html from retained campaign URLs when origin env vars are unset", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "e2e-history-origin-")); temporary.push(root);
+    const { record } = fixture();
+    const seeded = { ...emptyRunnerHistory(), latestCampaignId: record.campaignId, campaigns: [record] };
+    await writeFile(path.join(root, "history.json"), JSON.stringify(seeded));
+    const output = path.join(root, "output");
+    await refreshHistoryIndex({ history: path.join(root, "history.json"), output, env: {} });
+    const indexHtml = await readFile(path.join(output, "index.html"), "utf8");
+    expect(indexHtml).toContain('href="https://reports.example.test/e2e/campaigns/chat-catalog-overview-20261029-175400z/" data-nav-catalog');
+    expect(indexHtml).not.toContain("history.example.test");
   });
 
   it("refuses private Cloud bundles before creating a public history", async () => {

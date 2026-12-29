@@ -36,7 +36,7 @@ import { ISSUE_BLOCKER_STALLED_WAKE_REASON, readRemoteWorkspaceAuthority, type I
 import { logActivity } from "../activity-log.js";
 import { parseHeartbeatPolicy } from "../heartbeat/timer-policy.js";
 import { authorizationService } from "../authorization.js";
-import { preparedStatements } from "../prepared-statements.js";
+import { executeUnsafeSql, getUnsafeSqlClient, preparedStatements } from "../prepared-statements.js";
 import { readRemoteWorkspaceWriterHold, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   remoteWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
 
@@ -311,6 +311,86 @@ export async function listStalledDependencies(db: Db, input: { companyId: string
   return stalls.map(stall => stallContext(stall, childIds.has(stall.issueId) ? "child" : "blocker"));
 }
 
+const BATCHED_STALL_WAITER_FIRST_PAGE_SQL = `
+  select
+    s.action_id as "actionId",
+    w.id,
+    w.identifier,
+    w.assignee_agent_id as "assigneeAgentId",
+    w.status,
+    w.responsible_user_id as "responsibleUserId",
+    w.execution_workspace_id as "executionWorkspaceId",
+    w.relation
+  from unnest($1::uuid[], $2::uuid[], $3::uuid[], $4::uuid[], $5::text[])
+    as s(action_id, company_id, stalled_issue_id, parent_id, wake_key_suffix)
+  cross join lateral (
+    select
+      i.id,
+      i.identifier,
+      i.assignee_agent_id,
+      i.status,
+      i.responsible_user_id,
+      i.execution_workspace_id,
+      case when s.parent_id is not null and i.id = s.parent_id then 'child' else 'blocker' end as relation
+    from issues i
+    where i.company_id = s.company_id
+      and i.id <> s.stalled_issue_id
+      and i.status in ('todo', 'in_progress', 'in_review', 'blocked')
+      and i.hidden_at is null
+      and i.assignee_agent_id is not null
+      and i.id in (
+        select s.parent_id where s.parent_id is not null
+        union
+        select r.related_issue_id from issue_relations r
+        where r.company_id = s.company_id and r.type = 'blocks' and r.issue_id = s.stalled_issue_id
+      )
+      and not exists (
+        select 1 from agent_wakeup_requests w
+        where w.company_id = s.company_id
+          and w.idempotency_key like 'issue_blocker_stalled:%'
+          and w.idempotency_key = 'issue_blocker_stalled:' || i.id::text || s.wake_key_suffix
+          and w.status in ('queued', 'deferred_issue_execution', 'claimed', 'coalesced', 'completed')
+      )
+    order by i.id
+    limit ${MAX_WAITERS_PER_STALL}
+  ) w
+  order by s.action_id, w.id`;
+
+type BatchedStallWaiterRow = {
+  actionId: string;
+  id: string;
+  identifier: string | null;
+  assigneeAgentId: string | null;
+  status: string;
+  responsibleUserId: string | null;
+  executionWorkspaceId: string | null;
+  relation: "child" | "blocker";
+};
+
+async function readBatchedStallWaiterFirstPages(
+  db: Db,
+  stalls: readonly StallRow[],
+): Promise<Map<string, BatchedStallWaiterRow[]> | null> {
+  if (stalls.length <= 1) return null;
+  const unsafeClient = getUnsafeSqlClient(db);
+  if (!unsafeClient) return null;
+  const actionIds = stalls.map(s => s.actionId);
+  const companyIds = stalls.map(s => s.companyId);
+  const stalledIssueIds = stalls.map(s => s.issueId);
+  const parentIds = stalls.map(s => s.parentId ?? null);
+  const wakeKeySuffixes = stalls.map(s => `:${s.issueId}:${s.actionId}`);
+  const rows = await executeUnsafeSql<BatchedStallWaiterRow>(
+    unsafeClient,
+    BATCHED_STALL_WAITER_FIRST_PAGE_SQL,
+    [actionIds, companyIds, stalledIssueIds, parentIds, wakeKeySuffixes],
+  );
+  const byActionId = new Map<string, BatchedStallWaiterRow[]>(stalls.map(s => [s.actionId, []]));
+  for (const row of rows) {
+    byActionId.get(row.actionId)?.push(row);
+  }
+  return byActionId;
+}
+
 export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerStallWakeup,
   opts: { companyId?: string | null; issueId?: string | null; maxStalls?: number } = {}) {
   const result = { stalls: 0, woken: 0, alreadyWoken: 0, deferred: 0, failed: 0, retryAt: null as number | null };
@@ -354,19 +434,41 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
     return agentAcceptsWakes.get(agentId)!;
   };
 
+  const batchableStalls = stalled.filter((stall) => {
+    const cursorKey = `${stall.actionId}:${opts.issueId ?? "*"}`;
+    const onlyIssueId = opts.issueId && stall.issueId !== opts.issueId ? opts.issueId : null;
+    return !onlyIssueId && !waiterCursors.has(cursorKey);
+  });
+  const preloadedFirstPages = await readBatchedStallWaiterFirstPages(db, batchableStalls);
+
   for (const stall of stalled) {
     result.stalls += 1;
     const cursorKey = `${stall.actionId}:${opts.issueId ?? "*"}`;
     let after = waiterCursors.get(cursorKey) ?? null;
     let scanned = 0;
+    let firstPage = preloadedFirstPages?.get(stall.actionId) ?? null;
     for (;;) {
-      const page = stallWaiterPageStatement(db, {
-        stall, after, onlyIssueId:
-          // A waiter's own sweep wakes only that waiter for its children and
-          // blockers; the stalled issue's own pass covers all of its waiters.
-          opts.issueId && stall.issueId !== opts.issueId ? opts.issueId : null,
-      });
-      const waiters = await page.statement.execute(page.values);
+      let waiters: Array<{
+        id: string;
+        identifier: string | null;
+        assigneeAgentId: string | null;
+        status: string;
+        responsibleUserId: string | null;
+        executionWorkspaceId: string | null;
+        relation: "child" | "blocker";
+      }>;
+      if (firstPage !== null) {
+        waiters = firstPage;
+        firstPage = null;
+      } else {
+        const page = stallWaiterPageStatement(db, {
+          stall, after, onlyIssueId:
+            // A waiter's own sweep wakes only that waiter for its children and
+            // blockers; the stalled issue's own pass covers all of its waiters.
+            opts.issueId && stall.issueId !== opts.issueId ? opts.issueId : null,
+        });
+        waiters = await page.statement.execute(page.values);
+      }
       for (const waiter of waiters) {
         const idempotencyKey = issueBlockerStalledWakeKey({ waiterIssueId: waiter.id, stalledIssueId: stall.issueId, recoveryActionId: stall.actionId });
         // (company_id, payload->>'issueId') is indexed; the key narrows to this stall.

@@ -87,7 +87,7 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
     if (options.enableDotRunner) {
       if (authority === undefined) return;
       if (authority.transport !== "tenant-dot-v1") throw new McpEventError(-32602, "Invalid hosted Dot subscription authority.");
-      await authorizeDotCloudEvent(oauth, principal, authority, fetcher, now);
+      await authorizeDotCloudEvent(oauth, principal, authority, fetcher, now, { db });
       return;
     }
     if (!cloudOrigin&&authority?.transport===undefined) return;

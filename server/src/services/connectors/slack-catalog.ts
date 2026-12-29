@@ -201,6 +201,7 @@ export async function syncSlackBotTools(
     .from(toolProfileEntries)
     .where(
       and(
+        eq(toolProfileEntries.companyId, endpoint.companyId),
         eq(toolProfileEntries.profileId, profile!.id),
         eq(toolProfileEntries.connectionId, connection.id),
       ),

@@ -17,7 +17,7 @@ export const projectAccessMembers = pgTable(
   (table) => ({
     subjectTypeCheck: check(
       "project_access_members_subject_type_check",
-      sql`${table.subjectType} in ('user', 'agent')`,
+      sql`${table.subjectType} in ('user', 'agent', 'team')`,
     ),
     projectSubjectUq: uniqueIndex("project_access_members_project_subject_uq").on(
       table.projectId,

@@ -431,15 +431,18 @@ impl ManagedProviderFactory for DefaultManagedProviderFactory {
                     "failed to start AWS AgentCore provider: {error}"
                 )))
             }),
-            ManagedProviderDescriptor::AzureFoundry(config) => {
-                AzureFoundryProvider::start(config, resume_session_id, resume_usage)
-                    .map(|provider| Box::new(provider) as Box<dyn Provider>)
-                    .map_err(|error| {
-                        ManagedProviderStartError::plain(DurableRunnerError::invalid(format!(
-                            "failed to start Azure Foundry provider: {error}"
-                        )))
-                    })
-            }
+            ManagedProviderDescriptor::AzureFoundry(config) => AzureFoundryProvider::start_durable(
+                config,
+                resume_session_id,
+                resume_event_cursor,
+                resume_usage,
+            )
+            .map(|provider| Box::new(provider) as Box<dyn Provider>)
+            .map_err(|error| {
+                ManagedProviderStartError::plain(DurableRunnerError::invalid(format!(
+                    "failed to start Azure Foundry provider: {error}"
+                )))
+            }),
         }
     }
 }
