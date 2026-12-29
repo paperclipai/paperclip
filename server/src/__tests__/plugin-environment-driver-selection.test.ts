@@ -211,6 +211,25 @@ describePostgres("sandbox-provider plugin selection", () => {
       pluginKey: "paperclip-cloud.plugin-byoc",
     });
 
+    // Direct lease write without a pending creation operation (e.g. a late acquire finishing after handover) also rewrites the retired plugin identity.
+    const lateDirectLease = await environmentService(db).acquireLease({
+      companyId,
+      environmentId: env!.id,
+      provider: "azure-foundry",
+      providerLeaseId: "pc-agent-late-direct",
+      metadata: {
+        driver: "sandbox",
+        provider: "azure-foundry",
+        pluginId: ids[1],
+        pluginKey: "paperclip.azure-foundry-sandbox-provider",
+        sandboxProviderPlugin: true,
+      },
+    });
+    expect(lateDirectLease.metadata).toMatchObject({
+      pluginId: ids[2],
+      pluginKey: "paperclip-cloud.plugin-byoc",
+    });
+
     // Even if a legacy lease still carried the retired pluginId, resolvePluginSandboxProviderDriverById resolves to the active replacement.
     const resolvedFromRetiredId = await resolvePluginSandboxProviderDriverById({
       db,

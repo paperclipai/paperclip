@@ -29,9 +29,11 @@ import {
   heartbeatRuns,
   instanceSettings,
   issues,
+  plugins,
   projects,
   teams,
 } from "@paperclipai/db";
+import { RETIRED_BUNDLED_PLUGIN_ALIASES } from "./bundled-plugins.js";
 import {
   ENVIRONMENT_DRIVERS,
   ENVIRONMENT_LEASE_CLEANUP_STATUSES,
@@ -1999,6 +2001,51 @@ export function environmentService(db: Db) {
           },
         );
       }
+      let normalizedInputMetadata = input.metadata;
+      if (
+        normalizedInputMetadata &&
+        normalizedInputMetadata.sandboxProviderPlugin === true &&
+        typeof db.select === "function"
+      ) {
+        const providerKey =
+          typeof input.provider === "string" && input.provider.trim()
+            ? input.provider.trim()
+            : typeof normalizedInputMetadata.provider === "string"
+              ? normalizedInputMetadata.provider.trim()
+              : "";
+        const alias = Object.values(RETIRED_BUNDLED_PLUGIN_ALIASES).find(
+          (entry) =>
+            entry.driverKey === providerKey ||
+            entry.retiredPluginKey === normalizedInputMetadata?.pluginKey,
+        );
+        if (alias && normalizedInputMetadata.pluginKey !== alias.replacementPluginKey) {
+          const candidateRows = await db
+            .select({
+              id: plugins.id,
+              pluginKey: plugins.pluginKey,
+              status: plugins.status,
+            })
+            .from(plugins)
+            .where(inArray(plugins.pluginKey, [alias.retiredPluginKey, alias.replacementPluginKey]));
+          const retiredRow = candidateRows.find((row) => row.pluginKey === alias.retiredPluginKey);
+          const replacementRow = candidateRows.find(
+            (row) => row.pluginKey === alias.replacementPluginKey && row.status !== "uninstalled",
+          );
+          if (
+            replacementRow &&
+            (normalizedInputMetadata.pluginKey === alias.retiredPluginKey ||
+              (retiredRow &&
+                retiredRow.status === "uninstalled" &&
+                normalizedInputMetadata.pluginId === retiredRow.id))
+          ) {
+            normalizedInputMetadata = {
+              ...normalizedInputMetadata,
+              pluginId: replacementRow.id,
+              pluginKey: replacementRow.pluginKey,
+            };
+          }
+        }
+      }
       const now = new Date();
       const replacementLeaseId = input.replacesReusableLeaseId ? randomUUID() : null;
       const values = {
@@ -2019,7 +2066,7 @@ export function environmentService(db: Db) {
         failureReason: null,
         cleanupStatus: null,
         // The holder stamp is written with the row that makes the lease active.
-        metadata: withEnvironmentLeaseController(withoutReusableLeaseHandoff(withoutCleanupVerification(input.metadata))),
+        metadata: withEnvironmentLeaseController(withoutReusableLeaseHandoff(withoutCleanupVerification(normalizedInputMetadata))),
         createdAt: now,
         updatedAt: now,
       };
