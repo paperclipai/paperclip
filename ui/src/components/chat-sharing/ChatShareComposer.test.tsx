@@ -180,7 +180,7 @@ describe("chat share composer", () => {
     const form = container.querySelector('[data-testid="chat-share-composer"]')!;
     const fields = container.querySelector('[data-testid="chat-share-composer-fields"]')!;
     const sendButton = container.querySelector('button[aria-label="Send"]')!;
-    expect(form.className).toContain("max-h-(--sz-85dvh)");
+    expect(form.className).toContain("chat-share-composer");
     expect(fields.className).toContain("overflow-y-auto");
     expect(fields.className).toContain("min-h-0");
     expect(fields.contains(container.querySelector('input[aria-label="Add a person or agent"]'))).toBe(true);
@@ -198,15 +198,15 @@ describe("chat share composer", () => {
         thread.getBoundingClientRect = () => rect(133, 440);
       });
       const form = container.querySelector<HTMLFormElement>('[data-testid="chat-share-composer"]')!;
-      expect(form.style.maxHeight).toBe("225px");
+      expect(form.style.getPropertyValue("--chat-share-room")).toBe("233px");
     } finally {
       formRect.mockRestore();
     }
   });
 
-  it("leaves the form height to the stylesheet outside a thread", async () => {
+  it("reports no room outside a thread, so the stylesheet cap alone applies", async () => {
     await mount("open");
-    expect(container.querySelector<HTMLFormElement>('[data-testid="chat-share-composer"]')!.style.maxHeight).toBe("");
+    expect(container.querySelector<HTMLFormElement>('[data-testid="chat-share-composer"]')!.style.getPropertyValue("--chat-share-room")).toBe("");
   });
 
   it("warns and holds back a person the server says cannot open the task", async () => {
