@@ -12,6 +12,7 @@ export function isProviderQuotaActionRequired(run: { resultJson?: unknown } | nu
 const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
 const MONTH_NAMES = "jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?";
 const MAX_DATED_RESET_AHEAD_MS = 45 * 24 * 60 * 60_000;
+const JUST_PASSED_CLOCK_RESET_GRACE_MS = 2 * 60_000;
 const RESET_PATTERN = new RegExp(
   "(?:try again at|resets?(?:\\s+(?:at|on))?)\\s+" +
     // Optional calendar date, as in "resets Nov 12, 6pm (UTC)" for a weekly limit.
@@ -104,7 +105,11 @@ export function parseProviderQuotaClockReset(error: string, now: Date) {
     const month = Number(nowParts.month) - 1;
     const day = Number(nowParts.day);
     const sameDay = instant(year, month, day)!;
-    return sameDay.getTime() > now.getTime() ? sameDay : instant(year, month, day + 1);
+    if (sameDay.getTime() > now.getTime()) return sameDay;
+    if (now.getTime() - sameDay.getTime() <= JUST_PASSED_CLOCK_RESET_GRACE_MS) {
+      return new Date(now.getTime());
+    }
+    return instant(year, month, day + 1);
   } catch {
     return null;
   }

@@ -4,6 +4,7 @@ import {
   parseJson,
 } from "@paperclipai/adapter-utils/server-utils";
 
+const JUST_PASSED_CLOCK_RESET_GRACE_MS = 2 * 60_000;
 const CODEX_TRANSIENT_UPSTREAM_RE =
   /(?:we(?:'|’)re\s+currently\s+experiencing\s+high\s+demand|temporary\s+errors|rate[-\s]?limit(?:ed)?|too\s+many\s+requests|\b429\b|server\s+overloaded|service\s+unavailable|try\s+again\s+later)/i;
 const CODEX_REMOTE_COMPACTION_RE = /remote\s+compact\s+task/i;
@@ -278,6 +279,13 @@ function nextClockTimeInTimeZone(input: {
   });
   if (!retryAt) return null;
 
+  if (
+    retryAt.getTime() <= input.now.getTime() &&
+    input.now.getTime() - retryAt.getTime() <= JUST_PASSED_CLOCK_RESET_GRACE_MS
+  ) {
+    return new Date(input.now.getTime());
+  }
+
   if (retryAt.getTime() <= input.now.getTime()) {
     const nextDay = new Date(Date.UTC(nowParts.year, nowParts.month - 1, nowParts.day + 1, 0, 0, 0, 0));
     retryAt = dateFromTimeZoneWallClock({
@@ -319,6 +327,12 @@ function parseLocalClockTime(clockText: string, now: Date): Date | null {
 
   const retryAt = new Date(now);
   retryAt.setHours(hour24, minute, 0, 0);
+  if (
+    retryAt.getTime() <= now.getTime() &&
+    now.getTime() - retryAt.getTime() <= JUST_PASSED_CLOCK_RESET_GRACE_MS
+  ) {
+    return new Date(now.getTime());
+  }
   if (retryAt.getTime() <= now.getTime()) {
     retryAt.setDate(retryAt.getDate() + 1);
   }

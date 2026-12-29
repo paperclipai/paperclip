@@ -46,6 +46,21 @@ describe("parseProviderQuotaClockReset", () => {
       .toEqual(new Date("2026-12-30T18:00:00.000Z"));
   });
 
+  it("reads a just-passed minute-precision clock reset as now, not the next day", () => {
+    const now = new Date("2026-11-29T19:07:09.783Z");
+    expect(parseProviderQuotaClockReset("You've hit your usage limit. Try again at 7:07 PM.", now))
+      .toEqual(now);
+    expect(parseProviderQuotaClockReset("try again at 7:07 PM (UTC)", new Date("2026-11-29T19:09:00.000Z")))
+      .toEqual(new Date("2026-11-29T19:09:00.000Z"));
+  });
+
+  it("keeps a future clock reset today and a genuinely past clock reset tomorrow", () => {
+    expect(parseProviderQuotaClockReset("try again at 7:07 PM (UTC)", new Date("2026-11-29T19:06:00.000Z")))
+      .toEqual(new Date("2026-11-29T19:07:00.000Z"));
+    expect(parseProviderQuotaClockReset("try again at 7:07 PM (UTC)", new Date("2026-11-29T19:12:00.000Z")))
+      .toEqual(new Date("2026-11-30T19:07:00.000Z"));
+  });
+
   it("keeps reading a clock-only reset as the next matching time", () => {
     const now = new Date("2026-07-15T20:00:00.000Z");
     expect(parseProviderQuotaClockReset("You've hit your session limit · resets 2am (UTC)", now))
