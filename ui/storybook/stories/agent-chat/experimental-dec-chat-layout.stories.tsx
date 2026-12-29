@@ -12,7 +12,7 @@ const meta = {
     docs: {
       description: {
         component:
-          "Experimental Dec chat layout inside the real Paperclip Layout and AgentChat pages. Hides the desktop secondary agent chat sidebar list and moves agent selection to the top navigation bar while keeping the 3D agent character watching the cursor for the active conversation.",
+          "Experimental Dec chat layout inside the real Paperclip Layout and AgentChat pages. Shows the pinned agent avatar grid at the top of the sidebar, hides the desktop secondary agent chat sidebar list, and moves agent selection to the top navigation bar while keeping the 3D agent character watching the cursor for the active conversation.",
       },
     },
     paperclip: {

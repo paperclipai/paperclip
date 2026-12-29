@@ -40,7 +40,7 @@ import { taskPinKey } from "@/lib/navigation-pin-keys";
 import { PinnedNavigationList, type PinnedNavigationItem } from "./SortablePinnedDnd";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { NavigationPinButton, type PinControls } from "./NavigationPinButton";
-import { useExperimentalPinnedAgentGrid } from "@/lib/experimental-pinned-agent-grid";
+import { useExperimentalDecChatLayout } from "@/lib/experimental-dec-chat-layout";
 import {
   SidebarPinnedAgentGrid,
   buildPinnedAgentGridItems,
@@ -272,7 +272,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   const agentList = agents.data ?? NO_AGENTS;
   const chatList = chats.data ?? NO_CHATS;
   const projectList = projects ?? NO_PROJECTS;
-  const pinnedAgentGridEnabled = useExperimentalPinnedAgentGrid();
+  const pinnedAgentGridEnabled = useExperimentalDecChatLayout();
   const activeChatAgentId = useMemo(() => {
     if (!pinnedAgentGridEnabled) return null;
     const ref = parseActiveChatAgentRef(location.pathname);

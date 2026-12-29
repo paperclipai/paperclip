@@ -12,7 +12,7 @@ import type { RecentTaskEntry } from "@/lib/recent-tasks";
 import { CoordinatorSidebar } from "./CoordinatorSidebar";
 import * as AgentChatPinModule from "./AgentChatPin";
 import { PIN_PICKER_PAGE_SIZE } from "./SidebarPinnedAgentGrid";
-import { saveExperimentalPinnedAgentGrid } from "@/lib/experimental-pinned-agent-grid";
+import { saveExperimentalDecChatLayout } from "@/lib/experimental-dec-chat-layout";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -691,8 +691,8 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
     }
   });
 
-  it("renders pinned agents in a top grid above New task and omits them from the lower pinned list when experimentalPinnedAgentGrid is enabled", () => {
-    saveExperimentalPinnedAgentGrid(true);
+  it("renders pinned agents in a top grid above New task and omits them from the lower pinned list when experimentalDecChatLayout is enabled", () => {
+    saveExperimentalDecChatLayout(true);
     try {
       seedPins([
         `agent-chat:${COMPANY_ID}:agent-codie`,
@@ -720,12 +720,12 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
       expect(container.querySelector('.design-sidebar-pinned-row a[href="/PAP/chats/mayer"]')).toBeNull();
       expect(grid!.querySelector('[data-slot="sidebar-group-label"]')).toBeNull();
     } finally {
-      saveExperimentalPinnedAgentGrid(false);
+      saveExperimentalDecChatLayout(false);
     }
   });
 
   it("auto-surfaces unread agents without forcing a default agent when no agents are pinned", () => {
-    saveExperimentalPinnedAgentGrid(true);
+    saveExperimentalDecChatLayout(true);
     mockChatsOverride = [
       { id: "chat-codie", conversationAgentId: "agent-codie", updatedAt: new Date(5_000), isUnreadForMe: false },
       { id: "chat-mayer", conversationAgentId: "agent-mayer", updatedAt: new Date(4_000), isUnreadForMe: false },
@@ -744,12 +744,12 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
       expect(grid!.querySelector('[data-slot="pin-agent-tile"]')).not.toBeNull();
     } finally {
       mockChatsOverride = undefined;
-      saveExperimentalPinnedAgentGrid(false);
+      saveExperimentalDecChatLayout(false);
     }
   });
 
   it("shows the empty-state pin trigger instead of forcing a default agent when no agents are pinned or unread", () => {
-    saveExperimentalPinnedAgentGrid(true);
+    saveExperimentalDecChatLayout(true);
     mockChatsOverride = [
       { id: "chat-codie", conversationAgentId: "agent-codie", updatedAt: new Date(5_000), isUnreadForMe: false },
       { id: "chat-mayer", conversationAgentId: "agent-mayer", updatedAt: new Date(4_000), isUnreadForMe: false },
@@ -762,12 +762,12 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
       expect(container.querySelector('[data-slot="pinned-agent-grid-empty"]')?.textContent).toContain("Pin agents to top");
     } finally {
       mockChatsOverride = undefined;
-      saveExperimentalPinnedAgentGrid(false);
+      saveExperimentalDecChatLayout(false);
     }
   });
 
   it("keeps an unpinned agent visible with a Pin button while viewing its chat route after unread clears", () => {
-    saveExperimentalPinnedAgentGrid(true);
+    saveExperimentalDecChatLayout(true);
     mockChatsOverride = [
       { id: "chat-codie", conversationAgentId: "agent-codie", updatedAt: new Date(5_000), isUnreadForMe: false },
       { id: "chat-speko", conversationAgentId: "agent-speko", updatedAt: new Date(9_000), isUnreadForMe: false, unreadMessageCount: 0 },
@@ -788,7 +788,7 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
       expect(grid!.querySelector('button[aria-label="Unpin Speko"]')).toBeNull();
     } finally {
       mockChatsOverride = undefined;
-      saveExperimentalPinnedAgentGrid(false);
+      saveExperimentalDecChatLayout(false);
     }
   });
 
@@ -820,7 +820,7 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
       return realPinKey(companyId, agentId);
     });
 
-    saveExperimentalPinnedAgentGrid(true);
+    saveExperimentalDecChatLayout(true);
     mockActiveAgentsOverride = largeRoster;
     mockChatsOverride = largeChats;
     try {
@@ -845,7 +845,7 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
       pinKeySpy.mockRestore();
       mockActiveAgentsOverride = undefined;
       mockChatsOverride = undefined;
-      saveExperimentalPinnedAgentGrid(false);
+      saveExperimentalDecChatLayout(false);
     }
   });
 });
