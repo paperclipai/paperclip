@@ -830,8 +830,6 @@ export async function prepareRuntimeContextSource(
   context: NativeRuntimeContextSnapshot,
   options: { deferUntilStaged: boolean; remoteLaunch?: boolean },
 ) {
-  // A reconnect needs proof of the exact selection, not the files. Avoid reading
-  // the full Runner profile when version pins alone can prove the selection.
   const canDefer = options.deferUntilStaged && context.skills.length > 0
     ? await db.select({
       contextSnapshot: heartbeatRuns.contextSnapshot,
