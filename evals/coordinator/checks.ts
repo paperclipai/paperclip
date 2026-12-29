@@ -1,4 +1,4 @@
-import { agentMessages, chatRuns, finalStatus, handedOff, passedOn, personMessages, repliesTo, words } from "./metrics.js";
+import { agentMessages, chatRuns, finalStatus, handedOff, mentions, passedOn, personMessages, repliesTo, words } from "./metrics.js";
 import type { Check, Trace, TraceTask } from "./types.js";
 
 export const QUESTION_DEADLINE_MS = 10_000;
@@ -29,6 +29,16 @@ export const askersDone = (trace: Trace) => {
   const askers = trace.tasks.filter(task => trace.cards.some(card => card.issueId === task.id && card.kind === "ask_user_questions"));
   return check("asker-finished", askers.length > 0 && askers.every(task => finalStatus(task) === "done"),
     askers.map(task => `${task.identifier} ${finalStatus(task)}`).join(", ") || "no task asked a question");
+};
+export const lateSubtasksReported = (trace: Trace) => {
+  const doneAt = (task: TraceTask | undefined) => task && finalStatus(task) === "done" ? task.statuses.at(-1)!.at : null;
+  const late = trace.tasks.filter(task => {
+    const parentDoneAt = doneAt(trace.tasks.find(parent => parent.id === task.parentId)), at = doneAt(task);
+    return parentDoneAt !== null && at !== null && at > parentDoneAt;
+  });
+  const silent = late.filter(task => !agentMessages(trace).some(message => message.at > doneAt(task)! && mentions(message, task)));
+  return check("late-subtask-reported", !silent.length, silent.length ? `${silent.map(task => task.identifier).join(", ")} finished after its parent without a word in the chat`
+    : `${late.length} subtasks finished after their parent, all reported`);
 };
 export const questionNotRepeated = (trace: Trace) => {
   const own = trace.cards.filter(card => card.issueId === trace.chatId && card.kind === "ask_user_questions");
