@@ -61,7 +61,7 @@ describe("kubernetesProviderConfigSchema blank optional strings and imageRegistr
     expect(parseKubernetesProviderConfig({ inCluster: true, imageRegistry: "" }).imageRegistry).toBeUndefined();
   });
 
-  it.each(["https://ghcr.io/org", "ghcr.io/org/", "ghcr.io//org", "ghcr.io/org name", "/org"])(
+  it.each(["https://ghcr.io/org", "ghcr.io/org/", "ghcr.io//org", "ghcr.io/org name", "/org", "ghcr.io/MyOrg", "ghcr.io/a..b", "ghcr.io/a._b"])(
     "rejects %s with a field-named message",
     (imageRegistry) => {
       expect(() => parseKubernetesProviderConfig({ inCluster: true, imageRegistry })).toThrow(/imageRegistry must be a registry path/);
