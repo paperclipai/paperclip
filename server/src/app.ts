@@ -168,6 +168,11 @@ import { routineSuggestionRoutes } from "./routes/routine-suggestions.js";
 import { routineTemplateRoutes } from "./routes/routine-templates.js";
 import { routineTemplateOfferRoutes } from "./routes/routine-template-offers.js";
 import { environmentRoutes } from "./routes/environments.js";
+import { storageBackendRoutes } from "./routes/storage-backends.js";
+import {
+  bindCompanyStorageRouterDb,
+  wrapWithCompanyStorageRouter,
+} from "./services/company-storage-runtime.js";
 import { tailscaleConnectionRoutes } from "./routes/tailscale-connections.js";
 import { workloadIdentityPublicRoutes, workloadIdentityRoutes } from "./routes/workload-identity.js";
 import { agentSetupProgressAgentRoutes, agentSetupProgressBoardRoutes } from "./routes/agent-setup-progress.js";
@@ -256,6 +261,7 @@ import {
   SELF_HOSTED_AUTO_INSTALL_KEYS,
   BUNDLED_PLUGIN_CATALOG,
   ensureBundledPlugins,
+  handoverSupersededSandboxProviderState,
   resolveBundledCatalogRoot,
   resolveBundledPluginInstalls,
   resolveManagedBundledPluginKeys,
@@ -570,6 +576,8 @@ export async function createApp(
   },
 ) {
   const app = express();
+  bindCompanyStorageRouterDb(db);
+  opts = { ...opts, storageService: wrapWithCompanyStorageRouter(db, opts.storageService) };
   applyTrustProxy(app, parseTrustProxyEnv(process.env.TRUST_PROXY));
   applyBaselineSecurityHeaders(app);
   app.use("/api", apiDefaultSecurityHeadersMiddleware());
@@ -875,6 +883,7 @@ export async function createApp(
     heartbeat: headlessHeartbeat,
   }));
   apiDispatch.use("/companies", companyRoutes(db, opts.storageService, { companyDeletionDisabled: opts.companyDeletionDisabled }));
+  apiDispatch.use(storageBackendRoutes(db, opts.storageService));
   apiDispatch.use(llmRoutes(db));
   apiDispatch.use(folderRoutes(db));
   apiDispatch.use(companySkillRoutes(db, { pluginWorkerManager: workerManager }), { scopeMiddlewareToRoutes: true });
@@ -1625,7 +1634,13 @@ export async function createApp(
     registry: pluginRegistry, lifecycle, logger, retireConnections: (pluginKey) => retirePluginAppConnections(db, pluginKey),
   }).then(() => ensureBundledPlugins(
     bundledPluginInstalls,
-    { registry: pluginRegistry, loader, lifecycle, logger },
+    {
+      registry: pluginRegistry,
+      loader,
+      lifecycle,
+      logger,
+      handoverSandboxProviderState: (input) => handoverSupersededSandboxProviderState(db, input),
+    },
     {
       reinstallUninstalled: managedAutoInstallKeys !== null,
       preservePackagePath: managedAutoInstallKeys !== null,

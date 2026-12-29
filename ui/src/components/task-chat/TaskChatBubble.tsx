@@ -21,7 +21,6 @@ import type { Agent, IssueAttachment } from "@paperclipai/shared";
 import { IssueGalleryContext } from "@/context/IssueGalleryContext";
 import { agentRouteRef, cn } from "@/lib/utils";
 import { agentDetailHref } from "@/pages/agent-detail-navigation";
-import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { chatReplayContent } from "@/lib/analytics/privacy";
 import {
@@ -50,13 +49,13 @@ import {
 import { TaskChatBubbleActions } from "./TaskChatBubbleActions";
 import { UndoMessageButton } from "./UndoMessage";
 import { MessageReactions, MessageReplyLine } from "./MessageThreadControls";
-import { FromTaskLine, ReportedTaskRows, StartedTaskRows } from "./TaskLinkRows";
+import { FromTaskLine, FromTaskLines, ReportedTaskRows, StartedTaskRows } from "./TaskLinkRows";
 import { TaskChatSystemNotice } from "./TaskChatSystemNotice";
 import { RunFileCardsContext } from "./RunFileCardsContext";
 import { ActorProfileIdentity, CommentKvLabelsBar } from "../CommentStructuredMeta";
 import { StandaloneSchemaBlockList } from "../SchemaBlockCard";
 import { SentFromContextBadge } from "../minichat/SentFromContextBadge";
-import type { TaskChatMessageItem } from "./task-chat-model";
+import type { TaskChatLinkedTask, TaskChatMessageItem, TaskChatReplyTarget } from "./task-chat-model";
 import { safeNavigableUrl } from "@/lib/safe-url";
 
 interface TaskChatBubbleProps {
@@ -101,6 +100,42 @@ function initialsForName(name: string) {
 
 export const SteeringReceiptLabels = createContext<ReadonlyMap<string, string> | null>(null);
 export const TaskTranscriptAgents = createContext<ReadonlyMap<string, Agent> | null>(null);
+
+export function AgentReplyReference({
+  reportedTasks,
+  replyTo,
+  fromTasks,
+  sourceTask,
+  reserveSpace = false,
+}: {
+  reportedTasks?: readonly TaskChatLinkedTask[];
+  replyTo?: TaskChatReplyTarget;
+  fromTasks?: readonly TaskChatLinkedTask[];
+  sourceTask?: TaskChatLinkedTask;
+  reserveSpace?: boolean;
+}) {
+  const content = reportedTasks?.length ? (
+    <ReportedTaskRows tasks={reportedTasks} />
+  ) : replyTo ? (
+    <MessageReplyLine target={replyTo} side="left" />
+  ) : fromTasks?.length ? (
+    <FromTaskLines tasks={fromTasks} />
+  ) : sourceTask ? (
+    <FromTaskLine task={sourceTask} />
+  ) : reserveSpace ? (
+    <div
+      className="h-7 shrink-0"
+      aria-hidden="true"
+      data-testid="task-chat-reply-slot-spacer"
+    />
+  ) : null;
+  if (!content) return null;
+  return (
+    <div className="w-full min-w-0 pb-1.5" data-testid="task-chat-reply-slot">
+      {content}
+    </div>
+  );
+}
 
 export function TaskChatAgentIdentity({
   agentName,
@@ -218,6 +253,9 @@ export function TaskChatBubble(props: TaskChatBubbleProps) {
   const email = useEmailComment(props.item.id);
   return email ?? <TaskChatBubbleContent {...props} />;
 }
+const MESSAGE_FOOTER_HOVER_CLASS =
+  "transition-opacity motion-reduce:transition-none opacity-0 group-hover/message:opacity-100 group-focus-within/message:opacity-100 has-[[data-state=open]]:opacity-100 pointer-coarse:opacity-100";
+
 function TaskChatBubbleContent({
   item,
   animateEntry = true,
@@ -233,7 +271,6 @@ function TaskChatBubbleContent({
   replayPartial = false,
 }: TaskChatBubbleProps) {
   const readRef = useAgentChatRead(item.id, item.createdAtIso, item.author === "agent" && !item.optimistic);
-  const streamlined = useStreamlinedTaskChatPresentation();
   const coordinator = useCoordinatorPresentation();
   const steeringReceipt = useContext(SteeringReceiptLabels)?.get(item.id);
   const recordedTimestamp = item.createdAtIso ?? (typeof item.atMs === "number" && Number.isFinite(item.atMs) ? new Date(item.atMs) : null);
@@ -301,11 +338,14 @@ function TaskChatBubbleContent({
   } = item.questionReceipt
     ? { bodyText: bodyWithoutAttachmentLinks, inlineImageRefs: [], promotedImageRefs: [] }
     : partitionMessageImageEmbeds(bodyWithoutAttachmentLinks);
-  const hydratedLinkedRefs = hydrateAttachmentRefs(linkedRefs, attachments);
-  const hydratedInlineRefs = hydrateAttachmentRefs(inlineImageRefs, attachments);
+  const hydrationAttachments = item.referencedAttachments?.length
+    ? [...attachments, ...item.referencedAttachments]
+    : attachments;
+  const hydratedLinkedRefs = hydrateAttachmentRefs(linkedRefs, hydrationAttachments);
+  const hydratedInlineRefs = hydrateAttachmentRefs(inlineImageRefs, hydrationAttachments);
   const hydratedEmbeddedRefs = hydrateAttachmentRefs(
     promotedImageRefs,
-    attachments,
+    hydrationAttachments,
   );
   const inlineImageUrls = new Set(hydratedInlineRefs.map((ref) => ref.url));
   const inlineImageIds = new Set(
@@ -357,23 +397,31 @@ function TaskChatBubbleContent({
     lightboxSrc === null
       ? -1
       : Math.max(0, mediaRefs.findIndex((ref) => ref.url === lightboxSrc));
-  const startedTasks = item.startedTasks?.length ? <StartedTaskRows tasks={item.startedTasks} /> : null;
+  const startedTasks = item.startedTasks?.length || item.messagedTasks?.length
+    ? <StartedTaskRows tasks={item.startedTasks ?? []} messaged={item.messagedTasks} /> : null;
+  const overlapsOwnBubble =
+    isOwnMessage &&
+    bodyText.length > 0 &&
+    (artifactsV1 || (imageRefs.length === 0 && attachmentRefs.length === 0));
+  const sourceTask = item.chatMessage
+    ? (item.sourceTask ?? {
+        id: item.chatMessage.sourceTaskId,
+        issueId: item.chatMessage.sourceTaskId,
+        identifier: item.chatMessage.sourceTaskIdentifier,
+        title: item.chatMessage.sourceTaskIdentifier,
+      })
+    : undefined;
   return (
     <div
       data-conversation-message={isHuman ? "human" : "agent"}
       ref={readRef}
       className={cn(
-        "flex w-full min-w-0 flex-col gap-1",
+        "group/message flex w-full min-w-0 flex-col gap-1",
         animateEntry && "tc-enter-bubble",
         isOwnMessage ? "items-end" : "items-start",
       )}
     >
-      {item.chatMessage ? <FromTaskLine task={item.sourceTask ?? {
-        id: item.chatMessage.sourceTaskId,
-        issueId: item.chatMessage.sourceTaskId,
-        identifier: item.chatMessage.sourceTaskIdentifier,
-        title: item.chatMessage.sourceTaskIdentifier,
-      }} /> : null}
+      {isHuman && sourceTask ? <FromTaskLine task={sourceTask} /> : null}
       {isHuman && !item.isCurrentUser && item.actorProfileAttribution ? (
         <span className="px-1" data-testid="task-chat-human-identity" data-author-user-id={item.authorUserId}>
           <ActorProfileIdentity attribution={item.actorProfileAttribution} />
@@ -383,15 +431,30 @@ function TaskChatBubbleContent({
           <Identity name={item.authorName} avatarUrl={paperclipHumanAvatarUrl(item.authorAvatarUrl)} size="default" className="gap-2" />
         </span>
       ) : null}
+      {isHuman && item.replyTo ? (
+        <MessageReplyLine target={item.replyTo} side={isOwnMessage ? "right" : "left"} />
+      ) : null}
       {!isHuman && item.authorName && !hideAgentIdentity ? (
-        <TaskChatAgentIdentity
-          agentName={item.authorName}
-          agentIcon={item.agentIcon}
-          agent={item.agent}
+        <div className="flex w-full min-w-0 flex-col">
+          <AgentReplyReference
+            reportedTasks={item.reportedTasks}
+            replyTo={item.replyTo}
+            sourceTask={sourceTask}
+            reserveSpace={coordinator}
+          />
+          <TaskChatAgentIdentity
+            agentName={item.authorName}
+            agentIcon={item.agentIcon}
+            agent={item.agent}
+          />
+        </div>
+      ) : !isHuman && !hideAgentIdentity ? (
+        <AgentReplyReference
+          reportedTasks={item.reportedTasks}
+          replyTo={item.replyTo}
+          sourceTask={sourceTask}
         />
       ) : null}
-      {item.reportedTasks?.length ? <ReportedTaskRows tasks={item.reportedTasks} />
-        : item.replyTo ? <MessageReplyLine target={item.replyTo} side={isOwnMessage ? "right" : "left"} /> : null}
       {bodyText.length > 0 ? (
         <TaskChatMessageBody item={item} text={bodyText} onImageClick={openImage} replayPartial={replayPartial}>
           <StandaloneSchemaBlockList markdown={item.text} schemaBlocks={item.schemaBlocks} />
@@ -523,7 +586,12 @@ function TaskChatBubbleContent({
         </div>
       ) : null}
       {afterBody ? null : startedTasks}
-      <MessageReactions messageId={item.id} reactions={item.reactions} className={isOwnMessage ? "justify-end" : undefined} />
+      <MessageReactions
+        messageId={item.id}
+        reactions={item.reactions}
+        overlapBubble={overlapsOwnBubble}
+        className={isOwnMessage ? "justify-end" : undefined}
+      />
       {afterBody && <div className="self-stretch">{afterBody}</div>}
       {afterBody ? startedTasks : null}
       {coordinator && recordedTimestamp && attachedTurn ? <span className="px-1 text-(length:--text-micro) text-muted-foreground"><CoordinatorRelativeTime value={recordedTimestamp!} /></span> : null}
@@ -545,39 +613,56 @@ function TaskChatBubbleContent({
           {attachedTurn}
         </div>
       ) : isOwnMessage ? (
-        <div className="group/message-toolbar flex items-center gap-1">
-          <div className="flex items-center gap-0.5 transition-opacity motion-reduce:transition-none sm:opacity-0 sm:group-hover/message-toolbar:opacity-100 sm:group-focus-within/message-toolbar:opacity-100 pointer-coarse:opacity-100">
-            <UndoMessageButton messageId={item.id} />
-            <TaskChatBubbleActions copyText={item.text} message={item} />
-          </div>
+        <div
+          data-testid="task-chat-bubble-footer"
+          className={cn(
+            "flex min-h-7 items-center justify-end gap-1",
+            MESSAGE_FOOTER_HOVER_CLASS,
+          )}
+        >
           {item.pageContext ? (
             <SentFromContextBadge context={item.pageContext} />
           ) : null}
-          <span className="px-1 text-(length:--text-micro) text-muted-foreground">
+          {timestamp || footerNotes.length > 0 ? (
+            <span className="px-1 text-(length:--text-micro) text-muted-foreground">
+              {footerLine}
+            </span>
+          ) : null}
+          <div className="flex items-center gap-0.5">
+            <UndoMessageButton messageId={item.id} />
+            <TaskChatBubbleActions copyText={item.text} message={item} />
+          </div>
+        </div>
+      ) : actions ? (
+        <div
+          data-testid="task-chat-bubble-footer"
+          className={cn(
+            "flex min-h-7 w-full items-center justify-end gap-1.5 px-1",
+            MESSAGE_FOOTER_HOVER_CLASS,
+          )}
+        >
+          {timestamp ? (
+            <span className="text-(length:--text-micro) text-muted-foreground">
+              {timestamp}
+            </span>
+          ) : null}
+          {actions}
+        </div>
+      ) : timestamp || footerNotes.length > 0 ? (
+        <div
+          data-testid="task-chat-bubble-footer"
+          className={cn(
+            "flex min-h-7 w-full items-center justify-end px-1",
+            MESSAGE_FOOTER_HOVER_CLASS,
+          )}
+        >
+          <span
+            tabIndex={0}
+            className="rounded-sm text-(length:--text-micro) text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          >
             {footerLine}
           </span>
         </div>
-      ) : actions ? (
-        streamlined ? (
-          <div className="flex w-full items-center justify-between gap-2 px-1">
-            <span className="text-(length:--text-micro) text-muted-foreground">{timestamp}</span>
-            {actions}
-          </div>
-        ) : (
-          <div className="flex items-center gap-1">
-            {actions}
-            {timestamp ? (
-              <span className="px-1 text-(length:--text-micro) text-muted-foreground">
-                {timestamp}
-              </span>
-            ) : null}
-          </div>
-        )
-      ) : timestamp || footerNotes.length > 0 ? (
-        // Timestamps are always visible (round 9) — no longer hover-revealed.
-        <span className="px-1 text-(length:--text-micro) text-muted-foreground">
-          {footerLine}
-        </span>
       ) : null}
       {artifactsV1 && imageRefs.length + attachmentRefs.length > 0 ? (
         // Artifacts V1 (doc/plans/2026-10-22-artifacts-mvp-v1.md): the files a message produced hang under its

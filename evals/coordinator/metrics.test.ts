@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { answerTo, firstSign, measure, outcomes, universalChecks } from "./metrics.js";
+import { answerTo, firstSign, measure, outcomes, passedOn, repeatedReports, universalChecks } from "./metrics.js";
 import { expectationChecks, transcript } from "./judge.js";
 import type { Trace } from "./types.js";
 
@@ -26,6 +26,22 @@ describe("coordinator metrics", () => {
     expect(outcomes(trace)[0]!.lagMs).toBe(10_000);
     trace.messages.push({ id: "a3", at: 90_000, actor: "agent", body: "Again: EV-2 is done.", step: null, runId: "r3", replyTo: [], reactions: [] });
     expect(failed(trace)).toEqual(["no-repeated-report"]);
+  });
+  it("counts the report of a reopened task as a new report", () => {
+    const trace = base(), task = trace.tasks[0]!;
+    const message = (id: string, at: number, actor: "agent" | "person", body: string, runId: string | null) =>
+      ({ id, at, actor, body, step: null, runId, replyTo: [], reactions: [] });
+    trace.messages.push(message("a2", 70_000, "agent", "EV-2 is done.", "r2"), message("p2", 80_000, "person", "Add a question", null),
+      message("a3", 90_000, "agent", "I passed that to EV-2.", "r3"), message("a4", 130_000, "agent", "EV-2 has the new question.", "r4"));
+    task.statuses.push({ status: "in_progress", at: 88_000 }, { status: "done", at: 120_000 });
+    expect(repeatedReports(trace)).toBe(0);
+    trace.messages.push(message("a5", 140_000, "agent", "EV-2 is done.", "r5"));
+    expect(repeatedReports(trace)).toBe(1);
+  });
+  it("tells a message from the chat apart from the task's own comment", () => {
+    const trace = base(), task = trace.tasks[0]!;
+    task.comments = [{ actor: "agent", body: "Earlier", at: -5, runId: "r1" }, { actor: "agent", body: "Add this", at: 5_000, runId: "r1" }, { actor: "agent", body: "Done", at: 60_000, runId: "work" }];
+    expect(passedOn(trace, task, trace.messages[0]!).map(comment => comment.body)).toEqual(["Add this"]);
   });
   it("lets a result wait for other work, but not for longer than ten minutes", () => {
     const trace = base();
@@ -65,9 +81,9 @@ describe("coordinator metrics", () => {
     trace.messages.push({ id: "a2", at: 70_000, actor: "agent", body: "EV-20 is done.", step: null, runId: "r2", replyTo: [], reactions: [] });
     expect(failed(trace)).toEqual(["every-outcome-reported"]);
   });
-  it("counts a reaction as the first sign", () => {
+  it("counts the agent's own reaction as its first sign, but not the 👀 that Paperclip adds", () => {
     const trace = base();
-    trace.messages[0]!.reactions.push({ emoji: "👀", actor: "agent", at: 1_500 });
+    trace.messages[0]!.reactions.push({ emoji: "👀", actor: "agent", at: 10 }, { emoji: "👍", actor: "agent", at: 1_500 });
     expect(measure(trace, true).firstSignMedianMs).toBe(1_500);
   });
   it("credits a sign only to the message it belongs to", () => {

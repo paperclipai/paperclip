@@ -196,6 +196,14 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
+  enableByocStorage: {
+    title: "Company BYO Object Storage",
+    description:
+      "Route company attachments, artifacts, skill packages, runner checkpoints, workspace snapshots, and run logs to a company-configured AWS S3 / S3-compatible bucket or Azure Blob container.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
   enableMcpAggregators: {
     title: "MCP aggregators (compatibility)",
     description: "Deprecated compatibility key. MCP aggregators are always enabled; stored and managed values are ignored.",

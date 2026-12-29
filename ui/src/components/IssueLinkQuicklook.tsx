@@ -114,10 +114,17 @@ export type IssueQuicklookIssue = Pick<Issue, "id" | "title" | "updatedAt"> & {
 };
 
 const SUMMARY_SOURCE_LIMIT = 2_048;
+const RECORD_ID = "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}";
+const RECORD_ID_IN_PARENTHESES = new RegExp(`\\s*\\((?:[\\w-]+:?\\s+){0,3}${RECORD_ID}\\)`, "gi");
+const BARE_RECORD_ID = new RegExp(`(?:\\s*[:#])?\\s*(?<![\\w/=-])${RECORD_ID}(?![\\w/-])`, "gi");
+
+function withoutRecordIds(text: string) {
+  return text.replace(RECORD_ID_IN_PARENTHESES, "").replace(BARE_RECORD_ID, "").trim();
+}
 
 function summarizeIssueDescription(description: string | null | undefined) {
   if (!description) return null;
-  const plain = markdownToPlainText(description.slice(0, SUMMARY_SOURCE_LIMIT));
+  const plain = withoutRecordIds(markdownToPlainText(description.slice(0, SUMMARY_SOURCE_LIMIT)));
 
   if (!plain) return null;
   const sourceCut = description.length > SUMMARY_SOURCE_LIMIT;

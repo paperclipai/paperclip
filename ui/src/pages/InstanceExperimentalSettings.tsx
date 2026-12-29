@@ -14,6 +14,7 @@ import { experimentalSettingKey, INSTANCE_FEATURE_CATALOG } from "@paperclipai/s
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { focusAwareExperimentalSettingsQueryOptions } from "@/api/companies-query";
 import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
+import { useDeploymentHealth } from "@/hooks/useDeploymentHealth";
 import { useHiddenSettings } from "@/hooks/useHiddenSettings";
 import { usePageContentReady } from "@/hooks/usePageContentReady";
 import { getWorktreeInstanceId, isWorktreeRuntime } from "../lib/worktree-branding";
@@ -68,11 +69,12 @@ function formatActivationTimestamp(iso: string): string {
 }
 
 
-function ManagedByCloudBadge() {
+function ManagedSettingBadge({ managedByLabel }: { managedByLabel?: string | null }) {
+  const label = managedByLabel?.trim();
   return (
     <Badge variant="outline" className="max-w-full whitespace-normal text-muted-foreground">
       <Lock aria-hidden="true" />
-      Managed by Paperclip Cloud
+      {label ? `Managed by ${label}` : "Managed by deployment"}
     </Badge>
   );
 }
@@ -104,6 +106,7 @@ function ExperimentalToggleCard({
   ariaLabel: string;
 }) {
   const { hidden: hiddenSettings } = useHiddenSettings();
+  const managedByLabel = useDeploymentHealth()?.features?.managedByLabel;
   const isManaged = managed?.managed === true;
   if (hiddenSettings.has(experimentalSettingKey(settingKey))) return null;
   return (
@@ -111,7 +114,7 @@ function ExperimentalToggleCard({
       id={`experimental-${settingKey}`}
       title={title}
       heading={heading}
-      badge={isManaged ? <ManagedByCloudBadge /> : null}
+      badge={isManaged ? <ManagedSettingBadge managedByLabel={managedByLabel} /> : null}
       toggle={
         <ToggleSwitch
           checked={checked}
@@ -135,6 +138,7 @@ export function InstanceExperimentalSettings() {
   const { setBreadcrumbs } = useBreadcrumbs();
   const queryClient = useQueryClient();
   const { hidden: hiddenSettings } = useHiddenSettings();
+  const managedByLabel = useDeploymentHealth()?.features?.managedByLabel;
   const [actionError, setActionError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -248,9 +252,9 @@ export function InstanceExperimentalSettings() {
   }
 
   const inWorktree = isWorktreeRuntime();
-  // Present only on cloud-managed instances: keys the managed overlay controls
-  // render locked with the "Managed by Paperclip Cloud" badge. Self-hosted
-  // responses carry no `managedKeys`, so every card stays editable.
+  // Present only on managed instances: keys the deployment overlay controls
+  // render locked with the managed badge. Self-hosted responses carry no
+  // `managedKeys`, so every card stays editable.
   const managedKeys = experimentalQuery.data?.managedKeys ?? {};
   const enableWorktreeRunExecution = experimentalQuery.data?.enableWorktreeRunExecution === true;
   const worktreeRunExecutionManaged = managedKeys.enableWorktreeRunExecution?.managed === true;
@@ -507,6 +511,18 @@ export function InstanceExperimentalSettings() {
         />
 
         <ExperimentalToggleCard
+          title="Company BYO Object Storage"
+          description="Route company attachments, artifacts, skill packages, runner checkpoints, workspace snapshots, and run logs to a company-configured AWS S3 / S3-compatible bucket or Azure Blob container."
+          footnote="Off by default. Turning this off returns object reads and writes to the instance's default storage backend."
+          checked={experimentalQuery.data?.enableByocStorage === true}
+          onCheckedChange={(checked) => toggleMutation.mutate({ enableByocStorage: checked })}
+          disabled={toggleMutation.isPending}
+          settingKey="enableByocStorage"
+          managed={managedKeys.enableByocStorage}
+          ariaLabel="Toggle Company BYO Object Storage experimental setting"
+        />
+
+        <ExperimentalToggleCard
           title="Google Workspace connector (Paperclip)"
           description="Show the built-in Google Workspace connector for Gmail, Drive, and Calendar while Google verification is pending."
           footnote="Off by default. While off, Google apps are offered through Composio and Arcade instead, and the built-in connector cannot be set up or run."
@@ -662,7 +678,7 @@ export function InstanceExperimentalSettings() {
             <ExperimentalSettingCard
               title="Run tasks in this worktree"
               heading="h3"
-              badge={worktreeRunExecutionManaged ? <ManagedByCloudBadge /> : null}
+              badge={worktreeRunExecutionManaged ? <ManagedSettingBadge managedByLabel={managedByLabel} /> : null}
               toggle={
                 <ToggleSwitch
                   checked={enableWorktreeRunExecution}

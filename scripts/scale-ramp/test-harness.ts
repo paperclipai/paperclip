@@ -10,9 +10,13 @@ import type { RampResult } from "./report.ts";
 export const TOKEN = "board-token-SECRET-4f2a9c";
 export const PROVIDER_KEY = "sk-or-v1-SECRET-provider-key-77";
 export const METRICS_TOKEN = "metrics-token-SECRET-91";
-export const HOST = "scale1.test.paperclip.app";
+export const HOST = "scale1.test.example.test";
 export const ORIGIN = `https://${HOST}`;
 export const METRICS_URL = "https://metrics.scale1.test/metrics";
+export const GUARD_ENV: Record<string, string> = {
+  PAPERCLIP_HOSTED_TEST_DOMAIN_SUFFIXES: "staging.example.test,test.example.test",
+  PAPERCLIP_HOSTED_SHARED_STAGING_HOSTS: "shared.staging.example.test",
+};
 
 const dirs: string[] = [];
 after(async () => {
@@ -43,7 +47,7 @@ export function harness(config: Partial<FakeConfig> = {}, env: Record<string, st
   let calls = 0;
   let handler: (() => void) | null = null;
   const deps: MainDeps = {
-    env: { PAPERCLIP_SCALE_TOKEN: TOKEN, OPENROUTER_API_KEY: PROVIDER_KEY, ...env },
+    env: { ...GUARD_ENV, PAPERCLIP_SCALE_TOKEN: TOKEN, OPENROUTER_API_KEY: PROVIDER_KEY, ...env },
     fetcher: async (url, init) => {
       calls += 1;
       return fake.fetch(url, init);
