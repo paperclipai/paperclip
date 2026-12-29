@@ -28,7 +28,6 @@ export function museConnectionState(connection: MuseConnection | undefined,
   return {
     paired: b?.paired ?? false, receiverDetected: b?.receiverDetected ?? false,
     backgroundReplyVerified: b?.backgroundReplyVerified ?? false, ready, finishing, testing,
-    // OAuth issuance updates lastWorkerActivityAt before the installed client identifies itself.
     waitingFor: !b?.paired || b.receiverDetected ? undefined
       : b.credentialState === "pending" ? "authorization"
       : b.credentialState === "active" && !b.clientVersion ? "client" : undefined,
@@ -106,8 +105,11 @@ export function useMuseConnection(companyId: string | undefined, agentId: string
     return () => window.clearTimeout(timer);
   }, [pairing]);
   const binding = state.data?.binding;
-  const currentPairing = pairing && pairing.bindingId === binding?.id && pairing.generation === binding.generation
-    && pairing.revision === binding.revision && !binding.paired ? pairing : null;
+  const currentPairing = pairing && enabled && identity.settled && !identity.failed && state.isSuccess
+    && state.data.enabled && state.data.canConfigureConnection && state.data.publicOrigin
+    && binding?.status === "pairing" && binding.credentialState === "pending" && !binding.paired
+    && pairing.bindingId === binding.id && pairing.generation === binding.generation
+    && pairing.revision === binding.revision && Date.parse(pairing.expiresAt) > Date.now() ? pairing : null;
   return { state, binding, pairing: currentPairing, pair, verify, revoke, attest, attestDetector,
     repair: () => pair.mutate(binding && binding.status !== "revoked" ? { replaceBindingId: binding.id, expectedRevision: binding.revision } : {}),
     key, identity, refresh };

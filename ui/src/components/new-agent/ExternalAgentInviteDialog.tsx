@@ -240,7 +240,7 @@ function MuseInvitationController({ companyId, companyName, onClose, onBack, ini
   const pendingApproval = (muse.state.data?.agentStatus ?? invitation?.agent.status) === "pending_approval";
   const busy = create.isPending || muse.pair.isPending || muse.verify.isPending || (!invitation && (resume.isPending && !identity.failed || !identity.settled && !identity.failed))
     || (!!invitation && muse.state.isPending);
-  const promptUnavailable = !!b && !b.paired && b.status === "pairing" && !muse.pairing
+  const promptUnavailable = canPrepare && !!b && !b.paired && b.status === "pairing" && !muse.pairing
     && attemptedAutomaticPairing.current && !muse.pair.isPending && !muse.state.isFetching;
   const connection = useMuseConnectionState(muse.state.data, { offline: (muse.state.status === "error"), promptUnavailable });
   const verifyError = muse.verify.error instanceof ApiError && muse.verify.error.status === 409 && b?.challengeExpiresAt

@@ -7,8 +7,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MuseRunnerConnection } from "./MuseRunnerConnection";
 
-const { connection, attestDetectorCleanup } = vi.hoisted(() => ({ connection: vi.fn(), attestDetectorCleanup: vi.fn() }));
-vi.mock("@/api/museInvitations", () => ({ museInvitationsApi: { connection, attestDetectorCleanup } }));
+const { connection, pair, attestDetectorCleanup } = vi.hoisted(() => ({ connection: vi.fn(), pair: vi.fn(), attestDetectorCleanup: vi.fn() }));
+vi.mock("@/api/museInvitations", () => ({ museInvitationsApi: { connection, pair, attestDetectorCleanup } }));
 vi.mock("@/api/companies-query", () => ({ useAccountIdentity: () => ({ userId: "user", settled: true, failed: false }) }));
 
 const bindingId = "10000000-0000-4000-8000-000000000001";
@@ -38,6 +38,7 @@ describe("Muse connection settings", () => {
   beforeEach(async () => {
     vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     connection.mockReset().mockResolvedValue(snapshot);
+    pair.mockReset();
     attestDetectorCleanup.mockReset().mockResolvedValue(undefined);
     host = document.body.appendChild(document.createElement("div"));
     root = createRoot(host);
@@ -117,6 +118,35 @@ describe("Muse connection settings", () => {
     await refresh({ ...registered, receiverDetected: true, lastReceiverContactAt: new Date().toISOString() });
     await vi.waitFor(() => expect(button("Test background reply").disabled).toBe(false));
     expect(host.textContent).not.toContain("Muse is connected");
+  });
+
+  it("hides the setup prompt on a failed refresh until the same pending invitation is confirmed", async () => {
+    const expiresAt = new Date(Date.now() + 600_000).toISOString();
+    const pending: MuseConnection = {
+      ...snapshot, agentStatus: "idle",
+      binding: {
+        ...snapshot.binding!, status: "pairing", credentialState: "pending", paired: false,
+        receiverDetected: false, backgroundReplyVerified: false, clientVersion: null, pairingExpiresAt: expiresAt,
+        cleanup: { ...snapshot.binding!.cleanup, pending: false, attestationEligible: false },
+      },
+    };
+    pair.mockResolvedValue({ bindingId, generation: 1, revision: 2, setupInstruction: "test setup", expiresAt });
+    connection.mockResolvedValue(pending);
+    await act(async () => button("Connect Muse").click());
+    await vi.waitFor(() => expect(button("Copy setup prompt")).toBeDefined());
+
+    connection.mockRejectedValueOnce(new Error("Connection unavailable"));
+    await act(async () => button("Refresh").click());
+    await vi.waitFor(() => expect(host.textContent).toContain("Connection updates paused"));
+    expect(button("Copy setup prompt")).toBeUndefined();
+
+    await act(async () => button("Refresh").click());
+    await vi.waitFor(() => expect(button("Copy setup prompt")).toBeDefined());
+    connection.mockResolvedValue({ ...pending, canConfigureConnection: false });
+    await act(async () => button("Refresh").click());
+    await vi.waitFor(() => expect(button("Repair connection").disabled).toBe(true));
+    expect(button("Copy setup prompt")).toBeUndefined();
+    expect(pair).toHaveBeenCalledTimes(1);
   });
 
   it("submits the canonical path with the suffix left empty", async () => {
