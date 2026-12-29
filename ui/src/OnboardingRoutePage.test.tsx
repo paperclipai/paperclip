@@ -144,4 +144,11 @@ describe("OnboardingRoutePage", () => {
     });
     expect(container.textContent).toBe("");
   });
+
+  it("stays hidden while companies are loading on a prefixed self-hosted /:companyPrefix/onboarding route", async () => {
+    mockState.companiesLoading = true;
+    await renderOnboardingRoute({ status: "ok" }, "/ACM/onboarding");
+    expect(container.textContent).toBe("");
+    expect(container.querySelector("button")).toBeNull();
+  });
 });

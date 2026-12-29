@@ -563,7 +563,10 @@ export function OnboardingRoutePage() {
   ) {
     return null;
   }
-  if (companyCreationLocalDisabled && companiesLoading && companies.length === 0) {
+  if (
+    companiesLoading &&
+    (Boolean(companyPrefix) || (companyCreationLocalDisabled && companies.length === 0))
+  ) {
     return null;
   }
 
