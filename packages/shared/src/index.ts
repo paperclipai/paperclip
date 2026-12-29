@@ -1340,6 +1340,7 @@ export type {
   IssueExecutionStagePrincipal,
   IssueExecutionDecision,
   IssueComment,
+  IssueCommentReferencedAttachment,
   UndoIssueMessageResult,
   IssueRecentComments,
   IssueChatBootstrap,

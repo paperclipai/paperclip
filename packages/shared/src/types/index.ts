@@ -827,6 +827,7 @@ export type {
   IssueReviewRequest,
   IssueExecutionDecision,
   IssueComment,
+  IssueCommentReferencedAttachment,
   UndoIssueMessageResult,
   IssueRecentComments,
   IssueChatBootstrap,

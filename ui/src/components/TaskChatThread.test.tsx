@@ -8759,14 +8759,12 @@ it("caps synchronous frame-0 work to the latest 16 viewport-tail items on a 200-
     expect(container.textContent).not.toContain("Conversation message #001");
     expect(container.textContent).not.toContain("Conversation message #184");
 
-    // Flushing animation frames hydrates the remaining older rows once, reaching all 200.
-    await act(async () => {
-      while (rafCallbacks.length > 0) {
-        const next = rafCallbacks.shift()!;
-        next(performance.now());
-      }
-      await Promise.resolve();
-    });
+    for (let frame = 0; frame < 30 && container.querySelectorAll("[data-thread-anchor]").length < TOTAL_MESSAGES; frame += 1) {
+      await act(async () => {
+        rafCallbacks.splice(0).forEach((callback) => callback(performance.now()));
+        await Promise.resolve();
+      });
+    }
 
     const expandedRows = container.querySelectorAll("[data-thread-anchor]");
     expect(expandedRows).toHaveLength(TOTAL_MESSAGES);
