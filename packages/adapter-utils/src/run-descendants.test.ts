@@ -440,6 +440,31 @@ linuxOnly("run descendant teardown", () => {
       });
     });
 
+    it("keeps a child when its leader exits between the directory listing and the stat read", async () => {
+      await withFixture(async (procRoot) => {
+        const lineage = new RunProcessLineage(randomUUID());
+        await writeFixtureProcess(procRoot, leader);
+        lineage.addRoot(leader.pid, { procRoot });
+
+        // The listing contains only the CLI. It starts a child and exits
+        // before the scan can read its stat file.
+        const child = { ...leader, pid: 4_000_002, ppid: 1, startTime: 1_200 };
+        const stat = vi.spyOn(fs, "stat").mockImplementationOnce(async () => {
+          await writeFixtureProcess(procRoot, child);
+          await fs.rm(path.join(procRoot, String(leader.pid)), { recursive: true });
+          throw new Error("process exited");
+        });
+        try {
+          await lineage.sampleAsync(await readRunProcessTableAsync({ procRoot }));
+        } finally {
+          stat.mockRestore();
+        }
+
+        const teardown = await lineage.sampleAsync(await readRunProcessTableAsync({ procRoot }));
+        expect(teardown.map((entry) => entry.pid)).toEqual([child.pid]);
+      });
+    });
+
     it("owns an unmarked member of a dead leader's session that started before the leader was seen gone", async () => {
       await withFixture(async (procRoot) => {
         const runId = newRunId();

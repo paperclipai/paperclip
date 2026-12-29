@@ -117,6 +117,8 @@ interface ProcEntry extends RunProcessIdentity {
 export interface RunProcessTable {
   entries: Map<number, ProcEntry>;
   procRoot: string;
+  /** PIDs listed by procfs but gone or unreadable by the time stat was read. */
+  missingPids?: ReadonlySet<number>;
   /**
    * Order in which table reads started. A lineage does not let an older table
    * forget processes that a newer table already recorded.
@@ -288,7 +290,8 @@ export async function readRunProcessTableAsync(
 ): Promise<RunProcessTable> {
   const procRoot = opts.procRoot ?? "/proc";
   const entries = new Map<number, ProcEntry>();
-  const table = { entries, procRoot, seq: ++tableReadSeq };
+  const missingPids = new Set<number>();
+  const table = { entries, procRoot, missingPids, seq: ++tableReadSeq };
   if (!isSupported()) return table;
   const uid = process.getuid!();
   let names: string[];
@@ -304,10 +307,14 @@ export async function readRunProcessTableAsync(
         try {
           if ((await fsp.stat(`${procRoot}/${pid}`)).uid !== uid) return;
         } catch {
+          missingPids.add(pid);
           return;
         }
         const stat = await readStatAsync(procRoot, pid);
-        if (!stat || isGoneState(stat.state)) return;
+        if (!stat || isGoneState(stat.state)) {
+          missingPids.add(pid);
+          return;
+        }
         entries.set(pid, { pid, startTime: stat.startTime, ppid: stat.ppid, pgid: stat.pgid, sid: stat.sid });
       }),
     );
@@ -468,6 +475,17 @@ export class RunProcessLineage {
 
   /** {@link sample} with the environment reads done asynchronously first. */
   async sampleAsync(table: RunProcessTable, opts: RunDescendantScanOptions = {}) {
+    // A leader can fork and exit between readdir and stat. Its child is then
+    // missing from the listing too. Refresh once before dropping the leader
+    // or bounding its session by an incomplete set of members.
+    if (table.missingPids?.size) {
+      for (const [key, entry] of this.recorded) {
+        if (entry.leader && entry.memberStartLimit === undefined && this.seenLive.has(key) && table.missingPids.has(entry.pid)) {
+          table = await readRunProcessTableAsync({ procRoot: table.procRoot });
+          break;
+        }
+      }
+    }
     await this.loadMarkers(table);
     return this.sample(table, opts);
   }
