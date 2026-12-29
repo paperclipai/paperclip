@@ -23,12 +23,13 @@ export interface AgentCharacterProps extends Omit<AgentAvatarProps, "pose"> {
   trackingScope?: "region" | "page";
   followCursor?: boolean;
   followRotation?: boolean;
+  facing?: "left" | "right";
   workingSeed?: string;
   animationGroup?: "hero" | "org-chart" | "sidebar-grid" | "drag-overlay";
   /** Optional live-only pose/expression modifier applied each frame (skipped under reduced motion). */
   sampleModifier?: (sample: Sample, elapsed: number) => Sample;
 }
-export function AgentCharacter({ agent, appearance, size = 256, state = "idle", muted = false, motion = "auto", transitionStates = false, trackingRegion, trackingScope = "region", followCursor = true, followRotation = true, workingSeed, animationGroup = "hero", sampleModifier, className, label, name }: AgentCharacterProps) {
+export function AgentCharacter({ agent, appearance, size = 256, state = "idle", muted = false, motion = "auto", transitionStates = false, trackingRegion, trackingScope = "region", followCursor = true, followRotation = true, facing, workingSeed, animationGroup = "hero", sampleModifier, className, label, name }: AgentCharacterProps) {
   const identity = useMemo(() => resolveAgentAppearance(appearance ?? agent?.appearance, agent?.id), [appearance, agent?.appearance, agent?.id]);
   const root = useRef<HTMLSpanElement>(null), host = useRef<HTMLSpanElement>(null), player = useRef<Player | null>(null);
   const sampleModifierRef = useRef(sampleModifier);
@@ -69,13 +70,14 @@ export function AgentCharacter({ agent, appearance, size = 256, state = "idle", 
       player.current = runtime.createCharacter(host.current, library.characterDefinition(identity, muted, definitionOptions), {
         animation: library.animationId(state), initialTime, trackingRegion: trackingRegion?.current ?? root.current ?? undefined,
         followCursor, followRotation, trackingScope, displaySize: size,
+        ...(facing === "right" ? { rotation: runtime.RIGHT_FACING_CHARACTER_ROTATION } : {}),
         sampleModifier: (sample, elapsed) => sampleModifierRef.current ? sampleModifierRef.current(sample, elapsed) : sample,
         onError: () => setFailed(true),
       });
       setReady(true);
     }).catch(() => { if (!disposed) setFailed(true); });
     return () => { disposed = true; player.current?.destroy(); player.current = null; setReady(false); };
-  }, [active, ownsSlot, trackingRegion, trackingScope, size, followCursor, followRotation]);
+  }, [active, ownsSlot, trackingRegion, trackingScope, size, followCursor, followRotation, facing]);
   useEffect(() => {
     if (!player.current) return;
     void loadCharacterModules().then(([, library]) => {
@@ -89,6 +91,7 @@ export function AgentCharacter({ agent, appearance, size = 256, state = "idle", 
     });
   }, [identity, muted, state, ready, transitionStates, workingSeed]);
   return <span ref={root} role={label ? "img" : undefined} aria-label={label} aria-hidden={label ? undefined : true}
+    data-facing={facing}
     className={cn("relative inline-block shrink-0", avatarSizeClasses[size], className)}>
     <AgentAvatar agent={agent} appearance={identity} size={size < 256 ? 256 : size} name={name} pose={state} muted={muted} className={cn("size-full", ready && !identity.customAvatarAssetId && "invisible")} />
     <span ref={host} className="absolute inset-0" />

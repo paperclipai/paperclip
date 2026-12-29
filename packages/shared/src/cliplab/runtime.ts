@@ -1,10 +1,12 @@
 // ClipLab runtime adapted for Paperclip; geometry/animation model remain upstream.
 // See PROVENANCE.md and LICENSE.
-import { CharacterRenderer } from './renderer.js'
+import { CharacterRenderer, RIGHT_FACING_CHARACTER_ROTATION } from './renderer.js'
+export { RIGHT_FACING_CHARACTER_ROTATION }
 import { sampleDefinition, animationDuration, faceLayers, mixFaceLayers, mixPose, type Sample, type Definition } from './model.js'
 import { centeredGaze, easeGaze, pointerGaze } from './gaze.js'
 export interface CharacterOptions {
   animation?: string; initialTime?: number; followCursor?: boolean; followRotation?: boolean;
+  rotation?: { x: number; y: number; z: number };
   trackingRegion?: HTMLElement; trackingScope?: 'region' | 'page'; displaySize?: number;
   sampleModifier?: (sample: Sample, elapsed: number) => Sample;
   onComplete?: () => void; onError?: () => void;
@@ -50,7 +52,7 @@ export function createCharacter(target: HTMLElement, definition: Definition, opt
     const resolved = baseSample()
     return sampleModifier && !reduced.matches ? sampleModifier(resolved, elapsed) : resolved
   }
-  const render = () => renderer.render({ ...definition.character, followCursor: options.followCursor !== false, followRotation: options.followRotation !== false }, currentSample(), { cursor: gaze, reducedMotion: reduced.matches }, gaze)
+  const render = () => renderer.render({ ...definition.character, followCursor: options.followCursor !== false, followRotation: options.followRotation !== false }, currentSample(), { cursor: gaze, reducedMotion: reduced.matches, ...(options.rotation ? { rotation: options.rotation } : {}) }, gaze)
   const pointer = (event: PointerEvent) => { if (event.pointerType !== 'touch') goal = pointerGaze(event, target.getBoundingClientRect()) }
   const leave = () => { goal = centeredGaze() }
   function track(enabled: boolean) {
