@@ -7,6 +7,7 @@ import {
   type LinkPreviewTarget,
 } from "@paperclipai/shared";
 import { linkPreviewQueryOptions, type LinkPreviewLoader } from "./link-preview-query";
+import { subscribeToQueryState } from "./query-cache-events";
 
 export const MAX_PAGE_LINK_PREVIEWS = 200;
 const PAGE_CONCURRENCY = 3;
@@ -219,8 +220,8 @@ export function createLinkPreviewPageLoader(client: QueryClient, context: LinkPr
 
   const busy = () => client.isFetching({ predicate: query => query.queryKey[0] !== "link-preview" }) > 0;
   function scheduleIdle() {
-    if (disposed || cancelIdle || hydrating || active >= PAGE_CONCURRENCY || !environment.loaded() || busy()
-      || ![...links.values()].some(shouldRefreshOnIdle)) return;
+    if (disposed || cancelIdle || hydrating || active >= PAGE_CONCURRENCY || !environment.loaded()
+      || ![...links.values()].some(shouldRefreshOnIdle) || busy()) return;
     cancelIdle = environment.idle(() => {
       cancelIdle = undefined;
       if (disposed || !environment.loaded() || busy()) return;
@@ -292,9 +293,9 @@ export function createLinkPreviewPageLoader(client: QueryClient, context: LinkPr
       });
     }, 0);
   }
-  const unsubscribe = client.getQueryCache().subscribe(event => {
+  const unsubscribe = subscribeToQueryState(client, event => {
     if (event.query.queryKey[0] !== "link-preview") {
-      scheduleIdle();
+      if (event.type === "removed" || event.query.state.fetchStatus !== "fetching") scheduleIdle();
       return;
     }
     if (

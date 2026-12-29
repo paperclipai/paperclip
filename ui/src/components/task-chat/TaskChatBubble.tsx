@@ -114,20 +114,27 @@ export function AgentReplyReference({
   sourceTask?: TaskChatLinkedTask;
   reserveSpace?: boolean;
 }) {
-  if (reportedTasks?.length) return <ReportedTaskRows tasks={reportedTasks} />;
-  if (replyTo) return <MessageReplyLine target={replyTo} side="left" />;
-  if (fromTasks?.length) return <FromTaskLines tasks={fromTasks} />;
-  if (sourceTask) return <FromTaskLine task={sourceTask} />;
-  if (reserveSpace) {
-    return (
-      <div
-        className="h-7 shrink-0"
-        aria-hidden="true"
-        data-testid="task-chat-reply-slot-spacer"
-      />
-    );
-  }
-  return null;
+  const content = reportedTasks?.length ? (
+    <ReportedTaskRows tasks={reportedTasks} />
+  ) : replyTo ? (
+    <MessageReplyLine target={replyTo} side="left" />
+  ) : fromTasks?.length ? (
+    <FromTaskLines tasks={fromTasks} />
+  ) : sourceTask ? (
+    <FromTaskLine task={sourceTask} />
+  ) : reserveSpace ? (
+    <div
+      className="h-7 shrink-0"
+      aria-hidden="true"
+      data-testid="task-chat-reply-slot-spacer"
+    />
+  ) : null;
+  if (!content) return null;
+  return (
+    <div className="w-full min-w-0 pb-1.5" data-testid="task-chat-reply-slot">
+      {content}
+    </div>
+  );
 }
 
 export function TaskChatAgentIdentity({
@@ -331,11 +338,14 @@ function TaskChatBubbleContent({
   } = item.questionReceipt
     ? { bodyText: bodyWithoutAttachmentLinks, inlineImageRefs: [], promotedImageRefs: [] }
     : partitionMessageImageEmbeds(bodyWithoutAttachmentLinks);
-  const hydratedLinkedRefs = hydrateAttachmentRefs(linkedRefs, attachments);
-  const hydratedInlineRefs = hydrateAttachmentRefs(inlineImageRefs, attachments);
+  const hydrationAttachments = item.referencedAttachments?.length
+    ? [...attachments, ...item.referencedAttachments]
+    : attachments;
+  const hydratedLinkedRefs = hydrateAttachmentRefs(linkedRefs, hydrationAttachments);
+  const hydratedInlineRefs = hydrateAttachmentRefs(inlineImageRefs, hydrationAttachments);
   const hydratedEmbeddedRefs = hydrateAttachmentRefs(
     promotedImageRefs,
-    attachments,
+    hydrationAttachments,
   );
   const inlineImageUrls = new Set(hydratedInlineRefs.map((ref) => ref.url));
   const inlineImageIds = new Set(

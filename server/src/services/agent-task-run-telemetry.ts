@@ -339,6 +339,9 @@ export function agentRunFailureCause(input: {
   gitAuthFailure?: boolean;
 }): AgentRunFailureCause {
   const code = input.errorCode ?? null;
+  if (code === "acpx_stalled_tool") {
+    return "agent_error";
+  }
   if (code && (code === "execution_reconciliation_required" || requiresExecutionReconciliation(code))) {
     return "waiting_for_person";
   }

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { buildTrace, normalizeChecks, pendingChecks, traceUrl } from "../../../scripts/ci-profile/trace.mjs";
-import { createEtagPaginatedClient, resolveHoneycombConfig, sendEvents, settledChecks } from "../../../scripts/ci-profile/export.mjs";
+import { createEtagPaginatedClient, ghWithRetry, resolveHoneycombConfig, sendEvents, settledChecks } from "../../../scripts/ci-profile/export.mjs";
 import { buildProfileStepSummary } from "../../../scripts/ci-profile/initialize.mjs";
 import { associatedOwnerPr, associatedProfilePr, ciOwners, exportMode, sampleRate, trustedOwnerIds } from "../../../scripts/ci-profile/authorize.mjs";
 
@@ -647,4 +647,43 @@ test("createEtagPaginatedClient uses minute-based backoff for headerless 429 and
     crossOrigin("/repos/paperclipai/paperclip/commits/abc/check-runs?per_page=100", "check_runs"),
     /Refusing unexpected pagination URL/,
   );
+});
+
+test("ghWithRetry retries transient 5xx gh api failures and export paginates jobs at per_page=50", () => {
+  const sleeps = [];
+  let attempts = 0;
+  const recovered = ghWithRetry(["/repos/paperclipai/paperclip/actions/runs/1/attempts/1/jobs?per_page=50"], {
+    run: () => {
+      attempts += 1;
+      if (attempts < 3) {
+        throw Object.assign(new Error("Command failed: gh api"), {
+          status: 1,
+          stderr: Buffer.from("gh: Server Error (HTTP 502)\n"),
+        });
+      }
+      return Buffer.from('{"jobs":[]}');
+    },
+    sleep: (ms) => sleeps.push(ms),
+    baseDelayMs: 50,
+  });
+  assert.equal(recovered.toString(), '{"jobs":[]}');
+  assert.equal(attempts, 3);
+  assert.deepEqual(sleeps, [50, 100]);
+
+  let nonTransientAttempts = 0;
+  assert.throws(() => ghWithRetry(["/repos/paperclipai/paperclip/actions/runs/999"], {
+    run: () => {
+      nonTransientAttempts += 1;
+      throw Object.assign(new Error("Command failed: gh api"), {
+        status: 1,
+        stderr: Buffer.from("gh: Not Found (HTTP 404)\n"),
+      });
+    },
+    sleep: () => { throw new Error("must not sleep on 404"); },
+  }), /Command failed/);
+  assert.equal(nonTransientAttempts, 1);
+
+  const exportSource = readFileSync(new URL("../../../scripts/ci-profile/export.mjs", import.meta.url), "utf8");
+  assert.match(exportSource, /\/jobs\?per_page=50\b/);
+  assert.doesNotMatch(exportSource, /\/jobs\?per_page=100\b/);
 });

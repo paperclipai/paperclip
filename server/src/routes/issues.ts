@@ -1,5 +1,6 @@
 import { changeCommentReactionSchema, updateChatSettingsSchema } from "@paperclipai/shared";
 import { changeCommentReaction, withCommentReactions } from "../services/comment-reactions.js";
+import { loadReferencedAttachmentsForComments } from "../services/comment-referenced-attachments.js";
 import { readChatSettings, saveChatSettings } from "../services/chat-settings.js";
 import { steerChatFollowUp } from "../services/chat-follow-up-steering.js";
 import {
@@ -5617,8 +5618,9 @@ export function issueRoutes(
       responsibleUserId?: string | null;
     },
     action: "issue:comment" | "issue:read" | "issue:mutate",
+    issueAccess = access,
   ) {
-    return access.decide({
+    return issueAccess.decide({
       actor: req.actor,
       action,
       resource: {
@@ -5724,6 +5726,41 @@ export function issueRoutes(
     // reveal that a private task exists.
     res.status(404).json(options.finalForAgents ? issueNotFoundBody(req) : { error: "Issue not found" });
     return false;
+  }
+
+  async function loadReferencedAttachmentsForRequest(
+    req: Request | undefined,
+    companyId: string,
+    comments: ReadonlyArray<{ id: string; body: string }>,
+    authorizedIssueIds: ReadonlySet<string>,
+  ) {
+    return loadReferencedAttachmentsForComments(db, companyId, comments, {
+      authorizedIssueIds,
+      filterReadableIssues: async (owningIssues) => {
+        if (!req || owningIssues.length === 0) return new Set<string>();
+        const decisions = await access.decideReads(
+          req.actor,
+          owningIssues.map((issue) => ({
+            type: "issue" as const,
+            companyId: issue.companyId,
+            issueId: issue.id,
+            projectId: issue.projectId,
+            parentIssueId: issue.parentId,
+            assigneeAgentId: issue.assigneeAgentId,
+            assigneeUserId: issue.assigneeUserId,
+            originKind: issue.originKind,
+            originId: issue.originId,
+            responsibleUserId: issue.responsibleUserId,
+            status: issue.status,
+          })),
+        );
+        const allowed = new Set<string>();
+        for (let i = 0; i < owningIssues.length; i += 1) {
+          if (decisions[i]?.allowed) allowed.add(owningIssues[i]!.id);
+        }
+        return allowed;
+      },
+    });
   }
 
   /**
@@ -6410,8 +6447,9 @@ export function issueRoutes(
     actorAgentId: string,
     companyId: string,
     assigneeAgentId: string,
+    checkoutAccess = access,
   ) {
-    const decision = await access.decide({
+    const decision = await checkoutAccess.decide({
       actor: { type: "agent", agentId: actorAgentId, companyId },
       action: "tasks:manage_active_checkouts",
       resource: { type: "issue", companyId, assigneeAgentId },
@@ -9322,6 +9360,8 @@ export function issueRoutes(
           activitySvc.inputFactsForIssues(companyId, inputs.commentIdsByIssue, {
             minCreatedAtByIssue: inputs.minCreatedAtByIssue,
           }),
+        loadReferencedAttachments: (comments) =>
+          loadReferencedAttachmentsForRequest(req, companyId, comments, new Set(issueIds)),
       });
 
       const emptyMarkers: ReadonlySet<string> = new Set<string>();
@@ -9508,6 +9548,8 @@ export function issueRoutes(
             activitySvc.inputFactsForIssues(issue.companyId, inputs.commentIdsByIssue, {
               minCreatedAtByIssue: inputs.minCreatedAtByIssue,
             }),
+          loadReferencedAttachments: (comments) =>
+            loadReferencedAttachmentsForRequest(req, issue.companyId, comments, new Set([issue.id])),
         },
         timing,
       );
@@ -16501,15 +16543,37 @@ export function issueRoutes(
     if (pendingDecision) throw forbidden("Review decisions must be made in Paperclip", { code: "MCP_REVIEW_REQUIRED" });
   }
 
-  async function assertMcpTaskParticipation(query: IssueQueueDb, issue: { id: string; companyId: string; checkoutRunId?: string | null; executionRunId?: string | null; status: string; executionState?: { status?: string } | null }) {
-    if (issue.status === "in_review" || issue.executionState?.status === "pending") {
+  function assertMcpTaskReviewAllowsChange(issue: { status: string; executionState?: unknown }) {
+    if (issue.status === "in_review" || parseObject(issue.executionState).status === "pending") {
       throw forbidden("Review decisions must be made in Paperclip", { code: "MCP_REVIEW_REQUIRED" });
     }
+  }
+
+  async function assertMcpTaskParticipation(query: IssueQueueDb, issue: { id: string; companyId: string; checkoutRunId?: string | null; executionRunId?: string | null; status: string; executionState?: { status?: string } | null }) {
+    assertMcpTaskReviewAllowsChange(issue);
     const [active] = await query.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, issue.companyId), inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
       sql`(${heartbeatRuns.id} = ${issue.checkoutRunId ?? null}::uuid or ${heartbeatRuns.id} = ${issue.executionRunId ?? null}::uuid or ${heartbeatRuns.nativeIssueId} = ${issue.id}::uuid or ${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id})`,
     )).limit(1);
     if (active) throw conflict("An agent currently owns execution. Wait for it to finish, or manage execution in Paperclip.", { code: "MCP_ACTIVE_EXECUTION" });
+  }
+
+  async function assertLockedDirectMcpTaskUpdate(query: IssueQueueDb, req: Request, issue: typeof issueRows.$inferSelect,
+    participationChange: boolean) {
+    if (req.actor.type !== "agent" || req.actor.source !== "mcp_oauth") return;
+    const lockedAccess = accessService(query as Db);
+    const decision = await decideIssueAccess(req, issue, "issue:mutate", lockedAccess);
+    if (!decision.allowed) throw forbidden("Task edit permission changed before the update.");
+    // Participation changes already passed the stricter execution and review gates under this lock.
+    if (participationChange) return;
+    assertMcpTaskReviewAllowsChange(issue);
+    await assertDirectMcpAgentApprovalGates(query, issue, undefined);
+    const assignee = issue.assigneeAgentId;
+    if (!issue.checkoutRunId && !issue.executionRunId && !(issue.status === "in_progress" && assignee)) return;
+    const actorAgentId = req.actor.agentId;
+    if (actorAgentId && assignee && actorAgentId !== assignee &&
+      await hasActiveCheckoutManagementOverride(actorAgentId, issue.companyId, assignee, lockedAccess)) return;
+    throw conflict("An agent currently owns execution. Wait for it to finish, or manage execution in Paperclip.", { code: "MCP_ACTIVE_EXECUTION" });
   }
 
   /**
@@ -18068,6 +18132,7 @@ export function issueRoutes(
               ) => {
                 assertDirectMcpAgentOrdinaryIssue(req, lockedIssue);
                 await lockAgentMcpMutation(tx, lockedIssue.companyId, req.actor, "update_task");
+                await assertLockedDirectMcpTaskUpdate(tx, req, lockedIssue, mcpParticipationChange);
                 if (lowTrustAgentWrite) {
                   await assertLowTrustTaskWriteAllowed(tx, existing.companyId, lockedIssue, req.actor);
                 }
@@ -20102,8 +20167,9 @@ export function issueRoutes(
     const hasSwarmCandidate = window.comments.some((comment) => Boolean(comment.authorUserId && !comment.authorAgentId));
     // Keep secret redaction lookup after the comment window read so a secret
     // registered before a newly written comment is always seen and masked.
-    const [withReactions, swarmMarkers, redactForIssue] = await Promise.all([
+    const [withReactions, referencedAttachments, swarmMarkers, redactForIssue] = await Promise.all([
       withCommentReactions(db, issue.companyId, window.comments),
+      loadReferencedAttachmentsForRequest(req, issue.companyId, window.comments, new Set([issue.id])),
       hasSwarmCandidate
         ? loadAntigravitySwarmCommentMarkers(db, issue.companyId, issue.id)
         : Promise.resolve(new Set<string>() as ReadonlySet<string>),
@@ -20112,7 +20178,13 @@ export function issueRoutes(
         window.comments.length > 0 ? [issue.id] : [],
       ),
     ]);
-    const comments = applyAntigravitySwarmMarkers(withReactions, swarmMarkers);
+    const withAttachments = referencedAttachments.size > 0
+      ? withReactions.map((comment) => {
+          const entries = referencedAttachments.get(comment.id);
+          return entries ? { ...comment, referencedAttachments: entries } : comment;
+        })
+      : withReactions;
+    const comments = applyAntigravitySwarmMarkers(withAttachments, swarmMarkers);
     const payload = window.conversation
       ? {
           comments,
@@ -20173,11 +20245,21 @@ export function issueRoutes(
       }),
       loadAntigravitySwarmCommentMarkers(db, issue.companyId, issue.id),
     ]);
+    const [withReactions, referencedAttachments] = await Promise.all([
+      withCommentReactions(db, issue.companyId, comments),
+      loadReferencedAttachmentsForRequest(req, issue.companyId, comments, new Set([issue.id])),
+    ]);
+    const enrichedComments = referencedAttachments.size > 0
+      ? withReactions.map((comment) => {
+          const entries = referencedAttachments.get(comment.id);
+          return entries ? { ...comment, referencedAttachments: entries } : comment;
+        })
+      : withReactions;
     res.json(
       await runRedactions.redactForIssue(
         issue.companyId,
         issue.id,
-        applyAntigravitySwarmMarkers(await withCommentReactions(db, issue.companyId, comments), swarmMarkers),
+        applyAntigravitySwarmMarkers(enrichedComments, swarmMarkers),
       ),
     );
   });
@@ -22672,8 +22754,6 @@ export function issueRoutes(
             action: "issue.comment_added", entityType: "issue", entityId: issue.id,
             details: { commentId: saved.id, identifier: issue.identifier },
           }, publications);
-          if (!existing) await enqueueFastResponse(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId: issue.conversationAgentId,
-            responsibleUserId: userId, sourceCommentId: saved.id, sourceKey: `comment:${saved.id}`, acceptedAt: new Date(saved.createdAt), sessionGeneration: issue.conversationSessionGeneration });
           return saved;
         });
         for (const publication of publications) publishActivity(publication);
