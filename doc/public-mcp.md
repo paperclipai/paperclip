@@ -50,6 +50,11 @@ to finish and use the same prompt. Check the reply or document in Paperclip.
 Stop withdraws Paperclip access to that run. Check Claude for any activity
 that may still be running outside Paperclip.
 
+If Duet needs a decision, answer the saved question or review on the
+Paperclip task. Use **Copy pickup prompt** for the follow-up run and send
+it in Duet so it can read your answer and continue. Reusing the earlier
+prompt only checks the earlier run.
+
 If authorization failed, access cannot renew or the agent IDs differ, stop
 and open **Runtime settings** from the invitation. Confirm **Revoke access**
 for the agent you're setting up. Choose **Reconnect Claude Duet** and repeat
