@@ -38,7 +38,6 @@ import {
   startRecoveryPostgres,
 } from "./helpers/recovery-postgres.js";
 import { issueService } from "../services/issues.js";
-import { markChatMessageSeen } from "../services/comment-reactions.js";
 import { withReplyContext } from "../services/comment-replies.js";
 import { activityService } from "../services/activity.js";
 import { taskSessionContainsUndoneTurn } from "../services/message-undo.js";
@@ -149,25 +148,6 @@ import {
           .returning()
       )[0]!;
     }
-    it.each([
-      ["an ordinary message", "Hello", {}, ["👀"]],
-      ["a slash command", "/new", {}, []],
-      ["a paused agent", "Hello", { status: "paused" }, []],
-      ["a terminated agent", "Hello", { status: "terminated" }, []],
-      ["Dot", "Hello", { adapterType: "paperclip_runner", adapterConfig: { provider: "openai_dot" } }, []],
-      ["Grok Bot", "Hello", { adapterType: "paperclip_runner", adapterConfig: { provider: "grok_bot" } }, []],
-      ["Muse", "Hello", { adapterType: "paperclip_runner", adapterConfig: { provider: "muse" } }, []],
-    ] as const)("marks a chat message as seen only when the agent will take it: %s", async (_name, body, agentValues, expected) => {
-      const [agent] = await db.insert(agents).values({ companyId, name: "Seen", adapterType: "process", ...agentValues }).returning();
-      const [chat] = await db.insert(issues).values({ companyId, title: "Seen" }).returning();
-      const [comment] = await db.insert(issueComments).values({ companyId, issueId: chat!.id, authorUserId: "person", body }).returning();
-      const message = { companyId, issueId: chat!.id, commentId: comment!.id, agentId: agent!.id, body };
-      await markChatMessageSeen(db, message);
-      await markChatMessageSeen(db, message);
-      const reactions = await db.select().from(issueCommentReactions).where(eq(issueCommentReactions.commentId, comment!.id));
-      expect(reactions.map((reaction) => reaction.emoji)).toEqual(expected);
-      expect(reactions.every((reaction) => reaction.agentId === agent!.id && reaction.userId === null)).toBe(true);
-    });
     it("atomically resolves one task per person and agent and excludes it from ordinary lists", async () => {
       const user = randomUUID();
       expect(
@@ -316,16 +296,8 @@ import {
       expect(addedEvents).toHaveLength(1);
 
       expect((await db.select().from(issueTreeHolds).where(eq(issueTreeHolds.id, pause.id)))[0].status).toBe("released");
-      expect(reset.body.reactions).toBeUndefined();
-      const message = { body: "Hello", clientRequestId: randomUUID() };
-      const seen = [{ emoji: "👀", actors: [{ type: "agent", id: agentId }] }];
-      for (const attempt of ["first send", "retry"]) {
-        const sent = await request(app).post(`/api/issues/${chatId}/comments`).send(message);
-        expect(sent.status, attempt).toBe(201);
-        expect(sent.body.reactions, attempt).toMatchObject(seen);
-      }
-      const messages = (await request(app).get(`/api/issues/${chatId}/comments`)).body as { body: string; reactions?: unknown }[];
-      expect(messages.find((entry) => entry.body === "Hello")?.reactions).toMatchObject(seen);
+      const sent = await request(app).post(`/api/issues/${chatId}/comments`).send({ body: "Hello", clientRequestId: randomUUID() });
+      expect(sent.status).toBe(201);
       expect(await db.select().from(fastResponseRequests).where(eq(fastResponseRequests.issueId, chatId))).toHaveLength(0);
       const local = await request(appFor()).post(path);
       expect(local.body.conversationUserId).toBe("local-board");
@@ -965,7 +937,7 @@ import {
       if (!scenario.ordinary) expect(after.conversationSessionGeneration).toBe(scenario.generation);
     });
 
-    it.each(["answered", "steered-answer", "new-message", "response-less", "failed", "stale-session", "failed-gap", "missing-gap"])("settles a historical question using completed conversation progress (%s)", async scenario => {
+    it.each(["answered", "steered-answer", "reacted", "new-message", "response-less", "failed", "stale-session", "failed-gap", "missing-gap"])("settles a historical question using completed conversation progress (%s)", async scenario => {
       const chat = await create();
       const svc = issueService(db);
       const first = await svc.addComment(chat.id, "Which color?", { userId: "local-board" });
@@ -986,7 +958,8 @@ import {
       const replyRun = await runFor(chat.id, (opener ?? newer).id, { conversationSessionGeneration: 0 });
       if (opener) await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: {
         [newer.id]: { status: "acknowledged" } } } }).where(eq(heartbeatRuns.id, replyRun.id));
-      if (scenario !== "response-less") await svc.addComment(chat.id, "Paris.", { agentId, runId: replyRun.id });
+      if (scenario === "reacted") await db.insert(issueCommentReactions).values({ companyId, issueId: chat.id, commentId: newer.id, agentId, emoji: "👍", createdByRunId: replyRun.id });
+      else if (scenario !== "response-less") await svc.addComment(chat.id, "Paris.", { agentId, runId: replyRun.id });
       await db.update(heartbeatRuns).set({ status: scenario === "failed" ? "failed" : "succeeded",
         ...(scenario === "stale-session" ? { contextSnapshot: { ...replyRun.contextSnapshot, conversationSessionGeneration: 99 } } : {}) }).where(eq(heartbeatRuns.id, replyRun.id));
       const answerRun = await runFor(chat.id, first.id, { source: "issue.interaction.respond", interactionId: question.id,
@@ -994,7 +967,7 @@ import {
       const prepared = await prepareConversationTurn(db, answerRun);
       const preparedContext: Record<string, unknown> = prepared.context;
       expect(preparedContext.wakeCommentId).toBe(first.id);
-      expect(preparedContext.conversationReplyBoundaryCommentId).toBe(["answered", "steered-answer", "new-message"].includes(scenario) ? newer.id : first.id);
+      expect(preparedContext.conversationReplyBoundaryCommentId).toBe(["answered", "steered-answer", "reacted", "new-message"].includes(scenario) ? newer.id : first.id);
       // A retry reuses the frozen boundary, even if another message has arrived.
       if (scenario === "new-message") await svc.addComment(chat.id, "New instructions while you answer", { userId: "local-board" });
       const retry = await prepareConversationTurn(db, { ...answerRun, contextSnapshot: prepared.context });
@@ -1003,13 +976,13 @@ import {
       await svc.addComment(chat.id, "You chose Blue.", { agentId, runId: answerRun.id });
       expect(await settleConversationTurn(db, { ...answerRun, status: "succeeded", contextSnapshot: prepared.context })).toBe(true);
       const [settled] = await db.select().from(issues).where(eq(issues.id, chat.id));
-      expect(settled.conversationState).toBe(["answered", "steered-answer"].includes(scenario) ? "waiting" : "active");
+      expect(settled.conversationState).toBe(["answered", "steered-answer", "reacted"].includes(scenario) ? "waiting" : "active");
       expect(retryContext.conversationReplayThroughCommentId).toBe(preparedContext.conversationReplayThroughCommentId);
       const replay = await conversationReplay(db, companyId, chat.id, first.id,
         preparedContext.conversationReplayThroughCommentId as string);
-      if (["answered", "steered-answer", "new-message"].includes(scenario)) {
+      if (["answered", "steered-answer", "reacted", "new-message"].includes(scenario)) {
         expect(replay).toContain("What is the capital of France?");
-        expect(replay).toContain("Paris.");
+        if (scenario !== "reacted") expect(replay).toContain("Paris.");
       } else {
         expect(replay).not.toContain("What is the capital of France?");
         expect(replay).not.toContain("Paris.");
@@ -1017,6 +990,24 @@ import {
       expect(replay).not.toContain("This request still needs an answer.");
       expect(replay).not.toContain("New instructions while you answer");
       expect(replay).not.toContain("You chose Blue.");
+    });
+
+    it("parks a turn that only reacted to the message", async () => {
+      const issue = await create();
+      const message = await issueService(db).addComment(issue.id, "Perfect, thanks!", { userId: "local-board" });
+      const run = await runFor(issue.id, message.id);
+      const prepared = await prepareConversationTurn(db, run);
+      const succeeded = { ...run, contextSnapshot: prepared.context, status: "succeeded" };
+      const react = (emoji: string, createdByRunId: string | null) => db.insert(issueCommentReactions)
+        .values({ companyId, issueId: issue.id, commentId: message.id, agentId, emoji, createdByRunId });
+      await react("🎉", null);
+      await react("👀", run.id);
+      expect(await settleConversationTurn(db, succeeded)).toBe(false);
+      await react("👍", run.id);
+      expect(await settleConversationTurn(db, { ...succeeded, status: "failed" })).toBe(false);
+      expect(await settleConversationTurn(db, succeeded)).toBe(true);
+      const [idle] = await db.select().from(issues).where(eq(issues.id, issue.id));
+      expect(isWaitingConversation(idle)).toBe(true);
     });
 
     it("only parks answered turns and preserves idle across recovery classification", async () => {

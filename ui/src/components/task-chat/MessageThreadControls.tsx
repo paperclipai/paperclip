@@ -13,6 +13,7 @@ import { queryKeys } from "@/lib/queryKeys";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import { MessageConnector } from "./TaskLinkRows";
+import { useIsSeenMessage } from "./SeenMessage";
 import type { TaskChatReplyTarget } from "./task-chat-model";
 
 const QUICK_REACTIONS = ["👍", "❤️", "🎉", "😄", "👀", "✅", "🙏", "👎"] as const;
@@ -180,7 +181,8 @@ export function MessageReactions({
   overlapBubble?: boolean;
 }) {
   const control = useContext(MessageThreadContext);
-  if (!reactions?.length) return null;
+  const seen = useIsSeenMessage(messageId);
+  if (!reactions?.length && !seen) return null;
   return (
     <div
       className={cn(
@@ -191,7 +193,13 @@ export function MessageReactions({
       data-testid="task-chat-reactions"
       data-overlap-bubble={overlapBubble ? "true" : undefined}
     >
-      {reactions.map(({ emoji, actors }) => {
+      {seen ? (
+        <span role="img" aria-label="Seen, the answer is on its way" title="Seen, the answer is on its way" data-testid="task-chat-seen"
+          className={cn("inline-flex h-7 items-center rounded-full border border-border bg-background px-2.5 text-base leading-none", overlapBubble && "shadow-xs ring-2 ring-background")}>
+          👀
+        </span>
+      ) : null}
+      {reactions?.map(({ emoji, actors }) => {
         const mine = actors.some((actor) => actor.id === control?.currentUserId);
         const names = control ? actors.map(control.nameOf).join(", ") : "";
         return (
@@ -245,7 +253,7 @@ export function MessageReplyLine({ target, side = "left" }: { target: TaskChatRe
     ? <Link to={`${threadHref}${anchor}`} disableIssueQuicklook {...props}>{content}</Link>
     : <a href={anchor} {...props}>{content}</a>;
   return (
-    <div className={cn("relative flex max-w-(--pct-85) min-w-0", side === "left" ? "pl-6.5" : "pr-10")}>
+    <div className={cn("relative flex max-w-(--pct-85) min-w-0", side === "left" ? "pl-7" : "pr-9")}>
       <MessageConnector direction="down" side={side} />
       {target.preview ? (
         <TooltipProvider delayDuration={300}>
