@@ -881,5 +881,44 @@ describeAttentionEmbeddedPostgres("attention summary lanes: review_liveness TOAS
     const sparseGenericBuffers = await measureBuffers(sparseQueries[0]!.query, sparseQueries[0]!.params, true);
     expect(sparseAutoBuffers).toBeLessThan(250);
     expect(sparseGenericBuffers).toBeLessThan(250);
+
+    await db.execute(sql`
+      INSERT INTO ${agentWakeupRequests} (id, company_id, agent_id, source, status, payload)
+      SELECT
+        gen_random_uuid(),
+        ${companyId}::uuid,
+        ${workerId}::uuid,
+        'assignment',
+        CASE WHEN g <= 10 THEN 'claimed' ELSE 'deferred_issue_execution' END,
+        jsonb_build_object('issueId', ${doneNonCandidateId}::text, 'seq', g, 'blob', ${toastBlob}::text)
+      FROM generate_series(1, 20) AS g
+    `);
+    await db.execute(sql`
+      INSERT INTO ${agentWakeupRequests} (id, company_id, agent_id, source, status, payload)
+      SELECT
+        gen_random_uuid(),
+        ${companyId}::uuid,
+        ${workerId}::uuid,
+        'assignment',
+        'deferred_issue_execution',
+        jsonb_build_object('issueId', gen_random_uuid()::text, 'blob', ${toastBlob}::text)
+      FROM generate_series(1, 25) AS g
+    `);
+    await db.$client.unsafe("ANALYZE agent_wakeup_requests");
+
+    const { result: moderateResult, queries: moderateQueries } = await captureClientQueries(db, () =>
+      loadSharedAttentionLivenessFacts(db, companyId, {
+        loadActiveChatEndpoints: false,
+        loadReviewFacts: true,
+      }),
+    );
+    expect(moderateResult.activeWakes.map((w) => w.id).sort()).toEqual(
+      [childWakeId, explicitBlockerWakeId, reviewWakeId].sort(),
+    );
+
+    const moderateAutoBuffers = await measureBuffers(moderateQueries[0]!.query, moderateQueries[0]!.params, false);
+    const moderateGenericBuffers = await measureBuffers(moderateQueries[0]!.query, moderateQueries[0]!.params, true);
+    expect(moderateAutoBuffers).toBeLessThan(800);
+    expect(moderateGenericBuffers).toBeLessThan(800);
   });
 });
