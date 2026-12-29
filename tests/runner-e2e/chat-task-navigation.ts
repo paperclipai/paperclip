@@ -30,8 +30,11 @@ export async function settleOpenedTask(page: Page, task: { id: string; identifie
     const href = await openTask.count() ? await openTask.getAttribute("href", { timeout: Math.min(remaining, 1000) }).catch(() => null) : null;
     shown = (href && taskRefFromHref(href, page.url())) || "no task";
     if (href && names(href)) {
+      const opened = await openTask.elementHandle({ timeout: remaining });
       await openTask.click({ timeout: remaining });
       await page.waitForURL(url => names(url.href), { timeout: Math.max(1, deadline - Date.now()) });
+      // The address changes just before the page does. Until the panel is gone its own title and menu still answer.
+      await opened?.waitForElementState("hidden", { timeout: Math.max(1, deadline - Date.now()) });
       return;
     }
     await page.waitForTimeout(Math.min(100, remaining));
