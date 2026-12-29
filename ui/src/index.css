@@ -1580,6 +1580,13 @@ html[data-fixed-task-viewport] #root {
     visibility 0s linear var(--mobile-nav-motion-duration, var(--motion-mobile-nav-exit));
 }
 
+/* The share form is capped to a share of the viewport and, once it has
+   measured it, to the room between the top of its thread and its own bottom
+   edge, less a gap, so its top never goes under the page header. */
+.chat-share-composer {
+  max-height: min(var(--sz-85dvh), calc(var(--chat-share-room, 100dvh) - var(--spacing) * 2));
+}
+
 /* The selection actions stay on screen while messages are picked. With the
    navigation bar hidden they sit at the bottom edge, and the scroll-to-bottom
    button stays above them. */
