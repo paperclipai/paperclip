@@ -6,6 +6,11 @@ import { listWorkspacesAction } from "../protocol-actions/list-workspaces.js";
 import { selectWorkspaceAction } from "../protocol-actions/select-workspace.js";
 import { prepareRepositoryAction } from "../protocol-actions/prepare-repository.js";
 import { setTaskMonitorInputSchema } from "../protocol-actions/set-task-monitor.js";
+import {
+  cancelTaskTimerInputSchema,
+  listTaskTimersInputSchema,
+  scheduleTimerInputSchema,
+} from "../protocol-actions/task-timers.js";
 import { listProjectsDescription, listProjectsInputSchema } from "../protocol-actions/list-projects.js";
 import { setTaskTitleAction } from "../protocol-actions/set-task-title.js";
 import { sendChatMessageAction } from "../protocol-actions/send-chat-message.js";
@@ -15,6 +20,7 @@ import { updateRoutineAction } from "../protocol-actions/update-routine.js";
 import { searchRoutineTemplatesAction } from "../protocol-actions/search-routine-templates.js";
 import { getRoutineTemplateAction } from "../protocol-actions/get-routine-template.js";
 import { recommendRoutineTemplateAction } from "../protocol-actions/recommend-routine-template.js";
+import { createRoutineTemplateAction } from "../protocol-actions/create-routine-template.js";
 import { updateSkillDetailsAction } from "../protocol-actions/update-skill-details.js";
 import {
   createAreaAction, createResponsibilityAction, deleteAreaAction, deleteResponsibilityAction, fileUnderResponsibilityAction,
@@ -579,7 +585,7 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
     createResponsibilityAction, updateResponsibilityAction, deleteResponsibilityAction,
     fileUnderResponsibilityAction, removeFromResponsibilityAction,
     listRoutinesAction, updateRoutineAction,
-    searchRoutineTemplatesAction, getRoutineTemplateAction, recommendRoutineTemplateAction,
+    searchRoutineTemplatesAction, getRoutineTemplateAction, recommendRoutineTemplateAction, createRoutineTemplateAction,
     updateSkillDetailsAction,
     listRecordDatabasesAction, getRecordDatabaseAction, createRecordDatabaseAction, updateRecordDatabaseAction,
     queryRecordsAction, getRecordAction, upsertRecordAction, updateRecordAction,
@@ -651,6 +657,22 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
           maxLength: 140,
           description: "Optional channel path (for example 'build/auth') or channel UUID.",
         },
+        model: {
+          type: ["string", "null"],
+          minLength: 1,
+          maxLength: 256,
+          description: "Optional explicit model ID override for this task (for example 'claude-fable-4-7', 'gpt-6-astra', or 'gemini-4-carbon-high').",
+        },
+        modelTier: {
+          type: ["string", "null"],
+          enum: ["default", "frontier", null],
+          description: "Optional semantic model tier for this task. Use 'frontier' to run the assignee on its highest-capability available model and reasoning effort without hardcoding a model ID.",
+        },
+        reasoningEffort: {
+          type: ["string", "null"],
+          enum: ["low", "medium", "high", "xhigh", "max", "ultra", null],
+          description: "Optional reasoning/thinking effort override for this task.",
+        },
       },
       ["idempotencyKey", "title"],
     ),
@@ -716,6 +738,24 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
     description: "Schedule, replace or clear a persisted one-shot monitor on an owned task.",
     placement: "optional", effect: "write", requiredClaims: [], allowedModes: ["standard"],
     inputSchema: setTaskMonitorInputSchema, outputSchema: openObject,
+  }),
+  descriptor({
+    operationId: "schedule_timer", title: "Schedule task timer",
+    description: "Schedule a non-blocking one-shot timer on the current chat or task.",
+    placement: "optional", effect: "write", requiredClaims: [], allowedModes: ["standard"],
+    inputSchema: scheduleTimerInputSchema, outputSchema: openObject,
+  }),
+  descriptor({
+    operationId: "list_task_timers", title: "List task timers",
+    description: "List scheduled (and optionally historical) timers on the current chat or task.",
+    placement: "optional", effect: "read", requiredClaims: [], allowedModes: ["standard"],
+    inputSchema: listTaskTimersInputSchema, outputSchema: openObject,
+  }),
+  descriptor({
+    operationId: "cancel_task_timer", title: "Cancel task timer",
+    description: "Cancel a scheduled timer on the current chat or task.",
+    placement: "optional", effect: "write", requiredClaims: [], allowedModes: ["standard"],
+    inputSchema: cancelTaskTimerInputSchema, outputSchema: openObject,
   }),
   descriptor({
     operationId: "schedule_wake",

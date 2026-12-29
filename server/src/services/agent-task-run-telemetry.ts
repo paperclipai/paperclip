@@ -22,6 +22,7 @@ import {
 import { NATIVE_RUN_PAYLOAD_TOO_LARGE } from "./native-runtime/native-run-payload-too-large.js";
 import { NATIVE_SANDBOX_DISK_FULL } from "./native-runtime/native-sandbox-disk-full.js";
 import { PAPERCLIP_RUNNER_ATTACHMENT_STAGING_NOT_AUTHORIZED } from "./native-runtime/native-staged-attachment-diagnostics.js";
+import { PROVIDER_INPUT_LIMIT_ERROR_CODE } from "./provider-input-limit.js";
 import { REVIEWED_CHAT_BINDING_NOT_READY } from "./reviewed-chat-binding-diagnostics.js";
 import { trackAgentTaskCompleted, trackAgentTaskRun } from "@paperclipai/shared/telemetry";
 import { parseObject } from "../adapters/utils.js";
@@ -139,6 +140,7 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   native_adopted_runner_authentication_timeout: "platform_error",
   native_predecessor_retirement_unproven: "platform_error",
   native_log_source_coverage_unproven: "platform_error",
+  native_session_supervisor_busy: "platform_error",
   native_failed_before_provider_turn: "platform_error",
   native_startup_cleanup_pending: "platform_error",
   native_pre_dispatch_failure: "platform_error",
@@ -163,6 +165,16 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   user_secret_missing: "missing_access",
   user_secret_definition_missing: "missing_access",
   user_secret_definition_inactive: "missing_access",
+  secret_inactive: "missing_access",
+  version_inactive: "missing_access",
+  secret_deleted: "missing_access",
+  version_missing: "missing_access",
+  secret_team_access_denied: "missing_access",
+  secret_system_only: "missing_access",
+  secret_connection_oauth: "missing_access",
+  secret_scope_invalid: "missing_access",
+  binding_missing: "missing_access",
+  responsible_user_missing: "missing_access",
   github_access_denied: "missing_access",
   github_app_installation_suspended: "missing_access",
   github_repo_outside_app_installations: "missing_access",
@@ -213,6 +225,7 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   provider_request_timeout: "provider_error",
   provider_request_protocol_error: "provider_error",
   provider_frame_too_large: "provider_error",
+  [PROVIDER_INPUT_LIMIT_ERROR_CODE]: "provider_error",
   environment_provider_unavailable: "provider_error",
   codex_transient_upstream: "provider_error",
   provider_failed: "provider_error",
@@ -285,6 +298,7 @@ const FAILURE_CAUSE_BY_ERROR_CODE: Record<string, AgentRunFailureCause> = {
   invalid_response: "agent_error",
   tool_error: "agent_error",
   acpx_turn_failed: "agent_error",
+  acpx_stalled_tool: "agent_error",
   test_run_failed: "agent_error",
   prompt_injection_blocked: "agent_error",
   tool_execution_outcome_unknown: "agent_error",

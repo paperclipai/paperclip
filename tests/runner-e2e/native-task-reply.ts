@@ -102,15 +102,33 @@ export async function readBoundTaskFinalReply(input: {
   };
   const timeout = input.deadlineAt - Date.now();
   if (timeout <= 0) throw new Error("native_reply_deadline");
+  // A thread remount can briefly remove the bubble between observations.
+  // Retry the entire pair within the original deadline and retain the second read.
+  let confirmed: Awaited<ReturnType<typeof read>> | undefined;
   await expect.poll(async () => {
-    return Boolean((await read()).match);
+    const first = await read();
+    if (!first.match) return false;
+    const second = await read();
+    if (!second.match || second.match.anchor !== first.match.anchor || second.match.body !== first.match.body) return false;
+    confirmed = second;
+    return true;
   }, { timeout, intervals: [1000, 2000, 5000] }).toBe(true);
-  const { match, run, events, comments } = await read();
-  if (!match) throw new Error("native_reply_changed");
+  if (!confirmed?.match) throw new Error("native_reply_changed");
+  const { match, run, events, comments } = confirmed;
   const source = match.anchor === run.resultJson?.presentationDecision?.commentId ? "posted-comment" : "native-turn";
   const finalEvent = source === "native-turn" ? nativeFinalReplyEvents(events, run)[0] : null;
   const sourceBody = source === "posted-comment" ? comments.find(comment => comment.id === match.anchor)?.body : finalEvent?.body;
   if (typeof sourceBody !== "string" || !taskReplyContentMatches(match, sourceBody)) throw new Error("native_reply_source_changed");
   return { runId: input.runId, agentId: input.agentId, observedAfterReload: true,
     source, sourceBody, finalEvent, ...match };
+}
+
+export async function verifyRedirectAfterReload(page: Page, marker: string, anchor: string | null, deadlineAt: number) {
+  if (!anchor) throw new Error("redirect_anchor_missing");
+  await page.reload({ waitUntil: "domcontentloaded", timeout: Math.max(1, deadlineAt - Date.now()) });
+  const bubbles = page.getByTestId("task-chat-thread").getByTestId("task-chat-agent-bubble");
+  await expect.poll(async () => {
+    const replies = await bubbles.evaluateAll(observeTaskReplyElements);
+    return replies.filter(reply => reply.visible && reply.body === marker).map(reply => reply.anchor);
+  }, { timeout: Math.max(1, deadlineAt - Date.now()) }).toEqual([anchor]);
 }

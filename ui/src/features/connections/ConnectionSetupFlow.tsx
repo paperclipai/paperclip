@@ -945,12 +945,7 @@ function StandardConnectionSetupFlow({
         if (!destination || destination.closed || !start.handoff) {
           throw new Error("Paperclip couldn’t preserve this sign-in while refreshing your account.");
         }
-        const pendingHandoff = start.handoff.kind !== "paperclip_cloud"
-          || start.handoff.handoffPath !== undefined
-          || start.handoff.reauthPath !== undefined
-          ? start.handoff
-          : start.handoff.session;
-        savePendingCloudHandoff(pendingHandoff, destination.sessionStorage);
+        savePendingCloudHandoff(start.handoff, destination.sessionStorage);
         clearManualOAuthContext();
         setOAuthPhase("starting");
       } else {
@@ -3068,7 +3063,7 @@ function StandardConnectionSetupFlow({
           />
           {connectionDefaults}
           <div className="mt-6 flex items-center justify-between gap-3">
-            <Button type="button" variant="ghost" onClick={backToGallery}>Back</Button>
+            <Button type="button" variant="ghost" onClick={host === "dialog" && onCancel ? cancelSetup : backToGallery}>Back</Button>
             <Button
               type="button"
               disabled={galleryQuery.isFetching}

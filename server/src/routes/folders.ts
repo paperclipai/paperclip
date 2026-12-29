@@ -12,6 +12,7 @@ import { validate } from "../middleware/validate.js";
 import { badRequest, forbidden } from "../errors.js";
 import { folderService, logActivity } from "../services/index.js";
 import { isBreakGlassRequested } from "../services/team-break-glass.js";
+import { requireDeletionApproval } from "../services/agent-deletion-approval.js";
 import { assertStandardTrustAgent, isStandardTrustRequest } from "./agent-person-authz.js";
 import { assertCompanyAccess, getActorInfo } from "./authz.js";
 
@@ -187,6 +188,10 @@ export function folderRoutes(db: Db) {
     const folderId = req.params.folderId as string;
     assertCompanyAccess(req, companyId);
     await assertAgentCanMutateFolders(req, companyId);
+    await requireDeletionApproval(db, req.actor, async () => {
+      const folder = await svc.getFolder(companyId, folderId);
+      return folder && { companyId, kind: "folder", id: folder.id, name: folder.name, details: "The items in it stay. You cannot undo a delete." };
+    });
     const deleted = await svc.deleteFolder(companyId, folderId, req.actor);
     if (!deleted) {
       res.status(404).json({ error: "Folder not found" });

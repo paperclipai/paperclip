@@ -188,6 +188,17 @@ describe("PaperclipRunnerToolAuthority", () => {
     expect(description).not.toContain("get_identity");
   });
 
+  it("explains complete JSON reads without the script tool preview", () => {
+    for (const apiToolsEnabled of [true, false]) {
+      const authority = new PaperclipRunnerToolAuthority(db, {
+        companyId, agentId, issueId, runId, codeModeEnabled: true, apiToolsEnabled,
+      });
+      const tools = authority.definitions({ scriptPreview: false });
+      const description = tools.find(tool => tool.name === "run_paperclip_script")?.description;
+      expect(String(description).includes("getApiJson")).toBe(apiToolsEnabled);
+    }
+  });
+
   it("explains unavailable script calls and lets the caller discover a bound alternative", async () => {
     const authority = new PaperclipRunnerToolAuthority(db, {
       companyId, agentId, issueId, runId, codeModeEnabled: true, apiToolsEnabled: false,
@@ -397,7 +408,7 @@ describe("PaperclipRunnerToolAuthority", () => {
       issueId,
       runId,
     });
-    expect(authority.definitions()).toHaveLength(70);
+    expect(authority.definitions()).toHaveLength(73);
     expect(authority.definitions().map(tool => tool.name)).not.toContain("run_paperclip_script");
     await expect(
       authority.execute({
@@ -418,7 +429,7 @@ describe("PaperclipRunnerToolAuthority", () => {
       runId,
       codeModeEnabled: true,
     });
-    expect(codeModeOn.definitions()).toHaveLength(71);
+    expect(codeModeOn.definitions()).toHaveLength(74);
     expect(codeModeOn.definitions().map(tool => tool.name)).toContain("run_paperclip_script");
     expect(authority.definitions().map(tool => tool.name)).toEqual(expect.arrayContaining([
       "get_workspace", "list_workspaces", "select_workspace", "prepare_repository",

@@ -265,12 +265,17 @@ describeEmbeddedPostgres("teams Phase 2 — core work & low-trust pods", { concu
       { subjectType: "agent", subjectId: lowAgentB.id, role: "member" },
       teamHumanActor,
     );
-    const stdAgentMembership = await teamsSvc.addTeamMember(
-      company.id,
-      podTeam.id,
-      { subjectType: "agent", subjectId: stdAgentInTeam.id, role: "member" },
-      teamHumanActor,
-    );
+    await expect(
+      teamsSvc.addTeamMember(
+        company.id,
+        podTeam.id,
+        { subjectType: "agent", subjectId: stdAgentInTeam.id, role: "member" },
+        teamHumanActor,
+      ),
+    ).rejects.toMatchObject({
+      status: 409,
+      details: { code: "low_trust_team_mixed_trust_conflict" },
+    });
 
     // 2 team projects (visibility defaults from team's defaultResourceVisibility = 'team_private' -> 'private')
     const projSvc = projectService(db);
@@ -495,23 +500,7 @@ describeEmbeddedPostgres("teams Phase 2 — core work & low-trust pods", { concu
       company.id,
     );
 
-    // Mixed-trust team: while stdAgentInTeam is on podTeam, low-trust writes to teamDb are blocked
-    await expect(
-      recSvc.createRecord(
-        company.id,
-        teamDb.id,
-        { title: "Blocked while standard agent can read", properties: {} },
-        lowRecActorA,
-      ),
-    ).rejects.toThrow(/standard-trust agents/i);
-
-    // Once podTeam has only low-trust agents (removing stdAgentInTeam), Low-trust A creates & Low-trust B reads
-    await teamsSvc.removeTeamMember(
-      company.id,
-      podTeam.id,
-      stdAgentMembership.id,
-      teamHumanActor,
-    );
+    // Low-trust team has only low-trust agents: Low-trust A creates & Low-trust B reads
     const createdRec = await recSvc.createRecord(
       company.id,
       teamDb.id,
@@ -526,12 +515,25 @@ describeEmbeddedPostgres("teams Phase 2 — core work & low-trust pods", { concu
       recSvc.getDatabase(company.id, orgOpenDb.id, {}, lowRecActorA),
     ).rejects.toThrow(/Permission denied/i);
 
-    // Re-adding stdAgentInTeam grants read access to teamDb and immediately re-engages the low-trust write lock
-    await teamsSvc.addTeamMember(
+    // Granting stdAgentInTeam read access to teamDb allows reads and immediately engages the low-trust write lock
+    await recSvc.putPermissions(
       company.id,
-      podTeam.id,
-      { subjectType: "agent", subjectId: stdAgentInTeam.id, role: "member" },
-      teamHumanActor,
+      teamDb.id,
+      {
+        accessMode: "restricted",
+        permissions: [
+          {
+            principalType: "agent",
+            principalId: stdAgentInTeam.id,
+            canRead: true,
+            canCreate: false,
+            canUpdate: false,
+            canDelete: false,
+            canManageSchema: false,
+          },
+        ],
+      },
+      humanRecActor,
     );
     const stdRecActor = await resolveRecordServiceActorFromAuthorizationActor(
       db,
@@ -951,4 +953,61 @@ describeEmbeddedPostgres("teams Phase 2 — core work & low-trust pods", { concu
       .send({ parentId: null, position: 0 });
     expect([403, 404]).toContain(moveRes.status);
   });
+
+  it("auto-adds the creating agent as a private project access member even when ownerTeamId is set", async () => {
+    const company = await seedCompany();
+    const ownerId = await seedHuman(company.id, "owner");
+    const ownerActor = boardActor(company.id, ownerId, "owner");
+
+    const teamsSvc = teamService(db);
+    const foundersTeam = await teamsSvc.createTeam(
+      company.id,
+      { name: "Founders", defaultResourceVisibility: "team_private" },
+      ownerActor,
+    );
+
+    const creatorAgent = await seedAgent(company.id, "Creator Agent");
+    await teamsSvc.addTeamMember(
+      company.id,
+      foundersTeam.id,
+      { subjectType: "agent", subjectId: creatorAgent.id, role: "lead" },
+      ownerActor,
+    );
+    const creatorActor: Express.Request["actor"] = {
+      type: "agent",
+      companyId: company.id,
+      agentId: creatorAgent.id,
+      source: "agent_key",
+      onBehalfOfUserId: ownerId,
+      onBehalfOfMemberships: [{ companyId: company.id, membershipRole: "owner", status: "active" }],
+    };
+    const creatorApp = createPhase2App(db, creatorActor);
+
+    const createRes = await request(creatorApp)
+      .post(`/api/companies/${company.id}/projects`)
+      .send({
+        name: "F500 Private Project",
+        visibility: "private",
+        ownerTeamId: foundersTeam.id,
+      });
+    expect(createRes.status).toBe(201);
+    const projectId = createRes.body.id as string;
+
+    const members = await teamsSvc.listTeamMembers(company.id, foundersTeam.id, ownerActor);
+    const agentMembership = members.find((m) => m.subjectType === "agent" && m.subjectId === creatorAgent.id);
+    if (agentMembership) {
+      await teamsSvc.removeTeamMember(company.id, foundersTeam.id, agentMembership.id, ownerActor);
+    }
+
+    const getRes = await request(creatorApp).get(`/api/projects/${projectId}`);
+    expect(getRes.status).toBe(200);
+    expect(getRes.body.id).toBe(projectId);
+
+    const patchRes = await request(creatorApp)
+      .patch(`/api/projects/${projectId}`)
+      .send({ description: "Updated by creating agent" });
+    expect(patchRes.status).toBe(200);
+    expect(patchRes.body.description).toBe("Updated by creating agent");
+  });
+
 });

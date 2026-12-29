@@ -1,7 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { Response } from "express";
 import { BROWSER_USE_LIVE_VIEW_ORIGIN } from "@paperclipai/shared";
-import { resolveSentryDsns } from "./sentry-dsn.js";
 
 /**
  * Content-Security-Policy for the board UI's HTML shell.
@@ -53,8 +52,6 @@ export interface UiCspOptions {
   extraSources?: Readonly<Record<string, readonly string[]>>;
   /** Additional http(s) origins allowed in connect-src (e.g. external observability endpoints). */
   connectOrigins?: readonly string[];
-  /** Browser error-reporting DSN; its origin is added to connect-src. */
-  sentryDsn?: string | null;
   /** Browser performance-tracing OTLP endpoint URL; its origin is added to connect-src. */
   browserTracesUrl?: string | null;
   /** Dev-server origins (Vite HMR websocket). */
@@ -207,7 +204,6 @@ export function buildUiContentSecurityPolicy(html: string, options: UiCspOptions
   const connectOrigins = (options.connectOrigins ?? [])
     .map((entry) => strictConnectOrigin(entry.trim()))
     .filter((origin): origin is string => Boolean(origin));
-  const sentryOrigin = originOf(options.sentryDsn);
   const browserTracesOrigin = originOf(options.browserTracesUrl);
   const directive = (name: string, ...sources: Array<string | undefined | false>) => {
     const values = [...new Set([...sources.filter((s): s is string => Boolean(s)), ...(extra[name] ?? [])])];
@@ -228,7 +224,6 @@ export function buildUiContentSecurityPolicy(html: string, options: UiCspOptions
       "wss:",
       "https://registry.npmjs.org",
       ...connectOrigins,
-      sentryOrigin,
       browserTracesOrigin,
       ...(options.devConnectSources ?? []),
     ),
@@ -302,7 +297,6 @@ export function applyUiContentSecurityPolicy(
     nonce,
     extraSources: configuredExtraSources(env),
     connectOrigins: configuredConnectOrigins(env),
-    sentryDsn: resolveSentryDsns(env).frontend,
     devConnectSources: options.devConnectSources,
   });
   res.setHeader(

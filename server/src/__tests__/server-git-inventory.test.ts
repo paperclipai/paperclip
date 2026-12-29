@@ -37,6 +37,7 @@ const STARTS_GIT_ITSELF: Record<string, number> = {
   "server/src/services/isolated-remote-workspace-source.ts": 2,
   "server/src/services/isolated-repository-rehome.ts": 1,
   "server/src/services/persisted-workspace-source.ts": 3,
+  "server/src/services/remote-workspace-capture-deadline.ts": 1,
   "server/src/services/remote-workspace-files.ts": 1,
   "server/src/services/remote-workspace-migration-git.ts": 2,
   "server/src/services/remote-workspace-readonly-inventory.ts": 1,

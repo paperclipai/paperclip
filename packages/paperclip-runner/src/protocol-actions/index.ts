@@ -3,6 +3,7 @@ import { listWorkspacesAction } from "./list-workspaces.js";
 import { selectWorkspaceAction } from "./select-workspace.js";
 import { prepareRepositoryAction } from "./prepare-repository.js";
 import { setTaskMonitorAction } from "./set-task-monitor.js";
+import { cancelTaskTimerAction, listTaskTimersAction, scheduleTimerAction } from "./task-timers.js";
 import { setTaskTitleAction } from "./set-task-title.js";
 import { sendChatMessageAction } from "./send-chat-message.js";
 import { submitComplaintAction, submitSuggestionAction } from "./submit-agent-commentary.js";
@@ -19,6 +20,7 @@ import { updateRoutineAction } from "./update-routine.js";
 import { searchRoutineTemplatesAction } from "./search-routine-templates.js";
 import { getRoutineTemplateAction } from "./get-routine-template.js";
 import { recommendRoutineTemplateAction } from "./recommend-routine-template.js";
+import { createRoutineTemplateAction } from "./create-routine-template.js";
 import { updateSkillDetailsAction } from "./update-skill-details.js";
 import {
   createAreaAction, createCoordinatedTasksAction, createResponsibilityAction, deleteAreaAction, deleteResponsibilityAction,
@@ -84,6 +86,9 @@ export const PAPERCLIP_PROTOCOL_ACTIONS = deepFreezeProtocolAction([
   setTaskTitleAction,
   sendChatMessageAction,
   setTaskMonitorAction,
+  scheduleTimerAction,
+  listTaskTimersAction,
+  cancelTaskTimerAction,
   submitComplaintAction,
   submitSuggestionAction,
   readAgentInstructionsAction,
@@ -110,6 +115,7 @@ export const PAPERCLIP_PROTOCOL_ACTIONS = deepFreezeProtocolAction([
   searchRoutineTemplatesAction,
   getRoutineTemplateAction,
   recommendRoutineTemplateAction,
+  createRoutineTemplateAction,
   updateSkillDetailsAction,
   listRecordDatabasesAction,
   getRecordDatabaseAction,

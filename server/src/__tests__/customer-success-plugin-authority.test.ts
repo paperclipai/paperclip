@@ -1,4 +1,4 @@
-import { randomUUID, generateKeyPairSync, sign } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,17 +7,8 @@ import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import * as schema from "@paperclipai/db";
-import {
-  INSPECTION_AUDIENCE,
-  INSPECTION_HEADER,
-  INSPECTION_PERMIT_TYPE,
-  type InspectionQuery,
-} from "@paperclipai/shared";
-import {
-  customerSuccessRoutes,
-  RUN_LIVENESS_AUDIENCE,
-  RUN_LIVENESS_TYPE,
-} from "../routes/customer-success.js";
+import type { InspectionQuery } from "@paperclipai/shared";
+import { customerSuccessRoutes } from "../routes/customer-success.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { BUNDLED_CATALOG_ROOT_ENV_VAR } from "../services/bundled-plugins.js";
 import { distributionBundleDigest } from "../services/distribution-plugin-catalog.js";
@@ -351,79 +342,91 @@ const storage = {} as StorageService;
           .send(agentQuery);
         expect(badFormat.status).toBe(502);
 
-        // 8. Failed authority plugin (status: "error") fails closed (503) on BOTH /read and /run-liveness
-        // even when legacy inspection + run-authority env vars and valid signed permits are configured.
+        // 8. Route path gating, credential header rejection, and retired/unknown endpoints.
+        supportedMethods = ["authorizeInspectionRead", "authorizeInspectionLiveness"];
+        expect(
+          (
+            await request(app)
+              .post("/api/customer-success/v1/read")
+              .set("x-operator-permit", "valid-permit-token")
+              .set("Cookie", "session=ignored")
+              .send(agentQuery)
+          ).status,
+        ).toBe(403);
+        expect(
+          (
+            await request(app)
+              .post("/api/customer-success/v1/read")
+              .set("x-operator-permit", "valid-permit-token")
+              .set("Authorization", "Bearer ignored")
+              .send(agentQuery)
+          ).status,
+        ).toBe(403);
+
+        const countQuery: InspectionQuery = { operation: "count", resource: "agents", companyId };
+        expect(
+          (
+            await request(app)
+              .post("/api/customer-success/v1/read")
+              .set("x-operator-permit", "valid-permit-token")
+              .send(countQuery)
+          ).status,
+        ).toBe(403);
+        expect(
+          (
+            await request(app)
+              .post("/api/customer-success/v1/read-v2")
+              .set("x-operator-permit", "valid-permit-token")
+              .send({ operation: "count", resource: "runs" })
+          ).status,
+        ).toBe(403);
+        const counted = await request(app)
+          .post("/api/customer-success/v1/read-v2")
+          .set("x-operator-permit", "valid-permit-token")
+          .send(countQuery);
+        expect(counted.status).toBe(200);
+        expect(counted.body).toEqual({ total: expect.any(Number), byStatus: expect.any(Object) });
+        workerCall.mockResolvedValueOnce({ allowed: true, scopedCompanyId: null });
+        const stackCount = await request(app)
+          .post("/api/customer-success/v1/read-v3")
+          .set("x-operator-permit", "valid-permit-token")
+          .send({ operation: "count", resource: "runs" });
+        expect(stackCount.status).toBe(200);
+        expect(stackCount.body).toEqual({ total: expect.any(Number), byStatus: expect.any(Object) });
+
+        // Unknown and retired endpoints fail closed with 404.
+        expect((await request(app).get("/api/customer-success/v1/run-authority")).status).toBe(404);
+        expect((await request(app).post("/api/customer-success/v1/unknown").send({})).status).toBe(404);
+
+        // 9. Failed authority plugin (status: "error") fails closed (503) and disabled plugin
+        // fails closed (403) on BOTH /read and /run-liveness even if legacy env vars are set.
         isRunning = false;
         await db
           .update(schema.plugins)
           .set({ status: "error", lastError: "worker startup failed" })
           .where(eq(schema.plugins.id, pluginRow.id));
 
-        const legacyKeys = generateKeyPairSync("ed25519");
-        const legacyJwks = {
-          keys: [{ ...legacyKeys.publicKey.export({ format: "jwk" }), kid: "cloud" }],
-        };
         vi.stubEnv("PAPERCLIP_CUSTOMER_SUCCESS_INSPECTION_ENABLED", "true");
         vi.stubEnv("PAPERCLIP_CUSTOMER_SUCCESS_AUTHORITY_ENABLED", "true");
         vi.stubEnv("PAPERCLIP_CLOUD_STACK_ID", "fixture-stack");
         vi.stubEnv("PAPERCLIP_CUSTOMER_SUCCESS_CLOUD_ORIGIN", "https://cloud.example.test");
-        vi.stubEnv("PAPERCLIP_CUSTOMER_SUCCESS_INSPECTION_JWKS", JSON.stringify(legacyJwks));
+        vi.stubEnv("PAPERCLIP_CUSTOMER_SUCCESS_INSPECTION_JWKS", JSON.stringify({ keys: [] }));
         const legacyFetch = vi.fn().mockResolvedValue(Response.json({ consumed: true }));
         vi.stubGlobal("fetch", legacyFetch);
 
         try {
-          const nowSec = Math.floor(Date.now() / 1000);
-          const signToken = (typ: string, payload: Record<string, unknown>) => {
-            const header = Buffer.from(
-              JSON.stringify({ alg: "EdDSA", typ, kid: "cloud" }),
-            ).toString("base64url");
-            const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
-            const input = `${header}.${body}`;
-            return `${input}.${sign(null, Buffer.from(input), legacyKeys.privateKey).toString("base64url")}`;
-          };
-
-          const legacyReadToken = signToken(INSPECTION_PERMIT_TYPE, {
-            v: 1,
-            iss: "paperclip-cloud",
-            aud: INSPECTION_AUDIENCE,
-            sub: "fixture-stack",
-            iat: nowSec,
-            exp: nowSec + 60,
-            jti: randomUUID(),
-            bindingVersion: 1,
-            grantId: randomUUID(),
-            requestId: randomUUID(),
-            agentId,
-            keyId: "sha256:fixture",
-            runId,
-            query: agentQuery,
-          });
-          const legacyLivenessToken = signToken(RUN_LIVENESS_TYPE, {
-            v: 1,
-            iss: "paperclip-cloud",
-            aud: RUN_LIVENESS_AUDIENCE,
-            sub: "fixture-stack",
-            iat: nowSec,
-            exp: nowSec + 60,
-            jti: randomUUID(),
-            companyId,
-            agentId,
-            runId,
-          });
-
           const errorRead = await request(app)
             .post("/api/customer-success/v1/read")
-            .set(INSPECTION_HEADER, legacyReadToken)
+            .set("x-operator-permit", "valid-permit-token")
             .send(agentQuery);
           expect(errorRead.status).toBe(503);
 
           const errorLiveness = await request(app)
             .post("/api/customer-success/v1/run-liveness")
-            .set(INSPECTION_HEADER, legacyLivenessToken)
+            .set("x-operator-permit", "valid-liveness-token")
             .send(livenessBody);
           expect(errorLiveness.status).toBe(503);
 
-          // Disabled authority plugin also fails closed (403) without restoring legacy access.
           await db
             .update(schema.plugins)
             .set({ status: "disabled" })
@@ -431,15 +434,35 @@ const storage = {} as StorageService;
 
           const disabledRead = await request(app)
             .post("/api/customer-success/v1/read")
-            .set(INSPECTION_HEADER, legacyReadToken)
+            .set("x-operator-permit", "valid-permit-token")
             .send(agentQuery);
           expect(disabledRead.status).toBe(403);
 
           const disabledLiveness = await request(app)
             .post("/api/customer-success/v1/run-liveness")
-            .set(INSPECTION_HEADER, legacyLivenessToken)
+            .set("x-operator-permit", "valid-liveness-token")
             .send(livenessBody);
           expect(disabledLiveness.status).toBe(403);
+
+          // 10. When no inspection.authority.provide plugin is installed/enabled, all endpoints
+          // fail closed (403) with zero legacy env fallback or outbound permit-consume calls.
+          const noPluginApp = express();
+          noPluginApp.use(express.json());
+          noPluginApp.use("/api/customer-success/v1", customerSuccessRoutes(db, storage));
+          noPluginApp.use(errorHandler);
+
+          for (const path of ["/read", "/read-v2", "/read-v3"]) {
+            const denied = await request(noPluginApp)
+              .post(`/api/customer-success/v1${path}`)
+              .set("x-operator-permit", "valid-permit-token")
+              .send(agentQuery);
+            expect(denied.status).toBe(403);
+          }
+          const deniedNoPluginLiveness = await request(noPluginApp)
+            .post("/api/customer-success/v1/run-liveness")
+            .set("x-operator-permit", "valid-liveness-token")
+            .send(livenessBody);
+          expect(deniedNoPluginLiveness.status).toBe(403);
 
           expect(legacyFetch).not.toHaveBeenCalled();
         } finally {

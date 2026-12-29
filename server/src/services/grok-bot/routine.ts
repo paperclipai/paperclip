@@ -54,11 +54,20 @@ export function grokRoutineService(db: Db, deliver: Delivery = deliverGrokRoutin
   }
 
   async function recoveryNeeded(companyId: string, agentId: string) {
-    const [held] = await db.select({ id: routines.id }).from(routines).where(and(eq(routines.companyId, companyId), eq(routines.agentId, agentId), isNotNull(routines.recoveryRequiredAt))).limit(1);
-    const [uncertain] = await db.select({ id: dispatches.id }).from(dispatches).innerJoin(routines, eq(routines.id, dispatches.routineId))
-      .where(and(eq(dispatches.companyId, companyId), eq(routines.agentId, agentId),
-        or(eq(dispatches.status, "unknown"), and(eq(dispatches.status, "sending"), lte(dispatches.updatedAt, new Date(Date.now() - 30_000))), and(eq(dispatches.status, "accepted"), lte(dispatches.expiresAt, new Date()))))).limit(1);
-    return !!held || !!uncertain || (await grokWorkspaceInspectionCandidates(db, companyId, agentId)).length > 0;
+    const uncertain = db.select({ id: dispatches.id }).from(dispatches).where(and(
+      eq(dispatches.companyId, companyId), eq(dispatches.routineId, routines.id),
+      or(eq(dispatches.status, "unknown"),
+        and(eq(dispatches.status, "sending"), lte(dispatches.updatedAt, new Date(Date.now() - 30_000))),
+        and(eq(dispatches.status, "accepted"), lte(dispatches.expiresAt, new Date()))),
+    ));
+    const [[held], inspections] = await Promise.all([
+      db.select({ id: routines.id }).from(routines).where(and(
+        eq(routines.companyId, companyId), eq(routines.agentId, agentId),
+        or(isNotNull(routines.recoveryRequiredAt), sql`exists (${uncertain})`),
+      )).limit(1),
+      grokWorkspaceInspectionCandidates(db, companyId, agentId),
+    ]);
+    return !!held || inspections.length > 0;
   }
 
   async function recover(companyId: string, agentId: string, operatorId: string) {

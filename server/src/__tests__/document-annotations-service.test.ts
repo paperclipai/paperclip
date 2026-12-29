@@ -251,6 +251,32 @@ describeEmbeddedPostgres("documentAnnotationService", () => {
     expect(updatedThread?.resolvedByUserId).toBe("board-user");
   });
 
+  it("keeps other people's annotations when only the comment author's own are removed", async () => {
+    const { companyId, issueId, document } = await createIssueWithDocument();
+    const [issueComment] = await db.insert(issueComments)
+      .values({ companyId, issueId, authorType: "user", authorUserId: "author", body: "Linked comment" }).returning();
+    const annotate = (userId: string) => annotations.createThread(issueId, "plan", {
+      baseRevisionId: document.latestRevisionId!,
+      baseRevisionNumber: document.latestRevisionNumber,
+      selector: {
+        quote: { exact: "selected text", prefix: "Alpha ", suffix: " omega" },
+        position: { normalizedStart: 6, normalizedEnd: 19, markdownStart: 6, markdownEnd: 19 },
+      },
+      body: `Note by ${userId}`,
+      issueCommentId: issueComment.id,
+    }, { actorType: "user", actorId: userId, userId });
+    const own = await annotate("author");
+    const others = await annotate("reviewer");
+
+    const cleanup = await annotations.cleanupForIssueCommentDeletion(
+      issueId, [issueComment.id], { actorType: "user", actorId: "author", userId: "author" }, undefined, { onlyByCommentAuthor: true },
+    );
+
+    expect(cleanup).toEqual({ deletedCommentIds: [own.comments[0]!.id], resolvedThreadIds: [own.id] });
+    const kept = await db.select({ id: documentAnnotationComments.id }).from(documentAnnotationComments);
+    expect(kept).toEqual([{ id: others.comments[0]!.id }]);
+  });
+
   it("rejects annotation comments linked to already-deleted issue comments", async () => {
     const { companyId, issueId, document } = await createIssueWithDocument();
     const [issueComment] = await db

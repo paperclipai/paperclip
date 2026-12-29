@@ -11,6 +11,7 @@ import type { RunForIssue } from "../api/activity";
 export function startingQueuedCommentIds(
   queue: IssueQueuedCommentQueue | null | undefined,
   runs: readonly RunForIssue[],
+  sentWhileIdle: ReadonlySet<string> = new Set(),
 ): ReadonlySet<string> {
   // The user's Interrupt is delivering this queue. Every page load, not only
   // the tab that clicked, shows its messages as sent.
@@ -22,6 +23,13 @@ export function startingQueuedCommentIds(
   const owners = runs.filter(run => run.contextIssueId === queue.issueId &&
     run.wakeupRequestId === queue.queueId && run.status === "queued" &&
     !run.startedAt && !run.retryOfRunId);
+  if (owners.length === 0) {
+    if (sentWhileIdle.size === 0 || queue.executionWait || runs.some(run => run.contextIssueId === queue.issueId &&
+      (run.wakeupRequestId === queue.queueId ? run.status !== "running" || Boolean(run.retryOfRunId)
+        : run.status === "running"))) return new Set();
+    return new Set(queue.entries.flatMap(entry => !entry.source && !entry.comment.deletedAt &&
+      sentWhileIdle.has(entry.comment.id) ? [entry.comment.id] : []));
+  }
   if (owners.length !== 1 || runs.some(run => run.contextIssueId === queue.issueId &&
     run.runId !== owners[0]!.runId && run.status === "running")) return new Set();
   const run = owners[0]!;
@@ -32,6 +40,22 @@ export function startingQueuedCommentIds(
     !entry.source && !entry.comment.authorAgentId && !entry.comment.deletedAt &&
     inputs.has(entry.comment.id) && new Date(entry.comment.createdAt).getTime() <= createdAt
       ? [entry.comment.id] : []));
+}
+
+export function pendingSendEntryIds(
+  queue: IssueQueuedCommentQueue | null | undefined,
+  sending: readonly (Pick<IssueComment, "body" | "authorUserId" | "createdAt"> & { clientStatus?: string })[],
+): ReadonlySet<string> {
+  const matched = new Set<string>();
+  const entries = [...(queue?.entries ?? [])].reverse();
+  for (const comment of [...sending].reverse()) {
+    if (comment.clientStatus !== "pending") continue;
+    const entry = entries.find(entry => !entry.source && !entry.comment.deletedAt && !matched.has(entry.comment.id) &&
+      entry.comment.authorUserId === comment.authorUserId && entry.comment.body === comment.body &&
+      Math.abs(new Date(entry.comment.createdAt).getTime() - new Date(comment.createdAt).getTime()) <= 60_000);
+    if (entry) matched.add(entry.comment.id);
+  }
+  return matched;
 }
 
 function record(value: unknown): Record<string, unknown> | null {

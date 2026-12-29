@@ -474,6 +474,14 @@ test('repair source metadata binds the corrected candidate and explicit changed 
   [
     "recovery.source-action",
     "expectedOutcome"
+  ],
+  [
+    "agent-chat.conference-room",
+    "originalContext"
+  ],
+  [
+    "agent-chat.conference-room",
+    "expectedOutcome"
   ]
 ]);
   for (const change of repair.changedFields) {

@@ -1,14 +1,17 @@
 import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import type { RoutineTrigger } from "@paperclipai/shared";
-import { DesignPageShell } from "@/components/DesignPageShell";
+import type { IssueAssigneeAdapterOverrides, RoutineTrigger } from "@paperclipai/shared";
+import type { AdapterModel } from "@/api/agents";
+import { DesignPageShell } from "../DesignPageShell";
 import { DesignSidebar } from "@/components/DesignSidebar";
 import { FlyoutAppearanceProvider } from "@/components/ui/flyout-appearance";
 import { RoutineHistoryTab } from "@/components/RoutineHistoryTab";
 import { RoutineRunVariablesDialog } from "@/components/RoutineRunVariablesDialog";
 import { RoutineEditDialog, type RoutineEditDialogProps } from "@/components/routine-page/RoutineEditDialog";
 import { RoutinePage, RoutinePageActions, RoutineSubpage } from "@/components/routine-page/RoutinePage";
+import { MakeRoutinePublicAlertDialog, RoutineShareDialog } from "@/components/routine-page/RoutinePrivacyDialogs";
 import { RoutineWebhookDialog } from "@/components/routine-page/RoutineWebhookDialog";
+import type { ResourceAccessCandidate, ResourceAccessEntity } from "@/components/teams/types";
 import { routineToDraft } from "@/components/routine-page/routine-form";
 import { routineAutomationState } from "@/components/routine-page/routine-summary";
 import { queryKeys } from "@/lib/queryKeys";
@@ -55,10 +58,23 @@ function useWebhookTest(update: (id: string, change: Partial<RoutineTrigger>) =>
 
 const COMPANY_ID = "company-storybook";
 
+export const STORYBOOK_ROUTINE_MODELS: readonly (AdapterModel & { detail?: string })[] = [
+  { id: "gpt-5.4", label: "GPT-5.4", detail: "Recommended" },
+  { id: "gpt-5.4-mini", label: "GPT-5.4 Mini" },
+  { id: "gpt-5.3-codex", label: "GPT-5.3 Codex" },
+  { id: "claude-opus-4-6", label: "Claude Opus 4.6" },
+  { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" },
+];
+
 export type RoutinePagePreviewProps = {
   scenario?: RoutineScenarioKey;
   /** Open a dialog on load so its state can be reviewed in place. */
-  initialDialog?: "edit" | "webhook" | "edit-webhook" | "run" | null;
+  initialDialog?: "edit" | "webhook" | "edit-webhook" | "run" | "share" | "make-public" | null;
+  /** Initial saved model / thinking effort overrides on the routine fixture. */
+  initialOverrides?: IssueAssigneeAdapterOverrides | null;
+  /** Open the inline default agent / model / effort picker on load for review. */
+  initialAgentPickerOpen?: boolean;
+  initialAgentPickerView?: "settings" | "agents" | "models";
   /** Where the "…" menu leads. */
   initialView?: "routine" | "versions" | "audit";
   menuOpen?: boolean;
@@ -101,6 +117,9 @@ export function RoutinePagePreview(props: RoutinePagePreviewProps) {
 function RoutinePageContent({
   scenario = "scheduled",
   initialDialog = null,
+  initialOverrides,
+  initialAgentPickerOpen = false,
+  initialAgentPickerView = "settings",
   initialView = "routine",
   menuOpen = false,
   responsibility = "off",
@@ -108,7 +127,11 @@ function RoutinePageContent({
 }: RoutinePagePreviewProps) {
   const source: RoutineScenario = routineScenarios[scenario];
   const paged = scenario === "longHistory";
-  const [routine, setRoutine] = useState(source.routine);
+  const [routine, setRoutine] = useState(() =>
+    initialOverrides !== undefined
+      ? { ...source.routine, assigneeAdapterOverrides: initialOverrides }
+      : source.routine,
+  );
   const [history, setHistory] = useState(source.history);
   const [pagesLoaded, setPagesLoaded] = useState(1);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -116,6 +139,90 @@ function RoutinePageContent({
   const [editOpen, setEditOpen] = useState(initialDialog === "edit" || initialDialog === "edit-webhook");
   const [webhookOpen, setWebhookOpen] = useState(initialDialog === "webhook" || initialDialog === "edit-webhook");
   const [runOpen, setRunOpen] = useState(initialDialog === "run");
+  const [shareOpen, setShareOpen] = useState(initialDialog === "share");
+  const [makePublicOpen, setMakePublicOpen] = useState(initialDialog === "make-public");
+  const [accessEntities, setAccessEntities] = useState<ResourceAccessEntity[]>(() => {
+    const owner = routinePeople.find((person) => person.id === source.routine.responsibleUserId) ?? routinePeople[0]!;
+    const secondPerson = routinePeople.find((person) => person.id !== owner.id);
+    const firstAgent = storybookAgents[0];
+    return [
+      {
+        id: `owner:user:${owner.id}`,
+        entityType: "user",
+        entityId: owner.id,
+        displayName: owner.name,
+        avatarUrl: owner.avatarUrl ?? null,
+        isOwner: true,
+        accessLevel: "manage",
+      },
+      ...(source.routine.visibility === "private"
+        ? [
+            ...(secondPerson
+              ? [
+                  {
+                    id: `member:user:${secondPerson.id}`,
+                    entityType: "user" as const,
+                    entityId: secondPerson.id,
+                    displayName: secondPerson.name,
+                    avatarUrl: secondPerson.avatarUrl ?? null,
+                    accessLevel: "edit" as const,
+                  },
+                ]
+              : []),
+            ...(firstAgent
+              ? [
+                  {
+                    id: `member:agent:${firstAgent.id}`,
+                    entityType: "agent" as const,
+                    entityId: firstAgent.id,
+                    displayName: firstAgent.name,
+                    appearance: firstAgent.appearance ?? null,
+                    accessLevel: "edit" as const,
+                  },
+                ]
+              : []),
+            {
+              id: "member:team:team-community",
+              entityType: "team" as const,
+              entityId: "team-community",
+              displayName: "Community Ops",
+              memberCount: 5,
+              accessLevel: "edit" as const,
+            },
+          ]
+        : []),
+    ];
+  });
+  const accessCandidates = useMemo<ResourceAccessCandidate[]>(
+    () => [
+      {
+        entityType: "team",
+        entityId: "team-community",
+        displayName: "Community Ops",
+        memberCount: 5,
+      },
+      {
+        entityType: "team",
+        entityId: "team-platform",
+        displayName: "Platform Engineering",
+        memberCount: 8,
+      },
+      ...routinePeople.map((person) => ({
+        entityType: "user" as const,
+        entityId: person.id,
+        displayName: person.name,
+        avatarUrl: person.avatarUrl ?? null,
+      })),
+      ...storybookAgents.map((candidate) => ({
+        entityType: "agent" as const,
+        entityId: candidate.id,
+        displayName: candidate.name,
+        appearance: candidate.appearance ?? null,
+        isSharedAgent: true,
+      })),
+    ],
+    [],
+  );
   const [webhookId, setWebhookId] = useState<string | null>(() =>
     initialDialog === "webhook" ? source.routine.triggers.find((trigger) => trigger.kind === "webhook")?.id ?? null : null,
   );
@@ -212,11 +319,14 @@ function RoutinePageContent({
   const actions = view === "routine" ? (
     <RoutinePageActions
       archived={state === "archived"}
+      visibility={routine.visibility ?? "open"}
       defaultMenuOpen={menuOpen}
       onEdit={() => setEditOpen(true)}
       onRunNow={() => setRunOpen(true)}
       onOpenVersionHistory={() => setView("versions")}
       onOpenAuditLog={() => setView("audit")}
+      onMakePrivate={() => setRoutine((current) => ({ ...current, visibility: "private" }))}
+      onRequestMakePublic={() => setMakePublicOpen(true)}
       onArchive={() => setRoutine((current) => ({ ...current, status: "archived" }))}
       onRestore={() => setRoutine((current) => ({ ...current, status: "paused" }))}
     />
@@ -226,9 +336,23 @@ function RoutinePageContent({
     <RoutinePage
       routine={routine}
       agent={agent}
+      agents={storybookAgents}
+      onChangeAgentSettings={({ assigneeAgentId, assigneeAdapterOverrides }) =>
+        setRoutine((current) => ({
+          ...current,
+          assigneeAgentId,
+          assigneeAdapterOverrides,
+          status: !assigneeAgentId && current.status === "active" ? "draft" : current.status,
+        }))
+      }
+      modelOptionsOverride={STORYBOOK_ROUTINE_MODELS}
+      initialAgentPickerOpen={initialAgentPickerOpen}
+      initialAgentPickerView={initialAgentPickerView}
       project={project}
       responsibleUser={responsibleUser}
       responsibilities={pageResponsibilities}
+      accessPrincipals={accessEntities}
+      onManageAccess={() => setShareOpen(true)}
       history={paged ? [...history, ...olderHistory].slice(0, pagesLoaded * HISTORY_PAGE_SIZE) : history}
       hasMoreHistory={paged && pagesLoaded * HISTORY_PAGE_SIZE < history.length + olderHistory.length}
       loadingMoreHistory={loadingMore}
@@ -309,7 +433,9 @@ function RoutinePageContent({
           if (!open) setRemovedWebhooks([]);
         }}
         initial={draft}
+        companyId={routine.companyId}
         agents={storybookAgents}
+        modelOptionsOverride={STORYBOOK_ROUTINE_MODELS}
         projects={storybookProjects}
         people={routinePeople}
         secrets={storybookSecrets}
@@ -352,6 +478,7 @@ function RoutinePageContent({
               description: next.description,
               projectId: next.projectId || null,
               assigneeAgentId: next.assigneeAgentId || null,
+              assigneeAdapterOverrides: next.assigneeAgentId ? next.assigneeAdapterOverrides : null,
               responsibleUserId: next.responsibleUserId || null,
               variables: next.variables,
               env: next.env,
@@ -375,6 +502,7 @@ function RoutinePageContent({
         projects={storybookProjects}
         defaultProjectId={routine.projectId}
         defaultAssigneeAgentId={routine.assigneeAgentId}
+        defaultAssigneeAdapterOverrides={routine.assigneeAdapterOverrides}
         variables={routine.variables}
         isPending={false}
         onSubmit={() => {
@@ -392,6 +520,52 @@ function RoutinePageContent({
             ...current,
           ]);
           setRunOpen(false);
+        }}
+      />
+
+      <RoutineShareDialog
+        open={shareOpen}
+        onOpenChange={setShareOpen}
+        routineTitle={routine.title}
+        visibility={routine.visibility ?? "open"}
+        entities={accessEntities}
+        candidates={accessCandidates}
+        canManage
+        onAddEntity={({ entityType, entityId }) => {
+          const candidate = accessCandidates.find(
+            (item) => item.entityType === entityType && item.entityId === entityId,
+          );
+          if (!candidate) return;
+          setAccessEntities((current) => [
+            ...current,
+            {
+              id: `member:${entityType}:${entityId}`,
+              entityType,
+              entityId,
+              displayName: candidate.displayName,
+              avatarUrl: candidate.avatarUrl,
+              appearance: candidate.appearance,
+              memberCount: candidate.memberCount,
+              isLowTrustPod: candidate.isLowTrustPod,
+              accessLevel: "edit",
+            },
+          ]);
+        }}
+        onRemoveEntity={(entity) => {
+          setAccessEntities((current) => current.filter((item) => item.id !== entity.id));
+        }}
+        onRequestMakePublic={() => setMakePublicOpen(true)}
+        onMakePrivate={() => setRoutine((current) => ({ ...current, visibility: "private" }))}
+      />
+
+      <MakeRoutinePublicAlertDialog
+        open={makePublicOpen}
+        onOpenChange={setMakePublicOpen}
+        pending={false}
+        onConfirm={() => {
+          setRoutine((current) => ({ ...current, visibility: "open" }));
+          setMakePublicOpen(false);
+          setShareOpen(false);
         }}
       />
     </>

@@ -92,6 +92,7 @@ import { logger } from "../../middleware/logger.js";
 import {
   claimNativeRestartRecoveries,
   closeIdleWarmNativeSessionsForRestart,
+  parkIdleWarmNativeSessionsForShutdown,
   currentNativeControllerIdentity,
   dispatchNativeSessionResumptions,
   detachNativeSessionsForRestart,
@@ -1298,9 +1299,17 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
   async function handOffNativeRunsForShutdown(signal: "SIGINT" | "SIGTERM", now = new Date()) {
     const startedAt = performance.now();
     const elapsed = (from: number) => Math.round(performance.now() - from);
+    const idleParking = parkIdleWarmNativeSessionsForShutdown().then(idleSessions => {
+      if (idleSessions.closed > 0 || idleSessions.failed > 0) {
+        logger.info({ signal, idleSessions, durationMs: elapsed(startedAt) }, "parked idle native sessions at shutdown start");
+      }
+    }, err => { logger.warn({ err, signal }, "early idle native session parking failed; the shutdown sweep retries it"); });
     const intent = await readHotRestartIntent().catch(() => null);
     const intentReadMs = elapsed(startedAt);
-    if (intent && !intent.drainRequired && shouldHonorHotRestartIntentForProcess(intent)) return [];
+    if (intent && !intent.drainRequired && shouldHonorHotRestartIntentForProcess(intent)) {
+      await idleParking;
+      return [];
+    }
     const identityStartedAt = performance.now();
     const nativeController = await currentNativeControllerIdentity();
     const controllerIdentityMs = elapsed(identityStartedAt);
@@ -1330,6 +1339,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     logger.info({ signal, liveRuns: liveRuns.length, handedOff: handedOff.length, failed, intentReadMs,
       controllerIdentityMs, selectMs, maxDetachMs, maxTransactionMs, totalMs: elapsed(startedAt) },
     "native run shutdown hand-off phase timings");
+    await idleParking;
     return handedOff;
   }
 

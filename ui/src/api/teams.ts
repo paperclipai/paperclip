@@ -48,6 +48,17 @@ function toTeamSummary(row: WireTeam): TeamSummary {
   const humanCount = hasBreakdown ? (row.humanCount ?? 0) : (row.memberCount ?? 0);
   const agentCount = hasBreakdown ? (row.agentCount ?? 0) : 0;
   const lowTrustAgentCount = row.lowTrustAgentCount ?? 0;
+  const standardTrustAgentCount =
+    row.standardTrustAgentCount ?? Math.max(0, agentCount - lowTrustAgentCount);
+  const agentTrustPosture =
+    row.agentTrustPosture ??
+    (standardTrustAgentCount === 0 && lowTrustAgentCount === 0
+      ? "empty"
+      : standardTrustAgentCount > 0 && lowTrustAgentCount > 0
+        ? "mixed"
+        : lowTrustAgentCount > 0
+          ? "low_trust"
+          : "standard");
   return {
     id: row.id,
     companyId: row.companyId,
@@ -56,8 +67,10 @@ function toTeamSummary(row: WireTeam): TeamSummary {
     description: row.description ?? null,
     defaultVisibility: row.defaultResourceVisibility,
     isLowTrustPod: lowTrustAgentCount > 0,
+    agentTrustPosture,
     humanCount,
     agentCount,
+    standardTrustAgentCount,
     lowTrustAgentCount,
     currentActorRole: row.currentActorRole ?? null,
     subjectRole: row.subjectRole ?? null,

@@ -780,6 +780,20 @@ export function startWorkerRpcHost(options: WorkerRpcHostOptions): WorkerRpcHost
         },
       },
 
+      storageBackends: {
+        async get(companyId?: string) {
+          return callHost("storageBackends.get", companyId ? { companyId } : {});
+        },
+        async prepareSnapshotTarget(input) {
+          return callHost("storageBackends.prepareSnapshotTarget", {
+            companyId: input.companyId,
+            snapshotKey: input.snapshotKey,
+            contentType: input.contentType,
+            expiresInSeconds: input.expiresInSeconds,
+          });
+        },
+      },
+
       environmentTasks: {
         async reportStartupStage(input): Promise<void> {
           await callHost("environmentTasks.reportStartupStage", { taskId: input.taskId, stage: input.stage });

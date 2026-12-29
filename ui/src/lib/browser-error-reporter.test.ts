@@ -5,33 +5,16 @@ import {
   BROWSER_ERROR_EVENT,
   dispatchBrowserErrorEvent,
   reportBrowserError,
+  reportBrowserException,
+  reportQueryException,
+  startBrowserPageDiagnostics,
   type BrowserErrorEventDetail,
 } from "./browser-error-reporter";
+import { __resetPageDiagnostics } from "./browser-error-context";
 
-const DSN = "https://public@o0.ingest.sentry.io/1";
-
-function mockSentryBrowserPackage() {
-  let attachedClient: { close: (timeout?: number) => Promise<boolean> } | null = null;
-  const close = vi.fn(async () => true);
-  const init = vi.fn(() => {
-    attachedClient = { close };
-  });
-  const captureException = vi.fn(() => (attachedClient ? "event-id" : undefined));
-  const getClient = vi.fn(() => attachedClient ?? undefined);
-  const setClient = vi.fn((client: typeof attachedClient | undefined) => {
-    attachedClient = client ?? null;
-  });
-  const getCurrentScope = vi.fn(() => ({ setClient }));
-
-  vi.doMock("@sentry/browser", () => ({ init, captureException, close, getClient, getCurrentScope }));
-  return { init, captureException, close };
-}
-
-afterEach(async () => {
+afterEach(() => {
+  __resetPageDiagnostics();
   vi.restoreAllMocks();
-  vi.doUnmock("@sentry/browser");
-  const diagnostics = await import("./fetch-rejection-origin");
-  diagnostics.__resetFetchRejectionDiagnostics();
 });
 
 describe("browser error event bus", () => {
@@ -92,12 +75,8 @@ describe("browser error event bus", () => {
   });
 });
 
-describe("browser error event bus integration with capture helpers", () => {
-  it("emits paperclip:browser-error with sanitized context even when fallback Sentry is closed (plugin-managed)", async () => {
-    const mocks = mockSentryBrowserPackage();
-    vi.resetModules();
-    const { captureBrowserException, captureQueryException } = await import("./sentry");
-
+describe("sanitized browser error reporters", () => {
+  it("emits paperclip:browser-error with sanitized boundary and query context", () => {
     const received: BrowserErrorEventDetail[] = [];
     const listener = (event: Event) => {
       received.push((event as CustomEvent<BrowserErrorEventDetail>).detail);
@@ -105,16 +84,13 @@ describe("browser error event bus integration with capture helpers", () => {
     window.addEventListener(BROWSER_ERROR_EVENT, listener);
     try {
       const renderError = new Error("boundary crash");
-      captureBrowserException(renderError, {
+      reportBrowserException(renderError, {
         boundary: "route",
         componentStack: "\n    at IssueDetail (https://tenant.example/issues/secret-id?token=secret:1:2)",
       });
       const queryError = Object.assign(new Error("Internal server error"), { status: 500 });
-      captureQueryException(queryError, ["issues", "company-secret-id"]);
-      await Promise.resolve();
-      await Promise.resolve();
+      reportQueryException(queryError, ["issues", "company-secret-id"]);
 
-      expect(mocks.captureException).not.toHaveBeenCalled();
       expect(received).toHaveLength(2);
       expect(received[0]).toMatchObject({
         error: renderError,
@@ -136,53 +112,44 @@ describe("browser error event bus integration with capture helpers", () => {
     }
   });
 
-  it("avoids duplicate fallback Sentry capture when a browser-error listener calls preventDefault()", async () => {
-    const mocks = mockSentryBrowserPackage();
-    vi.resetModules();
-    const { initBrowserErrorMonitoring, captureBrowserException, captureQueryException } = await import("./sentry");
-    await initBrowserErrorMonitoring(DSN);
-
+  it("reports a plain browser exception when details are omitted", () => {
     const received: BrowserErrorEventDetail[] = [];
-    const claimingListener = (event: Event) => {
-      event.preventDefault();
+    const listener = (event: Event) => {
       received.push((event as CustomEvent<BrowserErrorEventDetail>).detail);
     };
-    window.addEventListener(BROWSER_ERROR_EVENT, claimingListener);
+    window.addEventListener(BROWSER_ERROR_EVENT, listener);
     try {
-      captureBrowserException(new Error("handled by plugin"), { boundary: "app" });
-      captureQueryException(Object.assign(new Error("500"), { status: 500 }), ["agents"]);
-      await initBrowserErrorMonitoring(DSN);
+      const error = new Error("Invalid task execution policy (stages)");
+      reportBrowserException(error);
 
-      expect(received).toHaveLength(2);
-      expect(mocks.captureException).not.toHaveBeenCalled();
+      expect(received).toEqual([{ error }]);
     } finally {
-      window.removeEventListener(BROWSER_ERROR_EVENT, claimingListener);
+      window.removeEventListener(BROWSER_ERROR_EVENT, listener);
     }
   });
 
-  it("positive control: captures once in fallback Sentry when open and no listener claims the event", async () => {
-    const mocks = mockSentryBrowserPackage();
-    vi.resetModules();
-    const { initBrowserErrorMonitoring, captureBrowserException } = await import("./sentry");
-    await initBrowserErrorMonitoring(DSN);
-
-    const observed: BrowserErrorEventDetail[] = [];
-    const passiveListener = (event: Event) => {
-      observed.push((event as CustomEvent<BrowserErrorEventDetail>).detail);
+  it("includes recorded page lifecycle transition history after startBrowserPageDiagnostics()", () => {
+    startBrowserPageDiagnostics();
+    const received: BrowserErrorEventDetail[] = [];
+    const listener = (event: Event) => {
+      received.push((event as CustomEvent<BrowserErrorEventDetail>).detail);
     };
-    window.addEventListener(BROWSER_ERROR_EVENT, passiveListener);
+    window.addEventListener(BROWSER_ERROR_EVENT, listener);
     try {
-      const error = new Error("fallback error");
-      captureBrowserException(error, { boundary: "overlay" });
-      await initBrowserErrorMonitoring(DSN);
+      document.dispatchEvent(new Event("freeze"));
+      window.dispatchEvent(new Event("pagehide"));
 
-      expect(observed).toHaveLength(1);
-      expect(mocks.captureException).toHaveBeenCalledTimes(1);
-      expect(mocks.captureException).toHaveBeenCalledWith(error, expect.objectContaining({
-        tags: { react_error_boundary: "overlay" },
-      }));
+      const error = new Error("boundary crash after pagehide");
+      reportBrowserException(error, { boundary: "route" });
+
+      expect(received).toHaveLength(1);
+      expect(received[0]?.context?.contexts?.page_lifecycle).toMatchObject({
+        pagehide_seen: true,
+        last_transition: "pagehide",
+        since_transition: expect.any(String),
+      });
     } finally {
-      window.removeEventListener(BROWSER_ERROR_EVENT, passiveListener);
+      window.removeEventListener(BROWSER_ERROR_EVENT, listener);
     }
   });
 });

@@ -1333,7 +1333,7 @@ export type BoardIssueReadShape =
   | "board:user:support";
 
 export async function resolveBoardIssueReadShape(
-  db: Db | DbTransaction,
+  _db: Db | DbTransaction,
   actor: AuthorizationActor,
 ): Promise<BoardIssueReadShape | null> {
   if (actor.type !== "board" || !actor.userId || actor.authorizingUserId) return null;
@@ -1341,9 +1341,6 @@ export async function resolveBoardIssueReadShape(
   if (
     issuePrivacyMode() !== "enforce"
     || actor.source === "local_implicit"
-    || actor.isInstanceAdmin
-    || (!actor.ignoreInstanceAdmin && actor.source !== "cloud_tenant"
-      && await readOncePerRequest(`admin:${actor.userId}`, () => readInstanceAdmin(db, actor.userId!)))
   ) {
     return support ? "board:bypass:support" : "board:bypass";
   }
@@ -1362,27 +1359,19 @@ export function boardIssueReadConditionForShape(
   return sql<boolean>`(${personal} and ${issuePrivacyPrincipalConditionForPrincipal({ type: "user", id: userIdPlaceholder })})`;
 }
 
-export async function issueReadSqlCondition(db: Db | DbTransaction, actor: AuthorizationActor): Promise<SQL<boolean>> {
+export async function issueReadSqlCondition(_db: Db | DbTransaction, actor: AuthorizationActor): Promise<SQL<boolean>> {
   const base = dashboardConversationCondition(actor);
   if (actor.authorizingUserId) return sql<boolean>`(${base} and ${issuePrivacyCondition(actor)})`;
   if (issuePrivacyMode() !== "enforce") return base;
-  if (actor.source === "local_implicit" || actor.isInstanceAdmin) return base;
-  if (actor.type === "board" && !actor.ignoreInstanceAdmin && actor.source !== "cloud_tenant"
-    && await readOncePerRequest(`admin:${actor.userId ?? ""}`, () => readInstanceAdmin(db, actor.userId ?? ""))) return base;
+  if (actor.source === "local_implicit") return base;
   return sql<boolean>`(${base} and ${issuePrivacyCondition(actor)})`;
 }
 
 /** SQL equivalent used for project list/search pushdown. */
-export async function projectReadSqlCondition(db: Db | DbTransaction, actor: AuthorizationActor): Promise<SQL<boolean>> {
+export async function projectReadSqlCondition(_db: Db | DbTransaction, actor: AuthorizationActor): Promise<SQL<boolean>> {
   if (actor.authorizingUserId) return projectPrivacyCondition(actor);
   if (issuePrivacyMode() !== "enforce") return sql<boolean>`true`;
-  if (actor.source === "local_implicit" || actor.isInstanceAdmin) return sql<boolean>`true`;
-  if (
-    actor.type === "board"
-    && !actor.ignoreInstanceAdmin
-    && actor.source !== "cloud_tenant"
-    && await readOncePerRequest(`admin:${actor.userId ?? ""}`, () => readInstanceAdmin(db, actor.userId ?? ""))
-  ) return sql<boolean>`true`;
+  if (actor.source === "local_implicit") return sql<boolean>`true`;
   return projectPrivacyCondition(actor);
 }
 
@@ -1567,7 +1556,7 @@ export function authorizationServiceWithRetainedRows(db: Db | DbTransaction, ret
   return createAuthorizationService(db, snapshot);
 }
 
-type ReadAuthorizationResource = Extract<AuthorizationResource, { type: "issue" | "project" | "company" }>;
+type ReadAuthorizationResource = Extract<AuthorizationResource, { type: "issue" | "project" | "company" | "agent" }>;
 
 /** Per-resource decisions of one batched read that run at the same time. */
 export const READ_DECISION_CONCURRENCY = 8;
@@ -1611,11 +1600,27 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     return (await decideReadsForActors([actor], resources, options))[0];
   }
 
+  async function decideIssueActions(
+    actor: AuthorizationActor,
+    action: "issue:read" | "issue:mutate",
+    resources: ReadAuthorizationResource[],
+    options?: {
+      requireExistingIssues?: boolean;
+      wrapDecision?: (
+        resource: ReadAuthorizationResource,
+        run: () => Promise<AuthorizationDecision>,
+      ) => Promise<AuthorizationDecision>;
+    },
+  ): Promise<AuthorizationDecision[]> {
+    return (await decideReadsForActors([actor], resources, { ...options, issueAction: action }))[0];
+  }
+
   async function decideReadsForActors(
     actors: AuthorizationActor[],
     resources: ReadAuthorizationResource[],
     options?: {
       requireExistingIssues?: boolean;
+      issueAction?: "issue:read" | "issue:mutate";
       wrapDecision?: (
         resource: ReadAuthorizationResource,
         run: () => Promise<AuthorizationDecision>,
@@ -1644,9 +1649,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     const runIds = resources.length ? [...new Set(batchActors.flatMap(actor => actor.type === "agent" && actor.runId
       && !runs.has(actor.runId) && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(actor.runId) ? [actor.runId] : []))] : [];
     const allBypassPrivacy = batchActors.every((actor) =>
-      actor.type === "board"
-      && (actor.source === "local_implicit"
-        || (!actor.ignoreInstanceAdmin && actor.source !== "mcp_oauth" && Boolean(actor.isInstanceAdmin))),
+      actor.type === "board" && actor.source === "local_implicit",
     );
     const privacyKey = (actor: AuthorizationActor) => JSON.stringify([actor.type, actor.agentId, actor.userId, actor.onBehalfOfUserId]);
     const privacyActors = [...new Map(batchActors.map(actor => [privacyKey(actor), actor])).values()];
@@ -1908,7 +1911,13 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           }
           return batch.decide({
             actor: batchActors[index], resource,
-            action: resource.type === "issue" ? "issue:read" : resource.type === "project" ? "project:read" : "company_scope:read",
+            action: resource.type === "issue"
+              ? (options?.issueAction ?? "issue:read")
+              : resource.type === "project"
+                ? "project:read"
+                : resource.type === "agent"
+                  ? "agent:read"
+                  : "company_scope:read",
           });
         };
         return options?.wrapDecision ? options.wrapDecision(resource, runDecision) : runDecision();
@@ -2032,7 +2041,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       return grant?.companyId === companyId && grant.principalType === principalType &&
         grant.principalId === principalId && grant.permissionKey === permissionKey ? grant : null;
     }
-    return readOncePerAuthorizationCheck(`grant:${companyId}:${principalType}:${principalId}:${permissionKey}`, () =>
+    const grantKey = `grant:${companyId}:${principalType}:${principalId}:${permissionKey}`;
+    return batchRead(grantKey, () => readOncePerAuthorizationCheck(grantKey, () =>
       readCachedPermissionGrant(db, { companyId, principalType, principalId, permissionKey }, () =>
         (supportsPreparedStatements(db)
           ? authorizationPrincipalGrantStatement(db).execute({ companyId, principalType, principalId, permissionKey })
@@ -2047,7 +2057,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
                 eq(principalPermissionGrants.permissionKey, permissionKey),
               ),
             )
-        ).then((rows) => rows[0] ?? null)));
+        ).then((rows) => rows[0] ?? null))));
   }
 
   async function decidePrincipalGrant(input: {
@@ -2328,10 +2338,12 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       : input.resource);
     const run = await loadRunPolicy(input.actor.runId, input.companyId, input.actorAgent.id, input.actor);
     const teamBoundary = isAgentLowTrustPreset(input.companyId, input.actorAgent.permissions)
-      ? await loadTeamDerivedLowTrustBoundary(db, {
-          companyId: input.companyId,
-          agentId: input.actorAgent.id,
-        })
+      ? await batchRead(`team_boundary:${input.companyId}:${input.actorAgent.id}`, () =>
+          loadTeamDerivedLowTrustBoundary(db, {
+            companyId: input.companyId,
+            agentId: input.actorAgent.id,
+          }),
+        )
       : null;
     const resolution = resolveCoreTrustPreset({
       companyId: input.companyId,
@@ -2371,6 +2383,42 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     );
   }
 
+  async function issueIdIsPrivateDescendantOfAny(
+    issueId: string,
+    ancestorIds: readonly string[],
+    companyId: string,
+  ) {
+    const uniqueAncestorIds = [...new Set(ancestorIds.filter(Boolean))];
+    if (uniqueAncestorIds.length === 0) return false;
+    const rows = await db.execute(sql`
+      WITH RECURSIVE ancestors(id, parent_id, privacy_parent_issue_id, depth) AS (
+        SELECT id, parent_id, privacy_parent_issue_id, 0
+        FROM issues
+        WHERE company_id = ${companyId}
+          AND id = ${issueId}
+          AND (visibility = 'private' OR privacy_root_issue_id IS NOT NULL)
+        UNION ALL
+        SELECT parent.id, parent.parent_id, parent.privacy_parent_issue_id, ancestors.depth + 1
+        FROM issues parent
+        JOIN ancestors
+          ON parent.id = COALESCE(ancestors.privacy_parent_issue_id, ancestors.parent_id)
+        WHERE parent.company_id = ${companyId}
+          AND (parent.visibility = 'private' OR parent.privacy_root_issue_id IS NOT NULL)
+          AND ancestors.depth < ${LOW_TRUST_ISSUE_ANCESTRY_MAX_DEPTH - 1}
+      )
+      SELECT EXISTS(
+        SELECT 1 FROM ancestors
+        WHERE id = ANY(${sql.param(uniqueAncestorIds)}::uuid[])
+      ) AS is_descendant
+    `);
+    const first = Array.isArray(rows) ? rows[0] : null;
+    return Boolean(
+      first &&
+        typeof first === "object" &&
+        (first as Record<string, unknown>).is_descendant === true,
+    );
+  }
+
   async function issueResourceWithinLowTrustBoundary(
     boundary: LowTrustBoundaryWithCompany,
     resource: Extract<AuthorizationResource, { type: "issue" }>,
@@ -2383,18 +2431,43 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     };
     if (isIssueWithinLowTrustBoundary(boundary, candidate)) return true;
     if (candidate.id && boundary.rootIssueId) {
-      return issueIdIsDescendantOf(candidate.id, boundary.rootIssueId, boundary.companyId);
+      if (await issueIdIsDescendantOf(candidate.id, boundary.rootIssueId, boundary.companyId)) {
+        return true;
+      }
     }
-    // Only an explicit root scope includes descendants. A parent in a permitted
-    // project (or an exact issue-id scope) cannot authorize a child elsewhere.
-    if (!resource.parentIssueId || !boundary.rootIssueId) return false;
+    if (candidate.id && boundary.issueIds?.length) {
+      if (await issueIdIsPrivateDescendantOfAny(candidate.id, boundary.issueIds, boundary.companyId)) {
+        return true;
+      }
+    }
+    if (!resource.parentIssueId) return false;
     const parent = await loadIssue(resource.parentIssueId);
     if (!parent || parent.companyId !== boundary.companyId) return false;
-    // Root ancestry permits decomposition, not selection of an unrelated
-    // project. Projectless children remain possible for projectless roots.
-    if (candidate.projectId && !await projectWithinLowTrustBoundary(boundary, candidate.projectId)) return false;
-    return parent.id === boundary.rootIssueId ||
-      issueIdIsDescendantOf(parent.id, boundary.rootIssueId, boundary.companyId);
+    if (boundary.rootIssueId) {
+      // Root ancestry permits decomposition, not selection of an unrelated
+      // project. Projectless children remain possible for projectless roots.
+      if (candidate.projectId && !await projectWithinLowTrustBoundary(boundary, candidate.projectId)) return false;
+      if (
+        parent.id === boundary.rootIssueId ||
+        await issueIdIsDescendantOf(parent.id, boundary.rootIssueId, boundary.companyId)
+      ) {
+        return true;
+      }
+    }
+    if (boundary.issueIds?.length) {
+      if (
+        candidate.projectId &&
+        candidate.projectId !== parent.projectId &&
+        !(await projectWithinLowTrustBoundary(boundary, candidate.projectId))
+      ) {
+        return false;
+      }
+      return (
+        boundary.issueIds.includes(parent.id) ||
+        issueIdIsPrivateDescendantOfAny(parent.id, boundary.issueIds, boundary.companyId)
+      );
+    }
+    return false;
   }
 
   async function projectWithinLowTrustBoundary(
@@ -4099,7 +4172,6 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       && input.resource.type === "project"
       && input.resource.projectId
       && intersectedDecision.allowed
-      && intersectedDecision.reason !== "allow_instance_admin"
       && intersectedDecision.reason !== "allow_local_board"
       && (input.actor.authorizingUserId || issuePrivacyMode() !== "off")
     ) {
@@ -4169,8 +4241,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     return measureWorkspaceAuthorization("authorization.task_privacy", async () => {
       const retainedIssue = readSnapshot?.issues.get(resource.issueId!);
       const bypassesIssuePrivacy =
-        intersectedDecision.reason === "allow_instance_admin"
-        || intersectedDecision.reason === "allow_local_board"
+        intersectedDecision.reason === "allow_local_board"
         || (!input.actor.authorizingUserId && issuePrivacyMode() === "off");
       if (bypassesIssuePrivacy) {
         const dashboardIssue = retainedIssue?.companyId === resource.companyId
@@ -4297,6 +4368,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
   return {
     decide,
     decideReads,
+    decideIssueActions,
     decideReadsForActors,
     projectDiscoveryCandidateIds,
     decidePrincipalGrant,
