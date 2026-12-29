@@ -96,20 +96,37 @@ for (const viewport of VIEWPORTS) {
       .map((value) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
       .join("|");
 
+    const recentCommentsPayload = () => ({
+      comments: mockComments,
+      latestCommentId: mockComments.length ? mockComments[mockComments.length - 1]!.id : null,
+      oldestCommentId: mockComments.length ? mockComments[0]!.id : null,
+      hasMore: false,
+    });
+
+    await page.route("**/api/companies/by-prefix/*/chats/*/bootstrap**", async (route) => {
+      if (route.request().method() !== "GET") return route.continue();
+      const response = await route.fetch();
+      if (!response.ok()) return route.fulfill({ response });
+      const payload = await response.json();
+      const runningRuns = mockRuns.filter((run) => run.status === "running");
+      if (payload?.bootstrap) {
+        payload.bootstrap = {
+          ...payload.bootstrap,
+          recentComments: recentCommentsPayload(),
+          recentRuns: mockRuns,
+          liveRuns: runningRuns,
+          activeRun: runningRuns[0] ?? null,
+        };
+      }
+      return route.fulfill({ response, json: payload });
+    });
     await page.route(new RegExp(`/api/issues/(?:${chatRefPattern})/comments(?:\\?|$)`), (route) => {
       if (route.request().method() !== "GET") return route.continue();
       return route.fulfill({ json: mockComments });
     });
     await page.route(new RegExp(`/api/issues/(?:${chatRefPattern})/recent-comments(?:\\?|$)`), (route) => {
       if (route.request().method() !== "GET") return route.continue();
-      return route.fulfill({
-        json: {
-          comments: mockComments,
-          latestCommentId: mockComments.length ? mockComments[mockComments.length - 1]!.id : null,
-          oldestCommentId: mockComments.length ? mockComments[0]!.id : null,
-          hasMore: false,
-        },
-      });
+      return route.fulfill({ json: recentCommentsPayload() });
     });
     await page.route(new RegExp(`/api/issues/(?:${chatRefPattern})/chat-handoffs(?:\\?|$)`), (route) => {
       if (route.request().method() !== "GET") return route.continue();
