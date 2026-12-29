@@ -321,7 +321,8 @@ import {
   NativeWorkspaceFinalizationOwnershipLostError,
 } from "./native-runtime/native-workspace-finalization-ownership.js";
 
-import { reserveRunBudget } from "./budget-reservations.js";
+import { isRunCancellationRefusal, reserveRunBudget } from "./budget-reservations.js";
+import { readRunCancellation } from "./run-cancellation.js";
 import { accountRunCost, createCostAccountingReconciler } from "./run-cost-accounting.js";
 
 import { toolActionDeliveryService } from "./tool-action-delivery.js";
@@ -4512,6 +4513,19 @@ export function heartbeatService(
               exitedBeforeProviderTurn: err.beforeProviderTurn } },
           );
           return;
+        }
+        if (!legacyAdapterEntered && !nativeDispatchStarted && isRunCancellationRefusal(err)) {
+          const stopping = await getRun(run.id, { includeExecutionEvidence: true });
+          const requested = readRunCancellation(stopping?.resultJson);
+          const startup = parseObject(stopping?.resultJson?.startupCancellation);
+          if (stopping?.runtimeMode !== "native" && requested && !startup.budgetEnforcement) {
+            const errorCode = readNonEmptyString(startup.errorCode) ?? "cancelled";
+            await cancelRunInternal(run.id, requested.reason, {
+              expectedStatus: "running",
+              errorCode,
+              suppressImmediateRecovery: errorCode === "issue_reassigned",
+            });
+          }
         }
         if (err instanceof NativeSessionResumeScheduledError) {
           const retryMessage =

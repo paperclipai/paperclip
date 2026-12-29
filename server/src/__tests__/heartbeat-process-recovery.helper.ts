@@ -4231,6 +4231,38 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
     });
   });
 
+  it.each(["issue_reassigned", "cancelled"] as const)("settles a recorded Stop as cancelled when a legacy run is refused before dispatch: %s", async errorCode => {
+    await withTempPaperclipHome(async () => {
+      const { issueId, runId } = await seedQueuedIssueRunFixture();
+      const recordedAt = new Date().toISOString();
+      const cancellation = { source: "operator", expected: true, initiator: { type: "user", id: "responsible-user" },
+        reason: "Stopped while starting", recordedAt };
+      const originalFactory = environmentOrchestrator.environmentRunOrchestrator;
+      let stopRecorded = false;
+      const factory = vi.spyOn(environmentOrchestrator, "environmentRunOrchestrator").mockImplementation((...args) => {
+        const orchestrator = originalFactory(...args);
+        return { ...orchestrator, acquireForRun: async (...input: Parameters<typeof orchestrator.acquireForRun>) => {
+          const [stamped] = await db.update(heartbeatRuns).set({ resultJson: { cancellation,
+            startupCancellation: { requestedAt: recordedAt, errorCode, beforeNativeSelection: false } },
+          }).where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.status, "running"))).returning();
+          stopRecorded = Boolean(stamped);
+          return orchestrator.acquireForRun(...input);
+        } };
+      });
+      try {
+        const heartbeat = heartbeatService(db);
+        await heartbeat.resumeQueuedRuns();
+        await heartbeat.drainActiveRunExecutions();
+        expect(stopRecorded).toBe(true);
+        expect(mockAdapterExecute).not.toHaveBeenCalled();
+        expect(await heartbeat.getRun(runId, { includeExecutionEvidence: true })).toMatchObject({
+          status: "cancelled", errorCode, error: "Stopped while starting", resultJson: { cancellation } });
+        const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
+        expect(task.executionRunId).toBeNull();
+      } finally { factory.mockRestore(); }
+    });
+  });
+
   it.each(["projectless", "organization_only", "empty_source"] as const)("dispatches local native external chat inside the server-selected task root: %s", async placement => {
     await withTempPaperclipHome(async () => {
       const { companyId, agentId, issueId, runId } =
