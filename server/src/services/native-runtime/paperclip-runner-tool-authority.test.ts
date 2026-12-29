@@ -288,10 +288,26 @@ describe("PaperclipRunnerToolAuthority", () => {
       workspaceRoot: "/private", workspaceBridge: true, taskAttachmentRead: true, apiToolsEnabled: true, codeModeEnabled: true,
     });
     const names = authority.definitions().map(tool => tool.name);
-    expect(names).toEqual(expect.arrayContaining(["get_task_history", "write_document"]));
-    for (const tool of ["workspace_read", "request_human_input", "call_api", "read_task_attachment", "attach_record_file", "run_paperclip_script"]) {
+    expect(names).toEqual(expect.arrayContaining(["get_task_history", "write_document", "request_human_input"]));
+    const request = authority.definitions().find(tool => tool.name === "request_human_input")!;
+    expect(request.inputSchema).toMatchObject({ properties: {
+      interactionKind: { enum: ["questions", "confirmation", "checkbox", "item_verdicts"] },
+      continuationPolicy: { enum: ["wake_assignee"] },
+    } });
+    for (const tool of ["workspace_read", "request_user_input", "consume_input", "call_api", "read_task_attachment", "attach_record_file", "run_paperclip_script"]) {
       expect(names).not.toContain(tool);
       const call = { tool, callId: randomUUID(), arguments: {} };
+      await expect(authority.execute(call)).rejects.toThrow(/Claude Duet/);
+      await expect(authority.recover(call)).rejects.toThrow(/Claude Duet/);
+    }
+    for (const args of [
+      { interactionKind: "suggest_tasks" }, { interactionKind: "decision_view", payload: { html: "<p>Choose</p>" } },
+      { interactionKind: "project_git_authorization", payload: { projectId: randomUUID() } }, { interactionKind: "confirmation" },
+      { interactionKind: "confirmation", resolverPolicy: "human_only", payload: { projectGitAuthorization: {} } },
+      { interactionKind: "questions", continuationPolicy: "none", payload: { questions: [] } },
+    ]) {
+      const call = { tool: "request_human_input", callId: randomUUID(),
+        arguments: { continuationPolicy: "wake_assignee", ...args } };
       await expect(authority.execute(call)).rejects.toThrow(/Claude Duet/);
       await expect(authority.recover(call)).rejects.toThrow(/Claude Duet/);
     }

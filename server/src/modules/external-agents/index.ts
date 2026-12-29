@@ -19,7 +19,7 @@ export {
 
 export { dotRunnerBroker, createDotRunnerMcpTools, isDotBindingUnavailableReason, type DotBindingUnavailableReason } from "./dot.js";
 export { collectedDuetRuns, duetPickupStatesForRuns, duetPickupWindow, uncollectedDuetRunSql } from "./duet-pickup.js";
-export { duetDirectReadySql } from "./duet.js";
+export { assertDuetQuestion, duetDirectReadySql, withDuetQuestionGuidance } from "./duet.js";
 export { dotDirectReadySql } from "./dot-direct-readiness.js";
 
 export { notifyExternalAgentSettlement, pendingMuseTerminalBindings, type ExternalAgentSettlementScope } from "./muse-terminal-settlement.js";

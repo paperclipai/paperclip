@@ -81,6 +81,13 @@ belongs to one binding generation and only authorizes dispatch. Runner still
 enforces checkout, approval, budget, tool and completion rules. A queued
 message, an offered assignment and a saved reply are distinct states.
 
+When a decision blocks a task, Duet can save a question or human review
+using `request_human_input` with `continuationPolicy: wake_assignee`.
+Omit `resolverPolicy` for questions and set it to `human_only` for reviews.
+Cite the saved `interaction:<id>` in `paperclip_block`, then pass the
+accepted report to `paperclip_duet_finish`. Pick up the follow-up after
+someone answers. No live Claude session needs to stay open.
+
 Keep automatic wake off until a provider delivery and authenticated return
 have been demonstrated. No routine, event subscription or idle poll is
 installed by this integration. It does not expose a Runner workspace, shell,

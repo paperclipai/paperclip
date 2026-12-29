@@ -2,6 +2,7 @@ import { agents, companies, dotAgentBindings, type Db } from "@paperclipai/db";
 import { and, eq, isNull, sql, type SQLWrapper } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { z } from "zod";
+import { forbidden } from "../../errors.js";
 import { logActivity } from "../../services/activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-work-notifications.js";
 import { authorizeExternalBotBinding } from "../../services/external-bot-authority.js";
@@ -37,6 +38,36 @@ export const duetDirectTaskPolicy = {
   ready: ({ id, generation }, grantId) => duetDirectReadySql(id, grantId, generation),
   recheckReadiness: true,
 } satisfies DirectTaskPolicy;
+
+const duetQuestionKinds = ["questions", "confirmation", "checkbox", "item_verdicts"];
+export const duetQuestionGuidance =
+  "For a human blocker, reuse an active request or call request_human_input with continuationPolicy wake_assignee and a stable idempotencyKey. " +
+  "Omit resolverPolicy for questions. Use human_only for confirmations and reviews. Cite interaction:<id> from the saved request in paperclip_block evidence. " +
+  "Finish with the accepted report. The answer needs a new manual pickup.";
+
+/** A task interaction survives the turn. It does not pause the remote session
+ * or authorize access to repositories, tools, or a general-purpose UI. */
+export function withDuetQuestionGuidance<T extends { description: string; inputSchema: { properties?: object } }>(descriptor: T): T {
+  return {
+    ...descriptor,
+    description: "Save a question or human review on this task. Use payload.questionSet for questions. " + duetQuestionGuidance,
+    inputSchema: { ...descriptor.inputSchema, properties: {
+      ...descriptor.inputSchema.properties,
+      interactionKind: { enum: duetQuestionKinds },
+      continuationPolicy: { enum: ["wake_assignee"] },
+    } },
+  };
+}
+
+export function assertDuetQuestion(input: Record<string, unknown>) {
+  const kind = input.interactionKind;
+  const payload = input.payload;
+  if (typeof kind !== "string" || !duetQuestionKinds.includes(kind) || input.continuationPolicy !== "wake_assignee"
+      || (kind === "questions" ? input.resolverPolicy !== undefined : input.resolverPolicy !== "human_only")
+      || (payload && typeof payload === "object" && "projectGitAuthorization" in payload)) {
+    throw forbidden("Claude Duet supports only task questions and human reviews. " + duetQuestionGuidance);
+  }
+}
 
 export const duetInstructions =
   "Use the direct Paperclip tools for questions and ordinary task changes. Reuse the same request ID and arguments on retry. " +
