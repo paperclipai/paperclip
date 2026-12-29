@@ -313,8 +313,6 @@ async function requeuedWakeReason(db: Db, input: {
   return null;
 }
 
-// Status changes and agent checkouts also touch issues.updatedAt. Only the
-// latest actual edit can show that a person supplied a newer task brief.
 async function boardRevisedBrief(db: Db, issue: typeof issues.$inferSelect, after: string) {
   const [edit] = await db.select({
     boardEdit: sql<boolean>`
@@ -327,14 +325,12 @@ async function boardRevisedBrief(db: Db, issue: typeof issues.$inferSelect, afte
         then ${activityLog.details}->>'description' end`,
   }).from(activityLog).where(and(
     eq(activityLog.companyId, issue.companyId),
-    // Keep the partial index predicate literal for prepared statements.
     sql`${activityLog.entityType} = 'issue' AND ${activityLog.action} = 'issue.updated'
         AND (${activityLog.details}->'_previous') ? 'description'`,
     eq(activityLog.entityId, issue.id),
     gt(activityLog.createdAt, new Date(after)),
   )).orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(1);
   if (!edit?.boardEdit || !issue.description) return false;
-  // Never fall back to visible text when a marker is null, stale or signed by a previous key.
   if (edit.revision === null) return edit.legacyDescription === issue.description;
   return edit.revision === issueDescriptionRevision(issue.companyId, issue.id, issue.description);
 }
@@ -593,8 +589,6 @@ export async function buildExecutionContinuation(input: {
       ),
     )
     .orderBy(asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id));
-  // A paused run's origins stay in history. Only deliveries on this wake
-  // take precedence over a newer task brief.
   const hasWakeComment = deriveCommentId(input.context) || string(input.context.latestCommentId) ||
     (Array.isArray(input.context.commentIds) && input.context.commentIds.some((id) => string(id)));
   const [priorRuns, revisedBrief] = await Promise.all([

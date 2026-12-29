@@ -742,12 +742,10 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
         db, ...scope, agentId: agent.id, context: { wakeReason: "issue_monitor_due" }, summary: null, exposeLowTrustRaw: false,
       });
       expect((await monitor()).objective).toBe(description);
-      // Changing the server key invalidates the marker even with the same text.
       vi.stubEnv("PAPERCLIP_DECISION_SIGNING_SECRET", randomUUID());
       expect((await monitor()).objective).toBe(body);
       vi.stubEnv("PAPERCLIP_DECISION_SIGNING_SECRET", signingKey);
       expect((await monitor()).objective).toBe(description);
-      // A different brief with the exact same visible text is still a different edit.
       const visible = String(stored!.details?.description);
       expect(visible).not.toBe(description);
       await db.update(issues).set({ description: visible }).where(eq(issues.id, issue.id));

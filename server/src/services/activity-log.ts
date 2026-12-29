@@ -306,8 +306,6 @@ function buildActivityLogRow(
     const previous = input.details?._previous;
     const description = input.details?.description;
     if (previous && typeof previous === "object" && "description" in previous) {
-      // Compare the original values. Distinct paths can have identical masked text.
-      // Keep the revision on the stored row, out of live and plugin payloads.
       const revision = typeof description === "string" && description !== previous.description
         ? issueDescriptionRevision(input.companyId, input.entityId, description)
         : null;
