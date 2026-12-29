@@ -4467,11 +4467,17 @@ async function removeStaleSkillCopies(target: string): Promise<void> {
 async function prepareStaleSkillCopiesDir(target: string): Promise<string | null> {
   const root = path.join(path.dirname(target), STALE_SKILL_COPIES_DIR);
   const dir = staleSkillCopiesDir(target);
-  await fs.mkdir(root).catch(() => {});
-  if (!(await realDirectory(root))) return null;
-  await fs.mkdir(dir).catch(() => {});
-  if (!(await realDirectory(dir))) return null;
-  return dir;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    await fs.mkdir(root).catch(() => {});
+    if (!(await realDirectory(root))) return null;
+    const lostRoot = await fs.mkdir(dir).then(
+      () => false,
+      (err: NodeJS.ErrnoException) => err.code === "ENOENT",
+    );
+    if (await realDirectory(dir)) return dir;
+    if (!lostRoot) return null;
+  }
+  return null;
 }
 
 async function restoreStaleSkillCopy(copy: string, target: string): Promise<void> {

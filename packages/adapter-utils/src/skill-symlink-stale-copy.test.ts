@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ensurePaperclipSkillSymlink,
   materializePaperclipSkillCopy,
@@ -11,6 +11,7 @@ import {
 const cleanupRoots: string[] = [];
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   await Promise.all(
     cleanupRoots.splice(0).map((root) => fs.rm(root, { recursive: true, force: true })),
   );
@@ -56,6 +57,28 @@ describe("ensurePaperclipSkillSymlink vs a stale materialized copy", () => {
     expect(await fs.readlink(target)).toBe(source);
     expect(await fs.readFile(path.join(target, "SKILL.md"), "utf8")).toBe("REAL CONTENT\n");
     expect(await fs.readdir(path.dirname(target))).toEqual([path.basename(target)]);
+  });
+
+  it("still repairs when another repair removes the shared stale-copies directory mid-preparation", async () => {
+    const root = await makeRoot();
+    const { source, target } = await makeStaleCopy(root);
+    const staleRoot = path.join(path.dirname(target), ".paperclip-stale-skill-copies");
+    const perSkillDir = path.join(staleRoot, path.basename(target));
+    const realMkdir = fs.mkdir.bind(fs);
+    let removed = 0;
+    vi.spyOn(fs, "mkdir").mockImplementation(async (dir, options) => {
+      if (dir === perSkillDir && removed === 0) {
+        removed += 1;
+        await fs.rmdir(staleRoot);
+      }
+      return realMkdir(dir, options);
+    });
+
+    const result = await ensurePaperclipSkillSymlink(source, target);
+    expect(removed).toBe(1);
+    expect(result).toBe("repaired");
+    expect((await fs.lstat(target)).isSymbolicLink()).toBe(true);
+    expect(await fs.readFile(path.join(target, "SKILL.md"), "utf8")).toBe("REAL CONTENT\n");
   });
 
   it("keeps the stale copy when the link cannot be created", async () => {
