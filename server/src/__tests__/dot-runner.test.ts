@@ -845,6 +845,7 @@ describe("durable Dot Runner integration", () => {
         expect(tool).toBeDefined();
         expect(Object.hasOwn(tool?.inputSchema.properties ?? {}, "includeAssignment")).toBe(provider === "grok_bot");
       }
+      expect(Object.hasOwn(workTool?.inputSchema.properties ?? {}, "receiptOnly")).toBe(provider === "grok_bot");
       const finishTool = definitions.find(tool => tool.name === `${toolPrefix}_finish`);
       const capabilities = await f.broker.capabilities(f.principal);
       if (provider === "grok_bot") {
@@ -884,7 +885,7 @@ describe("durable Dot Runner integration", () => {
     } finally { await db.update(heartbeatRuns).set({ status: "cancelled" }).where(eq(heartbeatRuns.id, holding.run.id)); }
   });
 
-  it.each(["offered", "revoked", "queued"])("checks the original Grok intake when pickup is %s", async pickupState => {
+  it.each(["offered", "late", "revoked", "queued"])("checks the original Grok intake when pickup is %s", async pickupState => {
     const f = await fixture({ provider: "grok_bot" }), holding = await offeredWork(f);
     await db.update(companies).set({ defaultResponsibleUserId: f.userId }).where(eq(companies.id, f.company.id));
     await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() }).where(eq(heartbeatRuns.id, holding.run.id));
@@ -895,33 +896,57 @@ describe("durable Dot Runner integration", () => {
     const observeOffer = vi.spyOn(signals, "observe");
     const commitOffer = vi.spyOn(signals, "committed");
     try {
-      const initial = (await requestTurn()).result as { runId: string; issueId: string };
-      expect(initial).toMatchObject({ status: "requested", runId: expect.any(String), assignment: null });
+      const initial = (await requestTurn()).result as {
+        runId: string; issueId: string; pickupCall: { name: string; arguments: { issueId: string; requestId: string } };
+      };
+      expect(initial).toMatchObject({ status: "requested", runId: expect.any(String), assignment: null,
+        taskUrl: new URL(`/${f.principal.company.issuePrefix}/issues/${initial.issueId}`, f.principal.grant.resource).href,
+        retryAfterMs: 3_000,
+        message: expect.stringContaining("Do not drop receiptOnly from pickupCall."),
+      });
+      expect(initial.pickupCall).toEqual({ name: "paperclip_grok_request_work",
+        arguments: { issueId: initial.issueId, requestId: input.requestId, includeAssignment: true, receiptOnly: true },
+      });
+      const pickup = () => tools.callTool(f.principal, initial.pickupCall.name, initial.pickupCall.arguments);
       await db.update(dotRunnerAssignments).set({ status: "settled" }).where(eq(dotRunnerAssignments.id, holding.assignment.id));
       await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, holding.run.id));
       if (pickupState === "queued") {
-        await expect(requestTurn()).resolves.toMatchObject({ result: { runId: initial.runId,
-          status: "requested", admissionStatus: "queued", assignment: null,
+        await expect(pickup()).resolves.toMatchObject({ result: { runId: initial.runId,
+          status: "requested", admissionStatus: "queued", assignment: null, pickupCall: initial.pickupCall,
         } });
+        for (const mismatch of [{ requestId: randomUUID() }, { issueId: randomUUID() }]) {
+          await expect(tools.callTool(f.principal, initial.pickupCall.name, { ...initial.pickupCall.arguments, ...mismatch }))
+            .rejects.toThrow("No matching work receipt");
+        }
+        expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, f.agent.id))).toHaveLength(1);
         return;
       }
       const normalizedSessionId = randomUUID();
       await db.update(issues).set({ executionRunId: initial.runId }).where(eq(issues.id, initial.issueId));
-      await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date(), runtimeMode: "native", driverKind: "grok_bot_mcp",
+      await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date(Date.now() - (pickupState === "late" ? 16_000 : 0)),
+        runtimeMode: "native", driverKind: "grok_bot_mcp",
         nativeIssueId: initial.issueId, nativeSessionId: normalizedSessionId, nativePhase: "observed" }).where(eq(heartbeatRuns.id, initial.runId));
       await db.insert(nativeRunFinalizations).values({ runId: initial.runId, companyId: f.company.id,
         issueId: initial.issueId, phase: "running", controllerGeneration: 1, leaseExpiresAt: new Date(Date.now() + 60_000) });
       const port = f.broker.port({ binding: { companyId: f.company.id, agentId: f.agent.id, runId: initial.runId },
         provider: { kind: "grok_bot", binding: f.snapshot } });
-      const pickup = tools.callTool(f.principal, "paperclip_grok_request_turn", { ...input, includeAssignment: true });
+      if (pickupState === "late") {
+        await expect(pickup()).resolves.toMatchObject({ result: { status: "requested", admissionStatus: "running",
+          runId: initial.runId, assignment: null, pickupCall: initial.pickupCall,
+        } });
+      }
+      const checkOriginalTurn = () => tools.callTool(f.principal, "paperclip_grok_request_turn", { ...input, includeAssignment: true });
+      const pendingPickup = pickupState === "offered" ? checkOriginalTurn() : pickupState === "revoked" ? pickup() : undefined;
       let pickupSettled = false;
-      void pickup.then(() => { pickupSettled = true; }, () => { pickupSettled = true; });
-      await vi.waitFor(() => expect(observeOffer.mock.calls).toEqual([[initial.runId]]), { timeout: 10_000 });
-      await delay(2_000); // test-budget:allow-sleep: Exercise the running startup wait beyond the real 1.5-second admission grace.
+      if (pendingPickup) {
+        void pendingPickup.then(() => { pickupSettled = true; }, () => { pickupSettled = true; });
+        await vi.waitFor(() => expect(observeOffer.mock.calls).toEqual([[initial.runId]]), { timeout: 10_000 });
+        await delay(2_000); // test-budget:allow-sleep: Exercise the running startup wait beyond the real 1.5-second admission grace.
+      }
       if (pickupState === "revoked") {
         expect(pickupSettled).toBe(false);
         await db.update(mcpOauthGrants).set({ revokedAt: new Date() }).where(eq(mcpOauthGrants.id, f.principal.grant.id));
-        await expect(pickup).rejects.toThrow("Agent connection authority is unavailable");
+        await expect(pendingPickup).rejects.toThrow("Agent connection authority is unavailable");
         return;
       }
       await port.dispatch({ sourceEventId: randomUUID(), payload: {
@@ -932,10 +957,21 @@ describe("durable Dot Runner integration", () => {
       const [assignment] = await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.runId, initial.runId));
       expect(assignment?.status).toBe("offered");
       expect(await db.select().from(grokBotDispatches).where(eq(grokBotDispatches.assignmentId, assignment!.id))).toHaveLength(0);
-      await expect(pickup).resolves.toMatchObject({ result: { runId: initial.runId, issueId: initial.issueId,
+      if (pickupState === "late") {
+        await expect(tools.callTool(f.principal, "paperclip_grok_inbox", { after: 0 })).resolves.toMatchObject({ result: {
+          items: expect.arrayContaining([expect.objectContaining({ kind: "assignment", assignmentId: assignment!.id,
+            references: expect.objectContaining({ runId: initial.runId }),
+          })]),
+        } });
+      }
+      const offer = await f.broker.read(f.principal, assignment!.id);
+      expect((await (pendingPickup ?? pickup())).result).toMatchObject({ runId: initial.runId,
         assignment: { id: assignment!.id, status: "offered" },
-        offer: await f.broker.read(f.principal, assignment!.id),
-      } });
+        offer,
+      });
+      if (pickupState === "late") {
+        await expect(checkOriginalTurn()).resolves.toMatchObject({ result: { runId: initial.runId, issueId: initial.issueId, offer } });
+      }
       const requestWork = () => tools.callTool(f.principal, "paperclip_grok_request_work", { requestId: input.requestId, issueId: initial.issueId });
       await expect(requestWork()).resolves.toMatchObject({ result: { runId: initial.runId,
         assignment: { id: assignment!.id, status: "offered" },
@@ -949,16 +985,20 @@ describe("durable Dot Runner integration", () => {
         offer: await f.broker.read(f.principal, assignment!.id),
       });
       await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, initial.issueId));
-      const released = (await readWork()).result;
+      const released = (await pickup()).result;
       expect(released).toMatchObject({ assignment: null, offerAvailable: false });
       expect(released).not.toHaveProperty("offer");
       await db.update(dotRunnerAssignments).set({ status: "settled" }).where(eq(dotRunnerAssignments.id, assignment!.id));
       await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, initial.runId));
-      await expect(requestTurn()).resolves.toMatchObject({ result: { runId: initial.runId,
+      const completed = (await pickup()).result;
+      expect(completed).toMatchObject({ runId: initial.runId,
         status: "admission_completed", admissionStatus: "succeeded", assignment: null,
-      } });
+      });
+      expect(completed).not.toHaveProperty("pickupCall");
       expect(await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, f.agent.id),
         eq(agentWakeupRequests.idempotencyKey, `dot-work:${f.snapshot.bindingId}:${f.snapshot.bindingGeneration}:${input.requestId}`)))).toHaveLength(1);
+      expect(await db.select().from(issues).where(and(eq(issues.companyId, f.company.id),
+        eq(issues.originId, `dot-intake:${f.snapshot.bindingId}:${f.snapshot.bindingGeneration}:${input.requestId}`)))).toHaveLength(1);
     } finally {
       observeOffer.mockRestore();
       commitOffer.mockRestore();
@@ -976,8 +1016,9 @@ describe("durable Dot Runner integration", () => {
       status: "cancelled", payload: { issueId: task!.id, dotRequestId: requestId },
       idempotencyKey: `dot-work:${f.snapshot.bindingId}:${f.snapshot.bindingGeneration}:${requestId}`,
       finishedAt: new Date(), error: "issue_closed_before_start" });
-    await expect(createDotRunnerMcpTools(db).callTool(f.principal, "paperclip_grok_request_work", { issueId: task!.id, requestId }))
-      .resolves.toMatchObject({ result: { runId: null, status: "admission_failed", admissionStatus: "cancelled", assignment: null } });
+    const response = await createDotRunnerMcpTools(db).callTool(f.principal, "paperclip_grok_request_work", { issueId: task!.id, requestId, receiptOnly: true });
+    expect(response.result).toMatchObject({ runId: null, status: "admission_failed", admissionStatus: "cancelled", assignment: null });
+    expect(response.result).not.toHaveProperty("pickupCall");
     expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agent.id))).toHaveLength(0);
   });
 
