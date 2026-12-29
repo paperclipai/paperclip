@@ -100,7 +100,6 @@ describe("historical task questions", () => {
       expect(history).toMatchObject({ comments: [], taskQuestionContext: {
         questions: [{ id: f.question.id, title: "Enable configuration", kind: "ask_user_questions" }], truncated: false } });
     }
-    // Once nothing is waiting for an answer, the history stays as small as before.
     await db.update(issueThreadInteractions).set({ status: "answered", resolvedAt: new Date() })
       .where(eq(issueThreadInteractions.id, f.question.id));
     for (const history of await read()) expect(history).not.toHaveProperty("taskQuestionContext");

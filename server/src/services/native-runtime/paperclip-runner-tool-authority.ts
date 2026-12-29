@@ -1624,7 +1624,8 @@ export class PaperclipRunnerToolAuthority {
           commentIds = [...new Set(input.commentIds.map(requiredUuid))];
         }
         const limit = commentIds?.length ?? boundedLimit(input.limit, 50, this.binding.museRuntime ? 200 : 100);
-        const comments = await this.db.select({
+        const questionContextRead = taskHistoryQuestionContext(this.db, { ...this.binding, conversationMode: isConversation(context.issue) });
+        const commentsRead = this.db.select({
           id: issueComments.id,
           body: issueComments.body,
           origin: issueComments.origin,
@@ -1644,14 +1645,14 @@ export class PaperclipRunnerToolAuthority {
           ))
           .orderBy(desc(issueComments.createdAt))
           .limit(limit);
-        // Recording the read, classifying arrivals and reading open questions touch different rows.
-        const [, arrived, questionContext] = await Promise.all([
+        const [comments, questionContext] = await Promise.all([commentsRead, questionContextRead]);
+        // Recording the read and classifying arrivals touch different rows.
+        const [, arrived] = await Promise.all([
           recordTaskHistoryRead(this.db, { companyId: this.binding.companyId, agentId: this.binding.agentId,
             runId: this.binding.runId, comments }).catch(error =>
             logger.warn({ err: error, runId: this.binding.runId }, "could not record the task history a run read")),
           commentsArrivedDuringRun(this.db, { companyId: this.binding.companyId,
             runId: this.binding.runId, agentId: this.binding.agentId, comments }).catch(() => [] as string[]),
-          taskHistoryQuestionContext(this.db, { ...this.binding, conversationMode: isConversation(context.issue) }),
         ]);
         // Allocate the response-wide schemaBlocks byte budget newest-first so
         // recent comments retain full blocks and older comments report truncation
