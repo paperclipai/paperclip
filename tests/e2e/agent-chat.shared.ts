@@ -150,7 +150,8 @@ export async function setup(
   };
 }
 export async function send(page: Page, value: unknown) {
-  await page
+  const main = page.locator("#main-content");
+  await main
     .getByTestId("task-chat-composer-input")
     .last()
     .locator('[contenteditable="true"],textarea')
@@ -160,7 +161,7 @@ export async function send(page: Page, value: unknown) {
         ? value
         : `fixture:${Buffer.from(JSON.stringify(value)).toString("base64url")}`,
     );
-  await page.getByTestId("task-chat-composer-send").last().click();
+  await main.getByTestId("task-chat-composer-send").last().click();
 }
 export async function idle(
   request: APIRequestContext,

@@ -18,7 +18,7 @@ export function turnMessageId(context: Record<string, unknown> | null) {
 const words = (text: string) => new Set(text.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? []);
 
 export async function handoffSourceMessage(db: Connection, scope: { companyId: string; issueId: string },
-  run: { contextSnapshot: Record<string, unknown> | null; resultJson: Record<string, unknown> | null }, task: { title: string; description: string | null }) {
+  run: { contextSnapshot: Record<string, unknown> | null; resultJson: Record<string, unknown> | null }, task: { title: string; description: string | null }, answered: string | null = null) {
   const current = turnMessageId(run.contextSnapshot);
   const batch = run.contextSnapshot?.wakeCommentIds;
   const steered = run.resultJson?.queuedSteeringAcknowledgements;
@@ -26,13 +26,16 @@ export async function handoffSourceMessage(db: Connection, scope: { companyId: s
     ...(Array.isArray(batch) ? batch : []), ...(steered && typeof steered === "object" ? Object.keys(steered) : [])])]
     .filter((id): id is string => typeof id === "string" && isUuidLike(id));
   if (ids.length < 2) return findLiveComment(db, scope, current);
-  const [messages, claims] = await Promise.all([
+  const [turnMessages, claims] = await Promise.all([
     db.select({ id: issueComments.id, body: issueComments.body }).from(issueComments)
       .where(and(inArray(issueComments.id, ids), eq(issueComments.issueId, scope.issueId), eq(issueComments.companyId, scope.companyId),
         eq(issueComments.authorType, "user"), isNull(issueComments.deletedAt))).orderBy(issueComments.createdAt, issueComments.id),
     db.selectDistinct({ id: chatTaskHandoffs.sourceCommentId }).from(chatTaskHandoffs)
       .where(and(eq(chatTaskHandoffs.companyId, scope.companyId), inArray(chatTaskHandoffs.sourceCommentId, ids))),
   ]);
+  const answeredAt = turnMessages.findIndex(message => message.id === answered);
+  const messages = turnMessages.slice(answeredAt + 1);
+  if (!messages.length && answeredAt >= 0) return answered;
   const taskWords = words(`${task.title} ${task.description ?? ""}`), titleWords = words(task.title);
   const claimed = new Set(claims.map(row => row.id));
   const inOthers = (id: string, word: string) => messages.some(message => message.id !== id && words(message.body).has(word));
@@ -41,7 +44,8 @@ export async function handoffSourceMessage(db: Connection, scope: { companyId: s
   if (unclaimed.length === 1) return unclaimed[0]!.id;
   const ranked = messages.map(message => ({ id: message.id, shared: [...words(message.body)].filter(word => taskWords.has(word)).length }))
     .sort((a, b) => b.shared - a.shared);
-  return ranked[0]?.shared ? ranked[0].id : findLiveComment(db, scope, current);
+  if (ranked[0]?.shared) return ranked[0].id;
+  return answeredAt >= 0 ? messages.at(-1)!.id : findLiveComment(db, scope, current);
 }
 
 export async function findLiveComment(db: Connection, scope: { companyId: string; issueId: string }, commentId: string | null) {
@@ -64,7 +68,7 @@ export async function agentReplyTarget(db: Connection, scope: { companyId: strin
   const reported = context?.chatCompletionDeliveryIds;
   const deliveryIds = Array.isArray(reported) ? reported.filter((id): id is string => typeof id === "string" && isUuidLike(id)) : [];
   if (deliveryIds.length) {
-    const sources = await db.selectDistinct({ id: chatTaskHandoffs.sourceCommentId }).from(chatCompletionDeliveries)
+    const sources = await db.selectDistinct({ id: sql<string | null>`coalesce(${chatTaskHandoffs.latestSourceCommentId}, ${chatTaskHandoffs.sourceCommentId})` }).from(chatCompletionDeliveries)
       .innerJoin(chatTaskHandoffs, eq(chatTaskHandoffs.taskId, chatCompletionDeliveries.taskId))
       .where(and(eq(chatCompletionDeliveries.companyId, scope.companyId), inArray(chatCompletionDeliveries.id, deliveryIds)));
     return sources.length === 1 ? findLiveComment(db, scope, sources[0]!.id) : null;

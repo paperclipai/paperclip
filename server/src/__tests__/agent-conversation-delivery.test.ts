@@ -7,6 +7,7 @@ import { saveChatSettings } from "../services/chat-settings.js";
 import { deliverConversationComments, heldConversationComments, undeliveredConversationComments } from "../services/agent-conversations.js";
 import { conversationDecisionReceiptsService } from "../services/conversation-decision-receipts.js";
 import { chatCompletionDeliveryService, followTaskFromChat, prepareChatCompletionTurn } from "../services/chat-completion-delivery.js";
+import { agentReplyTarget } from "../services/comment-replies.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
@@ -370,6 +371,80 @@ const support = await getEmbeddedPostgresTestSupport();
       await work.service.sweepPending({ companyId: work.companyId, taskId: work.running.id });
       expect(work.wakeup).toHaveBeenCalledExactlyOnceWith(work.agentId, expect.objectContaining({
         payload: { issueId: work.chat.id, chatCompletionDeliveryIds: [held!.id] } }));
+    });
+
+    async function followUp(work: Awaited<ReturnType<typeof handedOffWork>>, tasks: string[]) {
+      const { companyId, agentId, chat } = work;
+      const [message] = await db.insert(issueComments).values({ companyId, issueId: chat.id, authorUserId: "local-board", body: "Add a short intro." }).returning();
+      const [turn] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "succeeded", invocationSource: "automation",
+        contextSnapshot: { issueId: chat.id, conversationSessionGeneration: 0, wakeCommentId: message!.id } }).returning();
+      for (const id of tasks) {
+        const [task] = await db.select().from(issues).where(eq(issues.id, id));
+        await db.transaction(tx => followTaskFromChat(tx, task!, { agentId, runId: turn!.id }));
+      }
+      return message!;
+    }
+
+    it("sends the result of a follow-up at once, as a reply to the follow-up", async () => {
+      const work = await handedOffWork();
+      const message = await followUp(work, [work.finished.id]);
+      await work.finish(work.finished.id);
+      await work.service.sweepPending();
+      expect(work.wakeup).toHaveBeenCalledOnce();
+      expect(await db.select().from(chatTaskHandoffs).where(eq(chatTaskHandoffs.taskId, work.finished.id)))
+        .toMatchObject([{ sourceCommentId: expect.not.stringMatching(message.id), latestSourceCommentId: message.id }]);
+      const [delivery] = await work.rows();
+      const [report] = await db.insert(heartbeatRuns).values({ companyId: work.companyId, agentId: work.agentId, status: "running",
+        invocationSource: "automation", contextSnapshot: { issueId: work.chat.id, chatCompletionDeliveryIds: [delivery!.id] } }).returning();
+      expect(await agentReplyTarget(db, { companyId: work.companyId, issueId: work.chat.id }, report!.id)).toBe(message.id);
+    });
+
+    it.each(["running", "still waiting for its run"])("waits for both tasks when one follow-up went to both and the other is %s", async other => {
+      const work = await handedOffWork();
+      await followUp(work, [work.finished.id, work.running.id]);
+      if (other !== "running") {
+        await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, work.run.id));
+        await db.insert(agentWakeupRequests).values({ companyId: work.companyId, agentId: work.agentId, source: "automation",
+          status: "deferred_issue_execution", payload: { issueId: work.running.id } });
+      }
+      await work.finish(work.finished.id);
+      await work.service.sweepPending();
+      expect(work.wakeup).not.toHaveBeenCalled();
+      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, work.run.id));
+      await db.delete(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, work.companyId));
+      await work.finish(work.running.id);
+      await db.update(chatCompletionDeliveries).set({ nextAttemptAt: minutesAgo(1) }).where(eq(chatCompletionDeliveries.companyId, work.companyId));
+      await work.service.sweepPending({ companyId: work.companyId, taskId: work.running.id });
+      expect(work.wakeup).toHaveBeenCalledOnce();
+    });
+
+    it("takes the later message when a follow-up reaches the turn that started the task", async () => {
+      const { companyId, agentId, chat, comment } = await fixture("idle");
+      await db.update(issueComments).set({ body: "Write a guide for the pottery museum with opening hours.", authorType: "user", createdAt: minutesAgo(3) }).where(eq(issueComments.id, comment.id));
+      const [intro, prices] = await db.insert(issueComments).values(["Add a short intro.", "And the pottery museum ticket prices."].map((body, index) => ({
+        companyId, issueId: chat.id, authorUserId: "local-board", authorType: "user" as const, body, createdAt: minutesAgo(2 - index) }))).returning();
+      const [task] = await db.insert(issues).values({ companyId, title: "Write the pottery museum guide", description: "With opening hours.", status: "todo", assigneeAgentId: agentId }).returning();
+      await db.insert(chatTaskHandoffs).values({ taskId: task!.id, companyId, conversationId: chat.id, agentId, sessionGeneration: 0, sourceCommentId: comment.id });
+      const [turn] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", invocationSource: "automation",
+        contextSnapshot: { issueId: chat.id, conversationSessionGeneration: 0, wakeCommentId: comment.id } }).returning();
+      for (const [steered, latest] of [[[], comment.id], [[intro!.id], intro!.id], [[intro!.id], intro!.id], [[intro!.id, prices!.id], prices!.id]] as const) {
+        await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: Object.fromEntries(steered.map(id => [id, { status: "acknowledged" }])) } })
+          .where(eq(heartbeatRuns.id, turn!.id));
+        await db.transaction(tx => followTaskFromChat(tx, task!, { agentId, runId: turn!.id }));
+        expect(await db.select().from(chatTaskHandoffs).where(eq(chatTaskHandoffs.taskId, task!.id)))
+          .toMatchObject([{ sourceCommentId: comment.id, latestSourceCommentId: latest }]);
+      }
+    });
+
+    it("holds a result while the follow-up still waits for its run", async () => {
+      const work = await handedOffWork();
+      await followUp(work, [work.finished.id]);
+      await db.insert(agentWakeupRequests).values({ companyId: work.companyId, agentId: work.agentId, source: "automation",
+        status: "deferred_issue_execution", payload: { issueId: work.finished.id } });
+      await work.finish(work.finished.id);
+      await work.service.sweepPending();
+      expect(work.wakeup).not.toHaveBeenCalled();
+      expect(await work.rows()).toMatchObject([{ status: "pending", heldFor: "conversation" }]);
     });
 
     it("releases a held result when the person cancels the last running task", async () => {
