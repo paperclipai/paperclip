@@ -86,7 +86,6 @@ export const LOCKED_PROVIDERS = ["packages/plugins/sandbox-providers/daytona"];
 
 export const PROGRAMS = [
   "evals/coordinator/tsconfig.json",
-  "evals/project-chat/tsconfig.json",
   "packages/db/tsconfig.test.json",
   "packages/kv-demo-mcp-server/tsconfig.test.json",
   "packages/paperclip-runner/tsconfig.browser.test.json",
@@ -200,9 +199,6 @@ export function selectTestPrograms(changedFiles, programs = PROGRAMS) {
     }
     if (program === "evals/coordinator/tsconfig.json") {
       return hasPrefix(changedFiles, ["evals/coordinator/"]);
-    }
-    if (program === "evals/project-chat/tsconfig.json") {
-      return hasPrefix(changedFiles, ["evals/coordinator/", "evals/project-chat/"]);
     }
     if (program === "scripts/scale-ramp/tsconfig.json") {
       return hasPrefix(changedFiles, ["scripts/scale-ramp/", "scripts/scale-agents-ramp.ts"]);

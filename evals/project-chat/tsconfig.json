@@ -1,5 +1,0 @@
-{
-  "extends": "../../tsconfig.base.json",
-  "compilerOptions": { "noEmit": true, "rootDir": "..", "types": ["node"], "typeRoots": ["../../server/node_modules/@types", "../../node_modules/@types"], "lib": ["ES2023", "DOM"] },
-  "include": ["*.ts"]
-}

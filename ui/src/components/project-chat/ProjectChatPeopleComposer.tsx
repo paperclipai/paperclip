@@ -56,16 +56,21 @@ export function ProjectChatPeopleComposer({ mobile }: { mobile: boolean }) {
   const { companyId, projectId } = identity;
   const send = async (submitted: string) => {
     const body = submitted.trim();
-    const current = attempt?.body === body ? attempt : { id: createUuid(), body };
+    const edited = attempt !== null && attempt.body !== body;
+    const current = attempt ?? { id: createUuid(), body };
     keepAttempt(current);
     try {
-      await projectsApi.postChatMessage(projectId, { body, clientRequestId: current.id });
+      await projectsApi.postChatMessage(projectId, { body: current.body, clientRequestId: current.id });
     } catch (error) {
       if (classifySendFailure(error) === "rejected") keepAttempt(null);
       throw error;
     }
     keepAttempt(null);
-    setValue((current) => (current.startsWith(submitted) ? current.slice(submitted.length).trimStart() : current));
+    if (edited) {
+      pushToast({ title: "Your earlier message was sent without the changes", body: "The changed text is still in the composer. Send it if you still need it.", tone: "info" });
+    } else {
+      setValue((latest) => (latest.startsWith(submitted) ? latest.slice(submitted.length).trimStart() : latest));
+    }
     void queryClient.invalidateQueries({ queryKey: queryKeys.projectChat.timeline(companyId, projectId) });
   };
   return (

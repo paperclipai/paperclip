@@ -1821,10 +1821,9 @@ function invalidateProjectChatTimelines(
   payload: Record<string, unknown>,
 ) {
   if (typeof queryClient.getQueryCache !== "function") return;
-  const details = readRecord(payload.details);
   const entityId = readString(payload.entityId);
   const issueId = readString(payload.issueId) ?? (readString(payload.entityType) === "issue" ? entityId : null);
-  const projectId = readString(payload.entityType) === "project" ? entityId : readString(details?.conversationProjectId);
+  const projectId = readString(payload.entityType) === "project" ? entityId : readString(payload.conversationProjectId);
   const queries = queryClient.getQueryCache().findAll({
     queryKey: queryKeys.projectChat.all(companyId),
     predicate: ({ queryKey, state }) => {

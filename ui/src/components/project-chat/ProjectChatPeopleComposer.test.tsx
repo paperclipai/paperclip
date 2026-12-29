@@ -78,3 +78,19 @@ it("frees the recipient when the server refuses the message or the person clears
   await send();
   expect(new Set(requestIds()).size).toBe(3);
 });
+
+it("confirms the first message before it sends changed text", async () => {
+  type("Lunch at 12?");
+  post.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+  await send();
+  type("Lunch at 1?");
+  post.mockResolvedValue({} as never);
+  await send();
+  expect(creation).toMatchObject({ value: "Lunch at 1?", awaitingConfirmation: false });
+  await send();
+  expect(creation.value).toBe("");
+  expect(post.mock.calls.map(([, message]) => message.body)).toEqual(["Lunch at 12?", "Lunch at 12?", "Lunch at 1?"]);
+  const [first, second, third] = requestIds();
+  expect(second).toBe(first);
+  expect(third).not.toBe(first);
+});

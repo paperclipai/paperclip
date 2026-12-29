@@ -120,3 +120,33 @@ describe("LiveUpdatesProvider notices about conversations in an open project cha
     expect(activity("lane-sam", "/PAP/projects/website")).toBe(false);
   });
 });
+
+describe("LiveUpdatesProvider timelines of open project chats", () => {
+  it("refresh for a conversation that the page does not know yet, and only in its project", () => {
+    const client = new QueryClient();
+    const timeline = (projectId: string) => queryKeys.projectChat.timeline("company-1", projectId);
+    for (const action of ["issue.conversation_opened", "issue.comment_added"]) {
+      for (const projectId of ["project-a", "project-b"]) {
+        client.setQueryData(timeline(projectId), { pages: [{ lanes: [], entries: [], nextCursor: null }], pageParams: [null] });
+      }
+      __liveUpdatesTestUtils.handleLiveEvent(
+        client,
+        "company-1",
+        "/PAP/projects/project-a",
+        {
+          id: 1,
+          companyId: "company-1",
+          type: "activity.logged",
+          createdAt: "2026-12-29T19:50:00.000Z",
+          payload: { action, entityType: "issue", entityId: "new-lane", conversationProjectId: "project-a" },
+        },
+        () => null,
+        makeToastGate(),
+        { userId: "user-1", agentId: null },
+      );
+      expect(client.getQueryState(timeline("project-a"))?.isInvalidated).toBe(true);
+      expect(client.getQueryState(timeline("project-b"))?.isInvalidated).toBe(false);
+    }
+    client.clear();
+  });
+});

@@ -54,7 +54,7 @@ const text = { type: "string" } as const;
 const object = (properties: Record<string, unknown>) => ({ type: "object", properties, required: Object.keys(properties), additionalProperties: false });
 const score = { type: "integer", enum: [1, 2, 3, 4, 5] };
 
-export async function ask<T>(prompt: string, schema: object, role = ROLE): Promise<T> {
+async function ask<T>(prompt: string, schema: object): Promise<T> {
   const key = process.env.ANTHROPIC_API_KEY?.trim();
   if (!key) throw new Error("The judge needs ANTHROPIC_API_KEY");
   let problem = "";
@@ -64,7 +64,7 @@ export async function ask<T>(prompt: string, schema: object, role = ROLE): Promi
       method: "POST", signal: AbortSignal.timeout(240_000),
       headers: { "content-type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01" },
       body: JSON.stringify({
-        model: JUDGE_MODEL, max_tokens: 16_000, system: role, messages: [{ role: "user", content: prompt }],
+        model: JUDGE_MODEL, max_tokens: 16_000, system: ROLE, messages: [{ role: "user", content: prompt }],
         output_config: { effort: "medium", format: { type: "json_schema", schema } },
       }),
     });

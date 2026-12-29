@@ -14,6 +14,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import type { ProjectChatLane, ProjectChatTimelineEntry, ProjectChatTimelinePage } from "@paperclipai/shared";
+import { inUuidArray } from "../database-id-filter.js";
 import { conflict, notFound } from "../errors.js";
 import { persistActivity, publishActivity } from "./activity-log.js";
 import { isConversationReset } from "./agent-conversations.js";
@@ -151,7 +152,7 @@ async function loadNames(db: Db, companyId: string, rows: Array<{ authorAgentId:
   const userIds = [...new Set(rows.flatMap((row) => row.authorUserId ?? []))];
   const [agentRows, userRows] = await Promise.all([
     agentIds.length ? db.select({ id: agents.id, name: agents.name }).from(agents)
-      .where(and(eq(agents.companyId, companyId), inArray(agents.id, agentIds))) : [],
+      .where(and(eq(agents.companyId, companyId), inUuidArray(agents.id, agentIds))) : [],
     userIds.length ? db.select({ id: authUsers.id, name: authUsers.name }).from(authUsers).where(inArray(authUsers.id, userIds)) : [],
   ]);
   const agentNames = new Map(agentRows.map((row) => [row.id, row.name]));
@@ -169,8 +170,8 @@ async function loadReplyTargets(db: Db, companyId: string, rows: RawEntry[]) {
     id: issueComments.id, laneId: issueComments.issueId, body: issueComments.body,
     authorAgentId: issueComments.authorAgentId, authorUserId: issueComments.authorUserId,
   }).from(issueComments).where(and(
-    eq(issueComments.companyId, companyId), inArray(issueComments.issueId, laneIds),
-    inArray(issueComments.id, commentIds), isNull(issueComments.deletedAt), isNull(issueComments.undoneAt),
+    eq(issueComments.companyId, companyId), inUuidArray(issueComments.issueId, laneIds),
+    inUuidArray(issueComments.id, commentIds), isNull(issueComments.deletedAt), isNull(issueComments.undoneAt),
   ));
 }
 
@@ -182,7 +183,7 @@ async function loadAttachments(db: Db, companyId: string, commentIds: string[]) 
     filename: assets.originalFilename, contentType: assets.contentType,
   }).from(issueAttachments)
     .innerJoin(assets, eq(assets.id, issueAttachments.assetId))
-    .where(and(eq(issueAttachments.companyId, companyId), inArray(issueAttachments.issueCommentId, commentIds)))
+    .where(and(eq(issueAttachments.companyId, companyId), inUuidArray(issueAttachments.issueCommentId, commentIds)))
     .orderBy(issueAttachments.createdAt, issueAttachments.id);
   for (const { commentId, ...row } of rows) {
     const list = byComment.get(commentId!) ?? [];
@@ -212,7 +213,7 @@ export async function listProjectChatTimeline(db: Db, input: {
       laneId: issueThreadInteractions.issueId, count: sql<number>`count(*)::int`.mapWith(Number),
     }).from(issueThreadInteractions).where(and(
       eq(issueThreadInteractions.companyId, companyId),
-      inArray(issueThreadInteractions.issueId, laneIds),
+      inUuidArray(issueThreadInteractions.issueId, laneIds),
       eq(issueThreadInteractions.status, "pending"),
     )).groupBy(issueThreadInteractions.issueId) : [],
   ]);
