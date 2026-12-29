@@ -145,6 +145,7 @@ export interface TaskChatMessageItem {
   sourceTask?: TaskChatLinkedTask;
   replyTo?: TaskChatReplyTarget;
   reactions?: import("@paperclipai/shared").CommentReaction[];
+  referencedAttachments?: readonly import("@paperclipai/shared").IssueCommentReferencedAttachment[];
   questionReceipt?: import("@paperclipai/shared").AskUserQuestionsInteraction;
   origin?: "comment" | "fast_response";
   hasContinuation?: boolean;

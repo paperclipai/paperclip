@@ -1,5 +1,6 @@
 import { changeCommentReactionSchema, updateChatSettingsSchema } from "@paperclipai/shared";
 import { changeCommentReaction, withCommentReactions } from "../services/comment-reactions.js";
+import { loadReferencedAttachmentsForComments } from "../services/comment-referenced-attachments.js";
 import { readChatSettings, saveChatSettings } from "../services/chat-settings.js";
 import { steerChatFollowUp } from "../services/chat-follow-up-steering.js";
 import {
@@ -5726,6 +5727,41 @@ export function issueRoutes(
     return false;
   }
 
+  async function loadReferencedAttachmentsForRequest(
+    req: Request | undefined,
+    companyId: string,
+    comments: ReadonlyArray<{ id: string; body: string }>,
+    authorizedIssueIds: ReadonlySet<string>,
+  ) {
+    return loadReferencedAttachmentsForComments(db, companyId, comments, {
+      authorizedIssueIds,
+      filterReadableIssues: async (owningIssues) => {
+        if (!req || owningIssues.length === 0) return new Set<string>();
+        const decisions = await access.decideReads(
+          req.actor,
+          owningIssues.map((issue) => ({
+            type: "issue" as const,
+            companyId: issue.companyId,
+            issueId: issue.id,
+            projectId: issue.projectId,
+            parentIssueId: issue.parentId,
+            assigneeAgentId: issue.assigneeAgentId,
+            assigneeUserId: issue.assigneeUserId,
+            originKind: issue.originKind,
+            originId: issue.originId,
+            responsibleUserId: issue.responsibleUserId,
+            status: issue.status,
+          })),
+        );
+        const allowed = new Set<string>();
+        for (let i = 0; i < owningIssues.length; i += 1) {
+          if (decisions[i]?.allowed) allowed.add(owningIssues[i]!.id);
+        }
+        return allowed;
+      },
+    });
+  }
+
   /**
    * Map an authorization denial onto the issue-write copy contract (plan §6).
    *
@@ -9317,6 +9353,8 @@ export function issueRoutes(
           activitySvc.inputFactsForIssues(companyId, inputs.commentIdsByIssue, {
             minCreatedAtByIssue: inputs.minCreatedAtByIssue,
           }),
+        loadReferencedAttachments: (comments) =>
+          loadReferencedAttachmentsForRequest(req, companyId, comments, new Set(issueIds)),
       });
 
       const emptyMarkers: ReadonlySet<string> = new Set<string>();
@@ -9503,6 +9541,8 @@ export function issueRoutes(
             activitySvc.inputFactsForIssues(issue.companyId, inputs.commentIdsByIssue, {
               minCreatedAtByIssue: inputs.minCreatedAtByIssue,
             }),
+          loadReferencedAttachments: (comments) =>
+            loadReferencedAttachmentsForRequest(req, issue.companyId, comments, new Set([issue.id])),
         },
         timing,
       );
@@ -20118,8 +20158,9 @@ export function issueRoutes(
     const hasSwarmCandidate = window.comments.some((comment) => Boolean(comment.authorUserId && !comment.authorAgentId));
     // Keep secret redaction lookup after the comment window read so a secret
     // registered before a newly written comment is always seen and masked.
-    const [withReactions, swarmMarkers, redactForIssue] = await Promise.all([
+    const [withReactions, referencedAttachments, swarmMarkers, redactForIssue] = await Promise.all([
       withCommentReactions(db, issue.companyId, window.comments),
+      loadReferencedAttachmentsForRequest(req, issue.companyId, window.comments, new Set([issue.id])),
       hasSwarmCandidate
         ? loadAntigravitySwarmCommentMarkers(db, issue.companyId, issue.id)
         : Promise.resolve(new Set<string>() as ReadonlySet<string>),
@@ -20128,7 +20169,13 @@ export function issueRoutes(
         window.comments.length > 0 ? [issue.id] : [],
       ),
     ]);
-    const comments = applyAntigravitySwarmMarkers(withReactions, swarmMarkers);
+    const withAttachments = referencedAttachments.size > 0
+      ? withReactions.map((comment) => {
+          const entries = referencedAttachments.get(comment.id);
+          return entries ? { ...comment, referencedAttachments: entries } : comment;
+        })
+      : withReactions;
+    const comments = applyAntigravitySwarmMarkers(withAttachments, swarmMarkers);
     const payload = window.conversation
       ? {
           comments,
@@ -20189,11 +20236,21 @@ export function issueRoutes(
       }),
       loadAntigravitySwarmCommentMarkers(db, issue.companyId, issue.id),
     ]);
+    const [withReactions, referencedAttachments] = await Promise.all([
+      withCommentReactions(db, issue.companyId, comments),
+      loadReferencedAttachmentsForRequest(req, issue.companyId, comments, new Set([issue.id])),
+    ]);
+    const enrichedComments = referencedAttachments.size > 0
+      ? withReactions.map((comment) => {
+          const entries = referencedAttachments.get(comment.id);
+          return entries ? { ...comment, referencedAttachments: entries } : comment;
+        })
+      : withReactions;
     res.json(
       await runRedactions.redactForIssue(
         issue.companyId,
         issue.id,
-        applyAntigravitySwarmMarkers(await withCommentReactions(db, issue.companyId, comments), swarmMarkers),
+        applyAntigravitySwarmMarkers(enrichedComments, swarmMarkers),
       ),
     );
   });

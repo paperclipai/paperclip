@@ -22770,6 +22770,20 @@ export async function createRunnerdBackend(input: {
   }
 }
 
+const VERIFY_REMOTE_EXTERNAL_RUNNER_ARTIFACT_SCRIPT = `
+metadata=$(mktemp) || exit 71
+trap 'rm -f "$metadata"' 0
+"$1" --build-metadata > "$metadata" || exit 71
+metadata_bytes=$(wc -c < "$metadata") || exit 71
+if command -v sha256sum >/dev/null 2>&1; then
+  checksum=$(sha256sum < "$1") || exit 72
+else
+  checksum=$(shasum -a 256 < "$1") || exit 72
+fi
+cat "$metadata" || exit 71
+printf '\\npaperclip-artifact-v1 %s %s\\n' "$metadata_bytes" "\${checksum%% *}"
+`;
+
 export async function prepareRemoteExternalRunnerArtifact({
   target, runner, runnerBinary, remoteBinary, requiredMode, requiredProvider, expectedDigest,
   explicitRunnerBinary, recovery, trace,
@@ -22813,18 +22827,25 @@ export async function prepareRemoteExternalRunnerArtifact({
     if (reused === "unsafe-directory") throw new Error("runner_remote_artifact_directory_unsafe");
     if (!reused) await stageRemoteRunnerFile({ target, runner, sourcePath: runnerBinary, targetPath: remoteBinary, mode: 0o700 });
   }
-  const metadata = await runner.execute({ command: remoteBinary, args: ["--build-metadata"], bypassSession: true, timeoutMs: 30000 });
-  if (metadata.exitCode !== 0 || metadata.timedOut) throw new Error(formatRemoteArtifactVerificationError("build metadata", metadata));
-  assertRemoteRunnerBuildMetadata(JSON.parse(metadata.stdout), requiredMode, requiredProvider);
-  const checksum = await runner.execute({ command: "sh", args: ["-c",
-    'if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi', "paperclip-dot-artifact", remoteBinary],
-    bypassSession: true, timeoutMs: 10000 });
-  if (checksum.exitCode !== 0 || checksum.timedOut || `sha256:${checksum.stdout.trim().split(/\s+/)[0]}` !== expectedDigest) {
-    throw new Error(formatRemoteArtifactVerificationError(
-      "checksum",
-      checksum,
-      checksum.exitCode === 0 && !checksum.timedOut ? "digest mismatch" : undefined,
-    ));
+  const verification = await runner.execute({
+    command: "sh", args: ["-c", VERIFY_REMOTE_EXTERNAL_RUNNER_ARTIFACT_SCRIPT, "paperclip-dot-artifact", remoteBinary],
+    bypassSession: true, timeoutMs: 30000,
+  });
+  if (verification.exitCode !== 0 || verification.timedOut || verification.signal) {
+    const stage = verification.exitCode === 72 ? "checksum" : "build metadata";
+    throw new Error(formatRemoteArtifactVerificationError(stage, verification));
+  }
+  const output = verification.stdout.trimEnd();
+  const checksumStart = output.lastIndexOf("\n");
+  const metadata = output.slice(0, checksumStart);
+  const receipt = /^paperclip-artifact-v1\s+(\d+)\s+([a-f0-9]{64})$/.exec(output.slice(checksumStart + 1));
+  if (checksumStart === -1 || !receipt || Number(receipt[1]) !== Buffer.byteLength(metadata)) {
+    throw new Error("runner_remote_artifact_metadata_invalid");
+  }
+  assertRemoteRunnerBuildMetadata(JSON.parse(metadata), requiredMode, requiredProvider);
+  const checksum = receipt[2];
+  if (`sha256:${checksum}` !== expectedDigest) {
+    throw new Error(formatRemoteArtifactVerificationError("checksum", verification, "digest mismatch"));
   }
 }
 
