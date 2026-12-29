@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { Board, type Row } from "./client.js";
-import { answerTo, FINISHED, handedOff } from "./metrics.js";
+import { answerTo, FINISHED, handedOff, ownReactions } from "./metrics.js";
 import type { Scenario, Step, Trace, TraceTask, WaitFor } from "./types.js";
 
 const POLL_MS = 1_000;
@@ -124,7 +124,7 @@ function reached(trace: Trace, state: WaitFor): boolean {
   }
   const settled = trace.tasks.every(task => [...FINISHED, "blocked", "in_review", "backlog"].includes(task.statuses.at(-1)?.status ?? ""));
   if (!sent.length) return trace.tasks.length > 0 && !trace.runs.some(active) && settled;
-  return Boolean(last) && !trace.runs.some(active) && (reached(trace, "reply") || trace.cards.length > 0 || last!.reactions.length > 0) && settled;
+  return Boolean(last) && !trace.runs.some(active) && (reached(trace, "reply") || trace.cards.length > 0 || ownReactions(last!).length > 0) && settled;
 }
 function replyTarget(trace: Trace, step: Step, steps: Map<string, string>) {
   if (step.replyTo) return [...steps].find(([, key]) => key === step.replyTo)?.[0];

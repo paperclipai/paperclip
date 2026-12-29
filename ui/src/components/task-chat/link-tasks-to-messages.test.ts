@@ -45,6 +45,16 @@ describe("linkTasksToMessages", () => {
     expect(linked.map((item) => item.reportedTasks?.map((task) => task.issueId))).toEqual([["one"], ["one", "two"], undefined]);
   });
 
+  it("keeps an ended task in progress on the message that said it was still running", () => {
+    const statusOn = (status: ConversationTaskHandoff["status"]) => {
+      const reports = reportedTasksByComment([handoff("one", { status, group: "resolved", reportCommentIds: ["a", "b"], checkInCommentIds: ["a"] })]);
+      return ["a", "b"].map((id) => reports.get(id)?.[0]?.status);
+    };
+    expect(statusOn("done")).toEqual(["in_progress", "done"]);
+    expect(statusOn("cancelled")).toEqual(["in_progress", "cancelled"]);
+    expect(statusOn("blocked")).toEqual(["blocked", "blocked"]);
+  });
+
   it("names the task that sent a message from elsewhere", () => {
     const chatMessage = { sourceTaskId: "digest", sourceTaskIdentifier: "PAP-1", sourceRunId: "run-9", contentHash: "x" };
     const sources = new Map([["digest", { id: "digest", issueId: "digest", identifier: "PAP-1", title: "Weekly digest" }]]);

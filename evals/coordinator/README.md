@@ -5,7 +5,7 @@ Scripted conversations with a real agent in its chat, to answer two questions ab
 Each conversation runs in a new company on a **local** instance, as the person would use it. The suite records everything the person could see (messages, reactions, cards, tasks, results) with times, then assesses it in three layers:
 
 1. **Checks** pass or fail: every message got a visible sign of its own, every task outcome was reported without asking, no needless approval, no repeated report, plus the point of each scenario. Code decides what the record shows by itself: times, links between messages, tasks, states and saved documents. What a text says, such as a right answer or a guide in Spanish, is an expectation in `expects`, and the judge decides it with a quote as evidence. With `--no-judge` those checks are left out.
-2. **Measures**: time to the first sign, time the chat was busy, time until a finished task was reported, words per message.
+2. **Measures**: time to the first sign from the agent (the 👀 that Paperclip adds to each message does not count), time the chat was busy, time until a finished task was reported, words per message.
 3. **Judge**: a model scores routing, responsiveness, clarity, tone, updates and truthfulness. `compare` shows it two builds of the same conversation blind, in both orders.
 
 The scenarios are in `scenarios.ts`. Model output varies, so read a single failed check in the transcript before acting on it, and use `--repeat 3` for a decision.

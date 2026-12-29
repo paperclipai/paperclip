@@ -328,6 +328,10 @@ export function conversationDecisionReceiptsService(db: Db) {
           from ${chatCompletionDeliveries} where ${chatCompletionDeliveries.companyId} = ${companyId}
           and ${chatCompletionDeliveries.taskId} = ${issues.id} and ${chatCompletionDeliveries.status} = 'delivered'
           and ${chatCompletionDeliveries.responseCommentId} is not null)`,
+        checkInCommentIds: sql<string[]>`(select coalesce(jsonb_agg(distinct ${chatCompletionDeliveries.responseCommentId}), '[]'::jsonb)
+          from ${chatCompletionDeliveries} where ${chatCompletionDeliveries.companyId} = ${companyId}
+          and ${chatCompletionDeliveries.taskId} = ${issues.id} and ${chatCompletionDeliveries.status} = 'delivered'
+          and ${chatCompletionDeliveries.outcome} = 'still_running' and ${chatCompletionDeliveries.responseCommentId} is not null)`,
         reportingRunId: sql<string | null>`(select ${chatCompletionDeliveries.targetRunId} from ${chatCompletionDeliveries}
           where ${chatCompletionDeliveries.companyId} = ${companyId} and ${chatCompletionDeliveries.taskId} = ${issues.id}
           and ${chatCompletionDeliveries.status} = 'queued'

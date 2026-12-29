@@ -1468,6 +1468,7 @@ export interface ConversationTaskHandoff {
    * settled that completion delivery; null while it is still owed. */
   completionReportCommentId?: string | null;
   reportCommentIds?: string[];
+  checkInCommentIds?: string[];
   reportingRunId?: string | null;
   sourceCommentId?: string | null;
   group?: TaskGroup;

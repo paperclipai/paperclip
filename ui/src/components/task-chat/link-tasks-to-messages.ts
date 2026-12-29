@@ -1,13 +1,20 @@
 import type { ConversationTaskHandoff } from "@paperclipai/shared";
 import type { TaskChatItem, TaskChatLinkedTask, TaskChatMessageItem } from "./task-chat-model";
 
+function taskAsReported(handoff: ConversationTaskHandoff, commentId: string): TaskChatLinkedTask {
+  const ended = handoff.status === "done" || handoff.status === "cancelled";
+  if (!ended || !handoff.checkInCommentIds?.includes(commentId)) return handoff;
+  return { ...handoff, status: "in_progress", group: undefined, groupReason: undefined };
+}
+
 export function reportedTasksByComment(handoffs: readonly ConversationTaskHandoff[]) {
   const byComment = new Map<string, TaskChatLinkedTask[]>();
   for (const handoff of handoffs) {
     for (const commentId of handoff.reportCommentIds ?? []) {
       const tasks = byComment.get(commentId);
-      if (tasks) tasks.push(handoff);
-      else byComment.set(commentId, [handoff]);
+      const task = taskAsReported(handoff, commentId);
+      if (tasks) tasks.push(task);
+      else byComment.set(commentId, [task]);
     }
   }
   return byComment;

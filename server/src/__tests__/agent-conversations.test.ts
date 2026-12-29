@@ -26,6 +26,7 @@ import {
   heartbeatRuns,
   issueAttachments,
   issueCommentReactions, issueComments,
+  fastResponseRequests,
   issueTreeHolds,
   issueReferenceMentions,
   issueThreadInteractions,
@@ -295,6 +296,17 @@ import {
       expect(addedEvents).toHaveLength(1);
 
       expect((await db.select().from(issueTreeHolds).where(eq(issueTreeHolds.id, pause.id)))[0].status).toBe("released");
+      expect(reset.body.reactions).toBeUndefined();
+      const message = { body: "Hello", clientRequestId: randomUUID() };
+      const seen = [{ emoji: "👀", actors: [{ type: "agent", id: agentId }] }];
+      for (const attempt of ["first send", "retry"]) {
+        const sent = await request(app).post(`/api/issues/${chatId}/comments`).send(message);
+        expect(sent.status, attempt).toBe(201);
+        expect(sent.body.reactions, attempt).toMatchObject(seen);
+      }
+      const messages = (await request(app).get(`/api/issues/${chatId}/comments`)).body as { body: string; reactions?: unknown }[];
+      expect(messages.find((entry) => entry.body === "Hello")?.reactions).toMatchObject(seen);
+      expect(await db.select().from(fastResponseRequests).where(eq(fastResponseRequests.issueId, chatId))).toHaveLength(0);
       const local = await request(appFor()).post(path);
       expect(local.body.conversationUserId).toBe("local-board");
       await instanceSettingsService(db).updateExperimental({

@@ -5,6 +5,7 @@ import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { saveDraft } from "@/lib/composer-draft";
 import { ComposerReplyTarget, createReplyDraft, MessageReplyButton, MessageReplyLine, MessageThreadProvider, useMessageThreadControl, useThreadComposerRef } from "./MessageThreadControls";
 import { TaskChatBubbleActions } from "./TaskChatBubbleActions";
 
@@ -89,4 +90,14 @@ it.each([[undefined, "#comment-old"], ["/issues/PAP-2", "/issues/PAP-2#comment-o
     </MessageThreadProvider></QueryClientProvider></MemoryRouter>,
   ));
   expect(container.querySelector('[data-testid="task-chat-reply-line"]')?.getAttribute("href")).toBe(expected);
+});
+
+it("brings the reply target of an unsent draft back after a reload, and not without a draft or after sending", () => {
+  const key = "paperclip:agent-chat-draft:reload", target = { id: "m", authorName: "Mayer", excerpt: "Friday works." };
+  createReplyDraft(key).set(target);
+  expect(createReplyDraft(key).get()).toBeNull();
+  saveDraft(key, "Make it shorter");
+  expect(createReplyDraft(key).get()).toEqual(target);
+  createReplyDraft(key).begin("attempt");
+  expect(createReplyDraft(key).get()).toBeNull();
 });

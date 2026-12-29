@@ -7,6 +7,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { useToastActions } from "@/context/ToastContext";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import { loadDraftReplyTarget, saveDraftReplyTarget } from "@/lib/composer-draft";
 import { patchCommentReactions, toggleReaction } from "@/lib/message-thread";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link } from "@/lib/router";
@@ -17,14 +18,15 @@ import type { TaskChatReplyTarget } from "./task-chat-model";
 const QUICK_REACTIONS = ["👍", "❤️", "🎉", "😄", "👀", "✅", "🙏", "👎"] as const;
 const ACTION_BUTTON = "inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground";
 
-export function createReplyDraft() {
-  let target: TaskChatReplyTarget | null = null;
+export function createReplyDraft(draftKey?: string) {
+  let target: TaskChatReplyTarget | null = draftKey ? loadDraftReplyTarget(draftKey) : null;
   const attempts = new Map<string, TaskChatReplyTarget | null>();
   const replayed = new Map<string, string | undefined>();
   const assigned = new Set<string>();
   const listeners = new Set<() => void>();
   const set = (next: TaskChatReplyTarget | null) => {
     target = next;
+    if (draftKey) saveDraftReplyTarget(draftKey, next);
     listeners.forEach((listener) => listener());
   };
   return {
@@ -90,7 +92,7 @@ export function useMessageThreadControl({ issueRefs, currentUserId, agentMap, us
   const { pushToast } = useToastActions();
   const composerRef = useRef<HTMLDivElement>(null);
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  const draft = useMemo(createReplyDraft, [scope]);
+  const draft = useMemo(() => createReplyDraft(scope), [scope]);
   const react = useCallback((messageId: string, reactions: CommentReaction[], emoji: string) => {
     if (!currentUserId) return;
     const remove = reactions.some((entry) => entry.emoji === emoji && entry.actors.some((actor) => actor.id === currentUserId));
