@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent, type ReactNode, type RefObject } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type { CommentReaction } from "@paperclipai/shared";
-import { CornerUpLeft, SmilePlus, X } from "lucide-react";
+import { CornerUpLeft, MessageCircle, SmilePlus, X } from "lucide-react";
 import { issuesApi } from "@/api/issues";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
@@ -233,8 +233,10 @@ export function MessageReactions({
 export function MessageReplyLine({ target, side = "left" }: { target: TaskChatReplyTarget; side?: "left" | "right" }) {
   const threadHref = useContext(MessageThreadContext)?.threadHref;
   const anchor = `#comment-${target.id}`;
+  const isCurrentUser = Boolean(target.isCurrentUser);
   const props = {
     "data-testid": "task-chat-reply-line",
+    ...(isCurrentUser ? { "aria-label": `Reply to your message: ${target.excerpt}` } : {}),
     className: "flex h-7 min-w-0 items-center gap-1.5 rounded-sm text-sm text-muted-foreground no-underline transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
     onClick: (event: MouseEvent<HTMLAnchorElement>) => {
       const message = document.getElementById(`comment-${target.id}`);
@@ -245,7 +247,11 @@ export function MessageReplyLine({ target, side = "left" }: { target: TaskChatRe
   };
   const content = (
     <>
-      {target.authorName ? <span className="shrink-0 whitespace-nowrap font-medium">{target.authorName}</span> : null}
+      {isCurrentUser ? (
+        <MessageCircle className="size-3.5 shrink-0" aria-hidden="true" data-testid="task-chat-reply-author-icon" />
+      ) : target.authorName ? (
+        <span className="shrink-0 whitespace-nowrap font-medium">{target.authorName}</span>
+      ) : null}
       <span className={cn("truncate", ANALYTICS_WORK_CONTENT_CLASS)}>{target.excerpt}</span>
     </>
   );

@@ -566,4 +566,28 @@ describe("groupFastReplies", () => {
       referencedAttachments,
     });
   });
+
+  it("marks replyTo.isCurrentUser only when the referenced comment was authored by currentUserId", () => {
+    const items = commentsToTaskChatItems(
+      [
+        { id: "c-self", body: "My original message", authorUserId: "user-me", authorAgentId: null, createdAt: new Date("2026-12-29T10:00:00.000Z") } as IssueChatComment,
+        { id: "c-other", body: "Teammate message", authorUserId: "user-alex", authorAgentId: null, createdAt: new Date("2026-12-29T10:00:01.000Z") } as IssueChatComment,
+        { id: "c-agent-1", body: "Replying to you", authorUserId: null, authorAgentId: "agent-1", replyToCommentId: "c-self", createdAt: new Date("2026-12-29T10:00:02.000Z") } as IssueChatComment,
+        { id: "c-agent-2", body: "Replying to Alex", authorUserId: null, authorAgentId: "agent-1", replyToCommentId: "c-other", createdAt: new Date("2026-12-29T10:00:03.000Z") } as IssueChatComment,
+        { id: "c-self-2", body: "Replying to agent", authorUserId: "user-me", authorAgentId: null, replyToCommentId: "c-agent-1", createdAt: new Date("2026-12-29T10:00:04.000Z") } as IssueChatComment,
+      ],
+      {
+        currentUserId: "user-me",
+        agentMap: new Map([["agent-1", { name: "Mayer" }]]),
+        userLabelMap: new Map([["user-alex", "Alex"]]),
+      },
+    );
+
+    const messages = items.filter((item) => item.kind === "message");
+    expect(messages[2]?.replyTo).toMatchObject({ id: "c-self", authorName: "You", isCurrentUser: true, excerpt: "My original message" });
+    expect(messages[3]?.replyTo).toMatchObject({ id: "c-other", authorName: "Alex", excerpt: "Teammate message" });
+    expect(messages[3]?.replyTo?.isCurrentUser).toBeUndefined();
+    expect(messages[4]?.replyTo).toMatchObject({ id: "c-agent-1", authorName: "Mayer", excerpt: "Replying to you" });
+    expect(messages[4]?.replyTo?.isCurrentUser).toBeUndefined();
+  });
 });
