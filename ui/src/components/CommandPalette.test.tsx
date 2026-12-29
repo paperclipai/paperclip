@@ -25,6 +25,7 @@ const COMPANY_ID = "company-1";
 const mocks = vi.hoisted(() => ({
   navigate: vi.fn(),
   getExperimental: vi.fn(),
+  listAgents: vi.fn(),
   combinedInboxTasksEnabled: false,
   responsibilitiesEnabled: false,
   teamsEnabled: false,
@@ -38,7 +39,7 @@ vi.mock("@/api/issues", () => ({
   },
 }));
 vi.mock("@/api/agents", () => ({
-  agentsApi: { list: vi.fn().mockResolvedValue([]) },
+  agentsApi: { list: mocks.listAgents },
 }));
 vi.mock("@/api/projects", () => ({
   projectsApi: { list: vi.fn().mockResolvedValue([]) },
@@ -131,6 +132,7 @@ describe("CommandPalette", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.getExperimental.mockResolvedValue({});
+    mocks.listAgents.mockResolvedValue([]);
     mocks.combinedInboxTasksEnabled = false;
     mocks.responsibilitiesEnabled = false;
     mocks.teamsEnabled = false;
@@ -196,6 +198,7 @@ describe("CommandPalette", () => {
       ["Routines", "/routines"],
       ["Routines Directory", "/routines/directory"],
       ["Artifacts", "/artifacts"],
+      ["Databases", "/records"],
       ["Skills", "/skills"],
       ["Skill Sources", "/skills/sources"],
       ["My Skills", "/skills/studio"],
@@ -239,15 +242,13 @@ describe("CommandPalette", () => {
     }
   });
 
-  it("respects feature flags for Teams, Databases, Workspaces, Conference Room, Responsibilities, and combined Inbox", async () => {
+  it("respects feature flags for Teams, Workspaces, Responsibilities, and combined Inbox", async () => {
     client.setQueryData(queryKeys.health, { status: "ok", hiddenSettings: [] });
     mocks.teamsEnabled = true;
     mocks.responsibilitiesEnabled = true;
     mocks.combinedInboxTasksEnabled = true;
     mocks.getExperimental.mockResolvedValue({
-      enableRecords: true,
       enableIsolatedWorkspaces: true,
-      enableConferenceRoomChat: true,
     });
 
     await act(async () => {
@@ -270,7 +271,6 @@ describe("CommandPalette", () => {
       ["Teams", "/company/settings/teams"],
       ["Databases", "/records"],
       ["Workspaces", "/workspaces"],
-      ["Conference Room", "/board-chat"],
     ];
 
     for (const [label, expectedPath] of gatedPages) {
@@ -313,7 +313,9 @@ describe("CommandPalette", () => {
       });
     });
 
-    expect(findItemByExactLabel("Profile")).toBeDefined();
+    await vi.waitFor(() => {
+      expect(findItemByExactLabel("Profile")).toBeDefined();
+    });
     expect(findItemByExactLabel("Members")).toBeDefined();
     expect(findItemByExactLabel("Secrets")).toBeUndefined();
     expect(findItemByExactLabel("System plugins")).toBeUndefined();
@@ -337,9 +339,7 @@ describe("CommandPalette", () => {
     await openPalette();
 
     expect(findItemByExactLabel("Teams")).toBeUndefined();
-    expect(findItemByExactLabel("Databases")).toBeUndefined();
     expect(findItemByExactLabel("Workspaces")).toBeUndefined();
-    expect(findItemByExactLabel("Conference Room")).toBeUndefined();
 
     expect(findItemByExactLabel("Secrets")).toBeUndefined();
     expect(findItemByExactLabel("System plugins")).toBeUndefined();
@@ -391,8 +391,6 @@ describe("CommandPalette", () => {
   });
 
   it("matches pages by common keywords like apps, audit, and records", async () => {
-    mocks.getExperimental.mockResolvedValue({ enableRecords: true });
-
     await act(async () => {
       root.render(
         <QueryClientProvider client={client}>
@@ -414,5 +412,140 @@ describe("CommandPalette", () => {
 
     await typeQuery("records");
     expect(findItemByExactLabel("Databases")).toBeDefined();
+  });
+
+  it("navigates directly to an agent chat via Cmd+K search and Enter, even beyond the first 10 agents", async () => {
+    const agentRoster = Array.from({ length: 14 }, (_, idx) => ({
+      id: `agent-${idx + 1}`,
+      name: `Agent ${idx + 1}`,
+      urlKey: `agent-${idx + 1}`,
+      role: "engineer",
+      title: `Engineer ${idx + 1}`,
+      status: "idle",
+    }));
+    agentRoster.push({
+      id: "agent-codie",
+      name: "Codie",
+      urlKey: "codie",
+      role: "engineer",
+      title: "Principal Engineer",
+      status: "idle",
+    });
+    agentRoster.push({
+      id: "agent-terminated",
+      name: "Codie Legacy",
+      urlKey: "codie-legacy",
+      role: "engineer",
+      title: "Retired Engineer",
+      status: "terminated",
+    });
+    mocks.listAgents.mockResolvedValue(agentRoster);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <CommandPalette />
+        </QueryClientProvider>,
+      );
+    });
+
+    await openPalette();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Agent 1");
+    });
+
+    const input = await typeQuery("Codie");
+    const agentMatches = Array.from(
+      document.body.querySelectorAll<HTMLElement>('[data-testid="command-agent-match"]'),
+    );
+    expect(agentMatches).toHaveLength(1);
+    const codieItem = agentMatches[0]!;
+    expect(codieItem.textContent).toContain("Codie");
+    expect(codieItem.textContent).not.toContain("Codie Legacy");
+
+    const codieLink = codieItem.querySelector<HTMLAnchorElement>("a[href]");
+    expect(codieLink).not.toBeNull();
+    expect(codieLink?.getAttribute("href")).toBe("/chats/codie");
+
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+
+    expect(mocks.navigate).toHaveBeenCalledWith("/chats/codie");
+  });
+
+  it("matches agents by title or role and links empty-query agents directly to their chat", async () => {
+    mocks.listAgents.mockResolvedValue([
+      {
+        id: "agent-codie",
+        name: "Codie",
+        urlKey: "codie",
+        role: "engineer",
+        title: "Staff Architect",
+        status: "idle",
+      },
+    ]);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <CommandPalette />
+        </QueryClientProvider>,
+      );
+    });
+
+    await openPalette();
+    await vi.waitFor(() => {
+      expect(document.body.querySelector('a[href="/chats/codie"]')).not.toBeNull();
+    });
+
+    const emptyQueryLink = document.body.querySelector<HTMLAnchorElement>('a[href="/chats/codie"]');
+    await act(async () => {
+      emptyQueryLink!.click();
+    });
+    expect(mocks.navigate).toHaveBeenCalledWith("/chats/codie");
+
+    mocks.navigate.mockClear();
+    await openPalette();
+    await typeQuery("architect");
+    const match = document.body.querySelector<HTMLElement>('[data-testid="command-agent-match"]');
+    expect(match).not.toBeNull();
+    expect(match?.querySelector<HTMLAnchorElement>("a[href]")?.getAttribute("href")).toBe("/chats/codie");
+  });
+
+  it("matches agents by partial urlKey substring", async () => {
+    mocks.listAgents.mockResolvedValue([
+      {
+        id: "agent-mira",
+        name: "Mira Vale",
+        urlKey: "mira-vale-2",
+        role: "engineer",
+        title: "Staff Engineer",
+        status: "idle",
+      },
+    ]);
+
+    await act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <CommandPalette />
+        </QueryClientProvider>,
+      );
+    });
+
+    await openPalette();
+    await vi.waitFor(() => {
+      expect(document.body.textContent).toContain("Mira Vale");
+    });
+
+    const input = await typeQuery("vale-2");
+    const match = document.body.querySelector<HTMLElement>('[data-testid="command-agent-match"]');
+    expect(match).not.toBeNull();
+    expect(match?.querySelector<HTMLAnchorElement>("a[href]")?.getAttribute("href")).toBe("/chats/mira-vale-2");
+
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    expect(mocks.navigate).toHaveBeenCalledWith("/chats/mira-vale-2");
   });
 });

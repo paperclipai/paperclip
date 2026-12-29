@@ -565,15 +565,100 @@ describe("task project-access interruption", () => {
     for (const otherRun of [
       { ...run, errorCode: "setup_failed", error: "Disk full", resultJson: null },
       { ...run, agentId: "previous-agent" },
-      {
-        ...run,
-        error: "Project is private and the actor is not an access member.",
-        resultJson: { projectAccessDenied: { projectId: issue.projectId, reason: "private_project" } },
-      },
     ]) {
       expect(projectTaskInterruption(issue, { run: otherRun, agent, paused: false, approval: false }))
         .not.toHaveProperty("projectAccess");
     }
+  });
+
+  it("surfaces a human project-access approval card for private project access denials", () => {
+    const privateDenial = {
+      ...run,
+      error: "Project is private and the actor is not an access member.",
+      resultJson: { projectAccessDenied: { projectId: issue.projectId, reason: "private_project" } },
+    };
+    const pending = projectTaskInterruption(issue, {
+      run: privateDenial,
+      agent,
+      paused: false,
+      approval: false,
+      projectAccessAllowed: false,
+      projectAccessProjectId: issue.projectId,
+    });
+    expect(pending).toMatchObject({
+      responsibility: "user",
+      state: "waiting_for_user",
+      userAction: "project_access",
+      canRetry: false,
+      projectAccess: {
+        agentId: issue.assigneeAgentId,
+        projectId: issue.projectId,
+        ready: false,
+        reason: "private_project",
+      },
+    });
+    // Once access is granted, the card marks access ready and enables Retry.
+    const ready = projectTaskInterruption(issue, {
+      run: privateDenial,
+      agent,
+      paused: false,
+      approval: false,
+      projectAccessAllowed: true,
+      projectAccessProjectId: issue.projectId,
+    });
+    expect(ready).toMatchObject({
+      state: "failed",
+      canRetry: true,
+      projectAccess: {
+        agentId: issue.assigneeAgentId,
+        projectId: issue.projectId,
+        ready: true,
+        reason: "private_project",
+      },
+    });
+    // An old assignee's private project denial does not blame the new assignee.
+    expect(projectTaskInterruption(issue, { run: { ...privateDenial, agentId: "previous-agent" }, agent, paused: false, approval: false }))
+      .not.toHaveProperty("projectAccess");
+    // Active work and higher-priority user gates still win over the failed run card.
+    expect(projectTaskInterruption(issue, { run: privateDenial, agent, paused: false, approval: true }))
+      .toMatchObject({ userAction: "approval" });
+    expect(projectTaskInterruption(issue, { run: privateDenial, agent, paused: true, approval: false }))
+      .toMatchObject({ userAction: "resume" });
+  });
+
+  it("explains workspace_provider_failed credential failures instead of falling back to the generic failure message", () => {
+    const credentialFailure = {
+      ...run,
+      errorCode: "workspace_provider_failed",
+      error: "Workspace storage provider cannot use the project's Git credential; reconnect it before retrying",
+      resultJson: {
+        workspaceProviderFailure: {
+          kind: "provider",
+          reason: "credential_unavailable",
+          retryable: false,
+        },
+      },
+    };
+    expect(projectTaskInterruption(issue, { run: credentialFailure, agent, paused: false, approval: false }))
+      .toMatchObject({
+        state: "failed",
+        canRetry: true,
+        retryWait: {
+          reason: "workspace_provider_failed:credential_unavailable",
+          message: expect.stringContaining("Git credential"),
+        },
+      });
+    // Raw/unrecognized provider reasons never leak into task interruption messages.
+    expect(projectTaskInterruption(issue, {
+      run: {
+        ...credentialFailure,
+        error: "raw secret provider error",
+        resultJson: { workspaceProviderFailure: { kind: "provider", reason: "unknown_raw", retryable: false } },
+      },
+      agent,
+      paused: false,
+      approval: false,
+    })).not.toHaveProperty("retryWait");
   });
 
   it("keeps approval, pause, running and completed states authoritative", () => {

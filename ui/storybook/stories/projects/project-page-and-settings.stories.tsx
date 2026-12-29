@@ -25,10 +25,12 @@ import {
   storybookBudgetSummaries,
   storybookCompanies,
   storybookExecutionWorkspaces,
+  storybookIssueLabels,
   storybookIssues,
   storybookProjects,
   storybookSecrets,
 } from "../../fixtures/paperclipData";
+import { prepareFixtureApi } from "../../support/capability-gaps/api";
 
 const COMPANY_ID = storybookCompanies[0]!.id;
 const COMPANY_PREFIX = storybookCompanies[0]!.issuePrefix;
@@ -421,6 +423,46 @@ const meta = {
   id: "projects-page-and-settings",
   title: "Projects and execution/Projects and repositories/Project page and settings",
   component: ProjectPageShell,
+  beforeEach: () =>
+    prepareFixtureApi([
+      { path: /\/api\/companies\/[^/]+\/labels$/, method: "GET", read: () => storybookIssueLabels },
+      {
+        path: /\/api\/companies\/[^/]+\/users\/directory$/,
+        method: "GET",
+        read: () => ({
+          users: [
+            {
+              principalId: "user-board",
+              status: "active",
+              user: {
+                id: "user-board",
+                name: storybookAuthSession.user.name,
+                email: storybookAuthSession.user.email,
+                image: null,
+              },
+            },
+          ],
+        }),
+      },
+      {
+        path: /\/api\/companies\/[^/]+\/issues$/,
+        method: "GET",
+        read: ({ url }) => {
+          const q = (url.searchParams.get("q") ?? "").toLowerCase();
+          return PROJECT_ISSUES.filter((issue) => `${issue.title} ${issue.identifier}`.toLowerCase().includes(q));
+        },
+      },
+      {
+        path: /\/api\/issues\/[^/]+$/,
+        method: "GET",
+        read: ({ url }) => PROJECT_ISSUES.find((issue) => issue.id === url.pathname.split("/").at(-1)) ?? PROJECT_ISSUES[0],
+      },
+      {
+        path: /\/api\/companies\/[^/]+\/attention\/tasks$/,
+        method: "GET",
+        read: () => ({ taskIds: PROJECT_ISSUES.slice(0, 2).map((issue) => issue.id) }),
+      },
+    ]).cleanup,
   parameters: {
     layout: "fullscreen",
     docs: {

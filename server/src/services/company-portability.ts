@@ -1,4 +1,6 @@
-import { publishActivity, type ActivityPublication } from "./activity-log.js";
+import { persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { reconcileAgentsBudgetHolds } from "./budgets.js";
+import { logger } from "../middleware/logger.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
@@ -5331,7 +5333,11 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         });
       });
       for (const publication of publications) publishActivity(publication);
-      for (const agent of result.agents) if (agent.action === "created" && agent.id) scheduleAgentLifecycle(db, agent.id);
+      const createdAgentIds = result.agents.flatMap(agent => agent.action === "created" && agent.id ? [agent.id] : []);
+      for (const agentId of createdAgentIds) scheduleAgentLifecycle(db, agentId);
+      if (createdAgentIds.length > 0) await reconcileAgentsBudgetHolds(db, result.company.id, createdAgentIds).catch((err) => {
+        logger.warn({ err, companyId: result.company.id }, "Budget holds for imported agents remain pending");
+      });
       return result;
     }
     // The importing board user brings a CEO's recorded hiring denial with the
@@ -5870,6 +5876,13 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             ...automationPausePatch,
             status: pauseAutomations ? "paused" : "idle",
           }, { createdByUserId: actorUserId, createdByAgentId: actorAgentId, createdByAgentCompanyId: actorAgentCompanyId ?? undefined });
+          if (actorAgentId) {
+            const { publication } = await persistActivity(db, {
+              companyId: targetCompany.id, actorType: "agent", actorId: actorAgentId, action: "agent.created",
+              entityType: "agent", entityId: created.id, details: { name: created.name, role: created.role, imported: true },
+            });
+            options?.interactionPublications?.push(publication);
+          }
           created = await applyImportedCeoHiringDenial(targetCompany.id, created, manifestAgent.permissions) ?? created;
           await access.ensureMembership(targetCompany.id, "agent", created.id, "member", "active");
           await access.setPrincipalPermission(
