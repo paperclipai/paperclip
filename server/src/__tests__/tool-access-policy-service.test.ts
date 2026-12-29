@@ -1409,6 +1409,24 @@ describeEmbeddedPostgres("tool access policy service", () => {
       selectors: { toolName: "send_email" },
       config: { source: 123 },
     })).rejects.toThrow("Tool policy type 'require_approval' does not support config");
+
+    await expect(svc.createPolicy(company.id, {
+      name: "Null provenance value",
+      policyType: "require_approval",
+      priority: 50,
+      enabled: true,
+      selectors: { toolName: "send_email" },
+      config: { source: null },
+    })).rejects.toThrow("Tool policy type 'require_approval' does not support config");
+
+    await expect(svc.createPolicy(company.id, {
+      name: "Unknown provenance key",
+      policyType: "require_approval",
+      priority: 50,
+      enabled: true,
+      selectors: { toolName: "send_email" },
+      config: { source: "app_gallery_finish", unexpectedKey: "value" },
+    })).rejects.toThrow("Tool policy type 'require_approval' does not support config");
   });
 
   it("rejects fieldMatches patterns with nested quantifiers", async () => {

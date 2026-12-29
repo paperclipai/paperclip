@@ -1365,7 +1365,7 @@ const REQUIRE_APPROVAL_PROVENANCE_CONFIG_KEYS = new Set([
 function isSupportedRequireApprovalConfig(config: Record<string, unknown>) {
   return Object.entries(config).every(([key, value]) => (
     REQUIRE_APPROVAL_PROVENANCE_CONFIG_KEYS.has(key)
-    && (value === null || value === undefined || typeof value === "string")
+    && typeof value === "string"
   ));
 }
 
