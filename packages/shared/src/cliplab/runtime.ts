@@ -5,7 +5,9 @@ import { sampleDefinition, animationDuration, faceLayers, mixFaceLayers, mixPose
 import { centeredGaze, easeGaze, pointerGaze } from './gaze.js'
 export interface CharacterOptions {
   animation?: string; followCursor?: boolean; followRotation?: boolean;
-  trackingRegion?: HTMLElement; trackingScope?: 'region' | 'page'; displaySize?: number; onComplete?: () => void; onError?: () => void;
+  trackingRegion?: HTMLElement; trackingScope?: 'region' | 'page'; displaySize?: number;
+  sampleModifier?: (sample: Sample, elapsed: number) => Sample;
+  onComplete?: () => void; onError?: () => void;
 }
 
 /** One renderer; no frame callbacks or pointer listeners while hidden. */
@@ -23,7 +25,8 @@ export function createCharacter(target: HTMLElement, definition: Definition, opt
   const coarse = window.matchMedia('(pointer: coarse)')
   const canRun = () => !destroyed && visible && !document.hidden && !reduced.matches
   let transition: { from: Sample; seconds: number } | undefined
-  function currentSample(): Sample {
+  let sampleModifier = options.sampleModifier
+  function baseSample(): Sample {
     const next = sampleDefinition(definition, animation, elapsed)
     if (!transition) return next
     if (elapsed >= transition.seconds || reduced.matches) {
@@ -41,6 +44,10 @@ export function createCharacter(target: HTMLElement, definition: Definition, opt
       bob: from.bob + (next.bob - from.bob) * t,
       breathe: from.breathe + (next.breathe - from.breathe) * t,
     }
+  }
+  function currentSample(): Sample {
+    const resolved = baseSample()
+    return sampleModifier && !reduced.matches ? sampleModifier(resolved, elapsed) : resolved
   }
   const render = () => renderer.render({ ...definition.character, followCursor: options.followCursor !== false, followRotation: options.followRotation !== false }, currentSample(), { cursor: gaze, reducedMotion: reduced.matches }, gaze)
   const pointer = (event: PointerEvent) => { if (event.pointerType !== 'touch') goal = pointerGaze(event, target.getBoundingClientRect()) }
@@ -98,11 +105,12 @@ export function createCharacter(target: HTMLElement, definition: Definition, opt
     setAnimation(id: string, transitionSeconds = 0) {
       if (animation === id) return
       transition = transitionSeconds > 0 && playing && canRun()
-        ? { from: currentSample(), seconds: transitionSeconds }
+        ? { from: baseSample(), seconds: transitionSeconds }
         : undefined
       animation = id; elapsed = 0; renderSafely()
     },
     setDefinition(value: Definition) { definition = value; renderSafely() },
+    setSampleModifier(modifier?: (sample: Sample, elapsed: number) => Sample) { sampleModifier = modifier; renderSafely() },
     seek(seconds: number) { elapsed = Math.max(0, seconds); renderSafely() },
     pause() { playing = false; sync() },
     play() { playing = true; sync() },

@@ -98,6 +98,7 @@ describe("DotRunnerConnection", () => {
     expect(prompt).toMatch(/reply in that same chat without asking me again in Dot/);
     expect(prompt).toContain("The directChatReply field from paperclip_dot_read verifies the sender and destination");
     expect(prompt).toMatch(/when I explicitly ask, use your existing Paperclip read tools to check task status, assignees, or comment counts/i);
+    expect(prompt).toContain("Use direct tools for lookups and edits I request in Dot. Use Runner for delegated work.");
     expect(prompt).toMatch(/Follow any approval required by Paperclip, Dot, or a tool/);
   });
 });

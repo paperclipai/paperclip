@@ -159,9 +159,9 @@ async function refreshMasterLanes(runIds) {
   const runJobs = async run => {
     const jobs = [];
     for (let page = 1; ; page++) {
-      const result = await github(`${api}/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=100&page=${page}`);
+      const result = await github(`${api}/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs?per_page=50&page=${page}`);
       jobs.push(...result.jobs);
-      if (result.jobs.length < 100) break;
+      if (result.jobs.length < 50) break;
     }
     return jobs;
   };
