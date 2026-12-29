@@ -41,7 +41,7 @@ import {
   hasStopOnlyCleanup,
   settleStopOnlyCleanup,
 } from "../sandbox-stop-and-retain.js";
-import { discoverSettledNativeRunProcesses, inheritedLocalExecutionStopped, inspectSettledNativeRunProcess, PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, recordNativeLocalProcessStopInTransaction, retryPendingSettledNativeRunProcesses } from "../native-local-process-stop.js";
+import { discoverSettledNativeRunProcesses, inheritedLocalExecutionsStopped, inspectSettledNativeRunProcess, PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, recordNativeLocalProcessStopInTransaction, retryPendingSettledNativeRunProcesses } from "../native-local-process-stop.js";
 import { portableTaskPreparationLeaseId } from "../plugin-task-ownership.js";
 import { retireInheritedRemoteRunnerIdentity } from "../native-runtime/native-inherited-runner-retry.js";
 import {
@@ -2176,10 +2176,6 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         recorded?.targetKind !== "local" || recorded.hostname !== os.hostname() ||
         recorded.processPid !== run.processPid || recorded.processGroupId !== run.processGroupId ||
         !run.processStartedAt || recorded.processStartedAt !== run.processStartedAt.toISOString()) return false;
-    return hasOnlyLocalLeases(run);
-  }
-
-  async function hasOnlyLocalLeases(run: HeartbeatRun) {
     const leases = await db.select({ provider: environmentLeases.provider }).from(environmentLeases).where(and(
       eq(environmentLeases.companyId, run.companyId), eq(environmentLeases.heartbeatRunId, run.id),
     ));
@@ -2366,13 +2362,18 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       );
     const claimableNativeRunIds = new Set<string>();
     const remoteRetryRunIds: string[] = [];
+    const inheritedStops = await inheritedLocalExecutionsStopped(db, retryableNativeProcesses.map(({ run }) => run)
+      .filter(run => {
+        const profile = parseObject(run.runnerProfileJson);
+        return !isNativeRunnerOwnershipHeld(run) && profile.nativeWorkspaceSync == null && profile.remoteWorkspace == null;
+      }));
     for (const { run, nextAttemptAt } of retryableNativeProcesses) {
       if (isNativeRunnerOwnershipHeld(run)) continue;
       if (!run.processPid && !run.processGroupId) {
         claimableNativeRunIds.add(run.id);
         continue;
       }
-      let inheritedStop = false;
+      const inheritedStop = inheritedStops.has(run.id);
       if (!await nativeProcessIsLocal(run)) {
         if (nextAttemptAt && nextAttemptAt > now) continue;
         if (activeRunExecutions.has(run.id) || runningProcesses.has(run.id)) continue;
@@ -2391,8 +2392,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
             sql`${environmentLeases.metadata}->>'runnerTaskLease' = 'true'`,
           )).limit(1);
           if (taskLease) remoteRetryRunIds.push(run.id);
-          else if (await hasOnlyLocalLeases(run) && await inheritedLocalExecutionStopped(db, run.id)) inheritedStop = true;
-          else scope.onDeferredDeadline?.(Date.now() + 30_000);
+          else if (!inheritedStop) scope.onDeferredDeadline?.(Date.now() + 30_000);
         }
         if (!inheritedStop) continue;
       }

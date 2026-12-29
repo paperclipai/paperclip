@@ -6,7 +6,7 @@ import { agents, companies, createDb, heartbeatRuns } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { currentProcessSpaceHash, currentProcessStartedAtMs } from "./controller-process-identity.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
-import { inheritedLocalExecutionStopped, PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, recordedLocalExecutionStopped } from "./native-local-process-stop.js";
+import { inheritedLocalExecutionsStopped, PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, recordedLocalExecutionStopped } from "./native-local-process-stop.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 
@@ -83,11 +83,12 @@ const support = await getEmbeddedPostgresTestSupport();
     if (input.launched !== false) await appendHeartbeatRunEvent(db, { companyId, runId: successor!.id, agentId,
       eventType: PROCESS_START_REQUESTED, payload: { hostname: hostname() } });
     expect(await recordedLocalExecutionStopped(db, successor!)).toBe(false);
-    return successor!.id;
+    return successor!;
   }
 
   it("proves the stop of a reused runner from the run that launched it", async () => {
-    expect(await inheritedLocalExecutionStopped(db, await reusedRunner({}))).toBe(true);
+    const runs = [await reusedRunner({}), await reusedRunner({ launched: false }), await reusedRunner({})];
+    expect(await inheritedLocalExecutionsStopped(db, runs)).toEqual(new Set([runs[0]!.id, runs[2]!.id]));
   });
 
   it.each([
@@ -96,6 +97,6 @@ const support = await getEmbeddedPostgresTestSupport();
     ["the runner belongs to another session", async () => ({ sessionId: randomUUID() })],
     ["the run never asked for a runner", async () => ({ launched: false })],
   ])("proves no inherited stop when %s", async (_label, input) => {
-    expect(await inheritedLocalExecutionStopped(db, await reusedRunner(await input()))).toBe(false);
+    expect(await inheritedLocalExecutionsStopped(db, [await reusedRunner(await input())])).toEqual(new Set());
   });
 });

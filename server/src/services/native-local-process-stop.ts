@@ -1,7 +1,8 @@
 import { notifyLiveRunRecovery } from "./live-run-recovery-notifications.js";
 import { notifyInstructionCollection, notifyInstructionCopyStopEvidence, notifyInstructionCopyStopEvidenceForRuns } from "./instruction-collection-notifications.js";
 import { notifyDirectoryCleanup } from "./directory-cleanup-notifications.js";
-import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, type Db } from "@paperclipai/db";
 import { preparedStatements } from "./prepared-statements.js";
 import { notifyRetainedNativeSessionCleanup } from "./retained-native-session-cleanup-notifications.js";
@@ -41,6 +42,11 @@ export async function recordedLocalExecutionStopped(db: Db, run: Pick<typeof hea
     inArray(heartbeatRunEvents.eventType, [PROCESS_START_REQUESTED, PROCESS_IDENTITY_RECORDED]),
     isNull(heartbeatRunEvents.sourceEventId),
   )).orderBy(desc(heartbeatRunEvents.seq)).limit(1);
+  return recordedIdentityStopped(identity, run);
+}
+
+async function recordedIdentityStopped(identity: Pick<typeof heartbeatRunEvents.$inferSelect, "eventType" | "payload"> | undefined,
+  run: Pick<typeof heartbeatRuns.$inferSelect, "processPid" | "processGroupId" | "processStartedAt"> & { processHostHash?: string | null }) {
   const recorded = identity?.payload;
   if (identity?.eventType !== PROCESS_IDENTITY_RECORDED || recorded?.targetKind !== "local" || recorded.hostname !== os.hostname() ||
       recorded.processPid !== run.processPid || recorded.processGroupId !== run.processGroupId ||
@@ -56,27 +62,64 @@ export async function recordedLocalExecutionStopped(db: Db, run: Pick<typeof hea
   return proof.verdict === "gone";
 }
 
-export async function inheritedLocalExecutionStopped(db: Db, runId: string): Promise<boolean> {
-  const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).limit(1);
-  if (!run?.nativeSessionId || !run.runnerInstanceId || !run.processPid || !run.processStartedAt) return false;
-  const [launch] = await db.select({ eventType: heartbeatRunEvents.eventType, payload: heartbeatRunEvents.payload })
+type InheritedStopRun = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "nativeSessionId"
+  | "runnerInstanceId" | "createdAt" | "processPid" | "processGroupId" | "processStartedAt" | "processHostHash">;
+
+async function latestLaunchEvents(db: Db, companyIds: string[], runIds: string[], eventTypes: string[]) {
+  const events = await db.selectDistinctOn([heartbeatRunEvents.runId], { runId: heartbeatRunEvents.runId,
+    eventType: heartbeatRunEvents.eventType, payload: heartbeatRunEvents.payload })
     .from(heartbeatRunEvents).where(and(
-      eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
-      isNull(heartbeatRunEvents.sourceEventId),
-      inArray(heartbeatRunEvents.eventType, [PROCESS_START_REQUESTED, PROCESS_IDENTITY_RECORDED, LOCAL_PROCESS_STOPPED]),
-    )).orderBy(desc(heartbeatRunEvents.seq)).limit(1);
-  if (launch?.eventType !== PROCESS_START_REQUESTED || launch.payload?.hostname !== os.hostname()) return false;
-  const [owner] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
-    .innerJoin(heartbeatRunEvents, and(
-      eq(heartbeatRunEvents.companyId, heartbeatRuns.companyId), eq(heartbeatRunEvents.runId, heartbeatRuns.id),
-      eq(heartbeatRunEvents.eventType, PROCESS_IDENTITY_RECORDED), isNull(heartbeatRunEvents.sourceEventId),
-    ))
-    .where(and(
-      eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
-      eq(heartbeatRuns.nativeSessionId, run.nativeSessionId), eq(heartbeatRuns.runnerInstanceId, run.runnerInstanceId),
-      lt(heartbeatRuns.createdAt, run.createdAt),
-    )).orderBy(desc(heartbeatRuns.createdAt)).limit(1);
-  return owner !== undefined && await recordedLocalExecutionStopped(db, { ...run, id: owner.id });
+      inArray(heartbeatRunEvents.companyId, companyIds), inArray(heartbeatRunEvents.runId, runIds),
+      isNull(heartbeatRunEvents.sourceEventId), inArray(heartbeatRunEvents.eventType, eventTypes),
+    )).orderBy(heartbeatRunEvents.runId, desc(heartbeatRunEvents.seq));
+  return new Map(events.map(event => [event.runId, event]));
+}
+
+export async function inheritedLocalExecutionsStopped(db: Db, runs: InheritedStopRun[]): Promise<Set<string>> {
+  const stopped = new Set<string>();
+  const candidates = runs.filter(run => run.nativeSessionId && run.runnerInstanceId && run.processPid && run.processStartedAt);
+  if (candidates.length === 0) return stopped;
+  const companyIds = [...new Set(candidates.map(run => run.companyId))];
+  const launches = await latestLaunchEvents(db, companyIds, candidates.map(run => run.id),
+    [PROCESS_START_REQUESTED, PROCESS_IDENTITY_RECORDED, LOCAL_PROCESS_STOPPED]);
+  const reused = candidates.filter(run => {
+    const launch = launches.get(run.id);
+    return launch?.eventType === PROCESS_START_REQUESTED && launch.payload?.hostname === os.hostname();
+  });
+  if (reused.length === 0) return stopped;
+  const reusedIds = reused.map(run => run.id);
+  const owner = alias(heartbeatRuns, "runner_owner");
+  const [leases, owners] = await Promise.all([
+    db.select({ runId: environmentLeases.heartbeatRunId }).from(environmentLeases).where(and(
+      inArray(environmentLeases.companyId, companyIds), inArray(environmentLeases.heartbeatRunId, reusedIds),
+      ne(environmentLeases.provider, "local"))),
+    db.selectDistinctOn([heartbeatRuns.id], { runId: heartbeatRuns.id, ownerId: owner.id }).from(heartbeatRuns)
+      .innerJoin(owner, and(
+        eq(owner.companyId, heartbeatRuns.companyId), eq(owner.agentId, heartbeatRuns.agentId),
+        eq(owner.nativeSessionId, heartbeatRuns.nativeSessionId), eq(owner.runnerInstanceId, heartbeatRuns.runnerInstanceId),
+        lt(owner.createdAt, heartbeatRuns.createdAt),
+      ))
+      .innerJoin(heartbeatRunEvents, and(
+        eq(heartbeatRunEvents.companyId, owner.companyId), eq(heartbeatRunEvents.runId, owner.id),
+        eq(heartbeatRunEvents.eventType, PROCESS_IDENTITY_RECORDED), isNull(heartbeatRunEvents.sourceEventId),
+      ))
+      .where(and(inArray(heartbeatRuns.companyId, companyIds), inArray(heartbeatRuns.id, reusedIds)))
+      .orderBy(heartbeatRuns.id, desc(owner.createdAt)),
+  ]);
+  if (owners.length === 0) return stopped;
+  const remote = new Set(leases.map(lease => lease.runId));
+  const ownerIds = new Map(owners.map(row => [row.runId, row.ownerId]));
+  const identities = await latestLaunchEvents(db, companyIds, [...new Set(ownerIds.values())],
+    [PROCESS_START_REQUESTED, PROCESS_IDENTITY_RECORDED]);
+  for (const run of reused) {
+    if (!remote.has(run.id) && await recordedIdentityStopped(identities.get(ownerIds.get(run.id) ?? ""), run)) stopped.add(run.id);
+  }
+  return stopped;
+}
+
+export async function inheritedLocalExecutionStopped(db: Db, runId: string): Promise<boolean> {
+  const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).limit(1);
+  return (await inheritedLocalExecutionsStopped(db, runs)).has(runId);
 }
 
 /**
