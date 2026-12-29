@@ -52,17 +52,19 @@ export const PINNED_AGENT_GRID_PAGE_SIZE = 24;
 const POST_DRAG_CLICK_GUARD_MS = 100;
 
 interface GridMotionTiming {
+  fastMs: number;
   baseMs: number;
   settleTotalMs: number;
   easeOutExpo: string;
 }
 
 function readGridMotionTiming(): GridMotionTiming {
+  const fastMs = motionMilliseconds("--motion-duration-fast");
   const baseMs = motionMilliseconds("--motion-duration-base");
   const slowMs = motionMilliseconds("--motion-duration-slow");
   const instantMs = motionMilliseconds("--motion-duration-instant");
   const easeOutExpo = motionCssValue("--motion-ease-out-expo");
-  return { baseMs, settleTotalMs: instantMs + slowMs, easeOutExpo };
+  return { fastMs, baseMs, settleTotalMs: instantMs + slowMs, easeOutExpo };
 }
 
 const DROP_ANIMATION_SIDE_EFFECTS = defaultDropAnimationSideEffects({
@@ -319,6 +321,7 @@ function SortableAgentGridTile({
   isAnyDragging,
   justDropped,
   prefersReducedMotion,
+  idleSettleMs,
   sortableTransition,
   shouldSuppressClick,
   onPin,
@@ -330,6 +333,7 @@ function SortableAgentGridTile({
   isAnyDragging: boolean;
   justDropped: boolean;
   prefersReducedMotion: boolean;
+  idleSettleMs: number;
   sortableTransition: { duration: number; easing: string } | null;
   shouldSuppressClick: () => boolean;
   onPin: (key: string) => void;
@@ -338,11 +342,40 @@ function SortableAgentGridTile({
 }) {
   const canDrag = canPin && item.isPinned;
   const [tooltipOpen, setTooltipOpen] = useState(false);
+  const [prevRunning, setPrevRunning] = useState(item.isRunning);
+  const [settlingToIdle, setSettlingToIdle] = useState(false);
   const sortable = useSortable({
     id: item.key,
     disabled: !canDrag,
     transition: sortableTransition,
   });
+  const canAnimateCharacter = !prefersReducedMotion && !item.agent.appearance?.customAvatarAssetId && !sortable.isDragging;
+  const justStoppedRunning = canAnimateCharacter && prevRunning && !item.isRunning;
+
+  if (prevRunning !== item.isRunning) {
+    setPrevRunning(item.isRunning);
+    if (justStoppedRunning) {
+      setSettlingToIdle(true);
+    } else if (item.isRunning || !canAnimateCharacter) {
+      setSettlingToIdle(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!canAnimateCharacter || item.isRunning) {
+      setSettlingToIdle(false);
+      return;
+    }
+
+    if (!settlingToIdle) return;
+
+    const timer = window.setTimeout(() => {
+      setSettlingToIdle(false);
+    }, idleSettleMs);
+    return () => window.clearTimeout(timer);
+  }, [canAnimateCharacter, idleSettleMs, item.isRunning, settlingToIdle]);
+
+  const useLiveWorkingCharacter = canAnimateCharacter && (item.isRunning || settlingToIdle || justStoppedRunning);
   const unreadLabel =
     item.unreadCount > 0
       ? `${item.unreadCount} unread ${item.unreadCount === 1 ? "message" : "messages"} from ${item.agent.name}`
@@ -393,8 +426,24 @@ function SortableAgentGridTile({
               canDrag && isAnyDragging && "cursor-grabbing",
             )}
           >
-            <span className="relative inline-flex items-center justify-center">
-              <AgentAvatar agent={item.agent} size={48} />
+            <span
+              className="relative inline-flex items-center justify-center"
+              data-working-animated={useLiveWorkingCharacter ? "true" : undefined}
+            >
+              {useLiveWorkingCharacter ? (
+                <AgentCharacter
+                  agent={item.agent}
+                  size={48}
+                  state={item.isRunning ? "working" : "idle"}
+                  workingSeed={item.agent.id}
+                  animationGroup="sidebar-grid"
+                  transitionStates={true}
+                  followCursor={false}
+                  followRotation={false}
+                />
+              ) : (
+                <AgentAvatar agent={item.agent} size={48} />
+              )}
               <AgentTileStatusDot item={item} />
             </span>
             <span className="w-full truncate text-(length:--text-micro) font-medium leading-tight">
@@ -825,6 +874,7 @@ export function SidebarPinnedAgentGrid({
                   isAnyDragging={isAnyDragging}
                   justDropped={justDroppedKey === item.key}
                   prefersReducedMotion={prefersReducedMotion}
+                  idleSettleMs={motionTiming.fastMs}
                   sortableTransition={sortableTransition}
                   shouldSuppressClick={shouldSuppressClick}
                   onPin={onPin}
