@@ -140,7 +140,9 @@ import {
   hasAcceptedSemanticResult,
   completedPlanProposalIds,
   readCompletedAssistantMessageCandidate,
+  readMessageReadSeqs,
   selectHeartbeatRunFinalAgentMessage,
+  type CompletedFinalAgentMessageCandidate,
   type RunPresentationDecision,
 } from "../heartbeat-run-summary.js";
 import {
@@ -243,7 +245,7 @@ export interface HeartbeatLifecycleDependencies extends Pick<ReturnType<typeof c
   enqueueWakeup: ReturnType<typeof createHeartbeatQueue>["enqueueWakeup"];
   getCurrentUserRedactionOptions: () => Promise<CurrentUserRedactionOptions>;
   budgetHooks: BudgetServiceHooks;
-  emitTerminalAgentTaskRun: (run: HeartbeatRun, previousStatus: string | null, failureReport?: RunFailureReportOptions) => void;
+  emitTerminalAgentTaskRun: (run: HeartbeatRun, before: HeartbeatRun | null, failureReport?: RunFailureReportOptions) => void;
 }
 
 export function redactDetectedSuccessfulRunProgressSummaryForBoard(
@@ -1203,7 +1205,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         payload: buildHeartbeatRunStatusLiveEventPayload(updated),
       });
       publishRunLifecyclePluginEvent(updated);
-      emitTerminalAgentTaskRun(updated, previousStatus?.status ?? null);
+      emitTerminalAgentTaskRun(updated, previousStatus);
     }
 
     return updated;
@@ -1412,7 +1414,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         });
       }
       publishRunLifecyclePluginEvent(updated);
-      emitTerminalAgentTaskRun(updated, previousStatus?.status ?? null, failureReport);
+      emitTerminalAgentTaskRun(updated, previousStatus, failureReport);
       return { run: updated, updated: true as const };
     }
 
@@ -2590,12 +2592,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       )
       .orderBy(desc(heartbeatRunEvents.seq))
       .limit(200);
-    const candidates: Array<{
-      seq: number;
-      text: string;
-      sourceEventId: string | null;
-      channel: "final" | "unknown";
-    }> = [];
+    const candidates: CompletedFinalAgentMessageCandidate[] = [];
     const proposedItemIds = completedPlanProposalIds(await db
       .select({ payload: heartbeatRunEvents.payload })
       .from(heartbeatRunEvents)
@@ -2642,6 +2639,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     return selectHeartbeatRunFinalAgentMessage({
       candidates,
       semanticResultRecoveryAfterSeq: recoveryBoundary,
+      messageReadSeqs: await readMessageReadSeqs(db, { companyId, id: runId }, candidates),
     });
   }
 

@@ -1,6 +1,7 @@
-import { and, desc, eq, getTableName, isNotNull, isNull, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, getTableName, isNotNull, isNull, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
-import { approvals, chatCompletionDeliveries, chatTaskHandoffs, decisions, issueApprovals, issueComments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
+import { loadTaskGroups, personRequestKindCondition } from "./task-groups.js";
+import { approvals, chatCompletionDeliveries, chatTaskFollows, chatTaskHandoffs, decisions, heartbeatRuns, issueApprovals, issueComments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { isUuidLike, normalizeIssueIdentifier, type AttentionItem, type ConversationTaskHandoff, type ConversationTaskHandoffPage, type DecisionHistoryPage, type DecisionHistoryQuery } from "@paperclipai/shared";
 import { inUuidArray } from "../database-id-filter.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
@@ -16,6 +17,21 @@ const PENDING_QUESTION_FAST_PATH_LIMIT = 500;
 const OUTER_ISSUE_ID = sql`${sql.identifier(getTableName(issues))}.${sql.identifier(issues.id.name)}`;
 const _assertSinglePendingInteractionStatus: readonly ["pending"] = PENDING_INTERACTION_STATUSES;
 void _assertSinglePendingInteractionStatus;
+
+async function loadMessagesFromChat(db: Db, input: { companyId: string; conversationId: string; agentId: string; taskIds: string[] }) {
+  const byTask = new Map<string, { commentId: string; runId: string }[]>();
+  if (!input.taskIds.length) return byTask;
+  const rows = await db.select({ taskId: issueComments.issueId, commentId: issueComments.id, runId: heartbeatRuns.id }).from(issueComments)
+    .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, issueComments.createdByRunId))
+    .where(and(eq(issueComments.companyId, input.companyId), inUuidArray(issueComments.issueId, input.taskIds),
+      eq(issueComments.authorAgentId, input.agentId), isNull(issueComments.deletedAt),
+      eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
+      or(eq(heartbeatRuns.nativeIssueId, input.conversationId),
+        sql`case when ${heartbeatRuns.nativeIssueId} is null then ${heartbeatRuns.contextSnapshot}->>'issueId' = ${input.conversationId} else false end`)))
+    .orderBy(asc(issueComments.createdAt), asc(issueComments.id));
+  for (const { taskId, ...message } of rows) byTask.set(taskId, [...byTask.get(taskId) ?? [], message]);
+  return byTask;
+}
 
 /** Read the same canonical decisions as Needs You, without copying content into
  * comments or scheduling an agent turn. Stable source IDs are timeline identity.
@@ -154,7 +170,6 @@ export function conversationDecisionReceiptsService(db: Db) {
               eq(chatTaskHandoffs.companyId, companyId),
               eq(chatTaskHandoffs.conversationId, conversation.id),
               eq(chatTaskHandoffs.agentId, conversationIssue.conversationAgentId),
-              eq(chatTaskHandoffs.sessionGeneration, conversationIssue.conversationSessionGeneration),
               eq(conversationIssue.conversationUserId, options.userId),
               readable,
               options.extraIssueCondition,
@@ -164,7 +179,6 @@ export function conversationDecisionReceiptsService(db: Db) {
           eq(chatTaskHandoffs.companyId, companyId),
           eq(chatTaskHandoffs.conversationId, conversation.id),
           eq(chatTaskHandoffs.agentId, conversation.conversationAgentId!),
-          eq(chatTaskHandoffs.sessionGeneration, conversation.conversationSessionGeneration),
           readable,
           options.extraIssueCondition,
         ));
@@ -192,7 +206,8 @@ export function conversationDecisionReceiptsService(db: Db) {
               readable,
               // An older or different chat handoff must not re-enter through the
               // direct-task branch and bypass its original session/audience scope.
-              sql`not exists (select 1 from ${chatTaskHandoffs} where ${chatTaskHandoffs.taskId} = ${issues.id})`,
+              sql`not exists (select 1 from ${chatTaskHandoffs} where ${chatTaskHandoffs.taskId} = ${issues.id}
+                and (${chatTaskHandoffs.origin} = 'created' or ${chatTaskHandoffs.conversationId} = ${conversation.id}))`,
               options.extraIssueCondition,
             )),
         )
@@ -244,7 +259,7 @@ export function conversationDecisionReceiptsService(db: Db) {
           .where(and(
             eq(issueThreadInteractions.companyId, companyId),
             sql`${issueThreadInteractions.status} = 'pending'`,
-            eq(issueThreadInteractions.kind, "ask_user_questions"),
+            personRequestKindCondition(),
           ))
           .limit(PENDING_QUESTION_FAST_PATH_LIMIT + 1);
 
@@ -279,7 +294,7 @@ export function conversationDecisionReceiptsService(db: Db) {
       if (!overflowedFastPath && pendingQuestionIssueIds.length === 0) return [];
 
       const extraIssueCondition = overflowedFastPath
-        ? sql`exists (select 1 from ${issueThreadInteractions} where ${issueThreadInteractions.companyId} = ${companyId} and ${issueThreadInteractions.issueId} = ${OUTER_ISSUE_ID} and ${issueThreadInteractions.status} = 'pending' and ${issueThreadInteractions.kind} = ${"ask_user_questions"})`
+        ? sql`exists (select 1 from ${issueThreadInteractions} where ${issueThreadInteractions.companyId} = ${companyId} and ${issueThreadInteractions.issueId} = ${OUTER_ISSUE_ID} and ${issueThreadInteractions.status} = 'pending' and ${personRequestKindCondition()})`
         : inUuidArray(issues.id, pendingQuestionIssueIds);
 
       const { handoffIds, directIds } = await taskScopes(companyId, conversation, {
@@ -312,9 +327,17 @@ export function conversationDecisionReceiptsService(db: Db) {
           cursor = value;
         } catch { throw badRequest("Invalid chat handoff cursor"); }
       }
+      const linkFields = { taskId: chatTaskHandoffs.taskId, createdAt: chatTaskHandoffs.createdAt, sourceCommentId: chatTaskHandoffs.sourceCommentId, origin: chatTaskHandoffs.origin };
+      const links = db.select(linkFields).from(chatTaskHandoffs)
+        .where(and(eq(chatTaskHandoffs.companyId, companyId), eq(chatTaskHandoffs.conversationId, conversationId),
+          eq(chatTaskHandoffs.agentId, conversation.conversationAgentId!)))
+        .unionAll(db.select({ taskId: chatTaskFollows.taskId, createdAt: chatTaskFollows.createdAt, sourceCommentId: chatTaskFollows.sourceCommentId,
+          origin: sql<"created" | "followed">`'followed'` }).from(chatTaskFollows)
+          .where(and(eq(chatTaskFollows.companyId, companyId), eq(chatTaskFollows.conversationId, conversationId),
+            eq(chatTaskFollows.agentId, conversation.conversationAgentId!)))).as("links");
       const rows = await db.select({ issueId: issues.id, identifier: issues.identifier, title: issues.title,
-        status: issues.status, createdAt: chatTaskHandoffs.createdAt, sourceRunId: issues.originRunId,
-        createdAtCursor: sql<string>`${chatTaskHandoffs.createdAt}::text`,
+        status: issues.status, createdAt: links.createdAt, updatedAt: issues.updatedAt, sourceCommentId: links.sourceCommentId, origin: links.origin, sourceRunId: issues.originRunId,
+        createdAtCursor: sql<string>`${links.createdAt}::text`,
         suggestionInteractionId: sql<string | null>`(select ${issueThreadInteractions.id} from ${issueThreadInteractions}
           where ${issueThreadInteractions.companyId} = ${companyId} and ${issueThreadInteractions.issueId} = ${conversationId}
           and ${issueThreadInteractions.kind} = 'suggest_tasks' and ${issueThreadInteractions.status} = 'accepted'
@@ -325,16 +348,32 @@ export function conversationDecisionReceiptsService(db: Db) {
           then ${chatCompletionDeliveries.responseCommentId} end from ${chatCompletionDeliveries}
           where ${chatCompletionDeliveries.companyId} = ${companyId} and ${chatCompletionDeliveries.taskId} = ${issues.id}
           order by ${chatCompletionDeliveries.statusVersion} desc limit 1)`,
-      }).from(chatTaskHandoffs).innerJoin(issues, and(eq(issues.id, chatTaskHandoffs.taskId), eq(issues.companyId, companyId)))
-        .where(and(eq(chatTaskHandoffs.companyId, companyId), eq(chatTaskHandoffs.conversationId, conversationId),
-          eq(chatTaskHandoffs.agentId, conversation.conversationAgentId!),
-          eq(chatTaskHandoffs.sessionGeneration, conversation.conversationSessionGeneration), readable,
-          cursor ? sql`(${chatTaskHandoffs.createdAt}, ${issues.id}) < (${cursor.at}::timestamptz, ${cursor.id}::uuid)` : undefined))
-        .orderBy(desc(chatTaskHandoffs.createdAt), desc(issues.id)).limit(limit + 1);
+        reportCommentIds: sql<string[]>`(select coalesce(jsonb_agg(distinct ${chatCompletionDeliveries.responseCommentId}), '[]'::jsonb)
+          from ${chatCompletionDeliveries} where ${chatCompletionDeliveries.companyId} = ${companyId}
+          and ${chatCompletionDeliveries.taskId} = ${issues.id} and ${chatCompletionDeliveries.status} = 'delivered'
+          and ${chatCompletionDeliveries.responseCommentId} is not null)`,
+        checkInCommentIds: sql<string[]>`(select coalesce(jsonb_agg(distinct ${chatCompletionDeliveries.responseCommentId}), '[]'::jsonb)
+          from ${chatCompletionDeliveries} where ${chatCompletionDeliveries.companyId} = ${companyId}
+          and ${chatCompletionDeliveries.taskId} = ${issues.id} and ${chatCompletionDeliveries.status} = 'delivered'
+          and ${chatCompletionDeliveries.outcome} = 'still_running' and ${chatCompletionDeliveries.responseCommentId} is not null)`,
+        reportingRunId: sql<string | null>`(select ${chatCompletionDeliveries.targetRunId} from ${chatCompletionDeliveries}
+          where ${chatCompletionDeliveries.companyId} = ${companyId} and ${chatCompletionDeliveries.taskId} = ${issues.id}
+          and ${chatCompletionDeliveries.status} = 'queued'
+          order by ${chatCompletionDeliveries.statusVersion} desc limit 1)`,
+      }).from(links).innerJoin(issues, and(eq(issues.id, links.taskId), eq(issues.companyId, companyId)))
+        .where(and(readable,
+          cursor ? sql`(${links.createdAt}, ${issues.id}) < (${cursor.at}::timestamptz, ${cursor.id}::uuid)` : undefined))
+        .orderBy(desc(links.createdAt), desc(issues.id)).limit(limit + 1);
       const page = rows.slice(0, limit);
       const last = page.at(-1);
+      const taskIds = page.map(row => row.issueId);
+      const [groups, sentMessages] = await Promise.all([
+        loadTaskGroups(db, { companyId, taskIds, viewerUserId: options.userId, readable }),
+        loadMessagesFromChat(db, { companyId, conversationId, agentId: conversation.conversationAgentId!, taskIds }),
+      ]);
       return {
-        items: page.map(({ createdAtCursor: _cursor, ...row }) => ({ ...row, id: `chat_handoff:${row.issueId}`, status: row.status as ConversationTaskHandoff["status"], createdAt: row.createdAt.toISOString() })),
+        items: page.map(({ createdAtCursor: _cursor, ...row }) => ({ ...row,
+          group: groups.get(row.issueId)?.group, groupReason: groups.get(row.issueId)?.reason, sentMessages: sentMessages.get(row.issueId) ?? [], id: `chat_handoff:${row.issueId}`, status: row.status as ConversationTaskHandoff["status"], createdAt: row.createdAt.toISOString(), updatedAt: (row.updatedAt ?? row.createdAt).toISOString() })),
         nextCursor: rows.length > limit && last
           ? Buffer.from(JSON.stringify({ at: last.createdAtCursor, id: last.issueId })).toString("base64url") : null,
       };

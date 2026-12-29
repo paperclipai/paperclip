@@ -1,3 +1,4 @@
+import { withReplyContext } from "../comment-replies.js";
 import { ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { skillPackageStore, skillVersionMetadataColumns } from "../skill-package-store.js";
@@ -2420,7 +2421,7 @@ export async function attestReviewedExternalChatRun(input: {
 
 export async function readHeartbeatWakeComments(db: Db, companyId: string, issueId: string | null, commentIds: string[]) {
   if (commentIds.length === 0) return [];
-  return db
+  const comments = await db
     .select({
       id: issueComments.id,
       companyId: issueComments.companyId,
@@ -2448,6 +2449,7 @@ export async function readHeartbeatWakeComments(db: Db, companyId: string, issue
         inArray(issueComments.id, commentIds),
       ),
     );
+  return withReplyContext(db, { companyId }, comments);
 }
 
 // Answer routes for interaction kinds that can be addressed to an agent.

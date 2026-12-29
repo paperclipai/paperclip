@@ -239,7 +239,10 @@ export { aiConnectionDefaults } from "./ai_connection_defaults.js";
 export { aiProviderDefaults } from "./ai_provider_defaults.js";
 export * from "./email.js";
 export { announcementDismissals, announcementPublications } from "./announcement_dismissals.js";
-export { chatTaskHandoffs, chatCompletionDeliveries } from "./chat_completion_deliveries.js";
+export { chatTaskHandoffs, chatTaskFollows, chatCompletionDeliveries } from "./chat_completion_deliveries.js";
+export { userPresence } from "./user_presence.js";
+export { chatUpdatePreferences } from "./chat_update_preferences.js";
+export { issueCommentReactions } from "./issue_comment_reactions.js";
 
 export { agentInstructionRevisions, agentInstructionHeads, agentInstructionWorkingCopies } from "./agent_instruction_revisions.js";
 export { agentFileRoots, type DurableAgentFileEntry } from "./agent_file_roots.js";
@@ -385,3 +388,9 @@ export {
   type TeamMemberRow,
   type NewTeamMemberRow,
 } from "./teams.js";
+export {
+  companyStorageBackends,
+  type CompanyStorageBackendRow,
+  type CompanyStorageDeletionSecretMaterial,
+  type NewCompanyStorageBackendRow,
+} from "./company_storage_backends.js";

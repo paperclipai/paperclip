@@ -1,3 +1,4 @@
+import type { CommentReaction, TaskGroup } from "../chat-coordination.js";
 import type { ChatProvider } from "./chat-channels.js";
 import type { SuggestRoutinePayload, SuggestRoutineResult } from "../routine-suggestions.js";
 import type { RecommendRoutineTemplatePayload, RecommendRoutineTemplateResult } from "./routine-templates.js";
@@ -1192,8 +1193,26 @@ export type IssueCommentDerivedAuthorSource =
   | "run_id"
   | "run_log_comment_post";
 
+export interface IssueCommentReferencedAttachment {
+  id: string;
+  contentType: string;
+  byteSize: number;
+  originalFilename: string | null;
+  contentPath: string;
+  openPath: string;
+  downloadPath: string;
+}
+
 export interface IssueComment {
   clientRequestId?: string | null;
+  replyToCommentId?: string | null;
+  reactions?: CommentReaction[];
+  /**
+   * Server-resolved metadata for `/api/attachments/<id>/content` links inside
+   * `body` that the requesting actor is authorized to read (including
+   * attachments owned by handed-off or linked tasks).
+   */
+  referencedAttachments?: IssueCommentReferencedAttachment[];
   conversationSessionGeneration?: number | null;
   id: string;
   companyId: string;
@@ -1457,6 +1476,8 @@ export interface ConversationTaskHandoff {
   title: string;
   status: IssueStatus;
   createdAt: string;
+  /** Last update timestamp of the linked task. */
+  updatedAt?: string;
   /** Durable creation provenance; null for older or human-created handoffs. */
   sourceRunId: string | null;
   /** When present, the accepted suggestion already renders this task card. */
@@ -1464,6 +1485,14 @@ export interface ConversationTaskHandoff {
   /** The conversation reply that reported this task's latest completion, once the server
    * settled that completion delivery; null while it is still owed. */
   completionReportCommentId?: string | null;
+  reportCommentIds?: string[];
+  checkInCommentIds?: string[];
+  reportingRunId?: string | null;
+  origin?: "created" | "followed";
+  sentMessages?: { commentId: string; runId: string }[];
+  sourceCommentId?: string | null;
+  group?: TaskGroup;
+  groupReason?: string;
 }
 
 export interface ConversationTaskHandoffPage {

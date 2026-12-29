@@ -6,8 +6,12 @@ export function isCloudOnlyConnectionMethod(method: ConnectionMethodDef): boolea
     && isGoogleWorkspaceConnectorProfileId(method.connectorProfile ?? "");
 }
 
-export function appDefinitionForDeployment(app: AppDefinition, deployment: { cloudHosted: boolean }): AppDefinition {
-  if (deployment.cloudHosted || !app.methods.some(isCloudOnlyConnectionMethod)) return app;
+export function appDefinitionForDeployment(
+  app: AppDefinition,
+  deployment: { oauthBrokerAvailable?: boolean; cloudHosted?: boolean },
+): AppDefinition {
+  const brokerAvailable = deployment.oauthBrokerAvailable ?? deployment.cloudHosted ?? false;
+  if (brokerAvailable || !app.methods.some(isCloudOnlyConnectionMethod)) return app;
   return { ...app, methods: app.methods.filter((method) => !isCloudOnlyConnectionMethod(method)) };
 }
 

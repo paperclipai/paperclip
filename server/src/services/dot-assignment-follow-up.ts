@@ -1,21 +1,22 @@
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { withExternalAdmissionGuard } from "../modules/external-agents/index.js";
-import { and, eq, gt, gte, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
+import { and, eq, gt, gte, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
 import { dotAgentBindings, dotMailboxItems, dotRunnerAssignments, dotRunnerOperations, agentWakeupRequests, heartbeatRuns, issueAttachments, issueComments, issues, type Db } from "@paperclipai/db";
 import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromRunContext } from "../lib/queued-comment-context.js";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
 import { isConversationReset } from "./agent-conversations.js";
 import { directHumanCommentCondition } from "./issue-participation.js";
 
-export const GROK_CHAT_FOLLOW_UP_RUN_KEY = "grokChatFollowUpRunId";
+// Keep the persisted Grok key for queued wakes created before Dot shared this path.
+export const EXTERNAL_CHAT_FOLLOW_UP_RUN_KEY = "grokChatFollowUpRunId";
 
-type GrokChatBinding = Pick<typeof dotAgentBindings.$inferSelect,
+type ExternalChatBinding = Pick<typeof dotAgentBindings.$inferSelect,
   "id" | "companyId" | "agentId" | "generation" | "operatorId"
 >;
 
-export async function unreadGrokChatFeedback(db: Pick<Db, "select">, binding: GrokChatBinding,
+export async function unreadExternalChatFeedback(db: Pick<Db, "select">, binding: ExternalChatBinding,
   assignmentId: string, issue: Pick<typeof issues.$inferSelect, "id" | "conversationSessionGeneration">,
-  lockComments = false) {
+  lockComments = false, options?: { commentId?: string; limit?: number }) {
   const commentId = sql`(${dotMailboxItems.references}->>'commentId')`;
   const query = db.select({
     id: issueComments.id,
@@ -30,19 +31,33 @@ export async function unreadGrokChatFeedback(db: Pick<Db, "select">, binding: Gr
       directChatCommentCondition(binding, issue.id, issue.conversationSessionGeneration)))
     .where(and(eq(dotMailboxItems.companyId, binding.companyId), eq(dotMailboxItems.bindingId, binding.id),
       eq(dotMailboxItems.bindingGeneration, binding.generation), eq(dotMailboxItems.assignmentId, assignmentId),
-      eq(dotMailboxItems.kind, "follow_up"), sql`${dotMailboxItems.references}->>'consumed' is distinct from 'true'`))
+      eq(dotMailboxItems.kind, "follow_up"), sql`${dotMailboxItems.references}->>'consumed' is distinct from 'true'`,
+      options?.commentId ? eq(issueComments.id, options.commentId) : undefined))
     .orderBy(issueComments.createdAt, dotMailboxItems.id);
-  const candidates = await (lockComments ? query.for("share", { of: issueComments }) : query);
+  const bounded = options?.limit === undefined ? query : query.limit(options.limit);
+  const candidates = await (lockComments ? bounded.for("share", { of: issueComments }) : bounded);
   return candidates.filter(comment => !isConversationReset(comment.body));
 }
 
-export async function unreadGrokChatFeedbackIds(db: Pick<Db, "select">, binding: GrokChatBinding,
+export async function unreadExternalChatFeedbackIds(db: Pick<Db, "select">, binding: ExternalChatBinding,
   assignmentId: string, issue: Pick<typeof issues.$inferSelect, "id" | "conversationSessionGeneration">) {
-  return (await unreadGrokChatFeedback(db, binding, assignmentId, issue)).map(comment => comment.id);
+  return (await unreadExternalChatFeedback(db, binding, assignmentId, issue)).map(comment => comment.id);
 }
 
-export async function deferRecordedGrokChatReply(tx: Pick<Db, "select" | "update">, binding: GrokChatBinding,
-  assignmentId: string, run: typeof heartbeatRuns.$inferSelect, originalId: string, unreadIds: string[]) {
+export async function hasUnqueuedDotChatFeedback(db: Pick<Db, "select">, binding: ExternalChatBinding,
+  issue: Pick<typeof issues.$inferSelect, "id" | "conversationSessionGeneration">, runCreatedAt: Date) {
+  const comments = await db.select({ body: issueComments.body }).from(issueComments).where(and(
+    directChatCommentCondition(binding, issue.id, issue.conversationSessionGeneration),
+    gte(issueComments.createdAt, runCreatedAt), isNotNull(issueComments.clientRequestId),
+    sql`not exists (select 1 from ${agentWakeupRequests} where ${agentWakeupRequests.companyId} = ${binding.companyId}
+      and ${agentWakeupRequests.idempotencyKey} = 'conversation-comment:' || ${issueComments.id}::text)`,
+  ));
+  return comments.some(({ body }) => !isConversationReset(body));
+}
+
+export async function deferRecordedExternalChatReply(tx: Pick<Db, "select" | "update">, binding: ExternalChatBinding,
+  assignmentId: string, run: typeof heartbeatRuns.$inferSelect, originalId: string, unreadIds: string[],
+  options?: { requireAllUnreadWakes: boolean }) {
   const linked = and(eq(agentWakeupRequests.companyId, binding.companyId), eq(agentWakeupRequests.agentId, binding.agentId),
     eq(agentWakeupRequests.requestedByActorType, "user"), eq(agentWakeupRequests.requestedByActorId, binding.operatorId),
     sql`${agentWakeupRequests.payload}->>'issueId' = ${run.nativeIssueId}`,
@@ -52,8 +67,15 @@ export async function deferRecordedGrokChatReply(tx: Pick<Db, "select" | "update
   const wakes = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload, runId: agentWakeupRequests.runId })
     .from(agentWakeupRequests).where(and(linked, or(pending, consumed)))
     .orderBy(agentWakeupRequests.createdAt, agentWakeupRequests.id).for("update");
-  const wake = wakes.find(row => !row.runId && queuedCommentIdsFromWakePayload(row.payload).some(id => unreadIds.includes(id)));
-  if (!wake) return;
+  const pendingWakes = wakes.filter(row => !row.runId);
+  if (options?.requireAllUnreadWakes) {
+    // The event scanner can publish a mailbox reference before the chat outbox
+    // queues its wake. Every unread message must have a durable delivery path.
+    const queuedIds = new Set(pendingWakes.flatMap(row => queuedCommentIdsFromWakePayload(row.payload)));
+    if (unreadIds.some(id => !queuedIds.has(id))) return false;
+  }
+  const wake = pendingWakes.find(row => queuedCommentIdsFromWakePayload(row.payload).some(id => unreadIds.includes(id)));
+  if (!wake) return false;
   const prior = wakes.filter(row => row.runId === run.id).flatMap(row => queuedCommentIdsFromWakePayload(row.payload));
   const ids = [...new Set([originalId, ...prior, ...queuedCommentIdsFromWakePayload(wake.payload)])];
   await tx.update(agentWakeupRequests).set({
@@ -63,9 +85,10 @@ export async function deferRecordedGrokChatReply(tx: Pick<Db, "select" | "update
     contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || '{"skipIssueComment":true}'::jsonb`,
   }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, binding.companyId),
     eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.status, "running")));
+  return true;
 }
 
-export function directChatCommentCondition(binding: Pick<GrokChatBinding, "companyId" | "operatorId">,
+export function directChatCommentCondition(binding: Pick<ExternalChatBinding, "companyId" | "operatorId">,
   issueId: string, generation: number) {
   return and(eq(issueComments.companyId, binding.companyId), eq(issueComments.issueId, issueId),
     eq(issueComments.authorUserId, binding.operatorId), eq(issueComments.origin, "comment"),
@@ -80,8 +103,8 @@ export function directChatCommentCondition(binding: Pick<GrokChatBinding, "compa
 /** Link ordinary chat sends admitted before an assignment could receive feedback.
  * Run before the inbox takes its cursor lock. The pending wake still owns delivery
  * until an accepted, successful history receipt returns the exact comment. */
-export async function publishDeferredGrokChatFeedback(db: Db, binding: GrokChatBinding,
-  authorize: (database: Db, assignmentId: string) => Promise<boolean>,
+export async function publishDeferredChatFeedback(db: Db, binding: ExternalChatBinding,
+  provider: typeof dotAgentBindings.$inferSelect.providerKind, authorize: (database: Db, assignmentId: string) => Promise<boolean>,
   assignmentId?: string,
 ): Promise<void> {
   const pending = and(eq(agentWakeupRequests.companyId, binding.companyId), eq(agentWakeupRequests.agentId, binding.agentId),
@@ -93,7 +116,7 @@ export async function publishDeferredGrokChatFeedback(db: Db, binding: GrokChatB
     eq(dotRunnerAssignments.bindingId, binding.id), eq(dotRunnerAssignments.bindingGeneration, binding.generation),
     assignmentId === undefined ? undefined : eq(dotRunnerAssignments.id, assignmentId),
     inArray(dotRunnerAssignments.status, ["offered", "accepted"]), gt(dotRunnerAssignments.expiresAt, new Date()));
-  const savedRunId = sql`${agentWakeupRequests.payload}->>${GROK_CHAT_FOLLOW_UP_RUN_KEY}::text`;
+  const savedRunId = sql`${agentWakeupRequests.payload}->>${EXTERNAL_CHAT_FOLLOW_UP_RUN_KEY}::text`;
   const candidates = await db.select({ wakeId: agentWakeupRequests.id, assignmentId: dotRunnerAssignments.id,
     runId: heartbeatRuns.id, issueId: issues.id }).from(agentWakeupRequests)
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId),
@@ -123,7 +146,7 @@ export async function publishDeferredGrokChatFeedback(db: Db, binding: GrokChatB
     const [run] = await tx.select({ snapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.id, target.runId), eq(heartbeatRuns.companyId, binding.companyId), eq(heartbeatRuns.agentId, binding.agentId),
       eq(heartbeatRuns.nativeIssueId, target.issueId), eq(heartbeatRuns.status, "running"), eq(heartbeatRuns.runtimeMode, "native"),
-      eq(heartbeatRuns.driverKind, "grok_bot_mcp"))).for("update");
+      eq(heartbeatRuns.driverKind, provider === "grok_bot" ? "grok_bot_mcp" : "openai_dot_mcp"))).for("update");
     if (!run || run.snapshot?.conversationSessionGeneration !== issue.generation) return;
     const sourceIds = new Set(queuedCommentIdsFromRunContext(run.snapshot));
     const items = wakes.flatMap(wake => {
@@ -141,7 +164,7 @@ export async function publishDeferredGrokChatFeedback(db: Db, binding: GrokChatB
       const [currentBinding] = await tx.select({ id: dotAgentBindings.id }).from(dotAgentBindings).where(and(
         eq(dotAgentBindings.id, binding.id), eq(dotAgentBindings.companyId, binding.companyId), eq(dotAgentBindings.agentId, binding.agentId),
         eq(dotAgentBindings.generation, binding.generation), eq(dotAgentBindings.operatorId, binding.operatorId),
-        eq(dotAgentBindings.providerKind, "grok_bot"), eq(dotAgentBindings.status, "ready"), isNull(dotAgentBindings.revokedAt))).for("update");
+        eq(dotAgentBindings.providerKind, provider), eq(dotAgentBindings.status, "ready"), isNull(dotAgentBindings.revokedAt))).for("update");
       const [assignment] = currentBinding ? await tx.select({ id: dotRunnerAssignments.id }).from(dotRunnerAssignments).where(and(
         liveAssignment, eq(dotRunnerAssignments.id, target.assignmentId),
         or(eq(dotRunnerAssignments.status, "accepted"), gt(dotRunnerAssignments.acceptBy, new Date())))) : [];
@@ -163,6 +186,11 @@ export async function publishDeferredGrokChatFeedback(db: Db, binding: GrokChatB
       }).where(and(pending, inArray(agentWakeupRequests.id, linked.map(item => item.wakeId))));
     });
   });
+}
+
+export function publishDeferredGrokChatFeedback(db: Db, binding: ExternalChatBinding,
+  authorize: (database: Db, assignmentId: string) => Promise<boolean>, assignmentId?: string) {
+  return publishDeferredChatFeedback(db, binding, "grok_bot", authorize, assignmentId);
 }
 
 /** Call inside the issue admission transaction, while its execution lock is held.
@@ -218,7 +246,7 @@ function lockDeferredDotWakes(tx: DbTransaction, assignment: FollowUpAssignment)
     .orderBy(agentWakeupRequests.createdAt, agentWakeupRequests.id).for("update");
 }
 
-async function consumeDotFollowUpComments(tx: DbTransaction, binding: GrokChatBinding,
+async function consumeDotFollowUpComments(tx: DbTransaction, binding: ExternalChatBinding,
   assignment: FollowUpAssignment, wakes: ReadonlyArray<typeof agentWakeupRequests.$inferSelect>, ids: readonly string[]) {
   if (!ids.length) return;
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, `binding:${binding.id}`);
@@ -243,7 +271,7 @@ async function consumeDotFollowUpComments(tx: DbTransaction, binding: GrokChatBi
   }
 }
 
-export async function acknowledgeGrokChatFeedback(tx: DbTransaction, binding: GrokChatBinding,
+export async function acknowledgeExternalChatFeedback(tx: DbTransaction, binding: ExternalChatBinding,
   assignment: FollowUpAssignment, ids: readonly string[]) {
   await consumeDotFollowUpComments(tx, binding, assignment, await lockDeferredDotWakes(tx, assignment), ids);
 }
@@ -288,10 +316,9 @@ export async function consumeDotHistoryReceipt(db: Db, operation: typeof dotRunn
       .where(and(eq(dotRunnerAssignments.id, source.id), eq(dotRunnerAssignments.status, "accepted"),
         gt(dotRunnerAssignments.expiresAt, new Date())));
     if (!current?.issueId) return; // A receipt read after completion cannot eat queued work.
-    const linkedIds = [...new Set(wakes.filter(wake => wake.payload?.[GROK_CHAT_FOLLOW_UP_RUN_KEY] === source.runId)
+    const linkedIds = [...new Set(wakes.filter(wake => wake.payload?.[EXTERNAL_CHAT_FOLLOW_UP_RUN_KEY] === source.runId)
       .flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)))];
-    const directChat = binding.providerKind === "grok_bot" &&
-      issue?.conversationAgentId === binding.agentId && issue.conversationUserId === binding.operatorId &&
+    const directChat = issue?.conversationAgentId === binding.agentId && issue.conversationUserId === binding.operatorId &&
       issue.executionRunId === source.runId && activeRun?.snapshot?.conversationSessionGeneration === issue.generation;
     const legacyFeedback = and(gte(issueComments.createdAt, source.createdAt),
       linkedIds.length ? notInArray(issueComments.id, linkedIds) : undefined);

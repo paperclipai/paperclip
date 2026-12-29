@@ -15,6 +15,7 @@ import { notifyMergeConfirmationWork } from "./merged-pr-confirmation-notificati
 import { notifyExternalObjectRefresh } from "./external-object-refresh-notifications.js";
 import { notifyNativeHarnessBackupExpiration } from "./native-harness-backup-expiration-notifications.js";
 import { notifyExternalConversationSettlement } from "./external-conversation-settlement-notifications.js";
+import { agentReplyTarget, requireReplyTarget } from "./comment-replies.js";
 import { notifyNativeRecoveryNotices } from "./native-recovery-notice-notifications.js";
 import { notifyNativeRunProjection } from "./native-run-projection-notifications.js";
 import { notifyNativeResultCommit } from "./native-result-commit-notifications.js";
@@ -68,6 +69,7 @@ import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
 import { requestRestorePointDeletion } from "./git-restore-point-ledger.js";
 import { requestIssueConnectionContentDeletion } from "./tool-access/connections/issue-content-deletion.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { searchWords } from "./search-words.js";
 import { recordChatHandoff, recordAcceptedChatHandoff, lockAcceptedChatHandoffSource, recordChatCompletion, existingChatCompletionReply, acknowledgeChatCompletionReply } from "./chat-completion-delivery.js";
 import { mirrorSlackBoardComment, slackBoardReplyBindings } from "./slack-board-messages.js";
 import { compileSqlTemplate, executeUnsafeSql, getUnsafeSqlClient, preparedStatement, preparedStatements, type CompiledSqlTemplate } from "./prepared-statements.js";
@@ -10064,7 +10066,8 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       });
       // PostgreSQL's C collation can fold ASCII. Keep non-ASCII rows as
       // candidates so the caller can apply the existing JavaScript case fold.
-      const asciiQuery = /^[\x01-\x7f]+$/.test(filters.query);
+      const words = searchWords(filters.query).slice(0, 20);
+      const asciiQuery = words.length > 0 && /^[\x01-\x7f]+$/.test(filters.query);
       const text = sql`(coalesce(${issues.identifier}, 'null') || ' ' || ${issues.title} || ' ' ||
         coalesce(left(${issues.description}, ${ISSUE_LIST_DESCRIPTION_MAX_CHARS}), ''))`;
       const rows = await db.select(nativeSearchTaskSelect).from(issues).where(and(
@@ -10072,7 +10075,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         // Native status inputs are exact values. List query strings support commas and trimming.
         filters.statuses.length ? inArray(issues.status, filters.statuses) : undefined,
         asciiQuery ? sql`(octet_length(convert_to(${text}, 'UTF8')) <> char_length(${text})
-          OR strpos(lower(${text} COLLATE "C"), ${filters.query}) > 0)` : undefined,
+          OR (${sql.join(words.map(word => sql`strpos(lower(${text} COLLATE "C"), ${word}) > 0`), sql` AND `)}))` : undefined,
       )).orderBy(asc(issues.id)).limit(filters.limit);
       return rows.map(row => ({
         ...row,
@@ -14614,7 +14617,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           agentId: actorAgentId ?? null,
           userId: actorUserId ?? null,
         });
-        await recordChatCompletion(tx, receiptExisting, updated);
+        await recordChatCompletion(tx, receiptExisting, updated, { userId: actorUserId, runId: actorRunId });
         // An operator explicitly choosing a disposition owns that decision,
         // including choosing In Review while the conversation is Idle.
         if (actorUserId && issueData.status !== undefined) {
@@ -16343,6 +16346,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         sourceTrust?: typeof issueComments.$inferInsert.sourceTrust;
         createdAt?: Date | string | null;
         clientRequestId?: string;
+        replyToCommentId?: string | null;
         proactiveChatMessage?: { sourceTaskId: string; userId: string };
         /** Server-only: authenticated Paperclip messages also belong in the Slack thread. */
         mirrorToSlack?: boolean;
@@ -16713,7 +16717,14 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       }
       const insertedNewComment = !comment;
       if (!comment) {
+        const replyScope = { companyId: issue.companyId, issueId };
+        const replyToCommentId = options?.replyToCommentId
+          ? await requireReplyTarget(dbOrTx, replyScope, options.replyToCommentId)
+          : actor.agentId && createdByRunId && actor.agentId === issue.conversationAgentId && !options?.proactiveChatMessage
+            ? await agentReplyTarget(dbOrTx, replyScope, createdByRunId)
+            : null;
         [comment] = await measureRunPhase("response.write", () => insertIssueComment(dbOrTx, {
+          replyToCommentId,
           companyId: issue.companyId,
           issueId,
           authorAgentId: actor.agentId ?? null,

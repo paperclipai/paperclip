@@ -1,5 +1,5 @@
 import { buffer } from "node:stream/consumers";
-import { and, desc, eq, inArray, isNotNull, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import {
@@ -40,6 +40,7 @@ import {
   cursorCondition,
   dedupeWorkProductNotExistsCondition,
   escapeLikePattern,
+  hasUsableTrigramLiteral,
   runWithArtifactSearchPlanCost,
   type ArtifactCursor,
   type DocumentArtifactSearchResolver,
@@ -61,6 +62,16 @@ const ADAPTIVE_PARENT_TREE_MAX_ISSUES = 250;
 const TEXT_PREVIEW_COLD_CONCURRENCY = 6;
 const ADAPTIVE_TASK_FIRST_PAGE_MIN_FETCH = 180;
 const ADAPTIVE_TASK_FIRST_PAGE_MULTIPLIER = 6;
+
+const LIBRARY_LINK_TYPES = { pull_request: ["pull_request"], preview: ["preview_url", "runtime_service"] } as const;
+const LIBRARY_ONLY_KINDS: ReadonlySet<CompanyArtifactsQuery["kind"]> = new Set(["pull_request", "preview", "upload"]);
+
+function libraryWorkProductTypes(kind: CompanyArtifactsQuery["kind"], library: boolean): string[] | null {
+  if (kind === "upload") return null;
+  if (kind === "pull_request" || kind === "preview") return [...LIBRARY_LINK_TYPES[kind]];
+  if (!library || kind !== "all") return ["artifact"];
+  return ["artifact", ...LIBRARY_LINK_TYPES.pull_request, ...LIBRARY_LINK_TYPES.preview];
+}
 
 type ArtifactGroupBy = Exclude<CompanyArtifactGroupBy, "none">;
 
@@ -203,6 +214,7 @@ function buildArtifactsGroupHref(
   params.set("groupBy", groupBy);
   params.set("groupIssueId", groupIssueId);
   if (query.kind !== "all") params.set("kind", query.kind);
+  if (query.scope !== "artifacts") params.set("scope", query.scope);
   if (query.projectId) params.set("projectId", query.projectId);
   if (query.agentId) params.set("agentId", query.agentId);
   if (query.q) params.set("q", query.q);
@@ -844,6 +856,9 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
 
       const includeDocuments = query.kind === "all" || query.kind === "document";
       const includeNonDocuments = !query.starred && query.kind !== "document";
+      const library = query.scope === "library" || LIBRARY_ONLY_KINDS.has(query.kind);
+      const workProductTypes = libraryWorkProductTypes(query.kind, library);
+      const includeAttachments = includeNonDocuments && query.kind !== "pull_request" && query.kind !== "preview";
       const resolveDocumentSearchCondition = q
         ? (options.resolveDocumentSearchCondition
           ?? createDocumentArtifactSearchResolver(db, companyId, q, { agentAuthoredOnly: !query.starred }))
@@ -977,8 +992,8 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
         const workProductContentType = sql<string>`coalesce(${issueWorkProducts.metadata}->>'contentType', '')`;
         const workProductConditions: SQL[] = [
           eq(issueWorkProducts.companyId, companyId),
-          eq(issueWorkProducts.type, "artifact"),
-          eq(issueWorkProducts.provider, "paperclip"),
+          inArray(issueWorkProducts.type, workProductTypes ?? []),
+          or(ne(issueWorkProducts.type, "artifact"), eq(issueWorkProducts.provider, "paperclip"))!,
           ...issueConditions,
         ];
         const workProductCursor = groupBy
@@ -1009,6 +1024,9 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
               title: sql<string>`${issueWorkProducts.title}`.as("work_product_title"),
               summary: issueWorkProducts.summary,
               metadata: issueWorkProducts.metadata,
+              type: issueWorkProducts.type,
+              url: issueWorkProducts.url,
+              status: issueWorkProducts.status,
               createdByRunId: issueWorkProducts.createdByRunId,
               updatedAt: issueWorkProducts.updatedAt,
               totalCount: (includeTotalCount ? sql<number>`count(*) OVER()::int` : sql<number>`0`).as("total_count"),
@@ -1032,6 +1050,9 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
               title: sql<string>`${pageWps.title}`.as("title"),
               summary: sql<string | null>`${pageWps.summary}`.as("summary"),
               metadata: sql<Record<string, unknown> | null>`${pageWps.metadata}`.as("metadata"),
+              type: sql<string>`${pageWps.type}`.as("type"),
+              url: sql<string | null>`${pageWps.url}`.as("url"),
+              status: sql<string>`${pageWps.status}`.as("status"),
               createdByAgentId: sql<string | null>`${workProductAgent.id}`.as("createdByAgentId"),
               createdByAgentName: sql<string | null>`${workProductAgent.name}`.as("createdByAgentName"),
               updatedAt: sql<Date>`${pageWps.updatedAt}`.as("updatedAt"),
@@ -1058,6 +1079,9 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
             title: sql<string>`${issueWorkProducts.title}`.as("title"),
             summary: sql<string | null>`${issueWorkProducts.summary}`.as("summary"),
             metadata: sql<Record<string, unknown> | null>`${issueWorkProducts.metadata}`.as("metadata"),
+            type: sql<string>`${issueWorkProducts.type}`.as("type"),
+            url: sql<string | null>`${issueWorkProducts.url}`.as("url"),
+            status: sql<string>`${issueWorkProducts.status}`.as("status"),
             createdByAgentId: sql<string | null>`${workProductAgent.id}`.as("createdByAgentId"),
             createdByAgentName: sql<string | null>`${workProductAgent.name}`.as("createdByAgentName"),
             updatedAt: sql<Date>`${issueWorkProducts.updatedAt}`.as("updatedAt"),
@@ -1074,7 +1098,7 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
       };
 
       const fetchWorkProductRows = async (limit: number, onlyIssueIds?: string[], execDb: Db = db) => {
-        if (!includeNonDocuments) return [];
+        if (!includeNonDocuments || !workProductTypes) return [];
         const rows = await buildWorkProductRowsQuery(limit, onlyIssueIds, execDb);
         return rows.map((row) => ({
           ...row,
@@ -1090,18 +1114,21 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
           sql<string>`coalesce("dedupe_work_product"."metadata"->>'contentType', '')`,
           query.kind,
         );
+        const agentFile = and(isNull(issueAttachments.issueCommentId), isNotNull(assets.createdByAgentId))!;
+        const uploadedFile = and(isNull(assets.createdByAgentId), isNotNull(assets.createdByUserId))!;
+        const attachmentAuthorCondition = query.kind === "upload" ? uploadedFile : library ? or(agentFile, uploadedFile)! : agentFile;
         const attachmentConditions: SQL[] = [
           eq(issueAttachments.companyId, companyId),
-          isNull(issueAttachments.issueCommentId),
-          isNotNull(assets.createdByAgentId),
+          attachmentAuthorCondition,
+          ...(includeAttachments ? [] : [sql`false`]),
           ...issueConditions,
-          dedupeWorkProductNotExistsCondition({
+          ...(workProductTypes ? [dedupeWorkProductNotExistsCondition({
             companyId,
             materializeCompanyWide: Boolean(groupBy) && limit >= ADAPTIVE_TASK_FIRST_PAGE_MIN_FETCH,
             scopedToIssues: Boolean(onlyIssueIds) || Boolean(groupBy === "task" && query.groupIssueId),
             kindCondition: dedupeWpKind,
             pattern: q ?? undefined,
-          }),
+          })] : []),
         ];
         const attachmentCursor = groupBy
           ? undefined
@@ -1134,6 +1161,7 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
               byteSize: assets.byteSize,
               originalFilename: assets.originalFilename,
               assetCreatedByAgentId: assets.createdByAgentId,
+              assetCreatedByUserId: assets.createdByUserId,
               updatedAt: issueAttachments.updatedAt,
               totalCount: (includeTotalCount ? sql<number>`count(*) OVER()::int` : sql<number>`0`).as("total_count"),
             })
@@ -1159,6 +1187,7 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
               contentType: sql<string>`${pageAtts.contentType}`.as("contentType"),
               byteSize: sql<number>`${pageAtts.byteSize}`.as("byteSize"),
               originalFilename: sql<string | null>`${pageAtts.originalFilename}`.as("originalFilename"),
+              createdByUserId: sql<string | null>`${pageAtts.assetCreatedByUserId}`.as("createdByUserId"),
               createdByAgentId: sql<string | null>`${attachmentAgent.id}`.as("createdByAgentId"),
               createdByAgentName: sql<string | null>`${attachmentAgent.name}`.as("createdByAgentName"),
               updatedAt: sql<Date>`${pageAtts.updatedAt}`.as("updatedAt"),
@@ -1186,6 +1215,7 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
             contentType: sql<string>`${assets.contentType}`.as("contentType"),
             byteSize: sql<number>`${assets.byteSize}`.as("byteSize"),
             originalFilename: sql<string | null>`${assets.originalFilename}`.as("originalFilename"),
+            createdByUserId: sql<string | null>`${assets.createdByUserId}`.as("createdByUserId"),
             createdByAgentId: sql<string | null>`${attachmentAgent.id}`.as("createdByAgentId"),
             createdByAgentName: sql<string | null>`${attachmentAgent.name}`.as("createdByAgentName"),
             updatedAt: sql<Date>`${issueAttachments.updatedAt}`.as("updatedAt"),
@@ -1202,7 +1232,7 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
       };
 
       const fetchAttachmentRows = async (limit: number, onlyIssueIds?: string[], execDb: Db = db) => {
-        if (!includeNonDocuments) return [];
+        if (!includeAttachments) return [];
         const rows = await buildAttachmentRowsQuery(limit, onlyIssueIds, execDb);
         return rows.map((row) => ({
           ...row,
@@ -1272,9 +1302,18 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
           : Promise.resolve(null);
 
       let documentSearchCondition: SQL<boolean> | undefined;
+      let isBroadDocMatch = false;
       if (resolveDocumentSearchCondition && includeDocuments) {
-        documentSearchCondition = await timePhase(timing, "search_probe", () => resolveDocumentSearchCondition());
+        [documentSearchCondition, isBroadDocMatch] = await timePhase(timing, "search_probe", () =>
+          Promise.all([
+            resolveDocumentSearchCondition(),
+            resolveDocumentSearchCondition.isBroadMatch
+              ? resolveDocumentSearchCondition.isBroadMatch()
+              : Promise.resolve(false),
+          ]),
+        );
       }
+      const preferDocumentTrigramIndex = Boolean(q && hasUsableTrigramLiteral(q) && !isBroadDocMatch);
 
       let company: { id: string; issuePrefix: string } | null;
       let selectedTaskIssue: IssueGroupingRow | null;
@@ -1288,28 +1327,58 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
           Promise.all([
             selectCompany(),
             selectSelectedTaskIssue(),
-            runWithArtifactSearchPlanCost(db, true, async (execDb) => {
-              const [docs, wps, atts] = await Promise.all([
-                fetchDocumentRows(sourceFetchLimit, undefined, execDb),
-                fetchWorkProductRows(sourceFetchLimit, undefined, execDb),
-                fetchAttachmentRows(sourceFetchLimit, undefined, execDb),
-              ]);
-              if (useAdaptiveTaskFirstPage && sourceFetchLimit < GROUPED_ARTIFACT_FETCH_LIMIT) {
-                return resolveAdaptiveFirstPageTaskSources({
-                  limit: query.limit,
-                  sourceFetchLimit,
-                  includeDocuments,
-                  includeNonDocuments,
-                  documentRows: docs,
-                  workProductRows: wps,
-                  attachmentRows: atts,
-                  fetchDocumentRows: (l, ids) => fetchDocumentRows(l, ids, execDb),
-                  fetchWorkProductRows: (l, ids) => fetchWorkProductRows(l, ids, execDb),
-                  fetchAttachmentRows: (l, ids) => fetchAttachmentRows(l, ids, execDb),
-                });
-              }
-              return { documentRows: docs, workProductRows: wps, attachmentRows: atts };
-            }),
+            useAdaptiveTaskFirstPage
+              ? runWithArtifactSearchPlanCost(
+                  db,
+                  true,
+                  async (execDb) => {
+                    const [docs, wps, atts] = await Promise.all([
+                      fetchDocumentRows(sourceFetchLimit, undefined, execDb),
+                      fetchWorkProductRows(sourceFetchLimit, undefined, execDb),
+                      fetchAttachmentRows(sourceFetchLimit, undefined, execDb),
+                    ]);
+                    if (sourceFetchLimit < GROUPED_ARTIFACT_FETCH_LIMIT) {
+                      return resolveAdaptiveFirstPageTaskSources({
+                        limit: query.limit,
+                        sourceFetchLimit,
+                        includeDocuments,
+                        includeNonDocuments,
+                        documentRows: docs,
+                        workProductRows: wps,
+                        attachmentRows: atts,
+                        fetchDocumentRows: (l, ids) => fetchDocumentRows(l, ids, execDb),
+                        fetchWorkProductRows: (l, ids) => fetchWorkProductRows(l, ids, execDb),
+                        fetchAttachmentRows: (l, ids) => fetchAttachmentRows(l, ids, execDb),
+                      });
+                    }
+                    return { documentRows: docs, workProductRows: wps, attachmentRows: atts };
+                  },
+                  { preferTrigramIndex: preferDocumentTrigramIndex },
+                )
+              : (async () => {
+                  // Overlap document reads with the non-document reads on the pool,
+                  // while keeping work products and attachments on one REPEATABLE READ
+                  // snapshot so attachment deduplication against work products cannot
+                  // drop a file when a linked work product is deleted concurrently.
+                  const [docs, nonDocRows] = await Promise.all([
+                    includeDocuments
+                      ? runWithArtifactSearchPlanCost(
+                          db,
+                          true,
+                          (execDb) => fetchDocumentRows(sourceFetchLimit, undefined, execDb),
+                          { preferTrigramIndex: preferDocumentTrigramIndex },
+                        )
+                      : Promise.resolve([]),
+                    includeNonDocuments
+                      ? runWithArtifactSearchPlanCost(db, true, async (execDb) => {
+                          const wps = await fetchWorkProductRows(sourceFetchLimit, undefined, execDb);
+                          const atts = await fetchAttachmentRows(sourceFetchLimit, undefined, execDb);
+                          return { wps, atts };
+                        })
+                      : Promise.resolve({ wps: [], atts: [] }),
+                  ]);
+                  return { documentRows: docs, workProductRows: nonDocRows.wps, attachmentRows: nonDocRows.atts };
+                })(),
           ]),
         );
         company = resolvedCompany;
@@ -1557,17 +1626,19 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
           workProductAttachmentIds.add(attachmentMetadata.attachmentId);
         }
         const contentType = attachmentMetadata?.contentType ?? null;
+        const linkKind = row.type === "artifact" ? null : row.type === "pull_request" ? "pull_request" : "preview";
         const identifier = row.issueIdentifier ?? row.issueId;
         artifacts.push({
           id: row.artifactId,
           source: "work_product",
-          mediaKind: classifyMediaKind(contentType, attachmentMetadata ? "file" : "empty"),
+          mediaKind: linkKind ?? classifyMediaKind(contentType, attachmentMetadata ? "file" : "empty"),
           title: row.title,
           previewText: normalizePreviewText(row.summary),
           contentType,
           contentPath: attachmentMetadata?.contentPath ?? null,
           openPath: attachmentMetadata?.openPath ?? (typeof row.metadata?.openPath === "string" ? row.metadata.openPath : null),
           downloadPath: attachmentMetadata?.downloadPath ?? null,
+          ...(linkKind ? { url: row.url, status: row.status } : {}),
           issue: { id: row.issueId, identifier, title: row.issueTitle },
           project: row.projectId && row.projectName ? { id: row.projectId, name: row.projectName } : null,
           createdByAgent: row.createdByAgentId && row.createdByAgentName
@@ -1601,6 +1672,7 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
           contentPath,
           openPath: contentPath,
           downloadPath: `${contentPath}?download=1`,
+          ...(!row.createdByAgentId && row.createdByUserId ? { uploadedByUserId: row.createdByUserId } : {}),
           issue: { id: row.issueId, identifier, title: row.issueTitle },
           project: row.projectId && row.projectName ? { id: row.projectId, name: row.projectName } : null,
           createdByAgent: row.createdByAgentId && row.createdByAgentName
@@ -1735,6 +1807,7 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
       } = {},
     ): Promise<CompanyArtifactsPickerResponse> => {
       const query = companyArtifactsQuerySchema.parse(rawQuery);
+      if (LIBRARY_ONLY_KINDS.has(query.kind)) return { items: [], nextCursor: null };
       const cursor = decodeCursor(query.cursor);
 
       const selectCompany = () =>

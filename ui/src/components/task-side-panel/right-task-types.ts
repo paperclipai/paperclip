@@ -87,6 +87,7 @@ export interface EmbeddedTaskPanelHost {
   activePluginPanelId?: string | null;
   /** Return a docked plugin panel back to inline chat. */
   onClosePluginPanel?: (panelId: string) => void;
+  opensTasksOnClick?: boolean;
   /** Invoked when the embedded task is hidden so the right panel closes or pops without navigating the center page. */
   onTaskHidden?: () => void;
 }

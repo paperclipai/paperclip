@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { contextCompactionService } from "../context-compaction.js";
 import { claimNativeSessionResumptions } from "../native-runtime/native-finalization-reconciler.js";
 import type { Db } from "@paperclipai/db";
-import { authUsers, agents, agentTaskSessions, agentWakeupRequests, budgetIncidents, budgetPolicies, chatCompletionDeliveries, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRuns, issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, routines, routineRuns } from "@paperclipai/db";
+import { authUsers, agents, agentTaskSessions, agentWakeupRequests, budgetIncidents, budgetPolicies, chatCompletionDeliveries, chatTaskHandoffs, companies, companyMemberships, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issueThreadInteractions, issues, nativeRunFinalizations, routines, routineRuns } from "@paperclipai/db";
 import { eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
@@ -15,7 +15,9 @@ import { createWakeQueue } from "../../modules/wake-queue/index.js";
 import { enrichWakeContextSnapshot, mergeCoalescedContextSnapshot } from "./run-preparation.js";
 import { withQueuedCommentIdsInWakePayload, withQueuedCommentIdsInRunContext } from "../issue-queued-comment-queue.js";
 import { settleConversationTurn } from "../agent-conversations.js";
-import { chatCompletionDeliveryService, recordChatCompletion, recordChatHandoff } from "../chat-completion-delivery.js";
+import { chatCompletionDeliveryService, chatCompletionInstruction, prepareChatCompletionTurn, recordChatCompletion, recordChatHandoff } from "../chat-completion-delivery.js";
+import { agentReplyTarget } from "../comment-replies.js";
+import { saveChatSettings } from "../chat-settings.js";
 import { createDurableChatWakeupRequest } from "../durable-chat-wakeup.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { executionWorkspaceService } from "../execution-workspaces.js";
@@ -633,7 +635,7 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
       status: "succeeded", finishedAt: new Date(), contextSnapshot: { issueId: f.issue.id, conversationSessionGeneration: 0 } }).returning();
     const [task] = await db.insert(issues).values({ companyId: f.company.id, title: "Handed-off task",
       status: "in_progress", createdByAgentId: f.agent.id }).returning();
-    await recordChatHandoff(db, task, source.id);
+    await db.transaction(tx => recordChatHandoff(tx, task, source.id));
     const recorded = await db.transaction(async tx => {
       const [done] = await tx.update(issues).set({ status: "done" }).where(eq(issues.id, task.id)).returning();
       return recordChatCompletion(tx, task, done);
@@ -646,6 +648,128 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
     expect(run).toMatchObject({ agentId: f.agent.id, status: "queued" });
     expect(run.contextSnapshot).toMatchObject({ issueId: f.issue.id, wakeReason: "chat_task_completed" });
     expect(f.deps.executeRun).not.toHaveBeenCalled();
+  });
+
+  async function handedOffTask(status: "in_progress" | "todo" = "in_progress") {
+    const f = await waitingConversationFixture();
+    const [asked] = await db.insert(issueComments).values({ companyId: f.company.id, issueId: f.issue.id,
+      authorType: "user", authorUserId: f.user.id, body: "Please prepare the launch note" }).returning();
+    const [source] = await db.insert(heartbeatRuns).values({ companyId: f.company.id, agentId: f.agent.id, status: "succeeded",
+      finishedAt: new Date(), contextSnapshot: { issueId: f.issue.id, wakeCommentId: asked.id, conversationSessionGeneration: 0 } }).returning();
+    const [task] = await db.insert(issues).values({ companyId: f.company.id, title: "Handed-off task", status,
+      createdByAgentId: f.agent.id, assigneeAgentId: f.agent.id }).returning();
+    await db.transaction(tx => recordChatHandoff(tx, task, source.id));
+    const move = (next: "blocked" | "in_review" | "cancelled" | "done", actor = {}) => db.transaction(async tx => {
+      const [after] = await tx.update(issues).set({ status: next }).where(eq(issues.id, task.id)).returning();
+      return recordChatCompletion(tx, task, after, actor);
+    });
+    const service = chatCompletionDeliveryService(db, { wakeup: (agentId, options) => f.queue.enqueueWakeup(agentId, options) });
+    const reports = () => db.select().from(chatCompletionDeliveries).where(eq(chatCompletionDeliveries.taskId, task.id));
+    const settle = async () => {
+      await service.sweepPending();
+      await db.update(chatCompletionDeliveries).set({ nextAttemptAt: new Date(0) }).where(eq(chatCompletionDeliveries.taskId, task.id));
+      await service.sweepPending();
+      return reports();
+    };
+    const stop = () => db.insert(issueRecoveryActions).values({ companyId: f.company.id, sourceIssueId: task.id, kind: "active_run_watchdog",
+      status: "escalated", ownerType: "board", cause: "adapter_failed", fingerprint: randomUUID(), nextAction: "Retry the task" });
+    return { ...f, asked, source, task, move, stop, settle, reports };
+  }
+
+  it.each(["blocked", "in_review", "cancelled"] as const)("tells the chat that handed-off work became %s, after it settled", async status => {
+    const f = await handedOffTask();
+    expect(await f.move(status)).toBe(true);
+    const [waiting] = await f.reports();
+    expect(waiting.nextAttemptAt!.getTime()).toBeGreaterThan(Date.now());
+    const [report] = await f.settle();
+    expect(report).toMatchObject({ outcome: status, status: "queued" });
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, report.targetRunId!));
+    const prepared = await prepareChatCompletionTurn(db, run);
+    expect(chatCompletionInstruction(prepared.contextSnapshot!)).toContain(`"outcome":"${status}"`);
+    expect(chatCompletionInstruction(prepared.contextSnapshot!)).toContain(`"url":"/${f.company.issuePrefix}/issues/${f.task.id}"`);
+    expect(await agentReplyTarget(db, { companyId: f.company.id, issueId: f.issue.id }, run.id)).toBe(f.asked.id);
+  });
+
+  it("links a task to the message that asked for it when a later message joined the turn", async () => {
+    const f = await handedOffTask();
+    const [aside] = await db.insert(issueComments).values({ companyId: f.company.id, issueId: f.issue.id,
+      authorType: "user", authorUserId: f.user.id, body: "btw what is the capital of Australia?" }).returning();
+    const [turn] = await db.insert(heartbeatRuns).values({ companyId: f.company.id, agentId: f.agent.id, status: "running",
+      contextSnapshot: { issueId: f.issue.id, wakeCommentId: f.asked.id, conversationReplyBoundaryCommentId: aside.id, conversationSessionGeneration: 0 },
+      resultJson: { queuedSteeringAcknowledgements: { [aside.id]: { status: "acknowledged" } } } }).returning();
+    const sourceOf = async (title: string) => {
+      const [task] = await db.insert(issues).values({ companyId: f.company.id, title, status: "todo", createdByAgentId: f.agent.id }).returning();
+      await db.transaction(tx => recordChatHandoff(tx, task, turn.id));
+      return (await db.select().from(chatTaskHandoffs).where(eq(chatTaskHandoffs.taskId, task.id)))[0].sourceCommentId;
+    };
+    expect(await sourceOf("Prepare the launch note")).toBe(f.asked.id);
+    expect(await sourceOf("Look up Australia")).toBe(aside.id);
+    expect(await sourceOf("Unrelated")).toBe(aside.id);
+  });
+
+  it("links two tasks from one turn each to the message that asked for it", async () => {
+    const f = await handedOffTask();
+    const messages = await db.insert(issueComments).values(["Write the visitor information for the pottery museum, one page",
+      "Write the visitor information for the botanic garden, one page"].map((body, index) => ({ companyId: f.company.id, issueId: f.issue.id,
+        authorType: "user" as const, authorUserId: f.user.id, body, createdAt: new Date(Date.now() + index) }))).returning();
+    const [museum, garden] = [messages.find(message => message.body.includes("museum"))!, messages.find(message => message.body.includes("garden"))!];
+    const [turn] = await db.insert(heartbeatRuns).values({ companyId: f.company.id, agentId: f.agent.id, status: "running",
+      contextSnapshot: { issueId: f.issue.id, wakeCommentId: museum.id, conversationReplyBoundaryCommentId: garden.id, conversationSessionGeneration: 0 },
+      resultJson: { queuedSteeringAcknowledgements: { [garden.id]: { status: "acknowledged" } } } }).returning();
+    const sourceOf = async (title: string, description: string) => {
+      const [task] = await db.insert(issues).values({ companyId: f.company.id, title, description, status: "todo", createdByAgentId: f.agent.id }).returning();
+      await db.transaction(tx => recordChatHandoff(tx, task, turn.id));
+      return (await db.select().from(chatTaskHandoffs).where(eq(chatTaskHandoffs.taskId, task.id)))[0].sourceCommentId;
+    };
+    expect(await sourceOf("Visitor information for the pottery museum", "Write one page")).toBe(museum.id);
+    expect(await sourceOf("Visitor information for the garden", "Write one page, same layout as the pottery museum")).toBe(garden.id);
+  });
+
+  it("reports work that stopped for good once, also when the person only wants to hear about what needs them", async () => {
+    const f = await handedOffTask();
+    await saveChatSettings(db, f.issue, { updateLevel: "needs_me", updateNote: "only ping me if you need me" }, "agent");
+    await f.stop();
+    const [report] = await f.settle();
+    expect(report).toMatchObject({ outcome: "stopped", status: "queued" });
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, report.targetRunId!));
+    const instruction = chatCompletionInstruction((await prepareChatCompletionTurn(db, run)).contextSnapshot!);
+    expect(instruction).toContain("only ping me if you need me");
+    await db.update(chatCompletionDeliveries).set({ status: "delivered" }).where(eq(chatCompletionDeliveries.id, report.id));
+    expect(await f.settle()).toMatchObject([{ id: report.id, status: "delivered" }]);
+  });
+
+  it.each([
+    ["a finished task, when the person only wants what needs them", async f => {
+      await saveChatSettings(db, f.issue, { updateLevel: "needs_me" }, "user");
+      await f.move("done");
+    }],
+    ["a block that a request card in the chat already asks about", async f => {
+      await db.insert(issueThreadInteractions).values({ companyId: f.company.id, issueId: f.task.id, createdByAgentId: f.agent.id,
+        kind: "request_confirmation", status: "pending", payload: { version: 1, prompt: "Send it?" } });
+      await f.move("blocked");
+    }],
+    ["a block that other open work resolves", async f => {
+      const [blocker] = await db.insert(issues).values({ companyId: f.company.id, title: "First step", status: "in_progress" }).returning();
+      await db.insert(issueRelations).values({ companyId: f.company.id, issueId: blocker.id, relatedIssueId: f.task.id, type: "blocks" });
+      await f.move("blocked");
+    }],
+    ["a change that the person made", async f => { await f.move("cancelled", { userId: f.user.id }); }],
+    ["a change that this chat made for the person", async f => { await f.move("cancelled", { runId: f.source.id }); }],
+  ] as Array<[string, (f: Awaited<ReturnType<typeof handedOffTask>>) => Promise<void>]>)("stays quiet about %s", async (_name, act) => {
+    const f = await handedOffTask();
+    await act(f);
+    expect((await f.settle()).filter(report => report.status !== "superseded")).toEqual([]);
+    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, f.agent.id))).toHaveLength(0);
+  });
+
+  it("waits for the task's running turn before it reports a block", async () => {
+    const f = await handedOffTask();
+    const [running] = await db.insert(heartbeatRuns).values({ companyId: f.company.id, agentId: f.agent.id, issueId: f.task.id,
+      scopeKind: "issue", status: "running", contextSnapshot: { issueId: f.task.id } }).returning();
+    await f.move("blocked");
+    expect(await f.settle()).toMatchObject([{ status: "pending", targetRunId: null, attempts: 0 }]);
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, running.id));
+    expect(await f.settle()).toMatchObject([{ status: "queued" }]);
   });
 
   async function fixture(status = "running") {

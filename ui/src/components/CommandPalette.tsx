@@ -48,7 +48,6 @@ import {
   Link2,
   MessageCircle,
   MessageSquareText,
-  MessagesSquare,
   MonitorCog,
   Package,
   PencilRuler,
@@ -191,7 +190,6 @@ export function CommandPalette({
   const { hidden: hiddenSettings, loaded: hiddenSettingsLoaded } = useHiddenSettings();
   const fileViewerEnabled = experimentalSettings?.enableExperimentalFileViewer === true;
   const isolatedWorkspacesEnabled = experimentalSettings?.enableIsolatedWorkspaces === true;
-  const conferenceRoomChatEnabled = experimentalSettings?.enableConferenceRoomChat === true;
 
   useEffect(() => {
     onMounted?.();
@@ -430,9 +428,6 @@ export function CommandPalette({
     if (isolatedWorkspacesEnabled) {
       items.push({ label: "Workspaces", path: "/workspaces", icon: GitBranch, keywords: ["execution workspaces", "isolated workspaces", "worktrees"] });
     }
-    if (conferenceRoomChatEnabled) {
-      items.push({ label: "Conference Room", path: "/board-chat", icon: MessagesSquare, keywords: ["board chat", "group chat"] });
-    }
     items.push(
       { label: "Agents", path: "/agents", icon: Bot, keywords: ["org", "organization", "workforce"] },
       { label: "Skills", path: "/skills", icon: Boxes, keywords: ["skill library", "capabilities"] },
@@ -452,7 +447,6 @@ export function CommandPalette({
     return items;
   }, [
     combinedInboxTasksEnabled,
-    conferenceRoomChatEnabled,
     isolatedWorkspacesEnabled,
     responsibilitiesEnabled,
   ]);

@@ -1772,8 +1772,9 @@ async function consumeTurn(
             governedResult: compactionResult,
           };
         }
-        if (semanticResultProposal === null && governedResult === null && inputTimers.size === 0 &&
-            awaitsProviderTurn(event) && providerTurnWait.begin(event)) {
+        const awaitedProviderTurn = semanticResultProposal === null && governedResult === null &&
+          inputTimers.size === 0 && awaitsProviderTurn(event);
+        if (awaitedProviderTurn && providerTurnWait.begin(event)) {
           await checkpointProviderTurn?.(appendAbort.signal, event.sourceSeq);
           appendAbort.signal.throwIfAborted();
           continue;
@@ -1786,6 +1787,7 @@ async function consumeTurn(
           eventCount,
           highestContiguousSourceSeq,
           governedResult,
+          ...(awaitedProviderTurn ? { providerTurnWaitEnded: true } : {}),
         };
       }
     }
@@ -3249,7 +3251,6 @@ export async function executeNativeSession(
         snapshot.activeTurnId ||
         snapshot.goal ||
         snapshot.pendingRuntimeRequests?.length ||
-        snapshot.awaitingProviderTurn === true ||
         snapshot.dispositionOnlyRecoveryConsumed === true ||
         (await session.result()) !== null
       ) {
@@ -3279,7 +3280,10 @@ export async function executeNativeSession(
       }
       inSessionDispositionRequested = true;
       dispositionRecoveryAttempted = true;
-      await persistCheckpoint(snapshot, signal);
+      const checkpointSnapshot = snapshot.awaitingProviderTurn
+        ? (({ awaitingProviderTurn: _cleared, ...cleared }) => cleared)(snapshot)
+        : snapshot;
+      await persistCheckpoint(checkpointSnapshot, signal);
       signal.throwIfAborted();
       const dispositionTurn = await session.startTurn(inSessionDispositionTurn());
       recordedDispositionRecoveryTurnId = dispositionTurn.turnId;
