@@ -129,7 +129,6 @@ const DEFAULT_PRIVATE_TOOL_TIMEOUT_MS = 24 * 60 * 60 * 1_000;
 const DEFAULT_MAX_BODY_BYTES = 1_048_576;
 const DEFAULT_REQUEST_BODY_TIMEOUT_MS = 30_000;
 const MAX_CALLS = 2_048;
-const MAX_CLIENT_SESSIONS = 1_024;
 const MAX_RESULT_CHUNK_BYTES = 64 * 1024;
 const PROVIDER_TOOL_USE_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const CLIENT_SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
@@ -315,7 +314,6 @@ export async function startRunnerToolBridge(
     sessionScope: options.sessionScope,
     scopeToken: options.scopeToken,
     sessions: new Map<string, string>(),
-    clientSessions: new Map<string, string>(),
     clientCounter: 0,
     latestClientPrefix: "",
     activeScope: null as string | null,
@@ -398,7 +396,6 @@ async function handleRequest(
     sessionScope?: () => string | null;
     scopeToken?: () => string | null;
     sessions: Map<string, string>;
-    clientSessions: Map<string, string>;
     clientCounter: number;
     latestClientPrefix: string;
     activeScope: string | null;
@@ -491,21 +488,8 @@ async function handleRequest(
       if (!CLIENT_SESSION_ID.test(supplied)) {
         response.statusCode = 400; response.end(); return;
       }
-      let prefix = context.clientSessions.get(supplied);
-      if (prefix === undefined) {
-        if (context.clientSessions.size >= MAX_CLIENT_SESSIONS) {
-          const oldest = context.clientSessions.keys().next().value;
-          if (oldest !== undefined) context.clientSessions.delete(oldest);
-        }
-        const epoch = ++context.clientCounter;
-        prefix = epoch === 1 ? "" : `m${epoch}:`;
-        context.clientSessions.set(supplied, prefix);
-      }
-      sessionKey = prefix;
+      sessionKey = clientSessionPrefix(supplied);
     } else {
-      if (context.clientCounter === 0 && method === "tools/call") {
-        context.clientCounter = 1;
-      }
       sessionKey = context.latestClientPrefix;
     }
   }
@@ -531,14 +515,7 @@ async function handleRequest(
       if (context.sessions.size >= 64) { response.statusCode = 429; response.end(); return; }
       context.sessions.set(sessionId, context.activeScope!);
     } else {
-      if (context.clientSessions.size >= MAX_CLIENT_SESSIONS) {
-        const oldest = context.clientSessions.keys().next().value;
-        if (oldest !== undefined) context.clientSessions.delete(oldest);
-      }
-      const epoch = ++context.clientCounter;
-      const prefix = epoch === 1 ? "" : `m${epoch}:`;
-      context.clientSessions.set(sessionId, prefix);
-      context.latestClientPrefix = prefix;
+      context.latestClientPrefix = `mi.${++context.clientCounter}:`;
     }
     response.setHeader("Mcp-Session-Id", sessionId);
     writeRpc(response, id, {
@@ -711,6 +688,10 @@ async function handleRequest(
 function mcpSessionKey(request: IncomingMessage): string {
   const session = request.headers["mcp-session-id"];
   return typeof session === "string" ? `${session}\u0000` : "";
+}
+
+function clientSessionPrefix(sessionId: string): string {
+  return `ms.${createHash("sha256").update(sessionId).digest("hex").slice(0, 24)}:`;
 }
 
 function normalizeTools(

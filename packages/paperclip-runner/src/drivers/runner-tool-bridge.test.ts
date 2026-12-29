@@ -206,6 +206,7 @@ describe("runner semantic MCP bridge", () => {
     const initSession = async () => {
       const reply = await rpc(bridge, { id: 0, method: "initialize" });
       expect(reply.status).toBe(200);
+      await reply.text();
       const sessionId = reply.headers.get("mcp-session-id");
       expect(sessionId).toBeTruthy();
       return sessionId!;
@@ -244,7 +245,10 @@ describe("runner semantic MCP bridge", () => {
       result: { content: [{ text: JSON.stringify({ invocation: 3, args: { id: "different" } }) }] },
     });
 
-    // Earlier sessions retain idempotency and conflict protection against old/replayed requests.
+    // Even after >1,024 subsequent MCP reconnects, session1 retains its exact deterministic call identity and never repeats a completed call.
+    for (let batch = 0; batch < 33; batch += 1) {
+      await Promise.all(Array.from({ length: 32 }, () => initSession()));
+    }
     expect(await (await callWithSession(session1, 1, { id: "same" })).json()).toMatchObject({
       result: { content: [{ text: JSON.stringify({ invocation: 1, args: { id: "same" } }) }] },
     });
@@ -252,8 +256,11 @@ describe("runner semantic MCP bridge", () => {
       result: { isError: true, content: [{ text: "Duplicate call identity conflict." }] },
     });
     expect(handler).toHaveBeenCalledTimes(3);
-    expect(seenCallIds).toEqual(["1", "m2:1", "m3:1"]);
-  });
+    expect(new Set(seenCallIds).size).toBe(3);
+    expect(seenCallIds[0]).toMatch(/^ms\.[0-9a-f]{24}:1$/);
+    expect(seenCallIds[1]).toMatch(/^ms\.[0-9a-f]{24}:1$/);
+    expect(seenCallIds[2]).toBe("mi.3:1");
+  }, 15_000);
 
   it("rejects conflicting duplicate identities and validates before dispatch", async () => {
     const handler = vi.fn(async () => ({ ok: true }));
