@@ -18,7 +18,7 @@ export const finalStatus = (task: TraceTask) => task.statuses.at(-1)?.status ?? 
 export const handedOff = (trace: Trace) => trace.tasks.filter(task => task.handedOff && !task.parentId);
 export const agentMessages = (trace: Trace) => trace.messages.filter(message => message.actor === "agent");
 export const personMessages = (trace: Trace) => trace.messages.filter(message => message.actor === "person");
-export const ownReactions = (message: TraceMessage) => message.reactions.filter(reaction => reaction.actor === "agent");
+export const ownReactions = (message: TraceMessage) => message.reactions.filter(reaction => reaction.actor === "agent" && reaction.emoji !== "👀");
 export const chatRuns = (trace: Trace) => trace.runs.filter(run => run.issueId === trace.chatId && run.startedAt !== null);
 
 export const passedOn = (trace: Trace, task: TraceTask, asked: TraceMessage) => {

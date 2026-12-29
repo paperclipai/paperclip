@@ -10,13 +10,14 @@ import {
   type ActivityPublication,
 } from "./activity-log.js";
 import type { NativeStatusDecision } from "./native-runtime/status-arbiter.js";
-import { and, desc, eq, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, isNull, ne, sql } from "drizzle-orm";
 import {
   agents,
   agentTaskSessions,
   agentWakeupRequests,
   dedicatedDbConnectionStats,
   heartbeatRuns,
+  issueCommentReactions,
   issueComments,
   issueTreeHolds,
   issueThreadInteractions,
@@ -355,7 +356,7 @@ export async function prepareConversationTurn(
   return result;
 }
 
-/** Finalizers only park a turn with a durable response, interaction, or processed /new. */
+/** Finalizers only park a turn with a durable response, reaction, interaction, or processed /new. */
 export async function settleConversationTurn(
   db: Db,
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "status" | "contextSnapshot">,
@@ -409,7 +410,19 @@ export async function settleConversationTurn(
           ))
           .limit(1)
       : [];
-    if (!response && !interaction && context.conversationReset !== true) return false;
+    const [reaction] = !response && !interaction && context.conversationReset !== true
+      ? await tx.select({ id: issueCommentReactions.id })
+          .from(issueCommentReactions)
+          .where(and(
+            eq(issueCommentReactions.companyId, run.companyId),
+            eq(issueCommentReactions.issueId, issueId),
+            eq(issueCommentReactions.createdByRunId, run.id),
+            eq(issueCommentReactions.agentId, issue.conversationAgentId!),
+            ne(issueCommentReactions.emoji, "👀"),
+          ))
+          .limit(1)
+      : [];
+    if (!response && !interaction && !reaction && context.conversationReset !== true) return false;
     if (
       context.conversationSessionGeneration !==
       issue.conversationSessionGeneration

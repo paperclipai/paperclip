@@ -991,6 +991,24 @@ import {
       expect(replay).not.toContain("You chose Blue.");
     });
 
+    it("parks a turn that only reacted to the message", async () => {
+      const issue = await create();
+      const message = await issueService(db).addComment(issue.id, "Perfect, thanks!", { userId: "local-board" });
+      const run = await runFor(issue.id, message.id);
+      const prepared = await prepareConversationTurn(db, run);
+      const succeeded = { ...run, contextSnapshot: prepared.context, status: "succeeded" };
+      const react = (emoji: string, createdByRunId: string | null) => db.insert(issueCommentReactions)
+        .values({ companyId, issueId: issue.id, commentId: message.id, agentId, emoji, createdByRunId });
+      await react("🎉", null);
+      await react("👀", run.id);
+      expect(await settleConversationTurn(db, succeeded)).toBe(false);
+      await react("👍", run.id);
+      expect(await settleConversationTurn(db, { ...succeeded, status: "failed" })).toBe(false);
+      expect(await settleConversationTurn(db, succeeded)).toBe(true);
+      const [idle] = await db.select().from(issues).where(eq(issues.id, issue.id));
+      expect(isWaitingConversation(idle)).toBe(true);
+    });
+
     it("only parks answered turns and preserves idle across recovery classification", async () => {
       const issue = await create();
       const message = await issueService(db).addComment(
