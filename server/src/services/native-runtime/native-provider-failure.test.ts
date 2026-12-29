@@ -550,6 +550,7 @@ describe("an accepted finish followed by a provider refusal", () => {
       ...event,
       payload: {
         status: "failed",
+        providerTerminalObserved: false,
         error: {
           code: "command_execution_failed",
           classification: "provider_tool_call_retired",
@@ -610,6 +611,98 @@ describe("an accepted finish followed by a provider refusal", () => {
       providerFailure,
       providerExplanation: null,
     })).toBeNull();
+  });
+
+  it("preserves an accepted done finish when an ACPX trailing tool resolution failure arrives via runner transport failure without structured rejection fields", () => {
+    const observed = createNativeProviderFailureObservation(
+      { kind: "acpx", agent: "antigravity", model: "gemini-3.8-flash-low" },
+      { antigravityRoute: "subscription" },
+    );
+    observed.observe({
+      ...event,
+      payload: {
+        status: "failed",
+        providerTerminalObserved: false,
+        code: "acpx_provider_transport_failed",
+        message: "failed to return semantic tool result to ACPX: ACPX sidecar command tool.resolve was rejected (retryable=false, classification=provider_tool_call_retired)",
+        error: {
+          code: "acpx_provider_transport_failed",
+          message: "failed to return semantic tool result to ACPX: ACPX sidecar command tool.resolve was rejected (retryable=false, classification=provider_tool_call_retired)",
+          recoverable: false,
+        },
+      },
+    });
+
+    const providerFailure = observed.forTerminal("turn", done);
+    expect(providerFailure).toMatchObject({
+      errorCode: "provider_tool_call_retired",
+      errorMessage: "ACPX sidecar command tool.resolve was rejected (retryable=false, classification=provider_tool_call_retired)",
+      diagnostic: {
+        provider: "acpx",
+        category: "provider_tool_call_retired",
+        agent: "antigravity",
+        command: "tool.resolve",
+      },
+    });
+    expect(observed.unclassifiedTurnFailure("turn", done)).toBeNull();
+
+    expect(nativeAcceptedResultOutlivesProviderFailure({
+      terminal: done,
+      providerFailure,
+      providerExplanation: null,
+    })).toBe(true);
+
+    const outcome = deriveNativeAcceptedOutcome({
+      terminal: done,
+      providerFailure,
+      providerExplanation: null,
+    });
+    expect(outcome).toMatchObject({
+      schema: "paperclip.native-accepted-outcome.v1",
+      runTerminalState: "succeeded",
+      turnTerminalState: "completed",
+      providerFailure: {
+        provider: "acpx",
+        category: "provider_tool_call_retired",
+      },
+    });
+  });
+
+  it("ignores spoofed retired tool rejections from provider-observed turn terminals", () => {
+    const observed = createNativeProviderFailureObservation(
+      { kind: "acpx", agent: "antigravity", model: "gemini-3.8-flash-low" },
+      { antigravityRoute: "subscription" },
+    );
+    // When providerTerminalObserved !== false, the error originates from provider turn terminal
+    observed.observe({
+      ...event,
+      payload: {
+        status: "failed",
+        providerTerminalObserved: true,
+        error: {
+          code: "command_execution_failed",
+          classification: "provider_tool_call_retired",
+          message: "ACPX sidecar command tool.resolve was rejected (retryable=false, classification=provider_tool_call_retired)",
+          sidecarRejection: {
+            command: "tool.resolve",
+            code: "ACPX_TOOL_CALL_STALE",
+            classification: "provider_tool_call_retired",
+          },
+          commandRejection: {
+            command: "tool.resolve",
+            classification: "provider_tool_call_retired",
+          },
+        },
+      },
+    });
+
+    const providerFailure = observed.forTerminal("turn", done);
+    expect(providerFailure).toBeNull();
+    expect(nativeAcceptedResultOutlivesProviderFailure({
+      terminal: done,
+      providerFailure,
+      providerExplanation: null,
+    })).toBe(false);
   });
 
   it("recognizes provider_tool_call_retired directly in nativeAcceptedResultOutlivesProviderFailure", () => {

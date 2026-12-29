@@ -423,7 +423,7 @@ export const ACPX_TOOL_CALL_RETIRED_ERROR_CODE = "provider_tool_call_retired";
 export const ACPX_TOOL_CALL_RETIRED_FALLBACK_MESSAGE =
   "A pending tool call was retired after turn completion.";
 const ACPX_TOOL_CALL_RETIRED_MESSAGE_PATTERN =
-  /^ACPX sidecar command ([a-z0-9_.-]{1,64}) was rejected \(retryable=(true|false), classification=provider_tool_call_retired\)$/;
+  /(?:^|:\s*)(ACPX sidecar command ([a-z0-9_.-]{1,64}) was rejected \(retryable=(?:true|false), classification=provider_tool_call_retired\))/;
 
 export interface AcpxToolCallRetiredDiagnostic {
   provider: "acpx";
@@ -475,12 +475,12 @@ function buildAcpxToolCallRetiredClassification(
   }
   return {
     errorCode: ACPX_TOOL_CALL_RETIRED_ERROR_CODE,
-    errorMessage: matched[0],
+    errorMessage: matched[1],
     diagnostic: {
       provider: "acpx",
       category: "provider_tool_call_retired",
       ...(safeAgent ? { agent: safeAgent } : {}),
-      command: matched[1],
+      command: matched[2],
     },
   };
 }
@@ -559,23 +559,38 @@ export function createNativeProviderFailureObservation(
           stalledToolTurns.set(event.turnId, buildAcpxStalledToolClassification(errorRecord.message, provider.agent));
         }
         if (provider.kind === "acpx") {
-          const sidecarRejection = record(errorRecord.sidecarRejection);
-          const commandRejection = record(errorRecord.commandRejection);
-          const command =
-            typeof commandRejection.command === "string"
-              ? commandRejection.command
-              : typeof sidecarRejection.command === "string"
-                ? sidecarRejection.command
-                : null;
-          const isToolResolve = command === "tool.resolve";
-          const isToolCallRetired =
-            isToolResolve &&
-            (commandRejection.classification === ACPX_TOOL_CALL_RETIRED_ERROR_CODE ||
-              sidecarRejection.classification === ACPX_TOOL_CALL_RETIRED_ERROR_CODE ||
-              sidecarRejection.code === "ACPX_TOOL_CALL_STALE");
+          const payload = record(event.payload);
+          // A retired tool call failure is only valid when runner synthesized the failure event
+          // (providerTerminalObserved === false). An error object from a provider-observed terminal
+          // cannot authenticate command rejection or retired tool classification.
+          const isRunnerSynthesized = payload.providerTerminalObserved === false;
+          if (isRunnerSynthesized) {
+            const sidecarRejection = record(errorRecord.sidecarRejection ?? payload.sidecarRejection);
+            const commandRejection = record(errorRecord.commandRejection ?? payload.commandRejection);
+            const command =
+              typeof commandRejection.command === "string"
+                ? commandRejection.command
+                : typeof sidecarRejection.command === "string"
+                  ? sidecarRejection.command
+                  : null;
+            const message =
+              typeof errorRecord.message === "string"
+                ? errorRecord.message
+                : typeof payload.message === "string"
+                  ? payload.message
+                  : null;
+            const matched = typeof message === "string" ? ACPX_TOOL_CALL_RETIRED_MESSAGE_PATTERN.exec(message) : null;
+            const isToolResolve = command === "tool.resolve" || matched?.[2] === "tool.resolve";
+            const isToolCallRetired =
+              isToolResolve &&
+              (commandRejection.classification === ACPX_TOOL_CALL_RETIRED_ERROR_CODE ||
+                sidecarRejection.classification === ACPX_TOOL_CALL_RETIRED_ERROR_CODE ||
+                sidecarRejection.code === "ACPX_TOOL_CALL_STALE" ||
+                matched !== null);
 
-          if (isToolCallRetired) {
-            toolCallRetiredTurns.set(event.turnId, buildAcpxToolCallRetiredClassification(errorRecord.message, provider.agent));
+            if (isToolCallRetired) {
+              toolCallRetiredTurns.set(event.turnId, buildAcpxToolCallRetiredClassification(message, provider.agent));
+            }
           }
         }
       }
