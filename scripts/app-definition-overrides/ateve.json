@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "slug": "ateve",
+  "name": "Ateve",
+  "description": "Search the public web and fetch clean Markdown pages with Ateve's hosted MCP server.",
+  "categories": [
+    "data"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/ateve.png"
+  },
+  "urlPatterns": [
+    "https://mcp.ateve.ai/*"
+  ],
+  "docsUrl": "https://docs.ateve.ai/get-started/mcp",
+  "methods": [
+    {
+      "key": "public-search",
+      "label": "Use public Ateve search",
+      "transport": "mcp_remote",
+      "auth": "none",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Use Ateve's public, keyless hosted MCP server for web search and URL fetching.",
+      "defaults": {
+        "serverUrl": "https://mcp.ateve.ai/mcp"
+      },
+      "guidanceMd": "The keyless MCP route provides public web search (ateve_web_search) and clean Markdown URL fetching (ateve_fetch). Keep citations with results. Account-authenticated tools (media search and evaluation) require an Ateve API key or OAuth sign-in.",
+      "riskTier": "S2"
+    }
+  ]
+}
