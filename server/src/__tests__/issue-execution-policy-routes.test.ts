@@ -2,8 +2,8 @@ import express from "express";
 import request from "supertest";
 import { getTableName, type SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { normalizeIssueExecutionPolicy } from "../services/issue-execution-policy.ts";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { applyIssueExecutionPolicyTransition, normalizeIssueExecutionPolicy } from "../services/issue-execution-policy.ts";
 import { hoistModuleGraph } from "./helpers/hoist-module-graph.js";
 
 const mockIssueService = vi.hoisted(() => ({
@@ -238,7 +238,7 @@ describe("issue execution policy routes", () => {
           .filter((value): value is string => typeof value === "string" && value !== "company-1"))];
         const rows = async () => name === "issues"
           ? (await Promise.all(ids.map(id => mockIssueService.getById(id)))).filter(row => row && ids.includes(row.id))
-          : ids.map(id => ({ id, companyId: "company-1", permissions: null }));
+          : ids.map(id => ({ id, companyId: "company-1", permissions: null, status: "idle", reportsTo: null }));
         const query = {
           orderBy: () => query,
           for: () => query,
@@ -297,6 +297,93 @@ describe("issue execution policy routes", () => {
       };
     });
     mockAccessService.hasPermission.mockResolvedValue(false);
+  });
+
+  describe("pending review return owner recovery", () => {
+    const reviewer = "33333333-3333-4333-8333-333333333333";
+    const next = "44444444-4444-4444-8444-444444444444";
+    const delivery = "55555555-5555-4555-8555-555555555555";
+    const attempt = "66666666-6666-4666-8666-666666666666";
+    const policy = normalizeIssueExecutionPolicy({
+      stages: [reviewer, next].map(agentId => ({ type: "review", participants: [{ type: "agent", agentId }] })),
+    })!;
+    const issue = {
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", companyId: "company-1",
+      projectId: null, parentId: null, status: "in_review", assigneeAgentId: reviewer, assigneeUserId: null,
+      executionPolicy: policy, executionState: {
+        status: "pending", currentStageId: policy.stages[0]!.id, currentStageIndex: 0,
+        currentStageType: "review", currentStageAttemptId: attempt,
+        currentParticipant: { type: "agent", agentId: reviewer },
+        returnAssignee: { type: "agent", agentId: next }, completedStageIds: [],
+        lastDecisionId: null, lastDecisionOutcome: null, changesRequestedCount: 1, futureField: true,
+      },
+    };
+    const path = "/api/issues/" + issue.id + "/recovery-actions/repair-return-owner";
+    const body = {
+      expectedStageId: issue.executionState.currentStageId, expectedAttemptId: attempt,
+      expectedReturnAgentId: next, expectedPolicy: policy, returnAgentId: delivery, reason: "Restore delivery",
+    };
+    const write = vi.fn(() => ({ where: vi.fn() }));
+    beforeEach(() => {
+      mockIssueService.getById.mockResolvedValue(issue);
+      mockDb.transaction.mockImplementationOnce(async callback => {
+        const tx = { select: mockDbSelect, insert: () => ({ values: mockDbInsertValues }), update: () => ({ set: write }) };
+        return callback(tx);
+      });
+    });
+    afterEach(() => { mockDb.transaction.mockReset().mockImplementation(async callback =>
+      callback({ select: mockDbSelect, insert: () => ({ values: mockDbInsertValues }) })); });
+
+    it("audits only the owner correction and retains both decision paths", async () => {
+      const response = await request(await createApp()).post(path).send(body);
+      expect(response.status, JSON.stringify(response.body)).toBe(200);
+      const executionState = { ...issue.executionState, returnAssignee: { type: "agent", agentId: delivery, userId: null } };
+      expect(write).toHaveBeenCalledWith({ executionState, updatedAt: expect.any(Date) });
+      expect(mockLogActivity).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+        action: "issue.return_owner_repaired", actorId: "local-board", entityId: issue.id,
+        details: expect.objectContaining({ attemptId: attempt, reason: body.reason,
+          previousReturnAssignee: expect.objectContaining({ agentId: next }), returnAssignee: executionState.returnAssignee }),
+      }), expect.any(Array));
+      for (const [requestedStatus, target] of [["done", next], ["in_progress", delivery]] as const) {
+        const result = applyIssueExecutionPolicyTransition({
+          issue: { ...issue, executionState }, policy, requestedStatus, requestedAssigneePatch: {},
+          actor: { agentId: reviewer }, commentBody: "Review outcome",
+        });
+        expect(result.patch.assigneeAgentId).toBe(target);
+      }
+    });
+
+    it.each([
+      [{ expectedStageId: delivery }, 409], [{ expectedAttemptId: delivery }, 409],
+      [{ expectedReturnAgentId: delivery }, 409], [{ expectedPolicy: {} }, 409],
+      [{ returnAgentId: reviewer }, 422], [{ returnAgentId: next }, 422],
+      [{ reason: " " }, 400], [{ status: "done" }, 400],
+    ] as const)("rejects %j without writes", async (changes, status) => {
+      const result = await request(await createApp()).post(path).send({ ...body, ...changes });
+      expect(result.status).toBe(status);
+      expect(write).not.toHaveBeenCalled();
+      expect(mockLogActivity).not.toHaveBeenCalled();
+    });
+
+    it("aborts the transaction when the audit cannot be saved", async () => {
+      mockLogActivity.mockRejectedValueOnce(new Error("Audit unavailable"));
+      expect((await request(await createApp()).post(path).send(body)).status).toBe(500);
+      await expect(mockDb.transaction.mock.results[0]!.value).rejects.toThrow("Audit unavailable");
+    });
+
+    it("refuses a change to the attempt after the initial read", async () => {
+      mockIssueService.getByIdForUpdate.mockResolvedValueOnce({
+        ...issue, executionState: { ...issue.executionState, currentStageAttemptId: next },
+      });
+      expect((await request(await createApp()).post(path).send(body)).status).toBe(409);
+      expect(write).not.toHaveBeenCalled();
+    });
+
+    it("requires assignment authority", async () => {
+      const app = await createApp({ type: "agent", agentId: reviewer, companyId: issue.companyId, runId: null });
+      expect((await request(app).post(path).send(body)).status).toBe(403);
+      expect(write).not.toHaveBeenCalled();
+    });
   });
 
   it.each([
@@ -1794,6 +1881,20 @@ describe("issue execution policy routes", () => {
       });
       return issue;
     };
+
+    it("rejects a decision prepared before the return owner changed on the same attempt", async () => {
+      const issue = pendingHumanApprovalIssue();
+      mockIssueService.getByIdForUpdate.mockResolvedValueOnce({
+        ...issue, executionState: { ...issue.executionState, returnAssignee: { type: "agent", agentId: attempt2Id } },
+      });
+      const result = await request(await createApp()).patch("/api/issues/" + issue.id).send({
+        status: "in_progress", comment: "Needs changes", expectedExecutionStageId: stage1Id,
+        expectedExecutionStageAttemptId: attempt1Id,
+      });
+      expect(result.status).toBe(409);
+      expect(mockIssueService.update).not.toHaveBeenCalled();
+      expect(mockIssueService.addComment).not.toHaveBeenCalled();
+    });
 
     it("records a fenced approval decision and passes expectedExecutionStageId to svc.update", async () => {
       pendingHumanApprovalIssue();

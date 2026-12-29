@@ -208,6 +208,14 @@ When submitting a review or approval stage decision (`status: "done"` to approve
 
 **Board status changes while a native run is active:** When a board user changes a task's status out of `in_progress` (to `done`, `cancelled`, `in_review`, `todo`, `blocked`, or `backlog`) while a native run holds `executionRunId`, the route pauses any active Runner goal and cancels the native run before clearing `executionRunId`. If the native stop cannot be confirmed, `PATCH /api/issues/{issueId}` returns `409` (`runner_goal_terminalization_stop_unconfirmed` for `done`/`cancelled`, or `runner_status_change_stop_unconfirmed` for `in_review`/`todo`/`blocked`/`backlog`) and leaves the task status unchanged.
 
+### Repair a conflicting review return owner
+
+Use `POST /api/issues/{issueId}/recovery-actions/repair-return-owner` when a pending agent review would return work to the sole reviewer of the next review stage. First confirm the intended delivery agent from the issue history. The operator must have issue mutation and task assignment access. Review agents and the proposed delivery agent cannot perform the repair. The endpoint does not support MCP, task bridge keys, private issues, chats or protected review presets.
+
+Send the current `executionPolicy` as `expectedPolicy`. Copy `expectedStageId`, `expectedAttemptId` and `expectedReturnAgentId` from `executionState.currentStageId`, `currentStageAttemptId` and `returnAssignee.agentId`. Supply an eligible same-company `returnAgentId` outside the review stages and a nonempty `reason` of up to 1000 characters. Do not send status or assignment changes.
+
+The response includes the stage, attempt, reason and both owners. The server records `issue.return_owner_repaired` in the same transaction. It preserves the reviewer, attempt, decision history and policy. On a conflict (409), read the issue again and verify the current routing before taking further action. Only the reviewer can then submit the decision.
+
 ### Update Response
 
 Without a `Prefer` header, a successful update returns the full, updated issue row (including resolved `channelPath` and omitting `claimTokenHash`) with two additive fields:

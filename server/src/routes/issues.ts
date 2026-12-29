@@ -1,3 +1,4 @@
+import { assertAssignableAgent } from "../services/agent-assignability.js";
 import { changeCommentReactionSchema, updateChatSettingsSchema } from "@paperclipai/shared";
 import { changeCommentReaction, withCommentReactions } from "../services/comment-reactions.js";
 import { readChatSettings, saveChatSettings } from "../services/chat-settings.js";
@@ -11928,6 +11929,83 @@ export function issueRoutes(
     res.status(202).json(receipt);
   });
 
+  router.post("/issues/:id/recovery-actions/repair-return-owner", validate(z.object({
+    expectedStageId: z.string().guid(),
+    expectedAttemptId: z.string().guid(),
+    expectedReturnAgentId: z.string().guid(),
+    expectedPolicy: z.record(z.string(), z.unknown()),
+    returnAgentId: z.string().guid(),
+    reason: z.string().trim().min(1).max(1000),
+  }).strict()), async (req, res) => {
+    if (isTaskBridgeKeyActor(req) || req.actor.source === "mcp_oauth") {
+      throw forbidden("Review recovery must be performed in Paperclip");
+    }
+    const issue = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Issue not found");
+    if (!issue || !(await assertAgentIssueMutationAllowed(req, res, issue, { allowVisibleIssueWrite: true }))) return;
+    const actor = getActorInfo(req);
+    const { expectedStageId, expectedAttemptId, expectedReturnAgentId, expectedPolicy, returnAgentId, reason } = req.body;
+    await assertCanAssignTasks(req, issue.companyId, {
+      issueId: issue.id,
+      projectId: await resolveAssignmentProjectId({
+        companyId: issue.companyId, projectId: issue.projectId, parentIssueId: issue.parentId,
+      }),
+      parentIssueId: issue.parentId,
+      assigneeAgentId: returnAgentId,
+      assigneeUserId: null,
+    });
+
+    const publications: ActivityPublication[] = [];
+    const receipt = await db.transaction(async (tx) => {
+      const locked = await svc.getByIdForUpdate(issue.id, tx);
+      if (!locked || locked.companyId !== issue.companyId || locked.projectId !== issue.projectId ||
+          locked.parentId !== issue.parentId || locked.privacyRootIssueId || locked.hiddenAt || locked.scope === "chat" ||
+          locked.assigneeAgentId !== issue.assigneeAgentId || locked.scope !== issue.scope || locked.visibility === "private" ||
+          locked.status !== "in_review" || !isDeepStrictEqual(locked.executionPolicy, expectedPolicy)) {
+        throw conflict("Issue or review policy changed or unsupported");
+      }
+      const state = parseIssueExecutionState(locked.executionState);
+      const policy = normalizeIssueExecutionPolicy(locked.executionPolicy);
+      const index = state?.currentStageIndex;
+      const stage = index != null ? policy?.stages[index] : null;
+      if (!policy || !stage || index == null || stage.id !== expectedStageId || stage.type !== "review" ||
+          state?.status !== "pending" || state.currentStageType !== "review" ||
+          state.currentStageId !== expectedStageId || state.currentStageAttemptId !== expectedAttemptId ||
+          state.returnAssignee?.type !== "agent" || state.returnAssignee.agentId !== expectedReturnAgentId ||
+          state.currentParticipant?.type !== "agent" || state.currentParticipant.agentId !== locked.assigneeAgentId ||
+          locked.assigneeUserId || !stage.participants.some(p => p.agentId === locked.assigneeAgentId)) {
+        throw conflict("Pending review or return owner changed");
+      }
+      const next = policy.stages[index + 1];
+      if (next?.type !== "review" || next.participants.length !== 1 ||
+          next.participants[0]?.agentId !== expectedReturnAgentId || policy.authorizationPolicy || policy.reviewPreset) {
+        throw conflict("Expected a conflicting sole next reviewer on a standard review");
+      }
+      if (actor.agentId && (actor.agentId === returnAgentId ||
+          policy.stages.some(s => s.participants.some(p => p.agentId === actor.agentId)))) {
+        throw forbidden("Review participants cannot redirect their own review");
+      }
+      if (policy.stages.some(s => s.participants.some(p => p.agentId === returnAgentId))) {
+        throw unprocessable("The delivery agent cannot participate in the review");
+      }
+      await assertAssignableAgent(tx as unknown as Db, locked.companyId, returnAgentId);
+      const returnAssignee = { type: "agent", agentId: returnAgentId, userId: null };
+      // Preserve the original JSON, including fields not modeled by this server.
+      await tx.update(issueRows).set({
+        executionState: { ...locked.executionState, returnAssignee }, updatedAt: new Date(),
+      }).where(eq(issueRows.id, locked.id));
+      const details = { stageId: expectedStageId, attemptId: expectedAttemptId, reason,
+        previousReturnAssignee: state.returnAssignee, returnAssignee };
+      await logActivity(tx as unknown as Db, {
+        companyId: locked.companyId, actorType: actor.actorType, actorId: actor.actorId,
+        agentId: actor.agentId, runId: actor.runId, agentApiKeyId: actor.agentApiKeyId,
+        action: "issue.return_owner_repaired", entityType: "issue", entityId: locked.id, issueId: locked.id, details,
+      }, publications);
+      return details;
+    });
+    for (const publication of publications) publishActivity(publication);
+    res.json(receipt);
+  });
+
   router.post("/issues/:id/recovery-actions/reconstruct-workspace", validate(reconstructWorkspaceSchema), async (req, res) => {
     assertBoard(req);
     const issue = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Issue not found");
@@ -18158,6 +18236,11 @@ export function issueRoutes(
       ) => {
         const lockedExisting = await svc.getByIdForUpdate(id, tx);
         if (!lockedExisting) return false;
+        // A repair keeps the attempt ID, so an earlier decision can still name the old owner.
+        if (decision && !isDeepStrictEqual(
+          parseIssueExecutionState(existing.executionState)?.returnAssignee,
+          parseIssueExecutionState(lockedExisting.executionState)?.returnAssignee,
+        )) throw conflict("Review return owner changed. Reload before deciding.");
         if (mcpReviewSensitiveMutation) {
           await assertMcpTaskParticipation(tx ?? db, lockedExisting);
           if (isDirectMcpAgent(req)) await assertDirectMcpAgentApprovalGates(tx ?? db, lockedExisting, updateFields.status);
@@ -18314,7 +18397,7 @@ export function issueRoutes(
               operation: "comment", issueId: id, texts: [commentBody], lock: true,
             });
             if (
-              reviewPolicySensitiveMutationRequested &&
+              (decision || reviewPolicySensitiveMutationRequested) &&
               !(await assertLockedReviewPolicyAllowsMutation(tx))
             )
               return null;
