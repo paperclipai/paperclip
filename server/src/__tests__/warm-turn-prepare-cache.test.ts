@@ -18,6 +18,7 @@ import {
   issueComments,
   issues,
   projectAccessMembers,
+  projectWorkspaces,
 } from "@paperclipai/db";
 import { companySkillService } from "../services/company-skills.js";
 import * as aiConnectionRuntime from "../services/ai-connection-runtime.js";
@@ -301,25 +302,40 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
     }
   });
 
-  it("reads local edits before pinning the next turn even if no database revision changed", async () => {
+  it("keeps linked skills warm until the next version is published", async () => {
     const f = await seedFixture();
     const cache = new WarmTurnPrepareCache();
-    const directory = path.join(process.env.PAPERCLIP_HOME!, "local", randomUUID());
+    const workspace = path.join(process.env.PAPERCLIP_HOME!, "local", randomUUID());
+    const directory = path.join(workspace, "linked");
     await mkdir(directory, { recursive: true });
+    await db.insert(projectWorkspaces).values({ companyId: f.companyId, projectId: f.projectId,
+      name: "Primary", cwd: workspace, isPrimary: true });
     await writeFile(path.join(directory, "SKILL.md"), "# Linked");
     await writeFile(path.join(directory, "note.txt"), "initial");
     const [linked] = await db.insert(companySkills).values({ companyId: f.companyId, key: "linked", slug: "linked",
       name: "Linked", markdown: "# Linked", sourceType: "local_path", sourceLocator: directory,
       fileInventory: [{ path: "SKILL.md", kind: "skill" }, { path: "note.txt", kind: "other" }] }).returning();
-    await companySkillService(db).createVersion(f.companyId, linked!.id);
+    const service = companySkillService(db);
+    const publish = () => service.refreshLocalSkills(f.companyId, [linked!.id]);
+    await publish();
+    const connectorSpy = vi.spyOn(connectorRuntime, "resolveConnectorAssignments");
     await db.update(agents).set({ adapterConfig: { provider: "codex", model: "agent-model",
       paperclipSkillSync: { desiredSkills: [linked!.key] } } }).where(eq(agents.id, f.agentId));
     const first = await runPrepare(f, cache);
     await writeFile(path.join(directory, "note.txt"), "updated");
     const second = await runPrepare(f, cache);
-    expect(second.context.skillVersions).not.toEqual(first.context.skillVersions);
+    expect(second.context.skillVersions).toEqual(first.context.skillVersions);
+    expect(connectorSpy).toHaveBeenCalledTimes(1);
     if (!second.prepared.prepared) throw new Error("Missing local skill");
-    const entry = second.prepared.runtimeSkillEntries.find(skill => skill.key === linked!.key)!;
+    const initial = second.prepared.runtimeSkillEntries.find(skill => skill.key === linked!.key)!;
+    expect(initial.sourceStatus).toBe("available");
+    expect(await readFile(path.join(initial.source, "note.txt"), "utf8")).toBe("initial");
+    await publish();
+    const third = await runPrepare(f, cache);
+    expect(third.context.skillVersions).not.toEqual(first.context.skillVersions);
+    expect(connectorSpy).toHaveBeenCalledTimes(2);
+    if (!third.prepared.prepared) throw new Error("Missing updated skill");
+    const entry = third.prepared.runtimeSkillEntries.find(skill => skill.key === linked!.key)!;
     expect(await readFile(path.join(entry.source, "note.txt"), "utf8")).toBe("updated");
   });
 
@@ -481,6 +497,19 @@ describeEmbedded("WarmTurnPrepareCache fail-closed validation and fast path", ()
       errorCode: "42703",
       errorMessage: "column foo does not exist",
     });
+  });
+
+  it("retries transient EPIPE errors inside readWarmTurnPrepareRevisionFingerprintDetailed before catching sql_error", async () => {
+    const f = await seedFixture();
+    const transientErr = Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
+    const executeSpy = vi.spyOn(db, "execute").mockRejectedValueOnce(transientErr);
+    const result = await readWarmTurnPrepareRevisionFingerprintDetailed(db, {
+      companyId: f.companyId,
+      agentId: f.agentId,
+      issueId: f.issueId,
+    });
+    expect(executeSpy).toHaveBeenCalledTimes(2);
+    expect(result.ok).toBe(true);
   });
 
   it("stays warm across environment updatedAt-only touches and invalidates when environment envVars change", async () => {

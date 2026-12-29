@@ -84,6 +84,7 @@ describeEmbeddedPostgres("chat channels: telegram parity and Q01-Q11 interaction
       },
       "owner-user",
     );
+    await service.update(endpoint.id, { allowUnlinkedPeople: true }, "owner-user");
     await service.configure(
       endpoint.id,
       {

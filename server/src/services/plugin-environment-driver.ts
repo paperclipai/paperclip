@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { agents, plugins, type Db } from "@paperclipai/db";
 import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { conflict } from "../errors.js";
@@ -6,32 +7,45 @@ import type {
   PluginEnvironmentConfig,
   PluginEnvironmentDriverDeclaration,
 } from "@paperclipai/shared";
-import type {
-  PluginEnvironmentExecuteParams,
-  PluginEnvironmentExecuteResult,
-  PluginEnvironmentInteractiveSetupSession,
-  PluginEnvironmentStartInteractiveSetupParams,
-  PluginEnvironmentGetInteractiveSetupParams,
-  PluginEnvironmentCaptureTemplateParams,
-  PluginEnvironmentCaptureTemplateResult,
-  PluginEnvironmentCancelInteractiveSetupParams,
-  PluginEnvironmentCancelInteractiveSetupResult,
-  PluginEnvironmentDeleteTemplateParams,
-  PluginEnvironmentDeleteTemplateResult,
-  PluginEnvironmentLease,
-  PluginEnvironmentRealizeWorkspaceParams,
-  PluginEnvironmentRealizeWorkspaceResult,
+import {
+  parseEnvironmentTaskResult,
+  type PluginEnvironmentExecuteParams,
+  type PluginEnvironmentExecuteResult,
+  type PluginEnvironmentInteractiveSetupSession,
+  type PluginEnvironmentStartInteractiveSetupParams,
+  type PluginEnvironmentGetInteractiveSetupParams,
+  type PluginEnvironmentCaptureTemplateParams,
+  type PluginEnvironmentCaptureTemplateResult,
+  type PluginEnvironmentCancelInteractiveSetupParams,
+  type PluginEnvironmentCancelInteractiveSetupResult,
+  type PluginEnvironmentDeleteTemplateParams,
+  type PluginEnvironmentDeleteTemplateResult,
+  type PluginEnvironmentLease,
+  type PluginEnvironmentRealizeWorkspaceParams,
+  type PluginEnvironmentRealizeWorkspaceResult,
+  type PluginEnvironmentTaskResult,
 } from "@paperclipai/plugin-sdk";
+import {
+  defaultPluginTaskDescribeCache,
+  type PluginTaskDescribeCache,
+} from "./native-runtime/plugin-task-describe-cache.js";
+import {
+  PREWARM_STANDBY_LEASE_MIN_EXECUTION_REMAINING_MS,
+  buildPrewarmStandbyLeaseKey,
+  defaultPrewarmStandbyLeaseRegistry,
+  isPrewarmStandbyLeasesEnabled,
+  resolvePrewarmStandbyLeaseTtlMs,
+  type PrewarmStandbyLeaseKey,
+  type PrewarmStandbyLeaseRegistry,
+} from "./native-runtime/prewarm-standby-lease-registry.js";
 import { unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { ADAPTER_LOGIN_CREDENTIAL_SOURCE, adapterLoginCommandKey } from "@paperclipai/shared";
 import {
-  collectSecretRefPaths,
-  parseSecretRefBindingObject,
-  readConfigValueAtPath,
-  writeConfigValueAtPath,
+  canonicalizeSchemaSecretRefBindings,
 } from "./json-schema-secret-refs.js";
 import { pluginManifestRevision } from "./plugin-manifest-revision.js";
+import { RETIRED_BUNDLED_PLUGIN_ALIASES } from "./bundled-plugins.js";
 import { pluginRegistryService } from "./plugin-registry.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
 
@@ -375,8 +389,9 @@ export async function resolvePluginSandboxProviderConfigSchema(input: {
       order by declaration.position limit 1
     ) as schema_value
     from ${plugins}
-    where ${plugins.manifestJson} @> ${JSON.stringify({ environmentDrivers: [{ driverKey, kind: "sandbox_provider" }] })}::jsonb
-    order by ${plugins.installOrder} limit 1
+    where ${plugins.status} <> 'uninstalled'
+      and ${plugins.manifestJson} @> ${JSON.stringify({ environmentDrivers: [{ driverKey, kind: "sandbox_provider" }] })}::jsonb
+    order by ${plugins.installOrder} asc limit 1
   ), versioned_provider as materialized (
     select plugin_id, schema_value,
       encode(sha256(convert_to(coalesce(schema_value::text, 'null'), 'UTF8')), 'hex') as revision
@@ -425,6 +440,7 @@ export async function resolvePluginSandboxProviderDriverByKey(input: {
   const pluginRegistry = pluginRegistryService(input.db);
   const plugins = await pluginRegistry.list({ sandboxProviderDriverKey: input.driverKey });
   for (const plugin of plugins) {
+    if (plugin.status === "uninstalled") continue;
     const driver = plugin.manifestJson.environmentDrivers?.find(
       (candidate) => candidate.driverKey === input.driverKey && candidate.kind === "sandbox_provider",
     ) as PluginEnvironmentDriverDeclaration | undefined;
@@ -458,8 +474,17 @@ export async function resolvePluginSandboxProviderDriverById(input: {
   driverKey: string;
 }): Promise<{ plugin: Awaited<ReturnType<ReturnType<typeof pluginRegistryService>["getById"]>>; driver: PluginEnvironmentDriverDeclaration } | null> {
   const pluginRegistry = pluginRegistryService(input.db);
-  const plugin = await pluginRegistry.getById(input.pluginId);
+  let plugin = await pluginRegistry.getById(input.pluginId);
   if (!plugin) return null;
+  if (plugin.status === "uninstalled") {
+    const alias = Object.values(RETIRED_BUNDLED_PLUGIN_ALIASES).find(
+      (entry) => entry.retiredPluginKey === plugin!.pluginKey && entry.driverKey === input.driverKey,
+    );
+    if (!alias) return null;
+    const replacement = await pluginRegistry.getByKey(alias.replacementPluginKey);
+    if (!replacement || replacement.status === "uninstalled") return null;
+    plugin = replacement;
+  }
   const driver = plugin.manifestJson.environmentDrivers?.find(
     (candidate) => candidate.driverKey === input.driverKey && candidate.kind === "sandbox_provider",
   ) as PluginEnvironmentDriverDeclaration | undefined;
@@ -581,17 +606,7 @@ export async function validatePluginSandboxProviderConfig(input: {
     resolved.driver.configSchema && typeof resolved.driver.configSchema === "object" && !Array.isArray(resolved.driver.configSchema)
       ? resolved.driver.configSchema as Record<string, unknown>
       : null;
-  let config = input.config;
-  for (const path of collectSecretRefPaths(configSchema)) {
-    const binding = parseSecretRefBindingObject(readConfigValueAtPath(config, path));
-    if (!binding) continue;
-    if (binding.version !== "latest") {
-      throw unprocessable(
-        `Secret binding at ${path} pins version ${binding.version}; sandbox provider secret references always resolve the latest version.`,
-      );
-    }
-    config = writeConfigValueAtPath(config, path, binding.secretId);
-  }
+  const config = canonicalizeSchemaSecretRefBindings(input.config, configSchema);
 
   const result = await input.workerManager.call(resolved.plugin.id, "environmentValidateConfig", {
     driverKey: input.provider,
@@ -621,10 +636,16 @@ export async function validatePluginEnvironmentDriverConfig(input: {
   workerManager: PluginWorkerManager;
   config: PluginEnvironmentConfig;
 }): Promise<PluginEnvironmentConfig> {
-  const { plugin } = await resolvePluginEnvironmentDriver(input);
+  const { plugin, driver } = await resolvePluginEnvironmentDriver(input);
+  const configSchema =
+    driver.configSchema && typeof driver.configSchema === "object" && !Array.isArray(driver.configSchema)
+      ? driver.configSchema as Record<string, unknown>
+      : null;
+  const { resolvedConnection: _clientResolvedConnection, ...rawDriverConfig } = input.config.driverConfig;
+  const driverConfig = canonicalizeSchemaSecretRefBindings(rawDriverConfig, configSchema);
   const result = await input.workerManager.call(plugin.id, "environmentValidateConfig", {
     driverKey: input.config.driverKey,
-    config: input.config.driverConfig,
+    config: driverConfig,
   });
 
   if (!result.ok) {
@@ -639,7 +660,7 @@ export async function validatePluginEnvironmentDriverConfig(input: {
 
   return {
     ...input.config,
-    driverConfig: result.normalizedConfig ?? input.config.driverConfig,
+    driverConfig: result.normalizedConfig ?? driverConfig,
   };
 }
 
@@ -649,39 +670,60 @@ export async function probePluginEnvironmentDriver(input: {
   companyId: string;
   environmentId: string;
   config: PluginEnvironmentConfig;
+  timeoutMs?: number;
+  onWorkerSettled?: () => void;
 }): Promise<EnvironmentProbeResult> {
-  const resolved = await lookupPluginEnvironmentDriver(input);
-  if (!resolved.ok) {
+  let forwardedToWorker = false;
+  try {
+    const resolved = await lookupPluginEnvironmentDriver(input);
+    if (!resolved.ok) {
+      return {
+        ok: false,
+        driver: "plugin",
+        summary: resolved.reason,
+        details: {
+          pluginKey: input.config.pluginKey,
+          driverKey: input.config.driverKey,
+          pluginStatus: resolved.pluginStatus,
+        },
+      };
+    }
+    const { plugin } = resolved;
+    forwardedToWorker = true;
+    const payload = {
+      driverKey: input.config.driverKey,
+      companyId: input.companyId,
+      environmentId: input.environmentId,
+      config: input.config.driverConfig,
+    };
+    const result =
+      input.onWorkerSettled !== undefined
+        ? await input.workerManager.call(
+            plugin.id,
+            "environmentProbe",
+            payload,
+            input.timeoutMs ?? 120_000,
+            undefined,
+            input.onWorkerSettled,
+          )
+        : await input.workerManager.call(plugin.id, "environmentProbe", payload, input.timeoutMs ?? 120_000);
+
     return {
-      ok: false,
+      ok: result.ok,
       driver: "plugin",
-      summary: resolved.reason,
+      summary: result.summary ?? `Plugin environment driver "${pluginDriverProviderKey(input.config)}" probe ${result.ok ? "passed" : "failed"}.`,
       details: {
         pluginKey: input.config.pluginKey,
         driverKey: input.config.driverKey,
-        pluginStatus: resolved.pluginStatus,
+        diagnostics: result.diagnostics ?? [],
+        metadata: result.metadata ?? {},
       },
     };
+  } finally {
+    if (!forwardedToWorker) {
+      input.onWorkerSettled?.();
+    }
   }
-  const { plugin } = resolved;
-  const result = await input.workerManager.call(plugin.id, "environmentProbe", {
-    driverKey: input.config.driverKey,
-    companyId: input.companyId,
-    environmentId: input.environmentId,
-    config: input.config.driverConfig,
-  }, 120_000);
-
-  return {
-    ok: result.ok,
-    driver: "plugin",
-    summary: result.summary ?? `Plugin environment driver "${pluginDriverProviderKey(input.config)}" probe ${result.ok ? "passed" : "failed"}.`,
-    details: {
-      pluginKey: input.config.pluginKey,
-      driverKey: input.config.driverKey,
-      diagnostics: result.diagnostics ?? [],
-      metadata: result.metadata ?? {},
-    },
-  };
 }
 
 export async function probePluginSandboxProviderDriver(input: {
@@ -739,18 +781,350 @@ export async function resumePluginEnvironmentLease(input: {
   providerLeaseId: string;
   leaseMetadata?: Record<string, unknown>;
   requestedCwd?: string;
+  timeoutMs?: number;
+  onWorkerSettled?: () => void;
 }): Promise<PluginEnvironmentLease> {
-  const { plugin } = await resolvePluginEnvironmentDriver(input);
-  return await input.workerManager.call(plugin.id, "environmentResumeLease", {
-    driverKey: input.config.driverKey,
-    companyId: input.companyId,
-    environmentId: input.environmentId,
-    issueId: input.issueId ?? null,
-    config: input.config.driverConfig,
-    providerLeaseId: input.providerLeaseId,
-    leaseMetadata: input.leaseMetadata,
-    ...(input.requestedCwd !== undefined ? { requestedCwd: input.requestedCwd } : {}),
+  let forwardedToWorker = false;
+  try {
+    const { plugin } = await resolvePluginEnvironmentDriver(input);
+    forwardedToWorker = true;
+    const payload = {
+      driverKey: input.config.driverKey,
+      companyId: input.companyId,
+      environmentId: input.environmentId,
+      issueId: input.issueId ?? null,
+      config: input.config.driverConfig,
+      providerLeaseId: input.providerLeaseId,
+      leaseMetadata: input.leaseMetadata,
+      ...(input.requestedCwd !== undefined ? { requestedCwd: input.requestedCwd } : {}),
+    };
+    const resumed =
+      input.timeoutMs !== undefined || input.onWorkerSettled !== undefined
+        ? await input.workerManager.call(
+            plugin.id,
+            "environmentResumeLease",
+            payload,
+            input.timeoutMs,
+            undefined,
+            input.onWorkerSettled,
+          )
+        : await input.workerManager.call(plugin.id, "environmentResumeLease", payload);
+    if (resumed?.providerLeaseId && resumed.providerLeaseId !== input.providerLeaseId) {
+      defaultPluginTaskDescribeCache.invalidateByLease(input.companyId, input.providerLeaseId);
+    }
+    return resumed;
+  } catch (err) {
+    defaultPluginTaskDescribeCache.invalidateByLease(input.companyId, input.providerLeaseId);
+    throw err;
+  } finally {
+    if (!forwardedToWorker) {
+      input.onWorkerSettled?.();
+    }
+  }
+}
+
+/**
+ * Read-only prewarm describe call for a retained reusable plugin environment
+ * task. Populates the short-TTL PluginTaskDescribeCache so the first turn's
+ * backend_setup skips a serial plugin_task_describe RPC.
+ */
+export async function describePluginEnvironmentTaskForPrewarm(input: {
+  db: Db;
+  workerManager: PluginWorkerManager;
+  companyId: string;
+  agentId: string;
+  environmentId: string;
+  projectId: string | null;
+  config: PluginEnvironmentConfig;
+  providerLeaseId: string;
+  leaseMetadata?: Record<string, unknown>;
+  timeoutMs?: number;
+  onWorkerSettled?: () => void;
+  describeCache?: PluginTaskDescribeCache;
+}): Promise<PluginEnvironmentTaskResult | null> {
+  const cache = input.describeCache ?? defaultPluginTaskDescribeCache;
+  let forwardedToWorker = false;
+  try {
+    const resolved = await lookupPluginEnvironmentDriver(input);
+    if (!resolved.ok) return null;
+    const { plugin } = resolved;
+    const worker = input.workerManager.getWorker(plugin.id);
+    if (!worker?.supportedMethods.includes("environmentTask")) return null;
+    const cacheKey = {
+      companyId: input.companyId,
+      agentId: input.agentId,
+      environmentId: input.environmentId,
+      providerLeaseId: input.providerLeaseId,
+      workerProcessToken: worker.processToken ?? null,
+    };
+    const cached = cache.get(cacheKey);
+    if (cached) return cached;
+    forwardedToWorker = true;
+    const raw = await input.workerManager.call(
+      plugin.id,
+      "environmentTask",
+      {
+        driverKey: input.config.driverKey,
+        companyId: input.companyId,
+        environmentId: input.environmentId,
+        issueId: null,
+        config: input.config.driverConfig,
+        taskId: input.providerLeaseId,
+        runId: null,
+        agentId: input.agentId,
+        projectIds: [],
+        lease: {
+          providerLeaseId: input.providerLeaseId,
+          metadata: input.leaseMetadata,
+        },
+        operation: { kind: "describe" },
+        executionContextSupported: 1 as const,
+      },
+      input.timeoutMs,
+      undefined,
+      input.onWorkerSettled,
+    );
+    const parsed = parseEnvironmentTaskResult({ kind: "describe" }, input.providerLeaseId, raw);
+    if (parsed.kind === "description") {
+      cache.set(cacheKey, parsed);
+    }
+    return parsed;
+  } catch (err) {
+    cache.invalidateByLease(input.companyId, input.providerLeaseId);
+    throw err;
+  } finally {
+    if (!forwardedToWorker) {
+      input.onWorkerSettled?.();
+    }
+  }
+}
+
+export async function releaseStandbyPluginEnvironmentLease(input: {
+  workerManager: PluginWorkerManager;
+  pluginId: string;
+  companyId: string;
+  environmentId: string;
+  config: PluginEnvironmentConfig;
+  providerLeaseId: string;
+  leaseMetadata?: Record<string, unknown>;
+}): Promise<void> {
+  defaultPluginTaskDescribeCache.invalidateByLease(input.companyId, input.providerLeaseId);
+  const worker = input.workerManager.getWorker(input.pluginId);
+  if (!worker) return;
+  const method = worker.supportedMethods.includes("environmentReleaseLease")
+    ? "environmentReleaseLease"
+    : worker.supportedMethods.includes("environmentDestroyLease")
+      ? "environmentDestroyLease"
+      : null;
+  if (!method) return;
+  await input.workerManager.call(
+    input.pluginId,
+    method,
+    {
+      driverKey: input.config.driverKey,
+      companyId: input.companyId,
+      environmentId: input.environmentId,
+      issueId: null,
+      config: input.config.driverConfig,
+      providerLeaseId: input.providerLeaseId,
+      leaseMetadata: input.leaseMetadata,
+    },
+    10_000,
+  ).catch((err) => {
+    logger.debug(
+      { err, pluginId: input.pluginId, companyId: input.companyId, providerLeaseId: input.providerLeaseId },
+      "failed to release prewarm standby plugin environment lease",
+    );
   });
+}
+
+export async function acquireStandbyPluginEnvironmentLease(input: {
+  db: Db;
+  workerManager: PluginWorkerManager;
+  companyId: string;
+  userId: string;
+  agentId: string;
+  environmentId: string;
+  config: PluginEnvironmentConfig;
+  source?: string;
+  ttlMs?: number;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  onWorkerSettled?: () => void;
+  standbyRegistry?: PrewarmStandbyLeaseRegistry;
+}): Promise<
+  | { status: "acquired"; providerLease: PluginEnvironmentLease; key: PrewarmStandbyLeaseKey; standbyRunId: string }
+  | { status: "already_fresh" }
+  | null
+> {
+  const registry = input.standbyRegistry ?? defaultPrewarmStandbyLeaseRegistry;
+  let forwardedToWorker = false;
+  try {
+    if (input.signal?.aborted || !isPrewarmStandbyLeasesEnabled()) return null;
+    const resolved = await lookupPluginEnvironmentDriver(input);
+    if (!resolved.ok) return null;
+    const { plugin, driver } = resolved;
+    if (driver.supportsTasks !== true) return null;
+    const worker = input.workerManager.getWorker(plugin.id);
+    if (
+      !worker ||
+      !worker.supportedMethods.includes("environmentAcquireLease") ||
+      !worker.supportedMethods.includes("environmentReleaseLease")
+    ) {
+      return null;
+    }
+    const warm =
+      input.config.runnerLifecycleMode === "warm" &&
+      driver.warmTaskVersion === 1 &&
+      worker.supportedMethods.includes("environmentResumeLease");
+    const lifecyclePolicy = warm
+      ? { mode: "warm" as const, idleTimeoutMs: input.config.runnerIdleTimeoutMs ?? 300_000 }
+      : { mode: "per_turn" as const, idleTimeoutMs: null };
+    const key = buildPrewarmStandbyLeaseKey({
+      companyId: input.companyId,
+      agentId: input.agentId,
+      environmentId: input.environmentId,
+      pluginId: plugin.id,
+      driverKey: input.config.driverKey,
+      driverConfig: input.config.driverConfig,
+      runnerIdleTimeoutMs: input.config.runnerIdleTimeoutMs,
+      lifecycleMode: lifecyclePolicy.mode,
+      workerProcessToken: worker.processToken ?? null,
+    });
+    if (registry.hasFresh(key, input.userId)) return { status: "already_fresh" };
+
+    const ttlMs = input.ttlMs ?? resolvePrewarmStandbyLeaseTtlMs();
+    const standbyRunId = randomUUID();
+    const driverAcquireTimeoutMs =
+      resolvePluginExecuteRpcTimeoutMs({
+        requestedTimeoutMs: driver.defaultAcquireTimeoutMs,
+        config: input.config.driverConfig,
+      }) ?? 30_000;
+    const workerRpcTimeoutMs = Math.min(
+      driverAcquireTimeoutMs,
+      Math.max(input.timeoutMs ?? 10_000, 30_000),
+    );
+    const releaseInFlightSlot = registry.tryAcquireInFlightSlot(input.companyId, input.userId);
+    if (!releaseInFlightSlot) return null;
+    forwardedToWorker = true;
+    let workerAcquirePromise: Promise<unknown>;
+    try {
+      workerAcquirePromise = input.workerManager.call(
+        plugin.id,
+        "environmentAcquireLease",
+        {
+          driverKey: input.config.driverKey,
+          companyId: input.companyId,
+          environmentId: input.environmentId,
+          issueId: null,
+          config: input.config.driverConfig,
+          runId: standbyRunId,
+          agentId: input.agentId,
+          adapterType: "paperclip_runner",
+          ...(lifecyclePolicy.mode === "warm" ? { runnerLifecyclePolicy: lifecyclePolicy } : {}),
+        },
+        workerRpcTimeoutMs,
+        undefined,
+        input.onWorkerSettled,
+      );
+    } catch (err) {
+      releaseInFlightSlot();
+      throw err;
+    }
+
+    const releaseLease = (lease: PluginEnvironmentLease) => {
+      if (!lease.providerLeaseId) return Promise.resolve();
+      return releaseStandbyPluginEnvironmentLease({
+        workerManager: input.workerManager,
+        pluginId: plugin.id,
+        companyId: input.companyId,
+        environmentId: input.environmentId,
+        config: input.config,
+        providerLeaseId: lease.providerLeaseId,
+        leaseMetadata: lease.metadata,
+      });
+    };
+
+    let callerAbortedOrTimedOut = false;
+    const settledAcquire = registry.trackBackgroundWork(
+      workerAcquirePromise
+        .then(
+          async (rawLease) => {
+            const lease = (rawLease ?? null) as PluginEnvironmentLease | null;
+            if (callerAbortedOrTimedOut || input.signal?.aborted) {
+              if (lease?.providerLeaseId) await releaseLease(lease);
+              return null;
+            }
+            return lease;
+          },
+          () => null,
+        )
+        .finally(() => {
+          releaseInFlightSlot();
+        }),
+    );
+
+    let waitTimer: ReturnType<typeof setTimeout> | null = null;
+    let removeAbort: (() => void) | null = null;
+    const providerLease = await new Promise<PluginEnvironmentLease | null>((resolve) => {
+      let finished = false;
+      const done = (value: PluginEnvironmentLease | null, timedOutOrAborted: boolean) => {
+        if (finished) return;
+        finished = true;
+        if (timedOutOrAborted) callerAbortedOrTimedOut = true;
+        if (waitTimer) clearTimeout(waitTimer);
+        removeAbort?.();
+        resolve(value);
+      };
+      if (input.signal?.aborted) {
+        done(null, true);
+        return;
+      }
+      if (input.signal) {
+        const onAbort = () => done(null, true);
+        input.signal.addEventListener("abort", onAbort, { once: true });
+        removeAbort = () => input.signal?.removeEventListener("abort", onAbort);
+      }
+      if (input.timeoutMs !== undefined && Number.isFinite(input.timeoutMs) && input.timeoutMs > 0) {
+        waitTimer = setTimeout(() => done(null, true), input.timeoutMs);
+        waitTimer.unref?.();
+      }
+      void settledAcquire.then((lease) => done(lease, false));
+    });
+
+    if (!providerLease?.providerLeaseId) return null;
+
+    if (providerLease.expiresAt !== undefined && providerLease.expiresAt !== null) {
+      const parsedExpiryMs = Date.parse(providerLease.expiresAt);
+      if (
+        !Number.isFinite(parsedExpiryMs) ||
+        parsedExpiryMs - Date.now() < ttlMs + PREWARM_STANDBY_LEASE_MIN_EXECUTION_REMAINING_MS
+      ) {
+        await releaseLease(providerLease);
+        return null;
+      }
+    }
+
+    if (input.signal?.aborted) {
+      await releaseLease(providerLease);
+      return null;
+    }
+
+    registry.register({
+      key,
+      userId: input.userId,
+      standbyRunId,
+      source: input.source,
+      providerLease,
+      ttlMs,
+      onRelease: () => releaseLease(providerLease),
+    });
+    return { status: "acquired", providerLease, key, standbyRunId };
+  } finally {
+    if (!forwardedToWorker) {
+      input.onWorkerSettled?.();
+    }
+  }
 }
 
 export async function destroyPluginEnvironmentLease(input: {
@@ -763,6 +1137,9 @@ export async function destroyPluginEnvironmentLease(input: {
   providerLeaseId: string | null;
   leaseMetadata?: Record<string, unknown>;
 }): Promise<void> {
+  if (input.providerLeaseId) {
+    defaultPluginTaskDescribeCache.invalidateByLease(input.companyId, input.providerLeaseId);
+  }
   const { plugin } = await resolvePluginEnvironmentDriver(input);
   await input.workerManager.call(plugin.id, "environmentDestroyLease", {
     driverKey: input.config.driverKey,

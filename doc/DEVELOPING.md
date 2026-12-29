@@ -191,11 +191,10 @@ Expected:
 - `/api/health` returns `{"status":"ok"}`
 - `/api/companies` returns a JSON array
 
-On `*.staging.paperclip.app`, the account menu shows the running server's
-short commit SHA below the user's email. Hover over it for the full SHA,
-or follow the link to inspect the commit on GitHub.
-Opening the menu refreshes `/api/health` so the label reflects recent deploys.
-The label is hidden on other hosts and when commit metadata is unavailable.
+To inspect server restart time and running commit metadata from the UI, enable
+**Server Info Debug View** (`enableServerInfoDebugView`) under **Settings →
+Experimental**. When enabled, the account drawer shows a Server section fed by
+`/api/health` and refreshes it whenever the drawer opens.
 
 ## One-Command Local Run
 
@@ -534,6 +533,15 @@ lock, and the Runner crate's absolute-path dependency records would make one
 worktree's freshness check read another's files. The preflight disables the cache
 when `CARGO_TARGET_DIR` is set.
 
+### Grok Bot integration checks
+
+After full worktree preflight, run `node scripts/test-grok-bot.mjs` for the local
+two-way integration and UI checks. Run `node scripts/test-grok-bot.mjs --chaos`
+to repeat the delivery and Runner suites in three shuffled orders, each on a
+fresh PostgreSQL test server. Both commands use a local Rust Runner and a
+simulated Grok client. See the [Grok Bot qualification plan](plans/2026-12-21-grok-bot-production-qualification.md)
+for live acceptance and the limits of these checks.
+
 ### Incremental local verification
 
 Use the local verification entry point for ordinary issue work:
@@ -553,13 +561,15 @@ graph, exact Vitest specifications, and stable test runner are shared with CI.
 Serialized server tests retain their owner. Native server tests remain in local
 coverage. Selected chat tests retain six sequential isolated line shards.
 
-When the change touches `packages/shared/src`, `packages/plugins/sdk/src`, or an
-SDK build input such as `pnpm-lock.yaml`, the command first checks the committed
+When the change touches an SDK build input such as `package.json` or
+`pnpm-lock.yaml`, the command first checks the committed
 SDK public input pins (`tests/runner-e2e/source-sdk-public-inputs.json`) against
 the working tree. If they are stale it exits 1 and prints the refresh command:
 commit the change, run
 `node tests/runner-e2e/source-sdk-public-inputs.mjs $(git rev-parse HEAD) --write`,
 and commit the updated registry. Otherwise the Runner support suite fails in CI.
+Changes in `packages/shared/src` and `packages/plugins/sdk/src` need no refresh:
+the Runner suites compare those files with the hashes in the Git commit.
 
 Successful selected checks with complete input graphs are reusable in this
 worktree. Opaque filesystem, subprocess, network, generated/untracked-module, and
@@ -663,7 +673,8 @@ select affected sources for review; do not maintain review fingerprints or appen
 a shared review journal. Record executed evidence in the PR, issue, or CI result.
 
 The [Storybook map contract](../maps/storybook-map/README.md) describes annotations
-and the [published guide](https://d1p6rlowie26tp.cloudfront.net/storybook/branches/master/?path=/story/overview-storybook-guide--coverage-guide).
+and the Storybook coverage guide (`overview-storybook-guide--coverage-guide` in
+`pnpm storybook`, or in your [published branch Storybook](STORYBOOK-DEPLOYMENT.md)).
 Use `maintain-storybook` for source alignment and `review-storybook` for rendering
 and interactions. Generated guides, example counts and structural checks do not
 establish production behavior. Feature recipes retain optional verification
@@ -754,6 +765,7 @@ tests are the source of truth.
 | Restarts and deploys | [hot-restart-deploys.md](hot-restart-deploys.md) |
 | Heartbeat service and background workers | [heartbeat-internals.md](heartbeat-internals.md) |
 | Paperclip Runner | [RUNNER-INTEGRATION-PLAYBOOK.md](RUNNER-INTEGRATION-PLAYBOOK.md), [runner-internals.md](runner-internals.md) |
+| Personal agents, direct task access and delegated work | [PERSONAL-AGENT-PLAYBOOK.md](PERSONAL-AGENT-PLAYBOOK.md), [Dot](openai-dot-runner.md), [Grok Bot](grok-bot-agent.md), [Muse](muse-personal-agent.md) |
 | Workspace directories, repositories, caches | [workspace-repositories.md](workspace-repositories.md) |
 | Managed-cloud and remote workspace storage | [workspace-storage.md](workspace-storage.md) |
 | Skills and teams catalogs | [skills-and-teams-catalog.md](skills-and-teams-catalog.md) |

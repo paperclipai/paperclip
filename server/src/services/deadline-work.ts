@@ -20,6 +20,7 @@ export function registerDeadlineWork(
     notificationCoalesceMs?: number;
 
     minimumSpacingMs?: number;
+    bypassConcurrencyLimit?: boolean;
   },
 ) {
   function canRun() {
@@ -35,6 +36,7 @@ export function registerDeadlineWork(
   let coalesceUntil = 0;
   const worker = coordinator.register(queue, {
     retryMs: task.retryMs,
+    bypassConcurrencyLimit: task.bypassConcurrencyLimit,
     pausePassiveMaintenance: true,
     onStop: () => { stopped = true; revision++; task.onStop?.(); },
     onDispatchBlocked: task.onBlocked,

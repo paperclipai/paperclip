@@ -224,3 +224,62 @@ it("hides managed-harness connections with hideFromPlugins from manual connectio
   });
   expect(options.some((option) => option.textContent?.includes("Managed AI"))).toBe(false);
 });
+
+it.each([true, false])("applies You.com availability to saved and default accounts (available=%s)", async allowYouCom => {
+  const options = await openConnections({
+    adapterType: "codex_local", allowYouCom, requirement: { companyId: "company", provider: "openai" },
+    connections: [{
+      id: "you", grantId: "grant", companyId: "company", provider: "openai", method: "api_key",
+      routing: { kind: "youcom-inference", protocol: "chat", auth: "bearer", models: [] },
+      name: "Inference account", ownership: "personal", ownerUserId: "user", isDefault: true, status: "connected",
+    }],
+  });
+  expect(options.some(option => option.textContent?.includes("Inference account"))).toBe(allowYouCom);
+  expect(options.some(option => option.textContent?.includes("Responsible user"))).toBe(allowYouCom);
+});
+
+it("warns when pinning an agent to a restricted-audience shared connection or personal connection", () => {
+  const restrictedShared = {
+    id: "shared-1",
+    grantId: "grant-1",
+    companyId: "company",
+    provider: "anthropic" as const,
+    method: "subscription" as const,
+    name: "Devin Claude",
+    ownership: "shared" as const,
+    status: "connected" as const,
+    restrictedAudience: { userCount: 1, teamCount: 0 },
+  };
+  flushSync(() => root.render(
+    <AiConnectionSelect
+      requirement={{ companyId: "company", provider: "anthropic" }}
+      connections={[restrictedShared]}
+      currentUserId="user"
+      agentId="agent"
+      agentName="Bug Bot"
+      adapterType="claude_local"
+      value={{ provider: "anthropic", method: "subscription", mode: "shared", connectionId: "shared-1", grantId: "grant-1" }}
+      onChange={vi.fn()}
+      onConnect={vi.fn()}
+    />,
+  ));
+  const warning = container.querySelector('[data-testid="ai-connection-restricted-audience-warning"]');
+  expect(warning?.textContent).toContain("Only 1 person can use this connection");
+  expect(warning?.textContent).toContain("Responsible user’s default");
+
+  // Unrestricted shared connection shows no warning.
+  flushSync(() => root.render(
+    <AiConnectionSelect
+      requirement={{ companyId: "company", provider: "anthropic" }}
+      connections={[{ ...restrictedShared, restrictedAudience: undefined }]}
+      currentUserId="user"
+      agentId="agent"
+      agentName="Bug Bot"
+      adapterType="claude_local"
+      value={{ provider: "anthropic", method: "subscription", mode: "shared", connectionId: "shared-1", grantId: "grant-1" }}
+      onChange={vi.fn()}
+      onConnect={vi.fn()}
+    />,
+  ));
+  expect(container.querySelector('[data-testid="ai-connection-restricted-audience-warning"]')).toBeNull();
+});

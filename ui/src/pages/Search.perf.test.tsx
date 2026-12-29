@@ -369,4 +369,33 @@ describe("Search page scope tab dedup and preserved counts", () => {
     expect(searchCalls.some((path) => path.includes("q=beta") && path.includes("scope=all"))).toBe(false);
     expect(input.value).toBe("alpha");
   });
+
+  it("flushes search immediately on Enter without waiting for the debounce timer", async () => {
+    const searchCalls: string[] = [];
+    vi.spyOn(api, "get").mockImplementation((path: string) => {
+      if (path.includes("/search")) {
+        searchCalls.push(path);
+        return Promise.resolve(makeSearchResponse());
+      }
+      if (path.includes("/auth/get-session")) return Promise.resolve(null);
+      return Promise.resolve([]);
+    });
+
+    await renderSearch("/TST/search");
+    expect(searchCalls).toEqual([]);
+
+    const input = container.querySelector('input[aria-label="Search query"]') as HTMLInputElement;
+    expect(input).toBeTruthy();
+    const nativeSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
+    await act(async () => {
+      nativeSetter?.call(input, "instant");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    // Press Enter right away (well before the 120ms debounce window).
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    await flushReact();
+    expect(searchCalls).toEqual(["/companies/company-1/search?q=instant&scope=all&limit=20"]);
+  });
 });

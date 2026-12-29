@@ -137,6 +137,12 @@ it.each([true, false])("settles a real proxy interrupt with controller feedback 
       item: { id: "part-invalid", type: "builtinToolCall", tool: "invalid", status: "failed", output: "Tool not found: fixture_missing" },
     });
     const feedback = "Accepted. Include [Saved document](/PAP/issues/PAP-1#document-plan).";
+    send({ id: 30, method: "turn/steer", params: { expectedTurnId: "turn-other", input: [{ type: "text", text: "Late" }] } });
+    await expect.poll(() => messages.find(message => message.id === 30), { timeout: 5_000 }).toMatchObject({ error: { message: "stale OpenCode turn" } });
+    if (!respond) {
+      send({ id: 31, method: "turn/steer", params: { expectedTurnId: call.params!.turnId, input: [{ type: "text", text: "steer-while-running" }] } });
+      expect(await response(31)).toEqual({ turnId: call.params!.turnId });
+    }
     // The interrupt is ahead of the response on stdin. Commands stay serial,
     // but their awaited response must not queue behind the command itself.
     send({ id: 4, method: "turn/interrupt", params: { turnId: call.params!.turnId } });

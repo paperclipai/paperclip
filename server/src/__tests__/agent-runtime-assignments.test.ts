@@ -16,6 +16,13 @@ import { createToolGatewayService } from "../services/tool-gateway.js";
 import { connectionIntentService } from "../services/connection-intents.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { invalidateInstanceSettingsCache } from "../services/instance-settings-cache.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
+import {
+  getManagedInstanceConfig,
+  MANAGED_CONFIG_ENV_KEY,
+  prepareLiveManagedInstanceConfig,
+  resetLiveManagedInstanceConfigForTests,
+} from "../services/managed-config.js";
 
 vi.mock("../services/subscription-refresh.js", () => ({ refreshSubscriptionConnection: vi.fn().mockResolvedValue(undefined) }));
 
@@ -54,7 +61,10 @@ describeDatabase("connection assignment synchronization", () => {
       finally { await database?.cleanup(); }
     }
   });
-  afterEach(() => vi.unstubAllEnvs());
+  afterEach(() => {
+    resetLiveManagedInstanceConfigForTests();
+    vi.unstubAllEnvs();
+  });
   beforeEach(async () => {
     companyId = randomUUID(); agentId = randomUUID(); peerId = randomUUID(); pluginId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Connector runtime fixture", issuePrefix: `C${companyId.slice(0, 6)}` });
@@ -173,7 +183,19 @@ describeDatabase("connection assignment synchronization", () => {
     await db.update(instanceSettings).set({ experimental: { enableChatConnectors: true } });
     invalidateInstanceSettingsCache();
     expect(await events()).toHaveLength(before + 2);
-    expect((await pluginAgentRuntimeState(db, pluginId, companyId, agentId))!.connectionAssignments.features).toEqual({ publicMcp: true, chatConnectors: true });
+    expect((await pluginAgentRuntimeState(db, pluginId, companyId, agentId))!.connectionAssignments.features).toEqual({
+      publicMcp: true,
+      chatConnectors: true,
+      microsoftTeamsBot: false,
+    });
+    await db.update(instanceSettings).set({ experimental: { enableChatConnectors: true, enableMicrosoftTeamsBot: true } });
+    invalidateInstanceSettingsCache();
+    expect(await events()).toHaveLength(before + 4);
+    expect((await pluginAgentRuntimeState(db, pluginId, companyId, agentId))!.connectionAssignments.features).toEqual({
+      publicMcp: true,
+      chatConnectors: true,
+      microsoftTeamsBot: true,
+    });
   });
   it("refreshes acknowledged runtime state after managed feature overlays change across restarts", async () => {
     await pluginAgentRuntimeState(db, pluginId, companyId, agentId);
@@ -181,9 +203,9 @@ describeDatabase("connection assignment synchronization", () => {
     const inbox = pluginLifecycleInbox(db, pluginId);
     for (const event of await events()) await inbox.acknowledge(companyId, String(event.id));
     for (const enabled of [true, false]) {
-      vi.stubEnv("PAPERCLIP_MANAGED_CONFIG", JSON.stringify({ v: 1, mode: "cloud", catalogVersion: "2026.720.0", features: { enablePublicMcp: enabled, enableChatConnectors: enabled }, plugins: { autoInstall: [] } }));
+      vi.stubEnv("PAPERCLIP_MANAGED_CONFIG", JSON.stringify({ v: 1, mode: "cloud", catalogVersion: "2026.720.0", features: { enablePublicMcp: enabled, enableChatConnectors: enabled, enableMicrosoftTeamsBot: enabled }, plugins: { autoInstall: [] } }));
       const before = (await events()).length;
-      const snapshots: Array<{ publicMcp: boolean; chatConnectors: boolean }> = [];
+      const snapshots: Array<{ publicMcp: boolean; chatConnectors: boolean; microsoftTeamsBot?: boolean }> = [];
       const call = vi.fn(async (_plugin, _method, event) => {
         const state = await pluginAgentRuntimeState(db, pluginId, companyId, event.resourceId);
         snapshots.push(state!.connectionAssignments.features);
@@ -193,12 +215,132 @@ describeDatabase("connection assignment synchronization", () => {
       const delivery = registerPluginLifecycleDelivery(coordinator, db, { call, isRunning: () => true, onConfigApplied: () => () => {} } as never, new EventEmitter() as never);
       try {
         await delivery.ready;
-        await vi.waitFor(() => expect(snapshots).toEqual(Array(2).fill({ publicMcp: true, chatConnectors: enabled })), { timeout: 5000 });
+        await vi.waitFor(() => expect(snapshots).toEqual(Array(2).fill({ publicMcp: true, chatConnectors: enabled, microsoftTeamsBot: enabled })), { timeout: 5000 });
         await vi.waitFor(async () => expect(await inbox.list(companyId, 100, undefined, ["agent_runtime"])).toEqual([]), { timeout: 5000 });
         expect(await events()).toHaveLength(before + 2);
       } finally { await delivery.dispose(); await coordinator.stop(); }
     }
   });
+
+  it("invalidates connector runtimes and notifies live listeners when live managed config flips connector flags", async () => {
+    const makeManagedDoc = (overrides: Record<string, unknown> = {}) => JSON.stringify({
+      v: 1,
+      mode: "cloud",
+      catalogVersion: "2026.1228.0",
+      features: {
+        enableChatConnectors: false,
+        enableMicrosoftTeamsBot: false,
+        enableTeams: false,
+      },
+      plugins: { autoInstall: [] },
+      environments: [],
+      visibleExperimentalSettings: [],
+      ...overrides,
+    });
+
+    vi.stubEnv(MANAGED_CONFIG_ENV_KEY, makeManagedDoc());
+    const settingsSvc = instanceSettingsService(db);
+    await settingsSvc.get();
+    await db.update(instanceSettings).set({ experimental: { enableMicrosoftTeamsBot: true } });
+    invalidateInstanceSettingsCache();
+    const applyLive = async (
+      doc: string,
+      hooks?: Parameters<typeof settingsSvc.applyLiveManagedConfig>[1],
+    ) => {
+      const prepared = prepareLiveManagedInstanceConfig(doc);
+      expect(prepared.ok).toBe(true);
+      if (!prepared.ok) throw new Error("expected live-reloadable managed config");
+      return settingsSvc.applyLiveManagedConfig(prepared, hooks);
+    };
+
+    await pluginAgentRuntimeState(db, pluginId, companyId, agentId);
+    await db.insert(pluginConfig).values({ pluginId, companyId, configJson: {} });
+    const inbox = pluginLifecycleInbox(db, pluginId);
+    for (const event of await events()) await inbox.acknowledge(companyId, String(event.id));
+
+    const snapshots: Array<{ publicMcp: boolean; chatConnectors: boolean; microsoftTeamsBot?: boolean }> = [];
+    const call = vi.fn(async (_plugin, _method, event) => {
+      const state = await pluginAgentRuntimeState(db, pluginId, companyId, event.resourceId);
+      snapshots.push(state!.connectionAssignments.features);
+      return { eventId: event.id, status: "acknowledged" };
+    });
+    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => { throw error; } });
+    const delivery = registerPluginLifecycleDelivery(coordinator, db, { call, isRunning: () => true, onConfigApplied: () => () => {} } as never, new EventEmitter() as never);
+    try {
+      await delivery.ready;
+      await vi.waitFor(() => expect(snapshots).toEqual(Array(2).fill({
+        publicMcp: true,
+        chatConnectors: false,
+        microsoftTeamsBot: false,
+      })), { timeout: 5000 });
+      await vi.waitFor(async () => expect(await inbox.list(companyId, 100, undefined, ["agent_runtime"])).toEqual([]), { timeout: 5000 });
+
+      // 1. Live-reload flips enableMicrosoftTeamsBot false -> true directly via features.
+      snapshots.length = 0;
+      const beforeEnable = (await events()).length;
+      await applyLive(makeManagedDoc({
+        features: { enableChatConnectors: false, enableMicrosoftTeamsBot: true, enableTeams: false },
+      }));
+      expect(await events()).toHaveLength(beforeEnable + 2);
+      await vi.waitFor(() => expect(snapshots).toEqual(Array(2).fill({
+        publicMcp: true,
+        chatConnectors: false,
+        microsoftTeamsBot: true,
+      })), { timeout: 5000 });
+
+      // 2. Live-reload changes only a non-connector flag: zero new agent_runtime events.
+      const beforeUnrelated = (await events()).length;
+      await applyLive(makeManagedDoc({
+        features: { enableChatConnectors: false, enableMicrosoftTeamsBot: true, enableTeams: true },
+      }));
+      expect(await events()).toHaveLength(beforeUnrelated);
+
+      // 3. Live-reload disables enableMicrosoftTeamsBot again (enforced false overrides DB true).
+      snapshots.length = 0;
+      const beforeDisable = (await events()).length;
+      await applyLive(makeManagedDoc({
+        features: { enableChatConnectors: false, enableMicrosoftTeamsBot: false, enableTeams: true },
+      }));
+      expect(await events()).toHaveLength(beforeDisable + 2);
+      await vi.waitFor(() => expect(snapshots).toEqual(Array(2).fill({
+        publicMcp: true,
+        chatConnectors: false,
+        microsoftTeamsBot: false,
+      })), { timeout: 5000 });
+
+      // 4. Live-reload exposes enableMicrosoftTeamsBot via visibleExperimentalSettings,
+      // allowing stored DB `enableMicrosoftTeamsBot: true` to take effect (false -> true).
+      snapshots.length = 0;
+      const beforeVisible = (await events()).length;
+      await applyLive(makeManagedDoc({
+        features: { enableChatConnectors: false, enableMicrosoftTeamsBot: false, enableTeams: true },
+        visibleExperimentalSettings: ["enableMicrosoftTeamsBot"],
+      }));
+      expect(await events()).toHaveLength(beforeVisible + 2);
+      await vi.waitFor(() => expect(snapshots).toEqual(Array(2).fill({
+        publicMcp: true,
+        chatConnectors: false,
+        microsoftTeamsBot: true,
+      })), { timeout: 5000 });
+
+      // 5. Transaction failure rolls back both connector invalidation events and the in-memory overlay.
+      const beforeRollback = (await events()).length;
+      await expect(applyLive(
+        makeManagedDoc({
+          features: { enableChatConnectors: true, enableMicrosoftTeamsBot: false, enableTeams: true },
+          visibleExperimentalSettings: [],
+        }),
+        { beforeCommit: async () => { throw new Error("audit_write_failed"); } },
+      )).rejects.toThrow("audit_write_failed");
+      expect(await events()).toHaveLength(beforeRollback);
+      expect(getManagedInstanceConfig()?.features.enableChatConnectors).toBe(false);
+    } finally {
+      await delivery.dispose();
+      await coordinator.stop();
+      await db.update(instanceSettings).set({ experimental: {} });
+      invalidateInstanceSettingsCache();
+    }
+  }, 15000);
 
   it("versions every returned connection field and skips unrelated bookkeeping", async () => {
     await db.insert(toolConnectionInstalls).values({ companyId, connectionId, targetType: "company", targetId: companyId });

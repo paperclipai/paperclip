@@ -8,9 +8,11 @@ The direct Vercel AI SDK service supports OpenAI Responses, Anthropic Messages, 
 
 ## Accepted turns and receipts
 
-Task creation, task comments (including comments submitted with updates), persistent agent chat, steering and queued follow-ups enqueue at human acceptance boundaries. Shared external chat intake covers the existing Slack, GitHub and other chat connectors; email has its own authorization and publication adapter. Experimental board chat uses the same inference service.
+Task creation, task comments (including comments submitted with updates), steering and queued follow-ups enqueue at human acceptance boundaries. Shared external chat intake covers the existing Slack, GitHub and other chat connectors; email has its own authorization and publication adapter. Experimental board chat uses the same inference service.
 
-Personal Dot chats show ordinary run progress while Dot prepares its reply. Dot supplies the answer in that conversation.
+Agent chats do not use fast responses. The first text in the chat is the agent's own answer. While a turn is starting or running, the chat page shows 👀 on the person's latest message after 2 seconds without a sign from the agent. A reply, a reaction, a card or a new task is a sign. The 👀 goes away when the first sign arrives or the turn ends. The page works it out from the thread, so Paperclip stores nothing, calls no model, and shows the same state after a reload. In personal chats with Dot, Grok Bot and Muse, Paperclip shows run progress while the paired agent prepares its own reply.
+
+See the [personal agent playbook](PERSONAL-AGENT-PLAYBOOK.md) for how to verify one saved answer after a correction or retry.
 
 The durable request is unique by `(company_id, source_key)`. The worker runs at most eight pending requests per sweep, receives database work signals, and expires excess work. A claimed request is never regenerated after a restart. A stale claimed request becomes an unknown billing outcome with its reservation retained.
 
@@ -22,7 +24,7 @@ The prompt includes the current message, agent name, accepted/queued state, perm
 
 For work, generation requests a brief reply that leads with the assistant's next action and omits stock acknowledgements and exclamation points. Greetings and short follow-ups use recent conversation when it gives them meaning. A simple greeting can get a brief greeting back. An unqueued English greeting without attachments may get an open invitation when the caller has verified that there are no prior turns. The limits are 256 output tokens and 320 visible characters. Optional reasoning is disabled or minimized where supported. There are no tools, agent runtime, repository access or SDK retries. Empty, overlong, truncated or unsafe formatted output is discarded. Other question-shaped output is discarded, along with any receipt that copies a quoted or inline-code literal in full. The prompt prohibits invented findings, completed-work claims and ETAs, and distinguishes queued work from execution.
 
-In Paperclip chat and task chat, the acknowledgement stays visible as the opening paragraph. Consecutive progress comments and the answer from the same agent run follow under one name. The expandable work steps appear below the answer. Copy includes all the paragraphs and feedback applies to the last answer. Each comment keeps its own ID and timestamp in storage.
+In task chat, the acknowledgement stays visible as the opening paragraph. Consecutive progress comments and the answer from the same agent run follow under one name. The expandable work steps appear below the answer. Copy includes all the paragraphs and feedback applies to the last answer. Each comment keeps its own ID and timestamp in storage.
 
 The recent history window can include up to three extra comments at its older edge to keep a progress update, acknowledgement and human prompt together with the answer. Older history remains available through More messages.
 

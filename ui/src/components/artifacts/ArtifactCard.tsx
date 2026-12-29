@@ -171,6 +171,10 @@ export function ArtifactPreview({ artifact }: { artifact: PreviewArtifact }) {
       return <TextPreview artifact={artifact} />;
     case "file":
       return <PlaceholderPreview label="File" />;
+    case "pull_request":
+      return <PlaceholderPreview label="Pull request" />;
+    case "preview":
+      return <PlaceholderPreview label="Preview" />;
     case "empty":
     default:
       return <PlaceholderPreview />;

@@ -123,4 +123,75 @@ describe("useDisabledAdaptersSync", () => {
     });
     expect(mockAdaptersApi.list).toHaveBeenCalledTimes(1);
   });
+
+  it("defaults shipped outbound adapters to needsNoManagedSandbox and respects live server override capabilities", async () => {
+    let resolveList!: (value: unknown[]) => void;
+    mockAdaptersApi.list.mockReturnValue(
+      new Promise((resolve) => {
+        resolveList = resolve;
+      }),
+    );
+
+    const observed: { hermes?: boolean; http?: boolean; codex?: boolean } = {};
+
+    function CapabilitiesProbe() {
+      const getCaps = useAdapterCapabilities();
+      observed.hermes = getCaps("hermes_gateway").needsNoManagedSandbox;
+      observed.http = getCaps("http").needsNoManagedSandbox;
+      observed.codex = getCaps("codex_local").needsNoManagedSandbox;
+      return null;
+    }
+
+    flushSync(() => {
+      root.render(
+        <QueryClientProvider client={queryClient}>
+          <CapabilitiesProbe />
+        </QueryClientProvider>,
+      );
+    });
+
+    expect(observed).toEqual({ hermes: true, http: true, codex: false });
+
+    resolveList([
+      {
+        type: "hermes_gateway",
+        label: "hermes_gateway",
+        source: "builtin",
+        modelsCount: 0,
+        loaded: true,
+        disabled: false,
+        capabilities: {
+          supportsInstructionsBundle: false,
+          supportsSkills: false,
+          supportsLocalAgentJwt: false,
+          requiresMaterializedRuntimeSkills: false,
+          supportsAcp: false,
+          needsNoManagedSandbox: true,
+        },
+      },
+      {
+        type: "http",
+        label: "http",
+        source: "external",
+        overriddenBuiltin: true,
+        modelsCount: 0,
+        loaded: true,
+        disabled: false,
+        capabilities: {
+          supportsInstructionsBundle: false,
+          supportsSkills: false,
+          supportsLocalAgentJwt: false,
+          requiresMaterializedRuntimeSkills: false,
+          supportsAcp: false,
+          needsNoManagedSandbox: false,
+        },
+      },
+    ]);
+
+    await vi.waitFor(() => {
+      expect(observed.http).toBe(false);
+    });
+    expect(observed.hermes).toBe(true);
+    expect(observed.codex).toBe(false);
+  });
 });

@@ -45,7 +45,6 @@ import {
   hydrateCompanyRecordsInTx,
   loadActiveColumnsForDatabase,
 } from "./records-hydrate.js";
-
 async function resolveFilterTargetIdsInTx(
   tx: DbOrTx,
   companyId: string,
@@ -57,13 +56,14 @@ async function resolveFilterTargetIdsInTx(
   const uuidRefs = [...new Set(nonEmpty.filter((r) => isUuid(r)).map((r) => r.toLowerCase()))];
   const lowerRefs = [...new Set(nonEmpty.map((r) => r.toLowerCase()))];
 
-  const matchOr: SQL[] = [
+  const keyOrTitleMatch = or(
     inArray(records.recordKey, nonEmpty),
     sql`lower(btrim(${records.title})) IN (${sql.join(
       lowerRefs.map((v) => sql`${v}::text`),
       sql`, `,
     )})`,
-  ];
+  )!;
+  const matchOr: SQL[] = [keyOrTitleMatch];
   if (uuidRefs.length > 0) {
     matchOr.unshift(inArray(records.id, uuidRefs));
   }
@@ -680,9 +680,8 @@ function buildRowsAndCountQueries(
   const needsDocumentsJoin = trimmedSearch.length > 0;
   if (needsDocumentsJoin) {
     const pattern = `%${escapeLikePattern(trimmedSearch)}%`;
-    whereClauses.push(
-      sql`(${records.title} ILIKE ${pattern}::text ESCAPE '\\' OR coalesce(${documents.latestBody}, '') ILIKE ${pattern}::text ESCAPE '\\')`,
-    );
+    const searchMatch = sql`(${records.title} ILIKE ${pattern}::text ESCAPE '\\' OR coalesce(${documents.latestBody}, '') ILIKE ${pattern}::text ESCAPE '\\')`;
+    whereClauses.push(searchMatch);
   }
   if (extraWhereClauses.length > 0) whereClauses.push(...extraWhereClauses);
 
@@ -722,7 +721,14 @@ function startSpeculativeRowsFetch(
     }
   }
   const { rowsQuery, buildCountQuery } = buildRowsAndCountQueries(
-    db, companyId, databaseId, input, [], buildOrderByExpressions([], input.sorts ?? []), limit, offset,
+    db,
+    companyId,
+    databaseId,
+    input,
+    [],
+    buildOrderByExpressions([], input.sorts ?? []),
+    limit,
+    offset,
   );
   const rowsPromise = rowsQuery.execute();
   rowsPromise.catch(() => {});
@@ -740,7 +746,9 @@ async function loadPermissionsAndColumnsForQuery(
 ): Promise<{ activeColumns: RecordColumnRow[]; speculative?: SpeculativeRowsFetch }> {
   await assertDatabasePermission(db, database, actor, "read");
   const columnsPromise = loadActiveColumnsForDatabase(db, companyId, database.id);
-  const speculative = speculativeInput ? startSpeculativeRowsFetch(db, companyId, database.id, speculativeInput) : undefined;
+  const speculative = speculativeInput
+    ? startSpeculativeRowsFetch(db, companyId, database.id, speculativeInput)
+    : undefined;
   return { activeColumns: await columnsPromise, speculative };
 }
 
@@ -774,7 +782,16 @@ async function executeQueryForDatabase(
           )
         : [];
     const orderExprs = buildOrderByExpressions(activeColumns, input.sorts ?? []);
-    const built = buildRowsAndCountQueries(db, companyId, database.id, input, extraWhereClauses, orderExprs, limit, offset);
+    const built = buildRowsAndCountQueries(
+      db,
+      companyId,
+      database.id,
+      input,
+      extraWhereClauses,
+      orderExprs,
+      limit,
+      offset,
+    );
     rowsPromise = built.rowsQuery.execute();
     buildCountQuery = built.buildCountQuery;
   }

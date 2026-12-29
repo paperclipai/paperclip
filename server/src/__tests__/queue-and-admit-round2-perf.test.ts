@@ -404,4 +404,92 @@ describe.skipIf(!support.supported)("Round 16 queue and dispatch admission optim
     expect(pausedClaim).toBeNull();
     expect(markRunAttemptPreLeaseFailed).toHaveBeenCalledTimes(1);
   });
+
+  it("reuses locked company/project/agent scope rows in dispatchResolvedInteractionIfCurrent Phase 1 and still blocks paused projects", async () => {
+    const fixture = await seedFixture({ runStatus: "running" });
+    const projectId = randomUUID();
+    const now = new Date();
+    await db.insert(projects).values({
+      id: projectId,
+      companyId: fixture.companyId,
+      name: "Retained Scope Project",
+      status: "in_progress",
+      createdAt: now,
+      updatedAt: now,
+    });
+    await db.update(issues).set({ projectId, executionRunId: fixture.runId }).where(eq(issues.id, fixture.issueId));
+
+    const reservation = await reserveRunBudget(
+      db,
+      fixture.companyId,
+      fixture.runId,
+      projectId,
+      {},
+      undefined,
+      fixture.agentId,
+    );
+
+    const { result: outcome, queries } = await captureTransactionQueries(db, (wrappedDb) =>
+      createPostgresRunDispatchAdapter(wrappedDb).dispatchResolvedInteractionIfCurrent({
+        companyId: fixture.companyId,
+        runId: fixture.runId,
+        expectedStatus: "running",
+        reservationId: reservation.id,
+        enforceContinuationOwnership: false,
+        now: new Date(),
+        dispatch: async () => "ok",
+      }),
+    );
+    expect(outcome.dispatched).toBe(true);
+
+    // Phase 1 locks companies/projects/agents FOR SHARE once and must NOT
+    // re-select them individually inside evaluateAdmission or recheckRunBudgetReservationInTransaction.
+    const standaloneCompanyReads = queries.filter(
+      (entry) => /^\s*select\b/i.test(entry.query) && /from\s+"companies"\s+where/i.test(entry.query) && !/for\s+share/i.test(entry.query) && !/join/i.test(entry.query),
+    );
+    const standaloneAgentReads = queries.filter(
+      (entry) => /^\s*select\b/i.test(entry.query) && /from\s+"agents"\s+where/i.test(entry.query) && !/for\s+share/i.test(entry.query) && !/join/i.test(entry.query),
+    );
+    const standaloneProjectReads = queries.filter(
+      (entry) => /^\s*select\b/i.test(entry.query) && /from\s+"projects"\s+where/i.test(entry.query) && !/for\s+share/i.test(entry.query) && !/join/i.test(entry.query),
+    );
+    expect(standaloneCompanyReads).toHaveLength(0);
+    expect(standaloneAgentReads).toHaveLength(0);
+    expect(standaloneProjectReads).toHaveLength(0);
+
+    // Pausing the project must still block admission fail-closed via the retained project row.
+    const pausedFixture = await seedFixture({ runStatus: "running" });
+    const pausedProjectId = randomUUID();
+    await db.insert(projects).values({
+      id: pausedProjectId,
+      companyId: pausedFixture.companyId,
+      name: "Paused Project",
+      status: "in_progress",
+      createdAt: now,
+      updatedAt: now,
+    });
+    const pausedReservation = await reserveRunBudget(
+      db,
+      pausedFixture.companyId,
+      pausedFixture.runId,
+      pausedProjectId,
+      {},
+      undefined,
+      pausedFixture.agentId,
+    );
+    await db.update(projects).set({ pausedAt: now, pauseReason: "manual" }).where(eq(projects.id, pausedProjectId));
+    const blocked = await createPostgresRunDispatchAdapter(db).dispatchResolvedInteractionIfCurrent({
+      companyId: pausedFixture.companyId,
+      runId: pausedFixture.runId,
+      expectedStatus: "running",
+      reservationId: pausedReservation.id,
+      enforceContinuationOwnership: false,
+      now: new Date(),
+      dispatch: async () => "should-not-run",
+    });
+    expect(blocked).toMatchObject({
+      dispatched: false,
+      admissionBlockReason: expect.stringContaining("Project is paused"),
+    });
+  });
 });

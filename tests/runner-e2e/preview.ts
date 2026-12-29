@@ -5,20 +5,36 @@ import { fileURLToPath } from "node:url";
 import { runnerMatrix } from "./catalog.js";
 import { renderRunnerE2EDashboard } from "./dashboard.js";
 import { renderRunnerHistoryIndex } from "./history-index.js";
+import { normalizeRunnerE2EHistoryBaseUrl, resolveRunnerE2EHistoryRoot } from "./history-origin.js";
 import type { RunnerE2ECampaign, RunnerE2EHistoryIndex, RunnerE2EResult } from "./types.js";
 
 const repositoryRoot = path.resolve(import.meta.dirname, "../..");
-const publicRoot = "https://d1p6rlowie26tp.cloudfront.net/runner-e2e/";
 const routeRoot = "/runner-e2e/";
 export async function createRunnerReportPreview(options: {
   cacheRoot?: string;
   offline?: boolean;
   refresh?: boolean;
+  publicRoot?: string;
+  env?: NodeJS.ProcessEnv;
   download?: (relative: string) => Promise<Buffer>;
 } = {}) {
   const cacheRoot = options.cacheRoot ?? path.join(repositoryRoot, "tests/runner-e2e/results/design-preview");
   const offline = options.offline ?? false;
+  const configuredPublicRoot = (() => {
+    if (options.publicRoot) {
+      const base = normalizeRunnerE2EHistoryBaseUrl(options.publicRoot);
+      return base.endsWith("/runner-e2e") ? `${base}/` : `${base}/runner-e2e/`;
+    }
+    return resolveRunnerE2EHistoryRoot(options.env ?? process.env);
+  })();
+  const resolvePublicRoot = () => {
+    if (configuredPublicRoot) return configuredPublicRoot;
+    throw new Error(
+      "History origin is required to download public artifacts (pass --origin or set PAPERCLIP_EVALS_HISTORY_ORIGIN or RUNNER_E2E_HISTORY_PUBLIC_BASE_URL).",
+    );
+  };
   const downloadFile = options.download ?? (async (relative: string) => {
+    const publicRoot = resolvePublicRoot();
     const response = await fetch(new URL(relative, publicRoot), {
       signal: AbortSignal.timeout(60_000),
       redirect: "error",
@@ -160,7 +176,7 @@ export async function createRunnerReportPreview(options: {
       let bytes: Buffer | undefined;
       let extension = ".html";
       if (pathname === routeRoot || pathname === `${routeRoot}index.html`) {
-        html = renderRunnerHistoryIndex(localHistory);
+        html = renderRunnerHistoryIndex(localHistory, { historyRoot: configuredPublicRoot, env: options.env });
       } else if (pathname.startsWith(routeRoot)) {
         const relative = safePath(decodeURIComponent(pathname.slice(routeRoot.length)).replace(/\/$/, ""));
         const campaignMatch = /^campaigns\/([A-Za-z0-9._-]+)(?:\/(.*))?$/.exec(relative);
@@ -206,8 +222,10 @@ async function main() {
   const portIndex = args.indexOf("--port");
   const port = portIndex < 0 ? 4317 : Number(args[portIndex + 1]);
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("Invalid --port");
+  const originIndex = args.indexOf("--origin");
+  const publicRoot = originIndex < 0 ? undefined : args[originIndex + 1];
   const { server, campaignCount, cacheRoot } = await createRunnerReportPreview({
-    offline: args.includes("--offline"), refresh: args.includes("--refresh"),
+    offline: args.includes("--offline"), refresh: args.includes("--refresh"), publicRoot,
   });
   server.listen(port, "127.0.0.1", () => {
     const address = server.address();

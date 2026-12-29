@@ -96,6 +96,36 @@ if (!support.supported) console.warn(`Managed-account database tests unavailable
     await db.update(toolConnections).set({ config: { ...f.connection.config, url: "https://executor.example/rotated" } }).where(eq(toolConnections.id, f.connection.id));
     expect((await f.access.listAggregatorApps(f.connection.id, f.actor)).apps).toHaveLength(0);
   });
+  it("never reports a finished failed sync with snapshots read before that failure committed", async () => {
+    const f = await fixture(); await sync(f);
+    const client = db.$client as unknown as { unsafe: (query: string, params?: unknown[]) => { values: () => Promise<unknown> } };
+    const unsafe = client.unsafe;
+    let snapshotRead: Promise<unknown> | undefined;
+    let failure: Promise<void> | undefined;
+    const commitFailure = async () => {
+      await new Promise(resolve => setTimeout(resolve, 0));
+      await snapshotRead?.catch(() => undefined);
+      await unsafe.call(client, `with failed as (update "tool_connection_app_snapshots" set "error_at" = now() where "connection_id" = $1)
+        update "tool_connection_app_syncs" set "status" = 'error', "failed" = 1, "updated_at" = now() where "connection_id" = $1`, [f.connection.id]);
+    };
+    client.unsafe = (query, params) => {
+      const run = () => unsafe.call(client, query, params);
+      if (/^select\b[\s\S]*\bfrom "tool_connection_app_snapshots"/.test(query)) {
+        return { values: () => (snapshotRead = run().values()) };
+      }
+      if (!failure && /^select\b[\s\S]*\bfrom "tool_connection_app_syncs"/.test(query)) {
+        failure = commitFailure();
+        return { values: () => failure!.then(() => run().values()) };
+      }
+      return run();
+    };
+    let result: Awaited<ReturnType<typeof f.access.listAggregatorApps>>;
+    try { result = await f.access.listAggregatorApps(f.connection.id, f.actor); } finally { client.unsafe = unsafe; }
+    expect(failure).toBeDefined();
+    expect(result.sync.status).toBe("error");
+    expect(result.apps[0].errorAt).toBeTruthy();
+    expect(result.apps[0].freshness).toBe("stale");
+  });
   it("emits app_linked once when a synced account first becomes connected, not on every re-sync", async () => {
     const f = await fixture();
     const linked = () => track.mock.calls.filter(([name]) => name === "connection.app_linked");
