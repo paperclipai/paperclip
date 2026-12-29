@@ -724,7 +724,7 @@
     "packages/shared/src/types/document-annotation.ts": "9d6004252340a979dd0601338953a0ec2cc385ea",
     "packages/shared/src/types/email.ts": "556ff6a0dcefa01eb704d6d00d3b191de81ff4dc",
     "packages/shared/src/types/environment.ts": "8b980eb58b1221f5d653177dc96f7b1c17d39ad7",
-    "packages/shared/src/types/execution-continuation.ts": "d9b427a5ceca86856a39d5a46a5e38ec70b1ac00",
+    "packages/shared/src/types/execution-continuation.ts": "48b329e8e1e42c02d10b2da884634f84a28efb2e",
     "packages/shared/src/types/execution-projection.ts": "eb09ca1e8376491ef9b3834c859adbd10d529b2b",
     "packages/shared/src/types/external-object.ts": "7a225e0f5a6777d449019a30530c858b753eb4c1",
     "packages/shared/src/types/feedback.ts": "c5eb31545c7f67c04ad9afd9db45a6b4774bcb35",

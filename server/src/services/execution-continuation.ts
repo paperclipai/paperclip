@@ -19,6 +19,7 @@ import { isCompletedOnboardingHandoffWake } from "./chat-completion-delivery.js"
 import { isAuthorizedIssueTimerWake } from "./issue-timers.js";
 import { githubRecoveryReceipts } from "./chat-channels/github/recovery-receipts.js";
 import { readTaskRetryIntent } from "./task-retry.js";
+import { isProviderInputLimitError } from "./provider-input-limit.js";
 
 const retryWakeReasons = new Set(["task_retry", "retry_failed_run"]);
 const maxRequeueChain = 32;
@@ -473,7 +474,8 @@ export async function buildExecutionContinuation(input: {
   const previousRun = input.previousContextRunId
     ? (
         await db
-          .select({ context: heartbeatRuns.contextSnapshot })
+          .select({ context: heartbeatRuns.contextSnapshot, status: heartbeatRuns.status,
+            errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error })
           .from(heartbeatRuns)
           .where(
             and(
@@ -486,30 +488,63 @@ export async function buildExecutionContinuation(input: {
       )[0]
     : null;
   const priorEnvelope = object(previousRun?.context?.executionContinuation);
-  const deliveredMessages = Array.isArray(priorEnvelope.messages)
-    ? priorEnvelope.messages.map(object)
+  const priorInputRejected = previousRun?.status === "failed" &&
+    isProviderInputLimitError(previousRun.errorCode, previousRun.error);
+  const priorResumeDelta = object(priorEnvelope.resumeDelta);
+  const priorDelta = priorResumeDelta.messages;
+  const priorCarriedRejectedIds =
+    previousRun && previousRun.status !== "succeeded" && Array.isArray(priorResumeDelta.rejectedMessageIds)
+      ? priorResumeDelta.rejectedMessageIds.filter((id): id is string => typeof id === "string" && id.length > 0)
+      : [];
+  const priorRejectedIds = priorInputRejected || priorCarriedRejectedIds.length > 0
+    ? new Set([
+        ...priorCarriedRejectedIds,
+        ...(priorInputRejected
+          ? (Array.isArray(priorDelta)
+              ? priorDelta
+              : Array.isArray(priorEnvelope.messages)
+                ? priorEnvelope.messages
+                : [])
+              .map((message) => object(message).id)
+              .filter((id): id is string => typeof id === "string" && id.length > 0)
+          : []),
+      ])
     : null;
-  const resumeDelta =
+  const deliveredMessages = Array.isArray(priorEnvelope.messages)
+    ? priorEnvelope.messages.map(object).filter((message) =>
+        !priorRejectedIds || !priorRejectedIds.has(String(message.id ?? "")))
+    : null;
+  const deltaMessages =
     deliveredMessages && input.previousContextRunId
+      ? messages.filter(
+          (message) =>
+            originCommentIds.includes(message.id) ||
+            !deliveredMessages.some(
+              (prior) =>
+                prior.id === message.id &&
+                prior.updatedAt === message.updatedAt &&
+                prior.body === message.body &&
+                prior.deleted === message.deleted &&
+                prior.authorId === message.authorId &&
+                (prior.createdByRunId ?? null) === message.createdByRunId &&
+                JSON.stringify(prior.sourceTrust) ===
+                  JSON.stringify(message.sourceTrust) &&
+                JSON.stringify(prior.pageContext ?? null) ===
+                  JSON.stringify(message.pageContext ?? null),
+            ),
+        )
+      : null;
+  const rejectedMessageIds = priorRejectedIds && deltaMessages
+    ? deltaMessages
+        .filter((message) => !message.deleted && !message.createdByRunId && priorRejectedIds.has(message.id))
+        .map((message) => message.id)
+    : [];
+  const resumeDelta =
+    deltaMessages && input.previousContextRunId
       ? {
           baseRunId: input.previousContextRunId,
-          messages: messages.filter(
-            (message) =>
-              originCommentIds.includes(message.id) ||
-              !deliveredMessages.some(
-                (prior) =>
-                  prior.id === message.id &&
-                  prior.updatedAt === message.updatedAt &&
-                  prior.body === message.body &&
-                  prior.deleted === message.deleted &&
-                  prior.authorId === message.authorId &&
-                  (prior.createdByRunId ?? null) === message.createdByRunId &&
-                  JSON.stringify(prior.sourceTrust) ===
-                    JSON.stringify(message.sourceTrust) &&
-                  JSON.stringify(prior.pageContext ?? null) ===
-                    JSON.stringify(message.pageContext ?? null),
-              ),
-          ),
+          messages: deltaMessages,
+          ...(rejectedMessageIds.length > 0 ? { rejectedMessageIds } : {}),
         }
       : undefined;
   const latestRequest = messages.findLast(
