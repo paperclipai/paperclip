@@ -932,6 +932,9 @@ describe("AppDefinition catalog", () => {
           app.slug === "kitful" ||
           app.slug === "lovable" ||
           app.slug === "greptile" ||
+          app.slug === "adplug-google-search-console" ||
+          app.slug === "adplug-google-analytics" ||
+          app.slug === "adplug-google-merchant-center" ||
           (app.slug === "gmail" && method.capabilityProfile?.key === "archive")
         ) {
           expect(recommendedDefaultsForApp(app, method.key)).toEqual({
@@ -1035,7 +1038,7 @@ describe("AppDefinition catalog", () => {
       "similarweb",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(335);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(338);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -6651,6 +6654,46 @@ it("exposes Adspirer in the app store with hosted MCP OAuth (DCR), reviewed tool
   expect(recommendedDefaultsForApp(app!)).toEqual({
     access: "all_agents",
     askFirstRiskLevels: [],
+  });
+});
+
+it.each([
+  { slug: "adplug-google-search-console", path: "google-search-console", category: "analytics", readCount: 7, execute: "google_search_console_execute_mutation" },
+  { slug: "adplug-google-analytics", path: "google-analytics", category: "analytics", readCount: 9, execute: "google_analytics_execute_mutation" },
+  { slug: "adplug-google-merchant-center", path: "google-merchant-center", category: "commerce", readCount: 12, execute: "google_merchant_center_execute_mutation" },
+])("exposes $slug in the app store with hosted MCP OAuth (DCR), reviewed tools, and Ask-first write/destructive defaults", ({ slug, path, category, readCount, execute }) => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === slug);
+  const serverUrl = `https://api.adplug.app/mcp/${path}`;
+  expect(app).toBeDefined();
+  expect(app!.categories[0]).toBe(category);
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/adplug.png");
+  expect(app!.urlPatterns).toEqual([serverUrl]);
+  expect(getAppDefinitionForUrl(serverUrl)?.slug).toBe(slug);
+  expect(app!.methods.map((method) => method.key)).toEqual(["mcp-oauth"]);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    ownershipModes: ["dcr"],
+    grantKinds: ["user"],
+    riskTier: "S4",
+    defaults: {
+      serverUrl,
+      discoveryUrl: `https://api.adplug.app/.well-known/oauth-protected-resource/mcp/${path}`,
+    },
+  });
+  expect(app!.methods[0]!.defaults?.scopesHint).toBeUndefined();
+  expect(app!.reviewedTools?.read).toHaveLength(readCount);
+  expect(app!.reviewedTools?.write).toEqual([]);
+  expect(app!.reviewedTools?.destructive).toEqual([execute]);
+  expect(app!.reviewedTools).toMatchObject({
+    quarantineNewEntries: true,
+    unlisted: "write",
+  });
+  expect(app!.agentInstructions?.id).toBe(`${slug}-default-v1`);
+  expect(recommendedDefaultsForApp(app!, "mcp-oauth")).toEqual({
+    access: "all_agents",
+    askFirstRiskLevels: ["write", "destructive"],
   });
 });
 

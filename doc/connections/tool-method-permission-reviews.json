@@ -122,6 +122,63 @@
       "liveProof": "protocol-verified: Probed RFC 9728 protected-resource metadata at https://adobe-creativity.adobe.io/.well-known/oauth-protected-resource/mcp (200; mcp_protocol_version=2025-06-18, authorization_servers=https://ims-na1.adobelogin.com), RFC 8414 & OIDC metadata at https://ims-na1.adobelogin.com/.well-known/oauth-authorization-server (200; S256 PKCE, PAR, DCR), and live DCR POST https://ims-na1.adobelogin.com/ims/register with loopback redirect (201 Created, token_endpoint_auth_method=none). Unauthenticated POST/GET to /mcp returns 403, so discoveryUrl is explicitly pinned to the RFC 9728 PRM URL. Interactive Adobe ID browser OAuth sign-in not run in headless automation."
     },
     {
+      "app": "adplug-google-search-console",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "provider-default",
+      "providerDefaultReason": "AdPlug's protected-resource metadata publishes scopes_supported: []. Its authorization server lists only identity scopes and offline_access, and none of them limits access to Search Console properties. Access follows the signed-in user's AdPlug team permissions and connected Search Console properties.",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Read clicks, impressions, rankings, URL inspection results, and sitemaps for connected Search Console properties (6 read tools). Preview a change without applying it (1 tool, listed as read). Submit or delete a sitemap and add or remove a property (1 destructive tool).",
+      "evidence": [
+        "https://api.adplug.app/mcp/google-search-console",
+        "https://api.adplug.app/.well-known/oauth-protected-resource/mcp/google-search-console",
+        "https://api.adplug.app/.well-known/oauth-authorization-server",
+        "https://adplug.app/integrations/google-search-console"
+      ],
+      "reviewedAt": "2026-12-29",
+      "liveProof": "not-run",
+      "evidenceLimit": "Public metadata was read on 2026-12-29: the endpoint returned 401 with an RFC 9728 challenge, and both metadata documents returned 200 with a registration endpoint and S256 PKCE. Tool names and risk hints come from AdPlug's server source. Client registration, browser sign-in, tool discovery, tool calls, token refresh, and revocation were not run."
+    },
+    {
+      "app": "adplug-google-analytics",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "provider-default",
+      "providerDefaultReason": "AdPlug's protected-resource metadata publishes scopes_supported: []. Its authorization server lists only identity scopes and offline_access, and none of them limits access to GA4 properties. Access follows the signed-in user's AdPlug team permissions and connected GA4 properties.",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Read reports, funnels, tracking checks, and settings for connected GA4 properties (8 read tools). Preview a change without applying it (1 tool, listed as read). Apply changes to key events, custom definitions, audiences, channel groups, annotations, data streams, links, and property settings, and send Measurement Protocol events (1 destructive tool).",
+      "evidence": [
+        "https://api.adplug.app/mcp/google-analytics",
+        "https://api.adplug.app/.well-known/oauth-protected-resource/mcp/google-analytics",
+        "https://api.adplug.app/.well-known/oauth-authorization-server",
+        "https://adplug.app/integrations/google-analytics"
+      ],
+      "reviewedAt": "2026-12-29",
+      "liveProof": "not-run",
+      "evidenceLimit": "Public metadata was read on 2026-12-29: the endpoint returned 401 with an RFC 9728 challenge, and both metadata documents returned 200 with a registration endpoint and S256 PKCE. Tool names and risk hints come from AdPlug's server source. Client registration, browser sign-in, tool discovery, tool calls, token refresh, and revocation were not run."
+    },
+    {
+      "app": "adplug-google-merchant-center",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "provider-default",
+      "providerDefaultReason": "AdPlug's protected-resource metadata publishes scopes_supported: []. Its authorization server lists only identity scopes and offline_access, and none of them limits access to Merchant Center accounts. Access follows the signed-in user's AdPlug team permissions and connected Merchant Center accounts.",
+      "requestedScopes": [],
+      "capability": "write",
+      "supportedActions": "Read product status, issues, performance, pricing data, and settings for connected Merchant Center accounts (11 read tools). Preview a change without applying it (1 tool, listed as read). Apply changes to products, data sources, promotions, inventory, shipping, returns, and account settings (1 destructive tool).",
+      "evidence": [
+        "https://api.adplug.app/mcp/google-merchant-center",
+        "https://api.adplug.app/.well-known/oauth-protected-resource/mcp/google-merchant-center",
+        "https://api.adplug.app/.well-known/oauth-authorization-server",
+        "https://adplug.app/integrations/google-merchant-center"
+      ],
+      "reviewedAt": "2026-12-29",
+      "liveProof": "not-run",
+      "evidenceLimit": "Public metadata was read on 2026-12-29: the endpoint returned 401 with an RFC 9728 challenge, and both metadata documents returned 200 with a registration endpoint and S256 PKCE. Tool names and risk hints come from AdPlug's server source. Client registration, browser sign-in, tool discovery, tool calls, token refresh, and revocation were not run."
+    },
+    {
       "app": "adspirer",
       "method": "mcp-oauth",
       "auth": "oauth",

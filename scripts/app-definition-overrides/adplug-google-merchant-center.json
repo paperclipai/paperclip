@@ -1,0 +1,80 @@
+{
+  "schemaVersion": 1,
+  "slug": "adplug-google-merchant-center",
+  "name": "Google Merchant Center by AdPlug",
+  "description": "Find out why your products aren't showing on Google, and manage and optimise your product feed, prices and promotions.",
+  "categories": [
+    "commerce",
+    "analytics"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/adplug.png"
+  },
+  "urlPatterns": [
+    "https://api.adplug.app/mcp/google-merchant-center"
+  ],
+  "docsUrl": "https://adplug.app/integrations/google-merchant-center",
+  "redirectConstraints": "https-or-loopback-http",
+  "agentInstructions": {
+    "id": "adplug-google-merchant-center-default-v1",
+    "version": 1,
+    "text": "When using Google Merchant Center by AdPlug, call adplug_get_status first to check that Google Merchant Center is connected. If it is not connected, give the user the steps and link from that reply and do not call the other tools until they have done it. If it is connected but one of the user's Google accounts needs reconnecting, tell them and carry on with the Merchant Center accounts the others reach. If the reply says Merchant Center is view only for this user, do not attempt changes. Call google_merchant_center_list_accounts to find the account. For an advanced account, call it again with that account_id and include_subaccounts set to true, then use the individual sub-account for products and reports. When products are not showing, start with google_merchant_center_health. When you report numbers, name the account and the date range, and give the currency with every amount of money. Before a change, call google_merchant_center_preview_mutation, show the user the result, and call google_merchant_center_execute_mutation with the same account_id and its preview_id only after they approve. If one change covers several products, tell the user how many."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-29",
+    "sourceUrl": "https://api.adplug.app/.well-known/oauth-protected-resource/mcp/google-merchant-center",
+    "read": [
+      "adplug_get_status",
+      "google_merchant_center_audit",
+      "google_merchant_center_data_sources",
+      "google_merchant_center_health",
+      "google_merchant_center_insights",
+      "google_merchant_center_issues",
+      "google_merchant_center_list_accounts",
+      "google_merchant_center_performance",
+      "google_merchant_center_preview_mutation",
+      "google_merchant_center_products",
+      "google_merchant_center_query",
+      "google_merchant_center_settings"
+    ],
+    "write": [],
+    "destructive": [
+      "google_merchant_center_execute_mutation"
+    ],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with AdPlug",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr"
+      ],
+      "grantKinds": [
+        "user"
+      ],
+      "whenToUse": "Sign in to AdPlug in your browser to use the Merchant Center accounts you've connected there.",
+      "defaults": {
+        "serverUrl": "https://api.adplug.app/mcp/google-merchant-center",
+        "discoveryUrl": "https://api.adplug.app/.well-known/oauth-protected-resource/mcp/google-merchant-center"
+      },
+      "guidanceMd": "Connect Google Merchant Center in AdPlug first, at [adplug.app/dashboard/connections](https://adplug.app/dashboard/connections). Then sign in to AdPlug from here and approve access. There are no keys to copy or paste.",
+      "warnings": [
+        "Changes reach your live Merchant Center account and can affect how your products show on Google, so keep them on Ask first. Every change is previewed before it runs."
+      ],
+      "consoleLinks": {
+        "docs": "https://adplug.app/integrations/google-merchant-center"
+      },
+      "riskTier": "S4",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "Read product status, issues, performance, pricing data and settings in your Merchant Center accounts, and create, change or delete products, feeds, promotions, shipping and other settings."
+      }
+    }
+  ]
+}
