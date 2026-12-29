@@ -129,6 +129,7 @@ const DOT_FOLLOW_UP_INSTRUCTIONS =
 
 const GROK_INTAKE_PICKUP_INSTRUCTIONS =
   "Set includeAssignment to true, including on retries. If offer is present, use it instead of paperclip_grok_read. " +
+  "If pickupCall is present, use it in this conversation to check the original request without sending the prompt again. " +
   "Accept offered work separately with paperclip_grok_accept. Never accept twice.";
 
 const GROK_INTAKE_HANDOFF_INSTRUCTIONS =
@@ -1186,7 +1187,7 @@ function createBroker(db: Db) {
           action: "dot.intake_created", entityType: "issue", entityId: issue.id, details: { bindingId: b.id, requestId } });
         return issue;
       });
-      const wake = await this.requestWork(principal, task.id, requestId, requestStartedAt);
+      const wake = await this.requestWork(principal, task.id, requestId, { requestStartedAt });
       if (b.providerKind !== "openai_dot") {
         return { ...wake, issueId: task.id, identifier: task.identifier, assignment: wake.assignment ?? null, instruction: wake.message };
       }
@@ -1201,7 +1202,8 @@ function createBroker(db: Db) {
       return { ...wake, issueId: task.id, identifier: task.identifier, assignment: assignment ?? null,
         instruction: wake.status === "admission_failed" ? wake.message : "Drain the inbox now. If assignment is present, read and accept it, then use its catalog. If admission is still pending, retry this provider’s request_turn tool with exactly the same requestId and prompt to check this intake; never create a second request. Events also notify queued work. This intake supplies normal run authority; no human needs to create a preliminary task." };
     },
-    async requestWork(principal: McpPrincipal, issueId: string, requestId: string, requestStartedAt = performance.now()) {
+    async requestWork(principal: McpPrincipal, issueId: string, requestId: string,
+      { requestStartedAt = performance.now(), receiptOnly = false } = {}) {
       const b = await principalBinding(principal);
       if (!z.uuid().safeParse(requestId).success) throw fail("Use a stable UUID requestId.");
       const state = await enabled(b.providerKind) && await this.bindingForAgent(b.companyId, b.agentId);
@@ -1241,11 +1243,20 @@ function createBroker(db: Db) {
               eq(assignments.normalizedSessionId, run.sessionId), gt(assignments.expiresAt, now),
               or(eq(assignments.status, "accepted"), and(eq(assignments.status, "offered"), gt(assignments.acceptBy, now))),
             )).limit(1) : [];
+          if (!assignment && b.providerKind === "grok_bot") {
+            return { status: "requested", runId, admissionStatus, assignment: null,
+              message: "Wait retryAfterMs and use pickupCall in this conversation. It checks the original request without sending the prompt again. Queued admission does not start another Grok routine. " +
+                "If your tool lacks receiptOnly, check paperclip_grok_inbox only for an assignment with this receipt's runId. Do not drop receiptOnly from pickupCall. " +
+                "Stop checking when you get an offer or terminal status. If five checks yield neither, or the user forbids checks, share taskUrl and explain that pickup will not continue automatically.",
+              pickupCall: { name: "paperclip_grok_request_work", arguments: { issueId, requestId, includeAssignment: true, receiptOnly: true } },
+              retryAfterMs: 3_000,
+              taskUrl: new URL(`/${encodeURIComponent(principal.company.issuePrefix)}/issues/${encodeURIComponent(issueId)}`, principal.grant.resource).href,
+            };
+          }
           return { status: "requested", runId, admissionStatus, assignment: assignment ?? null,
             message: assignment ? "Read the returned assignment ID and accept the assignment if it is offered. Continue the same request in this conversation."
               : "Normal admission determines when this task can run. Keep checking the original request with the same request ID and arguments. " +
-                (b.providerKind === "grok_bot" ? "Queued admission does not start another Grok routine."
-                  : "Stay in this conversation until the assignment is available.") };
+                "Stay in this conversation until the assignment is available." };
         }
         if (run && ["failed", "cancelled", "timed_out"].includes(run.status)) {
           return { status: "admission_failed", runId, admissionStatus: run.status,
@@ -1292,6 +1303,7 @@ function createBroker(db: Db) {
       };
       // A retry is a receipt read, including after the task yielded or finished.
       const old = await receipt();
+      if (receiptOnly && (!old || old.payload?.issueId !== issueId)) throw fail("No matching work receipt for this task and request ID.");
       if (old) return replay(old);
       const [issue] = await db.select().from(issues).where(and(eq(issues.companyId, b.companyId), eq(issues.id, issueId), eq(issues.assigneeAgentId, b.agentId)));
       if (!issue || !["todo", "in_progress"].includes(issue.status)) throw fail("Request work only for an eligible task assigned to this agent.");
@@ -1580,8 +1592,8 @@ export function createDotRunnerMcpTools(
           : `Start a governed Runner turn for a request from your Grok Bot conversation, even when no task is assigned. Creates one auditable intake task using normal permissions and admission. Retry the exact prompt with the same UUID. ${GROK_INTAKE_PICKUP_INSTRUCTIONS} ${GROK_INTAKE_HANDOFF_INSTRUCTIONS}` };
     }
     if (definition.name === "paperclip_grok_request_work") {
-      return { ...definition, schema: workSchema.extend(offerOption),
-        description: `${definition.description} ${GROK_INTAKE_PICKUP_INSTRUCTIONS}` };
+      return { ...definition, schema: workSchema.extend({ ...offerOption, receiptOnly: z.literal(true).optional() }),
+        description: `${definition.description} Set receiptOnly to true to check a matching request without admitting work. ${GROK_INTAKE_PICKUP_INSTRUCTIONS}` };
     }
     if (definition.name === "paperclip_grok_finish") {
       return { ...definition, description: `${GROK_FINISH_INSTRUCTIONS} ${GROK_BLOCKED_COMPLETION_INSTRUCTIONS}`, schema: grokFinish };
@@ -1697,7 +1709,7 @@ export function createDotRunnerMcpTools(
         const isRequestTurn = name === "paperclip_dot_request_turn";
         const receipt = isRequestTurn
           ? await broker.requestTurn(principal, String(input.prompt), String(input.requestId), input.projectId ? String(input.projectId) : undefined)
-          : await broker.requestWork(principal, String(input.issueId), String(input.requestId));
+          : await broker.requestWork(principal, String(input.issueId), String(input.requestId), { receiptOnly: input.receiptOnly === true });
         const wantsCompactOffer = isRequestTurn && input.includeAssignment === undefined;
         const offerMode = input.includeAssignment === true ? "full" : wantsCompactOffer ? "compact" : "reference";
         result = provider === "grok_bot"
