@@ -325,6 +325,7 @@ const latestIssueRunForAgentStatement = preparedStatement((db: Db) =>
       resultJson: recoveryRunResultColumn,
       startedAt: heartbeatRuns.startedAt,
       createdAt: heartbeatRuns.createdAt,
+      finishedAt: heartbeatRuns.finishedAt,
     })
     .from(heartbeatRuns)
     .where(
@@ -1080,8 +1081,6 @@ export function classifyAdapterFailureForRecovery(
   ) {
     return {
       kind: "provider_quota",
-      // A persisted reset time read after it passed has released the wait;
-      // do not fall through and re-parse a dateless clock message against `now`.
       retryAt: parsedPersistedRetryAt > now ? parsedPersistedRetryAt : now,
       parsedResetTime: true,
     };
@@ -1092,7 +1091,7 @@ export function classifyAdapterFailureForRecovery(
   if (parsedClockReset) {
     return {
       kind: "provider_quota",
-      // A reset read after it passed has released the wait.
+      // A calendar reset read after it passed has released the wait.
       retryAt: parsedClockReset > now ? parsedClockReset : now,
       parsedResetTime: true,
     };
@@ -1529,6 +1528,7 @@ export function recoveryService(
         resultJson: recoveryRunResultColumn,
         startedAt: heartbeatRuns.startedAt,
         createdAt: heartbeatRuns.createdAt,
+        finishedAt: heartbeatRuns.finishedAt,
       })
       .from(heartbeatRuns)
       .where(

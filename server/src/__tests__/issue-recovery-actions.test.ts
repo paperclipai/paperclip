@@ -1282,52 +1282,58 @@ describeEmbeddedPostgres("issue recovery actions", () => {
   });
 
   it("schedules a provider-quota monitor for the original assignee without creating recovery work", async () => {
-    const { companyId, coderId, sourceIssueId } = await seedCompany();
-    const runId = randomUUID();
-    await db.insert(heartbeatRuns).values({
-      id: runId,
-      companyId,
-      agentId: coderId,
-      invocationSource: "manual",
-      status: "failed",
-      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
-      error: "You've hit your usage limit for GPT-5. Try again at 12:00 AM (UTC).",
-      errorCode: "adapter_failed",
-      startedAt: new Date("2026-07-15T20:00:00.000Z"),
-      finishedAt: new Date("2026-07-15T20:01:00.000Z"),
-      contextSnapshot: { issueId: sourceIssueId },
-    });
-    const enqueueWakeup = vi.fn(async () => null);
-    const recovery = recoveryService(db, { enqueueWakeup });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-07-15T20:02:00.000Z"));
+    try {
+      const { companyId, coderId, sourceIssueId } = await seedCompany();
+      const runId = randomUUID();
+      await db.insert(heartbeatRuns).values({
+        id: runId,
+        companyId,
+        agentId: coderId,
+        invocationSource: "manual",
+        status: "failed",
+        resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+        error: "You've hit your usage limit for GPT-5. Try again at 12:00 AM (UTC).",
+        errorCode: "adapter_failed",
+        startedAt: new Date("2026-07-15T20:00:00.000Z"),
+        finishedAt: new Date("2026-07-15T20:01:00.000Z"),
+        contextSnapshot: { issueId: sourceIssueId },
+      });
+      const enqueueWakeup = vi.fn(async () => null);
+      const recovery = recoveryService(db, { enqueueWakeup });
 
-    const result = await recovery.reconcileStrandedAssignedIssues();
+      const result = await recovery.reconcileStrandedAssignedIssues();
 
-    expect(result.providerQuotaMonitored).toBe(1);
-    const [updatedIssue] = await db.select().from(issues).where(eq(issues.id, sourceIssueId));
-    expect(updatedIssue).toMatchObject({
-      status: "in_progress",
-      assigneeAgentId: coderId,
-      monitorScheduledBy: "assignee",
-      monitorNotes: "Provider usage quota reached; retry the original assignee at the provider reset time.",
-    });
-    expect(updatedIssue?.monitorNextCheckAt).toBeInstanceOf(Date);
-    expect(updatedIssue?.executionPolicy).toMatchObject({
-      monitor: {
-        serviceName: "AI provider quota",
-        externalRef: runId,
-        maxAttempts: null,
-        recoveryPolicy: "wake_owner",
-      },
-    });
-    const [updatedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-    expect(updatedRun).toMatchObject({ errorCode: "provider_quota" });
-    expect(updatedRun?.resultJson).toMatchObject({ errorFamily: "provider_quota" });
-    expect(await db.select().from(issueRecoveryActions)).toHaveLength(0);
-    expect(enqueueWakeup).not.toHaveBeenCalled();
+      expect(result.providerQuotaMonitored).toBe(1);
+      const [updatedIssue] = await db.select().from(issues).where(eq(issues.id, sourceIssueId));
+      expect(updatedIssue).toMatchObject({
+        status: "in_progress",
+        assigneeAgentId: coderId,
+        monitorScheduledBy: "assignee",
+        monitorNotes: "Provider usage quota reached; retry the original assignee at the provider reset time.",
+      });
+      expect(updatedIssue?.monitorNextCheckAt).toBeInstanceOf(Date);
+      expect(updatedIssue?.executionPolicy).toMatchObject({
+        monitor: {
+          serviceName: "AI provider quota",
+          externalRef: runId,
+          maxAttempts: null,
+          recoveryPolicy: "wake_owner",
+        },
+      });
+      const [updatedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      expect(updatedRun).toMatchObject({ errorCode: "provider_quota" });
+      expect(updatedRun?.resultJson).toMatchObject({ errorFamily: "provider_quota" });
+      expect(await db.select().from(issueRecoveryActions)).toHaveLength(0);
+      expect(enqueueWakeup).not.toHaveBeenCalled();
 
-    const secondResult = await recovery.reconcileStrandedAssignedIssues();
-    expect(secondResult).toMatchObject({ providerQuotaMonitored: 0, skipped: 1 });
-    expect(await db.select().from(issueRecoveryActions)).toHaveLength(0);
+      const secondResult = await recovery.reconcileStrandedAssignedIssues();
+      expect(secondResult).toMatchObject({ providerQuotaMonitored: 0, skipped: 1 });
+      expect(await db.select().from(issueRecoveryActions)).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("schedules another provider-quota monitor after a prior quota monitor fired", async () => {
@@ -1586,6 +1592,69 @@ describeEmbeddedPostgres("issue recovery actions", () => {
     });
     expect(await db.select().from(issueRecoveryActions)).toHaveLength(0);
     expect(enqueueWakeup).not.toHaveBeenCalled();
+  });
+
+  it("waits for the next provider quota reset when a review participant run crossed the reset clock", async () => {
+    const { companyId, managerId, coderId, sourceIssueId } = await seedCompany();
+    const stageId = randomUUID();
+    await db.update(issues).set({
+      status: "in_review",
+      assigneeAgentId: coderId,
+      executionPolicy: {
+        mode: "normal",
+        commentRequired: true,
+        stages: [{
+          id: stageId,
+          type: "review",
+          approvalsNeeded: 1,
+          participants: [{ id: randomUUID(), type: "agent", agentId: managerId, userId: null }],
+        }],
+      },
+      executionState: {
+        status: "pending",
+        currentStageId: stageId,
+        currentStageIndex: 0,
+        currentStageType: "review",
+        currentParticipant: { type: "agent", agentId: managerId, userId: null },
+        returnAssignee: { type: "agent", agentId: coderId, userId: null },
+        reviewRequest: null,
+        completedStageIds: [],
+        lastDecisionId: null,
+        lastDecisionOutcome: null,
+      },
+    }).where(eq(issues.id, sourceIssueId));
+    const runId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId: managerId,
+      invocationSource: "automation",
+      status: "failed",
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+      error: "You've hit your usage limit. Try again at 12:00 PM (UTC)",
+      errorCode: "adapter_failed",
+      startedAt: new Date("2026-12-28T11:55:00.000Z"),
+      finishedAt: new Date("2026-12-28T12:05:00.000Z"),
+      contextSnapshot: { issueId: sourceIssueId },
+    });
+    const enqueueWakeup = vi.fn(async () => null);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-28T12:06:00.000Z"));
+    try {
+      const recovery = recoveryService(db, { enqueueWakeup });
+      const result = await recovery.reconcileStrandedAssignedIssues();
+
+      expect(result.providerQuotaMonitored).toBe(1);
+      const [updatedIssue] = await db.select().from(issues).where(eq(issues.id, sourceIssueId));
+      expect(updatedIssue?.monitorNextCheckAt).toEqual(new Date("2026-12-29T12:00:00.000Z"));
+      const [updatedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      expect(updatedRun?.resultJson).toMatchObject({
+        providerQuotaRetryNotBefore: "2026-12-29T12:00:00.000Z",
+      });
+      expect(enqueueWakeup).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("classifies review recovery from the active participant run instead of a newer assignee run", async () => {
