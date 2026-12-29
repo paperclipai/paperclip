@@ -233,7 +233,7 @@ it("waits for reloaded replies and links, then clicks and reloads the exact save
 });
 it("keeps the browser error when a saved hire result click fails", async () => {
   const cause = new Error("detached link");
-  const link = { evaluateAll: async () => ["/QA/issues/QA-2"], first: () => ({ click: async () => { throw cause; } }) };
+  const link = { evaluateAll: async () => ["/QA/issues/QA-2"], first: () => ({ getAttribute: async () => null, click: async () => { throw cause; } }) };
   const page = { locator: () => ({ isVisible: async () => true, locator: () => link }) };
   const comment = { id: "saved", authorAgentId: "lead", companyId: "company", issueId: "chat", createdByRunId: "callback" };
   await expect(openSavedHireResult(page as any, "https://qa.example.test", "QA", [comment], "lead",
@@ -404,7 +404,7 @@ it.each(["earlier-handoff", "foreign-company", "foreign-chat", "wrong-run", "for
     createdByRunId: ["earlier-handoff", "wrong-run"].includes(mismatch) ? "handoff-run" : "callback" };
   const reply = { async isVisible() { return true; }, locator(selector: string) {
     return selector === "a[href]" ? { async evaluateAll() { return [href]; } }
-      : { first() { return { async getAttribute() { return null; }, async click() { clicked = true; } }; } };
+      : { first() { return { async click() { clicked = true; } }; } };
   } };
   const page = { locator() { return reply; }, async reload() {}, getByTestId() { return { or() { return this; }, getByRole() { return {}; } }; } };
   expect(await openSavedHireResult(page as any, "https://qa.example.test", "QA", [comment], "lead",
