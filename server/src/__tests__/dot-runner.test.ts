@@ -2052,6 +2052,40 @@ describe("durable Dot Runner integration", () => {
     } finally { await close(); }
   }, 70_000);
 
+  it("withholds Duet search receipts and exact replays when a different task becomes private", async () => {
+    const { f, assignmentId, call, status, close } =
+      await startExternalChatAssignment("claude_duet", "Find a related task.", "task");
+    try {
+      const companyId = f.company.id, owner = randomUUID(), taskId = randomUUID();
+      const title = "Juniper confidential delivery schedule";
+      await db.insert(authUsers).values({ id: owner, name: "Private owner", email: owner + "@example.test", createdAt: new Date(), updatedAt: new Date() });
+      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: owner, membershipRole: "owner", status: "active" });
+      await db.update(companyMemberships).set({ membershipRole: "member" })
+        .where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalId, f.userId)));
+      await db.insert(issues).values({ id: taskId, companyId, title, status: "todo", assigneeAgentId: f.agent.id,
+        createdByUserId: owner, responsibleUserId: owner });
+      const requestId = randomUUID();
+      const command = { assignmentId, requestId, name: "search_tasks", arguments: { query: "Juniper" } };
+      await call("paperclip_duet_tool", command);
+      await vi.waitFor(async () => expect(await status(requestId)).toMatchObject({
+        status: "completed", isError: false, result: { tasks: [{ id: taskId, title }] },
+      }), { timeout: 10_000 });
+
+      // The agent remains assigned to both tasks. Only the operator loses access to the search hit.
+      await db.update(issues).set({ visibility: "private", privacyRootIssueId: taskId })
+        .where(and(eq(issues.companyId, companyId), eq(issues.id, taskId)));
+      expect(await f.broker.read(f.principal, assignmentId)).toMatchObject({ text: expect.stringContaining("Find a related task.") });
+      await expect(f.broker.operationStatus(f.principal, assignmentId, requestId)).rejects.toMatchObject({ code: "access_denied" });
+      const denied = await call.send("paperclip_duet_operation_status", { assignmentId, requestId });
+      const replay = await call.send("paperclip_duet_tool", command);
+      for (const response of [denied, replay]) {
+        expect(response.body.result?.isError).toBe(true);
+        expect(JSON.stringify(response.body)).not.toContain(title);
+        expect(JSON.stringify(response.body)).not.toContain(taskId);
+      }
+    } finally { await close(); }
+  }, 70_000);
+
   it.each(["task", "duet"] as const)("saves a Duet report through one Rust Runner and a replayable request (%s)", async origin => {
     const { f, heartbeat, issueId, assignment, assignmentId, call, work, close, status, recordTiming } =
       await startExternalChatAssignment("claude_duet", "Save 17 + 25 = 42 as a task document.", origin, undefined, false, true, 25_000);

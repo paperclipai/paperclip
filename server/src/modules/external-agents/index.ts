@@ -18,7 +18,7 @@ export {
 } from "./admission.js";
 
 export { dotRunnerBroker, createDotRunnerMcpTools, isDotBindingUnavailableReason, type DotBindingUnavailableReason } from "./dot.js";
-export { collectedDuetRuns, duetPickupWindow, uncollectedDuetRunSql } from "./duet-pickup.js";
+export { collectedDuetRuns, duetPickupStatesForRuns, duetPickupWindow, uncollectedDuetRunSql } from "./duet-pickup.js";
 export { duetDirectReadySql } from "./duet.js";
 export { dotDirectReadySql } from "./dot-direct-readiness.js";
 

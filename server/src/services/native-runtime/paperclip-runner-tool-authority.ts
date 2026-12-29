@@ -3182,7 +3182,11 @@ export class PaperclipRunnerToolAuthority {
         runId: this.binding.runId, comments: cached.comments }).catch(error =>
         logger.warn({ err: error, runId: this.binding.runId }, "could not record the continuation a run read"));
     }
-    return page;
+    // A saved JSON fragment cannot describe its own access scope. Retain the
+    // snapshot's complete scope for Duet's receipt check and strip it at delivery.
+    return this.binding.duetRuntime ? {
+      ...page, duetReceiptScope: { issueIds: cached.scopeIssueIds, projectId: cached.scopeProjectId },
+    } : page;
   }
 
   /** #boundContext strips the continuation from its snapshot; the paged full view reads it here. */
