@@ -493,7 +493,10 @@ export async function attachProjectContextInTransaction(
           identifier: issues.identifier,
         })
         .from(issues)
-        .where(and(eq(issues.companyId, companyId), inUuidArray(issues.id, chatIssueIds))),
+        .where(and(eq(issues.companyId, companyId), inUuidArray(issues.id, chatIssueIds)))
+        // Start the single-rowset select before multi-step authorization reads so
+        // it always settles first on the shared transaction connection.
+        .execute(),
       access.decideReads(
         actor,
         chatIssueIds.map((issueId) => ({ type: "issue" as const, companyId, issueId })),
@@ -585,7 +588,10 @@ export async function attachProjectContextInTransaction(
       tx
         .select({ id: issues.id, identifier: issues.identifier })
         .from(issues)
-        .where(and(eq(issues.companyId, companyId), inUuidArray(issues.id, artifactIssueIds))),
+        .where(and(eq(issues.companyId, companyId), inUuidArray(issues.id, artifactIssueIds)))
+        // Start the single-rowset select before multi-step authorization reads so
+        // it always settles first on the shared transaction connection.
+        .execute(),
       access.decideReads(
         actor,
         artifactIssueIds.map((issueId) => ({ type: "issue" as const, companyId, issueId })),

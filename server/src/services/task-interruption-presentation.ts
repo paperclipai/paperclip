@@ -17,6 +17,11 @@ import { describeUnavailableCompanySecret } from "./recovery/stranded-notice.js"
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { PROJECT_ACCESS_DENIED } from "./project-access-denial.js";
+import {
+  WORKSPACE_PROVIDER_FAILED_CODE,
+  readWorkspaceProviderFailure,
+  workspaceProviderFailureMessage,
+} from "./workspace-provider-failure.js";
 import { MISSING_LOW_TRUST_BOUNDARY_SCOPE_DETAIL } from "./trust-preset-resolver.js";
 import { isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
 import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
@@ -305,15 +310,17 @@ function readFailedRunAiConnectionId(run: ProjectionRun): string | null {
   return null;
 }
 
+function isPrivateProjectAccessDenied(run?: ProjectionRun): boolean {
+  const detail = run?.resultJson?.projectAccessDenied;
+  return Boolean(detail && typeof detail === "object" && "reason" in detail && detail.reason === "private_project");
+}
+
 /** Recognize old persisted failures without displaying arbitrary run error text. */
 function deniedProjectId(issue: ProjectionIssue, run?: ProjectionRun): string | null | undefined {
   const historical = run?.errorCode === "setup_failed" && run.error === "Project is outside this low-trust boundary.";
   if (!run || run.status !== "failed" || run.agentId !== issue.assigneeAgentId
       || (run.errorCode !== PROJECT_ACCESS_DENIED && !historical)) return undefined;
   const detail = run.resultJson?.projectAccessDenied;
-  if (detail && typeof detail === "object" && "reason" in detail && detail.reason === "private_project") {
-    return undefined;
-  }
   return detail && typeof detail === "object" && "projectId" in detail && typeof detail.projectId === "string"
     ? detail.projectId : null;
 }
@@ -335,6 +342,15 @@ export function projectTaskInterruption(issue: ProjectionIssue, input: Projectio
   return { ...presentation, canRetry: false };
 }
 
+const isBudgetPause = (reason: string | null | undefined) =>
+  reason === "budget" || reason === "budget_unpriced" || reason === "budget_exceeded";
+
+function unpricedPauseWait(userAction: string, { agent, project, company }: ProjectionState): Pick<TaskInterruptionPresentation, "retryWait"> {
+  if (userAction !== "budget" || agent?.pauseReason !== "budget_unpriced"
+    || [project?.pauseReason, company?.pauseReason].some(isBudgetPause)) return {};
+  return { retryWait: { reason: UNPRICED_USAGE_WAIT, message: admissionWaitMessages[UNPRICED_USAGE_WAIT] } };
+}
+
 function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionState, now: number): TaskInterruptionPresentation | null {
   const { run, wait, action, agent, project, company } = input;
   const retryWait = input.retryWait ?? wait;
@@ -344,12 +360,13 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
         || issue.status !== "todo" || admission.agentId !== issue.assigneeAgentId) return null;
     const waiting: TaskInterruptionPresentation = { intentId: admission.id, responsibility: "system", state: "working",
       nextRetryAt: null, canRetry: false, userAction: null, sourceRunIds: [], observedRunId: null };
-    // Budget pauses, ordinary pauses and approvals wait on a person; only an
-    // accounting hold settles by itself. Admission records all of them as budget.blocked.
+    // Budget pauses, ordinary pauses and approvals wait on a person; only
+    // pending accounting settles by itself. Admission records all of them as budget.blocked.
     const userAction = !issue.assigneeAgentId ? "assign_agent" : input.approval ? "approval"
-      : [agent?.pauseReason, project?.pauseReason, company?.pauseReason].some(reason => reason === "budget" || reason === "budget_exceeded")
+      : admission.reason === UNPRICED_USAGE_WAIT || [agent?.pauseReason, project?.pauseReason, company?.pauseReason].some(isBudgetPause)
         ? "budget" : input.paused || project?.pausedAt || agent?.status === "paused" || company?.status === "paused" ? "resume" : null;
-    if (userAction) return { ...waiting, responsibility: "user", state: "waiting_for_user", userAction };
+    if (userAction) return { ...waiting, responsibility: "user", state: "waiting_for_user", userAction, ...(admission.reason === UNPRICED_USAGE_WAIT && userAction === "budget" && ![project?.pauseReason, company?.pauseReason].some(isBudgetPause)
+      ? { retryWait: { reason: UNPRICED_USAGE_WAIT, message: admissionWaitMessages[UNPRICED_USAGE_WAIT] } } : unpricedPauseWait(userAction, input)) };
     return { ...waiting, retryWait: { reason: admission.reason!, message: admissionWaitMessages[admission.reason!] } };
   }
   const system = readSystemRecovery(action?.evidence);
@@ -394,9 +411,9 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   const userAction = !issue.assigneeAgentId ? "assign_agent" : input.approval || run.errorCode === "native_provider_approval_required" ? "approval"
     : !aiAuthRepaired && !aiConnectionSuperseded && !aiProviderBudgetExhausted && isAiAuthenticationBlocked(run) ? "reconnect"
       : run.errorCode === "native_provider_model_rejected" ? "choose_model"
-      : [agent?.pauseReason, project?.pauseReason, company?.pauseReason].some(reason => reason === "budget" || reason === "budget_exceeded")
+      : [agent?.pauseReason, project?.pauseReason, company?.pauseReason].some(isBudgetPause)
         ? "budget" : input.paused || project?.pausedAt || agent?.status === "paused" || company?.status === "paused" ? "resume" : null;
-  if (userAction) return { ...base, responsibility: "user", state: "waiting_for_user", userAction,
+  if (userAction) return { ...base, responsibility: "user", state: "waiting_for_user", userAction, ...unpricedPauseWait(userAction, input),
     ...(userAction === "choose_model" && run.rejectedModel ? { rejectedModel: run.rejectedModel } : {}) };
   // The previous controller cannot confirm its own stop. Name the one board
   // action instead of showing the fenced run as working (RC-47).
@@ -469,7 +486,8 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
     if (input.workspaceSelectionAvailable === false) return { ...base, state: "failed" };
     const ready = input.projectAccessAllowed === true;
     const projectId = input.projectAccessProjectId === undefined ? deniedProject : input.projectAccessProjectId;
-    projectAccess = { agentId: run.agentId!, projectId: projectId === issue.projectId ? projectId : null, ready };
+    const reason = isPrivateProjectAccessDenied(run) ? "private_project" : "low_trust_boundary";
+    projectAccess = { agentId: run.agentId!, projectId: projectId === issue.projectId ? projectId : null, ready, reason };
     if (!ready) return { ...base, responsibility: "user", state: "waiting_for_user",
       userAction: "project_access", projectAccess };
   }
@@ -587,6 +605,36 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
         message: "This agent uses low-trust review without a project or task boundary. Set a boundary or switch it to Standard in agent settings, then retry.",
       },
     };
+  }
+  if (run.status === "failed" && run.agentId === issue.assigneeAgentId
+      && run.errorCode === PROJECT_ACCESS_DENIED && isPrivateProjectAccessDenied(run) && !projectAccess) {
+    return {
+      ...base,
+      state: "failed",
+      canRetry: true,
+      retryWait: {
+        reason: "private_project_access_denied",
+        message: "This agent does not have access to this private project. Add the agent to the project’s access members, then retry.",
+      },
+    };
+  }
+  if (run.status === "failed" && run.errorCode === WORKSPACE_PROVIDER_FAILED_CODE) {
+    const workspaceProviderFailure = readWorkspaceProviderFailure(run.resultJson);
+    const providerMessage = workspaceProviderFailureMessage(workspaceProviderFailure);
+    if (providerMessage) {
+      const formatted = /[.!?]$/.test(providerMessage) ? providerMessage : `${providerMessage}.`;
+      return {
+        ...base,
+        state: "failed",
+        canRetry: true,
+        retryWait: {
+          reason: workspaceProviderFailure?.reason
+            ? `${WORKSPACE_PROVIDER_FAILED_CODE}:${workspaceProviderFailure.reason}`
+            : WORKSPACE_PROVIDER_FAILED_CODE,
+          message: formatted,
+        },
+      };
+    }
   }
   if (aiAuthRepaired && !hasUnfinishedRepairedAiRecovery({
     runResultJson: run.resultJson,

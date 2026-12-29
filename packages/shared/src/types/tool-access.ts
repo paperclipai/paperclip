@@ -398,6 +398,7 @@ export interface ConnectionAudienceMember {
   userId: string;
   name: string | null;
   email: string | null;
+  image?: string | null;
 }
 
 export interface ConnectionGrantDelegation {

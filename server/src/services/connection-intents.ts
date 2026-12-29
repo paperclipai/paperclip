@@ -2,7 +2,7 @@ import { canActorReadIssuePrivacy } from "./authorization.js";
 import { getActorTeamIds } from "./authorization-read-scope.js";
 import { lockAgentRuntimeEvents } from "./agent-runtime-locks.js";
 import { isAgentAwaitingSetup } from "../modules/agent-lifecycle/index.js";
-import { readAiConnectionConfigurationFailure } from "./ai-connection-configuration-failure.js";
+import { readAiConnectionConfigurationFailure, readAiCredentialAccessFailure } from "./ai-connection-configuration-failure.js";
 import { assertAgentConnectionInstallAccess, connectionManagementService, createCapabilityProbeScope } from "./connection-management.js";
 import { CHAT_HUMAN_CREDENTIAL_FIELDS, chatCredentialEntryGenerations } from "./chat-channels/credentials.js";
 import { updateAgentConfigurationInTransaction } from "./agent-configuration-transaction.js";
@@ -21,6 +21,7 @@ import {
   aiConnectionSourceSlug,
   getCatalogAppStoreDefinition,
   isAgentUsingCloudTrialInference,
+  isAiConnectionCompatible,
   isChatProviderEnabled,
   normalizeCatalogAppSlug,
 } from "@paperclipai/shared";
@@ -547,7 +548,7 @@ function createConnectionIntentService(db: Db) {
     const managed = input.purpose === "ai" ? await managedAgent(input.companyId, input.agentId, input.serviceSlug, { sourceRunId: input.sourceRunId, agentSetup: input.agentSetup, agentSetupOperationId: input.agentSetupOperationId, agentRow: input.agentRow }) : null;
     if (managed) {
       try {
-        const selected = await aiConnectionService(db).select({ companyId: input.companyId, agentId: input.agentId, userId: input.responsibleUserId, adapterType: managed.agent.adapterType, model: managed.adapterConfig.model, runnerProvider: managed.adapterConfig.provider, acpxAgent: managed.adapterConfig.acpxAgent, binding: managed.binding });
+        const selected = await aiConnectionService(db).select({ companyId: input.companyId, agentId: input.agentId, userId: input.responsibleUserId, adapterType: managed.agent.adapterType, model: managed.adapterConfig.model, runnerProvider: managed.adapterConfig.provider, acpxAgent: managed.adapterConfig.acpxAgent, binding: managed.binding, allowPersonalDefaultFallback: true });
         return access.getConnection(selected.connection.id, input.companyId);
       } catch (error) { if ([403, 404, 422].includes((error as { status?: number }).status ?? 0)) return null; throw error; }
     }
@@ -1619,7 +1620,7 @@ function createConnectionIntentService(db: Db) {
     return { interactionId: interaction.id, previousRotationId: connectionIntentPayloadSchema.parse(interaction.payload).savedSetup?.credentialRotation?.previousId ?? null };
   }
 
-  async function setupOptions(interactionId: string, options: { canManageOrganizationGrant?: boolean } = {}): Promise<ConnectionIntentSetupOptions> {
+  async function setupOptions(interactionId: string, options: { canManageOrganizationGrant?: boolean; canUpdateAgentConfig?: boolean } = {}): Promise<ConnectionIntentSetupOptions> {
     const loaded = await loadIntent(interactionId);
     const payload = connectionIntentPayloadSchema.parse(loaded.interaction.payload);
     if (payload.savedSetup) {
@@ -1712,8 +1713,11 @@ function createConnectionIntentService(db: Db) {
       && (managed.binding.mode === "responsible_user" ? account.isDefault
         : account.id === managed.binding.connectionId && account.grantId === managed.binding.grantId)
     ) : undefined;
-    const selectUsableAiConnectionId = async () => {
-      if (!managed) return null;
+    const selectUsableAiConnection = async (): Promise<{
+      connectionId: string | null;
+      credentialNotShared: { connectionName?: string; hasRouting?: boolean } | null;
+    }> => {
+      if (!managed) return { connectionId: null, credentialNotShared: null };
       try {
         const selected = await aiConnectionService(db).select({
           companyId: loaded.issue.companyId,
@@ -1724,16 +1728,29 @@ function createConnectionIntentService(db: Db) {
           runnerProvider: managed.adapterConfig.provider,
           acpxAgent: managed.adapterConfig.acpxAgent,
           binding: managed.binding,
+          allowPersonalDefaultFallback: true,
           ...(managed.requiresAdoption ? { allowUninstalledPersonal: true } : {}),
         });
-        return selected.connection.id;
+        return { connectionId: selected.connection.id, credentialNotShared: null };
       } catch (error) {
-        if ([403, 404, 422].includes((error as { status?: number }).status ?? 0)) return null;
+        if (readAiConnectionConfigurationFailure(error) === "ai_connection_credential_not_shared") {
+          const detail = readAiCredentialAccessFailure(error);
+          return {
+            connectionId: null,
+            credentialNotShared: {
+              connectionName: detail?.connectionName,
+              hasRouting: detail?.hasRouting,
+            },
+          };
+        }
+        if ([403, 404, 422].includes((error as { status?: number }).status ?? 0)) {
+          return { connectionId: null, credentialNotShared: null };
+        }
         throw error;
       }
     };
-    const [usableAiConnectionId, selectedAiGrant] = await Promise.all([
-      selectUsableAiConnectionId(),
+    const [usableAiResult, selectedAiGrant] = await Promise.all([
+      selectUsableAiConnection(),
       selectedAiAccount
         ? db
             .select({
@@ -1749,6 +1766,36 @@ function createConnectionIntentService(db: Db) {
             .then((rows) => rows[0])
         : Promise.resolve(undefined),
     ]);
+    const usableAiConnectionId = usableAiResult.connectionId;
+    const aiAccessMismatch =
+      managed && !usableAiConnectionId && usableAiResult.credentialNotShared && !usableAiResult.credentialNotShared.hasRouting
+        ? {
+            ...(usableAiResult.credentialNotShared.connectionName
+              ? { configuredConnectionName: usableAiResult.credentialNotShared.connectionName }
+              : {}),
+            availableConnections: aiAccounts
+              .filter(
+                (account) =>
+                  account.provider === managed.binding.provider
+                  && account.status === "connected"
+                  && !account.routing
+                  && isAiConnectionCompatible(
+                    account,
+                    managed.agent.adapterType,
+                    managed.adapterConfig.model,
+                    managed.adapterConfig.provider,
+                    managed.adapterConfig.acpxAgent,
+                  ),
+              )
+              .sort(
+                (a, b) =>
+                  Number(b.ownership === "personal" && b.isDefault) - Number(a.ownership === "personal" && a.isDefault)
+                  || Number(b.ownership === "personal") - Number(a.ownership === "personal")
+                  || a.name.localeCompare(b.name),
+              ),
+            canSwitchToResponsibleUserDefault: options.canUpdateAgentConfig === true,
+          }
+        : undefined;
     const matchingConnections = inventory.connections.filter((connection) =>
       sourceSlugForConnection(connection, inventory.applicationsById) === app.slug
       && connection.status === "active"
@@ -1819,6 +1866,7 @@ function createConnectionIntentService(db: Db) {
             ? selectedAiAccount.ownerUserId === loaded.interaction.addresseeUserId
             : options.canManageOrganizationGrant === true),
       } : undefined,
+      ...(aiAccessMismatch ? { aiAccessMismatch } : {}),
     };
   }
 
@@ -1958,8 +2006,28 @@ function createConnectionIntentService(db: Db) {
           if (selected.connection.id !== selectedConnection.id) throw conflict("Choose this account as your personal default in Connections first");
           const installs = await txAccess.listConnectionInstalls(selectedConnection.id, loaded.issue.companyId);
           await txAccess.putConnectionInstalls(selectedConnection.id, { installs: [...installs, { targetType: "agent", targetId: payload.requestingAgentId }] }, { actorType: "user", actorId: userId });
+        } else {
+          // When the agent's pinned connection isn't shared with the addressed
+          // user, allow installing the requesting agent on their personal default
+          // so runtime fallback can use it without mutating the agent's config.
+          try {
+            await service.select({ companyId: loaded.issue.companyId, agentId: payload.requestingAgentId, userId, adapterType: managed.agent.adapterType, model: managed.adapterConfig.model, runnerProvider: managed.adapterConfig.provider, acpxAgent: managed.adapterConfig.acpxAgent, binding: managed.binding, allowPersonalDefaultFallback: true });
+          } catch (error) {
+            if (readAiConnectionConfigurationFailure(error) === "ai_connection_credential_not_shared") {
+              const fallbackSelected = await service.select({
+                companyId: loaded.issue.companyId, agentId: payload.requestingAgentId, userId,
+                adapterType: managed.agent.adapterType, model: managed.adapterConfig.model,
+                runnerProvider: managed.adapterConfig.provider, acpxAgent: managed.adapterConfig.acpxAgent,
+                binding: managed.binding, allowPersonalDefaultFallback: true, allowUninstalledPersonal: true,
+              }).catch(() => null);
+              if (fallbackSelected && fallbackSelected.attribution.mode === "responsible_user" && fallbackSelected.connection.id === selectedConnection.id) {
+                const installs = await txAccess.listConnectionInstalls(selectedConnection.id, loaded.issue.companyId);
+                await txAccess.putConnectionInstalls(selectedConnection.id, { installs: [...installs, { targetType: "agent", targetId: payload.requestingAgentId }] }, { actorType: "user", actorId: userId });
+              }
+            }
+          }
         }
-        const selected = await service.select({ companyId: loaded.issue.companyId, agentId: payload.requestingAgentId, userId, adapterType: managed.agent.adapterType, model: managed.adapterConfig.model, runnerProvider: managed.adapterConfig.provider, acpxAgent: managed.adapterConfig.acpxAgent, binding: managed.binding });
+        const selected = await service.select({ companyId: loaded.issue.companyId, agentId: payload.requestingAgentId, userId, adapterType: managed.agent.adapterType, model: managed.adapterConfig.model, runnerProvider: managed.adapterConfig.provider, acpxAgent: managed.adapterConfig.acpxAgent, binding: managed.binding, allowPersonalDefaultFallback: true });
         if (selected.connection.id !== selectedConnection.id) throw conflict("This is not the account selected for the agent");
         return txInteractions.resolveConnectionIntent(loaded.issue, interactionId, { version: 1, outcome: "connected", connectionId: selected.connection.id }, { userId });
       }
@@ -2158,7 +2226,8 @@ function createConnectionIntentService(db: Db) {
         try {
           await aiConnectionService(db).select({ companyId, agentId, userId: verificationUserId,
             adapterType: agent.adapterType, runnerProvider: adapterConfig.provider,
-            acpxAgent: adapterConfig.acpxAgent, model: adapterConfig.model, binding });
+            acpxAgent: adapterConfig.acpxAgent, model: adapterConfig.model, binding,
+            allowPersonalDefaultFallback: true });
         } catch (error) {
           if (!readAiConnectionConfigurationFailure(error)) throw error;
           // This context selects the card recipient only. Do not rewrite the
