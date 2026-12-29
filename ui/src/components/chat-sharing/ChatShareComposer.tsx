@@ -178,6 +178,9 @@ export function ChatShareComposer({
   const send = useMutation({
     // The variable names the selection this send began in.
     mutationFn: async (_attempt: number) => {
+      // Read before anything is awaited: Cancel during this send starts a new
+      // delivery record, and this send must keep writing to its own.
+      const done = selection.delivery();
       // Checked again at the moment of sending: the answer on screen may be old.
       const fresh = await chatSharesApi.checkRecipients(companyId, {
         issueId,
@@ -187,8 +190,6 @@ export function ChatShareComposer({
         await access.refetch();
         throw new Error("Some recipients can no longer be sent this. Check the list and try again.");
       }
-      // Read once: Cancel during this send starts a new delivery record.
-      const done = selection.delivery();
       const toPeople = reachable.filter((person) => person.kind === "user" && !done.people.has(person.id));
       const toAgents = reachable.filter((person) => person.kind === "agent" && !done.agents.has(person.id));
       if (toPeople.length) {
