@@ -1155,7 +1155,9 @@ function createBroker(db: Db) {
             )).limit(1) : [];
           return { status: "requested", runId, admissionStatus, assignment: assignment ?? null,
             message: assignment ? "Read the returned assignment ID and accept the assignment if it is offered. Continue the same request in this conversation."
-              : "Normal admission determines when this task can run. Keep checking the original request with the same request ID and arguments. Stay in this conversation until the assignment is available." };
+              : "Normal admission determines when this task can run. Keep checking the original request with the same request ID and arguments. " +
+                (b.providerKind === "grok_bot" ? "Queued admission does not start another Grok routine."
+                  : "Stay in this conversation until the assignment is available.") };
         }
         if (run && ["failed", "cancelled", "timed_out"].includes(run.status)) {
           return { status: "admission_failed", runId, admissionStatus: run.status,
@@ -1371,13 +1373,14 @@ function createBroker(db: Db) {
           const waiting = await tx.select({ runId: heartbeatRuns.id }).from(heartbeatRuns)
             .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
               inArray(heartbeatRuns.status, ["scheduled_retry", "queued", "running"])));
-          return [...new Map([...active, ...waiting].map(row => [row.runId, row])).values()];
+          return [...new Set([...active, ...waiting].map(row => row.runId))]
+            .map(runId => ({ runId, reason: "Claude Duet connection revoked" }));
         }
-        return active;
+        return active.map(({ runId }) => ({ runId, reason: "Dot connection revoked" }));
       }));
-      await Promise.all(runs.map(async ({ runId }) => {
+      await Promise.all(runs.map(async ({ runId, reason }) => {
         await nativeBroker.revokeRun(runId);
-        await (await admissionHeartbeat(db)).cancelRun(runId, "External agent connection revoked");
+        await (await admissionHeartbeat(db)).cancelRun(runId, reason);
       }));
     },
     async authorizingUserIdForBinding(snapshot: DotBindingSnapshot): Promise<string> {
