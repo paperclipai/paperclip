@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { gradeQueueEdit } from "./runtime-queue-controls.js";
+import { gradeQueueEdit, openHeldTab } from "./runtime-queue-controls.js";
 function valid() {
   const before = { issueId: "website", targetRunId: "prior", entries: [
     { position: 0, canEdit: true, comment: { id: "font", body: "Use a readable font with accessible labels.", authorUserId: "human", authorAgentId: null } },
@@ -106,4 +106,22 @@ it("rejects that continuation when it saves no latest revision", () => {
 });
 it("rejects messages the running turn read but did not cite, with no continuation", () => {
   const o = inTurn(); o.state.workerCommentReceipts.cited = []; expect(gradeQueueEdit(o).passed).toBe(false);
+});
+
+// Cohort 18: the second tab had no hold, so it steered both queued messages into the running turn before they could be edited.
+it("holds automatic steering on the second tab before it is handed back", async () => {
+  const routes: Array<{ matches: (url: URL) => boolean; handler: (route: unknown) => Promise<void> }> = [];
+  const tab = { route: async (matches: (url: URL) => boolean, handler: (route: unknown) => Promise<void>) => { routes.push({ matches, handler }); } };
+  const opened = await openHeldTab({ context: () => ({ newPage: async () => tab }) } as never);
+  expect(opened).toBe(tab); expect(routes).toHaveLength(1);
+  expect(routes[0]!.matches(new URL("http://fixture.invalid/api/issues/website/queued-comments/color/steer"))).toBe(true);
+  expect(routes[0]!.matches(new URL("http://fixture.invalid/api/issues/website/queued-comments/color"))).toBe(false);
+  let status = 0; await routes[0]!.handler({ fulfill: async (response: { status: number }) => { status = response.status; } }); expect(status).toBe(409);
+});
+it("does not count the product's report of the finished task, and still rejects a second continuation", () => {
+  const o = valid(); Object.assign(o.state, { sourceId: "chat" });
+  o.runs = o.runs.map(run => ({ ...run, contextSnapshot: { issueId: run.agentId === "ceo" ? "chat" : "website" } }));
+  o.runs.push({ id: "report", agentId: "ceo", status: "succeeded", contextSnapshot: { issueId: "chat", wakeReason: "chat_task_completed", wakeSource: "automation", chatCompletionDeliveryIds: ["delivery"], chatCompletionUpdates: [{ id: "website" }] } } as never);
+  expect(gradeQueueEdit(o).passed).toBe(true);
+  o.runs.push({ id: "again", agentId: "morgan", status: "succeeded", contextSnapshot: { issueId: "website" } } as never); expect(gradeQueueEdit(o).passed).toBe(false);
 });

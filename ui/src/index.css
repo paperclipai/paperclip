@@ -2260,8 +2260,21 @@ html[data-fixed-task-viewport] #root {
   }
 }
 .properties-panel-docked {
-  transition: width var(--motion-pane-reveal) var(--motion-ease-pane-reveal),
-    opacity var(--motion-pane-reveal) var(--motion-ease-pane-reveal);
+  transition: width calc(var(--motion-pane-reveal) * var(--chat-tasks-motion-scale, 1)) var(--chat-tasks-motion-ease-fluid, var(--motion-ease-pane-reveal)),
+    opacity calc(var(--motion-pane-reveal) * 0.85 * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-pane-reveal);
+}
+.properties-panel-docked-inner {
+  transform: translate3d(0, 0, 0) scale(1);
+  transform-origin: right center;
+  transition: transform calc(var(--motion-pane-reveal) * var(--chat-tasks-motion-scale, 1)) var(--chat-tasks-motion-ease-fluid, var(--motion-ease-pane-reveal));
+}
+.properties-panel-docked[data-panel-open="false"] .properties-panel-docked-inner {
+  transform: translate3d(var(--chat-tasks-motion-panel-travel, 18px), 0, 0) scale(0.985);
+}
+[data-reduced-motion="true"] .properties-panel-docked,
+[data-reduced-motion="true"] .properties-panel-docked-inner {
+  transition: none;
+  transform: none;
 }
 .sidebar-shell[data-width-resetting="true"],
 .sidebar-shell[data-width-resetting="true"] > .sidebar-shell-panel { transition: width var(--motion-pane-width-reset) var(--motion-ease-pane-width-reset); }
@@ -2339,8 +2352,10 @@ html[data-fixed-task-viewport] #root {
   .tc-line-scroll-inner,
   .tc-pane-glide,
   .properties-panel-docked,
+  .properties-panel-docked-inner,
   .side-panel-tab-motion,
   .side-panel-tab-close-motion { transition: none; }
+  .properties-panel-docked[data-panel-open="false"] .properties-panel-docked-inner { transform: none; }
   /* The pill keyframes carry the X-centering; with animation:none restore it. */
   .tc-scroll-pill-in,
   .tc-scroll-pill-out { transform: translate(-50%, 0); }
@@ -7043,11 +7058,340 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
 .coordinator-task-light::before { content: ""; position: absolute; inset: 0; background: linear-gradient(110deg, transparent 15%, color-mix(in oklab, var(--coordinator-task-light-cool) 18%, transparent) 37%, color-mix(in oklab, var(--foreground) 20%, transparent) 50%, color-mix(in oklab, var(--coordinator-task-light-warm) 18%, transparent) 63%, transparent 85%); animation: coordinator-task-light-pass var(--coordinator-task-light-duration) var(--coordinator-task-ease) both; }
 :where([data-ui-refresh]) .coordinator-task-light::before { background: linear-gradient(110deg, transparent 15%, color-mix(in oklab, var(--interactive) 18%, transparent) 37%, color-mix(in oklab, var(--foreground) 20%, transparent) 50%, color-mix(in oklab, var(--interactive) 18%, transparent) 63%, transparent 85%); }
 .coordinator-created-task, .coordinator-decision-receipt { display: flex; align-items: center; gap: calc(var(--spacing) * 3); padding: calc(var(--spacing) * 4); color: var(--foreground); transition: background-color var(--motion-fast, 120ms); }
-.coordinator-created-task-list { align-items: flex-start; gap: calc(var(--spacing) * 2); padding: calc(var(--spacing) * 1.5) calc(var(--spacing) * 2); border-radius: var(--radius-md); }
+.coordinator-created-task-list { align-items: flex-start; gap: calc(var(--spacing) * 2); padding: calc(var(--spacing) * 1.5) calc(var(--spacing) * 2); border-radius: var(--radius-md); transition: background-color calc(var(--motion-duration-fast) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-standard), transform calc(var(--motion-duration-fast) * var(--chat-tasks-motion-scale, 1)) var(--chat-tasks-motion-ease-spring-snap, var(--motion-ease-out-expo)); will-change: transform; }
 .coordinator-created-task:hover, .coordinator-decision-receipt:hover { background: var(--accent); }
-.coordinator-created-task-list:active { background: var(--selected, var(--accent)); }
+.coordinator-created-task-list:hover [data-status-icon-slot="true"] { transform: scale(var(--chat-tasks-motion-hover-icon-scale, 1.09)); }
+.coordinator-created-task-list [data-status-icon-slot="true"] { transition: transform calc(var(--motion-duration-fast) * var(--chat-tasks-motion-scale, 1)) var(--chat-tasks-motion-ease-spring-snap, var(--motion-ease-out-expo)); }
+.coordinator-created-task-list:active { background: var(--selected, var(--accent)); transform: scale(var(--chat-tasks-motion-press-scale, 0.986)); }
 .coordinator-created-task:focus-visible, .coordinator-decision-receipt:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
 .coordinator-decision-receipt { border: 1px solid var(--border); border-radius: 14px; background: var(--card); padding-block: calc(var(--spacing) * 3); }
+
+/* Chat right-side tasks panel semantic transitions (arrivals, moves, bursts, updates, drill-in) */
+.chat-tasks-chevron {
+  transition: transform calc(var(--chat-tasks-motion-accordion-open, 300ms) * var(--chat-tasks-motion-scale, 1)) var(--chat-tasks-motion-ease-spring-snap, var(--motion-ease-out-expo));
+}
+.chat-tasks-row {
+  position: relative;
+  border-radius: var(--radius-md);
+}
+.chat-tasks-row-wash {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  overflow: hidden;
+  pointer-events: none;
+  opacity: 0;
+}
+.chat-tasks-row-wash::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translate3d(-115%, 0, 0);
+  will-change: transform;
+}
+.chat-tasks-row-wash[data-task-cue="arrived"] {
+  background: color-mix(in oklab, var(--interactive) 15%, transparent);
+  animation: chat-tasks-row-wash calc(var(--chat-tasks-motion-wash, 860ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-row-wash[data-task-cue="arrived"]::before {
+  background: linear-gradient(108deg, transparent 16%, color-mix(in oklab, var(--interactive) 28%, transparent) 44%, color-mix(in oklab, var(--foreground) 14%, transparent) 50%, color-mix(in oklab, var(--interactive) 22%, transparent) 58%, transparent 84%);
+  animation: chat-tasks-sheen-sweep calc(var(--chat-tasks-motion-sweep, 640ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-row-wash[data-task-cue="needs_you"] {
+  background: color-mix(in oklab, var(--warning) 19%, transparent);
+  animation: chat-tasks-row-wash-attention calc(var(--chat-tasks-motion-wash, 860ms) * 1.1 * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-row-wash[data-task-cue="needs_you"]::before {
+  background: linear-gradient(108deg, transparent 16%, color-mix(in oklab, var(--warning) 32%, transparent) 44%, color-mix(in oklab, var(--foreground) 16%, transparent) 50%, color-mix(in oklab, var(--warning) 26%, transparent) 58%, transparent 84%);
+  animation: chat-tasks-sheen-sweep calc(var(--chat-tasks-motion-sweep, 640ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-row-wash[data-task-cue="working"] {
+  background: color-mix(in oklab, var(--interactive) 14%, transparent);
+  animation: chat-tasks-row-wash calc(var(--chat-tasks-motion-wash, 860ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-row-wash[data-task-cue="working"]::before {
+  background: linear-gradient(108deg, transparent 18%, color-mix(in oklab, var(--interactive) 24%, transparent) 46%, color-mix(in oklab, var(--foreground) 12%, transparent) 50%, color-mix(in oklab, var(--interactive) 20%, transparent) 56%, transparent 82%);
+  animation: chat-tasks-sheen-sweep calc(var(--chat-tasks-motion-sweep, 640ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-row-wash[data-task-cue="resolved"] {
+  background: color-mix(in oklab, var(--success) 19%, transparent);
+  animation: chat-tasks-row-wash-celebrate calc(var(--chat-tasks-motion-wash, 860ms) * 1.15 * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-row-wash[data-task-cue="resolved"]::before {
+  background: linear-gradient(108deg, transparent 14%, color-mix(in oklab, var(--success) 34%, transparent) 42%, color-mix(in oklab, var(--foreground) 18%, transparent) 50%, color-mix(in oklab, var(--success) 26%, transparent) 58%, transparent 86%);
+  animation: chat-tasks-sheen-sweep calc(var(--chat-tasks-motion-sweep, 640ms) * 1.05 * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-row-wash[data-task-cue="updated"] {
+  background: color-mix(in oklab, var(--foreground) 9%, transparent);
+  animation: chat-tasks-row-wash calc(var(--chat-tasks-motion-wash, 860ms) * 0.85 * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-row-wash[data-task-cue="updated"]::before {
+  background: linear-gradient(108deg, transparent 20%, color-mix(in oklab, var(--foreground) 14%, transparent) 50%, transparent 80%);
+  animation: chat-tasks-sheen-sweep calc(var(--chat-tasks-motion-sweep, 640ms) * 0.9 * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+
+/* Celebratory completion micro-burst & escalation attention ring inside status slot */
+.chat-tasks-done-ring,
+.chat-tasks-attention-ring {
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  width: calc(var(--spacing) * 4);
+  height: calc(var(--spacing) * 4);
+  border-radius: 9999px;
+  pointer-events: none;
+}
+.chat-tasks-done-ring {
+  border: 1.5px solid var(--status-task-icon-done, var(--success));
+  animation: chat-tasks-ring-burst calc(var(--chat-tasks-motion-burst, 540ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-attention-ring {
+  border: 1.5px solid var(--warning);
+  animation: chat-tasks-ring-burst calc(var(--chat-tasks-motion-burst, 540ms) * 1.15 * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-attention-ring[data-tone="blocked"] {
+  border-color: var(--destructive);
+}
+.chat-tasks-done-spark {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 3px;
+  height: 3px;
+  border-radius: 9999px;
+  background: var(--status-task-icon-done, var(--success));
+  pointer-events: none;
+  margin-top: -1.5px;
+  margin-left: -1.5px;
+  animation: chat-tasks-spark-burst calc(var(--chat-tasks-motion-burst, 540ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+
+/* Section header celebratory pulse, sheen sweep & count pill pop */
+.chat-tasks-group-trigger {
+  position: relative;
+  transition: color calc(var(--motion-duration-fast) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-standard), background-color calc(var(--motion-duration-fast) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-standard), transform calc(var(--motion-duration-fast) * var(--chat-tasks-motion-scale, 1)) var(--chat-tasks-motion-ease-spring-snap, var(--motion-ease-out-expo));
+}
+.chat-tasks-group-trigger:active {
+  transform: scale(var(--chat-tasks-motion-group-press-scale, 0.99));
+}
+.chat-tasks-group-pulse {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  overflow: hidden;
+  pointer-events: none;
+}
+.chat-tasks-group-pulse::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translate3d(-115%, 0, 0);
+}
+.chat-tasks-group-pulse[data-group-pulse="resolved"] {
+  animation: chat-tasks-group-pulse-resolved calc(var(--chat-tasks-motion-group-pulse, 680ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-group-pulse[data-group-pulse="resolved"]::before {
+  background: linear-gradient(108deg, transparent 15%, color-mix(in oklab, var(--success) 30%, transparent) 46%, color-mix(in oklab, var(--foreground) 14%, transparent) 52%, transparent 82%);
+  animation: chat-tasks-sheen-sweep calc(var(--chat-tasks-motion-sweep, 640ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-group-pulse[data-group-pulse="needs_you"] {
+  animation: chat-tasks-group-pulse-needs-you calc(var(--chat-tasks-motion-group-pulse, 680ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-group-pulse[data-group-pulse="needs_you"]::before {
+  background: linear-gradient(108deg, transparent 15%, color-mix(in oklab, var(--warning) 30%, transparent) 46%, color-mix(in oklab, var(--foreground) 14%, transparent) 52%, transparent 82%);
+  animation: chat-tasks-sheen-sweep calc(var(--chat-tasks-motion-sweep, 640ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-group-pulse[data-group-pulse="added"] {
+  animation: chat-tasks-group-pulse-added calc(var(--chat-tasks-motion-group-pulse, 680ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-group-pulse[data-group-pulse="added"]::before {
+  background: linear-gradient(108deg, transparent 15%, color-mix(in oklab, var(--interactive) 26%, transparent) 46%, color-mix(in oklab, var(--foreground) 12%, transparent) 52%, transparent 82%);
+  animation: chat-tasks-sheen-sweep calc(var(--chat-tasks-motion-sweep, 640ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-count-pill {
+  position: relative;
+  border-radius: 9999px;
+  padding-inline: calc(var(--spacing) * 1.25);
+  transition: color calc(var(--chat-tasks-motion-count, 260ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo);
+}
+.chat-tasks-count-pill-flash {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+}
+.chat-tasks-count-pill-flash[data-count-flash="resolved"] {
+  animation: chat-tasks-count-flash-resolved calc(var(--chat-tasks-motion-group-pulse, 680ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-count-pill-flash[data-count-flash="needs_you"] {
+  animation: chat-tasks-count-flash-needs-you calc(var(--chat-tasks-motion-group-pulse, 680ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-count-pill-flash[data-count-flash="working"] {
+  animation: chat-tasks-count-flash-working calc(var(--chat-tasks-motion-group-pulse, 680ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-count-digits[data-count-text-flash="resolved-0"] {
+  animation: chat-tasks-count-text-resolved-a calc(var(--chat-tasks-motion-group-pulse, 680ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-count-digits[data-count-text-flash="resolved-1"] {
+  animation: chat-tasks-count-text-resolved-b calc(var(--chat-tasks-motion-group-pulse, 680ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-count-digits[data-count-text-flash="needs_you-0"] {
+  animation: chat-tasks-count-text-needs-you-a calc(var(--chat-tasks-motion-group-pulse, 680ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-count-digits[data-count-text-flash="needs_you-1"] {
+  animation: chat-tasks-count-text-needs-you-b calc(var(--chat-tasks-motion-group-pulse, 680ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-count-digits[data-count-text-flash="working-0"] {
+  animation: chat-tasks-count-text-working-a calc(var(--chat-tasks-motion-group-pulse, 680ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-count-digits[data-count-text-flash="working-1"] {
+  animation: chat-tasks-count-text-working-b calc(var(--chat-tasks-motion-group-pulse, 680ms) * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-count-delta {
+  position: absolute;
+  left: 100%;
+  top: 50%;
+  margin-left: calc(var(--spacing) * 1);
+  font-size: var(--text-micro, 11px);
+  font-weight: 600;
+  line-height: 1;
+  pointer-events: none;
+  white-space: nowrap;
+  animation: chat-tasks-delta-float calc(var(--chat-tasks-motion-group-pulse, 680ms) * 1.15 * var(--chat-tasks-motion-scale, 1)) var(--motion-ease-out-expo) both;
+}
+.chat-tasks-count-delta[data-tone="resolved"] { color: var(--success); }
+.chat-tasks-count-delta[data-tone="needs_you"] { color: var(--warning); }
+.chat-tasks-count-delta[data-tone="added"] { color: var(--interactive); }
+
+.chat-tasks-detail-enter {
+  animation: chat-tasks-detail-enter calc(var(--motion-duration-base) * 1.15 * var(--chat-tasks-motion-scale, 1)) var(--chat-tasks-motion-ease-fluid, var(--motion-ease-out-expo)) both;
+}
+.chat-tasks-list-return {
+  animation: chat-tasks-list-return calc(var(--motion-duration-fast) * 1.25 * var(--chat-tasks-motion-scale, 1)) var(--chat-tasks-motion-ease-fluid, var(--motion-ease-out-expo)) both;
+}
+@keyframes chat-tasks-row-wash {
+  0% { opacity: 0; }
+  14% { opacity: 1; }
+  100% { opacity: 0; }
+}
+@keyframes chat-tasks-row-wash-attention {
+  0% { opacity: 0; }
+  14% { opacity: 1; }
+  40% { opacity: 0.55; }
+  58% { opacity: 0.85; }
+  100% { opacity: 0; }
+}
+@keyframes chat-tasks-row-wash-celebrate {
+  0% { opacity: 0; }
+  12% { opacity: 1; }
+  45% { opacity: 0.72; }
+  100% { opacity: 0; }
+}
+@keyframes chat-tasks-sheen-sweep {
+  0% { transform: translate3d(-115%, 0, 0); opacity: 0; }
+  15% { opacity: 1; }
+  85% { opacity: 0.9; }
+  100% { transform: translate3d(115%, 0, 0); opacity: 0; }
+}
+@keyframes chat-tasks-ring-burst {
+  0% { transform: scale(0.65); opacity: 0.8; }
+  100% { transform: scale(2.05); opacity: 0; }
+}
+@keyframes chat-tasks-spark-burst {
+  0% { transform: rotate(var(--spark-angle, 0deg)) translate3d(0, -3px, 0) scale(0.5); opacity: 0; }
+  22% { opacity: 1; transform: rotate(var(--spark-angle, 0deg)) translate3d(0, -8px, 0) scale(1.1); }
+  100% { transform: rotate(var(--spark-angle, 0deg)) translate3d(0, -13px, 0) scale(0.2); opacity: 0; }
+}
+@keyframes chat-tasks-group-pulse-resolved {
+  0% { background-color: transparent; }
+  20% { background-color: color-mix(in oklab, var(--success) 20%, transparent); }
+  100% { background-color: transparent; }
+}
+@keyframes chat-tasks-group-pulse-needs-you {
+  0% { background-color: transparent; }
+  20% { background-color: color-mix(in oklab, var(--warning) 22%, transparent); }
+  100% { background-color: transparent; }
+}
+@keyframes chat-tasks-group-pulse-added {
+  0% { background-color: transparent; }
+  20% { background-color: color-mix(in oklab, var(--interactive) 16%, transparent); }
+  100% { background-color: transparent; }
+}
+@keyframes chat-tasks-count-flash-resolved {
+  0% { background-color: transparent; }
+  22% { background-color: color-mix(in oklab, var(--success) 22%, transparent); }
+  100% { background-color: transparent; }
+}
+@keyframes chat-tasks-count-flash-needs-you {
+  0% { background-color: transparent; }
+  22% { background-color: color-mix(in oklab, var(--warning) 24%, transparent); }
+  100% { background-color: transparent; }
+}
+@keyframes chat-tasks-count-flash-working {
+  0% { background-color: transparent; }
+  22% { background-color: color-mix(in oklab, var(--interactive) 18%, transparent); }
+  100% { background-color: transparent; }
+}
+@keyframes chat-tasks-count-text-resolved-a {
+  0% { color: var(--muted-foreground); }
+  22% { color: var(--success); }
+  100% { color: var(--muted-foreground); }
+}
+@keyframes chat-tasks-count-text-resolved-b {
+  0% { color: var(--muted-foreground); }
+  22% { color: var(--success); }
+  100% { color: var(--muted-foreground); }
+}
+@keyframes chat-tasks-count-text-needs-you-a {
+  0% { color: var(--muted-foreground); }
+  22% { color: var(--warning); }
+  100% { color: var(--muted-foreground); }
+}
+@keyframes chat-tasks-count-text-needs-you-b {
+  0% { color: var(--muted-foreground); }
+  22% { color: var(--warning); }
+  100% { color: var(--muted-foreground); }
+}
+@keyframes chat-tasks-count-text-working-a {
+  0% { color: var(--muted-foreground); }
+  22% { color: var(--interactive); }
+  100% { color: var(--muted-foreground); }
+}
+@keyframes chat-tasks-count-text-working-b {
+  0% { color: var(--muted-foreground); }
+  22% { color: var(--interactive); }
+  100% { color: var(--muted-foreground); }
+}
+@keyframes chat-tasks-delta-float {
+  0% { opacity: 0; transform: translate3d(0, -30%, 0) scale(0.75); }
+  22% { opacity: 1; transform: translate3d(0, -65%, 0) scale(1.06); }
+  100% { opacity: 0; transform: translate3d(0, -130%, 0) scale(0.92); }
+}
+@keyframes chat-tasks-detail-enter {
+  from { opacity: 0; transform: translate3d(var(--chat-tasks-motion-detail-travel, 20px), 0, 0) scale(0.986); }
+  to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+@keyframes chat-tasks-list-return {
+  from { opacity: 0.52; transform: translate3d(calc(var(--chat-tasks-motion-detail-travel, 20px) * -0.45), 0, 0) scale(0.992); }
+  to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
+}
+[data-reduced-motion="true"] .chat-tasks-chevron,
+[data-reduced-motion="true"] .coordinator-created-task-list,
+[data-reduced-motion="true"] .coordinator-created-task-list [data-status-icon-slot="true"],
+[data-reduced-motion="true"] .chat-tasks-group-trigger,
+[data-reduced-motion="true"] .chat-tasks-count-pill { transition: none; transform: none; }
+[data-reduced-motion="true"] .chat-tasks-row-wash,
+[data-reduced-motion="true"] .chat-tasks-row-wash::before,
+[data-reduced-motion="true"] .chat-tasks-done-ring,
+[data-reduced-motion="true"] .chat-tasks-attention-ring,
+[data-reduced-motion="true"] .chat-tasks-done-spark,
+[data-reduced-motion="true"] .chat-tasks-group-pulse,
+[data-reduced-motion="true"] .chat-tasks-group-pulse::before,
+[data-reduced-motion="true"] .chat-tasks-count-pill-flash,
+[data-reduced-motion="true"] .chat-tasks-count-digits,
+[data-reduced-motion="true"] .chat-tasks-count-delta,
+[data-reduced-motion="true"] .chat-tasks-detail-enter,
+[data-reduced-motion="true"] .chat-tasks-list-return { animation: none; }
 @keyframes coordinator-task-arrive { from { opacity: 0; transform: translateY(var(--coordinator-task-arrive-distance)); } to { opacity: 1; transform: none; } }
 @keyframes coordinator-task-gather { from { opacity: 0; } 20%, 45% { opacity: 1; } to { opacity: 0; } }
 @keyframes coordinator-task-light-pass { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
@@ -7055,6 +7399,23 @@ html:where(:not([data-ui-refresh])):not(.dark) .coordinator-sidebar {
   .coordinator-task-commitment[data-motion] { animation: none; }
   .coordinator-task-commitment > .coordinator-task-light { display: none; }
   .coordinator-created-task, .coordinator-decision-receipt { transition: none; }
+  .chat-tasks-chevron,
+  .coordinator-created-task-list,
+  .coordinator-created-task-list [data-status-icon-slot="true"],
+  .chat-tasks-group-trigger,
+  .chat-tasks-count-pill { transition: none; transform: none; }
+  .chat-tasks-row-wash,
+  .chat-tasks-row-wash::before,
+  .chat-tasks-done-ring,
+  .chat-tasks-attention-ring,
+  .chat-tasks-done-spark,
+  .chat-tasks-group-pulse,
+  .chat-tasks-group-pulse::before,
+  .chat-tasks-count-pill-flash,
+  .chat-tasks-count-digits,
+  .chat-tasks-count-delta,
+  .chat-tasks-detail-enter,
+  .chat-tasks-list-return { animation: none; }
 }
 
 /* Agent detail page (Refine-v2): inside a filled panel, controls step up from

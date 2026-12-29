@@ -208,3 +208,21 @@ describe("queued run retired by reassignment before it started (full cohort 3)",
     expect(churn.checks.find(check => check.id === "catalog-superseded-queued-runs")?.passed).toBe(false);
   });
 });
+
+describe("lead-owned tasks under the settled-source policy", () => {
+  const run = (id: string, issueId: string, extra: Record<string, unknown> = {}) => ({ id, companyId: "company", agentId: "ceo", status: "succeeded", runtimeMode: "native", contextSnapshot: { issueId, ...extra } }) as never;
+  const grade = (runs: never[], leadOwnedTasks?: true) => gradeChatCatalogRuns({ ...scope, source: scope.source as never, runs,
+    implementation: { expectedRunCount: 4, minimumRunCount: 2, runPolicy: { kind: "source-settled-with-active-work", maximumActiveWorkerRuns: 1, ...(leadOwnedTasks ? { leadOwnedTasks } : {}) } } }).passed;
+  const report = run("report", "source", { wakeReason: "chat_task_completed", wakeSource: "automation", chatCompletionDeliveryIds: ["d"], chatCompletionUpdates: [{ id: "page" }] });
+  it("admits the lead's own separate task only where a case declares it", () => {
+    const runs = [run("reply", "source"), run("answer", "source"), run("build", "page")];
+    expect(grade(runs, true)).toBe(true); expect(grade(runs)).toBe(false); expect(grade([...runs, report], true)).toBe(true);
+  });
+  it("still bounds active work, total runs and unsettled chat turns", () => {
+    const active = (id: string, issueId: string) => ({ ...(run(id, issueId) as object), status: "running" }) as never;
+    expect(grade([run("reply", "source"), active("build", "page")], true)).toBe(true);
+    expect(grade([run("reply", "source"), active("build", "page"), active("other", "second")], true)).toBe(false);
+    expect(grade([run("reply", "source"), active("answer", "source")], true)).toBe(false);
+    expect(grade([run("reply", "source"), run("answer", "source"), run("a", "page"), run("b", "page"), run("c", "page")], true)).toBe(false);
+  });
+});

@@ -105,7 +105,6 @@ const originalClockExecutionIds = new Set([
   "chat-features.runner-opencode.local.instance-operations.backup-and-restore",
   "chat-features.runner-opencode.local.instance-operations.restart-service",
   "chat-features.runner-opencode.local.routines.webhook-trigger",
-  "chat-features.runner-opencode.local.status-cards.explain-card",
   "chat-features.runner-opencode.local.secrets.configure-company-secret",
   "chat-features.runner-opencode.local.teams.configure-team",
   "chat-features.runner-opencode.local.steering.interrupt-with-direction",
@@ -144,6 +143,8 @@ export type ChatCatalogRunPolicy =
        * The case oracle must bind every run above the minimum to a declared role. */
       maximumTerminalStatusCounts?: Partial<Record<ChatCatalogTerminalRunStatus, number>> }
   | { kind: "source-settled-with-active-work"; maximumActiveWorkerRuns: number;
+      /** The lead may also run its own separate tasks. The case oracle must bind each of them. */
+      leadOwnedTasks?: true;
       expectedWorkerCancellation?: "owned-task-reassignment" };
 export interface ChatCatalogExpectedWorkerCancellation {
   runId: string; taskId: string; workerId: string; sourceRunId: string;
@@ -156,6 +157,8 @@ export interface ChatCatalogSetupPolicy {
 }
 export type ChatCatalogQueryBinding = { catalogToken: string; stateKey: string } & (
   | { resourceKind: "issue"; valueField: "identifier" }
+  /** The address of a task that no longer exists, pasted after the words that refer to it. */
+  | { resourceKind: "removed-issue-link"; valueField: "url" }
   | { resourceKind: "project-repository"; valueField: "fullName" }
   | { resourceKind: "agentmail-recipient"; valueField: "email" }
 );
@@ -255,6 +258,8 @@ export function chatCatalogAllowsHumanQuestionAnswer(scenarioId: string): boolea
   // tasks.ambiguous-task: the person can answer the clarification by choosing one of the card's saved options.
   return ["secrets.personal-secret", "secrets.configure-company-secret", "tasks.ambiguous-task"].includes(scenarioId);
 }
+/** The message box saves a typed address as a link to itself, "[address](address)". That is still the text the person typed. */
+const withoutAutolinks = (text: string) => text.replace(/\[([^\]\s]+)\]\(<?([^)\s>]+)>?\)/g, (link, label, address) => label === address ? address : link).trim();
 export function chatCatalogHumanHistoryMatches(input: {
   implementation: Pick<ChatCatalogCase, "setupHumanMessageCount" | "expectedHumanMessageCount" | "queryOutcome"> & Partial<Pick<ChatCatalogCase, "scenarioId" | "optionalCompanySecretBindingApproval">>;
   questionAnswer?: ChatCatalogVerifiedHumanQuestionAnswer;
@@ -274,7 +279,7 @@ export function chatCatalogHumanHistoryMatches(input: {
     && input.boundary.runIds.every(id => input.runIds.includes(id))
     && (input.implementation.queryOutcome === "rejected"
       ? input.human.length === count
-      : input.human[count]?.body.trim() === input.renderedQuery.trim()
+      : withoutAutolinks(input.human[count]?.body ?? "") === withoutAutolinks(input.renderedQuery)
         && input.human.length + (input.questionAnswer ? 1 : 0) === (input.implementation.expectedHumanMessageCount ?? 1));
 }
 

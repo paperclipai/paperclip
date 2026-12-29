@@ -133,6 +133,10 @@ describeAttentionEmbeddedPostgres("attentionService summary SWR lifecycle", () =
       .update(heartbeatRuns)
       .set({ nextEventSeq: sql`${heartbeatRuns.nextEventSeq} + 1`, updatedAt: new Date(currentNow) })
       .where(eq(heartbeatRuns.id, run!.id)));
+    await db
+      .update(agents)
+      .set({ lifecycleOperation: sql`${agents.lifecycleOperation}`, updatedAt: new Date(currentNow) })
+      .where(eq(agents.id, agent!.id));
 
     currentNow += 500;
     const warmTiming = createAttentionReadTiming();
