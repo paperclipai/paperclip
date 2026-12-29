@@ -1832,7 +1832,24 @@ function runtimePort(
         : structuredClone(goalState.capability);
     },
     backgroundTaskState() {
-      return providerCycles?.cycles.backgroundTasks() ?? null;
+      if (
+        providerProcessLost ||
+        runtimeClosed ||
+        runtimeCloseAttempt !== undefined ||
+        extensionBoundary.active !== null
+      ) {
+        return null;
+      }
+      if (agent === "claude") {
+        return providerCycles?.cycles.backgroundTasks() ?? null;
+      }
+      if (agent === "grok") {
+        return grokSteering && !grokSteering.hasBackgroundedWork() ? { live: 0 } : null;
+      }
+      if (agent === "copilot" && copilotPolicy?.violation) {
+        return null;
+      }
+      return { live: 0 };
     },
     providerCycles() {
       providerCycles?.cycles.subscribe();

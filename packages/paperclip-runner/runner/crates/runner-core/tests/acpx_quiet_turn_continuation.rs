@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use paperclip_runner_core::acpx_provider_session::{
-    AcpxPermissionMode, AcpxProviderSession, AcpxProviderSessionConfig,
+    AcpxPermissionMode, AcpxProviderRuntimePolicy, AcpxProviderSession, AcpxProviderSessionConfig,
+    PiThinkingLevel,
 };
 use paperclip_runner_core::acpx_provider_state::AcpxProviderStateEvent;
 use paperclip_runner_core::acpx_sidecar_transport::AcpxSidecarTransportConfig;
@@ -69,9 +70,10 @@ fn config(scratch: &Path, mode: &str, agent: &str) -> AcpxProviderSessionConfig 
         claude_effort: None,
         grok_effort: None,
         grok_disable_web_search: None,
-        pi_thinking_level: None,
+        pi_thinking_level: (agent == "pi").then_some(PiThinkingLevel::High),
         permission_mode_pinned: true,
-        provider_policy: None,
+        provider_policy: matches!(agent, "antigravity" | "copilot" | "cursor" | "kimi" | "pi")
+            .then_some(AcpxProviderRuntimePolicy { read_only: false }),
         system_instructions: "Complete the supplied task.".to_owned(),
         runtime_context: serde_json::Value::Null,
         tool_set: AuthorizedToolSet {
@@ -112,63 +114,85 @@ fn settle_reused_call(session: &mut AcpxProviderSession, turn_id: &str) {
 
 #[test]
 fn a_quiet_claude_turn_continues_in_process_and_refuses_a_replayed_settled_call() {
-    let scratch = Scratch::new();
-    scratch.background("quiet");
-    let mut session = AcpxProviderSession::start(&config(
-        &scratch.0,
-        "turns-reused-tool-id-terminal",
+    for agent in [
         "claude",
-    ))
-    .unwrap();
-    settle_reused_call(&mut session, "turn-1");
-    let first_pid = session.process_id();
-    assert!(session.can_continue_after_turn());
-    assert!(session.continue_after_quiet_turn());
-    assert!(session.continues_in_process());
+        "antigravity",
+        "grok",
+        "copilot",
+        "kimi",
+        "pi",
+        "codex",
+        "cursor",
+    ] {
+        let scratch = Scratch::new();
+        scratch.background("quiet");
+        let mut session =
+            AcpxProviderSession::start(&config(&scratch.0, "turns-reused-tool-id-terminal", agent))
+                .unwrap();
+        settle_reused_call(&mut session, "turn-1");
+        let first_pid = session.process_id();
+        assert!(session.can_continue_after_turn(), "{agent}");
+        assert!(session.continue_after_quiet_turn(), "{agent}");
+        assert!(session.continues_in_process(), "{agent}");
 
-    session
-        .start_turn("turn-2", "Please continue", &std::env::temp_dir())
-        .unwrap();
-    assert_eq!(session.process_id(), first_pid);
-    assert!(!session.turn_start_replaced_provider());
-    assert!(!session.continues_in_process());
-    let replay = session.poll_event(Duration::from_secs(1)).unwrap_err();
-    assert!(
-        replay
-            .to_string()
-            .contains("provider reused a completed tool call id"),
-        "{replay}"
-    );
-    assert!(session.shutdown("already closed").is_ok());
+        let turn2_started = std::time::Instant::now();
+        session
+            .start_turn("turn-2", "Please continue", &std::env::temp_dir())
+            .unwrap();
+        let turn2_elapsed = turn2_started.elapsed();
+        assert!(
+            turn2_elapsed < Duration::from_millis(50),
+            "{agent} warm turn-2 start_turn took {turn2_elapsed:?}"
+        );
+        eprintln!("warm-turn-2-dispatch agent={agent} elapsed={turn2_elapsed:?}");
+        assert_eq!(session.process_id(), first_pid, "{agent}");
+        assert!(!session.turn_start_replaced_provider(), "{agent}");
+        assert!(!session.continues_in_process(), "{agent}");
+        let replay = session.poll_event(Duration::from_secs(1)).unwrap_err();
+        assert!(
+            replay
+                .to_string()
+                .contains("provider reused a completed tool call id"),
+            "{agent}: {replay}"
+        );
+        assert!(session.shutdown("already closed").is_ok());
+    }
 }
 
 #[test]
 fn live_unknown_or_malformed_background_state_restarts_like_today() {
-    for (mode, agent) in [
-        ("live", "claude"),
-        ("", "claude"),
-        ("malformed", "claude"),
-        ("quiet snapshot-live", "claude"),
-        ("quiet snapshot-unknown", "claude"),
-        ("quiet snapshot-reject", "claude"),
-        ("quiet", "codex"),
+    for (mode, agent, provider_mode) in [
+        ("live", "claude", None),
+        ("", "claude", None),
+        ("malformed", "claude", None),
+        ("quiet snapshot-live", "claude", None),
+        ("quiet snapshot-unknown", "claude", None),
+        ("quiet snapshot-reject", "claude", None),
+        ("quiet", "antigravity", Some("swarm")),
     ] {
         let scratch = Scratch::new();
         scratch.background(mode);
-        let mut session =
-            AcpxProviderSession::start(&config(&scratch.0, "turns-reused-tool-id-terminal", agent))
-                .unwrap();
+        let mut cfg = config(&scratch.0, "turns-reused-tool-id-terminal", agent);
+        cfg.mode = provider_mode.map(str::to_owned);
+        let mut session = AcpxProviderSession::start(&cfg).unwrap();
         settle_reused_call(&mut session, "turn-1");
         let first_pid = session.process_id();
         let snapshot_only = mode.contains("snapshot-");
         assert_eq!(
             session.continue_after_quiet_turn(),
             snapshot_only,
-            "{mode} {agent}"
+            "{mode} {agent} {provider_mode:?}"
         );
         settle_reused_call(&mut session, "turn-2");
-        assert_ne!(session.process_id(), first_pid, "{mode} {agent}");
-        assert!(session.turn_start_replaced_provider(), "{mode} {agent}");
+        assert_ne!(
+            session.process_id(),
+            first_pid,
+            "{mode} {agent} {provider_mode:?}"
+        );
+        assert!(
+            session.turn_start_replaced_provider(),
+            "{mode} {agent} {provider_mode:?}"
+        );
         session.shutdown("test complete").unwrap();
     }
 }

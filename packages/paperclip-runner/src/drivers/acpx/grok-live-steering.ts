@@ -35,6 +35,7 @@ export function createGrokLiveSteering(options: {
   const reads = new SteeredInputReads();
   const runningTools = new Set<string>();
   const runningCommands = new Set<string>();
+  let backgroundedWork = false;
   let betweenCalls = false;
   let sessionId: string | null = null;
   let promptId: unknown;
@@ -67,7 +68,10 @@ export function createGrokLiveSteering(options: {
         break;
       case "interaction_resolved": {
         const commandId = String(update.tool_call_id ?? "");
-        if (sessionId !== null && reads.pending && runningCommands.has(commandId)) options.backgroundCommand(sessionId, commandId);
+        if (sessionId !== null && reads.pending && runningCommands.has(commandId)) {
+          backgroundedWork = true;
+          options.backgroundCommand(sessionId, commandId);
+        }
         break;
       }
     }
@@ -99,6 +103,7 @@ export function createGrokLiveSteering(options: {
         observeUpdate(record(params.update));
       } else if (message.method === "_x.ai/queue/changed"
         && STRAY_TURN_PREFIXES.some((prefix) => String(params.runningPromptId ?? "").startsWith(prefix))) {
+        backgroundedWork = true;
         options.cancelStrayTurn(sessionId);
       }
     },
@@ -106,8 +111,15 @@ export function createGrokLiveSteering(options: {
     turnAnswered: (): boolean => answered,
     steered(): void {
       reads.steered(betweenCalls);
-      if (sessionId !== null) for (const commandId of runningCommands) options.backgroundCommand(sessionId, commandId);
+      if (sessionId !== null) {
+        for (const commandId of runningCommands) {
+          backgroundedWork = true;
+          options.backgroundCommand(sessionId, commandId);
+        }
+      }
     },
+    hasBackgroundedWork: (): boolean =>
+      backgroundedWork || runningTools.size > 0 || runningCommands.size > 0,
     takeReads: (): SteeredInputReadEvent[] => reads.take(),
   };
 }

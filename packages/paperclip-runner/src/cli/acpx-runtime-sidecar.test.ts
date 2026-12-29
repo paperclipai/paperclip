@@ -1480,15 +1480,17 @@ describe("qualified ACPX runtime sidecar", () => {
         const snapshot = await send("session.snapshot", {});
         observed.push({ terminal: (terminal.payload as Record<string, unknown>).backgroundTasks, snapshot: snapshot.backgroundTasks });
       }
-      expect(observed).toEqual(agent === "claude" ? [
+      expect(observed).toEqual([
         { terminal: { live: 0 }, snapshot: { live: 0 } },
-        { terminal: { live: 2 }, snapshot: { live: 2 } },
+        agent === "claude"
+          ? { terminal: { live: 2 }, snapshot: { live: 2 } }
+          : { terminal: undefined, snapshot: undefined },
         { terminal: undefined, snapshot: undefined },
         { terminal: undefined, snapshot: { live: 0 } },
         { terminal: undefined, snapshot: { live: 0 } },
         { terminal: undefined, snapshot: undefined },
         { terminal: undefined, snapshot: undefined },
-      ] : turns.map(() => ({ terminal: undefined, snapshot: undefined })));
+      ]);
     } finally { await sidecar.close(); children.delete(sidecar); rmSync(root, { recursive: true, force: true }); }
   }, 20_000);
 
@@ -2289,6 +2291,112 @@ describe("qualified ACPX runtime sidecar", () => {
       expect(await sidecar.next(frame=>frame.id === 8)).toMatchObject({ok:true,result:{runId:"next-run",turnId:null}});
     } finally {await sidecar.close();children.delete(sidecar);rmSync(root,{recursive:true,force:true});}
   }, 15_000);
+
+  it.each([
+    ["antigravity", "gemini-3.8-pro-high", { providerPolicy: { readOnly: false } }],
+    ["grok", "grok-4.3-beta", {}],
+    ["copilot", "claude-sonnet-4.6", { providerPolicy: { readOnly: false } }],
+    ["kimi", "kimi-k2.5", { providerPolicy: { readOnly: false } }],
+    ["pi", "anthropic/claude-sonnet-4-6", { piThinkingLevel: "high", providerPolicy: { readOnly: false } }],
+    ["claude", "claude-sonnet-5", {}],
+  ] as const)("rebinds a quiet %s sidecar across runs in-process (<50ms, 0 extra spawns) and fails closed when background work is unknown", async (agent, model, extraOpen) => {
+    const root = mkdtempSync(join(tmpdir(), `acpx-quiet-rebind-${agent}-`));
+    const loader = join(root, "provider-loader.mjs"), host = join(root, "quiet-rebind-host.mjs");
+    const baseHost = new URL("../test-support/acpx-blocked-output-host.mjs", import.meta.url).href;
+    writeFileSync(join(root, "bg.json"), JSON.stringify({ live: 0 }));
+    writeFileSync(host, `import { AcpxRuntimeHost as BaseHost } from ${JSON.stringify(baseHost)};
+      import { readFileSync } from "node:fs";
+      import { join } from "node:path";
+      let turnCount = 0;
+      export class AcpxRuntimeHost extends BaseHost {
+        static async open(options) { const h = await BaseHost.open(options); Object.setPrototypeOf(h, this.prototype); return h; }
+        backgroundTaskState() { return JSON.parse(readFileSync(join(process.env.PAPERCLIP_TEST_OUTPUT_ROOT, "bg.json"), "utf8")); }
+        startTurn({ requestId }) {
+          const n = ++turnCount;
+          const handler = this.options.semanticTools.handler;
+          const toolUseId = "toolu_rebind_" + n;
+          let finishResult;
+          const result = new Promise(resolve => { finishResult = resolve; });
+          const events = (async function* () {
+            yield { type: "tool_call", text: "call", tag: "tool_call", toolCallId: toolUseId, title: "mcp__paperclip__call_api", status: "pending" };
+            await handler({ callId: "1", tool: "call_api", arguments: { n }, signal: new AbortController().signal, providerToolUseId: toolUseId });
+            finishResult({ status: "completed", stopReason: "end_turn" });
+          })();
+          return { requestId, promptStarted: Promise.resolve(), result, events };
+        }
+      }`);
+    writeFileSync(loader, `import { registerHooks } from "node:module";
+      import { pathToFileURL } from "node:url";
+      registerHooks({ resolve(specifier, context, next) {
+        if (context.parentURL?.includes("/acpx-runtime-sidecar.") && specifier.endsWith("/runtime-host.js"))
+          return { url: pathToFileURL(${JSON.stringify(host)}).href, shortCircuit: true };
+        return next(specifier, context);
+      } });`);
+    const sidecar = new SidecarProcess({ loader, environment: { PAPERCLIP_TEST_OUTPUT_ROOT: root } });
+    children.add(sidecar);
+    let id = 0;
+    const tools = [{ name: "call_api", description: "Call.", inputSchema: { type: "object" } }];
+    const send = (command: string, params: Record<string, unknown>) => {
+      const reqId = ++id;
+      sidecar.write({ protocolVersion: ACPX_SIDECAR_PROTOCOL_VERSION, id: reqId, command, params });
+      return reqId;
+    };
+    try {
+      sidecar.write(initializeRequest(++id, agent, model));
+      const initReply = await sidecar.next(frame => frame.id === 1);
+      expect(initReply).toMatchObject({ ok: true });
+      const sidecarPid = (initReply.result as { sidecarPid: number }).sidecarPid;
+
+      const openId = send("session.open", {
+        agent, model, runtimeDirectory: root, workingDirectory: root,
+        normalizedSessionId: "quiet-rebind-session", permissionMode: "approve-reads",
+        systemInstructions: "Complete quiet turns.", tools, ...extraOpen,
+      });
+      expect(await sidecar.next(frame => frame.id === openId)).toMatchObject({ ok: true, result: { sidecarPid } });
+
+      const attach1 = send("run.attach", { runId: "run-1", catalogRevision: 1, tools });
+      expect(await sidecar.next(frame => frame.id === attach1)).toMatchObject({ ok: true, result: { runId: "run-1" } });
+
+      const turn1 = send("turn.start", { turnId: "turn-1", message: "First turn." });
+      expect(await sidecar.next(frame => frame.id === turn1)).toMatchObject({ ok: true });
+      const call1 = await sidecar.next(frame => frame.eventType === "runtime.tool_called");
+      expect(call1).toMatchObject({ runId: "run-1", turnId: "turn-1" });
+      const call1Id = (call1.payload as { callId: string }).callId;
+      const resolve1 = send("tool.resolve", { callId: call1Id, turnId: "turn-1", result: { ok: 1 } });
+      expect(await sidecar.next(frame => frame.id === resolve1)).toMatchObject({ ok: true });
+      expect(await sidecar.next(frame => frame.eventType === "runtime.turn_terminal" && frame.turnId === "turn-1"))
+        .toMatchObject({ runId: "run-1", payload: { status: "completed", backgroundTasks: { live: 0 } } });
+
+      const t0 = performance.now();
+      const attach2 = send("run.attach", { runId: "run-2", catalogRevision: 2, tools });
+      expect(await sidecar.next(frame => frame.id === attach2)).toMatchObject({ ok: true, result: { runId: "run-2", catalogRevision: 2 } });
+      expect(performance.now() - t0).toBeLessThan(50);
+
+      const snapId = send("session.snapshot", {});
+      expect(await sidecar.next(frame => frame.id === snapId)).toMatchObject({
+        ok: true,
+        result: { runId: "run-2", turnId: null, backgroundTasks: { live: 0 } },
+      });
+
+      const turn2 = send("turn.start", { turnId: "turn-2", message: "Second warm turn." });
+      expect(await sidecar.next(frame => frame.id === turn2)).toMatchObject({ ok: true });
+      const call2 = await sidecar.next(frame => frame.eventType === "runtime.tool_called");
+      expect(call2).toMatchObject({ runId: "run-2", turnId: "turn-2" });
+      const call2Id = (call2.payload as { callId: string }).callId;
+      expect(call2Id).not.toBe(call1Id);
+      const resolve2 = send("tool.resolve", { callId: call2Id, turnId: "turn-2", result: { ok: 2 } });
+      expect(await sidecar.next(frame => frame.id === resolve2)).toMatchObject({ ok: true });
+      expect(await sidecar.next(frame => frame.eventType === "runtime.turn_terminal" && frame.turnId === "turn-2"))
+        .toMatchObject({ runId: "run-2", payload: { status: "completed", backgroundTasks: { live: 0 } } });
+
+      writeFileSync(join(root, "bg.json"), "null");
+      const attach3 = send("run.attach", { runId: "run-3", catalogRevision: 3, tools });
+      expect(await sidecar.next(frame => frame.id === attach3)).toMatchObject({
+        ok: false,
+        error: { message: "cannot attach another run after this sidecar started a turn" },
+      });
+    } finally { await sidecar.close(); children.delete(sidecar); rmSync(root, { recursive: true, force: true }); }
+  }, 20_000);
 
   it("recovers after malformed input and reports its qualified Codex profile", async () => {
     const sidecar = startSidecar();

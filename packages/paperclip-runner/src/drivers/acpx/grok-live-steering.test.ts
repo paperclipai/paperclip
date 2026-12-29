@@ -115,4 +115,27 @@ describe("Grok live steering", () => {
     grok.steering.observe("inbound", { method: "_x.ai/queue/changed", params: { sessionId: "s1", entries: [], runningPromptId } });
     expect(grok.cancel).toHaveBeenCalledExactlyOnceWith("s1");
   });
+
+  it("latches backgrounded work when a command is backgrounded or a stray turn is cancelled", () => {
+    const quiet = session();
+    expect((quiet.steering as unknown as { hasBackgroundedWork(): boolean }).hasBackgroundedWork()).toBe(false);
+    quiet.tool();
+    expect((quiet.steering as unknown as { hasBackgroundedWork(): boolean }).hasBackgroundedWork()).toBe(true);
+    quiet.toolDone();
+    expect((quiet.steering as unknown as { hasBackgroundedWork(): boolean }).hasBackgroundedWork()).toBe(false);
+
+    const backgrounded = session();
+    backgrounded.callEnded();
+    backgrounded.tool();
+    backgrounded.permitted();
+    backgrounded.steering.steered();
+    backgrounded.toolDone();
+    expect((backgrounded.steering as unknown as { hasBackgroundedWork(): boolean }).hasBackgroundedWork()).toBe(true);
+    backgrounded.steering.begin("s1");
+    expect((backgrounded.steering as unknown as { hasBackgroundedWork(): boolean }).hasBackgroundedWork()).toBe(true);
+
+    const stray = session();
+    stray.steering.observe("inbound", { method: "_x.ai/queue/changed", params: { sessionId: "s1", entries: [], runningPromptId: "task-completed-t1" } });
+    expect((stray.steering as unknown as { hasBackgroundedWork(): boolean }).hasBackgroundedWork()).toBe(true);
+  });
 });
