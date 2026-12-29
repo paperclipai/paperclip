@@ -871,7 +871,7 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
           eq(issueAttachments.companyId, companyId),
           attachmentAuthorCondition,
           ...issueConditions,
-          dedupeWorkProductNotExistsCondition({ kindCondition: dedupeWpKind, pattern: q ?? undefined }),
+          ...(workProductTypes ? [dedupeWorkProductNotExistsCondition({ kindCondition: dedupeWpKind, pattern: q ?? undefined })] : []),
         ];
         const attachmentCursor = groupBy
           ? undefined

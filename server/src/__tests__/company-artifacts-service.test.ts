@@ -481,6 +481,13 @@ describeEmbeddedPostgres("companyArtifactsService", () => {
     expect(await titles({ scope: "library", kind: "image" })).toEqual(["operator-screenshot.png"]);
     expect(await titles({ scope: "library", kind: "file" })).toEqual([]);
     expect(await titles({ scope: "library", q: "reel preview" })).toEqual(["Reel preview"]);
+
+    const [upload] = await db.select().from(issueAttachments).where(eq(issueAttachments.assetId, "15151515-1515-4151-8151-151515151515"));
+    const contentPath = `/api/attachments/${upload.id}/content`;
+    await db.insert(issueWorkProducts).values({ companyId, issueId: upload.issueId, type: "artifact", provider: "paperclip", title: "Shared screenshot", status: "active",
+      metadata: { attachmentId: upload.id, contentType: "image/png", byteSize: 300, contentPath, openPath: contentPath, downloadPath: `${contentPath}?download=1`, originalFilename: "operator-screenshot.png" } });
+    expect(await titles({ kind: "upload" })).toEqual(["operator-screenshot.png"]);
+    expect(await titles({ scope: "library", kind: "image" })).toEqual(["Shared screenshot"]);
   });
 
   it("projects agent-created documents, direct attachments, and work products while excluding noisy sources", async () => {

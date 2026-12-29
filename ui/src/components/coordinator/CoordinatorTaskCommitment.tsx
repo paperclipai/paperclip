@@ -121,8 +121,8 @@ export function CoordinatorTaskMotion({
 }
 
 
-/** A server-confirmed task identity. This is also shared by native create_task
- * handoffs, so both creation paths settle into the same card. */
+/** A server-confirmed task identity as a card row. An accepted suggestion settles
+ * into it, and the conversation's Tasks tab lists it. */
 export function CoordinatorCreatedTaskLink({ task, createdAt }: {
   createdAt?: Date | string | null;
   task: Pick<ConversationTaskHandoff, "issueId" | "identifier" | "title"> & { status?: ConversationTaskHandoff["status"]; groupReason?: string }

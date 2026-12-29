@@ -30,6 +30,10 @@ export function artifactPreviewKind(artifact: CompanyArtifact): ArtifactPreviewK
   return null;
 }
 
+export function artifactExternalUrl(artifact: CompanyArtifact): string | null {
+  return artifact.mediaKind === "pull_request" || artifact.mediaKind === "preview" ? safeNavigableUrl(artifact.url) : null;
+}
+
 const artifactKey = (artifact: CompanyArtifact) => `${artifact.source}:${artifact.id}`;
 
 function TextFilePreview({ artifact, name }: { artifact: CompanyArtifact; name: string }) {
@@ -95,8 +99,8 @@ export function useArtifactPreview() {
   const openTarget = useCallback(
     (artifact: CompanyArtifact, siblings: CompanyArtifact[]): { to?: string; onClick?: () => void } => {
       if (artifactPreviewKind(artifact)) return { onClick: () => open(artifact, siblings) };
-      const pullRequest = artifact.mediaKind === "pull_request" ? safeNavigableUrl(artifact.url) : null;
-      return pullRequest ? { onClick: () => { window.open(pullRequest, "_blank", "noopener,noreferrer"); } } : { to: artifact.href };
+      const external = artifactExternalUrl(artifact);
+      return external ? { onClick: () => { window.open(external, "_blank", "noopener,noreferrer"); } } : { to: artifact.href };
     },
     [open],
   );

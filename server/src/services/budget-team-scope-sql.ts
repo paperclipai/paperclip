@@ -16,7 +16,7 @@ function assertNonNegativeInt(value: number, label: string): string {
   return String(value);
 }
 
-function buildTeamAgentsCteBodySql(companyId: string, teamId: string): SQL {
+export function buildTeamAgentsCteBodySql(companyId: string, teamId: string): SQL {
   return sql`
     select candidate.agent_id
     from (
@@ -39,7 +39,7 @@ function buildTeamAgentsCteBodySql(companyId: string, teamId: string): SQL {
   `;
 }
 
-function buildBlockingUnpricedCostEventSql(): SQL {
+export function buildBlockingUnpricedCostEventSql(): SQL {
   return sql`(
     ce.cost_status = 'unpriced'
     and ce.billing_type <> 'subscription_included'

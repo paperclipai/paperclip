@@ -546,6 +546,15 @@ function followsFastReply(previous?: TaskChatItem) {
   return previous?.kind === "message" && previous.hasContinuation;
 }
 
+/** A created task and a closed request are quiet lines; a run of them reads as one list. */
+function isChatLine(kind: ReturnType<typeof spacingKind> | undefined) {
+  return kind === "task_handoff" || kind === "decision_receipt";
+}
+
+function continuesChatLines(item: TaskChatItem, previous?: TaskChatItem) {
+  return !!previous && isChatLine(spacingKind(item)) && isChatLine(spacingKind(previous));
+}
+
 function taskChatItemSpacingClass(
   current: ReturnType<typeof spacingKind>,
   previous?: TaskChatItem,
@@ -555,6 +564,7 @@ function taskChatItemSpacingClass(
   if (current === "system" && preceding === "system") return "mt-2";
   if (current === "system" || preceding === "system") return "mt-3";
   if (current === "turn" || preceding === "turn") return "mt-3";
+  if (isChatLine(current)) return isChatLine(preceding) ? undefined : "mt-3";
   if (current === "interaction" || preceding === "interaction") return "mt-4";
   return "mt-6";
 }
@@ -688,7 +698,7 @@ export function TaskChatThreadView({
                 }
                 id={item.kind === "message" ? `comment-${item.id}` : undefined}
                 className={cn(
-                  followsFastReply(visibleItems[index - 1]) && "-mt-5",
+                  (followsFastReply(visibleItems[index - 1]) || continuesChatLines(item, visibleItems[index - 1])) && "-mt-5",
                   index > 0 &&
                     item.kind === "interaction" &&
                     item.interaction.status !== "pending" &&

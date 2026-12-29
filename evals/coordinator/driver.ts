@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { Board, type Row } from "./client.js";
-import { FINISHED, handedOff } from "./metrics.js";
+import { answerTo, FINISHED, handedOff } from "./metrics.js";
 import type { Scenario, Step, Trace, TraceTask, WaitFor } from "./types.js";
 
 const POLL_MS = 1_000;
@@ -129,11 +129,7 @@ function reached(trace: Trace, state: WaitFor): boolean {
 function replyTarget(trace: Trace, step: Step, steps: Map<string, string>) {
   if (step.replyTo) return [...steps].find(([, key]) => key === step.replyTo)?.[0];
   if (!step.replyToAnswerOf) return undefined;
-  const asked = trace.messages.find(message => message.step === step.replyToAnswerOf);
-  if (!asked) return undefined;
-  const task = trace.tasks.find(entry => entry.sourceMessageId === asked.id);
-  const about = trace.messages.filter(message => message.actor === "agent" && task && message.body.includes(task.identifier));
-  return about.find(message => !trace.tasks.some(other => other !== task && message.body.includes(other.identifier)))?.id ?? asked.id;
+  return answerTo(trace, step.replyToAnswerOf);
 }
 
 function empty(scenario: Scenario, options: { provider: Provider; label: string }, startedAt: number, chatId: string): Trace {

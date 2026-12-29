@@ -215,6 +215,8 @@ When you are asked to fix a bug, attempt to use test-driven development and prov
 
 Fill in every section of [`.github/PULL_REQUEST_TEMPLATE.md`](.github/PULL_REQUEST_TEMPLATE.md), however you create the pull request. Do not write an ad-hoc body. See "PR Requirements" in `CONTRIBUTING.md` for the details and thinking-path examples.
 
+Every push cancels the running CI and restarts the Greptile review. After you open a pull request, wait until both finish on the current head, then fix all their findings in one push.
+
 ## 12. Definition of Done
 
 A change is done when all are true:

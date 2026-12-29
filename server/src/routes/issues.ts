@@ -22134,6 +22134,7 @@ export function issueRoutes(
     const actor = getActorInfo(req);
     if (actor.actorType === "agent" && !actor.runId) throw forbidden("Agent reactions require an authenticated run");
     if (actor.actorType === "user" && !req.body.commentId) throw badRequest("Choose the message to react to");
+    if (!(await assertCrossIssueInfluenceWithinRunCap(req, res, issue, "comment"))) return;
     const { changed, ...result } = await changeCommentReaction(db, {
       companyId: issue.companyId, issueId: issue.id, commentId: req.body.commentId, emoji: req.body.emoji, remove: req.body.remove,
       actor: actor.actorType === "agent" ? { agentId: actor.agentId!, runId: actor.runId! } : { userId: actor.actorId },

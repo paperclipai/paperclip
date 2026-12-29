@@ -43,7 +43,8 @@ export function outcomes(trace: Trace) {
   return handedOff(trace).flatMap(task => {
     const last = task.statuses.at(-1);
     if (!last || !REPORTABLE.has(last.status)) return [];
-    const report = agentMessages(trace).find(message => message.at >= last.at - 2_000 && mentions(message, task));
+    const report = agentMessages(trace).find(message => message.at >= last.at - 2_000 && mentions(message, task) &&
+      !(message.runId && message.runId === task.createdByRunId));
     const card = last.status === "done" ? undefined : trace.cards.find(entry => entry.issueId === task.id && entry.inChat);
     const toldAt = Math.min(report?.at ?? Infinity, card?.at ?? Infinity);
     return [{ task, status: last.status, at: last.at, lagMs: toldAt === Infinity ? null : Math.max(0, toldAt - last.at) }];
@@ -99,4 +100,15 @@ export function universalChecks(trace: Trace, startWithoutAsking: boolean, repor
     { id: "no-repeated-report", passed: metrics.repeatedReports === 0, detail: `${metrics.repeatedReports} repeated completion reports` },
     { id: "settled", passed: !trace.timedOut, detail: trace.timedOut ? "Work was still open at the time limit" : "All work settled" },
   ];
+}
+
+export function answerTo(trace: Trace, step: string): string {
+  const asked = trace.messages.find(message => message.step === step);
+  if (!asked) throw new Error(`The message "${step}" was not sent, so nothing answers it.`);
+  const task = trace.tasks.find(entry => entry.sourceMessageId === asked.id);
+  const result = task && agentMessages(trace).find(message => mentions(message, task) &&
+    !trace.tasks.some(other => other !== task && mentions(message, other)));
+  const answer = result ?? repliesTo(trace, asked).sort((a, b) => a.replyTo.length - b.replyTo.length || a.at - b.at)[0];
+  if (!answer) throw new Error(`No answer to the message "${step}" was found, so the reply has nothing to point at.`);
+  return answer.id;
 }

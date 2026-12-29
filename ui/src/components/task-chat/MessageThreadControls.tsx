@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
+import { createContext, useCallback, useContext, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent, type ReactNode, type RefObject } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type { CommentReaction } from "@paperclipai/shared";
 import { CornerUpLeft, SmilePlus, X } from "lucide-react";
@@ -9,6 +9,7 @@ import { useToastActions } from "@/context/ToastContext";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { patchCommentReactions, toggleReaction } from "@/lib/message-thread";
 import { queryKeys } from "@/lib/queryKeys";
+import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import { MessageConnector } from "./TaskLinkRows";
 import type { TaskChatReplyTarget } from "./task-chat-model";
@@ -19,6 +20,7 @@ const ACTION_BUTTON = "inline-flex h-7 w-7 items-center justify-center rounded-m
 export function createReplyDraft() {
   let target: TaskChatReplyTarget | null = null;
   const attempts = new Map<string, TaskChatReplyTarget | null>();
+  const replayed = new Map<string, string | undefined>();
   const listeners = new Set<() => void>();
   const set = (next: TaskChatReplyTarget | null) => {
     target = next;
@@ -31,7 +33,22 @@ export function createReplyDraft() {
       listeners.add(listener);
       return () => { listeners.delete(listener); };
     },
+    take() {
+      const taken = target;
+      if (taken) set(null);
+      return taken;
+    },
+    restore(taken: TaskChatReplyTarget | null) {
+      if (taken && !target) set(taken);
+    },
+    assign(attemptId: string, taken: TaskChatReplyTarget | null) {
+      attempts.set(attemptId, taken);
+    },
+    replay(attemptId: string, replyToCommentId: string | undefined) {
+      if (!attempts.has(attemptId)) replayed.set(attemptId, replyToCommentId);
+    },
     begin(attemptId: string) {
+      if (replayed.has(attemptId)) return replayed.get(attemptId);
       if (!attempts.has(attemptId)) {
         attempts.set(attemptId, target);
         if (target) set(null);
@@ -51,16 +68,18 @@ interface MessageThreadControl {
   currentUserId: string | null;
   react: (messageId: string, reactions: CommentReaction[], emoji: string) => void;
   nameOf: (actor: CommentReaction["actors"][number]) => string;
+  threadHref?: string;
 }
 
 const MessageThreadContext = createContext<MessageThreadControl | null>(null);
 
-export function useMessageThreadControl({ issueRefs, currentUserId, agentMap, userLabelMap, scope }: {
+export function useMessageThreadControl({ issueRefs, currentUserId, agentMap, userLabelMap, scope, threadHref }: {
   issueRefs: readonly [string, ...string[]];
   currentUserId: string | null;
   agentMap?: ReadonlyMap<string, { name: string }>;
   userLabelMap?: ReadonlyMap<string, string> | null;
   scope: string;
+  threadHref?: string;
 }): MessageThreadControl {
   const queryClient = useQueryClient();
   const { pushToast } = useToastActions();
@@ -88,11 +107,15 @@ export function useMessageThreadControl({ issueRefs, currentUserId, agentMap, us
     if (actor.type === "agent") return agentMap?.get(actor.id)?.name ?? "Agent";
     return actor.id === currentUserId ? "You" : userLabelMap?.get(actor.id) ?? "Someone";
   }, [agentMap, currentUserId, userLabelMap]);
-  return useMemo(() => ({ draft, composerRef, currentUserId, react, nameOf }), [draft, currentUserId, react, nameOf]);
+  return useMemo(() => ({ draft, composerRef, currentUserId, react, nameOf, threadHref }), [draft, currentUserId, react, nameOf, threadHref]);
 }
 
 export function MessageThreadProvider({ control, children }: { control: MessageThreadControl; children: ReactNode }) {
   return <MessageThreadContext.Provider value={control}>{children}</MessageThreadContext.Provider>;
+}
+
+export function useReplyDraft() {
+  return useContext(MessageThreadContext)?.draft;
 }
 
 export function useThreadComposerRef() {
@@ -161,19 +184,27 @@ export function MessageReactions({ messageId, reactions, className }: { messageI
 }
 
 export function MessageReplyLine({ target, side = "left" }: { target: TaskChatReplyTarget; side?: "left" | "right" }) {
-  const line = (
-    <a href={`#comment-${target.id}`} data-testid="task-chat-reply-line"
-      className="flex min-h-7 min-w-0 items-center gap-1.5 rounded-sm text-sm text-muted-foreground no-underline transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-      onClick={(event) => {
-        const message = document.getElementById(`comment-${target.id}`);
-        if (!message) return;
-        event.preventDefault();
-        message.scrollIntoView({ block: "center", behavior: "smooth" });
-      }}>
+  const threadHref = useContext(MessageThreadContext)?.threadHref;
+  const anchor = `#comment-${target.id}`;
+  const props = {
+    "data-testid": "task-chat-reply-line",
+    className: "flex min-h-7 min-w-0 items-center gap-1.5 rounded-sm text-sm text-muted-foreground no-underline transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+    onClick: (event: MouseEvent<HTMLAnchorElement>) => {
+      const message = document.getElementById(`comment-${target.id}`);
+      if (!message) return;
+      event.preventDefault();
+      message.scrollIntoView({ block: "center", behavior: "smooth" });
+    },
+  };
+  const content = (
+    <>
       {target.authorName ? <span className="shrink-0 font-medium">{target.authorName}</span> : null}
       <span className={cn("truncate", ANALYTICS_WORK_CONTENT_CLASS)}>{target.excerpt}</span>
-    </a>
+    </>
   );
+  const line = threadHref
+    ? <Link to={`${threadHref}${anchor}`} disableIssueQuicklook {...props}>{content}</Link>
+    : <a href={anchor} {...props}>{content}</a>;
   return (
     <div className={cn("relative -mb-1 flex max-w-(--pct-85) min-w-0", side === "left" ? "pl-6.5" : "mb-0 pr-10")}>
       <MessageConnector direction="down" side={side} />
