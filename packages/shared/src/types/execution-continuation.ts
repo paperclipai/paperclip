@@ -83,7 +83,10 @@ export interface ExecutionContinuationEnvelope {
   };
   unresolvedInteractionIds: string[];
   coverage: {
-    kind: "full_task_history" | "task_history_delta";
+    kind: "full_task_history" | "task_history_delta" | "bounded_task_history";
+    omittedMessageCount?: number;
+    lastOmittedCommentId?: string | null;
+    truncatedMessageCount?: number;
     baseRunId?: string;
     throughCommentId: string | null;
     summaryThroughCommentId: null;

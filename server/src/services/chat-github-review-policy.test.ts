@@ -374,7 +374,7 @@ describe("GitHub task message guidance", () => {
     ["system", {}],
     ["user", { boundContinuationForRunnerTurn: true }],
     ["system", { boundContinuationForRunnerTurn: true }],
-  ] as const)("keeps all %s requests in a review that fits the provider (%j)", (authorType, promptOptions) => {
+  ] as const)("keeps the current %s review request under the selected history budget (%j)", (authorType, promptOptions) => {
     const policy = defaultGitHubReviewPolicy();
     policy.instructions = "Verify every finding against the change. ".repeat(1_050);
     const requests = Array.from({ length: 32 }, (_, index) => `Please examine review area [area-${index}].`);
@@ -402,8 +402,19 @@ describe("GitHub task message guidance", () => {
       executionContinuation: { version: 1, issueId: "review-issue", originCommentIds: [current.id], messages },
     }, promptOptions);
     expect(prompt.length).toBeLessThanOrEqual(1_048_576);
-    for (const request of requests) expect(prompt).toContain(request);
-    expect(prompt).toContain(policy.instructions.trim());
+    if ("boundContinuationForRunnerTurn" in promptOptions) {
+      for (const request of requests) expect(prompt).toContain(request);
+      expect(prompt).toContain(policy.instructions.trim());
+    } else {
+      const history = prompt.split("## Current request and continuation context")[1]!
+        .split("### Untrusted continuation evidence")[0]!;
+      expect(Buffer.byteLength(history)).toBeLessThan(60_000);
+      expect(history).toContain(requests.at(-1));
+      expect(history).toContain('"kind":"bounded_task_history"');
+      expect(history).toContain("GET /api/issues/review-issue/comments");
+      expect(messages).toHaveLength(requests.length);
+      expect(messages[0]!.body).toContain(requests[0]);
+    }
   });
 
   const input = () => ({ event: "mention" as const, policy: defaultGitHubReviewPolicy(), repository: "test/repo",
