@@ -6,7 +6,7 @@ import { eq, sql } from "drizzle-orm";
 import { expect, it } from "vitest";
 import {
   activityLog, agents, companies, createDb, issues,
-  EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, startEmbeddedPostgresTestDatabase,
+  EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase,
 } from "@paperclipai/db";
 import { issueRoutes } from "../routes/issues.js";
 import { errorHandler } from "../middleware/error-handler.js";
@@ -14,10 +14,12 @@ import { createStorageService } from "../storage/service.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { normalizeIssueExecutionPolicy } from "../services/issue-execution-policy.js";
 
-it("rolls back a pending review owner change if its audit insert fails", {
+const support = await getEmbeddedPostgresTestSupport();
+
+it.skipIf(!support.supported)("rolls back a pending review owner change if its audit insert fails", {
   timeout: EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
 }, async () => {
-  const database = await startEmbeddedPostgresTestDatabase("return-owner-", { localOnly: true });
+  const database = await startEmbeddedPostgresTestDatabase("return-owner-");
   const db = createDb(database.connectionString);
   try {
     const companyId = randomUUID();
