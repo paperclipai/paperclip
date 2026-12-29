@@ -395,6 +395,46 @@ describeEmbeddedPostgres("issue access grant and locked edge routes", { concurre
     ]);
   }, 20_000);
 
+  it("blocks silent bypass for cloud_tenant owners with isInstanceAdmin while preserving audited break-glass", async () => {
+    const fixture = await seedFixture();
+    const cloudOwnerAdminApp = await createApp(db, {
+      type: "board",
+      userId: fixture.adminId,
+      companyIds: [fixture.companyId],
+      source: "cloud_tenant",
+      isInstanceAdmin: true,
+    });
+
+    // Private issue and private project are hidden without explicit break-glass.
+    await request(cloudOwnerAdminApp).get(`/api/issues/${fixture.privateIssueId}`).expect(404);
+    await request(cloudOwnerAdminApp).get(`/api/projects/${fixture.privateProjectId}`).expect(404);
+    const listedIssues = await request(cloudOwnerAdminApp)
+      .get(`/api/companies/${fixture.companyId}/issues`)
+      .expect(200);
+    expect(listedIssues.body.map((issue: { id: string }) => issue.id)).not.toContain(fixture.privateIssueId);
+    const listedProjects = await request(cloudOwnerAdminApp)
+      .get(`/api/companies/${fixture.companyId}/projects`)
+      .expect(200);
+    expect(listedProjects.body.map((project: { id: string }) => project.id)).not.toContain(fixture.privateProjectId);
+
+    // Explicit break-glass still works for company owners/admins and writes audit + notice.
+    const accessed = await request(cloudOwnerAdminApp)
+      .get(`/api/issues/${fixture.privateIssueId}?breakGlass=true`);
+    expect(accessed.status, JSON.stringify(accessed.body)).toBe(200);
+    expect(accessed.body.id).toBe(fixture.privateIssueId);
+
+    const auditRows = await db.select().from(activityLog);
+    expect(auditRows).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        action: "issue.break_glass_read",
+        actorType: "user",
+        actorId: fixture.adminId,
+        entityType: "issue",
+        entityId: fixture.privateIssueId,
+      }),
+    ]));
+  }, 20_000);
+
   it("auto-grants child-subtree access on assignment and keeps it sticky until revoke", async () => {
     const fixture = await seedFixture();
     const ownerApp = await createApp(db, boardActor(fixture.companyId, fixture.ownerId));
