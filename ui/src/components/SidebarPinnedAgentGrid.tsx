@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type MutableRefObject, type RefObject } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type MutableRefObject, type Ref, type RefObject } from "react";
 import { createPortal } from "react-dom";
+import { AnimatePresence, LayoutGroup, motion, useIsPresent, type Transition } from "motion/react";
 import {
   DndContext,
   DragOverlay,
@@ -29,7 +30,7 @@ import type { Sample } from "@paperclipai/shared/cliplab/model";
 import { NavLink } from "@/lib/router";
 import { useSidebar } from "@/context/SidebarContext";
 import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
-import { motionCssValue, motionMilliseconds } from "@/lib/onboarding-motion-tokens";
+import { motionCssValue, motionEase, motionMilliseconds } from "@/lib/onboarding-motion-tokens";
 import {
   DragInertiaTracker,
   applyDragInertiaToSample,
@@ -56,6 +57,8 @@ interface GridMotionTiming {
   baseMs: number;
   settleTotalMs: number;
   easeOutExpo: string;
+  easeOutExpoTuple: [number, number, number, number] | "linear";
+  easeStandardTuple: [number, number, number, number] | "linear";
 }
 
 function readGridMotionTiming(): GridMotionTiming {
@@ -64,7 +67,16 @@ function readGridMotionTiming(): GridMotionTiming {
   const slowMs = motionMilliseconds("--motion-duration-slow");
   const instantMs = motionMilliseconds("--motion-duration-instant");
   const easeOutExpo = motionCssValue("--motion-ease-out-expo");
-  return { fastMs, baseMs, settleTotalMs: instantMs + slowMs, easeOutExpo };
+  const easeOutExpoTuple = motionEase("--motion-ease-out-expo");
+  const easeStandardTuple = motionEase("--motion-ease-standard");
+  return {
+    fastMs,
+    baseMs,
+    settleTotalMs: instantMs + slowMs,
+    easeOutExpo,
+    easeOutExpoTuple,
+    easeStandardTuple,
+  };
 }
 
 const DROP_ANIMATION_SIDE_EFFECTS = defaultDropAnimationSideEffects({
@@ -120,14 +132,19 @@ function makeGridItem(
 /**
  * Builds the top-of-sidebar agent grid items:
  * 1. Includes all explicitly pinned active agents in pin order.
- * 2. Automatically surfaces any other active agent that has an unread message (most recent first).
+ * 2. Automatically surfaces any other active agent that has an unread message
+ *    or is currently being viewed (`activeAgentId`), ordered most recent first.
  */
 export function buildPinnedAgentGridItems(
   pins: readonly string[],
   agents: readonly Agent[],
   chats: readonly AgentGridChatInput[],
+  options?: {
+    activeAgentId?: string | null;
+  },
 ): SidebarPinnedAgentItem[] {
   if (!agents.length) return [];
+  const activeAgentId = options?.activeAgentId ?? null;
   const chatByAgentId = new Map<string, AgentGridChatInput>();
   for (const chat of chats) {
     if (chat.conversationAgentId) chatByAgentId.set(chat.conversationAgentId, chat);
@@ -156,20 +173,20 @@ export function buildPinnedAgentGridItems(
     );
   }
 
-  const unreadEntries: Array<{
+  const ephemeralEntries: Array<{
     agent: Agent;
     pinKey: string;
-    chat: AgentGridChatInput;
+    chat: AgentGridChatInput | undefined;
     updatedAtMs: number;
     index: number;
   }> = [];
   for (const entry of activeAgents) {
     if (includedAgentIds.has(entry.agent.id)) continue;
     const chat = chatByAgentId.get(entry.agent.id);
-    if (!chat) continue;
-    const hasUnread = Boolean(chat.isUnreadForMe) || (chat.unreadMessageCount ?? 0) > 0;
-    if (!hasUnread) continue;
-    unreadEntries.push({
+    const hasUnread = Boolean(chat?.isUnreadForMe) || (chat?.unreadMessageCount ?? 0) > 0;
+    const isActive = Boolean(activeAgentId && entry.agent.id === activeAgentId);
+    if (!hasUnread && !isActive) continue;
+    ephemeralEntries.push({
       agent: entry.agent,
       pinKey: entry.pinKey,
       chat,
@@ -177,8 +194,8 @@ export function buildPinnedAgentGridItems(
       index: entry.index,
     });
   }
-  unreadEntries.sort((a, b) => b.updatedAtMs - a.updatedAtMs || a.index - b.index);
-  for (const entry of unreadEntries) {
+  ephemeralEntries.sort((a, b) => b.updatedAtMs - a.updatedAtMs || a.index - b.index);
+  for (const entry of ephemeralEntries) {
     includedAgentIds.add(entry.agent.id);
     items.push(
       makeGridItem(entry.pinKey, entry.agent, entry.chat, {
@@ -316,31 +333,40 @@ function DraggedAgentTileOverlay({
 }
 
 function SortableAgentGridTile({
+  ref,
   item,
   canPin,
   isAnyDragging,
+  disableLayoutAnimation,
   justDropped,
   prefersReducedMotion,
   idleSettleMs,
   sortableTransition,
+  tileTransition,
+  exitTransition,
   shouldSuppressClick,
   onPin,
   onUnpin,
   onNavigate,
 }: {
+  ref?: Ref<HTMLDivElement>;
   item: SidebarPinnedAgentItem;
   canPin: boolean;
   isAnyDragging: boolean;
+  disableLayoutAnimation: boolean;
   justDropped: boolean;
   prefersReducedMotion: boolean;
   idleSettleMs: number;
   sortableTransition: { duration: number; easing: string } | null;
+  tileTransition: Transition;
+  exitTransition: Transition;
   shouldSuppressClick: () => boolean;
   onPin: (key: string) => void;
   onUnpin: (key: string) => void;
   onNavigate: () => void;
 }) {
-  const canDrag = canPin && item.isPinned;
+  const isPresent = useIsPresent();
+  const canDrag = canPin && item.isPinned && isPresent;
   const [tooltipOpen, setTooltipOpen] = useState(false);
   const [prevRunning, setPrevRunning] = useState(item.isRunning);
   const [settlingToIdle, setSettlingToIdle] = useState(false);
@@ -376,6 +402,17 @@ function SortableAgentGridTile({
   }, [canAnimateCharacter, idleSettleMs, item.isRunning, settlingToIdle]);
 
   const useLiveWorkingCharacter = canAnimateCharacter && (item.isRunning || settlingToIdle || justStoppedRunning);
+  const setWrapperRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      sortable.setNodeRef(node);
+      if (typeof ref === "function") {
+        ref(node);
+      } else if (ref) {
+        ref.current = node;
+      }
+    },
+    [sortable.setNodeRef, ref],
+  );
   const unreadLabel =
     item.unreadCount > 0
       ? `${item.unreadCount} unread ${item.unreadCount === 1 ? "message" : "messages"} from ${item.agent.name}`
@@ -383,43 +420,62 @@ function SortableAgentGridTile({
         ? `Unread messages from ${item.agent.name}`
         : undefined;
 
-  const style: CSSProperties = {
-    transform: CSS.Transform.toString(sortable.transform),
-    transition: prefersReducedMotion ? undefined : sortable.transition,
-  };
+  const sortableTransform = CSS.Transform.toString(sortable.transform);
+  const style: CSSProperties | undefined =
+    isAnyDragging && (sortableTransform || sortable.transition)
+      ? {
+          transform: sortableTransform,
+          transition: prefersReducedMotion ? undefined : sortable.transition,
+        }
+      : undefined;
 
   return (
-    <div
-      ref={sortable.setNodeRef}
+    <motion.div
+      ref={setWrapperRef}
+      layout={disableLayoutAnimation ? false : "position"}
+      initial={prefersReducedMotion ? false : { opacity: 0, scale: 0.92 }}
+      animate={{ opacity: 1, scale: 1 }}
+      exit={
+        prefersReducedMotion
+          ? { opacity: 0, transition: { duration: 0 } }
+          : { opacity: 0, scale: 0.92, transition: exitTransition }
+      }
+      transition={tileTransition}
       style={style}
       data-slot="pinned-agent-tile-wrapper"
+      data-agent-id={item.agent.id}
+      data-pinned={item.isPinned ? "true" : "false"}
+      data-exiting={isPresent ? undefined : "true"}
       data-just-dropped={justDropped ? "true" : undefined}
+      aria-hidden={isPresent ? undefined : true}
+      inert={!isPresent || undefined}
       {...(canDrag ? sortable.attributes : undefined)}
       {...(canDrag ? sortable.listeners : undefined)}
-      onDragStart={canDrag ? (event) => event.preventDefault() : undefined}
+      onDragStartCapture={canDrag ? (event) => event.preventDefault() : undefined}
       className={cn(
         "group/agent-tile relative min-w-0",
         canDrag && "select-none",
+        !isPresent && "pointer-events-none",
         sortable.isDragging && "rounded-lg bg-sidebar-accent/40 opacity-25",
         justDropped && !prefersReducedMotion && "pinned-agent-tile-settle",
       )}
     >
       <Tooltip
-        open={isAnyDragging ? false : tooltipOpen}
-        onOpenChange={(next) => setTooltipOpen(isAnyDragging ? false : next)}
+        open={isAnyDragging || !isPresent ? false : tooltipOpen}
+        onOpenChange={(next) => setTooltipOpen(isAnyDragging || !isPresent ? false : next)}
       >
         <TooltipTrigger asChild>
           <NavLink
             to={item.to}
             draggable={false}
             onClick={(event) => {
-              if (shouldSuppressClick()) {
+              if (!isPresent || shouldSuppressClick()) {
                 event.preventDefault();
                 return;
               }
               onNavigate();
             }}
-            data-slot="pinned-agent-tile"
+            data-slot={isPresent ? "pinned-agent-tile" : "pinned-agent-tile-exiting"}
             data-agent-id={item.agent.id}
             className={cn(
               "flex w-full min-w-0 flex-col items-center gap-1 rounded-lg px-1 pt-2 pb-1.5 text-center text-muted-foreground transition-colors outline-none hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-ring aria-[current=page]:bg-sidebar-accent aria-[current=page]:text-sidebar-accent-foreground aria-[current=page]:ring-1 aria-[current=page]:ring-border",
@@ -471,7 +527,7 @@ function SortableAgentGridTile({
         />
       ) : null}
 
-      {canPin && item.isPinned && !isAnyDragging && (
+      {canPin && item.isPinned && !isAnyDragging && isPresent && (
         <button
           type="button"
           aria-label={`Unpin ${item.agent.name}`}
@@ -489,7 +545,7 @@ function SortableAgentGridTile({
         </button>
       )}
 
-      {canPin && !item.isPinned && !isAnyDragging && (
+      {canPin && !item.isPinned && !isAnyDragging && isPresent && (
         <button
           type="button"
           aria-label={`Pin ${item.agent.name}`}
@@ -506,7 +562,7 @@ function SortableAgentGridTile({
           <Pin aria-hidden className="size-3" />
         </button>
       )}
-    </div>
+    </motion.div>
   );
 }
 
@@ -661,6 +717,53 @@ export function SidebarPinnedAgentGrid({
           },
     [prefersReducedMotion, motionTiming.baseMs, motionTiming.easeOutExpo],
   );
+  const tileTransition = useMemo<Transition>(
+    () =>
+      prefersReducedMotion
+        ? { duration: 0 }
+        : {
+            duration: motionTiming.baseMs / 1000,
+            ease: motionTiming.easeOutExpoTuple,
+            layout: {
+              duration: motionTiming.baseMs / 1000,
+              ease: motionTiming.easeOutExpoTuple,
+            },
+          },
+    [prefersReducedMotion, motionTiming.baseMs, motionTiming.easeOutExpoTuple],
+  );
+  const exitTransition = useMemo<Transition>(
+    () =>
+      prefersReducedMotion
+        ? { duration: 0 }
+        : {
+            duration: motionTiming.fastMs / 1000,
+            ease: motionTiming.easeStandardTuple,
+          },
+    [prefersReducedMotion, motionTiming.fastMs, motionTiming.easeStandardTuple],
+  );
+  const layoutTransition = useMemo<Transition>(
+    () =>
+      prefersReducedMotion
+        ? { duration: 0 }
+        : {
+            layout: {
+              duration: motionTiming.baseMs / 1000,
+              ease: motionTiming.easeOutExpoTuple,
+            },
+          },
+    [prefersReducedMotion, motionTiming.baseMs, motionTiming.easeOutExpoTuple],
+  );
+  const [wasNonEmpty, setWasNonEmpty] = useState(items.length > 0);
+  if (items.length > 0 && !wasNonEmpty) {
+    setWasNonEmpty(true);
+  } else if (items.length === 0 && wasNonEmpty && prefersReducedMotion) {
+    setWasNonEmpty(false);
+  }
+  const handleExitComplete = useCallback(() => {
+    if (items.length === 0) {
+      setWasNonEmpty(false);
+    }
+  }, [items.length]);
   const handleScroll = useScrollbarWhileScrolling();
   const sensors = useSensors(
     useSensor(MouseSensor, { activationConstraint: { distance: 6 } }),
@@ -822,7 +925,7 @@ export function SidebarPinnedAgentGrid({
     armPostDragClickGuard("settling");
   }
 
-  if (items.length === 0) {
+  if (items.length === 0 && !wasNonEmpty) {
     if (!canPin || availableAgents.length === 0) return null;
     return (
       <div className="mx-2 mb-1.5" data-slot="pinned-agent-grid-empty">
@@ -845,6 +948,7 @@ export function SidebarPinnedAgentGrid({
   }
 
   const isAnyDragging = activeDragKey !== null;
+  const disableLayoutAnimation = prefersReducedMotion || isAnyDragging || justDroppedKey !== null;
 
   return (
     <section
@@ -865,47 +969,61 @@ export function SidebarPinnedAgentGrid({
           onDragCancel={handleDragCancel}
         >
           <SortableContext items={visiblePinnedKeys} strategy={rectSortingStrategy}>
-            <div className="grid grid-cols-(--sidebar-pinned-agent-grid-cols) gap-1">
-              {visibleItems.map((item) => (
-                <SortableAgentGridTile
-                  key={item.key}
-                  item={item}
-                  canPin={canPin}
-                  isAnyDragging={isAnyDragging}
-                  justDropped={justDroppedKey === item.key}
-                  prefersReducedMotion={prefersReducedMotion}
-                  idleSettleMs={motionTiming.fastMs}
-                  sortableTransition={sortableTransition}
-                  shouldSuppressClick={shouldSuppressClick}
-                  onPin={onPin}
-                  onUnpin={onUnpin}
-                  onNavigate={handleNavigate}
-                />
-              ))}
-              {canPin && availableAgents.length > 0 && (
-                <PinAgentFlyout
-                  availableAgents={availableAgents}
-                  onPin={onPin}
-                  isMobile={isMobile}
-                  trigger={
-                    <button
-                      type="button"
-                      aria-label="Pin agent"
-                      title="Pin agent"
-                      data-slot="pin-agent-tile"
-                      className="flex w-full min-w-0 flex-col items-center gap-1 rounded-lg px-1 pt-2 pb-1.5 text-center text-muted-foreground transition-colors outline-none hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-ring"
-                    >
-                      <span className="inline-flex size-12 items-center justify-center rounded-xl border border-dashed border-border bg-sidebar-accent/30">
-                        <Plus aria-hidden className="size-4" />
-                      </span>
-                      <span className="w-full truncate text-(length:--text-micro) font-medium leading-tight">
-                        Add
-                      </span>
-                    </button>
-                  }
-                />
-              )}
-            </div>
+            <LayoutGroup id="sidebar-pinned-agent-grid">
+              <div className="relative grid grid-cols-(--sidebar-pinned-agent-grid-cols) gap-1">
+                <AnimatePresence initial={false} mode="popLayout" onExitComplete={handleExitComplete}>
+                  {visibleItems.map((item) => (
+                    <SortableAgentGridTile
+                      key={item.key}
+                      item={item}
+                      canPin={canPin}
+                      isAnyDragging={isAnyDragging}
+                      disableLayoutAnimation={disableLayoutAnimation}
+                      justDropped={justDroppedKey === item.key}
+                      prefersReducedMotion={prefersReducedMotion}
+                      idleSettleMs={motionTiming.fastMs}
+                      sortableTransition={sortableTransition}
+                      tileTransition={tileTransition}
+                      exitTransition={exitTransition}
+                      shouldSuppressClick={shouldSuppressClick}
+                      onPin={onPin}
+                      onUnpin={onUnpin}
+                      onNavigate={handleNavigate}
+                    />
+                  ))}
+                </AnimatePresence>
+                {canPin && availableAgents.length > 0 && (
+                  <motion.div
+                    key="pin-agent-tile"
+                    layout={disableLayoutAnimation ? false : "position"}
+                    transition={layoutTransition}
+                    data-slot="pin-agent-tile"
+                    className="min-w-0"
+                  >
+                    <PinAgentFlyout
+                      availableAgents={availableAgents}
+                      onPin={onPin}
+                      isMobile={isMobile}
+                      trigger={
+                        <button
+                          type="button"
+                          aria-label="Pin agent"
+                          title="Pin agent"
+                          className="flex w-full min-w-0 flex-col items-center gap-1 rounded-lg px-1 pt-2 pb-1.5 text-center text-muted-foreground transition-colors outline-none hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                        >
+                          <span className="inline-flex size-12 items-center justify-center rounded-xl border border-dashed border-border bg-sidebar-accent/30">
+                            <Plus aria-hidden className="size-4" />
+                          </span>
+                          <span className="w-full truncate text-(length:--text-micro) font-medium leading-tight">
+                            Add
+                          </span>
+                        </button>
+                      }
+                    />
+                  </motion.div>
+                )}
+              </div>
+            </LayoutGroup>
           </SortableContext>
           {typeof document !== "undefined"
             ? createPortal(
