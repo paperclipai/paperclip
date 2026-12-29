@@ -4808,8 +4808,8 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       return;
     }
     setOpenRecord({ issueId: issue.id, id, title, requestId: Date.now() });
-    openTaskSidePanel();
     if (isMobile) setMobilePropsOpen(true);
+    else openTaskSidePanel();
   }, [issue?.id, openTaskSidePanel, isMobile]);
   const handlePanelTaskOpened = useCallback(() => setOpenPanelTask(null), []);
   const handleOpenTaskInPanel = useCallback((target: TaskPanelPeekTarget) => {
@@ -4819,8 +4819,8 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       return;
     }
     setOpenPanelTask({ issueId: issue.id, taskRef: target.taskRef, title: target.title, requestId: Date.now() });
-    openTaskSidePanel();
     if (isMobile) setMobilePropsOpen(true);
+    else openTaskSidePanel();
   }, [issue?.id, openTaskSidePanel, isMobile]);
   const tasksOpenInSidePanel = isEmbeddedPanel
     ? embeddedPanel?.opensTasksOnClick !== false
@@ -4842,8 +4842,8 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       return;
     }
     setOpenAttachment({ issueId: issue.id, id, title, requestId: Date.now() });
-    openTaskSidePanel();
     if (isMobile) setMobilePropsOpen(true);
+    else openTaskSidePanel();
   }, [issue?.id, openTaskSidePanel, isMobile]);
   const decisionAttachmentOpened = useRef<string | null>(null);
   useEffect(() => {
@@ -4934,8 +4934,8 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
       if (revealedPluginPanels.current.has(key)) continue;
       revealedPluginPanels.current.add(key);
       if (dismissedPluginPanelKeys.current.has(key)) continue;
-      openTaskSidePanel();
       if (isMobile) setMobilePropsOpen(true);
+      else openTaskSidePanel();
     }
   }, [isEmbeddedPanel, pluginPanels, taskPanelAccountScope, issue?.companyId, issue?.id, openTaskSidePanel, isMobile]);
   const browserQuery = useTaskBrowsers(postPaintReady ? issue?.id : undefined, postPaintReady ? issue?.companyId : undefined);
@@ -4943,8 +4943,8 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     useBrowserArrivals(currentUserId ?? "anonymous", isEmbeddedPanel ? undefined : issue?.id, browserQuery.data);
   useEffect(() => {
     if (isEmbeddedPanel || !openBrowserId) return;
-    openTaskSidePanel();
     if (isMobile) setMobilePropsOpen(true);
+    else openTaskSidePanel();
   }, [isEmbeddedPanel, openBrowserId, openTaskSidePanel, isMobile]);
   const handleOpenSkill = useCallback((skillId: string, name: string) => {
     if (embeddedPanelRef.current) {
@@ -4957,8 +4957,8 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     );
     setOpenSkill(next.skill);
     setPanelBeforePlanOverrideIssueId(next.panelBeforePlanOverrideIssueId);
-    setPanelVisible(true);
     if (isMobile) setMobilePropsOpen(true);
+    else setPanelVisible(true);
   }, [isMobile, issue?.id, panelBeforePlanOverrideIssueId, setPanelVisible, suppressPanelUntilPlan]);
   const registerArtifactTab = useCallback(() => {
     if (!issue?.id) return;

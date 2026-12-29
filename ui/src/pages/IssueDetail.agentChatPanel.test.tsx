@@ -109,6 +109,7 @@ const testState = vi.hoisted(() => ({
   coordinator: false,
   isMobile: false,
   userId: "user-1",
+  comments: [] as Array<Record<string, unknown>>,
   liveRuns: [] as Array<Record<string, unknown>>,
   cancelledRunIds: [] as string[],
   postCommentDelay: null as (() => Promise<void>) | null,
@@ -213,11 +214,44 @@ vi.mock("../components/MarkdownEditor", async () => {
 
 vi.mock("@/lib/router", async () => {
   const actual = await vi.importActual<typeof import("react-router-dom")>("react-router-dom");
+  const { useTaskPanelPeek } = await import("../context/TaskPanelPeekContext");
   return {
     ...actual,
-    Link: ({ to, children, ...props }: { to: string; children: ReactNode } & React.ComponentProps<"a">) => (
-      <a href={to} {...props}>{children}</a>
-    ),
+    Link: ({
+      to,
+      children,
+      onClick,
+      disableIssueQuicklook: _disableIssueQuicklook,
+      issuePrefetch: _issuePrefetch,
+      issueQuicklookSide: _issueQuicklookSide,
+      issueQuicklookAlign: _issueQuicklookAlign,
+      ...props
+    }: {
+      to: string;
+      children: ReactNode;
+      disableIssueQuicklook?: boolean;
+      issuePrefetch?: unknown;
+      issueQuicklookSide?: unknown;
+      issueQuicklookAlign?: unknown;
+    } & React.ComponentProps<"a">) => {
+      const peek = useTaskPanelPeek();
+      return (
+        <a
+          href={to}
+          {...props}
+          onClick={(event) => {
+            onClick?.(event);
+            const match = typeof to === "string" ? to.match(/\/issues\/([^/?#]+)/) : null;
+            if (!event.defaultPrevented && match && peek?.opensOnClick) {
+              event.preventDefault();
+              peek.open({ taskRef: match[1]! });
+            }
+          }}
+        >
+          {children}
+        </a>
+      );
+    },
   };
 });
 
@@ -299,7 +333,11 @@ function installMockFetch() {
       return json({ id: BASE_ISSUE.id, archivedAt: "2026-08-01T11:00:00Z" });
     }
     if (/^\/api\/issues\/[^/]+\/recent-comments$/.test(pathname)) {
-      return json({ comments: [], hasMore: false, latestCommentId: null });
+      return json({
+        comments: testState.comments,
+        hasMore: false,
+        latestCommentId: (testState.comments[testState.comments.length - 1]?.id as string | undefined) ?? null,
+      });
     }
     if (/^\/api\/issues\/[^/]+\/queued-comments$/.test(pathname)) {
       return json({ queues: [], items: [], revision: "rev-1" });
@@ -346,6 +384,7 @@ describe("AgentChat desktop side panel toggle", () => {
     testState.coordinator = false;
     testState.isMobile = false;
     testState.userId = "user-1";
+    testState.comments = [];
     testState.liveRuns = [];
     testState.cancelledRunIds = [];
     testState.postCommentDelay = null;
@@ -721,5 +760,55 @@ describe("AgentChat desktop side panel toggle", () => {
     expect(container.querySelector("aside")?.getAttribute("aria-hidden")).toBe("true");
     expect(container.querySelector('button[aria-label="Show properties"]')).not.toBeNull();
     expect(document.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it("does not overwrite remembered desktop closed state when opening a task reference on mobile", async () => {
+    const MAYER: Agent = { ...AGENT, id: "agent-mayer", name: "Mayer", urlKey: "mayer" };
+    const MAYER_CHAT: Issue = { ...CHAT_ISSUE, id: "44444444-4444-4444-8444-444444444444", identifier: "PAP-9010", conversationAgentId: MAYER.id };
+
+    testState.coordinator = true;
+    testState.userId = "user-1";
+    testState.agent = MAYER;
+    testState.issue = MAYER_CHAT;
+    testState.comments = [{
+      id: "comment-task-ref-1",
+      companyId: COMPANY_ID,
+      issueId: MAYER_CHAT.id,
+      authorType: "agent",
+      authorAgentId: MAYER.id,
+      authorUserId: null,
+      body: "Check [PAP-1234](/PAP/issues/PAP-1234) for details.",
+      clientRequestId: null,
+      presentation: null,
+      metadata: null,
+      createdAt: "2026-12-04T15:00:00Z",
+      updatedAt: "2026-12-04T15:00:00Z",
+    }];
+
+    // Explicitly save Mayer's chat right panel as closed on desktop.
+    testState.isMobile = false;
+    await renderChat(MAYER_CHAT, { agent: MAYER, userId: "user-1" });
+    await clickToggle();
+    expect(container.querySelector("aside")?.getAttribute("aria-hidden")).not.toBe("true");
+    await clickToggle();
+    expect(container.querySelector("aside")?.getAttribute("aria-hidden")).toBe("true");
+
+    // On mobile, open a task reference in the sheet and then close the sheet.
+    testState.isMobile = true;
+    await renderChat(MAYER_CHAT, { agent: MAYER, userId: "user-1", reload: true });
+    const taskLink = container.querySelector<HTMLAnchorElement>('a[href="/PAP/issues/PAP-1234"]');
+    expect(taskLink).not.toBeNull();
+    await act(async () => {
+      taskLink!.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
+    });
+    await flush();
+    expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+    await clickToggle();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+
+    // Returning to desktop must keep Mayer's chat panel closed.
+    testState.isMobile = false;
+    await renderChat(MAYER_CHAT, { agent: MAYER, userId: "user-1", reload: true });
+    expect(container.querySelector("aside")?.getAttribute("aria-hidden")).toBe("true");
   });
 });
