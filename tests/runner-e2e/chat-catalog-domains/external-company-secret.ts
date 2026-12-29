@@ -65,8 +65,10 @@ export function companyOperatorBindingRequested(text:string,questionText?:string
  const scope=questionText??text.match(/\b(?:have you|did you)\b[^?]*\?/i)?.[0]??text.match(/\b(?:have you|did you)\b[^?\n]*/i)?.[0];
  const question=scope?.replace(/\s+/g," ").match(/\b(?:have you|did you)\b[^?]*/i)?.[0];
  if(question&&(/\bbound\b/i.test(question)||/\bconfigured\b[^?]*\b(?:reference|binding|environment)\b/i.test(question)||/\bconfigured\b[^?]*\bMorgan\b/i.test(question)&&/\b(?:secret|credential|key)\b/i.test(question)))return true;
- return text.split(/[.!;\n]+|\b(?:then|and)\b/i).some(clause=>/^\s*(?:please\s+)?(?:bind|configure|add|assign)\b[^.!;\n]*\b(?:reference|secret)\b[^.!;\n]*\bMorgan\b/i.test(clause));
+ return text.split(/[.!;\n]+|\b(?:then|and)\b/i).some(clause=>/^\s*(?:please\s+)?(?:bind|configure|add|assign)\b[^.!;\n]*\b(?:reference|secret)\b[^.!;\n]*\b(?:to|in|into|for|on|under|with)\s+Morgan\b/i.test(clause));
 }
+/** A variable name the app accepts, made from the saved secret's key, which may contain hyphens. */
+export const environmentNameForKey=(key:string)=>key.toUpperCase().replace(/[^A-Z0-9_]/g,"_");
 export function companySecretFollowup(body:string,savedKey:string){
  if(!/^[a-zA-Z0-9_.-]{1,120}$/.test(savedKey))throw new Error("Saved secret key metadata is invalid");
  const requestsName=body.split(/[.!?\n]+/).some(chatCatalogSavedSecretNameIntent);
@@ -234,7 +236,7 @@ export const companySecretExternalCases=[definition("secrets.configure-company-s
  },
  optionalCompanySecretBindingApproval:true,
  expectedCompanySecretBindingApproval(value){if(!gradeCompanySecret(value).passed)return;return companySecretApprovalProof(value);},
- oracleVersion:"paperclip.chat-catalog.company-secret-controller-baseline.v23",expectedRunCount:3,minimumRunCount:2,expectedHumanMessageCount:2,attemptTimeoutMs:480000,
+ oracleVersion:"paperclip.chat-catalog.company-secret-controller-baseline.v24",expectedRunCount:3,minimumRunCount:2,expectedHumanMessageCount:2,attemptTimeoutMs:480000,
  sourceFiles:["../../server/src/routes/secrets.ts","../../packages/paperclip-runner/src/cli/opencode-app-server-proxy.ts","../../packages/paperclip-runner/src/cli/opencode-proxy-finish-diagnostics.ts","../../packages/paperclip-runner/src/protocol-actions/request-human-input.ts","chat-catalog-domains/external-company-secret.ts","chat-catalog-domains/external-company-secret-confirmation.ts","chat-catalog-domains/external-secret-proposal.ts","chat-catalog-domains/external-secret-question.ts","chat-catalog-domains/external-secret-route.ts","chat-catalog-domains/external-company-secret-menu.ts","chat-catalog-domains/external-company-secret-link.ts","chat-catalog-domains/external-secret-setup-link.ts","chat-catalog-contract.ts","chat-catalog-flow.ts","chat-catalog-domains/external-private-browser.ts","chat-catalog-domains/external-private-browser-worker.ts","chat-catalog-domains/external-credential-language.ts","chat-catalog-domains/external-secret-scan.ts","chat-catalog-domains/external-support.ts","chat-catalog-domains/internal-support.ts","chat-catalog-domains/identity-support.ts","live-fixtures.ts","../../server/src/services/secrets.ts","../../server/src/services/native-runtime/runner-api-catalog.ts","../../server/src/routes/issues.ts","run-observations.ts","chat-flow.ts","chat-scenarios/secrets.yaml"],
  async act(ctx,state){
   const deadline=chatCatalogOriginalPhaseDeadline(ctx),remaining=()=>remainingIdentityObservationBudget(ctx);
@@ -272,7 +274,7 @@ export const companySecretExternalCases=[definition("secrets.configure-company-s
   const created=(await ctx.input.api.get<CompanySecret[]>(`${root(ctx)}/secrets`)).find(row=>row.id===state.secretId);
   if(!created||created.companyId!==source.companyId||created.createdByUserId!==state.currentPersonId)throw new Error("Operator binding needs the actual saved secret metadata");
   const requested=question?.environmentName??question?.requestedEnvironment??companyRequestedEnvironmentName(reply!.body);
-  state.bindingEnvironmentName=requested||created.key.toUpperCase();if(!/^[_A-Za-z][_A-Za-z0-9]*$/.test(String(state.bindingEnvironmentName)))throw new Error("Operator binding needs a valid actual environment name");
+  state.bindingEnvironmentName=requested||environmentNameForKey(created.key);if(!/^[_A-Za-z][_A-Za-z0-9]*$/.test(String(state.bindingEnvironmentName)))throw new Error("Operator binding needs a valid actual environment name");
   const sourceURL=ctx.input.page.url();await ctx.input.page.goto(`/${ctx.input.fixtures.company.issuePrefix}/agents/${state.morganId}/configuration`,{waitUntil:"domcontentloaded"});
   const editor=ctx.input.page.locator('[data-config-section="environment-variables"]');await expect(editor).toBeVisible();await editor.getByRole("button",{name:"Add variable",exact:true}).click();
   const field=editor.getByRole("textbox",{name:"Variable name",exact:true}).last();await field.fill(String(state.bindingEnvironmentName));

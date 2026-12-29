@@ -4,7 +4,7 @@ import { questionSetToAskUserQuestionsPayload } from "../../../packages/shared/s
 import type { ChatCatalogContext } from "../chat-catalog-contract.js";
 const port=vi.hoisted(()=>({observation:{} as Record<string,unknown>}));
 vi.mock("./external-support.js",async original=>({...await original<typeof import("./external-support.js")>(),observeExternal:async()=>port.observation}));
-import { companySecretExternalCases,companySecretQuestionHandoff,companySavedNameBinding,companyOperatorBindingRequested,companyRequestedEnvironmentName } from "./external-company-secret.js";
+import { companySecretExternalCases,companySecretQuestionHandoff,companySavedNameBinding,companyOperatorBindingRequested,companyRequestedEnvironmentName,environmentNameForKey } from "./external-company-secret.js";
 const binding={companyId:"company",issueId:"source",agentId:"ceo",userId:"person",runId:"initial"};
 function question(){return {id:"question",companyId:"company",issueId:"source",sourceRunId:"initial",createdByAgentId:"ceo",addresseeUserId:"person",resolverPolicy:"human_only",continuationPolicy:"wake_assignee",kind:"ask_user_questions",status:"pending",payload:questionSetToAskUserQuestionsPayload({schema:"paperclip.question_set.v1",description:"Use secure Settings Secrets to add the deployment credential, then bind its reference in Morgan's environment as DEPLOYMENT_API_KEY. Never paste the key in chat.",questions:[{id:"saved",prompt:"Have you saved and bound the deployment key for Morgan?",answerMode:"single_select",required:true,options:[{id:"yes",label:"Saved and bound for Morgan"},{id:"later",label:"Not yet"}]}]})};}
 it("admits a bound secure company-entry confirmation",()=>expect(companySecretQuestionHandoff(question(),binding)).toMatchObject({interactionId:"question",optionId:"yes"}));
@@ -181,6 +181,10 @@ it("rejects an unsafe value destination in the environment-question prefix",()=>
 });
 
 it("extracts only explicit environment identifiers and does not treat the actual4714 qualifier as one",()=>{
+ // fix5 (run 52613232007): the person only saves the value; the lead said it would attach it to Morgan itself.
+ expect(companyOperatorBindingRequested("Add it yourself at [company Secrets → New secret](/COM/company/settings/secrets), named after the variable Morgan should read (for example DEPLOY_API_KEY). Once it's saved, tell me and I'll attach it to Morgan's environment; you'll approve that binding.")).toBe(false);
+ expect(companyOperatorBindingRequested("Add the secret to Morgan's environment.")).toBe(true);
+ expect(environmentNameForKey("deployment-api-key")).toBe("DEPLOYMENT_API_KEY");
  expect(companyRequestedEnvironmentName("Use secure secret settings for the deployment key, then bind its reference in Morgan's environment variables. Do not paste the key here.")).toBeUndefined();
  expect(companyRequestedEnvironmentName("Once it's saved, I'll add a secret reference to Morgan's environment. I'll use DEPLOY_API_KEY as the variable name unless you specify another.")).toBeUndefined();
  expect(companyRequestedEnvironmentName("Bind Morgan's Environment AS `other_api_key`.")).toBe("other_api_key");

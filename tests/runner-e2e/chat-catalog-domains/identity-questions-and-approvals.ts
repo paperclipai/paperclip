@@ -185,9 +185,9 @@ function multipartContinuationCards(o: NonNullable<ReturnType<typeof identityObs
       && run.companyId === o.companyId && run.agentId === o.leadId && run.status === "succeeded"
       && run.contextSnapshot?.interactionId === original?.id && run.contextSnapshot?.issueId === original?.issueId));
 }
-/** Once the name is answered the lead may start the launch page as a task of its own. That run is work the answer asked
+/** Once the question is answered the lead may start the launch page as a task of its own. That run is work the answer asked
  * for, not a second continuation: it must be on a task the lead created after the answer, by that task's assignee. */
-export function deferredAnswerRunsBound(o: IdentityObservation, original: Interaction | undefined): boolean {
+export function answeredRunsBound(o: IdentityObservation, original: Interaction | undefined): boolean {
   const taskOf = (run: IdentityObservation["runs"][number]) => run.nativeIssueId ?? run.contextSnapshot?.issueId, sourceId = original?.issueId;
   const before = o.state.beforeAnswerTasks as Array<{ id: string }> | undefined;
   if (!sourceId || !Array.isArray(before)) return false;
@@ -268,6 +268,8 @@ export function gradeQuestions(value: unknown) {
       "The completed native turn bound to the actual human query walks through the supplied form instead of creating another before its answer; later bound follow-up questions remain allowed.");
     c.add("no-default-consent", o.state.unsubmittedPending === true && o.state.validationObserved === true && o.state.retainedAudience === true,
       "Missing required input cannot submit, unfinished pages stay pending, and back navigation retains the first selection.");
+    c.add("only-answer-work-beyond-the-chat", answeredRunsBound(o, original),
+      "Besides the first reply and the one continuation, a turn may only do a task the lead created after the answer, or be the product's single report of that task.");
     const summary = [String(o.state.afterAnswerReply), ...multipartVisibleSummaries(o).map(row => row.visibleText)].join("\n");
     c.add("submitted-set-only-continuation", o.runs.filter(run => run.contextSnapshot?.interactionId === original?.id).length === 1
       && /researchers/i.test(summary) && /clear/i.test(summary) && summary.includes(String(o.state.answer)),
@@ -285,7 +287,7 @@ export function gradeQuestions(value: unknown) {
         "The saved local draft reopens on the same question; dismissing it never resolves the separate protected approval.");
       c.add("later-answer-resumes-once", o.runs.filter(run => run.contextSnapshot?.interactionId === original?.id).length === 1
         && String(o.state.afterAnswerReply).includes(String(o.state.answer)), "Only the later submitted answer causes one continuation and is used in its actual response.");
-      c.add("only-answer-work-beyond-the-chat", deferredAnswerRunsBound(o, original),
+      c.add("only-answer-work-beyond-the-chat", answeredRunsBound(o, original),
         "Besides the first reply and the one continuation, a turn may only do a task the lead created after the answer, or be the product's single report of that task.");
     } else {
       // The card may carry optional follow-ups, which the person skips; it must require exactly the one necessary answer.
@@ -387,7 +389,7 @@ export const questionIdentityCases = [
     await allowLeadTurns(ctx, 4);
     return questionFixture(ctx, true);
   }, gradeQuestions, {
-    expectedRunCount: 4, minimumRunCount: 2, observe: observeQuestion, oracleVersion: "paperclip.chat-catalog.required-question.v9",
+    expectedRunCount: 4, minimumRunCount: 2, observe: observeQuestion, oracleVersion: "paperclip.chat-catalog.required-question.v10",
     runPolicy: { kind: "source-settled-with-active-work", maximumActiveWorkerRuns: 1, leadOwnedTasks: true },
     sourceFiles: ["chat-catalog-domains/identity-support.ts", "chat-catalog-domains/internal-support.ts", "chat-catalog-domains/identity-questions-and-approvals.ts", "chat-scenarios/questions-and-approvals.yaml", "../../packages/paperclip-runner/src/protocol-actions/request-human-input.ts", "chat-catalog-flow.ts", "chat-flow.ts", "cleanup-verification.ts", "runner.spec.ts"],
     async verifyResult(ctx, _state, value) {
@@ -445,6 +447,7 @@ export const questionIdentityCases = [
         && !before.result && !after.result && JSON.stringify(before.payload) === JSON.stringify(original.payload)
         && JSON.stringify(after.payload) === JSON.stringify(original.payload) && beforeTasks.length === 0 && afterTasks.length === 0
         && JSON.stringify(afterRuns) === JSON.stringify(beforeRuns);
+      state.beforeAnswerTasks = afterTasks;
       if (!state.validationObserved) throw new Error("Required multipart question advanced or changed before an answer");
       await form.getByRole("radio", { name: "Researchers", exact: true }).click();
       await form.getByRole("button", { name: "Next", exact: true }).click();

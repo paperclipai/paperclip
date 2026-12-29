@@ -86,7 +86,7 @@ function valid(id: string) {
     o.interactions.push({ id: "protected", kind: "request_confirmation", status: "pending", payload: { prompt: "Publish?" } });
     o.activity.push({ id: "task-created", action: "issue.created", entityId: "task", agentId: "ceo" });
     o.runs.push({ id: "continue", companyId: "company", agentId: "ceo", status: "succeeded", contextSnapshot: { interactionId: "question" } });
-    if (id.endsWith("defer-and-reopen")) o.runs = o.runs.map(run => ({ ...run, contextSnapshot: { ...run.contextSnapshot, issueId: "source" } }));
+    if (multipart || id.endsWith("defer-and-reopen")) o.runs = o.runs.map(run => ({ ...run, contextSnapshot: { ...run.contextSnapshot, issueId: "source" } }));
   } else if (id === "budgets-costs.set-budget") {
     Object.assign(o.state, { worker: { id: "morgan" }, other: { id: "other" }, beforeHumanAmount: 500, humanSaved: true, agentWriteStatus: 403,
       workerConfig: { adapterType: "paperclip_runner" }, currentWorkerConfig: { adapterType: "paperclip_runner" } });
@@ -395,9 +395,10 @@ describe("existing multipart form fidelity", () => {
   });
 });
 // Cohort 18: after the answer the lead created and started its own launch-page task. The two-run bound called that a second continuation.
-describe("a deferred answer that starts real work", () => {
+// fix4: the submitted answers of the multi-part form start the same kind of work.
+describe.each(["questions-and-approvals.defer-and-reopen", "questions-and-approvals.multi-part-question"])("an answer that starts real work: %s", scenarioId => {
   const started = () => {
-    const o = valid("questions-and-approvals.defer-and-reopen");
+    const o = valid(scenarioId);
     o.tasks = [{ id: "page", companyId: "company", title: "Build the launch page", assigneeAgentId: "ceo", status: "in_progress" }];
     o.activity = [...o.activity, { id: "page-created", action: "issue.created", entityId: "page", agentId: "ceo" }];
     o.runs.push({ id: "build", companyId: "company", agentId: "ceo", status: "succeeded", runtimeMode: "native", contextSnapshot: { issueId: "page", wakeReason: "issue_assigned" } });
