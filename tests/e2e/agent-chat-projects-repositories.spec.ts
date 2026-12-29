@@ -6,10 +6,98 @@ test.use({ trace: "retain-on-failure" });
 test.setTimeout(120_000);
 
 /**
- * Agent chat shared questions, history pagination, and retired opt-out
- * coverage (part 2 of agent-chat-projects-handoff.spec.ts) to keep every
- * serial E2E spec under the 85s shard ceiling.
+ * Agent chat repository selection, shared questions, history pagination, and
+ * retired opt-out coverage. Paired with agent-chat-projects-plan-approval.spec.ts
+ * so every serial E2E spec stays well under the 85s 16-shard AWS ceiling.
  */
+for (const selection of [
+  { ids: ["101"] },
+  { ids: ["101", "102"] },
+  {
+    ids: ["101"],
+    urls: [
+      "https://github.com/chat-fixture/frontend",
+      "https://github.com/octocat/Hello-World",
+    ],
+  },
+])
+  test(`authorized repository discovery and selection: ${JSON.stringify(selection)}`, async ({
+    page,
+    request,
+  }) => {
+    const f = await setup(request);
+    try {
+      const secret = await json(
+        await request.post(`/api/companies/${f.company.id}/secrets`, {
+          data: {
+            name: "Deterministic GitHub credential",
+            value: "paperclip-e2e-repository-fixture",
+          },
+        }),
+      );
+      await json(
+        await request.post(`/api/companies/${f.company.id}/tools/connections`, {
+          data: {
+            name: "Fixture GitHub",
+            applicationName: "Fixture GitHub",
+            transport: "rest_api",
+            authKind: "api_key",
+            credentialPolicy: "shared",
+            status: "active",
+            enabled: true,
+            config: {
+              sourceTemplateKey: "github",
+              baseUrl: "https://api.github.com",
+            },
+            credentialSecretRefs: [
+              {
+                configPath: "headers.Authorization",
+                secretId: secret.id,
+                versionSelector: "latest",
+              },
+            ],
+          },
+        }),
+      );
+      const repos = await json(
+        await request.get(
+          `/api/companies/${f.company.id}/project-repositories`,
+        ),
+      );
+      expect(repos.repositories.map((repo: any) => repo.id).sort()).toEqual([
+        "101",
+        "102",
+      ]);
+      await page.goto(f.route);
+      await send(page, {
+        action: "project",
+        name: "Selected repositories",
+        ...selection,
+      });
+      await idle(request, f.chatPath);
+      const project = (
+        await json(await request.get(`/api/companies/${f.company.id}/projects`))
+      )[0];
+      expect(project).toBeTruthy();
+      expect(
+        project.workspaces
+          .map((w: any) => w.metadata?.githubRepositoryId)
+          .filter(Boolean)
+          .sort(),
+      ).toEqual(selection.ids);
+      expect(new Set(project.workspaces.map((w: any) => w.repoUrl)).size).toBe(
+        project.workspaces.length,
+      );
+      await expect(
+        page.getByRole("article", {
+          name: "Project created: Selected repositories",
+        }),
+      ).toHaveCount(1);
+    } finally {
+      await f.restore();
+    }
+  });
+
 test("shared questions resume and existing project reuse creates no project card", async ({
   page,
   request,

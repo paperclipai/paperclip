@@ -276,6 +276,35 @@ test("resolveSerialSlowdown only calibrates 2-worker (4-vCPU hosted) runners", (
   assert.equal(resolveSerialSlowdown(8), 1);
 });
 
+test("partitionE2eShards tie-breaks tied maxWallMs by balancing remaining serial and parallel shards", () => {
+  // When one large serial spec pins maxWallMs at 100s, a naive strict `<` search
+  // stops at serialShardCount=2 ([100s, 95s] serial + [30s, 30s, 30s] parallel)
+  // instead of moving an underloaded parallel shard to serial ([100s, 50s, 45s]
+  // serial + [60s, 30s] parallel) to cut the second-heaviest shard from 95s to 60s.
+  const files = [
+    "tests/e2e/agent-chat-projects.spec.ts",
+    "tests/e2e/agent-chat-sessions.spec.ts",
+    "tests/e2e/onboarding.spec.ts",
+    "tests/e2e/alpha-parallel.spec.ts",
+    "tests/e2e/beta-parallel.spec.ts",
+    "tests/e2e/gamma-parallel.spec.ts",
+  ];
+  const durations = {
+    "tests/e2e/agent-chat-projects.spec.ts": 100_000,
+    "tests/e2e/agent-chat-sessions.spec.ts": 50_000,
+    "tests/e2e/onboarding.spec.ts": 45_000,
+    "tests/e2e/alpha-parallel.spec.ts": 90_000,
+    "tests/e2e/beta-parallel.spec.ts": 90_000,
+    "tests/e2e/gamma-parallel.spec.ts": 90_000,
+  };
+  const shards = partitionE2eShards(files, 5, durations, { parallelWorkers: 3 });
+  const serialShards = shards.filter((shard) => shard.mode === "serial");
+  const sortedWalls = shards.map((shard) => shard.estimatedWallMs).sort((a, b) => b - a);
+  assert.equal(serialShards.length, 3);
+  assert.equal(sortedWalls[0], 100_000);
+  assert.equal(sortedWalls[1], 60_000);
+});
+
 test("4-shard hosted partitioning splits serial specs across two shards with the hosted calibration", () => {
   const durations = loadShardDurations(durationsManifest);
   const specs = listE2eSpecs();

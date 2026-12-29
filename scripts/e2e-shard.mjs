@@ -24,8 +24,8 @@ export const IGNORED_SPECS = ["in-feed-native/**", "multi-user.spec.ts", "multi-
 // with `SERIAL_SPECS` in tests/e2e/playwright.config.ts —
 // `scripts/__tests__/e2e-shard.test.mjs` fails if the two ever drift.
 export const SERIAL_SPECS = [
-  "agent-chat-projects-handoff-part-2.spec.ts",
-  "agent-chat-projects-handoff.spec.ts",
+  "agent-chat-projects-plan-approval.spec.ts",
+  "agent-chat-projects-repositories.spec.ts",
   "agent-chat-projects.spec.ts",
   "agent-chat-sessions-navigation.spec.ts",
   "agent-chat-sessions.spec.ts",
@@ -74,10 +74,20 @@ export function listE2eSpecs(e2eDir = E2E_DIR, repoRoot = REPO_ROOT) {
     .sort((a, b) => a.localeCompare(b));
 }
 
+function compareDescendingWalls(left, right) {
+  const length = Math.min(left.length, right.length);
+  for (let index = 0; index < length; index += 1) {
+    if (left[index] !== right[index]) return left[index] - right[index];
+  }
+  return left.length - right.length;
+}
+
 // Isolate instance-mutating specs onto dedicated serial shards so every other
 // shard runs purely parallel-safe specs with `workers > 1` and `fullyParallel`.
 // Choose the serial/parallel shard split that minimizes projected max wall-clock
-// across all shards (serial shards run at 1x, parallel shards at 1/parallelWorkers).
+// across all shards (serial shards run at 1x, parallel shards at 1/parallelWorkers),
+// breaking maxWallMs ties lexicographically across the remaining shards so one
+// dominant spec cannot leave sibling shards unbalanced.
 export function partitionE2eShards(
   files,
   shardCount,
@@ -115,10 +125,10 @@ export function partitionE2eShards(
       estimatedWallMs: shard.totalWeight / parallelWorkers,
     }));
     const combined = [...serialShards, ...parallelShards];
-    const maxWallMs = Math.max(...combined.map((shard) => shard.estimatedWallMs));
+    const sortedWalls = combined.map((shard) => shard.estimatedWallMs).sort((a, b) => b - a);
 
-    if (!bestPlan || maxWallMs < bestPlan.maxWallMs) {
-      bestPlan = { maxWallMs, shards: combined };
+    if (!bestPlan || compareDescendingWalls(sortedWalls, bestPlan.sortedWalls) < 0) {
+      bestPlan = { sortedWalls, shards: combined };
     }
   }
 
