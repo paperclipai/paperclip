@@ -172,6 +172,30 @@ with `request_human_input`, `interactionKind: "project_git_authorization"`, and
 `payload: {"projectId": "{projectId}"}`. Task-time GitHub identity remains separate
 from background project consent.
 
+### Project Access Members
+
+```text
+GET    /api/projects/{projectId}/access-members
+POST   /api/projects/{projectId}/access-members
+DELETE /api/projects/{projectId}/access-members/{memberId}
+```
+
+Manages explicit membership for private projects (`visibility: "private"`).
+
+`POST /api/projects/{projectId}/access-members` accepts:
+
+```json
+{
+  "subjectType": "user | agent | team",
+  "subjectId": "{principalId}"
+}
+```
+
+Authorization:
+- Board callers who can manage project privacy (privacy owner, team lead, or company `owner`/`admin`) can add or remove `user`, `agent`, and `team` access members.
+- Standard-trust manager agents that already belong to the private project can add a direct-report subordinate (`subjectType: "agent"`, where `target.reportsTo === caller.agentId`), provided the calling agent's responsible user(s) also have read access to the project. Non-standard trust agents, peer agents, and `user`/`team` additions by agents are rejected with `403`.
+- `POST /api/agents/{agentId}/project-access` remains board-only because it expands low-trust agent containment boundaries rather than private-project membership.
+
 ### Update Project
 
 ```

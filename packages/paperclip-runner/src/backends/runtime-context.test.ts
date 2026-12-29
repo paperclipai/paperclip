@@ -128,18 +128,22 @@ describe("native runtime context files", () => {
     expect(nativeTaskConstraints(base).join("\n")).not.toContain("without calling paperclip_finish");
   });
 
-  it.each(["codex", "acpx"])("asks %s to answer every message sent during the turn", (kind) => {
+  it.each([
+    ["codex", undefined, false], ["opencode", undefined, false],
+    ["acpx", "claude", true], ["acpx", "antigravity", true], ["acpx", "grok", false],
+  ])("asks %s %s to answer every message sent during the turn", (kind, agent, movesCommands) => {
     const constraints = nativeTaskConstraints({
       ...runtimeInput("/bundle", "AGENTS.md"),
-      provider: { kind },
+      provider: { kind, agent },
     } as unknown as NativeExecutionInput);
     const live = constraints.findIndex((constraint) => constraint.includes("Answer every new user message right away"));
     expect(constraints[live]).toContain("when you then only wait for a running command");
     expect(constraints[live]).toContain("needs no completion report");
     expect(live).toBeLessThan(constraints.length - 1);
+    expect(constraints[live]!.includes("move your running command or subagent to the background")).toBe(movesCommands);
     expect(nativeTaskConstraints({
       ...runtimeInput("/bundle", "AGENTS.md"),
-      provider: { kind: "opencode" },
+      provider: { kind: "cursor_cloud" },
     } as unknown as NativeExecutionInput).join("\n")).not.toContain("The user can send messages while you work.");
   });
 

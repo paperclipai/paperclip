@@ -45,6 +45,48 @@ test("gh api opts into escape sequences, falls back for older gh, and strips col
   resetGhApiForTests();
 });
 
+test("gh api retries transient 5xx errors with backoff and never retries 4xx or killed timeouts", async () => {
+  resetGhApiForTests();
+  const delays = [];
+  const sleep = async ms => { delays.push(ms); };
+
+  // Transient 502 recovers on attempt 3
+  let attempts = 0;
+  const flaky = async () => {
+    attempts += 1;
+    if (attempts <= 2) {
+      throw Object.assign(new Error("Command failed"), { code: 1, stderr: "gh: Server Error (HTTP 502)\n" });
+    }
+    return { stdout: "{\"recovered\":true}" };
+  };
+  assert.deepEqual(await ghApi("/repos/x/actions/runs/1/jobs", { run: flaky, sleep, baseDelayMs: 50 }), { recovered: true });
+  assert.equal(attempts, 3);
+  assert.deepEqual(delays, [50, 100]);
+
+  // Persistent 502 exhausts maxRetries and rejects
+  delays.length = 0;
+  attempts = 0;
+  const always502 = async () => {
+    attempts += 1;
+    throw Object.assign(new Error("Command failed"), { code: 1, stderr: "gh: Bad Gateway (HTTP 502)\n" });
+  };
+  await assert.rejects(ghApi("/repos/x/actions/runs/2/jobs", { run: always502, sleep, maxRetries: 2, baseDelayMs: 25 }), /HTTP 502/);
+  assert.equal(attempts, 3);
+  assert.deepEqual(delays, [25, 50]);
+
+  // Non-transient 403 rate limit fails immediately with zero retries
+  delays.length = 0;
+  attempts = 0;
+  const rateLimited = async () => {
+    attempts += 1;
+    throw Object.assign(new Error("Command failed"), { code: 1, stderr: "gh: API rate limit exceeded (HTTP 403)\n" });
+  };
+  await assert.rejects(ghApi("/repos/x/actions/runs/3/jobs", { run: rateLimited, sleep }), /HTTP 403/);
+  assert.equal(attempts, 1);
+  assert.deepEqual(delays, []);
+  resetGhApiForTests();
+});
+
 test("gh api allows a large server shard log to finish downloading and never prints a partial log", async () => {
   resetGhApiForTests();
   const seen = [];

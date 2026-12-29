@@ -1044,7 +1044,7 @@ describeEmbeddedPostgres("responsibility routes", () => {
         expect((await request(app).patch(`/api/responsibilities/${mine.id}`).send({ status: "let_go" })).status).toBe(403);
         expect((await request(app).post(`/api/responsibilities/${mine.id}/file`).send({ items: [{ kind: "routine", id: randomUUID() }], moveFrom: "all" })).status).toBe(403);
         expect((await request(app).patch(`/api/responsibility-areas/${area.body.id}`).send({ title: "x" })).status).toBe(403);
-        expect((await request(app).post(`/api/companies/${company.id}/responsibilities`).send({ title: "Ops" })).status).toBe(400);
+        expect((await request(app).post(`/api/companies/${company.id}/responsibilities`).send({ title: "Ops" })).status).toBe(403);
       }
       const proposal = await request(noTask).post(`/api/companies/${company.id}/responsibilities`).send({ title: "Ops", ...METRIC });
       expect(proposal.status).toBe(403);

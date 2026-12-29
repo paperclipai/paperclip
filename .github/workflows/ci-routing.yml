@@ -74,6 +74,37 @@ jobs:
             exit 0
           }
 
+          gh_api_retry() {
+            local max_attempts=3
+            local delay="${CI_ROUTING_RETRY_DELAY_SECONDS:-1}"
+            local attempt=1
+            local out_file err_file status err_text
+            out_file="$(mktemp)"
+            err_file="$(mktemp)"
+            while true; do
+              status=0
+              if gh api "$@" >"$out_file" 2>"$err_file"; then
+                cat "$out_file"
+                rm -f "$out_file" "$err_file"
+                return 0
+              else
+                status=$?
+              fi
+              err_text="$(cat "$err_file" 2>/dev/null || true)"
+              if (( attempt < max_attempts )) && grep -Eiq \
+                'HTTP 50[0234]|HTTP 52[0-4]|Bad Gateway|Service Unavailable|Gateway Timeout|Internal Server Error|connection reset|TLS handshake|unexpected EOF|timed out|temporary failure' \
+                <<< "$err_text"; then
+                if (( delay > 0 )); then
+                  sleep "$(( delay * attempt ))"
+                fi
+                attempt=$(( attempt + 1 ))
+                continue
+              fi
+              rm -f "$out_file" "$err_file"
+              return "${status:-1}"
+            done
+          }
+
           is_positive_integer() {
             [[ "$1" =~ ^[1-9][0-9]*$ ]]
           }
@@ -108,10 +139,10 @@ jobs:
             is_commit_sha "${EVENT_MERGE_SHA:-}" || fail_closed 'event contains a malformed workflow SHA'
             [[ "$EVENT_MERGE_GROUP_HEAD_SHA" == "$EVENT_MERGE_SHA" ]] || fail_closed 'merge_group head SHA does not match workflow SHA'
 
-            queue_ref_json="$(gh api \
+            queue_ref_json="$(gh_api_retry \
               -H 'Accept: application/vnd.github+json' \
               -H 'X-GitHub-Api-Version: 2022-11-28' \
-              "/repos/paperclipai/paperclip/git/ref/${EVENT_MERGE_GROUP_HEAD_REF#refs/}" 2>/dev/null)" \
+              "/repos/paperclipai/paperclip/git/ref/${EVENT_MERGE_GROUP_HEAD_REF#refs/}")" \
               || fail_closed 'could not inspect live merge_group ref'
             jq -e \
               --arg expected_ref "$EVENT_MERGE_GROUP_HEAD_REF" \
@@ -121,19 +152,19 @@ jobs:
               ' <<< "$queue_ref_json" >/dev/null 2>&1 \
               || fail_closed 'live merge_group ref was replaced or does not match triggering SHA'
 
-            master_ref_json="$(gh api \
+            master_ref_json="$(gh_api_retry \
               -H 'Accept: application/vnd.github+json' \
               -H 'X-GitHub-Api-Version: 2022-11-28' \
-              "/repos/paperclipai/paperclip/git/ref/heads/master" 2>/dev/null)" \
+              "/repos/paperclipai/paperclip/git/ref/heads/master")" \
               || fail_closed 'could not inspect live master branch'
             live_master_sha="$(jq -r '.object.sha // empty' <<< "$master_ref_json")"
             is_commit_sha "$live_master_sha" || fail_closed 'live master branch has no valid commit SHA'
             printf '%s\n' "$live_master_sha" > "$RUNNER_TEMP/trusted-master-sha"
 
-            candidate_comparison="$(gh api \
+            candidate_comparison="$(gh_api_retry \
               -H 'Accept: application/vnd.github+json' \
               -H 'X-GitHub-Api-Version: 2022-11-28' \
-              "/repos/paperclipai/paperclip/compare/$EVENT_MERGE_GROUP_BASE_SHA...$EVENT_MERGE_SHA" 2>/dev/null)" \
+              "/repos/paperclipai/paperclip/compare/$EVENT_MERGE_GROUP_BASE_SHA...$EVENT_MERGE_SHA")" \
               || fail_closed 'could not compare merge_group base and head'
             jq -e \
               --arg base "$EVENT_MERGE_GROUP_BASE_SHA" '
@@ -143,10 +174,10 @@ jobs:
               || fail_closed 'merge_group head does not descend from merge_group base'
 
             if [[ "$live_master_sha" != "$EVENT_MERGE_GROUP_BASE_SHA" ]]; then
-              candidate_prefix="$(gh api \
+              candidate_prefix="$(gh_api_retry \
                 -H 'Accept: application/vnd.github+json' \
                 -H 'X-GitHub-Api-Version: 2022-11-28' \
-                "/repos/paperclipai/paperclip/compare/$live_master_sha...$EVENT_MERGE_SHA" 2>/dev/null)" \
+                "/repos/paperclipai/paperclip/compare/$live_master_sha...$EVENT_MERGE_SHA")" \
                 || fail_closed 'could not compare live master with merge_group head'
               jq -e --arg master "$live_master_sha" '
                 .merge_base_commit.sha == $master and (.status == "ahead" or .status == "identical")
@@ -156,10 +187,10 @@ jobs:
 
             is_positive_integer "${RUN_ID:-}" || fail_closed 'invalid workflow run ID'
             is_positive_integer "${RUN_ATTEMPT:-}" || fail_closed 'invalid workflow run attempt'
-            run_json="$(gh api \
+            run_json="$(gh_api_retry \
               -H 'Accept: application/vnd.github+json' \
               -H 'X-GitHub-Api-Version: 2022-11-28' \
-              "/repos/paperclipai/paperclip/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT" 2>/dev/null)" \
+              "/repos/paperclipai/paperclip/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT")" \
               || fail_closed 'could not refresh workflow run state'
             jq -e \
               --argjson repository_id 1170821064 \
@@ -191,12 +222,12 @@ jobs:
 
           # Both the resolver and CODEOWNERS come from the same protected master
           # revision. Never use the PR's CODEOWNERS or execute its source here.
-          trusted_sha="$(gh api /repos/paperclipai/paperclip/git/ref/heads/master --jq .object.sha)" \
+          trusted_sha="$(gh_api_retry /repos/paperclipai/paperclip/git/ref/heads/master --jq .object.sha)" \
             || fail_closed 'could not resolve trusted CODEOWNERS revision'
           is_commit_sha "$trusted_sha" || fail_closed 'invalid trusted CODEOWNERS revision'
           printf '%s\n' "$trusted_sha" > "$RUNNER_TEMP/trusted-master-sha"
           owner_helper="$RUNNER_TEMP/aws-ci-owners.mjs"
-          if ! gh api "/repos/paperclipai/paperclip/contents/scripts/ci-profile/authorize.mjs?ref=$trusted_sha" \
+          if ! gh_api_retry "/repos/paperclipai/paperclip/contents/scripts/ci-profile/authorize.mjs?ref=$trusted_sha" \
               --jq '.content' > "$owner_helper.base64" ||
              ! base64 --decode < "$owner_helper.base64" > "$owner_helper"; then
             fail_closed 'could not load trusted CODEOWNERS resolver'
@@ -217,10 +248,10 @@ jobs:
             is_commit_sha "$commit_sha" || fail_closed 'event contains a malformed commit SHA'
           done
 
-          pr_json="$(gh api \
+          pr_json="$(gh_api_retry \
             -H 'Accept: application/vnd.github+json' \
             -H 'X-GitHub-Api-Version: 2022-11-28' \
-            "/repos/paperclipai/paperclip/pulls/$EVENT_PR_NUMBER" 2>/dev/null)" \
+            "/repos/paperclipai/paperclip/pulls/$EVENT_PR_NUMBER")" \
             || fail_closed 'could not refresh pull request state'
 
           jq -e \
@@ -242,19 +273,19 @@ jobs:
               || fail_closed 'trusted bot pull request must come from the same repository'
           fi
 
-          base_ref_json="$(gh api \
+          base_ref_json="$(gh_api_retry \
             -H 'Accept: application/vnd.github+json' \
             -H 'X-GitHub-Api-Version: 2022-11-28' \
-            "/repos/paperclipai/paperclip/git/ref/heads/$EVENT_BASE_REF" 2>/dev/null)" \
+            "/repos/paperclipai/paperclip/git/ref/heads/$EVENT_BASE_REF")" \
             || fail_closed 'could not inspect the current base branch'
           live_base_ref_sha="$(jq -r '.object.sha // empty' <<< "$base_ref_json")"
           is_commit_sha "$live_base_ref_sha" || fail_closed 'current base branch has no valid commit SHA'
 
           if [[ "$EVENT_BASE_SHA" != "$live_base_ref_sha" ]]; then
-            base_comparison="$(gh api \
+            base_comparison="$(gh_api_retry \
               -H 'Accept: application/vnd.github+json' \
               -H 'X-GitHub-Api-Version: 2022-11-28' \
-              "/repos/paperclipai/paperclip/compare/$EVENT_BASE_SHA...$live_base_ref_sha" 2>/dev/null)" \
+              "/repos/paperclipai/paperclip/compare/$EVENT_BASE_SHA...$live_base_ref_sha")" \
               || fail_closed 'could not compare the triggering and current base branches'
             jq -e \
               --arg event_base_sha "$EVENT_BASE_SHA" '
@@ -264,10 +295,10 @@ jobs:
               || fail_closed 'current base branch does not descend from the triggering base snapshot'
           fi
 
-          event_merge_json="$(gh api \
+          event_merge_json="$(gh_api_retry \
             -H 'Accept: application/vnd.github+json' \
             -H 'X-GitHub-Api-Version: 2022-11-28' \
-            "/repos/paperclipai/paperclip/git/commits/$EVENT_MERGE_SHA" 2>/dev/null)" \
+            "/repos/paperclipai/paperclip/git/commits/$EVENT_MERGE_SHA")" \
             || fail_closed 'could not inspect the event merge commit'
 
           validate_merge_commit() {
@@ -291,12 +322,12 @@ jobs:
             local snapshot_sha="$1"
             local comparison
             [[ "$snapshot_sha" == "$EVENT_BASE_SHA" || "$snapshot_sha" == "$live_base_ref_sha" ]] && return 0
-            comparison="$(gh api "/repos/paperclipai/paperclip/compare/$EVENT_BASE_SHA...$snapshot_sha" 2>/dev/null)" || return 1
+            comparison="$(gh_api_retry "/repos/paperclipai/paperclip/compare/$EVENT_BASE_SHA...$snapshot_sha")" || return 1
             jq -e --arg base "$EVENT_BASE_SHA" '
               .merge_base_commit.sha == $base and
               (.status == "ahead" or .status == "identical")
             ' <<< "$comparison" >/dev/null 2>&1 || return 1
-            comparison="$(gh api "/repos/paperclipai/paperclip/compare/$snapshot_sha...$live_base_ref_sha" 2>/dev/null)" || return 1
+            comparison="$(gh_api_retry "/repos/paperclipai/paperclip/compare/$snapshot_sha...$live_base_ref_sha")" || return 1
             jq -e --arg base "$snapshot_sha" '
               .merge_base_commit.sha == $base and
               (.status == "ahead" or .status == "identical")
@@ -305,10 +336,10 @@ jobs:
 
           event_merge_parent="$(jq -r '.parents[0].sha' <<< "$event_merge_json")"
           if ! is_base_snapshot "$event_merge_parent"; then
-            base_merge_json="$(gh api \
+            base_merge_json="$(gh_api_retry \
               -H 'Accept: application/vnd.github+json' \
               -H 'X-GitHub-Api-Version: 2022-11-28' \
-              "/repos/paperclipai/paperclip/git/commits/$event_merge_parent" 2>/dev/null)" \
+              "/repos/paperclipai/paperclip/git/commits/$event_merge_parent")" \
               || fail_closed 'could not inspect the stacked base merge commit'
             jq -e \
               --arg expected_sha "$event_merge_parent" '
@@ -331,10 +362,10 @@ jobs:
 
           is_positive_integer "$RUN_ID" || fail_closed 'invalid workflow run ID'
           is_positive_integer "$RUN_ATTEMPT" || fail_closed 'invalid workflow run attempt'
-          run_json="$(gh api \
+          run_json="$(gh_api_retry \
             -H 'Accept: application/vnd.github+json' \
             -H 'X-GitHub-Api-Version: 2022-11-28' \
-            "/repos/paperclipai/paperclip/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT" 2>/dev/null)" \
+            "/repos/paperclipai/paperclip/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT")" \
             || fail_closed 'could not refresh workflow run state'
 
           triggering_actor_id="$(jq -r '.triggering_actor.id // empty' <<< "$run_json")"

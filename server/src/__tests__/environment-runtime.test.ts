@@ -1653,6 +1653,74 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     expect(acquireCount).toBe(2);
   });
 
+  it("settles a retryable pending_cleanup prior plugin lease inline during acquireRunLease once the plugin recovers", async () => {
+    const pluginId = randomUUID();
+    const pluginKey = "paperclip.test-inline-pending-cleanup-recovery";
+    const seeded = await seedEnvironment({ driver: "plugin", config: { pluginKey, driverKey: "tasks", runnerLifecycleMode: "warm" } });
+    await insertSandboxProviderPlugin(pluginId, { pluginKey, environmentDrivers: [{
+      driverKey: "tasks", kind: "sandbox_provider", supportsTasks: true, warmTaskVersion: 1, sessionHandoffVersion: 1,
+    }] });
+    const issueId = randomUUID(), sessionId = randomUUID(), secondRunId = randomUUID(), thirdRunId = randomUUID();
+    await db.insert(issues).values({ id: issueId, companyId: seeded.companyId, title: "Inline pending cleanup", status: "in_progress" });
+    await db.insert(heartbeatRuns).values([
+      { id: secondRunId, companyId: seeded.companyId, agentId: seeded.agentId, status: "running" },
+      { id: thirdRunId, companyId: seeded.companyId, agentId: seeded.agentId, status: "running" },
+    ]);
+    let acquireCount = 0;
+    let releaseHealthy = false;
+    const call = vi.fn(async (_plugin: string, method: string, params: any) => {
+      if (method === "environmentAcquireLease") {
+        acquireCount += 1;
+        return { providerLeaseId: `sandbox-${acquireCount}`, metadata: { ownershipGeneration: `gen-${acquireCount}` } };
+      }
+      if (method === "environmentReleaseLease") {
+        if (!releaseHealthy) throw new Error("transient provider timeout");
+        return { providerLeaseId: params.providerLeaseId, state: "stopped" };
+      }
+      if (method === "environmentTask") {
+        if (params.operation.kind === "status") {
+          return { kind: "status", taskId: params.taskId, phase: "cancelled", executionStopped: true, sessionStateAvailable: false };
+        }
+        return { kind: "accepted", taskId: params.taskId };
+      }
+      throw new Error(`Unexpected plugin method: ${method}`);
+    });
+    const runtime = environmentRuntimeService(db, { pluginWorkerManager: {
+      isRunning: () => true,
+      call,
+      getWorker: () => ({ supportedMethods: ["environmentResumeLease", "environmentReleaseLease", "environmentTask"] }),
+    } as unknown as PluginWorkerManager });
+    const orchestrator = environmentRunOrchestrator(db, { environmentRuntime: runtime });
+    const acquisitionInput = { companyId: seeded.companyId, environment: seeded.environment, issueId, agentId: seeded.agentId,
+      persistedExecutionWorkspace: null, adapterType: "paperclip_runner", selectedEnvironmentId: seeded.environment.id,
+      localEnvironmentId: randomUUID(), admittedLifecycleMode: "warm" as const, executionWorkspaceSettings: null };
+
+    const first = await orchestrator.acquireForRun({ ...acquisitionInput, heartbeatRunId: seeded.runId });
+    await db.update(environmentLeases).set({ status: "retained", metadata: { ...first.lease.metadata, runnerTaskIdentity: { sessionId } } })
+      .where(eq(environmentLeases.id, first.lease.id));
+
+    // R2 fails releasing R1's lease and moves it to pending_cleanup.
+    const r2Err = await orchestrator.acquireForRun({
+      ...acquisitionInput,
+      heartbeatRunId: secondRunId,
+      runnerTaskResumeSessionId: null,
+    }).catch((err: unknown) => err);
+    expect(findPluginRunnerTaskCleanupPendingError(r2Err)).not.toBeNull();
+    expect(acquireCount).toBe(1);
+
+    // Provider recovers; R3 settles R1's retryable pending_cleanup lease inline and acquires sandbox-2 without failing.
+    releaseHealthy = true;
+    const third = await orchestrator.acquireForRun({
+      ...acquisitionInput,
+      heartbeatRunId: thirdRunId,
+      runnerTaskResumeSessionId: null,
+    });
+    expect(third.lease.providerLeaseId).toBe("sandbox-2");
+    expect(acquireCount).toBe(2);
+    const [settled] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, first.lease.id));
+    expect(settled).toMatchObject({ status: "released", cleanupStatus: "success" });
+  });
+
   it("gives a permanent pending_cleanup refusal its own error code without making it retryable", async () => {
     const pluginId = randomUUID();
     const pluginKey = "paperclip.test-permanent-pending-cleanup";

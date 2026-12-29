@@ -52,7 +52,11 @@ import {
   stripOperatorGeneralEchoes,
 } from "@paperclipai/shared";
 import { eq } from "drizzle-orm";
-import { getManagedInstanceConfig, type ManagedInstanceConfig } from "./managed-config.js";
+import {
+  getLiveManagedConfigGeneration,
+  getManagedInstanceConfig,
+  type ManagedInstanceConfig,
+} from "./managed-config.js";
 import { getOperatorSettingDefaults } from "./setting-defaults.js";
 import { resolveVisibleExperimentalSettings } from "./settings-visibility.js";
 import { forbidden } from "../errors.js";
@@ -277,12 +281,11 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableAgentChat: true,
       enableCombinedInboxTasks: parsed.data.enableCombinedInboxTasks ?? false,
       enableArtifactsV1: parsed.data.enableArtifactsV1 ?? true,
-      enableConferenceRoomChat: parsed.data.enableConferenceRoomChat ?? false,
       enableClassicTaskInterface: parsed.data.enableClassicTaskInterface ?? false,
       enableLegacyComposerSubmit: parsed.data.enableLegacyComposerSubmit ?? false,
       enableIssuePlanDecompositions: parsed.data.enableIssuePlanDecompositions ?? false,
       enableExperimentalFileViewer: parsed.data.enableExperimentalFileViewer ?? false,
-      enableDottasRightTask: parsed.data.enableDottasRightTask ?? false,
+      enableDottasRightTask: true,
       // External Objects graduated from Experimental; ignore historical off values.
       enableExternalObjects: true,
       enableBuiltInAgents: parsed.data.enableBuiltInAgents ?? false,
@@ -290,7 +293,8 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       // Status Cards have been removed; ignore historical on values.
       enableStatusCards: false,
       enableResponsibilities: parsed.data.enableResponsibilities ?? false,
-      enableRecords: parsed.data.enableRecords ?? false,
+      // Record Databases graduated from Experimental; ignore historical off values.
+      enableRecords: true,
       enableThreeColumnDecisionInbox: parsed.data.enableThreeColumnDecisionInbox ?? false,
       enableInstallableRoutines: parsed.data.enableInstallableRoutines ?? false,
       // Fast responses graduated from Experimental; ignore historical off values.
@@ -349,18 +353,17 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableAgentChat: true,
     enableCombinedInboxTasks: false,
     enableArtifactsV1: true,
-    enableConferenceRoomChat: false,
     enableClassicTaskInterface: false,
     enableLegacyComposerSubmit: false,
     enableIssuePlanDecompositions: false,
     enableExperimentalFileViewer: false,
-    enableDottasRightTask: false,
+    enableDottasRightTask: true,
     enableExternalObjects: true,
     enableBuiltInAgents: false,
     enableBetaSkills: false,
     enableStatusCards: false,
     enableResponsibilities: false,
-    enableRecords: false,
+    enableRecords: true,
     enableThreeColumnDecisionInbox: false,
     enableInstallableRoutines: false,
     enableFastResponses: true,
@@ -422,8 +425,10 @@ export function applyManagedExperimentalOverlay(
       || key === "enableNativeRunner"
       || key === "enableAwsConnector"
       || key === "enableExternalObjects"
+      || key === "enableRecords"
       || key === "enableFastResponses"
       || key === "enableInteractiveDecisionViews"
+      || key === "enableDottasRightTask"
       || key === "enableStatusCards"
       || key === "enableStreamlinedUi"
     ) continue;
@@ -529,16 +534,31 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
   // Fail closed: a malformed PAPERCLIP_MANAGED_CONFIG throws here (and at
   // boot in index.ts) rather than silently running without the overlay.
   const runtimeEnv = options.runtimeEnv ?? process.env;
-  const managedConfig = getManagedInstanceConfig(runtimeEnv);
-  const explicitVisible = resolveVisibleExperimentalSettings(runtimeEnv);
-  const hasVisibleExperimentalOverrides = explicitVisible.configured && explicitVisible.keys.size > 0;
-  const enforcedManagedConfig = hasVisibleExperimentalOverrides && managedConfig
-    ? {
-      ...managedConfig,
-      features: Object.fromEntries(Object.entries(managedConfig.features)
-        .filter(([key, enabled]) => enabled || !explicitVisible.keys.has(key))),
+  const computeManagedState = () => {
+    const managedConfig = getManagedInstanceConfig(runtimeEnv);
+    const explicitVisible = resolveVisibleExperimentalSettings(runtimeEnv);
+    const hasVisibleExperimentalOverrides = explicitVisible.configured && explicitVisible.keys.size > 0;
+    const enforcedManagedConfig = hasVisibleExperimentalOverrides && managedConfig
+      ? {
+        ...managedConfig,
+        features: Object.fromEntries(Object.entries(managedConfig.features)
+          .filter(([key, enabled]) => enabled || !explicitVisible.keys.has(key))),
+      }
+      : managedConfig;
+    return {
+      generation: runtimeEnv === process.env ? getLiveManagedConfigGeneration() : -1,
+      managedConfig,
+      hasVisibleExperimentalOverrides,
+      enforcedManagedConfig,
+    };
+  };
+  let managedState = computeManagedState();
+  const resolveManagedState = () => {
+    if (runtimeEnv === process.env && managedState.generation !== getLiveManagedConfigGeneration()) {
+      managedState = computeManagedState();
     }
-    : managedConfig;
+    return managedState;
+  };
   // Same posture for PAPERCLIP_SETTING_DEFAULTS: parsed once, applied per
   // read, never persisted (see applyOperatorGeneralDefaults) — including on
   // the write path, where a full-GET echo of the overlaid value is stripped
@@ -550,6 +570,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
   }
 
   function toExperimentalView(raw: unknown): InstanceExperimentalSettingsWithManaged {
+    const { managedConfig, hasVisibleExperimentalOverrides, enforcedManagedConfig } = resolveManagedState();
     const stored = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
     const defaults = hasVisibleExperimentalOverrides ? { ...managedConfig?.features, ...stored } : raw;
     const { experimental, managedKeys } = applyManagedExperimentalOverlay(
@@ -697,6 +718,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
     },
 
     updateExperimental: async (patch: PatchInstanceExperimentalSettings): Promise<InstanceSettings> => {
+      const { managedConfig, hasVisibleExperimentalOverrides, enforcedManagedConfig } = resolveManagedState();
       for (const [key, enabled] of Object.entries(managedConfig?.features ?? {})) {
         // Retired keys are ignored on read, so an old client's write must not be rejected.
         if (
@@ -705,8 +727,10 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
           || key === "enableNativeRunner"
           || key === "enableAwsConnector"
           || key === "enableExternalObjects"
+          || key === "enableRecords"
           || key === "enableFastResponses"
           || key === "enableInteractiveDecisionViews"
+          || key === "enableDottasRightTask"
           || key === "enableStatusCards"
           || key === "enableStreamlinedUi"
         ) continue;
