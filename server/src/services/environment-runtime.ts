@@ -53,7 +53,7 @@ import type { NativeWorkspaceFinalizationOwnership } from "./native-runtime/nati
 import { acceptedStopOnlyReceipt, hasStopOnlyCleanup, prepareSandboxStopAndRetain, readStopOnlyCleanup, SANDBOX_ALLOCATION_HOLDER_STATUSES, SANDBOX_STOP_AND_RETAIN_KEY, settleStopOnlyCleanup, stopOnlyCleanupKey } from "./sandbox-stop-and-retain.js";
 import { JsonRpcCallError, readEnvironmentAcquisitionDiagnostic, readEnvironmentCreationCleanupError } from "@paperclipai/plugin-sdk";
 import { preserveEnvironmentSyncOutErrorDiagnostic } from "./environment-sync-out-error.js";
-import { remoteTerminationReceipt } from "./remote-execution-termination.js";
+import { hasRemoteTerminationReceipt, remoteTerminationReceipt } from "./remote-execution-termination.js";
 import { inspectCloudSandboxCleanupAbsence } from "./sandbox-absence-proof.js";
 import { hasNativeWorkspaceExportResume, releaseCompletedNativeWorkspaceExportRetention } from "./native-runtime/native-workspace-export-resume.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -62,7 +62,8 @@ import { currentControllerProcess, readControllerProcess } from "./controller-pr
 import { proveOwnerGone, type LocalOwnerStamp } from "./owner-proof.js";
 import { settleEnvironmentTeardownClaim } from "./environment-teardown-claim-settlement.js";
 import { pendingCleanupMetadataObjectSql } from "./environment-cleanup-state.js";
-import { and, eq, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
+import { inUuidArray } from "../database-id-filter.js";
 import type { Db } from "@paperclipai/db";
 import {
   companySecretBindings,
@@ -4984,8 +4985,9 @@ export function environmentRuntimeService(
     getDriver,
 
     async confirmReleasedSshRunStops(agentIds: string[]): Promise<number> {
+      if (!agentIds.length) return 0;
       const cancelledRunIds = db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
-        .where(and(inArray(heartbeatRuns.agentId, agentIds), eq(heartbeatRuns.status, "cancelled")));
+        .where(and(inUuidArray(heartbeatRuns.agentId, agentIds), eq(heartbeatRuns.status, "cancelled")));
       const rows = await db.select({ lease: environmentLeases, environment: environments }).from(environmentLeases)
         .innerJoin(environments, eq(environments.id, environmentLeases.environmentId))
         .where(and(
@@ -4993,10 +4995,11 @@ export function environmentRuntimeService(
           eq(environmentLeases.provider, "ssh"),
           inArray(environmentLeases.status, ["released", "expired", "failed"]),
           isNotNull(environmentLeases.releasedAt),
-          isNull(environmentLeases.cleanupStatus),
+          sql`${environmentLeases.cleanupStatus} is distinct from 'failed'`,
         ));
       let confirmed = 0;
       for (const { lease, environment } of rows) {
+        if (hasRemoteTerminationReceipt(lease)) continue;
         const termination = await sshRunStopReceipt(db, toEnvironment(environment), lease);
         if (!termination) continue;
         const updated = await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
@@ -5004,7 +5007,8 @@ export function environmentRuntimeService(
           metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ remoteExecutionTermination: termination })}::jsonb`,
           updatedAt: new Date(),
         }).where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.status, lease.status),
-          isNotNull(environmentLeases.releasedAt), isNull(environmentLeases.cleanupStatus)))
+          isNotNull(environmentLeases.releasedAt),
+          sql`${environmentLeases.cleanupStatus} is not distinct from ${lease.cleanupStatus}`))
           .returning({ id: environmentLeases.id }),
         { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined, leaseId: lease.id });
         confirmed += updated.length;

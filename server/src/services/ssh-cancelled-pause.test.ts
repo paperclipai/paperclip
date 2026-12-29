@@ -152,6 +152,26 @@ function isAlive(pid: number) {
     }
   }, 60_000);
 
+  it.each(["not_needed", "pending", "success"] as const)(
+    "confirms the stop of a cancelled run whose released SSH lease has cleanup status %s but no stop receipt",
+    async (cleanupStatus) => {
+      const statePath = await fixtureStatePath(`cleanup-${cleanupStatus}`);
+      const f = await seed(statePath, "released");
+      try {
+        await db.update(environmentLeases).set({ cleanupStatus }).where(eq(environmentLeases.id, (await f.lease()).id));
+        expect(hasRemoteTerminationReceipt(await f.lease())).toBe(false);
+        expect(await environmentRuntimeService(db).confirmReleasedSshRunStops([])).toBe(0);
+        expect(await environmentRuntimeService(db).confirmReleasedSshRunStops([f.agentId])).toBe(1);
+        await vi.waitFor(() => expect(f.pids.filter(isAlive)).toEqual([]), { timeout: 5_000 });
+        const lease = await f.lease();
+        expect(lease).toMatchObject({ status: "released", cleanupStatus: "success" });
+        expect(hasRemoteTerminationReceipt(lease)).toBe(true);
+      } finally {
+        f.cleanup();
+        await stopSshEnvLabFixture(statePath).catch(() => undefined);
+      }
+    }, 60_000);
+
   it("keeps the pause waiting while the SSH host cannot confirm the run stopped", async () => {
     const statePath = await fixtureStatePath("unreachable");
     const f = await seed(statePath);

@@ -4523,6 +4523,8 @@ function createCapabilityRunnerdProviderEnvironmentBase(input: {
     CODEX_HOME: input.codexHome,
   });
   if (input.options.homeMode === "preconfigured") environment.PAPERCLIP_RUNNER_HOME_MODE = "preconfigured";
+  // The SSH stop finds a run's processes by this tag on the process or an ancestor.
+  environment.PAPERCLIP_RUN_ID = input.identity.runId;
   for (const key of ["OPENAI_API_KEY", "CODEX_API_KEY"] as const) {
     const apiKey = input.options.environment?.[key];
     if (apiKey?.trim()) environment[key] = apiKey;
