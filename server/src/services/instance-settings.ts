@@ -282,7 +282,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableGoogleWorkspaceConnector: parsed.data.enableGoogleWorkspaceConnector ?? false,
       enableGoogleWorkspaceSelfManagedConnector: parsed.data.enableGoogleWorkspaceSelfManagedConnector ?? true,
       enableAgentChat: true,
-      enableCombinedInboxTasks: parsed.data.enableCombinedInboxTasks ?? false,
+      enableCombinedInboxTasks: parsed.data.enableCombinedInboxTasks ?? true,
       enableArtifactsV1: parsed.data.enableArtifactsV1 ?? true,
       enableClassicTaskInterface: parsed.data.enableClassicTaskInterface ?? false,
       enableLegacyComposerSubmit: parsed.data.enableLegacyComposerSubmit ?? false,
@@ -356,7 +356,11 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableAzureFoundry: false,
     enableByocStorage: false,
     enableAgentChat: true,
-    enableCombinedInboxTasks: false,
+    // An unrelated malformed field must not erase an explicit opt-out.
+    enableCombinedInboxTasks: !(
+      raw !== null && typeof raw === "object" && !Array.isArray(raw)
+      && "enableCombinedInboxTasks" in raw && raw.enableCombinedInboxTasks === false
+    ),
     enableArtifactsV1: true,
     enableClassicTaskInterface: false,
     enableLegacyComposerSubmit: false,

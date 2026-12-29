@@ -78,7 +78,7 @@ export const instanceExperimentalSettingsSchema = z.object({
   enableAzureFoundry: z.boolean().default(false),
   enableByocStorage: z.boolean().default(false),
   enableAgentChat: z.boolean().default(true),
-  enableCombinedInboxTasks: z.boolean().default(false),
+  enableCombinedInboxTasks: z.boolean().default(true),
   enableArtifactsV1: z.boolean().default(true),
   enableClassicTaskInterface: z.boolean().default(false),
   enableLegacyComposerSubmit: z.boolean().default(false),

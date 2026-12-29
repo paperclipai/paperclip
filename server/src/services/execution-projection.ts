@@ -27,8 +27,7 @@ import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./native-runtime/status-arb
 import { isExternalRunnerControllerHandoff } from "./native-runtime/native-runner-recovery-contract.js";
 import { activeNativeReviewRunIds, readNativeReviewAssignmentContext } from "./native-runtime/native-review-participant.js";
 import { agentQueueLinesForRuns } from "./heartbeat/queued-run-line.js";
-import { uncollectedDuetRunSql } from "../modules/external-agents/index.js";
-import { availableDuetBindings } from "./external-bot-authority.js";
+import { duetPickupStatesForRuns } from "../modules/external-agents/index.js";
 import { isAcknowledgedLegacyUserStop } from "./run-cancellation.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
 import { ACPX_STALLED_TOOL_ERROR_CODE } from "./native-runtime/native-provider-failure.js";
@@ -500,7 +499,7 @@ export async function executionProjectionsForRuns(
       : Promise.resolve([]),
   ]));
 
-  const duetBindingByRun = new Map<string, string | null>();
+  const duetOffers = new Map<string, string>();
   const coordinatorByRun = new Map(coordinators.map(row => [row.runId, row]));
   const waitingByRun = new Map<string, ExternalProviderWait>();
   for (const { runId, offeredAt } of museOffered) waitingByRun.set(runId, { provider: "muse", offeredAt });
@@ -510,7 +509,7 @@ export async function executionProjectionsForRuns(
     if (dotJournalProviderByRun.get(runId) !== provider) continue;
     if (offered) {
       waitingByRun.set(runId, { provider, offeredAt });
-      if (provider === "claude_duet") duetBindingByRun.set(runId, assignment.bindingId);
+      if (provider === "claude_duet") duetOffers.set(runId, assignment.bindingId);
     }
     const coordinator = coordinatorByRun.get(runId);
     if (provider === "grok_bot" && matchingGrokSession && controllerGeneration !== null && phase && coordinator &&
@@ -524,13 +523,6 @@ export async function executionProjectionsForRuns(
     const valid = await read(() => activeNativeReviewRunIds(db, companyId, reviewHandoffs));
     for (const runId of valid) waitingByRun.set(runId, { provider: "grok_bot", reconnecting: true });
   }
-  const duetByAgent = new Map(unstartedAgentRows
-    .filter(agent => agent.adapterType === "paperclip_runner" && agent.adapterConfig.provider === "claude_duet")
-    .map(agent => [agent.id, text(agent.adapterConfig.externalBindingId)] as const));
-  for (const run of unstartedQueuedRuns) {
-    if (duetByAgent.has(run.agentId)) duetBindingByRun.set(run.id, duetByAgent.get(run.agentId) ?? null);
-  }
-  const duetAgentIds = [...new Set(runs.filter(run => duetBindingByRun.has(run.id)).map(run => run.agentId))];
 
   const setupByAgent = new Map(unstartedAgentRows.map((agent) => {
     const op = agent.lifecycleOperation && typeof agent.lifecycleOperation === "object" && !Array.isArray(agent.lifecycleOperation)
@@ -575,7 +567,7 @@ export async function executionProjectionsForRuns(
   const revisionWaitAgentIds = [...new Set(revisionWaitParentRuns.map((run) => run.agentId))];
 
   // Wave 2: overlap full-agent queue line computation with batched predecessor cleanup.
-  const [agentQueueByRun, pendingPredecessorIds, revisionWaitSuccessors, duet] = await Promise.all([
+  const [agentQueueByRun, pendingPredecessorIds, revisionWaitSuccessors, duetStates] = await Promise.all([
     unstartedQueuedRuns.length
       ? timePhase("queue_lines", () =>
         read(() => agentQueueLinesForRuns(db, companyId, unstartedQueuedRuns, now, {
@@ -605,15 +597,9 @@ export async function executionProjectionsForRuns(
         )
         .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)))
       : Promise.resolve([]),
-    duetAgentIds.length ? read(async () => {
-      const available = await availableDuetBindings(db, companyId, duetAgentIds);
-      const awaitingPickup = available.size && duetByAgent.size
-        ? await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
-          .where(and(eq(heartbeatRuns.companyId, companyId), inUuidArray(heartbeatRuns.id, unstartedQueuedRuns.map(run => run.id)),
-            uncollectedDuetRunSql([...available.values()])))
-        : [];
-      return { available, pickupRunIds: new Set(awaitingPickup.map(row => row.id)) };
-    }) : Promise.resolve(null),
+    read(() => duetPickupStatesForRuns(db, companyId, {
+      runs, unstartedQueuedRuns, unstartedAgentRows, offeredBindings: duetOffers,
+    })),
   ]);
 
   const revisionWaitSuccessorByRun = new Map<string, string>();
@@ -671,8 +657,7 @@ export async function executionProjectionsForRuns(
         run.status === "queued" && !run.startedAt ? routineHolderByIssue.get(issueIdOf(run) ?? "") : undefined,
         cleanupRequiredKeys.has(run.id),
         revisionWaitSuccessorByRun.get(run.id) ?? null,
-        duetBindingByRun.has(run.id) && duetBindingByRun.get(run.id) !== duet?.available.get(run.agentId)
-          ? "unavailable" : duet?.pickupRunIds.has(run.id) ? "pickup" : null,
+        duetStates.get(run.id) ?? null,
       ),
     );
   }

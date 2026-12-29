@@ -537,6 +537,7 @@ function hireAgentResult(value: unknown, provider: unknown) {
 type FullContextSnapshot = {
   snapshot: NativeTaskContextSnapshot;
   scopeIssueIds: string[];
+  scopeChannelIds: string[];
   scopeProjectId: string | null;
   children: Parameters<typeof recordChildTaskRead>[1]["children"];
   comments: Array<{ id: string; updatedAt: Date }>;
@@ -950,6 +951,10 @@ export class PaperclipRunnerToolAuthority {
   }
 
   async #agentNotFound(actorId: string, privacyActor?: Parameters<typeof filterReadableAgentsForPrivacy>[2]): Promise<Error> {
+    // A persisted Duet error can outlive access to any suggested matches.
+    if (this.binding.duetRuntime) {
+      return new Error("paperclip_runner_agent_not_found: No accessible agent has this id. Call list_agents for current choices.");
+    }
     const rawActors = await this.db
       .select({
         id: agents.id,
@@ -1802,8 +1807,21 @@ export class PaperclipRunnerToolAuthority {
       }
       case "report_progress": return this.#reportProgress(input);
       case "send_chat_message": return this.#sendChatMessage(input, this.#privacyActor(context.run));
-      case "request_human_input": return this.#requestHumanInput(input,
-        (await captureRunIdentityWithRetry(this.db, this.binding, { readScope: "identity" })).context?.id ?? null);
+      case "request_human_input": {
+        const identity = await captureRunIdentityWithRetry(this.db, this.binding, { readScope: "identity" });
+        try {
+          return await this.#requestHumanInput(input, identity.context?.id ?? null);
+        } catch (error) {
+          if (!this.binding.firstPartyOnly || !(error instanceof HttpError) || error.status !== 409
+            || record(error.details).reason !== "newer_comment_not_delivered") throw error;
+          return {
+            outcome: "failed", code: "newer_comment_not_delivered",
+            message: "No question was created. New user input is queued. Do not repeat this question or poll its status. " +
+              "If you received feedback_required on a chat reply, repeat that same reply call with the original IDs for updated feedback. " +
+              "Otherwise check the current assignment for follow-up input.",
+          };
+        }
+      }
       case "create_task": return this.#createTask(input,
         (await captureRunIdentityWithRetry(this.db, this.binding, { readScope: "identity" })).context?.id ?? null);
       case "reassign_task": return this.#reassignTask(input);
@@ -3147,7 +3165,11 @@ export class PaperclipRunnerToolAuthority {
       projectContextItems.length > 0 && typeof activeProjectId === "string" && activeProjectId.length > 0
         ? activeProjectId
         : null;
-    const cached: FullContextSnapshot = { snapshot, comments,
+    // A task can move after the snapshot was taken. Remember the channels
+    // whose paths were actually disclosed, independent of current placement.
+    const scopeChannelIds = [taskContext.activeTask, ...(Array.isArray(taskContext.childTasks) ? taskContext.childTasks : [])]
+      .map(task => record(task).channelId).filter((id): id is string => typeof id === "string");
+    const cached: FullContextSnapshot = { snapshot, comments, scopeChannelIds,
       children: children.map(({ id, parentId, status, updatedAt, lastStatusDecisionId }) =>
         ({ id, parentId, status, updatedAt, lastStatusDecisionId })),
       scopeProjectId,
@@ -3182,7 +3204,12 @@ export class PaperclipRunnerToolAuthority {
         runId: this.binding.runId, comments: cached.comments }).catch(error =>
         logger.warn({ err: error, runId: this.binding.runId }, "could not record the continuation a run read"));
     }
-    return page;
+    // A saved JSON fragment cannot describe its own access scope. Retain the
+    // snapshot's complete scope for Duet's receipt check and strip it at delivery.
+    return this.binding.duetRuntime ? {
+      ...page, duetReceiptScope: { issueIds: cached.scopeIssueIds, projectId: cached.scopeProjectId,
+        channelIds: cached.scopeChannelIds, commentIds: cached.comments.map(comment => comment.id) },
+    } : page;
   }
 
   /** #boundContext strips the continuation from its snapshot; the paged full view reads it here. */

@@ -1,5 +1,6 @@
 import { collectedDuetRuns } from "./duet-pickup.js";
 import { duetCanReadRun, duetStopRequested } from "./duet-authority.js";
+import { observeDuetReceipt } from "./duet-receipt-access.js";
 import { publishLiveEvent } from "../../services/live-events.js";
 import { createReceiptSignals } from "./receipt-signals.js";
 import { grokIntakeOfferSignals } from "./grok-intake-offer-wait.js";
@@ -45,7 +46,7 @@ interface Assignment extends Record<string,unknown> {id:string;companyId:string;
 interface Receipt extends Record<string,unknown> {id:string;companyId:string;assignmentId:string;requestId:string;digest:string;command:Record<string,unknown>;status:string;outcome:Record<string,unknown>|null;continuationReceiptId:string|null}
 interface Authority {
   binding: Pick<Binding, "id" | "companyId" | "agentId" | "generation"> & {
-    providerKind?: Binding["providerKind"]; clientVersion?: string | null;
+    providerKind?: Binding["providerKind"]; clientVersion?: string | null; operatorId?: string;
   };
   assignment: Pick<Assignment,
     "id" | "companyId" | "agentId" | "bindingId" | "bindingGeneration" | "runId" |
@@ -199,9 +200,14 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
       await authorizeController(tx, assignment, assignment.controllerGeneration, { ...binding, providerKind: null });
     });
   }
-  async function observedOutcome(outcome: Record<string, unknown>, a: Authority["assignment"]) {
+  async function observedOutcome(outcome: Record<string, unknown>, receipt: Receipt, authority: Authority) {
+    const { assignment: a, binding } = authority;
+    // A refused history read must not acknowledge any deferred corrections.
+    const visible = binding.providerKind === "claude_duet"
+      ? await observeDuetReceipt(db, binding, a.runId, receipt.command, outcome) : outcome;
+    await consumeHistory(receipt, binding);
     const result = outcome.result as Record<string, unknown> | undefined;
-    if (provider !== "muse" || outcome.isError !== true || result?.error !== MUSE_FEEDBACK_REQUIRED) return outcome;
+    if (provider !== "muse" || outcome.isError !== true || result?.error !== MUSE_FEEDBACK_REQUIRED) return visible;
     // Preserve the immutable Runner outcome in storage. The authenticated caller
     // also needs the current references when its mailbox cursor passed an edit.
     return { status: "rejected", code: MUSE_FEEDBACK_REQUIRED, message: MUSE_FEEDBACK_MESSAGE,
@@ -368,8 +374,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
               await db.update(dotRunnerOperations).set({ observedAt: new Date() }).where(eq(dotRunnerOperations.id, r.id));
             }
           }
-          await consumeHistory(reserved, observed.binding);
-          return observedOutcome(r.outcome, a);
+          return observedOutcome(r.outcome, reserved, observed);
         }
         if (r?.status === "unknown") {
           await identity.authorize(subject, id, true);
@@ -627,8 +632,10 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
     // A generic conflict is insufficient evidence for replay after a lost request.
     if (!row) throw conflict("Operation does not exist.", provider === "muse" ? { code: "muse_operation_not_found" } : undefined);
     if(provider==="openai_dot"&&row.outcome){const a=await assignment(db,assignmentId);const [binding]=a?await db.select({providerKind:dotAgentBindings.providerKind}).from(dotAgentBindings).where(eq(dotAgentBindings.id,a.bindingId)):[];if(binding?.providerKind==="grok_bot")await db.update(dotRunnerOperations).set({observedAt:new Date()}).where(eq(dotRunnerOperations.id,row.id));}
-    await consumeHistory(row, authorized.binding);
-    return row.outcome ? observedOutcome(row.outcome, authorized.assignment) : {status:row.status,requestId};
+    if (!row.outcome) return { status: row.status, requestId };
+    const current = authorized.binding.providerKind === "claude_duet"
+      ? await identity.authorize(subject, assignmentId, true) : authorized;
+    return observedOutcome(row.outcome, row, current);
   }
   return {
     operation, operationStatus, feedbackConsume, port,

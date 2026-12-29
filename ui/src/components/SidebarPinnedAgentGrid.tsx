@@ -39,9 +39,11 @@ import {
   type DragInertiaSnapshot,
 } from "@/lib/agent-drag-inertia";
 import { agentRouteRef, cn } from "@/lib/utils";
+import { uiRefresh } from "@/lib/ui-refresh";
 import { AgentAvatar } from "./AgentAvatar";
 import { AgentCharacter } from "./AgentCharacter";
 import { agentChatPinKey } from "./AgentChatPin";
+import { CliptoonAddSilhouette } from "./CliptoonAddSilhouette";
 import { Badge } from "./ui/badge";
 import { Flyout, FlyoutContent, FlyoutTrigger } from "./ui/flyout";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
@@ -49,8 +51,22 @@ import { useScrollbarWhileScrolling } from "./side-panel/use-scrollbar-while-scr
 
 export const PIN_PICKER_PAGE_SIZE = 24;
 export const PINNED_AGENT_GRID_PAGE_SIZE = 24;
+export const PINNED_AGENT_GRID_COLUMNS = 3;
 
 const POST_DRAG_CLICK_GUARD_MS = 100;
+
+export function shouldShowPinnedAgentGridAddTile(
+  visibleItemCount: number,
+  canPin: boolean,
+  availableAgentCount: number,
+): boolean {
+  return (
+    canPin &&
+    availableAgentCount > 0 &&
+    visibleItemCount > 0 &&
+    visibleItemCount % PINNED_AGENT_GRID_COLUMNS !== 0
+  );
+}
 
 interface GridMotionTiming {
   fastMs: number;
@@ -583,13 +599,25 @@ function PinAgentFlyout({
   onPin,
   trigger,
   isMobile,
+  open: controlledOpen,
+  onOpenChange: controlledOnOpenChange,
 }: {
   availableAgents: readonly Agent[];
   onPin: (pinKey: string) => void;
   trigger: React.ReactNode;
   isMobile: boolean;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
 }) {
-  const [open, setOpen] = useState(false);
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(false);
+  const open = controlledOpen ?? uncontrolledOpen;
+  const setOpen = useCallback(
+    (next: boolean) => {
+      if (controlledOpen === undefined) setUncontrolledOpen(next);
+      controlledOnOpenChange?.(next);
+    },
+    [controlledOpen, controlledOnOpenChange],
+  );
   const [query, setQuery] = useState("");
   const [visibleCount, setVisibleCount] = useState(PIN_PICKER_PAGE_SIZE);
   const showSearch = availableAgents.length > 6 || query.length > 0;
@@ -701,6 +729,8 @@ function PinAgentGridAddTile({
   availableAgents,
   onPin,
   isMobile,
+  open,
+  onOpenChange,
   disableLayoutAnimation,
   prefersReducedMotion,
   tileScale,
@@ -711,6 +741,8 @@ function PinAgentGridAddTile({
   availableAgents: readonly Agent[];
   onPin: (agentKey: string) => void;
   isMobile: boolean;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
   disableLayoutAnimation: boolean;
   prefersReducedMotion: boolean;
   tileScale: number;
@@ -740,15 +772,24 @@ function PinAgentGridAddTile({
         availableAgents={availableAgents}
         onPin={onPin}
         isMobile={isMobile}
+        open={open}
+        onOpenChange={onOpenChange}
         trigger={
           <button
             type="button"
             aria-label="Pin agent"
             title="Pin agent"
-            className="flex w-full min-w-0 flex-col items-center gap-1 rounded-lg px-1 pt-2 pb-1.5 text-center text-muted-foreground transition-colors outline-none hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 focus-visible:ring-ring"
+            className="flex w-full min-w-0 flex-col items-center gap-1 rounded-lg px-1 pt-2 pb-1.5 text-center text-muted-foreground opacity-0 transition motion-reduce:transition-none outline-none hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring group-hover/agent-grid:opacity-100 data-[state=open]:opacity-100 pointer-coarse:opacity-100"
           >
-            <span className="inline-flex size-12 items-center justify-center rounded-xl border border-dashed border-border bg-sidebar-accent/30">
-              <Plus aria-hidden className="size-4" />
+            <span
+              data-slot="pin-agent-tile-silhouette"
+              className="relative inline-flex size-12 items-center justify-center"
+            >
+              <CliptoonAddSilhouette />
+              <Plus
+                aria-hidden
+                className={cn("relative size-4", uiRefresh && "translate-x-px translate-y-0.5")}
+              />
             </span>
             <span className="w-full truncate text-(length:--text-micro) font-medium leading-tight">
               Add
@@ -838,6 +879,7 @@ export function SidebarPinnedAgentGrid({
     if (isMobile) setSidebarOpen(false);
   }, [isMobile, setSidebarOpen]);
   const [visibleCount, setVisibleCount] = useState(PINNED_AGENT_GRID_PAGE_SIZE);
+  const [pickerOpen, setPickerOpen] = useState(false);
   const [activeDragKey, setActiveDragKey] = useState<string | null>(null);
   const [activeDragWidth, setActiveDragWidth] = useState<number | null>(null);
   const [justDroppedKey, setJustDroppedKey] = useState<string | null>(null);
@@ -936,6 +978,12 @@ export function SidebarPinnedAgentGrid({
   }, [clearPostDragClickGuard]);
 
   useEffect(() => {
+    if (pickerOpen && (!canPin || availableAgents.length === 0 || items.length === 0)) {
+      setPickerOpen(false);
+    }
+  }, [pickerOpen, canPin, availableAgents.length, items.length]);
+
+  useEffect(() => {
     return () => {
       clearPostDragClickGuard();
       if (dropSettleTimerRef.current !== null) window.clearTimeout(dropSettleTimerRef.current);
@@ -1013,12 +1061,19 @@ export function SidebarPinnedAgentGrid({
 
   const isAnyDragging = activeDragKey !== null;
   const disableLayoutAnimation = prefersReducedMotion || isAnyDragging || justDroppedKey !== null;
+  const isPickerOpen = pickerOpen && canPin && availableAgents.length > 0;
+  const showAddTile = shouldShowPinnedAgentGridAddTile(
+    visibleItems.length,
+    canPin,
+    availableAgents.length,
+  );
+  const mountAddFlyout = showAddTile || isPickerOpen;
 
   return (
     <section
       aria-label="Pinned agents"
       data-slot="pinned-agent-grid"
-      className="mx-2 mb-2 flex flex-col"
+      className="group/agent-grid mx-2 mb-2 flex flex-col"
     >
       <div
         onScroll={handleScroll}
@@ -1056,12 +1111,14 @@ export function SidebarPinnedAgentGrid({
                       onNavigate={handleNavigate}
                     />
                   ))}
-                  {canPin && availableAgents.length > 0 && (
+                  {mountAddFlyout && (
                     <PinAgentGridAddTile
                       key="pin-agent-tile"
                       availableAgents={availableAgents}
                       onPin={onPin}
                       isMobile={isMobile}
+                      open={isPickerOpen}
+                      onOpenChange={setPickerOpen}
                       disableLayoutAnimation={disableLayoutAnimation}
                       prefersReducedMotion={prefersReducedMotion}
                       tileScale={motionTiming.tileScale}

@@ -19,7 +19,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { createNativeRunLogCoverageVerifier, formatNativeRunLogEvent } from "../native-runtime/native-run-log-export.js";
 import type { Db } from "@paperclipai/db";
-import { activityLog, agents, agentWakeupRequests, approvals, companySecrets, companySecretVersions, issueApprovals, budgetIncidents, budgetPolicies, budgetReservations, companies, completionContracts, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRuns, heartbeatRunEvents, issueComments, issueQuestionResponseDeliveries, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, approvals, chatCompletionDeliveries, chatTaskHandoffs, companySecrets, companySecretVersions, issueApprovals, budgetIncidents, budgetPolicies, budgetReservations, companies, completionContracts, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRuns, heartbeatRunEvents, issueComments, issueQuestionResponseDeliveries, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -1134,6 +1134,86 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
       db,
       expect.objectContaining({ id: f.run.id, status: "failed", errorCode: "environment_provider_unavailable" }),
       expect.objectContaining({ phase: "setup", error, environmentProviderRetry: "scheduled" }),
+    );
+  });
+
+  it.each([
+    { label: "outbox still has retry budget", attempts: 0, deliveryStatus: "queued" as const, expectSuppressed: true },
+    { label: "outbox is on its final attempt", attempts: 4, deliveryStatus: "queued" as const, expectSuppressed: false },
+    { label: "outbox is already exhausted", attempts: 5, deliveryStatus: "exhausted" as const, expectSuppressed: false },
+  ])("handles chat_completion_outbox_owns_retry on transient setup failure when $label", async ({ attempts, deliveryStatus, expectSuppressed }) => {
+    const f = await fixture();
+    const [chatIssue] = await db.insert(issues).values({
+      companyId: f.run.companyId,
+      title: "Chat with agent",
+      status: "in_progress",
+      scope: "chat",
+      assigneeAgentId: f.agent.id,
+      conversationAgentId: f.agent.id,
+      conversationUserId: "user-chat-owner",
+      conversationState: "waiting",
+    }).returning();
+    const [taskIssue] = await db.insert(issues).values({
+      companyId: f.run.companyId,
+      title: "Completed child task",
+      status: "done",
+      assigneeAgentId: f.agent.id,
+    }).returning();
+    await db.insert(chatTaskHandoffs).values({
+      taskId: taskIssue.id,
+      companyId: f.run.companyId,
+      conversationId: chatIssue.id,
+      agentId: f.agent.id,
+      sessionGeneration: 0,
+    });
+    const [delivery] = await db.insert(chatCompletionDeliveries).values({
+      companyId: f.run.companyId,
+      taskId: taskIssue.id,
+      statusVersion: 1,
+      outcome: "done",
+      status: deliveryStatus,
+      attempts,
+      targetRunId: deliveryStatus === "queued" ? f.run.id : null,
+    }).returning();
+    await db.update(heartbeatRuns).set({
+      issueId: chatIssue.id,
+      contextSnapshot: {
+        issueId: chatIssue.id,
+        taskId: chatIssue.id,
+        wakeReason: "chat_task_completed",
+        chatCompletionDeliveryIds: [delivery.id],
+      },
+    }).where(eq(heartbeatRuns.id, f.run.id));
+    vi.mocked(reportRunFailure).mockClear();
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({
+      outcome: "not_scheduled",
+      reason: "The completion outbox owns this reply's retry budget and publication identity.",
+      errorCode: "chat_completion_outbox_owns_retry",
+      issueId: chatIssue.id,
+    } as never);
+    const rpcTimeout = new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.TIMEOUT, message: "Daytona lease acquisition timed out; allocation cleanup is pending" });
+    const error = new RemoteWorkspaceRestoreError("sandbox_restore", true, rpcTimeout);
+
+    await f.completion.failRunSetup(f.setup(error));
+
+    expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(
+      expect.objectContaining({ id: f.run.id }),
+      expect.objectContaining({ suppressImmediateRecovery: expectSuppressed }),
+    );
+    expect(reportRunFailure).toHaveBeenCalledWith(
+      db,
+      expect.objectContaining({ id: f.run.id, status: "failed", errorCode: "environment_provider_unavailable" }),
+      expect.objectContaining({
+        phase: "setup",
+        error,
+        environmentProviderRetry: expectSuppressed ? "scheduled" : "not_scheduled",
+      }),
+    );
+    expect(f.deps.finalizeAgentStatus).toHaveBeenCalledWith(
+      f.agent.id,
+      "failed",
+      expect.any(String),
+      expect.objectContaining({ keepIdleOnFailure: expectSuppressed }),
     );
   });
 

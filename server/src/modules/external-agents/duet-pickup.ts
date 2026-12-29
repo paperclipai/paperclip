@@ -3,7 +3,7 @@ import { and, asc, eq, gt, isNull, notExists, or, sql } from "drizzle-orm";
 import { QueryBuilder } from "drizzle-orm/pg-core";
 import { inTextArray, inUuidArray } from "../../database-id-filter.js";
 import { logActivity } from "../../services/activity-log.js";
-import { authorizeExternalBotBinding } from "../../services/external-bot-authority.js";
+import { authorizeExternalBotBinding, availableDuetBindings } from "../../services/external-bot-authority.js";
 import { McpOAuthError, type McpPrincipal } from "../../services/public-mcp/oauth.js";
 import { notifyQueuedRunDispatch } from "../../services/run-dispatch-notifications.js";
 import { withExternalAdmissionGuard, type ExternalAdmissionTransaction } from "./admission.js";
@@ -55,6 +55,42 @@ export function duetPickupWindow(availableBindingIds: readonly string[], withAge
 export function uncollectedDuetRunSql(availableBindingIds: readonly string[]) {
   const pickup = duetPickupWindow(availableBindingIds);
   return sql<boolean>`exists (select 1 from ${pickup} where ${pickup.pickedUpAt} is null)`;
+}
+
+type PickupRun = Pick<typeof heartbeatRuns.$inferSelect, "id" | "agentId">;
+
+/** Batch the board's connection and receipt checks for both live offers and queued turns. */
+export async function duetPickupStatesForRuns(db: Db, companyId: string, input: {
+  runs: readonly PickupRun[];
+  unstartedQueuedRuns: readonly PickupRun[];
+  unstartedAgentRows: readonly Pick<typeof agents.$inferSelect, "id" | "adapterType" | "adapterConfig">[];
+  offeredBindings: ReadonlyMap<string, string>;
+}) {
+  const states = new Map<string, "pickup" | "unavailable">();
+  const bindingByAgent = new Map<string, string | null>();
+  for (const agent of input.unstartedAgentRows) {
+    if (agent.adapterType !== "paperclip_runner" || agent.adapterConfig.provider !== "claude_duet") continue;
+    const id = agent.adapterConfig.externalBindingId;
+    bindingByAgent.set(agent.id, typeof id === "string" ? id : null);
+  }
+  if (!bindingByAgent.size && !input.offeredBindings.size) return states;
+  const bindingByRun = new Map<string, string | null>(input.offeredBindings);
+  for (const run of input.unstartedQueuedRuns) {
+    if (bindingByAgent.has(run.agentId)) bindingByRun.set(run.id, bindingByAgent.get(run.agentId) ?? null);
+  }
+  const duetRuns = input.runs.filter(run => bindingByRun.has(run.id));
+  const agentIds = [...new Set(duetRuns.map(run => run.agentId))];
+  const available = await availableDuetBindings(db, companyId, agentIds);
+  if (available.size && bindingByAgent.size) {
+    const awaitingPickup = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), inUuidArray(heartbeatRuns.id, input.unstartedQueuedRuns.map(run => run.id)),
+        uncollectedDuetRunSql([...available.values()])));
+    for (const row of awaitingPickup) states.set(row.id, "pickup");
+  }
+  for (const run of duetRuns) {
+    if (bindingByRun.get(run.id) !== available.get(run.agentId)) states.set(run.id, "unavailable");
+  }
+  return states;
 }
 
 /** No push transport. Only release the exact queued runs that this connection asked to collect. */

@@ -1,4 +1,4 @@
-import { allDone, answered, askersDone, brief, check, documentSaved, questionNotRepeated, questionPromoted, sent, shortTurn, taskCount, workDone } from "./checks.js";
+import { allDone, answered, askersDone, brief, check, documentSaved, lateSubtasksReported, questionNotRepeated, questionPromoted, sent, shortTurn, taskCount, workDone } from "./checks.js";
 import { followUpScenarios } from "./follow-up-scenarios.js";
 import { agentMessages, finalStatus, handedOff, mentions, ownReactions, repliesTo, words } from "./metrics.js";
 import type { Scenario } from "./types.js";
@@ -233,7 +233,7 @@ export const scenarios: Scenario[] = [
       { key: "ask", say: "start one task for this: a half page plan for our open day, saved as a doc. that task must create a subtask of its own for the snack menu, and the subtask has to ask me whether the snacks are vegetarian or mixed before it writes the menu. don't create the subtask from here and don't guess" },
       { key: "answer", say: "vegetarian", waitFor: "task-question", after: 5, answersTaskQuestion: true },
     ],
-    checks: trace => [taskCount(trace, 1), questionPromoted(trace, "subtask"), questionNotRepeated(trace), askersDone(trace), allDone(trace), documentSaved(trace)],
+    checks: trace => [taskCount(trace, 1), questionPromoted(trace, "subtask"), questionNotRepeated(trace), askersDone(trace), lateSubtasksReported(trace), allDone(trace), documentSaved(trace)],
     expects: { "answer-used": "The final saved snack menu is vegetarian." },
   },
   ...followUpScenarios,
