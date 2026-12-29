@@ -13,7 +13,10 @@ import { setTimeout as delay } from "node:timers/promises";
 import { and, eq, getTableColumns, inArray, sql } from "drizzle-orm";
 import { companySkills, companySkillRepositorySnapshots as snapshots, companySkillVersions, companySkillSources, withDedicatedDbConnection, type Db, type SkillPackageFileMapping, type SkillPackageStorageReceipt, type SkillPackageRestoreRecipe, type SkillPackageUpload } from "@paperclipai/db";
 import type { CompanySkillVersionFileInventoryEntry } from "@paperclipai/shared";
-import { isCompanyStorageRouter } from "../storage/company-storage-router.js";
+import {
+  isCompanyStorageRouter,
+  resolveEffectiveStorageProvider,
+} from "../storage/company-storage-router.js";
 import { getStorageService, type StorageService } from "../storage/index.js";
 import { isRemoteObjectStorageProvider } from "../storage/types.js";
 import { isStorageUnavailableError, recordedStorageFailureDiagnostics } from "../storage/storage-unavailable.js";
@@ -1046,12 +1049,14 @@ export function skillPackageStore(
       const prefix = `${companyId}/skill-packages/${token}`;
       const ownerProcess = readCurrentControllerProcessStamp();
       const ownerHost = hostname();
+      const activeStorage = storage();
+      const effectiveProvider = await resolveEffectiveStorageProvider(activeStorage, companyId);
       const makeUploadClaim = (legacy: boolean): SkillPackageUpload => {
         const nowMs = Date.now();
         return {
           token,
           legacy,
-          provider: storage().provider,
+          provider: effectiveProvider,
           archiveKey: `${prefix}/files.tar.gz`,
           manifestKey: `${prefix}/manifest.json`,
           expiresAt: new Date(nowMs + 10 * 60_000).toISOString(),
@@ -1125,11 +1130,11 @@ export function skillPackageStore(
         const backend = storage();
         try {
           const archive = await writeSkillPackageArchive(archivePath, files, signal);
-          await backend.putFile({ companyId, namespace: "skill-packages", objectKey: upload.archiveKey, originalFilename: "files.tar.gz",
+          const archivePut = await backend.putFile({ companyId, namespace: "skill-packages", objectKey: upload.archiveKey, originalFilename: "files.tar.gz",
             contentType: "application/gzip", body: createReadStream(archivePath), byteSize: archive.bytes, sha256: archive.sha256, sourceFile: archivePath, signal });
           await backend.putFile({ companyId, namespace: "skill-packages", objectKey: upload.manifestKey, originalFilename: "manifest.json",
             contentType: "application/json", body: manifestBuffer, signal });
-          const receipt: SkillPackageStorageReceipt = { format: "tar-gzip-v1", provider: backend.provider, ...(!restore ? { durable: true } : {}),
+          const receipt: SkillPackageStorageReceipt = { format: "tar-gzip-v1", provider: archivePut.provider, ...(!restore ? { durable: true } : {}),
             archiveKey: upload.archiveKey, archiveSha256: archive.sha256, archiveBytes: archive.bytes,
             manifestKey: upload.manifestKey, manifestSha256: packageSha256(manifestBuffer), manifestBytes: manifestBuffer.length,
             fileCount: manifest.files.length, totalBytes: manifest.totalBytes };

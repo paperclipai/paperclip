@@ -54,7 +54,12 @@ describe("createAzureBlobStorageProvider", () => {
   let server: Server;
   let baseUrl = "";
   let tokenIssueCount = 0;
+  let delegationKeyIssueCount = 0;
+  let enableVersioning = false;
+  let versionCounter = 0;
+  const userDelegationSecret = Buffer.from("user-delegation-hmac-secret-key!", "utf8").toString("base64");
   const blobs = new Map<string, StoredBlob>();
+  const blobHistory = new Map<string, Array<{ versionId: string; blob: StoredBlob }>>();
   const stagedBlocks = new Map<string, Map<string, Buffer>>();
   const recorded: RecordedRequest[] = [];
 
@@ -115,6 +120,34 @@ describe("createAzureBlobStorageProvider", () => {
         }
       }
 
+      // Account service User Delegation Key: POST /account?restype=service&comp=userdelegationkey
+      if (
+        req.method === "POST" &&
+        reqUrl.pathname === `/${accountName}` &&
+        reqUrl.searchParams.get("restype") === "service" &&
+        reqUrl.searchParams.get("comp") === "userdelegationkey"
+      ) {
+        if (auth !== `Bearer ${expectedBearer}`) {
+          res.writeHead(403);
+          res.end("UserDelegationKey requires Entra Bearer auth");
+          return;
+        }
+        const reqXml = (await readReqBody(req)).toString("utf8");
+        const startMatch = /<Start>([^<]+)<\/Start>/.exec(reqXml);
+        const expiryMatch = /<Expiry>([^<]+)<\/Expiry>/.exec(reqXml);
+        if (!startMatch || !expiryMatch) {
+          res.writeHead(400);
+          res.end("Invalid KeyInfo");
+          return;
+        }
+        delegationKeyIssueCount += 1;
+        res.writeHead(200, { "Content-Type": "application/xml" });
+        res.end(
+          `<?xml version="1.0" encoding="utf-8"?><UserDelegationKey><SignedOid>${clientId}</SignedOid><SignedTid>${tenantId}</SignedTid><SignedStart>${startMatch[1]}</SignedStart><SignedExpiry>${expiryMatch[1]}</SignedExpiry><SignedService>b</SignedService><SignedVersion>2023-11-03</SignedVersion><Value>${userDelegationSecret}</Value></UserDelegationKey>`,
+        );
+        return;
+      }
+
       const prefix = `/${accountName}/${containerName}`;
       if (!reqUrl.pathname.startsWith(prefix)) {
         res.writeHead(404);
@@ -130,13 +163,32 @@ describe("createAzureBlobStorageProvider", () => {
         reqUrl.searchParams.get("comp") === "list"
       ) {
         const keyPrefix = reqUrl.searchParams.get("prefix") ?? "";
+        const include = reqUrl.searchParams.get("include") ?? "";
+        const includeVersions = include.includes("versions");
         const matching = [...blobs.keys()].filter((k) => k.startsWith(keyPrefix)).sort();
-        const itemsXml = matching
-          .map((name) => `<Blob><Name>${xmlEscape(name)}</Name></Blob>`)
-          .join("");
+        const xmlItems: string[] = [];
+        for (const name of matching) {
+          if (includeVersions) {
+            xmlItems.push(
+              `<Blob><Name>${xmlEscape(name)}</Name><VersionId>current-${xmlEscape(name)}</VersionId><IsCurrentVersion>true</IsCurrentVersion></Blob>`,
+            );
+          } else {
+            xmlItems.push(`<Blob><Name>${xmlEscape(name)}</Name></Blob>`);
+          }
+        }
+        if (includeVersions) {
+          for (const [name, versions] of [...blobHistory.entries()].sort(([a], [b]) => (a < b ? -1 : 1))) {
+            if (!name.startsWith(keyPrefix)) continue;
+            for (const v of versions) {
+              xmlItems.push(
+                `<Blob><Name>${xmlEscape(name)}</Name><VersionId>${xmlEscape(v.versionId)}</VersionId></Blob>`,
+              );
+            }
+          }
+        }
         res.writeHead(200, { "Content-Type": "application/xml" });
         res.end(
-          `<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs>${itemsXml}</Blobs><NextMarker /></EnumerationResults>`,
+          `<?xml version="1.0" encoding="utf-8"?><EnumerationResults><Blobs>${xmlItems.join("")}</Blobs><NextMarker /></EnumerationResults>`,
         );
         return;
       }
@@ -228,6 +280,12 @@ describe("createAzureBlobStorageProvider", () => {
             return;
           }
         }
+        if (enableVersioning && existing) {
+          versionCounter += 1;
+          const list = blobHistory.get(blobKey) ?? [];
+          list.push({ versionId: `2026-12-29T00:00:${String(versionCounter).padStart(2, "0")}.0000000Z`, blob: existing });
+          blobHistory.set(blobKey, list);
+        }
         const etag = `"${createHash("sha256").update(body).digest("hex").slice(0, 16)}"`;
         blobs.set(blobKey, {
           bytes: body,
@@ -295,6 +353,23 @@ describe("createAzureBlobStorageProvider", () => {
       }
 
       if (req.method === "DELETE") {
+        const versionId = reqUrl.searchParams.get("versionid");
+        if (versionId) {
+          const history = blobHistory.get(blobKey) ?? [];
+          const next = history.filter((item) => item.versionId !== versionId);
+          if (next.length === 0) blobHistory.delete(blobKey);
+          else blobHistory.set(blobKey, next);
+          res.writeHead(202);
+          res.end();
+          return;
+        }
+        const current = blobs.get(blobKey);
+        if (enableVersioning && current) {
+          versionCounter += 1;
+          const list = blobHistory.get(blobKey) ?? [];
+          list.push({ versionId: `2026-12-29T00:00:${String(versionCounter).padStart(2, "0")}.0000000Z`, blob: current });
+          blobHistory.set(blobKey, list);
+        }
         blobs.delete(blobKey);
         res.writeHead(202);
         res.end();
@@ -316,9 +391,13 @@ describe("createAzureBlobStorageProvider", () => {
 
   beforeEach(() => {
     blobs.clear();
+    blobHistory.clear();
     stagedBlocks.clear();
     recorded.length = 0;
     tokenIssueCount = 0;
+    delegationKeyIssueCount = 0;
+    enableVersioning = false;
+    versionCounter = 0;
   });
 
   it("supports SharedKey single-PUT with verified Content-MD5, range GET, HEAD, conditional PUT, listObjects, SAS presign, and DELETE", async () => {
@@ -458,6 +537,91 @@ describe("createAzureBlobStorageProvider", () => {
     expect(await readStreamBytes(downloaded.stream)).toEqual(largeBytes);
     // Token cache minted only 1 Entra bearer token across all block PUTs + blocklist + GET!
     expect(tokenIssueCount).toBe(1);
+
+    // Entra presignPutObject / presignGetObject MUST mint blob-scoped User Delegation SAS URLs
+    // and NEVER leak the container-wide Entra Bearer token in headers!
+    const presignedPut = await provider.presignPutObject!({
+      objectKey: "company-1/computer-snapshots/home.tar.zst",
+      expiresInSeconds: 900,
+      contentType: "application/zstd",
+    });
+    expect(presignedPut.headers.Authorization).toBeUndefined();
+    expect(presignedPut.headers.authorization).toBeUndefined();
+    const putUrl = new URL(presignedPut.url);
+    expect(putUrl.searchParams.get("sr")).toBe("b");
+    expect(putUrl.searchParams.get("sp")).toBe("cw");
+    expect(putUrl.searchParams.get("skoid")).toBe(clientId);
+    expect(putUrl.searchParams.get("sktid")).toBe(tenantId);
+    expect(putUrl.searchParams.get("sig")).toBeTruthy();
+
+    const snapPutRes = await fetch(presignedPut.url, {
+      method: "PUT",
+      headers: presignedPut.headers,
+      body: Buffer.from("entra-delegated-snapshot"),
+    });
+    expect(snapPutRes.status).toBe(201);
+
+    const presignedGet = await provider.presignGetObject!({
+      objectKey: "company-1/computer-snapshots/home.tar.zst",
+      expiresInSeconds: 900,
+    });
+    expect(presignedGet.headers.Authorization).toBeUndefined();
+    expect(presignedGet.headers.authorization).toBeUndefined();
+    const getUrl = new URL(presignedGet.url);
+    expect(getUrl.searchParams.get("sr")).toBe("b");
+    expect(getUrl.searchParams.get("sp")).toBe("r");
+    expect(getUrl.searchParams.get("skoid")).toBe(clientId);
+    expect(delegationKeyIssueCount).toBe(1); // UserDelegationKey cached across PUT and GET presigns!
+
+    const snapGetRes = await fetch(presignedGet.url, {
+      method: "GET",
+      headers: presignedGet.headers,
+    });
+    expect(snapGetRes.status).toBe(200);
+    expect(await snapGetRes.text()).toBe("entra-delegated-snapshot");
+  });
+
+  it("purges all historical blob versions when deleteObject is called with allVersions: true", async () => {
+    enableVersioning = true;
+    const provider = createAzureBlobStorageProvider({
+      authMode: "shared_key",
+      containerUrl: `${baseUrl}/${accountName}/${containerName}`,
+      accountName,
+      containerName,
+      accountKey,
+      allowInsecureLoopbackForTest: true,
+    });
+
+    await provider.putObject({
+      objectKey: "company-1/skills/pkg.tar.gz",
+      body: Buffer.from("v1"),
+      contentType: "application/gzip",
+      contentLength: 2,
+    });
+    await provider.putObject({
+      objectKey: "company-1/skills/pkg.tar.gz",
+      body: Buffer.from("v2"),
+      contentType: "application/gzip",
+      contentLength: 2,
+    });
+    await provider.putObject({
+      objectKey: "company-1/skills/neighbor.tar.gz",
+      body: Buffer.from("keep"),
+      contentType: "application/gzip",
+      contentLength: 4,
+    });
+
+    expect(blobHistory.get("company-1/skills/pkg.tar.gz")?.length).toBe(1);
+
+    await provider.deleteObject({
+      objectKey: "company-1/skills/pkg.tar.gz",
+      allVersions: true,
+    });
+
+    expect(blobs.has("company-1/skills/pkg.tar.gz")).toBe(false);
+    expect(blobHistory.has("company-1/skills/pkg.tar.gz")).toBe(false);
+    // Neighboring blob under same prefix is untouched!
+    expect(blobs.has("company-1/skills/neighbor.tar.gz")).toBe(true);
   });
 
   it("enforces strict HTTPS *.blob.core.windows.net SSRF validation when loopback test override is not enabled", () => {

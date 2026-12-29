@@ -21,8 +21,11 @@ import { errorHandler } from "../middleware/index.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { createPluginEventBus } from "../services/plugin-event-bus.js";
 import { buildHostServices } from "../services/plugin-host-services.js";
+import { companyStorageBackendsService } from "../services/company-storage-backends.js";
+import { secretService } from "../services/secrets.js";
 import { storageBackendRoutes } from "../routes/storage-backends.js";
 import { createMemoryStorageProviderForTest } from "../storage/company-storage-router.js";
+import { createS3StorageProvider } from "../storage/s3-provider.js";
 import { createStorageService } from "../storage/service.js";
 
 vi.hoisted(() => {
@@ -377,7 +380,7 @@ describeEmbeddedPostgres("company BYO storage backend routes & plugin storage.ba
     ).rejects.toBeInstanceOf(CapabilityDeniedError);
 
     const authorizedHandlers = createHostClientHandlers({
-      pluginId: "paperclip-cloud.plugin-byoc",
+      pluginId: "acme.storage-provider-plugin",
       capabilities: ["storage.backends.provide"],
       services: hostServices,
     });
@@ -501,8 +504,104 @@ describeEmbeddedPostgres("company BYO storage backend routes & plugin storage.ba
       expect(process.env.AWS_ACCESS_KEY_ID).toBe(prevEnvKey);
       expect(s3AuthHeaders.some((h) => h.includes("AKIA_COMPANY_A_EXPLICIT"))).toBe(true);
       expect(s3Objects.size).toBe(0); // probe cleaned up after itself
+
+      // Updating inline S3 credentials stages fresh secret references rather than rotating
+      // the active secrets in place (so a failed update never corrupts working storage!).
+      const [beforeRow] = await db
+        .select()
+        .from(companyStorageBackends)
+        .where(eq(companyStorageBackends.companyId, companyAId));
+      const beforeRefs = beforeRow!.secretRefs as {
+        accessKeyIdSecretId: string;
+        secretAccessKeySecretId: string;
+      };
+      const originalSecretValue = await secretService(db).resolveSecretValue(
+        companyAId,
+        beforeRefs.secretAccessKeySecretId,
+        "latest",
+      );
+      expect(originalSecretValue).toBe("SECRET_COMPANY_A_EXPLICIT_VALUE");
+
+      const updateRes = await request(app)
+        .put(`/api/companies/${companyAId}/storage-backend`)
+        .send({
+          provider: "s3",
+          config: {
+            bucket: "company-a-byoc-bucket",
+            region: "us-west-2",
+            endpoint: s3Endpoint,
+            forcePathStyle: true,
+            keyPrefix: "tenant-s3-v2",
+          },
+          credentials: {
+            accessKeyId: "AKIA_COMPANY_A_ROTATED_V2",
+            secretAccessKey: "SECRET_COMPANY_A_ROTATED_V2_VALUE",
+          },
+        });
+      expect(updateRes.status, JSON.stringify(updateRes.body)).toBe(200);
+      const [afterRow] = await db
+        .select()
+        .from(companyStorageBackends)
+        .where(eq(companyStorageBackends.companyId, companyAId));
+      const afterRefs = afterRow!.secretRefs as {
+        accessKeyIdSecretId: string;
+        secretAccessKeySecretId: string;
+      };
+      expect(afterRefs.secretAccessKeySecretId).not.toBe(beforeRefs.secretAccessKeySecretId);
+      // Original secret was NOT mutated in place!
+      expect(
+        await secretService(db).resolveSecretValue(
+          companyAId,
+          beforeRefs.secretAccessKeySecretId,
+          "latest",
+        ),
+      ).toBe("SECRET_COMPANY_A_EXPLICIT_VALUE");
     } finally {
       await new Promise<void>((resolve) => s3Server.close(() => resolve()));
     }
+  });
+
+  it("rejects custom S3 endpoint hostnames that resolve to private or link-local IP addresses (DNS SSRF & rebinding guard)", async () => {
+    await instanceSettingsService(db).updateExperimental({ enableByocStorage: true });
+    const svc = companyStorageBackendsService(db, {
+      allowInsecureLoopbackForTest: false,
+      dnsLookupForTest: async () => [{ address: "169.254.169.254", family: 4 }],
+    });
+
+    await expect(
+      svc.probe(companyAId, {
+        provider: "s3",
+        status: "active",
+        fallbackReadDefault: true,
+        config: {
+          bucket: "rebind-bucket",
+          region: "us-east-1",
+          endpoint: "https://s3-alias.example.test",
+          forcePathStyle: true,
+          keyPrefix: "",
+        },
+        credentials: {
+          accessKeyId: "AKIA_TEST",
+          secretAccessKey: "SECRET_TEST",
+        },
+      }),
+    ).rejects.toMatchObject({ status: 422 });
+
+    // Also verify runtime S3Client socket lookup rejects DNS rebinding to private/link-local IPs
+    const guardedS3 = createS3StorageProvider({
+      bucket: "rebind-bucket",
+      region: "us-east-1",
+      endpoint: "https://s3-alias.example.test",
+      forcePathStyle: true,
+      guardCustomEndpointSsrf: true,
+      dnsLookupForTest: async () => [{ address: "10.0.0.42", family: 4 }],
+      credentials: {
+        accessKeyId: "AKIA_TEST",
+        secretAccessKey: "SECRET_TEST",
+      },
+    });
+    await expect(guardedS3.headObject({ objectKey: `${companyAId}/k` })).rejects.toThrow(
+      /private or reserved/i,
+    );
   });
 });

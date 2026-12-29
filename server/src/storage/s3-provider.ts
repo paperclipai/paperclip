@@ -13,6 +13,10 @@ import { assertSourceFileSize, fileRangeMd5, putS3Multipart, putS3MultipartFile,
   sendThrottledRequestWithRetry, withBufferedUploadBody } from "./s3-multipart.js";
 import { createReadStream } from "node:fs";
 import { createHash } from "node:crypto";
+import type { LookupAddress, LookupOptions } from "node:dns";
+import { Agent as HttpAgent } from "node:http";
+import { Agent as HttpsAgent } from "node:https";
+import { isIP } from "node:net";
 import { recordS3BodyFailure, withS3FailureDiagnostics } from "./s3-failure.js";
 import { sendThroughStorageOutage } from "./storage-unavailable.js";
 import { addAbortSignal, Readable } from "node:stream";
@@ -20,6 +24,10 @@ import { retryS3RequestTimeouts } from "./s3-request-timeout-retry.js";
 import { refreshS3CredentialsOnRejection } from "./s3-credential-refresh.js";
 import { S3_CLIENT_MAX_SOCKETS } from "./s3-client-limits.js";
 import { presignS3Url } from "./s3-presign.js";
+import {
+  resolveApprovedRemoteHttpAddresses,
+  type RemoteHttpEndpointLookup,
+} from "../services/remote-http-endpoint-guard.js";
 import type { StorageProvider, GetObjectResult, HeadObjectResult, PresignObjectInput, PresignedUrlResult } from "./types.js";
 import { notFound, unprocessable } from "../errors.js";
 
@@ -36,6 +44,10 @@ export interface S3ProviderConfig {
   prefix?: string;
   forcePathStyle?: boolean;
   credentials?: S3ExplicitCredentials;
+  /** Enforce DNS resolution + private/link-local address pinning on custom endpoints. */
+  guardCustomEndpointSsrf?: boolean;
+  allowInsecureLoopbackForTest?: boolean;
+  dnsLookupForTest?: RemoteHttpEndpointLookup;
 }
 
 function normalizePrefix(prefix: string | undefined): string {
@@ -249,6 +261,58 @@ function toDate(value: Date | undefined): Date | undefined {
   return value instanceof Date ? value : undefined;
 }
 
+function buildGuardedS3RequestHandler(config: S3ProviderConfig): {
+  httpAgent: HttpAgent | { maxSockets: number };
+  httpsAgent: HttpsAgent | { maxSockets: number };
+} {
+  if (!config.guardCustomEndpointSsrf || !config.endpoint) {
+    return {
+      httpAgent: { maxSockets: S3_CLIENT_MAX_SOCKETS },
+      httpsAgent: { maxSockets: S3_CLIENT_MAX_SOCKETS },
+    };
+  }
+  const allowPrivateNetwork =
+    config.allowInsecureLoopbackForTest === true && process.env.NODE_ENV !== "production";
+  const parsedBase = new URL(config.endpoint);
+  const protocol = parsedBase.protocol === "http:" ? "http:" : "https:";
+  const lookup = (
+    hostname: string,
+    opts: number | LookupOptions | ((err: NodeJS.ErrnoException | null, address: string | LookupAddress[], family?: number) => void),
+    cb?: (err: NodeJS.ErrnoException | null, address: string | LookupAddress[], family?: number) => void,
+  ) => {
+    const callback = typeof opts === "function" ? opts : cb!;
+    const wantAll = Boolean(opts && typeof opts === "object" && opts.all);
+    const targetUrl = new URL(`${protocol}//${hostname.includes(":") && !hostname.startsWith("[") ? `[${hostname}]` : hostname}`);
+    resolveApprovedRemoteHttpAddresses(
+      targetUrl,
+      {
+        allowPrivateNetwork,
+        lookup: config.dnsLookupForTest,
+      },
+      (message, code) => Object.assign(new Error(message), { code }),
+    ).then(
+      (addresses) => {
+        if (wantAll) {
+          callback(
+            null,
+            addresses.map((address) => ({ address, family: isIP(address) || 4 })),
+          );
+        } else {
+          const first = addresses[0]!;
+          callback(null, first, isIP(first) || 4);
+        }
+      },
+      (err) => {
+        callback(err instanceof Error ? (err as NodeJS.ErrnoException) : new Error(String(err)), "");
+      },
+    );
+  };
+  return {
+    httpAgent: new HttpAgent({ maxSockets: S3_CLIENT_MAX_SOCKETS, lookup }),
+    httpsAgent: new HttpsAgent({ maxSockets: S3_CLIENT_MAX_SOCKETS, lookup }),
+  };
+}
+
 export function createS3StorageProvider(config: S3ProviderConfig): StorageProvider {
   const bucket = config.bucket.trim();
   const region = config.region.trim();
@@ -268,10 +332,7 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
     endpoint: config.endpoint,
     forcePathStyle: Boolean(config.forcePathStyle),
     ...(explicitCredentials ? { credentials: explicitCredentials } : {}),
-    requestHandler: {
-      httpAgent: { maxSockets: S3_CLIENT_MAX_SOCKETS },
-      httpsAgent: { maxSockets: S3_CLIENT_MAX_SOCKETS },
-    },
+    requestHandler: buildGuardedS3RequestHandler(config),
   });
   retryS3RequestTimeouts(client);
   if (!explicitCredentials) refreshS3CredentialsOnRejection(client);
@@ -284,6 +345,7 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
     forcePathStyle: Boolean(config.forcePathStyle),
     ...(explicitCredentials ? { credentials: explicitCredentials } : {}),
     requestChecksumCalculation: "WHEN_REQUIRED",
+    requestHandler: buildGuardedS3RequestHandler(config),
   });
   retryS3RequestTimeouts(fileClient);
   if (!explicitCredentials) refreshS3CredentialsOnRejection(fileClient);

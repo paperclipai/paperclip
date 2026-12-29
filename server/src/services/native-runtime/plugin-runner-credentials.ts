@@ -62,7 +62,7 @@ export async function preparePluginRunnerCredentials(input: {
   const hasGenericAiProxy = Boolean(genericAiProxyUrl) && Boolean(genericAiProxyToken);
   const hasLegacyOpenRouterProxy = Boolean(legacyOpenRouterProxyUrl) && Boolean(legacyOpenRouterProxyToken);
   const hasCloudTrialOpenRouterProxy =
-    (input.provider === "opencode" || input.provider === "pi") && (hasGenericAiProxy || hasLegacyOpenRouterProxy);
+    input.provider === "opencode" && (hasGenericAiProxy || hasLegacyOpenRouterProxy);
   const envBoundKeys: string[] =
     input.provider === "cursor" || input.provider === "kimi" || input.provider === "pi"
       ? [...new Set<string>(ENVIRONMENT_TASK_PROVIDER_CREDENTIAL_KEY_SETS[input.provider].flat())].filter(
@@ -157,7 +157,7 @@ export async function preparePluginRunnerCredentials(input: {
     const environment = Object.fromEntries([...names]
       .flatMap(key => input.environment[key] ? [[key, input.environment[key]]] : []));
     if (
-      (provider === "opencode" || provider === "pi") &&
+      provider === "opencode" &&
       hasGenericAiProxy &&
       hasLegacyOpenRouterProxy &&
       environment.PAPERCLIP_AI_PROXY_BASE_URL === environment.PAPERCLIP_OPENROUTER_PROXY_URL &&

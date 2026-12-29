@@ -1,4 +1,4 @@
-import { createHash, createHmac } from "node:crypto";
+import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { addAbortSignal, Readable } from "node:stream";
 import { conflict, notFound, unprocessable } from "../errors.js";
@@ -7,6 +7,17 @@ import {
   type EntraTokenCache,
   FOUNDRY_STORAGE_TOKEN_SCOPE,
 } from "../services/microsoft-foundry/entra-token-cache.js";
+import {
+  AZURE_STORAGE_API_VERSION,
+  type AzureUserDelegationKey,
+  buildUserDelegationKeyRequestXml,
+  createBlobServiceSasQuery,
+  createBlobUserDelegationSasQuery,
+  parseUserDelegationKeyXml,
+  parseValidatedAzureContainerUrl,
+  signSharedKeyAuthorization,
+} from "./azure-blob-sas.js";
+export { parseValidatedAzureContainerUrl } from "./azure-blob-sas.js";
 import type {
   GetObjectResult,
   HeadObjectResult,
@@ -17,10 +28,11 @@ import type {
   StorageProvider,
 } from "./types.js";
 
-const AZURE_STORAGE_API_VERSION = "2023-11-03";
 const DEFAULT_SINGLE_PUT_THRESHOLD_BYTES = 64 * 1024 * 1024; // 64 MiB
 const DEFAULT_BLOCK_SIZE_BYTES = 8 * 1024 * 1024; // 8 MiB
-const AZURE_BLOB_HOST_PATTERN = /^([a-z0-9]{3,24})\.blob\.core\.windows\.net$/i;
+const MAX_USER_DELEGATION_KEY_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000 - 60_000;
+const USER_DELEGATION_KEY_MIN_REUSE_WINDOW_MS = 60 * 60 * 1000; // 1h
+const USER_DELEGATION_KEY_EXPIRY_BUFFER_MS = 5 * 60 * 1000; // 5m
 
 export interface AzureBlobSharedKeyConfig {
   authMode: "shared_key";
@@ -54,14 +66,6 @@ export type AzureBlobProviderConfig =
   | AzureBlobSharedKeyConfig
   | AzureBlobEntraServicePrincipalConfig;
 
-interface ParsedAzureContainerEndpoint {
-  origin: string;
-  basePath: string;
-  accountName: string;
-  containerName: string;
-  isLoopbackTest: boolean;
-}
-
 function normalizePrefix(prefix: string | undefined): string {
   if (!prefix) return "";
   return prefix.trim().replace(/^\/+/, "").replace(/\/+$/, "");
@@ -86,220 +90,6 @@ function decodeXmlEntities(text: string): string {
     .replaceAll("&quot;", '"')
     .replaceAll("&apos;", "'")
     .replaceAll("&amp;", "&");
-}
-
-export function parseValidatedAzureContainerUrl(input: {
-  containerUrl: string;
-  accountName?: string;
-  containerName?: string;
-  allowInsecureLoopbackForTest?: boolean;
-}): ParsedAzureContainerEndpoint {
-  let parsed: URL;
-  try {
-    parsed = new URL(input.containerUrl.trim());
-  } catch {
-    throw unprocessable("Azure Blob containerUrl must be a valid URL");
-  }
-  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
-    throw unprocessable(
-      "Azure Blob containerUrl must not embed credentials, query parameters, or fragments",
-    );
-  }
-
-  const allowLoopback =
-    input.allowInsecureLoopbackForTest === true && process.env.NODE_ENV !== "production";
-  const isLoopbackHost = parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost";
-
-  if (parsed.protocol !== "https:") {
-    if (!(allowLoopback && parsed.protocol === "http:" && isLoopbackHost)) {
-      throw unprocessable("Azure Blob containerUrl must use HTTPS");
-    }
-  }
-
-  const segments = parsed.pathname
-    .split("/")
-    .map((s) => s.trim())
-    .filter(Boolean);
-
-  if (allowLoopback && isLoopbackHost) {
-    const accountName = (input.accountName ?? segments[0] ?? "").toLowerCase();
-    const containerName = (
-      input.containerName ?? (segments.length >= 2 ? segments[1] : segments[0]) ?? ""
-    ).toLowerCase();
-    if (!/^[a-z0-9]{3,24}$/.test(accountName)) {
-      throw unprocessable("Azure Storage accountName must be 3-24 lowercase alphanumeric characters");
-    }
-    if (!/^[a-z0-9](?:[a-z0-9-]{1,61}[a-z0-9])?$/.test(containerName)) {
-      throw unprocessable("Azure Blob containerName is invalid");
-    }
-    const basePath =
-      segments.length >= 2 && segments[0]?.toLowerCase() === accountName
-        ? `/${accountName}/${containerName}`
-        : `/${containerName}`;
-    return {
-      origin: parsed.origin,
-      basePath,
-      accountName,
-      containerName,
-      isLoopbackTest: true,
-    };
-  }
-
-  const hostMatch = AZURE_BLOB_HOST_PATTERN.exec(parsed.hostname);
-  if (!hostMatch) {
-    throw unprocessable(
-      "Azure Blob containerUrl host must match <account>.blob.core.windows.net",
-    );
-  }
-  const hostAccount = hostMatch[1]!.toLowerCase();
-  if (input.accountName && input.accountName.trim().toLowerCase() !== hostAccount) {
-    throw unprocessable("Azure Storage accountName does not match containerUrl host");
-  }
-  if (segments.length !== 1) {
-    throw unprocessable(
-      "Azure Blob containerUrl path must name exactly one container (/<container>)",
-    );
-  }
-  const containerName = segments[0]!.toLowerCase();
-  if (input.containerName && input.containerName.trim().toLowerCase() !== containerName) {
-    throw unprocessable("Azure Blob containerName does not match containerUrl path");
-  }
-  if (!/^[a-z0-9](?:[a-z0-9-]{1,61}[a-z0-9])?$/.test(containerName)) {
-    throw unprocessable("Azure Blob containerName is invalid");
-  }
-
-  return {
-    origin: parsed.origin,
-    basePath: `/${containerName}`,
-    accountName: hostAccount,
-    containerName,
-    isLoopbackTest: false,
-  };
-}
-
-function buildCanonicalizedHeaders(headers: Record<string, string>): string {
-  return Object.entries(headers)
-    .filter(([name]) => name.toLowerCase().startsWith("x-ms-"))
-    .map(([name, value]) => [name.toLowerCase(), value.trim().replace(/\s+/g, " ")] as const)
-    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-    .map(([name, value]) => `${name}:${value}\n`)
-    .join("");
-}
-
-function buildCanonicalizedResource(accountName: string, url: URL): string {
-  const pathPrefix = `/${accountName}/`;
-  const resourcePath = url.pathname.startsWith(pathPrefix)
-    ? url.pathname
-    : `/${accountName}${url.pathname}`;
-
-  const groupedParams = new Map<string, string[]>();
-  for (const [key, value] of url.searchParams.entries()) {
-    const lower = key.toLowerCase();
-    const list = groupedParams.get(lower);
-    if (list) list.push(value);
-    else groupedParams.set(lower, [value]);
-  }
-  const queryLines = [...groupedParams.entries()]
-    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-    .map(([key, values]) => `\n${key}:${values.sort().join(",")}`)
-    .join("");
-
-  return `${resourcePath}${queryLines}`;
-}
-
-function signSharedKeyAuthorization(input: {
-  accountName: string;
-  accountKeyBytes: Buffer;
-  method: string;
-  url: URL;
-  headers: Record<string, string>;
-}): string {
-  const getHeader = (target: string): string => {
-    const found = Object.entries(input.headers).find(
-      ([k]) => k.toLowerCase() === target.toLowerCase(),
-    );
-    return found ? found[1].trim() : "";
-  };
-  const rawLength = getHeader("content-length");
-  const contentLengthForSig = rawLength === "" || rawLength === "0" ? "" : rawLength;
-
-  const stringToSign = [
-    input.method.toUpperCase(),
-    getHeader("content-encoding"),
-    getHeader("content-language"),
-    contentLengthForSig,
-    getHeader("content-md5"),
-    getHeader("content-type"),
-    getHeader("date"),
-    getHeader("if-modified-since"),
-    getHeader("if-match"),
-    getHeader("if-none-match"),
-    getHeader("if-unmodified-since"),
-    getHeader("range"),
-    `${buildCanonicalizedHeaders(input.headers)}${buildCanonicalizedResource(input.accountName, input.url)}`,
-  ].join("\n");
-
-  const signature = createHmac("sha256", input.accountKeyBytes)
-    .update(stringToSign, "utf8")
-    .digest("base64");
-  return `SharedKey ${input.accountName}:${signature}`;
-}
-
-function formatSasUtc(date: Date): string {
-  return date.toISOString().replace(/\.\d{3}Z$/, "Z");
-}
-
-function createBlobServiceSasQuery(input: {
-  accountName: string;
-  containerName: string;
-  blobKey: string;
-  accountKeyBytes: Buffer;
-  permissions: "r" | "cw";
-  expiresAt: Date;
-  startsAt: Date;
-  allowHttpForLoopback: boolean;
-}): string {
-  const sv = AZURE_STORAGE_API_VERSION;
-  const spr = input.allowHttpForLoopback ? "https,http" : "https";
-  const st = formatSasUtc(input.startsAt);
-  const se = formatSasUtc(input.expiresAt);
-  const sr = "b";
-  const sp = input.permissions;
-  const canonicalizedResource = `/blob/${input.accountName}/${input.containerName}/${input.blobKey}`;
-
-  // Azure Blob Service SAS StringToSign for version 2020-12-06+ (including 2023-11-03)
-  const stringToSign = [
-    sp, // signedPermissions
-    st, // signedStart
-    se, // signedExpiry
-    canonicalizedResource,
-    "", // signedIdentifier
-    "", // signedIP
-    spr, // signedProtocol
-    sv, // signedVersion
-    sr, // signedResource
-    "", // signedSnapshotTime
-    "", // signedEncryptionScope
-    "", // rscc
-    "", // rscd
-    "", // rsce
-    "", // rscl
-    "", // rsct
-  ].join("\n");
-
-  const sig = createHmac("sha256", input.accountKeyBytes)
-    .update(stringToSign, "utf8")
-    .digest("base64");
-
-  return new URLSearchParams({
-    sv,
-    spr,
-    st,
-    se,
-    sr,
-    sp,
-    sig,
-  }).toString();
 }
 
 async function readAllBytes(input: PutObjectInput): Promise<Buffer> {
@@ -382,6 +172,17 @@ export function createAzureBlobStorageProvider(
     return url;
   }
 
+  function buildServiceUrl(query: Record<string, string | undefined>): URL {
+    const url = new URL(`${endpoint.origin}${endpoint.serviceBasePath || "/"}`);
+    for (const [k, v] of Object.entries(query)) {
+      if (v !== undefined) url.searchParams.set(k, v);
+    }
+    return url;
+  }
+
+  let cachedDelegationKey: AzureUserDelegationKey | null = null;
+  let inFlightDelegationKey: Promise<AzureUserDelegationKey> | null = null;
+
   async function resolveEntraBearerToken(): Promise<string> {
     if (config.authMode !== "entra_service_principal") {
       throw new Error("Expected entra_service_principal authMode");
@@ -397,8 +198,61 @@ export function createAzureBlobStorageProvider(
     });
   }
 
+  async function resolveUserDelegationKey(
+    now: Date,
+    requiredExpiry: Date,
+  ): Promise<AzureUserDelegationKey> {
+    const requiredWithBuffer = requiredExpiry.getTime() + USER_DELEGATION_KEY_EXPIRY_BUFFER_MS;
+    if (cachedDelegationKey && cachedDelegationKey.expiresAtMs >= requiredExpiry.getTime()) {
+      return cachedDelegationKey;
+    }
+    if (inFlightDelegationKey) {
+      const key = await inFlightDelegationKey;
+      if (key.expiresAtMs >= requiredExpiry.getTime()) {
+        return key;
+      }
+    }
+    const maxExpiryMs = now.getTime() + MAX_USER_DELEGATION_KEY_LIFETIME_MS;
+    if (requiredExpiry.getTime() > maxExpiryMs) {
+      throw unprocessable("Azure User Delegation SAS expiry cannot exceed 7 days");
+    }
+    const keyStartsAt = new Date(now.getTime() - 60_000);
+    const keyExpiresAt = new Date(
+      Math.min(
+        maxExpiryMs,
+        Math.max(requiredWithBuffer, now.getTime() + USER_DELEGATION_KEY_MIN_REUSE_WINDOW_MS),
+      ),
+    );
+    const fetchPromise = (async () => {
+      const xmlReq = buildUserDelegationKeyRequestXml(keyStartsAt, keyExpiresAt);
+      const response = await sendAzureRequest({
+        method: "POST",
+        url: buildServiceUrl({ restype: "service", comp: "userdelegationkey" }),
+        headers: {
+          "Content-Type": "application/xml",
+          "Content-Length": String(xmlReq.byteLength),
+        },
+        body: xmlReq,
+      });
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        throw new Error(`Azure Blob GetUserDelegationKey failed with HTTP ${response.status}`);
+      }
+      const xml = await response.text();
+      const parsed = parseUserDelegationKeyXml(xml);
+      cachedDelegationKey = parsed;
+      return parsed;
+    })().finally(() => {
+      if (inFlightDelegationKey === fetchPromise) {
+        inFlightDelegationKey = null;
+      }
+    });
+    inFlightDelegationKey = fetchPromise;
+    return fetchPromise;
+  }
+
   async function sendAzureRequest(input: {
-    method: "GET" | "PUT" | "HEAD" | "DELETE";
+    method: "GET" | "PUT" | "POST" | "HEAD" | "DELETE";
     url: URL;
     headers?: Record<string, string>;
     body?: Buffer;
@@ -460,7 +314,13 @@ export function createAzureBlobStorageProvider(
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
       if (response.status === 409 || response.status === 412) {
-        throw conflict(`Azure Blob conditional write rejected (${response.status})`);
+        throw Object.assign(
+          conflict(`Azure Blob conditional write rejected (${response.status})`),
+          {
+            name: "PreconditionFailed",
+            $metadata: { httpStatusCode: 412 },
+          },
+        );
       }
       throw new Error(`Azure Blob PutBlob failed with HTTP ${response.status}`);
     }
@@ -673,15 +533,100 @@ export function createAzureBlobStorageProvider(
 
     async deleteObject(input): Promise<void> {
       const blobKey = buildKey(prefix, input.objectKey);
-      const response = await sendAzureRequest({
-        method: "DELETE",
-        url: buildBlobUrl(blobKey),
-        signal: input.signal,
-      });
-      await response.body?.cancel().catch(() => {});
-      if (response.status === 404) return;
-      if (!response.ok) {
-        throw new Error(`Azure Blob DeleteBlob failed with HTTP ${response.status}`);
+      const deleteBaseBlob = async () => {
+        const response = await sendAzureRequest({
+          method: "DELETE",
+          url: buildBlobUrl(blobKey),
+          headers: { "x-ms-delete-snapshots": "include" },
+          signal: input.signal,
+        });
+        await response.body?.cancel().catch(() => {});
+        if (response.status !== 404 && !response.ok) {
+          throw new Error(`Azure Blob DeleteBlob failed with HTTP ${response.status}`);
+        }
+      };
+
+      await deleteBaseBlob();
+      if (!input.allVersions) return;
+
+      const listExactBlobVersions = async (): Promise<
+        Array<{ versionId?: string; snapshot?: string; isCurrentVersion: boolean }>
+      > => {
+        const entries: Array<{ versionId?: string; snapshot?: string; isCurrentVersion: boolean }> = [];
+        let marker: string | undefined;
+        do {
+          input.signal?.throwIfAborted();
+          const res = await sendAzureRequest({
+            method: "GET",
+            url: buildContainerUrl({
+              restype: "container",
+              comp: "list",
+              prefix: blobKey,
+              include: "versions,snapshots",
+              maxresults: "1000",
+              marker,
+            }),
+            signal: input.signal,
+          });
+          if (!res.ok) {
+            await res.body?.cancel().catch(() => {});
+            throw new Error(`Azure Blob ListBlobs(versions) failed with HTTP ${res.status}`);
+          }
+          const xml = await res.text();
+          for (const match of xml.matchAll(/<Blob>([\s\S]*?)<\/Blob>/g)) {
+            const block = match[1]!;
+            const nameMatch = /<Name>([\s\S]*?)<\/Name>/.exec(block);
+            if (!nameMatch || decodeXmlEntities(nameMatch[1]!) !== blobKey) continue;
+            const versionMatch = /<VersionId>([\s\S]*?)<\/VersionId>/.exec(block);
+            const snapshotMatch = /<Snapshot>([\s\S]*?)<\/Snapshot>/.exec(block);
+            const currentMatch = /<IsCurrentVersion>([\s\S]*?)<\/IsCurrentVersion>/.exec(block);
+            entries.push({
+              versionId: versionMatch?.[1]?.trim() ? decodeXmlEntities(versionMatch[1].trim()) : undefined,
+              snapshot: snapshotMatch?.[1]?.trim() ? decodeXmlEntities(snapshotMatch[1].trim()) : undefined,
+              isCurrentVersion: currentMatch?.[1]?.trim().toLowerCase() === "true",
+            });
+          }
+          const nextMarkerMatch = /<NextMarker>([\s\S]*?)<\/NextMarker>/.exec(xml);
+          marker = nextMarkerMatch?.[1]?.trim()
+            ? decodeXmlEntities(nextMarkerMatch[1].trim())
+            : undefined;
+        } while (marker);
+        return entries;
+      };
+
+      const versions = await listExactBlobVersions();
+      for (const entry of versions) {
+        input.signal?.throwIfAborted();
+        if (entry.isCurrentVersion) {
+          await deleteBaseBlob();
+        } else if (entry.versionId) {
+          const res = await sendAzureRequest({
+            method: "DELETE",
+            url: buildBlobUrl(blobKey, { versionid: entry.versionId }),
+            signal: input.signal,
+          });
+          await res.body?.cancel().catch(() => {});
+          if (res.status !== 404 && !res.ok) {
+            throw new Error(`Azure Blob DeleteBlob(versionId) failed with HTTP ${res.status}`);
+          }
+        } else if (entry.snapshot) {
+          const res = await sendAzureRequest({
+            method: "DELETE",
+            url: buildBlobUrl(blobKey, { snapshot: entry.snapshot }),
+            signal: input.signal,
+          });
+          await res.body?.cancel().catch(() => {});
+          if (res.status !== 404 && !res.ok) {
+            throw new Error(`Azure Blob DeleteBlob(snapshot) failed with HTTP ${res.status}`);
+          }
+        }
+      }
+
+      const remaining = await listExactBlobVersions();
+      if (remaining.length > 0) {
+        throw new Error(
+          `Azure Blob version purge incomplete (${remaining.length} version(s) remain)`,
+        );
       }
     },
 
@@ -721,6 +666,7 @@ export function createAzureBlobStorageProvider(
     async presignPutObject(input: PresignObjectInput): Promise<PresignedUrlResult> {
       const blobKey = buildKey(prefix, input.objectKey);
       const now = new Date();
+      const startsAt = new Date(now.getTime() - 60_000);
       const expiresAt = new Date(now.getTime() + input.expiresInSeconds * 1000);
       const baseBlobUrl = buildBlobUrl(blobKey);
       const headers: Record<string, string> = {
@@ -728,7 +674,6 @@ export function createAzureBlobStorageProvider(
         ...(input.contentType ? { "Content-Type": input.contentType } : {}),
       };
       if (config.authMode === "shared_key") {
-        const startsAt = new Date(now.getTime() - 60_000);
         const sas = createBlobServiceSasQuery({
           accountName: endpoint.accountName,
           containerName: endpoint.containerName,
@@ -746,15 +691,21 @@ export function createAzureBlobStorageProvider(
           expiresAt,
         };
       }
-      const bearer = await resolveEntraBearerToken();
+      const delegationKey = await resolveUserDelegationKey(now, expiresAt);
+      const sas = createBlobUserDelegationSasQuery({
+        accountName: endpoint.accountName,
+        containerName: endpoint.containerName,
+        blobKey,
+        delegationKey,
+        permissions: "cw",
+        startsAt,
+        expiresAt,
+        allowHttpForLoopback: endpoint.isLoopbackTest,
+      });
       return {
-        url: baseBlobUrl.toString(),
+        url: `${baseBlobUrl.toString()}?${sas}`,
         method: "PUT",
-        headers: {
-          ...headers,
-          Authorization: `Bearer ${bearer}`,
-          "x-ms-version": AZURE_STORAGE_API_VERSION,
-        },
+        headers,
         expiresAt,
       };
     },
@@ -762,10 +713,10 @@ export function createAzureBlobStorageProvider(
     async presignGetObject(input: PresignObjectInput): Promise<PresignedUrlResult> {
       const blobKey = buildKey(prefix, input.objectKey);
       const now = new Date();
+      const startsAt = new Date(now.getTime() - 60_000);
       const expiresAt = new Date(now.getTime() + input.expiresInSeconds * 1000);
       const baseBlobUrl = buildBlobUrl(blobKey);
       if (config.authMode === "shared_key") {
-        const startsAt = new Date(now.getTime() - 60_000);
         const sas = createBlobServiceSasQuery({
           accountName: endpoint.accountName,
           containerName: endpoint.containerName,
@@ -783,14 +734,21 @@ export function createAzureBlobStorageProvider(
           expiresAt,
         };
       }
-      const bearer = await resolveEntraBearerToken();
+      const delegationKey = await resolveUserDelegationKey(now, expiresAt);
+      const sas = createBlobUserDelegationSasQuery({
+        accountName: endpoint.accountName,
+        containerName: endpoint.containerName,
+        blobKey,
+        delegationKey,
+        permissions: "r",
+        startsAt,
+        expiresAt,
+        allowHttpForLoopback: endpoint.isLoopbackTest,
+      });
       return {
-        url: baseBlobUrl.toString(),
+        url: `${baseBlobUrl.toString()}?${sas}`,
         method: "GET",
-        headers: {
-          Authorization: `Bearer ${bearer}`,
-          "x-ms-version": AZURE_STORAGE_API_VERSION,
-        },
+        headers: {},
         expiresAt,
       };
     },

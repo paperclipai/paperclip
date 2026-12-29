@@ -1,8 +1,11 @@
+import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { persistDurableInstructionBundle } from "../services/native-runtime/runtime-instruction-bundle-storage.js";
+import { createObjectRunLogStore } from "../services/object-run-log-store.js";
 import { createDurableRunLogStore } from "../services/run-log-store.js";
 import { createCompanyStorageRouter } from "./company-storage-router.js";
 import { createStorageService } from "./service.js";
@@ -11,8 +14,16 @@ import type { StorageProvider } from "./types.js";
 function createMemoryStorageProvider(
   id: "local_disk" | "s3" | "azure_blob",
   options: { failPuts?: boolean } = {},
-): StorageProvider & { objects: Map<string, { bytes: Buffer; contentType: string }> } {
-  const objects = new Map<string, { bytes: Buffer; contentType: string }>();
+): StorageProvider & { objects: Map<string, { bytes: Buffer; contentType: string; etag: string }> } {
+  const objects = new Map<string, { bytes: Buffer; contentType: string; etag: string }>();
+  const readBytes = async (body: Buffer | Readable): Promise<Buffer> => {
+    if (Buffer.isBuffer(body)) return Buffer.from(body);
+    const chunks: Buffer[] = [];
+    for await (const chunk of body) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    return Buffer.concat(chunks);
+  };
   return {
     id,
     objects,
@@ -21,17 +32,32 @@ function createMemoryStorageProvider(
       if (options.failPuts) {
         throw new Error(`${id} bucket unreachable`);
       }
-      const bytes = Buffer.isBuffer(input.body)
-        ? Buffer.from(input.body)
-        : await (async () => {
-            const chunks: Buffer[] = [];
-            for await (const chunk of input.body) {
-              chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-            }
-            return Buffer.concat(chunks);
-          })();
-      objects.set(input.objectKey, { bytes, contentType: input.contentType });
+      const bytes = await readBytes(input.body);
+      const etag = `"${createHash("sha256").update(bytes).digest("hex").slice(0, 16)}"`;
+      objects.set(input.objectKey, { bytes, contentType: input.contentType, etag });
       return { integrity: "server_verified_md5" };
+    },
+    async putObjectConditional(input) {
+      if (options.failPuts) {
+        throw new Error(`${id} bucket unreachable`);
+      }
+      const existing = objects.get(input.objectKey);
+      if (input.ifNoneMatch === "*" && existing) {
+        throw Object.assign(new Error("PreconditionFailed"), {
+          name: "PreconditionFailed",
+          $metadata: { httpStatusCode: 412 },
+        });
+      }
+      if (input.ifMatch && existing?.etag !== input.ifMatch) {
+        throw Object.assign(new Error("PreconditionFailed"), {
+          name: "PreconditionFailed",
+          $metadata: { httpStatusCode: 412 },
+        });
+      }
+      const bytes = await readBytes(input.body);
+      const etag = `"${createHash("sha256").update(bytes).digest("hex").slice(0, 16)}-${objects.size}"`;
+      objects.set(input.objectKey, { bytes, contentType: input.contentType, etag });
+      return { etag };
     },
     async getObject(input) {
       const entry = objects.get(input.objectKey);
@@ -46,7 +72,7 @@ function createMemoryStorageProvider(
         stream: Readable.from(slice),
         contentType: entry.contentType,
         contentLength: slice.length,
-        etag: '"mem-etag"',
+        etag: entry.etag,
       };
     },
     async headObject(input) {
@@ -56,11 +82,15 @@ function createMemoryStorageProvider(
         exists: true,
         contentType: entry.contentType,
         contentLength: entry.bytes.length,
-        etag: '"mem-etag"',
+        etag: entry.etag,
       };
     },
     async deleteObject(input) {
       objects.delete(input.objectKey);
+    },
+    async listObjects(input) {
+      const keys = [...objects.keys()].filter((k) => k.startsWith(input.prefix)).sort();
+      return { keys };
     },
   };
 }
@@ -264,5 +294,211 @@ describe("createCompanyStorageRouter", () => {
     await rm(localBase, { recursive: true, force: true });
     const restored = await store.read(handleA);
     expect(restored.content).toContain("hello from BYO run log");
+  });
+
+  it("does not fail run finalization when company BYO mirror target resolution rejects, and routes external s3_segments run logs per company with historical fallback", async () => {
+    const localBase = await mkdtemp(join(tmpdir(), "byoc-run-logs-resilient-"));
+    tempDirs.push(localBase);
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const localStore = createDurableRunLogStore({
+        basePath: localBase,
+        resolveCompanyMirror: async () => {
+          throw new Error("secret_provider_temporarily_unavailable");
+        },
+      });
+      const localHandle = await localStore.begin({
+        companyId: companyA,
+        agentId: "agent-1",
+        runId: "run-resilient",
+        newRun: true,
+      });
+      await localStore.append(localHandle, {
+        stream: "stdout",
+        chunk: "still finishes cleanly\n",
+        ts: "2026-12-28T00:00:00.000Z",
+        seq: 1,
+      });
+      const summary = await localStore.finalize(localHandle);
+      expect(summary.bytes).toBeGreaterThan(0);
+    } finally {
+      warnSpy.mockRestore();
+    }
+
+    // External object run-log store (s3_segments) routes active BYO companies to their BYO bucket
+    // while keeping pre-BYO historical handles readable from the default bucket!
+    const defaultObjProvider = createMemoryStorageProvider("s3");
+    const companyAByoObjProvider = createMemoryStorageProvider("azure_blob");
+    let companyAByoActive = false;
+    const objectStore = createObjectRunLogStore({
+      provider: defaultObjProvider,
+      keyPrefix: "run-logs",
+      resolveCompanyBackend: async (cid) =>
+        cid === companyA && companyAByoActive
+          ? { provider: companyAByoObjProvider, fallbackReadDefault: true }
+          : null,
+      assertWriterAuthority: async () => {},
+    });
+
+    // 1. Pre-BYO historical run writes to defaultObjProvider
+    const historicalHandle = await objectStore.begin({
+      companyId: companyA,
+      agentId: "agent-1",
+      runId: "run-pre-byo",
+      newRun: true,
+      assertWriterAuthority: async () => {},
+    });
+    await objectStore.append(historicalHandle, {
+      stream: "stdout",
+      chunk: "pre-byo-segment\n",
+      ts: "2026-12-28T00:00:00.000Z",
+      seq: 1,
+    });
+    await objectStore.finalize(historicalHandle);
+    expect(defaultObjProvider.objects.size).toBeGreaterThan(0);
+    expect(companyAByoObjProvider.objects.size).toBe(0);
+    const defaultObjectCountBeforeByo = defaultObjProvider.objects.size;
+
+    // 2. Activate BYO for Company A -> new run writes 100% to companyAByoObjProvider
+    companyAByoActive = true;
+    const byoHandle = await objectStore.begin({
+      companyId: companyA,
+      agentId: "agent-1",
+      runId: "run-post-byo",
+      newRun: true,
+      assertWriterAuthority: async () => {},
+    });
+    await objectStore.append(byoHandle, {
+      stream: "stdout",
+      chunk: "post-byo-segment\n",
+      ts: "2026-12-28T00:01:00.000Z",
+      seq: 1,
+    });
+    await objectStore.finalize(byoHandle);
+    expect(defaultObjProvider.objects.size).toBe(defaultObjectCountBeforeByo);
+    expect(companyAByoObjProvider.objects.size).toBeGreaterThan(0);
+    expect(
+      [...companyAByoObjProvider.objects.keys()].every((k) => k.startsWith(`${companyA}/run-logs/`)),
+    ).toBe(true);
+
+    expect((await objectStore.read(byoHandle)).content).toContain("post-byo-segment");
+    expect((await objectStore.read(historicalHandle)).content).toContain("pre-byo-segment");
+  });
+
+  it("prevents invalidated in-flight lookups from refilling stale results, switches immediately on durable generation change, and skips local_disk instruction bundle writes when disabled", async () => {
+    const defaultProvider = createMemoryStorageProvider("local_disk");
+    const byoProviderV1 = createMemoryStorageProvider("s3");
+    const byoProviderV2 = createMemoryStorageProvider("azure_blob");
+
+    // 1. In-flight invalidation race: slow first load resolves null AFTER invalidateCompany runs
+    let markFirstLoadStarted!: () => void;
+    const firstLoadStarted = new Promise<void>((resolve) => {
+      markFirstLoadStarted = resolve;
+    });
+    let releaseFirstLoad!: () => void;
+    const firstLoadGate = new Promise<void>((resolve) => {
+      releaseFirstLoad = resolve;
+    });
+    let activeNow = false;
+    let loadCalls = 0;
+    const raceRouter = createCompanyStorageRouter({
+      defaultStorage: createStorageService(defaultProvider),
+      isByocStorageEnabled: async () => true,
+      loadCompanyBackend: async () => {
+        loadCalls += 1;
+        if (loadCalls === 1) {
+          markFirstLoadStarted();
+          await firstLoadGate;
+          return null;
+        }
+        return activeNow ? { provider: byoProviderV1, fallbackReadDefault: true } : null;
+      },
+    });
+
+    const firstEffPromise = raceRouter.effectiveProviderIdForCompany(companyA);
+    await firstLoadStarted;
+    activeNow = true;
+    raceRouter.invalidateCompany(companyA);
+    releaseFirstLoad();
+    expect(await firstEffPromise).toBe("local_disk");
+    // Next lookup must NOT see the stale null from call #1 — it must reload and see "s3"!
+    expect(await raceRouter.effectiveProviderIdForCompany(companyA)).toBe("s3");
+
+    // 2. Durable generation descriptor: caches provider per generationKey and switches immediately when generation advances
+    let currentGen = "gen-1";
+    let buildCount = 0;
+    const genRouter = createCompanyStorageRouter({
+      defaultStorage: createStorageService(defaultProvider),
+      loadCompanyBackendGeneration: async (cid) => {
+        if (cid !== companyA) return null;
+        const gen = currentGen;
+        return {
+          generationKey: gen,
+          providerId: gen === "gen-1" ? "s3" : "azure_blob",
+          fallbackReadDefault: true,
+          buildProvider: async () => {
+            buildCount += 1;
+            return gen === "gen-1" ? byoProviderV1 : byoProviderV2;
+          },
+        };
+      },
+    });
+
+    const gen1PutA = await genRouter.putFile({
+      companyId: companyA,
+      namespace: "artifacts",
+      originalFilename: "a.txt",
+      contentType: "text/plain",
+      body: Buffer.from("v1"),
+    });
+    const gen1PutB = await genRouter.putFile({
+      companyId: companyA,
+      namespace: "artifacts",
+      originalFilename: "b.txt",
+      contentType: "text/plain",
+      body: Buffer.from("v1b"),
+    });
+    expect(gen1PutA.provider).toBe("s3");
+    expect(gen1PutB.provider).toBe("s3");
+    expect(buildCount).toBe(1); // reused across same durable generation!
+
+    // Simulate another replica rotating secrets / switching backend -> generationKey advances without in-process invalidation!
+    currentGen = "gen-2";
+    const gen2Put = await genRouter.putFile({
+      companyId: companyA,
+      namespace: "artifacts",
+      originalFilename: "c.txt",
+      contentType: "text/plain",
+      body: Buffer.from("v2"),
+    });
+    expect(gen2Put.provider).toBe("azure_blob");
+    expect(buildCount).toBe(2);
+    expect(byoProviderV2.objects.has(gen2Put.objectKey)).toBe(true);
+
+    // 3. Disabled BYO storage on local_disk router must NOT insert assets or write instruction bundles
+    const disabledLocalRouter = createCompanyStorageRouter({
+      defaultStorage: createStorageService(defaultProvider),
+      loadCompanyBackendGeneration: async () => null,
+    });
+    const fakeDb = {
+      insert: vi.fn(() => {
+        throw new Error("must not insert assets when effectiveProvider is local_disk");
+      }),
+    };
+    const persisted = await persistDurableInstructionBundle(
+      fakeDb as never,
+      { companyId: companyA, agentId: "agent-1" },
+      {
+        digest: "a".repeat(64),
+        manifestDigest: "b".repeat(64),
+        fileCount: 1,
+        totalBytes: 5,
+      } as never,
+      [{ path: "AGENTS.md", content: Buffer.from("hello"), mode: 0o444 }],
+      { maxEncodedBytes: 65_536, storage: disabledLocalRouter },
+    );
+    expect(persisted).toBe(false);
+    expect(fakeDb.insert).not.toHaveBeenCalled();
+    expect(defaultProvider.objects.size).toBe(0);
   });
 });

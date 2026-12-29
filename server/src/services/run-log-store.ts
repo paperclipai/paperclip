@@ -571,12 +571,15 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
       const hash = await sha256File(absPath);
 
       // Mirror the completed log to object storage so it survives a pod roll.
-      // Best-effort upload failures must NOT fail run finalization (which also
+      // Best-effort upload failures (including company BYO storage resolution
+      // or secret lookup failures) must NOT fail run finalization (which also
       // records cost/usage); the local copy still serves reads until the pod
       // rolls, and a failed mirror only loses durability for that one run.
-      const targets = await resolveMirrorTargets(handle.logRef);
-      if (targets.primary) {
-        try {
+      let mirrorKeyForLog = handle.logRef;
+      try {
+        const targets = await resolveMirrorTargets(handle.logRef);
+        if (targets.primary) {
+          mirrorKeyForLog = targets.primary.key;
           // Stream from disk instead of buffering the whole .ndjson in the
           // heap; long agent sessions can produce large logs. The file is
           // complete at this point, so stat.size is the exact content length.
@@ -586,15 +589,15 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
             contentType: "application/x-ndjson",
             contentLength: stat.size,
           });
-        } catch (err) {
-          // Best-effort: finalization must not break, but a persistently
-          // failing mirror (bad creds/bucket/endpoint) should be visible to
-          // operators before a pod roll makes the logs unreadable.
-          console.warn(
-            `[run-log-store] Failed to mirror run log to object storage (key: ${targets.primary.key}):`,
-            err,
-          );
         }
+      } catch (err) {
+        // Best-effort: finalization must not break, but a persistently
+        // failing mirror (bad creds/bucket/endpoint) should be visible to
+        // operators before a pod roll makes the logs unreadable.
+        console.warn(
+          `[run-log-store] Failed to mirror run log to object storage (key: ${mirrorKeyForLog}):`,
+          err,
+        );
       }
 
       return { bytes: stat.size, sha256: hash, compressed: false };
@@ -771,19 +774,22 @@ let cachedStore: RunLogStore | null = null;
 export function getRunLogStore() {
   if (cachedStore) return cachedStore;
   const basePath = process.env.RUN_LOG_BASE_PATH ?? path.resolve(resolvePaperclipInstanceRoot(), "data", "run-logs");
+  const resolveCompanyBackend = async (companyId: string) => {
+    const storage = getStorageService();
+    return isCompanyStorageRouter(storage)
+      ? storage.resolveProviderForCompany(companyId)
+      : null;
+  };
   const local = createDurableRunLogStore({
     basePath,
     s3: resolveRunLogS3(),
-    resolveCompanyMirror: async (companyId) => {
-      const storage = getStorageService();
-      return isCompanyStorageRouter(storage)
-        ? storage.resolveProviderForCompany(companyId)
-        : null;
-    },
+    resolveCompanyMirror: resolveCompanyBackend,
   });
   const s3 = resolveRunEvidenceStorage();
   const external = s3 ? createObjectRunLogStore({
-    provider: s3.provider, keyPrefix: s3.keyPrefix || "run-logs",
+    provider: s3.provider,
+    keyPrefix: s3.keyPrefix || "run-logs",
+    resolveCompanyBackend,
     assertWriterAuthority: async input => {
       if (!input.assertWriterAuthority) throw new Error("Object run logs require admitted writer authority");
       await input.assertWriterAuthority();

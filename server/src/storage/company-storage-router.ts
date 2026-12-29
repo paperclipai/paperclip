@@ -16,11 +16,18 @@ import type {
 } from "./types.js";
 
 const ROUTER_BRAND = Symbol.for("paperclip.companyStorageRouter");
-const DEFAULT_CACHE_TTL_MS = 60_000;
+const MAX_CACHED_GENERATION_PROVIDERS = 256;
 
 export interface ResolvedCompanyStorageBackend {
   provider: StorageProvider;
   fallbackReadDefault: boolean;
+}
+
+export interface CompanyStorageBackendGenerationDescriptor {
+  generationKey: string;
+  providerId: "s3" | "azure_blob";
+  fallbackReadDefault: boolean;
+  buildProvider: () => Promise<StorageProvider>;
 }
 
 export interface CompanyStorageRouter extends StorageService {
@@ -32,8 +39,21 @@ export interface CompanyStorageRouter extends StorageService {
 
 export interface CreateCompanyStorageRouterOptions {
   defaultStorage: StorageService;
-  isByocStorageEnabled: () => Promise<boolean>;
-  loadCompanyBackend: (companyId: string) => Promise<ResolvedCompanyStorageBackend | null>;
+  /**
+   * Option A (multi-replica durable generation check): inspects durable DB state
+   * (enableByocStorage + company_storage_backends row + referenced secret versions)
+   * and returns a generation-keyed builder so cross-replica changes take effect
+   * immediately while heavy provider instances & secret decryptions stay cached by generation.
+   */
+  loadCompanyBackendGeneration?: (
+    companyId: string,
+  ) => Promise<CompanyStorageBackendGenerationDescriptor | null>;
+  /**
+   * Option B (unit-test seam): direct loader with optional TTL when no durable
+   * generation descriptor is supplied.
+   */
+  isByocStorageEnabled?: () => Promise<boolean>;
+  loadCompanyBackend?: (companyId: string) => Promise<ResolvedCompanyStorageBackend | null>;
   cacheTtlMs?: number;
   now?: () => number;
 }
@@ -48,6 +68,15 @@ export function invalidateCompanyStorageRouterCache(companyId?: string): void {
 
 export function isCompanyStorageRouter(service: StorageService): service is CompanyStorageRouter {
   return Boolean(service && typeof service === "object" && ROUTER_BRAND in service);
+}
+
+export async function resolveEffectiveStorageProvider(
+  service: StorageService,
+  companyId: string,
+): Promise<StorageProviderId> {
+  return isCompanyStorageRouter(service)
+    ? service.effectiveProviderIdForCompany(companyId)
+    : service.provider;
 }
 
 function ensureCompanyPrefix(companyId: string, objectKey: string): void {
@@ -84,13 +113,10 @@ function isObjectNotFoundError(err: unknown): boolean {
   );
 }
 
-interface CachedCompanyBackendEntry {
-  resolved: {
-    provider: StorageProvider;
-    service: StorageService;
-    fallbackReadDefault: boolean;
-  } | null;
-  expiresAtMs: number;
+interface ResolvedRouterBackend {
+  provider: StorageProvider;
+  service: StorageService;
+  fallbackReadDefault: boolean;
 }
 
 export function createCompanyStorageRouter(
@@ -100,48 +126,131 @@ export function createCompanyStorageRouter(
     return options.defaultStorage;
   }
 
-  const { defaultStorage, isByocStorageEnabled, loadCompanyBackend } = options;
-  const cacheTtlMs = options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
+  const { defaultStorage } = options;
+  const cacheTtlMs = options.cacheTtlMs ?? 60_000;
   const now = options.now ?? Date.now;
-  const cache = new Map<string, CachedCompanyBackendEntry>();
-  const inFlight = new Map<string, Promise<CachedCompanyBackendEntry["resolved"]>>();
 
-  async function resolveForCompany(
+  // Durable generation-keyed provider cache (multi-process safe: stale entries are never selected
+  // once DB generation advances on any replica).
+  const byGeneration = new Map<string, { companyId: string; resolved: ResolvedRouterBackend }>();
+  const inFlightByGeneration = new Map<string, Promise<ResolvedRouterBackend>>();
+
+  // Unit-test direct loader cache (protected by monotonic invalidation epoch so an invalidated
+  // in-flight lookup can never publish a stale result).
+  const directCache = new Map<string, { resolved: ResolvedRouterBackend | null; expiresAtMs: number }>();
+  const directInFlight = new Map<string, Promise<ResolvedRouterBackend | null>>();
+  let globalInvalidationEpoch = 0;
+  const companyInvalidationEpochs = new Map<string, number>();
+
+  function currentEpoch(companyId: string): string {
+    return `${globalInvalidationEpoch}:${companyInvalidationEpochs.get(companyId) ?? 0}`;
+  }
+
+  function rememberGenerationProvider(
+    generationKey: string,
     companyId: string,
-  ): Promise<CachedCompanyBackendEntry["resolved"]> {
-    if (!(await isByocStorageEnabled())) {
+    resolved: ResolvedRouterBackend,
+  ) {
+    if (byGeneration.has(generationKey)) {
+      byGeneration.delete(generationKey);
+    } else if (byGeneration.size >= MAX_CACHED_GENERATION_PROVIDERS) {
+      const oldestKey = byGeneration.keys().next().value;
+      if (oldestKey !== undefined) byGeneration.delete(oldestKey);
+    }
+    byGeneration.set(generationKey, { companyId, resolved });
+  }
+
+  async function resolveViaGeneration(
+    companyId: string,
+    loader: NonNullable<CreateCompanyStorageRouterOptions["loadCompanyBackendGeneration"]>,
+  ): Promise<ResolvedRouterBackend | null> {
+    const epochBefore = currentEpoch(companyId);
+    const descriptor = await loader(companyId);
+    if (!descriptor) return null;
+
+    const hit = byGeneration.get(descriptor.generationKey);
+    if (hit) {
+      byGeneration.delete(descriptor.generationKey);
+      byGeneration.set(descriptor.generationKey, hit);
+      return hit.resolved;
+    }
+
+    const existingBuild = inFlightByGeneration.get(descriptor.generationKey);
+    if (existingBuild) return existingBuild;
+
+    const buildPromise = descriptor
+      .buildProvider()
+      .then((provider) => {
+        const resolved: ResolvedRouterBackend = {
+          provider,
+          service: createStorageService(provider),
+          fallbackReadDefault: descriptor.fallbackReadDefault,
+        };
+        if (
+          inFlightByGeneration.get(descriptor.generationKey) === buildPromise &&
+          currentEpoch(companyId) === epochBefore
+        ) {
+          rememberGenerationProvider(descriptor.generationKey, companyId, resolved);
+        }
+        return resolved;
+      })
+      .finally(() => {
+        if (inFlightByGeneration.get(descriptor.generationKey) === buildPromise) {
+          inFlightByGeneration.delete(descriptor.generationKey);
+        }
+      });
+
+    inFlightByGeneration.set(descriptor.generationKey, buildPromise);
+    return buildPromise;
+  }
+
+  async function resolveForCompany(companyId: string): Promise<ResolvedRouterBackend | null> {
+    if (options.loadCompanyBackendGeneration) {
+      return resolveViaGeneration(companyId, options.loadCompanyBackendGeneration);
+    }
+    const epochBefore = currentEpoch(companyId);
+    if (options.isByocStorageEnabled && !(await options.isByocStorageEnabled())) {
+      return null;
+    }
+    if (!options.loadCompanyBackend) {
       return null;
     }
     const nowMs = now();
-    const hit = cache.get(companyId);
+    const hit = directCache.get(companyId);
     if (hit && hit.expiresAtMs > nowMs) {
       return hit.resolved;
     }
-    const pending = inFlight.get(companyId);
+    const pending = directInFlight.get(companyId);
     if (pending) return pending;
 
-    const loadPromise = loadCompanyBackend(companyId)
+    const loadPromise = options
+      .loadCompanyBackend(companyId)
       .then((loaded) => {
-        const resolved = loaded
+        const resolved: ResolvedRouterBackend | null = loaded
           ? {
               provider: loaded.provider,
               service: createStorageService(loaded.provider),
               fallbackReadDefault: loaded.fallbackReadDefault,
             }
           : null;
-        cache.set(companyId, {
-          resolved,
-          expiresAtMs: now() + cacheTtlMs,
-        });
+        if (
+          directInFlight.get(companyId) === loadPromise &&
+          currentEpoch(companyId) === epochBefore
+        ) {
+          directCache.set(companyId, {
+            resolved,
+            expiresAtMs: now() + cacheTtlMs,
+          });
+        }
         return resolved;
       })
       .finally(() => {
-        if (inFlight.get(companyId) === loadPromise) {
-          inFlight.delete(companyId);
+        if (directInFlight.get(companyId) === loadPromise) {
+          directInFlight.delete(companyId);
         }
       });
 
-    inFlight.set(companyId, loadPromise);
+    directInFlight.set(companyId, loadPromise);
     return loadPromise;
   }
 
@@ -154,11 +263,22 @@ export function createCompanyStorageRouter(
 
     invalidateCompany(companyId?: string) {
       if (companyId) {
-        cache.delete(companyId);
-        inFlight.delete(companyId);
+        companyInvalidationEpochs.set(
+          companyId,
+          (companyInvalidationEpochs.get(companyId) ?? 0) + 1,
+        );
+        directCache.delete(companyId);
+        directInFlight.delete(companyId);
+        for (const [genKey, entry] of byGeneration.entries()) {
+          if (entry.companyId === companyId) byGeneration.delete(genKey);
+        }
       } else {
-        cache.clear();
-        inFlight.clear();
+        globalInvalidationEpoch += 1;
+        companyInvalidationEpochs.clear();
+        directCache.clear();
+        directInFlight.clear();
+        byGeneration.clear();
+        inFlightByGeneration.clear();
       }
     },
 
@@ -170,6 +290,10 @@ export function createCompanyStorageRouter(
     },
 
     async effectiveProviderIdForCompany(companyId: string): Promise<StorageProviderId> {
+      if (options.loadCompanyBackendGeneration) {
+        const descriptor = await options.loadCompanyBackendGeneration(companyId);
+        return descriptor ? descriptor.providerId : defaultStorage.provider;
+      }
       const entry = await resolveForCompany(companyId);
       return entry ? entry.provider.id : defaultStorage.provider;
     },
@@ -183,7 +307,6 @@ export function createCompanyStorageRouter(
       }
       const custom = await resolveForCompany(input.companyId);
       if (custom) {
-        // Strictly fail closed on writes to the customer's BYO bucket: never fall back to defaultStorage!
         return custom.service.putFile(input);
       }
       return defaultStorage.putFile(input);

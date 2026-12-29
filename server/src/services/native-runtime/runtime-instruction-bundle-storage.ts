@@ -2,7 +2,10 @@ import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
 import { assets, type Db } from "@paperclipai/db";
 import type { NativeRuntimeAssetReference } from "../../vendor/paperclip-runner/index.js";
-import { isCompanyStorageRouter } from "../../storage/company-storage-router.js";
+import {
+  isCompanyStorageRouter,
+  resolveEffectiveStorageProvider,
+} from "../../storage/company-storage-router.js";
 import { getStorageService } from "../../storage/index.js";
 import { isRemoteObjectStorageProvider, type StorageService } from "../../storage/types.js";
 
@@ -34,16 +37,29 @@ function sha256(value: Buffer): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
-function sharedInstructionBundleStorage(override?: StorageService | null): StorageService | null {
-  if (override !== undefined) {
-    return override && (isRemoteObjectStorageProvider(override.provider) || isCompanyStorageRouter(override)) ? override : null;
-  }
-  try {
-    const service = getStorageService();
-    return isRemoteObjectStorageProvider(service.provider) || isCompanyStorageRouter(service) ? service : null;
-  } catch {
+async function resolveRemoteInstructionBundleStorage(
+  companyId: string,
+  override?: StorageService | null,
+): Promise<{ storage: StorageService; effectiveProvider: "s3" | "azure_blob" } | null> {
+  const candidate =
+    override !== undefined
+      ? override
+      : (() => {
+          try {
+            return getStorageService();
+          } catch {
+            return null;
+          }
+        })();
+  if (!candidate) return null;
+  if (!isRemoteObjectStorageProvider(candidate.provider) && !isCompanyStorageRouter(candidate)) {
     return null;
   }
+  const effectiveProvider = await resolveEffectiveStorageProvider(candidate, companyId);
+  if (!isRemoteObjectStorageProvider(effectiveProvider)) {
+    return null;
+  }
+  return { storage: candidate, effectiveProvider };
 }
 
 export function durableInstructionBundleObjectKey(companyId: string, digest: string): string {
@@ -116,9 +132,13 @@ export async function persistDurableInstructionBundle(
     storage?: StorageService | null;
   },
 ): Promise<boolean> {
-  const storage = sharedInstructionBundleStorage(options.storage);
-  if (!storage) return false;
-  const cacheKey = `${owner.companyId}:${bundle.digest}`;
+  const resolvedStorage = await resolveRemoteInstructionBundleStorage(
+    owner.companyId,
+    options.storage,
+  );
+  if (!resolvedStorage) return false;
+  const { storage, effectiveProvider } = resolvedStorage;
+  const cacheKey = `${owner.companyId}:${effectiveProvider}:${bundle.digest}`;
   if (persistedInstructionBundles.has(cacheKey)) return true;
 
   const payload = Buffer.from(
@@ -150,7 +170,7 @@ export async function persistDurableInstructionBundle(
     .insert(assets)
     .values({
       companyId: owner.companyId,
-      provider: storage.provider,
+      provider: effectiveProvider,
       objectKey,
       contentType: "application/json",
       byteSize: payload.byteLength,
@@ -190,8 +210,12 @@ export async function readDurableInstructionBundleFiles(
     storage?: StorageService | null;
   },
 ): Promise<DurableInstructionAssetFile[] | null> {
-  const storage = sharedInstructionBundleStorage(options.storage);
-  if (!storage) return null;
+  const resolvedStorage = await resolveRemoteInstructionBundleStorage(
+    companyId,
+    options.storage,
+  );
+  if (!resolvedStorage) return null;
+  const { storage } = resolvedStorage;
   const signal = AbortSignal.timeout(options.timeoutMs ?? DURABLE_INSTRUCTION_BUNDLE_IO_TIMEOUT_MS);
   try {
     const objectKey = durableInstructionBundleObjectKey(companyId, pinned.digest);

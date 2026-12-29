@@ -1,5 +1,6 @@
 import { beginIdleTrackedWork } from "./task-admission.js";
 import { createHash, randomUUID } from "node:crypto";
+import type { ResolvedCompanyStorageBackend } from "../storage/company-storage-router.js";
 import type { StorageProvider } from "../storage/types.js";
 import type { RunLogStore, RunLogHandle, RunLogBeginInput } from "./run-log-store.js";
 import { createObjectByteJournal, ObjectJournalSourcePrefixProofUnavailableError, acquireObjectJournalUpload, trackObjectJournalWriter,
@@ -19,6 +20,8 @@ export interface ObjectRunLogStoreOptions {
   keyPrefix: string;
   flushMs?: number;
   segmentBytes?: number;
+  /** Optional per-company BYO object storage resolver so company runs store segments in the company's bucket. */
+  resolveCompanyBackend?: (companyId: string) => Promise<ResolvedCompanyStorageBackend | null>;
 
   assertWriterAuthority: (input: RunLogBeginInput) => Promise<void>;
 }
@@ -67,14 +70,76 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
     for (const wake of capacityWaiters) wake();
     capacityWaiters.clear();
   };
-  function journal(logRef: string, readPriority?: ObjectJournalIOPriority) {
-    if (!/^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/.test(logRef))
+  function extractCompanyIdFromLogRef(logRef: string): string {
+    const cleanRef = logRef.replace(/\.archive$/, "");
+    if (!/^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/.test(cleanRef)) {
       throw new Error("Invalid object log reference");
+    }
+    return cleanRef.split("/")[0]!;
+  }
+  function defaultJournal(logRef: string, readPriority?: ObjectJournalIOPriority) {
+    extractCompanyIdFromLogRef(logRef);
     return createObjectByteJournal({
       provider: options.provider,
       prefix: `${options.keyPrefix}/segments-v1/${logRef}`,
       readPriority,
     });
+  }
+  function companyByoJournal(
+    companyProvider: StorageProvider,
+    companyId: string,
+    logRef: string,
+    readPriority?: ObjectJournalIOPriority,
+  ) {
+    extractCompanyIdFromLogRef(logRef);
+    const normalizedPrefix = options.keyPrefix.replace(/^\/+/, "").replace(/\/+$/, "") || "run-logs";
+    return createObjectByteJournal({
+      provider: companyProvider,
+      prefix: `${companyId}/${normalizedPrefix}/segments-v1/${logRef}`,
+      readPriority,
+    });
+  }
+  async function resolveWriteJournal(
+    companyId: string,
+    logRef: string,
+  ): Promise<ReturnType<typeof createObjectByteJournal>> {
+    const custom = options.resolveCompanyBackend
+      ? await options.resolveCompanyBackend(companyId)
+      : null;
+    if (custom) {
+      return companyByoJournal(custom.provider, companyId, logRef);
+    }
+    return defaultJournal(logRef);
+  }
+  async function resolveReadSnapshot(
+    handle: RunLogHandle,
+    opts: { signal?: AbortSignal; priority?: ObjectJournalIOPriority },
+  ): Promise<{
+    store: ReturnType<typeof createObjectByteJournal>;
+    snapshot: ObjectJournalWriter | null | undefined;
+  }> {
+    const activeWriter = writers.get(handle);
+    if (activeWriter) {
+      const snap = (await activeWriter.journal.head(opts.signal)) ?? activeWriter.writer;
+      return { store: activeWriter.journal, snapshot: snap };
+    }
+    const priority = opts.priority ?? "interactive";
+    const companyId = extractCompanyIdFromLogRef(handle.logRef);
+    const custom = options.resolveCompanyBackend
+      ? await options.resolveCompanyBackend(companyId)
+      : null;
+    if (custom) {
+      const primaryStore = companyByoJournal(custom.provider, companyId, handle.logRef, priority);
+      const primarySnap = await primaryStore.head(opts.signal);
+      if (primarySnap && !primarySnap.head.deleted) {
+        return { store: primaryStore, snapshot: primarySnap };
+      }
+      if (!custom.fallbackReadDefault) {
+        return { store: primaryStore, snapshot: primarySnap };
+      }
+    }
+    const fallbackStore = defaultJournal(handle.logRef, priority);
+    return { store: fallbackStore, snapshot: await fallbackStore.head(opts.signal) };
   }
   function schedule(state: WriterState) {
     if (state.closed || state.failure || state.timer || state.flushing || !state.pending.length)
@@ -232,7 +297,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
   return {
     async begin(input) {
       const logRef = `${input.companyId}/${input.agentId}/${input.runId}`;
-      const store = journal(logRef);
+      const store = await resolveWriteJournal(input.companyId, logRef);
       const writer = await store.claim({
         assertAuthority: () => options.assertWriterAuthority(input),
         newRun: input.newRun,
@@ -336,8 +401,7 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
     },
     async read(handle, opts = {}) {
       if (handle.store !== "s3_segments" && handle.store !== "s3_archive") throw new Error("Invalid object run log backend");
-      const store = journal(handle.logRef, opts.priority ?? "interactive"),
-        snapshot = await store.head(opts.signal) ?? writers.get(handle)?.writer;
+      const { store, snapshot } = await resolveReadSnapshot(handle, opts);
       if (!snapshot || snapshot.head.deleted) throw notFound("Run log not found");
       const offset = Math.max(0, opts.offset ?? 0),
         limit = opts.limitBytes ?? 256_000;
@@ -402,7 +466,15 @@ export function createObjectRunLogStore(options: ObjectRunLogStoreOptions): RunL
     },
     async remove(handle, signal) {
       if (handle.store !== "s3_segments" && handle.store !== "s3_archive") throw new Error("Invalid object run log backend");
-      await journal(handle.logRef, "background").remove(signal);
+      const companyId = extractCompanyIdFromLogRef(handle.logRef);
+      const custom = options.resolveCompanyBackend
+        ? await options.resolveCompanyBackend(companyId)
+        : null;
+      if (custom) {
+        await companyByoJournal(custom.provider, companyId, handle.logRef, "background").remove(signal);
+        if (!custom.fallbackReadDefault) return;
+      }
+      await defaultJournal(handle.logRef, "background").remove(signal);
     },
     async flushInflightMirrors() {
       await Promise.all([...writers.values()].map(flush));

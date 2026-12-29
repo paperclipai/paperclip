@@ -1,8 +1,8 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { isIP } from "node:net";
 import { Readable } from "node:stream";
-import { eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import {
+  companySecrets,
   companyStorageBackends,
   type CompanyStorageBackendRow,
   type Db,
@@ -29,12 +29,17 @@ import {
   parseValidatedAzureContainerUrl,
 } from "../storage/azure-blob-provider.js";
 import {
+  type CompanyStorageBackendGenerationDescriptor,
   invalidateCompanyStorageRouterCache,
   type ResolvedCompanyStorageBackend,
 } from "../storage/company-storage-router.js";
 import { createS3StorageProvider } from "../storage/s3-provider.js";
 import type { StorageProvider } from "../storage/types.js";
 import { instanceSettingsService } from "./instance-settings.js";
+import {
+  resolveApprovedRemoteHttpAddresses,
+  type RemoteHttpEndpointLookup,
+} from "./remote-http-endpoint-guard.js";
 import { secretService } from "./secrets.js";
 
 const STORAGE_SECRET_KEYS = {
@@ -47,38 +52,13 @@ const STORAGE_SECRET_KEYS = {
 
 export interface CompanyStorageBackendsServiceOptions {
   allowInsecureLoopbackForTest?: boolean;
+  dnsLookupForTest?: RemoteHttpEndpointLookup;
 }
 
-function isPrivateOrDisallowedIpLiteral(host: string): boolean {
-  const clean = host.replace(/^\[|\]$/g, "").toLowerCase();
-  const family = isIP(clean);
-  if (family === 0) return false;
-  if (family === 4) {
-    const parts = clean.split(".").map(Number);
-    const [a = 0, b = 0] = parts;
-    return (
-      a === 0 ||
-      a === 10 ||
-      a === 127 ||
-      (a === 169 && b === 254) ||
-      (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168) ||
-      (a === 100 && b >= 64 && b <= 127)
-    );
-  }
-  return (
-    clean === "::1" ||
-    clean === "::" ||
-    clean.startsWith("fe80:") ||
-    clean.startsWith("fc") ||
-    clean.startsWith("fd")
-  );
-}
-
-function validateS3EndpointUrl(
+function parseS3EndpointSyntax(
   endpoint: string | null | undefined,
   allowInsecureLoopbackForTest?: boolean,
-): string | undefined {
+): URL | undefined {
   if (!endpoint || !endpoint.trim()) return undefined;
   let parsed: URL;
   try {
@@ -102,12 +82,31 @@ function validateS3EndpointUrl(
   if (
     !allowLoopback &&
     (parsed.hostname === "localhost" ||
+      parsed.hostname.endsWith(".localhost") ||
       parsed.hostname.endsWith(".local") ||
-      parsed.hostname.endsWith(".internal") ||
-      isPrivateOrDisallowedIpLiteral(parsed.hostname))
+      parsed.hostname.endsWith(".internal"))
   ) {
     throw unprocessable("S3 endpoint host is not permitted");
   }
+  return parsed;
+}
+
+async function validateAndResolveS3EndpointUrl(
+  endpoint: string | null | undefined,
+  options?: CompanyStorageBackendsServiceOptions,
+): Promise<string | undefined> {
+  const parsed = parseS3EndpointSyntax(endpoint, options?.allowInsecureLoopbackForTest);
+  if (!parsed) return undefined;
+  const allowPrivateNetwork =
+    options?.allowInsecureLoopbackForTest === true && process.env.NODE_ENV !== "production";
+  await resolveApprovedRemoteHttpAddresses(
+    parsed,
+    {
+      allowPrivateNetwork,
+      lookup: options?.dnsLookupForTest,
+    },
+    (message, code) => unprocessable(`S3 endpoint rejected (${code}): ${message}`, { code }),
+  );
   return parsed.toString().replace(/\/+$/, "");
 }
 
@@ -123,33 +122,29 @@ function summarizeRow(
   row: CompanyStorageBackendRow,
   options?: CompanyStorageBackendsServiceOptions,
 ): CompanyStorageBackendSummary {
+  const base = {
+    id: row.id,
+    companyId: row.companyId,
+    status: row.status,
+    fallbackReadDefault: row.fallbackReadDefault,
+    lastProbedAt: row.lastProbedAt ? row.lastProbedAt.toISOString() : null,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+  };
   if (row.provider === "s3") {
     const cfg = row.config as CompanyStorageS3Config;
     const refs = row.secretRefs as CompanyStorageS3SecretRefs;
     return {
-      id: row.id,
-      companyId: row.companyId,
+      ...base,
       provider: "s3",
-      status: row.status,
-      fallbackReadDefault: row.fallbackReadDefault,
-      config: {
-        bucket: cfg.bucket,
-        region: cfg.region,
-        endpoint: cfg.endpoint ?? null,
-        forcePathStyle: Boolean(cfg.forcePathStyle),
-        keyPrefix: cfg.keyPrefix ?? "",
-      },
+      config: { bucket: cfg.bucket, region: cfg.region, endpoint: cfg.endpoint ?? null, forcePathStyle: Boolean(cfg.forcePathStyle), keyPrefix: cfg.keyPrefix ?? "" },
       configuredCredentials: {
         hasAccessKeyId: Boolean(refs?.accessKeyIdSecretId),
         hasSecretAccessKey: Boolean(refs?.secretAccessKeySecretId),
         hasSessionToken: Boolean(refs?.sessionTokenSecretId),
       },
-      lastProbedAt: row.lastProbedAt ? row.lastProbedAt.toISOString() : null,
-      createdAt: row.createdAt.toISOString(),
-      updatedAt: row.updatedAt.toISOString(),
     };
   }
-
   const cfg = row.config as CompanyStorageAzureBlobConfig;
   const refs = row.secretRefs as CompanyStorageAzureBlobSecretRefs;
   const parsed = parseValidatedAzureContainerUrl({
@@ -159,27 +154,12 @@ function summarizeRow(
     allowInsecureLoopbackForTest: options?.allowInsecureLoopbackForTest,
   });
   return {
-    id: row.id,
-    companyId: row.companyId,
+    ...base,
     provider: "azure_blob",
-    status: row.status,
-    fallbackReadDefault: row.fallbackReadDefault,
-    config: {
-      authMode: cfg.authMode,
-      containerUrl: cfg.containerUrl,
-      accountName: parsed.accountName,
-      containerName: parsed.containerName,
-      tenantId: cfg.tenantId ?? null,
-      clientId: cfg.clientId ?? null,
-      keyPrefix: cfg.keyPrefix ?? "",
-    },
-    configuredCredentials:
-      cfg.authMode === "shared_key"
-        ? { hasAccountKey: Boolean(refs?.accountKeySecretId) }
-        : { hasClientSecret: Boolean(refs?.clientSecretSecretId) },
-    lastProbedAt: row.lastProbedAt ? row.lastProbedAt.toISOString() : null,
-    createdAt: row.createdAt.toISOString(),
-    updatedAt: row.updatedAt.toISOString(),
+    config: { authMode: cfg.authMode, containerUrl: cfg.containerUrl, accountName: parsed.accountName, containerName: parsed.containerName, tenantId: cfg.tenantId ?? null, clientId: cfg.clientId ?? null, keyPrefix: cfg.keyPrefix ?? "" },
+    configuredCredentials: cfg.authMode === "shared_key"
+      ? { hasAccountKey: Boolean(refs?.accountKeySecretId) }
+      : { hasClientSecret: Boolean(refs?.clientSecretSecretId) },
   };
 }
 
@@ -228,23 +208,21 @@ export function companyStorageBackendsService(
     }
   }
 
-  async function upsertManagedStorageSecret(
+  async function stageManagedStorageSecret(
     companyId: string,
-    key: string,
+    baseKey: string,
     label: string,
     value: string,
+    revisionSuffix: string,
     actor?: { userId?: string | null },
   ): Promise<string> {
-    const existing = await secretsSvc.getByKey(companyId, key);
-    if (existing) {
-      await secretsSvc.rotate(existing.id, { value }, { userId: actor?.userId ?? null });
-      return existing.id;
-    }
+    // Stage each credential update into a fresh revision-scoped secret reference
+    // rather than rotating secrets currently referenced by an active backend row.
     const created = await secretsSvc.create(
       companyId,
       {
-        name: label,
-        key,
+        name: `${label} (${revisionSuffix})`,
+        key: `${baseKey}_${revisionSuffix}`,
         scope: "company",
         provider: getConfiguredSecretProvider(),
         value,
@@ -255,13 +233,30 @@ export function companyStorageBackendsService(
     return created.id;
   }
 
+  function extractReferencedSecretIds(row: CompanyStorageBackendRow): string[] {
+    if (row.provider === "s3") {
+      const refs = row.secretRefs as CompanyStorageS3SecretRefs;
+      return [
+        refs.accessKeyIdSecretId,
+        refs.secretAccessKeySecretId,
+        ...(refs.sessionTokenSecretId ? [refs.sessionTokenSecretId] : []),
+      ].filter(Boolean);
+    }
+    const refs = row.secretRefs as CompanyStorageAzureBlobSecretRefs;
+    return [
+      ...(refs.accountKeySecretId ? [refs.accountKeySecretId] : []),
+      ...(refs.clientSecretSecretId ? [refs.clientSecretSecretId] : []),
+    ].filter(Boolean);
+  }
+
   async function instantiateProviderFromRow(
     row: CompanyStorageBackendRow,
   ): Promise<StorageProvider> {
     if (row.provider === "s3") {
       const cfg = row.config as CompanyStorageS3Config;
       const refs = row.secretRefs as CompanyStorageS3SecretRefs;
-      const [accessKeyId, secretAccessKey, sessionToken] = await Promise.all([
+      const [endpoint, accessKeyId, secretAccessKey, sessionToken] = await Promise.all([
+        validateAndResolveS3EndpointUrl(cfg.endpoint, options),
         resolveCompanySecret(row.companyId, refs.accessKeyIdSecretId),
         resolveCompanySecret(row.companyId, refs.secretAccessKeySecretId),
         refs.sessionTokenSecretId
@@ -271,9 +266,12 @@ export function companyStorageBackendsService(
       return createS3StorageProvider({
         bucket: cfg.bucket,
         region: cfg.region,
-        endpoint: validateS3EndpointUrl(cfg.endpoint, options.allowInsecureLoopbackForTest),
+        endpoint,
         prefix: cfg.keyPrefix,
         forcePathStyle: cfg.forcePathStyle,
+        guardCustomEndpointSsrf: Boolean(endpoint),
+        allowInsecureLoopbackForTest: options.allowInsecureLoopbackForTest,
+        dnsLookupForTest: options.dnsLookupForTest,
         credentials: {
           accessKeyId,
           secretAccessKey,
@@ -324,9 +322,9 @@ export function companyStorageBackendsService(
     existing: CompanyStorageBackendRow | null,
   ): Promise<StorageProvider> {
     if (input.provider === "s3") {
-      const endpoint = validateS3EndpointUrl(
+      const endpoint = await validateAndResolveS3EndpointUrl(
         input.config.endpoint,
-        options.allowInsecureLoopbackForTest,
+        options,
       );
       let accessKeyId: string;
       let secretAccessKey: string;
@@ -356,6 +354,9 @@ export function companyStorageBackendsService(
         endpoint,
         prefix: input.config.keyPrefix,
         forcePathStyle: input.config.forcePathStyle,
+        guardCustomEndpointSsrf: Boolean(endpoint),
+        allowInsecureLoopbackForTest: options.allowInsecureLoopbackForTest,
+        dnsLookupForTest: options.dnsLookupForTest,
         credentials: {
           accessKeyId,
           secretAccessKey,
@@ -526,11 +527,12 @@ export function companyStorageBackendsService(
 
       let normalizedConfig: CompanyStorageS3Config | CompanyStorageAzureBlobConfig;
       let secretRefs: CompanyStorageS3SecretRefs | CompanyStorageAzureBlobSecretRefs;
+      const revisionSuffix = randomUUID().replace(/-/g, "").slice(0, 12);
 
       if (input.provider === "s3") {
-        const endpoint = validateS3EndpointUrl(
+        const endpoint = await validateAndResolveS3EndpointUrl(
           input.config.endpoint,
-          options.allowInsecureLoopbackForTest,
+          options,
         );
         normalizedConfig = {
           bucket: input.config.bucket.trim(),
@@ -540,26 +542,29 @@ export function companyStorageBackendsService(
           keyPrefix: input.config.keyPrefix ?? "",
         };
         if (input.credentials) {
-          const accessKeyIdSecretId = await upsertManagedStorageSecret(
+          const accessKeyIdSecretId = await stageManagedStorageSecret(
             companyId,
             STORAGE_SECRET_KEYS.s3AccessKeyId,
             "BYOC Storage S3 Access Key ID",
             input.credentials.accessKeyId,
+            revisionSuffix,
             actor,
           );
-          const secretAccessKeySecretId = await upsertManagedStorageSecret(
+          const secretAccessKeySecretId = await stageManagedStorageSecret(
             companyId,
             STORAGE_SECRET_KEYS.s3SecretAccessKey,
             "BYOC Storage S3 Secret Access Key",
             input.credentials.secretAccessKey,
+            revisionSuffix,
             actor,
           );
           const sessionTokenSecretId = input.credentials.sessionToken
-            ? await upsertManagedStorageSecret(
+            ? await stageManagedStorageSecret(
                 companyId,
                 STORAGE_SECRET_KEYS.s3SessionToken,
                 "BYOC Storage S3 Session Token",
                 input.credentials.sessionToken,
+                revisionSuffix,
                 actor,
               )
             : null;
@@ -594,11 +599,12 @@ export function companyStorageBackendsService(
         };
         if (input.config.authMode === "shared_key") {
           if (input.credentials?.accountKey) {
-            const accountKeySecretId = await upsertManagedStorageSecret(
+            const accountKeySecretId = await stageManagedStorageSecret(
               companyId,
               STORAGE_SECRET_KEYS.azureAccountKey,
               "BYOC Storage Azure Account Key",
               input.credentials.accountKey,
+              revisionSuffix,
               actor,
             );
             secretRefs = { accountKeySecretId, clientSecretSecretId: null };
@@ -622,11 +628,12 @@ export function companyStorageBackendsService(
           }
         } else {
           if (input.credentials?.clientSecret) {
-            const clientSecretSecretId = await upsertManagedStorageSecret(
+            const clientSecretSecretId = await stageManagedStorageSecret(
               companyId,
               STORAGE_SECRET_KEYS.azureClientSecret,
               "BYOC Storage Azure Entra Client Secret",
               input.credentials.clientSecret,
+              revisionSuffix,
               actor,
             );
             secretRefs = { accountKeySecretId: null, clientSecretSecretId };
@@ -695,15 +702,50 @@ export function companyStorageBackendsService(
       return { deleted: deletedRows.length > 0 };
     },
 
+    async loadActiveProviderGenerationForCompany(
+      companyId: string,
+    ): Promise<CompanyStorageBackendGenerationDescriptor | null> {
+      const experimental = await instanceSettings.getExperimental();
+      if (experimental.enableByocStorage !== true) {
+        return null;
+      }
+      const row = await getRow(companyId);
+      if (!row || row.status !== "active") {
+        return null;
+      }
+      const secretIds = extractReferencedSecretIds(row);
+      const secretMeta = secretIds.length > 0
+        ? await db.select({
+            id: companySecrets.id,
+            latestVersion: companySecrets.latestVersion,
+            status: companySecrets.status,
+            updatedAt: companySecrets.updatedAt,
+          }).from(companySecrets).where(and(eq(companySecrets.companyId, companyId), inArray(companySecrets.id, secretIds)))
+        : [];
+      const secretFingerprint = secretMeta
+        .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+        .map((s) => `${s.id}:${s.status}:v${s.latestVersion}:${s.updatedAt.getTime()}`)
+        .join("|");
+      const generationKey = createHash("sha256")
+        .update(JSON.stringify([row.companyId, row.id, row.provider, row.status, row.fallbackReadDefault, row.updatedAt.getTime(), row.config, row.secretRefs, secretFingerprint]))
+        .digest("hex");
+      return {
+        generationKey,
+        providerId: row.provider,
+        fallbackReadDefault: row.fallbackReadDefault,
+        buildProvider: () => instantiateProviderFromRow(row),
+      };
+    },
+
     async loadActiveProviderForCompany(
       companyId: string,
     ): Promise<ResolvedCompanyStorageBackend | null> {
-      const row = await getRow(companyId);
-      if (!row || row.status !== "active") return null;
-      const provider = await instantiateProviderFromRow(row);
+      const descriptor = await this.loadActiveProviderGenerationForCompany(companyId);
+      if (!descriptor) return null;
+      const provider = await descriptor.buildProvider();
       return {
         provider,
-        fallbackReadDefault: row.fallbackReadDefault,
+        fallbackReadDefault: descriptor.fallbackReadDefault,
       };
     },
 

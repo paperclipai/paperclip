@@ -169,7 +169,10 @@ import { routineTemplateRoutes } from "./routes/routine-templates.js";
 import { routineTemplateOfferRoutes } from "./routes/routine-template-offers.js";
 import { environmentRoutes } from "./routes/environments.js";
 import { storageBackendRoutes } from "./routes/storage-backends.js";
-import { bindStorageServiceDb, wrapWithCompanyStorageRouter } from "./storage/index.js";
+import {
+  bindCompanyStorageRouterDb,
+  wrapWithCompanyStorageRouter,
+} from "./services/company-storage-runtime.js";
 import { tailscaleConnectionRoutes } from "./routes/tailscale-connections.js";
 import { workloadIdentityPublicRoutes, workloadIdentityRoutes } from "./routes/workload-identity.js";
 import { agentSetupProgressAgentRoutes, agentSetupProgressBoardRoutes } from "./routes/agent-setup-progress.js";
@@ -572,7 +575,7 @@ export async function createApp(
   },
 ) {
   const app = express();
-  bindStorageServiceDb(db);
+  bindCompanyStorageRouterDb(db);
   opts = { ...opts, storageService: wrapWithCompanyStorageRouter(db, opts.storageService) };
   applyTrustProxy(app, parseTrustProxyEnv(process.env.TRUST_PROXY));
   applyBaselineSecurityHeaders(app);
