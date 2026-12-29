@@ -262,7 +262,20 @@ describe("instance settings service", () => {
     expect(normalizeExperimentalSettings(undefined).enableCombinedInboxTasks).toBe(true);
     expect(normalizeExperimentalSettings({}).enableCombinedInboxTasks).toBe(true);
     expect(normalizeExperimentalSettings({ enableGoalsSidebarLink: true }).enableCombinedInboxTasks).toBe(true);
+    expect(normalizeExperimentalSettings({ enableCombinedInboxTasks: "invalid" }).enableCombinedInboxTasks).toBe(true);
     expect(normalizeExperimentalSettings({ enableCombinedInboxTasks: false }).enableCombinedInboxTasks).toBe(false);
+    expect(
+      normalizeExperimentalSettings({
+        enableCombinedInboxTasks: false,
+        enableGoalsSidebarLink: "invalid",
+      }).enableCombinedInboxTasks,
+    ).toBe(false);
+    expect(
+      applyExperimentalSettingsPatch(
+        { enableCombinedInboxTasks: false, enableGoalsSidebarLink: "invalid" },
+        { enableRecords: true },
+      ).enableCombinedInboxTasks,
+    ).toBe(false);
     const optedOut = applyExperimentalSettingsPatch({}, { enableCombinedInboxTasks: false });
     expect(optedOut.enableCombinedInboxTasks).toBe(false);
     expect(normalizeExperimentalSettings(JSON.parse(JSON.stringify(optedOut))).enableCombinedInboxTasks).toBe(false);

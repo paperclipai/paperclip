@@ -354,7 +354,11 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableAzureFoundry: false,
     enableByocStorage: false,
     enableAgentChat: true,
-    enableCombinedInboxTasks: true,
+    // An unrelated malformed field must not erase an explicit opt-out.
+    enableCombinedInboxTasks: !(
+      raw !== null && typeof raw === "object" && !Array.isArray(raw)
+      && "enableCombinedInboxTasks" in raw && raw.enableCombinedInboxTasks === false
+    ),
     enableArtifactsV1: true,
     enableClassicTaskInterface: false,
     enableLegacyComposerSubmit: false,
