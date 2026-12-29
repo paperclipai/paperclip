@@ -19,6 +19,7 @@ import {
 } from "@paperclipai/db";
 import type { ProjectChatTaskPage, ProjectChatTimelinePage } from "@paperclipai/shared";
 import { errorHandler } from "../middleware/index.js";
+import { headlessQueuesEventsRoutes } from "../routes/headless-queues-events.js";
 import { projectChatConversationGuard } from "../middleware/project-chat-conversation-guard.js";
 import { issueRoutes } from "../routes/issues.js";
 import { projectRoutes } from "../routes/projects.js";
@@ -54,6 +55,7 @@ const support = await getEmbeddedPostgresTestSupport();
       next();
     });
     app.use("/api", projectChatConversationGuard(db));
+    app.use("/api", headlessQueuesEventsRoutes(db, { deploymentMode: "authenticated", heartbeat: { wakeup: async () => null } as never }));
     app.use("/api", projectRoutes(db, stubStorage));
     app.use("/api", issueRoutes(db, stubStorage));
     app.use(errorHandler);
@@ -424,6 +426,8 @@ const support = await getEmbeddedPostgresTestSupport();
         request(as(sam)).put(`${lane}/title`).send({ title: "Mine now" }),
         request(as(sam)).put(`${lane}/documents/plan`).send({ title: "Plan", format: "markdown", body: "Other plan" }),
         request(as(sam)).delete(lane),
+        request(as(sam)).post(`${lane}/cancel`).send({ reason: "Mine now" }),
+        request(as(sam)).post(`${lane}/assign`).send({ assigneeUserId: sam }),
         request(as(sam)).post(`${lane}/interactions/${randomUUID()}/respond`).send({ answers: [] }),
         request(as(sam)).patch("/api/ISSUES/pct-9001").send({ title: "Mine now" }),
         request(as(sam)).patch("/api/issues/PCT%2D9001").send({ title: "Mine now" }),
@@ -435,10 +439,16 @@ const support = await getEmbeddedPostgresTestSupport();
       await request(as(sam)).post(`${lane}/read`).send({}).expect(200);
     });
 
-    it("lets people read a private agent's messages but not write to it", async () => {
+    it("shows a private agent's conversation only to people and agents who have access to that agent", async () => {
       const lane = await openLane(dana, privateAgentId);
       await say(lane.id, { agent: privateAgentId }, "Budget is checked", 7);
-      expect((await readTimeline(sam)).entries.some((entry) => entry.body === "Budget is checked")).toBe(true);
+      const sees = async (user: string) => {
+        const { entries, lanes: visible } = await readTimeline(user);
+        return [entries.some((entry) => entry.body === "Budget is checked"), visible.some((entry) => entry.issueId === lane.id)];
+      };
+      expect(await sees(dana)).toEqual([true, true]);
+      expect(await sees(sam)).toEqual([false, false]);
+      expect(await loadProjectChatRoomContext(db, { companyId, issueId: lanes.danaMayer!, agentId: mayerId })).not.toContain("Budget is checked");
       await request(as(sam)).post(`/api/projects/${roomId}/chats/${privateAgentId}`).send({}).expect(404);
     });
 

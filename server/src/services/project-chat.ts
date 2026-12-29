@@ -17,6 +17,7 @@ import type { ProjectChatLane, ProjectChatTimelineEntry, ProjectChatTimelinePage
 import { conflict, notFound } from "../errors.js";
 import { persistActivity, publishActivity } from "./activity-log.js";
 import { isConversationReset } from "./agent-conversations.js";
+import { filterReadableAgentsForPrivacy } from "./agent-privacy.js";
 import { authorizationService, issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
 
@@ -55,15 +56,19 @@ function cursorCondition(createdAt: SQL, id: SQL, cursor: ProjectChatCursor | nu
 }
 
 async function loadLanes(db: Db, input: {
-  companyId: string; projectId: string; actor: AuthorizationActor; excludeLaneId?: string;
+  companyId: string; projectId: string; actor: AuthorizationActor; excludeLaneId?: string; readerAgentId?: string;
 }) {
   const readable = await issueReadSqlCondition(db, input.actor);
-  return db.select({
+  const rows = await db.select({
     issueId: issues.id,
     agentId: sql<string>`${issues.conversationAgentId}`,
     agentName: agents.name,
     userId: sql<string>`${issues.conversationUserId}`,
     userName: authUsers.name,
+    agentPrivacy: {
+      id: agents.id, companyId: agents.companyId, visibility: agents.visibility,
+      privacyOwnerUserId: agents.privacyOwnerUserId, ownerTeamId: agents.ownerTeamId,
+    },
     runStatus: heartbeatRuns.status,
     needsRetry: sql<boolean>`exists (
       select 1 from ${issueRecoveryActions} recovery
@@ -83,6 +88,16 @@ async function loadLanes(db: Db, input: {
     ))
     .orderBy(desc(issues.updatedAt), desc(issues.id))
     .limit(MAX_LANES);
+  const { userId } = input.actor;
+  const readers: AuthorizationActor[] = [input.actor];
+  if (input.readerAgentId) {
+    readers.push({ type: "agent", agentId: input.readerAgentId, companyId: input.companyId, onBehalfOfUserId: userId, source: "agent_jwt" });
+  }
+  let visibleAgents = [...new Map(rows.map(({ agentPrivacy }) => [agentPrivacy.id, agentPrivacy])).values()];
+  for (const reader of readers) visibleAgents = await filterReadableAgentsForPrivacy(db, input.companyId, reader, visibleAgents);
+  const visibleIds = new Set(visibleAgents.map((agent) => agent.id));
+  return rows.filter((row) => visibleIds.has(row.agentId) || (!input.readerAgentId && row.userId === userId))
+    .map(({ agentPrivacy: _agentPrivacy, ...lane }) => lane);
 }
 
 async function loadRawEntries(db: Db, input: {
@@ -186,6 +201,7 @@ export async function listProjectChatTimeline(db: Db, input: {
   cursor?: ProjectChatCursor | null;
   limit?: number;
   excludeLaneId?: string;
+  readerAgentId?: string;
 }): Promise<ProjectChatTimelinePage> {
   const { companyId, projectId, actor } = input;
   const limit = Math.min(Math.max(input.limit ?? 60, 1), 100);
@@ -324,7 +340,7 @@ export async function loadProjectChatRoomContext(db: Db, input: {
   });
   if (!agentRead.allowed) return heading;
   const { entries } = await listProjectChatTimeline(db, {
-    companyId: input.companyId, projectId: lane.projectId, actor, excludeLaneId: input.issueId, limit: ROOM_MESSAGE_LIMIT,
+    companyId: input.companyId, projectId: lane.projectId, actor, excludeLaneId: input.issueId, readerAgentId: input.agentId, limit: ROOM_MESSAGE_LIMIT,
   });
   if (entries.length === 0) return heading;
   const quoted = entries.map((entry) => JSON.stringify({

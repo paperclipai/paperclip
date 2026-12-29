@@ -869,6 +869,7 @@ export async function createApp(
   const api = Router();
   api.use(apiDefaultSecurityHeadersMiddleware());
   api.use(boardMutationGuard());
+  api.use(projectChatConversationGuard(db));
   const apiDispatch = createPrefixDispatchRouter({ deepSplitPrefixes: ["companies", "issues"] });
   app.locals.apiDispatch = apiDispatch;
   apiDispatch.use("/health", health);
@@ -998,7 +999,6 @@ export async function createApp(
   apiDispatch.use(agentProfileAvatarRoutes(db, opts.storageService));
   apiDispatch.use(projectToolRoutes(db));
   apiDispatch.use(taskWorkspaceRoutes(db));
-  apiDispatch.use(projectChatConversationGuard(db));
   apiDispatch.use(projectRoutes(db, opts.storageService), { scopeMiddlewareToRoutes: true });
   apiDispatch.use(issueTreeControlRoutes(db, { pluginWorkerManager: workerManager }));
   apiDispatch.use(fileResourceRoutes(db, { remoteFiles: createRemoteWorkspaceFiles(db, {

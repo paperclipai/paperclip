@@ -635,46 +635,51 @@ export function projectRoutes(db: Db, storage?: StorageService) {
     return { project, userId };
   }
 
-  for (const method of ["get", "post"] as const) {
-    router[method]("/projects/:id/chats/:agentRef", async (req, res) => {
-      const chat = await getProjectChatAccess(req, res);
-      if (!chat) return;
-      const { project, userId } = chat;
-      const resolved = await getConversationByAgentRefWithReadState(db, {
-        companyId: project.companyId,
-        userId,
-        agentRef: req.params.agentRef as string,
-        readCondition: await issueReadSqlCondition(db, req.actor),
-        projectId: project.id,
-      });
-      if (resolved.status === "ambiguous") throw conflict("Agent reference is ambiguous");
-      if (resolved.status === "not_found") throw notFound("Agent not found");
-      if (resolved.conversation && !resolved.readable) throw notFound("Agent not found");
-      if (method === "get") {
-        res.json(resolved.conversation);
-        return;
-      }
-      const [agent] = await db.select({
-        id: agents.id, companyId: agents.companyId, visibility: agents.visibility,
-        privacyOwnerUserId: agents.privacyOwnerUserId, ownerTeamId: agents.ownerTeamId, createdByUserId: agents.createdByUserId,
-      }).from(agents).where(and(eq(agents.id, resolved.agent.id), eq(agents.companyId, project.companyId)));
-      if (!agent || !(await canActorReadPrivateAgent(db, req.actor, agent))) throw notFound("Agent not found");
-      if (resolved.conversation) {
-        res.json(resolved.conversation);
-        return;
-      }
-      if (project.archivedAt) throw conflict("This project is archived. Restore it to continue the chat.");
-      const issue = await issueService(db).create(project.companyId, {
-        title: `Chat with ${resolved.agent.name}`, generateConversationTitle: true, assigneeAgentId: agent.id,
-        conversationAgentId: agent.id, conversationUserId: userId, conversationProjectId: project.id, projectId: project.id,
-        conversationState: "waiting", status: "in_review", createdByUserId: userId,
-      });
-      await logActivity(db, { companyId: project.companyId, actorType: "user", actorId: userId,
-        action: "issue.conversation_opened", entityType: "issue", entityId: issue.id,
-        details: { agentId: agent.id, conversationProjectId: project.id } });
-      res.json((await withConversationReadState(db, project.companyId, userId, [issue]))[0]);
+  async function resolveProjectChat(req: Request, res: Response) {
+    const chat = await getProjectChatAccess(req, res);
+    if (!chat) return null;
+    const resolved = await getConversationByAgentRefWithReadState(db, {
+      companyId: chat.project.companyId,
+      userId: chat.userId,
+      agentRef: req.params.agentRef as string,
+      readCondition: await issueReadSqlCondition(db, req.actor),
+      projectId: chat.project.id,
     });
+    if (resolved.status === "ambiguous") throw conflict("Agent reference is ambiguous");
+    if (resolved.status === "not_found") throw notFound("Agent not found");
+    if (resolved.conversation && !resolved.readable) throw notFound("Agent not found");
+    return { ...chat, resolved };
   }
+
+  router.get("/projects/:id/chats/:agentRef", async (req, res) => {
+    const chat = await resolveProjectChat(req, res);
+    if (chat) res.json(chat.resolved.conversation);
+  });
+
+  router.post("/projects/:id/chats/:agentRef", async (req, res) => {
+    const chat = await resolveProjectChat(req, res);
+    if (!chat) return;
+    const { project, userId, resolved } = chat;
+    const [agent] = await db.select({
+      id: agents.id, companyId: agents.companyId, visibility: agents.visibility,
+      privacyOwnerUserId: agents.privacyOwnerUserId, ownerTeamId: agents.ownerTeamId, createdByUserId: agents.createdByUserId,
+    }).from(agents).where(and(eq(agents.id, resolved.agent.id), eq(agents.companyId, project.companyId)));
+    if (!agent || !(await canActorReadPrivateAgent(db, req.actor, agent))) throw notFound("Agent not found");
+    if (resolved.conversation) {
+      res.json(resolved.conversation);
+      return;
+    }
+    if (project.archivedAt) throw conflict("This project is archived. Restore it to continue the chat.");
+    const issue = await issueService(db).create(project.companyId, {
+      title: `Chat with ${resolved.agent.name}`, generateConversationTitle: true, assigneeAgentId: agent.id,
+      conversationAgentId: agent.id, conversationUserId: userId, conversationProjectId: project.id, projectId: project.id,
+      conversationState: "waiting", status: "in_review", createdByUserId: userId,
+    });
+    await logActivity(db, { companyId: project.companyId, actorType: "user", actorId: userId,
+      action: "issue.conversation_opened", entityType: "issue", entityId: issue.id,
+      details: { agentId: agent.id, conversationProjectId: project.id } });
+    res.json((await withConversationReadState(db, project.companyId, userId, [issue]))[0]);
+  });
 
   router.get("/projects/:id/chat-timeline", async (req, res) => {
     const chat = await getProjectChatAccess(req, res);
