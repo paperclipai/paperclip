@@ -5,7 +5,7 @@ import {
   installLaunchIntercepts,
   runOnboardingWizard,
   typedFixtureReply,
-} from "./conference-room-onboarding.shared";
+} from "./onboarding-chat.shared";
 
 test.describe("Chat launch after onboarding wizard", () => {
   test.describe("browser analytics", () => {

@@ -38,7 +38,6 @@ const apiPrefixes: Record<string, string> = {
   "approvals.ts": "/api",
   "assets.ts": "/api",
   "auth.ts": "/api/auth",
-  "board-chat.ts": "/api",
   "browser-use.ts": "/api",
   "mcp-apps.ts": "/api",
   "mcp-skills.ts": "/api",

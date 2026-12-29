@@ -12,7 +12,7 @@ import {
   installLaunchIntercepts,
   runOnboardingWizard,
   welcomeFixtureText,
-} from "./conference-room-onboarding.shared";
+} from "./onboarding-chat.shared";
 
 test.describe("Chat launch after onboarding wizard", () => {
   test("a Cloud-provisioned company opens its first chat through the starter model", async ({ page, baseURL }) => {
