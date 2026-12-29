@@ -342,8 +342,8 @@ export function InstanceGeneralSettings({ embedded = false }: { embedded?: boole
                   className={cn(
                     "rounded-md border px-3 py-2 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60",
                     active
-                      ? "border-foreground bg-accent text-foreground"
-                      : "border-border bg-background hover:bg-accent/50",
+                      ? "border-foreground bg-selected text-foreground"
+                      : "border-border bg-background hover:bg-muted",
                   )}
                   onClick={() => updateGeneralMutation.mutate({ maxRemoteMcpResponseBytes: bytes })}
                 >
