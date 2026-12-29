@@ -29,7 +29,7 @@ import { afterAll, aroundEach, beforeAll, describe, expect, it, onTestFinished, 
 import { assets, budgetPolicies, costEvents, grokBotRoutines, grokBotDispatches, agents, authUsers, companies, companyMemberships, createDb, dotAgentBindings, dotMailboxItems, dotRunnerAssignments, dotRunnerOperations,
   heartbeatRunEvents, heartbeatRuns, mcpOauthGrants, mcpOauthTokens, issueAttachments, activityLog, agentWakeupRequests, issueComments, issueRecoveryActions, issues, nativeRunResults, nativeRunFinalizations, completionContracts, mcpEventDeliveries, mcpEventSubscriptions, workspaceOperations, workAssessments, statusDecisions, issueThreadInteractions } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { createPublicMcpOAuth, DEVICE_GRANT } from "../services/public-mcp/oauth.js";
+import { createPublicMcpOAuth, DEVICE_GRANT, type McpPrincipal } from "../services/public-mcp/oauth.js";
 import { createPublicMcpExecutor } from "../services/public-mcp/capabilities.js";
 import { publicMcpIngressRoutes, publicMcpManagementRoutes } from "../routes/public-mcp.js";
 import { createPublicMcpEvents } from "../services/public-mcp/events.js";
@@ -195,9 +195,26 @@ describe("durable Dot Runner integration", () => {
     })).toMatchObject({ kind: "native", profile: { backend: "openai_dot_mcp" } });
   });
 
+  function removeDotFixtureSubscriptions(principal: McpPrincipal, bindingId: string) {
+    return db.delete(mcpEventSubscriptions).where(and(
+      eq(mcpEventSubscriptions.companyId, principal.grant.companyId),
+      eq(mcpEventSubscriptions.grantId, principal.grant.id),
+      eq(mcpEventSubscriptions.bindingId, bindingId),
+      eq(mcpEventSubscriptions.name, "paperclip.dot.mailbox_updated"),
+    ));
+  }
+
   async function fixture(options: { cloudOrigin?: string; provider?: "openai_dot" | "grok_bot"; now?: () => number } = {}, database = db) {
     const db = database;
     const provider = options.provider ?? "openai_dot";
+    let fixtureFinished = false;
+    let closeDotEvents: (() => Promise<void>) | undefined;
+    if (provider === "openai_dot") {
+      onTestFinished(async () => {
+        fixtureFinished = true;
+        await closeDotEvents?.();
+      });
+    }
     if (provider === "grok_bot") await instanceSettingsService(db).updateExperimental({ enableGrokBot: true, enableNativeRunner: true });
     const userId = randomUUID();
     await db.insert(authUsers).values({ id: userId, name: "Dot operator", email: userId + "@example.test", createdAt: new Date(), updatedAt: new Date() });
@@ -239,6 +256,7 @@ describe("durable Dot Runner integration", () => {
     };
     const events = createPublicMcpEvents(db, oauth, async () => { throw new Error("personal API dispatch forbidden"); }, { enableDotRunner: true, fetch: fetcher, ...options });
     const subscription = { name: "paperclip.dot.mailbox_updated", arguments: { companyId: company!.id, bindingId: pairing.bindingId }, delivery: { mode: "webhook", url: "https://example.com/dot-hook", secret } };
+    const tickDotEvents = () => events.tick({ after: null, ids: [`binding:${pairing.bindingId}`] });
     if (provider === "grok_bot") {
       const routines = grokRoutineService(db, async () => ({ delivery: "accepted", httpStatus: 200 }));
       await routines.configure({ companyId: company!.id, agentId: agent!.id, bindingId: pairing.bindingId, operatorId: userId,
@@ -248,18 +266,31 @@ describe("durable Dot Runner integration", () => {
       await routines.acknowledge(principal, { correlationId: wake.id, bindingId: wake.bindingId, bindingGeneration: wake.bindingGeneration, challenge: String(wake.payload.challenge) });
       const snapshot = await broker.snapshot(company!.id, agent!.id, pairing.bindingId);
       const [fresh] = await db.select().from(agents).where(eq(agents.id, agent!.id));
-      return { db, company: company!, agent: fresh!, userId, broker, principal, oauth, events, subscription, received, snapshot, tokens, client, verifications: () => verifications };
+      return { db, company: company!, agent: fresh!, userId, broker, principal, oauth, events, subscription, received, snapshot, tokens, client, tickDotEvents, verifications: () => verifications };
     }
-    await events.subscribe(principal, subscription);
-    await events.tick();
-    if (!received.length) throw new Error("Dot readiness delivery missing: " + JSON.stringify(await db.select({ outcome: mcpEventDeliveries.outcome, event: mcpEventDeliveries.event }).from(mcpEventDeliveries)));
+    if (fixtureFinished) throw new Error("Dot fixture closed before event subscription");
+    const subscribing = events.subscribe(principal, subscription);
+    closeDotEvents = async () => {
+      try {
+        await subscribing.catch(() => {});
+        await events.stop();
+      } finally {
+        await removeDotFixtureSubscriptions(principal, pairing.bindingId);
+      }
+    };
+    const { id: subscriptionId } = await subscribing;
+    await tickDotEvents();
+    if (fixtureFinished) throw new Error("Dot fixture closed before readiness delivery");
+    if (!received.length) throw new Error("Dot readiness delivery missing: " + JSON.stringify(await db.select({
+      outcome: mcpEventDeliveries.outcome, event: mcpEventDeliveries.event,
+    }).from(mcpEventDeliveries).where(eq(mcpEventDeliveries.subscriptionId, subscriptionId))));
     expect(received.at(-1)?.data.kind).toBe("readiness_challenge");
     expect(received.at(-1)?.data).not.toHaveProperty("challenge");
     const challenge = (await broker.mailbox(principal)).items.find(i => i.kind === "readiness_challenge")!;
     await broker.confirmChallenge(principal, String(challenge.references.challenge));
     const snapshot = await broker.snapshot(company!.id, agent!.id, pairing.bindingId);
     await db.update(agents).set({ adapterConfig: { provider: "openai_dot", dotBindingId: pairing.bindingId, allowUnmeteredProvider: true, lifecycleMode: "per_turn" } }).where(eq(agents.id, agent!.id));
-    return { db, company: company!, agent: agent!, userId, broker, principal, oauth, events, subscription, received, snapshot, tokens, client, verifications: () => verifications };
+    return { db, company: company!, agent: agent!, userId, broker, principal, oauth, events, subscription, received, snapshot, tokens, client, tickDotEvents, verifications: () => verifications };
   }
 
   it("keeps scoped Dot events on tenant OAuth when the Cloud personal broker is configured", async () => {
@@ -269,6 +300,19 @@ describe("durable Dot Runner integration", () => {
     await f.broker.revoke(f.company.id, f.agent.id, f.userId);
     await expect(f.events.subscribe(f.principal, f.subscription)).rejects.toThrow();
   }, 30000);
+
+  it("delivers a Dot readiness challenge past the first page of other subscriptions", async () => {
+    const other = await fixture();
+    const [subscription] = await db.select().from(mcpEventSubscriptions).where(and(
+      eq(mcpEventSubscriptions.companyId, other.company.id),
+      eq(mcpEventSubscriptions.bindingId, other.snapshot.bindingId)));
+    await db.insert(mcpEventSubscriptions).values(Array.from({ length: 20 }, () => ({
+      ...subscription!, id: `000-${randomUUID()}`,
+    })));
+    const target = await fixture();
+    expect(target.received).toHaveLength(1);
+    expect(target.received[0]?.data).toMatchObject({ kind: "readiness_challenge", bindingId: target.snapshot.bindingId });
+  }, 30_000);
 
   async function offeredWork(f: Awaited<ReturnType<typeof fixture>>, includeMailboxItem = true) {
     const { db } = f;
@@ -1210,7 +1254,7 @@ describe("durable Dot Runner integration", () => {
       if (event === "settled" && hints?.has(`binding:${f.snapshot.bindingId}`)) wake();
     });
     try {
-      await f.events.tick();
+      await f.tickDotEvents();
       expect(notifications()).toHaveLength(initialDeliveryCount);
       const first = await f.broker.mailbox(f.principal);
       const original = first.items.find(item => item.assignmentId === assignment.id)!;
@@ -1223,7 +1267,7 @@ describe("durable Dot Runner integration", () => {
       now += 60_000;
       await f.events.tick(null);
       expect(wake).toHaveBeenCalledTimes(state === "offered" ? 1 : 0);
-      if (wake.mock.calls.length) await f.events.tick({ after: null, ids: [`binding:${f.snapshot.bindingId}`] });
+      if (wake.mock.calls.length) await f.tickDotEvents();
       const pending = (await f.broker.mailbox(f.principal, first.nextCursor)).items;
       if (state === "offered") {
         expect(pending).toMatchObject([{ kind: "assignment", assignmentId: assignment.id, references: original.references }]);
@@ -1237,7 +1281,7 @@ describe("durable Dot Runner integration", () => {
         expect(notifications()).toHaveLength(1);
       }
       now += 60_000;
-      await f.events.tick();
+      await f.tickDotEvents();
       expect(notifications()).toHaveLength(state === "offered" ? 4 : 1);
       expect(await db.select({ id: dotRunnerAssignments.id }).from(dotRunnerAssignments).where(eq(dotRunnerAssignments.bindingId, f.snapshot.bindingId))).toEqual([{ id: assignment.id }]);
     } finally {
@@ -1256,7 +1300,7 @@ describe("durable Dot Runner integration", () => {
     const [incoming] = await db.insert(issueComments).values({ companyId: f.company.id, issueId: task!.id, authorUserId: f.userId, body: "Synthetic comment body must not be in webhook data" }).returning();
     await db.insert(issueComments).values({ companyId: f.company.id, issueId: task!.id, authorAgentId: f.agent.id, body: "Dot's own output" });
     try {
-      await f.events.tick(); await f.events.tick();
+      await f.tickDotEvents(); await f.tickDotEvents();
       const rows = await db.select().from(dotMailboxItems).where(and(eq(dotMailboxItems.assignmentId, assignment.id), eq(dotMailboxItems.kind, "follow_up")));
       expect(rows).toHaveLength(1);
       expect(rows[0]!.references).toEqual({ assignmentId: assignment.id, commentId: incoming!.id });
@@ -1266,7 +1310,7 @@ describe("durable Dot Runner integration", () => {
       expect(JSON.stringify(delivered)).not.toContain("commentId");
       await db.update(dotRunnerAssignments).set({ status: "fenced" }).where(eq(dotRunnerAssignments.id, assignment.id));
       await db.insert(issueComments).values({ companyId: f.company.id, issueId: task!.id, authorUserId: f.userId, body: "Too late" });
-      await f.events.tick();
+      await f.tickDotEvents();
       expect(await db.select().from(dotMailboxItems).where(and(eq(dotMailboxItems.assignmentId, assignment.id), eq(dotMailboxItems.kind, "follow_up")))).toHaveLength(1);
     } finally { await f.events.unsubscribe(f.principal, f.subscription); await f.events.stop(); }
   });
@@ -1286,7 +1330,7 @@ describe("durable Dot Runner integration", () => {
         requestedByActorType: "user", requestedByActorId: f.userId,
         contextSnapshot: { issueId: task!.id, wakeCommentId: comment!.id, wakeReason: "issue_commented" } });
       expect(admitted?.id).toBe(run.id);
-      await f.events.tick(); await f.events.tick();
+      await f.tickDotEvents(); await f.tickDotEvents();
       expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agent.id))).toHaveLength(1);
       const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, f.agent.id));
       expect(wakes).toHaveLength(1);
@@ -1356,7 +1400,7 @@ describe("durable Dot Runner integration", () => {
             binding: { ...f.snapshot, runId: run.id, normalizedSessionId: assignment.normalizedSessionId,
               turnId: assignment.turnId, assignmentRevision: assignment.revision }, outcome: { status: "completed" } } } as Parameters<typeof port.settle>[0]);
           if (provider === "openai_dot") {
-            await f.events.tick();
+            await f.tickDotEvents();
             expect(f.received.filter(event => event.data?.kind === "follow_up")).toHaveLength(0);
           }
         }
@@ -1638,7 +1682,7 @@ describe("durable Dot Runner integration", () => {
     await db.update(agents).set({ status: "paused" }).where(eq(agents.id, f.agent.id));
     const principal = await f.oauth.authenticate(f.tokens.access_token);
     const tools = createDotRunnerMcpTools(db);
-    await f.events.tick();
+    await f.tickDotEvents();
     expect(f.received.at(-1)?.data.kind).toBe("authority_revoked");
     const inbox = await tools.callTool(principal, "paperclip_dot_inbox", { after: 0 });
     expect(inbox).toMatchObject({ result: { nextCursor: 0, items: [{ kind: "authority_revoked", assignmentId: assignment.id, references: { assignmentId: assignment.id } }] } });
@@ -1763,7 +1807,7 @@ describe("durable Dot Runner integration", () => {
   it("verifies reconnects and wakes the same outstanding assignment after exhausted delivery", async () => {
     const f = await fixture();
     const { assignment } = await offeredWork(f);
-    await f.events.tick();
+    await f.tickDotEvents();
     const previousEventId = f.received.at(-1)?.eventId;
     const before = await f.broker.mailbox(f.principal);
     const oldItem = before.items.find(item => item.assignmentId === assignment.id)!;
@@ -1780,7 +1824,7 @@ describe("durable Dot Runner integration", () => {
     expect(after.items).toHaveLength(1);
     expect(after.items[0]).toMatchObject({ kind: "assignment", assignmentId: assignment.id });
     expect(await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.bindingId, f.snapshot.bindingId))).toHaveLength(1);
-    await f.events.tick();
+    await f.tickDotEvents();
     expect(f.received.at(-1)?.data.mailboxItemId).toBe(after.items[0]!.id);
     expect(f.received.at(-1)?.eventId).not.toBe(previousEventId);
   }, 30000);
@@ -2217,7 +2261,7 @@ describe("durable Dot Runner integration", () => {
       if (assignment instanceof Error) throw assignment;
       if (!assignment) throw new Error(`${providerName} chat offer unavailable`);
       if (provider === "openai_dot") {
-        await fixtureState.events.tick();
+        await fixtureState.tickDotEvents();
         expect(fixtureState.received.some(event => event.data?.kind === "assignment")).toBe(true);
         expect(JSON.stringify(fixtureState.received)).not.toContain(prompt);
         expect((await call("paperclip_dot_inbox", { after: 0 })).items).toContainEqual(expect.objectContaining({ kind: "assignment", assignmentId: assignment.id }));
@@ -2364,7 +2408,7 @@ describe("durable Dot Runner integration", () => {
       if (!correction) {
         correction = await sendCorrection();
         expect(await call("paperclip_dot_finish", finishInput)).toMatchObject({ status: "follow_up_pending" });
-        await f.events.tick();
+        await f.tickDotEvents();
         expect((await f.broker.mailbox(f.principal)).items).toContainEqual(expect.objectContaining({
           assignmentId, kind: "follow_up", references: { assignmentId, commentId: correction.id },
         }));
@@ -4018,7 +4062,7 @@ describe("durable Dot Runner integration", () => {
       try {
         await vi.waitFor(async () => { if (startupError) throw startupError; expect(await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.runId, run!.id))).toHaveLength(1); }, { timeout: 30000, interval: 50 });
         const [assignment] = await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.runId, run!.id));
-        if (provider === "openai_dot") await f.events.tick();
+        if (provider === "openai_dot") await f.tickDotEvents();
         expect(JSON.stringify(f.received)).not.toContain("17 + 25");
         const grok = provider === "grok_bot" && !proactive ? await receiveGrokOffer(f, assignment!.id, call) : null;
         const pickup = proactive ? await requestTurn() : null;
