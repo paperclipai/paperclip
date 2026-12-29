@@ -27,7 +27,7 @@ import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./native-runtime/status-arb
 import { isExternalRunnerControllerHandoff } from "./native-runtime/native-runner-recovery-contract.js";
 import { activeNativeReviewRunIds, readNativeReviewAssignmentContext } from "./native-runtime/native-review-participant.js";
 import { agentQueueLinesForRuns } from "./heartbeat/queued-run-line.js";
-import { duetPickupStatesForRuns } from "../modules/external-agents/index.js";
+import { duetPickupStatesForRuns, museReceiverWaitAgentIds } from "../modules/external-agents/index.js";
 import { isAcknowledgedLegacyUserStop } from "./run-cancellation.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
 import { ACPX_STALLED_TOOL_ERROR_CODE } from "./native-runtime/native-provider-failure.js";
@@ -47,20 +47,6 @@ const STRICT_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0
 const text = (v: unknown) => (typeof v === "string" ? v : null);
 export type ExecutionProjectionPhase = "finalizations" | "queue_lines" | "predecessor_cleanup";
 type Run = ExecutionProjectionRunInput;
-type Coordinator = Pick<
-  typeof nativeRunFinalizations.$inferSelect,
-  | "runId"
-  | "issueId"
-  | "phase"
-  | "attempt"
-  | "leaseExpiresAt"
-  | "resultId"
-  | "decisionId"
-  | "failureCode"
-  | "failureDetail"
-  | "controlDeadlineAt"
-  | "nextAttemptAt"
->;
 const coordinatorColumns = {
   runId: nativeRunFinalizations.runId,
   issueId: nativeRunFinalizations.issueId,
@@ -74,6 +60,7 @@ const coordinatorColumns = {
   controlDeadlineAt: nativeRunFinalizations.controlDeadlineAt,
   nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
 };
+type Coordinator = Pick<typeof nativeRunFinalizations.$inferSelect, keyof typeof coordinatorColumns>;
 
 const executionProjectionRunsStatement = preparedStatement((db: Db) =>
   db
@@ -567,7 +554,7 @@ export async function executionProjectionsForRuns(
   const revisionWaitAgentIds = [...new Set(revisionWaitParentRuns.map((run) => run.agentId))];
 
   // Wave 2: overlap full-agent queue line computation with batched predecessor cleanup.
-  const [agentQueueByRun, pendingPredecessorIds, revisionWaitSuccessors, duetStates] = await Promise.all([
+  const [agentQueueByRun, pendingPredecessorIds, revisionWaitSuccessors, duetStates, museReceiverWaitAgents] = await Promise.all([
     unstartedQueuedRuns.length
       ? timePhase("queue_lines", () =>
         read(() => agentQueueLinesForRuns(db, companyId, unstartedQueuedRuns, now, {
@@ -600,6 +587,7 @@ export async function executionProjectionsForRuns(
     read(() => duetPickupStatesForRuns(db, companyId, {
       runs, unstartedQueuedRuns, unstartedAgentRows, offeredBindings: duetOffers,
     })),
+    read(() => museReceiverWaitAgentIds(db, companyId, unstartedAgentRows, now)),
   ]);
 
   const revisionWaitSuccessorByRun = new Map<string, string>();
@@ -658,6 +646,7 @@ export async function executionProjectionsForRuns(
         cleanupRequiredKeys.has(run.id),
         revisionWaitSuccessorByRun.get(run.id) ?? null,
         duetStates.get(run.id) ?? null,
+        museReceiverWaitAgents.has(run.agentId),
       ),
     );
   }
@@ -691,6 +680,7 @@ export function projectExecution(
   predecessorCleanupRequired = false,
   retrySuccessorRunId: string | null = null,
   duetState: "pickup" | "unavailable" | null = null,
+  museReceiverWait = false,
 ): ExecutionProjection {
   const detail = coordinator?.failureDetail ?? {};
   const successorRunId = text(detail.successorRunId) ?? retrySuccessorRunId ?? null;
@@ -990,6 +980,11 @@ export function projectExecution(
     projection.agentQueue = agentQueue;
     projection.nextAction = `${agentQueue.agentName} is running ${agentQueue.runningCount} of ${agentQueue.maxConcurrentRuns} tasks at once. This task is ${agentQueue.position} of ${agentQueue.queuedCount} in line and starts automatically when a slot frees.`;
     return set("queued", `Waiting for ${agentQueue.agentName}`);
+  }
+  if (run.status === "queued" && !run.startedAt && !projection.cause && museReceiverWait) {
+    projection.cause = "muse_receiver_wait";
+    projection.nextAction = "Check the Muse connection on the agent's Runtime page. Paperclip keeps this run queued.";
+    return set("queued", "Waiting for Muse connection");
   }
   return projection;
 }

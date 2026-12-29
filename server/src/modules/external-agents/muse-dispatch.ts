@@ -1,6 +1,7 @@
 import { agents, heartbeatRuns, museAgentBindings as bindings, type Db } from "@paperclipai/db";
+import { aiConnectionRouterBindingSchema } from "@paperclipai/shared";
 import { and, eq, gt, inArray, isNull, lt, or, sql } from "drizzle-orm";
-import { isCanonicalUuid, textAsUuid } from "../../database-id-filter.js";
+import { inUuidArray, isCanonicalUuid, textAsUuid } from "../../database-id-filter.js";
 import { notifyQueuedRunDispatch } from "../../services/run-dispatch-notifications.js";
 
 export const MUSE_CONTACT_PERSISTENCE_LAG_MS = 30_000;
@@ -25,6 +26,32 @@ export async function museDispatchMustWait(db: Db, companyId: string, agentId: s
     waitingForReceiver(Date.now()),
   ));
   return !!held;
+}
+
+export async function museReceiverWaitAgentIds(
+  db: Pick<Db, "select">,
+  companyId: string,
+  queuedAgents: readonly Pick<typeof agents.$inferSelect, "id" | "companyId" | "adapterType" | "adapterConfig" | "runtimeConfig">[],
+  now: Date,
+) {
+  const bindingByAgent = new Map<string, string>();
+  for (const agent of queuedAgents) {
+    const { provider, museBindingId } = agent.adapterConfig;
+    if (agent.companyId !== companyId || agent.adapterType !== "paperclip_runner" || provider !== "muse"
+        || typeof museBindingId !== "string" || !isCanonicalUuid(museBindingId)
+        || aiConnectionRouterBindingSchema.safeParse(agent.runtimeConfig?.aiConnection).success) continue;
+    bindingByAgent.set(agent.id, museBindingId);
+  }
+  const heldAgentIds = new Set<string>();
+  if (!bindingByAgent.size) return heldAgentIds;
+  const rows = await db.select({ id: bindings.id, agentId: bindings.agentId }).from(bindings).where(and(
+    eq(bindings.companyId, companyId), inUuidArray(bindings.id, [...new Set(bindingByAgent.values())]),
+    waitingForReceiver(now.getTime()),
+  ));
+  for (const row of rows) {
+    if (bindingByAgent.get(row.agentId) === row.id) heldAgentIds.add(row.agentId);
+  }
+  return heldAgentIds;
 }
 
 /** Parked work is driven by the receiver, not the generic queue redrive timer. */

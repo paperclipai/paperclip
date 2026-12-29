@@ -2338,6 +2338,33 @@ describe("TaskChatThread runtime transcript selection", () => {
     }
   });
 
+  it.each([
+    { conversationMode: false, runtimeMode: "legacy" as const, adapterType: "" },
+    { conversationMode: true, runtimeMode: "native" as const, adapterType: "paperclip_runner" },
+  ])("offers Muse connection links and Stop before pickup (chat=$conversationMode)", async ({ conversationMode, runtimeMode, adapterType }) => {
+    const run = nativeRunningRun();
+    const muse = museRunnerAgent(run.agentId);
+    const onCancelRun = vi.fn(async () => {});
+    const onAdd = vi.fn(async () => {});
+    const execution: ExecutionProjection = {
+      phase: "queued", label: "Waiting for Muse connection", cause: "muse_receiver_wait", canStop: true,
+      lastConfirmedActivityAt: null, retryAt: null, attempt: 0, maxAttempts: 3, recoveryOwner: null,
+      nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null,
+    };
+    renderThread({ comments: [], onAdd, onCancelRun, conversationMode, issueStatus: "todo",
+      agentMap: new Map([[muse.id, muse]]), activeRun: { ...run, runtimeMode, adapterType,
+        status: "queued", startedAt: null, createdAt: new Date().toISOString(), execution } });
+    expect(container.textContent).toContain(execution.label);
+    expect(container.querySelector('a[href="/agents/my-muse/runtime"]')?.textContent).toBe("View Muse connection");
+    expect(container.querySelector('a[href="https://muse.ai"]')).toBeNull();
+    expect(container.textContent).not.toMatch(/accepted|resend/i);
+    const stop = container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]');
+    expect(stop?.disabled).toBe(false);
+    await act(async () => { stop!.click(); });
+    expect(onCancelRun).toHaveBeenCalledOnce();
+    expect(onAdd).not.toHaveBeenCalled();
+  });
+
   it("offers Muse connection links for queued personal chats and delayed pickup", async () => {
     const run = nativeRunningRun();
     const muse = museRunnerAgent(run.agentId);

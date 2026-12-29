@@ -27,6 +27,7 @@ import { createDurableChatWakeupRequest } from "../durable-chat-wakeup.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { museReceiver } from "../muse-receiver.js";
 import { listUndispatchedQueuedRuns, readUndispatchedQueuedRuns } from "../queued-run-dispatch-liveness.js";
+import { executionProjectionForRun } from "../execution-projection.js";
 import { executionWorkspaceService } from "../execution-workspaces.js";
 import { environmentService } from "../environments.js";
 import { createHeartbeatRunControl } from "./run-control.js";
@@ -2167,6 +2168,9 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
       await Promise.all([...deps.activeRunExecutionPromises]);
       expect(await queue.startNextQueuedRunForAgent(agent.id)).toEqual([]);
       expect(deps.executeRun).not.toHaveBeenCalled();
+      expect(await executionProjectionForRun(db, company.id, run!.id)).toMatchObject({
+        phase: "queued", cause: "muse_receiver_wait", label: "Waiting for Muse connection", canStop: true,
+      });
       expect(await listUndispatchedQueuedRuns(db, { companyId: company.id })).toEqual([]);
       expect((await readUndispatchedQueuedRuns(db, { companyId: company.id })).runs.map(row => row.runId)).toEqual([run!.id]);
       expect(await canStartNewExternalBotWork(db, {
@@ -2183,6 +2187,9 @@ describe.skipIf(!support.supported)("heartbeat queue database wiring", () => {
         unsubscribe();
       }
       expect(dispatchWake).toHaveBeenCalledTimes(1);
+      expect(await executionProjectionForRun(db, company.id, run!.id)).toMatchObject({
+        phase: "queued", cause: null, label: "Queued", canStop: true,
+      });
       expect((await listUndispatchedQueuedRuns(db, { companyId: company.id })).map(row => row.runId)).toEqual([run!.id]);
       await queue.resumeQueuedRunsAfterDrain({ companyId: company.id });
       await queue.resumeQueuedRunsAfterDrain({ companyId: company.id });
