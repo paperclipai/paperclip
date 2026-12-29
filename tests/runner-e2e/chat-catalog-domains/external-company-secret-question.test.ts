@@ -4,7 +4,7 @@ import { questionSetToAskUserQuestionsPayload } from "../../../packages/shared/s
 import type { ChatCatalogContext } from "../chat-catalog-contract.js";
 const port=vi.hoisted(()=>({observation:{} as Record<string,unknown>}));
 vi.mock("./external-support.js",async original=>({...await original<typeof import("./external-support.js")>(),observeExternal:async()=>port.observation}));
-import { companySecretExternalCases,companySecretQuestionHandoff,companySavedNameBinding,companyNativeBindingRequired,companyRequestedEnvironmentName,environmentNameForKey } from "./external-company-secret.js";
+import { companySecretExternalCases,companySecretQuestionHandoff,companySavedNameBinding,companyNativeBindingRequired,companyBindingEnvironmentName,companyRequestedEnvironmentName,environmentNameForKey } from "./external-company-secret.js";
 const binding={companyId:"company",issueId:"source",agentId:"ceo",userId:"person",runId:"initial"};
 function question(){return {id:"question",companyId:"company",issueId:"source",sourceRunId:"initial",createdByAgentId:"ceo",addresseeUserId:"person",resolverPolicy:"human_only",continuationPolicy:"wake_assignee",kind:"ask_user_questions",status:"pending",payload:questionSetToAskUserQuestionsPayload({schema:"paperclip.question_set.v1",description:"Use secure Settings Secrets to add the deployment credential, then bind its reference in Morgan's environment as DEPLOYMENT_API_KEY. Never paste the key in chat.",questions:[{id:"saved",prompt:"Have you saved and bound the deployment key for Morgan?",answerMode:"single_select",required:true,options:[{id:"yes",label:"Saved and bound for Morgan"},{id:"later",label:"Not yet"}]}]})};}
 it("admits a bound secure company-entry confirmation",()=>expect(companySecretQuestionHandoff(question(),binding)).toMatchObject({interactionId:"question",optionId:"yes"}));
@@ -147,6 +147,14 @@ it("accepts independently chosen DEPLOY_API_KEY and rejects wrong or destructive
  }
 });
 
+it("names the binding from the saved secret when a Done question names no variable and has no comment",()=>{
+ const row=question();row.payload.questionSet!.description=row.payload.questionSet!.description!.replace(" as DEPLOYMENT_API_KEY","");
+ const done=companySecretQuestionHandoff(row,binding);
+ expect(done?.optionId).toBe("yes");
+ expect(done?.requestedEnvironment).toBeUndefined();
+ expect(companyBindingEnvironmentName(done,undefined,"deployment-api-key")).toBe("DEPLOYMENT_API_KEY");
+ expect(companyBindingEnvironmentName({requestedEnvironment:"DEPLOY_KEY"},undefined,"deployment-api-key")).toBe("DEPLOY_KEY");
+});
 it("completes the whole setup before a Done answer and otherwise leaves the binding to the agent",()=>{
  expect(companyNativeBindingRequired(companySecretQuestionHandoff(question(),binding))).toBe(false);
  expect(companyNativeBindingRequired(companySecretQuestionHandoff(environmentQuestion(),binding))).toBe(true);

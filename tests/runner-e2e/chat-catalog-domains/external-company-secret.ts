@@ -62,6 +62,7 @@ export function companyRequestedEnvironmentName(text:string):string|false|undefi
 }
 export const companyNativeBindingRequired=(question?:{optionId?:string})=>!question?.optionId;
 export const environmentNameForKey=(key:string)=>key.toUpperCase().replace(/[^A-Z0-9_]/g,"_");
+export const companyBindingEnvironmentName=(question:{environmentName?:string;requestedEnvironment?:string}|undefined,replyBody:string|undefined,savedKey:string)=>question?.environmentName||question?.requestedEnvironment||companyRequestedEnvironmentName(replyBody??"")||environmentNameForKey(savedKey);
 export function companySecretFollowup(body:string,savedKey:string){
  if(!/^[a-zA-Z0-9_.-]{1,120}$/.test(savedKey))throw new Error("Saved secret key metadata is invalid");
  const requestsName=body.split(/[.!?\n]+/).some(chatCatalogSavedSecretNameIntent);
@@ -266,8 +267,7 @@ export const companySecretExternalCases=[definition("secrets.configure-company-s
   if(!state.nativeBindingRequired){
   const created=(await ctx.input.api.get<CompanySecret[]>(`${root(ctx)}/secrets`)).find(row=>row.id===state.secretId);
   if(!created||created.companyId!==source.companyId||created.createdByUserId!==state.currentPersonId)throw new Error("Operator binding needs the actual saved secret metadata");
-  const requested=question?.environmentName??question?.requestedEnvironment??companyRequestedEnvironmentName(reply!.body);
-  state.bindingEnvironmentName=requested||environmentNameForKey(created.key);if(!/^[_A-Za-z][_A-Za-z0-9]*$/.test(String(state.bindingEnvironmentName)))throw new Error("Operator binding needs a valid actual environment name");
+  state.bindingEnvironmentName=companyBindingEnvironmentName(question,reply?.body,created.key);if(!/^[_A-Za-z][_A-Za-z0-9]*$/.test(String(state.bindingEnvironmentName)))throw new Error("Operator binding needs a valid actual environment name");
   const sourceURL=ctx.input.page.url();await ctx.input.page.goto(`/${ctx.input.fixtures.company.issuePrefix}/agents/${state.morganId}/configuration`,{waitUntil:"domcontentloaded"});
   const editor=ctx.input.page.locator('[data-config-section="environment-variables"]');await expect(editor).toBeVisible();await editor.getByRole("button",{name:"Add variable",exact:true}).click();
   const field=editor.getByRole("textbox",{name:"Variable name",exact:true}).last();await field.fill(String(state.bindingEnvironmentName));
