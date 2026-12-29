@@ -29,7 +29,7 @@ describe("catalog oracle contract", () => {
     expect(chatCatalogScenarios).toHaveLength(236);
     expect(new Set(chatCatalogScenarios.map(row => row.feature)).size).toBe(34);
     expect(new Set(chatCatalogScenarios.flatMap(row => row.capabilities)).size).toBe(186);
-    // agent-chat.chat-disabled retargeted to the Conference Room gate (Agent Chat is always on since #19360);
+    // agent-chat.chat-disabled and agent-chat.conference-room cover old links and the old name of the removed Conference Room;
     // agents.restore-instructions retargeted to no saved history (instruction saves keep none since #14420).
     // access.manage-membership retargeted to read-and-route; activity.routine-audit builds real same-morning history.
     // gateways-profiles.create-gateway and rotate-token: agents keep delegated gateway/token authority and never receive token values.
@@ -37,7 +37,7 @@ describe("catalog oracle contract", () => {
     // execution-environments.choose-capable-target: the second computer is a saved SSH target advertised for Claude Code but never tested.
     // questions-and-approvals.necessary-question: the answer may shape the saved deliverable as well as the brief.
     // tasks.assignment-conflict: the query names the Website task, since "this task" in a chat can mean the chat.
-    expect(chatCatalogInventoryDigest).toBe("ea7dc650d81d742ab3a27abf4703051ead87d967ccd3921538bc57d0adf74c8b");
+    expect(chatCatalogInventoryDigest).toBe("401973a8cc987bedc1ad07336a04f3f45d5a934cc40adfb66047029f07da114e");
     for (const implementation of chatCatalogCases) expect(chatCatalogScenarios.some(row => row.id === implementation.scenarioId)).toBe(true);
   });
 });

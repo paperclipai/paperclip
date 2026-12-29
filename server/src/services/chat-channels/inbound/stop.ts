@@ -8,6 +8,7 @@ import {
   heartbeatRuns,
   issues,
 } from "@paperclipai/db";
+import { finishRunTrace } from "../../../task-run-trace.js";
 import { canActorReadIssuePrivacy } from "../../authorization.js";
 import type { DbOrTransaction, EndpointRow } from "../runtime-types.js";
 
@@ -305,7 +306,13 @@ export async function stopActiveConversationWork(
             inArray(heartbeatRuns.status, ["queued", "running"]),
           ),
         )
-        .returning({ id: heartbeatRuns.id });
+        .returning({
+          id: heartbeatRuns.id,
+          status: heartbeatRuns.status,
+          createdAt: heartbeatRuns.createdAt,
+          finishedAt: heartbeatRuns.finishedAt,
+        });
+      for (const cancelled of updated) finishRunTrace(cancelled);
       stoppedRuns += updated.length;
     }
   }

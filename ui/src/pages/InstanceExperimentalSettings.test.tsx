@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { instanceExperimentalSettingsSchema } from "@paperclipai/shared";
+import { queryKeys } from "@/lib/queryKeys";
 import { InstanceExperimentalSettings } from "./InstanceExperimentalSettings";
 
 const getExperimentalMock = vi.hoisted(() => vi.fn());
@@ -178,7 +179,7 @@ describe("InstanceExperimentalSettings", () => {
     await flushReact();
 
     const card = container.querySelector("#experimental-enableCodeMode");
-    expect(card?.textContent).toContain("Managed by Paperclip Cloud");
+    expect(card?.textContent).toContain("Managed by deployment");
     const toggle = container.querySelector<HTMLButtonElement>(
       'button[role="switch"][aria-label="Toggle Code Mode experimental setting"]',
     );
@@ -240,6 +241,10 @@ describe("InstanceExperimentalSettings", () => {
 
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
+    });
+    queryClient.setQueryData(queryKeys.health, {
+      status: "ok",
+      features: { managedByLabel: "Paperclip Cloud" },
     });
     root = createRoot(container);
 

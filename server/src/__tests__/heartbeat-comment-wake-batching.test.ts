@@ -1995,6 +1995,316 @@ describeEmbeddedPostgres("heartbeat comment wake batching", () => {
     120_000,
   );
 
+  it(
+    "delivers a Slack question_answer for an issue.comment source run without failing question_response_missing",
+    async () => {
+      const companyId = randomUUID();
+      const agentId = randomUUID();
+      const issueId = randomUUID();
+      const sourceRunId = randomUUID();
+      const applicationId = randomUUID();
+      const connectionId = randomUUID();
+      const endpointId = randomUUID();
+      const resourceId = randomUUID();
+      const conversationId = randomUUID();
+      const principalId = randomUUID();
+      const userId = `slack-linked-user-${randomUUID()}`;
+      const issuePrefix = `B${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`;
+      const gateway = await createControlledGatewayServer();
+      const heartbeat = heartbeatService(db);
+
+      try {
+        await db.insert(companies).values(wakeCompanyRow(companyId, issuePrefix));
+        await db.insert(agents).values({
+          id: agentId,
+          companyId,
+          name: "Board Slack Agent",
+          role: "engineer",
+          status: "idle",
+          adapterType: "openclaw_gateway",
+          adapterConfig: {
+            url: gateway.url,
+            headers: { "x-openclaw-token": "gateway-token" },
+            payloadTemplate: { message: "wake now" },
+            waitTimeoutMs: 2_000,
+          },
+          runtimeConfig: {
+            heartbeat: {
+              maxConcurrentRuns: 1,
+            },
+          },
+          permissions: {},
+        });
+        await db.insert(issues).values({
+          id: issueId,
+          companyId,
+          title: "Board source run answered from Slack",
+          status: "in_progress",
+          priority: "medium",
+          responsibleUserId: "responsible-user",
+          assigneeAgentId: agentId,
+          issueNumber: 1,
+          identifier: "BSA-1",
+        });
+        const sourceComment = await db
+          .insert(issueComments)
+          .values({
+            companyId,
+            issueId,
+            authorType: "user",
+            authorUserId: userId,
+            body: "Please run the release check from the board.",
+          })
+          .returning()
+          .then((rows) => rows[0]!);
+        await db.insert(toolApplications).values({
+          id: applicationId,
+          companyId,
+          applicationKey: `chat:slack:${endpointId}`,
+          name: "Slack question",
+          type: "chat",
+          status: "active",
+        });
+        await db.insert(toolConnections).values({
+          id: connectionId,
+          companyId,
+          applicationId,
+          name: "Slack question",
+          uid: `chat-slack-${endpointId}`,
+          connectionPurpose: "channel",
+          transport: "chat_sdk",
+          status: "active",
+          enabled: true,
+        });
+        await db.insert(chatEndpoints).values({
+          id: endpointId,
+          companyId,
+          connectionId,
+          provider: "slack",
+          publicId: randomUUID(),
+          assignedAgentId: agentId,
+          status: "active",
+          providerAccountId: "slack-workspace",
+          allowDirectMessages: true,
+          allowUnlinkedPeople: false,
+        });
+        await db.insert(chatEndpointResources).values({
+          id: resourceId,
+          companyId,
+          endpointId,
+          type: "direct_message",
+          providerResourceId: "slack-person",
+          label: "Slack direct message",
+          availability: "available",
+          enabled: true,
+        });
+        await db.insert(chatConversations).values({
+          id: conversationId,
+          companyId,
+          endpointId,
+          resourceId,
+          issueId,
+          externalConversationId: "slack-person",
+          externalThreadId: "slack:slack-person:1",
+          externalLabel: "Slack direct message",
+          sessionGeneration: 1,
+          isDirectMessage: true,
+          state: "active",
+        });
+        await db.insert(chatExternalPrincipals).values({
+          id: principalId,
+          companyId,
+          provider: "slack",
+          providerAccountId: "slack-workspace",
+          externalId: "slack-person",
+          kind: "user",
+        });
+        await db.insert(chatIdentityLinks).values({
+          companyId,
+          endpointId,
+          principalId,
+          paperclipUserId: userId,
+          status: "linked",
+        });
+        await grantFixtureWorkspaceAccess(companyId, ["responsible-user", userId]);
+
+        await db.insert(heartbeatRuns).values({
+          id: sourceRunId,
+          companyId,
+          agentId,
+          invocationSource: "assignment",
+          triggerDetail: "system",
+          status: "succeeded",
+          runtimeMode: "native",
+          nativeIssueId: issueId,
+          driverKind: "codex",
+          startedAt: new Date(),
+          finishedAt: new Date(),
+          contextSnapshot: {
+            issueId,
+            taskId: issueId,
+            source: "issue.comment",
+            commentId: sourceComment.id,
+            wakeCommentId: sourceComment.id,
+            wakeCommentIds: [sourceComment.id],
+            paperclipHarnessCheckedOut: true,
+            paperclipWake: {
+              externalChatProvider: null,
+              checkedOutByHarness: true,
+              issue: { id: issueId, workMode: "standard" },
+              commentIds: [sourceComment.id],
+            },
+          },
+        });
+
+        const interactions = issueThreadInteractionService(db);
+        const pending = await interactions.create(
+          { id: issueId, companyId },
+          {
+            kind: "ask_user_questions",
+            continuationPolicy: "wake_assignee",
+            sourceRunId,
+            sourceCommentId: sourceComment.id,
+            payload: {
+              version: 1,
+              questions: [
+                {
+                  id: "release",
+                  prompt: "Continue the release?",
+                  selectionMode: "single",
+                  required: true,
+                  options: [{ id: "yes", label: "Yes" }],
+                },
+              ],
+            },
+          },
+          { agentId, runId: sourceRunId },
+        );
+        const answered = await interactions.answerQuestions(
+          { id: issueId, companyId, status: "in_progress" },
+          pending.id,
+          { answers: [{ questionId: "release", optionIds: ["yes"] }] },
+          { userId },
+        );
+        const [existingPublication] = await db
+          .select()
+          .from(chatPublications)
+          .where(
+            and(
+              eq(chatPublications.companyId, companyId),
+              eq(chatPublications.idempotencyKey, `interaction:${answered.id}:${endpointId}`),
+            ),
+          );
+        const publicationId = existingPublication?.id ?? randomUUID();
+        if (existingPublication) {
+          await db
+            .update(chatPublications)
+            .set({
+              state: "published",
+              providerMessageId: "slack-question-card",
+              publishedAt: new Date(),
+            })
+            .where(eq(chatPublications.id, existingPublication.id));
+        } else {
+          await db.insert(chatPublications).values({
+            id: publicationId,
+            companyId,
+            endpointId,
+            conversationId,
+            issueId,
+            state: "published",
+            idempotencyKey: `question:${answered.id}`,
+            providerMessageId: "slack-question-card",
+            publishedAt: new Date(),
+            payload: {
+              text: "Continue the release?",
+              interactionId: answered.id,
+            },
+          });
+        }
+        await db.insert(chatActions).values({
+          companyId,
+          endpointId,
+          conversationId,
+          principalId,
+          kind: "question_answer",
+          status: "processed",
+          providerActionId: `answer:${answered.id}`,
+          payload: {
+            version: 1,
+            interactionId: answered.id,
+            publicationId,
+            questionId: "release",
+            optionId: "yes",
+          },
+          result: { interactionId: answered.id, interactionStatus: "answered" },
+        });
+
+        const answerDelivery = questionResponseDeliveryService(db, { heartbeat });
+        const outcome = await answerDelivery.deliver(answered.id);
+        expect(outcome).toMatchObject({
+          status: "fallback_queued",
+          mode: "wake_fallback",
+        });
+
+        let continuationRunId: string | null = null;
+        await waitFor(async () => {
+          continuationRunId = await db
+            .select({ runId: agentWakeupRequests.runId })
+            .from(agentWakeupRequests)
+            .where(
+              and(
+                eq(agentWakeupRequests.companyId, companyId),
+                eq(agentWakeupRequests.idempotencyKey, `question-response:${answered.id}`),
+              ),
+            )
+            .then((rows) => rows[0]?.runId ?? null);
+          return continuationRunId !== null;
+        }, 30_000);
+
+        await waitFor(async () => {
+          if (gateway.getAgentPayloads().length === 1) return true;
+          const run = await db
+            .select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error })
+            .from(heartbeatRuns)
+            .where(eq(heartbeatRuns.id, continuationRunId!))
+            .then((rows) => rows[0] ?? null);
+          if (run && (run.status === "failed" || run.status === "cancelled")) {
+            throw new Error(`Continuation run ${continuationRunId} ended early (${run.status}): ${run.errorCode} ${run.error}`);
+          }
+          return false;
+        }, 30_000);
+        const [continuationRun] = await db
+          .select()
+          .from(heartbeatRuns)
+          .where(eq(heartbeatRuns.id, continuationRunId!));
+        expect(continuationRun?.contextSnapshot).toMatchObject({
+          interactionId: answered.id,
+          sourceRunId,
+          externalChatContinuation: false,
+        });
+        expect(String(gateway.getAgentPayloads()[0]?.message ?? "")).toContain(
+          "Continue the release?: Yes",
+        );
+
+        gateway.releaseFirstWait();
+        await waitFor(async () => {
+          const run = await db
+            .select({ status: heartbeatRuns.status })
+            .from(heartbeatRuns)
+            .where(eq(heartbeatRuns.id, continuationRunId!))
+            .then((rows) => rows[0] ?? null);
+          return run?.status === "succeeded";
+        }, 30_000);
+      } finally {
+        gateway.releaseFirstWait();
+        await heartbeat.drainActiveRunExecutions();
+        await gateway.close();
+      }
+    },
+    120_000,
+  );
+
   it("still reopens a finished issue when a deferred batch mixes self-authored and human comments", async () => {
     const gateway = await createControlledGatewayServer();
     const companyId = randomUUID();

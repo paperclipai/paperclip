@@ -1,4 +1,5 @@
 import { registerHeldPreparationResumer } from "./interrupted-preparation-hold-settlement.js";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
 import { antigravitySwarmQuotaScope } from "./antigravity-swarm.js";
 import { registerCompletedTurnCleanupResumer } from "./native-runtime/completed-turn-cleanup-hold-settlement.js";
@@ -437,6 +438,7 @@ import {
   clearPrefetchedPluginTaskDescriptionForRun,
   dispatchNativeSessionResumptions,
   prefetchLiveAppsForRun,
+  hasIdleWarmPluginTaskSession,
   prefetchPluginTaskDescriptionForRun,
   prepareIdleWarmNativeSessionsForSleep,
   NativeCancellationPendingRecoveryError,
@@ -1112,7 +1114,8 @@ export function heartbeatService(
       // differs from the synchronous budget check below.
       if (outcome && result.outcome === "retry_exhausted") outcome.retryExhausted = true;
       if (outcome && result.outcome === "not_scheduled" && "errorCode" in result
-        && result.errorCode === "continuation_user_authorization_missing") outcome.continuationRefused = true;
+        && (result.errorCode === "continuation_user_authorization_missing"
+          || result.errorCode === "non_retryable_preflight_failure")) outcome.continuationRefused = true;
       return result.outcome === "scheduled" ? result.run : null;
     },
     // Mirrors scheduleBoundedRetryForRun's transient budget check: a failed
@@ -1785,13 +1788,13 @@ export function heartbeatService(
   // throws (it logs and swallows its own failures).
   function emitTerminalAgentTaskRun(
     updated: typeof heartbeatRuns.$inferSelect,
-    previousStatus: string | null,
+    before: typeof heartbeatRuns.$inferSelect | null,
     failureReport?: RunFailureReportOptions,
   ) {
     if (!isHeartbeatRunTerminalStatus(updated.status)) return;
-    if (previousStatus === updated.status) return;
+    if (before?.status === updated.status) return;
     clearHeartbeatRunRuntimeStatus(updated.id);
-    void emitAgentTaskRun(db, updated);
+    void emitAgentTaskRun(db, updated, before);
     void reportRunFailure(db, updated, failureReport);
   }
 
@@ -2325,7 +2328,7 @@ export function heartbeatService(
       const [loadedAgent, conversationIdentity] = await Promise.all([
         initialAttempt.prefetchedAgent
           ? Promise.resolve(initialAttempt.prefetchedAgent)
-          : timePreparation("agent_read", () => getAgent(run.agentId)),
+          : timePreparation("agent_read", () => retryIdempotentDatabaseOperation(() => getAgent(run.agentId))),
         initialAttempt.conversationIdentity !== undefined
           ? Promise.resolve(initialAttempt.conversationIdentity)
           : dispatchIssueId && !resumingAdmittedConversationTurn
@@ -2649,7 +2652,7 @@ export function heartbeatService(
       const externalProvider = heartbeatExternalProvider({ run, agent }) ?? providerApiPlacement?.provider;
       const contextProjectId = readNonEmptyString(context.projectId);
       const loadProjectContext = async (projectId: string | null | undefined) => projectId
-        ? await timePreparation("project_context", () => db
+        ? await timePreparation("project_context", () => retryIdempotentDatabaseOperation(() => db
             .select({
               id: projects.id,
               executionWorkspacePolicy: projects.executionWorkspacePolicy,
@@ -2676,7 +2679,7 @@ export function heartbeatService(
                 eq(projects.companyId, agent.companyId),
               ),
             )
-            .then((rows) => rows[0] ?? null))
+            .then((rows) => rows[0] ?? null)))
         : null;
       const savedRouterInput = parseObject(parseObject(run.runnerProfileJson).nativeExecutionInput);
       const routerHasPersistedInput = Object.keys(savedRouterInput).length > 0;
@@ -2754,18 +2757,18 @@ export function heartbeatService(
           scope: prefetchScope,
           loadRoutineEnv: () =>
             timePreparation("routine_environment", () =>
-              getRoutineEnvForExecutionIssue(agent.companyId, sourceIssueForPrefetch),
+              retryIdempotentDatabaseOperation(() => getRoutineEnvForExecutionIssue(agent.companyId, sourceIssueForPrefetch)),
             ),
           loadWorkspaceReads: () => readPostCheckoutWorkspaceScope(prefetchScope),
           loadEarlySshAuth:
             !routerHasPersistedInput && !prefetchScope.taskEnvironmentId
               ? () =>
-                  resolveSshAuthenticationBeforeRouting({
+                  retryIdempotentDatabaseOperation(() => resolveSshAuthenticationBeforeRouting({
                     agentDefaultEnvironmentId: agent.defaultEnvironmentId,
                     lowTrustIssueEnvironmentId: null,
                     environmentsSvc,
                     instanceSettings,
-                  })
+                  }))
               : undefined,
         });
         let checkedOutIssue: Awaited<ReturnType<typeof issuesSvc.checkout>> | null = null;
@@ -2882,19 +2885,19 @@ export function heartbeatService(
           reusableCheckoutPrefetch
             ? reusableCheckoutPrefetch.routineEnvPromise
             : timePreparation("routine_environment", () =>
-                getRoutineEnvForExecutionIssue(agent.companyId, issueContext),
+                retryIdempotentDatabaseOperation(() => getRoutineEnvForExecutionIssue(agent.companyId, issueContext)),
               ),
         loadPlanWake: () =>
           issueContext
             ? timePreparation("plan_wake_routing", () =>
-                resolveAcceptedPlanWakeRoutingDecision({
+                retryIdempotentDatabaseOperation(() => resolveAcceptedPlanWakeRoutingDecision({
                   db,
                   companyId: agent.companyId,
                   agentId: agent.id,
                   issueId,
                   acceptedPlanContinuationWake,
                   contextSnapshot: context,
-                }),
+                })),
               )
             : Promise.resolve(null),
         applyPlanWakeBeforeIdentity: applyPlanWakeDecisionToContext,
@@ -2964,10 +2967,10 @@ export function heartbeatService(
             !externalProvider && !boundSourceWorkspace && projectWorkspaceId
               ? executionWorkspaceId
                 ? await timePreparation("workspace_context", () =>
-                    db
+                    retryIdempotentDatabaseOperation(() => db
                       .select({ projectId: projectWorkspaces.projectId })
                       .from(projectWorkspaces)
-                      .where(and(eq(projectWorkspaces.id, projectWorkspaceId), eq(projectWorkspaces.companyId, agent.companyId))),
+                      .where(and(eq(projectWorkspaces.id, projectWorkspaceId), eq(projectWorkspaces.companyId, agent.companyId)))),
                   )
                 : prefetchedWorkspaceSourceRows
               : [];
@@ -2990,11 +2993,13 @@ export function heartbeatService(
               : null);
           const [parsedProjectExecutionWorkspacePolicy, retainedTrust] = await Promise.all([
             workspacePolicyContext?.hasWorkspace
-              ? effectiveProjectWorkspacePolicy(
-                  db,
-                  agent.companyId,
-                  workspacePolicyContext.executionWorkspacePolicy,
-                  workspacePolicyContext.hasGitSource,
+              ? retryIdempotentDatabaseOperation(() =>
+                  effectiveProjectWorkspacePolicy(
+                    db,
+                    agent.companyId,
+                    workspacePolicyContext.executionWorkspacePolicy,
+                    workspacePolicyContext.hasGitSource,
+                  ),
                 )
               : Promise.resolve(sourcelessProjectWorkspacePolicy(workspacePolicyContext?.executionWorkspacePolicy)),
             timePreparation("trust_preset", () =>
@@ -3036,12 +3041,12 @@ export function heartbeatService(
         loadEarlySshAuth: !routerHasPersistedInput && !taskEnvironmentId
           ? () =>
               reusableCheckoutPrefetch?.earlySshAuthPromise ??
-              resolveSshAuthenticationBeforeRouting({
+              retryIdempotentDatabaseOperation(() => resolveSshAuthenticationBeforeRouting({
                 agentDefaultEnvironmentId: agent.defaultEnvironmentId,
                 lowTrustIssueEnvironmentId: null,
                 environmentsSvc,
                 instanceSettings,
-              })
+              }))
           : undefined,
       });
       const {
@@ -3130,11 +3135,11 @@ export function heartbeatService(
         ? null
         : !taskEnvironmentId
           ? earlySshAuth
-          : await resolveSshAuthenticationBeforeRouting({
+          : await retryIdempotentDatabaseOperation(() => resolveSshAuthenticationBeforeRouting({
               agentDefaultEnvironmentId: agent.defaultEnvironmentId,
               lowTrustIssueEnvironmentId: trustPreset.kind === "low_trust_review" ? taskEnvironmentId : null,
               environmentsSvc, instanceSettings,
-            });
+            }));
       // A task that names its own environment left the usage-limit check
       // undecided before workspace preparation. Its account is known now.
       if (taskEnvironmentId && !routerHasPersistedInput && await deferRunForProviderLimit(run, agent, {
@@ -3557,9 +3562,10 @@ export function heartbeatService(
         executionTarget?.kind === "remote" &&
         executionTarget.transport === "sandbox" &&
         executionTarget.runnerTask &&
-        executionTarget.sandboxLeaseAcquisition?.outcome === "created" &&
-        typeof executionTarget.sandboxLeaseAcquisition.providerLeaseId === "string" &&
+        typeof executionTarget.sandboxLeaseAcquisition?.providerLeaseId === "string" &&
         executionTarget.sandboxLeaseAcquisition.providerLeaseId.length > 0 &&
+        (executionTarget.sandboxLeaseAcquisition.outcome === "created" ||
+          hasIdleWarmPluginTaskSession(executionTarget.sandboxLeaseAcquisition.providerLeaseId)) &&
         !activeEnvironmentLease?.pluginTaskDescription &&
         !runOptions.nativeRestartRecovery &&
         !runOptions.nativeLeaseOwner &&

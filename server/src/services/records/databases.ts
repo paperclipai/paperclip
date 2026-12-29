@@ -29,6 +29,7 @@ import {
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../../errors.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { isLowTrustRecordActor } from "./trust-policy.js";
+import { resolveActorResponsibleUserIds } from "../authorization-read-scope.js";
 import { teamService } from "../teams.js";
 import {
   assertCanCreateRecordDatabase,
@@ -51,6 +52,13 @@ import {
 } from "./columns.js";
 
 import { hydrateDatabaseSummariesInTx, listDatabases } from "./databases-list.js";
+import { findNearestNamespacePolicyInTx } from "./namespaces.js";
+import {
+  assertFolderRenameNamespacePermissionsInTx,
+  renameNamespacePoliciesInTx,
+  resolveNearestNamespacePolicyIdByDatabaseId,
+  tightenMovedDatabasesToDestinationNamespacesInTx,
+} from "./namespace-moves.js";
 
 export { listDatabases };
 
@@ -311,6 +319,7 @@ export async function createDatabase(
 
     let resolvedAccessMode = input.accessMode;
     const ownerTeamId = input.ownerTeamId ?? null;
+    let ownerTeamDefaultVisibility: string | null = null;
     if (ownerTeamId) {
       const [ownerTeam] = await tx
         .select({ id: teams.id, defaultResourceVisibility: teams.defaultResourceVisibility })
@@ -334,12 +343,22 @@ export async function createDatabase(
           target: { resourceType: "record_database", via: "owner_team" },
         });
       }
-      if (resolvedAccessMode === undefined) {
-        resolvedAccessMode =
-          ownerTeam.defaultResourceVisibility === "team_private"
-            ? "restricted"
-            : "company_open";
-      }
+      ownerTeamDefaultVisibility = ownerTeam.defaultResourceVisibility;
+    }
+
+    // Resolve nearest ancestor namespace policy before falling back to team defaults,
+    // so creating a team-owned database inside a private namespace without an explicit
+    // accessMode override inherits the namespace's privacy policy and grants.
+    const inheritedNamespacePolicy =
+      resolvedAccessMode === undefined
+        ? await findNearestNamespacePolicyInTx(tx, companyId, input.path)
+        : null;
+    if (resolvedAccessMode === undefined && inheritedNamespacePolicy) {
+      resolvedAccessMode = inheritedNamespacePolicy.namespace.accessMode;
+    }
+    if (resolvedAccessMode === undefined && ownerTeamDefaultVisibility !== null) {
+      resolvedAccessMode =
+        ownerTeamDefaultVisibility === "team_private" ? "restricted" : "company_open";
     }
 
     const now = new Date();
@@ -377,14 +396,37 @@ export async function createDatabase(
       throw err;
     }
 
+    if (inheritedNamespacePolicy && inheritedNamespacePolicy.permissions.length > 0) {
+      await tx
+        .insert(recordDatabasePermissions)
+        .values(
+          inheritedNamespacePolicy.permissions.map((perm) => ({
+            companyId,
+            databaseId: createdDb.id,
+            principalType: perm.principalType,
+            principalId: perm.principalId,
+            canRead: perm.canRead,
+            canCreate: perm.canCreate,
+            canUpdate: perm.canUpdate,
+            canDelete: perm.canDelete,
+            canManageSchema: perm.canManageSchema,
+            createdAt: now,
+            updatedAt: now,
+          })),
+        )
+        .onConflictDoNothing();
+    }
+
     if (
       createdDb.accessMode === "restricted" &&
       actor?.actorType === "agent" &&
       actor.agentId
     ) {
-      await tx
-        .insert(recordDatabasePermissions)
-        .values({
+      const responsibleUserIds = resolveActorResponsibleUserIds(
+        toAuthorizationActorForRecords(actor, companyId),
+      );
+      const creatorGrants: Array<typeof recordDatabasePermissions.$inferInsert> = [
+        {
           companyId,
           databaseId: createdDb.id,
           principalType: "agent",
@@ -396,7 +438,24 @@ export async function createDatabase(
           canManageSchema: true,
           createdAt: now,
           updatedAt: now,
-        })
+        },
+        ...responsibleUserIds.map((userId) => ({
+          companyId,
+          databaseId: createdDb.id,
+          principalType: "user" as const,
+          principalId: userId,
+          canRead: true,
+          canCreate: true,
+          canUpdate: true,
+          canDelete: true,
+          canManageSchema: true,
+          createdAt: now,
+          updatedAt: now,
+        })),
+      ];
+      await tx
+        .insert(recordDatabasePermissions)
+        .values(creatorGrants)
         .onConflictDoNothing();
     }
 
@@ -584,6 +643,23 @@ export async function updateDatabase(
       }
     }
 
+    // If moving an open database into a private namespace (or restoring an archived
+    // open database into a private namespace) without an explicit accessMode override,
+    // tighten it to match the target namespace policy.
+    const isRestoring = existing.archivedAt !== null && input.archived === false;
+    const targetNamespacePolicy =
+      (nextPath !== existing.path || isRestoring) &&
+      input.accessMode === undefined &&
+      existing.accessMode === "company_open"
+        ? await findNearestNamespacePolicyInTx(tx, companyId, nextPath)
+        : null;
+    const tightenToNamespacePolicy =
+      targetNamespacePolicy?.namespace.accessMode === "restricted"
+        ? targetNamespacePolicy
+        : null;
+    const effectiveNextAccessMode =
+      input.accessMode ?? (tightenToNamespacePolicy ? "restricted" : undefined);
+
     const [updatedDb] = await tx
       .update(recordDatabases)
       .set({
@@ -595,7 +671,7 @@ export async function updateDatabase(
         ...(input.instructions !== undefined ? { instructions: input.instructions } : {}),
         useTitleInNaturalKey: naturalSpec.useTitleInNaturalKey,
         naturalKeyColumnIds: naturalSpec.naturalKeyColumnIds,
-        ...(input.accessMode !== undefined ? { accessMode: input.accessMode } : {}),
+        ...(effectiveNextAccessMode !== undefined ? { accessMode: effectiveNextAccessMode } : {}),
         ...(input.ownerTeamId !== undefined ? { ownerTeamId: input.ownerTeamId } : {}),
         archivedAt: nextArchivedAt,
         updatedAt: now,
@@ -603,9 +679,40 @@ export async function updateDatabase(
       .where(eq(recordDatabases.id, existing.id))
       .returning();
 
+    if (tightenToNamespacePolicy) {
+      await tx
+        .delete(recordDatabasePermissions)
+        .where(
+          and(
+            eq(recordDatabasePermissions.companyId, companyId),
+            eq(recordDatabasePermissions.databaseId, existing.id),
+          ),
+        );
+      if (tightenToNamespacePolicy.permissions.length > 0) {
+        await tx
+          .insert(recordDatabasePermissions)
+          .values(
+            tightenToNamespacePolicy.permissions.map((perm) => ({
+              companyId,
+              databaseId: existing.id,
+              principalType: perm.principalType,
+              principalId: perm.principalId,
+              canRead: perm.canRead,
+              canCreate: perm.canCreate,
+              canUpdate: perm.canUpdate,
+              canDelete: perm.canDelete,
+              canManageSchema: perm.canManageSchema,
+              createdAt: now,
+              updatedAt: now,
+            })),
+          )
+          .onConflictDoNothing();
+      }
+    }
+
     if (
       existing.accessMode !== "restricted" &&
-      input.accessMode === "restricted" &&
+      effectiveNextAccessMode === "restricted" &&
       actor?.actorType === "agent" &&
       actor.agentId
     ) {
@@ -719,7 +826,21 @@ export async function renameFolder(
     }
 
     const movingIds = new Set(moving.map((d) => d.id));
-    const staticPaths = allActive.filter((d) => !movingIds.has(d.id)).map((d) => d.path);
+    const staticDbs = allActive.filter((d) => !movingIds.has(d.id));
+    const existingNamespaces = await assertFolderRenameNamespacePermissionsInTx(
+      tx,
+      companyId,
+      input.fromPrefix,
+      input.toPrefix,
+      staticDbs,
+      actor,
+    );
+    const sourcePolicyIdByDbId = resolveNearestNamespacePolicyIdByDatabaseId(
+      moving,
+      existingNamespaces,
+    );
+
+    const staticPaths = staticDbs.map((d) => d.path);
 
     const plannedMoves: Array<{ row: RecordDatabaseRow; nextPath: string }> = [];
     const accumulatedPaths = [...staticPaths];
@@ -763,8 +884,25 @@ export async function renameFolder(
       updatedRows.push(updated!);
     }
 
-    updatedRows.sort((a, b) => a.path.localeCompare(b.path));
-    const databases = await hydrateDatabaseSummariesInTx(tx, companyId, updatedRows);
+    await renameNamespacePoliciesInTx(
+      tx,
+      companyId,
+      input.fromPrefix,
+      input.toPrefix,
+      now,
+      existingNamespaces,
+    );
+    const tightenedRows = await tightenMovedDatabasesToDestinationNamespacesInTx(
+      tx,
+      companyId,
+      updatedRows,
+      sourcePolicyIdByDbId,
+      actor,
+      now,
+    );
+
+    tightenedRows.sort((a, b) => a.path.localeCompare(b.path));
+    const databases = await hydrateDatabaseSummariesInTx(tx, companyId, tightenedRows);
 
     return {
       fromPrefix: input.fromPrefix,

@@ -172,6 +172,7 @@ export function parseOptions(argv: readonly string[], env: NodeJS.ProcessEnv, no
     kind: values["target-kind"],
     allowSharedStaging: values["allow-shared-staging"] === true,
     allowProductionHost: values["allow-production-host"],
+    env,
   });
   const label = values["cleanup-only"] ?? values.label ?? defaultLabel(now, random);
   if (!LABEL.test(label)) throw new Error("The run id must look like scale-<3 to 40 lowercase letters, digits or dashes>");

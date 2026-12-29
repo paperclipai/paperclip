@@ -18,6 +18,7 @@ const apiPrefixes: Record<string, string> = {
   "activity.ts": "/api",
   "adapters.ts": "/api",
   "agents.ts": "/api",
+  "agent-access-members.ts": "/api",
   "agent-project-access.ts": "/api",
   "agent-permission-grants.ts": "/api",
   "agent-interaction-permissions.ts": "/api",
@@ -37,7 +38,6 @@ const apiPrefixes: Record<string, string> = {
   "approvals.ts": "/api",
   "assets.ts": "/api",
   "auth.ts": "/api/auth",
-  "board-chat.ts": "/api",
   "browser-use.ts": "/api",
   "mcp-apps.ts": "/api",
   "mcp-skills.ts": "/api",
@@ -67,6 +67,7 @@ const apiPrefixes: Record<string, string> = {
   "decisions.ts": "/api",
   "decision-training.ts": "/api",
   "environments.ts": "/api",
+  "storage-backends.ts": "/api",
   "execution-workspaces.ts": "/api",
   "task-workspaces.ts": "/api",
   "file-resources.ts": "/api",
@@ -646,11 +647,17 @@ describe("openapi routes", () => {
   });
   it("documents only writable agent update fields and lifecycle status requests", () => {
     const document = buildOpenApiSpec() as any;
-    const properties = document.paths["/api/agents/{id}"].patch.requestBody.content["application/json"].schema.properties;
+    const patchOperation = document.paths["/api/agents/{id}"].patch;
+    const properties = patchOperation.requestBody.content["application/json"].schema.properties;
     expect(properties).not.toHaveProperty("spentMonthlyCents");
+    expect(properties).not.toHaveProperty("instructionsBundle");
     expect(properties.status.enum).toEqual(["paused", "idle", "terminated"]);
     expect(properties).toHaveProperty("name");
     expect(properties).toHaveProperty("budgetMonthlyCents");
+    expect(patchOperation.responses["409"]).toBeDefined();
+    const createProperties =
+      document.paths["/api/companies/{companyId}/agents"].post.requestBody.content["application/json"].schema.properties;
+    expect(createProperties).toHaveProperty("instructionsBundle");
   });
 
   it("documents public Dot pairing capabilities while ordinary consent keeps board authentication", () => {
@@ -1902,5 +1909,21 @@ describe("GET /api/openapi.json deployment-mode authentication", () => {
     await request(buildModeApp("authenticated", "agent"))
       .get("/api/openapi.json")
       .expect(200);
+  });
+
+  it("documents host-neutral /api/health contract fields in the OpenAPI schema", () => {
+    const doc = buildOpenApiDocument() as {
+      paths: Record<string, { get?: { responses?: Record<string, { content?: { "application/json"?: { schema?: { properties?: Record<string, unknown> } } } }> } }>;
+    };
+    const okProps = doc.paths["/api/health"]?.get?.responses?.["200"]?.content?.["application/json"]?.schema?.properties;
+    expect(okProps).toBeDefined();
+    expect(okProps).toHaveProperty("availableHarnesses");
+    expect(okProps).toHaveProperty("runtimeIdentity");
+    expect(okProps).toHaveProperty("auth");
+    expect(okProps).toHaveProperty("features");
+    expect(okProps).toHaveProperty("connectorPolicy");
+    const unavailableProps =
+      doc.paths["/api/health"]?.get?.responses?.["503"]?.content?.["application/json"]?.schema?.properties;
+    expect(unavailableProps).toHaveProperty("runtimeIdentity");
   });
 });

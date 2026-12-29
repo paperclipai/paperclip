@@ -5,7 +5,8 @@ import { agentObservabilityService, unavailableAgentObservability, type Resolved
 import { agentObservabilityLaunch } from "../agent-observability-launch.js";
 import { withSkillActor } from "../skill-access.js";
 import type { AuthorizationActor } from "../authorization.js";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
+import { retryIdempotentDatabaseOperation } from "../../database-retry.js";
 import { heartbeatRuns, type Db, type agents, type projects } from "@paperclipai/db";
 import type { AiConnectionBinding } from "@paperclipai/shared";
 import { readPaperclipSkillSyncPreference, writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
@@ -215,7 +216,9 @@ async function prepareHeartbeatExecutionConfigurationInner(
     preconfiguredHome,
     hasAiBinding: Boolean(input.config.aiBinding),
     runtimeConfig: agent.runtimeConfig,
-  }) && selectedEnvironmentForConfig && await pluginEnvironmentRunnerTaskDriver(db, selectedEnvironmentForConfig)) {
+    adapterConfig: sourceWorkspaceConfig,
+    environmentEnvVars: selectedEnvironmentForConfig?.envVars,
+  }) && selectedEnvironmentForConfig && await retryIdempotentDatabaseOperation(() => pluginEnvironmentRunnerTaskDriver(db, selectedEnvironmentForConfig))) {
     throw new ConfigurationIncompleteFailure(pluginRunnerAiConnectionRequiredMessage(preconfiguredHome), {
       configurationIncomplete: { reason: PLUGIN_RUNNER_AI_CONNECTION_REQUIRED, actionUrl: `/agents/${agent.id}/runtime`,
         ...(preconfiguredHome ? { homeMode: "preconfigured" } : {}) },
@@ -244,6 +247,38 @@ async function prepareHeartbeatExecutionConfigurationInner(
   const prewarmSignal = input.task.prewarmSyntheticIssue?.signal;
   if (prewarmSignal?.aborted) {
     return { prepared: false as const };
+  }
+  // Heartbeat setup updates in-memory context.projectId to the live issue's
+  // project before configuration runs, and because `context` aliases
+  // `run.contextSnapshot` in memory, Postgres still holds the enqueue-time
+  // projectId until workspace preparation completes. For runs entering initial
+  // admission, sync Postgres conditionally here so setup-time gateway/policy
+  // reads see the setup project while avoiding a write when it already matches.
+  // Recovery of an already-admitted run (`persistedNativeExecutionInput` or
+  // `adoptingLiveRunner`) must preserve its admitted project pin and fail
+  // closed on project drift.
+  if (!isSyntheticPrewarm && !persistedNativeExecutionInput && !input.task.adoptingLiveRunner && issueId) {
+    const resolvedProjectId =
+      taskProjectContext?.id ??
+      (typeof context.projectId === "string" && context.projectId.trim().length > 0
+        ? context.projectId.trim()
+        : null);
+    await db
+      .update(heartbeatRuns)
+      .set({
+        contextSnapshot: resolvedProjectId
+          ? sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) || ${JSON.stringify({ projectId: resolvedProjectId })}::jsonb`
+          : sql`coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb) - 'projectId'`,
+      })
+      .where(
+        and(
+          eq(heartbeatRuns.id, run.id),
+          eq(heartbeatRuns.companyId, agent.companyId),
+          resolvedProjectId
+            ? sql`nullif(btrim(${heartbeatRuns.contextSnapshot}->>'projectId'), '') is distinct from ${resolvedProjectId}`
+            : sql`jsonb_exists(coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb), 'projectId')`,
+        ),
+      );
   }
   const warmCacheKey: WarmTurnPrepareCacheKey | null = issueId
     ? { companyId: agent.companyId, agentId: agent.id, issueId }
@@ -563,16 +598,16 @@ async function prepareHeartbeatExecutionConfigurationInner(
       .catch(() => unavailableAgentObservability(agent.companyId, "configuration_invalid")),
     preconfiguredHome || pinnedSkillTest
       ? Promise.resolve({ skillKeys: [] as string[], userAuthorizedSkillIds: [] as string[] })
-      : time("configuration_mentions", () => resolveRunScopedMentionedSkills({
+      : time("configuration_mentions", () => retryIdempotentDatabaseOperation(() => resolveRunScopedMentionedSkills({
       db,
       companyId: agent.companyId,
       issueId,
       commentIds: wakeCommentIds,
       actor: skillActor,
-    })),
-    time("configuration_github_identity", () => resolveManagedGitHubIdentitySelection(db, agent.companyId, {
+    }))),
+    time("configuration_github_identity", () => retryIdempotentDatabaseOperation(() => resolveManagedGitHubIdentitySelection(db, agent.companyId, {
       agentId: agent.id, responsibleUserId, allowStandingDelegation: false,
-    })),
+    }))),
     effectiveWarmEligible && warmCacheKey
       ? readWarmTurnPrepareRevisionFingerprintDetailed(db, {
           ...warmCacheKey,
@@ -689,7 +724,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
           // A retry keeps its original selection. Only the live driver declaration
           // at dispatch can authorize sending an offer.
           runtimeSkillPackagesVersion: driver === "plugin" && run.contextSnapshot?.deferredPluginSkills === true ? 1 : undefined }
-      : await environmentSkillConfig(db, agent.companyId, selectedEnvironmentForConfig, baseSkillConfig, false, true);
+      : await retryIdempotentDatabaseOperation(() => environmentSkillConfig(db, agent.companyId, selectedEnvironmentForConfig, baseSkillConfig, false, true));
     const stageOnRunner = driver === "ssh" || driver === "sandbox" || runtimeSkillPackagesVersion !== undefined;
     resolvedShadowedSkills = shadowedSkills ?? [];
     skillDeliveryConfig = effectiveResolvedConfig;
@@ -822,12 +857,12 @@ async function prepareHeartbeatExecutionConfigurationInner(
           : time(reuseAdmittedSkills ? "configuration_skills_adopted" : "configuration_skills", prepareSkills))
           .finally(() => { skillsPrepareEndedAtMs = Date.now(); });
         const mcpSkillsPreparation = preconfiguredHome ? Promise.resolve(null)
-          : time("configuration_mcp_skills", () => resolveMcpConnectionSkillsForRun(db, {
+          : time("configuration_mcp_skills", () => retryIdempotentDatabaseOperation(() => resolveMcpConnectionSkillsForRun(db, {
               companyId: agent.companyId,
               agentId: agent.id,
               runId: run.id,
               ...(isSyntheticPrewarm ? { prewarmContext: { responsibleUserId } } : {}),
-            }))
+            })))
             .catch((error) => {
               logger.warn({ err: error, runId: run.id }, "Skills from connected apps could not be prepared; the run continues without them");
               return null;

@@ -1,3 +1,4 @@
+import type { ChatSettings, CommentReaction, UpdateChatSettings } from "@paperclipai/shared";
 import type { IssueInboxArchiveFilter, SetIssueTitle } from "@paperclipai/shared";
 import { ISSUE_CHAT_BOOTSTRAP_MAX_IDS, ISSUE_SUMMARIES_MAX_IDS, type IssueChatBootstrap } from "@paperclipai/shared";
 import type { RunForIssue } from "./activity";
@@ -14,7 +15,10 @@ import type {
   DeclineRoutineTemplateOfferInput,
   InboxMineSnapshot,
   InstallRoutineTemplateResult,
+  CreateIssueTimerInput,
   CreateIssueTreeHold,
+  IssueTimer,
+  UpdateIssueTimerInput,
   DocumentRevision,
   ExactDocumentRevision,
   FeedbackTargetType,
@@ -440,6 +444,18 @@ export const issuesApi = {
     api.put<IssueWatchdog>(`/issues/${id}/watchdog`, data),
   deleteWatchdog: (id: string) =>
     api.delete<{ ok: true }>(`/issues/${id}/watchdog`),
+  listTimers: (id: string, opts?: { includeCompleted?: boolean }) =>
+    api.get<IssueTimer[]>(
+      `/issues/${id}/timers${opts?.includeCompleted === false ? "?includeCompleted=false" : ""}`,
+    ),
+  createTimer: (id: string, data: CreateIssueTimerInput) =>
+    api.post<IssueTimer>(`/issues/${id}/timers`, data),
+  updateTimer: (id: string, timerId: string, data: UpdateIssueTimerInput) =>
+    api.patch<IssueTimer>(`/issues/${id}/timers/${timerId}`, data),
+  cancelTimer: (id: string, timerId: string) =>
+    api.post<IssueTimer>(`/issues/${id}/timers/${timerId}/cancel`, {}),
+  runTimerNow: (id: string, timerId: string) =>
+    api.post<IssueTimer>(`/issues/${id}/timers/${timerId}/run-now`, {}),
   markRead: (id: string, throughCommentId?: string) =>
     api.post<{ id: string; lastReadAt: Date }>(`/issues/${id}/read`, throughCommentId ? { throughCommentId } : {}),
   markUnread: (id: string) =>
@@ -807,10 +823,12 @@ export const issuesApi = {
     clientRequestId?: string,
     nativeCommand?: "swarm",
     pageContext?: import("@paperclipai/shared").MinichatPageContextPayload | null,
+    replyToCommentId?: string,
   ) =>
     confirmedCommentResponse(
       api.post<IssueComment>(`/issues/${id}/comments`, {
         body,
+        ...(replyToCommentId ? { replyToCommentId } : {}),
         ...(nativeCommand ? { nativeCommand } : {}),
         ...(clientRequestId ? { clientRequestId } : {}),
         ...(reopen === undefined ? {} : { reopen }),
@@ -824,6 +842,10 @@ export const issuesApi = {
     api.delete<IssueComment>(`/issues/${id}/comments/${commentId}?mode=cancel`),
   deleteComment: (id: string, commentId: string) =>
     api.delete<IssueComment>(`/issues/${id}/comments/${commentId}`),
+  changeReaction: (id: string, data: { commentId: string; emoji: string; remove?: boolean }) =>
+    api.post<{ commentId: string; reactions: CommentReaction[] }>(`/issues/${id}/comment-reactions`, data),
+  chatSettings: (id: string) => api.get<ChatSettings>(`/issues/${id}/chat-settings`),
+  updateChatSettings: (id: string, data: UpdateChatSettings) => api.put<ChatSettings>(`/issues/${id}/chat-settings`, data),
   undoMessage: (id: string, commentId: string) =>
     api.post<UndoIssueMessageResult>(`/issues/${id}/comments/${commentId}/undo`, {}),
   listDocuments: (id: string, options?: { includeSystem?: boolean }) =>
