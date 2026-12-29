@@ -541,8 +541,7 @@
   --side-panel-tab-label-expanded-max-width: calc(var(--side-panel-tab-label-max-width) + var(--sz-18px));
   --side-panel-tab-label-fade-width: var(--sz-32px);
   --sidebar-nav-action-fade-width: calc(var(--spacing) * 4);
-  --sidebar-pinned-agent-tile-min: calc(var(--spacing) * 17);
-  --sidebar-pinned-agent-grid-cols: repeat(auto-fill, minmax(min(100%, var(--sidebar-pinned-agent-tile-min)), 1fr));
+  --sidebar-pinned-agent-grid-cols: repeat(3, minmax(0, 1fr));
   --side-panel-tab-radius: var(--radius-xl);
   --side-panel-control-radius: var(--radius-xl);
   --side-panel-launcher-width: var(--sz-320px);
