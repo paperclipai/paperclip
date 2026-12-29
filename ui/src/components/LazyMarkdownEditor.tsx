@@ -205,7 +205,7 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
     } = props;
 
     const [Editor, setEditor] = useState<MarkdownEditorComponent | null>(() => loadedEditor);
-    const [isEditorReady, setIsEditorReady] = useState(() => Boolean(loadedEditor));
+    const [isEditorReady, setIsEditorReady] = useState(false);
     const isEditorReadyRef = useRef(isEditorReady);
     const [uploadError, setUploadError] = useState<string | null>(null);
     const editorContainerRef = useRef<HTMLDivElement>(null);

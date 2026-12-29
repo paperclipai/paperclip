@@ -159,8 +159,9 @@ describe("TaskChatComposer lazy MarkdownEditor shell", () => {
     expect(mockControl.focusCalls).toBeGreaterThanOrEqual(1);
   });
 
-  it("keeps the focused textarea until the rich editor can take input", async () => {
+  it.each([false, true])("keeps the focused textarea until the rich editor can take input (module already loaded: %s)", async (isLoaded) => {
     mockControl.inputDelayMs = 200;
+    if (isLoaded) await loadMarkdownEditor();
     const onAdd = vi.fn();
     await act(async () => {
       root.render(<ThemeProvider><TaskChatComposer onAdd={onAdd} workMode="standard" /></ThemeProvider>);
