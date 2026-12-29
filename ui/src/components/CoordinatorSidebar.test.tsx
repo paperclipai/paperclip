@@ -262,6 +262,9 @@ vi.mock("@/hooks/useAgentChatNavigation", async (importOriginal) => {
   };
 });
 
+let mockUnreadPeopleChats = 0;
+vi.mock("@/hooks/useUnreadDirectChatCount", () => ({ useUnreadDirectChatCount: () => mockUnreadPeopleChats }));
+
 vi.mock("@/hooks/useCoordinatorAttentionCount", () => ({
   useCoordinatorAttentionCount: () => 0,
 }));
@@ -663,6 +666,21 @@ describe("CoordinatorSidebar pinned and recents deduplication", () => {
       expect(mockUseRecentTasksCalls.at(-1)).toEqual({ companyId: COMPANY_ID, userId: USER_ID });
     } finally {
       mockSessionIsSuccess = true;
+    }
+  });
+
+  it("counts unread conversations with people on the Chat sidebar badge", () => {
+    mockChatsOverride = [
+      { id: "chat-codie", conversationAgentId: "agent-codie", updatedAt: new Date(5_000), isUnreadForMe: true },
+    ] as unknown as Issue[];
+    mockUnreadPeopleChats = 2;
+    try {
+      renderSidebar("/PAP/chats/codie");
+      const chatLink = container.querySelector<HTMLAnchorElement>('a[href="/PAP/chats"]');
+      expect(chatLink?.querySelector('[aria-label*="unread chats"]')?.textContent).toBe("3");
+    } finally {
+      mockChatsOverride = undefined;
+      mockUnreadPeopleChats = 0;
     }
   });
 
