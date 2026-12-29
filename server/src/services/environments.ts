@@ -2024,19 +2024,24 @@ export function environmentService(db: Db) {
               id: plugins.id,
               pluginKey: plugins.pluginKey,
               status: plugins.status,
+              manifestJson: plugins.manifestJson,
             })
             .from(plugins)
             .where(inArray(plugins.pluginKey, [alias.retiredPluginKey, alias.replacementPluginKey]));
           const retiredRow = candidateRows.find((row) => row.pluginKey === alias.retiredPluginKey);
           const replacementRow = candidateRows.find(
-            (row) => row.pluginKey === alias.replacementPluginKey && row.status !== "uninstalled",
+            (row) =>
+              row.pluginKey === alias.replacementPluginKey &&
+              row.status === "ready" &&
+              row.manifestJson?.environmentDrivers?.some(
+                (driver) => driver.driverKey === alias.driverKey && driver.kind === "sandbox_provider",
+              ),
           );
           if (
             replacementRow &&
+            (!retiredRow || retiredRow.status === "uninstalled") &&
             (normalizedInputMetadata.pluginKey === alias.retiredPluginKey ||
-              (retiredRow &&
-                retiredRow.status === "uninstalled" &&
-                normalizedInputMetadata.pluginId === retiredRow.id))
+              (retiredRow && normalizedInputMetadata.pluginId === retiredRow.id))
           ) {
             normalizedInputMetadata = {
               ...normalizedInputMetadata,

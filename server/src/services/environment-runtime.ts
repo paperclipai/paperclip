@@ -3087,12 +3087,13 @@ function createSandboxEnvironmentDriver(
       let pluginRealizedCwd: string | null = null;
       let providerMetadata: Record<string, unknown> | null = null;
       if (input.lease.metadata?.sandboxProviderPlugin && pluginWorkerManager) {
-        const pluginId = readString(input.lease.metadata?.pluginId);
+        const rawPluginId = readString(input.lease.metadata?.pluginId);
         const providerKey =
           readString(input.lease.metadata?.provider) ??
           (input.environment.driver === "sandbox"
             ? (parseEnvironmentDriverConfig(input.environment).config as SandboxEnvironmentConfig).provider
             : null);
+        const pluginId = await resolveEffectiveSandboxLeasePluginId(rawPluginId, providerKey);
         if (pluginId && providerKey) {
           const config = await resolvePluginSandboxRuntimeConfig({
             environment: input.environment,
@@ -3148,16 +3149,23 @@ function createSandboxEnvironmentDriver(
     },
 
     async resumeRunLease(input) {
-      const pluginId = readString(input.lease.metadata?.pluginId);
+      const rawPluginId = readString(input.lease.metadata?.pluginId);
       const providerKey = readString(input.lease.metadata?.provider);
+      let pluginId = await resolveEffectiveSandboxLeasePluginId(rawPluginId, providerKey);
       if (input.lease.metadata?.sandboxProviderPlugin && pluginWorkerManager && pluginId && providerKey
         && !pluginWorkerManager.isRunning(pluginId)) {
         const plugin = await resolvePluginSandboxProviderDriverById({ db, pluginId, driverKey: providerKey });
-        if (plugin && (plugin.plugin.status === "ready" || pluginWorkerManager.requestActivationTimeoutRecovery?.(plugin.plugin))) {
-          const deadline = Date.now() + Math.max(0, pluginWorkerResumeWaitMs);
-          while (!pluginWorkerManager.isRunning(pluginId) && Date.now() < deadline) await delay(Math.max(1, pluginWorkerReadyPollMs));
-          if (!pluginWorkerManager.isRunning(pluginId)) throw new PluginWorkerUnavailableError({ pluginId, workerStatus: pluginWorkerManager.getWorker(pluginId)?.status ?? null,
-            message: `Sandbox provider "${providerKey}" is installed via plugin "${plugin.plugin.pluginKey}", but its worker is not running.` });
+        if (plugin && plugin.plugin) {
+          pluginId = plugin.plugin.id;
+          if (rawPluginId && pluginId !== rawPluginId) {
+            supersededSandboxPluginIds.set(rawPluginId, pluginId);
+          }
+          if (plugin.plugin.status === "ready" || pluginWorkerManager.requestActivationTimeoutRecovery?.(plugin.plugin)) {
+            const deadline = Date.now() + Math.max(0, pluginWorkerResumeWaitMs);
+            while (!pluginWorkerManager.isRunning(pluginId) && Date.now() < deadline) await delay(Math.max(1, pluginWorkerReadyPollMs));
+            if (!pluginWorkerManager.isRunning(pluginId)) throw new PluginWorkerUnavailableError({ pluginId, workerStatus: pluginWorkerManager.getWorker(pluginId)?.status ?? null,
+              message: `Sandbox provider "${providerKey}" is installed via plugin "${plugin.plugin.pluginKey}", but its worker is not running.` });
+          }
         }
       }
       if (!input.lease.metadata?.sandboxProviderPlugin || !pluginWorkerManager || !pluginId || !providerKey

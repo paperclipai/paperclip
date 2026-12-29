@@ -3,8 +3,9 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/postgres-js";
 import { createDb, companies, environmentLeases, environments, plugins, sandboxCreationOperations } from "@paperclipai/db";
-import type { PaperclipPluginManifestV1, PluginEnvironmentDriverDeclaration } from "@paperclipai/shared";
+import type { Environment, EnvironmentLease, PaperclipPluginManifestV1, PluginEnvironmentDriverDeclaration } from "@paperclipai/shared";
 import { handoverSupersededSandboxProviderState } from "../services/bundled-plugins.js";
+import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { environmentService } from "../services/environments.js";
 import { pluginRegistryService } from "../services/plugin-registry.js";
 import {
@@ -138,6 +139,25 @@ describePostgres("sandbox-provider plugin selection", () => {
       config: { provider: "azure-foundry", mode: "computer" },
     }).returning();
 
+    // Before the legacy row is retired (while both rows coexist), a legacy lease write preserves the original provider identity.
+    const preRetirementLease = await environmentService(db).acquireLease({
+      companyId,
+      environmentId: env!.id,
+      provider: "azure-foundry",
+      providerLeaseId: "pc-agent-pre-retire",
+      metadata: {
+        driver: "sandbox",
+        provider: "azure-foundry",
+        pluginId: ids[1],
+        pluginKey: "paperclip.azure-foundry-sandbox-provider",
+        sandboxProviderPlugin: true,
+      },
+    });
+    expect(preRetirementLease.metadata).toMatchObject({
+      pluginId: ids[1],
+      pluginKey: "paperclip.azure-foundry-sandbox-provider",
+    });
+
     // 1. Existing saved lease acquired before rolling upgrade.
     const savedLeaseId = randomUUID();
     await db.insert(environmentLeases).values({
@@ -181,7 +201,7 @@ describePostgres("sandbox-provider plugin selection", () => {
       toPluginId: ids[2],
       toPluginKey: "paperclip-cloud.plugin-byoc",
     });
-    expect(handover).toEqual({ leasesUpdated: 1, creationOperationsUpdated: 1 });
+    expect(handover).toEqual({ leasesUpdated: 2, creationOperationsUpdated: 1 });
     await registry.updateStatus(ids[1], { status: "uninstalled", lastError: null });
 
     // Within the 5s reuse window, retiring ids[1] invalidates the schema cache immediately so both driver & schema pick ids[2].
@@ -230,7 +250,79 @@ describePostgres("sandbox-provider plugin selection", () => {
       pluginKey: "paperclip-cloud.plugin-byoc",
     });
 
-    // Even if a legacy lease still carried the retired pluginId, resolvePluginSandboxProviderDriverById resolves to the active replacement.
+    // Even if an un-upgraded replica wrote a lease still carrying the retired pluginId, resumeRunLease dispatches through the active replacement worker.
+    const [rawLegacyLease] = await db.insert(environmentLeases).values({
+      id: randomUUID(),
+      companyId,
+      environmentId: env!.id,
+      status: "active",
+      leasePolicy: "reuse_by_environment",
+      provider: "azure-foundry",
+      providerLeaseId: "pc-agent-raw-legacy",
+      metadata: {
+        driver: "sandbox",
+        provider: "azure-foundry",
+        pluginId: ids[1],
+        pluginKey: "paperclip.azure-foundry-sandbox-provider",
+        sandboxProviderPlugin: true,
+      },
+    }).returning();
+
+    const workerCall = vi.fn(async (_id: string, method: string) => {
+      if (method === "environmentResumeLease") {
+        return { providerLeaseId: "pc-agent-raw-legacy" };
+      }
+      throw new Error(`Unexpected worker RPC: ${method}`);
+    });
+    const workerManager = {
+      isRunning: (id: string) => id === ids[2],
+      getWorker: (id: string) =>
+        id === ids[2]
+          ? {
+              status: "running",
+              supportedMethods: [
+                "environmentResumeLease",
+                "environmentReleaseLease",
+                "environmentDestroyLease",
+              ],
+            }
+          : undefined,
+      call: workerCall,
+    } as unknown as PluginWorkerManager;
+
+    const runtime = environmentRuntimeService(db, { pluginWorkerManager: workerManager });
+    const resumed = await runtime.resumeRunLease({
+      environment: env! as unknown as Environment,
+      lease: rawLegacyLease! as unknown as EnvironmentLease,
+    });
+    expect(resumed).toMatchObject({ providerLeaseId: "pc-agent-raw-legacy" });
+    expect(workerCall).toHaveBeenCalledWith(
+      ids[2],
+      "environmentResumeLease",
+      expect.objectContaining({ providerLeaseId: "pc-agent-raw-legacy" }),
+      expect.any(Number),
+    );
+
+    // If the replacement is disabled, acquireLease does not rewrite a lease onto an unavailable replacement.
+    await registry.updateStatus(ids[2], { status: "disabled", lastError: null });
+    const disabledReplacementLease = await environmentService(db).acquireLease({
+      companyId,
+      environmentId: env!.id,
+      provider: "azure-foundry",
+      providerLeaseId: "pc-agent-disabled-replacement",
+      metadata: {
+        driver: "sandbox",
+        provider: "azure-foundry",
+        pluginId: ids[1],
+        pluginKey: "paperclip.azure-foundry-sandbox-provider",
+        sandboxProviderPlugin: true,
+      },
+    });
+    expect(disabledReplacementLease.metadata).toMatchObject({
+      pluginId: ids[1],
+    });
+    await registry.updateStatus(ids[2], { status: "ready", lastError: null });
+
     const resolvedFromRetiredId = await resolvePluginSandboxProviderDriverById({
       db,
       pluginId: ids[1],
