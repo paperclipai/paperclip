@@ -579,7 +579,7 @@
     "packages/shared/src/model-upgrades.test.ts": "a4b01e54d801e5955ddb1d4ccc2f04f06d774ddf",
     "packages/shared/src/model-upgrades.ts": "16e6757b5f2bd25d3586660cb7cd9ffbd0fd33ca",
     "packages/shared/src/money.ts": "156663aa931e5227fe22d813d1e3faa7173c94c6",
-    "packages/shared/src/muse-invitations.ts": "2dbc8ebdb35662bdc191afcbeac0cbfbaf8f7b39",
+    "packages/shared/src/muse-invitations.ts": "b1907a1e6ccae999bf0c8e59cfa1bfc2029c04a0",
     "packages/shared/src/muse-protocol.test.ts": "074c78a527dbed5a14a9efd44aa559434d284bab",
     "packages/shared/src/muse-protocol.ts": "5ac5fb3b7f4229cdd5714161a7b987f991ea3ee7",
     "packages/shared/src/network-bind.ts": "eeda9c5028670dc928115c7355ea9e2df2551cb1",
