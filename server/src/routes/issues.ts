@@ -6432,7 +6432,7 @@ export function issueRoutes(
       /** Used only to name the task in denial copy (plan §6). */
       identifier?: string | null;
     },
-    options: { allowVisibleIssueWrite?: boolean } = {},
+    options: { allowVisibleIssueWrite?: boolean; allowIdleMcpStatusChange?: boolean } = {},
   ) {
     if (!(await assertIssueReadAllowed(req, res, issue))) return false;
     if (req.actor.type !== "agent") return true;
@@ -6540,7 +6540,7 @@ export function issueRoutes(
       }
       return boundaryDecision;
     }
-    if (issue.status !== "in_progress") {
+    if (issue.status !== "in_progress" || options.allowIdleMcpStatusChange) {
       return boundaryDecision;
     }
     const runId = requireAgentRunId(req, res);
@@ -16728,6 +16728,11 @@ export function issueRoutes(
       const mcpParticipationChange = req.actor.source === "mcp_oauth" &&
         ["status", "assigneeAgentId", "assigneeUserId", "blockedByIssueIds", "parentId", "projectId"].some(key => req.body[key] !== undefined);
       if (mcpParticipationChange) await assertMcpTaskParticipation(db, existing);
+      // Stop can leave an in-progress task with no execution owner. A direct
+      // status change by its assignee still goes through the locked MCP gates.
+      const allowIdleMcpStatusChange = isDirectMcpAgent(req) && req.body.status !== undefined &&
+        existing.status === "in_progress" && existing.assigneeAgentId === req.actor.agentId &&
+        !existing.checkoutRunId && !existing.executionRunId;
 
       assertNoAgentHostWorkspaceCommandMutation(
         req,
@@ -16756,7 +16761,7 @@ export function issueRoutes(
         req,
         res,
         existing,
-        { allowVisibleIssueWrite: true },
+        { allowVisibleIssueWrite: true, allowIdleMcpStatusChange },
       );
       if (!issueMutationAccess) return;
       if ((req.body.comment || req.body.summary) && !(await assertBoardCommentNotPaused(req, res, existing))) return;
@@ -18078,6 +18083,10 @@ export function issueRoutes(
                 assertDirectMcpAgentOrdinaryIssue(req, lockedIssue);
                 await lockAgentMcpMutation(tx, lockedIssue.companyId, req.actor, "update_task");
                 await assertLockedDirectMcpTaskUpdate(tx, req, lockedIssue, mcpParticipationChange);
+                if (allowIdleMcpStatusChange &&
+                  (lockedIssue.assigneeAgentId !== actor.agentId || lockedIssue.checkoutRunId || lockedIssue.executionRunId)) {
+                  throw conflict("The task's assignment or execution changed before the status update.");
+                }
                 if (lowTrustAgentWrite) {
                   await assertLowTrustTaskWriteAllowed(tx, existing.companyId, lockedIssue, req.actor);
                 }

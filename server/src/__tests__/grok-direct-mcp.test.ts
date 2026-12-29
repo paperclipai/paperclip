@@ -437,6 +437,35 @@ describe("direct paired agent MCP through the task routes", () => {
     expect((await db.select().from(grokBotDispatches).where(eq(grokBotDispatches.companyId, f.companyId))).map(row => row.kind)).toEqual(provider === "grok_bot" ? ["verify"] : []);
   });
 
+  it.each(directProviders)("$provider can move its task to backlog after its stopped run releases execution", async ({ provider, prefix }) => {
+    const f = await fixture(provider);
+    const app = makeApp();
+    const [task] = await db.insert(issues).values({ companyId: f.companyId, title: "Restock spare cables",
+      status: "in_progress", assigneeAgentId: f.agentId }).returning();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId,
+      issueId: task!.id, nativeIssueId: task!.id, status: "cancelled", invocationSource: "assignment", finishedAt: new Date() }).returning();
+    const tool = `${prefix}_update_task`;
+    const input = { taskId: task!.id, status: "backlog" };
+    const request = { ...input, requestId: randomUUID() };
+    const updated = await direct(app, f.token, tool, request);
+    expect(updated.task).toMatchObject({ id: task!.id, status: "backlog", assigneeAgentId: f.agentId });
+    expect(await direct(app, f.token, tool, request)).toEqual(updated);
+
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId))).toMatchObject([{ id: run!.id, status: "cancelled" }]);
+    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId))).toHaveLength(0);
+    const writes = await db.select().from(activityLog).where(and(eq(activityLog.companyId, f.companyId),
+      eq(activityLog.entityId, task!.id), eq(activityLog.action, "issue.updated")));
+    expect(writes).toMatchObject([{ actorType: "agent", actorId: f.agentId, runId: null }]);
+
+    await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, task!.id));
+    const [approval] = await db.insert(approvals).values({ companyId: f.companyId, type: "approve_ceo_strategy", payload: {} }).returning();
+    await db.insert(issueApprovals).values({ companyId: f.companyId, issueId: task!.id, approvalId: approval!.id });
+    const gated = await send(app, f.token, tool, { ...input, requestId: randomUUID() });
+    expect(gated.body.result.structuredContent).toMatchObject({ outcome: "rejected", status: 403, code: "MCP_REVIEW_REQUIRED" });
+    const [afterApproval] = await db.select({ status: issues.status }).from(issues).where(eq(issues.id, task!.id));
+    expect(afterApproval?.status).toBe("in_progress");
+  });
+
   it("allows one of two concurrent writes at the current rate limit and keeps its receipt readable", async () => {
     const f = await fixture();
     const app = makeApp();
