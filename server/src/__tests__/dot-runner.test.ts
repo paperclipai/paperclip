@@ -2205,15 +2205,20 @@ describe("durable Dot Runner integration", () => {
     } finally { await close(); }
   }, 70_000);
 
-  it("finishes a Dot chat without publishing a stale reply when a correction needs the next assignment", async () => {
+  it.each(["structured correction", "mailbox before wake"] as const)("withholds a stale Dot reply (%s)", async (scenario) => {
     const { f, heartbeat, issueId, assignment, assignmentId, call, work, close, status } =
       await startExternalChatAssignment("openai_dot", "Answer ten plus one.", "paperclip", undefined, false, true, 25_000);
     let successorRunId: string | undefined;
     try {
       const service = issueService(db);
-      const correction = await service.addComment(issueId, "Correction: answer ten plus four.", { userId: f.userId },
-        { clientRequestId: randomUUID(), kvLabels: { qa: "structured-correction" } });
-      await deliverConversationComments(db, (await service.getById(issueId))!, heartbeat.wakeup);
+      const sendCorrection = () => service.addComment(issueId, "Correction: answer ten plus four.", { userId: f.userId },
+        { clientRequestId: randomUUID(), ...(scenario === "structured correction" ? { kvLabels: { qa: "structured-correction" } } : {}) });
+      const deliver = async () => deliverConversationComments(db, (await service.getById(issueId))!, heartbeat.wakeup);
+      let correction;
+      if (scenario === "structured correction") {
+        correction = await sendCorrection();
+        await deliver();
+      }
       const reportId = randomUUID();
       const initial = await call("paperclip_dot_tool", {
         assignmentId, requestId: reportId, name: "paperclip_finish",
@@ -2228,7 +2233,20 @@ describe("durable Dot Runner integration", () => {
         return receipt;
       }) : initial;
       expect(reported).toMatchObject({ status: "completed", isError: false });
-      await call("paperclip_dot_finish", { assignmentId, requestId: randomUUID(), result: reported.result.completionReport });
+      const finishInput = { assignmentId, requestId: randomUUID(), result: reported.result.completionReport };
+      if (!correction) {
+        correction = await sendCorrection();
+        expect(await call("paperclip_dot_finish", finishInput)).toMatchObject({ status: "follow_up_pending" });
+        await f.events.tick();
+        expect((await f.broker.mailbox(f.principal)).items).toContainEqual(expect.objectContaining({
+          assignmentId, kind: "follow_up", references: { assignmentId, commentId: correction.id },
+        }));
+        expect(await call("paperclip_dot_finish", finishInput)).toMatchObject({ status: "follow_up_pending" });
+        expect(await db.select({ id: dotRunnerOperations.id }).from(dotRunnerOperations)
+          .where(and(eq(dotRunnerOperations.assignmentId, assignmentId), eq(dotRunnerOperations.requestId, finishInput.requestId)))).toEqual([]);
+        await deliver();
+      }
+      await call("paperclip_dot_finish", finishInput);
       await heartbeat.waitForRunExecutionDrain(assignment.runId, { timeoutMs: 8_000 });
       expect(await db.select({ id: issueComments.id }).from(issueComments)
         .where(and(eq(issueComments.issueId, issueId), eq(issueComments.authorAgentId, f.agent.id)))).toEqual([]);
@@ -2236,7 +2254,7 @@ describe("durable Dot Runner integration", () => {
         const next = await db.select({ id: heartbeatRuns.id, context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
           .where(and(eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.agentId, f.agent.id), sql`${heartbeatRuns.id} <> ${assignment.runId}`));
         successorRunId = next[0]?.id;
-        expect(next).toEqual([{ id: expect.any(String), context: expect.objectContaining({ wakeCommentId: correction.id }) }]);
+        expect(next).toEqual([{ id: expect.any(String), context: expect.objectContaining({ wakeCommentId: correction!.id }) }]);
         const [offer] = await db.select({ id: dotRunnerAssignments.id, status: dotRunnerAssignments.status }).from(dotRunnerAssignments)
           .where(eq(dotRunnerAssignments.runId, next[0]!.id));
         expect(offer?.status).toBe("offered");

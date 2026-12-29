@@ -34,7 +34,7 @@ import { z } from "zod";
 import { DOT_AGENT_TOOL_GUIDANCE, GROK_BOT_AGENT_TOOL_GUIDANCE, setAgentAvatarSchema, type SetAgentAvatarInput } from "@paperclipai/shared";
 import { setAgentProfileAvatar } from "../../services/agent-profile-avatar.js";
 import {
-  acknowledgeExternalChatFeedback, deferRecordedExternalChatReply, publishDeferredChatFeedback, publishDeferredGrokChatFeedback,
+  acknowledgeExternalChatFeedback, deferRecordedExternalChatReply, hasUnqueuedDotChatFeedback, publishDeferredChatFeedback, publishDeferredGrokChatFeedback,
   unreadExternalChatFeedback, unreadExternalChatFeedbackIds,
 } from "../../services/dot-assignment-follow-up.js";
 import { deriveCommentId } from "../run-dispatch/index.js";
@@ -849,8 +849,10 @@ function createBroker(db: Db) {
       }
 
       class UnreadFeedback extends Error {
-        constructor(readonly result: { status: string; message: string }) { super("Reply requires current feedback."); }
+        constructor(readonly result: { status: string; message: string; retryAfterMs?: number }) { super("Reply requires current feedback."); }
       }
+      const waitForQueuedCorrection = () => new UnreadFeedback({ status: "follow_up_pending", retryAfterMs: 500,
+        message: `Paperclip is queuing the correction. Retry this ${report ? "report" : "finish"} with the same request ID after the indicated delay.` });
       try {
         return await nativeBroker.operation(principal, assignmentId, requestId, action, input, undefined, {
           deadline: Infinity,
@@ -860,16 +862,20 @@ function createBroker(db: Db) {
             if (!live.issue || !live.run || live.assignment.status !== "accepted" || !await canDeliverDotChatFeedback(live, query)) {
               throw fail("Chat authority changed before sending the reply.");
             }
+            // The human message and finish reservation share the issue lock.
+            // A freshly saved correction may still be waiting in chat's outbox.
+            if (!report && await hasUnqueuedDotChatFeedback(query, live.binding, live.issue, live.run.createdAt)) {
+              throw waitForQueuedCorrection();
+            }
             const unread = await unreadExternalChatFeedback(query, live.binding, assignmentId, live.issue, report,
-              { limit: dotFeedbackReceiptLimit + 1 });
+              report ? { limit: dotFeedbackReceiptLimit + 1 } : undefined);
             if (unread.length === 0) return;
             const needsNextTurn = report && dotFeedbackNeedsNextTurn(unread);
             if (!report || needsNextTurn) {
               const original = deriveCommentId(live.run.contextSnapshot);
               const deferred = original && await deferRecordedExternalChatReply(query, live.binding, assignmentId, live.run,
-                original, unread.map(comment => comment.id));
-              if (needsNextTurn && !deferred) throw new UnreadFeedback({ status: "follow_up_pending",
-                message: "Wait for Paperclip to queue the correction, then retry this report with the same request ID." });
+                original, unread.map(comment => comment.id), { requireAllUnreadWakes: true });
+              if (!deferred) throw waitForQueuedCorrection();
               return;
             }
             if (unread.some(comment => !feedbackReceipts.includes(dotFeedbackReceipt(assignmentId, comment)))) {
@@ -1274,6 +1280,9 @@ export function createDotRunnerMcpTools(
     ...definition,
     description: `${definition.description} If a direct chat report returns feedback_required, apply the exact corrections and retry the same request with their feedbackReceipts. Use paperclip_dot_read_feedback when only comment IDs are returned. Paperclip preserves corrections it cannot send exactly for the next assignment and withholds a stale reply.`,
     schema: toolSchema.extend({ feedbackReceipts: z.array(z.string().regex(/^[A-Za-z0-9_-]{43}$/)).max(dotFeedbackReceiptLimit).optional() }),
+  } : definition.name === "paperclip_dot_finish" ? {
+    ...definition,
+    description: `${definition.description} If finish returns follow_up_pending, retry the same finish request after Paperclip queues the correction.`,
   } : definition);
   dotTools.push({
     name: "paperclip_dot_read_feedback",

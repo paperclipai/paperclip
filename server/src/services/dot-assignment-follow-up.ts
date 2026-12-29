@@ -1,6 +1,6 @@
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { withExternalAdmissionGuard } from "../modules/external-agents/index.js";
-import { and, eq, gt, gte, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
+import { and, eq, gt, gte, inArray, isNotNull, isNull, notInArray, or, sql } from "drizzle-orm";
 import { dotAgentBindings, dotMailboxItems, dotRunnerAssignments, dotRunnerOperations, agentWakeupRequests, heartbeatRuns, issueAttachments, issueComments, issues, type Db } from "@paperclipai/db";
 import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromRunContext } from "../lib/queued-comment-context.js";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
@@ -44,8 +44,20 @@ export async function unreadExternalChatFeedbackIds(db: Pick<Db, "select">, bind
   return (await unreadExternalChatFeedback(db, binding, assignmentId, issue)).map(comment => comment.id);
 }
 
+export async function hasUnqueuedDotChatFeedback(db: Pick<Db, "select">, binding: ExternalChatBinding,
+  issue: Pick<typeof issues.$inferSelect, "id" | "conversationSessionGeneration">, runCreatedAt: Date) {
+  const comments = await db.select({ body: issueComments.body }).from(issueComments).where(and(
+    directChatCommentCondition(binding, issue.id, issue.conversationSessionGeneration),
+    gte(issueComments.createdAt, runCreatedAt), isNotNull(issueComments.clientRequestId),
+    sql`not exists (select 1 from ${agentWakeupRequests} where ${agentWakeupRequests.companyId} = ${binding.companyId}
+      and ${agentWakeupRequests.idempotencyKey} = 'conversation-comment:' || ${issueComments.id}::text)`,
+  ));
+  return comments.some(({ body }) => !isConversationReset(body));
+}
+
 export async function deferRecordedExternalChatReply(tx: Pick<Db, "select" | "update">, binding: ExternalChatBinding,
-  assignmentId: string, run: typeof heartbeatRuns.$inferSelect, originalId: string, unreadIds: string[]) {
+  assignmentId: string, run: typeof heartbeatRuns.$inferSelect, originalId: string, unreadIds: string[],
+  options?: { requireAllUnreadWakes: boolean }) {
   const linked = and(eq(agentWakeupRequests.companyId, binding.companyId), eq(agentWakeupRequests.agentId, binding.agentId),
     eq(agentWakeupRequests.requestedByActorType, "user"), eq(agentWakeupRequests.requestedByActorId, binding.operatorId),
     sql`${agentWakeupRequests.payload}->>'issueId' = ${run.nativeIssueId}`,
@@ -55,7 +67,14 @@ export async function deferRecordedExternalChatReply(tx: Pick<Db, "select" | "up
   const wakes = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload, runId: agentWakeupRequests.runId })
     .from(agentWakeupRequests).where(and(linked, or(pending, consumed)))
     .orderBy(agentWakeupRequests.createdAt, agentWakeupRequests.id).for("update");
-  const wake = wakes.find(row => !row.runId && queuedCommentIdsFromWakePayload(row.payload).some(id => unreadIds.includes(id)));
+  const pendingWakes = wakes.filter(row => !row.runId);
+  if (options?.requireAllUnreadWakes) {
+    // The event scanner can publish a mailbox reference before the chat outbox
+    // queues its wake. Every unread message must have a durable delivery path.
+    const queuedIds = new Set(pendingWakes.flatMap(row => queuedCommentIdsFromWakePayload(row.payload)));
+    if (unreadIds.some(id => !queuedIds.has(id))) return false;
+  }
+  const wake = pendingWakes.find(row => queuedCommentIdsFromWakePayload(row.payload).some(id => unreadIds.includes(id)));
   if (!wake) return false;
   const prior = wakes.filter(row => row.runId === run.id).flatMap(row => queuedCommentIdsFromWakePayload(row.payload));
   const ids = [...new Set([originalId, ...prior, ...queuedCommentIdsFromWakePayload(wake.payload)])];

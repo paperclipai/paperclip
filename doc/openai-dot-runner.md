@@ -391,6 +391,8 @@ Enable **Workspace files and commands** on the agent to expose `workspace_list`,
 
 Mailbox `follow_up` entries reference new comments on an assignment. For an eligible direct chat, the reply report checks for current corrections. A `feedback_required` response includes bounded text and receipts or the IDs to retrieve with `paperclip_dot_read_feedback`. Follow `nextCursor` until you receive the final receipt for a longer correction. Incorporate the exact corrections and retry the same report with their receipts in `feedbackReceipts`. A reference or a targeted read alone leaves the correction pending. If Paperclip cannot send an exact correction in this assignment, or if it arrives after the report is accepted, the queued wake preserves it for the next turn and Paperclip withholds the superseded reply. Other assignments use `get_task_history` to incorporate new comments at a safe boundary.
 
+If a correction is saved before its chat wake is queued, the report or finish call can return `follow_up_pending`. Retry the same request after Paperclip queues the correction. A pending response leaves the correction unread.
+
 `paperclip_dot_tasks` pages by the last task ID. Each assignment allows up to 4,000 broker operations. Lower domain-specific limits still apply. A fenced assignment's control acknowledgement remains available at that limit. `hire_agent` creates a distinct unpaired Paperclip Dot teammate. The operator pairs a separate OpenAI Dot.
 
 
