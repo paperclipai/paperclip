@@ -27,6 +27,7 @@ import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./native-runtime/status-arb
 import { agentQueueLinesForRuns } from "./heartbeat/queued-run-line.js";
 import { isAcknowledgedLegacyUserStop } from "./run-cancellation.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
+import { ACPX_STALLED_TOOL_ERROR_CODE } from "./native-runtime/native-provider-failure.js";
 import {
   executionRunColumns,
   type ExecutionProjectionRunInput,
@@ -781,7 +782,8 @@ export function projectExecution(
   if (coordinator?.phase === "terminal_failure" || recoveryAction || cleanupQuarantined) {
     if (
       !cleanupQuarantined &&
-      coordinator?.failureCode === "native_provider_terminal_failed" &&
+      (coordinator?.failureCode === "native_provider_terminal_failed" ||
+        coordinator?.failureCode === ACPX_STALLED_TOOL_ERROR_CODE) &&
       !detail.replacementDenied &&
       run.finishedAt &&
       now.getTime() - run.finishedAt.getTime() < EXECUTION_CONTROL_DEADLINE_MS
