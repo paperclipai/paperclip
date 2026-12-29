@@ -1,20 +1,33 @@
-import { and, eq, notInArray } from "drizzle-orm";
-import { agents, builtInManagedResources, userCompanyPreferences, type Db } from "@paperclipai/db";
+import { managedSandboxRequired } from "./managed-sandbox-host-floor.js";
+import { eq } from "drizzle-orm";
+import { builtInManagedResources, type Db } from "@paperclipai/db";
 import type { ProjectEnvironmentOptions } from "@paperclipai/shared";
 import { conflict } from "../errors.js";
 import { environmentService } from "./environments.js";
 import { instanceSettingsService } from "./instance-settings.js";
+import { getManagedInstanceConfig } from "./managed-config.js";
+import { selectManagedExecutionEnvironment } from "./managed-plugin-environments.js";
 import { parseProjectExecutionWorkspacePolicy } from "./execution-workspace-policy.js";
 import { listProjectWorkspaceProviders, projectStorageForEnvironment } from "./project-workspace-provider.js";
+
+import type { AuthorizationActor } from "./authorization.js";
 
 export interface ProjectCreationEnvironment {
   userId?: string | null;
   agentId?: string | null;
+  actor?: AuthorizationActor;
   environmentId?: string;
   expectedStorageProviderPluginId?: string | null;
 }
 
-export async function projectEnvironmentOptions(db: Db, companyId: string, actor: ProjectCreationEnvironment = {}): Promise<ProjectEnvironmentOptions> {
+export async function projectEnvironmentOptionsWithProviders(
+  db: Db,
+  companyId: string,
+  _actor: ProjectCreationEnvironment = {},
+): Promise<{
+  options: ProjectEnvironmentOptions;
+  providers: Awaited<ReturnType<typeof listProjectWorkspaceProviders>>;
+}> {
   const svc = environmentService(db);
   const [settings, environments, providers, bindings] = await Promise.all([
     instanceSettingsService(db).get(),
@@ -23,24 +36,19 @@ export async function projectEnvironmentOptions(db: Db, companyId: string, actor
     db.select({ environmentId: builtInManagedResources.resourceId, companyId: builtInManagedResources.companyId })
       .from(builtInManagedResources).where(eq(builtInManagedResources.resourceKind, "environment")),
   ]);
-  let preferredEnvironmentId = settings.defaultEnvironmentId;
-  if (actor.agentId || actor.userId) {
-    const candidates = db.select({ environmentId: agents.defaultEnvironmentId }).from(agents);
-    const [agent] = actor.agentId
-      ? await candidates.where(and(eq(agents.companyId, companyId), eq(agents.id, actor.agentId)))
-      : await candidates.innerJoin(userCompanyPreferences, and(eq(userCompanyPreferences.primaryAgentId, agents.id),
-        eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, actor.userId!)))
-        .where(and(eq(agents.companyId, companyId), notInArray(agents.status, ["terminated", "pending_approval"])));
-    preferredEnvironmentId = agent?.environmentId ?? preferredEnvironmentId;
-  }
+  const preferredEnvironmentId = settings.defaultEnvironmentId;
   let preferred = environments.find(environment => environment.id === preferredEnvironmentId)
     ?? (!preferredEnvironmentId ? environments.find(environment => environment.driver === "local") : undefined);
   const forcedKubernetes = settings.general.executionMode === "kubernetes";
-  const managedOnly = settings.experimental.enableManagedSandboxOnly === true;
+  const managedOnly = managedSandboxRequired(settings.experimental);
   if (forcedKubernetes) {
     preferred = environments.find(environment => environment.driver === "sandbox" && environment.metadata?.managedKubernetesSandbox === true);
   } else if (managedOnly && (!preferred || preferred.driver === "local")) {
-    preferred = environments.find(environment => environment.driver === "sandbox" && environment.metadata?.managedByPaperclip === true);
+    const pluginSpecs = getManagedInstanceConfig()?.pluginEnvironments;
+    const storageEligible = environments.filter(environment => projectStorageForEnvironment(environment, providers) !== null);
+    preferred =
+      selectManagedExecutionEnvironment(storageEligible, { companyId, bindings, pluginSpecs }) ??
+      selectManagedExecutionEnvironment(environments, { companyId, bindings, pluginSpecs });
   }
 
   const groups: ProjectEnvironmentOptions["groups"] = [];
@@ -60,23 +68,56 @@ export async function projectEnvironmentOptions(db: Db, companyId: string, actor
     }
     group.environments.push({ id: environment.id, name: environment.name });
   }
-  for (const group of groups) group.environments.sort((a, b) => a.name.localeCompare(b.name));
-  groups.sort((a, b) => a.environments[0].name.localeCompare(b.environments[0].name));
   const defaultAvailable = preferred && groups.some(group => group.environments.some(environment => environment.id === preferred.id));
-  const defaultEnvironmentId = defaultAvailable ? preferred!.id : groups.length === 1 ? groups[0].environments[0].id : null;
+  const preferredId = defaultAvailable ? preferred!.id : null;
+  for (const group of groups) {
+    group.environments.sort((a, b) => {
+      if (preferredId) {
+        if (a.id === preferredId) return -1;
+        if (b.id === preferredId) return 1;
+      }
+      return a.name.localeCompare(b.name);
+    });
+  }
+  groups.sort((a, b) => {
+    if (preferredId) {
+      const aDefault = a.environments[0]?.id === preferredId;
+      const bDefault = b.environments[0]?.id === preferredId;
+      if (aDefault !== bDefault) return aDefault ? -1 : 1;
+    }
+    return a.environments[0].name.localeCompare(b.environments[0].name);
+  });
+  const defaultEnvironmentId = preferredId ?? (groups.length === 1 ? groups[0].environments[0].id : null);
   return {
-    groups,
-    defaultEnvironmentId,
-    error: !defaultEnvironmentId && (preferredEnvironmentId || forcedKubernetes || managedOnly || environments.length > 0)
-      ? "The default environment cannot use project workspace storage. Select an available environment or repair the default environment configuration."
-      : null,
+    options: {
+      groups,
+      defaultEnvironmentId,
+      error: !defaultEnvironmentId && (preferredEnvironmentId || forcedKubernetes || managedOnly || environments.length > 0)
+        ? "The default environment cannot use project workspace storage. Select an available environment or repair the default environment configuration."
+        : null,
+    },
+    providers,
   };
 }
 
-export async function withDefaultProjectStorage(db: Db, companyId: string, rawPolicy: unknown, actor: ProjectCreationEnvironment = {}) {
+export async function projectEnvironmentOptions(db: Db, companyId: string, actor: ProjectCreationEnvironment = {}): Promise<ProjectEnvironmentOptions> {
+  return (await projectEnvironmentOptionsWithProviders(db, companyId, actor)).options;
+}
+
+export async function resolveDefaultProjectStorage(
+  db: Db,
+  companyId: string,
+  rawPolicy: unknown,
+  actor: ProjectCreationEnvironment = {},
+): Promise<{
+  policy: unknown;
+  providers: Awaited<ReturnType<typeof listProjectWorkspaceProviders>> | null;
+}> {
   const policy = parseProjectExecutionWorkspacePolicy(rawPolicy);
-  if (policy?.storageProviderPluginId !== undefined && !actor.environmentId && actor.expectedStorageProviderPluginId === undefined) return rawPolicy;
-  const options = await projectEnvironmentOptions(db, companyId, actor);
+  if (policy?.storageProviderPluginId !== undefined && !actor.environmentId && actor.expectedStorageProviderPluginId === undefined) {
+    return { policy: rawPolicy, providers: null };
+  }
+  const { options, providers } = await projectEnvironmentOptionsWithProviders(db, companyId, actor);
   const environmentId = actor.environmentId?.toLowerCase() ?? options.defaultEnvironmentId;
   const group = options.groups.find(value => value.environments.some(environment => environment.id === environmentId));
   if (actor.environmentId && !group) throw conflict("The selected environment is unavailable for this project. Select an available environment.", { code: "project_environment_unavailable" });
@@ -88,7 +129,14 @@ export async function withDefaultProjectStorage(db: Db, companyId: string, rawPo
   if (policy?.storageProviderPluginId !== undefined && policy.storageProviderPluginId !== pluginId) {
     throw conflict("The selected environment cannot use the requested project workspace storage.", { code: "project_environment_incompatible" });
   }
-  return pluginId || policy?.storageProviderPluginId !== undefined
-    ? { enabled: true, ...policy, storageProviderPluginId: pluginId }
-    : rawPolicy;
+  return {
+    policy: pluginId || policy?.storageProviderPluginId !== undefined
+      ? { enabled: true, ...policy, storageProviderPluginId: pluginId }
+      : rawPolicy,
+    providers,
+  };
+}
+
+export async function withDefaultProjectStorage(db: Db, companyId: string, rawPolicy: unknown, actor: ProjectCreationEnvironment = {}) {
+  return (await resolveDefaultProjectStorage(db, companyId, rawPolicy, actor)).policy;
 }

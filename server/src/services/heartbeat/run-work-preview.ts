@@ -1,7 +1,8 @@
 import { foldableProviderActivities } from "@paperclipai/shared/provider-activity-presentations";
 import { createBridgeCallPairing } from "@paperclipai/shared/bridge-call-pairing";
-import { sql } from "drizzle-orm";
-import { heartbeatRuns, workPreviewEventTypesSql } from "@paperclipai/db";
+import { sql, type SQL } from "drizzle-orm";
+import { heartbeatRuns, workPreviewEventTypesSql, type Db } from "@paperclipai/db";
+import { preparedStatement } from "../prepared-statements.js";
 
 export interface WorkMark {
   at: string;
@@ -32,55 +33,202 @@ function compactMarks(facts: WorkFact[]): WorkMark[] {
     .map(({ at, kind, name }) => ({ at, kind, name }));
 }
 
+const sqlLiteral = (value: string) => sql.raw(`'${value.replaceAll("'", "''")}'`);
 const activityRows = sql.join(foldableProviderActivities.map(([type, { schema, idKey, name }]) =>
-  sql`(${type}::text, ${schema}::text, ${idKey}::text, ${name}::text)`), sql`, `);
+  sql`(${sqlLiteral(type)}::text, ${sqlLiteral(schema)}::text, ${sqlLiteral(idKey)}::text, ${sqlLiteral(name)}::text)`), sql`, `);
+const foldableActivityTypesSql = sql.join(
+  foldableProviderActivities.map(([type]) => sqlLiteral(type)),
+  sql`, `,
+);
+const distinctActivityIdKeys = [...new Set(foldableProviderActivities.map(([, { idKey }]) => idKey))];
+const activityIdRecordColsSql = sql.join(
+  distinctActivityIdKeys.map((idKey) => sql`"${sql.raw(idKey)}" text`),
+  sql`, `,
+);
+const activityIdObjectArgsSql = sql.join(
+  distinctActivityIdKeys.map((idKey) => sql`${sqlLiteral(idKey)}, nullif(pr."${sql.raw(idKey)}", '')`),
+  sql`, `,
+);
+
+const workPreviewAggSql = sql<WorkFact[]>`coalesce(jsonb_agg(jsonb_build_object('at', first_at, 'kind', kind, 'name', name, 'id', identity,
+  'execution', execution, 'completed', completed, 'bridge', bridge, 'namespace', namespace) order by first_at), '[]'::jsonb)`;
+
+function buildWorkPreviewCallsFromSql(scopeWhere: SQL, includeRunId: boolean): SQL {
+  const runIdSelect = includeRunId ? sql`run_id, ` : sql``;
+  const eventRunIdSelect = includeRunId ? sql`e.run_id, ` : sql``;
+  const runIdGroupBy = includeRunId ? sql`run_id, ` : sql``;
+  // Parse `ev.payload->'prpEvent'` once per matching event via `jsonb_to_record`
+  // and emit only small scalar fields so PostgreSQL neither re-detoasts large
+  // TOASTed `heartbeat_run_events.payload` blobs nor spills multi-KB JSONB rows
+  // to temp disk in downstream Hash/Sort nodes.
+  return sql`(
+    select ${runIdSelect}kind, identity, min(observed_at) first_at,
+      min(seq) filter (where event_type in ('tool.execution.started','tool.execution.progressed')) execution,
+      min(seq) filter (where event_type = 'tool.execution.completed') completed,
+      min(seq) filter (where event_type = 'item.started' and item_type = 'tooluse') bridge,
+      max(namespace) namespace,
+      (array_agg(name order by priority, seq desc) filter (where name is not null))[1] name
+    from (
+      select ${eventRunIdSelect}coalesce(e.emitted_at, to_jsonb(e.created_at)#>>'{}') observed_at, e.seq, e.event_type,
+        e.item_type, e.namespace,
+        case when e.event_type = 'verification.recorded' or e.p_kind = 'verification' then 'check'
+             when activity.type is not null and activity.type in ('terminal.input.sent', 'memory.citation.referenced') then 'tool'
+             when activity.type is not null or e.p_channel in ('progress','commentary') or e.p_kind = 'reasoning' then 'progress'
+             else 'tool' end kind,
+        coalesce(activity.schema || ':' || (e.p_activity_ids ->> activity.id_key), e.execution_id, e.tool_use_id, e.item_id, e.env_item_id, e.seq::text) identity,
+        case when e.transport = 'process' then case
+          when e.operation = 'search' then 'Grep'
+          when e.operation = 'read' and e.target <> '' then 'Read'
+          when e.operation = 'list' and e.target <> '' then 'Glob'
+          else 'Bash' end
+          else left(coalesce(activity.name, e.item_name, e.p_name, e.operation), 160) end name,
+        case when e.has_execution_id then 0 else 1 end priority
+      from (
+        select
+          ${includeRunId ? sql`ev.run_id, ` : sql``}
+          ev.seq,
+          ev.event_type,
+          ev.created_at,
+          er."emittedAt" as emitted_at,
+          er."itemId" as env_item_id,
+          pr.schema as p_schema,
+          pr.kind as p_kind,
+          pr.channel as p_channel,
+          pr."executionId" as execution_id,
+          (er.payload ? 'executionId') as has_execution_id,
+          pr.namespace,
+          pr.transport,
+          pr.operation,
+          pr.target,
+          pr.name as p_name,
+          lower(replace(coalesce(ir.type, pr.type), '_', '')) as item_type,
+          coalesce(ir.tool_use_id, pr.tool_use_id) as tool_use_id,
+          coalesce(ir.id, pr.id) as item_id,
+          coalesce(ir.name, pr.name) as item_name,
+          (nullif(trim(coalesce(pr.text, ir.text)), '') is not null) as has_nonempty_text,
+          case when ev.event_type in (${foldableActivityTypesSql})
+            then jsonb_strip_nulls(jsonb_build_object(${activityIdObjectArgsSql}))
+            else null end as p_activity_ids
+        from heartbeat_run_events ev
+        cross join lateral (select ev.payload -> 'prpEvent' as raw_env offset 0) _env_raw
+        cross join lateral jsonb_to_record(
+          case when jsonb_typeof(_env_raw.raw_env) = 'object'
+            then _env_raw.raw_env else '{}'::jsonb end
+        ) as er(
+          schema text,
+          "schemaVersion" jsonb,
+          "runId" text,
+          "eventType" text,
+          "emittedAt" text,
+          "itemId" text,
+          payload jsonb
+        )
+        cross join lateral jsonb_to_record(
+          case when jsonb_typeof(er.payload) = 'object'
+            then er.payload else '{}'::jsonb end
+        ) as pr(
+          schema text,
+          kind text,
+          channel text,
+          namespace text,
+          transport text,
+          operation text,
+          target text,
+          name text,
+          type text,
+          tool_use_id text,
+          id text,
+          text text,
+          item jsonb,
+          ${activityIdRecordColsSql}
+        )
+        cross join lateral jsonb_to_record(
+          case when jsonb_typeof(pr.item) = 'object'
+            then pr.item else '{}'::jsonb end
+        ) as ir(
+          type text,
+          tool_use_id text,
+          id text,
+          name text,
+          text text
+        )
+        where ${scopeWhere}
+          and ev.event_type in (${workPreviewEventTypesSql})
+          and er.schema = 'paperclip.prp.event.v1'
+          and er."schemaVersion" = '1'::jsonb
+          and er."runId" = ev.run_id::text
+          and er."eventType" = ev.event_type
+        offset 0
+      ) e
+      left join (values ${activityRows}) activity(type, schema, id_key, name)
+        on activity.type = e.event_type and e.p_schema = activity.schema and (e.p_activity_ids ->> activity.id_key) is not null
+      where (
+          (e.event_type in ('tool.execution.started','tool.execution.progressed','tool.execution.completed') and e.p_schema = 'paperclip.tool.execution.v1')
+          or (e.event_type in ('item.started','item.completed') and e.item_type in ('tooluse','toolresult'))
+          or activity.type is not null
+          or e.event_type = 'verification.recorded'
+          or (e.event_type = 'item.completed' and (e.p_kind = 'verification' or ((e.p_kind = 'reasoning' or e.p_channel in ('progress','commentary')) and e.has_nonempty_text)))
+        )
+    ) facts group by ${runIdGroupBy}kind, identity
+  ) calls`;
+}
 
 // Compact opens need call identities, never their arguments, output or log text.
 // Project each call once across start, progress and completion receipts.
 export const runWorkPreview = sql<WorkMark[]>`
   case when ${heartbeatRuns.runtimeMode} = 'native' then (
-    select coalesce(jsonb_agg(jsonb_build_object('at', first_at, 'kind', kind, 'name', name, 'id', identity,
-      'execution', execution, 'completed', completed, 'bridge', bridge, 'namespace', namespace) order by first_at), '[]'::jsonb)
-    from (
-      select kind, identity, min(observed_at) first_at,
-        min(seq) filter (where event_type in ('tool.execution.started','tool.execution.progressed')) execution,
-        min(seq) filter (where event_type = 'tool.execution.completed') completed,
-        min(seq) filter (where event_type = 'item.started' and item_type = 'tooluse') bridge,
-        max(namespace) namespace,
-        (array_agg(name order by priority, seq desc) filter (where name is not null))[1] name
-      from (
-        select coalesce(envelope->>'emittedAt', to_jsonb(e.created_at)#>>'{}') observed_at, e.seq, e.event_type,
-          lower(replace(i->>'type', '_', '')) item_type, p->>'namespace' namespace,
-          case when e.event_type = 'verification.recorded' or p->>'kind' = 'verification' then 'check'
-               when activity.type is not null and activity.type in ('terminal.input.sent', 'memory.citation.referenced') then 'tool'
-               when activity.type is not null or p->>'channel' in ('progress','commentary') or p->>'kind' = 'reasoning' then 'progress'
-               else 'tool' end kind,
-          coalesce(activity.schema || ':' || (p ->> activity.id_key), p->>'executionId', i->>'tool_use_id', i->>'id', envelope->>'itemId', e.seq::text) identity,
-          case when p->>'transport' = 'process' then case
-            when p->>'operation' = 'search' then 'Grep'
-            when p->>'operation' = 'read' and p->>'target' <> '' then 'Read'
-            when p->>'operation' = 'list' and p->>'target' <> '' then 'Glob'
-            else 'Bash' end
-            else left(coalesce(activity.name, i->>'name', p->>'name', p->>'operation'), 160) end name,
-          case when p ? 'executionId' then 0 else 1 end priority
-        from heartbeat_run_events e
-        cross join lateral (select e.payload->'prpEvent' as envelope) env
-        cross join lateral (select envelope->'payload' as p) payload
-        cross join lateral (select coalesce(p->'item', p) as i) item
-        left join (values ${activityRows}) activity(type, schema, id_key, name)
-          on activity.type = e.event_type and p->>'schema' = activity.schema and nullif(p ->> activity.id_key, '') is not null
-        where e.company_id = ${heartbeatRuns.companyId} and e.run_id = ${heartbeatRuns.id}
-          and e.event_type in (${workPreviewEventTypesSql})
-          and envelope->>'schema' = 'paperclip.prp.event.v1' and envelope->'schemaVersion' = '1'::jsonb
-          and envelope->>'runId' = e.run_id::text and envelope->>'eventType' = e.event_type
-          and (
-            (e.event_type in ('tool.execution.started','tool.execution.progressed','tool.execution.completed') and p->>'schema' = 'paperclip.tool.execution.v1')
-            or (e.event_type in ('item.started','item.completed') and lower(replace(i->>'type', '_', '')) in ('tooluse','toolresult'))
-            or activity.type is not null
-            or e.event_type = 'verification.recorded'
-            or (e.event_type = 'item.completed' and (p->>'kind' = 'verification' or ((p->>'kind' = 'reasoning' or p->>'channel' in ('progress','commentary')) and nullif(trim(coalesce(p->>'text', i->>'text')), '') is not null)))
-          )
-      ) facts group by kind, identity
-    ) calls where name is distinct from 'paperclip_finish'
+    select ${workPreviewAggSql}
+    from ${buildWorkPreviewCallsFromSql(
+      sql`ev.company_id = ${heartbeatRuns.companyId} and ev.run_id = ${heartbeatRuns.id}`,
+      false,
+    )}
+    where name is distinct from 'paperclip_finish'
   ) else '[]'::jsonb end
 `.mapWith(compactMarks);
+
+function supportsPreparedStatements(db: Db): boolean {
+  return typeof db === "object" && db !== null && typeof (db as { transaction?: unknown }).transaction === "function" && "_" in db;
+}
+
+function buildWorkPreviewsForRunsQuery(db: Db, scopeWhere: SQL) {
+  return db
+    .select({
+      runId: sql<string>`run_id`,
+      facts: sql<WorkFact[]>`facts`,
+    })
+    .from(
+      sql`(
+        select run_id, ${workPreviewAggSql} as facts
+        from ${buildWorkPreviewCallsFromSql(scopeWhere, true)}
+        where name is distinct from 'paperclip_finish'
+        group by run_id
+      ) previews`,
+    )
+    .where(sql`true`);
+}
+
+const workPreviewsForRunsStatement = preparedStatement((db: Db) =>
+  buildWorkPreviewsForRunsQuery(
+    db,
+    sql`ev.company_id = ${sql.placeholder("companyId")}::uuid and ev.run_id = any(${sql.placeholder("runIds")}::uuid[])`,
+  ).prepare("activity_run_work_previews_for_runs"),
+);
+
+export async function queryWorkPreviewsForRuns(
+  db: Db,
+  companyId: string,
+  runIds: readonly string[],
+): Promise<Map<string, WorkMark[]>> {
+  const result = new Map<string, WorkMark[]>();
+  if (runIds.length === 0) return result;
+  const rows = supportsPreparedStatements(db)
+    ? await workPreviewsForRunsStatement(db).execute({ companyId, runIds: [...runIds] })
+    : await buildWorkPreviewsForRunsQuery(
+        db,
+        sql`ev.company_id = ${companyId}::uuid and ev.run_id = any(${[...runIds]}::uuid[])`,
+      );
+  for (const row of rows) {
+    result.set(row.runId, compactMarks(Array.isArray(row.facts) ? row.facts : []));
+  }
+  return result;
+}

@@ -769,4 +769,31 @@ describe("in-flight mirror growth gate", () => {
     expect(objects.get(key)!.equals(complete)).toBe(true);
     expect((await reader.read(handle)).content).toContain("final-line");
   });
+
+  it("uploads the whole partial again when the company's storage target changes during the run", async () => {
+    const before = createMemoryProvider();
+    const after = createMemoryProvider();
+    let current = before;
+    const store = createDurableRunLogStore({
+      basePath: baseDir,
+      s3: {
+        provider: createMemoryProvider().provider,
+        keyPrefix: "run-logs",
+        inflightMirrorMs: 10,
+        inflightMirrorEveryIntervalBytes: 100,
+      },
+      resolveCompanyMirror: async () => ({ provider: current.provider, fallbackReadDefault: false }),
+    });
+    const handle = await store.begin(begin);
+    const absPath = path.join(baseDir, handle.logRef);
+    await store.append(handle, bigLine);
+    await vi.waitFor(() => expect(before.calls.put).toBe(1), { timeout: 2000 });
+
+    current = after;
+    await store.append(handle, smallLine);
+    await vi.waitFor(() => expect(after.calls.put).toBe(1), { timeout: 2000 });
+    expect([...after.objects.values()][0]!.equals(await fs.readFile(absPath))).toBe(true);
+    expect(before.calls.put).toBe(1);
+    await store.finalize(handle);
+  });
 });

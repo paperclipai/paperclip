@@ -1,6 +1,13 @@
 import { useCallback, useContext, useMemo } from "react";
 import { QueryClientContext, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
-import { INBOX_MINE_ISSUE_STATUS_FILTER, type InboxMineSnapshot, type Issue } from "@paperclipai/shared";
+import {
+  INBOX_MINE_ISSUE_STATUS_FILTER,
+  type BoardBootstrapSession,
+  type InboxMineSnapshot,
+  type InstanceExperimentalSettings,
+  type Issue,
+  type WorkspacePreference,
+} from "@paperclipai/shared";
 import { accessApi } from "@/api/access";
 import { agentsApi } from "@/api/agents";
 import { approvalsApi } from "@/api/approvals";
@@ -10,6 +17,8 @@ import { inboxDismissalsApi } from "@/api/inboxDismissals";
 import { issuesApi } from "@/api/issues";
 import { EARLY_MINE_BOOTSTRAP_GLOBAL } from "@/lib/issue-detail-preload-events";
 import { queryKeys } from "@/lib/queryKeys";
+import { resolveStoredBareIssuesView } from "@/lib/task-views";
+import { resolveCombinedInboxTasksEnabled } from "./useCombinedInboxTasksEnabled";
 import type { IssueNavigationPrefetchHandlers } from "./useIssueNavigationPrefetch";
 import { useIssueListPages } from "./useIssueListPages";
 
@@ -170,6 +179,37 @@ export function warmTasksRouteChunk(target: "issues" | "inbox" = "issues"): void
   }
 }
 
+function resolveCachedTasksMode(
+  client: QueryClient,
+  userId: string | null,
+): { coordinatorEnabled?: boolean; combinedInboxTasksEnabled?: boolean } {
+  const directPreference = userId
+    ? client.getQueryData<WorkspacePreference | null>(queryKeys.workspacePreferences.mine(userId))
+    : undefined;
+  const session = client.getQueryData<BoardBootstrapSession | null>(queryKeys.auth.session);
+  const bootstrapPreference =
+    userId
+    && session?.boardBootstrap?.userId === userId
+    && session.boardBootstrap.workspacePreference?.userId === userId
+      ? session.boardBootstrap.workspacePreference
+      : undefined;
+  const preference = directPreference ?? bootstrapPreference;
+  const coordinatorEnabled =
+    preference && userId && preference.userId === userId
+      ? preference.coordinatorWorkspaceEnabled !== false
+      : undefined;
+  const experimental = client.getQueryData<InstanceExperimentalSettings | null>(
+    queryKeys.instance.experimentalSettings,
+  );
+  const combinedInboxTasksEnabled =
+    coordinatorEnabled === true
+      ? true
+      : experimental !== undefined
+        ? resolveCombinedInboxTasksEnabled(experimental)
+        : undefined;
+  return { coordinatorEnabled, combinedInboxTasksEnabled };
+}
+
 export function useInboxMinePrefetchHandlers(
   companyId: string | null | undefined,
   options?: { userId?: string | null; target?: "issues" | "inbox" },
@@ -179,7 +219,18 @@ export function useInboxMinePrefetchHandlers(
   const target = options?.target ?? "issues";
   const prefetch = useCallback(() => {
     warmTasksRouteChunk(target);
-    if (client) void prefetchInboxMineIssues(client, companyId, userId, { includeAuxiliary: true });
+    if (!client) return;
+    if (target === "issues") {
+      const resolvedUserId = userId ?? cachedSessionUserId(client);
+      const cachedMode = resolveCachedTasksMode(client, resolvedUserId);
+      const bareView = resolveStoredBareIssuesView({
+        companyId,
+        userId: resolvedUserId,
+        ...cachedMode,
+      });
+      if (bareView !== "mine") return;
+    }
+    void prefetchInboxMineIssues(client, companyId, userId, { includeAuxiliary: true });
   }, [client, companyId, target, userId]);
   return useMemo(() => ({
     onMouseEnter: () => prefetch(),
@@ -205,9 +256,12 @@ export function useInboxMineIssues({ companyId, userId, enabled }: {
     queryKey,
     queryFn: ({ signal }) => fetchInboxMineIssues(client, companyId!, userId!, signal),
     enabled: active,
-    refetchOnMount: snapshot ? undefined : "always",
+    refetchOnMount: (currentQuery) => {
+      if (currentQuery.state.fetchStatus === "fetching") return false;
+      return client.getQueryData(contextKey) === undefined ? "always" : true;
+    },
     refetchOnWindowFocus: false,
-    staleTime: snapshot ? INBOX_MINE_STALE_TIME_MS : 0,
+    staleTime: INBOX_MINE_STALE_TIME_MS,
     refetchInterval: () => {
       const current = client.getQueryData<InboxMineSnapshot>(contextKey);
       return [current?.failureError, current?.contextError].some(error =>

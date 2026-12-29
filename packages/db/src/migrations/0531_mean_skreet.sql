@@ -1,0 +1,1 @@
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "heartbeat_runs_legacy_interrupt_queue_idx" ON "heartbeat_runs" USING btree ("company_id",("result_json" ->> 'queuedCommentInterruptQueueId'),"agent_id") WHERE "heartbeat_runs"."runtime_mode" = 'legacy' AND "heartbeat_runs"."status" = 'cancelled' AND ("heartbeat_runs"."result_json" ->> 'queuedCommentInterruptQueueId') IS NOT NULL;

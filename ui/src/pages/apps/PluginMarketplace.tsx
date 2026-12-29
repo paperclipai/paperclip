@@ -1,3 +1,4 @@
+import { CatalogTile } from "@/components/CatalogTile";
 import type { ReactNode } from "react";
 import {
   BarChart3,
@@ -72,24 +73,14 @@ export function PluginTile({
 }) {
   const installed = state !== "available";
   return (
-    <div
-      role="listitem"
+    <CatalogTile
       data-app-slug={slug}
       data-connected={installed ? "true" : "false"}
-      className="group relative flex min-w-0 flex-col gap-3 rounded-2xl bg-muted/50 p-5 transition-colors hover:bg-muted"
-    >
-      <div className="flex min-h-8 items-center gap-3">
-        {icon ?? <AppLogo name={name} brandKey={brandKey} logoUrl={logoUrl} darkLogoUrl={darkLogoUrl} size={32} compact className="bg-transparent" />}
-        <h3 className="min-w-0 flex-1 truncate text-sm font-semibold text-foreground">
-          <button
-            type="button"
-            title={name}
-            className="block max-w-full truncate text-left outline-none after:absolute after:inset-0 after:rounded-2xl focus-visible:after:ring-2 focus-visible:after:ring-ring"
-            onClick={onOpen}
-          >
-            {name}
-          </button>
-        </h3>
+      name={name}
+      onOpen={onOpen}
+      icon={icon ?? <AppLogo name={name} brandKey={brandKey} logoUrl={logoUrl} darkLogoUrl={darkLogoUrl} size={32} compact className="bg-transparent" />}
+      description={description}
+      actions={<>
         {action ? (
           <Button
             type="button"
@@ -109,9 +100,8 @@ export function PluginTile({
           </Button>
         ) : null}
         {installed ? <StatusMark state={state} label={statusLabel} /> : null}
-      </div>
-      <p className="line-clamp-2 min-h-10 text-sm leading-5 text-muted-foreground">{description}</p>
-    </div>
+      </>}
+    />
   );
 }
 

@@ -205,6 +205,7 @@ async function upsertTokenSecret(
       managedMode: "paperclip_managed",
       externalRef: null,
       providerMetadata: { source: "tool_oauth_legacy_backfill", namespace: secretNamespace(connection.id) },
+      systemPurpose: "connection_oauth",
       latestVersion: 1,
       description: `Migrated ${secretLabel(token.kind).toLowerCase()} for tool connection ${connection.id}.`,
       createdByUserId: "migration",

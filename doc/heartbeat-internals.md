@@ -140,6 +140,12 @@ The saved-session fingerprint covers only inputs that can change what the provid
 
 An explicit `reuse_existing` Git workspace keeps its recorded source repository, including after its project-workspace row is deleted or the project primary changes. The server verifies the original company, project, repository origin, and worktree registration before reuse. It does not attach a deleted association to the new primary. A conflicting explicit project-workspace selection, missing source identity, or an unverified legacy local checkout blocks the run. Restore the original source. Before intentionally clearing the existing-workspace binding to choose a new repository, review and preserve its retained work. Missing worktrees may be reconstructed only from the verified original source; current project defaults are not a fallback.
 
+On a GitHub follow-up that requires `read_current_wake_comments`, the
+native Runner can use the task history delta when it verifies the matching
+provider session. The wake still requires the complete bound comment read and
+carries the admitted review configuration and current completion contract.
+A fresh provider session receives the full bounded bootstrap.
+
 ## Heartbeat Service Extractions
 
 Routine and issue-monitor dispatch uses saved future deadlines through
@@ -275,10 +281,35 @@ active session goal is working. It suppresses the assignee's comment wake after
 the live runner acknowledges delivery. When the live command cannot deliver the
 comment, the comment follows the route's normal wake rules.
 
-The task composer offers Steer when the native session has an active provider
-turn that accepts steering. Wake-queue locks the task and receipt for the click,
-then locks and rereads the run after the provider acknowledges delivery. It
-records the acknowledgement and removes the queued entry in one transaction.
+The task page sends a message into the running turn as soon as it is saved, when
+the native session has an active provider turn that accepts steering. The queue
+row offers the same action as Steer. Wake-queue locks the task and receipt for
+the request, then locks and rereads the run after the provider acknowledges
+delivery. It records the acknowledgement and removes the queued entry in one
+transaction. Codex takes the message through `turn/steer`, Pi through `pi/steer`,
+and Claude through `_session/steering` with priority `next`: Claude reads the
+message at its next step, and the running tool and the current text continue.
+The stock priority `now` aborts both, so the runner accepts only its own patched
+Claude wrapper. Grok takes it through `_x.ai/interject`, and the runner moves a
+running command to the background so that Grok reads it at once. OpenCode takes a second
+`prompt_async` on the session, which joins the running loop. Antigravity takes a
+second `session/prompt`: the superseded request answers at once and the work goes
+on under a remaining one, so the turn ends when no prompt is open. Antigravity
+refuses a prompt while a permission request is open, so the runner holds the
+message until that request is answered. A provider that restarts before it reads an acknowledged message
+can receive that message again when the turn is replayed.
+
+An agent chat has one wake for each message. Only the chat's owner can steer, and
+only the oldest waiting message, so nothing sent after `/new` reaches the session
+that `/new` ends. The acknowledgement moves the run's reply boundary and replay
+cutoff to the steered message: settlement then treats it as answered, and a retry
+in a fresh session includes it.
+
+A provider can finish while the page still shows its last text arriving. It then
+refuses the message with `steering_stale_turn`. The message was never taken, so
+the next turn receives it. The page keeps it in the conversation for up to a
+minute instead of showing it as queued.
+
 If steering is unavailable or unsupported, the composer offers Interrupt.
 Interrupt records the board user's intent,
 requests cancellation, and delivers the saved queue through normal admission after

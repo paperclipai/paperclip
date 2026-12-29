@@ -256,7 +256,7 @@ jobs:
 
       - name: Upload resolved target lockfile
         id: upload
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: runner-protocol-target-pnpm-lock-${{ github.run_id }}-${{ github.run_attempt }}
           path: pnpm-lock.yaml
@@ -287,7 +287,7 @@ jobs:
       - uses: allure-framework/setup-allurectl@2d89ee0b7ba2f59dbe9849b6df5763cab78e14db # v1
         with:
           allurectl-version: 2.23.1
-          allure-endpoint: https://paperclip.testops.cloud
+          allure-endpoint: ${{ vars.ALLURE_ENDPOINT || 'https://paperclip.testops.cloud' }}
           allure-project-id: '1'
           allure-token: ${{ secrets.ALLURE_TOKEN }}
       - name: Read the standing plan for a one-case registration attempt
@@ -299,7 +299,8 @@ jobs:
         id: selection
         env:
           ALLURE_TOKEN: ${{ secrets.ALLURE_TOKEN }}
-          ALLURE_ENDPOINT: https://paperclip.testops.cloud
+          ALLURE_ENDPOINT: ${{ vars.ALLURE_ENDPOINT || 'https://paperclip.testops.cloud' }}
+          RUNNER_TESTOPS_EXPECTED_ENDPOINT: ${{ vars.ALLURE_ENDPOINT || 'https://paperclip.testops.cloud' }}
           ALLURE_PROJECT_ID: '1'
           RUNNER_TESTOPS_REQUESTED_JOB_RUN_ID: ${{ inputs.ALLURE_JOB_RUN_ID }}
           ALLURE_JOB_RUN_ID: ${{ inputs.ALLURE_JOB_RUN_ID }}
@@ -315,7 +316,7 @@ jobs:
             selection_args+=("$RUNNER_TEMP/runner-protocol-testplan.json")
           fi
           allurectl watch -- node packages/paperclip-runner/scripts/runner-protocol-testops.mjs "${selection_args[@]}"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: runner-protocol-testops-selection-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/runner-protocol-testops-selection.json
@@ -396,7 +397,7 @@ jobs:
 
       - name: Download the current TestOps selection
         if: needs.authorize.outputs.testops_enabled == 'true'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v7
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v7
         with:
           name: runner-protocol-testops-selection-${{ github.run_id }}-${{ github.run_attempt }}
           path: runner-protocol-testops-selection
@@ -427,7 +428,7 @@ jobs:
           python3 .paperclip-evals/evals/paperclip-runner/tools/eval_program.py report --help | grep -q -- --public-viewer
 
       - name: Upload immutable campaign catalog
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: runner-protocol-eval-catalog-${{ github.run_id }}-${{ github.run_attempt }}
           path: runner-protocol-eval-catalog.json
@@ -461,7 +462,7 @@ jobs:
           version: 9.15.4
 
       - name: Download resolved target lockfile
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           artifact-ids: ${{ needs.target_lock.outputs.artifact_id }}
           path: ${{ runner.temp }}/runner-protocol-target-lock
@@ -526,7 +527,7 @@ jobs:
           sha256sum runner-protocol-build.tar.gz > runner-protocol-build.tar.gz.sha256
 
       - name: Upload immutable portable runner
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: runner-protocol-build-${{ needs.authorize.outputs.target_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -537,7 +538,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload canonical viewer for publisher byte verification
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: runner-protocol-viewer-${{ github.run_id }}-${{ github.run_attempt }}
           path: packages/paperclip-runner/dist-issue-thread/
@@ -592,7 +593,7 @@ jobs:
       - name: Retain the trusted controller code for every worker
         if: needs.authorize.outputs.accounting_mode == 'controlled'
         id: upload
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: runner-protocol-runtime-${{ github.run_id }}-${{ github.run_attempt }}
           include-hidden-files: true
@@ -602,7 +603,7 @@ jobs:
 
       - name: Download controller artifact for a credential-free transport test
         if: needs.authorize.outputs.accounting_mode == 'controlled'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           artifact-ids: ${{ steps.upload.outputs.artifact-id }}
           path: ${{ runner.temp }}/runner-controller-roundtrip
@@ -665,21 +666,21 @@ jobs:
 
       - name: Download the complete campaign catalog
         if: needs.authorize.outputs.accounting_mode == 'controlled'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: runner-protocol-eval-catalog-${{ github.run_id }}-${{ github.run_attempt }}
           path: runner-protocol-catalog
 
       - name: Download the immutable provider runtime
         if: needs.authorize.outputs.accounting_mode == 'controlled'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: runner-protocol-build-${{ needs.authorize.outputs.target_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: runner-protocol-build
 
       - name: Download trusted controller built without archive permissions
         if: needs.authorize.outputs.accounting_mode == 'controlled'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           artifact-ids: ${{ needs.build_controller.outputs.artifact_id }}
           path: ${{ runner.temp }}/runner-protocol-runtime
@@ -731,7 +732,7 @@ jobs:
       - name: Obtain private archive credentials for transfer steps only
         if: needs.authorize.outputs.accounting_mode == 'controlled'
         id: private_history_credentials
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6
         with:
           role-to-assume: ${{ vars.RUNNER_E2E_PRIVATE_HISTORY_AWS_ROLE_ARN }}
           aws-region: ${{ vars.RUNNER_E2E_PRIVATE_HISTORY_AWS_REGION }}
@@ -817,7 +818,7 @@ jobs:
           node-version: 24
 
       - name: Download portable runner
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: runner-protocol-build-${{ needs.authorize.outputs.target_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: runner-protocol-build
@@ -833,7 +834,7 @@ jobs:
 
       - name: Download the trusted portable controller
         if: needs.authorize.outputs.accounting_mode == 'controlled'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           artifact-ids: ${{ needs.prepare_controller.outputs.artifact_id }}
           path: /tmp/paperclip-runner-controlled-${{ github.run_id }}/runtime
@@ -897,7 +898,7 @@ jobs:
       - name: Obtain private archive credentials for transfer steps only
         if: needs.authorize.outputs.accounting_mode == 'controlled'
         id: private_history_credentials
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6
         with:
           role-to-assume: ${{ vars.RUNNER_E2E_PRIVATE_HISTORY_AWS_ROLE_ARN }}
           aws-region: ${{ vars.RUNNER_E2E_PRIVATE_HISTORY_AWS_REGION }}
@@ -1069,7 +1070,7 @@ jobs:
 
       - name: Upload legacy cell attempt
         if: always() && needs.authorize.outputs.accounting_mode == 'legacy'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: runner-protocol-eval-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.cellId }}
           path: cell-output/
@@ -1145,27 +1146,27 @@ jobs:
           version: 9.15.4
 
       - name: Download immutable campaign catalog
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: runner-protocol-eval-catalog-${{ github.run_id }}-${{ github.run_attempt }}
           path: runner-protocol-catalog
 
       - name: Download the validated TestOps selection
         if: needs.authorize.outputs.testops_enabled == 'true'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v7
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v7
         with:
           name: runner-protocol-testops-selection-${{ github.run_id }}-${{ github.run_attempt }}
           path: runner-protocol-testops-selection
 
       - name: Download portable runner and viewer
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: runner-protocol-build-${{ needs.authorize.outputs.target_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: runner-protocol-build
 
       - name: Download the retained controller code
         if: needs.authorize.outputs.accounting_mode == 'controlled'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           artifact-ids: ${{ needs.prepare_controller.outputs.artifact_id }}
           path: ${{ runner.temp }}/runner-protocol-runtime
@@ -1181,7 +1182,7 @@ jobs:
       - name: Obtain private archive credentials for transfer steps only
         if: needs.authorize.outputs.accounting_mode == 'controlled'
         id: private_history_credentials
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6
         with:
           role-to-assume: ${{ vars.RUNNER_E2E_PRIVATE_HISTORY_AWS_ROLE_ARN }}
           aws-region: ${{ vars.RUNNER_E2E_PRIVATE_HISTORY_AWS_REGION }}
@@ -1218,7 +1219,7 @@ jobs:
         if: needs.authorize.outputs.accounting_mode == 'legacy'
         id: download_cells
         continue-on-error: true
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: runner-protocol-eval-${{ github.run_id }}-${{ github.run_attempt }}-*
           path: downloaded-runner-protocol-evals
@@ -1227,7 +1228,7 @@ jobs:
       - name: Retry cell download after artifact transport failure
         if: needs.authorize.outputs.accounting_mode == 'legacy' && steps.download_cells.outcome == 'failure'
         continue-on-error: true
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: runner-protocol-eval-${{ github.run_id }}-${{ github.run_attempt }}-*
           path: downloaded-runner-protocol-evals
@@ -1323,7 +1324,7 @@ jobs:
 
       - name: Transfer only the closed TestOps results and receipt
         if: always() && steps.testops_projection.outcome == 'success'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: runner-protocol-testops-projection-${{ github.run_id }}-${{ github.run_attempt }}
           path: runner-protocol-testops-projection/
@@ -1374,7 +1375,7 @@ jobs:
 
       - name: Upload legacy canonical Evalbook and raw attempts
         if: always() && needs.authorize.outputs.accounting_mode == 'legacy'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: runner-protocol-eval-report-${{ github.run_id }}-${{ github.run_attempt }}
           path: runner-protocol-merged/
@@ -1383,7 +1384,7 @@ jobs:
 
       - name: Upload publisher-only sanitized Evalbook
         if: needs.authorize.outputs.accounting_mode == 'legacy' && steps.public_report.outputs.ready == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: runner-protocol-eval-public-${{ github.run_id }}-${{ github.run_attempt }}
           path: runner-protocol-merged/public-report/
@@ -1414,7 +1415,7 @@ jobs:
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
         with:
           node-version: 24
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v7
         with:
           name: runner-protocol-testops-selection-${{ github.run_id }}-${{ github.run_attempt }}
           path: runner-protocol-testops-selection
@@ -1422,7 +1423,7 @@ jobs:
         id: projection
         continue-on-error: true
         if: needs.report.outputs.testops_projection_ready == 'true'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v7
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v7
         with:
           name: runner-protocol-testops-projection-${{ github.run_id }}-${{ github.run_attempt }}
           path: runner-protocol-testops-projection
@@ -1437,7 +1438,7 @@ jobs:
       - uses: allure-framework/setup-allurectl@2d89ee0b7ba2f59dbe9849b6df5763cab78e14db # v1
         with:
           allurectl-version: 2.23.1
-          allure-endpoint: https://paperclip.testops.cloud
+          allure-endpoint: ${{ vars.ALLURE_ENDPOINT || 'https://paperclip.testops.cloud' }}
           allure-project-id: '1'
           allure-token: ${{ secrets.ALLURE_TOKEN }}
       - name: Upload into the original TestOps job run
@@ -1449,9 +1450,10 @@ jobs:
       - name: Verify the persisted status and same-run case bindings
         env:
           ALLURE_TOKEN: ${{ secrets.ALLURE_TOKEN }}
+          ALLURE_ENDPOINT: ${{ vars.ALLURE_ENDPOINT || 'https://paperclip.testops.cloud' }}
         run: node packages/paperclip-runner/scripts/runner-protocol-testops.mjs verify "${RUNNER_PROTOCOL_TESTOPS_RESULTS}-receipt.json"
       - if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: runner-protocol-testops-publication-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -1487,19 +1489,19 @@ jobs:
           node-version: 24
 
       - name: Download only the sanitized canonical Evalbook
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: runner-protocol-eval-public-${{ github.run_id }}-${{ github.run_attempt }}
           path: runner-protocol-public-report
 
       - name: Download the same-run canonical viewer for byte verification
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: runner-protocol-viewer-${{ github.run_id }}-${{ github.run_attempt }}
           path: runner-protocol-trusted-viewer
 
       - name: Exchange GitHub OIDC identity for scoped AWS credentials
-        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6
         with:
           role-to-assume: ${{ vars.RUNNER_PROTOCOL_EVAL_HISTORY_AWS_ROLE_ARN || vars.RUNNER_E2E_HISTORY_AWS_ROLE_ARN }}
           aws-region: ${{ vars.RUNNER_PROTOCOL_EVAL_HISTORY_AWS_REGION || vars.RUNNER_E2E_HISTORY_AWS_REGION }}

@@ -5,7 +5,7 @@ export const PRP_COMPLETION_TOOL_NAME = "paperclip_finish" as const;
 export const PRP_BLOCK_TOOL_NAME = "paperclip_block" as const;
 /** Native Runner guidance; legacy adapters use their own skill/API completion paths. */
 export const PRP_COMPLETION_TOOL_DESCRIPTION =
-  "Report completed work (done), work requiring review (needs_review), or an explicit wait (yielded with response_wake for a response, monitor after set_task_monitor confirms a schedule on this task, or omit continuation to use this run's authorized published-review wait or saved repository-preparation continuation). Use the current completion contract and supporting evidence. If rejected, correct the report and retry. After acceptance, read the returned outcome; do not claim completion while gated. Explain any required approval with its supplied link and action, then write the final response and end the turn without further tool calls.";
+  "Report completed work (done), an explicit approval or named reviewer handoff (needs_review; never to ask a human to confirm completed work, pick next steps, or bypass a done rejection—report done, keep working, or call request_human_input), or an explicit wait (yielded with response_wake for a response, monitor after set_task_monitor confirms a schedule on this task, or omit continuation to use this run's authorized published-review wait or saved repository-preparation continuation). Use the current completion contract and supporting evidence. If rejected, correct the report and retry. After acceptance, read the returned outcome; do not claim completion while gated. Explain any required approval with its supplied link and action, then write the final response and end the turn without further tool calls.";
 export const PRP_BLOCK_TOOL_DESCRIPTION =
   "Report work that cannot continue because of a concrete blocker. Routine repository preparation is not a blocker: use paperclip_finish with yielded and omit continuation to resume through the saved workspace continuation. Identify the blocker, its owner, and the action needed to unblock it; use the current completion contract and supporting evidence. If rejected, correct the report and retry. After acceptance, read the returned outcome, explain the blocker and any required action in the final response, and end the turn without further tool calls.";
 const PRP_STOP_REPORTING_INSTRUCTION =
@@ -96,6 +96,7 @@ const completionClaimSchema = {
     },
     remainingWork: {
       type: "array",
+      description: "Include completionClaim.remainingWork in every report. Use [] when no work remains. Otherwise, list the remaining work and mark each item that blocks completion.",
       items: {
         type: "object",
         additionalProperties: false,
@@ -187,7 +188,7 @@ const waitContinuationProperties = {
   additionalProperties: false,
   required: ["kind", "summary", "idempotencyKey"],
   properties: {
-    kind: { type: "string", enum: ["response_wake", "monitor", "case_handoff"] },
+    kind: { type: "string", enum: ["response_wake", "monitor"] },
     summary: {
       type: "string",
       minLength: 1,
@@ -195,24 +196,12 @@ const waitContinuationProperties = {
         "Internal control-plane reason to wait for the next response. Keep routine waiting and continuation bookkeeping here, not in the top-level user-facing summary. This field is not the answer to the user's request.",
     },
     idempotencyKey: { type: "string", minLength: 1 },
-    handoffId: { type: "string", minLength: 1, description: "Exact server-issued handoff ID; required for case_handoff." },
   },
 } as const;
 
-const waitContinuationCondition = {
-  if: { properties: { kind: { const: "case_handoff" } }, required: ["kind"] },
-  then: { required: ["handoffId"] },
-} as const;
+const waitContinuationSchema = waitContinuationProperties;
 
-const waitContinuationSchema = {
-  ...waitContinuationProperties,
-  allOf: [waitContinuationCondition],
-} as const;
-
-const providerWaitContinuationSchema = {
-  ...waitContinuationProperties,
-  ...waitContinuationCondition,
-} as const;
+const providerWaitContinuationSchema = waitContinuationProperties;
 
 const commonResultProperties = {
   schema: { type: "string", const: "paperclip.run_result.v1" },

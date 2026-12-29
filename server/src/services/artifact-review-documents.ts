@@ -1,4 +1,3 @@
-import { isDeepStrictEqual } from "node:util";
 import { and, eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { assets, documentRevisions, documents, issueAttachments, issueDocuments } from "@paperclipai/db";
@@ -24,7 +23,7 @@ import { documentService, issueDocumentSelect, mapIssueDocumentRow } from "./doc
 
 export type EnsureArtifactReviewWorkProduct = Pick<
   IssueWorkProduct,
-  "id" | "companyId" | "issueId" | "type" | "provider" | "metadata" | "title" | "createdByRunId" | "sourceTrust"
+  "id" | "companyId" | "issueId" | "type" | "provider" | "metadata" | "title" | "createdByRunId"
 >;
 
 export interface EnsureArtifactReviewDocumentInput {
@@ -184,7 +183,6 @@ export function artifactReviewDocumentService(db: Db, storage: StorageService) {
         createdByAgentId: attachment.createdByAgentId ?? null,
         createdByUserId: attachment.createdByUserId ?? null,
         createdByRunId: workProduct.createdByRunId ?? null,
-        sourceTrust: workProduct.sourceTrust ?? null,
       };
 
       for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -197,8 +195,7 @@ export function artifactReviewDocumentService(db: Db, storage: StorageService) {
           existing.format === "markdown" &&
           latestRevision?.createdByAgentId === attribution.createdByAgentId &&
           latestRevision.createdByUserId === attribution.createdByUserId &&
-          latestRevision.createdByRunId === attribution.createdByRunId &&
-          isDeepStrictEqual(existing.sourceTrust ?? null, attribution.sourceTrust);
+          latestRevision.createdByRunId === attribution.createdByRunId;
         if (reviewStateMatches) {
           return { document: existing, created: false, revisionChanged: false, remappedAnnotations: [] };
         }

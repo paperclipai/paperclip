@@ -29,6 +29,8 @@ export const agentSetupProgress = pgTable("agent_setup_progress", {
   status: text("status").$type<AgentSetupProgressStatus>().notNull().default("waiting"),
   items: jsonb("items").$type<AgentSetupProgressItemRecord[]>().notNull().default([]),
   summary: text("summary"),
+  /** Encrypted OAuth client credentials submitted by an external setup agent; never returned in progress responses. */
+  encryptedOauthClient: jsonb("encrypted_oauth_client").$type<Record<string, unknown> | null>(),
   updateCount: integer("update_count").notNull().default(0),
   createdByUserId: text("created_by_user_id"),
   expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),

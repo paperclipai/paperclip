@@ -41,11 +41,11 @@ const inboxDismissalSchema = z.object({
 
 function requireBoardUser(req: Request, res: Response) {
   if (req.actor.type !== "board") {
-    res.status(403).json({ error: "Board authentication required" });
+    res.status(403).json({ error: "User authentication required" });
     return null;
   }
   if (!req.actor.userId) {
-    res.status(403).json({ error: "Board user context required" });
+    res.status(403).json({ error: "User context required" });
     return null;
   }
   return req.actor.userId;

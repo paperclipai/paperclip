@@ -83,6 +83,92 @@ describe("Mine read composition", () => {
     expect(result.failureIssueIds).toHaveLength(200);
   });
 
+  it("reads context batches concurrently and keeps their order", async () => {
+    const batches = [deferred<Row[]>(), deferred<Row[]>()];
+    const loadContext = vi.fn((_ids: string[]) => batches[loadContext.mock.calls.length - 1]!.promise);
+    const result = readInboxMine({
+      loadIssues: async (): Promise<Row[]> => [],
+      loadFailures: async () => Array.from({ length: 150 }, (_, i) => ({ id: `run-${i}`, issueId: `issue-${String(i).padStart(3, "0")}` })),
+      loadContext, sourceError,
+    });
+    await vi.waitFor(() => expect(loadContext).toHaveBeenCalledTimes(2));
+    batches[1]!.resolve([{ id: "issue-149" }]);
+    batches[0]!.resolve([{ id: "issue-000" }]);
+    expect((await result).contextIssues).toEqual([{ id: "issue-000" }, { id: "issue-149" }]);
+  });
+
+  it("starts rich failure context from candidate runs before run authorization and redaction finish", async () => {
+    const authorized = deferred<Array<{ id: string; issueId?: string }>>();
+    const loadContext = vi.fn(async (ids: string[], projection: string) =>
+      ids.map((id) => ({ id, ...(projection === "rows" ? { interruption: "failed" } : {}) })));
+    const result = readInboxMine({
+      loadIssues: async (): Promise<Row[]> => [],
+      loadFailures: async (opts) => {
+        opts?.onCandidateRuns?.([
+          { id: "run-a", issueId: "issue-a" }, { id: "run-b", issueId: "issue-b" }, { id: "run-c", contextSnapshot: { issueId: "issue-c" } },
+        ]);
+        return authorized.promise;
+      },
+      loadContext, sourceError,
+    });
+    await vi.waitFor(() => expect(loadContext).toHaveBeenCalledWith(["issue-a", "issue-b", "issue-c"], "rows"));
+    authorized.resolve([{ id: "run-a", issueId: "issue-a" }, { id: "run-b" }, { id: "run-c", issueId: "issue-c" }]);
+    const snapshot = await result;
+    expect(loadContext.mock.calls.filter(([, projection]) => projection === "rows")).toHaveLength(1);
+    expect(snapshot.contextIssues).toEqual([{ id: "issue-a", interruption: "failed" }, { id: "issue-c", interruption: "failed" }]);
+    expect(snapshot.failureIssueIds).toEqual(["issue-a", "issue-c"]);
+  });
+
+  it("reads the exact failure context when final runs name a task outside the candidates", async () => {
+    const loadContext = vi.fn(async (ids: string[]) => ids.map((id) => ({ id })));
+    const snapshot = await readInboxMine({
+      loadIssues: async (): Promise<Row[]> => [],
+      loadFailures: async (opts) => {
+        opts?.onCandidateRuns?.([{ id: "run-a", issueId: "issue-a" }]);
+        return [{ id: "run-a", issueId: "issue-b" }];
+      },
+      loadContext, sourceError,
+    });
+    expect(loadContext.mock.calls).toEqual([[["issue-a"], "rows"], [["issue-b"], "rows"]]);
+    expect(snapshot.contextIssues).toEqual([{ id: "issue-b" }]);
+    expect(snapshot.failureIssueIds).toEqual(["issue-b"]);
+  });
+
+  it("retries the exact failure context when the early candidate read fails", async () => {
+    let attempts = 0;
+    const loadContext = vi.fn(async (ids: string[]) => {
+      attempts += 1;
+      if (attempts === 1) throw new Error("transient");
+      return ids.map((id) => ({ id }));
+    });
+    const snapshot = await readInboxMine({
+      loadIssues: async (): Promise<Row[]> => [],
+      loadFailures: async (opts) => {
+        opts?.onCandidateRuns?.([{ id: "run-a", issueId: "issue-a" }]);
+        return [{ id: "run-a", issueId: "issue-a" }];
+      },
+      loadContext, sourceError,
+    });
+    expect(loadContext).toHaveBeenCalledTimes(2);
+    expect(snapshot.contextIssues).toEqual([{ id: "issue-a" }]);
+    expect(snapshot).not.toHaveProperty("contextError");
+  });
+
+  it("drops early candidate context when the run read fails after listing candidates", async () => {
+    const loadContext = vi.fn(async (ids: string[]) => ids.map((id) => ({ id })));
+    const snapshot = await readInboxMine({
+      loadIssues: async (): Promise<Row[]> => [],
+      loadFailures: async (opts): Promise<Array<{ id: string }>> => {
+        opts?.onCandidateRuns?.([{ id: "run-a", issueId: "issue-a" }]);
+        throw new Error("redaction unavailable");
+      },
+      loadContext, sourceError,
+    });
+    expect(snapshot.contextIssues).toEqual([]);
+    expect(snapshot.failureIssueIds).toEqual([]);
+    expect(snapshot.failureError).toEqual({ status: 503, message: "failures unavailable" });
+  });
+
   it("does not release the read while another started branch still runs after a primary error", async () => {
     const rich = deferred<Row[]>();
     const loadContext = vi.fn(() => rich.promise);

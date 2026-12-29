@@ -3,11 +3,11 @@ title: Secrets Remote Import
 summary: AWS Secrets Manager metadata-only remote import API
 ---
 
-Remote import lets the board link existing AWS Secrets Manager entries as
+Remote import lets users link existing AWS Secrets Manager entries as
 Paperclip `external_reference` secrets without copying plaintext into
 Paperclip.
 
-Both routes are board-only and company-scoped. The selected provider vault must
+Both routes are user-only and company-scoped. The selected provider vault must
 belong to the company, use `aws_secrets_manager`, and have a selectable status
 (`ready` or `warning`). Disabled, coming-soon, or cross-company vaults are
 rejected.

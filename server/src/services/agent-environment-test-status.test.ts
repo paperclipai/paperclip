@@ -159,6 +159,29 @@ describe("managed Runner connection test status", () => {
     expect(claudeProbe).not.toHaveBeenCalled();
     expect(markAuthFailed).not.toHaveBeenCalled();
   });
+  it.each([
+    { exitCode: null, timedOut: true, label: "timed out" },
+    { exitCode: 255, timedOut: false, label: "exit 255" },
+  ])("reports a remote project authentication check that could not finish ($label) as a retryable failed check", async ({ exitCode, timedOut, label }) => {
+    verifiedClaude();
+    const execute = vi.spyOn(executionTargets, "runAdapterExecutionTargetProcess").mockResolvedValue({ exitCode, signal: null, timedOut, stdout: "", stderr: "", pid: null, startedAt: null });
+    const result = await testConnection({ executionTarget: { kind: "remote", transport: "ssh", remoteCwd: "/workspace", spec: { host: "example.test", port: 22, username: "test", remoteCwd: "/workspace", remoteWorkspacePath: "/workspace", privateKey: null, knownHosts: null, strictHostKeyChecking: true } } });
+    expect(execute).toHaveBeenCalledOnce();
+    expect(result.status).toBe("fail");
+    expect(result.checks).toEqual([expect.objectContaining({ code: "environment_project_auth_check_unavailable", level: "error", retryable: true })]);
+    expect(result.checks[0].message).toContain(label);
+    expect(() => assertHarnessTestPassed(result)).toThrow(expect.objectContaining({ code: "test_environment_unavailable" }));
+    expect(runtimeProbe).not.toHaveBeenCalled();
+    expect(claudeProbe).not.toHaveBeenCalled();
+    expect(markAuthFailed).not.toHaveBeenCalled();
+  });
+  it("still rejects a remote project authentication conflict as a configuration error", async () => {
+    verifiedClaude();
+    vi.spyOn(executionTargets, "runAdapterExecutionTargetProcess").mockResolvedValue({ exitCode: 42, signal: null, timedOut: false, stdout: "", stderr: "", pid: null, startedAt: null });
+    await expect(testConnection({ executionTarget: { kind: "remote", transport: "ssh", remoteCwd: "/workspace", spec: { host: "example.test", port: 22, username: "test", remoteCwd: "/workspace", remoteWorkspacePath: "/workspace", privateKey: null, knownHosts: null, strictHostKeyChecking: true } } }))
+      .rejects.toMatchObject({ status: 422, details: { code: "ai_connection_incompatible" } });
+    expect(runtimeProbe).not.toHaveBeenCalled();
+  });
   it("still rejects a plugin task that describes no project authentication check", async () => {
     verifiedClaude();
     const runnerTask = vi.fn().mockResolvedValue({ kind: "description", taskId: "task-1", runner: { version: "1", digest: `sha256:${"0".repeat(64)}` } });

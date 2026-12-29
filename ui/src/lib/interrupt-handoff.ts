@@ -73,7 +73,7 @@ export function resolveRunStatusPresentation(
     return {
       label: "interrupted",
       className: "text-amber-700 dark:text-amber-300",
-      srHint: "interrupted by board comment",
+      srHint: "interrupted by a user comment",
     };
   }
   return {
@@ -305,7 +305,7 @@ export function classifyAssigneeHandoff(
   if (to.userId) {
     return {
       kind: "user_handoff",
-      wakeText: "not created — this is a handoff to a board user",
+      wakeText: "not created — this is a handoff to a user",
     };
   }
   return {
@@ -387,7 +387,7 @@ const PAUSE_BUCKET_DETAIL: Record<PauseAffectsBucketKey, string> = {
   live_runs: "interrupted now, re-queued when you resume",
   queued_wakes: "held — they won't start until you resume",
   agent_owned: "responsible agent; no run is live",
-  human_owned: "owned by a board user; pausing won't notify them",
+  human_owned: "owned by a user; pausing won't notify them",
   static: "no responsible; nothing was going to run",
 };
 

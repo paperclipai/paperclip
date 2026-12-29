@@ -1396,7 +1396,7 @@ describeEmbeddedPostgres("headless channels, schemas, CAS labels, and batch DAG"
 
     expect(postRes.body.identifier).toBe(`${prefix}-51`);
     expect(postRes.body.channel).toBe("eng/perf");
-    expect(postRes.body.kvLabels).toEqual({ env: "prod" });
+    expect(postRes.body.kvLabels).toEqual({ env: "prod", "fast-path": "" });
     expect(postRes.body.tagLabels).toEqual(["fast-path"]);
     expect(postRes.body.actorProfile).toBe("perf-bot");
 
@@ -1709,7 +1709,11 @@ describeEmbeddedPostgres("headless channels, schemas, CAS labels, and batch DAG"
 
     const anchorThread = autoSubBurstRes[0]!;
     expect(anchorThread.body.tagLabels).toEqual(["burst-tag-a", "burst-tag-b"]);
-    expect(anchorThread.body.kvLabels).toEqual({ lane: "fast" });
+    expect(anchorThread.body.kvLabels).toEqual({
+      lane: "fast",
+      "burst-tag-a": "",
+      "burst-tag-b": "",
+    });
 
     const [autoSubChannel] = await db
       .select()
@@ -1935,7 +1939,11 @@ describeEmbeddedPostgres("headless channels, schemas, CAS labels, and batch DAG"
     expect(commentEventsForAnchor).toHaveLength(16);
     for (const evt of commentEventsForAnchor) {
       const payload = evt.payload as Record<string, unknown>;
-      expect(payload.kvLabels).toEqual({ lane: "fast" });
+      expect(payload.kvLabels).toEqual({
+        lane: "fast",
+        "burst-tag-a": "",
+        "burst-tag-b": "",
+      });
       expect(payload.tagLabels).toEqual(["burst-tag-a", "burst-tag-b"]);
     }
     expect(vaultRes.body.visibility).toBe("private");
@@ -2174,5 +2182,96 @@ describeEmbeddedPostgres("headless channels, schemas, CAS labels, and batch DAG"
     expect(staleCheckAfterWait.body.details.latestCommentId).toBe(
       waitingResults[waitingResults.length - 1]!.comment.id,
     );
+  });
+
+  it("13. unifies legacy labels and kv_labels with empty-string tags, Asana swatches, KV option colors, and collision precedence", async () => {
+    const app = express();
+    app.use(express.json());
+    app.use(actorMiddleware(db, { deploymentMode: "local_trusted" }));
+    app.use(
+      "/api",
+      headlessChannelsSchemasRoutes(db, { deploymentMode: "local_trusted" }),
+    );
+    app.use("/api", issueRoutes(db, { deploymentMode: "local_trusted" } as any));
+    app.use(errorHandler);
+    const svc = issueService(db);
+
+    // 1. Create a tag catalog entry with Asana swatch id + a key=value option color entry
+    const reviewLabelRes = await request(app)
+      .post(`/api/companies/${companyId}/labels`)
+      .send({ name: "Needs Review", color: "amber" })
+      .expect(201);
+    expect(reviewLabelRes.body.labelKey).toBe("needs-review");
+    expect(reviewLabelRes.body.labelValue).toBeNull();
+    expect(reviewLabelRes.body.color).toBe("#e2a026");
+
+    const stageVerifiedLabelRes = await request(app)
+      .post(`/api/companies/${companyId}/labels`)
+      .send({ labelKey: "stage", labelValue: "verified", color: "emerald" })
+      .expect(201);
+    expect(stageVerifiedLabelRes.body.name).toBe("stage=verified");
+    expect(stageVerifiedLabelRes.body.color).toBe("#2aa876");
+
+    // Recolor via PATCH /api/labels/:labelId
+    const recoloredStageRes = await request(app)
+      .patch(`/api/labels/${stageVerifiedLabelRes.body.id}`)
+      .send({ color: "purple" })
+      .expect(200);
+    expect(recoloredStageRes.body.color).toBe("#a855f7");
+
+    // Create a colliding legacy tag named "stage"
+    const stageTagLabel = await svc.createLabel(companyId, {
+      name: "stage",
+      color: "#6366f1",
+    });
+
+    // 2. Create an issue with valued `stage: "verified"` AND legacy `labelIds: [Needs Review, stage]`
+    const created = await svc.create(companyId, {
+      title: "Unified label test task",
+      status: "todo",
+      kvLabels: { stage: "verified" },
+      labelIds: [reviewLabelRes.body.id, stageTagLabel!.id],
+    });
+
+    // Rule #3: valued `stage: "verified"` wins over bare `stage` tag; `needs-review` becomes `""`
+    expect(created.kvLabels).toEqual({
+      "needs-review": "",
+      stage: "verified",
+    });
+    expect(created.labelIds).toEqual([reviewLabelRes.body.id]);
+
+    // 3. Filtering by `?labelId` matches BOTH tag label AND `stage=verified` KV option label!
+    const byTagList = await svc.list(companyId, { labelId: reviewLabelRes.body.id });
+    expect(byTagList.map((i) => i.id)).toContain(created.id);
+
+    const byKvOptionList = await svc.list(companyId, {
+      labelId: stageVerifiedLabelRes.body.id,
+    });
+    expect(byKvOptionList.map((i) => i.id)).toContain(created.id);
+
+    // 4. Setting an empty-string tag via CAS `/kv-labels` projects into `labelIds` and `tagLabels`
+    const bugLabel = await svc.createLabel(companyId, {
+      name: "Bug",
+      color: "coral",
+    });
+    const casRes = await request(app)
+      .patch(`/api/issues/${created.identifier}/kv-labels`)
+      .send({
+        set: { bug: "" },
+        unset: ["needs-review"],
+        if: { "needs-review": "", bug: null },
+      })
+      .expect(200);
+    expect(casRes.body.kvLabels).toEqual({
+      stage: "verified",
+      bug: "",
+    });
+
+    const reloaded = await svc.getById(created.id);
+    expect(reloaded?.labelIds).toEqual([bugLabel!.id]);
+    expect(reloaded?.kvLabels).toEqual({
+      stage: "verified",
+      bug: "",
+    });
   });
 });

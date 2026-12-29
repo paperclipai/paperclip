@@ -1,0 +1,86 @@
+{
+  "schemaVersion": 1,
+  "slug": "oh-dear",
+  "name": "Oh Dear",
+  "description": "Monitor website uptime, SSL certificates, broken links, downtime, and status pages in Oh Dear.",
+  "categories": [
+    "developer",
+    "analytics"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/oh-dear.png"
+  },
+  "urlPatterns": [
+    "https://ohdear.app/*"
+  ],
+  "docsUrl": "https://ohdear.app/docs/integrations/the-oh-dear-api",
+  "recommendedDefaults": {
+    "access": "all_agents",
+    "askFirstRiskLevels": []
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "quarantineNewEntries": true,
+    "read": [
+      "oh_dear_list_monitors",
+      "oh_dear_get_monitor",
+      "oh_dear_get_uptime",
+      "oh_dear_get_downtime",
+      "oh_dear_list_broken_links",
+      "oh_dear_get_certificate_health",
+      "oh_dear_list_status_pages"
+    ],
+    "write": [
+      "oh_dear_request_check_run",
+      "oh_dear_snooze_check"
+    ],
+    "destructive": []
+  },
+  "agentInstructions": {
+    "id": "oh-dear-default-v1",
+    "version": 1,
+    "title": "Oh Dear Website Monitoring Guidance",
+    "text": "Format Oh Dear uptime and downtime query windows as ordered UTC YYYYMMDDHHmmss timestamps, inspect monitor and check state before triggering on-demand runs or snoozing alerts, and re-read check state before retrying if a write returns an unknown outcome."
+  },
+  "methods": [
+    {
+      "key": "oh-dear-api-key",
+      "label": "Connect Oh Dear",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Oh Dear monitors, SSL health, broken links, and status pages using an Oh Dear API token.",
+      "defaults": {
+        "serverUrl": "https://ohdear.app/api"
+      },
+      "guidanceMd": "Create an API token in [Oh Dear API Tokens](https://ohdear.app/user/api-tokens) and paste it below. Paperclip stores it in your encrypted vault and authenticates requests with Bearer auth.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Oh Dear API Token",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Oh Dear API token",
+          "secret": true,
+          "helperMd": "Generate an API token in Oh Dear (https://ohdear.app/user/api-tokens). Paperclip stores it in its encrypted vault."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://ohdear.app/user/api-tokens",
+        "docs": "https://ohdear.app/docs/integrations/the-oh-dear-api"
+      }
+    }
+  ]
+}

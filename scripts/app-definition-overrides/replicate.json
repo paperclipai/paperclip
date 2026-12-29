@@ -1,0 +1,68 @@
+{
+  "schemaVersion": 1,
+  "slug": "replicate",
+  "name": "Replicate",
+  "description": "Discover open-source AI models, inspect hardware and collections, run model predictions, and monitor or cancel predictions on Replicate.",
+  "categories": [
+    "ai",
+    "developer"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/replicate.svg",
+    "darkLogoUrl": "/brands/apps/replicate-dark.svg"
+  },
+  "urlPatterns": [
+    "https://replicate.com/*",
+    "https://api.replicate.com/*"
+  ],
+  "docsUrl": "https://replicate.com/docs/reference/http",
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect with Replicate API token",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Replicate directly with a vaulted Bearer API token.",
+      "defaults": {
+        "serverUrl": "https://api.replicate.com/v1"
+      },
+      "guidanceMd": "Open Replicate API tokens (https://replicate.com/account/api-tokens), create an API token, and paste it here. Paperclip stores the token in its encrypted vault and sends it as `Authorization: Bearer <token>`.",
+      "riskTier": "S2",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Replicate API token",
+          "type": "password",
+          "required": true,
+          "placeholder": "r8_...",
+          "secret": true,
+          "helperMd": "Create a Replicate API token at https://replicate.com/account/api-tokens. Running predictions may incur usage charges; destructive model/deployment deletions are excluded in v1."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://replicate.com/account/api-tokens",
+        "docs": "https://replicate.com/docs/reference/http"
+      },
+      "warnings": [
+        "Running model predictions (`replicate_create_prediction`) may incur usage charges on your Replicate account."
+      ]
+    }
+  ],
+  "agentInstructions": {
+    "id": "replicate-default-v1",
+    "version": 1,
+    "text": "Use Replicate to discover AI models, inspect schemas, hardware, and collections, and run or monitor predictions:\n- Start with read-only tools (`replicate_get_account`, `replicate_list_models`, `replicate_get_model`, `replicate_list_collections`, `replicate_list_hardware`, `replicate_list_predictions`, `replicate_get_prediction`) before running billable predictions.\n- Always call `replicate_get_model` to inspect the model's expected input schema before calling `replicate_create_prediction`.\n- If `replicate_create_prediction` fails or returns `replicate_outcome_unknown`, check `replicate_list_predictions` before retrying to avoid duplicate billable runs."
+  }
+}

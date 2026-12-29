@@ -9,6 +9,10 @@ vi.mock("../services/environment-config.js", () => ({
 }));
 
 import type { EffectiveExecutionCapabilities } from "@paperclipai/adapter-utils/execution-target";
+import {
+  resolveConfiguredRunnerPublicUrl,
+  resolvePaperclipRunnerTransport,
+} from "@paperclipai/adapter-utils/runner-connectivity";
 import { resolveEnvironmentExecutionTarget } from "../services/environment-execution-target.js";
 import type { EnvironmentRuntimeService } from "../services/environment-runtime.js";
 
@@ -49,6 +53,7 @@ async function buildSandboxTarget(input: {
   config?: Record<string, unknown>;
   // Reject the capability resolution to exercise the fail-closed error path.
   rejectResolution?: boolean;
+  requiresRunnerWebSocketIngress?: () => Promise<boolean>;
 }) {
   mockResolveEnvironmentDriverConfigForRuntime.mockResolvedValue({
     driver: "sandbox",
@@ -74,6 +79,9 @@ async function buildSandboxTarget(input: {
       }
       return input.snapshot ? Object.freeze({ ...input.snapshot }) : null;
     }),
+    ...(input.requiresRunnerWebSocketIngress
+      ? { requiresRunnerWebSocketIngress: vi.fn(input.requiresRunnerWebSocketIngress) }
+      : {}),
   } as unknown as EnvironmentRuntimeService;
 
   const target = await resolveEnvironmentExecutionTarget({
@@ -444,5 +452,70 @@ describe("a rejected capability resolution fails closed for persistent-session b
     });
     expect(target.runner?.syncIn).toBeUndefined();
     expect(target.runner?.syncOut).toBeUndefined();
+  });
+
+  it("fails closed on runner ingress requirement when ingress lookup or capability resolution fails", async () => {
+    const { target: lookupFailed } = await buildSandboxTarget({
+      snapshot: { ...FULL_GRANT, runnerWebSocketIngress: false },
+      supportsSync: false,
+      requiresRunnerWebSocketIngress: async () => {
+        throw new Error("plugin manifest lookup failed");
+      },
+    });
+    expect(lookupFailed.requireRunnerWebSocketIngress).toBe(true);
+    expect(
+      resolveConfiguredRunnerPublicUrl({
+        env: { PAPERCLIP_PUBLIC_URL: "https://paperclip.example.test" },
+        target: lookupFailed,
+      }),
+    ).toBeNull();
+    await expect(
+      resolvePaperclipRunnerTransport({
+        target: lookupFailed,
+        runId: "00000000-0000-4000-8000-000000000001",
+        localConnectUrl: "ws://127.0.0.1/unused",
+        runnerPublicUrl: "wss://paperclip.example.test",
+        runnerIngressAuthorized: true,
+      }),
+    ).rejects.toMatchObject({ code: "runner_ingress_unavailable" });
+
+    const { target: bothFailed } = await buildSandboxTarget({
+      snapshot: null,
+      supportsSync: false,
+      rejectResolution: true,
+      requiresRunnerWebSocketIngress: async () => {
+        throw new Error("plugin manifest lookup failed");
+      },
+    });
+    expect(bothFailed.requireRunnerWebSocketIngress).toBe(true);
+    await expect(
+      resolvePaperclipRunnerTransport({
+        target: bothFailed,
+        runId: "00000000-0000-4000-8000-000000000001",
+        localConnectUrl: "ws://127.0.0.1/unused",
+        runnerPublicUrl: "wss://paperclip.example.test",
+        runnerIngressAuthorized: true,
+      }),
+    ).rejects.toMatchObject({ code: "runner_ingress_unavailable" });
+
+    const { target: capFailedNoCheck } = await buildSandboxTarget({
+      snapshot: null,
+      supportsSync: false,
+      rejectResolution: true,
+    });
+    expect(capFailedNoCheck.requireRunnerWebSocketIngress).toBe(true);
+
+    const { target: directOutboundAllowed } = await buildSandboxTarget({
+      snapshot: { ...FULL_GRANT, runnerWebSocketIngress: false },
+      supportsSync: false,
+      requiresRunnerWebSocketIngress: async () => false,
+    });
+    expect(directOutboundAllowed.requireRunnerWebSocketIngress).toBeUndefined();
+    expect(
+      resolveConfiguredRunnerPublicUrl({
+        env: { PAPERCLIP_PUBLIC_URL: "https://paperclip.example.test" },
+        target: directOutboundAllowed,
+      }),
+    ).toBe("wss://paperclip.example.test");
   });
 });

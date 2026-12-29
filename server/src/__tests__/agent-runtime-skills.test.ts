@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
-import os from "node:os";
+import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
 import path from "node:path";
 import { and, eq } from "drizzle-orm";
 import { agents, companies, companyMemberships, companySkills, companySkillVersions, companySkillSources, projectSkillSources, projects, projectAccessMembers, createDb, instanceSettings, pluginConfig, plugins, resourceLifecycleEvents, type Db } from "@paperclipai/db";
@@ -18,15 +18,16 @@ describeDatabase("skill runtime invalidation", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: Db;
   let home: string;
+  let cleanupHome: (() => void) | undefined;
   let companyId: string;
   let pluginId: string;
   let skillId: string;
   let key: string;
   beforeAll(async () => {
     database = await startEmbeddedPostgresTestDatabase("paperclip-runtime-skills-"); db = createDb(database.connectionString);
-    home = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-runtime-skills-home-"));
+    ({ home, cleanup: cleanupHome } = createIsolatedTestHome());
   }, 90_000);
-  afterAll(async () => { await database?.cleanup(); await fs.rm(home, { recursive: true, force: true }); });
+  afterAll(async () => { await database?.cleanup(); cleanupHome?.(); });
   afterEach(() => vi.unstubAllEnvs());
   beforeEach(async () => {
     vi.stubEnv("PAPERCLIP_HOME", home);

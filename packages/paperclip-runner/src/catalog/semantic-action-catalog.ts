@@ -1,25 +1,37 @@
 import { getTaskHistoryAction } from "../protocol-actions/get-task-history.js";
+import { createTaskKvLabelsSchema } from "../protocol-actions/create-task.js";
 import { taskDocumentKeySchema } from "../protocol-actions/task-document-key-schema.js";
 import { getWorkspaceAction } from "../protocol-actions/get-workspace.js";
-import { handoffCaseAction } from "../protocol-actions/handoff-case.js";
-import { createCaseAction, readCaseAction, updateCaseAction } from "../protocol-actions/case-data.js";
-import { createWorkflowAction, listWorkflowsAction, readWorkflowAction, updateWorkflowAction } from "../protocol-actions/workflows.js";
 import { listWorkspacesAction } from "../protocol-actions/list-workspaces.js";
 import { selectWorkspaceAction } from "../protocol-actions/select-workspace.js";
 import { prepareRepositoryAction } from "../protocol-actions/prepare-repository.js";
 import { setTaskMonitorInputSchema } from "../protocol-actions/set-task-monitor.js";
+import {
+  cancelTaskTimerInputSchema,
+  listTaskTimersInputSchema,
+  scheduleTimerInputSchema,
+} from "../protocol-actions/task-timers.js";
 import { listProjectsDescription, listProjectsInputSchema } from "../protocol-actions/list-projects.js";
 import { setTaskTitleAction } from "../protocol-actions/set-task-title.js";
 import { sendChatMessageAction } from "../protocol-actions/send-chat-message.js";
 import { reassignTaskAction } from "../protocol-actions/reassign-task.js";
 import { listRoutinesAction } from "../protocol-actions/list-routines.js";
 import { updateRoutineAction } from "../protocol-actions/update-routine.js";
+import { searchRoutineTemplatesAction } from "../protocol-actions/search-routine-templates.js";
+import { getRoutineTemplateAction } from "../protocol-actions/get-routine-template.js";
+import { recommendRoutineTemplateAction } from "../protocol-actions/recommend-routine-template.js";
+import { createRoutineTemplateAction } from "../protocol-actions/create-routine-template.js";
 import { updateSkillDetailsAction } from "../protocol-actions/update-skill-details.js";
 import {
   createAreaAction, createResponsibilityAction, deleteAreaAction, deleteResponsibilityAction, fileUnderResponsibilityAction,
   findResponsibilitiesForAction, getResponsibilityAction, listResponsibilitiesAction, removeFromResponsibilityAction,
   updateAreaAction, updateResponsibilityAction,
 } from "../protocol-actions/responsibilities.js";
+import {
+  attachRecordFileAction, createRecordDatabaseAction, getRecordAction, getRecordDatabaseAction,
+  listRecordDatabasesAction, queryRecordsAction, updateRecordAction,
+  updateRecordDatabaseAction, upsertRecordAction,
+} from "../protocol-actions/records.js";
 import type {
   PaperclipJsonSchema,
   PaperclipSemanticActionDescriptor,
@@ -29,6 +41,7 @@ import type {
 import { createSkillAction } from "../protocol-actions/create-skill.js";
 import { searchApiAction } from "../protocol-actions/search-api.js";
 import { callApiAction } from "../protocol-actions/call-api.js";
+import { finishTaskAction } from "../protocol-actions/finish-task.js";
 import { getTaskContextAction } from "../protocol-actions/get-task-context.js";
 import { projectIconSchema, projectRepositoryUrlSchema } from "../protocol-actions/create-project.js";
 import {
@@ -279,7 +292,8 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
   descriptor({
     operationId: "request_human_input",
     title: "Request structured human input",
-    description: "Create a typed, durable interaction on the active task.",
+    description:
+      "Create a typed, durable interaction on the active task. Always include Markdown links to any Paperclip Records (using their returned `href`), documents, issues, PRs, or URLs the human needs to inspect before deciding — never reference artifacts by name alone. Embed `![alt](url)` image previews when asking the human to compare or approve visual assets.",
     effect: "write",
     allowedModes: ALL_MODES,
     inputSchema: object(
@@ -295,9 +309,12 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
           ],
         },
         title: text("Interaction card title.", REQUEST_HUMAN_INPUT_TITLE_MAX_LENGTH),
-        prompt: text("Question or decision prompt.", REQUEST_HUMAN_INPUT_PROMPT_MAX_LENGTH),
+        prompt: text(
+          "Question or decision prompt (supports Markdown links, issue refs, and inline image previews).",
+          REQUEST_HUMAN_INPUT_PROMPT_MAX_LENGTH,
+        ),
         payload: openObject,
-        resolverPolicy: { const: "human_only", description: "Optionally require an authenticated human response." },
+        resolverPolicy: { const: "human_only", description: 'Optionally require an authenticated human response for confirmations, checkboxes, or item_verdicts. Disallowed for interactionKind "questions" (omit resolverPolicy for questions).' },
         targetRevisionId: nullableText(
           "Optional bound document revision.",
           240,
@@ -348,13 +365,10 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
   descriptor({
     operationId: "finish_task",
     title: "Finish active task",
-    description: "Finish the active task with a durable summary.",
+    description: finishTaskAction.live.descriptor.description,
     effect: "write",
     allowedModes: STANDARD_MODE,
-    inputSchema: object(
-      { ...idempotency, summary: text("Completion summary.") },
-      ["idempotencyKey", "summary"],
-    ),
+    inputSchema: finishTaskAction.live.descriptor.inputSchema,
     outputSchema: operationReceipt,
   }),
   descriptor({
@@ -546,12 +560,6 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
     ),
     outputSchema: operationReceipt,
   }),
-  descriptor({ ...handoffCaseAction.live.descriptor, placement: "optional", effect: "write" }),
-  ...[createCaseAction, readCaseAction, updateCaseAction, createWorkflowAction, listWorkflowsAction, readWorkflowAction, updateWorkflowAction].map(action => descriptor({
-    ...action.live.descriptor,
-    placement: "optional",
-    effect: action.canonical.sideEffectClass === "read" ? "read" : "write",
-  })),
   descriptor({ ...getWorkspaceAction.live.descriptor, placement: "optional" }),
   descriptor({ ...listWorkspacesAction.live.descriptor, placement: "optional" }),
   descriptor({ ...selectWorkspaceAction.live.descriptor, placement: "optional" }),
@@ -576,7 +584,12 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
     createAreaAction, updateAreaAction, deleteAreaAction,
     createResponsibilityAction, updateResponsibilityAction, deleteResponsibilityAction,
     fileUnderResponsibilityAction, removeFromResponsibilityAction,
-    listRoutinesAction, updateRoutineAction, updateSkillDetailsAction,
+    listRoutinesAction, updateRoutineAction,
+    searchRoutineTemplatesAction, getRoutineTemplateAction, recommendRoutineTemplateAction, createRoutineTemplateAction,
+    updateSkillDetailsAction,
+    listRecordDatabasesAction, getRecordDatabaseAction, createRecordDatabaseAction, updateRecordDatabaseAction,
+    queryRecordsAction, getRecordAction, upsertRecordAction, updateRecordAction,
+    attachRecordFileAction,
   ].map((action) => descriptor({
     operationId: action.id,
     title: action.documentation.title,
@@ -631,18 +644,7 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
         status: { enum: ["backlog", "todo"], description: "Initial status. Use backlog to save work without execution. Defaults to todo (blocked when dependencies are unresolved)." },
         priority: { enum: ["critical", "high", "medium", "low"] },
         blockedByTaskIds: stringArray("Initial blocker task identifiers."),
-        kvLabels: {
-          type: "array",
-          description: "Optional key-value metadata attached to the created task (max 64 entries). Keys must match ^[a-z0-9][a-z0-9_.-]{0,63}$ and cannot start with 'paperclip.'.",
-          maxItems: 64,
-          items: object(
-            {
-              key: { type: "string", pattern: "^[a-z0-9][a-z0-9_.-]{0,63}$", minLength: 1, maxLength: 64 },
-              value: { type: "string", minLength: 1, maxLength: 256 },
-            },
-            ["key", "value"],
-          ),
-        },
+        kvLabels: createTaskKvLabelsSchema,
         resultSchemaRef: {
           type: ["string", "null"],
           pattern: "^[a-z0-9][a-z0-9_-]{0,63}@[1-9][0-9]*$",
@@ -654,6 +656,22 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
           minLength: 1,
           maxLength: 140,
           description: "Optional channel path (for example 'build/auth') or channel UUID.",
+        },
+        model: {
+          type: ["string", "null"],
+          minLength: 1,
+          maxLength: 256,
+          description: "Optional explicit model ID override for this task (for example 'claude-fable-4-7', 'gpt-6-astra', or 'gemini-4-carbon-high').",
+        },
+        modelTier: {
+          type: ["string", "null"],
+          enum: ["default", "frontier", null],
+          description: "Optional semantic model tier for this task. Use 'frontier' to run the assignee on its highest-capability available model and reasoning effort without hardcoding a model ID.",
+        },
+        reasoningEffort: {
+          type: ["string", "null"],
+          enum: ["low", "medium", "high", "xhigh", "max", "ultra", null],
+          description: "Optional reasoning/thinking effort override for this task.",
         },
       },
       ["idempotencyKey", "title"],
@@ -720,6 +738,24 @@ const descriptors: readonly PaperclipSemanticActionDescriptor[] = [
     description: "Schedule, replace or clear a persisted one-shot monitor on an owned task.",
     placement: "optional", effect: "write", requiredClaims: [], allowedModes: ["standard"],
     inputSchema: setTaskMonitorInputSchema, outputSchema: openObject,
+  }),
+  descriptor({
+    operationId: "schedule_timer", title: "Schedule task timer",
+    description: "Schedule a non-blocking one-shot timer on the current chat or task.",
+    placement: "optional", effect: "write", requiredClaims: [], allowedModes: ["standard"],
+    inputSchema: scheduleTimerInputSchema, outputSchema: openObject,
+  }),
+  descriptor({
+    operationId: "list_task_timers", title: "List task timers",
+    description: "List scheduled (and optionally historical) timers on the current chat or task.",
+    placement: "optional", effect: "read", requiredClaims: [], allowedModes: ["standard"],
+    inputSchema: listTaskTimersInputSchema, outputSchema: openObject,
+  }),
+  descriptor({
+    operationId: "cancel_task_timer", title: "Cancel task timer",
+    description: "Cancel a scheduled timer on the current chat or task.",
+    placement: "optional", effect: "write", requiredClaims: [], allowedModes: ["standard"],
+    inputSchema: cancelTaskTimerInputSchema, outputSchema: openObject,
   }),
   descriptor({
     operationId: "schedule_wake",

@@ -1,5 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
+import { withAssetThumbnailSize } from "@paperclipai/shared";
 import { cn } from "../lib/utils";
+
+const COMPANY_LOGO_THUMBNAIL_PX = 128;
 
 const BAYER_4X4 = [
   [0, 8, 2, 10],
@@ -154,7 +157,10 @@ export function CompanyPatternIcon({
 }: CompanyPatternIconProps) {
   const initial = companyName.trim().charAt(0).toUpperCase() || "?";
   const [imageError, setImageError] = useState(false);
-  const logo = !imageError && typeof logoUrl === "string" && logoUrl.trim().length > 0 ? logoUrl : null;
+  const logo =
+    !imageError && typeof logoUrl === "string" && logoUrl.trim().length > 0
+      ? withAssetThumbnailSize(logoUrl, COMPANY_LOGO_THUMBNAIL_PX)
+      : null;
   useEffect(() => {
     setImageError(false);
   }, [logoUrl]);

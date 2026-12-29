@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { Issue, RoutineDetail as RoutineDetailType, RoutineTrigger } from "@paperclipai/shared";
+import type { Agent, Issue, RoutineDetail as RoutineDetailType, RoutineTrigger } from "@paperclipai/shared";
 import { AlertCircle, Repeat } from "lucide-react";
 import { ApiError } from "@/api/client";
 import { documentAnnotationsApi } from "@/api/document-annotations";
@@ -11,18 +11,20 @@ import { routinesApi, type RestoreRoutineRevisionResponse } from "@/api/routines
 import { EmptyState } from "@/components/EmptyState";
 import { IssueDocumentAnnotations } from "@/components/IssueDocumentAnnotations";
 import { PageSkeleton } from "@/components/PageSkeleton";
-import { QueryErrorState, useQueryView } from "@/components/QueryView";
+import { isQueryViewSettled, QueryErrorState, useQueryView } from "@/components/QueryView";
 import { RoutineHistoryTab } from "@/components/RoutineHistoryTab";
 import { RoutineRunVariablesDialog, type RoutineRunDialogSubmitData } from "@/components/RoutineRunVariablesDialog";
 import { RoutineEditDialog, type RoutineFormDraft } from "@/components/routine-page/RoutineEditDialog";
+import type { RoutineAgentRunSettingsChange } from "@/components/routine-page/RoutineAgentRunSettingsPicker";
 import {
   RoutinePage,
   RoutinePageActions,
   RoutineSubpage,
-  type RoutinePageAgent,
   type RoutinePageProject,
 } from "@/components/routine-page/RoutinePage";
 import { RoutineWebhookDialog } from "@/components/routine-page/RoutineWebhookDialog";
+import { MakeRoutinePublicAlertDialog, RoutineShareDialog } from "@/components/routine-page/RoutinePrivacyDialogs";
+import { useRoutinePrivacyAccess } from "@/components/routine-page/useRoutinePrivacyAccess";
 import {
   PartialRoutineSaveError,
   primarySchedule,
@@ -45,19 +47,22 @@ import { useCompany } from "@/context/CompanyContext";
 import { useSidebar } from "@/context/SidebarContext";
 import { useToastActions } from "@/context/ToastContext";
 import { useStreamlinedUiEnabled } from "@/hooks/useStreamlinedUiEnabled";
+import { usePageContentReady } from "@/hooks/usePageContentReady";
+import { useScopedRequestSignal } from "@/lib/useScopedRequestSignal";
 import { configurationWarningMessages } from "@/lib/configuration-warnings";
 import { createIssueDetailLocationState } from "@/lib/issueDetailBreadcrumb";
 import { useResolvedViewerId } from "@/hooks/useResolvedViewerId";
 import { useResponsibilitiesEnabled } from "@/hooks/useResponsibilitiesEnabled";
 import { queryKeys } from "@/lib/queryKeys";
 import { Navigate, useLocation, useNavigate, useParams, useSearchParams } from "@/lib/router";
+import { MinichatTrigger } from "@/components/minichat/MinichatTrigger";
 import { useRecordRoutineRunInRecents } from "@/hooks/useRecordRoutineRunInRecents";
 
 /** Tasks shown per History page; "Load more" fetches the next page. */
 export const ROUTINE_HISTORY_PAGE_SIZE = 20;
 
 export function routineHistoryQueryKey(companyId: string, routineId: string) {
-  return [...queryKeys.issues.list(companyId), "routine", routineId, "history"] as const;
+  return queryKeys.routines.history(companyId, routineId);
 }
 
 /** `/routines/:routineId` and its two sub-views; every older section address redirects here. */
@@ -85,17 +90,21 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
   const { setBreadcrumbs, setBreadcrumbToolbar } = useBreadcrumbs();
   const { isMobile } = useSidebar();
   const { enabled: streamlinedUiEnabled } = useStreamlinedUiEnabled();
-  const options = useRoutineFormOptions(companyId);
-
   const [editOpen, setEditOpen] = useState(false);
+  const options = useRoutineFormOptions(companyId, {
+    includeSecrets: editOpen || view === "history",
+  });
   const [editInitial, setEditInitial] = useState<RoutineFormDraft | null>(null);
   const [saveConflict, setSaveConflict] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [removedWebhooks, setRemovedWebhooks] = useState<RoutineTrigger[]>([]);
   const [runOpen, setRunOpen] = useState(false);
+  const [shareOpen, setShareOpen] = useState(false);
+  const [makePublicOpen, setMakePublicOpen] = useState(false);
   // A link to one instruction comment opens the whole text with its comments,
   // also when only the fragment changes on a routine already on screen.
-  const { hash: locationHash } = useLocation();
+  const location = useLocation();
+  const locationHash = location.hash;
   const [commentsOpen, setCommentsOpen] = useState(() => locationHash.startsWith("#document-description"));
   useEffect(() => {
     if (locationHash.startsWith("#document-description")) setCommentsOpen(true);
@@ -111,33 +120,46 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
   editOpenRef.current = editOpen;
   const [webhookDialogOpen, setWebhookDialogOpen] = useState(false);
 
+  const getRoutineRequestSignal = useScopedRequestSignal(`${companyId}\0${routineId}`);
   const detailKey = queryKeys.routines.detail(routineId);
   const routineQuery = useQuery({
     queryKey: detailKey,
-    queryFn: () => routinesApi.get(routineId),
-    // Live webhook status while its dialog is open (test events, first delivery).
+    queryFn: () => routinesApi.get(routineId, { signal: getRoutineRequestSignal("detail") }),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
     refetchInterval: webhookDialogOpen ? 2000 : false,
   });
   const routineView = useQueryView(routineQuery);
   const routine = routineView.data;
+  usePageContentReady(
+    isQueryViewSettled(routineView.kind),
+    null,
+    { enabled: Boolean(companyId && routineId && (view === "routine" || !routine)) },
+  );
   const routineRef = useRef(routine);
   routineRef.current = routine;
 
   const historyQuery = useInfiniteQuery({
     queryKey: routineHistoryQueryKey(companyId, routineId),
     queryFn: ({ pageParam }) =>
-      issuesApi.list(companyId, {
-        originKind: "routine_execution",
-        originId: routineId,
-        limit: ROUTINE_HISTORY_PAGE_SIZE + 1,
-        offset: pageParam,
-        sortField: "created",
-        sortDir: "desc",
-      }),
+      issuesApi.list(
+        companyId,
+        {
+          originKind: "routine_execution",
+          originId: routineId,
+          limit: ROUTINE_HISTORY_PAGE_SIZE + 1,
+          offset: pageParam,
+          sortField: "created",
+          sortDir: "desc",
+        },
+        { signal: getRoutineRequestSignal(`history:${pageParam}`) },
+      ),
     initialPageParam: 0,
     getNextPageParam: (last: Issue[], pages: Issue[][]) =>
       last.length > ROUTINE_HISTORY_PAGE_SIZE ? pages.length * ROUTINE_HISTORY_PAGE_SIZE : undefined,
     enabled: view === "routine",
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const historyView = useQueryView(historyQuery);
   const history = useMemo(
@@ -145,11 +167,13 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
     [historyQuery.data],
   );
 
-  const { userId } = useResolvedViewerId({ enabled: options.responsibilitiesOn });
+  const { userId } = useResolvedViewerId({ enabled: Boolean(companyId) });
   const linksQuery = useQuery({
     queryKey: [...queryKeys.responsibilities.routineLinks(companyId, routineId), userId],
     queryFn: () => responsibilitiesApi.lookupRoutineLinks(companyId, routineId),
     enabled: options.responsibilitiesOn && !!userId,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
   });
   const linkEntries = linksQuery.data?.responsibilities;
   const linksView = useQueryView(linksQuery);
@@ -157,9 +181,11 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
   const annotationTarget = { kind: "routine" as const, routineId, documentKey: "description" as const };
   const annotationsQuery = useQuery({
     queryKey: queryKeys.routines.documentAnnotations(routineId, "description", "all"),
-    queryFn: () => documentAnnotationsApi.listForTarget(annotationTarget, { status: "all", includeComments: true }),
+    queryFn: ({ signal }) =>
+      documentAnnotationsApi.listForTarget(annotationTarget, { status: "all", includeComments: true }, { signal }),
     enabled: Boolean(routine?.descriptionDocument),
     staleTime: 30_000,
+    refetchOnWindowFocus: false,
   });
   const openCommentCount = (annotationsQuery.data ?? []).filter(
     (thread) => thread.status === "open" && thread.anchorState !== "orphaned",
@@ -208,12 +234,41 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
     onError: (error) => toastError("Couldn’t change the routine", error, "change the routine"),
   });
 
+  const setAgentSettings = useMutation({
+    mutationFn: (change: RoutineAgentRunSettingsChange) =>
+      routinesApi.update(routineId, {
+        assigneeAgentId: change.assigneeAgentId,
+        assigneeAdapterOverrides: change.assigneeAdapterOverrides,
+      }),
+    onSuccess: async (saved) => {
+      const warnings = configurationWarningMessages(saved);
+      if (warnings) pushToast({ title: "Default agent updated", body: warnings, tone: "warn" });
+      await refreshRoutine();
+    },
+    onError: (error) => toastError("Couldn’t update the default agent", error, "update the default agent"),
+  });
+
+  const privacy = useRoutinePrivacyAccess({
+    companyId,
+    routineId,
+    routine,
+    userId,
+    shareOpen,
+    allAgents: options.allAgents,
+    people: options.people,
+    refreshRoutine,
+    onVisibilityChanged: () => setMakePublicOpen(false),
+    pushSuccessToast: (title) => pushToast({ title, tone: "success" }),
+    toastError,
+  });
+
   const recordRoutineRunInRecents = useRecordRoutineRunInRecents();
   const runRoutine = useMutation({
     mutationFn: (data?: RoutineRunDialogSubmitData) =>
       routinesApi.run(routineId, {
         ...(data?.variables && Object.keys(data.variables).length > 0 ? { variables: data.variables } : {}),
         ...(data?.assigneeAgentId !== undefined ? { assigneeAgentId: data.assigneeAgentId } : {}),
+        ...(data?.assigneeAdapterOverrides !== undefined ? { assigneeAdapterOverrides: data.assigneeAdapterOverrides } : {}),
         ...(data?.projectId !== undefined ? { projectId: data.projectId } : {}),
         ...(data?.executionWorkspaceId !== undefined ? { executionWorkspaceId: data.executionWorkspaceId } : {}),
         ...(data?.executionWorkspacePreference !== undefined ? { executionWorkspacePreference: data.executionWorkspacePreference } : {}),
@@ -421,6 +476,8 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
     run: () => setRunOpen(true),
     versions: () => navigate(routinePath(routineId, "history")),
     audit: () => navigate(routinePath(routineId, "activity")),
+    makePrivate: () => privacy.setVisibility("private"),
+    requestMakePublic: () => setMakePublicOpen(true),
     archive: () => setStatus.mutate("archived"),
     restore: () => setStatus.mutate("paused"),
   });
@@ -429,26 +486,54 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
     run: () => setRunOpen(true),
     versions: () => navigate(routinePath(routineId, "history")),
     audit: () => navigate(routinePath(routineId, "activity")),
+    makePrivate: () => privacy.setVisibility("private"),
+    requestMakePublic: () => setMakePublicOpen(true),
     archive: () => setStatus.mutate("archived"),
     restore: () => setStatus.mutate("paused"),
   };
   const hasRoutine = Boolean(routine);
   const runPending = runRoutine.isPending;
+  const { canManagePrivacy, privacyPending } = privacy;
   const actions = useMemo(
     () =>
-      hasRoutine && view === "routine" ? (
-        <RoutinePageActions
-          archived={archived}
-          runPending={runPending}
-          onEdit={() => handlers.current.edit()}
-          onRunNow={() => handlers.current.run()}
-          onOpenVersionHistory={() => handlers.current.versions()}
-          onOpenAuditLog={() => handlers.current.audit()}
-          onArchive={() => handlers.current.archive()}
-          onRestore={() => handlers.current.restore()}
-        />
+      hasRoutine && routine && view === "routine" ? (
+        <div className="flex items-center gap-1">
+          <MinichatTrigger
+            context={{
+              kind: "routine",
+              kindLabel: "Routine",
+              entityTitle: routine.title,
+              entityId: routine.id,
+              pageUrl: `${location.pathname}${location.search}`,
+              defaultAgentId: routine.assigneeAgentId ?? undefined,
+              defaultAgentReason: routine.assigneeAgentId ? "Routine owner" : undefined,
+              params: [
+                { label: "Routine", value: routine.title },
+                { label: "Status", value: routineAutomationState(routine) },
+                ...(routine.assigneeAgentId
+                  ? [{ label: "Assignee ID", value: routine.assigneeAgentId, mono: true }]
+                  : []),
+              ],
+            }}
+          />
+          <RoutinePageActions
+            archived={archived}
+            runPending={runPending}
+            visibility={routine.visibility ?? "open"}
+            canManagePrivacy={canManagePrivacy}
+            privacyPending={privacyPending}
+            onEdit={() => handlers.current.edit()}
+            onRunNow={() => handlers.current.run()}
+            onOpenVersionHistory={() => handlers.current.versions()}
+            onOpenAuditLog={() => handlers.current.audit()}
+            onMakePrivate={() => handlers.current.makePrivate()}
+            onRequestMakePublic={() => handlers.current.requestMakePublic()}
+            onArchive={() => handlers.current.archive()}
+            onRestore={() => handlers.current.restore()}
+          />
+        </div>
       ) : null,
-    [archived, hasRoutine, runPending, view],
+    [archived, canManagePrivacy, hasRoutine, location.pathname, location.search, privacyPending, routine, runPending, view],
   );
   // The list's "Edit" action lands here with `?edit=1`; wait for the routine and
   // the responsibilities flag so the form never opens on partial data.
@@ -468,7 +553,7 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
   const routineAgentId = routine?.assigneeAgentId ?? null;
   // Stable between refreshes, so the form's pickers do not rebuild their indexes on every poll.
   const agents = useMemo(
-    () => withCurrent<RoutinePageAgent>(options.agents, options.allAgents, routineAgentId),
+    () => withCurrent<Agent>(options.agents, options.allAgents, routineAgentId),
     [options.agents, options.allAgents, routineAgentId],
   );
   const projects = useMemo(
@@ -522,6 +607,7 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
     ...(linksView.kind === "error"
       ? [{ action: "load this routine’s responsibilities", error: linksView.error, retry: linksView.retry, retrying: linksView.isFetching }]
       : []),
+    ...privacy.loadErrors,
     // An "Edit" request waits for the settings read; if it failed, say so instead of never opening the editor.
     ...(editRequest.pending && responsibilitiesFlag.error
       ? [{ action: "load your settings to open the editor", error: responsibilitiesFlag.error, retry: responsibilitiesFlag.retry, retrying: false }]
@@ -539,9 +625,16 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
       <RoutinePage
         routine={routine}
         agent={agent}
+        agents={agents}
+        agentSettingsPending={setAgentSettings.isPending}
+        onChangeAgentSettings={(change) => setAgentSettings.mutate(change)}
         project={project}
         responsibleUser={responsibleUser}
         responsibilities={pageResponsibilities}
+        accessPrincipals={privacy.accessEntities}
+        accessLoading={privacy.accessLoading}
+        accessError={privacy.accessError}
+        onManageAccess={() => setShareOpen(true)}
         history={history}
         historyLoading={historyView.kind === "loading" || historyView.kind === "reconnecting"}
         historyError={
@@ -657,10 +750,12 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
             setRemovedWebhooks([]);
           }}
           initial={editInitial}
+          companyId={companyId}
           agents={agents}
           projects={projects}
           people={options.people}
           secrets={options.secrets}
+          secretsLoading={options.secretsLoading}
           responsibilities={responsibilityOptions}
           mentions={options.mentions}
           canChangeResponsibleUser={routine.canChangeResponsibleUser !== false}
@@ -691,9 +786,50 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
         projects={options.allProjects}
         defaultProjectId={routine.projectId}
         defaultAssigneeAgentId={routine.assigneeAgentId}
+        defaultAssigneeAdapterOverrides={routine.assigneeAdapterOverrides}
         variables={routine.variables ?? []}
         isPending={runRoutine.isPending}
         onSubmit={(data) => runRoutine.mutate(data)}
+      />
+
+      <RoutineShareDialog
+        open={shareOpen}
+        onOpenChange={setShareOpen}
+        routineTitle={routine.title}
+        visibility={routine.visibility ?? "open"}
+        entities={privacy.accessEntities}
+        candidates={privacy.accessCandidates}
+        canManage={privacy.canManagePrivacy}
+        disabled={privacy.shareDialogDisabled}
+        error={
+          privacy.loadErrors.length > 0 ? (
+            <div className="flex flex-col gap-2">
+              {privacy.loadErrors.map((failure) => (
+                <QueryErrorState
+                  key={failure.action}
+                  size="inline"
+                  error={failure.error}
+                  action={failure.action}
+                  onRetry={failure.retry}
+                  retrying={failure.retrying}
+                />
+              ))}
+            </div>
+          ) : null
+        }
+        onAddEntity={({ entityType, entityId }) =>
+          privacy.addAccessMember({ subjectType: entityType, subjectId: entityId })
+        }
+        onRemoveEntity={(entity) => privacy.removeAccessMember(entity.id)}
+        onRequestMakePublic={() => setMakePublicOpen(true)}
+        onMakePrivate={() => privacy.setVisibility("private")}
+      />
+
+      <MakeRoutinePublicAlertDialog
+        open={makePublicOpen}
+        onOpenChange={setMakePublicOpen}
+        pending={privacy.visibilityMutationPending}
+        onConfirm={() => privacy.setVisibility("open")}
       />
     </div>
   );

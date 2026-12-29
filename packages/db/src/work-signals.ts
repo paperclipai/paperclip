@@ -170,9 +170,10 @@ export async function notifyDatabaseWorkOnCommit(connection: object, topic: stri
   notifyAtCommit(context, topic, undefined);
 }
 
-export function databaseWorkCommitNotification(owner: object, topic: string): string | null {
+export function databaseWorkCommitNotification(owner: object, topic: string, hint?: string): string | null {
   const scope = contexts.get(owner)?.scope;
-  return scope?.notify ? notification(scope, topic) : null;
+  if (!scope?.notify) return null;
+  return hint === undefined ? notification(scope, topic) : hintedNotifications(scope, topic, new Set([hint]))[0]!;
 }
 
 export function publishDatabaseWorkSettled(owner: object, topic: string, hint?: string): void {

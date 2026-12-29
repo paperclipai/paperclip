@@ -1,4 +1,4 @@
-import { and, eq, isNull, or, sql, type SQL } from "drizzle-orm";
+import { sql, type SQL } from "drizzle-orm";
 import { chatConversations, chatEndpoints, chatMessageLinks, heartbeatRuns, issueComments, runIdentityContexts, type Db } from "@paperclipai/db";
 import type { ChatProvider } from "@paperclipai/shared";
 import { forbidden, HttpError } from "../../errors.js";
@@ -9,150 +9,7 @@ type Run = Pick<typeof heartbeatRuns.$inferSelect,
 type Context = typeof runIdentityContexts.$inferSelect;
 type Options = { allowLegacyWakeComment?: boolean; provider?: ChatProvider };
 
-/** A value of one provenance read: a literal of the run in a single read, or a
- * column of the request row in a batch read. */
-type Value = string | SQL;
-
-const contextColumns = {
-  id: runIdentityContexts.id, runId: runIdentityContexts.runId, companyId: runIdentityContexts.companyId,
-  status: runIdentityContexts.status, responsibleUserId: runIdentityContexts.responsibleUserId,
-  messageId: runIdentityContexts.messageId, parentContextId: runIdentityContexts.parentContextId,
-};
-const readColumns = {
-  context: contextColumns,
-  link: { issueId: chatConversations.issueId, provider: chatEndpoints.provider },
-  boardMessage: { authorUserId: issueComments.authorUserId },
-  parent: contextColumns,
-  sourceRun: {
-    issueId: boundRunIssueIdSql().as("bound_issue_id"),
-    responsibleUserId: heartbeatRuns.responsibleUserId,
-    wakeCommentId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'wakeCommentId'`.as("wake_comment_id"),
-  },
-};
-
-/** The reads of the provenance check. Each read returns its first row, if
- * any. The single check and the batch check build every read here, so both
- * apply the same joins, company scope and filters. */
-const provenanceReads = {
-  /** The active identity context of the run. */
-  context: (db: Db, of: Record<"contextId" | "runId" | "companyId", Value>) => db.select(readColumns.context)
-    .from(runIdentityContexts).where(and(
-      eq(runIdentityContexts.id, of.contextId),
-      eq(runIdentityContexts.runId, of.runId),
-      eq(runIdentityContexts.companyId, of.companyId),
-      eq(runIdentityContexts.status, "accepted"),
-    )).limit(1),
-  /** The channel conversation that received the accepted message. */
-  link: (db: Db, of: Record<"messageId" | "companyId", Value>) => db.select(readColumns.link).from(chatMessageLinks)
-    .innerJoin(chatConversations, and(eq(chatConversations.id, chatMessageLinks.conversationId), eq(chatConversations.companyId, of.companyId)))
-    .innerJoin(chatEndpoints, and(eq(chatEndpoints.id, chatConversations.endpointId), eq(chatEndpoints.companyId, of.companyId)))
-    .where(and(eq(chatMessageLinks.companyId, of.companyId), eq(chatMessageLinks.commentId, of.messageId),
-      eq(chatMessageLinks.direction, "inbound"))).limit(1),
-  /** The accepted message as a board message of the task of the run. */
-  boardMessage: (db: Db, of: Record<"messageId" | "companyId" | "issueId", Value>) => db.select(readColumns.boardMessage)
-    .from(issueComments).where(and(
-      eq(issueComments.id, of.messageId), eq(issueComments.companyId, of.companyId),
-      eq(issueComments.issueId, of.issueId),
-      or(eq(issueComments.authorType, "user"), and(isNull(issueComments.authorType), isNull(issueComments.authorAgentId))),
-      isNull(issueComments.deletedAt),
-    )).limit(1),
-  /** The identity context that the current context continues. */
-  parent: (db: Db, of: Record<"contextId" | "companyId", Value>) => db.select(readColumns.parent)
-    .from(runIdentityContexts).where(and(
-      eq(runIdentityContexts.id, of.contextId),
-      eq(runIdentityContexts.companyId, of.companyId),
-      eq(runIdentityContexts.status, "accepted"),
-    )).limit(1),
-  /** The run of the parent context, for the same agent. */
-  sourceRun: (db: Db, of: Record<"runId" | "companyId" | "agentId", Value>) => db.select(readColumns.sourceRun)
-    .from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.id, of.runId),
-      eq(heartbeatRuns.companyId, of.companyId),
-      eq(heartbeatRuns.agentId, of.agentId),
-    )).limit(1),
-};
-
-type Kind = keyof typeof provenanceReads;
-type Row<K extends Kind> = Awaited<ReturnType<typeof provenanceReads[K]>>[number];
-type Values<K extends Kind> = Record<keyof Parameters<typeof provenanceReads[K]>[1], string>;
-type Read = { [K in Kind]: { kind: K; values: Values<K> } }[Kind];
-type ReadOf = (db: Db, of: Record<string, Value>) => ReturnType<typeof provenanceReads[Kind]>;
-type Walk = Generator<Read, string | null, unknown>;
-
-/** Every value of a read is a UUID. A run without a task binding matches no board message. */
 const NO_TASK = "00000000-0000-0000-0000-000000000000";
-
-function* read<K extends Kind>(kind: K, values: Values<K>): Generator<Read, Row<K> | undefined, unknown> {
-  return (yield { kind, values } as Read) as Row<K> | undefined;
-}
-
-/** The provenance decision for one run. The walk asks for one read at a time
- * and decides on the returned rows only, so the single check and the batch
- * check make the same decision from the same rows. */
-function* sourceMessageWalk(run: Run, options: Options & { context?: Row<"context"> | null }): Walk {
-  let legacyMessageId = options.allowLegacyWakeComment && typeof run.contextSnapshot?.wakeCommentId === "string"
-    ? run.contextSnapshot.wakeCommentId : null;
-  if (!run.activeIdentityContextId) {
-    return legacyMessageId;
-  }
-  const active = options.context ?? (yield* read("context", {
-    contextId: run.activeIdentityContextId, runId: run.id, companyId: run.companyId,
-  }));
-  if (!active || active.id !== run.activeIdentityContextId || active.runId !== run.id ||
-      active.companyId !== run.companyId || active.status !== "accepted" ||
-      active.responsibleUserId !== run.responsibleUserId) {
-    throw forbidden("Chat requester provenance changed");
-  }
-  let origin: Row<"context"> = active;
-  const seen = new Set<string>();
-  let acceptedMessageSeen = false;
-  while (true) {
-    if (origin.messageId) {
-      acceptedMessageSeen = true;
-      if (!options.provider) return origin.messageId;
-      const link = yield* read("link", { messageId: origin.messageId, companyId: run.companyId });
-      if (link) {
-        if (link.issueId !== boundRunIssueId(run)) throw forbidden("Chat request belongs to another task");
-        if (link.provider !== options.provider) return null;
-        return origin.messageId;
-      }
-      const message = yield* read("boardMessage", {
-        messageId: origin.messageId, companyId: run.companyId, issueId: boundRunIssueId(run) ?? NO_TASK,
-      });
-      if (!run.responsibleUserId || message?.authorUserId !== run.responsibleUserId) throw forbidden("Chat requester provenance changed");
-      // This verified board message may continue its same-user channel history,
-      // but its own wake metadata is not the earlier channel request.
-      legacyMessageId = null;
-    }
-    if (!origin.parentContextId) return legacyMessageId;
-    if (seen.has(origin.id)) throw forbidden("Chat source provenance could not be verified");
-    seen.add(origin.id);
-    const parent: Row<"parent"> | undefined = yield* read("parent", { contextId: origin.parentContextId, companyId: run.companyId });
-    if (!parent) throw forbidden("Chat requester provenance changed");
-    if (parent.responsibleUserId !== run.responsibleUserId) {
-      if (acceptedMessageSeen) return null;
-      throw forbidden("Chat requester provenance changed");
-    }
-    const sourceRun = yield* read("sourceRun", { runId: parent.runId, companyId: run.companyId, agentId: run.agentId });
-    if (!sourceRun || !boundRunIssueId(run) || sourceRun.issueId !== boundRunIssueId(run)) {
-      throw forbidden("Chat tools cannot be inherited by another task");
-    }
-    if (options.allowLegacyWakeComment && sourceRun.responsibleUserId === run.responsibleUserId &&
-        typeof sourceRun.wakeCommentId === "string") legacyMessageId ??= sourceRun.wakeCommentId;
-    origin = parent;
-  }
-}
-
-export async function chatRunSourceMessageId(db: Db, run: Run, options: Options & { context?: Context | null } = {}): Promise<string | null> {
-  const walk = sourceMessageWalk(run, options);
-  let step = walk.next();
-  while (!step.done) {
-    const [row] = await (provenanceReads[step.value.kind] as ReadOf)(db, step.value.values);
-    step = walk.next(row);
-  }
-  return step.value;
-}
-
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 type RecursiveOriginOutcome =
@@ -180,53 +37,9 @@ const FORBIDDEN_REASON_MESSAGE: Record<
   inherit_wrong_task: "Chat tools cannot be inherited by another task",
 };
 
-/** The result of `chatRunSourceMessageId` for one run of a batch: the message
- * that the single check returns, or the 403 that it throws. */
 export type ChatRunSourceMessage = { messageId: string | null } | { forbidden: HttpError };
 
-/** `chatRunSourceMessageId` for many runs in a single recursive SQL statement,
- * regardless of requester lineage depth or run count. Each run gets the exact
- * decision and 403 error message of a separate `chatRunSourceMessageId` call,
- * while avoiding `heartbeat_runs.context_snapshot` TOAST reads unless
- * `allowLegacyWakeComment` needs a fallback wake comment or a parent run lacks
- * `native_issue_id` and `issue_id`. A database error rejects the whole batch. */
-export async function chatRunSourceMessageIds(db: Db, runs: Run[], options: Options = {}): Promise<ChatRunSourceMessage[]> {
-  if (runs.length === 0) return [];
-  const allowLegacy = Boolean(options.allowLegacyWakeComment);
-  const provider = options.provider ?? null;
-  const results = new Array<ChatRunSourceMessage>(runs.length);
-  const activeEntries: Array<{
-    index: number;
-    run: Run;
-    boundIssueId: string | null;
-    boardIssueId: string;
-    initialLegacyMessageId: string | null;
-  }> = [];
-
-  for (let index = 0; index < runs.length; index += 1) {
-    const run = runs[index]!;
-    const initialLegacyMessageId = allowLegacy && typeof run.contextSnapshot?.wakeCommentId === "string"
-      ? run.contextSnapshot.wakeCommentId
-      : null;
-    if (!run.activeIdentityContextId) {
-      results[index] = { messageId: initialLegacyMessageId };
-      continue;
-    }
-    const boundIssueId = boundRunIssueId(run);
-    const boardIssueId = boundIssueId && UUID_RE.test(boundIssueId) ? boundIssueId : NO_TASK;
-    activeEntries.push({ index, run, boundIssueId, boardIssueId, initialLegacyMessageId });
-  }
-  if (activeEntries.length === 0) return results;
-
-  const runIds = activeEntries.map(({ run }) => run.id);
-  const companyIds = activeEntries.map(({ run }) => run.companyId);
-  const agentIds = activeEntries.map(({ run }) => run.agentId);
-  const boundIssueIds = activeEntries.map(({ boundIssueId }) => boundIssueId);
-  const boardIssueIds = activeEntries.map(({ boardIssueId }) => boardIssueId);
-  const contextIds = activeEntries.map(({ run }) => run.activeIdentityContextId!);
-  const responsibleUserIds = activeEntries.map(({ run }) => run.responsibleUserId ?? null);
-  const legacyMessageIds = activeEntries.map(({ initialLegacyMessageId }) => initialLegacyMessageId);
-
+function buildRecursiveWalkTail(provider: ChatProvider | null, allowLegacy: boolean): SQL {
   const providerChecksSql = provider
     ? sql`
       left join lateral (
@@ -307,56 +120,7 @@ export async function chatRunSourceMessageIds(db: Db, runs: Run[], options: Opti
       end`
     : sql`null::text`;
 
-  const rows = await db.execute(sql`
-    with recursive walk as (
-      select
-        req.ordinal,
-        req.company_id,
-        req.agent_id,
-        req.bound_issue_id,
-        req.board_issue_id,
-        req.responsible_user_id,
-        active_ctx.id as ctx_id,
-        active_ctx.message_id,
-        active_ctx.parent_context_id,
-        false as accepted_message_seen,
-        req.legacy_message_id,
-        array[]::uuid[] as visited,
-        (active_ctx.id is null or active_ctx.responsible_user_id is distinct from req.responsible_user_id) as done,
-        case
-          when active_ctx.id is null or active_ctx.responsible_user_id is distinct from req.responsible_user_id
-            then 'provenance_changed'
-          else null
-        end as outcome,
-        null::text as result_message_id
-      from unnest(
-        ${sql.param(runIds)}::uuid[],
-        ${sql.param(companyIds)}::uuid[],
-        ${sql.param(agentIds)}::uuid[],
-        ${sql.param(boundIssueIds)}::text[],
-        ${sql.param(boardIssueIds)}::uuid[],
-        ${sql.param(contextIds)}::uuid[],
-        ${sql.param(responsibleUserIds)}::text[],
-        ${sql.param(legacyMessageIds)}::text[]
-      ) with ordinality as req(
-        run_id, company_id, agent_id, bound_issue_id, board_issue_id, context_id, responsible_user_id, legacy_message_id, ordinal
-      )
-      left join lateral (
-        select
-          ric.id,
-          ric.responsible_user_id,
-          ric.message_id,
-          ric.parent_context_id
-        from ${runIdentityContexts} ric
-        where ric.id = req.context_id
-          and ric.run_id = req.run_id
-          and ric.company_id = req.company_id
-          and ric.status = 'accepted'
-        limit 1
-      ) active_ctx on true
-
-      union all
-
+  return sql`
       select
         w.ordinal,
         w.company_id,
@@ -423,6 +187,182 @@ export async function chatRunSourceMessageIds(db: Db, runs: Run[], options: Opti
         limit 1
       ) source_run on true
       where not w.done
+  `;
+}
+
+function decodeRecursiveOriginRow(row: RecursiveOriginRow): ChatRunSourceMessage {
+  if (row.outcome === "found" || row.outcome === "found_legacy") {
+    return { messageId: row.messageId ?? null };
+  }
+  if (row.outcome === "none") {
+    return { messageId: null };
+  }
+  return { forbidden: forbidden(FORBIDDEN_REASON_MESSAGE[row.outcome]) };
+}
+
+export async function chatRunSourceMessageId(
+  db: Db,
+  run: Run,
+  options: Options & { context?: Context | null } = {},
+): Promise<string | null> {
+  const allowLegacy = Boolean(options.allowLegacyWakeComment);
+  const initialLegacyMessageId = allowLegacy && typeof run.contextSnapshot?.wakeCommentId === "string"
+    ? run.contextSnapshot.wakeCommentId
+    : null;
+  if (!run.activeIdentityContextId) {
+    return initialLegacyMessageId;
+  }
+  if (options.context != null) {
+    const active = options.context;
+    if (
+      active.id !== run.activeIdentityContextId ||
+      active.runId !== run.id ||
+      active.companyId !== run.companyId ||
+      active.status !== "accepted" ||
+      active.responsibleUserId !== run.responsibleUserId
+    ) {
+      throw forbidden("Chat requester provenance changed");
+    }
+    if (active.messageId && !options.provider) {
+      return active.messageId;
+    }
+    if (!active.messageId && !active.parentContextId) {
+      return initialLegacyMessageId;
+    }
+    const boundIssueId = boundRunIssueId(run);
+    const boardIssueId = boundIssueId && UUID_RE.test(boundIssueId) ? boundIssueId : NO_TASK;
+    const provider = options.provider ?? null;
+    const rows = await db.execute(sql`
+      with recursive walk as (
+        select
+          1::bigint as ordinal,
+          ${sql.param(run.companyId)}::uuid as company_id,
+          ${sql.param(run.agentId)}::uuid as agent_id,
+          ${sql.param(boundIssueId)}::text as bound_issue_id,
+          ${sql.param(boardIssueId)}::uuid as board_issue_id,
+          ${sql.param(run.responsibleUserId ?? null)}::text as responsible_user_id,
+          ${sql.param(active.id)}::uuid as ctx_id,
+          ${sql.param(active.messageId ?? null)}::uuid as message_id,
+          ${sql.param(active.parentContextId ?? null)}::uuid as parent_context_id,
+          false as accepted_message_seen,
+          ${sql.param(initialLegacyMessageId)}::text as legacy_message_id,
+          array[]::uuid[] as visited,
+          false as done,
+          null::text as outcome,
+          null::text as result_message_id
+
+        union all
+
+        ${buildRecursiveWalkTail(provider, allowLegacy)}
+      )
+      select ordinal, outcome, result_message_id as "messageId"
+      from walk
+      where done
+    `) as unknown as RecursiveOriginRow[];
+    const row = rows[0];
+    if (!row) {
+      throw forbidden("Chat requester provenance changed");
+    }
+    const decoded = decodeRecursiveOriginRow(row);
+    if ("forbidden" in decoded) throw decoded.forbidden;
+    return decoded.messageId;
+  }
+  const [result] = await chatRunSourceMessageIds(db, [run], options);
+  if (!result) {
+    throw forbidden("Chat requester provenance changed");
+  }
+  if ("forbidden" in result) throw result.forbidden;
+  return result.messageId;
+}
+
+export async function chatRunSourceMessageIds(db: Db, runs: Run[], options: Options = {}): Promise<ChatRunSourceMessage[]> {
+  if (runs.length === 0) return [];
+  const allowLegacy = Boolean(options.allowLegacyWakeComment);
+  const provider = options.provider ?? null;
+  const results = new Array<ChatRunSourceMessage>(runs.length);
+  const activeEntries: Array<{
+    index: number;
+    run: Run;
+    boundIssueId: string | null;
+    boardIssueId: string;
+    initialLegacyMessageId: string | null;
+  }> = [];
+
+  for (let index = 0; index < runs.length; index += 1) {
+    const run = runs[index]!;
+    const initialLegacyMessageId = allowLegacy && typeof run.contextSnapshot?.wakeCommentId === "string"
+      ? run.contextSnapshot.wakeCommentId
+      : null;
+    if (!run.activeIdentityContextId) {
+      results[index] = { messageId: initialLegacyMessageId };
+      continue;
+    }
+    const boundIssueId = boundRunIssueId(run);
+    const boardIssueId = boundIssueId && UUID_RE.test(boundIssueId) ? boundIssueId : NO_TASK;
+    activeEntries.push({ index, run, boundIssueId, boardIssueId, initialLegacyMessageId });
+  }
+  if (activeEntries.length === 0) return results;
+
+  const runIds = activeEntries.map(({ run }) => run.id);
+  const companyIds = activeEntries.map(({ run }) => run.companyId);
+  const agentIds = activeEntries.map(({ run }) => run.agentId);
+  const boundIssueIds = activeEntries.map(({ boundIssueId }) => boundIssueId);
+  const boardIssueIds = activeEntries.map(({ boardIssueId }) => boardIssueId);
+  const contextIds = activeEntries.map(({ run }) => run.activeIdentityContextId!);
+  const responsibleUserIds = activeEntries.map(({ run }) => run.responsibleUserId ?? null);
+  const legacyMessageIds = activeEntries.map(({ initialLegacyMessageId }) => initialLegacyMessageId);
+
+  const rows = await db.execute(sql`
+    with recursive walk as (
+      select
+        req.ordinal,
+        req.company_id,
+        req.agent_id,
+        req.bound_issue_id,
+        req.board_issue_id,
+        req.responsible_user_id,
+        active_ctx.id as ctx_id,
+        active_ctx.message_id,
+        active_ctx.parent_context_id,
+        false as accepted_message_seen,
+        req.legacy_message_id,
+        array[]::uuid[] as visited,
+        (active_ctx.id is null or active_ctx.responsible_user_id is distinct from req.responsible_user_id) as done,
+        case
+          when active_ctx.id is null or active_ctx.responsible_user_id is distinct from req.responsible_user_id
+            then 'provenance_changed'
+          else null
+        end as outcome,
+        null::text as result_message_id
+      from unnest(
+        ${sql.param(runIds)}::uuid[],
+        ${sql.param(companyIds)}::uuid[],
+        ${sql.param(agentIds)}::uuid[],
+        ${sql.param(boundIssueIds)}::text[],
+        ${sql.param(boardIssueIds)}::uuid[],
+        ${sql.param(contextIds)}::uuid[],
+        ${sql.param(responsibleUserIds)}::text[],
+        ${sql.param(legacyMessageIds)}::text[]
+      ) with ordinality as req(
+        run_id, company_id, agent_id, bound_issue_id, board_issue_id, context_id, responsible_user_id, legacy_message_id, ordinal
+      )
+      left join lateral (
+        select
+          ric.id,
+          ric.responsible_user_id,
+          ric.message_id,
+          ric.parent_context_id
+        from ${runIdentityContexts} ric
+        where ric.id = req.context_id
+          and ric.run_id = req.run_id
+          and ric.company_id = req.company_id
+          and ric.status = 'accepted'
+        limit 1
+      ) active_ctx on true
+
+      union all
+
+      ${buildRecursiveWalkTail(provider, allowLegacy)}
     )
     select ordinal, outcome, result_message_id as "messageId"
     from walk
@@ -432,13 +372,7 @@ export async function chatRunSourceMessageIds(db: Db, runs: Run[], options: Opti
   for (const row of rows) {
     const entry = activeEntries[Number(row.ordinal) - 1];
     if (!entry) continue;
-    if (row.outcome === "found" || row.outcome === "found_legacy") {
-      results[entry.index] = { messageId: row.messageId ?? null };
-    } else if (row.outcome === "none") {
-      results[entry.index] = { messageId: null };
-    } else {
-      results[entry.index] = { forbidden: forbidden(FORBIDDEN_REASON_MESSAGE[row.outcome]) };
-    }
+    results[entry.index] = decodeRecursiveOriginRow(row);
   }
   return results;
 }

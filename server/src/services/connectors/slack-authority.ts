@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
   heartbeatRuns,
   runIdentityContexts,
@@ -60,6 +61,121 @@ export function registerSlackTaskAuthority(
     if (authorities.get(db) === registration) authorities.delete(db);
   };
 }
+type SlackRunOriginResult = Awaited<ReturnType<typeof loadSlackRunOrigin>>;
+
+type SlackPreparationScope = {
+  db: Db;
+  companyId: string;
+  agentId: string;
+  runId: string;
+  candidates: Map<string, Promise<Array<{ id: string; connectionId: string }>>>;
+  authorities: Map<string, Promise<SlackTaskAuthority>>;
+  authorizations: Map<string, Promise<SlackTaskAuthorization>>;
+  runOrigins: Map<string, Promise<SlackRunOriginResult>>;
+  revisions: Map<string, Promise<string>>;
+};
+
+const preparationScopes = new AsyncLocalStorage<SlackPreparationScope>();
+
+/**
+ * Deduplicates Slack candidate and authority lookups within a single heartbeat
+ * preparation call for one run. Never persists across runs or tool executions.
+ */
+export function withSlackPreparationScope<T>(
+  db: Db,
+  scope: { companyId: string; agentId: string; runId: string },
+  action: () => Promise<T>,
+): Promise<T> {
+  const active = preparationScopes.getStore();
+  if (
+    active &&
+    active.db === db &&
+    active.companyId === scope.companyId &&
+    active.agentId === scope.agentId &&
+    active.runId === scope.runId
+  ) {
+    return action();
+  }
+  return preparationScopes.run(
+    {
+      db,
+      companyId: scope.companyId,
+      agentId: scope.agentId,
+      runId: scope.runId,
+      candidates: new Map(),
+      authorities: new Map(),
+      authorizations: new Map(),
+      runOrigins: new Map(),
+      revisions: new Map(),
+    },
+    action,
+  );
+}
+
+function matchingPreparationScope(
+  db: Db,
+  binding: { companyId: string; agentId: string; runId?: string },
+): SlackPreparationScope | null {
+  const scope = preparationScopes.getStore();
+  if (
+    !scope ||
+    scope.db !== db ||
+    scope.companyId !== binding.companyId ||
+    scope.agentId !== binding.agentId ||
+    (binding.runId !== undefined && scope.runId !== binding.runId)
+  ) {
+    return null;
+  }
+  return scope;
+}
+
+function slackBindingCacheKey(binding: SlackTaskBinding, identityContextId: string | null | undefined): string {
+  return JSON.stringify([
+    binding.companyId,
+    binding.agentId,
+    binding.runId,
+    binding.issueId,
+    binding.endpointId ?? "",
+    binding.workMode ?? "",
+    binding.approvedInvocationId ?? "",
+    identityContextId ?? "",
+  ]);
+}
+
+function isForbiddenError(error: unknown): boolean {
+  return Boolean(error && typeof error === "object" && "status" in error && error.status === 403);
+}
+
+export function invalidateSlackPreparationAuthority(
+  db: Db,
+  binding: Pick<SlackTaskBinding, "companyId" | "agentId" | "runId">,
+): void {
+  const scope = matchingPreparationScope(db, binding);
+  if (!scope) return;
+  scope.authorities.clear();
+  scope.authorizations.clear();
+  scope.runOrigins.clear();
+  scope.revisions.clear();
+}
+
+export function memoizeSlackPreparationRevision(
+  db: Db,
+  binding: { companyId: string; agentId: string },
+  key: string,
+  compute: () => Promise<string>,
+): Promise<string> {
+  const scope = matchingPreparationScope(db, binding);
+  if (!scope) return compute();
+  const existing = scope.revisions.get(key);
+  if (existing) return existing;
+  const pending = compute().catch((error) => {
+    if (scope.revisions.get(key) === pending) scope.revisions.delete(key);
+    throw error;
+  });
+  scope.revisions.set(key, pending);
+  return pending;
+}
+
 export async function resolveSlackTaskAuthority(
   db: Db,
   binding: SlackTaskBinding,
@@ -67,7 +183,21 @@ export async function resolveSlackTaskAuthority(
   const registration = authorities.get(db);
   if (!registration) throw forbidden("Slack task authority is unavailable");
   const resolve = registration.resolve;
-  return resolve(binding);
+  const scope = matchingPreparationScope(db, binding);
+  if (!scope) return resolve(binding);
+  const key = slackBindingCacheKey(binding, binding.identityContextId);
+  const existing = scope.authorities.get(key);
+  if (existing) return existing;
+  const pending = resolve(binding).catch((error) => {
+    if (!isForbiddenError(error)) {
+      if (scope.authorities.get(key) === pending) scope.authorities.delete(key);
+      if (scope.authorizations.get(key) === pending) scope.authorizations.delete(key);
+    }
+    throw error;
+  });
+  scope.authorities.set(key, pending);
+  scope.authorizations.set(key, pending);
+  return pending;
 }
 export async function resolveSlackTaskAuthorization(
   db: Db,
@@ -75,12 +205,39 @@ export async function resolveSlackTaskAuthorization(
 ): Promise<SlackTaskAuthorization> {
   const registration = authorities.get(db);
   if (!registration) throw forbidden("Slack task authority is unavailable");
-  return (registration.authorize ?? registration.resolve)(binding);
+  const authorize = registration.authorize ?? registration.resolve;
+  const scope = matchingPreparationScope(db, binding);
+  if (!scope) return authorize(binding);
+  const exactKey = slackBindingCacheKey(binding, binding.identityContextId);
+  const existing = scope.authorizations.get(exactKey);
+  if (existing) return existing;
+  // Preparation resolves authority before session identityContextId is attached;
+  // reuse that result only when its verified identityContextId matches.
+  if (binding.identityContextId) {
+    const unpinnedKey = slackBindingCacheKey(binding, undefined);
+    const unpinned = scope.authorizations.get(unpinnedKey);
+    if (unpinned) {
+      const resolved = await unpinned;
+      if (resolved.identityContextId === binding.identityContextId) {
+        scope.authorizations.set(exactKey, unpinned);
+        return resolved;
+      }
+      return authorize(binding);
+    }
+  }
+  const pending = authorize(binding).catch((error) => {
+    if (!isForbiddenError(error) && scope.authorizations.get(exactKey) === pending) {
+      scope.authorizations.delete(exactKey);
+    }
+    throw error;
+  });
+  scope.authorizations.set(exactKey, pending);
+  return pending;
 }
 
 /** Follow only immutable controller provenance, stopping at the latest human message.
  * A board-authored message must not inherit an earlier Slack user's credentials. */
-export async function slackRunOrigin(db: Db, binding: SlackTaskBinding) {
+async function loadSlackRunOrigin(db: Db, binding: SlackTaskBinding) {
   let captured;
   if (binding.approvedInvocationId) {
     const [approved] = await db
@@ -109,27 +266,29 @@ export async function slackRunOrigin(db: Db, binding: SlackTaskBinding) {
       );
     if (!approved || !binding.identityContextId)
       throw forbidden("Slack approval is not executing for this task");
-    const [run] = await db
-      .select(runIdentityTaskFields)
-      .from(heartbeatRuns)
-      .where(
-        and(
-          eq(heartbeatRuns.companyId, binding.companyId),
-          eq(heartbeatRuns.id, binding.runId),
-          eq(heartbeatRuns.agentId, binding.agentId),
+    const [[run], [context]] = await Promise.all([
+      db
+        .select(runIdentityTaskFields)
+        .from(heartbeatRuns)
+        .where(
+          and(
+            eq(heartbeatRuns.companyId, binding.companyId),
+            eq(heartbeatRuns.id, binding.runId),
+            eq(heartbeatRuns.agentId, binding.agentId),
+          ),
         ),
-      );
-    const [context] = await db
-      .select()
-      .from(runIdentityContexts)
-      .where(
-        and(
-          eq(runIdentityContexts.companyId, binding.companyId),
-          eq(runIdentityContexts.id, binding.identityContextId),
-          eq(runIdentityContexts.runId, binding.runId),
-          eq(runIdentityContexts.status, "accepted"),
+      db
+        .select()
+        .from(runIdentityContexts)
+        .where(
+          and(
+            eq(runIdentityContexts.companyId, binding.companyId),
+            eq(runIdentityContexts.id, binding.identityContextId),
+            eq(runIdentityContexts.runId, binding.runId),
+            eq(runIdentityContexts.status, "accepted"),
+          ),
         ),
-      );
+    ]);
     if (
       !run ||
       !context ||
@@ -160,12 +319,38 @@ export async function slackRunOrigin(db: Db, binding: SlackTaskBinding) {
   return { ...captured, sourceMessageId: await chatRunSourceMessageId(db, captured.run, { context: captured.context }) };
 }
 
+export async function slackRunOrigin(db: Db, binding: SlackTaskBinding): Promise<SlackRunOriginResult> {
+  const scope = !binding.approvedInvocationId ? matchingPreparationScope(db, binding) : null;
+  const originKey = scope
+    ? JSON.stringify([binding.companyId, binding.agentId, binding.runId, binding.issueId, binding.identityContextId ?? ""])
+    : null;
+  if (scope && originKey) {
+    const cached = scope.runOrigins.get(originKey);
+    if (cached) return cached;
+  }
+  if (scope && originKey) {
+    const pending = loadSlackRunOrigin(db, binding).catch((error) => {
+      if (scope.runOrigins.get(originKey) === pending) scope.runOrigins.delete(originKey);
+      throw error;
+    });
+    scope.runOrigins.set(originKey, pending);
+    return pending;
+  }
+  return loadSlackRunOrigin(db, binding);
+}
+
 /** Enumerate only this agent's connections; each still needs live run/user authority. */
 export async function slackEndpointCandidates(
   db: Db,
   binding: Pick<SlackTaskBinding, "companyId" | "agentId" | "endpointId">,
 ) {
-  return db
+  const scope = matchingPreparationScope(db, binding);
+  const cacheKey = scope ? `${binding.companyId}:${binding.agentId}:${binding.endpointId ?? ""}` : null;
+  if (scope && cacheKey) {
+    const cached = scope.candidates.get(cacheKey);
+    if (cached) return cached;
+  }
+  const pending = db
     .select({ id: chatEndpoints.id, connectionId: chatEndpoints.connectionId })
     .from(chatEndpoints)
     .where(
@@ -179,4 +364,13 @@ export async function slackEndpointCandidates(
           : []),
       ),
     );
+  if (scope && cacheKey) {
+    const tracked = pending.catch((error) => {
+      if (scope.candidates.get(cacheKey) === tracked) scope.candidates.delete(cacheKey);
+      throw error;
+    });
+    scope.candidates.set(cacheKey, tracked);
+    return tracked;
+  }
+  return pending;
 }

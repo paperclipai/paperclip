@@ -713,6 +713,7 @@ async function resolveQuestionResponseChain(
                 inArray(chatActions.kind, [
                   "question_answer",
                   "question_form_submit",
+                  "photon_interaction",
                 ]),
                 not(and(
                   eq(chatActions.status, "expired"),
@@ -727,7 +728,7 @@ async function resolveQuestionResponseChain(
   // excludes every native answer token, including unfinished ones; its result
   // is re-read under the same identity and row locks below.
   const boardAnswer = provider === "github" ||
-    (provider === "slack" && (await boardQuery).length === 1);
+    ((provider === "slack" || provider === "imessage-photon") && (await boardQuery).length === 1);
   const evidenceQuery = boardAnswer ? boardQuery : actionQuery;
   let expectedPrincipalId: string | null = null;
   if (lockMode !== "read") {

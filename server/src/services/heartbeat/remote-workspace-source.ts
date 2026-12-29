@@ -50,6 +50,8 @@ export async function resolveRemoteWorkspaceSource(db: Db, input: {
   ref?: string | null;
   branchName?: string | null;
   branchMode?: "create" | "existing";
+  /** Skip project source/referenced repository attachment for detached review task directories. */
+  detachedTaskDirectory?: boolean;
 }): Promise<RemoteWorkspaceSourceResolution> {
   const actor = {
     type: "agent", source: "agent_jwt", companyId: input.companyId,
@@ -59,6 +61,7 @@ export async function resolveRemoteWorkspaceSource(db: Db, input: {
   const selected = await assertTaskWorkspaceExecutionAccess(db, actor, input.companyId, { issueId: input.issueId,
     ...(!input.selection && input.existingWorkspace ? { workspaceId: input.existingWorkspace.id } : {}),
     ...(input.selection ? { persistedSelection: input.selection.selection } : {}),
+    ...(input.detachedTaskDirectory ? { detachedTaskDirectory: true } : {}),
   });
   const hostSource = (): { authority: "host" } => {
     if (input.automaticEnrollment) return { authority: "host" };
@@ -89,11 +92,13 @@ export async function resolveRemoteWorkspaceSource(db: Db, input: {
       if (base.kind === "git" && !remoteRepositorySource(base.repoUrl)) return hostSource();
       for (const repository of extra) if (!remoteRepositorySource(repository.repoUrl)) return hostSource();
     }
-    const referenced = isMultiProjectWorkspaceSyncEnabled() ? await resolveRunReferencedProjects(input.issueId, anchorProjectId, {
-      companyId: input.companyId,
-      actor,
-      issues: issueService(db), projects: projectService(db), access: authorizationService(db),
-    }) : { additional: [], warnings: [], failures: [] };
+    const referenced = isMultiProjectWorkspaceSyncEnabled() && !input.detachedTaskDirectory
+      ? await resolveRunReferencedProjects(input.issueId, anchorProjectId, {
+        companyId: input.companyId,
+        actor,
+        issues: issueService(db), projects: projectService(db), access: authorizationService(db),
+      })
+      : { additional: [], warnings: [], failures: [] };
     const sourceLess = referenced.additional.filter(({ project }) => Array.isArray(project.workspaces) && project.workspaces.length === 0);
     if (referenced.additional.length > sourceLess.length) {
       if (!isMultiProjectWorkspaceSyncRemoteEnabled()) throw new WorkspaceValidationFailure(

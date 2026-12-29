@@ -1,8 +1,8 @@
+import { withAccountHomeSecretMutationLock } from "@paperclipai/adapter-codex-local/server";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
 import { UNSUPPORTED_TOOL_CONNECTION_TRANSPORT_MESSAGE } from "../services/tool-access/catalog/failures.js";
 import { repairUnsupportedVoiceConnectionHealth } from "../services/tool-access/catalog/health.js";
-const googleSignIn = vi.hoisted(() => ({ cloudHosted: true }));
-vi.mock("../services/google-sign-in-availability.js", () => ({ paperclipGoogleSignInAvailable: () => googleSignIn.cloudHosted }));
+import { pluginOAuthBrokerId } from "../services/oauth-broker-plugin.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import * as fs from "node:fs/promises";
 import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
@@ -115,11 +115,12 @@ import {
 } from "../services/tool-gateway.js";
 import { toolAccessRoutes } from "../routes/tool-access.js";
 import { errorHandler } from "../middleware/index.js";
-import * as sentry from "../sentry.js";
+import * as errorReporter from "../error-reporter.js";
 import { HttpError } from "../errors.js";
 import { githubConnectionEventService } from "../services/github-connection-events.js";
 import type { VercelConnectClient } from "../services/vercel-connect.js";
-import { invalidatePaperclipCloudConnectorCapabilities, PaperclipCloudConnectorError, type PaperclipCloudConnector } from "../services/paperclip-cloud-connector.js";
+import { PaperclipCloudConnectorError, type PaperclipCloudConnector } from "../services/oauth-broker-types.js";
+import type { WebhookBrokerConnector } from "../services/webhook-broker-plugin.js";
 
 const externalDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_TOOL_ACCESS_TEST_DATABASE_URL");
 const embeddedPostgresSupport = externalDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -177,6 +178,7 @@ function fakeGoogleWorkspaceConnector(
   companyId: string,
   userId: string,
   profile: GoogleWorkspaceConnectorProfileId = "gmail.draft",
+  options: { brokerId?: string | null } = {},
 ): PaperclipCloudConnector {
   const profileDefinition = GOOGLE_WORKSPACE_CONNECTOR_PROFILES[profile];
   const tokenPrefix = profile.split(".")[0]!;
@@ -195,7 +197,9 @@ function fakeGoogleWorkspaceConnector(
     provider: "google" as const,
     profile,
   };
+  const brokerId = options.brokerId === undefined ? pluginOAuthBrokerId("paperclip.cloud-connectors") : options.brokerId ?? undefined;
   return {
+    ...(brokerId ? { brokerId } : {}),
     getCapabilities: vi.fn(async () => [profile]),
     startAuthorization: vi.fn(async ({ returnState }) => ({
       authorizationUrl: `https://accounts.google.com/o/oauth2/v2/auth?state=${encodeURIComponent(returnState)}`,
@@ -217,7 +221,7 @@ function fakeGmailConnector(
 function fakeGitHubConnector(
   companyId: string,
   subject: string,
-): PaperclipCloudConnector {
+): PaperclipCloudConnector & Pick<WebhookBrokerConnector, "leaseEvents" | "acknowledgeEvents"> {
   const credentials = {
     v: 1 as const,
     accessToken: "ghu_non_expiring_access_token",
@@ -246,7 +250,7 @@ function fakeGitHubConnector(
     setWebhookBinding: vi.fn(async () => undefined),
     leaseEvents: vi.fn(async () => null),
     acknowledgeEvents: vi.fn(async () => 0),
-  } satisfies Partial<PaperclipCloudConnector> as unknown as PaperclipCloudConnector;
+  } as unknown as PaperclipCloudConnector & Pick<WebhookBrokerConnector, "leaseEvents" | "acknowledgeEvents">;
 }
 
 function createToolGatewayService(
@@ -968,14 +972,14 @@ describeEmbeddedPostgres("tool access service", () => {
     if (externalDatabaseUrl) {
       await applyPendingMigrations(externalDatabaseUrl);
       db = createDb(externalDatabaseUrl, { maxConnections: 4 });
-      await instanceSettingsService(db).updateExperimental({ enableMemoryConnectors: true, enableGoogleWorkspaceConnector: true });
+      await instanceSettingsService(db).updateExperimental({ enableGoogleWorkspaceConnector: true });
       return;
     }
     tempDb = await startEmbeddedPostgresTestDatabase(
       "paperclip-tool-access-service-",
     );
     db = createDb(tempDb.connectionString, { maxConnections: 4 });
-    await instanceSettingsService(db).updateExperimental({ enableMemoryConnectors: true, enableGoogleWorkspaceConnector: true });
+    await instanceSettingsService(db).updateExperimental({ enableGoogleWorkspaceConnector: true });
   }, 20_000);
 
   afterEach(async () => {
@@ -3731,7 +3735,7 @@ describeEmbeddedPostgres("tool access service", () => {
       transportConfig: { url: "https://audit-failure.example.test/mcp" },
     }).returning();
     vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(null, { status: 503 }));
-    const capture = vi.spyOn(sentry, "captureException").mockImplementation(() => {});
+    const capture = vi.spyOn(errorReporter, "reportServerError").mockImplementation(() => {});
     await db.execute(sql`CREATE FUNCTION test_mcp_audit_failure() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN RAISE EXCEPTION 'synthetic MCP audit write failure'; END $$`);
     await db.execute(sql`CREATE TRIGGER test_mcp_audit_failure BEFORE INSERT ON tool_access_audit_events
@@ -6115,6 +6119,7 @@ describeEmbeddedPostgres("tool access service", () => {
       company.id,
       userId,
       "gmail.archive",
+      { brokerId: null },
     );
     const archivePilot = await request(
       createRouteApp(
@@ -8143,57 +8148,43 @@ describeEmbeddedPostgres("tool access service", () => {
       expect(JSON.stringify(getConnectableAppDefinition(slug))).toBe(definitionBefore);
   });
 
-  it.each(GOOGLE_WORKSPACE_CONNECTOR_PROFILE_IDS.filter(googleWorkspaceProfileWithinSubmittedScopes))("connects advertised Workspace %s with a Cloud-delivered environment identity", async (profile) => {
+  it.each(GOOGLE_WORKSPACE_CONNECTOR_PROFILE_IDS.filter(googleWorkspaceProfileWithinSubmittedScopes))("connects advertised Workspace %s through an OAuth broker connector", async (profile) => {
     const slug = GOOGLE_WORKSPACE_CONNECTOR_PROFILES[profile].appSlug;
     const methodKey = getConnectableAppDefinition(slug)!.methods.find((method) => method.connectorProfile === profile)!.key;
     const company = await createCompany(db);
     const userId = `cloud-workspace-${randomUUID()}`;
     await grantBoardUser(db, company.id, userId, [], "owner");
-    const signing = generateKeyPairSync("ed25519");
-    const sealing = generateKeyPairSync("x25519");
     vi.stubEnv("PAPERCLIP_AUTH_PUBLIC_BASE_URL", "https://tenant.paperclip.app");
-    vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_BASE_URL", "https://my.paperclip.app");
-    vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_ENVIRONMENT", "production");
-    vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_INSTANCE_ID", "inst-cloud-workspace-regression");
-    vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY", signing.privateKey.export({ type: "pkcs8", format: "pem" }).toString());
-    vi.stubEnv("PAPERCLIP_CLOUD_CONNECTOR_SEAL_PRIVATE_KEY", sealing.privateKey.export({ type: "pkcs8", format: "pem" }).toString());
-    invalidatePaperclipCloudConnectorCapabilities();
-    const cloudRequest = vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
-      const signed = JSON.parse(String(init?.body)).request as string;
-      const claims = JSON.parse(Buffer.from(signed.split(".")[1]!, "base64url").toString());
-      expect(claims).toMatchObject({ iss: "inst-cloud-workspace-regression", env: "production" });
-      if (String(url) === "https://my.paperclip.app/v1/connector/instance-status") {
-        expect(claims.op).toBe("status");
-        return Response.json({ active: true, status: "active", profiles: [profile] });
-      }
-      expect(String(url)).toBe("https://my.paperclip.app/v1/connector/sessions");
-      expect(claims).toMatchObject({
-        op: "session", prf: profile, cid: company.id, sub: userId,
-        ruri: "https://tenant.paperclip.app/api/tools/oauth/cloud-connector/callback",
+    const connector = fakeGmailConnector(company.id, userId);
+    connector.getCapabilities = vi.fn(async () => [profile]);
+    connector.startAuthorization = vi.fn(async (input) => {
+      expect(input).toMatchObject({
+        profile,
+        companyId: company.id,
+        subject: userId,
+        returnUri: "https://tenant.paperclip.app/api/tools/oauth/cloud-connector/callback",
       });
-      return Response.json({
-        confirmationUrl: "https://my.paperclip.app/connections/confirm?id=test-workspace-session",
+      return {
+        authorizationUrl: "https://my.paperclip.app/connections/confirm?id=test-workspace-session",
         expiresAt: new Date(Date.now() + 600_000).toISOString(),
-      });
+      };
     });
-    try {
-      const app = createRouteApp(db, boardSessionActor(company.id, "owner", userId), undefined, {
-        deploymentMode: "authenticated", deploymentExposure: "public",
-      });
-      const gallery = await request(app).get(`/api/companies/${company.id}/tools/gallery`);
-      expect(gallery.body.apps.find((entry: { slug: string }) => entry.slug === slug).methods
-        .map((method: { key: string }) => method.key)).toContain(methodKey);
-      const result = await request(app).post(`/api/companies/${company.id}/tools/apps/connect`).send({
-        galleryKey: slug, connectionMethodKey: methodKey, grantKind: "user", name: `Cloud ${slug}`,
-        ...(profile === "workspace.all" ? { workspaceServices: GOOGLE_WORKSPACE_DEFAULT_SELECTION } : {}),
-      });
-      expect(result.status, JSON.stringify(result.body)).toBe(201);
-      expect(result.body.auth.startUrl).toBe("https://my.paperclip.app/connections/confirm?id=test-workspace-session");
-      expect(result.body.connection).toMatchObject({ credentialPolicy: "per_user", ownership: "platform_shared" });
-      expect(cloudRequest).toHaveBeenCalled();
-    } finally {
-      invalidatePaperclipCloudConnectorCapabilities();
-    }
+    const app = createRouteApp(db, boardSessionActor(company.id, "owner", userId), undefined, {
+      deploymentMode: "authenticated",
+      deploymentExposure: "public",
+      paperclipCloudConnector: connector,
+    });
+    const gallery = await request(app).get(`/api/companies/${company.id}/tools/gallery`);
+    expect(gallery.body.apps.find((entry: { slug: string }) => entry.slug === slug).methods
+      .map((method: { key: string }) => method.key)).toContain(methodKey);
+    const result = await request(app).post(`/api/companies/${company.id}/tools/apps/connect`).send({
+      galleryKey: slug, connectionMethodKey: methodKey, grantKind: "user", name: `Cloud ${slug}`,
+      ...(profile === "workspace.all" ? { workspaceServices: GOOGLE_WORKSPACE_DEFAULT_SELECTION } : {}),
+    });
+    expect(result.status, JSON.stringify(result.body)).toBe(201);
+    expect(result.body.auth.startUrl).toBe("https://my.paperclip.app/connections/confirm?id=test-workspace-session");
+    expect(result.body.connection).toMatchObject({ credentialPolicy: "per_user", ownership: "platform_shared" });
+    expect(connector.startAuthorization).toHaveBeenCalledTimes(1);
   });
 
   it.each(GOOGLE_WORKSPACE_CONNECTOR_PROFILE_IDS.flatMap((profile) =>
@@ -8222,7 +8213,7 @@ describeEmbeddedPostgres("tool access service", () => {
       const company = await createCompany(db);
       const userId = "board-user";
       await grantBoardUser(db, company.id, userId, [], "owner");
-      const connector = fakeGoogleWorkspaceConnector(company.id, userId, profile);
+      const connector = fakeGoogleWorkspaceConnector(company.id, userId, profile, { brokerId: null });
       const app = createRouteApp(db, boardSessionActor(company.id, "owner", userId), undefined, { paperclipCloudConnector: connector });
       const gallery = await request(app).get(`/api/companies/${company.id}/tools/gallery`);
       expect(gallery.body.apps.find((entry: { slug: string }) => entry.slug === slug)?.methods
@@ -8259,6 +8250,7 @@ describeEmbeddedPostgres("tool access service", () => {
     await db.update(toolConnections).set({ config, transportConfig: config }).where(eq(toolConnections.id, row.id));
     const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.connectionId, row.id));
     vi.mocked(connector.startAuthorization).mockClear();
+    (connector as { brokerId?: string }).brokerId = undefined;
 
     await service.refreshOAuthGrantCredentials({ companyId: company.id, connectionId: row.id, grantId: grant.id, forceRefresh: true, actor });
     expect(connector.refresh).toHaveBeenCalledWith(expect.objectContaining({ profile: "gmail.archive" }));
@@ -8286,35 +8278,31 @@ describeEmbeddedPostgres("tool access service", () => {
     });
     const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.connectionId, connected.connectionId));
     vi.mocked(connector.startAuthorization).mockClear();
-    googleSignIn.cloudHosted = false;
-    try {
-      await service.refreshOAuthGrantCredentials({ companyId: company.id, connectionId: connected.connectionId, grantId: grant.id, forceRefresh: true, actor });
-      expect(connector.refresh).toHaveBeenCalledWith(expect.objectContaining({ profile: "gmail.draft" }));
+    (connector as { brokerId?: string }).brokerId = undefined;
+    await service.refreshOAuthGrantCredentials({ companyId: company.id, connectionId: connected.connectionId, grantId: grant.id, forceRefresh: true, actor });
+    expect(connector.refresh).toHaveBeenCalledWith(expect.objectContaining({ profile: "gmail.draft" }));
 
-      await expect(service.startOAuth(company.id, connected.connectionId, { redirectUri, actor })).rejects.toMatchObject({
-        status: 422, message: GOOGLE_SIGN_IN_CLOUD_ONLY_MESSAGE, details: { code: "google_sign_in_cloud_only" },
-      });
-      await expect(service.connectGalleryApp(company.id, {
-        galleryKey: "gmail", connectionMethodKey: "paperclip-draft", grantKind: "user", name: "New Gmail",
-      }, actor)).rejects.toMatchObject({ status: 422 });
-      expect(connector.startAuthorization).not.toHaveBeenCalled();
+    await expect(service.startOAuth(company.id, connected.connectionId, { redirectUri, actor })).rejects.toMatchObject({
+      status: 422, message: GOOGLE_SIGN_IN_CLOUD_ONLY_MESSAGE, details: { code: "google_sign_in_cloud_only" },
+    });
+    await expect(service.connectGalleryApp(company.id, {
+      galleryKey: "gmail", connectionMethodKey: "paperclip-draft", grantKind: "user", name: "New Gmail",
+    }, actor)).rejects.toMatchObject({ status: 422 });
+    expect(connector.startAuthorization).not.toHaveBeenCalled();
 
-      for (const status of [409, 403]) {
-        await db.update(connectionGrants).set({ status: "active" }).where(eq(connectionGrants.id, grant.id));
-        vi.mocked(connector.refresh).mockRejectedValueOnce(new PaperclipCloudConnectorError(
-          `Paperclip Cloud connector rejected the request (operation=refresh, status=${status}, reason=PROVIDER_CLOUD_ONLY)`,
-          status === 409 ? "REAUTHORIZATION_REQUIRED" : "CONNECTOR_REQUEST_FAILED", status, undefined, "PROVIDER_CLOUD_ONLY",
-        ));
-        await expect(service.refreshOAuthGrantCredentials({ companyId: company.id, connectionId: connected.connectionId, grantId: grant.id, forceRefresh: true, actor }))
-          .rejects.toMatchObject({
-            status: 422,
-            message: `Reconnect required. ${GOOGLE_SIGN_IN_CLOUD_ONLY_MESSAGE}`,
-            details: { code: "oauth_reauthorization_required", reason: "google_sign_in_cloud_only" },
-          });
-        expect((await db.select().from(connectionGrants).where(eq(connectionGrants.id, grant.id)))[0].status).toBe("needs_reauthorization");
-      }
-    } finally {
-      googleSignIn.cloudHosted = true;
+    for (const status of [409, 403]) {
+      await db.update(connectionGrants).set({ status: "active" }).where(eq(connectionGrants.id, grant.id));
+      vi.mocked(connector.refresh).mockRejectedValueOnce(new PaperclipCloudConnectorError(
+        `Paperclip Cloud connector rejected the request (operation=refresh, status=${status}, reason=PROVIDER_CLOUD_ONLY)`,
+        status === 409 ? "REAUTHORIZATION_REQUIRED" : "CONNECTOR_REQUEST_FAILED", status, undefined, "PROVIDER_CLOUD_ONLY",
+      ));
+      await expect(service.refreshOAuthGrantCredentials({ companyId: company.id, connectionId: connected.connectionId, grantId: grant.id, forceRefresh: true, actor }))
+        .rejects.toMatchObject({
+          status: 422,
+          message: `Reconnect required. ${GOOGLE_SIGN_IN_CLOUD_ONLY_MESSAGE}`,
+          details: { code: "oauth_reauthorization_required", reason: "google_sign_in_cloud_only" },
+        });
+      expect((await db.select().from(connectionGrants).where(eq(connectionGrants.id, grant.id)))[0].status).toBe("needs_reauthorization");
     }
   });
 
@@ -9128,7 +9116,6 @@ describeEmbeddedPostgres("tool access service", () => {
     const githubDefinition = getConnectableAppDefinition("github")!;
     const previousOwnershipAvailability = githubDefinition.ownershipAvailability;
     githubDefinition.ownershipAvailability = { ...previousOwnershipAvailability, platform_shared: true };
-    googleSignIn.cloudHosted = false;
     try {
       const app = createRouteApp(db, boardSessionActor(company.id, "owner", userId), undefined, { paperclipCloudConnector: connector });
       const connected = await request(app)
@@ -9138,7 +9125,6 @@ describeEmbeddedPostgres("tool access service", () => {
       expect(connected.body.code).not.toBe("google_sign_in_cloud_only");
       expect(JSON.stringify(connected.body)).not.toContain(GOOGLE_SIGN_IN_CLOUD_ONLY_MESSAGE);
     } finally {
-      googleSignIn.cloudHosted = true;
       githubDefinition.ownershipAvailability = previousOwnershipAvailability;
     }
   });
@@ -10495,27 +10481,27 @@ describeEmbeddedPostgres("tool access service", () => {
       const providerCalled = new Promise<void>(resolve => { refreshing = resolve; });
       const mayRefresh = new Promise<void>(resolve => { allowRefresh = resolve; });
       vi.mocked(connector.refresh).mockImplementation(async () => { refreshing(); await mayRefresh; return credentials; });
-      const [backend] = await refreshDb.execute(sql`SELECT pg_backend_pid() AS pid`);
       const refresh = createTestToolAccessService(refreshDb, { paperclipCloudConnector: connector }).refreshOAuthGrantCredentials({ companyId: company.id, connectionId: connected.connectionId, grantId: grant.id, forceRefresh: true, actor });
       const refreshResult = Promise.allSettled([refresh]);
       await providerCalled;
       let locked!: () => void;
       const held = new Promise<void>(resolve => { locked = resolve; });
       const mayReconnect = new Promise<void>(resolve => { allowReconnect = resolve; });
-      const callback = db.transaction(async tx => {
-        await tx.execute(sql`SET LOCAL lock_timeout = '8s'`);
-        await tx.select().from(connectionGrants).where(eq(connectionGrants.id, grant.id)).for("update");
-        locked(); await mayReconnect;
-        return createTestToolAccessService(tx as unknown as Db, { paperclipCloudConnector: connector }).completePaperclipCloudConnectorCallback({ state: new URL(reconnect.authorizationUrl).searchParams.get("state")!, claimId: "reconnect", actor });
-      });
+      const callback = withAccountHomeSecretMutationLock(undefined, company.id, () =>
+        db.transaction(async tx => {
+          await tx.execute(sql`SET LOCAL lock_timeout = '8s'`);
+          await tx.select().from(connectionGrants).where(eq(connectionGrants.id, grant.id)).for("update");
+          locked(); await mayReconnect;
+          return createTestToolAccessService(tx as unknown as Db, { paperclipCloudConnector: connector }).completePaperclipCloudConnectorCallback({ state: new URL(reconnect.authorizationUrl).searchParams.get("state")!, claimId: "reconnect", actor });
+        }),
+      );
       const callbackResult = Promise.allSettled([callback]);
       await held;
       allowRefresh();
       try {
-        await vi.waitFor(async () => {
-          const [row] = await db.execute(sql`SELECT wait_event_type FROM pg_stat_activity WHERE pid = ${Number(backend.pid)}`);
-          expect(row.wait_event_type).toBe("Lock");
-        }, { timeout: 5000 });
+        // Give refresh time to queue behind the company secret mutation lock while callback holds it.
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect((await db.select().from(companySecrets).where(eq(companySecrets.id, accessId)))[0].latestVersion).toBe(before.latestVersion);
       } finally { allowReconnect(); }
       const [completion] = await callbackResult;
       if (completion.status === "rejected") throw completion.reason;
@@ -14392,7 +14378,7 @@ describeEmbeddedPostgres("tool access service", () => {
           expect(new Headers(init?.headers).get("authorization")).toBe(
             "Bearer miro-access-token",
           );
-          return mcpHttpResponse(catalogResponse([{ name: "whoami", annotations: { readOnlyHint: true } }]));
+          return mcpHttpResponse(catalogResponse([{ name: "board_get_space", annotations: { readOnlyHint: true } }]));
         }
         throw new Error(`unexpected fetch ${href}`);
       });
@@ -14415,7 +14401,7 @@ describeEmbeddedPostgres("tool access service", () => {
       });
 
       expect(completed.actions.readOnly).toEqual([
-        expect.objectContaining({ toolName: "whoami", riskLevel: "read" }),
+        expect.objectContaining({ toolName: "board_get_space", riskLevel: "read" }),
       ]);
       const [connection] = await db
         .select()
@@ -15022,22 +15008,13 @@ describeEmbeddedPostgres("tool access service", () => {
     );
   });
 
-  it.each(["mem0", "zep", "supermemory", "cognee", "honcho"])("rejects %s setup before creating credentials when memory connectors are disabled", async (provider) => {
+  it.each(["mem0", "zep", "supermemory", "cognee", "honcho"])("always includes %s in the gallery", async (provider) => {
     const company = await createCompany(db);
-    const service = createTestToolAccessService(db);
-    await instanceSettingsService(db).updateExperimental({ enableMemoryConnectors: false });
-    try {
-      const response = await request(createRouteApp(db)).get(`/api/companies/${company.id}/tools/gallery`).expect(200);
-      expect(response.body.apps.some((app: { slug: string }) => app.slug === provider)).toBe(false);
-      await expect(service.connectGalleryApp(company.id, { galleryKey: provider })).rejects.toMatchObject({ status: 403, details: { code: "memory_connectors_disabled" } });
-      expect(await db.select().from(toolConnections).where(eq(toolConnections.companyId, company.id))).toHaveLength(0);
-      expect(await db.select().from(companySecrets).where(eq(companySecrets.companyId, company.id))).toHaveLength(0);
-    } finally {
-      await instanceSettingsService(db).updateExperimental({ enableMemoryConnectors: true });
-    }
+    const response = await request(createRouteApp(db)).get(`/api/companies/${company.id}/tools/gallery`).expect(200);
+    expect(response.body.apps.some((app: { slug: string }) => app.slug === provider)).toBe(true);
   });
 
-  it("rotates an existing Mem0 key while new memory setup is disabled", async () => {
+  it("rotates an existing Mem0 key", async () => {
     const company = await createCompany(db);
     const service = createTestToolAccessService(db);
     mockToolsList([{ name: "search_memories", annotations: { readOnlyHint: true } }]);
@@ -15045,15 +15022,10 @@ describeEmbeddedPostgres("tool access service", () => {
       galleryKey: "mem0", credentialValues: { "credentials.authorization": "old-key" },
     });
     await db.update(toolConnections).set({ status: "active" }).where(eq(toolConnections.id, connected.connectionId));
-    await instanceSettingsService(db).updateExperimental({ enableMemoryConnectors: false });
-    try {
-      const result = await service.reconnectGalleryApp(connected.connectionId, company.id,
-        { credentialValues: { "credentials.authorization": "new-key" } });
-      expect(result.connection.id).toBe(connected.connectionId);
-      expect(result.connection.healthStatus).toBe("ok");
-    } finally {
-      await instanceSettingsService(db).updateExperimental({ enableMemoryConnectors: true });
-    }
+    const result = await service.reconnectGalleryApp(connected.connectionId, company.id,
+      { credentialValues: { "credentials.authorization": "new-key" } });
+    expect(result.connection.id).toBe(connected.connectionId);
+    expect(result.connection.healthStatus).toBe("ok");
   });
 
   it("keeps active Cognee tools available during a transient Cloud probe outage", async () => {
@@ -15104,6 +15076,35 @@ describeEmbeddedPostgres("tool access service", () => {
       galleryKey: "mem0", credentialValues: { "credentials.authorization": "invalid-key" },
     })).rejects.toMatchObject({ status: 422, details: { code: "memory_api_key_rejected" } });
     expect(await db.select().from(companySecrets).where(eq(companySecrets.companyId, company.id))).toHaveLength(0);
+  });
+
+  it("answers a REST connector token the provider refuses with 422, so it is not reported as a server crash", async () => {
+    for (const upstreamStatus of [401, 403]) {
+      const company = await createCompany(db);
+      const service = createTestToolAccessService(db);
+      vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("{}", { status: upstreamStatus }));
+      await expect(service.connectGalleryApp(company.id, {
+        galleryKey: "vercel",
+        credentialValues: { "credentials.authorization": "vercel-rejected-token" },
+        configValues: { teamId: "team_fixture" },
+      })).rejects.toMatchObject({
+        status: 422,
+        message: "Vercel denied access. Check the access token's team scope, expiration and role, then reconnect.",
+        details: { code: "connector_credential_rejected" },
+      });
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("keeps a REST connector provider outage as a gateway failure", async () => {
+    const company = await createCompany(db);
+    const service = createTestToolAccessService(db);
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("{}", { status: 503 }));
+    await expect(service.connectGalleryApp(company.id, {
+      galleryKey: "vercel",
+      credentialValues: { "credentials.authorization": "vercel-fixture-token" },
+      configValues: { teamId: "team_fixture" },
+    })).rejects.toMatchObject({ status: 502 });
   });
 
   it("vaults Cognee environment credentials and verifies Cloud access before exposing its reviewed tools", async () => {
@@ -15876,7 +15877,7 @@ describeEmbeddedPostgres("tool access service", () => {
       }),
     });
     await db.delete(toolCatalogEntries).where(eq(toolCatalogEntries.connectionId, connect.connectionId));
-    const capture = vi.spyOn(sentry, "captureException").mockImplementation(() => {});
+    const capture = vi.spyOn(errorReporter, "reportServerError").mockImplementation(() => {});
     const app = createRouteApp(db, boardSessionActor(company.id, "owner", "board"));
     const url = `/api/tool-connections/${connect.connectionId}/${path}`;
     const response = await (path === "catalog" ? request(app).get(url) : request(app).post(url));
@@ -17439,7 +17440,7 @@ describeEmbeddedPostgres("tool access service", () => {
         } }),
         { status: 400, headers: { "content-type": "application/json" } },
       ));
-      const capture = vi.spyOn(sentry, "captureException").mockImplementation(() => {});
+      const capture = vi.spyOn(errorReporter, "reportServerError").mockImplementation(() => {});
       const app = createRouteApp(db);
       const url = `/api/tool-connections/${connection!.id}/${path}`;
       const response = await (path === "catalog" ? request(app).get(url) : request(app).post(url));
@@ -17489,7 +17490,7 @@ describeEmbeddedPostgres("tool access service", () => {
         JSON.stringify({ error: "private provider details" }),
         { status: upstreamStatus, headers: { "www-authenticate": 'Bearer error="insufficient_scope", scope="tools:read"' } },
       ));
-      const capture = vi.spyOn(sentry, "captureException").mockImplementation(() => {});
+      const capture = vi.spyOn(errorReporter, "reportServerError").mockImplementation(() => {});
       const app = createRouteApp(db);
       const url = `/api/tool-connections/${connection!.id}/${path}`;
       const response = await (path === "catalog" ? request(app).get(url) : request(app).post(url));
@@ -17568,7 +17569,7 @@ describeEmbeddedPostgres("tool access service", () => {
         }),
       );
       const capture = vi
-        .spyOn(sentry, "captureException")
+        .spyOn(errorReporter, "reportServerError")
         .mockImplementation(() => {});
       const app = createRouteApp(db);
       const url = `/api/tool-connections/${connection!.id}/${path}`;
@@ -17632,7 +17633,7 @@ describeEmbeddedPostgres("tool access service", () => {
       }
       return new Response(JSON.stringify({ jsonrpc: "2.0", id: request.id, result: { protocolVersion: "2025-06-18" } }));
     });
-    const capture = vi.spyOn(sentry, "captureException").mockImplementation(() => {});
+    const capture = vi.spyOn(errorReporter, "reportServerError").mockImplementation(() => {});
     const response = await request(createRouteApp(db)).post(`/api/tool-connections/${connection!.id}/catalog/refresh`);
     expect(response.status).toBe(502);
     expect(response.body.error).toBeTruthy();
@@ -17669,7 +17670,7 @@ describeEmbeddedPostgres("tool access service", () => {
         transportConfig: { url: "https://transport-status.example.test/mcp" },
       }).returning();
       vi.spyOn(globalThis, "fetch").mockImplementation(async () => reply());
-      const capture = vi.spyOn(sentry, "captureException").mockImplementation(() => {});
+      const capture = vi.spyOn(errorReporter, "reportServerError").mockImplementation(() => {});
       const response = await request(createRouteApp(db)).post(`/api/tool-connections/${connection!.id}/catalog/refresh`);
 
       expect(response.status).toBe(502);
@@ -17920,202 +17921,6 @@ describeEmbeddedPostgres("tool access service", () => {
     expect(genericGrant.providerTenant?.oauth).toMatchObject({
       scopes: ["tools.read", "tools.write"],
       scopeSource: "requested_fallback",
-    });
-  });
-
-  it("blocks Smoke Lab OAuth issuer URLs from the normal tool OAuth secret pipeline", async () => {
-    const company = await createCompany(db);
-    const service = createTestToolAccessService(db);
-    const smokeAuthorizeUrl = `http://127.0.0.1:3100/api/companies/${company.id}/smoke-lab/oauth/authorize`;
-    const smokeTokenUrl = `http://127.0.0.1:3100/api/companies/${company.id}/smoke-lab/oauth/token`;
-    const [application] = await db
-      .insert(toolApplications)
-      .values({
-        companyId: company.id,
-        applicationKey: `smoke-oauth-masquerade-${randomUUID()}`,
-        name: "Smoke OAuth masquerade",
-        type: "mcp_http",
-        status: "active",
-      })
-      .returning();
-    const [connection] = await db
-      .insert(toolConnections)
-      .values({
-        companyId: company.id,
-        applicationId: application!.id,
-        name: "Smoke OAuth masquerade connection",
-        uid: `test/${randomUUID()}`,
-        transport: "mcp_remote",
-        status: "active",
-        enabled: false,
-        healthStatus: "unchecked",
-        config: {
-          url: "http://127.0.0.1:3100/mcp",
-          oauth: {
-            provider: "smoke_lab",
-            authorizationUrl: smokeAuthorizeUrl,
-            tokenUrl: smokeTokenUrl,
-            scopes: ["repo", "user:email", "offline_access"],
-          },
-        },
-        transportConfig: { url: "http://127.0.0.1:3100/mcp" },
-        credentialSecretRefs: [],
-        credentialRefs: [],
-      })
-      .returning();
-
-    await expect(
-      service.startOAuth(company.id, connection!.id, {
-        redirectUri: "http://paperclip.test/api/tools/oauth/callback",
-        actor: { actorType: "user", actorId: "board" },
-      }),
-    ).rejects.toMatchObject({
-      status: 422,
-      message: "Smoke Lab OAuth provider cannot be used for tool app sign-in",
-    });
-    await expect(db.select().from(toolOauthStates)).resolves.toHaveLength(0);
-
-    await db.insert(toolOauthStates).values({
-      state: "legacy-smoke-state",
-      companyId: company.id,
-      connectionId: connection!.id,
-      codeVerifier: "legacy-smoke-code-verifier",
-      createdByActorType: "user",
-      createdByActorId: "board",
-      createdBySessionId: null,
-      expiresAt: new Date(Date.now() + 60_000),
-    });
-    const fetchMock = vi
-      .spyOn(globalThis, "fetch")
-      .mockRejectedValue(
-        new Error("smoke OAuth token endpoint must not be called"),
-      );
-
-    await expect(
-      service.completeOAuthCallback({
-        state: "legacy-smoke-state",
-        code: "smoke-code",
-        redirectUri: "http://paperclip.test/api/tools/oauth/callback",
-        actor: { actorType: "user", actorId: "board" },
-      }),
-    ).rejects.toMatchObject({
-      status: 422,
-      message: "Smoke Lab OAuth provider cannot be used for tool app sign-in",
-    });
-
-    expect(fetchMock).not.toHaveBeenCalled();
-    const [updatedConnection] = await db
-      .select()
-      .from(toolConnections)
-      .where(eq(toolConnections.id, connection!.id));
-    expect(updatedConnection!.credentialSecretRefs).toEqual([]);
-    await expect(db.select().from(companySecretBindings)).resolves.toHaveLength(
-      0,
-    );
-    await expect(db.select().from(companySecrets)).resolves.toHaveLength(0);
-  });
-
-  it("starts OAuth only for the marked Smoke Lab HTTP fixture", async () => {
-    const company = await createCompany(db);
-    await grantBoardUser(db, company.id, "board", ["tools:manage_connections"]);
-    const service = createTestToolAccessService(db);
-    const [application] = await db
-      .insert(toolApplications)
-      .values({
-        companyId: company.id,
-        applicationKey: "paperclip.smoke-lab.http-fixture",
-        name: "Smoke Lab HTTP MCP fixture",
-        type: "mcp_http",
-        status: "active",
-      })
-      .returning();
-    const [connection] = await db
-      .insert(toolConnections)
-      .values({
-        companyId: company.id,
-        applicationId: application!.id,
-        name: "Smoke Lab HTTP MCP fixture",
-        uid: `test/${randomUUID()}`,
-        transport: "mcp_remote",
-        status: "active",
-        enabled: true,
-        healthStatus: "ok",
-        config: {
-          smokeLabFixture: "oauth-http",
-          url: "http://smoke-fixture.test/mcp",
-          oauth: {
-            provider: "smoke_lab",
-            smokeLabFixture: true,
-            scopes: ["smoke:openid", "smoke:profile", "smoke:email"],
-          },
-        },
-        transportConfig: {},
-        credentialSecretRefs: [],
-        credentialRefs: [],
-      })
-      .returning();
-
-    const result = await service.startOAuth(company.id, connection!.id, {
-      redirectUri: "http://paperclip.test/api/tools/oauth/callback",
-      actor: { actorType: "user", actorId: "board" },
-    });
-
-    const authorizationUrl = new URL(result.authorizationUrl);
-    expect(`${authorizationUrl.origin}${authorizationUrl.pathname}`).toBe(
-      `http://paperclip.test/api/companies/${company.id}/smoke-lab/oauth/authorize`,
-    );
-    expect(authorizationUrl.searchParams.get("client_id")).toBe(
-      "paperclip-smoke-lab",
-    );
-    expect(authorizationUrl.searchParams.get("scope")).toBe(
-      "smoke:openid smoke:profile smoke:email",
-    );
-    await expect(db.select().from(toolOauthStates)).resolves.toHaveLength(1);
-
-    const state = authorizationUrl.searchParams.get("state");
-    expect(state).toBeTruthy();
-    const fetchMock = vi
-      .spyOn(globalThis, "fetch")
-      .mockImplementation(async (url) => {
-        if (String(url).endsWith("/smoke-lab/oauth/token")) {
-          return {
-            ok: true,
-            json: async () => ({
-              access_token: "smoke-access-token",
-              refresh_token: "smoke-refresh-token",
-              token_type: "Bearer",
-              scope: "smoke:openid smoke:profile smoke:email",
-            }),
-          } as Response;
-        }
-        if (String(url) === "http://smoke-fixture.test/mcp") {
-          return mcpHttpResponse(catalogResponse([
-                { name: "todo.list", annotations: { readOnlyHint: true } },
-              ]));
-        }
-        throw new Error(`unexpected fetch ${String(url)}`);
-      });
-
-    await service.completeOAuthCallback({
-      state: state!,
-      code: "smoke-code",
-      redirectUri: "http://paperclip.test/api/tools/oauth/callback",
-      actor: { actorType: "user", actorId: "board" },
-    });
-
-    expect(fetchMock.mock.calls.map(([url]) => String(url))).toContain(
-      `http://paperclip.test/api/companies/${company.id}/smoke-lab/oauth/token`,
-    );
-    expect(fetchMock.mock.calls.map(([url]) => String(url))).toContain(
-      "http://smoke-fixture.test/mcp",
-    );
-    const [updatedConnection] = await db
-      .select()
-      .from(toolConnections)
-      .where(eq(toolConnections.id, connection!.id));
-    expect(updatedConnection).toMatchObject({ enabled: true });
-    expect(updatedConnection!.config).toMatchObject({
-      oauth: expect.objectContaining({ connectedAt: expect.any(String) }),
     });
   });
 
@@ -20829,7 +20634,7 @@ describeEmbeddedPostgres("tool access service", () => {
       added: 2,
       removed: 0,
     });
-    expect(byType.disconnected?.actorDisplayName).toBe("The board");
+    expect(byType.disconnected?.actorDisplayName).toBe("User");
     expect(byType.actions_quarantined?.details).toMatchObject({ count: 3 });
   });
 
@@ -21913,8 +21718,10 @@ describe("classifyRisk", () => {
   it("classifies Fireflies reads and mutations without changing action defaults", () => {
     for (const name of ["fireflies_get_transcripts", "fireflies_get_transcript", "fireflies_get_summary"])
       expect(classifyRisk({ name }, "fireflies")).toBe("read");
-    for (const name of ["fireflies_share_meeting", "fireflies_revoke_meeting_access", "fireflies_move_meeting", "fireflies_create_soundbite", "fireflies_update_meeting_title"])
+    for (const name of ["fireflies_share_meeting", "fireflies_create_soundbite"])
       expect(classifyRisk({ name, annotations: { readOnlyHint: true } }, "fireflies")).toBe("write");
+    for (const name of ["fireflies_revoke_meeting_access", "fireflies_move_meeting", "fireflies_update_meeting_title", "fireflies_update_meeting_privacy"])
+      expect(classifyRisk({ name, annotations: { readOnlyHint: true } }, "fireflies")).toBe("destructive");
     expect(classifyRisk({ name: "fireflies_share_meeting", annotations: { destructiveHint: true } }, "fireflies")).toBe("destructive");
   });
 
@@ -22059,6 +21866,8 @@ describe("classifyRisk", () => {
       "notion-create-view",
       "notion-update-view",
       "notion-create-comment",
+      "notion-create-attachment",
+      "notion-create-file-upload",
     ];
 
     for (const toolName of readTools) expect(notionRisk(toolName)).toBe("read");

@@ -26,8 +26,8 @@ list, not a disposition — they are never exposed as tools. See
 [capability disposition](capability-disposition.md) and
 [authorization and exposure](capability-authorization-and-exposure.md).
 
-The catalog holds **40 tools**: 14 always-agent tools and 26 optional tools
-across 10 groups.
+The catalog holds **38 tools**: 14 always-agent tools and 24 optional tools
+across 9 groups.
 
 <!-- These counts are drift-checked against src/tools/capability-semantic-tool-catalog.ts
 by src/catalog/catalog-docs.test.ts; update the catalog, not the numbers. -->
@@ -49,14 +49,13 @@ MCP bridges return direct required-property descriptions with missing-field
 errors, so the caller can correct the request before execution. Validation and
 task permissions still apply to every retry.
 
-### Optional tools (26), by group
+### Optional tools (24), by group
 
 | Group | Tools |
 | --- | --- |
 | discovery | `search_tasks`, `list_agents`, `list_projects`, `list_goals` |
 | delegation_dependencies | `create_task`, `reassign_task`, `set_dependencies` |
 | governance | `list_approvals`, `request_approval`, `decide_approval`, `comment_on_approval` |
-| cases | `list_cases`, `upsert_case` |
 | workspace_runtime | `get_workspace_runtime`, `control_workspace_service` |
 | routines | `list_routines`, `manage_routine` |
 | company_skills | `create_skill`, `update_skill`, `list_company_skills`, `sync_company_skills` |

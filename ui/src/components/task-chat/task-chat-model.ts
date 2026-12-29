@@ -12,9 +12,15 @@
  * inventory for the mapping. No timing/motion values live here — those are
  * CSS motion tokens in ui/src/index.css.
  */
+import type { TaskStatusPresentationInput } from "@/lib/task-status-presentation";
 import type { TaskChatMcpStartupFailure } from "./TaskChatRunHealthBanner";
+import type { TaskChatRecordActivityItem } from "./record-activity-items";
+export type { TaskChatRecordActivityItem };
+import type { TaskChatRoutineEditItem } from "./routine-edit-items";
+export type { TaskChatRoutineEditItem };
 import type {
   Issue,
+  IssueTimer,
   TaskBrowser,
   IssueAttachment,
   IssueCommentMetadata,
@@ -122,8 +128,26 @@ export interface TaskChatTokenUsage {
 }
 
 /** A human/agent/system message bubble. */
+export interface TaskChatReplyTarget {
+  id: string;
+  authorName: string;
+  excerpt: string;
+  preview?: string;
+}
+
+export type TaskChatLinkedTask = Pick<ConversationTaskHandoff, "id" | "issueId" | "identifier" | "title" | "group" | "groupReason">
+  & Partial<TaskStatusPresentationInput> & { status?: ConversationTaskHandoff["status"]; animateEntry?: boolean };
+
 export interface TaskChatMessageItem {
+  startedTasks?: readonly TaskChatLinkedTask[];
+  reportedTasks?: readonly TaskChatLinkedTask[];
+  sourceTask?: TaskChatLinkedTask;
+  replyTo?: TaskChatReplyTarget;
+  reactions?: import("@paperclipai/shared").CommentReaction[];
+  questionReceipt?: import("@paperclipai/shared").AskUserQuestionsInteraction;
   origin?: "comment" | "fast_response";
+  hasContinuation?: boolean;
+  fastReplyText?: string;
   /** Stable UI identity through optimistic acknowledgement; id remains canonical. */
   renderKey?: string;
   id: string;
@@ -142,6 +166,8 @@ export interface TaskChatMessageItem {
   channel?: "progress" | "final" | "unknown";
   /** Transport attribution for an inbound human comment. */
   sourceChannel?: IssueCommentMetadata["sourceChannel"];
+  /** Informational page context attached from Minichat. */
+  pageContext?: IssueCommentMetadata["pageContext"];
   /** Server-derived: this human message asked the assignee's native command (`/swarm`). */
   nativeCommand?: "swarm";
   timestamp?: string;
@@ -572,6 +598,7 @@ export interface TaskChatRunResultItem {
   artifacts: Array<{ kind: string; ref: string; title?: string }>;
   /** Proven by accepted native result and same-run successful terminal events. */
   acceptedResponseWake?: { runId: string; sourceEventId: string };
+  summaryIsReply?: true;
 }
 
 export interface TaskChatRunTerminalItem {
@@ -634,6 +661,8 @@ export type TaskChatTurnChildItem =
 export interface TaskChatTurnItem {
   id: string;
   kind: "turn";
+  /** Heartbeat run that produced this turn, when known. */
+  sourceRunId?: string;
   items: TaskChatTurnChildItem[];
   settled: boolean;
   /** Superseded execution status is omitted; activity remains inspectable. */
@@ -653,6 +682,7 @@ export interface TaskChatTurnItem {
   standaloneHeader?: boolean;
   /** This segment resumes the same native run after a steering input. */
   continuedAfterSteering?: boolean;
+  runActive?: boolean;
   /** The posted reply owns this segment’s final text. */
   hasSavedReply?: boolean;
   /** Inspect the full activity of a compact, saved reply on demand. */
@@ -711,14 +741,24 @@ export interface TaskChatBrowserItem {
   timestamp: string;
 }
 
+export interface TaskChatTimerItem {
+  id: string;
+  kind: "timer";
+  timer: IssueTimer;
+  timestamp: string;
+}
+
 export type TaskChatItem =
   | { id: string; kind: "pending_question"; question: AttentionItem }
   | { id: string; kind: "decision_receipt"; receipt: DecisionHistoryItem }
   | { id: string; kind: "task_handoff"; handoff: ConversationTaskHandoff; animateEntry?: boolean }
   | TaskChatBrowserItem
+  | TaskChatTimerItem
   | TaskChatTaskCreatedItem
   | TaskChatProjectCreatedItem
   | TaskChatSkillCreatedItem
+  | TaskChatRecordActivityItem
+  | TaskChatRoutineEditItem
   | TaskChatMessageItem
   | TaskChatThinkingItem
   | TaskChatToolItem

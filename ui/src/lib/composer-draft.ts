@@ -108,6 +108,7 @@ export interface ComposerSendRequest {
   runSettings?: Record<string, unknown>;
   /** A structured native command ("swarm"), resent unchanged so a retry stays a swarm request. */
   nativeCommand?: "swarm";
+  replyToCommentId?: string;
 }
 
 export interface ComposerDraftSubmission {
@@ -140,8 +141,9 @@ function isNullableString(value: unknown): value is string | null {
 export function isComposerSendRequest(value: unknown): value is ComposerSendRequest {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const row = value as Record<string, unknown>;
-  if (!Object.keys(row).every((key) => ["body", "reopen", "reassignment", "attachmentIds", "runSettings", "nativeCommand"].includes(key))) return false;
+  if (!Object.keys(row).every((key) => ["body", "reopen", "reassignment", "attachmentIds", "runSettings", "nativeCommand", "replyToCommentId"].includes(key))) return false;
   if (typeof row.body !== "string") return false;
+  if (row.replyToCommentId !== undefined && (typeof row.replyToCommentId !== "string" || row.replyToCommentId.length > 128)) return false;
   if (row.nativeCommand !== undefined && row.nativeCommand !== "swarm") return false;
   if (row.reopen !== undefined && typeof row.reopen !== "boolean") return false;
   if (row.reassignment !== undefined) {
@@ -339,7 +341,8 @@ export function loadStructuredDraft<T>(draftKey: string, fallback: T): T {
 export function saveStructuredDraft(draftKey: string, value: unknown) {
   try {
     draftStorage(draftKey).setItem(draftKey, JSON.stringify(value));
+    return true;
   } catch {
-    // Ignore browser storage failures.
+    return false;
   }
 }

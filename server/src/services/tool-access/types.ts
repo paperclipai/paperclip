@@ -22,5 +22,5 @@ export type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
 export type ToolAccessMutationDb = Pick<
   Db | DbTransaction,
-  "select" | "insert" | "update" | "delete"
+  "select" | "insert" | "update" | "delete" | "execute"
 >;

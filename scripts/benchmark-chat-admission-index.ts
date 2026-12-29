@@ -16,11 +16,11 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { caseHandoffs, createDb, issues, startEmbeddedPostgresTestDatabase } from "../packages/db/src/index.js";
+import { createDb, issues, startEmbeddedPostgresTestDatabase } from "../packages/db/src/index.js";
 import { unadmittedChatWakeupCondition } from "../server/src/services/durable-chat-wakeup.js";
 import { seedGitHubReviewWait } from "../server/src/__tests__/helpers/github-review-wait.js";
 
-const { and, eq, inArray, isNull, not, notExists, or, sql: dsql } = createRequire(
+const { and, eq, inArray, isNull, not, or, sql: dsql } = createRequire(
   new URL("../server/package.json", import.meta.url))("drizzle-orm") as typeof import("drizzle-orm");
 
 const size = (name: string, fallback: number) => Number(process.env[name] ?? fallback);
@@ -128,11 +128,7 @@ try {
     eq(issues.companyId, f.companyId), eq(issues.id, issueId), isNull(issues.assigneeUserId),
     inArray(issues.status, ["todo", "in_progress", "in_review"]),
     or(dsql`${issues.assigneeAgentId} is not null`, eq(issues.status, "in_review")),
-    isNull(issues.hiddenAt), not(unadmittedChatWakeupCondition(issues.id, issues.companyId)),
-    notExists(db!.select({ id: caseHandoffs.id }).from(caseHandoffs).where(and(
-      eq(caseHandoffs.companyId, issues.companyId), eq(caseHandoffs.issueId, issues.id),
-      eq(caseHandoffs.destinationKind, "agent"), inArray(caseHandoffs.state, ["awaiting_release", "pending_dispatch"]),
-    ))))).toSQL();
+    isNull(issues.hiddenAt), not(unadmittedChatWakeupCondition(issues.id, issues.companyId)))).toSQL();
   const heldQuery = (issueId: string) => db!.select({ id: issues.id }).from(issues).where(and(
     eq(issues.id, issueId), eq(issues.companyId, f.companyId),
     unadmittedChatWakeupCondition(issues.id, issues.companyId))).limit(1).toSQL();

@@ -78,6 +78,7 @@ import {
   nativePreProviderRetryAfterCleanupStateIsSafe,
   nativeProviderRecoveryEvidence,
 } from "../native-runtime/native-session-executor.js";
+import { PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE } from "../plugin-task-error-codes.js";
 
 import {
   HttpError,
@@ -107,6 +108,74 @@ const FAILED_CHAT_RETRY_DIAGNOSTIC = "This chat request can't be repeated exactl
 const FAILED_CHAT_RETRY_DIAGNOSTICS = [FAILED_CHAT_RETRY_DIAGNOSTIC,
   "The exact failed chat request can no longer be retried safely. Check its current connection, access, and recovery state."];
 export type ChatFailedRetrySource = Awaited<ReturnType<ReturnType<typeof createChatFailedRunRetry>["failedChatRetrySource"]>>;
+
+export function newerAdmittedInboundWakeupQuery(
+  tx: DbOrTransaction,
+  input: {
+    companyId: string;
+    issueId: string;
+    conversationId: string;
+    sourceActionIds: string[];
+    newestSource: Date;
+  },
+) {
+  return tx
+    .select({ id: chatActions.id })
+    .from(chatActions)
+    .where(
+      and(
+        eq(chatActions.companyId, input.companyId),
+        sql`${chatActions.payload}->>'issueId' = ${input.issueId}`,
+        sql`${chatActions.kind} = 'inbound_wakeup'`,
+        eq(chatActions.conversationId, input.conversationId),
+        notInArray(chatActions.id, input.sourceActionIds),
+        gte(chatActions.createdAt, input.newestSource),
+        sql`exists (select 1 from agent_wakeup_requests newer_admission where newer_admission.id = ${chatActions.id}
+          and newer_admission.company_id = ${input.companyId}::uuid and newer_admission.status <> 'skipped')`,
+      ),
+    )
+    .limit(1);
+}
+
+export function admittedInboundWakeupBatchSql(input: {
+  companyId: string;
+  agentId: string;
+  issueId: string;
+  failedRunId: string;
+  wakeupRequestId: string;
+  unbounded?: boolean;
+}) {
+  return sql`select id, comment_id from (
+    select source.id, source.payload->>'commentId' as comment_id
+    from agent_wakeup_requests receipt
+    join chat_actions source on source.id = receipt.id
+    where receipt.company_id = ${input.companyId}::uuid
+      and receipt.agent_id = ${input.agentId}::uuid
+      and receipt.run_id = ${input.failedRunId}::uuid
+      and receipt.run_id is not null
+      and source.company_id = ${input.companyId}::uuid
+      and source.kind = 'inbound_wakeup'
+    union
+    select source.id, source.payload->>'commentId' as comment_id
+    from agent_wakeup_requests receipt
+    join chat_actions source on source.id = receipt.id
+    where receipt.company_id = ${input.companyId}::uuid
+      and receipt.agent_id = ${input.agentId}::uuid
+      and receipt.id = ${input.wakeupRequestId}::uuid
+      and source.company_id = ${input.companyId}::uuid
+      and source.kind = 'inbound_wakeup'
+    union
+    select source.id, source.payload->>'commentId' as comment_id
+    from chat_actions source
+    join agent_wakeup_requests receipt on receipt.id = source.id
+    where source.company_id = ${input.companyId}::uuid
+      and source.payload->>'issueId' = ${input.issueId}
+      and source.kind = 'inbound_wakeup'
+      and receipt.company_id = ${input.companyId}::uuid
+      and receipt.agent_id = ${input.agentId}::uuid
+      and receipt.payload->>'coalescedIntoWakeupRequestId' = ${input.wakeupRequestId}
+  ) admitted ${input.unbounded ? sql`` : sql`limit 51`}`;
+}
 
 type ChatFailedRunRetryOptions = {
   authorizeGitHubTaskRetryBatch: ReturnType<typeof import("./inbound/wakeup-authorization.js").createInboundWakeAuthority>["authorizeGitHubTaskRetryBatch"];
@@ -578,6 +647,7 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
       "provider_session_open_timeout",
       "local_runtime_api_listener_unavailable",
       "runner_ingress_startup_failed",
+      PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE,
     ];
     if (
       !coordinator ||
@@ -1122,16 +1192,15 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
         ],
       });
     }
-    // Include every receipt that fed this run, including a deferred owner's
-    // coalesced children. A mutable latest-comment hint cannot drop a sibling.
     const admittedBatch =
-      pendingSources ? [] : await tx.execute(sql`select source.id, source.payload->>'commentId' as comment_id
-      from agent_wakeup_requests receipt join chat_actions source on source.id = receipt.id
-      where receipt.company_id = ${input.companyId}::uuid and receipt.agent_id = ${input.agentId}::uuid
-        and (receipt.run_id = ${failedRun.id}::uuid or receipt.id = ${failedRun.wakeupRequestId}::uuid
-          or receipt.payload->>'coalescedIntoWakeupRequestId' = ${failedRun.wakeupRequestId})
-        and source.company_id = ${input.companyId}::uuid and source.kind = 'inbound_wakeup'
-        ${selectedInput ? sql`` : sql`limit 51`}`);
+      pendingSources ? [] : await tx.execute(admittedInboundWakeupBatchSql({
+        companyId: input.companyId,
+        agentId: input.agentId,
+        issueId: issue.id,
+        failedRunId: failedRun.id,
+        wakeupRequestId: failedRun.wakeupRequestId,
+        unbounded: Boolean(selectedInput),
+      }));
     if (
       !pendingSources && (admittedBatch.length !== commentIds.length ||
       admittedBatch.some(
@@ -1145,7 +1214,7 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
       .where(
         and(
           eq(chatActions.companyId, input.companyId),
-          eq(chatActions.kind, "inbound_wakeup"),
+          sql`${chatActions.kind} = 'inbound_wakeup'`,
           sql`${chatActions.payload}->>'issueId' = ${issue.id}`,
           inArray(
             sql<string>`${chatActions.payload}->>'commentId'`,
@@ -1202,17 +1271,9 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
     const deliveriesById = new Map(deliveries.map(delivery => [delivery.id, delivery]));
     const commentsById = new Map(comments.map(comment => [comment.id, comment]));
     const receiptsById = new Map(receipts.map(receipt => [receipt.id, receipt]));
-    const lifecycleRows = await tx.select({
-      target: sql<string>`${chatDeliveries.normalizedEvent}->'message'->>'targetProviderEventId'`,
-      context: sql<Record<string, unknown>>`${chatDeliveries.normalizedEvent}->'runtimeContext'`,
-    }).from(chatDeliveries).where(and(eq(chatDeliveries.companyId, input.companyId),
-      eq(chatDeliveries.endpointId, first.endpointId),
-      or(isNull(chatDeliveries.conversationId), eq(chatDeliveries.conversationId, first.conversationId)),
-      ne(chatDeliveries.state, "filtered"), inArray(chatDeliveries.eventKind, ["message_updated", "message_deleted", "message_restored"]),
-      inArray(sql<string>`${chatDeliveries.normalizedEvent}->'message'->>'targetProviderEventId'`, deliveries.map(delivery => delivery.providerEventId))));
     const lifecycleKey = (target: string, context: Record<string, unknown> | null) =>
       JSON.stringify([target, Object.entries(context ?? {}).sort(([left], [right]) => left.localeCompare(right))]);
-    const invalidated = new Set(lifecycleRows.map(row => lifecycleKey(row.target, row.context)));
+    let invalidated: Set<string> | null = null;
     const batch = reauthorization ? await authorizeGitHubTaskRetryBatch(tx, ordered, {
       nonblocking: true, terminal: input.publication === true, taskRetry: reauthorization,
       ...endpointContention,
@@ -1258,6 +1319,17 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
           JSON.stringify(lifecycleRuntimeFence(destination.delivery))
       )
         throw failedChatRetryDenied();
+      if (!invalidated) {
+        const lifecycleRows = await tx.select({
+          target: sql<string>`${chatDeliveries.normalizedEvent}->'message'->>'targetProviderEventId'`,
+          context: sql<Record<string, unknown>>`${chatDeliveries.normalizedEvent}->'runtimeContext'`,
+        }).from(chatDeliveries).where(and(eq(chatDeliveries.companyId, input.companyId),
+          eq(chatDeliveries.endpointId, first.endpointId),
+          or(isNull(chatDeliveries.conversationId), eq(chatDeliveries.conversationId, first.conversationId)),
+          ne(chatDeliveries.state, "filtered"), inArray(chatDeliveries.eventKind, ["message_updated", "message_deleted", "message_restored"]),
+          inArray(sql<string>`${chatDeliveries.normalizedEvent}->'message'->>'targetProviderEventId'`, deliveries.map(d => d.providerEventId))));
+        invalidated = new Set(lifecycleRows.map(row => lifecycleKey(row.target, row.context)));
+      }
       if (invalidated.has(lifecycleKey(delivery.providerEventId, lifecycleRuntimeFence(delivery)))) throw failedChatRetryDenied();
       if (!receipt) throw failedChatRetryDenied();
       assertFailedRetryReceipt(
@@ -1333,30 +1405,21 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
       });
     }
     if (!destination) throw failedChatRetryDenied();
-    const newestSource = ordered.reduce(
-      (latest, action) =>
-        action.createdAt > latest ? action.createdAt : latest,
-      first.createdAt,
-    );
-    const [newer] = await tx
-      .select({ id: chatActions.id })
-      .from(chatActions)
-      .where(
-        and(
-          eq(chatActions.companyId, input.companyId),
-          eq(chatActions.conversationId, first.conversationId),
-          eq(chatActions.kind, "inbound_wakeup"),
-          notInArray(
-            chatActions.id,
-            ordered.map((action) => action.id),
-          ),
-          gte(chatActions.createdAt, newestSource),
-          sql`exists (select 1 from agent_wakeup_requests newer_admission where newer_admission.id = ${chatActions.id}
-        and newer_admission.company_id = ${input.companyId}::uuid and newer_admission.status <> 'skipped')`,
-        ),
-      )
-      .limit(1);
-    if (newer && !input.publication) throw failedChatRetryDenied();
+    if (!input.publication) {
+      const newestSource = ordered.reduce(
+        (latest, action) =>
+          action.createdAt > latest ? action.createdAt : latest,
+        first.createdAt,
+      );
+      const [newer] = await newerAdmittedInboundWakeupQuery(tx, {
+        companyId: input.companyId,
+        issueId: issue.id,
+        conversationId: first.conversationId,
+        sourceActionIds: ordered.map((action) => action.id),
+        newestSource,
+      });
+      if (newer) throw failedChatRetryDenied();
+    }
     const scope = {
       failedRunId: failedRun.id,
       sourceWakeupRequestId: failedRun.wakeupRequestId,

@@ -1,0 +1,89 @@
+{
+  "schemaVersion": 1,
+  "slug": "uptimerobot",
+  "name": "UptimeRobot",
+  "description": "Connect UptimeRobot to inspect uptime monitors, alert contacts, status pages, and create, pause, resume, or delete monitors.",
+  "categories": [
+    "developer",
+    "analytics"
+  ],
+  "branding": {
+    "logoUrl": "/brands/apps/uptimerobot.png"
+  },
+  "urlPatterns": [
+    "https://dashboard.uptimerobot.com/*",
+    "https://uptimerobot.com/*",
+    "https://stats.uptimerobot.com/*"
+  ],
+  "docsUrl": "https://uptimerobot.com/api/",
+  "tags": [
+    "monitoring",
+    "uptime",
+    "alerts",
+    "status-page",
+    "observability",
+    "rest"
+  ],
+  "agentInstructions": {
+    "id": "uptimerobot-default-v1",
+    "version": 1,
+    "title": "UptimeRobot agent instructions",
+    "text": "Before creating, editing, or deleting an UptimeRobot monitor, inspect existing monitors (`uptimerobot_list_monitors`) and account limits (`uptimerobot_get_account_details`) first to avoid duplicate monitors or accidental deletion. If a write call returns an error or `uptimerobot_outcome_unknown`, re-check `uptimerobot_list_monitors` before retrying."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://uptimerobot.com/api/",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "uptimerobot_get_account_details",
+      "uptimerobot_list_monitors",
+      "uptimerobot_list_alert_contacts",
+      "uptimerobot_list_status_pages"
+    ],
+    "write": [
+      "uptimerobot_create_monitor",
+      "uptimerobot_edit_monitor"
+    ],
+    "destructive": [
+      "uptimerobot_delete_monitor"
+    ]
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Main API Key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect UptimeRobot with a vaulted Main API key over Paperclip's reviewed UptimeRobot REST v2 adapter.",
+      "defaults": {
+        "serverUrl": "https://api.uptimerobot.com/v2"
+      },
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "UptimeRobot Main API Key",
+          "type": "password",
+          "secret": true,
+          "required": true,
+          "placeholder": "u1234567-...",
+          "helperMd": "Create or copy your Main API key in UptimeRobot under Integrations & API → API → Main API Key (https://dashboard.uptimerobot.com/integrations)."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "guidanceMd": "Copy your Main API key from [UptimeRobot Integrations & API](https://dashboard.uptimerobot.com/integrations) and paste it below. Paperclip stores the key in the encrypted vault and authenticates requests to `https://api.uptimerobot.com/v2`.",
+      "consoleLinks": {
+        "docs": "https://uptimerobot.com/api/",
+        "keys": "https://dashboard.uptimerobot.com/integrations"
+      },
+      "riskTier": "S4"
+    }
+  ]
+}

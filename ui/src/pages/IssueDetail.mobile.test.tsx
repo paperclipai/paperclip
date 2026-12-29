@@ -103,11 +103,36 @@ const CHAT_ISSUE: Issue = {
 };
 
 const testState = vi.hoisted(() => ({
+  isMobile: true,
   issue: null as Issue | null,
   issuesByRef: {} as Record<string, Issue>,
+  chatBinding: null as Record<string, unknown> | null,
   onPostComment: null as ((pathname: string, init?: RequestInit) => Promise<Response> | Response) | null,
   onPatchIssue: null as ((pathname: string, init?: RequestInit) => Promise<Response> | Response) | null,
 }));
+
+const stableMocks = vi.hoisted(() => {
+  const companyId = "company-1";
+  const selectedCompany = { id: companyId, name: "Paperclip", issuePrefix: "PAP" };
+  const companies = [selectedCompany];
+  return {
+    setSidebarOpen: vi.fn(),
+    toggleSidebar: vi.fn(),
+    companyContext: {
+      selectedCompanyId: companyId,
+      selectedCompany,
+      companies,
+      setSelectedCompanyId: vi.fn(),
+    },
+    optionalCompanyContext: {
+      selectedCompanyId: companyId,
+      selectedCompany,
+      companies,
+    },
+    pluginSlots: { slots: [] },
+    pluginLaunchers: { launchers: [] },
+  };
+});
 
 vi.mock("../components/MarkdownEditor", () => {
   const MarkdownEditor = forwardRef(function MockMarkdownEditor(
@@ -143,25 +168,16 @@ vi.mock("../components/MarkdownEditor", () => {
 
 vi.mock("../context/SidebarContext", () => ({
   useSidebar: () => ({
-    isMobile: true,
+    isMobile: testState.isMobile,
     sidebarOpen: false,
-    setSidebarOpen: vi.fn(),
-    toggleSidebar: vi.fn(),
+    setSidebarOpen: stableMocks.setSidebarOpen,
+    toggleSidebar: stableMocks.toggleSidebar,
   }),
 }));
 
 vi.mock("../context/CompanyContext", () => ({
-  useCompany: () => ({
-    selectedCompanyId: COMPANY_ID,
-    selectedCompany: { id: COMPANY_ID, name: "Paperclip", issuePrefix: "PAP" },
-    companies: [{ id: COMPANY_ID, name: "Paperclip", issuePrefix: "PAP" }],
-    setSelectedCompanyId: vi.fn(),
-  }),
-  useOptionalCompany: () => ({
-    selectedCompanyId: COMPANY_ID,
-    selectedCompany: { id: COMPANY_ID, name: "Paperclip", issuePrefix: "PAP" },
-    companies: [{ id: COMPANY_ID, name: "Paperclip", issuePrefix: "PAP" }],
-  }),
+  useCompany: () => stableMocks.companyContext,
+  useOptionalCompany: () => stableMocks.optionalCompanyContext,
 }));
 
 vi.mock("../context/LiveUpdatesProvider", async (importOriginal) => {
@@ -195,13 +211,13 @@ vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
 }));
 
 vi.mock("@/plugins/slots", () => ({
-  usePluginSlots: () => ({ slots: [] }),
+  usePluginSlots: () => stableMocks.pluginSlots,
   PluginSlotOutlet: () => null,
   PluginSlotMount: () => null,
 }));
 
 vi.mock("@/plugins/launchers", () => ({
-  usePluginLaunchers: () => ({ launchers: [] }),
+  usePluginLaunchers: () => stableMocks.pluginLaunchers,
   PluginLauncherOutlet: () => null,
 }));
 
@@ -254,10 +270,10 @@ function installMockFetch() {
       });
 
     if (pathname === "/api/auth/get-session") {
-      return json({ session: { id: "session-1", userId: "user-1" }, user: { id: "user-1", email: "riley@example.com", name: "Riley Board", image: null }, sentryDsn: null });
+      return json({ session: { id: "session-1", userId: "user-1" }, user: { id: "user-1", email: "riley@example.com", name: "Riley Board", image: null } });
     }
     if (pathname === "/api/instance/settings/experimental") {
-      return json({ enableStreamlinedUi: true, enableAgentChat: true });
+      return json({ enableStreamlinedUi: true, enableAgentChat: true, enableChatConnectors: true });
     }
     if (pathname === "/api/workspace-preferences/me") {
       return json({ userId: "user-1", coordinatorWorkspaceEnabled: false, updatedAt: null });
@@ -320,6 +336,9 @@ function installMockFetch() {
         headers: { "Content-Type": "application/json" },
       });
     }
+    if (/^\/api\/issues\/[^/]+\/chat-binding$/.test(pathname)) {
+      return json(testState.chatBinding);
+    }
     if (/^\/api\/issues\/[^/]+\/(active-run|runner-goal)$/.test(pathname)) {
       return json(null);
     }
@@ -346,7 +365,9 @@ describe("IssueDetail & AgentChat mobile parity", () => {
     resetRecentTasksForTests();
     testState.issue = BASE_ISSUE;
     testState.issuesByRef = {};
+    testState.chatBinding = null;
     testState.onPostComment = null;
+    testState.isMobile = true;
     testState.onPatchIssue = null;
     restoreFetch = installMockFetch();
     if (!globalThis.ResizeObserver) {
@@ -899,5 +920,134 @@ describe("IssueDetail & AgentChat mobile parity", () => {
     });
     await flush();
     expect(document.activeElement).toBe(note);
+  });
+
+  it("renders the external connection banner once inside the scrollable thread header on mobile and preserves unsent drafts across breakpoint changes", async () => {
+    testState.chatBinding = {
+      endpointId: "endpoint-gh",
+      provider: "github",
+      botLabel: "Paperclip",
+      externalLabel: "paperclipai/paperclip",
+      externalUrl: "https://github.com/paperclipai/paperclip/pull/24464",
+      conversationId: "conv-gh",
+      publicationState: null,
+      assignedAgentLocked: true,
+    };
+
+    const renderPage = () => (
+      <Harness initialEntry="/PAP/issues/PAP-6794">
+        <BreadcrumbBar showPropertiesToggle={false} />
+        <Routes>
+          <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
+        </Routes>
+      </Harness>
+    );
+
+    await act(async () => {
+      root.render(renderPage());
+    });
+    await flush();
+
+    const mobileBanners = container.querySelectorAll('section[aria-label="External conversation"]');
+    const threadHeader = container.querySelector('[data-testid="task-chat-thread-header"]');
+    expect(mobileBanners).toHaveLength(1);
+    expect(threadHeader).not.toBeNull();
+    expect(threadHeader?.contains(mobileBanners[0] ?? null)).toBe(true);
+
+    // Open the composer and type an unsent draft on mobile.
+    const sendButton = Array.from(mobileBanners[0]!.querySelectorAll("button")).find(
+      (btn) => btn.textContent?.trim() === "Send to channel",
+    )!;
+    await act(async () => {
+      sendButton.click();
+    });
+    await flush();
+
+    const mobileTextarea = container.querySelector<HTMLTextAreaElement>("#external-board-update");
+    expect(mobileTextarea).not.toBeNull();
+    const setNativeValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+    await act(async () => {
+      setNativeValue?.call(mobileTextarea, "Draft update before rotation");
+      mobileTextarea!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await flush();
+    expect(mobileTextarea?.value).toBe("Draft update before rotation");
+
+    // Crossing the 768px breakpoint moves the banner out of the thread header without losing the draft.
+    testState.isMobile = false;
+    await act(async () => {
+      root.render(renderPage());
+    });
+    await flush();
+
+    const desktopBanners = container.querySelectorAll('section[aria-label="External conversation"]');
+    const desktopThreadHeader = container.querySelector('[data-testid="task-chat-thread-header"]');
+    expect(desktopBanners).toHaveLength(1);
+    expect(desktopThreadHeader).not.toBeNull();
+    expect(desktopThreadHeader?.contains(desktopBanners[0] ?? null)).toBe(false);
+    const desktopTextarea = container.querySelector<HTMLTextAreaElement>("#external-board-update");
+    expect(desktopTextarea).not.toBeNull();
+    expect(desktopTextarea?.value).toBe("Draft update before rotation");
+  });
+
+  it.each([
+    { label: "mobile", isMobile: true },
+    { label: "desktop", isMobile: false },
+  ])("renders only one working scroll-to-latest button above the composer on $label", async ({ isMobile }) => {
+    testState.isMobile = isMobile;
+    const origInnerHeight = window.innerHeight;
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 500 });
+    const scrollHeightSpy = vi.spyOn(document.documentElement, "scrollHeight", "get").mockReturnValue(2000);
+
+    try {
+      await act(async () => {
+        root.render(
+          <Harness initialEntry="/PAP/issues/PAP-6794">
+            <main id="main-content" style={{ overflowY: isMobile ? "visible" : "auto" }}>
+              <Routes>
+                <Route path="/:companyPrefix/issues/:issueId" element={<IssueDetail />} />
+              </Routes>
+            </main>
+          </Harness>,
+        );
+      });
+      await flush();
+
+      const main = document.getElementById("main-content")!;
+      Object.defineProperty(main, "clientHeight", { configurable: true, value: 500 });
+      Object.defineProperty(main, "scrollHeight", { configurable: true, value: 2000 });
+      await act(async () => {
+        main.dispatchEvent(new Event("scroll"));
+        window.dispatchEvent(new Event("scroll"));
+      });
+      await flush();
+
+      const scroller = container.querySelector<HTMLElement>('[data-testid="task-chat-scroller"]');
+      expect(scroller).not.toBeNull();
+      Object.defineProperty(scroller!, "clientHeight", { configurable: true, value: 300 });
+      Object.defineProperty(scroller!, "scrollHeight", { configurable: true, value: 1400 });
+      scroller!.scrollTop = 0;
+      await act(async () => {
+        scroller!.dispatchEvent(new Event("scroll"));
+      });
+      await flush();
+
+      const scrollButtons = document.querySelectorAll<HTMLButtonElement>(
+        'button[aria-label="Scroll to latest"], button[aria-label="Scroll to bottom"]',
+      );
+      expect(scrollButtons).toHaveLength(1);
+      expect(scrollButtons[0]!.getAttribute("aria-label")).toBe("Scroll to latest");
+
+      const dock = container.querySelector('[data-testid="task-chat-composer-dock"]');
+      expect(dock?.querySelector('button[aria-label="Scroll to bottom"]')).toBeNull();
+
+      await act(async () => {
+        scrollButtons[0]!.click();
+      });
+      expect(scroller!.scrollTop).toBe(1400);
+    } finally {
+      scrollHeightSpy.mockRestore();
+      Object.defineProperty(window, "innerHeight", { configurable: true, value: origInnerHeight });
+    }
   });
 });

@@ -28,6 +28,7 @@ export function useCoordinatorWorkspaceEnabled() {
     queryKey: queryKeys.workspacePreferences.mine(userId),
     queryFn: () => workspacePreferencesApi.get(),
     enabled: contextClient != null && !!userId,
+    refetchOnWindowFocus: false,
   }, contextClient && sessionBootstrap && bootstrapPreference
     ? { identity: sessionBootstrap, data: bootstrapPreference, updatedAt: bootstrapUpdatedAt }
     : undefined, client);

@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "@/api/client";
 import { ApiUnavailableError } from "@/api/response";
 import { createConnectivityStore, type ConnectivityStore, type ProbeResult } from "./connectivity";
+import { queryKeys } from "./queryKeys";
 import {
   bindConnectivity,
   createAppQueryClient,
@@ -70,6 +71,36 @@ describe("retry policy", () => {
     expect(shouldReportQueryError(gatewayDown())).toBe(false);
     expect(shouldReportQueryError(new TypeError("Failed to fetch"))).toBe(false);
     expect(shouldReportQueryError(new ApiError("Not found", 404, null))).toBe(false);
+  });
+
+  it("does not report a remote MCP app's own failure answer, which Paperclip relays as a structured 502", () => {
+    const remoteFailure = (status: number) => new ApiError(`Remote app returned HTTP ${status}`, 502, {
+      error: `Remote app returned HTTP ${status}`,
+      details: { code: "mcp_remote_http_error", status },
+    });
+    for (const status of [500, 502, 503, 504, 408, 425, 429]) {
+      expect(shouldReportQueryError(remoteFailure(status))).toBe(false);
+    }
+    for (const status of [401, 403, 404, 405]) {
+      expect(shouldReportQueryError(remoteFailure(status))).toBe(false);
+    }
+    // A remote answer that suggests Paperclip sent a bad request still reports.
+    expect(shouldReportQueryError(remoteFailure(400))).toBe(true);
+    expect(shouldReportQueryError(remoteFailure(422))).toBe(true);
+    // Without the upstream status, or from another upstream code, it still reports.
+    expect(shouldReportQueryError(new ApiError("Remote app returned HTTP 500", 502, {
+      error: "Remote app returned HTTP 500",
+      details: { code: "mcp_remote_http_error" },
+    }))).toBe(true);
+    expect(shouldReportQueryError(new ApiError("Registration failed", 502, {
+      error: "Registration failed",
+      details: { code: "oauth_dynamic_client_registration_failed", status: 500 },
+    }))).toBe(true);
+    // A forged code on a non-502 response is not an upstream relay.
+    expect(shouldReportQueryError(new ApiError("boom", 500, {
+      error: "boom",
+      details: { code: "mcp_remote_http_error", status: 500 },
+    }))).toBe(true);
   });
 });
 
@@ -144,18 +175,44 @@ describe("createAppQueryClient", () => {
     unsubscribe();
   });
 
-  it("refreshes active queries once on recovery", async () => {
+  it("refreshes active reconciled queries once on recovery while skipping live-event-free queries", async () => {
     const queryFn = vi.fn(async () => "ok");
+    const settingsFn = vi.fn(async () => ({ enableExperimental: false }));
+    const prefsFn = vi.fn(async () => ({ theme: "dark" }));
     const observer = new QueryObserver(client, { queryKey: ["list"], queryFn, staleTime: Infinity });
-    const unsubscribe = observer.subscribe(() => {});
+    const settingsObserver = new QueryObserver(client, {
+      queryKey: queryKeys.instance.experimentalSettings,
+      queryFn: settingsFn,
+      staleTime: Infinity,
+    });
+    const prefsObserver = new QueryObserver(client, {
+      queryKey: queryKeys.workspacePreferences.mine("user-1"),
+      queryFn: prefsFn,
+      staleTime: Infinity,
+    });
+    const unsub1 = observer.subscribe(() => {});
+    const unsub2 = settingsObserver.subscribe(() => {});
+    const unsub3 = prefsObserver.subscribe(() => {});
     await vi.advanceTimersByTimeAsync(0);
     expect(queryFn).toHaveBeenCalledTimes(1);
+    expect(settingsFn).toHaveBeenCalledTimes(1);
+    expect(prefsFn).toHaveBeenCalledTimes(1);
+
+    const invalidateSpy = vi.spyOn(client, "invalidateQueries");
     store.reportError(gatewayDown());
     await vi.advanceTimersByTimeAsync(0);
     probe.mockResolvedValue({ reachable: true });
     await vi.advanceTimersByTimeAsync(1_000);
     expect(queryFn).toHaveBeenCalledTimes(2);
-    unsubscribe();
+    expect(settingsFn).toHaveBeenCalledTimes(1);
+    expect(prefsFn).toHaveBeenCalledTimes(1);
+    expect(invalidateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ type: "active", predicate: expect.any(Function) }),
+      { cancelRefetch: false },
+    );
+    unsub1();
+    unsub2();
+    unsub3();
   });
 
   it("does not treat setQueryData as proof the server is back", async () => {
@@ -282,6 +339,26 @@ describe("createAppQueryClient", () => {
     expect(queryFn).toHaveBeenCalledTimes(2);
     expect(reportError).toHaveBeenCalledTimes(1);
     expect(reportError).toHaveBeenCalledWith(expect.any(ApiError), ["broken"]);
+    unsubscribe();
+  });
+
+  it("keeps a remote MCP app's HTTP 500 on the failed query without a Sentry report", async () => {
+    const remote500 = new ApiError("Remote app returned HTTP 500", 502, {
+      error: "Remote app returned HTTP 500",
+      details: { code: "mcp_remote_http_error", status: 500 },
+    });
+    const observer = new QueryObserver(client, {
+      queryKey: ["tools", "connection", "conn-1"],
+      queryFn: async () => {
+        throw remote500;
+      },
+      retry: false,
+    });
+    const unsubscribe = observer.subscribe(() => {});
+    await vi.advanceTimersByTimeAsync(0);
+    expect(observer.getCurrentResult().error).toBe(remote500);
+    expect(reportError).not.toHaveBeenCalled();
+    expect(store.getSnapshot().status).toBe("online");
     unsubscribe();
   });
 

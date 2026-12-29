@@ -3,7 +3,7 @@ import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agentWakeupRequests, agents, companies, applyPendingMigrations, createDb, closeRegisteredClients, heartbeatRuns, heartbeatRunEvents, issueComments, issueThreadInteractions, issues, runIdentityContexts, secretAccessEvents } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { acceptSteeredIdentity, reconcileSteeredIdentity, captureRunIdentity, initializeRunIdentity, listRunIdentityContexts, rejectSteeredIdentity, reserveSteeredIdentity } from "../services/run-identity.js";
+import { acceptSteeredIdentity, reconcileSteeredIdentity, captureRunIdentity, captureRunIdentityWithRetry, initializeRunIdentity, listRunIdentityContexts, rejectSteeredIdentity, reserveSteeredIdentity, resolveRequestRunIdentity } from "../services/run-identity.js";
 
 const externalDatabaseUrl = process.env.PAPERCLIP_TEST_DATABASE_URL;
 const support = externalDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -489,6 +489,41 @@ const support = externalDatabaseUrl ? { supported: true } : await getEmbeddedPos
     await db.insert(heartbeatRuns).values({ id: runId, companyId: input.companyId, agentId: input.agentId, status: "running" });
     const retry = await initializeRunIdentity(db, { companyId: input.companyId, runId, parentRunId: input.runId, responsibleUserId: "A", cause: "retry" });
     expect(retry.cause).toBe("company_default");
+  });
+
+  it("retries transient steering reconciliation 409 in resolveRequestRunIdentity until steering settles", async () => {
+    const input = await seed();
+    const initial = await initializeRunIdentity(db, { ...input, messageIds: [input.messageIds[0]], responsibleUserId: "A", cause: "instruction" });
+    const pending = await reserveSteeredIdentity(db, { ...input, messageId: input.messageIds[1] });
+    expect(pending?.status).toBe("pending");
+    const timer = setTimeout(async () => {
+      await db.transaction(async tx => {
+        await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, input.runId)).for("update");
+        await acceptSteeredIdentity(tx, pending!);
+      });
+    }, 30);
+    try {
+      const resolved = await resolveRequestRunIdentity(db, input, {
+        status: "running",
+        activeIdentityContextId: initial.id,
+        responsibleUserId: "A",
+        pendingIdentityContext: true,
+        identityContext: { id: initial.id, responsibleUserId: "A" },
+      });
+      expect(resolved.responsibleUserId).toBe("B");
+      expect(resolved.activeIdentityContextId).toBe(pending!.id);
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  it("stops retrying captureRunIdentityWithRetry after the bounded budget when steering remains unsettled", async () => {
+    const input = await seed();
+    await initializeRunIdentity(db, { ...input, messageIds: [input.messageIds[0]], responsibleUserId: "A", cause: "instruction" });
+    await reserveSteeredIdentity(db, { ...input, messageId: input.messageIds[1] });
+    await expect(
+      captureRunIdentityWithRetry(db, input, { readScope: "identity", retryDelaysMs: [5, 5] }),
+    ).rejects.toMatchObject({ status: 409, details: { code: "run_identity_reconciling" } });
   });
 
 });

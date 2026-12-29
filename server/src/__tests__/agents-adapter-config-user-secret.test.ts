@@ -371,6 +371,23 @@ describeEmbeddedPostgres("agents adapter-config user-secret resolution routes", 
 
   // ── claude-login ──────────────────────────────────────────────────
 
+  it("does not start a sign-in command on the server of a Cloud managed instance", async () => {
+    const agentId = randomUUID();
+    mockAgentService.getById.mockResolvedValue({ id: agentId, companyId: COMPANY_ID, name: "Claude agent",
+      adapterType: "claude_local", adapterConfig: { command: "custom-claude" } });
+    beforeEachActor(boardUserActor);
+    const app = await createApp();
+    const send = () => request(app).post(`/api/agents/${agentId}/claude-login`).send({});
+    expect((await send()).status).toBe(200);
+    mockRunClaudeLogin.mockClear();
+    process.env.PAPERCLIP_MANAGED_CONFIG = "{}";
+    try {
+      const res = await send();
+      expect(res.status, JSON.stringify(res.body)).toBe(403);
+      expect(mockRunClaudeLogin).not.toHaveBeenCalled();
+    } finally { delete process.env.PAPERCLIP_MANAGED_CONFIG; }
+  });
+
   it("claude-login resolves a declared required user_secret_ref; undeclared → binding_missing", async () => {
     const definition = await seedUserSecretDefinitionWithValue("anthropic_key", "sk-owner");
     const agentId = randomUUID();

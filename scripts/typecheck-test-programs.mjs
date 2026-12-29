@@ -68,6 +68,7 @@ export function orderProgramsLpt(programs = PROGRAMS) {
 }
 
 export const SANDBOX_PROVIDERS = [
+  "packages/plugins/sandbox-providers/azure-foundry",
   "packages/plugins/sandbox-providers/boxd",
   "packages/plugins/sandbox-providers/cloudflare",
   "packages/plugins/sandbox-providers/cloudflare/bridge-template",
@@ -85,6 +86,7 @@ export const SANDBOX_PROVIDERS = [
 export const LOCKED_PROVIDERS = ["packages/plugins/sandbox-providers/daytona"];
 
 export const PROGRAMS = [
+  "evals/coordinator/tsconfig.json",
   "packages/db/tsconfig.test.json",
   "packages/kv-demo-mcp-server/tsconfig.test.json",
   "packages/paperclip-runner/tsconfig.browser.test.json",
@@ -195,6 +197,9 @@ export function selectTestPrograms(changedFiles, programs = PROGRAMS) {
       const directory = path.posix.dirname(program);
       if (directory.startsWith("packages/plugins/sandbox-providers/cloudflare")) return cloudflareChanged;
       return hasPrefix(changedFiles, [`${directory}/`]);
+    }
+    if (program === "evals/coordinator/tsconfig.json") {
+      return hasPrefix(changedFiles, ["evals/coordinator/"]);
     }
     if (program === "scripts/scale-ramp/tsconfig.json") {
       return hasPrefix(changedFiles, ["scripts/scale-ramp/", "scripts/scale-agents-ramp.ts"]);

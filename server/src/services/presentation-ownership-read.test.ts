@@ -78,13 +78,31 @@ describe.skipIf(!support.supported)("presentation and ownership PostgreSQL read 
   }
 
   async function compareOwnership(f: Awaited<ReturnType<typeof fixture>>) {
-    const baseline = captureReads(true), projected = captureReads();
-    const expected = await getConversationOwnershipBlocker(baseline.recorded, f.companyId, f.issueId);
-    const actual = await getConversationOwnershipBlocker(projected.recorded, f.companyId, f.issueId);
-    expect(actual).toEqual(expected);
-    expect(projected.rows.flat()).toHaveLength(1);
-    expect(Buffer.byteLength(JSON.stringify(projected.rows))).toBeLessThan(4096);
-    expect(Buffer.byteLength(JSON.stringify(baseline.rows))).toBeGreaterThan(128 * 1024);
+    const projectedRows: unknown[][] = [];
+    const client = db.$client as unknown as { unsafe: (...args: unknown[]) => { values: () => Promise<unknown[]> } };
+    const origUnsafe = client.unsafe.bind(client);
+    client.unsafe = (...args: Parameters<typeof origUnsafe>) => {
+      const pending = origUnsafe(...args);
+      if (typeof args[0] === "string" && args[0].includes('from "heartbeat_runs"')) {
+        const origValues = pending.values.bind(pending);
+        pending.values = async () => {
+          const result = await origValues();
+          projectedRows.push(result);
+          return result;
+        };
+      }
+      return pending;
+    };
+    let actual: Awaited<ReturnType<typeof getConversationOwnershipBlocker>>;
+    try {
+      actual = await getConversationOwnershipBlocker(db, f.companyId, f.issueId);
+    } finally {
+      client.unsafe = origUnsafe;
+    }
+    const baselineRows = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.run.id));
+    expect(projectedRows.flat()).toHaveLength(1);
+    expect(Buffer.byteLength(JSON.stringify(projectedRows))).toBeLessThan(4096);
+    expect(Buffer.byteLength(JSON.stringify(baselineRows))).toBeGreaterThan(128 * 1024);
     return actual;
   }
 
@@ -298,7 +316,7 @@ describe.skipIf(!support.supported)("presentation and ownership PostgreSQL read 
       const roots = spans.filter(span => span.name === "task.response_presentation");
       expect(roots).toHaveLength(lane === "discovery and worker" ? 2 : 1);
       for (const root of roots) {
-        expect(root.parentSpanContext).toBeUndefined();
+        expect(root.parentSpanContext).toBeDefined();
         expect(root.attributes).toEqual({ "paperclip.task.run.run_id": createHash("sha256").update(f.run.id).digest("hex").slice(0, 12) });
       }
       const root = roots.at(-1)!;

@@ -13,8 +13,9 @@ import { ThemeProvider } from "@/context/ThemeContext";
 vi.mock("@/features/connections/ConnectionSetupFlow", () => ({ ConnectionSetupFlow: () => null }));
 vi.mock("@/api/projects", () => ({ projectsApi: { gitAuthorizationOptions: vi.fn(), gitAuthorization: vi.fn(), setRepositories: vi.fn() } }));
 vi.mock("./ProjectRepositoryInput", () => ({ repositoryOptionsKey: (id: string) => ["repositories", id],
-  ProjectRepositoryInput: ({ onChange }: { onChange: (repos: unknown[]) => void }) =>
-    <button type="button" onClick={() => onChange([{ id: "1", fullName: "team/private", url: "https://github.com/team/private", private: true, connections: [] }])}>Choose private repo</button> }));
+  ProjectRepositoryInput: ({ onChange, defaultId, onDefaultChange }: { onChange: (repos: unknown[]) => void; defaultId?: string; onDefaultChange?: (id: string) => void }) => <>
+    <button type="button" onClick={() => onChange([{ id: "1", fullName: "team/private", url: "https://github.com/team/private", private: true, connections: [] }])}>Choose private repo</button>
+    <button type="button" data-default={defaultId ?? "none"} onClick={() => onDefaultChange?.("2")}>Make 2 default</button></> }));
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const interaction = { id: "request", companyId: "company", status: "pending", kind: "request_confirmation",
@@ -36,12 +37,14 @@ beforeEach(() => { vi.mocked(projectsApi.gitAuthorization).mockImplementation(as
 async function waitForGrant(container: HTMLElement, grantId = "grant") {
   await vi.waitFor(async () => {
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
-    expect([...container.querySelectorAll("option")].some(option => option.value === grantId)).toBe(true);
+    const hasOption = [...container.querySelectorAll("option")].some(option => option.value === grantId);
+    const hasAutoSelectedText = container.textContent?.includes("Using GitHub account") ?? false;
+    expect(hasOption || hasAutoSelectedText).toBe(true);
   });
 }
 
 describe("contextual project GitHub consent", () => {
-  it("requires a connection choice and sends only that grant to the authenticated accept action", async () => {
+  it("auto-selects a single matching connection and sends that grant on explicit accept", async () => {
     vi.mocked(projectsApi.gitAuthorizationOptions).mockResolvedValue([
       { grantId: "grant", connectionName: "GitHub", login: "masked-octo", repositoryIds: ["1"] },
     ]);
@@ -49,23 +52,26 @@ describe("contextual project GitHub consent", () => {
     try {
       await waitForGrant(view.container);
       const button = [...view.container.querySelectorAll("button")].find(button => button.textContent === "Authorize and continue")!;
-      expect(button.disabled).toBe(true);
-      const select = view.container.querySelector("select")!;
-      await act(async () => { select.value = "grant"; select.dispatchEvent(new Event("change", { bubbles: true })); });
       expect(button.disabled).toBe(false);
+      expect(view.container.querySelector("select")).toBeNull();
       expect(replayLeaks("masked-octo", view.container)).toEqual({ rendered: true, recorded: false });
       await act(async () => button.click());
       expect(accept).toHaveBeenCalledExactlyOnceWith("grant");
     } finally { await view.cleanup(); }
   });
-  it("offers connections that cover every selected private repository", async () => {
+  it("offers only connections that cover every selected private repository and auto-selects when one matches", async () => {
     vi.mocked(projectsApi.gitAuthorizationOptions).mockResolvedValue([
       { grantId: "one", connectionName: "First", login: "first", repositoryIds: ["1"] },
       { grantId: "both", connectionName: "Second", login: "second", repositoryIds: ["1", "2"] },
     ]);
-    const view = await render(<ProjectGitConnectionChoice companyId="company" value="" onChange={vi.fn()} repositoryIds={["1", "2"]} />);
-    try { await waitForGrant(view.container, "both"); expect([...view.container.querySelectorAll("option")].map(option => option.value)).toEqual(["", "both"]); }
-    finally { await view.cleanup(); }
+    const change = vi.fn();
+    const view = await render(<ProjectGitConnectionChoice companyId="company" value="" onChange={change} repositoryIds={["1", "2"]} />);
+    try {
+      await waitForGrant(view.container, "both");
+      expect(change).toHaveBeenCalledWith("both");
+      expect(view.container.textContent).toContain("second · Second");
+      expect(view.container.textContent).not.toContain("first · First");
+    } finally { await view.cleanup(); }
   });
   it("indexes large repository catalogs once across account selection changes", async () => {
     const connectionCount = 8, repositoriesPerConnection = 1_000;
@@ -89,7 +95,8 @@ describe("contextual project GitHub consent", () => {
     const view = await render(choice(""));
     try {
       await waitForGrant(view.container, "grant-0");
-      expect(view.container.querySelectorAll("option")).toHaveLength(connectionCount + 1);
+      expect(view.container.querySelectorAll("option")).toHaveLength(connectionCount);
+      expect(change).toHaveBeenCalledWith("grant-0");
       expect(visits).toBeGreaterThan(0);
       expect(visits).toBeLessThanOrEqual(maximumVisits);
       const beforeSelectionChange = visits;
@@ -127,9 +134,12 @@ describe("contextual project GitHub consent", () => {
     } finally { await view.cleanup(); }
   });
   it("keeps cached connections usable when a background refresh is temporarily unavailable", async () => {
-    vi.mocked(projectsApi.gitAuthorizationOptions).mockResolvedValue([{ grantId: "grant", login: "octo", connectionName: "GitHub", repositoryIds: ["1"] }]);
+    vi.mocked(projectsApi.gitAuthorizationOptions).mockResolvedValue([
+      { grantId: "grant", login: "octo", connectionName: "GitHub", repositoryIds: ["1"] },
+      { grantId: "grant-2", login: "octo-2", connectionName: "GitHub 2", repositoryIds: ["1"] },
+    ]);
     const change = vi.fn();
-    const view = await render(<ProjectGitConnectionChoice companyId="company" value="" onChange={change} />);
+    const view = await render(<ProjectGitConnectionChoice companyId="company" value="grant" onChange={change} />);
     try {
       await waitForGrant(view.container);
       vi.mocked(projectsApi.gitAuthorizationOptions).mockRejectedValue(Object.assign(new Error("Unavailable"), { status: 503 }));
@@ -138,10 +148,10 @@ describe("contextual project GitHub consent", () => {
       expect(view.client.getQueryState(["project-git-authorization-options", "company"])?.status).toBe("error");
       const select = view.container.querySelector("select")!;
       expect(select.disabled).toBe(false);
-      expect([...select.options].map(option => option.value)).toEqual(["", "grant"]);
+      expect([...select.options].map(option => option.value)).toEqual(["grant", "grant-2"]);
       expect(view.container.querySelector('[role="alert"]')).toBeNull();
-      await act(async () => { select.value = "grant"; select.dispatchEvent(new Event("change", { bubbles: true })); });
-      expect(change).toHaveBeenCalledWith("grant");
+      await act(async () => { select.value = "grant-2"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+      expect(change).toHaveBeenCalledWith("grant-2");
     } finally { await view.cleanup(); }
   });
   it("keeps repository consent and save available after a transient authorization refresh failure", async () => {
@@ -153,18 +163,16 @@ describe("contextual project GitHub consent", () => {
     try {
       await act(async () => view.container.querySelector("button")!.click());
       await waitForGrant(view.container);
-      const select = view.container.querySelector("select")!;
-      await act(async () => { select.value = "grant"; select.dispatchEvent(new Event("change", { bubbles: true })); });
       vi.mocked(projectsApi.gitAuthorization).mockRejectedValue(Object.assign(new Error("Unavailable"), { status: 503 }));
       await act(async () => { await expect(view.client.refetchQueries({ queryKey: ["project-git-authorization", "company", "project"] }, { throwOnError: true })).rejects.toThrow("Unavailable"); });
       await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
       expect(view.client.getQueryState(["project-git-authorization", "company", "project"])?.status).toBe("error");
-      expect(view.container.querySelector("select")?.value).toBe("grant");
+      expect(view.container.textContent).toContain("octo · GitHub");
       expect([...view.container.querySelectorAll("button")].find(button => button.textContent === "Save changes")?.disabled).toBe(false);
       expect(view.container.querySelector('[role="alert"]')).toBeNull();
     } finally { await view.cleanup(); }
   });
-  it("asks for a replacement when a saved grant does not cover a draft private repository", async () => {
+  it("auto-selects a replacement when a saved grant does not cover a draft private repository", async () => {
     vi.mocked(projectsApi.gitAuthorization).mockResolvedValue({ grantId: "old", authorizedByUserId: "other-editor",
       authorizedRepositoryIds: ["2"], options: [] });
     vi.mocked(projectsApi.gitAuthorizationOptions).mockResolvedValue([
@@ -178,13 +186,40 @@ describe("contextual project GitHub consent", () => {
       await act(async () => view.container.querySelector("button")!.click());
       await waitForGrant(view.container);
       const save = [...view.container.querySelectorAll("button")].find(button => button.textContent === "Save changes")!;
-      expect(save.disabled).toBe(true);
-      const select = view.container.querySelector("select")!;
-      expect([...select.options].map(option => option.value)).toEqual(["", "grant"]);
-      await act(async () => { select.value = "grant"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+      expect(save.disabled).toBe(false);
+      expect(view.container.textContent).toContain("octo · GitHub");
       vi.mocked(projectsApi.setRepositories).mockResolvedValue(project);
       await act(async () => save.click());
-      expect(projectsApi.setRepositories).toHaveBeenCalledWith("project", ["1"], "grant");
+      expect(projectsApi.setRepositories).toHaveBeenCalledWith("project", ["1"], "grant", undefined);
+    } finally { await view.cleanup(); }
+  });
+  it("auto-selects default connection when only the default repository changes", async () => {
+    vi.mocked(projectsApi.gitAuthorization).mockResolvedValue({ grantId: "old", authorizedByUserId: "other-editor", authorizedRepositoryIds: [], options: [] });
+    vi.mocked(projectsApi.gitAuthorizationOptions).mockResolvedValue([{ grantId: "grant", login: "octo", connectionName: "GitHub", repositoryIds: ["1", "2"] }]);
+    const repo = (id: string, isPrimary: boolean) => ({ id: `w${id}`, name: `team/r${id}`, repoUrl: `https://github.com/team/r${id}`, isPrimary,
+      metadata: { githubRepositoryId: id, githubRepositoryPrivate: true } });
+    const project = { id: "project", companyId: "company", urlKey: "project", workspaces: [repo("1", true), repo("2", false)],
+      workspaceProvider: { requiresGitAuthorization: true } } as unknown as Project;
+    const view = await render(<ProjectRepositories project={project} />);
+    try {
+      const button = (text: string) => [...view.container.querySelectorAll("button")].find(b => b.textContent === text)!;
+      expect(button("Make 2 default").dataset.default).toBe("1");
+      await act(async () => button("Make 2 default").click());
+      await waitForGrant(view.container);
+      expect(button("Save changes").disabled).toBe(false);
+      vi.mocked(projectsApi.setRepositories).mockResolvedValue(project);
+      await act(async () => button("Save changes").click());
+      expect(projectsApi.setRepositories).toHaveBeenCalledWith("project", ["1", "2"], "grant", "2");
+    } finally { await view.cleanup(); }
+  });
+  it("badges no repository when the primary workspace is not a GitHub repository", async () => {
+    const project = { id: "project", companyId: "company", urlKey: "project", workspaceProvider: { requiresGitAuthorization: false }, workspaces: [
+      { id: "local", name: "local", repoUrl: null, isPrimary: true, metadata: null },
+      { id: "w1", name: "team/r1", repoUrl: "https://github.com/team/r1", isPrimary: false, metadata: { githubRepositoryId: "1" } },
+    ] } as unknown as Project;
+    const view = await render(<ProjectRepositories project={project} />);
+    try {
+      expect(view.container.querySelector<HTMLElement>("[data-default]")?.dataset.default).toBe("none");
     } finally { await view.cleanup(); }
   });
   it("does not request standing access for a provider that manages its own Git credentials", async () => {
@@ -217,8 +252,6 @@ describe("contextual project GitHub consent", () => {
     const view = await render(<ProjectGitAuthorizationRequestCard interaction={interaction} onAccept={accept} />);
     try {
       await waitForGrant(view.container);
-      const select = view.container.querySelector("select")!;
-      await act(async () => { select.value = "grant"; select.dispatchEvent(new Event("change", { bubbles: true })); });
       const button = [...view.container.querySelectorAll("button")].find(button => button.textContent === "Authorize and continue")!;
       await act(async () => button.click());
       expect(view.container.querySelector('[role="alert"]')?.textContent).toContain("Select your own");

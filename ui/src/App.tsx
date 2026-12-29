@@ -1,19 +1,17 @@
+import { TranscriptEntryFocusProvider } from "@/components/task-chat/TranscriptEntryFocus";
 import { AnnouncementVisitProvider } from "./context/AnnouncementVisitContext";
 import { useCoordinatorWorkspaceEnabled } from "./hooks/useCoordinatorWorkspaceEnabled";
-import { AgentChats } from "./pages/AgentChats";
-import { lazy, Suspense, useContext, useEffect, type ReactNode } from "react";
-import type { ToolConnectionCredentialSource } from "@paperclipai/shared";
+import { lazy, Suspense, useContext, useEffect } from "react";
 import { Navigate, Outlet, Route, Routes, useActiveCompanyPrefix, useLocation, useParams } from "@/lib/router";
 import { Button } from "@/components/ui/button";
 import { useTranslation } from "@/i18n";
 import { Layout } from "./components/Layout";
-import { ConferenceRoomChatGate } from "./components/ConferenceRoomChatGate";
 import { ResponsibilitiesGate } from "./components/ResponsibilitiesGate";
+import { TeamsGate } from "./components/TeamsGate";
 import { CompanyHomeRedirect } from "./components/CompanyHomeRedirect";
 import { useCompanyHomePath } from "./hooks/useCompanyHomePath";
-import { CasesExperimentalGate } from "./components/CasesExperimentalGate";
-import { StatusCardsExperimentalGate } from "./components/StatusCardsExperimentalGate";
-import { CloudManagedPageGate } from "./components/CloudManagedPageGate";
+import { instanceSettingsApi } from "./api/instanceSettings";
+import { queryKeys } from "./lib/queryKeys";
 import { HiddenSettingsPageGate } from "./components/HiddenSettingsPageGate";
 import { IsolatedWorkspacesRouteGate } from "./components/IsolatedWorkspacesRouteGate";
 import {
@@ -22,34 +20,34 @@ import {
 } from "./components/UnprefixedExecutionWorkspaceRedirect";
 import { useHiddenSettings } from "./hooks/useHiddenSettings";
 import { OnboardingWizardVariant } from "./components/OnboardingWizardVariant";
+import { PluginAppShellOverlays } from "./components/PluginAppShellOverlays";
+import { healthApi } from "./api/health";
 import { CloudAccessGate } from "./components/CloudAccessGate";
 import { ConnectionStatusBanner } from "./components/ConnectionStatusBanner";
-import { PageLoadTracker } from "./components/PageLoadTracker";
-import { ShellConfigurationGate } from "./components/ShellConfigurationGate";
+import { resolveShellSelectionLoaded, ShellConfigurationGate } from "./components/ShellConfigurationGate";
 import { PaperclipLoading } from "./components/AnimatedPaperclipIcon";
 import { QueryErrorState } from "./components/QueryView";
 import { AGENT_FILTER_TABS } from "./lib/agent-filter-tabs";
 import { useCombinedInboxTasksEnabled } from "./hooks/useCombinedInboxTasksEnabled";
 import { ChatConnectorsExperimentalGate } from "./components/ChatConnectorsExperimentalGate";
-import { useChatConnectorsEnabled } from "./hooks/useChatConnectorsEnabled";
-import { canEnterAppsConnect } from "./pages/apps/app-connect-policy";
 import { NotFoundPage } from "./pages/NotFound";
 import { useCompany } from "./context/CompanyContext";
-import { QueryClientContext } from "@tanstack/react-query";
+import { QueryClientContext, useQuery } from "@tanstack/react-query";
 import { prefetchInboxMineIssues } from "./hooks/useInboxMineIssues";
 import { useDialogActions, useDialogState } from "./context/DialogContext";
-import { loadLastInboxTab } from "./lib/inbox";
-import { isLikelyMineRoute, TASK_VIEW_PARAM, taskViewForInboxTab, type TaskViewKey } from "./lib/task-views";
+import { loadLastInboxTab } from "./lib/inbox-storage";
+import { isLikelyMineRoute, saveTasksBareRouteContext, TASK_VIEW_PARAM, taskViewForInboxTab, type TaskViewKey } from "./lib/task-views";
 import {
   isOnboardingWizardActive,
   onboardingStepForCompany,
+  resolveRouteOnboardingOptions,
   shouldRedirectCompanylessRouteToOnboarding,
 } from "./lib/onboarding-route";
 import { filterHiddenInstanceSettingsPath, normalizeRememberedInstanceSettingsPath } from "./lib/instance-settings";
-import { useCloudInstance } from "./hooks/useCloudInstance";
-import { useStreamlinedUiEnabled } from "./hooks/useStreamlinedUiEnabled";
-import { cloudStackCreateUrl } from "./lib/cloudLinks";
+import { useDeploymentHealth } from "./hooks/useDeploymentHealth";
+import { sanitizeExternalHttpUrl } from "./lib/sign-in-redirect";
 import { navigateTopLevel } from "@/lib/browserNavigation";
+import { loadAgentChat, loadInbox, loadIssueDetail, loadIssues, preloadRouteChunkForPathname } from "./lib/route-chunk-preload";
 
 const AuthPage = lazy(() => import("./pages/Auth").then((module) => ({ default: module.AuthPage })));
 const BoardClaimPage = lazy(() => import("./pages/BoardClaim").then((module) => ({ default: module.BoardClaimPage })));
@@ -60,30 +58,23 @@ const PaperclipCloudOAuthHandoffPage = lazy(() => import("./pages/apps/Paperclip
 const McpConnectPage = lazy(() => import("./pages/McpConnect").then((module) => ({ default: module.McpConnectPage })));
 const McpDevicePage = lazy(() => import("./pages/McpConnect").then((module) => ({ default: module.McpDevicePage })));
 const AssistantConnectionsPage = lazy(() => import("./pages/McpConnect").then((module) => ({ default: module.AssistantConnectionsPage })));
-const ProductionLayout = lazy(() => import("./components/Layout.production").then((module) => ({ default: module.Layout })));
 
-const TaskChatLab = lazy(() => import("./pages/TaskChatLab").then((module) => ({ default: module.TaskChatLab })));
-const loadIssues = () => import("./pages/Issues").then((module) => ({ default: module.Issues }));
 const Issues = lazy(loadIssues);
-let issueDetailLoad: Promise<{ default: typeof import("./pages/IssueDetail").IssueDetail }> | undefined;
-const loadIssueDetail = () =>
-  (issueDetailLoad ??= import("./pages/IssueDetail").then((module) => ({ default: module.IssueDetail })));
 const IssueDetail = lazy(loadIssueDetail);
-const AgentChat = lazy(() => import("./pages/AgentChat").then((module) => ({ default: module.AgentChat })));
-const IssueChatLongThreadPerf = lazy(() => import("./pages/IssueChatLongThreadPerf").then((module) => ({ default: module.IssueChatLongThreadPerf })));
-const loadInbox = () => import("./pages/Inbox").then((module) => ({ default: module.Inbox }));
+const AgentChats = lazy(() => import("./pages/AgentChats").then((module) => ({ default: module.AgentChats })));
+const AgentChat = lazy(loadAgentChat);
+const IssueChatLongThreadPerf = import.meta.env.DEV
+  ? lazy(() => import("./pages/IssueChatLongThreadPerf").then((module) => ({ default: module.IssueChatLongThreadPerf })))
+  : null;
 const Inbox = lazy(loadInbox);
-const BootstrapSetupUxLab = lazy(() => import("./pages/BootstrapSetupUxLab").then((module) => ({ default: module.BootstrapSetupUxLab })));
-const ResponsibleUserDenialUxLab = lazy(() => import("./pages/ResponsibleUserDenialUxLab").then((module) => ({ default: module.ResponsibleUserDenialUxLab })));
-const CrossIssueCollaborationUxLab = lazy(() => import("./pages/CrossIssueCollaborationUxLab").then((module) => ({ default: module.CrossIssueCollaborationUxLab })));
+const ResponsibleUserDenialUxLab = import.meta.env.DEV
+  ? lazy(() => import("../storybook/support/ResponsibleUserDenialUxLab").then((module) => ({ default: module.ResponsibleUserDenialUxLab })))
+  : null;
 const Agents = lazy(() => import("./pages/Agents").then((module) => ({ default: module.Agents })));
-const Cases = lazy(() => import("./pages/Cases").then((module) => ({ default: module.Cases })));
-const CaseDetail = lazy(() => import("./pages/CaseDetail").then((module) => ({ default: module.CaseDetail })));
 const Dashboard = lazy(() => import("./pages/Dashboard").then((module) => ({ default: module.Dashboard })));
 const Responsibilities = lazy(() => import("./pages/Responsibilities").then((module) => ({ default: module.Responsibilities })));
 const ResponsibilityDetail = lazy(() => import("./pages/ResponsibilityDetail").then((module) => ({ default: module.ResponsibilityDetail })));
 const DashboardLive = lazy(() => import("./pages/DashboardLive").then((module) => ({ default: module.DashboardLive })));
-const Timeline = lazy(() => import("./pages/Timeline").then((module) => ({ default: module.Timeline })));
 const Companies = lazy(() => import("./pages/Companies").then((module) => ({ default: module.Companies })));
 const AgentDetail = lazy(() => import("./pages/AgentDetailPage").then((module) => ({ default: module.AgentDetailPage })));
 const Projects = lazy(() => import("./pages/Projects").then((module) => ({ default: module.Projects })));
@@ -92,7 +83,12 @@ const ProjectWorkspaceDetail = lazy(() => import("./pages/ProjectWorkspaceDetail
 const Workspaces = lazy(() => import("./pages/Workspaces").then((module) => ({ default: module.Workspaces })));
 const Search = lazy(() => import("./pages/Search").then((module) => ({ default: module.Search })));
 const Routines = lazy(() => import("./pages/Routines").then((module) => ({ default: module.Routines })));
-const StatusCards = lazy(() => import("./pages/StatusCards").then((module) => ({ default: module.StatusCards })));
+const RoutinesDirectory = lazy(() => import("./pages/RoutinesDirectory").then((module) => ({ default: module.RoutinesDirectory })));
+
+const RecordDatabases = lazy(() => import("./pages/RecordDatabases").then((module) => ({ default: module.RecordDatabases })));
+const RecordDetail = lazy(() => import("./pages/RecordDatabases").then((module) => ({ default: module.RecordDetail })));
+const RecordPathRoute = lazy(() => import("./pages/RecordDatabases").then((module) => ({ default: module.RecordPathRoute })));
+const RequirementDetail = lazy(() => import("./components/coordination/RecordRequirementsSection").then((module) => ({ default: module.RequirementDetail })));
 const RoutineDetail = lazy(() => import("./pages/RoutineDetail").then((module) => ({ default: module.RoutineDetail })));
 const UserProfile = lazy(() => import("./pages/UserProfile").then((module) => ({ default: module.UserProfile })));
 const ExecutionWorkspaceDetail = lazy(() => import("./pages/ExecutionWorkspaceDetail").then((module) => ({ default: module.ExecutionWorkspaceDetail })));
@@ -103,26 +99,28 @@ const Approvals = lazy(() => import("./pages/Approvals").then((module) => ({ def
 const ApprovalDetail = lazy(() => import("./pages/ApprovalDetail").then((module) => ({ default: module.ApprovalDetail })));
 const CompanyActivity = lazy(() => import("./pages/audit/CompanyActivity").then((module) => ({ default: module.CompanyActivity })));
 const AuditHub = lazy(() => import("./pages/audit/AuditHub").then((module) => ({ default: module.AuditHub })));
-const Costs = lazy(() => import("./pages/Costs").then((module) => ({ default: module.Costs })));
 const WhatNeedsMe = lazy(() => import("./pages/WhatNeedsMe").then((module) => ({ default: module.WhatNeedsMe })));
 const DecisionQueuePage = lazy(() => import("./pages/DecisionQueuePage").then((module) => ({ default: module.DecisionQueuePage })));
-const BoardChat = lazy(() => import("./pages/BoardChat").then((module) => ({ default: module.BoardChat })));
 const CompanySettings = lazy(() => import("./pages/CompanySettings").then((module) => ({ default: module.CompanySettings })));
 const CompanyConnections = lazy(() => import("./pages/CompanyConnections").then((module) => ({ default: module.CompanyConnections })));
 const CompanyEnvironments = lazy(() => import("./pages/CompanyEnvironments").then((module) => ({ default: module.CompanyEnvironments })));
 const CompanySettingsPluginPage = lazy(() => import("./pages/CompanySettingsPluginPage").then((module) => ({ default: module.CompanySettingsPluginPage })));
 const CompanyAccess = lazy(() => import("./pages/CompanyAccess").then((module) => ({ default: module.CompanyAccess })));
 const CompanyAccessLegacyRoute = lazy(() => import("./pages/CompanyAccess").then((module) => ({ default: module.CompanyAccessLegacyRoute })));
+const CompanyTeams = lazy(() => import("./pages/CompanyTeams").then((module) => ({ default: module.CompanyTeams })));
+const TeamProfile = lazy(() => import("./pages/TeamProfile").then((module) => ({ default: module.TeamProfile })));
 const AdvancedToolsRoute = lazy(() => import("./pages/tools/AdvancedToolsRoute").then((module) => ({ default: module.AdvancedToolsRoute })));
 const ProfileWizardRoute = lazy(() => import("./pages/tools/profiles/ProfileWizardRoute").then((module) => ({ default: module.ProfileWizardRoute })));
 const ProfileDetailRoute = lazy(() => import("./pages/tools/profiles/ProfileDetailRoute").then((module) => ({ default: module.ProfileDetailRoute })));
 const Browse = lazy(() => import("./pages/apps/Browse").then((module) => ({ default: module.Browse })));
 const TailscaleConnector = lazy(() => import("./pages/apps/TailscaleConnector").then((module) => ({ default: module.TailscaleConnector })));
 const AppsConnect = lazy(() => import("./pages/apps/AppsConnect").then((module) => ({ default: module.AppsConnect })));
+const AppsConnectEntryRoute = lazy(() => import("./pages/apps/AppsConnectEntryRoute").then((module) => ({ default: module.AppsConnectEntryRoute })));
 const ChatEndpointSetup = lazy(() => import("./pages/apps/chat/ChatEndpointSetup").then((module) => ({ default: module.ChatEndpointSetup })));
 const ChatEndpointDetail = lazy(() => import("./pages/apps/chat/ChatEndpointDetail").then((module) => ({ default: module.ChatEndpointDetail })));
 const AppsReview = lazy(() => import("./pages/apps/AppsReview").then((module) => ({ default: module.AppsReview })));
 const AppDetail = lazy(() => import("./pages/apps/AppDetail").then((module) => ({ default: module.AppDetail })));
+import { AppConnectionOrSlugRoute } from "./pages/apps/AppSlugRedirect";
 const AppNotConnected = lazy(() => import("./pages/apps/AppNotConnected").then((module) => ({ default: module.AppNotConnected })));
 const GatewaysList = lazy(() => import("./pages/apps/gateways/GatewaysList").then((module) => ({ default: module.GatewaysList })));
 const GatewayDetail = lazy(() => import("./pages/apps/gateways/GatewayDetail").then((module) => ({ default: module.GatewayDetail })));
@@ -145,19 +143,8 @@ const JoinRequestQueue = lazy(() => import("./pages/JoinRequestQueue").then((mod
 
 const CompanyExport = lazy(() => import("./pages/CompanyExport").then((module) => ({ default: module.CompanyExport })));
 
-const ProductionAgents = lazy(() => import("./pages/Agents.production").then((module) => ({ default: module.Agents })));
-const ProductionRoutines = lazy(() => import("./pages/Routines.production").then((module) => ({ default: module.Routines })));
-const ProductionCompanySkills = lazy(() => import("./pages/CompanySkills.production").then((module) => ({ default: module.CompanySkills })));
-const ProductionCompanyActivity = lazy(() => import("./pages/audit/CompanyActivity.production").then((module) => ({ default: module.CompanyActivity })));
-const ProductionOrgChart = lazy(() => import("./pages/OrgChart.production").then((module) => ({ default: module.OrgChart })));
-
-function ProductionSurface({ children }: { children: ReactNode }) {
-  return <Suspense fallback={<PaperclipLoading />}>{children}</Suspense>;
-}
-
-function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: boolean) {
-  // Combined Inbox + Task List (PAP-670) only exists in the streamlined shell.
-  const mergedTasks = streamlinedUiEnabled && combinedInboxTasksEnabled;
+function boardRoutes(combinedInboxTasksEnabled: boolean) {
+  const mergedTasks = combinedInboxTasksEnabled;
   return (
     <>
       <Route index element={<CompanyHomeRedirect />} />
@@ -168,10 +155,7 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
         <Route path="responsibilities/:responsibilityId" element={<ResponsibilityDetail />} />
       </Route>
       <Route path="dashboard/live" element={<DashboardLive />} />
-      <Route
-        path="timeline"
-        element={streamlinedUiEnabled ? <AuditCompatibilityRedirect to="/activity/timeline" /> : <Timeline />}
-      />
+      <Route path="timeline" element={<AuditCompatibilityRedirect to="/activity/timeline" />} />
       <Route path="onboarding" element={<OnboardingRoutePage />} />
       <Route path="companies" element={<Companies />} />
       <Route path="company/settings" element={<CompanySettings />} />
@@ -181,6 +165,11 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
       <Route element={<HiddenSettingsPageGate pageKey="company.members" />}>
         <Route path="company/settings/members" element={<CompanyAccess />} />
         <Route path="company/settings/access" element={<CompanyAccessLegacyRoute />} />
+      </Route>
+      <Route element={<TeamsGate />}>
+        <Route path="teams/:teamId" element={<TeamProfile />} />
+        <Route path="company/settings/teams" element={<CompanyTeams />} />
+        <Route path="company/settings/teams/:teamId" element={<CompanyTeams />} />
       </Route>
       {/* Invites moved into the Members page; the old URL redirects (and stays
           gated so a hidden Invites surface never round-trips through it). */}
@@ -200,10 +189,8 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
           )}
         />
       </Route>
-      <Route element={<CloudManagedPageGate />}>
-        <Route element={<HiddenSettingsPageGate pageKey="company.import" />}>
-          <Route path="company/import" element={<CompanyImport />} />
-        </Route>
+      <Route element={<HiddenSettingsPageGate pageKey="company.import" />}>
+        <Route path="company/import" element={<CompanyImport />} />
       </Route>
       <Route element={<HiddenSettingsPageGate pageKey="company.secrets" />}>
         <Route path="company/settings/secrets" element={<Secrets />} />
@@ -255,8 +242,8 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
       <Route path="apps/advanced/:tab" element={<AdvancedToolsRoute />} />
       <Route path="apps/app/:applicationId" element={<AppNotConnected />} />
       <Route path="apps/app/:applicationId/:tab" element={<AppNotConnected />} />
-      <Route path="apps/:connectionId" element={<Navigate to="permissions" replace />} />
-      <Route path="apps/:connectionId/:tab" element={<AppDetail />} />
+      <Route path="apps/:connectionId" element={<AppConnectionOrSlugRoute fallback={<Navigate to="permissions" replace />} />} />
+      <Route path="apps/:connectionId/:tab" element={<AppConnectionOrSlugRoute fallback={<AppDetail />} />} />
       <Route path="company/settings/instance" element={<Navigate to="/company/settings" replace />} />
       <Route element={<HiddenSettingsPageGate pageKey="instance.profile" />}>
         <Route path="company/settings/instance/profile" element={<ProfileSettings />} />
@@ -284,28 +271,18 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
       <Route path="company/settings/:settingsRoutePath/*" element={<CompanySettingsPluginPage />} />
       <Route path="skills/sources" element={<SkillSources />} />
       <Route path="skills/sources/:sourceId" element={<SkillSources />} />
-      <Route path="skills/studio" element={streamlinedUiEnabled ? <CompanySkills collectionView="authored" /> : <SkillStudio />} />
+      <Route path="skills/studio" element={<CompanySkills collectionView="authored" />} />
       <Route path="skills/studio/new" element={<SkillStudio />} />
       <Route path="skills/studio/:skillId" element={<SkillStudio />} />
       <Route path="skills/:skillId/studio" element={<LegacySkillStudioRedirect />} />
-      <Route
-        path="skills/*"
-        element={streamlinedUiEnabled ? <CompanySkills /> : <ProductionSurface><ProductionCompanySkills /></ProductionSurface>}
-      />
+      <Route path="skills/*" element={<CompanySkills />} />
       <Route path="settings" element={<LegacySettingsRedirect />} />
       <Route path="settings/*" element={<LegacySettingsRedirect />} />
       <Route path="plugins/:pluginId" element={<PluginPage />} />
-      <Route
-        path="org"
-        element={streamlinedUiEnabled ? <Navigate to="/agents/all" replace /> : <ProductionSurface><ProductionOrgChart /></ProductionSurface>}
-      />
+      <Route path="org" element={<Navigate to="/agents/all" replace />} />
       <Route path="agents" element={<Navigate to="/agents/all" replace />} />
       {AGENT_FILTER_TABS.map((tab) => (
-        <Route
-          key={tab}
-          path={`agents/${tab}`}
-          element={streamlinedUiEnabled ? <Agents /> : <ProductionSurface><ProductionAgents /></ProductionSurface>}
-        />
+        <Route key={tab} path={`agents/${tab}`} element={<Agents />} />
       ))}
       <Route path="agents/new" element={<NewAgent />} />
       <Route path="agents/:agentId" element={<AgentDetail />} />
@@ -320,8 +297,12 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
         <Route path="projects/:projectId/workspaces/:workspaceId" element={<ProjectWorkspaceDetail />} />
       </Route>
       <Route path="projects/:projectId/workspaces" element={<ProjectDetail />} />
+      <Route path="projects/:projectId/settings" element={<ProjectDetail />} />
       <Route path="projects/:projectId/configuration" element={<ProjectDetail />} />
+      <Route path="projects/:projectId/context" element={<ProjectDetail />} />
+      <Route path="projects/:projectId/repositories" element={<ProjectDetail />} />
       <Route path="projects/:projectId/budget" element={<ProjectDetail />} />
+      <Route path="projects/:projectId/plugin-operations" element={<ProjectDetail />} />
       <Route element={<IsolatedWorkspacesRouteGate />}>
         <Route path="workspaces" element={<Workspaces />} />
       </Route>
@@ -349,29 +330,15 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
       <Route path="chats" element={<AgentChats />} />
       <Route path="chats/:agentRef" element={<AgentChat />} />
       <Route path="issues/:issueId" element={<IssueDetail />} />
-      {import.meta.env.DEV ? (
+      {import.meta.env.DEV && IssueChatLongThreadPerf ? (
         <Route path="tests/perf/long-thread" element={<IssueChatLongThreadPerf />} />
       ) : null}
-      <Route path="routines" element={streamlinedUiEnabled ? <Routines /> : <ProductionSurface><ProductionRoutines /></ProductionSurface>} />
-      <Route
-        path="cases"
-        element={<CasesExperimentalGate><Cases /></CasesExperimentalGate>}
-      />
-      <Route
-        path="cases/:caseIdentifier"
-        element={<CasesExperimentalGate><CaseDetail /></CasesExperimentalGate>}
-      />
-      <Route
-        path="status"
-        element={<StatusCardsExperimentalGate><StatusCards /></StatusCardsExperimentalGate>}
-      />
-      <Route
-        path="status/:cardId"
-        element={<StatusCardsExperimentalGate><StatusCards /></StatusCardsExperimentalGate>}
-      />
-      {/* Back-compat: the board lived at /status-cards before PAP-15223. */}
-      <Route path="status-cards" element={<StatusCardsLegacyRedirect />} />
-      <Route path="status-cards/:cardId" element={<StatusCardsLegacyRedirect />} />
+      <Route path="routines" element={<Routines />} />
+      <Route path="routines/directory" element={<RoutinesDirectory />} />
+      <Route path="records" element={<RecordDatabases />} />
+      <Route path="records/item/:recordId" element={<RecordDetail />} />
+      <Route path="records/*" element={<RecordPathRoute />} />
+      <Route path="requirements/:requirementId" element={<RequirementDetail />} />
       {/* One routine page in both shells; older section addresses redirect inside it. */}
       <Route path="routines/:routineId" element={<RoutineDetail />} />
       <Route path="routines/:routineId/:section" element={<RoutineDetail />} />
@@ -392,43 +359,22 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
       <Route path="approvals/pending" element={<Approvals />} />
       <Route path="approvals/all" element={<Approvals />} />
       <Route path="approvals/:approvalId" element={<ApprovalDetail />} />
-      <Route path="activity" element={streamlinedUiEnabled ? <CompanyActivity /> : <ProductionSurface><ProductionCompanyActivity /></ProductionSurface>} />
+      <Route path="activity" element={<CompanyActivity />} />
       <Route path="activity/commentary" element={<AuditHub section="commentary" />} />
       <Route path="activity/runs" element={<AuditHub section="runs" />} />
       <Route path="activity/costs" element={<AuditHub section="costs" />} />
       <Route path="activity/budgets" element={<AuditHub section="budgets" />} />
       <Route path="activity/timeline" element={<AuditHub section="timeline" />} />
-      {streamlinedUiEnabled ? (
-        <>
-          <Route path="audit" element={<AuditCompatibilityRedirect to="/activity" forceAgentMode />} />
-          <Route path="audit/activity" element={<AuditCompatibilityRedirect to="/activity" />} />
-          <Route path="audit/runs" element={<AuditCompatibilityRedirect to="/activity/runs" />} />
-          <Route path="audit/costs" element={<AuditCompatibilityRedirect to="/activity/costs" />} />
-          <Route path="audit/budgets" element={<AuditCompatibilityRedirect to="/activity/budgets" />} />
-          <Route path="audit/timeline" element={<AuditCompatibilityRedirect to="/activity/timeline" />} />
-          <Route path="runs" element={<AuditCompatibilityRedirect to="/activity/runs" />} />
-          <Route path="costs" element={<AuditCompatibilityRedirect to="/activity/costs" />} />
-          <Route path="budgets" element={<AuditCompatibilityRedirect to="/activity/budgets" />} />
-        </>
-      ) : (
-        <>
-          <Route path="costs" element={<Costs />} />
-          <Route path="audit" element={<Navigate to="/activity?mode=agents" replace />} />
-        </>
-      )}
-      {/* Conference Room Chat surfaces (PAP-136/PAP-137): routes stay
-          registered but redirect to the company home while the experimental
-          flag is off. The board-level `artifacts` mount below is the new
-          conference-room one; the master-level mount above it still serves
-          `/artifacts` in both modes. */}
-      <Route element={<ConferenceRoomChatGate />}>
-        <Route path="board-chat" element={<BoardChat />} />
-        <Route path="artifacts" element={<Artifacts />} />
-      </Route>
-      {/* Task chat dev harness — dev builds only. */}
-      {import.meta.env.DEV ? (
-        <Route path="dev/task-chat-lab" element={<TaskChatLab />} />
-      ) : null}
+      <Route path="audit" element={<AuditCompatibilityRedirect to="/activity" forceAgentMode />} />
+      <Route path="audit/activity" element={<AuditCompatibilityRedirect to="/activity" />} />
+      <Route path="audit/runs" element={<AuditCompatibilityRedirect to="/activity/runs" />} />
+      <Route path="audit/costs" element={<AuditCompatibilityRedirect to="/activity/costs" />} />
+      <Route path="audit/budgets" element={<AuditCompatibilityRedirect to="/activity/budgets" />} />
+      <Route path="audit/timeline" element={<AuditCompatibilityRedirect to="/activity/timeline" />} />
+      <Route path="runs" element={<AuditCompatibilityRedirect to="/activity/runs" />} />
+      <Route path="costs" element={<AuditCompatibilityRedirect to="/activity/costs" />} />
+      <Route path="budgets" element={<AuditCompatibilityRedirect to="/activity/budgets" />} />
+      <Route path="board-chat" element={<Navigate to="/chats" replace />} />
       <Route path="decisions" element={<WhatNeedsMe />} />
       <Route path="decisions/queues/:key" element={<DecisionQueuePage />} />
       {/* Combined Inbox + Task List: Inbox is a view inside Tasks. Every /inbox/* URL still
@@ -464,19 +410,6 @@ function boardRoutes(streamlinedUiEnabled: boolean, combinedInboxTasksEnabled: b
       <Route path="*" element={<NotFoundPage scope="board" />} />
     </>
   );
-}
-
-function AppsConnectEntryRoute({
-  credentialSource = "paperclip_vault",
-}: {
-  credentialSource?: ToolConnectionCredentialSource;
-} = {}) {
-  const location = useLocation();
-  const searchParams = new URLSearchParams(location.search);
-  const { enabled: chatConnectorsEnabled } = useChatConnectorsEnabled();
-  return canEnterAppsConnect(searchParams, { chatConnectorsEnabled })
-    ? <AppsConnect credentialSource={credentialSource} />
-    : <Navigate to="/apps" replace />;
 }
 
 function InboxRootRedirect() {
@@ -587,22 +520,53 @@ function legacyToolsRedirectTarget(tab?: string) {
 }
 
 export function OnboardingRoutePage() {
-  const { companies } = useCompany();
+  const { companies, loading: companiesLoading } = useCompany();
   const { openOnboarding } = useDialogActions();
   const { t } = useTranslation();
-  const cloudInstance = useCloudInstance();
-  const createStackUrl = cloudStackCreateUrl(cloudInstance?.cloudBaseUrl ?? null);
+  const location = useLocation();
+  const health = useDeploymentHealth();
+  const companyCreation = health?.features?.companyCreation;
+  const companyCreationMode = companyCreation?.mode ?? "local";
+  const companyCreationLocalDisabled = companyCreationMode !== "local";
+  const createCompanyUrl =
+    companyCreationMode === "external" ? sanitizeExternalHttpUrl(companyCreation?.externalUrl) : null;
+  const companyCreationUnavailable =
+    companyCreationMode === "unavailable" || (companyCreationMode === "external" && !createCompanyUrl);
   const { onboardingOpen, onboardingRouteDismissed } = useDialogState();
   const { companyPrefix } = useParams<{ companyPrefix?: string }>();
   const matchedCompany = companyPrefix
     ? companies.find((company) => company.issuePrefix.toUpperCase() === companyPrefix.toUpperCase()) ?? null
     : null;
-  // The OnboardingWizard auto-opens on this route (and can also be opened
-  // explicitly). While it is showing it covers the whole screen, so the
-  // launcher card below must not stay interactive behind it — otherwise users
-  // can tab/click through to the form behind the modal (PAP-52). The launcher
-  // only needs to render as a re-entry point once the wizard is dismissed.
-  if (isOnboardingWizardActive({ onboardingOpen, routeDismissed: onboardingRouteDismissed })) {
+  const routeOnboardingOptions =
+    companyPrefix && companiesLoading
+      ? null
+      : resolveRouteOnboardingOptions({
+          pathname: location.pathname,
+          companyPrefix,
+          companies,
+          cloudManaged: companyCreationLocalDisabled,
+        });
+  // The OnboardingWizard auto-opens on this route when routeOnboardingOptions
+  // resolves (and can also be opened explicitly). While it is showing it covers
+  // the whole screen, so the launcher card below must not stay interactive
+  // behind it — otherwise users can tab/click through to the form behind the
+  // modal (PAP-52). When local company creation is disabled and no existing
+  // company resolves (e.g. 0 organizations on an external-creation host), the
+  // wizard does not open, so render the external-creation link or unavailable
+  // message immediately instead of a blank page.
+  if (
+    isOnboardingWizardActive({
+      onboardingOpen,
+      routeDismissed: onboardingRouteDismissed,
+      routeWizardWillOpen: routeOnboardingOptions !== null,
+    })
+  ) {
+    return null;
+  }
+  if (
+    companiesLoading &&
+    (Boolean(companyPrefix) || (companyCreationLocalDisabled && companies.length === 0))
+  ) {
     return null;
   }
 
@@ -623,16 +587,17 @@ export function OnboardingRoutePage() {
         <h1 className="text-xl font-semibold">{title}</h1>
         <p className="mt-2 text-sm text-muted-foreground">{description}</p>
         <div className="mt-4">
-          {/* On a managed stack whose Cloud origin is unknown there is nowhere
-              to send this click: creation lives on Cloud, and in-app creation
-              is a 403 floor. A button that does nothing is worse than none, so
-              say why instead of rendering an inert control. */}
-          {!matchedCompany && cloudInstance && !createStackUrl ? (
+          {/* On an externally managed host whose creation URL is unknown there is
+              nowhere to send this click: in-app creation is forbidden by the host.
+              A button that does nothing is worse than none, so say why instead of
+              rendering an inert control. */}
+          {!matchedCompany && companyCreationUnavailable ? (
             <p className="text-sm text-muted-foreground">
-              {t("app.cloudCreateUnavailable", {
-                defaultValue:
-                  "Organizations are created in Paperclip Cloud. This instance can't reach it right now — try again from your Cloud portfolio.",
-              })}
+              {companyCreation?.unavailableMessage ??
+                t("app.cloudCreateUnavailable", {
+                  defaultValue:
+                    "Organizations are created externally. This instance can't reach the host right now — try again later.",
+                })}
             </p>
           ) : (
             <Button
@@ -648,8 +613,8 @@ export function OnboardingRoutePage() {
                       initialStep: onboardingStepForCompany(),
                       companyId: matchedCompany.id,
                     })
-                  : cloudInstance && createStackUrl
-                    ? navigateTopLevel(createStackUrl)
+                  : createCompanyUrl
+                    ? navigateTopLevel(createCompanyUrl)
                     : openOnboarding()
               }
             >
@@ -688,13 +653,6 @@ function CompanyRootRedirect() {
   }
 
   return <Navigate to={`/${targetCompany.issuePrefix}${home.path}`} replace />;
-}
-
-function StatusCardsLegacyRedirect() {
-  const { cardId } = useParams<{ cardId?: string }>();
-  const prefix = useActiveCompanyPrefix();
-  const base = prefix ? `/${prefix}` : "";
-  return <Navigate to={`${base}/status${cardId ? `/${cardId}` : ""}`} replace />;
 }
 
 function AuditCompatibilityRedirect({
@@ -743,10 +701,15 @@ function UnprefixedBoardRedirect() {
 function NoCompaniesStartPage() {
   const { openOnboarding } = useDialogActions();
   const { t } = useTranslation();
-  // A managed stack with no visible companies is a loading or error state, not
-  // an invitation to create one in-app — creation lives on Cloud (403 floor).
-  const cloudInstance = useCloudInstance();
-  const createStackUrl = cloudStackCreateUrl(cloudInstance?.cloudBaseUrl ?? null);
+  // A host that owns organization creation with no visible companies is a
+  // loading or error state, not an invitation to create one in-app.
+  const health = useDeploymentHealth();
+  const companyCreation = health?.features?.companyCreation;
+  const companyCreationMode = companyCreation?.mode ?? "local";
+  const createCompanyUrl =
+    companyCreationMode === "external" ? sanitizeExternalHttpUrl(companyCreation?.externalUrl) : null;
+  const companyCreationUnavailable =
+    companyCreationMode === "unavailable" || (companyCreationMode === "external" && !createCompanyUrl);
 
   return (
     <div className="mx-auto max-w-xl py-10">
@@ -758,20 +721,21 @@ function NoCompaniesStartPage() {
           {t("app.noCompanies.description", { defaultValue: "Get started by creating an organization." })}
         </p>
         <div className="mt-4">
-          {/* Same as the onboarding route: no Cloud origin means nowhere to
-              send the click, and in-app creation is a 403 floor here. */}
-          {cloudInstance && !createStackUrl ? (
+          {/* Same as the onboarding route: no external URL means nowhere to
+              send the click, and in-app creation is forbidden by the host. */}
+          {companyCreationUnavailable ? (
             <p className="text-sm text-muted-foreground">
-              {t("app.cloudCreateUnavailable", {
-                defaultValue:
-                  "Organizations are created in Paperclip Cloud. This instance can't reach it right now — try again from your Cloud portfolio.",
-              })}
+              {companyCreation?.unavailableMessage ??
+                t("app.cloudCreateUnavailable", {
+                  defaultValue:
+                    "Organizations are created externally. This instance can't reach the host right now — try again later.",
+                })}
             </p>
           ) : (
             <Button
               onClick={() =>
-                cloudInstance && createStackUrl
-                  ? navigateTopLevel(createStackUrl)
+                createCompanyUrl
+                  ? navigateTopLevel(createCompanyUrl)
                   : openOnboarding()
               }
             >
@@ -784,29 +748,75 @@ function NoCompaniesStartPage() {
   );
 }
 
+function AppSessionOverlays() {
+  const healthQuery = useQuery({
+    queryKey: queryKeys.health,
+    queryFn: () => healthApi.get(),
+    enabled: false,
+  });
+  return (
+    <PluginAppShellOverlays
+      scope="session"
+      localTrusted={healthQuery.data?.deploymentMode === "local_trusted"}
+    />
+  );
+}
+
 export function App() {
   const { pathname, search } = useLocation();
   const queryClient = useContext(QueryClientContext);
   const { selectedCompanyId } = useCompany();
-  const { enabled: classicStreamlinedUiEnabled, loaded: classicStreamlinedUiLoaded } = useStreamlinedUiEnabled();
   const { enabled: coordinatorWorkspaceEnabled, loaded: coordinatorWorkspaceLoaded, userId } = useCoordinatorWorkspaceEnabled();
-  const streamlinedUiEnabled = classicStreamlinedUiEnabled || coordinatorWorkspaceEnabled;
-  const streamlinedUiLoaded = classicStreamlinedUiLoaded && coordinatorWorkspaceLoaded;
-  const { enabled: combinedInboxTasksEnabled } = useCombinedInboxTasksEnabled();
+  const shellSelectionLoaded = resolveShellSelectionLoaded({ classicStreamlinedUiLoaded: true, coordinatorWorkspaceLoaded, coordinatorWorkspaceEnabled });
+  const { enabled: combinedInboxTasksEnabled, loaded: combinedInboxTasksLoaded } = useCombinedInboxTasksEnabled();
   useEffect(() => {
-    // Download the requested collection while access/company checks run. Detail
-    // code is already prefetched by row intent; don't compete with the cold list.
-    if (/^\/[^/]+\/inbox(?:\/|$)/.test(pathname)) void loadInbox().catch(() => undefined);
-    else if (/^\/[^/]+\/(issues|tasks)\/?$/.test(pathname)) void loadIssues().catch(() => undefined);
+    if (!coordinatorWorkspaceLoaded || !combinedInboxTasksLoaded) return;
+    saveTasksBareRouteContext({
+      userId,
+      mode: coordinatorWorkspaceEnabled
+        ? "coordinator"
+        : combinedInboxTasksEnabled
+          ? "streamlined"
+          : "organization",
+    });
+  }, [
+    combinedInboxTasksEnabled,
+    combinedInboxTasksLoaded,
+    coordinatorWorkspaceEnabled,
+    coordinatorWorkspaceLoaded,
+    userId,
+  ]);
+  useEffect(() => {
+    preloadRouteChunkForPathname(pathname, { loadInbox, loadIssues, loadAgentChat });
   }, [pathname]);
   useEffect(() => {
     // Start the Mine snapshot request as soon as company + identity resolve,
     // without waiting for ShellConfigurationGate (workspace preferences) to settle.
     if (!queryClient || !selectedCompanyId || !userId) return;
-    if (isLikelyMineRoute(pathname, search)) {
+    if (
+      isLikelyMineRoute(pathname, search, {
+        companyId: selectedCompanyId,
+        userId,
+        coordinatorEnabled: coordinatorWorkspaceLoaded ? coordinatorWorkspaceEnabled : undefined,
+        combinedInboxTasksEnabled:
+          coordinatorWorkspaceLoaded && combinedInboxTasksLoaded
+            ? combinedInboxTasksEnabled
+            : undefined,
+      })
+    ) {
       void prefetchInboxMineIssues(queryClient, selectedCompanyId, userId, { includeAuxiliary: true });
     }
-  }, [pathname, queryClient, search, selectedCompanyId, userId]);
+  }, [
+    combinedInboxTasksEnabled,
+    combinedInboxTasksLoaded,
+    coordinatorWorkspaceEnabled,
+    coordinatorWorkspaceLoaded,
+    pathname,
+    queryClient,
+    search,
+    selectedCompanyId,
+    userId,
+  ]);
 
   // One route tree for both the router and the page-load measurement, so
   // every page is measured under its route pattern.
@@ -822,19 +832,21 @@ export function App() {
         <Route path="cli-auth/:id" element={<CliAuthPage />} />
         <Route path="invite/:token" element={<InviteLandingPage />} />
         <Route element={<CloudAccessGate allowMembershipRequest />}>
-          <Route element={<ShellConfigurationGate loaded={streamlinedUiLoaded} />}>
+          <Route element={<ShellConfigurationGate loaded={shellSelectionLoaded} />}>
           {/* The identity APIs enforce the chat rollout flag. Nonmembers cannot
               read experimental settings, but a private invitation may request membership. */}
           <Route path="chat-identity/confirm" element={<ChatIdentityConfirm />} />
           </Route>
         </Route>
-        <Route path="tests/perf/long-thread" element={<IssueChatLongThreadPerf />} />
-        <Route path="ux-lab/bootstrap-setup" element={<BootstrapSetupUxLab />} />
-        <Route path="ux-lab/responsible-user-denial" element={<ResponsibleUserDenialUxLab />} />
-        <Route path="ux-lab/cross-issue-collaboration" element={<CrossIssueCollaborationUxLab />} />
+        {import.meta.env.DEV && IssueChatLongThreadPerf && ResponsibleUserDenialUxLab ? (
+          <>
+            <Route path="tests/perf/long-thread" element={<IssueChatLongThreadPerf />} />
+            <Route path="ux-lab/responsible-user-denial" element={<ResponsibleUserDenialUxLab />} />
+          </>
+        ) : null}
 
         <Route element={<CloudAccessGate />}>
-          <Route element={<ShellConfigurationGate loaded={streamlinedUiLoaded} allowPendingTaskDetail={classicStreamlinedUiLoaded && !coordinatorWorkspaceLoaded} />}>
+          <Route element={<ShellConfigurationGate loaded={shellSelectionLoaded} allowPendingTaskDetail={!coordinatorWorkspaceLoaded} allowPendingAgentChatReveal />}>
           <Route index element={<CompanyRootRedirect />} />
           <Route path="onboarding" element={<OnboardingRoutePage />} />
           <Route path="instance" element={<LegacySettingsRedirect />} />
@@ -846,29 +858,24 @@ export function App() {
           <Route path="issues/:issueId" element={<UnprefixedBoardRedirect />} />
           <Route path="approvals/:approvalId" element={<UnprefixedBoardRedirect />} />
           <Route path="routines" element={<UnprefixedBoardRedirect />} />
+          <Route path="routines/directory" element={<UnprefixedBoardRedirect />} />
           <Route path="routines/:routineId" element={<UnprefixedBoardRedirect />} />
-          <Route path="cases" element={<UnprefixedBoardRedirect />} />
-          <Route path="cases/:caseIdentifier" element={<UnprefixedBoardRedirect />} />
-          <Route path="status" element={<UnprefixedBoardRedirect />} />
-          <Route path="status/:cardId" element={<UnprefixedBoardRedirect />} />
-          <Route path="status-cards" element={<UnprefixedBoardRedirect />} />
-          <Route path="status-cards/:cardId" element={<UnprefixedBoardRedirect />} />
+          <Route path="records" element={<UnprefixedBoardRedirect />} />
+          <Route path="records/*" element={<UnprefixedBoardRedirect />} />
+          <Route path="requirements/:requirementId" element={<UnprefixedBoardRedirect />} />
           <Route path="artifacts" element={<UnprefixedBoardRedirect />} />
           <Route path="responsibilities" element={<UnprefixedBoardRedirect />} />
           <Route path="responsibilities/:responsibilityId" element={<UnprefixedBoardRedirect />} />
           <Route path="audit" element={<UnprefixedBoardRedirect />} />
-          {streamlinedUiEnabled ? (
-            <>
-              <Route path="audit/*" element={<UnprefixedBoardRedirect />} />
-              <Route path="activity" element={<UnprefixedBoardRedirect />} />
-              <Route path="activity/*" element={<UnprefixedBoardRedirect />} />
-              <Route path="runs" element={<UnprefixedBoardRedirect />} />
-              <Route path="costs" element={<UnprefixedBoardRedirect />} />
-              <Route path="budgets" element={<UnprefixedBoardRedirect />} />
-            </>
-          ) : null}
+          <Route path="audit/*" element={<UnprefixedBoardRedirect />} />
+          <Route path="activity" element={<UnprefixedBoardRedirect />} />
+          <Route path="activity/*" element={<UnprefixedBoardRedirect />} />
+          <Route path="runs" element={<UnprefixedBoardRedirect />} />
+          <Route path="costs" element={<UnprefixedBoardRedirect />} />
+          <Route path="budgets" element={<UnprefixedBoardRedirect />} />
           <Route path="decisions" element={<UnprefixedBoardRedirect />} />
           <Route path="u/:userSlug" element={<UnprefixedBoardRedirect />} />
+          <Route path="teams/:teamId" element={<UnprefixedBoardRedirect />} />
           <Route path="skills/studio" element={<UnprefixedBoardRedirect />} />
           <Route path="skills/studio/new" element={<UnprefixedBoardRedirect />} />
           <Route path="skills/studio/:skillId" element={<UnprefixedBoardRedirect />} />
@@ -891,7 +898,12 @@ export function App() {
           <Route path="projects/:projectId/issues/:filter" element={<UnprefixedBoardRedirect />} />
           <Route path="projects/:projectId/workspaces" element={<UnprefixedBoardRedirect />} />
           <Route path="projects/:projectId/workspaces/:workspaceId" element={<UnprefixedBoardRedirect />} />
+          <Route path="projects/:projectId/settings" element={<UnprefixedBoardRedirect />} />
           <Route path="projects/:projectId/configuration" element={<UnprefixedBoardRedirect />} />
+          <Route path="projects/:projectId/context" element={<UnprefixedBoardRedirect />} />
+          <Route path="projects/:projectId/repositories" element={<UnprefixedBoardRedirect />} />
+          <Route path="projects/:projectId/budget" element={<UnprefixedBoardRedirect />} />
+          <Route path="projects/:projectId/plugin-operations" element={<UnprefixedBoardRedirect />} />
           <Route path="workspaces" element={<UnprefixedBoardRedirect />} />
           <Route path="dashboard" element={<UnprefixedBoardRedirect />} />
           <Route path="apps" element={<UnprefixedBoardRedirect />} />
@@ -904,8 +916,8 @@ export function App() {
           <Route path="execution-workspaces/:workspaceId/runtime-logs" element={<UnprefixedExecutionWorkspaceRedirect />} />
           <Route path="execution-workspaces/:workspaceId/issues" element={<UnprefixedExecutionWorkspaceRedirect />} />
           <Route path="execution-workspaces/:workspaceId/routines" element={<UnprefixedExecutionWorkspaceRedirect />} />
-          <Route path=":companyPrefix" element={streamlinedUiEnabled ? <Layout /> : <ProductionLayout />}>
-            {boardRoutes(streamlinedUiEnabled, combinedInboxTasksEnabled)}
+          <Route path=":companyPrefix" element={<Layout />}>
+            {boardRoutes(combinedInboxTasksEnabled)}
           </Route>
           <Route path="*" element={<NotFoundPage scope="global" />} />
           </Route>
@@ -916,9 +928,11 @@ export function App() {
   return (
     <AnnouncementVisitProvider userId={userId}>
       <ConnectionStatusBanner />
-      <PageLoadTracker routes={routeTree} />
-      <Suspense fallback={<PaperclipLoading />}><Routes>{routeTree}</Routes></Suspense>
+      <TranscriptEntryFocusProvider pathname={pathname}>
+        <Suspense fallback={<PaperclipLoading />}><Routes>{routeTree}</Routes></Suspense>
+      </TranscriptEntryFocusProvider>
       <OnboardingWizardVariant />
+      {queryClient ? <AppSessionOverlays /> : null}
     </AnnouncementVisitProvider>
   );
 }

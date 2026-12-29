@@ -12,6 +12,14 @@ import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { startMaintenancePostgresProxy } from "./postgres-proxy.js";
 import { createMaintenanceArtifacts } from "./environment.js";
+import { writeQualificationConnectorPlugin } from "./qualification-connector-plugin.js";
+import { BUNDLED_CATALOG_ROOT_ENV_VAR } from "../../../services/bundled-plugins.js";
+import { cloudTenantPrimaryCompanyId } from "../../../services/cloud-instance.js";
+import {
+  WEBHOOK_BROKER_ENVIRONMENT_ENV_KEY,
+  WEBHOOK_BROKER_INSTANCE_ID_ENV_KEY,
+  WEBHOOK_BROKER_EVENT_JWKS_ENV_KEY,
+} from "../../../services/webhook-broker-event-auth.js";
 
 async function withDeadline<T>(promise: Promise<T>, ms: number, message: () => string): Promise<T> {
   const controller = new AbortController();
@@ -155,12 +163,19 @@ export async function startMaintenanceServer(databaseUrl: string, options: Maint
       telemetry: { enabled: Boolean(configuration?.telemetryOrigin) }, updates: { checkEnabled: false },
     }), { mode: 0o600 });
     await new Promise<void>(resolve => reservation.close(() => resolve()));
+    const qualificationPlugin = options.connector
+      ? await writeQualificationConnectorPlugin({
+          directory,
+          connector: options.connector,
+          managed: Boolean(options.cloud),
+        })
+      : null;
     const captureStartedAt = options.captureIdleWork ? Date.now() : undefined;
     const captureSources = options.captureIdleWork ? new Map<number, string[]>() : undefined;
     let settledDiagnosticId = 0;
     const child = fork(fileURLToPath(options.childEntry ?? new URL("./server-child.ts", import.meta.url)), [], {
       cwd: fileURLToPath(new URL("../../../../..", import.meta.url)),
-      execArgv: [...(options.childPreload ? ["--require", fileURLToPath(options.childPreload)] : []), ...((configuration?.announcements || options.captureIdleWork || options.childEntry) ? ['--experimental-test-module-mocks'] : []), "--import", fileURLToPath(new URL("../../../../node_modules/tsx/dist/loader.mjs", import.meta.url))],
+      execArgv: [...(options.childPreload ? ["--require", fileURLToPath(options.childPreload)] : []), ...((configuration?.announcements || options.captureIdleWork || options.childEntry || options.githubOrigin) ? ['--experimental-test-module-mocks'] : []), "--import", fileURLToPath(new URL("../../../../node_modules/tsx/dist/loader.mjs", import.meta.url))],
       env: {
         ...(captureStartedAt === undefined ? {} : {
           PAPERCLIP_MAINTENANCE_IDLE_WORK_CAPTURE: '1',
@@ -191,10 +206,26 @@ export async function startMaintenanceServer(databaseUrl: string, options: Maint
           PAPERCLIP_CLOUD_CONNECTOR_SIGN_PRIVATE_KEY: options.connector.signPrivateKey,
           PAPERCLIP_CLOUD_CONNECTOR_SEAL_PRIVATE_KEY: options.connector.sealPrivateKey,
           PAPERCLIP_CLOUD_CONNECTOR_BASE_URL: options.connector.origin,
+          [WEBHOOK_BROKER_EVENT_JWKS_ENV_KEY]: qualificationPlugin!.jwksJson,
+          [WEBHOOK_BROKER_INSTANCE_ID_ENV_KEY]: qualificationPlugin!.instanceId,
+          [WEBHOOK_BROKER_ENVIRONMENT_ENV_KEY]: qualificationPlugin!.environment,
+          PAPERCLIP_MAINTENANCE_CONNECTOR_NETWORK_STATS: qualificationPlugin!.networkStatsPath,
         } : {}),
         ...(options.controlJwks ? { PAPERCLIP_CLOUD_STACK_ID: "maintenance-stack", PAPERCLIP_CLOUD_RUNTIME_IDENTITY_JWKS: options.controlJwks } : {}),
         ...(options.cloud ? {
-          PAPERCLIP_MANAGED_CONFIG: JSON.stringify({ v: 1, mode: "cloud", catalogVersion: "2026.720.0", features: configuration?.managedFeatures ?? {}, plugins: { autoInstall: [] } }),
+          ...(qualificationPlugin?.catalogRoot ? { [BUNDLED_CATALOG_ROOT_ENV_VAR]: qualificationPlugin.catalogRoot } : {}),
+          PAPERCLIP_MANAGED_CONFIG: JSON.stringify({
+            v: 1,
+            mode: "cloud",
+            catalogVersion: "2026.720.0",
+            features: configuration?.managedFeatures ?? {},
+            plugins: qualificationPlugin
+              ? {
+                  autoInstall: [qualificationPlugin.catalogKey],
+                  enabledCompanies: { [qualificationPlugin.catalogKey]: [cloudTenantPrimaryCompanyId("maintenance-stack")] },
+                }
+              : { autoInstall: [] },
+          }),
           PAPERCLIP_SECRETS_MASTER_KEY: runtimeSecrets?.PAPERCLIP_SECRETS_MASTER_KEY ?? randomBytes(32).toString("hex"),
           PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN: "maintenance-tenant-token", PAPERCLIP_CLOUD_STACK_ID: "maintenance-stack",
           PAPERCLIP_CLOUD_RUNTIME_IDENTITY_JWKS: options.cloud.jwks, PAPERCLIP_CLOUD_WARM_STANDBY: options.cloud.standby ? "1" : "0",
@@ -257,7 +288,8 @@ export async function startMaintenanceServer(databaseUrl: string, options: Maint
       }
     };
     const port = await withDeadline(ready, 90_000, () => `Maintenance boot timed out: ${output.slice(-12_000)}`);
-    return {
+    let installedQualificationPluginId: string | null = null;
+    const serverHandle = {
       proxy, directory, retainedDirectory, port, stop, pid: child.pid, get childGuard() { return childGuard; },
       async api<T>(method: string, route: string, body?: unknown, headers: Record<string, string> = {}): Promise<T> {
         if (options.clock) await request("realtime");
@@ -268,6 +300,21 @@ export async function startMaintenanceServer(databaseUrl: string, options: Maint
           if (!response.ok) throw new Error(`Maintenance API ${method} ${route}: ${response.status} ${JSON.stringify(value)}`);
           return value as T;
         } finally { if (options.clock) await request("freeze"); }
+      },
+      async enableQualificationConnector(companyId: string) {
+        if (!qualificationPlugin) throw new Error("Maintenance server was started without a connector fixture");
+        if (!installedQualificationPluginId) {
+          const installed = await serverHandle.api<{ id: string }>("POST", "/plugins/install", {
+            packageName: qualificationPlugin.pluginDir,
+            isLocalPath: true,
+          });
+          installedQualificationPluginId = installed.id;
+        }
+        await serverHandle.api("POST", `/plugins/${installedQualificationPluginId}/config`, {
+          companyId,
+          configJson: {},
+        });
+        return installedQualificationPluginId;
       },
       async createOrphanLease(companyId: string) {
         if (options.clock) await request("realtime");
@@ -305,11 +352,17 @@ export async function startMaintenanceServer(databaseUrl: string, options: Maint
       },
       freeze: () => request<Snapshot>("freeze"),
       get output() { return output; },
-      async settled(quietMs = 500, deferredStartupHolds = 0, settleOptions: { managedSetupRecovery?: true } = {}) {
+      async settled(quietMs = 500, deferredStartupHolds = 0, settleOptions: {
+        managedSetupRecovery?: true;
+        retentionPassMs?: number;
+      } = {}) {
         // A successful managed health check self-notifies, then reconciles its
         // future deadline on the next existing 30s pass. Observe both passes +
         // 500ms quiet + 500ms margin without changing worker timing/admission.
-        const settleTimeoutMs = settleOptions.managedSetupRecovery ? 61_000 : 30_000;
+        const settleTimeoutMs = Math.max(
+          settleOptions.managedSetupRecovery ? 61_000 : 30_000,
+          settleOptions.retentionPassMs === undefined ? 0 : settleOptions.retentionPassMs + quietMs + 1_000,
+        );
         const diagnostic = options.captureIdleWork ? (await import('./idle-work-capture.js')).createSettledWorkSamples(
           () => [...captureSources!].map(([id, callers]) => ({ id, callers }))) : undefined;
         const diagnosticId = diagnostic ? ++settledDiagnosticId : undefined;
@@ -339,6 +392,7 @@ export async function startMaintenanceServer(databaseUrl: string, options: Maint
         }
       },
     };
+    return serverHandle;
   } catch (error) {
     try { await stop(); }
     catch (cleanupError) { throw new AggregateError([error, cleanupError], "Maintenance startup and cleanup failed"); }

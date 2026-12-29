@@ -1,3 +1,4 @@
+import type { ResponsibilityAccessMode } from "@paperclipai/shared";
 import { sql } from "drizzle-orm";
 import {
   check,
@@ -15,9 +16,11 @@ import {
 import { agents } from "./agents.js";
 import { companies } from "./companies.js";
 import { companySkills } from "./company_skills.js";
+import { documents } from "./documents.js";
 import { issues } from "./issues.js";
 import { projects } from "./projects.js";
 import { routines } from "./routines.js";
+import { teams } from "./teams.js";
 
 /** A person's dashboard grouping. Unattributable legacy areas have no owner and are hidden. */
 export const responsibilityAreas = pgTable(
@@ -63,6 +66,7 @@ export const responsibilities = pgTable(
     companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
     // Auth user id, typed like projects.personal_owner_user_id (no FK to the auth table).
     ownerUserId: text("owner_user_id").notNull(),
+    ownerTeamId: uuid("owner_team_id").references(() => teams.id, { onDelete: "set null" }),
     areaId: uuid("area_id").references((): AnyPgColumn => responsibilityAreas.id, { onDelete: "set null" }),
     title: text("title").notNull(),
     description: text("description"),
@@ -94,6 +98,13 @@ export const responsibilities = pgTable(
     sortOrder: integer("sort_order").notNull().default(0),
     proposedByAgentId: uuid("proposed_by_agent_id").references(() => agents.id, { onDelete: "set null" }),
     confirmedAt: timestamp("confirmed_at", { withTimezone: true }),
+    accessMode: text("access_mode")
+      .$type<ResponsibilityAccessMode>()
+      .notNull()
+      .default("company_open"),
+    standardsDocumentId: uuid("standards_document_id").references(() => documents.id, {
+      onDelete: "set null",
+    }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
@@ -109,6 +120,9 @@ export const responsibilities = pgTable(
       foreignColumns: [responsibilityAreas.companyId, responsibilityAreas.ownerUserId, responsibilityAreas.id],
     }),
     areaIdx: index("responsibilities_area_idx").on(table.areaId),
+    companyOwnerTeamIdx: index("responsibilities_company_owner_team_idx")
+      .on(table.companyId, table.ownerTeamId)
+      .concurrently(),
     statusCheck: check(
       "responsibilities_status_check",
       sql`${table.status} in ('proposed', 'active', 'let_go', 'dismissed')`,

@@ -51,6 +51,8 @@ export interface AdapterConfigFieldsProps {
    * so a stored path never flashes before the policy resolves.
    */
   managedSandboxOnly?: boolean;
+  /** The selected environment runs this harness one turn at a time, whatever lifecycle is saved. */
+  perTurnOnly?: boolean;
   /** Operator-supplied selection policy; absent leaves existing choices intact. */
   availableHarnesses?: readonly string[];
   /** Show Dot for new selections only when its experimental prerequisites are enabled. */
@@ -59,6 +61,8 @@ export interface AdapterConfigFieldsProps {
   museEnabled?: boolean;
   /** The parent Harness control determines the profile; hide runner and ACP agent selectors. */
   hideRunnerHarness?: boolean;
+  /** Whether the resolved execution target refuses OpenAI Dot workspace access. */
+  dotWorkspaceAccessUnsupported?: boolean;
 }
 
 export interface UIAdapterModule extends TranscriptParserSource {

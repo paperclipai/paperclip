@@ -1,9 +1,11 @@
 import { explicitTaskSkillNames } from "../contracts/runtime-context.js";
+import { createHash } from "node:crypto";
 import { readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { CODEX_SKILLLESS_BASE_INSTRUCTIONS } from "../contracts/codex.js";
 import { antigravitySwarmHandInInstructions, isAntigravitySwarmRoute } from "../drivers/acpx/antigravity-swarm-route.js";
 import { NATIVE_EXECUTION_INPUT_SCHEMA, NATIVE_EXECUTION_INPUT_SCHEMA_V6, NATIVE_EXECUTION_INPUT_SCHEMA_V7, NATIVE_EXECUTION_INPUT_SCHEMA_V8, NATIVE_EXECUTION_INPUT_SCHEMA_V9, NATIVE_EXECUTION_INPUT_SCHEMA_V10, type NativeExecutionInput } from "../contracts/native-execution.js";
+import { NativeProviderStateIncompatibleError } from "../contracts/native-session-backend.js";
 import {
   type NativeRuntimeContextSnapshot,
   type NativeSkillInput,
@@ -21,15 +23,10 @@ export function nativeRunAttachReservedBytes(input: NativeExecutionInput): numbe
   }
 }
 
-export function nativeSystemInstructions(input: NativeExecutionInput): string {
-  if (!("runtimeContext" in input)) return CODEX_SKILLLESS_BASE_INSTRUCTIONS;
-  const configuredRoot = resolve(
-    input.runtimeContext.instructions.bundle.rootPath,
-  );
+function readContainedUtf8File(rootPath: string, relativeEntryPath: string): { content: Buffer; text: string } {
+  const configuredRoot = resolve(rootPath);
   const bundleRoot = realpathSync(configuredRoot);
-  const entryPath = realpathSync(
-    resolve(configuredRoot, input.runtimeContext.instructions.entryPath),
-  );
+  const entryPath = realpathSync(resolve(configuredRoot, relativeEntryPath));
   const pathFromRoot = relative(bundleRoot, entryPath);
   if (
     pathFromRoot === ".." ||
@@ -38,7 +35,57 @@ export function nativeSystemInstructions(input: NativeExecutionInput): string {
   ) {
     throw new Error("native_runtime_context_entry_outside_bundle");
   }
-  const entry = readFileSync(entryPath, "utf8");
+  const content = readFileSync(entryPath);
+  return { content, text: content.toString("utf8") };
+}
+
+function singleFileBundleDigestMatches(entryPath: string, content: Buffer, expectedDigest: string): boolean {
+  const normalizedPath = entryPath.replaceAll("\\", "/");
+  const contentHash = createHash("sha256").update(content).digest("hex");
+  const digest = createHash("sha256")
+    .update(JSON.stringify([{ path: normalizedPath, sha256: contentHash, mode: 0o444, size: content.byteLength }]))
+    .digest("hex");
+  return digest === expectedDigest;
+}
+
+function readVerifiedWorkingCopyEntry(
+  instructions: NativeRuntimeContextSnapshot["instructions"],
+): string | null {
+  const workingCopy = instructions.workingCopy;
+  if (!workingCopy || instructions.bundle.fileCount !== 1) return null;
+  try {
+    const { content, text } = readContainedUtf8File(workingCopy.rootPath, workingCopy.entryPath);
+    if (content.byteLength !== instructions.bundle.totalBytes) return null;
+    if (!singleFileBundleDigestMatches(instructions.entryPath, content, instructions.bundle.digest)) return null;
+    return text;
+  } catch {
+    return null;
+  }
+}
+
+export function nativeSystemInstructions(input: NativeExecutionInput): string {
+  if (!("runtimeContext" in input)) return CODEX_SKILLLESS_BASE_INSTRUCTIONS;
+  let entry: string;
+  try {
+    entry = readContainedUtf8File(
+      input.runtimeContext.instructions.bundle.rootPath,
+      input.runtimeContext.instructions.entryPath,
+    ).text;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+      const recovered = readVerifiedWorkingCopyEntry(input.runtimeContext.instructions);
+      if (recovered !== null) {
+        entry = recovered;
+      } else {
+        throw new NativeProviderStateIncompatibleError(
+          `native_runtime_context_instructions_missing: ${(error as Error).message}`,
+          { cause: error },
+        );
+      }
+    } else {
+      throw error;
+    }
+  }
   if (input.provider.kind === "acpx" && isAntigravitySwarmRoute(input.provider.agent, input.provider.mode)) {
     return composeNativeSystemInstructions(input.runtimeContext,
       [entry.trim(), antigravitySwarmHandInInstructions(input.completionContract.contract)].filter(Boolean).join("\n\n"));
@@ -61,8 +108,17 @@ export function nativeSystemInstructions(input: NativeExecutionInput): string {
 export function nativeTaskConstraints(input: NativeExecutionInput): string[] {
   // Keep the discovery/ordering rule in each turn. The completion tools own
   // reporting, rejection feedback, approval handling and final-response details.
-  const finalResponseConstraint =
+  const directReplyConstraint = "directReply" in input && input.directReply
+    ? "This turn answers a chat message. If the answer changed nothing and leaves nothing pending, write the complete final response and end the turn without calling paperclip_finish or paperclip_block. Paperclip records that response as this turn's result. This replaces every general instruction to report before the final response. In all other cases, for example when you changed files or records, delegated work, saved a document, failed a requested action, are blocked, or wait for a person or event, follow the next rule. "
+    : "";
+  const finalResponseConstraint = directReplyConstraint +
     "Obtain one accepted result from paperclip_finish or paperclip_block before writing the complete user-facing final response. Follow that tool's reporting and final-response instructions. If blocked, explain why work cannot continue, name the owner and give the unblock action.";
+  const liveMessageConstraint = ["codex", "acpx", "opencode"].includes(input.provider?.kind ?? "")
+    ? "The user can send messages while you work. Answer every new user message right away with one short progress message that says what you understood or changed. Do this also when the message is only a detail or correction, when an earlier message got such an answer, and when you then only wait for a running command. Write it before your next tool call or wait, then continue the work. This progress message is not the final response and needs no completion report. The person keeps only the final response: the messages before it fold away with the work. So the final response holds the complete answer to every message of the turn, also an answer that you already wrote."
+      + (input.provider.kind === "acpx" && ["claude", "antigravity"].includes(input.provider.agent)
+        ? " Such a message can move your running command or subagent to the background. Its result then arrives by itself: after your short answer, end your step without a completion report, and finish the work when the result arrives."
+        : "")
+    : null;
   const answeredQuestions = Array.isArray(input.interactionResponses)
     ? input.interactionResponses.flatMap((response, responseIndex) => {
         if (
@@ -134,11 +190,12 @@ export function nativeTaskConstraints(input: NativeExecutionInput): string[] {
       "Do not discover or invoke skills.",
       "Do not call a control-plane API.",
       ...(answeredQuestionConstraint ? [answeredQuestionConstraint] : []),
+      ...(liveMessageConstraint ? [liveMessageConstraint] : []),
       finalResponseConstraint,
     ];
   }
   return [
-    "Use only the assigned skills and provider-native tools.",
+    "Use the assigned skills and provider-native tools; when search_skills and load_skill are advertised, you may also discover and load additional company library skills on demand.",
     ...(input.runtimeContext.instructions.workingCopy ? [
       input.runtimeContext.instructions.workingCopy.kind === "agent_files"
         ? `For this turn, AGENT_HOME is ${input.runtimeContext.instructions.workingCopy.rootPath}. This replaces any prior turn's agent directory path. It contains your instructions and persistent personal files, separate from the task working directory. Changes save after the provider stops; check the save receipt.`
@@ -149,6 +206,7 @@ export function nativeTaskConstraints(input: NativeExecutionInput): string[] {
     "Save requested plans and Paperclip documents directly with write_document. A saved Paperclip document is already a durable deliverable. Do not create a local file, compute file hashes, or call register_deliverable for it unless the user also requests a downloadable file. Cite the saved document in your completion evidence and include its returned documentHref as a clickable link in your final response.",
     "When the requested result is a file, use register_deliverable before paperclip_finish. Compute its exact byte size and SHA-256, register the file using a path allowed by the tool, cite deliverable:<attachmentId> from the receipt as completion evidence, and include /api/attachments/<attachmentId>/content as the download link in your answer. A bare workspace filename is not a delivered result. For repository edits, cite an accessible PR or registered work product. Preserve existing work; do not upload unrelated files. If file publication fails, fix it or report the concrete blocker instead of claiming the file is delivered.",
     ...(answeredQuestionConstraint ? [answeredQuestionConstraint] : []),
+    ...(liveMessageConstraint ? [liveMessageConstraint] : []),
     finalResponseConstraint,
   ];
 }

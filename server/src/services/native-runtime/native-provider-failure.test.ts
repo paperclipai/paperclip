@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { PrpEvent, PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
 import { antigravityModelRefusalMessage } from "@paperclipai/shared";
-import { createNativeProviderFailureObservation, nativeAcceptedResultOutlivesProviderFailure, nativeProviderUsageLimitFromEvent, NATIVE_MODEL_NOT_FOUND_DIAGNOSTIC, NATIVE_MODEL_REJECTION_DIAGNOSTIC, NATIVE_MODEL_REJECTION_MESSAGE, NATIVE_PROVIDER_OVERLOADED_MESSAGE, readNativeTurnFailureDiagnostic } from "./native-provider-failure.js";
+import { createNativeProviderFailureObservation, nativeAcceptedResultOutlivesProviderFailure, nativeAttemptProviderFailure, nativeProviderUsageLimitFromEvent, NATIVE_MODEL_NOT_FOUND_DIAGNOSTIC, NATIVE_MODEL_REJECTION_DIAGNOSTIC, NATIVE_MODEL_REJECTION_MESSAGE, NATIVE_PROVIDER_OVERLOADED_MESSAGE, readNativeTurnFailureDiagnostic } from "./native-provider-failure.js";
 
 const model = "test-model";
 const response = {
@@ -20,6 +20,23 @@ const terminal: PrpTerminalState = {
 const observation = () => createNativeProviderFailureObservation({ kind: "codex", model });
 
 describe("native provider failure observation", () => {
+  it.each([
+    [{ kind: "acpx", agent: "claude" }, { message: "Prompt is too long" }],
+    [{ kind: "codex" }, { code: "input_too_large", message: "Invalid input" }],
+  ])("classifies a committed input rejection for $kind", (provider, error) => {
+    const observed = createNativeProviderFailureObservation(provider);
+    const failed = { ...event, payload: { status: "failed", error } };
+    observed.observe({ ...failed, sourceKind: "control_plane" });
+    observed.observe({ ...failed, payload: { ...failed.payload, recoverable: true } });
+    expect(observed.forTerminal("turn", terminal)).toBeNull();
+    observed.observe(failed);
+    expect(observed.forTerminal("turn", terminal)).toMatchObject({
+      errorCode: "provider_input_limit_exceeded",
+    });
+    expect(observed.forTerminal("other-turn", terminal)).toBeNull();
+    expect(observed.forTerminal("turn", { ...terminal, runTerminalState: "succeeded" })).toBeNull();
+  });
+
   it.each(["acpx", "codex", "opencode"])("retains a typed explanation for %s without granting recovery authority", kind => {
     const observed = createNativeProviderFailureObservation({ kind });
     const providerFailure = { schema: "paperclip.provider-failure.v1", provider: "new-provider", phase: "turn",
@@ -208,6 +225,29 @@ describe("native provider failure observation", () => {
     expect(JSON.stringify(diagnostic)).not.toMatch(/private/i);
     expect(readNativeTurnFailureDiagnostic(diagnostic)).toEqual(diagnostic);
   });
+
+  it.each(["opencode_turn_stalled", "opencode_retry_stalled"] as const)(
+    "preserves %s as a recognized OpenCode runner failure code",
+    (code) => {
+      const observed = createNativeProviderFailureObservation({ kind: "opencode", model });
+      observed.observe({
+        ...event,
+        payload: {
+          status: "failed",
+          providerTerminalObserved: false,
+          error: { code, message: "OpenCode turn stalled with private details" },
+        },
+      });
+      expect(observed.forTerminal("turn", terminal)).toBeNull();
+      const diagnostic = observed.unclassifiedTurnFailure("turn", terminal);
+      expect(diagnostic).toEqual({
+        provider: "opencode",
+        category: "turn_failed",
+        runnerFailureCode: code,
+      });
+      expect(readNativeTurnFailureDiagnostic(diagnostic)).toEqual(diagnostic);
+    },
+  );
 
   it("still identifies an OpenCode turn that failed with no structured cause", () => {
     const observed = createNativeProviderFailureObservation({ kind: "opencode", model });
@@ -421,6 +461,59 @@ describe("Google Antigravity provider failures", () => {
   });
 });
 
+describe("a usage limit followed by a later attempt error", () => {
+  // Staging PAPERCLIP-BACKEND-6G: an Antigravity quota failed the turn, then the
+  // post-turn agent-directory checkpoint met a busy lock. The run kept
+  // native_provider_usage_limit but lost the typed failure and showed the lock error.
+  const quota = {
+    schema: "paperclip.provider-failure.v1", provider: "antigravity", phase: "turn", category: "quota_exhausted",
+    message: "Google Antigravity reached its quota limit. Resets in 6h21m15s.",
+    retryAt: "2026-12-12T21:51:59.159Z", retryability: "requires_action",
+  };
+  const busy = "Agent directory operation is already active";
+  const quotaTurn = (providerFailure: Record<string, unknown>): PrpEvent =>
+    ({ ...event, payload: { status: "failed", error: { code: "ANTIGRAVITY_PROVIDER_REFUSED", providerFailure } } });
+
+  it("remembers the first typed usage limit a failed turn reported", () => {
+    const observed = createNativeProviderFailureObservation({ kind: "acpx", agent: "antigravity", model: "m" });
+    expect(observed.usageLimitFailure()).toBeNull();
+    observed.observe({ ...quotaTurn(quota), sourceKind: "control_plane" });
+    expect(observed.usageLimitFailure()).toBeNull();
+    observed.observe(quotaTurn(quota));
+    expect(observed.usageLimitFailure()).toEqual(quota);
+    observed.observe({ ...quotaTurn({ ...quota, category: "rate_limit", message: "later" }), turnId: "turn-2" });
+    expect(observed.usageLimitFailure()).toEqual(quota);
+  });
+
+  it("does not remember a failure that is not a usage limit", () => {
+    const observed = createNativeProviderFailureObservation({ kind: "acpx", agent: "antigravity", model: "m" });
+    observed.observe(quotaTurn({ ...quota, category: "authentication", message: "API key not valid." }));
+    expect(observed.usageLimitFailure()).toBeNull();
+  });
+
+  it("keeps the observed limit and its message when the attempt ends on an error without one", () => {
+    expect(nativeAttemptProviderFailure({
+      sourceFailureCode: "native_provider_usage_limit", errorFailure: null, observedUsageLimit: quota as never, errorMessage: busy,
+    })).toEqual({ providerFailure: quota, message: quota.message });
+  });
+
+  it("prefers the error's own provider failure and message", () => {
+    const own = { ...quota, message: "Quota from the error" };
+    expect(nativeAttemptProviderFailure({
+      sourceFailureCode: "native_provider_usage_limit", errorFailure: own as never, observedUsageLimit: quota as never, errorMessage: "error text",
+    })).toEqual({ providerFailure: own, message: "error text" });
+  });
+
+  it("leaves other failure codes and unobserved limits unchanged", () => {
+    expect(nativeAttemptProviderFailure({
+      sourceFailureCode: "native_session_interrupted", errorFailure: null, observedUsageLimit: quota as never, errorMessage: busy,
+    })).toEqual({ providerFailure: null, message: busy });
+    expect(nativeAttemptProviderFailure({
+      sourceFailureCode: "native_provider_usage_limit", errorFailure: null, observedUsageLimit: null, errorMessage: busy,
+    })).toEqual({ providerFailure: null, message: busy });
+  });
+});
+
 describe("an accepted finish followed by a provider refusal", () => {
   const done: PrpTerminalState = { ...terminal, reportedWorkDisposition: "done" };
   const outlives = (providerFailure: Record<string, unknown>, end: PrpTerminalState = done) => {
@@ -445,5 +538,61 @@ describe("an accepted finish followed by a provider refusal", () => {
     // Only an accepted done report outlives the refusal; other reports keep the capacity retry.
     expect(outlives({ category: "overloaded", retryability: "transient" }, { ...done, reportedWorkDisposition: "needs_review" })).toBe(false);
     expect(outlives({ category: "overloaded", retryability: "transient" }, { ...done, runTerminalState: "cancelled", turnTerminalState: "cancelled" })).toBe(false);
+  });
+});
+
+describe("acpx stalled tool terminal classification", () => {
+  it("classifies acpx_stalled_tool failures for acpx without passing arbitrary text", () => {
+    const observed = createNativeProviderFailureObservation({ kind: "acpx", agent: "grok", model: "grok-4.7" });
+    observed.observe({
+      ...event,
+      payload: {
+        status: "failed",
+        error: {
+          code: "acpx_stalled_tool",
+          message: "A pending tool call (kind other) had no update and the turn remained silent for 1800s; Paperclip ended the hung turn.",
+          retryable: false,
+        },
+      },
+    });
+    const result = observed.forTerminal("turn", terminal);
+    expect(result).toEqual({
+      errorCode: "acpx_stalled_tool",
+      errorMessage: "A pending tool call (kind other) had no update and the turn remained silent for 1800s; Paperclip ended the hung turn.",
+      diagnostic: {
+        provider: "acpx",
+        category: "stalled_tool",
+        agent: "grok",
+        toolKind: "other",
+        silentSeconds: 1800,
+      },
+    });
+    expect(observed.unclassifiedTurnFailure("turn", terminal)).toBeNull();
+    expect(observed.forTerminal("other-turn", terminal)).toBeNull();
+    expect(observed.forTerminal("turn", { ...terminal, runTerminalState: "succeeded" })).toBeNull();
+
+    const unsafe = createNativeProviderFailureObservation({ kind: "acpx", agent: "grok", model: "grok-4.7" });
+    unsafe.observe({
+      ...event,
+      payload: {
+        status: "failed",
+        error: {
+          code: "acpx_stalled_tool",
+          message: "Sensitive internal path /tmp/secret-detail leaked",
+          retryable: false,
+        },
+      },
+    });
+    const fallback = unsafe.forTerminal("turn", terminal);
+    expect(fallback).toEqual({
+      errorCode: "acpx_stalled_tool",
+      errorMessage: "A pending tool call had no update and Paperclip ended the hung turn.",
+      diagnostic: {
+        provider: "acpx",
+        category: "stalled_tool",
+        agent: "grok",
+      },
+    });
+    expect(JSON.stringify(fallback)).not.toContain("secret-detail");
   });
 });

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { activityLog, agentWakeupRequests, agents, companies, createDb, heartbeatRuns, issueThreadInteractions, issues } from "@paperclipai/db";
-import { ONBOARDING_FIRST_TASK_ORIGIN_KIND } from "@paperclipai/shared";
+import { ONBOARDING_FIRST_TASK_ORIGIN_KIND, requestConfirmationTargetSchema } from "@paperclipai/shared";
 import { startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
 import { issueThreadInteractionService } from "../issue-thread-interactions.js";
 import { documentService } from "../documents.js";
@@ -98,6 +98,43 @@ describe("native accepted confirmation replay", () => {
       idempotencyKey: "approved-child", title: "Create the approved artifact", description: "Create the requested file and task document.",
     } });
     expect(child).toMatchObject({ task: { parentId: f.issueId } });
+  });
+
+  it("saves the advertised pull request confirmation as a pending card with the exact target", async () => {
+    const { authority, issueId } = await fixture();
+    const { requestHumanInputExamples } = await import(new URL(
+      "../../../../packages/paperclip-runner/src/protocol-actions/request-human-input.ts", import.meta.url,
+    ).href);
+    const input = requestHumanInputExamples.pullRequestConfirmation;
+    const tool = authority.definitions().find(definition => definition.name === "request_human_input");
+    expect(tool?.description).toContain(JSON.stringify(input));
+    expect(tool?.inputSchema).toMatchObject({
+      properties: { payload: { properties: { target: { properties: { type: {
+        enum: requestConfirmationTargetSchema.options.map(option => option.shape.type.value),
+      } } } } } },
+    });
+    const { type: _type, ...untypedTarget } = input.payload.target;
+
+    await expect(authority.execute({
+      tool: "request_human_input",
+      callId: randomUUID(),
+      arguments: { ...input, payload: { target: untypedTarget } },
+    })).rejects.toThrow();
+
+    const result = await authority.execute({
+      tool: "request_human_input", callId: randomUUID(), arguments: input,
+    }) as { disposition: string; interaction: { id: string } };
+    expect(result.disposition).toBe("applied");
+    const [saved] = await db.select().from(issueThreadInteractions).where(and(
+      eq(issueThreadInteractions.issueId, issueId),
+      eq(issueThreadInteractions.id, result.interaction.id),
+    ));
+    expect(saved).toMatchObject({
+      kind: "request_confirmation",
+      status: "pending",
+      payload: { prompt: input.prompt, target: input.payload.target },
+    });
+    expect(input.prompt).toContain(input.payload.target.revisionId);
   });
 
   it.each(["toolAction", "secretProposal"] as const)("does not admit governed %s payloads through plain confirmation replay", async field => {
@@ -237,5 +274,87 @@ describe("native accepted confirmation replay", () => {
       body: "Do different work.", baseRevisionId: f.plan!.document.latestRevisionId, createdByAgentId: f.agentId, createdByRunId: f.runId });
     await expect(f.authority.execute({ tool: "create_task", callId: randomUUID(), arguments: { idempotencyKey: "revised-child", title: "Revised scope" } }))
       .rejects.toThrow("First-task proposal requires human acceptance");
+  });
+
+  it("replays pre-deploy saved human_only question receipts on restart while rejecting new agent human_only questions", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Question replay", issuePrefix: `Q${companyId.slice(0, 6).toUpperCase()}` });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Operator", adapterType: "paperclip_runner", status: "active" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Clarify question replay", status: "in_progress",
+      workMode: "standard", assigneeAgentId: agentId });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, runtimeMode: "native", nativeIssueId: issueId,
+      status: "running", invocationSource: "assignment", triggerDetail: "system", contextSnapshot: { issueId } });
+    await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+
+    const oldInput = {
+      idempotencyKey: "pre-deploy-question-1",
+      interactionKind: "questions",
+      title: "Clarify target environment",
+      prompt: "Which environment should I deploy to?",
+      resolverPolicy: "human_only",
+      continuationPolicy: "wake_assignee",
+      payload: {
+        questionSet: {
+          schema: "paperclip.question_set.v1",
+          questions: [{ id: "env", prompt: "Environment?", required: true, answerMode: "text" }],
+        },
+      },
+    };
+
+    // Simulate a question committed before this deploy when agents passed resolverPolicy: "human_only"
+    const savedInteraction = await issueThreadInteractionService(db).create(
+      issue,
+      {
+        kind: "ask_user_questions",
+        idempotencyKey: oldInput.idempotencyKey,
+        sourceRunId: runId,
+        title: oldInput.title,
+        summary: oldInput.prompt,
+        resolverPolicy: "human_only",
+        continuationPolicy: "wake_assignee",
+        payload: {
+          ...oldInput.payload,
+          version: 1,
+          prompt: oldInput.prompt,
+        },
+      } as never,
+      { agentId, runId, userId: null },
+      { allowAgentHumanOnlyQuestion: true },
+    );
+    const savedResult = JSON.parse(JSON.stringify({ interaction: savedInteraction, disposition: "applied" })) as unknown;
+    await db.update(heartbeatRuns).set({
+      resultJson: {
+        semanticToolReceipts: {
+          [oldInput.idempotencyKey]: {
+            operationId: "request_human_input",
+            input: oldInput,
+            result: savedResult,
+          },
+        },
+      },
+    }).where(eq(heartbeatRuns.id, runId));
+
+    // Fresh authority after restart/deploy must recover and replay the committed receipt using the old input
+    const restarted = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId });
+    const oldCall = { tool: "request_human_input", callId: randomUUID(), arguments: oldInput };
+    await expect(restarted.recover(oldCall)).resolves.toEqual({ result: savedResult });
+    await expect(restarted.execute({ ...oldCall, callId: randomUUID() })).resolves.toEqual(savedResult);
+
+    // A brand-new agent question with resolverPolicy: "human_only" must still be rejected
+    await expect(restarted.execute({
+      tool: "request_human_input",
+      callId: randomUUID(),
+      arguments: { ...oldInput, idempotencyKey: "post-deploy-question-human-only" },
+    })).rejects.toThrow(/cannot set resolverPolicy to "human_only"/);
+
+    // A brand-new agent question omitting resolverPolicy succeeds
+    const { resolverPolicy: _omitted, ...newInput } = oldInput;
+    const created = await restarted.execute({
+      tool: "request_human_input",
+      callId: randomUUID(),
+      arguments: { ...newInput, idempotencyKey: "post-deploy-question-open" },
+    }) as { interaction: { effectiveResolverPolicy: string } };
+    expect(created.interaction.effectiveResolverPolicy).toBe("anyone");
   });
 });

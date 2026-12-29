@@ -373,6 +373,33 @@ describe("P6-16/P6-25/P6-28 native finalization recovery", () => {
       expect.objectContaining({ status: "failed" }),
     ]);
   });
+
+  it("preserves a bare mid-run errorCode in resultJson when ending a superseded run", async () => {
+    await db.update(heartbeatRuns)
+      .set({ status: "running", finishedAt: null, error: null, errorCode: "RESPONSIBLE_USER_UNAUTHORIZED", resultJson: {} })
+      .where(eq(heartbeatRuns.id, staleRunId));
+    await db.update(nativeRunFinalizations).set({
+      phase: "terminal_failure", leaseOwner: null, leaseExpiresAt: null,
+      failureCode: "native_finalization_superseded", nextAttemptAt: null,
+      failureDetail: {
+        workspaceFinalizeAttempt: 1,
+        originalFailureCode: "native_workspace_sync_out_failed",
+        recoveryOwner: { kind: "none", reason: "newer_native_decision" },
+      },
+    }).where(eq(nativeRunFinalizations.runId, staleRunId));
+
+    await expect(endSupersededNativeFinalizationRuns(db, [staleRunId])).resolves.toEqual([staleRunId]);
+
+    const [ended] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, staleRunId));
+    expect(ended).toMatchObject({
+      status: "failed",
+      errorCode: "native_finalization_superseded",
+      error: "A newer run already decided this task, so this run's result was kept for reference and not applied.",
+      resultJson: expect.objectContaining({
+        priorRunErrorCode: "RESPONSIBLE_USER_UNAUTHORIZED",
+      }),
+    });
+  });
 });
 
 describe("retained native cleanup discovery", () => {

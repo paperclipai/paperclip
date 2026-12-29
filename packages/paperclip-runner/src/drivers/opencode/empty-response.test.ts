@@ -5,7 +5,7 @@ import { expect, it, vi } from "vitest";
 import { OpenCodeServerDriver } from "./opencode-server-driver.js";
 import type { PrpEvent } from "../../protocol/replay-contract.js";
 
-it.each(["reply", "reply-no-finish", "reply-tool-finish", "two-turn-idle", "slow-native-tool", "idle-stall", "tool-idle-stall", "empty-again", "request-fails", "normal", "foreign-idle", "queued-tool", "reasoning-echo", "reasoning-echo-text-first", "reasoning-echo-reasoning-after", "reasoning-echo-correction-matches", "tool-call-markup", "closing-markup", "control-token-reply", "control-token-trailing", "tool-work-text", "tool-work-empty", "tool-work-text-finish-markup", "tool-work-text-finish-markup-control", "tool-work-text-work-markup", "tool-work-text-mixed-markup", "tool-work-first-correction-finish-markup", "single-correction-finish-markup", "single-correction-work-markup", "finish-markup-first-reply", "stale-tool-work"] as const)("handles an empty OpenCode response: %s", async mode => {
+it.each(["reply", "reply-no-completion-tools", "reply-no-finish", "reply-tool-finish", "two-turn-idle", "slow-native-tool", "idle-stall", "tool-idle-stall", "empty-again", "request-fails", "normal", "foreign-idle", "queued-tool", "reasoning-echo", "reasoning-echo-text-first", "reasoning-echo-reasoning-after", "reasoning-echo-correction-matches", "tool-call-markup", "closing-markup", "control-token-reply", "control-token-trailing", "tool-work-text", "tool-work-empty", "tool-work-text-finish-markup", "tool-work-text-finish-markup-control", "tool-work-text-work-markup", "tool-work-text-mixed-markup", "tool-work-first-correction-finish-markup", "single-correction-finish-markup", "single-correction-work-markup", "finish-markup-first-reply", "stale-tool-work"] as const)("handles an empty OpenCode response: %s", async mode => {
   const root = await mkdtemp(join(tmpdir(), "opencode-empty-response-"));
   const command = join(root, "fake-opencode.mjs");
   await copyFile(resolve("test/fixtures/fake-opencode-server.mjs"), command);
@@ -40,6 +40,7 @@ it.each(["reply", "reply-no-finish", "reply-tool-finish", "two-turn-idle", "slow
   const emit = (value: unknown) => { const frame = new TextEncoder().encode(`data: ${JSON.stringify(value)}\n\n`); if (stream) stream.enqueue(frame); else queued.push(frame); };
   const driver = new OpenCodeServerDriver({
     model: "openrouter/controlled-model", runtimeDirectory: join(root, "runtime"), command,
+    ...(mode === "reply-no-completion-tools" ? { addCompletionTools: false } : {}),
     environment: { PATH: process.env.PATH, OPENROUTER_API_KEY: "controlled-fixture-key" },
     fetch: async (input, init) => {
       const url = new URL(String(input));
@@ -129,7 +130,7 @@ it.each(["reply", "reply-no-finish", "reply-tool-finish", "two-turn-idle", "slow
             emit({ type: "session.status", properties: { sessionID, status: { type: "idle" } } });
             return;
           }
-          const answer = mode === "normal" || mode === "control-token-trailing" || mode === "stale-tool-work" && number === 1 || mode === "foreign-idle" || mode === "queued-tool" || number === 3 && (mode === "tool-work-text" || mode === "tool-work-first-correction-finish-markup") || number === 2 && ["reply", "reply-no-finish", "reply-tool-finish", "two-turn-idle", "reasoning-echo", "reasoning-echo-text-first", "reasoning-echo-reasoning-after", "reasoning-echo-correction-matches", "tool-call-markup", "closing-markup", "control-token-reply", "finish-markup-first-reply"].includes(mode);
+          const answer = mode === "normal" || mode === "control-token-trailing" || mode === "stale-tool-work" && number === 1 || mode === "foreign-idle" || mode === "queued-tool" || number === 3 && (mode === "tool-work-text" || mode === "tool-work-first-correction-finish-markup") || number === 2 && ["reply", "reply-no-completion-tools", "reply-no-finish", "reply-tool-finish", "two-turn-idle", "reasoning-echo", "reasoning-echo-text-first", "reasoning-echo-reasoning-after", "reasoning-echo-correction-matches", "tool-call-markup", "closing-markup", "control-token-reply", "finish-markup-first-reply"].includes(mode);
           emit({ type: "message.part.updated", properties: { sessionID, part: { id: `part-${number}`, messageID,
             type: answer ? "text" : "reasoning", text: answer ? (mode === "reasoning-echo-correction-matches" ? recordedReasoning : mode === "control-token-trailing" ? "Here is the actual final answer.<｜end▁of▁sentence｜>" : "Here is the actual final answer.") : "Synthetic reasoning must not become the answer.", time: { start: 1, end: 2 } } } });
           emit({ type: "session.idle", properties: { sessionID } });
@@ -169,7 +170,7 @@ it.each(["reply", "reply-no-finish", "reply-tool-finish", "two-turn-idle", "slow
     }
     await vi.advanceTimersByTimeAsync(mode.endsWith("idle-stall") ? 20_001 : mode === "slow-native-tool" ? 1_999 : 5_001);
     const events = await completed;
-    const succeeds = ["stale-tool-work", "tool-work-text", "tool-work-text-finish-markup", "tool-work-text-finish-markup-control", "tool-work-first-correction-finish-markup", "single-correction-finish-markup", "finish-markup-first-reply", "reply", "reply-no-finish", "reply-tool-finish", "two-turn-idle", "slow-native-tool", "normal", "foreign-idle", "queued-tool", "reasoning-echo", "reasoning-echo-text-first", "reasoning-echo-reasoning-after", "reasoning-echo-correction-matches", "tool-call-markup", "closing-markup", "control-token-reply", "control-token-trailing"].includes(mode);
+    const succeeds = ["stale-tool-work", "tool-work-text", "tool-work-text-finish-markup", "tool-work-text-finish-markup-control", "tool-work-first-correction-finish-markup", "single-correction-finish-markup", "finish-markup-first-reply", "reply", "reply-no-completion-tools", "reply-no-finish", "reply-tool-finish", "two-turn-idle", "slow-native-tool", "normal", "foreign-idle", "queued-tool", "reasoning-echo", "reasoning-echo-text-first", "reasoning-echo-reasoning-after", "reasoning-echo-correction-matches", "tool-call-markup", "closing-markup", "control-token-reply", "control-token-trailing"].includes(mode);
     expect(events.at(-1)?.eventType).toBe(succeeds ? "turn.completed" : "turn.failed");
     expect(events.filter(event => event.eventType === "turn.started")).toHaveLength(1);
     expect(events.every(event => !event.turnId || event.turnId === turnId)).toBe(true);
@@ -178,6 +179,7 @@ it.each(["reply", "reply-no-finish", "reply-tool-finish", "two-turn-idle", "slow
     // Only a turn that already did tool work gets the second, plain-text request.
     // A trailing end-of-sentence token after a real answer is not a degenerate reply.
     expect(prompts).toHaveLength(["normal", "foreign-idle", "queued-tool", "stale-tool-work", "control-token-trailing"].includes(mode) ? 1 : mode.startsWith("tool-work") ? 3 : 2);
+    if (prompts.length > 1) expect(JSON.stringify(prompts[1]!.parts).includes("paperclip_finish")).toBe(mode !== "reply-no-completion-tools");
     if (prompts.length === 3) {
       expect(prompts[2]).toMatchObject({ providerID: prompts[0]!.providerID, modelID: prompts[0]!.modelID, system: prompts[0]!.system, variant: "paperclip-no-reasoning" });
       // Text first, so a chat reply survives a dropped call; then the

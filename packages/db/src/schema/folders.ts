@@ -1,5 +1,6 @@
 import {
   type AnyPgColumn,
+  check,
   index,
   integer,
   pgTable,
@@ -10,6 +11,7 @@ import {
 } from "drizzle-orm/pg-core";
 import { sql } from "drizzle-orm";
 import { companies } from "./companies.js";
+import { teams } from "./teams.js";
 import type { FolderKind } from "@paperclipai/shared";
 
 export const folders = pgTable(
@@ -23,11 +25,17 @@ export const folders = pgTable(
     slug: text("slug").notNull(),
     systemKey: text("system_key"),
     color: text("color"),
+    visibility: text("visibility").notNull().default("open"),
+    ownerTeamId: uuid("owner_team_id").references(() => teams.id, { onDelete: "set null" }),
     position: integer("position").notNull().default(0),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => ({
+    visibilityCheck: check("folders_visibility_check", sql`${table.visibility} in ('open', 'private')`),
+    companyOwnerTeamIdx: index("folders_company_owner_team_idx")
+      .on(table.companyId, table.ownerTeamId)
+      .concurrently(),
     companyKindPositionIdx: index("folders_company_kind_position_idx").on(
       table.companyId,
       table.kind,

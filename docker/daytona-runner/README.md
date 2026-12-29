@@ -13,26 +13,26 @@ agents, and the production lockfile. Its manifest digests each executable bridge
 and records the runner source revision as provenance. Its interface declaration
 allows compatible app releases to reuse it without uploading or installing a pack.
 
-The fleet pins are intentionally copied from
-[`paperclip-cloud/fleet-sandbox-image/Dockerfile`](https://github.com/paperclipai/paperclip-cloud/blob/master/fleet-sandbox-image/Dockerfile).
-Update both definitions together until the fleet base is published as a stable
-image that this Dockerfile can extend directly.
+Keep the sandbox base layer and pinned CLI versions aligned with any downstream
+fleet sandbox image until a shared base image is published that this Dockerfile
+can extend directly.
 
 ## Harness versions
 
-The November 19, 2026 refresh pins Codex 0.170.0 and Claude Agent SDK
-0.3.328 (Claude Code 2.1.328) in the shared provider pack; OpenCode stays at
-1.18.34. Claude Code 2.1.280 is the minimum for
-[Opus 5.5](https://code.claude.com/docs/en/model-config), 2.1.284 for Sonnet 5.5,
-and 2.1.321 for Fable 5.2, so the pinned runtime supports all three and Fable 5.1.
-Codex 0.170.0 ships bundled metadata for
-[GPT-6.2 Sol and Astra](https://learn.chatgpt.com/docs/models) (minimum 0.169.1)
-as well as GPT-6.1 Sol, GPT-6 Sol, and GPT-6 Luna.
-The sandbox layer pins Grok CLI 1.0.89, Gemini CLI 0.68.0, Kimi Code 2.3.3,
-Cursor CLI 2026.11.17-f532c45, and GitHub CLI 2.105.0 (November 2026
+The December 21, 2026 refresh pins Claude Agent SDK 0.3.354 (Claude Code
+2.1.354) in the shared provider pack; Codex stays at 0.177.4 and OpenCode at
+1.18.34. Claude Code 2.1.354 is the minimum for
+[Opus 5.6 and Sonnet 5.6](https://code.claude.com/docs/en/model-config), 2.1.321
+for Fable 5.2, 2.1.284 for Sonnet 5.5 and 2.1.280 for Opus 5.5, so the pinned
+runtime supports all of them and Fable 5.1.
+Codex 0.177.4 ships bundled metadata for
+[GPT-6.3 Astra](https://learn.chatgpt.com/docs/models) (minimum 0.177.3),
+GPT-6.2 Sol and Astra (minimum 0.169.1), GPT-6.1 Sol, GPT-6 Sol, and GPT-6 Luna.
+The sandbox layer pins Grok CLI 1.0.112, Gemini CLI 0.73.0, Kimi Code 2.3.3,
+Cursor CLI 2026.12.10-bbb5732, and GitHub CLI 2.107.0 (December 2026
 refresh). The native Cursor provider uses its separately verified distribution,
 pinned to 2026.09.26-dd393fe; it does not use the sandbox layer’s global Cursor
-executable. Grok CLI 1.0.89 supports the current
+executable. Grok CLI 1.0.112 supports the current
 [Grok 4.7](https://docs.x.ai/developers/grok-4-7) model family. Hermes stays
 at 0.19.0, the newest release on PyPI.
 

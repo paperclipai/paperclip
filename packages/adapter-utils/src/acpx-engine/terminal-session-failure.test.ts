@@ -6,6 +6,8 @@ describe("terminal session failure diagnostics", () => {
     "API Error: 400 tools.17.custom.name: String should have at most 128 characters",
     "tools[0].input_schema: invalid schema",
     "Invalid schema for function 'read-file': unsupported type",
+    "INVALID_ARGUMENT (code 400): GenerateContentRequest.tools[0].function_declarations[16].parameters.properties[blocks].items: missing field.",
+    "GenerateContentRequest.tools[0].function_declarations[16].parameters.properties[ops].items: missing field.",
   ])("rejects unchanged tool definitions: %s", (details) => {
     const failure = { category: "service", details };
     expect(classifyToolDefinitionFailure(failure)).toEqual({

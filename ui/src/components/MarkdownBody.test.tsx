@@ -1,5 +1,6 @@
 // @vitest-environment node
 
+import { readFileSync } from "node:fs";
 import type { ComponentProps, ReactNode } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -161,6 +162,32 @@ describe("MarkdownBody", () => {
 
     expect(html).toContain('src="/resolved/images/org-chart.png"');
     expect(html).toContain('alt="Org chart"');
+    expect(html).toContain('loading="lazy"');
+    expect(html).toContain('decoding="async"');
+  });
+
+  it("renders renderUnresolvedImage fallback instead of img when resolveImageSrc returns null", () => {
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <ThemeProvider>
+          <MarkdownBody
+            resolveImageSrc={(src) => (src.startsWith("https://") ? src : null)}
+            renderUnresolvedImage={({ src, alt }) => (
+              <span data-testid="unresolved-img">
+                {alt}: {src}
+              </span>
+            )}
+          >
+            {"![Missing hero](./screenshots/light/hero.png)\n\n![Remote](https://cdn.example.com/ok.png)"}
+          </MarkdownBody>
+        </ThemeProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(html).toContain('data-testid="unresolved-img"');
+    expect(html).toContain("Missing hero: ./screenshots/light/hero.png");
+    expect(html).not.toContain('src="./screenshots/light/hero.png"');
+    expect(html).toContain('src="https://cdn.example.com/ok.png"');
   });
 
   it("renders decision images as inert references without resolving or preloading them", () => {
@@ -870,6 +897,94 @@ describe("MarkdownBody", () => {
     ]);
 
     expect(html).toContain('href="/ACME/issues/ACME-1"');
+  });
+
+  it("renders queued pull request links with queued state and icon instead of open green", () => {
+    const href = "https://github.com/paperclipai/paperclip/pull/24438";
+    const html = renderMarkdown(`[PR #24438](${href})`, [], {
+      externalReferences: {
+        [href]: {
+          providerKey: "github",
+          objectType: "pull_request",
+          displayKey: "GitHub Pull Request",
+          displayTitle: "paperclipai/paperclip#24438: Queued change",
+          statusCategory: "waiting",
+          statusLabel: "Queued",
+          statusIconKey: "git-merge-queue",
+          liveness: "fresh",
+        },
+      },
+    });
+
+    expect(html).toContain('data-link-state="queued"');
+    expect(html).toContain('data-state="queued"');
+    expect(html).toContain("lucide-git-pull-request-arrow");
+  });
+
+  it("allows long inline issue and external reference links to wrap instead of clipping (PAP-14796)", () => {
+    const css = readFileSync(new URL("../index.css", import.meta.url), "utf8");
+    const issueRefBlock = css.match(/\.paperclip-markdown-issue-ref\s*\{[^}]*\}/)?.[0] ?? "";
+    const externalRefBlock = css.match(/\.paperclip-markdown-external-ref\s*\{[^}]*\}/)?.[0] ?? "";
+
+    expect(issueRefBlock).not.toContain("white-space: nowrap");
+    expect(issueRefBlock).toContain("white-space: normal");
+    expect(issueRefBlock).toContain("overflow-wrap: anywhere");
+
+    expect(externalRefBlock).not.toContain("white-space: nowrap");
+    expect(externalRefBlock).toContain("white-space: normal");
+    expect(externalRefBlock).toContain("overflow-wrap: anywhere");
+
+    const longIssueHtml = renderMarkdown(
+      "- [Mobile bottom sheet dismissal animation — missing screen recording](/PAP/issues/PAP-1271)\n- [Enable personalized `/decisions` prioritization](/PAP/issues/PAP-1272)",
+      [{ identifier: "PAP-1271", status: "in_progress", title: "Mobile bottom sheet dismissal animation" }],
+    );
+
+    expect(longIssueHtml).toContain('class="paperclip-markdown-issue-ref font-normal underline"');
+    expect(longIssueHtml).toContain(
+      'href="/PAP/issues/PAP-1271" data-mention-kind="issue" class="paperclip-markdown-issue-ref font-normal underline" style="overflow-wrap:anywhere;word-break:break-word"',
+    );
+    expect(longIssueHtml).toMatch(/<span style="white-space:nowrap">.*M<\/span>obile bottom sheet dismissal animation/);
+    expect(longIssueHtml).toContain(
+      'href="/PAP/issues/PAP-1272" data-mention-kind="issue" data-mention-pending="true" class="paperclip-markdown-issue-ref font-normal underline" style="overflow-wrap:anywhere;word-break:break-word"',
+    );
+
+    const longUnbrokenAndEmojiHtml = renderMarkdown(
+      "[😀MobileBottomSheetDismissalAnimationLongTokenWithoutSpaces](/PAP/issues/PAP-1271)",
+      [{ identifier: "PAP-1271", status: "in_progress", title: "Long unbroken" }],
+    );
+    expect(longUnbrokenAndEmojiHtml).toMatch(
+      /<span style="white-space:nowrap">.*😀<\/span>MobileBottomSheetDismissalAnimationLongTokenWithoutSpaces/,
+    );
+
+    const formattedIssueHtml = renderMarkdown(
+      "[**PAP-1271**](/PAP/issues/PAP-1271) and [**Long formatted issue title**](/PAP/issues/PAP-1271)",
+      [{ identifier: "PAP-1271", status: "done", title: "Formatted" }],
+    );
+    expect(formattedIssueHtml).toMatch(/<strong><span style="white-space:nowrap">.*PAP-1271<\/span><\/strong>/);
+    expect(formattedIssueHtml).toMatch(/<strong><span style="white-space:nowrap">.*L<\/span>ong formatted issue title<\/strong>/);
+
+    const externalHref = "https://linear.app/paperclip/issue/ENG-42";
+    const externalHtml = renderMarkdown(
+      `[Staging Fleet Feature Flags — Enable Decision Prioritization Toggle](${externalHref})`,
+      [],
+      {
+        externalReferences: {
+          [externalHref]: {
+            providerKey: "linear",
+            objectType: "issue",
+            displayKey: "ENG-42",
+            displayTitle: "Staging Fleet Feature Flags",
+            statusCategory: "open",
+            statusLabel: "In Progress",
+            liveness: "fresh",
+          },
+        },
+      },
+    );
+
+    expect(externalHtml).toContain('class="paperclip-markdown-external-ref"');
+    expect(externalHtml).toContain('style="overflow-wrap:anywhere;word-break:break-word"');
+    expect(externalHtml).toMatch(/<span style="white-space:nowrap">.*S<\/span>taging Fleet Feature Flags/);
   });
 
 });

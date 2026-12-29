@@ -2,7 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createTailscaleNetworkManager, tailscaleNetworks } from "./network.js";
+import { HttpError } from "../../../errors.js";
+import { logger } from "../../../middleware/logger.js";
+import { createTailscaleNetworkManager, parseTailscaleMtu, tailscaleNetworks } from "./network.js";
 
 function deferred() {
   let resolve!: () => void;
@@ -22,6 +24,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const socket = process.argv.find(arg => arg.startsWith('--socket=')).slice('--socket='.length);
 fs.writeFileSync(path.join(path.dirname(socket), 'pid'), String(process.pid), { mode: 0o600 });
+fs.writeFileSync(path.join(path.dirname(socket), 'mtu'), process.env.TS_DEBUG_MTU ?? '', { mode: 0o600 });
 process.on('SIGTERM', () => process.exit(0));
 setInterval(() => {}, 1000);
 `, { mode: 0o700 });
@@ -34,6 +37,7 @@ const state = path.join(dir, 'state');
 fs.appendFileSync(${JSON.stringify(path.join(dir, "calls"))}, JSON.stringify(args) + '\\n');
 if (!fs.existsSync(path.join(dir, 'pid'))) process.exit(4);
 if (args[1] === 'up') {
+  if (fs.existsSync(state) && fs.readFileSync(state, 'utf8').includes('expired-fixture-state')) process.exit(1);
   const key = args.find(a => a.startsWith('--auth-key=file:'));
   if (key) {
     const file = key.slice('--auth-key=file:'.length);
@@ -123,6 +127,42 @@ if (args[1] === 'up') {
     expect(one).not.toBe(two);
     await expect(manager.connect({ identity: "invalid", credential: "sensitive-invalid-key", persist })).rejects.toThrow("Tailscale could not connect");
     await expect(manager.connect({ identity: "invalid", credential: "tskey-auth-fixed", persist })).resolves.toContain("/paperclip-ts-");
+  });
+
+  it("reports a tailnet that rejects a new key as reauthorization, not a server fault", async () => {
+    const logWarn = vi.spyOn(logger, "warn").mockImplementation(() => undefined as never);
+    try {
+      const failure = await manager.connect({ identity: "rejected-key", credential: "sensitive-invalid-key", persist: async () => undefined })
+        .then(() => null, (error: unknown) => error);
+      expect(failure).toBeInstanceOf(HttpError);
+      expect(failure).toMatchObject({ status: 422, message: "Tailscale could not connect. Reconnect Tailscale and check its access policy.",
+        details: { code: "tailscale_reauthorization_required" } });
+      expect(JSON.stringify(logWarn.mock.calls)).not.toContain("sensitive-invalid-key");
+      expect(logWarn).toHaveBeenCalledWith({ exitCode: 3 }, "Tailscale rejected the network sign-in");
+    } finally { logWarn.mockRestore(); }
+  });
+
+  it("reports a tailnet that rejects a saved node identity as reauthorization", async () => {
+    const expired = "paperclip-tailscale-state-v1:" + Buffer.from(JSON.stringify({ MachineKey: "expired-fixture-state" })).toString("base64");
+    const logWarn = vi.spyOn(logger, "warn").mockImplementation(() => undefined as never);
+    try {
+      await expect(manager.connect({ identity: "expired-node", credential: expired, persist: async () => undefined }))
+        .rejects.toMatchObject({ status: 422, details: { code: "tailscale_reauthorization_required" } });
+    } finally { logWarn.mockRestore(); }
+  });
+
+  it("keeps daemon and state-storage failures as reportable server faults", async () => {
+    const missing = createTailscaleNetworkManager({ daemon: path.join(dir, "missing") });
+    try {
+      const startup = await missing.connect({ identity: "missing-daemon", credential: "tskey-auth-fixture", persist: async () => undefined })
+        .then(() => null, (error: unknown) => error);
+      expect(startup).toBeInstanceOf(Error);
+      expect(startup).not.toBeInstanceOf(HttpError);
+    } finally { await missing.close(); }
+    const storage = await manager.connect({ identity: "vault-down", credential: "tskey-auth-fixture",
+      persist: async () => { throw new Error("vault unavailable"); } }).then(() => null, (error: unknown) => error);
+    expect(storage).toBeInstanceOf(Error);
+    expect(storage).not.toBeInstanceOf(HttpError);
   });
 
   it.each([false, true])("keeps the current daemon when an older credential read resumes (replacement during reload=%s)", async replaceDuringReload => {
@@ -287,5 +327,46 @@ if (args[1] === 'up') {
     await assertion;
     const calls = (await fs.readFile(path.join(dir, "calls"), "utf8")).trim().split("\n").map(line => JSON.parse(line));
     expect(calls.filter(args => args[1] === "up")).toHaveLength(1);
+  });
+
+  it("forwards validated PAPERCLIP_TAILSCALE_MTU to tailscaled as TS_DEBUG_MTU", async () => {
+    vi.stubEnv("PAPERCLIP_TAILSCALE_MTU", "1200");
+    const socket = await manager.connect({ identity: "mtu-configured", credential: "tskey-auth-fixture", persist: async () => undefined });
+    expect(await fs.readFile(path.join(path.dirname(socket), "mtu"), "utf8")).toBe("1200");
+  });
+
+  it("leaves TS_DEBUG_MTU unset or inherited when PAPERCLIP_TAILSCALE_MTU is unset", async () => {
+    vi.stubEnv("PAPERCLIP_TAILSCALE_MTU", "");
+    vi.stubEnv("TS_DEBUG_MTU", "");
+    const unsetSocket = await manager.connect({ identity: "mtu-unset", credential: "tskey-auth-fixture", persist: async () => undefined });
+    expect(await fs.readFile(path.join(path.dirname(unsetSocket), "mtu"), "utf8")).toBe("");
+
+    vi.stubEnv("TS_DEBUG_MTU", "1240");
+    const inheritedSocket = await manager.connect({ identity: "mtu-inherited", credential: "tskey-auth-fixture", persist: async () => undefined });
+    expect(await fs.readFile(path.join(path.dirname(inheritedSocket), "mtu"), "utf8")).toBe("1240");
+  });
+
+  it("fails closed and logs a safe operator error when PAPERCLIP_TAILSCALE_MTU is invalid", async () => {
+    expect(parseTailscaleMtu(undefined)).toBeUndefined();
+    expect(parseTailscaleMtu("  ")).toBeUndefined();
+    expect(parseTailscaleMtu("576")).toBe(576);
+    expect(parseTailscaleMtu("1200")).toBe(1200);
+    expect(parseTailscaleMtu("1500")).toBe(1500);
+    for (const invalid of ["0", "575", "1501", "1200.5", "-1200", "abc", "1200px"]) {
+      expect(() => parseTailscaleMtu(invalid)).toThrow("Invalid PAPERCLIP_TAILSCALE_MTU; expected an integer between 576 and 1500");
+    }
+    const logError = vi.spyOn(logger, "error").mockImplementation(() => undefined as never);
+    try {
+      vi.stubEnv("PAPERCLIP_TAILSCALE_MTU", "invalid");
+      await expect(manager.connect({ identity: "mtu-invalid", credential: "tskey-auth-fixture", persist: async () => undefined }))
+        .rejects.toThrow("Tailscale could not connect");
+      expect(logError).toHaveBeenCalledWith(
+        { envVar: "PAPERCLIP_TAILSCALE_MTU", min: 576, max: 1500 },
+        "Invalid PAPERCLIP_TAILSCALE_MTU; expected an integer between 576 and 1500",
+      );
+      await expect(fs.stat(path.join(dir, "calls"))).rejects.toThrow();
+    } finally {
+      logError.mockRestore();
+    }
   });
 });

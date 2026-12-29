@@ -1,0 +1,80 @@
+{
+  "schemaVersion": 1,
+  "slug": "geoapify",
+  "name": "Geoapify",
+  "description": "Geocode addresses, reverse-geocode coordinates, autocomplete locations, search nearby places, and geolocate IP addresses via the Geoapify REST API.",
+  "categories": [
+    "data",
+    "developer"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/geoapify.png"
+  },
+  "urlPatterns": [
+    "https://www.geoapify.com/*",
+    "https://myprojects.geoapify.com/*",
+    "https://api.geoapify.com/*"
+  ],
+  "docsUrl": "https://apidocs.geoapify.com/",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://apidocs.geoapify.com/",
+    "read": [
+      "geoapify_geocode_search",
+      "geoapify_geocode_reverse",
+      "geoapify_autocomplete",
+      "geoapify_search_places",
+      "geoapify_ip_geolocation"
+    ],
+    "write": [],
+    "destructive": [],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "geoapify-default-v1",
+    "version": 1,
+    "text": "Use this read-only Geoapify integration to geocode or reverse-geocode addresses, autocomplete place queries, discover nearby points of interest by category, and resolve IP geolocation. Keep result limits and search radii bounded to conserve daily credits, and report API errors or quota limits honestly without retrying in a tight loop."
+  },
+  "methods": [
+    {
+      "key": "api-key",
+      "label": "Connect Geoapify",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Geoapify using your project API key for geocoding, places discovery, and IP geolocation.",
+      "defaults": {
+        "serverUrl": "https://api.geoapify.com"
+      },
+      "guidanceMd": "Create or copy an API key from your Geoapify project dashboard (https://myprojects.geoapify.com/) and paste it here. Paperclip stores the key in its encrypted vault.",
+      "riskTier": "S1",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Geoapify API Key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Geoapify API key",
+          "secret": true,
+          "helperMd": "Find or create a project API key at https://myprojects.geoapify.com/."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://myprojects.geoapify.com/",
+        "docs": "https://apidocs.geoapify.com/"
+      }
+    }
+  ]
+}

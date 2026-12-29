@@ -177,6 +177,8 @@ export async function launchProductJourneys(args: string[], repositoryRoot: stri
     "clarification-evidence.ts",
     "../question-resume-ui.ts",
     "../question-resume-scoring.ts",
+    "../../../server/src/services/question-interaction-answers.ts",
+    "../../../packages/shared/src/validators/issue.ts",
     "../runtime-question-readiness.ts",
     "../chat-flow.ts",
     "chat-continuity-flow.ts",

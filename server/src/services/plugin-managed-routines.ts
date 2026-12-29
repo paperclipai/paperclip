@@ -348,7 +348,7 @@ export function pluginManagedRoutineService(
     if (existingCount > 0) return;
 
     for (const trigger of triggers) {
-      await routinesSvc.createTrigger(routineId, triggerInput(trigger), { agentId: null, userId: null });
+      await routinesSvc.createTrigger(routineId, triggerInput(trigger), { agentId: null, userId: null, requester: null });
     }
   }
 

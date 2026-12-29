@@ -1,3 +1,4 @@
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
 import { AgentIdentity } from "@/components/AgentIdentity";
 import { CheckCircle2, XCircle, Clock } from "lucide-react";
 import { Link } from "@/lib/router";
@@ -17,10 +18,10 @@ import { cn } from "@/lib/utils";
 import { Card } from "@/components/ui/card";
 
 function statusIcon(status: string) {
-  if (status === "approved") return <CheckCircle2 className="h-3.5 w-3.5 text-green-600 dark:text-green-400" />;
-  if (status === "rejected") return <XCircle className="h-3.5 w-3.5 text-red-600 dark:text-red-400" />;
-  if (status === "revision_requested") return <Clock className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />;
-  if (status === "pending") return <Clock className="h-3.5 w-3.5 text-yellow-600 dark:text-yellow-400" />;
+  if (status === "approved") return <CheckCircle2 className={uiStyle("h-3.5 w-3.5 text-green-600 dark:text-green-400", "h-3.5 w-3.5 text-success")} />;
+  if (status === "rejected") return <XCircle className={uiStyle("h-3.5 w-3.5 text-red-600 dark:text-red-400", "h-3.5 w-3.5 text-destructive")} />;
+  if (status === "revision_requested") return <Clock className={uiStyle("h-3.5 w-3.5 text-amber-600 dark:text-amber-400", "h-3.5 w-3.5 text-warning")} />;
+  if (status === "pending") return <Clock className={uiStyle("h-3.5 w-3.5 text-yellow-600 dark:text-yellow-400", "h-3.5 w-3.5 text-warning")} />;
   return null;
 }
 
@@ -54,18 +55,18 @@ export function ApprovalCard({
   const hasFooter = showResolutionButtons || Boolean(detailLink || onOpen);
 
   return (
-    <Card className="block border-border/70 p-4">
+    <Card className={uiStyle("block border-border/70 p-4", "block border-border p-4")}>
       <div className="flex items-start justify-between gap-4">
         <div className="min-w-0 flex-1">
           <div className="flex items-start gap-3">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full border border-border/70 bg-background/80">
+            <div className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full border ${uiStyle("border-border/70 bg-background/80", "border-border bg-background")}`}>
               <Icon className="h-4 w-4 text-muted-foreground" />
             </div>
             <div className="min-w-0 flex-1 space-y-2">
               <div className="flex flex-wrap items-center gap-2">
                 <Badge
                   variant="outline"
-                  className="border-border/70 bg-background/70 px-2 py-0.5 text-(length:--text-micro) font-medium uppercase tracking-(--tracking-label) text-muted-foreground"
+                  className={`${uiStyle("border-border/70", "border-border")} bg-background/70 px-2 py-0.5 text-(length:--text-micro) font-medium uppercase tracking-(--tracking-label) text-muted-foreground`}
                 >
                   {kindLabel}
                 </Badge>
@@ -88,7 +89,7 @@ export function ApprovalCard({
           </div>
         </div>
         <div className="shrink-0">
-          <div className="inline-flex items-center gap-1.5 rounded-full border border-border/70 bg-background/80 px-2.5 py-1 text-xs text-muted-foreground">
+          <div className={`inline-flex items-center gap-1.5 rounded-full border ${uiStyle("border-border/70 bg-background/80", "border-border bg-background")} px-2.5 py-1 text-xs text-muted-foreground`}>
             {statusIcon(approval.status)}
             <span className="capitalize">{approval.status.replace(/_/g, " ")}</span>
           </div>
@@ -104,7 +105,7 @@ export function ApprovalCard({
       </div>
 
       {approval.decisionNote && (
-        <div className="mt-4 rounded-lg border border-border/60 bg-muted/30 px-3.5 py-3 text-xs leading-5 text-muted-foreground">
+        <div className={`mt-4 rounded-lg border border-border/60 ${uiStyle("bg-muted/30", "bg-muted")} px-3.5 py-3 text-xs leading-5 text-muted-foreground`}>
           <span className="font-medium text-foreground">Decision note.</span> {approval.decisionNote}
         </div>
       )}
@@ -116,7 +117,8 @@ export function ApprovalCard({
               <>
                 <Button
                   size="sm"
-                  className="bg-green-700 hover:bg-green-600 text-white"
+                  variant={uiRefresh ? "cta" : "default"}
+                  className={uiRefresh ? undefined : "bg-green-700 hover:bg-green-600 text-white"}
                   onClick={onApprove}
                   disabled={isPending}
                 >

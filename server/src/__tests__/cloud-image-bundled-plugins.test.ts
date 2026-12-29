@@ -64,17 +64,26 @@ describe("cloud image bundled plugins", () => {
     expect(workflow).toMatch(/^\s*target: production$/m);
   });
 
-  it("throttles the docker workflow with cancel-in-progress: false", () => {
-    // Concurrency is declared at the workflow (top) level so a single group
-    // spans the whole run, and cancel-in-progress is false so an in-flight
-    // image build always finishes — a newer push only supersedes the pending
-    // slot instead of killing the build that is already publishing.
-    expect(workflow).toMatch(/^concurrency:$/m);
-    // Pin the per-ref group key: without it the block could keep
-    // cancel-in-progress: false yet lose the group that scopes serialization
-    // to a single ref, silently changing which builds queue behind each other.
-    expect(workflow).toContain("group: docker-${{ github.ref }}");
-    expect(workflow).toContain("cancel-in-progress: false");
-    expect(workflow).not.toContain("cancel-in-progress: true");
+  it("throttles the docker workflow with cancel-in-progress: false at the workflow level", () => {
+    // Workflow-level concurrency keeps cancel-in-progress: false so an
+    // admitted in-flight image build always finishes. Canonical master pushes
+    // use a per-SHA group gated by the lightweight `admit` job (which shares
+    // `docker-master-admit` with cancel-in-progress: true to coalesce waiting
+    // commits), while tags, forks, and workflow_dispatch keep `docker-<ref>`.
+    const topConcurrency = workflow.slice(workflow.indexOf("\nconcurrency:\n"), workflow.indexOf("\njobs:\n"));
+    expect(topConcurrency).toMatch(/^concurrency:$/m);
+    expect(topConcurrency).toContain(
+      "group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && github.repository == 'paperclipai/paperclip' && github.repository_id == '1170821064' && format('docker-master-{0}', github.sha) || format('docker-{0}', github.ref) }}",
+    );
+    expect(topConcurrency).toContain("cancel-in-progress: false");
+    expect(topConcurrency).not.toContain("cancel-in-progress: true");
+
+    // Only the lightweight `admit` job may cancel-in-progress; build and
+    // publish jobs must never cancel an active run.
+    const cancelTrueMatches = workflow.match(/cancel-in-progress:\s*true/g) ?? [];
+    expect(cancelTrueMatches).toHaveLength(1);
+    const admitJob = workflow.slice(workflow.indexOf("\n  admit:\n"), workflow.indexOf("\n  macos_runner_runtime:\n"));
+    expect(admitJob).toContain("group: docker-master-admit");
+    expect(admitJob).toContain("cancel-in-progress: true");
   });
 });

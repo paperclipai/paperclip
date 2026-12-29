@@ -1,5 +1,7 @@
 # Cloud Browser Product Analytics
 
+> **Retired from Core:** Built-in Cloud browser analytics (`server/src/services/cloud-posthog-browser.ts`, `server/src/routes/posthog-proxy.ts`, `/_ph`, and `ProductAnalyticsGate`) has been retired from Paperclip Core. Hosted deployments now provide browser analytics through deployment-managed plugins mounted in the `appShellOverlay` slot and wired via the `paperclip:product-analytics-client` and `paperclip:refresh-session-replay` DOM bridges. Self-hosted installs continue to load no analytics scripts. The sections below remain as historical reference for privacy and masking invariants.
+
 On Paperclip Cloud, the board UI can send page views, sessions, autocapture
 clicks, heatmaps, Web Vitals and session replays to PostHog. Self-hosted
 installs never do this: they do not download `posthog-js` and do not serve the
@@ -198,6 +200,27 @@ This value is used only for location, never for limits.
 - API requests to our own host carry PostHog tracing headers, so server events
   link to the browser session.
 
+## Feature flags and A/B experiments
+
+Code-based PostHog feature flags and Experiments are available in the board UI
+through `useFeatureFlag` and `useFeatureFlagPayload`
+(`ui/src/lib/analytics/use-feature-flag.ts`) and imperative helpers
+(`getFeatureFlag`, `getFeatureFlagPayload`) in
+`ui/src/lib/analytics/product-analytics.ts`.
+
+- On self-hosted installs (where `posthog-js` never loads), while flags are
+  still loading, or when opted out, `useFeatureFlag` returns the caller's
+  `fallback` (`false` for boolean flags, or the default variant string such as
+  `"control"` for multivariate experiments).
+- Reads are pure during render (`send_event: false`) and emit PostHog's
+  `$feature_flag_called` exposure event in an effect once flags are loaded for
+  the current identity.
+- Because `posthog-js` loads only after the page settles on Cloud workspaces,
+  use `useFeatureFlag` for experiments that tolerate updating after first paint.
+  PostHog's no-code visual Web Experiments editor remains disabled
+  (`disable_web_experiments: true`); code-based Experiments use `/flags/`, which
+  the same-origin `/_ph` proxy already forwards.
+
 ## Onboarding events
 
 The in-workspace onboarding wizard (`ui/src/components/OnboardingWizard.tsx`)
@@ -267,8 +290,7 @@ and attribute values are always masked.
     so tool calls and results, command output, run prompts, interaction cards,
     pending action previews, email cards and every connected-account surface
     stay customer content and always mask.
-  - `ReplayWorkContentVisibility`
-    (`ui/src/lib/analytics/replay-work-content.tsx`) sets
+  - The analytics plugin (`plugin-analytics`) sets
     `data-replay-work-content="visible"` on `<html>` only when the company's
     tool connections and chat endpoints both hold a confirmed answer and none
     of them, in any status, is Google (Gmail, Drive, Calendar, Docs and the

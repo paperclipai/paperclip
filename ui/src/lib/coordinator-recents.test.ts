@@ -212,6 +212,35 @@ describe("CoordinatorSidebar Recents ordering", () => {
       expect(sorted[index - 1]!.time).toBeGreaterThanOrEqual(sorted[index]!.time);
     }
 
+    const largePinnedKeys = new Set<string>();
+    for (let index = 0; index < 150; index += 2) {
+      largePinnedKeys.add(`task:company-1:task-${index}`);
+      largePinnedKeys.add(`agent-chat:company-1:agent-${index}`);
+      largePinnedKeys.add(`project:company-1:proj-${index}`);
+    }
+
+    reads = 0;
+    const filtered = buildCoordinatorRecents({
+      agents: bounded(agents),
+      chats: bounded(chats),
+      recentTasks: bounded(recentTasks),
+      projects: bounded(projects),
+      projectVisits,
+      scope,
+      pinnedKeys: largePinnedKeys,
+    });
+    expect(filtered).toHaveLength(225);
+    expect(reads).toBeLessThanOrEqual(maxReads);
+    expect(filtered[0]).toMatchObject({ kind: "project", id: "proj-149" });
+    expect(filtered.at(-1)).toMatchObject({ kind: "chat", id: "chat-1" });
+    for (const item of filtered) {
+      const index = Number(item.id.split("-")[1]);
+      expect(index % 2).toBe(1);
+    }
+    for (let index = 1; index < filtered.length; index += 1) {
+      expect(filtered[index - 1]!.time).toBeGreaterThanOrEqual(filtered[index]!.time);
+    }
+
     const wrongScope = buildCoordinatorRecents({
       agents,
       chats: [],
@@ -221,5 +250,51 @@ describe("CoordinatorSidebar Recents ordering", () => {
       scope: "company-2:user-1",
     });
     expect(wrongScope).toEqual([]);
+  });
+
+  it("excludes pinned tasks, chats, and projects without hiding items pinned in other companies", () => {
+    const scope = "company-1:user-1";
+    const codie = makeAgent("agent-codie", "Codie");
+    const mayer = makeAgent("agent-mayer", "Mayer");
+    const speko = makeAgent("agent-speko", "Speko");
+    const pinnedProject = makeProject("proj-pinned", 4_500);
+    const unpinnedProject = makeProject("proj-open", 2_500);
+    let projectVisits: CoordinatorProjectVisits = { scope, entries: {} };
+    projectVisits = recordProjectRecentVisit(projectVisits, scope, pinnedProject, 9_000);
+    projectVisits = recordProjectRecentVisit(projectVisits, scope, unpinnedProject, 9_100);
+
+    const pinnedTask = makeTask("11111111-1111-4111-8111-111111111111", 5_000);
+    const unpinnedTask = makeTask("22222222-2222-4222-8222-222222222222", 1_500);
+    const chats = [
+      { id: "chat-codie", conversationAgentId: codie.id, updatedAt: new Date(4_000) },
+      { id: "chat-mayer", conversationAgentId: mayer.id, updatedAt: new Date(3_500) },
+      { id: "chat-speko", conversationAgentId: speko.id, updatedAt: new Date(3_000) },
+    ];
+
+    const pinnedKeys = new Set([
+      "task:company-1:11111111-1111-4111-8111-111111111111",
+      "agent-chat:company-1:agent-codie",
+      "agent-chat:company-1:agent-mayer",
+      "project:company-1:proj-pinned",
+      "task:company-2:22222222-2222-4222-8222-222222222222",
+      "agent-chat:company-2:agent-speko",
+      "project:company-2:proj-open",
+    ]);
+
+    const result = buildCoordinatorRecents({
+      agents: [codie, mayer, speko],
+      chats,
+      recentTasks: [pinnedTask, unpinnedTask],
+      projects: [pinnedProject, unpinnedProject],
+      projectVisits,
+      scope,
+      pinnedKeys,
+    });
+
+    expect(result.map((item) => `${item.kind}:${item.id}`)).toEqual([
+      "chat:chat-speko",
+      "project:proj-open",
+      "task:22222222-2222-4222-8222-222222222222",
+    ]);
   });
 });

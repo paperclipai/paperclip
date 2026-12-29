@@ -17,7 +17,11 @@ type Json = Record<string, any>;
 const dirs: string[] = [];
 afterEach(async () => { for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true }); });
 const tempDir = async () => { const dir = await mkdtemp(path.join(os.tmpdir(), "hosted-main-")); dirs.push(dir); return dir; };
-const host = "release-proof-1.staging.paperclip.app";
+const host = "release-proof-1.staging.example.test";
+const testEnv: NodeJS.ProcessEnv = {
+  PAPERCLIP_HOSTED_TEST_DOMAIN_SUFFIXES: "staging.example.test,test.example.test",
+  PAPERCLIP_HOSTED_SHARED_STAGING_HOSTS: "none",
+};
 
 describe("hosted run control", () => {
   it("ends a fixed batch only when the plan is used up and no task is in flight", () => {
@@ -82,7 +86,7 @@ describe("hosted run control", () => {
         if (route === "/api/agents/a1") throw new ChaosApiError(409, `DELETE ${route} returned 409: {"code":"agent_cost_history_retained"}`);
       },
     };
-    const options = parseHostedCommand(["--hosted-base-url", `https://${host}`, "--hosted-allow", host, "--hosted-label", "rc-x"]);
+    const options = parseHostedCommand(["--hosted-base-url", `https://${host}`, "--hosted-allow", host, "--hosted-label", "rc-x"], new Date(), testEnv);
     await expect(setupHosted({ api, options, companyId: "c1", dir, env: { OPENROUTER_API_KEY: "k" }, record: () => {} })).rejects.toThrow(/agent creation failed/);
     expect(JSON.parse(await readFile(statePath(dir), "utf8"))).toMatchObject({ companyId: "c1", projectId: "p1", secrets: [{ id: "s1" }] });
     writes.length = 0;
@@ -154,7 +158,7 @@ describe("hosted readers collect complete history", () => {
 
   it("counts a refused request as a failure in continuity, not only server errors", async () => {
     const statuses = [200, 401, 404, 429, 503];
-    const api = new HostedApi(hostedTarget(`https://${host}`, host), "t", 1_000, (async () => new Response("{}", { status: statuses.shift()! })) as unknown as typeof fetch);
+    const api = new HostedApi(hostedTarget(`https://${host}`, host, testEnv), "t", 1_000, (async () => new Response("{}", { status: statuses.shift()! })) as unknown as typeof fetch);
     await api.get("/api/health");
     await api.get("/api/health").catch(() => undefined);
     expect(continuity(requestSamples(api.requests)).failures).toBeGreaterThanOrEqual(1);

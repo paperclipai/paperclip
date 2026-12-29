@@ -1,0 +1,79 @@
+{
+  "schemaVersion": 1,
+  "slug": "cron-job-org",
+  "name": "cron-job.org",
+  "description": "Inspect scheduled HTTP cron jobs and execution history, and create, update, or delete jobs via cron-job.org.",
+  "categories": [
+    "developer"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/cron-job-org.svg"
+  },
+  "urlPatterns": [
+    "https://api.cron-job.org/*"
+  ],
+  "docsUrl": "https://docs.cron-job.org/rest-api.html",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://docs.cron-job.org/rest-api.html",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "cron_job_org_list_jobs",
+      "cron_job_org_get_job",
+      "cron_job_org_get_job_history"
+    ],
+    "write": [
+      "cron_job_org_create_job",
+      "cron_job_org_update_job"
+    ],
+    "destructive": [
+      "cron_job_org_delete_job"
+    ]
+  },
+  "agentInstructions": {
+    "id": "cron-job-org-default-v1",
+    "version": 1,
+    "title": "Tell agents to use cron-job.org",
+    "text": "Inspect existing scheduled jobs and execution history before creating, modifying, or deleting jobs. Leave newly created jobs disabled unless explicitly asked to activate them, and re-inspect the job list before retrying any write that times out or returns an unknown outcome."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect cron-job.org",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect a cron-job.org account with a REST API key.",
+      "defaults": {
+        "serverUrl": "https://api.cron-job.org"
+      },
+      "guidanceMd": "Create an API key in the cron-job.org console under Settings → API. Paperclip stores the key in the encrypted vault and attaches it via Authorization: Bearer.",
+      "riskTier": "S3",
+      "askFirstRiskLevels": [],
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Your cron-job.org API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Enter cron-job.org API key",
+          "secret": true,
+          "helperMd": "Create an API key in the cron-job.org console under Settings → API."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://console.cron-job.org/settings",
+        "docs": "https://docs.cron-job.org/rest-api.html"
+      }
+    }
+  ]
+}

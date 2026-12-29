@@ -185,4 +185,20 @@ describe.skipIf(!support.supported)("sandbox provider schema reads", () => {
     expect((await lookup(raced))).toEqual({ title: "new" });
     expect((await db.execute<{ title: string }>(sql`select ${plugins.manifestJson}->'environmentDrivers'->0->'configSchema'->>'title' as title from ${plugins} where ${plugins.id}=${id}`))[0].title).toBe("new");
   });
+
+  it("avoids structuredClone on read-only internal secret-ref lookups while preserving default cloning", async () => {
+    await seed([driver(key, { type: "object", properties: { apiKey: { type: "string", format: "secret-ref" } } })]);
+    const observed = observer();
+    expect(await resolveSandboxProviderSecretRefPaths(observed, key)).toEqual(new Set(["apiKey"]));
+    const cloneSpy = vi.spyOn(globalThis, "structuredClone");
+    try {
+      expect(await resolveSandboxProviderSecretRefPaths(observed, key)).toEqual(new Set(["apiKey"]));
+      expect(cloneSpy).not.toHaveBeenCalled();
+      const cloned = await lookup(observed);
+      expect(cloned).toBeTruthy();
+      expect(cloneSpy).toHaveBeenCalled();
+    } finally {
+      cloneSpy.mockRestore();
+    }
+  });
 });

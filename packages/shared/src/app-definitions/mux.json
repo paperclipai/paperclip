@@ -1,0 +1,83 @@
+{
+  "schemaVersion": 1,
+  "slug": "mux",
+  "name": "Mux",
+  "description": "Inspect video assets, live streams, direct uploads, and Mux Data playback analytics, and ingest new assets or streams from your Paperclip agents.",
+  "categories": [
+    "content",
+    "developer"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/mux.png"
+  },
+  "urlPatterns": [
+    "https://dashboard.mux.com/*",
+    "https://www.mux.com/*",
+    "https://api.mux.com/*"
+  ],
+  "docsUrl": "https://www.mux.com/docs/api-reference",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "quarantineNewEntries": true
+  },
+  "agentInstructions": {
+    "id": "mux-default-v1",
+    "version": 1,
+    "text": "When working with Mux:\n- Inspect existing video assets, live streams, uploads, and Mux Data filters before creating new media resources.\n- Create new assets or live streams only when explicitly requested, using conservative playback policies.\n- If a write returns an uncertain outcome, inspect existing assets or live streams before retrying to avoid duplicates."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Mux",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Mux Video & Data with an Access Token ID and Secret from Mux Settings -> Access Tokens.",
+      "defaults": {
+        "serverUrl": "https://api.mux.com"
+      },
+      "guidanceMd": "Create an Access Token in [Mux Settings -> Access Tokens](https://dashboard.mux.com/settings/access-tokens) with Mux Video and Mux Data permissions, then copy both the Access Token ID and Secret Key. Paperclip stores the secret in its encrypted vault and authenticates requests with HTTP Basic auth.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Mux Access Token Secret",
+          "type": "password",
+          "required": true,
+          "placeholder": "Your Mux token secret",
+          "secret": true,
+          "helperMd": "Copy the Access Token Secret generated in Mux Settings -> Access Tokens."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "tenantFields": [
+        {
+          "key": "tokenId",
+          "label": "Access Token ID",
+          "type": "text",
+          "required": true,
+          "placeholder": "e.g. a1b2c3d4-e5f6-...",
+          "helperMd": "Copy the Access Token ID displayed alongside your Secret Key in Mux Settings -> Access Tokens.",
+          "validation": {
+            "pattern": "^[A-Za-z0-9_-]{8,128}$",
+            "maxLength": 128
+          }
+        }
+      ],
+      "consoleLinks": {
+        "keys": "https://dashboard.mux.com/settings/access-tokens",
+        "docs": "https://www.mux.com/docs/api-reference"
+      }
+    }
+  ]
+}

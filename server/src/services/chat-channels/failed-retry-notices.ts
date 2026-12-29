@@ -1,5 +1,5 @@
-import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
-import { agentWakeupRequests, chatActions, chatPublications, type Db } from "@paperclipai/db";
+import { and, asc, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
+import { agentWakeupRequests, chatActions, chatConversations, chatEndpoints, chatPublications, issues, type Db } from "@paperclipai/db";
 import type { DbOrTransaction } from "./runtime-types.js";
 import { notifyChatPublicationWork } from "../chat-work-notifications.js";
 import { projectSafeChatPublication } from "../chat-publication-projection.js";
@@ -20,17 +20,34 @@ type Options = {
 export function createFailedRetryNotices(db: Db, options: Options) {
   let manualCursor: FailedRetryNoticeCursor | null = null;
   function candidateQuery(cursor: FailedRetryNoticeCursor | null, scope?: FailedRetryNoticeScope) {
+    const payloadUuid = (value: SQL) =>
+      sql<string>`(case when ${value} ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then (${value})::uuid end)`;
+    const payloadIssueId = payloadUuid(sql`${chatActions.payload}->>'issueId'`);
+    const payloadAgentId = payloadUuid(sql`${chatActions.payload}->>'agentId'`);
     return db.select({ action: chatActions, receipt: agentWakeupRequests,
       cursorCreatedAt: sql<string>`${chatActions.createdAt}::text`,
       companyId: sql<string>`${chatActions.companyId}`.as("retry_notice_company_id"),
       issueId: sql<string>`${chatActions.payload}->>'issueId'`.as("retry_notice_issue_id"),
     }).from(chatActions).innerJoin(agentWakeupRequests, and(
       eq(agentWakeupRequests.id, chatActions.id), eq(agentWakeupRequests.companyId, chatActions.companyId),
+    )).innerJoin(issues, and(
+      eq(issues.companyId, chatActions.companyId), eq(issues.id, payloadIssueId),
+    )).innerJoin(chatEndpoints, and(
+      eq(chatEndpoints.companyId, chatActions.companyId), eq(chatEndpoints.id, chatActions.endpointId),
+    )).innerJoin(chatConversations, and(
+      eq(chatConversations.companyId, chatActions.companyId), eq(chatConversations.id, chatActions.conversationId),
     )).where(and(
-      eq(chatActions.kind, "failed_run_retry"), isNull(agentWakeupRequests.runId),
+      sql`${chatActions.kind} = 'failed_run_retry'`, isNull(agentWakeupRequests.runId),
       scope ? eq(chatActions.companyId, scope.companyId) : undefined,
       scope?.issueId ? sql`${chatActions.payload}->>'issueId' = ${scope.issueId}` : undefined,
-      sql`${chatActions.payload}->>'issueId' ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'`,
+      sql`${payloadIssueId} is not null`,
+      sql`${payloadAgentId} is not null`,
+      eq(issues.assigneeAgentId, payloadAgentId),
+      eq(chatEndpoints.assignedAgentId, payloadAgentId),
+      inArray(chatEndpoints.status, ["verifying", "active"]),
+      eq(chatConversations.endpointId, chatActions.endpointId),
+      eq(chatConversations.issueId, issues.id),
+      inArray(chatConversations.state, ["active", "waiting"]),
       cursor ? sql`(${chatActions.createdAt}, ${chatActions.id}) > (${cursor.createdAt}::timestamptz, ${cursor.id}::uuid)` : undefined,
       inArray(agentWakeupRequests.status, ["deferred_issue_execution", "cancelled", "failed", "skipped"]),
       sql`not exists (select 1 from chat_publications retry_notice where retry_notice.company_id = ${chatActions.companyId}

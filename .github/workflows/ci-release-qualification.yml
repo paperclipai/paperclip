@@ -9,8 +9,10 @@ on:
       - .nvmrc
       - Dockerfile
       - .github/workflows/pr-trusted.yml
+      - .github/workflows/ci-routing.yml
       - .github/workflows/release-verify.yml
       - .github/workflows/merge-queue-checks.yml
+      - .github/workflows/merge-queue-maintenance.yml
       - .github/workflows/ci-release-qualification.yml
       - .github/workflows/docker.yml
       - .github/workflows/docker-merge-group.yml
@@ -18,12 +20,42 @@ on:
       - scripts/application-node-policy*
       - scripts/check-node-version-policy.mjs
       - scripts/ci/merge-queue-health*
+      - scripts/ci/merge-queue-maintenance*
+      - scripts/ci/source-verification-status*
       - scripts/ci/vitest-retry*
       - scripts/__tests__/merge-queue-checks-workflow.test.mjs
   workflow_dispatch: null
 permissions:
   contents: read
   actions: read
+concurrency:
+  group: release-parity-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 jobs:
   qualification:
-    uses: ./.github/workflows/merge-queue-checks.yml
+    name: Runtime and merge-queue contract qualification
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Select application Node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Validate runtime, routing, planning, and merge-queue contracts
+        run: |
+          node scripts/check-node-version-policy.mjs
+          node --test \
+            scripts/application-node-policy.test.mjs \
+            scripts/ci/merge-queue-health.test.mjs \
+            scripts/ci/merge-queue-maintenance.test.mjs \
+            scripts/ci/source-verification-status.test.mjs \
+            scripts/ci/vitest-retry.test.mjs \
+            scripts/__tests__/merge-queue-checks-workflow.test.mjs \
+            .github/scripts/tests/ci-routing.test.mjs \
+            .github/scripts/tests/ci-plan.test.mjs \
+            scripts/merge-group-image.test.mjs

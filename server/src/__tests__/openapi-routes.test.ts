@@ -14,14 +14,11 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROUTES_DIR = path.resolve(__dirname, "../routes");
 
 const apiPrefixes: Record<string, string> = {
-  "cases.ts": "/api",
-  "case-handoffs.ts": "/api",
-  "workflows.ts": "/api",
-  "smoke-lab.ts": "/api",
   "access.ts": "/api",
   "activity.ts": "/api",
   "adapters.ts": "/api",
   "agents.ts": "/api",
+  "agent-access-members.ts": "/api",
   "agent-project-access.ts": "/api",
   "agent-permission-grants.ts": "/api",
   "agent-interaction-permissions.ts": "/api",
@@ -31,6 +28,8 @@ const apiPrefixes: Record<string, string> = {
   "agent-profile-avatar.ts": "/api",
   "announcements.ts": "/api",
   "ai-connections.ts": "/api",
+  "microsoft-foundry.ts": "/api",
+  "foundry-mcp.ts": "/api",
   "decision-models.ts": "/api",
   "agent-observability.ts": "/api",
   "fast-responses.ts": "/api",
@@ -39,15 +38,14 @@ const apiPrefixes: Record<string, string> = {
   "approvals.ts": "/api",
   "assets.ts": "/api",
   "auth.ts": "/api/auth",
-  "board-chat.ts": "/api",
   "browser-use.ts": "/api",
   "mcp-apps.ts": "/api",
   "mcp-skills.ts": "/api",
   "built-in-agents.ts": "/api",
   "chat-channels.ts": "/api",
   "slack-tools.ts": "/api",
+  "microsoft-teams-tools.ts": "/api",
   "email.ts": "/api",
-  "cloud.ts": "/api/cloud",
   "cloud-inference.ts": "/api",
   "onboarding-telemetry.ts": "/api",
   "customer-success.ts": "/api/customer-success/v1",
@@ -57,6 +55,7 @@ const apiPrefixes: Record<string, string> = {
   "computer-file-uploads.ts": "/api",
   "connection-intents.ts": "/api",
   "connection-event-wake.ts": "/",
+  "photon-link-previews.ts": "/",
   "ephemeral-enrollment.ts": "/api",
   "costs.ts": "/api",
   "dashboard.ts": "/api",
@@ -68,6 +67,7 @@ const apiPrefixes: Record<string, string> = {
   "decisions.ts": "/api",
   "decision-training.ts": "/api",
   "environments.ts": "/api",
+  "storage-backends.ts": "/api",
   "execution-workspaces.ts": "/api",
   "task-workspaces.ts": "/api",
   "file-resources.ts": "/api",
@@ -83,6 +83,7 @@ const apiPrefixes: Record<string, string> = {
   "inbox-dismissals.ts": "/api",
   "instance-database-backups.ts": "/api",
   "instance-server-metrics.ts": "/api",
+  "runtime-perf-diagnostics.ts": "/api",
   "instance-settings.ts": "/api",
   "issues.ts": "/api",
   "issue-document-batch.ts": "/api",
@@ -103,12 +104,17 @@ const apiPrefixes: Record<string, string> = {
   "remote-agent-profiles.ts": "/api",
   "routines.ts": "/api",
   "routine-suggestions.ts": "/api",
+  "routine-templates.ts": "/api",
+  "routine-template-offers.ts": "/api",
   "secrets.ts": "/api",
   "sidebar-badges.ts": "/api",
   "sidebar-preferences.ts": "/api",
   "recent-tasks.ts": "/api",
-  "summary-slots.ts": "/api",
-  "status-cards.ts": "/api",
+  "records.ts": "/api",
+  "records-export.ts": "/api",
+  "records-history.ts": "/api",
+  "records-trust.ts": "/api",
+  "coordination.ts": "/api",
   "tailscale-connections.ts": "/api",
   "responsibilities.ts": "/api",
   "responsibility-areas.ts": "/api",
@@ -119,10 +125,12 @@ const apiPrefixes: Record<string, string> = {
   "responsibility-status-reports.ts": "/api",
   "responsibility-metrics.ts": "/api",
   "responsibility-runs.ts": "/api",
+  "teams.ts": "/api",
   "teams-catalog.ts": "/api",
   "tool-access.ts": "/api",
   "voice-sessions.ts": "/api",
   "tool-gateway.ts": "/api",
+  "tool-timings.ts": "/api",
   "user-profiles.ts": "/api",
   "workspace-preferences.ts": "/api",
   "workload-identity.ts": "/api",
@@ -143,7 +151,10 @@ const HTTP_METHODS = new Set([
   "patch",
   "trace",
 ]);
-const explicitOpenApiCoverageExclusions = new Set<string>();
+const explicitOpenApiCoverageExclusions = new Set<string>([
+  // Serves the board's sandboxed frame host and parser Worker, not API operations.
+  "sandboxed-frame.ts",
+]);
 
 const explicitOpenApiOperationCoverageExclusions = new Set([
   // Exact Cloud-control signed action; ordinary board/agent credentials cannot invoke it.
@@ -155,10 +166,9 @@ const explicitOpenApiOperationCoverageExclusions = new Set([
   // documented in doc/muse-personal-agent.md and the shared protocol contract.
   // Board connection/qualification management remains in this OpenAPI document.
   ...MUSE_PUBLIC_ROUTES.map(route => `${route.method} ${route.path}`),
-  // Inspection uses its own versioned Cloud-permit/managed-run protocol,
-  // documented in CUSTOMER-SUCCESS-INSPECTION.md and the shared contract.
+  // Inspection uses an operator-trusted `inspection.authority.provide` plugin
+  // protocol, documented in CUSTOMER-SUCCESS-INSPECTION.md and the shared contract.
   // Ordinary board sessions and agent API keys cannot invoke these endpoints.
-  "GET /api/customer-success/v1/run-authority",
   "POST /api/customer-success/v1/read",
   "POST /api/customer-success/v1/read-v2",
   "POST /api/customer-success/v1/read-v3",
@@ -189,6 +199,8 @@ const explicitOpenApiOperationCoverageExclusions = new Set([
   "POST /api/chat-webhooks/{publicId}/{provider}",
   "POST /api/voice-webhooks/{publicId}/events",
   "POST /api/voice-webhooks/{publicId}/tools",
+  "GET /p/{token}",
+  "GET /p/{token}/card.png",
 ]);
 
 // The set of contract-first routes whose OpenAPI document leads the mounted
@@ -225,8 +237,9 @@ function normalizeExpressPath(routePath: string) {
 
 function resolveMountedPath(file: string, prefix: string, routePath: string) {
   if (file === "connection-event-wake.ts") return routePath;
+  if (file === "photon-link-previews.ts") return routePath;
   if (file === "workload-identity.ts" && routePath.startsWith("/oidc/")) return routePath;
-  if (file === "agent-setup-progress.ts" && routePath.startsWith("/api/")) return routePath;
+  if ((file === "agent-setup-progress.ts" || file === "foundry-mcp.ts") && routePath.startsWith("/api/")) return routePath;
   if (file === "public-mcp.ts" && (routePath.startsWith("/mcp/oauth/") || routePath.startsWith("/.well-known/"))) return routePath;
   if (
     (file === "chat-channels.ts" || file === "email.ts") &&
@@ -390,7 +403,7 @@ describe("openapi routes", () => {
   it("tells agents managed-agent profiles are created with the CLI, not a web page", () => {
     const route = buildOpenApiSpec().paths["/api/companies/{companyId}/managed-agent-profiles"];
     for (const operation of [route.get, route.post]) {
-      expect(operation.description).toContain("Board only");
+      expect(operation.description).toContain("Users only");
       expect(operation.description).toContain("There is no web page");
     }
     expect(route.post.description).toContain("paperclipai managed-agent setup --company-id <companyId>");
@@ -443,6 +456,7 @@ describe("openapi routes", () => {
       ["/api/agent-setup-progress/{id}/checklist", "put"],
       ["/api/agent-setup-progress/{id}/items/{key}", "post"],
       ["/api/agent-setup-progress/{id}/finish", "post"],
+      ["/api/agent-setup-progress/{id}/oauth-client", "post"],
     ] as const) {
       const operation = spec.paths[path][method];
       expect(operation.security, `${method} ${path}`).toEqual([{ AgentSetupTokenAuth: [] }]);
@@ -613,20 +627,10 @@ describe("openapi routes", () => {
     }
   });
 
-  it("removes Pipelines discovery while retaining Cases and Routines", () => {
+  it("removes Pipelines, Cases, and Case Workflows discovery while retaining Routines", () => {
     const spec = buildOpenApiSpec() as any;
     const paths = Object.keys(spec.paths);
-    expect(paths.filter((path) => /pipelines|review-cases|case-events/.test(path))).toEqual([]);
-    // Standalone handoffs also use caseId; that parameter name no longer
-    // identifies a removed Pipeline operation. Retain only their live paths.
-    expect(paths.filter((path) => path.startsWith("/api/cases/{caseId}")).sort()).toEqual([
-      "/api/cases/{caseId}/handoffs",
-      "/api/cases/{caseId}/handoffs/{handoffId}/cancel",
-      "/api/cases/{caseId}/handoffs/{handoffId}/retry",
-    ]);
-    expect(spec.paths["/api/companies/{companyId}/cases"].post).toBeDefined();
-    expect(spec.paths["/api/companies/{companyId}/case-handoffs"].post).toBeDefined();
-    expect(spec.paths["/api/cases/{id}"].get).toBeDefined();
+    expect(paths.filter((path) => /pipelines|review-cases|case-events|\/cases(\/|$)|case-handoffs|\/workflows(\/|$)/.test(path))).toEqual([]);
     expect(spec.paths["/api/routines/{id}/run"].post).toBeDefined();
   });
 
@@ -643,11 +647,17 @@ describe("openapi routes", () => {
   });
   it("documents only writable agent update fields and lifecycle status requests", () => {
     const document = buildOpenApiSpec() as any;
-    const properties = document.paths["/api/agents/{id}"].patch.requestBody.content["application/json"].schema.properties;
+    const patchOperation = document.paths["/api/agents/{id}"].patch;
+    const properties = patchOperation.requestBody.content["application/json"].schema.properties;
     expect(properties).not.toHaveProperty("spentMonthlyCents");
+    expect(properties).not.toHaveProperty("instructionsBundle");
     expect(properties.status.enum).toEqual(["paused", "idle", "terminated"]);
     expect(properties).toHaveProperty("name");
     expect(properties).toHaveProperty("budgetMonthlyCents");
+    expect(patchOperation.responses["409"]).toBeDefined();
+    const createProperties =
+      document.paths["/api/companies/{companyId}/agents"].post.requestBody.content["application/json"].schema.properties;
+    expect(createProperties).toHaveProperty("instructionsBundle");
   });
 
   it("documents public Dot pairing capabilities while ordinary consent keeps board authentication", () => {
@@ -771,7 +781,7 @@ describe("openapi routes", () => {
     for (const operation of [experimental.get, experimental.patch]) {
       expect(operation.description).toContain("[Experimental settings](/<prefix>/company/settings/instance/experimental)");
       expect(operation.description).toContain("Agent credentials cannot read or change these settings");
-      expect(operation.description).toContain("Cases via enableCases");
+      expect(operation.description).toContain("Status Cards via enableStatusCards");
     }
   });
 
@@ -782,24 +792,6 @@ describe("openapi routes", () => {
       expect(operation.description).toContain("controlled by the hosting operator");
       expect(operation.description).not.toContain("/instance/experimental");
     }
-  });
-
-  it("tells agents that archiving keeps a status card and where a person restores it", async () => {
-    const res = await request(createApp()).get("/api/openapi.json");
-    const patch = res.body.paths["/api/status-cards/{id}"].patch;
-    expect(patch.description).toContain("it is not deleted");
-    expect(patch.description).toContain("give them the returned href as a Markdown link");
-    expect(patch.description).toContain("Restoring (archived: false) starts a fresh full summary");
-  });
-
-  it("tells agents that creating or refreshing a status card only queues the summarizer, so they reply now with its link", async () => {
-    const res = await request(createApp()).get("/api/openapi.json");
-    const create = res.body.paths["/api/companies/{companyId}/status-cards"].post;
-    expect(create.description).toContain("The response is returned before any summary exists");
-    expect(create.description).toContain("reply now with the returned href as a Markdown link");
-    const refresh = res.body.paths["/api/status-cards/{id}/refresh"].post;
-    expect(refresh.description).toContain("Queues a refresh; it does not return a new summary");
-    expect(refresh.description).toContain("Do not sleep or poll for it: reply now that the refresh is queued, with the returned card.href");
   });
 
   it("documents exact failed-run selection and durable accepted retry responses", async () => {
@@ -1589,7 +1581,14 @@ describe("openapi routes", () => {
   it("documents auth and reviewed response-code invariants", () => {
     const { spec } = loadSpecRoutes();
 
-    expect(spec.paths["/api/openapi.json"].get.security).toEqual([]);
+    expect(spec.paths["/api/openapi.json"].get.security).toEqual([
+      { BoardSessionAuth: [] },
+      { BoardApiKeyAuth: [] },
+      { AgentBearerAuth: [] },
+    ]);
+    expect(spec.paths["/api/openapi.json"].get["x-paperclip-authorization"]).toEqual({
+      actor: "board_or_agent",
+    });
     expect(
       spec.paths["/runtime-tools/github/credentials"].post.security,
     ).toEqual([{ RuntimeToolsBearerAuth: [] }]);
@@ -1803,11 +1802,128 @@ it("documents explicit owner removals in the timeline response event enum", () =
   ]);
 });
 
-it("documents canonical saved-resource links in catalog team install responses", () => {
+  it("documents canonical saved-resource links in catalog team install responses", () => {
   const operation = buildOpenApiSpec().paths["/api/companies/{companyId}/teams/catalog/{catalogId}/install"].post;
   expect(operation.description).toContain("resourceLinks");
   const schema = operation.responses[201].content["application/json"].schema;
   expect(schema.required).toContain("resourceLinks");
   expect(schema.properties.resourceLinks.items.properties.kind.enum).toEqual(["agent", "project", "routine"]);
   expect(schema.properties.resourceLinks.items.required).toEqual(["kind", "id", "name", "href"]);
+});
+
+it("documents experimental routine templates and offer lifecycle endpoints with board-only human actions", () => {
+  const spec = buildOpenApiSpec() as any;
+  const boardSecurity = [{ BoardSessionAuth: [] }, { BoardApiKeyAuth: [] }];
+
+  const listOp = spec.paths["/api/companies/{companyId}/routine-templates"].get;
+  expect(listOp.description).toContain("enableInstallableRoutines");
+  expect(listOp.parameters.map((p: { name: string }) => p.name)).toEqual(
+    expect.arrayContaining(["companyId", "q", "category", "connection", "role"]),
+  );
+
+  expect(spec.paths["/api/companies/{companyId}/routine-templates/{ref}"].get.description).toContain(
+    "enableInstallableRoutines",
+  );
+  expect(spec.paths["/api/companies/{companyId}/routine-templates/{ref}/install"].post.responses["201"]).toBeDefined();
+  expect(spec.paths["/api/issues/{issueId}/routine-template-offers"].post.responses["201"]).toBeDefined();
+  expect(spec.paths["/api/issues/{issueId}/routine-template-offers"].post.responses["200"]).toBeDefined();
+
+  for (const path of [
+    "/api/issues/{issueId}/routine-template-offers/{interactionId}/accept",
+    "/api/issues/{issueId}/routine-template-offers/{interactionId}/decline",
+    "/api/issues/{issueId}/routine-template-offers/{interactionId}/undo-decline",
+  ]) {
+    const op = spec.paths[path].post;
+    expect(op.security).toEqual(boardSecurity);
+    expect(op["x-paperclip-authorization"]).toEqual({ actor: "board" });
+    expect(op.description).toContain("enableInstallableRoutines");
+  }
+});
+
+it("documents runtimeConfig.aiConnection modes and hiring verification on POST /api/companies/{companyId}/agent-hires", () => {
+  const operation = buildOpenApiSpec().paths["/api/companies/{companyId}/agent-hires"].post;
+  expect(operation.description).toContain("runtimeConfig.aiConnection");
+  expect(operation.description).toContain("shared");
+  expect(operation.description).toContain("responsible_user");
+  expect(operation.description).toContain("router");
+  expect(operation.description).toContain("GET /api/companies/{companyId}/ai-connections");
+  expect(operation.description).toContain("test-environment");
+  expect(operation.description).toContain("lifecycleState");
+  expect(operation.description).toContain("ready");
+
+  const bodySchema = operation.requestBody.content["application/json"].schema;
+  const aiConnectionSchema = bodySchema.properties.runtimeConfig.properties.aiConnection;
+  expect(aiConnectionSchema.description).toContain("shared");
+  expect(aiConnectionSchema.description).toContain("responsible_user");
+  expect(aiConnectionSchema.description).toContain("router");
+
+  const collectModeVariants = (node: any): any[] => {
+    if (!node || typeof node !== "object") return [];
+    if (Array.isArray(node.oneOf)) return node.oneOf.flatMap(collectModeVariants);
+    if (node.properties?.mode?.enum?.length === 1) return [node];
+    return [];
+  };
+  const byMode = new Map(
+    collectModeVariants(aiConnectionSchema).map((variant) => [variant.properties.mode.enum[0], variant]),
+  );
+  expect(byMode.get("shared")?.description).toMatch(/single saved company/i);
+  expect(byMode.get("responsible_user")?.description).toMatch(/personal default/i);
+  expect(byMode.get("router")?.description).toMatch(/pool/i);
+  expect(byMode.get("router")?.description).toMatch(/never.*single saved connection|not.*single saved connection/i);
+});
+
+describe("GET /api/openapi.json deployment-mode authentication", () => {
+  it("requires an authenticated actor in authenticated mode while keeping local_trusted open", async () => {
+    const buildModeApp = (
+      deploymentMode: "local_trusted" | "authenticated",
+      actorType?: "none" | "board" | "agent",
+    ) => {
+      const app = express();
+      if (actorType) {
+        app.use((req, _res, next) => {
+          req.actor = { type: actorType } as typeof req.actor;
+          next();
+        });
+      }
+      app.use("/api", openApiRoutes({ deploymentMode }));
+      app.use(errorHandler);
+      return app;
+    };
+
+    await request(buildModeApp("local_trusted", "none"))
+      .get("/api/openapi.json")
+      .expect(200);
+
+    await request(buildModeApp("authenticated"))
+      .get("/api/openapi.json")
+      .expect(401);
+
+    await request(buildModeApp("authenticated", "none"))
+      .get("/api/openapi.json")
+      .expect(401);
+
+    await request(buildModeApp("authenticated", "board"))
+      .get("/api/openapi.json")
+      .expect(200);
+
+    await request(buildModeApp("authenticated", "agent"))
+      .get("/api/openapi.json")
+      .expect(200);
+  });
+
+  it("documents host-neutral /api/health contract fields in the OpenAPI schema", () => {
+    const doc = buildOpenApiDocument() as {
+      paths: Record<string, { get?: { responses?: Record<string, { content?: { "application/json"?: { schema?: { properties?: Record<string, unknown> } } } }> } }>;
+    };
+    const okProps = doc.paths["/api/health"]?.get?.responses?.["200"]?.content?.["application/json"]?.schema?.properties;
+    expect(okProps).toBeDefined();
+    expect(okProps).toHaveProperty("availableHarnesses");
+    expect(okProps).toHaveProperty("runtimeIdentity");
+    expect(okProps).toHaveProperty("auth");
+    expect(okProps).toHaveProperty("features");
+    expect(okProps).toHaveProperty("connectorPolicy");
+    const unavailableProps =
+      doc.paths["/api/health"]?.get?.responses?.["503"]?.content?.["application/json"]?.schema?.properties;
+    expect(unavailableProps).toHaveProperty("runtimeIdentity");
+  });
 });

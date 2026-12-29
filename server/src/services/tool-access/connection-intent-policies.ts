@@ -4,9 +4,9 @@ import {
   toolConnections,
   toolPolicies,
   toolProfileBindings,
-  toolProfileEntries,
   toolProfiles,
 } from "@paperclipai/db";
+import { readCachedToolProfileEntriesByProfileIds } from "../tool-access-read-cache.js";
 import type { ToolAccessMutationDb } from "./types.js";
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -193,22 +193,11 @@ export async function syncConnectionIntentPoliciesForProfile(
     ));
   if (policies.length === 0) return;
 
-  const currentEntries = entries ?? await client
-    .select({
-      selectorType: toolProfileEntries.selectorType,
-      effect: toolProfileEntries.effect,
-      applicationId: toolProfileEntries.applicationId,
-      connectionId: toolProfileEntries.connectionId,
-      catalogEntryId: toolProfileEntries.catalogEntryId,
-      toolName: toolProfileEntries.toolName,
-      riskLevel: toolProfileEntries.riskLevel,
-      conditions: toolProfileEntries.conditions,
-    })
-    .from(toolProfileEntries)
-    .where(and(
-      eq(toolProfileEntries.companyId, companyId),
-      eq(toolProfileEntries.profileId, profile.id),
-    ));
+  const currentEntries = entries ?? await readCachedToolProfileEntriesByProfileIds(
+    client,
+    companyId,
+    [profile.id],
+  );
 
   const catalogEntryIds = policies.flatMap((policy) => {
     const id = asRecord(policy.selectors)?.catalogEntryId;
@@ -286,23 +275,11 @@ export async function deleteOrphanedConnectionIntentPolicies(
 
   const entriesByProfileId = new Map<string, ProfileEntryLike[]>();
   if (activeProfiles.length > 0) {
-    const entries = await client
-      .select({
-        profileId: toolProfileEntries.profileId,
-        selectorType: toolProfileEntries.selectorType,
-        effect: toolProfileEntries.effect,
-        applicationId: toolProfileEntries.applicationId,
-        connectionId: toolProfileEntries.connectionId,
-        catalogEntryId: toolProfileEntries.catalogEntryId,
-        toolName: toolProfileEntries.toolName,
-        riskLevel: toolProfileEntries.riskLevel,
-        conditions: toolProfileEntries.conditions,
-      })
-      .from(toolProfileEntries)
-      .where(and(
-        eq(toolProfileEntries.companyId, companyId),
-        inArray(toolProfileEntries.profileId, activeProfiles.map((profile) => profile.id)),
-      ));
+    const entries = await readCachedToolProfileEntriesByProfileIds(
+      client,
+      companyId,
+      activeProfiles.map((profile) => profile.id),
+    );
     for (const entry of entries) {
       const list = entriesByProfileId.get(entry.profileId) ?? [];
       list.push(entry);

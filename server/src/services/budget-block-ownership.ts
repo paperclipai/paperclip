@@ -1,6 +1,6 @@
 import { and, eq } from "drizzle-orm";
 import { budgetPolicies, type Db } from "@paperclipai/db";
-import { policyBlocks } from "./budgets.js";
+import { policyNeedsBudgetDecision } from "./budgets.js";
 
 /** A reached hard stop (spend at the limit, or blocked unpriced usage) is a
  * board decision. Any other budget block (a scope paused by budget with no
@@ -15,6 +15,6 @@ export async function isBoardOwnedBudgetBlock(
   const policies = await db.select().from(budgetPolicies).where(and(
     eq(budgetPolicies.companyId, companyId), eq(budgetPolicies.scopeType, block.scopeType),
     eq(budgetPolicies.scopeId, block.scopeId), eq(budgetPolicies.isActive, true)));
-  for (const policy of policies) if (await policyBlocks(db, policy)) return true;
+  for (const policy of policies) if (await policyNeedsBudgetDecision(db, policy)) return true;
   return false;
 }
