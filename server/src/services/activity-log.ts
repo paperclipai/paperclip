@@ -92,11 +92,6 @@ export type ActivityDetailsRedactor = (
 
 export interface PersistActivityOptions {
   redactor?: ActivityDetailsRedactor;
-  /**
-   * Key used for rows that carry no `apiKeyId` of their own. Defaults to the
-   * current request's key. Writes that coalesce several requests pass `null`
-   * and put each caller's key on its own input.
-   */
   requestApiKeyId?: string | null;
 }
 
