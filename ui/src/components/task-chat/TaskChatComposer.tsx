@@ -592,11 +592,32 @@ export function TaskChatComposer({
     heldMessagesRef.current = next;
     setHeldMessages(next);
   }
+  const [heldBehindFailure, setHeldBehindFailure] = useState(false);
+  const failedTextRef = useRef<string | null>(null);
+  function holdBehindFailure(failedText: string | null) {
+    failedTextRef.current = failedText;
+    setHeldBehindFailure(failedText !== null);
+  }
+  function heldText() {
+    return heldMessagesRef.current.map(message => message.body);
+  }
   function unsentText() {
-    return [...heldMessagesRef.current.map(message => message.body), draftText()].filter(Boolean).join("\n\n");
+    const text = draftText();
+    const failedText = failedTextRef.current ?? "";
+    const failedLength = text.startsWith(failedText) ? failedText.length : text.length;
+    return [text.slice(0, failedLength), ...heldText(), text.slice(failedLength).replace(/^\n\n/, "")]
+      .filter(Boolean).join("\n\n");
   }
   function heldReplyTarget() {
     return heldMessagesRef.current.find(message => message.replyTo)?.replyTo ?? null;
+  }
+  function moveHeldToDraft() {
+    const target = heldReplyTarget();
+    const text = unsentText();
+    updateHeldMessages([]);
+    holdBehindFailure(null);
+    replyDraft?.restore(target);
+    setDraftText(text);
   }
   function draftText() {
     return queuedEditBackupRef.current?.body ?? bodyRef.current;
@@ -692,6 +713,7 @@ export function TaskChatComposer({
 
   useEffect(() => {
     updateHeldMessages([]);
+    holdBehindFailure(null);
     loadedDraftKeyRef.current = null;
   }, [draftKey]);
 
@@ -1411,6 +1433,7 @@ export function TaskChatComposer({
     // The thread renders the outgoing comment optimistically, so remove its
     // text from the composer at the same time. The editor remains writable for
     // the next draft while the request is pending.
+    if (!queuedEdit) holdBehindFailure(null);
     if (held === undefined) setBody("");
     const replyTo = held ? held.replyTo : queuedEdit ? null : replyDraft?.take() ?? null;
     if (draftTimer.current) {
@@ -1540,16 +1563,22 @@ export function TaskChatComposer({
         setBody(typed ? `${submittedBody}\n\n${typed}` : submittedBody);
         return;
       }
-      const nextDraft = unsentText();
+      const nextDraft = draftText();
+      const waiting = heldText();
       const resendable = Boolean(attemptId && request && classifySendFailure(error) === "pending");
-      replyDraft?.restore(resendable ? heldReplyTarget() : replyTo ?? heldReplyTarget());
-      updateHeldMessages([]);
+      const draftTarget = replyDraft?.get() ?? null;
+      const plainMessage = !submittedAttachments.length && !swarmCommand && !submittedRunSettings &&
+        !hasReassignment && sendMode === workMode;
+      const keepApart = !resendable && (held !== undefined
+        ? Boolean(nextDraft || (draftTarget && draftTarget.id !== replyTo?.id))
+        : plainMessage && draftTarget !== null && draftTarget.id !== replyTo?.id);
+      if (!resendable && !keepApart) replyDraft?.restore(replyTo);
       // Not delivered, or not known to be: keep it and resend with the same
       // ID when the connection allows. The server dedupes by that ID.
       if (attemptId && request && classifySendFailure(error) === "pending") {
         const uncertain = {
           attemptId, reviewed: false,
-          nextDraftOffset: submittedBody.length + (nextDraft ? 2 : 0),
+          nextDraftOffset: submittedBody.length + (nextDraft || waiting.length ? 2 : 0),
           submittedAttachmentIds: submittedAttachments.flatMap(item => item.attachmentId ? [item.attachmentId] : []),
           request,
           requestOwner,
@@ -1566,6 +1595,12 @@ export function TaskChatComposer({
       if (status !== null && status >= 400 && status < 500 && classifySendFailure(error) === "rejected") {
         setActionError(describeError(error).body);
       }
+      if (keepApart) {
+        updateHeldMessages([held ?? { body: submittedBody, replyTo }, ...heldMessagesRef.current]);
+        holdBehindFailure("");
+        if (draftKey) saveDraft(draftKey, unsentText(), attemptId ?? undefined);
+        return;
+      }
       // Restore the failed message for retry without discarding a next draft
       // that was entered while the request was pending.
       const restoredBody = nextDraft
@@ -1575,8 +1610,9 @@ export function TaskChatComposer({
         clearTimeout(draftTimer.current);
         draftTimer.current = null;
       }
-      if (draftKey) saveDraft(draftKey, restoredBody, attemptId ?? undefined);
+      if (draftKey) saveDraft(draftKey, [submittedBody, ...waiting, nextDraft].filter(Boolean).join("\n\n"), attemptId ?? undefined);
       setDraftText(restoredBody);
+      if (waiting.length) holdBehindFailure(submittedBody);
     } finally {
       if (pendingDraftRef.current?.attemptId === attemptId) pendingDraftRef.current = null;
       setSendingAttachmentIds(null);
@@ -1585,7 +1621,7 @@ export function TaskChatComposer({
   }
 
   useEffect(() => {
-    if (!heldMessages.length || submitting || disabled || pause || queuedEdit || uncertainSubmission) return;
+    if (!heldMessages.length || submitting || disabled || pause || queuedEdit || uncertainSubmission || heldBehindFailure) return;
     const [next, ...rest] = heldMessages;
     updateHeldMessages(rest);
     void submit(next);
@@ -1600,7 +1636,9 @@ export function TaskChatComposer({
     settleSentMode(submission.attemptId);
     const nextDraft = submission.nextDraftOffset === undefined
       ? "" : draftText().slice(submission.nextDraftOffset);
-    if (draftKey) settleDraftSubmission(draftKey, submission.attemptId, nextDraft);
+    if (draftKey) settleDraftSubmission(draftKey, submission.attemptId,
+      [...heldText(), nextDraft].filter(Boolean).join("\n\n"));
+    holdBehindFailure(null);
     setUncertainSubmission(null);
     setActionError(null);
     setDraftText(nextDraft);
@@ -1641,6 +1679,7 @@ export function TaskChatComposer({
         // A definitive answer: the text is already back in the editor.
         if (taskKey) clearDraftSubmission(taskKey, submission.attemptId);
         if (mountedTaskKey.current === taskKey) {
+          replyDraft?.restoreAttempt(submission.attemptId);
           setUncertainSubmission(null);
           setActionError(describeError(error, { action: "send this message" }).body);
         }
@@ -1664,6 +1703,7 @@ export function TaskChatComposer({
     if (!uncertainSubmission) return;
     settledSubmissionIds.current.add(JSON.stringify([draftKey, uncertainSubmission.attemptId]));
     if (draftKey) clearDraftSubmission(draftKey, uncertainSubmission.attemptId);
+    replyDraft?.restoreAttempt(uncertainSubmission.attemptId);
     setUncertainSubmission(null);
   }
 
@@ -1925,12 +1965,18 @@ export function TaskChatComposer({
         </TaskChatComposerBar>
       ) : null}
       {heldMessages.length ? (
-        <ul aria-label="Messages being sent" className="mb-2 flex flex-col items-end gap-1" data-testid="task-chat-composer-held">
+        <ul aria-label={heldBehindFailure ? "Messages waiting to be sent" : "Messages being sent"} className="mb-2 flex flex-col items-end gap-1" data-testid="task-chat-composer-held">
           {heldMessages.map((message, index) => (
             <li key={index} className="max-w-full truncate rounded-md bg-muted px-3 py-1.5 text-sm text-muted-foreground">
               {message.body}
             </li>
           ))}
+          {heldBehindFailure && !uncertainSubmission ? (
+            <li className="flex gap-1">
+              <Button type="button" size="sm" variant="ghost" onClick={moveHeldToDraft}>Move to draft</Button>
+              <Button type="button" size="sm" variant="ghost" onClick={() => holdBehindFailure(null)}>Send now</Button>
+            </li>
+          ) : null}
         </ul>
       ) : null}
       <div

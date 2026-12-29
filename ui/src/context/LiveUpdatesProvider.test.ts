@@ -770,6 +770,33 @@ describe("LiveUpdatesProvider issue invalidation", () => {
     ]);
   });
 
+  it("leaves cached runs alone when streamed output only moves the activity time a little", () => {
+    const client = new QueryClient();
+    const keys = [queryKeys.liveRuns("company-1"), queryKeys.issues.liveRuns("issue-1")];
+    const activeRunKey = queryKeys.issues.activeRun("issue-1");
+    const run = { id: "run-1", status: "running", currentToolName: null, lastEventAt: "2026-04-06T12:00:00.000Z" };
+    for (const key of keys) client.setQueryData(key, [run]);
+    client.setQueryData(activeRunKey, run);
+    const read = () => [...keys, activeRunKey].map((key) => client.getQueryData(key));
+    const patch = (second: number, currentToolName: string | null = null) =>
+      __liveUpdatesTestUtils.applyRunLiveStatusPatchToCaches(client, "company-1", "/", {
+        runId: "run-1", agentId: "agent-1", issueId: "issue-1", currentToolName,
+        lastEventAt: `2026-04-06T12:00:0${second}.000Z`,
+      });
+
+    const before = read();
+    expect(patch(4)).toBe(true);
+    read().forEach((value, index) => expect(value).toBe(before[index]));
+
+    expect(patch(4, "bash")).toBe(true);
+    expect(client.getQueryData(activeRunKey)).toMatchObject({ currentToolName: "bash" });
+
+    patch(9, "bash");
+    expect(client.getQueryData(activeRunKey)).toMatchObject({ lastEventAt: "2026-04-06T12:00:09.000Z" });
+    expect(client.getQueryData(keys[0])).toEqual([expect.objectContaining({ lastEventAt: "2026-04-06T12:00:09.000Z" })]);
+    client.clear();
+  });
+
   it("refreshes the task's execution projection when assignment progress changes", () => {
     const client = new QueryClient();
     const companyId = "company-1";

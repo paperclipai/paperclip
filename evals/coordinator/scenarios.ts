@@ -1,6 +1,6 @@
 import { allDone, answered, brief, check, documentSaved, sent, shortTurn, taskCount, workDone } from "./checks.js";
 import { followUpScenarios } from "./follow-up-scenarios.js";
-import { agentMessages, finalStatus, handedOff, mentions, repliesTo, words } from "./metrics.js";
+import { agentMessages, finalStatus, handedOff, mentions, ownReactions, repliesTo, words } from "./metrics.js";
 import type { Scenario } from "./types.js";
 
 export const scenarios: Scenario[] = [
@@ -120,8 +120,8 @@ export const scenarios: Scenario[] = [
     steps: [{ key: "ask", say: "what's 12 * 12?" }, { key: "thanks", say: "perfect, thanks!", waitFor: "reply", after: 3 }],
     checks: trace => {
       const thanks = sent(trace, "thanks"), replies = agentMessages(trace).filter(message => message.at > thanks.at);
-      return [taskCount(trace, 0), check("light-touch", replies.every(message => words(message.body) <= 15) && (replies.length > 0 || thanks.reactions.length > 0),
-        replies.length ? `${words(replies[0]!.body)} words` : `${thanks.reactions.length} reactions`)];
+      return [taskCount(trace, 0), check("light-touch", replies.every(message => words(message.body) <= 15) && (replies.length > 0 || ownReactions(thanks).length > 0),
+        replies.length ? `${words(replies[0]!.body)} words` : `${ownReactions(thanks).length} reactions`)];
     },
   },
   {
