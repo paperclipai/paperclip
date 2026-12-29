@@ -11,10 +11,15 @@ it.each([false, true])("retries local working copy removal and records pending c
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-copy-cleanup-"));
   const run = path.join(root, "runs", "run-1");
   const localRoot = path.join(run, "live");
-  const row = {
-    companyId: "company-1", runId: "run-1", state: "saved", location: "local", localRoot,
-    processStoppedAt: new Date(), receipt: { cleanupPending: true },
-  } as Copy;
+  const now = new Date();
+  const row: Copy = {
+    companyId: "company-1", runId: "run-1", agentId: "agent-1", responsibleUserId: "user-1",
+    entryFile: "AGENTS.md", baseRevisionId: null, baseHash: "base",
+    state: "saved", location: "local", localRoot, executionRoot: localRoot,
+    candidateBase64: null, candidateHash: null, errorCode: null, errorMessage: null,
+    processStoppedAt: now, receipt: { cleanupPending: true },
+    attempts: 0, nextAttemptAt: null, createdAt: now, updatedAt: now,
+  };
   const patch = vi.fn<Parameters<Service>[2]>(async (current) => current);
   const service = agentDirectoryWorkingCopyService({} as Parameters<Service>[0], async () => row, patch);
   const remove = fs.rm;
