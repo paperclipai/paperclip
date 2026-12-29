@@ -256,6 +256,28 @@ describe("readZipArchive", () => {
     await expect(readZipArchive(archive)).rejects.toThrow(/duplicate entry path "docs\/x\.md"/i);
   });
 
+  it("rejects entries that differ only by dot segments instead of silently overwriting", async () => {
+    for (const duplicatePath of ["docs/./x.md", "docs/../docs/x.md"]) {
+      const archive = buildZip(
+        [
+          { path: "docs/x.md", bytes: new TextEncoder().encode("first") },
+          { path: duplicatePath, bytes: new TextEncoder().encode("second") },
+        ],
+        "paperclip-demo",
+      );
+      await expect(readZipArchive(archive)).rejects.toThrow(/duplicate entry path "docs\/x\.md"/i);
+    }
+  });
+
+  it("returns file keys with dot segments already resolved", async () => {
+    const archive = buildZip(
+      [{ path: "docs/./sub/../x.md", bytes: new TextEncoder().encode("only") }],
+      "paperclip-demo",
+    );
+    const { files } = await readZipArchive(archive);
+    expect(Object.keys(files)).toEqual(["docs/x.md"]);
+  });
+
   it("bounds a highly compressible DEFLATE entry at the per-entry decompressed limit", async () => {
     // Compresses tiny but expands to 8 KiB; a 1 KiB cap must reject it before it
     // materializes. Real packages sit far under the 512 MB production default.

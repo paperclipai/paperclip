@@ -38,11 +38,21 @@ export const binaryContentTypeByExtension: Record<string, string> = {
 };
 
 function normalizeArchivePath(pathValue: string) {
-  return pathValue
-    .replace(/\\/g, "/")
-    .split("/")
-    .filter(Boolean)
-    .join("/");
+  // Resolve "." and ".." segments the same way the server's
+  // normalizePortablePath does, so duplicate detection here sees the path
+  // the importer will use. Without this, `docs/x.md` and `docs/./x.md`
+  // pass as distinct entries and the second silently overwrites the first
+  // when the server normalizes both to `docs/x.md`.
+  const parts: string[] = [];
+  for (const segment of pathValue.replace(/\\/g, "/").split("/")) {
+    if (!segment || segment === ".") continue;
+    if (segment === "..") {
+      if (parts.length > 0) parts.pop();
+      continue;
+    }
+    parts.push(segment);
+  }
+  return parts.join("/");
 }
 
 function readUint16(source: Uint8Array, offset: number) {
