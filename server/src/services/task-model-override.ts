@@ -111,14 +111,14 @@ function supportedEffortsForCatalogAdapter(
   catalogAdapter: string,
   model: string | null,
   effortKey: string | null,
-): readonly string[] {
+): readonly string[] | null {
   if (effortKey === "piThinkingLevel") return ["low", "high", "max"];
   if (effortKey === "thinking") return ["low", "medium", "high", "xhigh"];
-  if (!model) return [];
+  if (!model) return null;
   if (catalogAdapter === "codex_local") return codexLocalReasoningEffortsForModel(model);
   if (catalogAdapter === "claude_local") return claudeLocalReasoningEffortsForModel(model);
   if (catalogAdapter === "grok_local") return grokLocalReasoningEffortsForModel(model);
-  return [];
+  return null;
 }
 
 async function listCatalogModelsForAgent(
@@ -162,12 +162,48 @@ function toAntigravityModelLevel(
   return effort;
 }
 
+const ANTIGRAVITY_LEGACY_FAMILY_LEVELS: Readonly<Record<string, readonly AntigravityModelLevel[]>> = {
+  "gemini-3.1-pro": ["low", "high"],
+  "gemini-3.5-flash": ["low", "medium", "high"],
+};
+
+function resolveAntigravityCatalog(config: Record<string, unknown>): "server" | "account" | null {
+  const managed = config.managedAiConnection;
+  if (managed && typeof managed === "object" && !Array.isArray(managed)) {
+    const method = readTrimmedString((managed as Record<string, unknown>).method);
+    if (method === "subscription") return "account";
+    if (method === "api_key") return "server";
+  }
+  return null;
+}
+
 function resolveAntigravityModelForEffort(
   baseModel: string,
   requestedEffort: TaskReasoningEffort,
+  catalog: "server" | "account" | null,
 ): { model: string; appliedEffort: string } | null {
-  const parsedAg = parseAntigravityModelId(baseModel);
+  const parsedAg = catalog
+    ? parseAntigravityModelId(baseModel, { catalog })
+    : parseAntigravityModelId(baseModel, { catalog: "server" }) ??
+      parseAntigravityModelId(baseModel, { catalog: "account" });
   if (!parsedAg) return null;
+
+  if (parsedAg.spelling === "legacy") {
+    const legacyLevels = ANTIGRAVITY_LEGACY_FAMILY_LEVELS[parsedAg.familyId];
+    if (legacyLevels && legacyLevels.length > 0) {
+      const chosen = selectSupportedReasoningEffort(legacyLevels, requestedEffort);
+      if (chosen) {
+        try {
+          return {
+            model: formatAntigravityModelId({ ...parsedAg, level: chosen as AntigravityModelLevel }),
+            appliedEffort: canonicalEffortForAntigravityLevel(chosen),
+          };
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
 
   const catalogFamily = ANTIGRAVITY_CATALOG_FAMILIES.get(parsedAg.familyId);
   if (catalogFamily && catalogFamily.levels.length > 0) {
@@ -246,7 +282,11 @@ export async function resolveTaskAssigneeAdapterOverrides(
   if (catalogAdapter === "antigravity" && requestedEffort) {
     const baseModel = resolvedModel ?? currentModel;
     if (baseModel) {
-      const resolvedAg = resolveAntigravityModelForEffort(baseModel, requestedEffort);
+      const resolvedAg = resolveAntigravityModelForEffort(
+        baseModel,
+        requestedEffort,
+        resolveAntigravityCatalog(config),
+      );
       if (resolvedAg) {
         resolvedModel = resolvedAg.model;
         appliedAntigravityEffort = resolvedAg.appliedEffort;
@@ -259,8 +299,12 @@ export async function resolveTaskAssigneeAdapterOverrides(
   let resolvedEffort: string | null = null;
   if (effortKey && (requestedEffort || requestedTier === "frontier")) {
     const supportedEfforts = supportedEffortsForCatalogAdapter(catalogAdapter, effectiveModel, effortKey);
-    if (supportedEfforts.length > 0) {
-      resolvedEffort = selectSupportedReasoningEffort(supportedEfforts, requestedEffort);
+    if (supportedEfforts !== null) {
+      if (supportedEfforts.length > 0) {
+        resolvedEffort = selectSupportedReasoningEffort(supportedEfforts, requestedEffort);
+      }
+      // Empty supportedEfforts means the model explicitly does not support reasoning effort;
+      // omit the effort override rather than saving an unsupported value that would fail startup.
     } else if (requestedEffort) {
       resolvedEffort = requestedEffort;
     } else if (requestedTier === "frontier") {

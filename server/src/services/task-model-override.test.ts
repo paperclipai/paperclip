@@ -241,6 +241,108 @@ describe("resolveTaskAssigneeAdapterOverrides", () => {
     expect(resolved?.applied.reasoningEffort).toBeNull();
   });
 
+  it("supports Antigravity Google account legacy IDs and -effort suffixes", async () => {
+    const proAgentLow = await resolveTaskAssigneeAdapterOverrides(
+      {
+        adapterType: "paperclip_runner",
+        adapterConfig: {
+          provider: "acpx",
+          acpxAgent: "antigravity",
+          model: "gemini-pro-agent",
+          managedAiConnection: { method: "subscription" },
+        },
+      },
+      { reasoningEffort: "low" },
+    );
+    expect(proAgentLow?.assigneeAdapterOverrides).toEqual({
+      adapterConfig: {
+        model: "gemini-3.1-pro-low",
+      },
+    });
+    expect(proAgentLow?.applied.reasoningEffort).toBe("low");
+
+    const proLowHigh = await resolveTaskAssigneeAdapterOverrides(
+      {
+        adapterType: "paperclip_runner",
+        adapterConfig: {
+          provider: "acpx",
+          acpxAgent: "antigravity",
+          model: "gemini-3.1-pro-low",
+          managedAiConnection: { method: "subscription" },
+        },
+      },
+      { reasoningEffort: "high" },
+    );
+    expect(proLowHigh?.assigneeAdapterOverrides).toEqual({
+      adapterConfig: {
+        model: "gemini-pro-agent",
+      },
+    });
+    expect(proLowHigh?.applied.reasoningEffort).toBe("high");
+
+    const effortSuffix = await resolveTaskAssigneeAdapterOverrides(
+      {
+        adapterType: "paperclip_runner",
+        adapterConfig: {
+          provider: "acpx",
+          acpxAgent: "antigravity",
+          model: "gemini-4-neon-medium-effort",
+          managedAiConnection: { method: "subscription" },
+        },
+      },
+      { reasoningEffort: "xhigh" },
+    );
+    expect(effortSuffix?.assigneeAdapterOverrides).toEqual({
+      adapterConfig: {
+        model: "gemini-4-neon-xhigh-effort",
+      },
+    });
+    expect(effortSuffix?.applied.reasoningEffort).toBe("xhigh");
+
+    const accountFallbackWithoutConnection = await resolveTaskAssigneeAdapterOverrides(
+      {
+        adapterType: "paperclip_runner",
+        adapterConfig: {
+          provider: "acpx",
+          acpxAgent: "antigravity",
+          model: "gemini-4-carbon-medium-effort",
+        },
+      },
+      { reasoningEffort: "max" },
+    );
+    expect(accountFallbackWithoutConnection?.assigneeAdapterOverrides).toEqual({
+      adapterConfig: {
+        model: "gemini-4-carbon-high-effort",
+      },
+    });
+    expect(accountFallbackWithoutConnection?.applied.reasoningEffort).toBe("high");
+  });
+
+  it("omits unsupported reasoningEffort for Claude models that support no effort levels", async () => {
+    const haikuEffortOnly = await resolveTaskAssigneeAdapterOverrides(
+      {
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "acpx", acpxAgent: "claude", model: "claude-haiku-4-5" },
+      },
+      { reasoningEffort: "ultra" },
+    );
+    expect(haikuEffortOnly).toBeNull();
+
+    const haikuExplicitModel = await resolveTaskAssigneeAdapterOverrides(
+      {
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-4-6" },
+      },
+      { model: "claude-haiku-4-5", reasoningEffort: "ultra" },
+    );
+    expect(haikuExplicitModel?.assigneeAdapterOverrides).toEqual({
+      adapterConfig: {
+        model: "claude-haiku-4-5",
+      },
+    });
+    expect(haikuExplicitModel?.applied.reasoningEffort).toBeNull();
+  });
+
   it("returns null when no override or modelTier=default is requested", async () => {
     expect(await resolveTaskAssigneeAdapterOverrides(null, {})).toBeNull();
     expect(await resolveTaskAssigneeAdapterOverrides(null, { modelTier: "default" })).toBeNull();
