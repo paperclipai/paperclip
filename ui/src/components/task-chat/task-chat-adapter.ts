@@ -1,3 +1,5 @@
+import { messageExcerpt } from "@/lib/message-thread";
+import type { TaskChatReplyTarget } from "./task-chat-model";
 /**
  * Live adapter: normalize the existing IssueChatComment stream (including
  * optimistic echoes) into the redesign's TaskChatItem[] model. This is the
@@ -76,11 +78,25 @@ export function isConversationSessionStartComment(
   );
 }
 
+const REPLY_PREVIEW_LENGTH = 400;
+
+function replyTargetFor(id: string, target: IssueChatComment | undefined, ctx: TaskChatAdapterContext): TaskChatReplyTarget {
+  if (!target || target.deletedAt) return { id, authorName: "", excerpt: "Earlier message" };
+  const agentId = effectiveAgentId(target);
+  const authorName = agentId ? ctx.agentMap?.get(agentId)?.name ?? "Agent"
+    : target.authorUserId && target.authorUserId === ctx.currentUserId ? "You"
+    : (target.authorUserId && ctx.userLabelMap?.get(target.authorUserId)) || "Someone";
+  const preview = messageExcerpt(target.body, REPLY_PREVIEW_LENGTH);
+  return { id, authorName, excerpt: messageExcerpt(target.body) || "Attachment", ...(preview ? { preview } : {}) };
+}
+
 export function commentsToTaskChatItems(
   comments: IssueChatComment[],
   ctx: TaskChatAdapterContext = {},
 ): TaskChatItem[] {
   const items: TaskChatItem[] = [];
+  const byId = new Map(comments.map((comment) => [comment.id, comment]));
+  let previousMessageId: string | undefined;
   for (const comment of comments) {
     if (comment.deletedAt) continue;
     if (isConversationSessionStartComment(comment)) {
@@ -142,7 +158,12 @@ export function commentsToTaskChatItems(
       ?? comment.runId
       ?? comment.derivedCreatedByRunId
       ?? null;
+    const replyTo = comment.replyToCommentId && (kind === "human" || comment.replyToCommentId !== previousMessageId)
+      ? replyTargetFor(comment.replyToCommentId, byId.get(comment.replyToCommentId), ctx) : undefined;
+    if (kind !== "system") previousMessageId = comment.id;
     items.push({
+      ...(replyTo ? { replyTo } : {}),
+      ...(comment.reactions?.length ? { reactions: comment.reactions } : {}),
       id: comment.id || comment.clientId || `${comment.createdAt}`,
       renderKey: comment.clientId ?? comment.id,
       kind: "message",

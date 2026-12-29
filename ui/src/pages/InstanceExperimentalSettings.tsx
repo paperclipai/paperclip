@@ -27,6 +27,7 @@ import { LegacyUiSetting } from "@/components/LegacyUiSetting";
 import { ClassicWorkspaceSetting } from "@/components/ClassicWorkspaceSetting";
 import { ExperimentalDecChatLayoutSetting } from "@/components/ExperimentalDecChatLayoutSetting";
 import { ExperimentalMinichatSetting } from "@/components/ExperimentalMinichatSetting";
+import { ExperimentalPinnedAgentGridSetting } from "@/components/ExperimentalPinnedAgentGridSetting";
 import { describeError } from "@/api/errors";
 
 type WorktreeRunExecutionDisplayState =
@@ -66,8 +67,6 @@ function formatActivationTimestamp(iso: string): string {
   return parsed.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 }
 
-// PAP-11233: keep Conference Room code intact, but hide the user-facing opt-in for now.
-const SHOW_CONFERENCE_ROOM_EXPERIMENTAL_SETTING = false;
 
 function ManagedByCloudBadge() {
   return (
@@ -222,6 +221,7 @@ export function InstanceExperimentalSettings() {
       <ClassicWorkspaceSetting />
       <ExperimentalDecChatLayoutSetting />
       <ExperimentalMinichatSetting />
+      <ExperimentalPinnedAgentGridSetting />
     </>
   );
 
@@ -266,7 +266,6 @@ export function InstanceExperimentalSettings() {
     experimentalQuery.data?.enableIsolatedWorkspacesByDefault === true;
   // Streamlined left navigation and Streamlined UI are now standard;
   // their experimental opt-outs were retired, so neither surfaces a toggle here.
-  const enableConferenceRoomChat = experimentalQuery.data?.enableConferenceRoomChat === true;
   const enableClassicTaskInterface = experimentalQuery.data?.enableClassicTaskInterface === true;
   const enableIssuePlanDecompositions =
     experimentalQuery.data?.enableIssuePlanDecompositions === true;
@@ -276,7 +275,6 @@ export function InstanceExperimentalSettings() {
   const enableBetaSkills = experimentalQuery.data?.enableBetaSkills === true;
   const enableInstallableRoutines =
     experimentalQuery.data?.enableInstallableRoutines === true;
-  const enableRecords = experimentalQuery.data?.enableRecords === true;
   const enableTeams = experimentalQuery.data?.enableTeams === true;
   const enableResponsibilities = experimentalQuery.data?.enableResponsibilities === true;
   const enableGoalsSidebarLink = experimentalQuery.data?.enableGoalsSidebarLink === true;
@@ -390,19 +388,6 @@ export function InstanceExperimentalSettings() {
           ariaLabel="Toggle combined inbox and task list experimental setting"
         />
 
-        {SHOW_CONFERENCE_ROOM_EXPERIMENTAL_SETTING ? (
-          <ExperimentalToggleCard
-            title="Conference Room Chat"
-            description="Adds a Conference Room — one chat where you and your whole team work together — plus the live activity feed and the redesigned onboarding. Also restyles task threads as chat bubbles. Turn off anytime to restore the classic UI."
-            checked={enableConferenceRoomChat}
-            onCheckedChange={(checked) => toggleMutation.mutate({ enableConferenceRoomChat: checked })}
-            disabled={toggleMutation.isPending}
-            settingKey="enableConferenceRoomChat"
-            managed={managedKeys.enableConferenceRoomChat}
-            ariaLabel="Toggle conference room chat experimental setting"
-          />
-        ) : null}
-
         <ExperimentalToggleCard
           title="Command/Ctrl+Enter to Submit"
           description="Restore the previous keyboard shortcut for task replies and new tasks: Command/Ctrl+Enter submits, and Enter adds a new line."
@@ -413,18 +398,6 @@ export function InstanceExperimentalSettings() {
           settingKey="enableLegacyComposerSubmit"
           managed={managedKeys.enableLegacyComposerSubmit}
           ariaLabel="Toggle Command/Ctrl+Enter to submit"
-        />
-
-        <ExperimentalToggleCard
-          title="Dotta's Right Task"
-          description="Open tasks in the right side panel using the full task view — the same header, conversation thread, and bottom-aligned composer as the center pane — with an Open task button up top and breadcrumbs when drilling into documents, properties, files, or nested tasks."
-          footnote="Turning this off restores the read-only task preview in the right side panel."
-          checked={experimentalQuery.data?.enableDottasRightTask === true}
-          onCheckedChange={(checked) => toggleMutation.mutate({ enableDottasRightTask: checked })}
-          disabled={toggleMutation.isPending}
-          settingKey="enableDottasRightTask"
-          managed={managedKeys.enableDottasRightTask}
-          ariaLabel="Toggle Dotta's Right Task experimental setting"
         />
 
         {experimentalQuery.data?.canUseThreeColumnDecisionInbox === true && (
@@ -579,28 +552,6 @@ export function InstanceExperimentalSettings() {
           settingKey="enableOpenAiDot"
           managed={managedKeys.enableOpenAiDot}
           ariaLabel="Toggle OpenAI Dot experimental setting"
-        />
-
-        <ExperimentalToggleCard
-          title="Record Databases"
-          description="Browse and edit structured company records in typed databases with lazy slash-path folders, Table and Board views, two-way relations, files & media, linked tasks, and Markdown document bodies."
-          footnote="Turning this off hides the Databases web UI routes; agent APIs, CLI commands, and existing database and record data remain active."
-          action={
-            enableRecords ? (
-              <Button asChild variant="outline" size="sm">
-                <Link to="/records">
-                  Open Databases
-                  <ArrowUpRight className="size-3.5" />
-                </Link>
-              </Button>
-            ) : null
-          }
-          checked={enableRecords}
-          onCheckedChange={(checked) => toggleMutation.mutate({ enableRecords: checked })}
-          disabled={toggleMutation.isPending}
-          settingKey="enableRecords"
-          managed={managedKeys.enableRecords}
-          ariaLabel="Toggle Record Databases experimental setting"
         />
 
         <ExperimentalToggleCard

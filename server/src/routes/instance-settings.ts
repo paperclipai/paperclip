@@ -305,6 +305,7 @@ export function instanceSettingsRoutes(
         (field) =>
           field !== "enableEnvironments"
           && field !== "enableNativeRunner"
+          && field !== "enableRecords"
           && (hidden.has("instance.experimental") || hidden.has(`instance.experimental.${field}`)),
       );
       const updated = await svc.updateExperimental(req.body);

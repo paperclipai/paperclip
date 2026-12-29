@@ -20,7 +20,7 @@ import {
   issueComments,
   issueDocuments,
   issues,
-  issueThreadInteractions,
+  issueCommentReactions, issueThreadInteractions,
 } from "@paperclipai/db";
 import { issueRoutes } from "../routes/issues.js";
 import { activityRoutes } from "../routes/activity.js";
@@ -252,6 +252,20 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
       const batch = await request(server).get(url(f.companyId)).query({ ids: task.issueId }).expect(200);
       expect(marks(batch.body.items[0].recentComments.comments), "batch chat-bootstrap").toEqual([requested]);
     }
+  });
+
+  it("carries the reactions of a message in every read that opens a chat", async () => {
+    const f = await seedCompanyWithBoardAccess(ctx.db, "Reactions");
+    const task = await seedTask(f.companyId, { userId: f.userId, conversation: true });
+    const commentId = task.commentIds[0]!;
+    await ctx.db.insert(issueCommentReactions).values({ companyId: f.companyId, issueId: task.issueId, commentId, emoji: "👀", userId: f.userId });
+    const emojis = (comments: Array<{ id: string; reactions?: Array<{ emoji: string }> }>) =>
+      comments.flatMap((comment) => (comment.reactions ?? []).map(({ emoji }) => `${comment.id} ${emoji}`));
+    const server = app(f.actor);
+    const get = async (path: string) => (await request(server).get(`/api/issues/${task.issueId}/${path}`).expect(200)).body;
+    expect(emojis(await get("comments"))).toEqual([`${commentId} 👀`]);
+    expect(emojis((await get("recent-comments")).comments)).toEqual([`${commentId} 👀`]);
+    expect(emojis((await get("chat-bootstrap")).recentComments.comments)).toEqual([`${commentId} 👀`]);
   });
 
   it("follows request order with mixed UUIDs and identifiers, and reads a task named twice once per ref", async () => {

@@ -2,7 +2,9 @@ import type { Agent } from "@paperclipai/shared";
 import { PauseCircle } from "lucide-react";
 import { Link } from "@/lib/router";
 import { agentUrl } from "@/lib/utils";
+import { useOptionalCompany } from "@/context/CompanyContext";
 import { InlineBanner } from "./InlineBanner";
+import { UnpricedUsagePausedNotice } from "./UnpricedUsagePausedNotice";
 import { Button } from "@/components/ui/button";
 
 function isTerminalIssueDisposition(issueStatus: string | undefined): boolean {
@@ -20,6 +22,7 @@ export function IssueAssigneePausedNotice({
   onResume?: () => Promise<void> | void;
   resuming?: boolean;
 }) {
+  const companies = useOptionalCompany()?.companies;
   if (!agent || agent.status !== "paused" || isTerminalIssueDisposition(issueStatus)) return null;
 
   // Lifecycle setup is shown by the queued turn and its inline connection card.
@@ -60,6 +63,28 @@ export function IssueAssigneePausedNotice({
       </div>
     );
   }
+
+  if (companies?.find((company) => company.id === agent.companyId)?.pauseReason === "budget") {
+    return (
+      <div data-testid="issue-assignee-paused-notice" className="mb-3">
+        <InlineBanner
+          tone="warning"
+          icon={PauseCircle}
+          compact
+          title="All agents are paused: the company budget is used up."
+          actions={
+            <Button size="sm" variant="outline" asChild>
+              <Link to="/activity/budgets" data-testid="issue-assignee-paused-company-budget">Review budget</Link>
+            </Button>
+          }
+        >
+          Messages are saved and won’t get a reply until the budget is raised.
+        </InlineBanner>
+      </div>
+    );
+  }
+
+  if (agent.pauseReason === "budget_unpriced") return <UnpricedUsagePausedNotice agent={agent} />;
 
   const isBudgetPause = agent.pauseReason === "budget";
   const canResume = Boolean(onResume) && !isBudgetPause && agent.pauseReason !== "company_archived";

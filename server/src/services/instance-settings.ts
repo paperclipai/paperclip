@@ -281,12 +281,11 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableAgentChat: true,
       enableCombinedInboxTasks: parsed.data.enableCombinedInboxTasks ?? false,
       enableArtifactsV1: parsed.data.enableArtifactsV1 ?? true,
-      enableConferenceRoomChat: parsed.data.enableConferenceRoomChat ?? false,
       enableClassicTaskInterface: parsed.data.enableClassicTaskInterface ?? false,
       enableLegacyComposerSubmit: parsed.data.enableLegacyComposerSubmit ?? false,
       enableIssuePlanDecompositions: parsed.data.enableIssuePlanDecompositions ?? false,
       enableExperimentalFileViewer: parsed.data.enableExperimentalFileViewer ?? false,
-      enableDottasRightTask: parsed.data.enableDottasRightTask ?? false,
+      enableDottasRightTask: true,
       // External Objects graduated from Experimental; ignore historical off values.
       enableExternalObjects: true,
       enableBuiltInAgents: parsed.data.enableBuiltInAgents ?? false,
@@ -294,7 +293,8 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       // Status Cards have been removed; ignore historical on values.
       enableStatusCards: false,
       enableResponsibilities: parsed.data.enableResponsibilities ?? false,
-      enableRecords: parsed.data.enableRecords ?? false,
+      // Record Databases graduated from Experimental; ignore historical off values.
+      enableRecords: true,
       enableThreeColumnDecisionInbox: parsed.data.enableThreeColumnDecisionInbox ?? false,
       enableInstallableRoutines: parsed.data.enableInstallableRoutines ?? false,
       // Fast responses graduated from Experimental; ignore historical off values.
@@ -353,18 +353,17 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableAgentChat: true,
     enableCombinedInboxTasks: false,
     enableArtifactsV1: true,
-    enableConferenceRoomChat: false,
     enableClassicTaskInterface: false,
     enableLegacyComposerSubmit: false,
     enableIssuePlanDecompositions: false,
     enableExperimentalFileViewer: false,
-    enableDottasRightTask: false,
+    enableDottasRightTask: true,
     enableExternalObjects: true,
     enableBuiltInAgents: false,
     enableBetaSkills: false,
     enableStatusCards: false,
     enableResponsibilities: false,
-    enableRecords: false,
+    enableRecords: true,
     enableThreeColumnDecisionInbox: false,
     enableInstallableRoutines: false,
     enableFastResponses: true,
@@ -426,8 +425,10 @@ export function applyManagedExperimentalOverlay(
       || key === "enableNativeRunner"
       || key === "enableAwsConnector"
       || key === "enableExternalObjects"
+      || key === "enableRecords"
       || key === "enableFastResponses"
       || key === "enableInteractiveDecisionViews"
+      || key === "enableDottasRightTask"
       || key === "enableStatusCards"
       || key === "enableStreamlinedUi"
     ) continue;
@@ -726,8 +727,10 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
           || key === "enableNativeRunner"
           || key === "enableAwsConnector"
           || key === "enableExternalObjects"
+          || key === "enableRecords"
           || key === "enableFastResponses"
           || key === "enableInteractiveDecisionViews"
+          || key === "enableDottasRightTask"
           || key === "enableStatusCards"
           || key === "enableStreamlinedUi"
         ) continue;
