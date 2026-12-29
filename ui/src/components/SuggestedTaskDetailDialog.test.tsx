@@ -413,4 +413,35 @@ describe("Suggested task row detail modal", () => {
     expect(classicAssignees[0]?.textContent).toContain("Codex Engineer");
     expect(classicAssignees[0]?.querySelector('[data-slot="agent-avatar"]')).not.toBeNull();
   });
+
+  it("shows a fallback agent label and avatar when agentMap has not loaded the assigneeAgentId yet", async () => {
+    const host = render(
+      <IssueThreadInteractionCard
+        interaction={richSuggestedTasksInteraction}
+        agentMap={new Map()}
+      />,
+    );
+
+    const rowAssignees = Array.from(
+      host.querySelectorAll('[data-testid="suggested-task-row-assignee"]'),
+    );
+    expect(rowAssignees.length).toBeGreaterThanOrEqual(2);
+    expect(rowAssignees[0]?.textContent).toContain("Unknown agent");
+    expect(rowAssignees[0]?.querySelector('[data-slot="agent-avatar"]')).not.toBeNull();
+
+    const rowButton = Array.from(host.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("Prototype issue-thread interaction cards"),
+    );
+    expect(rowButton).toBeTruthy();
+
+    await act(async () => {
+      rowButton!.click();
+    });
+
+    const dialog = document.body.querySelector('[role="dialog"]');
+    const detailAssignee = dialog?.querySelector('[data-testid="suggested-task-detail-assignee"]');
+    expect(detailAssignee).not.toBeNull();
+    expect(detailAssignee?.textContent).toContain("Unknown agent");
+    expect(detailAssignee?.querySelector('[data-slot="agent-avatar"]')).not.toBeNull();
+  });
 });

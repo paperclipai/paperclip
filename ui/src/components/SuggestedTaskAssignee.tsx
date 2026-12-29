@@ -13,7 +13,7 @@ export type ResolvedSuggestedTaskAssignee =
       kind: "agent";
       id: string;
       name: string;
-      agent: Agent;
+      agent: Agent | null;
     }
   | {
       kind: "user";
@@ -41,12 +41,11 @@ export function resolveSuggestedTaskAssignee(args: {
   } = args;
 
   if (agentId) {
-    const agent = agentMap?.get(agentId);
-    if (!agent) return null;
+    const agent = agentMap?.get(agentId) ?? null;
     return {
       kind: "agent",
       id: agentId,
-      name: agent.name,
+      name: agent?.name ?? "Unknown agent",
       agent,
     };
   }
@@ -84,7 +83,7 @@ export function SuggestedTaskAssigneeAvatar({
   if (assignee.kind === "agent") {
     return (
       <AgentAvatar
-        agent={assignee.agent}
+        agent={assignee.agent ?? { id: assignee.id, name: assignee.name }}
         name={assignee.name}
         size={size}
       />
