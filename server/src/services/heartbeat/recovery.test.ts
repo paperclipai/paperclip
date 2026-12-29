@@ -785,12 +785,18 @@ describePostgres("heartbeat recovery module ownership", () => {
     }
   });
 
-  it.each(["stopped", "alive", "remote_owner"] as const)("resumes a failed turn on a reused local runner only once that runner is gone: %s", async condition => {
+  it.each(["stopped", "alive", "remote_owner", "unknown_provider"] as const)("resumes a failed turn on a reused local runner only once that runner is gone: %s", async condition => {
     const child = await ownedProcess();
     const f = await nativeProcessFixture(child.pid, condition === "remote_owner" ? "remote" : "local", "failed");
     const nativeSessionId = randomUUID(), runnerInstanceId = randomUUID(), ownerId = randomUUID();
     const deferred = vi.fn();
     try {
+      if (condition === "unknown_provider") {
+        const environmentId = randomUUID();
+        await db.insert(environments).values({ id: environmentId, name: environmentId, driver: "plugin", config: {} });
+        await db.insert(environmentLeases).values({ companyId: f.run.companyId, environmentId, heartbeatRunId: f.run.id,
+          issueId: f.run.issueId, provider: null, status: "active" });
+      }
       await db.update(agents).set({ adapterType: "paperclip_runner", status: "active" }).where(eq(agents.id, f.run.agentId));
       await db.update(issues).set({ status: "in_progress", assigneeAgentId: f.run.agentId,
         executionRunId: null, checkoutRunId: null }).where(eq(issues.id, f.run.issueId!));

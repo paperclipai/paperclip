@@ -1,9 +1,10 @@
 import { notifyLiveRunRecovery } from "./live-run-recovery-notifications.js";
 import { notifyInstructionCollection, notifyInstructionCopyStopEvidence, notifyInstructionCopyStopEvidenceForRuns } from "./instruction-collection-notifications.js";
 import { notifyDirectoryCleanup } from "./directory-cleanup-notifications.js";
-import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, type Db } from "@paperclipai/db";
+import { inUuidArray } from "../database-id-filter.js";
 import { preparedStatements } from "./prepared-statements.js";
 import { notifyRetainedNativeSessionCleanup } from "./retained-native-session-cleanup-notifications.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
@@ -69,7 +70,7 @@ async function latestLaunchEvents(db: Db, companyIds: string[], runIds: string[]
   const events = await db.selectDistinctOn([heartbeatRunEvents.runId], { runId: heartbeatRunEvents.runId,
     eventType: heartbeatRunEvents.eventType, payload: heartbeatRunEvents.payload })
     .from(heartbeatRunEvents).where(and(
-      inArray(heartbeatRunEvents.companyId, companyIds), inArray(heartbeatRunEvents.runId, runIds),
+      inUuidArray(heartbeatRunEvents.companyId, companyIds), inUuidArray(heartbeatRunEvents.runId, runIds),
       isNull(heartbeatRunEvents.sourceEventId), inArray(heartbeatRunEvents.eventType, eventTypes),
     )).orderBy(heartbeatRunEvents.runId, desc(heartbeatRunEvents.seq));
   return new Map(events.map(event => [event.runId, event]));
@@ -91,8 +92,8 @@ export async function inheritedLocalExecutionsStopped(db: Db, runs: InheritedSto
   const owner = alias(heartbeatRuns, "runner_owner");
   const [leases, owners] = await Promise.all([
     db.select({ runId: environmentLeases.heartbeatRunId }).from(environmentLeases).where(and(
-      inArray(environmentLeases.companyId, companyIds), inArray(environmentLeases.heartbeatRunId, reusedIds),
-      ne(environmentLeases.provider, "local"))),
+      inUuidArray(environmentLeases.companyId, companyIds), inUuidArray(environmentLeases.heartbeatRunId, reusedIds),
+      sql`${environmentLeases.provider} is distinct from 'local'`)),
     db.selectDistinctOn([heartbeatRuns.id], { runId: heartbeatRuns.id, ownerId: owner.id }).from(heartbeatRuns)
       .innerJoin(owner, and(
         eq(owner.companyId, heartbeatRuns.companyId), eq(owner.agentId, heartbeatRuns.agentId),
@@ -103,7 +104,7 @@ export async function inheritedLocalExecutionsStopped(db: Db, runs: InheritedSto
         eq(heartbeatRunEvents.companyId, owner.companyId), eq(heartbeatRunEvents.runId, owner.id),
         eq(heartbeatRunEvents.eventType, PROCESS_IDENTITY_RECORDED), isNull(heartbeatRunEvents.sourceEventId),
       ))
-      .where(and(inArray(heartbeatRuns.companyId, companyIds), inArray(heartbeatRuns.id, reusedIds)))
+      .where(and(inUuidArray(heartbeatRuns.companyId, companyIds), inUuidArray(heartbeatRuns.id, reusedIds)))
       .orderBy(heartbeatRuns.id, desc(owner.createdAt)),
   ]);
   if (owners.length === 0) return stopped;
