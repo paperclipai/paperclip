@@ -3038,6 +3038,7 @@ function ExpiredRequestConfirmationActivity({
     agentMap,
     currentUserId,
     userLabelMap,
+    userProfileMap,
     onAcceptInteraction,
     onRejectInteraction,
     onCancelInteraction,
@@ -3140,6 +3141,7 @@ function ExpiredRequestConfirmationActivity({
             agentMap={agentMap}
             currentUserId={currentUserId}
             userLabelMap={userLabelMap}
+            userProfileMap={userProfileMap}
             onAcceptInteraction={onAcceptInteraction}
             onRejectInteraction={onRejectInteraction}
             onCancelInteraction={onCancelInteraction}
@@ -3764,6 +3766,7 @@ function IssueChatSystemMessage({ message }: { message: ThreadMessage }) {
     agentMap,
     currentUserId,
     userLabelMap,
+    userProfileMap,
     onAcceptInteraction,
     onRejectInteraction,
     onSubmitInteractionAnswers,
@@ -3836,6 +3839,7 @@ function IssueChatSystemMessage({ message }: { message: ThreadMessage }) {
             agentMap={agentMap}
             currentUserId={currentUserId}
             userLabelMap={userLabelMap}
+            userProfileMap={userProfileMap}
             onAcceptInteraction={onAcceptInteraction}
             onRejectInteraction={onRejectInteraction}
             onSubmitInteractionAnswers={onSubmitInteractionAnswers}

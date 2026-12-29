@@ -40,7 +40,7 @@ import { taskPinKey } from "@/lib/navigation-pin-keys";
 import { PinnedNavigationList, type PinnedNavigationItem } from "./SortablePinnedDnd";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { NavigationPinButton, type PinControls } from "./NavigationPinButton";
-import { useExperimentalPinnedAgentGrid } from "@/lib/experimental-pinned-agent-grid";
+import { useExperimentalDecChatLayout } from "@/lib/experimental-dec-chat-layout";
 import {
   SidebarPinnedAgentGrid,
   buildPinnedAgentGridItems,
@@ -199,6 +199,16 @@ function SidebarNavigationScrollRegion({
   </div>;
 }
 
+function parseActiveChatAgentRef(pathname: string): string | null {
+  const match = pathname.match(/^(?:\/[^/]+)?\/chats\/([^/]+)\/?$/);
+  if (!match?.[1]) return null;
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return match[1];
+  }
+}
+
 /** The navigation is a view of the existing records; it never creates a chat
  * or task just because someone visits or switches agents. */
 export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
@@ -262,7 +272,16 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   const agentList = agents.data ?? NO_AGENTS;
   const chatList = chats.data ?? NO_CHATS;
   const projectList = projects ?? NO_PROJECTS;
-  const pinnedAgentGridEnabled = useExperimentalPinnedAgentGrid();
+  const pinnedAgentGridEnabled = useExperimentalDecChatLayout();
+  const activeChatAgentId = useMemo(() => {
+    if (!pinnedAgentGridEnabled) return null;
+    const ref = parseActiveChatAgentRef(location.pathname);
+    if (!ref) return null;
+    const match = agentList.find(
+      (agent) => agent.status !== "terminated" && (agent.id === ref || agentRouteRef(agent) === ref),
+    );
+    return match?.id ?? null;
+  }, [pinnedAgentGridEnabled, location.pathname, agentList]);
   const pinnedAgentGridItems = useMemo(
     () =>
       pinnedAgentGridEnabled
@@ -270,9 +289,10 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
             pinnedNavigation.pins,
             agentList,
             chatList,
+            { activeAgentId: activeChatAgentId },
           )
         : NO_PINNED_AGENT_GRID_ITEMS,
-    [pinnedAgentGridEnabled, pinnedNavigation.pins, agentList, chatList],
+    [pinnedAgentGridEnabled, pinnedNavigation.pins, agentList, chatList, activeChatAgentId],
   );
   const pinnedAgentGridKeys = useMemo(
     () => new Set(pinnedAgentGridItems.map((item) => item.key)),

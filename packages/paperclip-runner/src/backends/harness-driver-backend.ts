@@ -917,6 +917,16 @@ class HarnessNativeSession implements NativeSession {
     };
   }
 
+  checkProtocolIntegrityIfIdle(): boolean {
+    this.#assertProtocolIntegrity();
+    try {
+      return this.#session.checkProtocolIntegrityIfIdle?.() === true;
+    } catch (error) {
+      this.#rethrowProtocolIntegrity(error);
+      return false;
+    }
+  }
+
   async snapshot(options?: NativeSessionSnapshotOptions): Promise<PersistedNativeSession> {
     this.#assertProtocolIntegrity();
     const snapshot = await this.#harnessSnapshot(options?.sourceSeq);
