@@ -1480,6 +1480,7 @@ export interface ConversationTaskHandoff {
   identifier: string | null;
   title: string;
   status: IssueStatus;
+  assigneeAgentId?: string | null;
   createdAt: string;
   /** Last update timestamp of the linked task. */
   updatedAt?: string;
@@ -1502,6 +1503,24 @@ export interface ConversationTaskHandoff {
 
 export interface ConversationTaskHandoffPage {
   items: ConversationTaskHandoff[];
+  nextCursor: string | null;
+}
+
+export interface ProjectChatTask {
+  id: string;
+  issueId: string;
+  identifier: string | null;
+  title: string;
+  status: IssueStatus;
+  assigneeAgentId?: string | null;
+  group?: TaskGroup;
+  groupReason?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProjectChatTaskPage {
+  items: ProjectChatTask[];
   nextCursor: string | null;
 }
 

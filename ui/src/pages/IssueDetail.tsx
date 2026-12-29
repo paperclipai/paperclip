@@ -20,6 +20,7 @@ import type {
   AcceptRoutineTemplateOfferInput,
   DeclineRoutineTemplateOfferInput,
   IssueQueuedCommentQueue,
+  MinichatPageContextPayload,
   RecommendRoutineTemplateInteraction,
 } from "@paperclipai/shared";
 import type { RoutineTemplateOfferAcceptedSummary } from "@/components/routines/RoutineTemplateOfferCard";
@@ -3713,6 +3714,9 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
   conversation?: {
     agent: Agent; issue: Issue | null; userId?: string | null; ensureIssue: () => Promise<Issue>;
     onReady?: () => void;
+    projectId?: string | null;
+    pageContext?: MinichatPageContextPayload | null;
+    suppressBreadcrumbs?: boolean;
   };
   embeddedPanel?: EmbeddedTaskPanelHost;
 }) {
@@ -4455,8 +4459,15 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
   const chatPanelScopeUserKnown = sessionResolved || conversation?.userId !== undefined;
   const chatPanelCompanyId = conversation?.agent.companyId ?? null;
   const chatPanelAgentId = conversation?.agent.id ?? null;
+  const chatPanelProjectScoped = Boolean(conversation?.projectId);
   useLayoutEffect(() => {
-    if (isEmbeddedPanel || !chatPanelCompanyId || !chatPanelAgentId || !chatPanelScopeUserKnown) {
+    if (
+      isEmbeddedPanel ||
+      chatPanelProjectScoped ||
+      !chatPanelCompanyId ||
+      !chatPanelAgentId ||
+      !chatPanelScopeUserKnown
+    ) {
       return;
     }
     const scopeKey = agentChatPanelScopeKey(chatPanelCompanyId, currentUserId, chatPanelAgentId);
@@ -4470,6 +4481,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     };
   }, [
     isEmbeddedPanel,
+    chatPanelProjectScoped,
     chatPanelCompanyId,
     chatPanelAgentId,
     currentUserId,
@@ -5992,7 +6004,17 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
         assertCurrentAccount();
         queryClient.setQueryData(queryKeys.issues.detail(writableIssueId), updated);
       }
-      return issuesApi.addComment(writableIssueId, body, reopen, interrupt, attachmentIds, clientRequestId ?? createUuid(), nativeCommand, null, replyToCommentId);
+      return issuesApi.addComment(
+        writableIssueId,
+        body,
+        reopen,
+        interrupt,
+        attachmentIds,
+        clientRequestId ?? createUuid(),
+        nativeCommand,
+        conversation?.pageContext ?? null,
+        replyToCommentId,
+      );
     },
     onMutate: async ({ body, reopen, interrupt, replyToCommentId }) => {
       // Start cache cancellation immediately but do not put it in front of the
@@ -6022,6 +6044,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
             clientStatus: queuedComment ? "queued" : "pending",
             queueTargetRunId: queuedComment?.id ?? null,
             replyToCommentId,
+            pageContext: conversation?.pageContext ?? null,
           })
         : null;
 
@@ -6568,6 +6591,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
             clientStatus: queuedComment ? "queued" : "pending",
             queueTargetRunId: queuedComment?.id ?? null,
             replyToCommentId,
+            pageContext: conversation?.pageContext ?? null,
           })
         : null;
 
@@ -7052,6 +7076,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
   useLayoutEffect(() => {
     if (isEmbeddedPanel) return;
     if (isAgentChatRoute) {
+      if (conversation?.suppressBreadcrumbs) return;
       setBreadcrumbs([
         {
           label: "Chat",
@@ -7088,6 +7113,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
   }, [
     isEmbeddedPanel,
     isAgentChatRoute,
+    conversation?.suppressBreadcrumbs,
     conversationAgentName,
     coordinatorWorkspaceEnabled,
     breadcrumbTitle,
@@ -7443,6 +7469,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
           <LazyAgentChatDraftTasksPanel
             companyId={conversation.agent.companyId}
             agentId={conversation.agent.id}
+            projectId={conversation.projectId}
             conversationScoped={coordinatorWorkspaceEnabled}
           />
         </Suspense>,
@@ -7503,6 +7530,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
           <Suspense fallback={null}>
           <LazyTaskSidePanel
             documentEditor={taskDocumentEditor}
+            projectId={conversation?.projectId}
             pluginPanels={pluginPanels}
             pluginPanelsLoading={pluginPanelsLoading}
             openedPluginPanelKeys={openedPluginPanelKeys.current}
@@ -7589,6 +7617,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     documentDeepLink,
     taskInterfaceSettingsLoaded,
     taskChatShellEnabled,
+    conversation?.projectId,
     taskDocumentEditor,
     currentUserId,
     coordinatorWorkspaceEnabled,
@@ -10617,6 +10646,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
                   <Suspense fallback={null}>
                   <LazyTaskSidePanel
                     documentEditor={taskDocumentEditor}
+                    projectId={conversation?.projectId}
                     pluginPanels={pluginPanels}
                     pluginPanelsLoading={pluginPanelsLoading}
                     openedPluginPanelKeys={openedPluginPanelKeys.current}

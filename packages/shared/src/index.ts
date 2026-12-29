@@ -1379,6 +1379,8 @@ export type {
   RequestConfirmationIssueAttachmentTarget,
   ConversationTaskHandoff,
   ConversationTaskHandoffPage,
+  ProjectChatTask,
+  ProjectChatTaskPage,
   RequestConfirmationCustomTarget,
   RequestConfirmationTarget,
   RequestConfirmationPayload,

@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import multer from "multer";
-import { and, eq, inArray, isNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { activityLog } from "@paperclipai/db";
 import type { StorageService } from "../storage/types.js";
 import {
@@ -67,7 +67,9 @@ import {
   updateProjectWorkspaceSchema,
   workspaceRuntimeControlTargetSchema,
 } from "@paperclipai/shared";
-import type { WorkspaceRuntimeDesiredState, WorkspaceRuntimeServiceStateMap } from "@paperclipai/shared";
+import type { ProjectChatTask, ProjectChatTaskPage, WorkspaceRuntimeDesiredState, WorkspaceRuntimeServiceStateMap } from "@paperclipai/shared";
+import { issueReadSqlCondition } from "../services/authorization.js";
+import { loadTaskGroups } from "../services/task-groups.js";
 import { trackProjectCreated } from "@paperclipai/shared/telemetry";
 import { validate } from "../middleware/validate.js";
 import { accessService, projectService, logActivity, teamService, workspaceOperationService } from "../services/index.js";
@@ -605,6 +607,101 @@ export function projectRoutes(db: Db, storage?: StorageService) {
     if (!(await assertProjectReadAllowed(req, res, project))) return;
     const summary = await externalObjectsSvc.getProjectSummary(project.id);
     res.json(summary);
+  });
+
+  router.get("/projects/:id/chat-tasks", async (req, res) => {
+    assertBoard(req);
+    if (!req.actor.userId) throw forbidden("User context required");
+    const id = req.params.id as string;
+    const project = await getAccessibleResource(req, res, svc.getById(id), "Project not found");
+    if (!project) return;
+    if (!(await assertProjectReadAllowed(req, res, project))) return;
+    const query = z.object({
+      companyId: z.string().uuid().optional(),
+      cursor: z.string().max(1000).optional(),
+      limit: z.coerce.number().int().min(1).max(100).optional(),
+      q: z.string().max(200).optional(),
+    }).strict().safeParse(req.query);
+    if (!query.success) throw badRequest("Invalid project chat task filters");
+    if (query.data.companyId && query.data.companyId !== project.companyId) {
+      res.status(404).json({ error: "Project not found" });
+      return;
+    }
+    let cursor: { at: string; id: string } | null = null;
+    if (query.data.cursor) {
+      try {
+        const value = JSON.parse(Buffer.from(query.data.cursor, "base64url").toString("utf8"));
+        if (
+          typeof value?.at !== "string" ||
+          !Number.isFinite(Date.parse(value.at)) ||
+          !z.uuid().safeParse(value?.id).success
+        ) {
+          throw new Error();
+        }
+        cursor = { at: value.at, id: value.id };
+      } catch {
+        throw badRequest("Invalid project chat task cursor");
+      }
+    }
+    const readable = await issueReadSqlCondition(db, req.actor);
+    const limit = query.data.limit ?? 50;
+    const trimmedSearch = query.data.q?.trim() ?? "";
+    const escapedSearch = trimmedSearch.replace(/[\\%_]/g, "\\$&");
+    const searchCondition = trimmedSearch
+      ? sql`(${issues.title} ILIKE ${`%${escapedSearch}%`} ESCAPE '\\' OR coalesce(${issues.identifier}, '') ILIKE ${`%${escapedSearch}%`} ESCAPE '\\')`
+      : undefined;
+    const rows = await db
+      .select({
+        issueId: issues.id,
+        identifier: issues.identifier,
+        title: issues.title,
+        status: issues.status,
+        assigneeAgentId: issues.assigneeAgentId,
+        createdAt: issues.createdAt,
+        updatedAt: issues.updatedAt,
+        updatedAtCursor: sql<string>`${issues.updatedAt}::text`,
+      })
+      .from(issues)
+      .where(and(
+        eq(issues.companyId, project.companyId),
+        eq(issues.projectId, project.id),
+        isNull(issues.conversationAgentId),
+        isNull(issues.hiddenAt),
+        readable,
+        searchCondition,
+        cursor
+          ? sql`(${issues.updatedAt}, ${issues.id}) < (${cursor.at}::timestamptz, ${cursor.id}::uuid)`
+          : undefined,
+      ))
+      .orderBy(desc(issues.updatedAt), desc(issues.id))
+      .limit(limit + 1);
+    const page = rows.slice(0, limit);
+    const last = page.at(-1);
+    const taskIds = page.map((row) => row.issueId);
+    const groups = await loadTaskGroups(db, {
+      companyId: project.companyId,
+      taskIds,
+      viewerUserId: req.actor.userId,
+      readable,
+    });
+    const response: ProjectChatTaskPage = {
+      items: page.map(({ updatedAtCursor: _cursor, ...row }) => ({
+        id: row.issueId,
+        issueId: row.issueId,
+        identifier: row.identifier ?? null,
+        title: row.title,
+        status: row.status as ProjectChatTask["status"],
+        assigneeAgentId: row.assigneeAgentId ?? null,
+        group: groups.get(row.issueId)?.group,
+        groupReason: groups.get(row.issueId)?.reason,
+        createdAt: row.createdAt.toISOString(),
+        updatedAt: row.updatedAt.toISOString(),
+      })),
+      nextCursor: rows.length > limit && last
+        ? Buffer.from(JSON.stringify({ at: last.updatedAtCursor, id: last.issueId })).toString("base64url")
+        : null,
+    };
+    res.json(response);
   });
 
   router.get("/companies/:companyId/project-environments", async (req, res) => {
