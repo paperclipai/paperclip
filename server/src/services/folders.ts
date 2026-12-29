@@ -198,11 +198,7 @@ export function folderService(db: Db, mutationLockHeld = false) {
     actor?: AuthorizationActor,
   ): Promise<boolean> {
     if (!actor || folder.visibility !== "private") return true;
-    if (
-      actor.type === "board" &&
-      (actor.source === "local_implicit" ||
-        (!actor.ignoreInstanceAdmin && Boolean(actor.isInstanceAdmin)))
-    ) {
+    if (actor.type === "board" && actor.source === "local_implicit") {
       return true;
     }
     if (folder.ownerTeamId) {

@@ -1115,11 +1115,7 @@ export function documentService(db: Db) {
       actor?: AuthorizationActor,
     ): Promise<boolean> => {
       if (!actor || doc.visibility !== "private") return true;
-      if (
-        actor.type === "board" &&
-        (actor.source === "local_implicit" ||
-          (!actor.ignoreInstanceAdmin && Boolean(actor.isInstanceAdmin)))
-      ) {
+      if (actor.type === "board" && actor.source === "local_implicit") {
         return true;
       }
       if (doc.ownerTeamId) {

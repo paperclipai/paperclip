@@ -552,7 +552,7 @@ describeEmbeddedPostgres("teams Phase 2 — core work & low-trust pods", { concu
     ).rejects.toThrow(/standard-trust agents/i);
   });
 
-  it("returns 404 to non-members (including company admins without breakGlass), leaks zero records in SQL queries, and audits breakGlass", async () => {
+  it("returns 404 to non-members (including company admins and elevated Cloud owners), leaks zero records in SQL queries, and denies ?breakGlass=true", async () => {
     const company = await seedCompany();
     const teamLeadId = await seedHuman(company.id, "operator");
     const outsiderId = await seedHuman(company.id, "operator");
@@ -699,6 +699,25 @@ describeEmbeddedPostgres("teams Phase 2 — core work & low-trust pods", { concu
     ).toBe(404);
     expect(
       await docsSvc.getStandaloneDocumentById(company.id, teamDoc.id, adminActor),
+    ).toBeNull();
+
+    // Elevated Cloud owner (source: "cloud_tenant", isInstanceAdmin: true) is also denied private folders & docs
+    const cloudOwnerActor: AuthorizationActor = {
+      type: "board",
+      userId: adminActor.userId,
+      companyIds: [company.id],
+      source: "cloud_tenant",
+      isInstanceAdmin: true,
+    };
+    const cloudOwnerApp = createPhase2App(db, cloudOwnerActor);
+    expect(
+      (await request(cloudOwnerApp).get(`/api/companies/${company.id}/folders/${teamFolder.id}`)).status,
+    ).toBe(404);
+    expect(
+      (await request(cloudOwnerApp).get(`/api/companies/${company.id}/folders/${teamFolder.id}?breakGlass=true`)).status,
+    ).toBe(404);
+    expect(
+      await docsSvc.getStandaloneDocumentById(company.id, teamDoc.id, cloudOwnerActor),
     ).toBeNull();
 
     const breakGlassLogs = await db
