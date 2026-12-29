@@ -41,6 +41,7 @@ import {
   type WorkspaceFileRefResolver,
 } from "../lib/remark-workspace-file-refs";
 import { remarkSoftBreaks } from "../lib/remark-soft-breaks";
+import { rehypeTextDirection } from "../lib/rehype-text-direction";
 import { StatusIcon } from "./StatusIcon";
 import { taskStatusIconProps } from "../lib/task-status-presentation";
 import { WorkspaceFileLink } from "./WorkspaceFileLink";
@@ -1185,6 +1186,9 @@ const MARKDOWN_COMPONENTS_CUSTOM_IMG: Components = {
   img: MarkdownCustomImg,
 };
 
+const REHYPE_PLUGINS: NonNullable<Options["rehypePlugins"]> = [rehypeTextDirection];
+const STREAMING_REHYPE_PLUGINS: NonNullable<Options["rehypePlugins"]> = [rehypeTextDirection, rehypeStreamingWords];
+
 function MarkdownBodyImpl({
   children,
   className,
@@ -1311,7 +1315,7 @@ function MarkdownBodyImpl({
       <MarkdownRenderContext.Provider value={renderContext}>
         <Markdown
           remarkPlugins={remarkPlugins}
-          rehypePlugins={streamWords ? [rehypeStreamingWords] : undefined}
+          rehypePlugins={streamWords ? STREAMING_REHYPE_PLUGINS : REHYPE_PLUGINS}
           components={components}
           urlTransform={documentIssueId ? scopedUrlTransform : safeMarkdownUrlTransform}
         >
