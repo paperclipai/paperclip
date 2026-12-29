@@ -28716,7 +28716,7 @@ describe("runnerd provider runtime wiring", () => {
     },
   );
 
-  it.each(["runner-stopped", "runner-stopped-during-attach", "runner-stopped-during-turn-start", "runner-alive-during-attach", "runner-abandoned", "runner-abandoned-with-thread", "runner-abandoned-with-stuck-provider", "runner-abandoned-with-late-diagnostic", "runner-abandoned-with-unsent-output", "runner-of-other-start", "runner-alive"] as const)(
+  it.each(["runner-stopped", "runner-stopped-during-attach", "runner-stopped-during-snapshot", "runner-stopped-during-turn-start", "runner-alive-during-attach", "runner-abandoned", "runner-abandoned-with-thread", "runner-abandoned-with-stuck-provider", "runner-abandoned-with-late-diagnostic", "runner-abandoned-with-unsent-output", "runner-of-other-start", "runner-alive"] as const)(
     "starts the next local turn after a killed controller left a finished warm owner only once its Runner is stopped: %s",
     async mode => {
       const stuckProvider = mode === "runner-abandoned-with-stuck-provider";
@@ -28770,6 +28770,7 @@ describe("runnerd provider runtime wiring", () => {
         ...durableControlPlaneState(identity),
         commands: [{ type: "turn.start", status: "completed" },
           ...(mode.endsWith("-during-attach") ? [{ type: "run.attach", status: "pending" }, { type: "runner.drain", status: "pending" }] : []),
+          ...(mode === "runner-stopped-during-snapshot" ? [{ type: "session.snapshot", status: "pending" }, { type: "run.attach", status: "pending" }] : []),
           ...(mode === "runner-stopped-during-turn-start" ? [{ type: "turn.start", status: "pending" }] : [])],
         committedEvents: [{ eventType: "run.terminal", envelope: { ...identity, payload: { reportedWorkDisposition: "done" } } }],
       }));
@@ -28842,7 +28843,7 @@ describe("runnerd provider runtime wiring", () => {
         expect(existsSync(join(scoped, "continuity-breaks"))).toBe(false);
         expect(JSON.parse(await readFile(join(scoped, "runner/runner-state.json"), "utf8"))).toMatchObject({ lifecycle: "suspended", outbox: [] });
         expect(JSON.parse(await readFile(join(scoped, "runner/codex-provider-state.json"), "utf8"))).toMatchObject({ threadId: "warm-thread" });
-      } else if (mode === "runner-stopped" || mode === "runner-stopped-during-attach" || mode === "runner-abandoned" || unsentOutput) {
+      } else if (mode === "runner-stopped" || mode === "runner-stopped-during-attach" || mode === "runner-stopped-during-snapshot" || mode === "runner-abandoned" || unsentOutput) {
         await expect(launch).resolves.toBeDefined();
         if (abandoned) expect(abandoned.signalCode).toBe("SIGTERM");
         expect(state.createBackend).toHaveBeenCalledOnce();
