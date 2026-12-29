@@ -14,9 +14,6 @@ function subscribe(listener: () => void) {
     if (!listeners.size && timer) { clearInterval(timer); timer = undefined; }
   };
 }
-export function useCoordinatorRelativeClock() {
-  return useSyncExternalStore(subscribe, () => now, () => now);
-}
 export function coordinatorRelativeLabel(value: string | Date, clock: number) {
   const timestamp = new Date(value).getTime();
   if (!Number.isFinite(timestamp)) return null;
@@ -27,11 +24,13 @@ export function coordinatorRelativeLabel(value: string | Date, clock: number) {
   if (elapsed < 604_800_000) return `${Math.floor(elapsed / 86_400_000)}d ago`;
   return new Date(value).toLocaleDateString(undefined, { month: "short", day: "numeric", ...(new Date(value).getFullYear() !== new Date(clock).getFullYear() ? { year: "numeric" as const } : {}) });
 }
+let exactFormat: Intl.DateTimeFormat | undefined;
 export function CoordinatorRelativeTime({ value, className }: { value: string | Date; className?: string }) {
-  const clock = useCoordinatorRelativeClock();
-  const label = coordinatorRelativeLabel(value, clock);
+  const readLabel = () => coordinatorRelativeLabel(value, now);
+  const label = useSyncExternalStore(subscribe, readLabel, readLabel);
   if (!label) return null;
   const date = new Date(value);
-  const exact = date.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "long" });
+  exactFormat ??= new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "long" });
+  const exact = exactFormat.format(date);
   return <time dateTime={date.toISOString()} title={exact} aria-label={exact} tabIndex={0} className={className}>{label}</time>;
 }
