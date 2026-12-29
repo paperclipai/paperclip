@@ -47,7 +47,7 @@ for (const viewport of VIEWPORTS) {
     const childTaskB = await json(await request.post(`${base}/issues`, {
       data: {
         title: "Verify reply reference layout stability across desktop and mobile viewports",
-        status: "in_progress",
+        status: "todo",
       },
     }));
 
