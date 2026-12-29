@@ -243,6 +243,9 @@ function DirectChatConversation() {
   // The share the link named, when the conversation does not hold it: a share
   // older than conversations, or one sent another way. Its own page still opens it.
   const [missingShareId, setMissingShareId] = useState<string | null>(null);
+  // Only the share the link names now can be missing: a notice from an
+  // earlier link must not stay after the link changes.
+  const shareMissing = !!missingShareId && missingShareId === focusShareId;
   const { hasNextPage, isFetchingNextPage, fetchNextPage } = thread;
   // A failed request for earlier messages stops the search; the retry below restarts it.
   const earlierError = thread.isFetchNextPageError ? thread.error : null;
@@ -256,6 +259,7 @@ function DirectChatConversation() {
     const target = document.getElementById(`direct-chat-share-${focusShareId}`);
     if (target) {
       jumpedShareRef.current = focusShareId;
+      setMissingShareId(null);
       target.scrollIntoView({ block: "start" });
     } else if (hasNextPage) {
       if (!isFetchingNextPage && !earlierError) void fetchNextPage();
@@ -337,7 +341,7 @@ function DirectChatConversation() {
           retrying={failure.query.isFetching}
         />
       ))}
-      {missingShareId ? (
+      {shareMissing ? (
         <p role="status" className="shrink-0 pt-2 text-sm text-muted-foreground" data-testid="direct-chat-missing-share">
           The shared messages you opened are not in this conversation.{" "}
           <Link to={`/shares/${encodeURIComponent(missingShareId)}`} className="text-info underline">Open the shared messages</Link>
