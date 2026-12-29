@@ -9,7 +9,7 @@ const sinks = vi.hoisted(() => ({
   trackErrorHandlerCrash: vi.fn(),
   telemetryClient: {},
 }));
-vi.mock("../sentry.js", () => ({ captureException: sinks.captureException }));
+vi.mock("../error-reporter.js", () => ({ reportServerError: sinks.captureException }));
 vi.mock("../telemetry.js", () => ({ getTelemetryClient: () => sinks.telemetryClient }));
 vi.mock("@paperclipai/shared/telemetry", () => ({ trackErrorHandlerCrash: sinks.trackErrorHandlerCrash }));
 

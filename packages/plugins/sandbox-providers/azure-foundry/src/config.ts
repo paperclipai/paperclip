@@ -45,6 +45,23 @@ const FOUNDRY_HOST_SUFFIXES = [
   ".openai.azure.com",
 ] as const;
 const BLOB_HOST_SUFFIX = ".blob.core.windows.net";
+const AZURE_FOUNDRY_SECRET_REF_FIELDS = [
+  "clientSecret",
+  "apiKey",
+  "launcherSecret",
+  "blobSasToken",
+] as const;
+
+export interface ValidateAzureFoundryDriverConfigOptions {
+  /**
+   * Permits omitting `clientSecret` (for `entra_service_principal`) or `apiKey`
+   * (for `api_key`) during host persistence validation when a valid UUID
+   * `connectionId` and resolved `projectEndpoint` are present, because Paperclip
+   * resolves the linked connection's credential at runtime rather than
+   * duplicating it onto `environments.config`.
+   */
+  allowConnectionBoundCredentials?: boolean;
+}
 
 export const ALLOWED_ENTRA_TOKEN_HOSTS = new Set([
   "login.microsoftonline.com",
@@ -206,13 +223,51 @@ export function parseAzureFoundryDriverConfig(raw: Record<string, unknown>): Azu
   };
 }
 
-export function validateAzureFoundryDriverConfig(config: AzureFoundryDriverConfig): string[] {
+export function canonicalizeAzureFoundrySecretRefBindings(raw: Record<string, unknown>): {
+  config: Record<string, unknown>;
+  errors: string[];
+} {
+  const errors: string[] = [];
+  let nextConfig: Record<string, unknown> | null = null;
+
+  for (const field of AZURE_FOUNDRY_SECRET_REF_FIELDS) {
+    const record = asRecord(raw[field]);
+    if (!record || record.type !== "secret_ref") continue;
+    const secretId = trimString(record.secretId);
+    if (!secretId || !UUID_PATTERN.test(secretId)) continue;
+    const version = record.version;
+    if (version !== undefined && version !== null && version !== "latest") {
+      errors.push(
+        `Secret binding at ${field} pins version ${String(version)}; sandbox provider secret references always resolve the latest version.`,
+      );
+      continue;
+    }
+    if (!nextConfig) nextConfig = { ...raw };
+    nextConfig[field] = secretId;
+  }
+
+  return {
+    config: nextConfig ?? raw,
+    errors,
+  };
+}
+
+export function isHostVerifiedConnectionCredentialHint(raw: Record<string, unknown>): boolean {
+  const conn = asRecord(raw.resolvedConnection);
+  return conn?.credentialBound === true;
+}
+
+export function validateAzureFoundryDriverConfig(
+  config: AzureFoundryDriverConfig,
+  options?: ValidateAzureFoundryDriverConfigOptions,
+): string[] {
   const errors: string[] = [];
 
   if (config.connectionId && !UUID_PATTERN.test(config.connectionId)) {
     errors.push("connectionId must be a valid UUID.");
   }
 
+  let hasValidProjectEndpoint = false;
   if (!config.projectEndpoint) {
     errors.push(
       config.connectionId
@@ -225,6 +280,8 @@ export function validateAzureFoundryDriverConfig(config: AzureFoundryDriverConfi
       errors.push(
         "projectEndpoint must be https://<account>.services.ai.azure.com/api/projects/<project> (or loopback HTTP when allowLoopbackHttpForTest is enabled).",
       );
+    } else {
+      hasValidProjectEndpoint = true;
     }
   }
 
@@ -247,12 +304,23 @@ export function validateAzureFoundryDriverConfig(config: AzureFoundryDriverConfi
     );
   }
 
+  const canOmitConnectionBoundSecret = Boolean(
+    options?.allowConnectionBoundCredentials &&
+      config.connectionId &&
+      UUID_PATTERN.test(config.connectionId) &&
+      hasValidProjectEndpoint,
+  );
+
   if (config.authMode === "entra_service_principal") {
     if (!config.tenantId) errors.push("tenantId is required for entra_service_principal authentication.");
     if (!config.clientId) errors.push("clientId is required for entra_service_principal authentication.");
-    if (!config.clientSecret) errors.push("clientSecret is required for entra_service_principal authentication.");
+    if (!config.clientSecret && !canOmitConnectionBoundSecret) {
+      errors.push("clientSecret is required for entra_service_principal authentication.");
+    }
   } else if (config.authMode === "api_key") {
-    if (!config.apiKey) errors.push("apiKey is required when authMode is api_key.");
+    if (!config.apiKey && !canOmitConnectionBoundSecret) {
+      errors.push("apiKey is required when authMode is api_key.");
+    }
   } else if (config.authMode === "launcher_token") {
     if (!config.launcherSecret) errors.push("launcherSecret is required when authMode is launcher_token.");
   }

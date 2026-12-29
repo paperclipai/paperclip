@@ -3,54 +3,13 @@ import { HttpError, unprocessable } from "../../../errors.js";
 import { connectionMethodFor, connectionMethodForConnection, remoteEndpoint } from "../connection-methods.js";
 import type { OAuthConnectionSettings, OAuthProviderEndpoints, OAuthTransport } from "./types.js";
 import type { createOAuthEndpointPolicy } from "./endpoint-policy.js";
-import { asRecord, oauthConfig, normalizeOauthScopes, isSmokeLabOAuthFixture, isSmokeLabOAuthUrl, originOf, oauthProviderForConnection, challengeOAuthHints, canonicalResourceIndicator, sameOAuthIssuer, protectedResourceMetadataUrls, wellKnownMetadataUrls, authServerMetadataUrls } from "./metadata.js";
+import { asRecord, oauthConfig, normalizeOauthScopes, originOf, oauthProviderForConnection, challengeOAuthHints, canonicalResourceIndicator, sameOAuthIssuer, protectedResourceMetadataUrls, wellKnownMetadataUrls, authServerMetadataUrls } from "./metadata.js";
 
 type DiscoveryDependencies = OAuthTransport & Pick<ReturnType<typeof createOAuthEndpointPolicy>, "safeOAuthEndpointUrl"> & {
   assertRemoteEndpointAllowed: (config: Record<string, unknown>) => Promise<string>;
 };
 
 export function createOAuthDiscovery({ fetchRemoteHttpUrl, assertRemoteEndpointAllowed, assertOAuthEndpointUrl, safeOAuthEndpointUrl }: DiscoveryDependencies) {
-  function smokeLabOAuthEndpoints(
-    connection: OAuthConnectionSettings,
-    redirectUri?: string,
-  ): OAuthProviderEndpoints | null {
-    if (!isSmokeLabOAuthFixture(connection) || !redirectUri) return null;
-    let origin: string;
-    try {
-      origin = new URL(redirectUri).origin;
-    } catch {
-      return null;
-    }
-    const oauthBasePath = `/api/companies/${encodeURIComponent(connection.companyId)}/smoke-lab/oauth`;
-    return {
-      provider: "smoke_lab",
-      scopes: normalizeOauthScopes(oauthConfig(connection).scopes),
-      authorizationUrl: new URL(
-        `${oauthBasePath}/authorize`,
-        origin,
-      ).toString(),
-      tokenUrl: new URL(`${oauthBasePath}/token`, origin).toString(),
-      metadataUrl: null,
-      grantType: "authorization_code",
-    };
-  }
-
-  function assertNotSmokeLabOAuthEndpoints(
-    connection: OAuthConnectionSettings,
-    endpoints: OAuthProviderEndpoints,
-  ) {
-    const blockedUrl = [
-      endpoints.authorizationUrl,
-      endpoints.tokenUrl,
-      endpoints.metadataUrl,
-    ].find(isSmokeLabOAuthUrl);
-    if (blockedUrl && !isSmokeLabOAuthFixture(connection)) {
-      throw unprocessable(
-        "Smoke Lab OAuth provider cannot be used for tool app sign-in",
-      );
-    }
-  }
-
   async function fetchJsonRecord(
     url: string,
   ): Promise<Record<string, unknown> | null> {
@@ -422,7 +381,6 @@ export function createOAuthDiscovery({ fetchRemoteHttpUrl, assertRemoteEndpointA
     challenge?: string | null,
     redirectUri?: string,
   ): Promise<OAuthProviderEndpoints> {
-    const smokeLabEndpoints = smokeLabOAuthEndpoints(connection, redirectUri);
     const sourceTemplateKey =
       typeof connection.config.sourceTemplateKey === "string"
         ? connection.config.sourceTemplateKey
@@ -433,27 +391,17 @@ export function createOAuthDiscovery({ fetchRemoteHttpUrl, assertRemoteEndpointA
     const galleryMethod = galleryEntry
       ? connectionMethodForConnection(galleryEntry, connection)
       : null;
-    // Pinned endpoints describe the provider's console-registered OAuth app.
-    // A method that also offers dynamic registration registers against the MCP
-    // server's own authorization server (Linear: mcp.linear.app, not
-    // linear.app), which only discovery finds. So the pins stand in for
-    // discovery only when no registration is possible or the connection
-    // already carries an operator-entered client.
     const storedOAuth = oauthConfig(connection);
     const usesOperatorClient =
       storedOAuth.clientRegistrationSource === "manual" &&
       connection.ownership !== "dcr" &&
       typeof storedOAuth.clientId === "string" &&
       storedOAuth.clientId.trim().length > 0;
-    // A reviewed protected-resource document is authoritative for this method.
-    // Some hosts still serve metadata for a retired MCP server at the root.
-    // Resolve it before cached endpoints, including on existing draft reconnects.
-    if (!smokeLabEndpoints && galleryMethod?.defaults?.discoveryUrl) {
+    if (galleryMethod?.defaults?.discoveryUrl) {
       const endpoints = await endpointsFromMetadataUrl(
         connection, galleryMethod.defaults.discoveryUrl, [], originOf(redirectUri),
       );
       if (!endpoints) throw unprocessable("OAuth provider metadata could not be loaded");
-      assertNotSmokeLabOAuthEndpoints(connection, endpoints);
       return endpoints;
     }
     const hasCompleteGalleryEndpointHints = Boolean(
@@ -461,18 +409,13 @@ export function createOAuthDiscovery({ fetchRemoteHttpUrl, assertRemoteEndpointA
       galleryMethod.defaults.tokenEndpoint &&
       (!galleryMethod.ownershipModes.includes("dcr") || usesOperatorClient),
     );
-    // The smoke-lab fixture's endpoints are first-party and complete, so
-    // discovery is not just unnecessary there, it must not run: an unreachable
-    // fixture endpoint would fail the whole callback.
     const firstPartyOrigin = originOf(redirectUri);
     const discovered =
-      !smokeLabEndpoints &&
       connection.transport === "mcp_remote" &&
       !hasCompleteGalleryEndpointHints
         ? await discoverOAuthEndpoints(connection, challenge, firstPartyOrigin)
         : null;
     const endpoints =
-      smokeLabEndpoints ??
       discovered ??
       (galleryEntry && galleryMethod?.auth === "oauth"
         ? await oauthProviderEndpoints(galleryEntry, galleryMethod.key)
@@ -485,7 +428,6 @@ export function createOAuthDiscovery({ fetchRemoteHttpUrl, assertRemoteEndpointA
       throw unprocessable(
         "This app connection does not advertise OAuth sign in",
       );
-    assertNotSmokeLabOAuthEndpoints(connection, endpoints);
     return endpoints;
   }
 

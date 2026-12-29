@@ -25,7 +25,7 @@ export function DesignSidebar({ onNewTask, recentTasks = [], open = true }: { on
     <FlyoutAppearanceProvider><TruncatedTextMarqueeProvider>
       <div className="design-sidebar">
         <div className="design-sidebar-brand">
-          <SidebarCompanyMenu showChevron={false} />
+          <SidebarCompanyMenu />
           <Tooltip><TooltipTrigger asChild><Button variant="ghost" size="icon-sm" className="design-sidebar-search" aria-label="Global search" onClick={() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true, cancelable: true }))}><Search aria-hidden /></Button></TooltipTrigger><TooltipContent side="right">Search tasks, agents, projects</TooltipContent></Tooltip>
         </div>
         <nav className="design-sidebar-navigation" aria-label="Main navigation">
@@ -38,7 +38,7 @@ export function DesignSidebar({ onNewTask, recentTasks = [], open = true }: { on
             <SidebarNavItem className="design-sidebar-item" to={`${root}/issues`} label="Tasks" icon={CircleCheck} />
             <SidebarNavItem className="design-sidebar-item" to={`${root}/projects`} label="Projects" icon={FolderOpen} />
             <SidebarNavItem className="design-sidebar-item" to={`${root}/routines`} label="Routines" icon={Repeat} />
-            <SidebarNavItem className="design-sidebar-item" to={`${root}/artifacts`} label="Artifacts" icon={Package} />
+            <SidebarNavItem className="design-sidebar-item" to={`${root}/artifacts`} label="Library" icon={Package} />
           </SidebarSection>
           <SidebarSection label="Org">
             <SidebarNavItem className="design-sidebar-item" to={`${root}/agents`} label="Agents" icon={Users} />

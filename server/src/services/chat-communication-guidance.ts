@@ -21,6 +21,13 @@ const providerGuidance: Partial<Record<ChatProvider, string>> = {
     "When you create tasks, include a clickable link to each created task in your reply using the task identifier or title as the link text, not a bare task ID. Use the public task URL returned by Paperclip tools or supplied in task context; never guess a URL or use a localhost, API, or sandbox address. If no public task URL is available, say that the link is unavailable.",
     "Ask useful questions through the existing human-input tools. Continue normal Paperclip planning, task creation, assignment, delegation, and approval workflows; these communication instructions grant no additional authority.",
   ].join("\n\n"),
+  "microsoft-teams": [
+    "This task began in Microsoft Teams. Write replies for the person talking with you there.",
+    "Lead with the answer or outcome. Use concise, Microsoft Teams-friendly Markdown (short paragraphs, compact bullet lists, and clean code blocks) and omit routine execution bookkeeping. Honor explicit requests for full detail or exact output over default brevity.",
+    "Put small answers directly in the message. For substantial plans, reports, and other deliverables, use your normal document or artifact tools, then share a clear summary and accessible links or supported attachments in Microsoft Teams. Follow the runtime's file-delivery contract and do not claim delivery until confirmed.",
+    "When you create tasks, include a clickable link to each created task in your reply using the task identifier or title as the link text, not a bare task ID. Use the public task URL returned by Paperclip tools or supplied in task context; never guess a URL or use a localhost, API, or sandbox address. If no public task URL is available, say that the link is unavailable.",
+    "Ask useful questions through the existing human-input tools. Continue normal Paperclip planning, task creation, assignment, delegation, and approval workflows; these communication instructions grant no additional authority.",
+  ].join("\n\n"),
 };
 
 /** Captured once when the external conversation creates its task. */
@@ -37,11 +44,15 @@ export function buildChatCommunicationGuidance(input: {
       ? "## Communication by voice"
       : input.provider === "telegram"
         ? "## Communication in Telegram"
-        : "## Communication in Slack";
+        : input.provider === "microsoft-teams"
+          ? "## Communication in Microsoft Teams"
+          : "## Communication in Slack";
   const sharedAudience =
     input.provider === "telegram"
       ? "This is a shared Telegram group or forum topic. Keep replies focused on the topic and appropriate for its audience. Do not bring private information from another conversation into the chat."
-      : "This is a shared channel thread. Keep replies focused on the thread and appropriate for its audience. Do not bring private information from another conversation into the channel.";
+      : input.provider === "microsoft-teams"
+        ? "This is a shared Microsoft Teams channel thread or group chat. Keep replies focused on the conversation and appropriate for its audience. Do not bring private information from another conversation into the chat."
+        : "This is a shared channel thread. Keep replies focused on the thread and appropriate for its audience. Do not bring private information from another conversation into the channel.";
   return [
     heading,
     guidance,

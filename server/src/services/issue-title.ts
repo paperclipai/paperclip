@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
 import { and, eq } from "drizzle-orm";
@@ -30,7 +29,7 @@ export async function setIssueTitle(
 ): Promise<TitleMutationResult | null> {
   const { title: requestedTitle, onlyIfProvisional, idempotencyKey } = setIssueTitleSchema.parse(input);
   const predicate = and(eq(issues.id, issueId), eq(issues.companyId, companyId));
-  const [issue] = await tx.select().from(issues).where(predicate).for("update");
+  const [issue] = await tx.select().from(issues).where(predicate).for("no key update");
   if (!issue) throw notFound("Task not found");
   let authorizedRun: typeof heartbeatRuns.$inferSelect | undefined;
   if (actor.actorType === "agent") {
@@ -40,7 +39,7 @@ export async function setIssueTitle(
     const [run] = await tx.select().from(heartbeatRuns).where(and(
       eq(heartbeatRuns.id, actor.runId), eq(heartbeatRuns.companyId, companyId),
       eq(heartbeatRuns.agentId, actor.actorId),
-    )).for("update");
+    )).for("no key update");
     const snapshot = run?.contextSnapshot ?? {};
     if (!run || run.status !== "running"
       || (run.nativeIssueId ?? snapshot.issueId ?? snapshot.taskId) !== issueId
@@ -86,7 +85,6 @@ export async function setIssueTitle(
     || (issue.title === title && !issue.titleNeedsGeneration)) {
     return { result: await saveReceipt({ id: issue.id, title: issue.title, titleNeedsGeneration: issue.titleNeedsGeneration, changed: false }), publication: null };
   }
-  await notifyStatusCardIssueChange(tx, companyId);
   await assertAgentInteraction(tx, { companyId, actorAgentId: actor.actorType === "agent" ? actor.actorId : null,
     operation: "edit", issueId, texts: title === issue.title ? [] : [title], lock: true });
   await notifyAttentionRetentionWork(tx, { companyId });

@@ -290,6 +290,13 @@ export const routineScenarios = {
   },
   longHistory: { routine: makeRoutine(), history: digestHistory },
   commentedInstructions: { routine: makeRoutine(), history: digestHistory, instructionCommentCount: 2 },
+  privateRoutine: {
+    routine: makeRoutine({
+      title: "Daily Discord importance briefing",
+      visibility: "private",
+    }),
+    history: digestHistory,
+  },
 } satisfies Record<string, RoutineScenario>;
 
 export type RoutineScenarioKey = keyof typeof routineScenarios;

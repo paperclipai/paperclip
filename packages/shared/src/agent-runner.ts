@@ -1,5 +1,34 @@
 export type AgentRunnerChoice = "auto" | "paperclip" | "legacy";
 export type AgentRunner = Exclude<AgentRunnerChoice, "auto">;
+export type ProviderApiRunnerProvider = "cursor_cloud" | "azure_foundry";
+
+export function isProviderApiRunnerProvider(
+  value: unknown,
+): value is ProviderApiRunnerProvider {
+  return value === "cursor_cloud" || value === "azure_foundry";
+}
+
+export function isProviderApiPlacementAgent(
+  agent:
+    | {
+        adapterType?: string | null;
+        adapterConfig?: unknown;
+      }
+    | null
+    | undefined,
+): boolean {
+  if (!agent || agent.adapterType !== "paperclip_runner") return false;
+  if (
+    typeof agent.adapterConfig !== "object" ||
+    agent.adapterConfig === null ||
+    Array.isArray(agent.adapterConfig)
+  ) {
+    return false;
+  }
+  return isProviderApiRunnerProvider(
+    (agent.adapterConfig as Record<string, unknown>).provider,
+  );
+}
 
 export interface AgentRunnerAvailability {
   supportedRunners: AgentRunner[];

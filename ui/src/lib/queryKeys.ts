@@ -276,44 +276,6 @@ export const queryKeys = {
   builtInAgents: {
     list: (companyId: string) => ["built-in-agents", companyId] as const,
   },
-  summarySlots: {
-    detail: (
-      companyId: string,
-      scopeKind: string,
-      slotKey: string,
-      scopeId?: string | null,
-    ) =>
-      [
-        "summary-slots",
-        companyId,
-        scopeKind,
-        slotKey,
-        scopeId ?? null,
-      ] as const,
-    revisions: (
-      companyId: string,
-      scopeKind: string,
-      slotKey: string,
-      scopeId?: string | null,
-    ) =>
-      [
-        "summary-slots",
-        companyId,
-        scopeKind,
-        slotKey,
-        scopeId ?? null,
-        "revisions",
-      ] as const,
-  },
-  statusCards: {
-    list: (companyId: string, archived: boolean) =>
-      ["status-cards", companyId, archived ? "archived" : "active"] as const,
-    detail: (id: string) => ["status-cards", "detail", id] as const,
-    updates: (id: string) => ["status-cards", "detail", id, "updates"] as const,
-    summaryRevisions: (id: string) =>
-      ["status-cards", "detail", id, "summary-revisions"] as const,
-    dryRun: (id: string) => ["status-cards", "detail", id, "dry-run"] as const,
-  },
   records: {
     all: (companyId: string) => ["records", companyId] as const,
     databases: (
@@ -333,6 +295,8 @@ export const queryKeys = {
       ["records", companyId, "database", dbRef, "views"] as const,
     permissions: (companyId: string, dbRef: string) =>
       ["records", companyId, "database", dbRef, "permissions"] as const,
+    folderPermissions: (companyId: string, prefix: string) =>
+      ["records", companyId, "folder-permissions", prefix] as const,
     query: (companyId: string, dbRef: string, query: object) =>
       ["records", companyId, "query", dbRef, query] as const,
     detail: (companyId: string, recordId: string) =>
@@ -355,6 +319,7 @@ export const queryKeys = {
     status: (companyId: string) => ["cloud-inference", companyId, "status"] as const,
   },
   issues: {
+    timers: (id: string) => ["issues", id, "timers"] as const,
     recoveryActions: (id: string, actionId: string | null, runId: string | null) =>
       ["issues", id, "recovery-actions", actionId, runId] as const,
     allRecoveryActions: (id: string) => ["issues", id, "recovery-actions"] as const,
@@ -442,6 +407,7 @@ export const queryKeys = {
       ["issues", companyId, "summaries", userId ?? "__local_board__", sortedIds] as const,
     detail: (id: string) => ["issues", "detail", id] as const,
     comments: (issueId: string) => ["issues", "comments", issueId] as const,
+    chatSettings: (issueId: string) => ["issues", "chat-settings", issueId] as const,
     acknowledgedComments: (issueId: string) => ["issues", "comments", issueId, "acknowledged"] as const,
     earlierComments: (issueId: string) => ["issues", "comments", issueId, "earlier"] as const,
     commentsList: (issueId: string) =>
@@ -532,10 +498,14 @@ export const queryKeys = {
         filters?.projectId ?? "__all-projects__",
       ] as const,
     detail: (id: string) => ["routines", "detail", id] as const,
+    accessMembers: (id: string) => ["routines", "access-members", id] as const,
     runs: (id: string) => ["routines", "runs", id] as const,
     historyPrefix: (companyId: string) => ["routines", "history", companyId] as const,
     history: (companyId: string, routineId: string) => ["routines", "history", companyId, routineId] as const,
     revisions: (id: string) => ["routines", "revisions", id] as const,
+    revisionDiff: (id: string, revisionId: string, baseRevisionId?: string | null) =>
+      ["routines", "revision-diff", id, revisionId, baseRevisionId ?? "__prev__"] as const,
+    revisionDiffPrefix: (id: string) => ["routines", "revision-diff", id] as const,
     activity: (companyId: string, id: string) =>
       ["routines", "activity", companyId, id] as const,
     documentAnnotations: (
@@ -543,6 +513,25 @@ export const queryKeys = {
       key: "description",
       status: "open" | "resolved" | "all" = "all",
     ) => ["routines", "document-annotations", routineId, key, status] as const,
+  },
+  routineTemplates: {
+    all: ["routine-templates"] as const,
+    company: (companyId: string) => ["routine-templates", companyId] as const,
+    list: (
+      companyId: string,
+      filters: { q?: string; category?: string; connection?: string; role?: string } = {},
+    ) =>
+      [
+        "routine-templates",
+        companyId,
+        "list",
+        filters.q ?? "",
+        filters.category ?? "__all__",
+        filters.connection ?? "__all__",
+        filters.role ?? "__all__",
+      ] as const,
+    detail: (companyId: string, ref: string) =>
+      ["routine-templates", companyId, "detail", ref] as const,
   },
   folders: {
     list: (companyId: string, kind: string) =>
@@ -587,6 +576,7 @@ export const queryKeys = {
         { includeArchived: opts.includeArchived === true },
       ] as const,
     detail: (id: string) => ["projects", "detail", id] as const,
+    context: (id: string) => ["projects", "context", id] as const,
     accessMembers: (id: string) => ["projects", "access-members", id] as const,
   },
   externalObjects: {
@@ -670,6 +660,8 @@ export const queryKeys = {
   budgets: {
     overview: (companyId: string) =>
       ["budgets", "overview", companyId] as const,
+    agentUnpricedUsage: (companyId: string, agentId: string) =>
+      ["budgets", "agent-unpriced-usage", companyId, agentId] as const,
   },
   approvals: {
     list: (companyId: string, status?: string) =>
@@ -708,6 +700,8 @@ export const queryKeys = {
       ["sidebar-preferences", "company-order", userId] as const,
     projectOrder: (companyId: string, userId: string) =>
       ["sidebar-preferences", "project-order", companyId, userId] as const,
+    pinnedNavigation: (companyId: string, userId: string) =>
+      ["sidebar-preferences", "pinned-navigation", companyId, userId] as const,
   },
   recentTasks: {
     all: (companyId: string) => ["recent-tasks", companyId] as const,
@@ -727,7 +721,6 @@ export const queryKeys = {
     experimentalSettings: ["instance", "experimental-settings"] as const,
   },
   health: ["health"] as const,
-  stagingCommit: ["staging-commit"] as const,
   cloud: {
     stacks: ["cloud", "stacks"] as const,
   },
@@ -871,6 +864,21 @@ export const queryKeys = {
     all: (companyId: string | null | undefined) => ["ai-connections", companyId] as const,
     forAgent: (companyId: string | null | undefined, agentId: string) =>
       ["ai-connections", companyId, agentId] as const,
+  },
+  teams: {
+    all: (companyId: string) => ["teams", companyId] as const,
+    list: (companyId: string, opts?: { includeArchived?: boolean; breakGlass?: boolean }) =>
+      [
+        "teams",
+        companyId,
+        "list",
+        opts?.includeArchived ? "archived" : "active",
+        opts?.breakGlass ? "break-glass" : "normal",
+      ] as const,
+    detail: (companyId: string, teamId: string, opts?: { breakGlass?: boolean }) =>
+      ["teams", companyId, "detail", teamId, opts?.breakGlass ? "break-glass" : "normal"] as const,
+    forPrincipal: (companyId: string, subjectType: "user" | "agent", subjectId: string) =>
+      ["teams", companyId, "principal", subjectType, subjectId] as const,
   },
 };
 

@@ -52,7 +52,6 @@ export interface DocumentFrameHeaderProps {
   revisionMenu?: DocumentFrameHeaderRevisionMenu;
   updatedAt?: string | Date | null;
   updatedHref?: string;
-  sourceTrustSlot?: ReactNode;
   annotationSlot?: ReactNode;
   titleSlot?: ReactNode;
   actionsSlot?: ReactNode;
@@ -76,7 +75,6 @@ export function DocumentFrameHeader({
   revisionMenu,
   updatedAt,
   updatedHref,
-  sourceTrustSlot,
   annotationSlot,
   titleSlot,
   actionsSlot,
@@ -106,7 +104,6 @@ export function DocumentFrameHeader({
               {documentKey}
             </Badge>
           )}
-          {sourceTrustSlot}
           {revisionMenu ? (
             <DropdownMenu open={revisionMenu.open} onOpenChange={revisionMenu.onOpenChange}>
               <DropdownMenuTrigger asChild>

@@ -1,0 +1,243 @@
+import { createContext, useCallback, useContext, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent, type ReactNode, type RefObject } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import type { CommentReaction } from "@paperclipai/shared";
+import { CornerUpLeft, SmilePlus, X } from "lucide-react";
+import { issuesApi } from "@/api/issues";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { useToastActions } from "@/context/ToastContext";
+import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
+import { patchCommentReactions, toggleReaction } from "@/lib/message-thread";
+import { queryKeys } from "@/lib/queryKeys";
+import { Link } from "@/lib/router";
+import { cn } from "@/lib/utils";
+import { MessageConnector } from "./TaskLinkRows";
+import type { TaskChatReplyTarget } from "./task-chat-model";
+
+const QUICK_REACTIONS = ["👍", "❤️", "🎉", "😄", "👀", "✅", "🙏", "👎"] as const;
+const ACTION_BUTTON = "inline-flex h-7 w-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground";
+
+export function createReplyDraft() {
+  let target: TaskChatReplyTarget | null = null;
+  const attempts = new Map<string, TaskChatReplyTarget | null>();
+  const replayed = new Map<string, string | undefined>();
+  const listeners = new Set<() => void>();
+  const set = (next: TaskChatReplyTarget | null) => {
+    target = next;
+    listeners.forEach((listener) => listener());
+  };
+  return {
+    get: () => target,
+    set,
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    take() {
+      const taken = target;
+      if (taken) set(null);
+      return taken;
+    },
+    restore(taken: TaskChatReplyTarget | null) {
+      if (taken && !target) set(taken);
+    },
+    assign(attemptId: string, taken: TaskChatReplyTarget | null) {
+      attempts.set(attemptId, taken);
+    },
+    replay(attemptId: string, replyToCommentId: string | undefined) {
+      if (!attempts.has(attemptId)) replayed.set(attemptId, replyToCommentId);
+    },
+    begin(attemptId: string) {
+      if (replayed.has(attemptId)) return replayed.get(attemptId);
+      if (!attempts.has(attemptId)) {
+        attempts.set(attemptId, target);
+        if (target) set(null);
+      }
+      return attempts.get(attemptId)?.id;
+    },
+    fail(attemptId: string) {
+      const failed = attempts.get(attemptId);
+      if (failed && !target) set(failed);
+    },
+  };
+}
+
+interface MessageThreadControl {
+  draft: ReturnType<typeof createReplyDraft>;
+  composerRef: RefObject<HTMLDivElement | null>;
+  currentUserId: string | null;
+  react: (messageId: string, reactions: CommentReaction[], emoji: string) => void;
+  nameOf: (actor: CommentReaction["actors"][number]) => string;
+  threadHref?: string;
+}
+
+const MessageThreadContext = createContext<MessageThreadControl | null>(null);
+
+export function useMessageThreadControl({ issueRefs, currentUserId, agentMap, userLabelMap, scope, threadHref }: {
+  issueRefs: readonly [string, ...string[]];
+  currentUserId: string | null;
+  agentMap?: ReadonlyMap<string, { name: string }>;
+  userLabelMap?: ReadonlyMap<string, string> | null;
+  scope: string;
+  threadHref?: string;
+}): MessageThreadControl {
+  const queryClient = useQueryClient();
+  const { pushToast } = useToastActions();
+  const composerRef = useRef<HTMLDivElement>(null);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const draft = useMemo(createReplyDraft, [scope]);
+  const react = useCallback((messageId: string, reactions: CommentReaction[], emoji: string) => {
+    if (!currentUserId) return;
+    const remove = reactions.some((entry) => entry.emoji === emoji && entry.actors.some((actor) => actor.id === currentUserId));
+    const patch = (next: CommentReaction[]) => {
+      for (const ref of issueRefs) {
+        queryClient.setQueriesData({ queryKey: queryKeys.issues.comments(ref) }, (data: unknown) => patchCommentReactions(data, messageId, next));
+      }
+    };
+    patch(toggleReaction(reactions, emoji, currentUserId));
+    void issuesApi.changeReaction(issueRefs[0], { commentId: messageId, emoji, remove }).then(
+      (saved) => patch(saved.reactions),
+      (error: unknown) => {
+        patch(reactions);
+        pushToast({ title: "Reaction not saved", body: error instanceof Error ? error.message : "Try again.", tone: "error" });
+      },
+    );
+  }, [currentUserId, issueRefs, pushToast, queryClient]);
+  const nameOf = useCallback((actor: CommentReaction["actors"][number]) => {
+    if (actor.type === "agent") return agentMap?.get(actor.id)?.name ?? "Agent";
+    return actor.id === currentUserId ? "You" : userLabelMap?.get(actor.id) ?? "Someone";
+  }, [agentMap, currentUserId, userLabelMap]);
+  return useMemo(() => ({ draft, composerRef, currentUserId, react, nameOf, threadHref }), [draft, currentUserId, react, nameOf, threadHref]);
+}
+
+export function MessageThreadProvider({ control, children }: { control: MessageThreadControl; children: ReactNode }) {
+  return <MessageThreadContext.Provider value={control}>{children}</MessageThreadContext.Provider>;
+}
+
+export function useReplyDraft() {
+  return useContext(MessageThreadContext)?.draft;
+}
+
+export function useThreadComposerRef() {
+  return useContext(MessageThreadContext)?.composerRef;
+}
+
+function focusComposer(composer: MessageThreadControl["composerRef"]) {
+  requestAnimationFrame(() => composer.current?.querySelector<HTMLElement>(':is([contenteditable="true"], textarea)')?.focus());
+}
+
+export function MessageReplyButton({ target }: { target: TaskChatReplyTarget }) {
+  const control = useContext(MessageThreadContext);
+  if (!control) return null;
+  return (
+    <button type="button" className={ACTION_BUTTON} title="Reply" aria-label="Reply" data-testid="task-chat-reply"
+      onClick={() => { control.draft.set(target); focusComposer(control.composerRef); }}>
+      <CornerUpLeft className="h-3.5 w-3.5" />
+    </button>
+  );
+}
+
+export function MessageReactButton({ messageId, reactions }: { messageId: string; reactions: CommentReaction[] }) {
+  const control = useContext(MessageThreadContext);
+  const [open, setOpen] = useState(false);
+  if (!control?.currentUserId) return null;
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <button type="button" className={ACTION_BUTTON} title="Add reaction" aria-label="Add reaction" data-testid="task-chat-react">
+          <SmilePlus className="h-3.5 w-3.5" />
+        </button>
+      </PopoverTrigger>
+      <PopoverContent className="flex w-auto gap-0.5 p-1" side="top" align="start" collisionPadding={8} aria-label="Choose a reaction">
+        {QUICK_REACTIONS.map((emoji) => (
+          <button key={emoji} type="button" aria-label={`React with ${emoji}`}
+            className="inline-flex h-8 w-8 items-center justify-center rounded-md text-base hover:bg-accent focus-visible:bg-accent"
+            onClick={() => { setOpen(false); control.react(messageId, reactions, emoji); }}>
+            {emoji}
+          </button>
+        ))}
+      </PopoverContent>
+    </Popover>
+  );
+}
+
+export function MessageReactions({ messageId, reactions, className }: { messageId: string; reactions?: CommentReaction[]; className?: string }) {
+  const control = useContext(MessageThreadContext);
+  if (!reactions?.length) return null;
+  return (
+    <div className={cn("flex flex-wrap gap-1 px-1", className)} data-testid="task-chat-reactions">
+      {reactions.map(({ emoji, actors }) => {
+        const mine = actors.some((actor) => actor.id === control?.currentUserId);
+        const names = control ? actors.map(control.nameOf).join(", ") : "";
+        return (
+          <button key={emoji} type="button" aria-pressed={mine} disabled={!control?.currentUserId}
+            title={names} aria-label={`${emoji} ${names}`}
+            className={cn("inline-flex h-6 items-center gap-1 rounded-full border px-2 text-xs transition-colors hover:bg-accent",
+              mine ? "border-primary/40 bg-accent text-foreground" : "border-border text-muted-foreground")}
+            onClick={() => control?.react(messageId, reactions, emoji)}>
+            <span>{emoji}</span>{actors.length > 1 ? <span>{actors.length}</span> : null}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+export function MessageReplyLine({ target, side = "left" }: { target: TaskChatReplyTarget; side?: "left" | "right" }) {
+  const threadHref = useContext(MessageThreadContext)?.threadHref;
+  const anchor = `#comment-${target.id}`;
+  const props = {
+    "data-testid": "task-chat-reply-line",
+    className: "flex min-h-7 min-w-0 items-center gap-1.5 rounded-sm text-sm text-muted-foreground no-underline transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+    onClick: (event: MouseEvent<HTMLAnchorElement>) => {
+      const message = document.getElementById(`comment-${target.id}`);
+      if (!message) return;
+      event.preventDefault();
+      message.scrollIntoView({ block: "center", behavior: "smooth" });
+    },
+  };
+  const content = (
+    <>
+      {target.authorName ? <span className="shrink-0 font-medium">{target.authorName}</span> : null}
+      <span className={cn("truncate", ANALYTICS_WORK_CONTENT_CLASS)}>{target.excerpt}</span>
+    </>
+  );
+  const line = threadHref
+    ? <Link to={`${threadHref}${anchor}`} disableIssueQuicklook {...props}>{content}</Link>
+    : <a href={anchor} {...props}>{content}</a>;
+  return (
+    <div className={cn("relative -mb-1 flex max-w-(--pct-85) min-w-0", side === "left" ? "pl-6.5" : "mb-0 pr-10")}>
+      <MessageConnector direction="down" side={side} />
+      {target.preview ? (
+        <TooltipProvider delayDuration={300}>
+          <Tooltip>
+            <TooltipTrigger asChild>{line}</TooltipTrigger>
+            <TooltipContent side="top" align={side === "left" ? "start" : "end"} sideOffset={4} className="max-w-sm">
+              <span className={cn("line-clamp-6 text-left", ANALYTICS_WORK_CONTENT_CLASS)}>{target.preview}</span>
+            </TooltipContent>
+          </Tooltip>
+        </TooltipProvider>
+      ) : line}
+    </div>
+  );
+}
+
+export function ComposerReplyTarget() {
+  const control = useContext(MessageThreadContext);
+  return control ? <ReplyTargetBar draft={control.draft} /> : null;
+}
+
+function ReplyTargetBar({ draft }: { draft: MessageThreadControl["draft"] }) {
+  const target = useSyncExternalStore(draft.subscribe, draft.get);
+  if (!target) return null;
+  return (
+    <div className="-mb-3 flex min-w-0 items-center gap-2 rounded-t-2xl border border-b-0 border-border bg-background px-4 pt-1 pb-4 text-xs text-muted-foreground" data-testid="composer-reply-target">
+      <CornerUpLeft className="size-3 shrink-0" aria-hidden />
+      <span className="shrink-0">Replying to {target.authorName}</span>
+      <span className={cn("min-w-0 flex-1 truncate", ANALYTICS_WORK_CONTENT_CLASS)}>{target.excerpt}</span>
+      <button type="button" className={ACTION_BUTTON} aria-label="Cancel reply" title="Cancel reply" onClick={() => draft.set(null)}>
+        <X className="h-3.5 w-3.5" />
+      </button>
+    </div>
+  );
+}

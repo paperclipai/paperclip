@@ -26,6 +26,7 @@ import { AgentCharacter } from "../components/AgentCharacter";
 import { characterStateForAgent } from "@paperclipai/shared";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { useParams, useNavigate, useLocation, Link, Navigate, useBeforeUnload, type NavigateFunction } from "@/lib/router";
+import { MinichatTrigger } from "@/components/minichat/MinichatTrigger";
 import { useQuery, useMutation, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import {
   agentsApi,
@@ -93,6 +94,10 @@ import { BuiltInBundlePanel } from "../components/BuiltInBundlePanel";
 import { ConfigureBuiltInAgentModal } from "../components/ConfigureBuiltInAgentModal";
 import { TrustPresetSection } from "../components/TrustPresetSection";
 import { AgentProjectAccessSettings } from "../components/AgentProjectAccessSettings";
+import {
+  AgentOverviewTeamsRow,
+  AgentPermissionsTeamsSection,
+} from "../components/teams/PrincipalTeamMemberships";
 import { FileTree, buildFileTree } from "../components/FileTree";
 import { ScrollToBottom } from "../components/ScrollToBottom";
 import { SourceResolvedFoldCallout } from "../components/SourceResolvedFoldCallout";
@@ -1160,6 +1165,30 @@ export function AgentDetail() {
             </Link>
           )}
         </AgentActionButtons>}
+        <MinichatTrigger
+          context={{
+            kind: "agent_config",
+            kindLabel: "Agent config",
+            entityTitle: agent.name,
+            entityId: agent.id,
+            pageUrl: `${location.pathname}${location.search}`,
+            defaultAgentId: agent.id,
+            defaultAgentReason: "This agent",
+            params: [
+              { label: "Agent", value: agent.name },
+              {
+                label: "Tab",
+                value: activeView === "run-detail" ? "Run detail" : agentDetailViewLabel(activeView),
+              },
+              {
+                label: "Adapter",
+                value: headerManagedHarness?.label ?? getAdapterDisplay(agentDisplayAdapterType(agent)).label,
+                mono: true,
+              },
+              { label: "Status", value: agent.status },
+            ],
+          }}
+        />
       </header>
       <AgentHistoryDialog agent={agent} companyId={resolvedCompanyId ?? undefined} open={historyOpen} onOpenChange={setHistoryOpen} />
       <AlertDialog open={pendingLeave !== null} onOpenChange={(open) => (open ? undefined : setPendingLeave(null))}>
@@ -1713,6 +1742,11 @@ export function AgentOverview({
               <span className="text-muted-foreground">Direct reports:</span>
               <AgentDirectReports reports={directReports} />
             </div>}
+            <AgentOverviewTeamsRow
+              companyId={agent.companyId}
+              agentId={agent.id}
+              isLowTrust={getTrustPreset(agent.permissions) === "low_trust_review"}
+            />
 
           </div>
         </AgentPanel>
@@ -1880,7 +1914,7 @@ export function ConfigurationTab({
         ? queryKeys.agents.adapterModels(companyId, agent.adapterType, null, catalogProvider)
         : ["agents", "none", "adapter-models", agent.adapterType],
     queryFn: () => agentsApi.adapterModels(companyId!, agent.adapterType, { provider: catalogProvider }),
-    enabled: Boolean(companyId) && content === "runtime" && !["openai_dot", "grok_bot", "muse"].includes(catalogProvider ?? ""),
+    enabled: Boolean(companyId) && content === "runtime" && !["openai_dot", "grok_bot", "muse", "azure_foundry"].includes(catalogProvider ?? ""),
   });
 
   const lowTrustSelected = getTrustPreset(agent.permissions) === "low_trust_review";
@@ -2012,6 +2046,15 @@ export function ConfigurationTab({
           })
         }
       /> : null}
+
+      {content === "permissions" && companyId ? (
+        <AgentPermissionsTeamsSection
+          companyId={companyId}
+          agentId={agent.id}
+          agentName={agent.name}
+          isLowTrust={getTrustPreset(agent.permissions) === "low_trust_review"}
+        />
+      ) : null}
 
       {content === "permissions" ? <AgentPanel title="Capabilities" aria-label="Capabilities">
         <div className="flex flex-col pb-3">
@@ -2252,12 +2295,12 @@ export function PromptsTab({
     currentEntryFile === bundle.entryFile &&
     currentRootPath === persistedRootPath,
   );
-  const visibleFilePaths = useMemo(
-    () => bundleMatchesDraft
-      ? [...new Set([currentEntryFile, ...fileOptions, ...pendingFiles, ...(draft ? [draft.path] : [])])]
-      : [...new Set([currentEntryFile, ...pendingFiles, ...(draft ? [draft.path] : [])])],
-    [bundleMatchesDraft, currentEntryFile, draft, fileOptions, pendingFiles],
-  );
+  const draftPath = draft?.path ?? null;
+  const visibleFilePathsKey = (bundleMatchesDraft
+    ? [...new Set([currentEntryFile, ...fileOptions, ...pendingFiles, ...(draftPath !== null ? [draftPath] : [])])]
+    : [...new Set([currentEntryFile, ...pendingFiles, ...(draftPath !== null ? [draftPath] : [])])]
+  ).join("\0");
+  const visibleFilePaths = useMemo(() => visibleFilePathsKey.split("\0"), [visibleFilePathsKey]);
   const fileTree = useMemo(
     () => buildFileTree(Object.fromEntries(visibleFilePaths.map((filePath) => [filePath, ""]))),
     [visibleFilePaths],

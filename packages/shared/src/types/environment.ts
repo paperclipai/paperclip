@@ -88,6 +88,19 @@ export interface EnvironmentProbeResult {
   details: Record<string, unknown> | null;
 }
 
+export const ENVIRONMENT_ACCESS_SUBJECT_TYPES = ["user", "agent", "team"] as const;
+export type EnvironmentAccessSubjectType = (typeof ENVIRONMENT_ACCESS_SUBJECT_TYPES)[number];
+
+export interface EnvironmentAccessMember {
+  id: string;
+  companyId: string;
+  environmentId: string;
+  subjectType: EnvironmentAccessSubjectType;
+  subjectId: string;
+  createdByUserId: string | null;
+  createdAt: Date;
+}
+
 export interface Environment {
   id: string;
   name: string;

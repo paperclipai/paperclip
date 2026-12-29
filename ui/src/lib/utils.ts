@@ -130,6 +130,7 @@ export function providerDisplayName(provider: string): string {
     openai: "OpenAI",
     openrouter: "OpenRouter",
     boundless: "Boundless",
+    "microsoft-foundry": "Microsoft Foundry",
     "youcom-inference": "You.com Inference Router",
     ollama: "Ollama",
     "ollama-cloud": "Ollama Cloud",
@@ -277,6 +278,16 @@ export function agentRouteRef(agent: { id: string; urlKey?: string | null; name?
 /** Build an agent URL using the short URL key when available. */
 export function agentUrl(agent: { id: string; urlKey?: string | null; name?: string | null }): string {
   return `/agents/${agentRouteRef(agent)}`;
+}
+
+/** Build an agent chat URL using the short URL key for active agents or ID for terminated agents. */
+export function agentChatUrl(agent: {
+  id: string;
+  urlKey?: string | null;
+  name?: string | null;
+  status?: string | null;
+}): string {
+  return `/chats/${encodeURIComponent(agent.status === "terminated" ? agent.id : agentRouteRef(agent))}`;
 }
 
 /** Build a project route reference, falling back to UUID when the derived key is ambiguous. */

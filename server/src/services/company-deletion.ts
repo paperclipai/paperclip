@@ -1,6 +1,5 @@
 import { preparePhotonCompanyDeletion } from "./chat-channels/imessage-photon/company-retirement.js";
 import { mcpCompanyDeletion } from "./public-mcp/company-deletion.js";
-import { notifyStatusCardEvaluation } from "./status-card-notifications.js";
 import { notifyExternalObjectRefresh } from "./external-object-refresh-notifications.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
@@ -14,6 +13,7 @@ import { chatCompanyDeletion } from "./chat-channels/company-deletion.js";
 import { createTailscaleCompanyDeletion } from "./connectors/tailscale/deletion.js";
 import { notifyToolConnectionHealth } from "./tool-connection-health-notifications.js";
 import { invalidateMembershipReadCache, invalidatePermissionGrantReadCache } from "./membership-read-cache.js";
+import { invalidateCompanyStorageRouterCache } from "../storage/company-storage-router.js";
 import { notifyCompanyRetentionWork } from "./retention-work-notifications.js";
 import { notifyToolReviewChange } from "./tool-review-work-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -23,6 +23,12 @@ import type { Db } from "@paperclipai/db";
 import { eq, inArray } from "drizzle-orm";
 import { createAgentLifecycle, processAgentLifecycle } from "./agent-lifecycle.js";
 import { requestRestorePointDeletion } from "./git-restore-point-ledger.js";
+import {
+  prepareCompanyStorageBackendDeletion,
+  retainCompanyStorageBackendForDeletion,
+  settleDeletedCompanyStorageBackend,
+  StalePreparedCompanyStorageDeletionError,
+} from "./company-storage-deletion.js";
 import { requestCompanyStoredObjectDeletion } from "./tool-access/connections/stored-object-deletion.js";
 import { queueCompanyGoogleRevocations } from "./tool-access/connections/google-pending-revocation.js";
 import { agentLifecycleCompanyDeletion } from "../modules/agent-lifecycle/company-deletion.js";
@@ -112,7 +118,11 @@ export async function deleteCompany(db: Db, id: string, actorUserId?: string | n
     await lifecycle.terminateAgent(agent.id);
     await processAgentLifecycle(db, agent.id);
   }
-  const deleted = await withAccountHomeSecretMutationLock(undefined, id, () => db.transaction(async (tx) => {
+  let deleted: typeof companies.$inferSelect | null = null;
+  for (let prepAttempt = 0; ; prepAttempt += 1) {
+    const presealedStorageMaterials = await prepareCompanyStorageBackendDeletion(db, id);
+    try {
+      deleted = await withAccountHomeSecretMutationLock(undefined, id, () => db.transaction(async (tx) => {
         // Exclude accounting writers before taking child locks. KEY SHARE must
         // remain compatible here: native writers can already hold a child row
         // while saving a company-scoped result, so FOR UPDATE now would deadlock
@@ -123,6 +133,11 @@ export async function deleteCompany(db: Db, id: string, actorUserId?: string | n
         const [existing] = await tx.select({ id: companies.id }).from(companies)
           .where(eq(companies.id, id)).for("no key update");
         if (!existing) return null;
+        await retainCompanyStorageBackendForDeletion(
+          tx as unknown as Db,
+          id,
+          presealedStorageMaterials,
+        );
         await requestCompanyStoredObjectDeletion(tx as unknown as Db, id);
         await queueCompanyGoogleRevocations(tx as unknown as Db, id, "company_deleted");
         await mcpCompanyDeletion.deleteCompanyData(tx, id);
@@ -135,7 +150,6 @@ export async function deleteCompany(db: Db, id: string, actorUserId?: string | n
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.localSkills, id);
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.routineSchedules);
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
-          await notifyStatusCardEvaluation(tx, id);
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.secretProposalExpiry, id);
         await notifyToolReviewChange(tx, id);
         await agentObservabilityService(tx as unknown as Db).removeForCompanyDeletion(id);
@@ -201,6 +215,7 @@ export async function deleteCompany(db: Db, id: string, actorUserId?: string | n
         await tx.delete(assets).where(eq(assets.companyId, id));
         await tx.delete(goals).where(eq(goals.companyId, id));
         await requestRestorePointDeletion(tx, { companyId: id });
+        await settleDeletedCompanyStorageBackend(tx as unknown as Db, id);
         await tx.delete(executionWorkspaces).where(eq(executionWorkspaces.companyId, id));
         await tx.delete(projects).where(eq(projects.companyId, id));
         await lockAgentsAndSweepLateActivity(tx, id);
@@ -228,8 +243,17 @@ export async function deleteCompany(db: Db, id: string, actorUserId?: string | n
         }
         return rows[0] ?? null;
       }));
+      break;
+    } catch (err) {
+      if (err instanceof StalePreparedCompanyStorageDeletionError && prepAttempt < 3) {
+        continue;
+      }
+      throw err;
+    }
+  }
   invalidateMembershipReadCache(db, { companyId: id });
   invalidatePermissionGrantReadCache(db, { companyId: id });
+  invalidateCompanyStorageRouterCache(id);
   await tailscaleDeletion.stopNetworks();
   return deleted;
 }

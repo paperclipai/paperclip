@@ -20,6 +20,17 @@ impl AcpxCommandExecutor {
             && (state.goal_projection.is_null() || goal_is_dormant(&state.goal_projection))
     }
 
+    pub(crate) fn prepares_idle_provider(&self) -> bool {
+        self.state
+            .as_ref()
+            .is_some_and(|state| state.descriptor.agent == "claude")
+            && self.session.as_ref().is_some_and(|session| {
+                !session.awaits_run_rebind()
+                    && (session.generation_has_run_turn()
+                        || session.restarted_after_turn_from().is_some())
+            })
+    }
+
     fn generation_restartable(&self, session_ready: fn(&AcpxProviderSession) -> bool) -> bool {
         self.candidate_admission().is_none()
             && self

@@ -71,7 +71,7 @@ const agentActor = {
   companyId: COMPANY_ID,
 };
 
-describe("fast-response routes hosted & operator-hidden lockdown", () => {
+describe("fast-response routes operator-hidden lockdown", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     delete process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN;
@@ -112,8 +112,8 @@ describe("fast-response routes hosted & operator-hidden lockdown", () => {
     delete process.env.PAPERCLIP_HIDDEN_SETTINGS;
   });
 
-  it("locks down GET, PUT, POST /test, and GET /models on cloud-managed instances", async () => {
-    process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN = "tenant-secret";
+  it("locks down GET, PUT, POST /test, and GET /models when company.connections.fastResponses is hidden", async () => {
+    process.env.PAPERCLIP_HIDDEN_SETTINGS = "company.connections.fastResponses";
     const app = createApp(boardOwner);
 
     const getRes = await request(app)
@@ -121,7 +121,6 @@ describe("fast-response routes hosted & operator-hidden lockdown", () => {
       .expect(200);
     expect(getRes.body).toEqual({
       canManage: false,
-      managedByCloud: true,
       settings: null,
       choices: [],
     });
@@ -130,7 +129,13 @@ describe("fast-response routes hosted & operator-hidden lockdown", () => {
 
     const putRes = await request(app)
       .put(`/api/companies/${COMPANY_ID}/fast-response`)
-      .send({})
+      .send({
+        enabled: false,
+        connectionId: null,
+        grantId: null,
+        model: null,
+        allowSponsored: true,
+      })
       .expect(403);
     expect(putRes.body).toMatchObject({ code: SETTINGS_OPERATOR_MANAGED_ERROR_CODE });
     expect(mockFastResponseService.configure).not.toHaveBeenCalled();
@@ -148,40 +153,23 @@ describe("fast-response routes hosted & operator-hidden lockdown", () => {
     expect(modelsRes.body).toMatchObject({ code: SETTINGS_OPERATOR_MANAGED_ERROR_CODE });
   });
 
-  it("locks down configuration routes when company.connections.fastResponses is hidden", async () => {
-    process.env.PAPERCLIP_HIDDEN_SETTINGS = "company.connections.fastResponses";
+  it("does not lock down routes from cloud env signals alone when company.connections.fastResponses is not hidden", async () => {
+    process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN = "tenant-secret";
     const app = createApp(boardOwner);
 
     const getRes = await request(app)
       .get(`/api/companies/${COMPANY_ID}/fast-response`)
       .expect(200);
-    expect(getRes.body).toEqual({
-      canManage: false,
-      settings: null,
+    expect(getRes.body).toMatchObject({
+      canManage: true,
+      settings: { companyId: COMPANY_ID, enabled: false },
       choices: [],
     });
-
-    const putRes = await request(app)
-      .put(`/api/companies/${COMPANY_ID}/fast-response`)
-      .send({
-        enabled: false,
-        connectionId: null,
-        grantId: null,
-        model: null,
-        allowSponsored: true,
-      })
-      .expect(403);
-    expect(putRes.body).toMatchObject({ code: SETTINGS_OPERATOR_MANAGED_ERROR_CODE });
-
-    const testRes = await request(app)
-      .post(`/api/companies/${COMPANY_ID}/fast-response/test`)
-      .send({})
-      .expect(403);
-    expect(testRes.body).toMatchObject({ code: SETTINGS_OPERATOR_MANAGED_ERROR_CODE });
+    expect(mockFastResponseService.settings).toHaveBeenCalledTimes(1);
   });
 
   it("still enforces company access and board auth before operator lockdown", async () => {
-    process.env.PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN = "tenant-secret";
+    process.env.PAPERCLIP_HIDDEN_SETTINGS = "company.connections.fastResponses";
 
     const agentApp = createApp(agentActor);
     const agentPut = await request(agentApp)

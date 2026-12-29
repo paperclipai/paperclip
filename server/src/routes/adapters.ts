@@ -268,7 +268,6 @@ function registerWithSessionManagement(adapter: ServerAdapterModule): void {
 
 export function adapterRoutes(options: {
   db?: Db;
-  getNativeRunnerEnabled?: () => Promise<boolean>;
   getOpenAiDotEnabled?: () => Promise<boolean>;
   resolveRunnerTarget?: (companyId: string, environmentId?: string) => Promise<RunnerTarget>;
 } = {}) {

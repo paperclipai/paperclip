@@ -3,6 +3,7 @@ import { captureProductAnalyticsEvent } from "./product-analytics";
 export type SkillsUiSurface =
   | "installed"
   | "discover"
+  | "review"
   | "catalog"
   | "bundled"
   | "all"

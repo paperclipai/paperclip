@@ -1,40 +1,303 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot } from "react-dom/client";
-import { expect, it, vi } from "vitest";
-import { usePinnedNavigation } from "./usePinnedNavigation";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { queryKeys } from "@/lib/queryKeys";
+import { markCachedSession, verifyCachedSession } from "@/lib/cached-session";
+import { legacyPinnedNavigationStorageKey, usePinnedNavigation } from "./usePinnedNavigation";
 
-it("reorders hundreds of pins without nested scans and preserves hidden-company slots", async () => {
-  const key = "paperclip.coordinator.pinned-nav.v1:pin-review";
-  const visible = Array.from({ length: 500 }, (_, index) => `agent-chat:company:agent-${index}`);
-  const hidden = "agent-chat:other-company:hidden";
-  localStorage.setItem(key, JSON.stringify([...visible.slice(0, 250), hidden, ...visible.slice(250)]));
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const api = vi.hoisted(() => ({
+  getPinnedNavigation: vi.fn(),
+  updatePinnedNavigation: vi.fn(),
+}));
+vi.mock("@/api/sidebarPreferences", () => ({ sidebarPreferencesApi: api }));
+// The session check never answers; tests confirm the session through the cache.
+vi.mock("@/api/auth", () => ({ authApi: { getSession: () => new Promise(() => {}) } }));
+
+const COMPANY = "company-a";
+const USER = "pin-review";
+
+async function flush() {
+  for (let i = 0; i < 5; i += 1) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+}
+
+function mount(client: QueryClient) {
   const host = document.createElement("div"); document.body.append(host);
   const root = createRoot(host);
-  let navigation!: ReturnType<typeof usePinnedNavigation>;
-  function Harness() { navigation = usePinnedNavigation("pin-review"); return null; }
-  const original = Array.prototype.includes;
-  let scanned = 0;
-  const includes = vi.spyOn(Array.prototype, "includes").mockImplementation(function (this: unknown[], value: unknown, from?: number) {
-    if (this.length >= 500 && typeof value === "string" && value.startsWith("agent-chat:")) {
-      scanned += this.length;
-      if (scanned > visible.length * 3) throw new Error("Pin reordering scans growing lists repeatedly");
-    }
-    return original.call(this, value, from);
+  const ref: { current: ReturnType<typeof usePinnedNavigation> | null } = { current: null };
+  function Harness() { ref.current = usePinnedNavigation(COMPANY, USER); return null; }
+  return {
+    ref,
+    render: () => act(async () => root.render(<QueryClientProvider client={client}><Harness /></QueryClientProvider>)),
+    unmount: async () => { await act(async () => root.unmount()); host.remove(); },
+  };
+}
+
+describe("usePinnedNavigation", () => {
+  let client: QueryClient;
+  beforeEach(() => {
+    client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(queryKeys.auth.session, { user: { id: USER } });
+    api.getPinnedNavigation.mockReset();
+    api.updatePinnedNavigation.mockReset();
+    // Like the server: a save changes what the next read returns.
+    api.updatePinnedNavigation.mockImplementation((_company: string, data: { pins: string[] }) => {
+      const saved = { pins: data.pins, updatedAt: new Date(2_000) };
+      api.getPinnedNavigation.mockResolvedValue(saved);
+      return Promise.resolve(saved);
+    });
+    localStorage.clear();
   });
-  try {
-    await act(async () => root.render(<Harness />));
-    const before = navigation.pins;
-    await act(async () => root.render(<Harness />));
-    expect(navigation.pins).toBe(before);
-    await act(async () => navigation.reorder([...visible].reverse()));
-    const saved = JSON.parse(localStorage.getItem(key)!);
-    expect(saved[250]).toBe(hidden);
-    expect(saved.filter((entry: string) => entry !== hidden)).toEqual([...visible].reverse());
-    expect(scanned).toBeLessThanOrEqual(visible.length * 3);
-  } finally {
-    includes.mockRestore();
-    await act(async () => root.unmount());
-    host.remove(); localStorage.removeItem(key);
-  }
+  afterEach(() => { localStorage.clear(); });
+
+  it("shows the pins the server keeps for this company, so every client sees the same list", async () => {
+    api.getPinnedNavigation.mockResolvedValue({ pins: [`agent-chat:${COMPANY}:agent-1`, "/skills"], updatedAt: new Date(1_000) });
+    // A stale local list on this browser must not win over the server.
+    localStorage.setItem(legacyPinnedNavigationStorageKey(USER), JSON.stringify(["/routines"]));
+    const view = mount(client);
+    await view.render(); await flush();
+    expect(view.ref.current!.pins).toEqual([`agent-chat:${COMPANY}:agent-1`, "/skills"]);
+    expect(view.ref.current!.canPin).toBe(true);
+    expect(api.getPinnedNavigation).toHaveBeenCalledWith(COMPANY);
+    expect(api.updatePinnedNavigation).not.toHaveBeenCalled();
+    await view.unmount();
+  });
+
+  it("shows the default pin before the person saves any pins, without writing it", async () => {
+    api.getPinnedNavigation.mockResolvedValue({ pins: null, updatedAt: null });
+    const view = mount(client);
+    await view.render(); await flush();
+    expect(view.ref.current!.pins).toEqual(["/apps"]);
+    expect(api.updatePinnedNavigation).not.toHaveBeenCalled();
+    await view.unmount();
+  });
+
+  it("saves a browser's local pins for this company once, dropping other companies' pins", async () => {
+    api.getPinnedNavigation.mockResolvedValue({ pins: null, updatedAt: null });
+    localStorage.setItem(legacyPinnedNavigationStorageKey(USER), JSON.stringify([
+      "/apps", `task:other-company:task-1`, `project:${COMPANY}:project-1`, 7,
+    ]));
+    const view = mount(client);
+    await view.render(); await flush();
+    expect(api.updatePinnedNavigation).toHaveBeenCalledTimes(1);
+    expect(api.updatePinnedNavigation).toHaveBeenCalledWith(COMPANY, { pins: ["/apps", `project:${COMPANY}:project-1`] });
+    expect(view.ref.current!.pins).toEqual(["/apps", `project:${COMPANY}:project-1`]);
+    await view.unmount();
+  });
+
+  it("saves each toggle to the server, building on the previous change", async () => {
+    api.getPinnedNavigation.mockResolvedValue({ pins: ["/apps"], updatedAt: null });
+    const view = mount(client);
+    await view.render(); await flush();
+    await act(async () => { view.ref.current!.toggle("/skills"); view.ref.current!.toggle("/apps"); });
+    await flush();
+    expect(view.ref.current!.pins).toEqual(["/skills"]);
+    expect(api.updatePinnedNavigation.mock.calls.map(call => call[1])).toEqual([
+      { pins: ["/apps", "/skills"] },
+      { pins: ["/skills"] },
+    ]);
+    await view.unmount();
+  });
+
+  it("reports a failed save and reloads the server's pins", async () => {
+    api.getPinnedNavigation.mockResolvedValue({ pins: ["/apps"], updatedAt: null });
+    api.updatePinnedNavigation.mockRejectedValue(new Error("offline"));
+    const view = mount(client);
+    await view.render(); await flush();
+    await act(async () => { view.ref.current!.toggle("/skills"); });
+    await flush();
+    expect(view.ref.current!.error).toMatch(/Couldn’t save pinned items/);
+    expect(view.ref.current!.pins).toEqual(["/apps"]);
+    await view.unmount();
+  });
+
+  it("keeps a pin change when an older read finishes after it", async () => {
+    api.getPinnedNavigation.mockResolvedValue({ pins: ["/apps"], updatedAt: null });
+    const view = mount(client);
+    await view.render(); await flush();
+    let finishStaleRead: (value: unknown) => void = () => {};
+    api.getPinnedNavigation.mockReturnValueOnce(new Promise(resolve => { finishStaleRead = resolve; }));
+    await act(async () => { void client.invalidateQueries({ queryKey: queryKeys.sidebarPreferences.pinnedNavigation(COMPANY, USER) }); });
+    await act(async () => { view.ref.current!.toggle("/skills"); });
+    await act(async () => { finishStaleRead({ pins: ["/apps"], updatedAt: null }); });
+    await flush();
+    expect(view.ref.current!.pins).toEqual(["/apps", "/skills"]);
+    await act(async () => { view.ref.current!.toggle("/routines"); });
+    await flush();
+    expect(api.updatePinnedNavigation).toHaveBeenLastCalledWith(COMPANY, { pins: ["/apps", "/skills", "/routines"] });
+    await view.unmount();
+  });
+
+  it("reads the server again after the last save, so another client's change shows", async () => {
+    api.getPinnedNavigation.mockResolvedValue({ pins: ["/apps"], updatedAt: null });
+    const view = mount(client);
+    await view.render(); await flush();
+    api.updatePinnedNavigation.mockImplementation((_company: string, data: { pins: string[] }) => {
+      // Another client saves after this one, before this response arrives.
+      api.getPinnedNavigation.mockResolvedValue({ pins: [...data.pins, "/routines"], updatedAt: new Date(3_000) });
+      return Promise.resolve({ pins: data.pins, updatedAt: new Date(2_000) });
+    });
+    await act(async () => { view.ref.current!.toggle("/skills"); });
+    await flush();
+    expect(view.ref.current!.pins).toEqual(["/apps", "/skills", "/routines"]);
+    await view.unmount();
+  });
+
+  it("explains a failed read and lets the person try again", async () => {
+    api.getPinnedNavigation.mockRejectedValueOnce(new Error("offline"));
+    const view = mount(client);
+    await view.render(); await flush();
+    expect(view.ref.current!.error).toMatch(/Couldn’t load pinned items/);
+    expect(view.ref.current!.canPin).toBe(false);
+    api.getPinnedNavigation.mockResolvedValue({ pins: ["/skills"], updatedAt: null });
+    await act(async () => { view.ref.current!.retry!(); });
+    await flush();
+    expect(view.ref.current!.error).toBeNull();
+    expect(view.ref.current!.retry).toBeNull();
+    expect(view.ref.current!.pins).toEqual(["/skills"]);
+    await view.unmount();
+  });
+
+  it("keeps this browser's pins when saving them fails, and says so until a retry saves them", async () => {
+    api.getPinnedNavigation.mockResolvedValue({ pins: null, updatedAt: null });
+    localStorage.setItem(legacyPinnedNavigationStorageKey(USER), JSON.stringify(["/skills"]));
+    api.updatePinnedNavigation.mockRejectedValueOnce(new Error("offline"));
+    const view = mount(client);
+    await view.render(); await flush();
+    expect(view.ref.current!.pins).toEqual(["/skills"]);
+    expect(view.ref.current!.error).toMatch(/other devices don’t show them/);
+    await act(async () => { view.ref.current!.retry!(); });
+    await flush();
+    expect(api.updatePinnedNavigation).toHaveBeenLastCalledWith(COMPANY, { pins: ["/skills"] });
+    expect(view.ref.current!.error).toBeNull();
+    expect(view.ref.current!.pins).toEqual(["/skills"]);
+    await view.unmount();
+  });
+
+  it("does not let a retried save of this browser's pins replace a newer pin change", async () => {
+    let server: { pins: string[] | null; updatedAt: Date | null } = { pins: null, updatedAt: null };
+    api.getPinnedNavigation.mockImplementation(() => Promise.resolve(server));
+    localStorage.setItem(legacyPinnedNavigationStorageKey(USER), JSON.stringify(["/skills"]));
+    const pendingWrites: Array<() => void> = [];
+    api.updatePinnedNavigation.mockRejectedValueOnce(new Error("offline"));
+    const view = mount(client);
+    await view.render(); await flush();
+    expect(view.ref.current!.error).toMatch(/other devices don’t show them/);
+    // Each write reaches the server only when the test lets it finish.
+    api.updatePinnedNavigation.mockImplementation((_company: string, data: { pins: string[] }) =>
+      new Promise(resolve => pendingWrites.push(() => {
+        server = { pins: data.pins, updatedAt: new Date(2_000) };
+        resolve(server);
+      })));
+    await act(async () => { view.ref.current!.retry!(); });
+    await flush();
+    expect(pendingWrites).toHaveLength(1);
+    await act(async () => { view.ref.current!.toggle("/routines"); });
+    await flush();
+    // The newest write that has started finishes first.
+    while (pendingWrites.length > 0) {
+      await act(async () => { pendingWrites.pop()!(); });
+      await flush();
+    }
+    expect(server.pins).toEqual(["/skills", "/routines"]);
+    expect(view.ref.current!.pins).toEqual(["/skills", "/routines"]);
+    await view.unmount();
+  });
+
+  it("does not save this browser's pins over a pin change that saved while the read ran", async () => {
+    let server: { pins: string[] | null; updatedAt: Date | null } = { pins: ["/apps"], updatedAt: null };
+    api.getPinnedNavigation.mockImplementation(() => Promise.resolve(server));
+    localStorage.setItem(legacyPinnedNavigationStorageKey(USER), JSON.stringify(["/skills"]));
+    const view = mount(client);
+    await view.render(); await flush();
+    let finishSave: () => void = () => {};
+    api.updatePinnedNavigation.mockImplementation((_company: string, data: { pins: string[] }) =>
+      new Promise(resolve => { finishSave = () => { server = { pins: data.pins, updatedAt: new Date(2_000) }; resolve(server); }; }));
+    await act(async () => { view.ref.current!.toggle("/routines"); });
+    // Another read starts while the save runs and sees the server before the save.
+    api.getPinnedNavigation.mockResolvedValueOnce({ pins: null, updatedAt: null });
+    await act(async () => { void client.refetchQueries({ queryKey: queryKeys.sidebarPreferences.pinnedNavigation(COMPANY, USER) }); });
+    await flush();
+    await act(async () => { finishSave(); });
+    await flush();
+    expect(api.updatePinnedNavigation).toHaveBeenCalledTimes(1);
+    expect(server.pins).toEqual(["/apps", "/routines"]);
+    expect(view.ref.current!.pins).toEqual(["/apps", "/routines"]);
+    await view.unmount();
+  });
+
+  it("does not save one account's browser pins into another signed-in account", async () => {
+    // The cookie now belongs to another person, but this browser kept pins for USER.
+    client.setQueryData(queryKeys.auth.session, { user: { id: "someone-else" } });
+    api.getPinnedNavigation.mockResolvedValue({ pins: null, updatedAt: null });
+    localStorage.setItem(legacyPinnedNavigationStorageKey(USER), JSON.stringify(["/skills"]));
+    const view = mount(client);
+    await view.render(); await flush();
+    expect(api.updatePinnedNavigation).not.toHaveBeenCalled();
+    await view.unmount();
+  });
+
+  it("waits for a cached session to be checked before saving this browser's pins", async () => {
+    markCachedSession(client);
+    api.getPinnedNavigation.mockResolvedValue({ pins: null, updatedAt: null });
+    localStorage.setItem(legacyPinnedNavigationStorageKey(USER), JSON.stringify(["/skills"]));
+    const view = mount(client);
+    await view.render(); await flush();
+    expect(api.updatePinnedNavigation).not.toHaveBeenCalled();
+    // The server confirms the cached session belongs to USER.
+    await act(async () => {
+      verifyCachedSession(client);
+      client.setQueryData(queryKeys.auth.session, { user: { id: USER } });
+    });
+    await flush();
+    expect(api.updatePinnedNavigation).toHaveBeenCalledWith(COMPANY, { pins: ["/skills"] });
+    expect(view.ref.current!.pins).toEqual(["/skills"]);
+    await view.unmount();
+  });
+
+  it("does not let a person pin before the saved list loads", async () => {
+    api.getPinnedNavigation.mockReturnValue(new Promise(() => {}));
+    const view = mount(client);
+    await view.render();
+    expect(view.ref.current!.canPin).toBe(false);
+    view.ref.current!.toggle("/skills");
+    expect(api.updatePinnedNavigation).not.toHaveBeenCalled();
+    await view.unmount();
+  });
+
+  it("reorders hundreds of pins without nested scans and preserves hidden pins' slots", async () => {
+    const visible = Array.from({ length: 500 }, (_, index) => `agent-chat:${COMPANY}:agent-${index}`);
+    const hidden = `agent-chat:${COMPANY}:deleted-agent`;
+    client.setQueryData(queryKeys.sidebarPreferences.pinnedNavigation(COMPANY, USER), {
+      pins: [...visible.slice(0, 250), hidden, ...visible.slice(250)], updatedAt: null,
+    });
+    const view = mount(client);
+    const original = Array.prototype.includes;
+    let scanned = 0;
+    const includes = vi.spyOn(Array.prototype, "includes").mockImplementation(function (this: unknown[], value: unknown, from?: number) {
+      if (this.length >= 500 && typeof value === "string" && value.startsWith("agent-chat:")) {
+        scanned += this.length;
+        if (scanned > visible.length * 3) throw new Error("Pin reordering scans growing lists repeatedly");
+      }
+      return original.call(this, value, from);
+    });
+    try {
+      await view.render();
+      const before = view.ref.current!.pins;
+      await view.render();
+      expect(view.ref.current!.pins).toBe(before);
+      await act(async () => view.ref.current!.reorder([...visible].reverse()));
+      await flush();
+      const saved = view.ref.current!.pins;
+      expect(saved[250]).toBe(hidden);
+      expect(saved.filter(entry => entry !== hidden)).toEqual([...visible].reverse());
+      expect(scanned).toBeLessThanOrEqual(visible.length * 3);
+    } finally {
+      includes.mockRestore();
+      await view.unmount();
+    }
+  });
 });

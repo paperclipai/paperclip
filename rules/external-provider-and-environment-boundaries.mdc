@@ -1,0 +1,156 @@
+---
+description: Gate new external providers, environment drivers, and storage backends default-off end to end, enforce provider-hosted placement and automatic MCP capabilities, keep routed runner credentials multi-replica and preconfigured-home portable, and keep BYOC drivers and deployment policy out of Core.
+globs: "packages/shared/src/*.ts,packages/shared/src/types/**,packages/shared/src/validators/**,packages/plugins/sdk/**,packages/plugins/sandbox-providers/**,packages/plugins/*/src/**,packages/adapter-utils/src/**,packages/adapters/*/src/**,packages/paperclip-runner/src/**,packages/paperclip-runner/runner/**,server/src/adapters/**,server/src/routes/**,server/src/services/**,server/src/storage/**,ui/src/adapters/**,ui/src/api/**,ui/src/features/connections/**,ui/src/hooks/**,ui/src/lib/**,ui/src/plugins/**,ui/src/components/AgentConfigForm*.tsx,ui/src/components/NewAgentDialog.tsx,ui/src/components/OnboardingWizard*.tsx,ui/src/components/agent-detail/**,ui/src/components/agents/**,ui/src/components/ai-connections/**,ui/src/components/new-agent/**,ui/src/components/onboarding/**,ui/src/components/provider-auth/**,ui/src/pages/Agent*.tsx,ui/src/pages/agent-detail/**,ui/src/pages/agent-skills/**,ui/src/pages/apps/**,ui/src/pages/CompanyConnections*.tsx,ui/src/pages/CompanyEnvironments*.tsx,ui/src/pages/CompanySettings*.tsx,ui/src/pages/Instance*.tsx,ui/src/pages/NewAgent*.tsx,ui/src/pages/Plugin*.tsx"
+alwaysApply: false
+---
+
+# External provider and environment boundaries
+
+## Scope
+
+This rule applies when adding or materially changing external AI or agent
+provider integrations, remote or plugin-backed execution environment drivers,
+routed AI credentials and connection probes, or pluggable storage and cloud
+backends across `packages/shared/`, `packages/plugins/`,
+`packages/adapter-utils/`, `packages/adapters/`, `packages/paperclip-runner/`,
+`server/src/`, and `ui/src/`.
+
+Apply these requirements alongside [`module-boundaries.mdc`](module-boundaries.mdc)
+and [`prefer-plugins-over-core.mdc`](prefer-plugins-over-core.mdc).
+
+## Required behavior
+
+1. **Default-off experimental gating across UI and server mutations.**
+   - Start every new external AI/agent provider integration, execution
+     environment driver, and storage backend behind a default-off experimental
+     setting (`z.boolean().default(false)` in
+     `instanceExperimentalSettingsSchema`).
+   - Enforce the gate consistently across catalog and discovery views,
+     onboarding flows, and creation or configuration dialogs by reading the
+     canonical `experimentalSettingsQueryOptions` query definition rather than
+     ad-hoc duplicate fetches or client-only flags.
+   - Enforce the same experimental gate on every server create, update, and
+     provider- or adapter-switch mutation route, returning HTTP `422` when the
+     experimental setting is disabled.
+   - Never bolt provider-specific hire or connect links onto Step 1 of generic
+     entity-naming dialogs (such as naming a new agent); keep Step 1 focused on
+     naming and place provider choices in the adapter/provider selection step.
+
+2. **Provider-hosted agent placement and default capabilities.**
+   - Remote provider-hosted `paperclip_runner` providers
+     (`ProviderApiRunnerProvider`, where the external platform owns compute
+     rather than a Paperclip sandbox or Computer) must enforce
+     `defaultEnvironmentId: null` on both create and update, including when
+     switching an existing agent to a provider-hosted runner profile.
+   - UI surfaces must display the agent's provider-hosted placement rather than
+     inheriting or falling back to `instanceDefaultEnvironmentId`, and must hide
+     inert host-computer Environment, Model, and Skill pickers that the
+     external runtime does not consume from host configuration.
+   - Whenever the provider's wire protocol supports MCP, enable scoped
+     Paperclip MCP tools automatically without exposing a redundant user-facing
+     toggle.
+
+3. **Remote and preconfigured runner credential portability.**
+   - Routed AI credentials, proxy tokens, and connection probes must work
+     across multi-replica controllers: back per-run and probe tokens with
+     database records or stateless signed tokens rather than single-process
+     in-memory maps, and forward `executionTarget` during remote probes so
+     diagnostics execute on the target environment rather than the controller
+     host.
+   - Under `PAPERCLIP_RUNNER_HOME_MODE=preconfigured`, embed trusted routing
+     metadata inside staged credential files rather than relying on arbitrary
+     environment variables that remote launchers sanitize or strip.
+   - Include rotating per-run proxy endpoints or credential tokens in runner
+     process reuse keys so warm or reused runner processes never retain stale
+     credentials across runs.
+
+4. **Keep Enterprise BYOC and deployment policy out of Core.**
+   - Core owns cloud-agnostic contracts: `@paperclipai/plugin-sdk` environment
+     task operations, company-scoped storage routing interfaces, and runner
+     wire protocols.
+   - Proprietary bring-your-own-cloud (BYOC) environment drivers,
+     customer-cloud storage orchestration, and deployment-tier entitlements or
+     allowlists belong in distribution repositories or external plugins rather
+     than hardcoded in Core.
+
+## Examples (Good vs. Bad)
+
+- **Experimental gating and dialog hygiene**
+  - *Good:* Add `enableManagedProvider: z.boolean().default(false)` to
+    `instanceExperimentalSettingsSchema`, gate catalog and Step 2 picker
+    visibility through `experimentalSettingsQueryOptions`, and reject create,
+    update, or provider-switch mutations with `422` when disabled.
+  - *Bad:* Hide a new provider or storage backend only in the UI while leaving
+    `POST` or `PATCH` mutation routes open when the flag is off, or add a
+    `"Hire <Provider> agent"` shortcut onto Step 1 (the generic name step) of
+    `AgentBasicsDialog`.
+
+- **Provider-hosted placement and MCP defaults**
+  - *Good:* Clear `defaultEnvironmentId` to `null` for any
+    `ProviderApiRunnerProvider` agent on create and update, render its
+    provider-hosted placement label instead of `instanceDefaultEnvironmentId`,
+    hide host Environment/Model/Skill pickers, and attach scoped Paperclip MCP
+    tools automatically when the wire protocol supports MCP.
+  - *Bad:* Fall back to `instanceDefaultEnvironmentId` on a provider-hosted
+    agent, render an editable host Computer or Skill selector that remote
+    execution ignores, or require a manual checkbox before enabling Paperclip
+    MCP tools.
+
+- **Runner credential portability**
+  - *Good:* Issue a DB-backed or stateless signed per-run token, write proxy
+    routing metadata into the staged credential file when
+    `PAPERCLIP_RUNNER_HOME_MODE=preconfigured`, include the rotating endpoint
+    or token identity in the warm-process reuse key, and forward
+    `executionTarget` on connection probes.
+  - *Bad:* Store active run tokens in a controller-local `Map`, pass routing
+    only via custom `process.env` variables stripped by preconfigured remote
+    launchers, reuse warm runner processes across token rotations with an
+    unchanged reuse key, or execute a remote environment's probe locally on the
+    controller.
+
+- **Core vs. BYOC and deployment boundaries**
+  - *Good:* Expose generic environment lifecycle task operations in
+    `@paperclipai/plugin-sdk` and company-scoped storage routing seams in
+    `server/src/storage/`, while keeping customer-cloud infrastructure
+    orchestration and tier entitlements in an external plugin or distribution
+    package.
+  - *Bad:* Embed proprietary BYOC provisioning logic, customer-cloud bucket
+    lifecycle orchestration, or hosted tier allowlists directly in Core
+    services or routes.
+
+## Exceptions
+
+- Graduated capabilities may change their experimental setting default from
+  `false` to `true` while retaining the schema key for backward compatibility
+  with stored settings and managed configurations.
+- Existing persisted resources created while an experimental flag was enabled
+  may remain readable, pausable, or deletable if the flag is later disabled,
+  provided creating new resources or switching existing ones to the disabled
+  provider returns `422`.
+- Sandbox- or Computer-backed `paperclip_runner` providers whose compute is
+  managed by Paperclip or an environment plugin legitimately bind
+  `defaultEnvironmentId` and expose supported host Environment, Model, and
+  Skill controls.
+- Provider wire protocols without MCP capability cannot auto-enable Paperclip
+  MCP tools; omit inert MCP toggles rather than exposing non-functional UI.
+- Unrelated bug fixes or refactors in covered paths do not require migrating
+  untouched legacy integrations in the same pull request.
+
+## Review criteria
+
+- Flag new external providers, environment drivers, or storage backends that
+  default to enabled, bypass `experimentalSettingsQueryOptions` in UI
+  discovery, omit `422` checks on server create/update/provider-switch
+  mutations when disabled, or add provider-specific actions to Step 1 of
+  generic entity-naming dialogs.
+- Flag `ProviderApiRunnerProvider` flows that persist or display
+  `defaultEnvironmentId` / `instanceDefaultEnvironmentId`, show inert host
+  Environment/Model/Skill pickers, or gate supported Paperclip MCP tools behind
+  a manual toggle.
+- Flag single-process in-memory credential or probe token stores, remote probes
+  that drop `executionTarget`, `PAPERCLIP_RUNNER_HOME_MODE=preconfigured` paths
+  that rely on arbitrary environment variables instead of staged credential
+  files, or process reuse keys that ignore rotating proxy endpoints and tokens.
+- Flag proprietary BYOC cloud drivers, customer-cloud storage orchestration, or
+  deployment-tier entitlements added directly to Core instead of an external
+  plugin or distribution repository.

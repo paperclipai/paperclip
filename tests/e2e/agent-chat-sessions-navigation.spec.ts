@@ -241,15 +241,15 @@ test("secondary chat navigation preserves layout, unique conversations, history,
     expect(await json(await request.get(chatListPath))).toHaveLength(1);
     await json(await request.post(`/api/agents/${f.agents[1].id}/terminate`));
     await page.goto(`/${f.company.issuePrefix}/chats`);
-    const betaRow = nav.locator(".agent-contact-row").filter({
-      has: page.getByRole("link", { name: "Open chat with Beta", exact: true }),
-    });
-    await expect(betaRow).toContainText("Terminated");
-    await betaLink.click();
+    await expect(alphaLink).toBeVisible();
+    await expect(betaLink).toHaveCount(0);
+    await page.goto(`/${f.company.issuePrefix}/chats/${f.agents[1].id}`);
     await expect(page).toHaveURL(new RegExp(`/chats/${f.agents[1].id}$`));
     await expect(page.getByText("Background activity", { exact: true })).toBeVisible();
+    await expect(betaLink).toHaveCount(0);
     await page.reload();
     await expect(page.getByText("Background activity", { exact: true })).toBeVisible();
+    await expect(betaLink).toHaveCount(0);
   } finally {
     await f.restore();
   }
@@ -291,9 +291,18 @@ test("chat list row kebab menu sits left of the pin and opens the agent configur
 
     await betaMenuButton.click();
     const menuItems = page.getByRole("menuitem");
-    await expect(menuItems).toHaveCount(1);
-    await expect(menuItems.first()).toHaveText("Configure Beta");
-    await menuItems.first().click();
+    await expect(menuItems).toHaveCount(2);
+    await expect(menuItems.nth(0)).toHaveText("Configure Beta");
+    await expect(menuItems.nth(1)).toHaveText("View Beta's Tasks");
+    await menuItems.nth(1).click();
+    await expect(page).toHaveURL(/\/issues\?participantAgentId=[^&]+&view=all$/);
+    await expect(page.getByRole("heading", { level: 1, name: "Beta's Tasks" })).toBeVisible();
+    await expect(page.locator('button[title="Filters: 1"]')).toBeVisible();
+
+    await page.goto(f.route);
+    await betaLink.hover();
+    await betaMenuButton.click();
+    await menuItems.nth(0).click();
     await expect(page).toHaveURL(/\/agents\/[^/]+\/runtime$/);
     await expect(page.getByRole("heading", { name: "Harness / Runtime", exact: true })).toBeVisible();
   } finally {

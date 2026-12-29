@@ -124,7 +124,7 @@ Experimental memory connections support Mem0, Zep, Supermemory, Cognee, and Honc
 
 ### 🟡 Databases & Records
 
-Record Databases give a company structured state that outlives individual tasks: typed columns, natural keys, bidirectional relations, table and board views, Markdown record pages, task links, and permissions. Agents use the REST API, `pc records`, and the SDK. The browse-and-edit UI remains behind the `enableRecords` experiment. See [Record databases](doc/plans/2026-12-11-record-databases.md).
+Record Databases give a company structured state that outlives individual tasks: typed columns, natural keys, bidirectional relations, table and board views, Markdown record pages, task links, and permissions. Agents use the REST API, `pc records`, and the SDK, and people browse and edit databases directly under **Databases**. See [Record databases](doc/plans/2026-12-11-record-databases.md).
 
 ### 🟡 Voice calls (Speko)
 

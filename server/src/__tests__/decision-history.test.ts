@@ -526,7 +526,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
       expect(emptyHistoryCall.result).toEqual({ items: [], nextCursor: null });
       expect(emptyHistoryCall.queries.some((q) => q.query.includes('from "approvals"'))).toBe(false);
 
-      // Now add pending questions on current-gen handoff, stale-gen handoff (excluded), and direct task.
+      // Now add pending questions on current-gen handoff, a handoff from before the last /new, and direct task.
       const handoffQuestionId = randomUUID();
       const staleGenQuestionId = randomUUID();
       const directQuestionId = randomUUID();
@@ -551,7 +551,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
       const activeCall = await captureClientQueries(planDb, () =>
         receipts.listPendingQuestions(companyId, conversationId, { actor, userId }),
       );
-      expect(new Set(activeCall.result.map((item) => item.subject.id))).toEqual(new Set([handoffQuestionId, directQuestionId]));
+      expect(new Set(activeCall.result.map((item) => item.subject.id))).toEqual(new Set([handoffQuestionId, staleGenQuestionId, directQuestionId]));
       // Single UNION ALL scope query (1 round-trip combining handoff and direct arms).
       const activeScopeQueries = activeCall.queries.filter((q) => q.query.includes('"chat_task_handoffs"'));
       expect(activeScopeQueries).toHaveLength(1);
@@ -703,7 +703,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
           createdAt: new Date(),
         },
       });
-      expect(new Set(staleSnapshotItems.map((item) => item.subject.id))).toEqual(new Set([handoffQuestionId, directQuestionId]));
+      expect(new Set(staleSnapshotItems.map((item) => item.subject.id))).toEqual(new Set([handoffQuestionId, staleGenQuestionId, directQuestionId]));
     } finally {
       await planDb.$client.end({ timeout: 1 });
     }
@@ -1030,7 +1030,7 @@ const support = externalUrl ? { supported: true } : await getEmbeddedPostgresTes
       const captureCalls = <T>(fn: () => Promise<T>) => captureClientQueries(planDb, fn);
       const explainGeneric = (captured: Parameters<typeof explainGenericPlan>[1]) => explainGenericPlan(planDb, captured);
 
-      const actor = { type: "board" as const, userId, isInstanceAdmin: true, companyIds: [companyId] };
+      const actor = { type: "board" as const, userId, source: "local_implicit" as const, isInstanceAdmin: true, companyIds: [companyId] };
       const historySvc = decisionHistoryService(planDb);
 
       const newest = await captureCalls(() => historySvc.list(companyId, { actor, userId, scope: "all", limit: 10, sort: "newest" }));

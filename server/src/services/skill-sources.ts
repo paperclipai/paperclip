@@ -9,14 +9,16 @@ import { createHash, randomUUID } from 'node:crypto';
 import { skillSourceRetryAt } from './skill-source-retry.js';
 import path from 'node:path';
 import { folderService } from './folders.js';
-import { and, eq, isNull, lt, or, sql } from 'drizzle-orm';
-import { companySkillSources as sources, companySkillSourceEntries as entries, companySkills, companySkillRepositorySnapshots, projectSkillSources, projects, type Db, type SkillPackageRestoreRecipe, authUsers } from '@paperclipai/db';
+import { and, eq, isNotNull, isNull, lt, or, sql } from 'drizzle-orm';
+import { companySkillSources as sources, companySkillSourceEntries as entries, companySkills, companySkillRepositorySnapshots, projectSkillSources, projects, teams, teamSkillSources, type Db, type SkillPackageRestoreRecipe, authUsers } from '@paperclipai/db';
 import type { CompanySkill, SkillSource, SkillSourceCreateRequest, SkillSourceDiscoveryRequest, SkillSourceSelectionRequest, SkillSourceRefreshResult, SkillSourcePreviewRequest, SkillSourceSettingsRequest, SkillSourceDisconnectRequest, SkillSourceDisconnectResult, SkillSourceBranchesQuery } from '@paperclipai/shared';
 import { normalizeAgentUrlKey } from '@paperclipai/shared';
-import { conflict, notFound, unprocessable } from '../errors.js';
+import { conflict, forbidden, notFound, unprocessable } from '../errors.js';
 import { skillPublisher } from '../modules/skills/index.js';
 import { companySkillService, parseSkillImportSourceInput, toCompanySkill } from './company-skills.js';
 import { scanGitHubSkillsWithPackageFallback as scanGitHubSkills, previewGitHubSkillFile, type GitHubRead, type ScannedSkillSource, type SkillScanOptions } from './github-skill-source.js';
+import { inUuidArray } from '../database-id-filter.js';
+import { getActorTeamIds } from './authorization-read-scope.js';
 import { skillAccessService } from './skill-access.js';
 import { skillSnapshotHash } from './skill-snapshot.js';
 import { retryDeadlockVictim } from './transient-lock-contention.js';
@@ -99,7 +101,37 @@ export function skillSourceService(db: Db) {
     if (!source || source.removedAt) throw notFound('Skill source not found.');
     return source;
   }
-  async function detail(companyId: string, id: string, database: Db | Tx = db): Promise<SkillSource> {
+  async function validateTeamIdsForSource(
+    companyId: string,
+    rawTeamIds: string[],
+    actor: SkillSourceContext['actor'],
+    database: Db | Tx = db,
+  ): Promise<string[]> {
+    const uniqueTeamIds = [...new Set(rawTeamIds)];
+    if (uniqueTeamIds.length === 0) {
+      throw unprocessable('At least one team is required when accessScope is teams.');
+    }
+    const activeTeams = await database
+      .select({ id: teams.id })
+      .from(teams)
+      .where(and(eq(teams.companyId, companyId), isNull(teams.archivedAt), inUuidArray(teams.id, uniqueTeamIds)));
+    if (activeTeams.length !== uniqueTeamIds.length) {
+      throw unprocessable('One or more teams were not found in this company.');
+    }
+    if (actor.type === 'user' && actor.userId) {
+      const memberTeamIds = new Set(await getActorTeamIds(database, companyId, 'user', actor.userId));
+      if (!uniqueTeamIds.some(teamId => memberTeamIds.has(teamId))) {
+        throw forbidden('You must be a member of at least one selected team to restrict this skill source to teams.');
+      }
+    } else if (actor.type === 'agent' && actor.agentId) {
+      const memberTeamIds = new Set(await getActorTeamIds(database, companyId, 'agent', actor.agentId));
+      if (!uniqueTeamIds.some(teamId => memberTeamIds.has(teamId))) {
+        throw forbidden('You must be a member of at least one selected team to restrict this skill source to teams.');
+      }
+    }
+    return uniqueTeamIds;
+  }
+  async function detail(companyId: string, id: string, database: Db | Tx = db): Promise<SkillSource & { teamIds?: string[] }> {
     await skillAccessService(database as Db).assertSource(companyId, id);
     const { leaseToken, leaseExpiresAt, createdAt: _created, removedAt: _removed, refreshUserId: _user, refreshAgentId: _agent, refreshLocalTrusted: _local, refreshGrantId: _grant, failureCount: _failures, nextSyncAt: _next, lastScanTreeSha: _tree, automaticBudgetBytes: _bytes, automaticBudgetAt: _budgetAt, ...source } = await row(companyId, id, database);
     const permitted = await skillAccessService(database as Db).projectIds(companyId, id);
@@ -112,10 +144,17 @@ export function skillSourceService(db: Db) {
       const previous = visibleProjects.get(project.id);
       visibleProjects.set(project.id, { ...project, active: project.active || Boolean(previous?.active) });
     }
+    const associatedTeams = source.accessScope === 'teams'
+      ? await database.select({ teamId: teamSkillSources.teamId })
+          .from(teamSkillSources)
+          .innerJoin(teams, and(eq(teams.id, teamSkillSources.teamId), eq(teams.companyId, teamSkillSources.companyId)))
+          .where(and(eq(teamSkillSources.companyId, companyId), eq(teamSkillSources.skillSourceId, id), isNull(teams.archivedAt)))
+      : [];
+    const teamIds = [...new Set(associatedTeams.map(row => row.teamId))];
     const refreshing = leaseToken && leaseExpiresAt && leaseExpiresAt > new Date();
-    const trackingActive = source.accessScope === 'company' || associated.some(project => project.active);
+    const trackingActive = source.accessScope === 'company' || (source.accessScope === 'teams' && teamIds.length > 0) || associated.some(project => project.active);
     const selected = await database.select().from(entries).where(and(eq(entries.companyId, companyId), eq(entries.sourceId, id))).orderBy(entries.path);
-    return { ...source, repairAction: skillSourceRepairAction(source.lastError), trackingActive, entries: selected, projects: [...visibleProjects.values()].map(project => ({ ...project, visibility: project.visibility as 'open' | 'private' })),
+    return { ...source, ...(source.accessScope === 'teams' ? { teamIds } : {}), repairAction: skillSourceRepairAction(source.lastError), trackingActive, entries: selected, projects: [...visibleProjects.values()].map(project => ({ ...project, visibility: project.visibility as 'open' | 'private' })),
       syncState: !source.enabled || !source.automaticUpdates || !trackingActive ? 'paused' : refreshing ? 'refreshing' : source.lastError ? 'error' : source.lastSuccessAt ? 'ready' : 'pending' };
   }
   async function list(companyId: string) {
@@ -214,7 +253,7 @@ export function skillSourceService(db: Db) {
           skillSourceId: source.id, skillSourcePath: candidate.path, skillSourceState: 'synced', snapshotHash: hash, packageMode: mode };
         const trustFiles = mode === 'repository' ? scan.repositoryFiles! : candidate.files;
         const values = { name: candidate.name, description: candidate.description, markdown: candidate.files.find(file => file.path === 'SKILL.md')!.content,
-          accessSourceId: source.accessScope === 'projects' ? source.id : current?.accessSourceId ?? null,
+          accessSourceId: (source.accessScope === 'projects' || source.accessScope === 'teams') ? source.id : current?.accessSourceId ?? null,
           sourceType: 'github', sourceLocator: scan.repositoryUrl, sourceRef: ref,
           fileInventory: candidate.files.map(({ path, kind }) => ({ path, kind })),
           trustLevel: trustFiles.some(file => file.kind === 'script' || file.executable) ? 'scripts_executables' : trustFiles.some(file => file.kind === 'asset' || file.kind === 'other') ? 'assets' : 'markdown_only',
@@ -273,8 +312,22 @@ export function skillSourceService(db: Db) {
     await context.audit(tx, source.id, 'company.skill_source_refreshed', { commit: scan.commitSha, importedCount: imported.length, updatedCount: updated.length, unchanged, warningCount: warnings.length });
     return { imported, updated, unchanged, warnings: [...new Set(warnings)] };
   }
-  async function create(companyId: string, input: SkillSourceCreateRequest, context: SkillSourceContext, staged?: ScannedSkillSource) {
+  async function create(
+    companyId: string,
+    input: SkillSourceCreateRequest & { accessScope?: 'company' | 'projects' | 'teams'; teamIds?: string[] },
+    context: SkillSourceContext,
+    staged?: ScannedSkillSource,
+  ) {
     await context.authorize('skills.import', { sourceType: 'git', sourceLocator: input.repositoryUrl });
+    const accessScope: 'company' | 'projects' | 'teams' = context.projectBindingId
+      ? 'projects'
+      : input.accessScope ?? (input.teamIds?.length ? 'teams' : 'company');
+    if (accessScope === 'projects' && !context.projectBindingId) {
+      throw unprocessable('Attach this skill source to a project before restricting its access scope to projects.');
+    }
+    const validatedTeamIds = accessScope === 'teams'
+      ? await validateTeamIdsForSource(companyId, input.teamIds ?? [], context.actor)
+      : [];
     const reader = context.read(input.connectionId ?? null);
     const scan = staged ?? await scanGitHubSkills(input, reader);
     if (!context.projectBindingId && scan.trackingRef === scan.defaultBranch && (await list(companyId)).some(source => source.repositoryUrl.toLowerCase() === scan.repositoryUrl.toLowerCase() && source.trackingRef === 'HEAD')) {
@@ -293,9 +346,16 @@ export function skillSourceService(db: Db) {
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.skillPackages);
       const [source] = await tx.insert(sources).values({ id, companyId, repositoryId: scan.repositoryId, repositoryUrl: scan.repositoryUrl, fullName: scan.fullName,
         packageMode: scan.packageMode ?? 'skills', trackingRef: context.projectBindingId && input.trackingRef === 'HEAD' ? 'HEAD' : scan.trackingRef, connectionId: scan.connectionId ?? input.connectionId ?? null, lastAttemptAt: new Date(),
-        accessScope: context.projectBindingId ? 'projects' : 'company', importNewSkills: Boolean(context.projectBindingId),
+        accessScope, importNewSkills: Boolean(context.projectBindingId),
         refreshUserId: context.setup?.userId, refreshAgentId: context.setup?.agentId, refreshLocalTrusted: context.setup?.localTrusted ?? false, refreshGrantId: reader.grantId ?? context.setup?.grantId }).onConflictDoNothing().returning();
       if (!source) throw conflict('This repository and branch are already in Sources. Manage its skills there.');
+      if (accessScope === 'teams' && validatedTeamIds.length > 0) {
+        await tx.insert(teamSkillSources).values(validatedTeamIds.map(teamId => ({
+          companyId,
+          teamId,
+          skillSourceId: source.id,
+        })));
+      }
       if (context.projectBindingId) {
         const [binding] = await tx.select().from(projectSkillSources).where(and(eq(projectSkillSources.companyId, companyId), eq(projectSkillSources.id, context.projectBindingId))).for('update');
         if (!binding?.active || (context.projectBindingLeaseToken && binding.leaseToken !== context.projectBindingLeaseToken)) throw conflict('Project repository changed during import.');
@@ -412,10 +472,41 @@ export function skillSourceService(db: Db) {
     await context.authorize('skills.edit', { sourceType: 'git', sourceLocator: source.repositoryUrl });
     return listSkillSourceBranches(source, context.read(input.connectionId ?? source.connectionId), signal);
   }
-  async function settings(companyId: string, id: string, input: SkillSourceSettingsRequest, context: SkillSourceContext) {
+  async function settings(
+    companyId: string,
+    id: string,
+    input: SkillSourceSettingsRequest & { teamIds?: string[] },
+    context: SkillSourceContext,
+  ) {
     await skillAccessService(db).assertSource(companyId, id);
     const source = await row(companyId, id);
     await context.authorize('skills.edit', { sourceType: 'git', sourceLocator: source.repositoryUrl });
+    const nextAccessScope = input.accessScope ?? source.accessScope;
+    const accessScopeChanged = input.accessScope !== undefined && input.accessScope !== source.accessScope;
+    if (accessScopeChanged || input.teamIds !== undefined) {
+      if (context.actor.type !== 'user') {
+        throw forbidden('Only a board user can change a skill source access scope.');
+      }
+      if (nextAccessScope === 'projects' && accessScopeChanged) {
+        const [binding] = await db.select({ id: projectSkillSources.id }).from(projectSkillSources)
+          .where(and(eq(projectSkillSources.companyId, companyId), eq(projectSkillSources.sourceId, id))).limit(1);
+        if (!binding) {
+          throw unprocessable('Attach this skill source to a project before restricting its access scope to projects.');
+        }
+      }
+    }
+    let validatedTeamIds: string[] | undefined;
+    if (nextAccessScope === 'teams') {
+      if (input.teamIds !== undefined) {
+        validatedTeamIds = await validateTeamIdsForSource(companyId, input.teamIds, context.actor);
+      } else if (source.accessScope !== 'teams') {
+        const [existingTeam] = await db.select({ id: teamSkillSources.id }).from(teamSkillSources)
+          .where(and(eq(teamSkillSources.companyId, companyId), eq(teamSkillSources.skillSourceId, id))).limit(1);
+        if (!existingTeam) {
+          throw unprocessable('Select at least one team before restricting this skill source to teams.');
+        }
+      }
+    }
     // Validate a replacement connection before binding unattended work to it.
     let reader: GitHubRead | undefined;
     if (input.trackingRef !== undefined) {
@@ -448,6 +539,7 @@ export function skillSourceService(db: Db) {
       const [updated] = await tx.update(sources).set({
         ...(input.automaticUpdates !== undefined ? { automaticUpdates: input.automaticUpdates } : {}),
         ...(input.importNewSkills !== undefined ? { importNewSkills: input.importNewSkills } : {}),
+        ...(input.accessScope !== undefined ? { accessScope: input.accessScope } : {}),
         ...(input.connectionId !== undefined ? { connectionId: reader?.connectionId ?? input.connectionId,
           refreshUserId: context.setup?.userId, refreshAgentId: context.setup?.agentId ?? null,
           refreshLocalTrusted: context.setup?.localTrusted ?? false, refreshGrantId: reader?.grantId ?? null, lastError: null } : {}),
@@ -455,7 +547,30 @@ export function skillSourceService(db: Db) {
         revision: sql`${sources.revision} + 1`, nextSyncAt: new Date(),
       }).where(and(scope(companyId, id), eq(sources.revision, input.revision), or(isNull(sources.leaseToken), lt(sources.leaseExpiresAt, new Date())))).returning();
       if (!updated) throw conflict('This source is refreshing or changed. Reload before saving.', { code: 'skill_source_settings_changed' });
+      if (nextAccessScope === 'teams' && validatedTeamIds !== undefined) {
+        await tx.delete(teamSkillSources).where(and(eq(teamSkillSources.companyId, companyId), eq(teamSkillSources.skillSourceId, id)));
+        if (validatedTeamIds.length > 0) {
+          await tx.insert(teamSkillSources).values(validatedTeamIds.map(teamId => ({
+            companyId,
+            teamId,
+            skillSourceId: id,
+          })));
+        }
+      } else if (nextAccessScope !== 'teams' && source.accessScope === 'teams') {
+        await tx.delete(teamSkillSources).where(and(eq(teamSkillSources.companyId, companyId), eq(teamSkillSources.skillSourceId, id)));
+      }
+      if ((nextAccessScope === 'projects' || nextAccessScope === 'teams') && source.accessScope !== nextAccessScope) {
+        const linkedEntries = await tx.select({ skillId: entries.skillId }).from(entries)
+          .where(and(eq(entries.companyId, companyId), eq(entries.sourceId, id), isNotNull(entries.skillId)));
+        const linkedSkillIds = [...new Set(linkedEntries.map(entry => entry.skillId!).filter(Boolean))];
+        if (linkedSkillIds.length > 0) {
+          await tx.update(companySkills).set({ accessSourceId: id })
+            .where(and(eq(companySkills.companyId, companyId), inUuidArray(companySkills.id, linkedSkillIds)));
+        }
+      }
       await context.audit(tx, id, 'company.skill_source_settings_updated', { automaticUpdates: updated.automaticUpdates, importNewSkills: updated.importNewSkills, connectionChanged: input.connectionId !== undefined,
+        ...(input.accessScope !== undefined ? { previousAccessScope: source.accessScope, accessScope: updated.accessScope } : {}),
+        ...(validatedTeamIds !== undefined ? { teamIds: validatedTeamIds } : {}),
         ...(input.trackingRef !== undefined ? { previousRef: source.trackingRef, trackingRef: updated.trackingRef } : {}) });
       return detail(companyId, id, tx);
     });
@@ -482,7 +597,7 @@ export function skillSourceService(db: Db) {
       // Stop both pending attachments and an in-flight refresh before removing tracking.
       await tx.update(projectSkillSources).set({ active: false, leaseToken: null, leaseExpiresAt: null })
         .where(and(eq(projectSkillSources.companyId, companyId), eq(projectSkillSources.sourceId, id)));
-      if (source.accessScope === 'projects') {
+      if (source.accessScope === 'projects' || source.accessScope === 'teams') {
         // Copies and forks keep this source identity as their dynamic access boundary.
         await tx.delete(entries).where(and(eq(entries.companyId, companyId), eq(entries.sourceId, id)));
         await tx.update(sources).set({ removedAt: new Date(), enabled: false, automaticUpdates: false,
@@ -547,8 +662,7 @@ export function skillSourceService(db: Db) {
       scan = await scanGitHubSkills({ repositoryUrl, trackingRef: scan.trackingRef, commitSha: scan.commitSha, packageMode: 'repository' }, read);
     }
     const selectedPaths = scan.candidates.filter(candidate =>
-      (!prefix || candidate.path === prefix || candidate.path.startsWith(`${prefix}/`)) &&
-      (!parsed.requestedSkillSlug || normalizeAgentUrlKey(candidate.name) === parsed.requestedSkillSlug || candidate.path.split('/').at(-2) === parsed.requestedSkillSlug)
+      !prefix || candidate.path === prefix || candidate.path.startsWith(`${prefix}/`)
     ).map(candidate => candidate.path);
     if (!selectedPaths.length) throw unprocessable('No matching SKILL.md files were found in this repository.');
     const result = existing

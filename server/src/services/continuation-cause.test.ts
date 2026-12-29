@@ -3,9 +3,12 @@ import {
   canContinueRecoveryRunAutomatically,
   continuationCauseIsSystemOwned,
   continuesAutomatically,
+  isRestartClassFailureCode,
   isSetupFailureBeforeProviderWork,
   isSystemOwnedFailureCode,
   isWaitRetryFailureCode,
+  NATIVE_PLUGIN_RECOVERY_LEASE_MISMATCH,
+  NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED,
 } from "./continuation-cause.js";
 import { STRANDED_KIND, strandedHoldContinuesAutomatically, strandedRunCauseIsTemporary } from "./recovery/stranded-hold-continuation.js";
 import { RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_WAIT_RETRY_REASON } from "./runner-revision-mismatch.js";
@@ -20,6 +23,18 @@ import { STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from 
 import { PENDING_TASK_WORKSPACE_RECOVERY_SETTLING_CODE } from "./execution-workspace-policy.js";
 
 describe("continuation-cause dedicated wait-retry classification", () => {
+  it("excludes oversized provider input from automatic recovery", () => {
+    const run = {
+      status: "failed",
+      errorCode: "provider_input_limit_exceeded",
+      retryOfRunId: "11111111-1111-4111-8111-111111111111",
+      scheduledRetryReason: "transient_failure",
+      contextSnapshot: { wakeReason: "transient_failure_retry" },
+    };
+    expect(canContinueRecoveryRunAutomatically(run)).toBe(false);
+    expect(continuesAutomatically(run)).toBe(false);
+  });
+
   it.each([
     { code: RUNNER_REVISION_MISMATCH_CODE, retryReason: RUNNER_REVISION_WAIT_RETRY_REASON, wakeReason: "runner_revision_retry", attempt: 10 },
     { code: WORKSPACE_RUNTIME_UPDATING_CODE, retryReason: WORKSPACE_RUNTIME_UPDATING_RETRY.retryReason, wakeReason: "runtime_update_retry", attempt: 30 },
@@ -179,6 +194,7 @@ describe("continuation-cause dedicated wait-retry classification", () => {
       },
       {
         label: "provider authentication failure",
+        error: "setup failed",
         resultJson: {
           executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
           providerFailure: {
@@ -192,13 +208,30 @@ describe("continuation-cause dedicated wait-retry classification", () => {
         },
         expectSystemOwned: false,
       },
+      {
+        label: "reviewed chat execution binding denial",
+        error: "reviewed_chat_execution_binding_not_authorized",
+        resultJson: {
+          reviewedChatBinding: { denialReason: "principal_denied" },
+        },
+        expectSystemOwned: false,
+      },
+      {
+        label: "reviewed chat execution binding denial with bootstrap marker",
+        error: "reviewed_chat_execution_binding_not_authorized",
+        resultJson: {
+          executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+          reviewedChatBinding: { denialReason: "question_response_missing" },
+        },
+        expectSystemOwned: false,
+      },
     ];
 
     for (const entry of nonRetryableRuns) {
       const firstRun = {
         status: "failed",
         errorCode: "setup_failed",
-        error: "setup failed",
+        error: "error" in entry && entry.error ? entry.error : "setup failed",
         retryOfRunId: null,
         scheduledRetryReason: null,
         contextSnapshot: { wakeReason: "issue_assigned" },
@@ -251,6 +284,35 @@ describe("continuation-cause dedicated wait-retry classification", () => {
     expect(continuesAutomatically(predecessorRetirementFallbackRun)).toBe(true);
     expect(continuesAutomatically({ ...predecessorRetirementFallbackRun, resultJson: null })).toBe(false);
 
+    const pluginTerminationUnconfirmedRun = {
+      status: "failed",
+      errorCode: NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED,
+      error: NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED,
+      retryOfRunId: null,
+      scheduledRetryReason: null,
+      contextSnapshot: { wakeReason: "issue_assigned" },
+      runnerProfileJson: { nativeExecutionInput: { provider: { kind: "acpx" } } },
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+    };
+    expect(isRestartClassFailureCode(NATIVE_PLUGIN_RECOVERY_TERMINATION_UNCONFIRMED)).toBe(false);
+    expect(isSetupFailureBeforeProviderWork(pluginTerminationUnconfirmedRun)).toBe(true);
+    expect(continuesAutomatically(pluginTerminationUnconfirmedRun)).toBe(true);
+    expect(continuesAutomatically({ ...pluginTerminationUnconfirmedRun, resultJson: null })).toBe(false);
+
+    const pluginLeaseMismatchRun = {
+      status: "failed",
+      errorCode: NATIVE_PLUGIN_RECOVERY_LEASE_MISMATCH,
+      error: NATIVE_PLUGIN_RECOVERY_LEASE_MISMATCH,
+      retryOfRunId: null,
+      scheduledRetryReason: null,
+      contextSnapshot: { wakeReason: "issue_assigned" },
+      runnerProfileJson: { nativeExecutionInput: { provider: { kind: "acpx" } } },
+      resultJson: null,
+    };
+    expect(isRestartClassFailureCode(NATIVE_PLUGIN_RECOVERY_LEASE_MISMATCH)).toBe(true);
+    expect(isSetupFailureBeforeProviderWork(pluginLeaseMismatchRun)).toBe(false);
+    expect(continuesAutomatically(pluginLeaseMismatchRun)).toBe(true);
+
     const portableOwnershipRun = {
       status: "failed",
       errorCode: "native_portable_task_ownership_unverified",
@@ -278,5 +340,34 @@ describe("continuation-cause dedicated wait-retry classification", () => {
       expect(isSystemOwnedFailureCode(stagingCode)).toBe(false);
       expect(continuesAutomatically(stagingRefusalRun)).toBe(false);
     }
+  });
+
+  it.each([
+    "secret_inactive",
+    "version_inactive",
+    "secret_deleted",
+    "version_missing",
+    "secret_team_access_denied",
+    "secret_system_only",
+    "secret_connection_oauth",
+    "secret_scope_invalid",
+    "binding_missing",
+    "responsible_user_missing",
+    "user_secret_missing",
+  ] as const)("excludes %s recovery runs from automatic continuation", errorCode => {
+    const recoveryRun = {
+      status: "failed",
+      errorCode,
+      error: "Secret preflight failed",
+      retryOfRunId: "11111111-1111-4111-8111-111111111111",
+      scheduledRetryReason: "transient_failure",
+      contextSnapshot: { wakeReason: "issue_continuation_needed" },
+      runnerProfileJson: { nativeExecutionInput: { provider: { kind: "acpx" } } },
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+    };
+    expect(isSystemOwnedFailureCode(errorCode)).toBe(false);
+    expect(continuationCauseIsSystemOwned(recoveryRun)).toBe(false);
+    expect(canContinueRecoveryRunAutomatically(recoveryRun)).toBe(false);
+    expect(continuesAutomatically(recoveryRun)).toBe(false);
   });
 });

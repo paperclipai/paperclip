@@ -26,6 +26,7 @@ function routingLabel(metadata: AiConnectionMetadata) {
   switch (route.kind) {
     case "bedrock": return `Bedrock · ${route.region}`;
     case "boundless": return route.region === "eu" ? "Boundless · EU" : "Boundless";
+    case "microsoft-foundry": return route.foundry?.projectEndpoint ? `Microsoft Foundry · ${route.foundry.projectEndpoint.split("/").pop()}` : "Microsoft Foundry";
     case "openrouter": return "OpenRouter";
     case "youcom-inference": return aiConnectionProviderName(metadata);
     case "plugin": return "Managed provider";
@@ -150,10 +151,11 @@ export function ManagedAiConnectionDetails({
               {account.routing.kind === "youcom-inference" ? YOUCOM_API_ORIGIN
                 : account.routing.kind === "bedrock" ? account.routing.region
                 : account.routing.kind === "boundless" ? (account.routing.region === "eu" ? "Boundless (EU)" : "Boundless (US)")
+                : account.routing.kind === "microsoft-foundry" ? (account.routing.foundry?.projectEndpoint ?? "Microsoft Foundry")
                 : routingLabel(account)}
             </dd>
             <dt className="text-muted-foreground">API format</dt>
-            <dd>{["youcom-inference", "openrouter", "boundless"].includes(account.routing.kind)
+            <dd>{["youcom-inference", "openrouter", "boundless", "microsoft-foundry"].includes(account.routing.kind)
               ? "Selected by harness" : account.routing.protocol}</dd>
             <dt className="text-muted-foreground">Authentication</dt>
             <dd>{account.routing.auth}</dd>

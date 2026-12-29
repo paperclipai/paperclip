@@ -9,6 +9,7 @@ export interface TaskPanelPeek {
   open: (target: TaskPanelPeekTarget) => void;
   isOpen: (taskRef: string) => boolean;
   currentTaskRefs: readonly string[];
+  opensOnClick?: boolean;
 }
 
 export const TaskPanelPeekContext = createContext<TaskPanelPeek | null>(null);
@@ -26,7 +27,8 @@ export function takeTaskPanelPeekClick(
   peek: TaskPanelPeek | null,
   target: TaskPanelPeekTarget,
 ): boolean {
-  if (!peek || !event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return false;
+  if (!peek || event.defaultPrevented || event.metaKey || event.ctrlKey || event.shiftKey) return false;
+  if (!event.altKey && !(peek.opensOnClick && event.button === 0)) return false;
   if (peek.currentTaskRefs.includes(target.taskRef)) return false;
   event.preventDefault();
   peek.open(target);

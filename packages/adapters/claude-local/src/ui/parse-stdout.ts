@@ -68,6 +68,15 @@ export function parseClaudeStdoutLine(line: string, ts: string): TranscriptEntry
       if (blockType === "text") {
         const text = typeof block.text === "string" ? block.text : "";
         if (text) entries.push({ kind: "assistant", ts, text });
+      } else if (blockType === "image") {
+        const source = asRecord(block.source);
+        const sourceType = typeof source?.type === "string" ? source.type : "";
+        const url = sourceType === "url" && typeof source?.url === "string" ? source.url.trim() : "";
+        if (/^https?:\/\/[^\s<>()]+$/i.test(url)) {
+          entries.push({ kind: "assistant", ts, text: `![image](${url})` });
+        } else if (sourceType === "base64" && typeof source?.media_type === "string" && source.media_type.startsWith("image/")) {
+          entries.push({ kind: "assistant", ts, text: `[image: ${source.media_type}]` });
+        }
       } else if (blockType === "thinking") {
         const text = typeof block.thinking === "string" ? block.thinking : "";
         if (text) entries.push({ kind: "thinking", ts, text });

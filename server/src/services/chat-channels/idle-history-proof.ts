@@ -67,6 +67,54 @@ function completedAction(a: string): string {
     .map(proof => `(${proof(a)})`).join(' OR ')}) END`;
 }
 
+const CHAT_ACTIONS_PENDING_WORK_PREDICATE = `(a.status IN ('received', 'processing', 'queued', 'provider_confirmed', 'admitting', 'resolving', 'validating', 'dispatching') OR (a.kind = 'failed_run_retry' AND a.status IN ('issued', 'processing')) OR (a.status = 'failed' AND a.result->>'retryable' = 'true'))`;
+const CHAT_ACTIONS_CONTINUATION_WORK_PREDICATE = `(a.kind = 'interaction_wakeup' AND a.status = 'issued')`;
+const CHAT_ACTIONS_INBOUND_WAKEUP_WORK_PREDICATE = `(a.kind = 'inbound_wakeup' AND a.delivery_id IS NOT NULL AND a.status = 'issued')`;
+const CHAT_ACTIONS_GITHUB_TERMINAL_WORK_PREDICATE = `(a.kind = 'github_response_comment' AND a.status = 'processed' AND a.delivery_id IS NOT NULL AND coalesce(a.result->>'final', 'false') <> 'true')`;
+
+/**
+ * Split the chat_actions idle-history check into mutually disjoint UNION ALL
+ * arms whose leading predicates match the existing partial indexes on
+ * chat_actions (pending work, continuation work, inbound wakeup work, and
+ * github terminal work) before falling through to the remainder arm.
+ *
+ * When any active/in-flight chat action exists, EXISTS (...) short-circuits on
+ * the first partial-index arm without scanning completed history rows, while
+ * preserving identical boolean and row-count semantics for every row (including
+ * NULL result/delivery_id via IS NOT TRUE in the remainder guard).
+ */
+function buildChatActionsHistoryQueryText(completedPredicate: string): string {
+  return `SELECT a.id FROM chat_actions a WHERE ${CHAT_ACTIONS_PENDING_WORK_PREDICATE} AND (${completedPredicate}) IS NOT TRUE
+  UNION ALL
+  SELECT a.id FROM chat_actions a WHERE ${CHAT_ACTIONS_CONTINUATION_WORK_PREDICATE} AND (${completedPredicate}) IS NOT TRUE
+  UNION ALL
+  SELECT a.id FROM chat_actions a WHERE ${CHAT_ACTIONS_INBOUND_WAKEUP_WORK_PREDICATE} AND (${completedPredicate}) IS NOT TRUE
+  UNION ALL
+  SELECT a.id FROM chat_actions a WHERE ${CHAT_ACTIONS_GITHUB_TERMINAL_WORK_PREDICATE} AND (${completedPredicate}) IS NOT TRUE
+  UNION ALL
+  SELECT a.id FROM chat_actions a WHERE (${CHAT_ACTIONS_PENDING_WORK_PREDICATE}) IS NOT TRUE
+    AND (${CHAT_ACTIONS_CONTINUATION_WORK_PREDICATE}) IS NOT TRUE
+    AND (${CHAT_ACTIONS_INBOUND_WAKEUP_WORK_PREDICATE}) IS NOT TRUE
+    AND (${CHAT_ACTIONS_GITHUB_TERMINAL_WORK_PREDICATE}) IS NOT TRUE
+    AND (${completedPredicate}) IS NOT TRUE`;
+}
+
+function buildChatActionsHistoryQuerySql(completedPredicate: SQL): SQL {
+  return sql`SELECT a.id FROM chat_actions a WHERE ${sql.raw(CHAT_ACTIONS_PENDING_WORK_PREDICATE)} AND (${completedPredicate}) IS NOT TRUE
+  UNION ALL
+  SELECT a.id FROM chat_actions a WHERE ${sql.raw(CHAT_ACTIONS_CONTINUATION_WORK_PREDICATE)} AND (${completedPredicate}) IS NOT TRUE
+  UNION ALL
+  SELECT a.id FROM chat_actions a WHERE ${sql.raw(CHAT_ACTIONS_INBOUND_WAKEUP_WORK_PREDICATE)} AND (${completedPredicate}) IS NOT TRUE
+  UNION ALL
+  SELECT a.id FROM chat_actions a WHERE ${sql.raw(CHAT_ACTIONS_GITHUB_TERMINAL_WORK_PREDICATE)} AND (${completedPredicate}) IS NOT TRUE
+  UNION ALL
+  SELECT a.id FROM chat_actions a WHERE (${sql.raw(CHAT_ACTIONS_PENDING_WORK_PREDICATE)}) IS NOT TRUE
+    AND (${sql.raw(CHAT_ACTIONS_CONTINUATION_WORK_PREDICATE)}) IS NOT TRUE
+    AND (${sql.raw(CHAT_ACTIONS_INBOUND_WAKEUP_WORK_PREDICATE)}) IS NOT TRUE
+    AND (${sql.raw(CHAT_ACTIONS_GITHUB_TERMINAL_WORK_PREDICATE)}) IS NOT TRUE
+    AND (${completedPredicate}) IS NOT TRUE`;
+}
+
 export const idleChatHistoryChecks = [
   { reason: "chat_deliveries", query: `WITH candidate_deliveries AS MATERIALIZED (
     SELECT d.id, d.company_id, d.endpoint_id, d.state, d.event_kind FROM chat_deliveries d WHERE (
@@ -114,7 +162,7 @@ export const idleChatHistoryChecks = [
     AND NOT EXISTS (SELECT 1 FROM chat_teams_file_transfers f WHERE f.publication_id = p.id
       AND (f.company_id <> p.company_id OR f.phase NOT IN ('delivered', 'declined', 'expired', 'cancelled')
         OR f.attempt_id IS NOT NULL OR f.attempt_expires_at IS NOT NULL))) IS NOT TRUE` },
-  { reason: "chat_actions", query: `SELECT 1 FROM chat_actions a WHERE (${completedAction('a')}) IS NOT TRUE` },
+  { reason: "chat_actions", query: buildChatActionsHistoryQueryText(completedAction("a")) },
   { reason: "chat_completion_deliveries", query: `SELECT 1 FROM chat_completion_deliveries d WHERE (
     d.status IN ('delivered', 'superseded', 'exhausted')
     AND EXISTS (SELECT 1 FROM chat_task_handoffs h JOIN issues task ON task.id = h.task_id AND task.company_id = h.company_id
@@ -141,7 +189,10 @@ export function idleChatHistoryChecksForOwner(completedActionIds: readonly strin
   // One bound UUID array; no retained-history-sized SQL literal/parameter list.
   const completed = sql`(${sql.raw(normal)}) OR (${sql.raw(actionGraph("a"))} AND a.id IN (SELECT completed.id FROM unnest(${sql.param(ids)}::uuid[]) AS completed(id)))`;
   return idleChatHistoryChecks.map(check => {
-    if (check.reason !== "chat_actions" && check.reason !== "chat_deliveries") return check;
+    if (check.reason === "chat_actions") {
+      return { ...check, query: buildChatActionsHistoryQuerySql(completed) };
+    }
+    if (check.reason !== "chat_deliveries") return check;
     const pieces = check.query.split(normal);
     if (pieces.length !== 2) throw new Error("Chat history completion predicate changed");
     return { ...check, query: sql`${sql.raw(pieces[0]!)}${completed}${sql.raw(pieces[1]!)}` };

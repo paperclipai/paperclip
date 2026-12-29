@@ -37,3 +37,47 @@ it("measures the resume delta as the runner command serializes it", () => {
   expect(Buffer.byteLength(JSON.stringify(quoted))).toBeLessThan(NATIVE_CONTINUATION_PROMPT_MAX_BYTES);
   expect(prompt(quoted)).toBeNull();
 });
+
+it("carries rejected unread requests on compact external-chat resumes without leaking unrelated edits", () => {
+  const rejected = message("m-rejected", "Review the revised validation check.");
+  const editedHistory = message("m-edited", "Edited historical comment.");
+  const latest = message("m-latest", "Also review the new regression test.");
+  const compact = buildNativeContinuationPrompt({
+    previousRunId: "run-rejected",
+    allowExternalChat: true,
+    issue: { title: "Review PR", description: null },
+    previousIssue: { title: "Review PR", description: null },
+    wakePayload: {
+      reason: "External chat message received",
+      externalChatProvider: "github",
+      checkedOutByHarness: true,
+      issue: { id: "issue-1", title: "Review PR", workMode: "standard" },
+      commentIds: [latest.id],
+      latestCommentId: latest.id,
+      comments: [{ ...latest, author: { type: "user", id: "user-1" } }],
+      commentWindow: { requestedCount: 1, includedCount: 1, missingCount: 0 },
+      fallbackFetchNeeded: false,
+      executionContinuation: {
+        version: 1,
+        companyId: "company-1",
+        issueId: "issue-1",
+        objective: "Continue",
+        trigger: { reason: "issue_commented", interactionId: null, sourceRunId: null },
+        originCommentIds: [latest.id],
+        messages: [rejected, editedHistory, latest],
+        resumeDelta: {
+          baseRunId: "run-rejected",
+          messages: [rejected, editedHistory, latest],
+          rejectedMessageIds: [rejected.id, latest.id],
+        },
+        interactionOutcomes: [],
+        completedWork: null,
+        unresolvedInteractionIds: [],
+        coverage: { kind: "full_task_history", throughCommentId: latest.id, summaryThroughCommentId: null },
+      },
+    },
+  });
+  expect(compact).toBeTruthy();
+  const parsed = JSON.parse(compact!) as { messages: Array<{ id: string }> };
+  expect(parsed.messages.map((entry) => entry.id)).toEqual([rejected.id, latest.id]);
+});
