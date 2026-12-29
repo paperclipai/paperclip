@@ -30,6 +30,7 @@ import { accessService } from "../services/access.js";
 import { grokRoutineService } from "../services/grok-bot/routine.js";
 import { uncollectedDuetRunSql } from "../modules/external-agents/index.js";
 import { availableDuetBindings } from "../services/external-bot-authority.js";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { agentHarnessVerificationService } from "../services/agent-harness-verification.js";
 import { createQueuedRunRedriveSchedule, listUndispatchedQueuedRuns, QUEUED_RUN_NOT_DISPATCHED } from "../services/queued-run-dispatch-liveness.js";
 import { createOwnershipReportState, runOwnershipReconciliationPass } from "../services/recovery/ownership-invariant-report.js";
@@ -119,6 +120,61 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
     await expect(f.oauth.authenticate(tokens.access_token)).resolves.toMatchObject({ actor: { agentId: f.agent.id } });
     await broker.revoke(f.company.id, f.agent.id, f.userId, undefined, f.pairing.bindingId);
     await expect(f.oauth.authenticate(tokens.access_token)).rejects.toMatchObject({ code: "invalid_token" });
+  });
+
+  it("offers the next readable Duet run past a full page of collected runs still queued for dispatch", async () => {
+    const f = await fixture(undefined, "ready", "claude_duet");
+    const companyId = f.company.id, agentId = f.agent.id, bindingId = f.pairing.bindingId;
+    const principal = await f.oauth.authenticate((await connect(f)).access_token);
+    const [binding] = await db.update(dotAgentBindings).set({ status: "ready", readyAt: new Date() })
+      .where(and(eq(dotAgentBindings.id, bindingId), eq(dotAgentBindings.grantId, principal.grant.id),
+        eq(dotAgentBindings.operatorId, f.userId))).returning();
+    const other = randomUUID();
+    await db.insert(authUsers).values({ id: other, name: "Private owner", email: other + "@example.test", createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: other, membershipRole: "owner", status: "active" });
+    // The connector operator retains agents:create but cannot read the other owner's private task.
+    await db.update(companyMemberships).set({ membershipRole: "member" })
+      .where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalId, f.userId)));
+    const queued = () => ({ id: randomUUID(), issueId: randomUUID() });
+    const collected = Array.from({ length: 51 }, queued);
+    const privateRun = queued(), next = queued();
+    const runs = [...collected, privateRun, next];
+    const now = Date.now();
+    await db.insert(issues).values(runs.map((run, i) => ({
+      id: run.issueId, companyId, title: `Synthetic task ${i}`, status: "todo", assigneeAgentId: agentId,
+      ...(run === privateRun ? { visibility: "private", privacyRootIssueId: run.issueId, createdByUserId: other, responsibleUserId: other } : {}),
+    })));
+    await db.insert(heartbeatRuns).values(runs.map((run, i) => ({
+      ...run, companyId, agentId, scopeKind: "issue" as const, status: "queued", createdAt: new Date(now - runs.length + i),
+      responsibleUserId: run === privateRun || i % 2 ? other : f.userId,
+    })));
+    const receipt = (runId: string, bindingGeneration = binding!.generation) => ({
+      companyId, bindingId, bindingGeneration, kind: "pickup" as const, sourceEventId: `duet-pickup:${runId}`, references: { runId },
+    });
+    const reader = createDb(temp.connectionString);
+    const meter = meterDatabaseStatements(reader, temp.connectionString);
+    try {
+      const inbox = () => dotRunnerBroker(reader).mailbox(principal);
+      await inbox(); // Warm the client before measuring a full page and a single candidate.
+      const before = meter.read();
+      expect(await inbox()).toMatchObject({ pendingPickup: { runId: collected[0]!.id } });
+      const fullPage = meter.read().statements - before.statements;
+      await db.insert(dotMailboxItems).values([
+        ...collected.map(run => receipt(run.id)), receipt(next.id, binding!.generation - 1),
+      ]);
+      const after = meter.read();
+      expect(await inbox()).toMatchObject({ pendingPickup: { runId: next.id } });
+      const single = meter.read().statements - after.statements;
+      expect(single).toBeGreaterThan(0);
+      expect(fullPage).toBeLessThanOrEqual(single + 2);
+      await db.insert(dotMailboxItems).values(receipt(next.id));
+      expect(await inbox()).toMatchObject({ pendingPickup: null });
+      await db.update(issues).set({ visibility: "open", privacyRootIssueId: null }).where(eq(issues.id, privateRun.issueId));
+      expect(await inbox()).toMatchObject({ pendingPickup: { runId: privateRun.id } });
+    } finally {
+      meter.uninstall();
+      await reader.$client.end({ timeout: 1 });
+    }
   });
 
   it("parks uncollected Duet runs across restart and starts dispatch and I7 deadlines on pickup", async () => {

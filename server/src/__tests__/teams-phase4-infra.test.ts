@@ -460,15 +460,14 @@ describeEmbeddedPostgres("teams Phase 4 — infra, budgets & governance", () => 
     const outsiderGet = await request(outsiderApp).get(`/api/environments/${env.id}?companyId=${fx.companyId}`);
     expect(outsiderGet.status).toBe(404);
 
-    // Non-member admin gets 404 without breakGlass, 200 with audited ?breakGlass=true
+    // Non-member admin gets 404 with or without ?breakGlass=true
     const adminGet = await request(adminApp).get(`/api/environments/${env.id}?companyId=${fx.companyId}`);
     expect(adminGet.status).toBe(404);
 
     const adminBreakGlass = await request(adminApp).get(
       `/api/environments/${env.id}?companyId=${fx.companyId}&breakGlass=true`,
     );
-    expect(adminBreakGlass.status).toBe(200);
-    expect(adminBreakGlass.body.id).toBe(env.id);
+    expect(adminBreakGlass.status).toBe(404);
 
     const [auditRow] = await db
       .select()
@@ -479,7 +478,7 @@ describeEmbeddedPostgres("teams Phase 4 — infra, budgets & governance", () => 
           eq(activityLog.action, "team.break_glass_read"),
         ),
       );
-    expect(auditRow).toBeDefined();
+    expect(auditRow).toBeUndefined();
 
     // Removing the last access member reverts environment to default-open
     await envSvc.removeAccessMember(fx.companyId, env.id, memberRow.id);
@@ -642,12 +641,12 @@ describeEmbeddedPostgres("teams Phase 4 — infra, budgets & governance", () => 
     const outsiderRespGet = await request(outsiderRespApp).get(`/api/responsibilities/${respId}`);
     expect(outsiderRespGet.status).toBe(404);
 
-    // No silent admin inheritance -> 404 without breakGlass, 200 with audited breakGlass
+    // No silent admin inheritance or ?breakGlass=true bypass -> 404
     const adminRespGet = await request(adminRespApp).get(`/api/responsibilities/${respId}`);
     expect(adminRespGet.status).toBe(404);
 
     const adminRespBg = await request(adminRespApp).get(`/api/responsibilities/${respId}?breakGlass=true`);
-    expect(adminRespBg.status).toBe(200);
+    expect(adminRespBg.status).toBe(404);
 
     // 2) Decision Queues: ownerTeamId + visibility='private'
     const dqSvc = decisionQueueService(db);
@@ -700,7 +699,7 @@ describeEmbeddedPostgres("teams Phase 4 — infra, budgets & governance", () => 
     const adminDqBg = await request(adminDqApp).get(
       `/api/companies/${fx.companyId}/decision-queues/team-private-queue/items?breakGlass=true`,
     );
-    expect(adminDqBg.status).toBe(200);
+    expect(adminDqBg.status).toBe(404);
 
     // Confused-deputy agent cannot list or access private team queue
     const confusedDqApp = makeApp(
@@ -781,9 +780,8 @@ describeEmbeddedPostgres("teams Phase 4 — infra, budgets & governance", () => 
     expect(adminApprGet.status).toBe(404);
 
     const adminApprBg = await request(adminApprApp).get(`/api/approvals/${teamApproval!.id}?breakGlass=true`);
-    expect(adminApprBg.status).toBe(200);
+    expect(adminApprBg.status).toBe(404);
 
-    // Verify all break-glass reads were audited
     const breakGlassLogs = await db
       .select()
       .from(activityLog)
@@ -793,7 +791,7 @@ describeEmbeddedPostgres("teams Phase 4 — infra, budgets & governance", () => 
           eq(activityLog.action, "team.break_glass_read"),
         ),
       );
-    expect(breakGlassLogs.length).toBeGreaterThanOrEqual(3);
+    expect(breakGlassLogs).toHaveLength(0);
 
     // 4) Confused-deputy agent on restricted responsibility (agent in team, responsible user outside -> 404)
     const confusedRespApp = makeApp(

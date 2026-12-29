@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents, companies, companyMemberships, createDb, dotAgentBindings, dotMailboxItems, dotRunnerAssignments, dotRunnerOperations, heartbeatRuns,
   authUsers, issues, mcpOauthClients, mcpOauthGrants, museAgentBindings, museRunnerAssignments, museRunnerOperations, nativeRunFinalizations,
 } from "@paperclipai/db";
 import { EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
+import { meterDatabaseStatements } from "../__tests__/helpers/database-statement-meter.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { accessService } from "./access.js";
 
@@ -113,9 +114,12 @@ const now = new Date("2026-10-13T18:36:00Z");
       await db.insert(table).values({ companyId: muse.companyId, assignmentId, requestId: randomUUID(),
         digest: "reserved-accept", command: { action: "accept" }, status: "reserved" });
     }
-    const select = vi.spyOn(db, "select");
+    // Count statements sent to Postgres, including cached prepared queries.
+    const reader = createDb(database.connectionString);
+    const meter = meterDatabaseStatements(reader, database.connectionString);
     try {
-      const projections = await executionProjectionsForRuns(db, muse.companyId, [muse.runId, claimed.runId, dot.runId, grok.runId], offeredAt);
+      const before = meter.read();
+      const projections = await executionProjectionsForRuns(reader, muse.companyId, [muse.runId, claimed.runId, dot.runId, grok.runId], offeredAt);
       expect(projections.get(muse.runId)).toMatchObject({ phase: "waiting_for_provider", label: "Waiting for Muse", lastConfirmedActivityAt: offeredAt.toISOString() });
       expect(projections.get(claimed.runId)).toMatchObject({ phase: "waiting_for_provider", label: "Waiting for Muse", lastConfirmedActivityAt: offeredAt.toISOString() });
       expect(projections.get(dot.runId)).toMatchObject({ phase: "waiting_for_provider", label: "Waiting for Dot" });
@@ -124,8 +128,11 @@ const now = new Date("2026-10-13T18:36:00Z");
         lastConfirmedActivityAt: offeredAt.toISOString(),
       });
       // Runs, coordinators, recoveries, and one read per assignment journal.
-      expect(select).toHaveBeenCalledTimes(5);
-    } finally { select.mockRestore(); }
+      expect(meter.read().statements - before.statements).toBe(5);
+    } finally {
+      meter.uninstall();
+      await reader.$client.end({ timeout: 1 });
+    }
   });
 
   it.each(["muse", "openai_dot", "grok_bot"] as const)("uses the %s native acceptance timestamp, then respects terminal status", async provider => {

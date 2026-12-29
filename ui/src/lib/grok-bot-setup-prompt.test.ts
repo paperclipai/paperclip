@@ -15,6 +15,7 @@ it("uses inline feedback before falling back to history and checks receipts only
   const prompt = buildGrokRoutinePrompt("binding-fixture", "Grok fixture");
 
   expect(prompt).toMatch(/inline correction.*missing feedback.*get_task_history once/);
+  expect(prompt).toMatch(/nextCursor.*arguments\.feedbackCursor.*feedbackReceipt.*Remove feedbackCursor/);
   expect(prompt).toMatch(/paperclip_grok_operation_status only for pending operations or lost responses.*original request IDs/);
   expect(prompt).toMatch(/leaves feedback checks to you.*paperclip_grok_inbox.*50 items and nextCursor advances/);
 });

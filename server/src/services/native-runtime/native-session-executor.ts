@@ -24172,6 +24172,10 @@ async function createRunnerdBackendWithinSessionClaim(
       },
       completionFeedback: async (result: PrpStructuredRunResult) => {
         await assertExternalNativeRunAuthority(input.db, externalExecution); await timeController("tool_authority", () => authorityEpoch.definitions());
+        if (externalExecution.schema === "paperclip.native-execution-input.v8" && result.reportedWorkDisposition !== "blocked") {
+          const { assertMuseReportFeedbackRead } = await import("../muse-assignment-follow-up.js");
+          await assertMuseReportFeedbackRead(input.db, { ...externalExecution.provider.binding, runId: externalExecution.binding.runId });
+        }
         return nativeCompletionFeedback(input.db, externalExecution.binding.runId, result);
       },
     };

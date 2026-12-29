@@ -194,4 +194,113 @@ describe("AttentionCloseMenu", () => {
     expect(withdrawItem).not.toBeNull();
     expect(withdrawItem?.textContent?.trim()).toBe("Withdraw request");
   });
+
+  it("withdraws immediately without opening a confirmation dialog", async () => {
+    const onWithdraw = vi.fn();
+    const item = makeInteractionItem();
+
+    await act(async () => {
+      root!.render(
+        <MemoryRouter>
+          <AttentionCloseMenu
+            item={item}
+            currentUserId="viewer-1"
+            onWithdraw={onWithdraw}
+          />
+        </MemoryRouter>,
+      );
+      await Promise.resolve();
+    });
+
+    const trigger = container.querySelector<HTMLButtonElement>("[data-attention-close-menu]");
+    expect(trigger).not.toBeNull();
+
+    await act(async () => {
+      trigger!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, ctrlKey: false }));
+      trigger!.click();
+      await Promise.resolve();
+    });
+
+    const withdrawItem = document.body.querySelector<HTMLElement>('[data-attention-close-mode="withdraw"]');
+    expect(withdrawItem).not.toBeNull();
+
+    await act(async () => {
+      withdrawItem!.click();
+      await Promise.resolve();
+    });
+
+    expect(onWithdraw).toHaveBeenCalledTimes(1);
+    expect(onWithdraw).toHaveBeenCalledWith(item);
+    expect(document.body.querySelector("[data-attention-withdraw-dialog]")).toBeNull();
+    expect(document.body.textContent).not.toContain("Withdraw this request?");
+  });
+
+  it("withdraws immediately without confirmation even when addressed to another user", async () => {
+    const onWithdraw = vi.fn();
+    const item = makeInteractionItem({
+      audience: { kind: "user", userId: "user-dotta", reason: "addressee" },
+    });
+    const userLabelMap = new Map<string, string>([
+      ["viewer-1", "Current Viewer"],
+      ["user-dotta", "Dotta"],
+    ]);
+
+    await act(async () => {
+      root!.render(
+        <MemoryRouter>
+          <AttentionCloseMenu
+            item={item}
+            currentUserId="viewer-1"
+            userLabelMap={userLabelMap}
+            onWithdraw={onWithdraw}
+          />
+        </MemoryRouter>,
+      );
+      await Promise.resolve();
+    });
+
+    const trigger = container.querySelector<HTMLButtonElement>("[data-attention-close-menu]");
+    expect(trigger).not.toBeNull();
+
+    await act(async () => {
+      trigger!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0, ctrlKey: false }));
+      trigger!.click();
+      await Promise.resolve();
+    });
+
+    const withdrawItem = document.body.querySelector<HTMLElement>('[data-attention-close-mode="withdraw"]');
+    expect(withdrawItem).not.toBeNull();
+
+    await act(async () => {
+      withdrawItem!.click();
+      await Promise.resolve();
+    });
+
+    expect(onWithdraw).toHaveBeenCalledTimes(1);
+    expect(onWithdraw).toHaveBeenCalledWith(item);
+    expect(document.body.querySelector("[data-attention-withdraw-dialog]")).toBeNull();
+    expect(document.body.textContent).not.toContain("Withdraw anyway?");
+  });
+
+  it("disables the menu trigger while a withdraw or close action is in flight", async () => {
+    const onWithdraw = vi.fn();
+
+    await act(async () => {
+      root!.render(
+        <MemoryRouter>
+          <AttentionCloseMenu
+            item={makeInteractionItem()}
+            currentUserId="viewer-1"
+            onWithdraw={onWithdraw}
+            busy
+          />
+        </MemoryRouter>,
+      );
+      await Promise.resolve();
+    });
+
+    const trigger = container.querySelector<HTMLButtonElement>("[data-attention-close-menu]");
+    expect(trigger).not.toBeNull();
+    expect(trigger?.disabled).toBe(true);
+  });
 });

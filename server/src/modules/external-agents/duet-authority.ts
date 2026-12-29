@@ -1,6 +1,7 @@
 import { heartbeatRuns, issues, type Db } from "@paperclipai/db";
-import { and, eq, inArray, isNull } from "drizzle-orm";
-import { authorizationService, issueReadSqlCondition, type AuthorizationActor } from "../../services/authorization.js";
+import { and, eq, isNull } from "drizzle-orm";
+import { inUuidArray } from "../../database-id-filter.js";
+import { authorizationService, issueReadSqlCondition, readableAgentRunIds, type AuthorizationActor } from "../../services/authorization.js";
 import { nativeRunHasStopRequest } from "../../services/native-runtime/native-tool-receipt-limit.js";
 import type { ExternalAdmissionTransaction } from "./admission.js";
 
@@ -35,7 +36,7 @@ export async function readableDuetTaskIds(
 ) {
   if (!ids.length) return new Set<string>();
   const candidates = await db.select({ id: issues.id }).from(issues).where(and(
-    inArray(issues.id, ids), await duetTaskCondition(db, binding, run),
+    inUuidArray(issues.id, ids), await duetTaskCondition(db, binding, run),
   ));
   const decisions = await authorizationService(db).decideReads(duetActor(binding, run), candidates.map(({ id }) => ({
     type: "issue", companyId: binding.companyId, issueId: id,
@@ -47,4 +48,13 @@ export async function duetCanReadRun(db: Database, binding: Operator, run: Run) 
   const issueId = run.nativeIssueId ?? run.issueId;
   return !!issueId && !duetStopRequested(run.resultJson)
     && (await readableDuetTaskIds(db, binding, [issueId], run)).has(issueId);
+}
+
+/** Preserve queue order even when a run or its responsible person has lost access. */
+export async function firstReadableDuetPickup(db: Database, binding: Operator, candidates: readonly Run[]) {
+  const runIds = candidates.filter(run => (run.nativeIssueId ?? run.issueId) && !duetStopRequested(run.resultJson))
+    .map(run => run.id);
+  const readable = await readableAgentRunIds(db, duetActor(binding), runIds);
+  const runId = runIds.find(id => readable.has(id));
+  return runId ? { runId } : null;
 }
