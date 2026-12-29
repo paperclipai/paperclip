@@ -18,6 +18,7 @@ export const finalStatus = (task: TraceTask) => task.statuses.at(-1)?.status ?? 
 export const handedOff = (trace: Trace) => trace.tasks.filter(task => task.handedOff && !task.parentId);
 export const agentMessages = (trace: Trace) => trace.messages.filter(message => message.actor === "agent");
 export const personMessages = (trace: Trace) => trace.messages.filter(message => message.actor === "person");
+export const ownReactions = (message: TraceMessage) => message.reactions.filter(reaction => reaction.actor === "agent" && reaction.emoji !== "👀");
 export const chatRuns = (trace: Trace) => trace.runs.filter(run => run.issueId === trace.chatId && run.startedAt !== null);
 
 export const passedOn = (trace: Trace, task: TraceTask, asked: TraceMessage) => {
@@ -38,7 +39,7 @@ export const repliesTo = (trace: Trace, asked: TraceMessage) =>
 
 export function firstSign(trace: Trace, message: TraceMessage): number | null {
   const times = [
-    ...message.reactions.filter(reaction => reaction.actor === "agent").map(reaction => reaction.at),
+    ...ownReactions(message).map(reaction => reaction.at),
     ...repliesTo(trace, message).map(reply => reply.at),
     ...trace.cards.filter(card => card.issueId === trace.chatId && answers(trace, message, { at: card.at, sources: card.sourceMessageIds })).map(card => card.at),
     ...trace.tasks.filter(task => task.handedOff && answers(trace, message, { at: task.createdAt, sources: [task.sourceMessageId], runId: task.createdByRunId })).map(task => task.createdAt),
@@ -104,7 +105,7 @@ export function measure(trace: Trace, startWithoutAsking: boolean) {
     wordsPerMessage: percentile(sent.map(message => words(message.body)), 0.5),
     tasksCreated: handedOff(trace).length,
     linkedReplies: sent.filter(message => message.replyTo.length > 0).length,
-    reactions: personMessages(trace).reduce((sum, message) => sum + message.reactions.filter(reaction => reaction.actor === "agent").length, 0),
+    reactions: personMessages(trace).reduce((sum, message) => sum + ownReactions(message).length, 0),
   };
 }
 export type Metrics = ReturnType<typeof measure>;
