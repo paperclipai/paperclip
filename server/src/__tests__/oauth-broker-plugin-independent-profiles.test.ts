@@ -20,7 +20,6 @@ import {
 import { credentialDestinations } from "../services/connection-credential-destination.js";
 import { isCloudManagedInstance } from "../services/cloud-instance.js";
 import { getCloudRuntimeIdentity } from "../services/cloud-runtime-identity.js";
-import { paperclipGoogleSignInAvailable } from "../services/google-sign-in-availability.js";
 import { appWithPaperclipCloudConnectorAvailability } from "../services/oauth-broker-types.js";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { createOAuthAuthorizationStart } from "../services/tool-access/oauth/authorization-start.js";
@@ -126,7 +125,6 @@ describe("independent OAuth broker Google profiles and legacy grant pinning", ()
     const connector = await resolveOAuthBrokerConnector(db, {
       companyId: COMPANY_A,
       pluginWorkerManager: manager,
-      skipEnvLegacyFallback: true,
       env: {},
     });
     expect(connector?.brokerId).toBe(pluginOAuthBrokerId(PLUGIN_KEY));
@@ -191,8 +189,7 @@ describe("independent OAuth broker Google profiles and legacy grant pinning", ()
         pinnedBrokerId,
         pluginWorkerManager: manager,
         legacyConnector: null,
-        skipEnvLegacyFallback: true,
-        env: {},
+          env: {},
       });
 
     // Confirm unpinned resolution DOES select the active plugin.
@@ -310,7 +307,6 @@ describe("independent OAuth broker Google profiles and legacy grant pinning", ()
     try {
       expect(isCloudManagedInstance()).toBe(false);
       expect(getCloudRuntimeIdentity()).toBeNull();
-      expect(paperclipGoogleSignInAvailable()).toBe(false);
 
       const pluginDb = readyPluginDb();
       const { manager, calls } = createWorkerManager(async (method, params) => {
@@ -353,7 +349,7 @@ describe("independent OAuth broker Google profiles and legacy grant pinning", ()
       const workspaceForPlugin = appWithPaperclipCloudConnectorAvailability(
         googleWorkspaceApp,
         availability.profiles,
-        isPluginBroker || paperclipGoogleSignInAvailable(),
+        isPluginBroker,
         { brokerManagedProfiles: isPluginBroker },
       );
       expect(workspaceForPlugin.methods.map((method) => method.key)).toContain("paperclip-workspace");
@@ -362,7 +358,7 @@ describe("independent OAuth broker Google profiles and legacy grant pinning", ()
       const gmailForPlugin = appWithPaperclipCloudConnectorAvailability(
         gmailApp,
         availability.profiles,
-        isPluginBroker || paperclipGoogleSignInAvailable(),
+        isPluginBroker,
         { brokerManagedProfiles: isPluginBroker },
       );
       expect(gmailForPlugin.methods.map((method) => method.key)).toContain("paperclip-draft");
@@ -371,7 +367,7 @@ describe("independent OAuth broker Google profiles and legacy grant pinning", ()
       const contactsForPlugin = appWithPaperclipCloudConnectorAvailability(
         contactsApp,
         availability.profiles,
-        isPluginBroker || paperclipGoogleSignInAvailable(),
+        isPluginBroker,
         { brokerManagedProfiles: isPluginBroker },
       );
       expect(contactsForPlugin.methods.some((method) => method.connectorProfile === "people.read")).toBe(true);
@@ -381,7 +377,7 @@ describe("independent OAuth broker Google profiles and legacy grant pinning", ()
       const chatForPlugin = appWithPaperclipCloudConnectorAvailability(
         chatApp,
         availability.profiles,
-        isPluginBroker || paperclipGoogleSignInAvailable(),
+        isPluginBroker,
         { brokerManagedProfiles: isPluginBroker },
       );
       expect(chatForPlugin.ownershipAvailability?.platform_shared).toBe(false);
@@ -439,8 +435,7 @@ describe("independent OAuth broker Google profiles and legacy grant pinning", ()
             companyId,
             pinnedBrokerId,
             pluginWorkerManager: manager,
-            skipEnvLegacyFallback: true,
-            env: {},
+                  env: {},
           }),
         vercelConnect: null,
         ensureOAuthClient: vi.fn() as never,
@@ -479,7 +474,7 @@ describe("independent OAuth broker Google profiles and legacy grant pinning", ()
       const workspaceWithoutPlugin = appWithPaperclipCloudConnectorAvailability(
         googleWorkspaceApp,
         ["workspace.all", "gmail.draft"],
-        paperclipGoogleSignInAvailable(),
+        noPluginAvailability.source === "plugin",
         { brokerManagedProfiles: false },
       );
       expect(workspaceWithoutPlugin.methods.map((method) => method.key)).toEqual(["customer-workspace-oauth"]);
@@ -498,8 +493,7 @@ describe("independent OAuth broker Google profiles and legacy grant pinning", ()
             companyId,
             pinnedBrokerId,
             pluginWorkerManager: manager,
-            skipEnvLegacyFallback: true,
-            env: {},
+                  env: {},
           }),
         vercelConnect: null,
         ensureOAuthClient: vi.fn() as never,

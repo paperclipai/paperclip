@@ -53,6 +53,7 @@ export async function assertNoExternalOverlapAndRunSlotFree(
   run: ClaimingRun,
 ): Promise<void> {
   const rows = await tx.execute<{
+    hasDirectWrite: boolean;
     hasHold: boolean;
     hasMuse: boolean;
     dotBindingId: string | null;
@@ -72,6 +73,7 @@ export async function assertNoExternalOverlapAndRunSlotFree(
       ) AS "agentLimit"
   `);
   const row = extractSingleSqlRow<{
+    hasDirectWrite: boolean;
     hasHold: boolean;
     hasMuse: boolean;
     dotBindingId: string | null;
@@ -80,6 +82,7 @@ export async function assertNoExternalOverlapAndRunSlotFree(
     agentLimit: number | null;
   }>(rows, "assertNoExternalOverlapAndRunSlotFree");
   await resolveExternalOverlapCheck(tx, run.companyId, run.agentId, {
+    hasDirectWrite: Boolean(row.hasDirectWrite),
     hasHold: Boolean(row.hasHold),
     hasMuse: Boolean(row.hasMuse),
     dotBindingId: row.dotBindingId ?? null,

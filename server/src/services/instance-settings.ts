@@ -52,9 +52,12 @@ import {
   stripOperatorGeneralEchoes,
 } from "@paperclipai/shared";
 import { eq } from "drizzle-orm";
-import { getManagedInstanceConfig, type ManagedInstanceConfig } from "./managed-config.js";
+import {
+  getLiveManagedConfigGeneration,
+  getManagedInstanceConfig,
+  type ManagedInstanceConfig,
+} from "./managed-config.js";
 import { getOperatorSettingDefaults } from "./setting-defaults.js";
-import { isCloudStagingExperimentalSetting, isCloudStagingInstance } from "./cloud-instance.js";
 import { resolveVisibleExperimentalSettings } from "./settings-visibility.js";
 import { forbidden } from "../errors.js";
 import { announceInstanceSettingsChange, readThroughInstanceSettings } from "./instance-settings-cache.js";
@@ -272,14 +275,8 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableGrokBot: parsed.data.enableGrokBot ?? false,
       enableChatConnectors: parsed.data.enableChatConnectors ?? false,
       enableMicrosoftTeamsBot: parsed.data.enableMicrosoftTeamsBot ?? false,
-      // GitHub review bots graduated from Experimental; ignore historical off values.
-      enableGitHubReviewBots: true,
-      // Memory connectors graduated from Experimental; ignore historical off values.
-      enableMemoryConnectors: true,
       enablePaperclipNotebook: parsed.data.enablePaperclipNotebook ?? false,
       enableGoogleWorkspaceConnector: parsed.data.enableGoogleWorkspaceConnector ?? false,
-      // The Dreamdata connector graduated from Experimental; ignore historical off values.
-      enableDreamdataConnector: true,
       enableGoogleWorkspaceSelfManagedConnector: parsed.data.enableGoogleWorkspaceSelfManagedConnector ?? true,
       enableAgentChat: true,
       enableCombinedInboxTasks: parsed.data.enableCombinedInboxTasks ?? false,
@@ -289,18 +286,18 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableLegacyComposerSubmit: parsed.data.enableLegacyComposerSubmit ?? false,
       enableIssuePlanDecompositions: parsed.data.enableIssuePlanDecompositions ?? false,
       enableExperimentalFileViewer: parsed.data.enableExperimentalFileViewer ?? false,
+      enableDottasRightTask: parsed.data.enableDottasRightTask ?? false,
       // External Objects graduated from Experimental; ignore historical off values.
       enableExternalObjects: true,
-      enableSmokeLab: parsed.data.enableSmokeLab ?? false,
       enableBuiltInAgents: parsed.data.enableBuiltInAgents ?? false,
       enableBetaSkills: parsed.data.enableBetaSkills ?? false,
-      // Summaries and Status Cards have been removed; ignore historical on values.
-      enableSummaries: false,
+      // Status Cards have been removed; ignore historical on values.
       enableStatusCards: false,
       enableResponsibilities: parsed.data.enableResponsibilities ?? false,
-      enableRecords: parsed.data.enableRecords ?? false,
-      // Decisions sidebar link was retired; ignore historical on values.
-      enableDecisions: false,
+      // Record Databases graduated from Experimental; ignore historical off values.
+      enableRecords: true,
+      enableThreeColumnDecisionInbox: parsed.data.enableThreeColumnDecisionInbox ?? false,
+      enableInstallableRoutines: parsed.data.enableInstallableRoutines ?? false,
       // Fast responses graduated from Experimental; ignore historical off values.
       enableFastResponses: true,
       enableDecisionPrioritization: parsed.data.enableDecisionPrioritization ?? false,
@@ -321,6 +318,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       // Interactive decision views graduated from Experimental; ignore historical off values.
       enableInteractiveDecisionViews: true,
       enableCodeMode: parsed.data.enableCodeMode ?? false,
+      enableTeams: parsed.data.enableTeams ?? false,
       worktreeRunExecutionActivatedAt: parsed.data.worktreeRunExecutionActivatedAt ?? null,
       worktreeRunExecutionActivationInstanceId:
         parsed.data.worktreeRunExecutionActivationInstanceId ?? null,
@@ -348,11 +346,8 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableGrokBot: false,
     enableChatConnectors: false,
     enableMicrosoftTeamsBot: false,
-    enableGitHubReviewBots: true,
-    enableMemoryConnectors: true,
     enablePaperclipNotebook: false,
     enableGoogleWorkspaceConnector: false,
-    enableDreamdataConnector: true,
     enableGoogleWorkspaceSelfManagedConnector: true,
     enableAwsConnector: true,
     enableAzureFoundry: false,
@@ -364,15 +359,15 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableLegacyComposerSubmit: false,
     enableIssuePlanDecompositions: false,
     enableExperimentalFileViewer: false,
+    enableDottasRightTask: false,
     enableExternalObjects: true,
-    enableSmokeLab: false,
     enableBuiltInAgents: false,
     enableBetaSkills: false,
-    enableSummaries: false,
     enableStatusCards: false,
     enableResponsibilities: false,
-    enableRecords: false,
-    enableDecisions: false,
+    enableRecords: true,
+    enableThreeColumnDecisionInbox: false,
+    enableInstallableRoutines: false,
     enableFastResponses: true,
     enableDecisionPrioritization: false,
     enableGoalsSidebarLink: false,
@@ -388,6 +383,7 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
     enableMcpTasks: false,
     enableInteractiveDecisionViews: true,
     enableCodeMode: false,
+    enableTeams: false,
     enableAntigravitySwarm: false,
     enableRunnerPreviewIngress: false,
     enableWorktreeRunExecution: false,
@@ -430,14 +426,11 @@ export function applyManagedExperimentalOverlay(
       || key === "enableEnvironments"
       || key === "enableNativeRunner"
       || key === "enableAwsConnector"
-      || key === "enableGitHubReviewBots"
-      || key === "enableDreamdataConnector"
-      || key === "enableMemoryConnectors"
       || key === "enableExternalObjects"
+      || key === "enableRecords"
       || key === "enableFastResponses"
       || key === "enableInteractiveDecisionViews"
       || key === "enableStatusCards"
-      || key === "enableSummaries"
       || key === "enableStreamlinedUi"
     ) continue;
     next[key] = value;
@@ -542,22 +535,31 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
   // Fail closed: a malformed PAPERCLIP_MANAGED_CONFIG throws here (and at
   // boot in index.ts) rather than silently running without the overlay.
   const runtimeEnv = options.runtimeEnv ?? process.env;
-  const managedConfig = getManagedInstanceConfig(runtimeEnv);
-  const explicitVisible = resolveVisibleExperimentalSettings(runtimeEnv);
-  const stagingFallback = !explicitVisible.configured && isCloudStagingInstance(runtimeEnv);
-  const hasVisibleExperimentalOverrides = explicitVisible.configured
-    ? explicitVisible.keys.size > 0
-    : stagingFallback;
-  const isVisibleExperimentalSetting = explicitVisible.configured
-    ? (key: string) => explicitVisible.keys.has(key)
-    : isCloudStagingExperimentalSetting;
-  const enforcedManagedConfig = hasVisibleExperimentalOverrides && managedConfig
-    ? {
-      ...managedConfig,
-      features: Object.fromEntries(Object.entries(managedConfig.features)
-        .filter(([key, enabled]) => enabled || !isVisibleExperimentalSetting(key))),
+  const computeManagedState = () => {
+    const managedConfig = getManagedInstanceConfig(runtimeEnv);
+    const explicitVisible = resolveVisibleExperimentalSettings(runtimeEnv);
+    const hasVisibleExperimentalOverrides = explicitVisible.configured && explicitVisible.keys.size > 0;
+    const enforcedManagedConfig = hasVisibleExperimentalOverrides && managedConfig
+      ? {
+        ...managedConfig,
+        features: Object.fromEntries(Object.entries(managedConfig.features)
+          .filter(([key, enabled]) => enabled || !explicitVisible.keys.has(key))),
+      }
+      : managedConfig;
+    return {
+      generation: runtimeEnv === process.env ? getLiveManagedConfigGeneration() : -1,
+      managedConfig,
+      hasVisibleExperimentalOverrides,
+      enforcedManagedConfig,
+    };
+  };
+  let managedState = computeManagedState();
+  const resolveManagedState = () => {
+    if (runtimeEnv === process.env && managedState.generation !== getLiveManagedConfigGeneration()) {
+      managedState = computeManagedState();
     }
-    : managedConfig;
+    return managedState;
+  };
   // Same posture for PAPERCLIP_SETTING_DEFAULTS: parsed once, applied per
   // read, never persisted (see applyOperatorGeneralDefaults) — including on
   // the write path, where a full-GET echo of the overlaid value is stripped
@@ -569,6 +571,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
   }
 
   function toExperimentalView(raw: unknown): InstanceExperimentalSettingsWithManaged {
+    const { managedConfig, hasVisibleExperimentalOverrides, enforcedManagedConfig } = resolveManagedState();
     const stored = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
     const defaults = hasVisibleExperimentalOverrides ? { ...managedConfig?.features, ...stored } : raw;
     const { experimental, managedKeys } = applyManagedExperimentalOverlay(
@@ -630,8 +633,17 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
     throw new Error("Failed to initialize instance settings row");
   }
 
+  // The singleton load is replay-safe: the read is pure, and the create path is
+  // an upsert on the fixed singleton key whose conflict branch only touches
+  // updatedAt, so a replay after a write that may have committed resolves to the
+  // same row. A transaction's lost connection cannot recover, so it is not replayed.
+  function loadRowForRead(runner: InstanceSettingsWriteDb) {
+    const load = () => getOrCreateRow(runner);
+    return isDatabaseTransaction(runner) ? load() : retryIdempotentDatabaseOperation(load);
+  }
+
   function getCachedRow(runner: InstanceSettingsWriteDb = db) {
-    return readThroughInstanceSettings(runner, () => getOrCreateRow(runner), { clone: false });
+    return readThroughInstanceSettings(runner, () => loadRowForRead(runner), { clone: false });
   }
 
   return {
@@ -707,6 +719,7 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
     },
 
     updateExperimental: async (patch: PatchInstanceExperimentalSettings): Promise<InstanceSettings> => {
+      const { managedConfig, hasVisibleExperimentalOverrides, enforcedManagedConfig } = resolveManagedState();
       for (const [key, enabled] of Object.entries(managedConfig?.features ?? {})) {
         // Retired keys are ignored on read, so an old client's write must not be rejected.
         if (
@@ -714,14 +727,11 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
           || key === "enableEnvironments"
           || key === "enableNativeRunner"
           || key === "enableAwsConnector"
-          || key === "enableGitHubReviewBots"
-          || key === "enableDreamdataConnector"
-          || key === "enableMemoryConnectors"
           || key === "enableExternalObjects"
+          || key === "enableRecords"
           || key === "enableFastResponses"
           || key === "enableInteractiveDecisionViews"
           || key === "enableStatusCards"
-          || key === "enableSummaries"
           || key === "enableStreamlinedUi"
         ) continue;
         if (enabled && patch[key as ManagedExperimentalFeatureKey] === false) {

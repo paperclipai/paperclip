@@ -72,6 +72,7 @@ import {
 } from "../../chat-telegram-ephemeral.js";
 
 import {
+  HttpError,
   forbidden,
 } from "../../../errors.js";
 import { logger } from "../../../middleware/logger.js";
@@ -1576,6 +1577,26 @@ export function createChatInteractionCallbacks(db: Db, options: InteractionCallb
           },
           "could not reconcile an external chat question after resolution failed",
         );
+      }
+      if (error instanceof HttpError && error.status === 403) {
+        return deny(safelyKnown);
+      }
+      if (error instanceof HttpError && error.status === 422) {
+        const notice = error.message || CHAT_SELECTION_REQUIRED_NOTICE;
+        if (event.provider === "telegram" && options.telegramInteractions) {
+          await options.telegramInteractions.sendTelegramCallbackAlert(
+            record.endpoint,
+            event,
+            notice,
+          );
+        } else {
+          await event.event.thread?.postEphemeral(
+            event.event.user,
+            { markdown: notice },
+            { fallbackToDM: false },
+          );
+        }
+        return;
       }
       throw error;
     }

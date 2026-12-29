@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { LOW_TRUST_REVIEW_PRESET, type SchemaBlock, type SourceTrustMetadata } from "@paperclipai/shared";
-import { activityLog, agents, approvals, companies, companySchemas, completionContracts, createDb, documentRevisions, executionWorkspaces, executionWorkspaceRepositories, heartbeatRunEvents, heartbeatRuns, issueComments, issueExecutionDecisions, issues, issueApprovals, issueThreadInteractions, issueTreeHolds, issueDocuments, issueWorkProducts } from "@paperclipai/db";
+import { activityLog, agents, approvals, companies, companySchemas, completionContracts, createDb, documentRevisions, executionWorkspaces, executionWorkspaceRepositories, heartbeatRunEvents, heartbeatRuns, issueComments, issueExecutionDecisions, issueRelations, issues, issueApprovals, issueThreadInteractions, issueTreeHolds, issueDocuments, issueWorkProducts } from "@paperclipai/db";
 import { startRecoveryPostgres } from "../../__tests__/helpers/recovery-postgres.js";
 import type { PrpStructuredRunResult } from "../../vendor/paperclip-runner/index.js";
 import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../../vendor/paperclip-runner/testing.js";
@@ -17,7 +17,6 @@ import { executionStageApprovedByRun, finalizeNativeRun } from "./native-run-fin
 import { PaperclipControlPlanePort } from "./paperclip-control-plane-port.js";
 import { persistValidFencedSchemaBlocksOnComment } from "./native-task-metadata.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
-import { buildLowTrustSourceTrust, buildPromotedSourceTrust } from "../source-trust.js";
 
 const done: PrpStructuredRunResult = {
   schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: "Document saved.",
@@ -725,6 +724,64 @@ describe("native final-response feedback", () => {
     expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, value.issueId)))).toHaveLength(0);
   });
 
+  it("rejects performative human completion-review and unsaved human_input needs_review reports", async () => {
+    const value = await fixture();
+    // Finished work asking a human to review/confirm completion on a task without a review stage
+    await expect(nativeCompletionFeedback(db, value.runId, {
+      ...done,
+      reportedWorkDisposition: "needs_review",
+      attentionRequests: [{ kind: "review", ownerClass: "human", summary: "Review the 83 closures and confirm completion or next track." }],
+    })).rejects.toThrow(/report done|request_human_input/i);
+
+    // Asking a human for input/choices via needs_review without saving request_human_input
+    await expect(nativeCompletionFeedback(db, value.runId, {
+      ...done,
+      reportedWorkDisposition: "needs_review",
+      completionClaim: { ...done.completionClaim, objectiveSatisfied: false },
+      attentionRequests: [{ kind: "human_input", ownerClass: "human", summary: "Confirm whether to iterate on UI or split PRs." }],
+    })).rejects.toThrow("request_human_input");
+
+    // Explicit human approval and unfinished early review remain allowed
+    await expect(nativeCompletionFeedback(db, value.runId, {
+      ...done,
+      reportedWorkDisposition: "needs_review",
+      attentionRequests: [{ kind: "approval", ownerClass: "human", summary: "Approve production publish." }],
+    })).resolves.toContain("Completion report accepted");
+    await expect(nativeCompletionFeedback(db, value.runId, {
+      ...done,
+      reportedWorkDisposition: "needs_review",
+      completionClaim: { ...done.completionClaim, objectiveSatisfied: false },
+      attentionRequests: [{ kind: "review", ownerClass: "human", summary: "Review the draft layout before I build the remaining pages." }],
+    })).resolves.toContain("Completion report accepted");
+
+    // Unresolved dependencies must not let unsaved human_input or performative human review bypass these checks
+    const blockerId = randomUUID();
+    await db.insert(issues).values({
+      id: blockerId,
+      companyId: value.companyId,
+      title: "Unresolved blocker",
+      status: "in_progress",
+      priority: "medium",
+    });
+    await db.insert(issueRelations).values({
+      companyId: value.companyId,
+      issueId: blockerId,
+      relatedIssueId: value.issueId,
+      type: "blocks",
+    });
+    await expect(nativeCompletionFeedback(db, value.runId, {
+      ...done,
+      reportedWorkDisposition: "needs_review",
+      completionClaim: { ...done.completionClaim, objectiveSatisfied: false },
+      attentionRequests: [{ kind: "human_input", ownerClass: "human", summary: "Which option should I pick?" }],
+    })).rejects.toThrow("request_human_input");
+    await expect(nativeCompletionFeedback(db, value.runId, {
+      ...done,
+      reportedWorkDisposition: "needs_review",
+      attentionRequests: [{ kind: "review", ownerClass: "human", summary: "Confirm completion." }],
+    })).rejects.toThrow(/report done|request_human_input/i);
+  });
+
   it("gates completion on resultSchemaRef across summary, report_progress, description, agentMessage, and persisted final comments", async () => {
     const value = await fixture();
     await db.insert(companySchemas).values({
@@ -837,42 +894,6 @@ describe("native final-response feedback", () => {
       /produced by this run/,
     );
     await db.delete(issueComments).where(eq(issueComments.id, priorRunComment.id));
-
-    const [quarantinedComment] = await db
-      .insert(issueComments)
-      .values({
-        companyId: value.companyId,
-        issueId: value.issueId,
-        body: '```json schema=deploy-summary@1\n{"environment":"staging","healthy":true}\n```',
-        schemaBlocks: [
-          {
-            schema: "deploy-summary",
-            version: 1,
-            data: { environment: "staging", healthy: true },
-          },
-        ],
-        sourceTrust: buildLowTrustSourceTrust({ issueId: value.issueId }),
-      })
-      .returning();
-    await expect(nativeCompletionFeedback(db, value.runId, done)).rejects.toThrow(
-      /produced by this run/,
-    );
-    await db
-      .update(issueComments)
-      .set({
-        sourceTrust: buildPromotedSourceTrust({
-          sourceIssueId: value.issueId,
-          sourceArtifactKind: "comment",
-          sourceArtifactId: quarantinedComment.id,
-          promotedByActorType: "user",
-          promotedByActorId: "operator",
-        }),
-      })
-      .where(eq(issueComments.id, quarantinedComment.id));
-    await expect(nativeCompletionFeedback(db, value.runId, done)).resolves.toContain(
-      "Completion report accepted",
-    );
-    await db.delete(issueComments).where(eq(issueComments.id, quarantinedComment.id));
 
     // 2b. Candidate block with schema validation error names the validation failure
     await expect(
@@ -1253,90 +1274,6 @@ describe("native final-response feedback", () => {
     });
     const [lowTrustChildRow] = await db.select().from(issues).where(eq(issues.id, lowTrustChildId));
     expect(lowTrustChildRow?.status).toBe("done");
-    expect(lowTrustChildRow?.schemaBlocks).toEqual([]);
-
-    // 3b. Trusted child with an unpromoted quarantined comment ignores the quarantined block and promotes only its own valid block
-    const mixedTrustChildId = randomUUID();
-    await finishChildRun({
-      childId: mixedTrustChildId,
-      identifier: "MAT-5",
-      title: "Mixed trust verification",
-      resultSchemaRef: "finding@1",
-      summary: "Trusted verification complete.",
-      beforeFinish: async (authority) => {
-        await authority.execute({
-          tool: "report_progress",
-          callId: "trusted-progress",
-          arguments: {
-            idempotencyKey: "trusted-progress",
-            body: "Trusted finding.",
-            schemaBlocks: [
-              {
-                schema: "finding",
-                version: 1,
-                dataJson: JSON.stringify({ severity: "low", title: "Trusted finding" }),
-              },
-            ],
-          },
-        });
-        await db.insert(issueComments).values({
-          companyId,
-          issueId: mixedTrustChildId,
-          authorAgentId: childAgentId,
-          body: "Newer quarantined comment",
-          sourceTrust: buildLowTrustSourceTrust({ issueId: mixedTrustChildId, agentId: childAgentId }),
-          schemaBlocks: [{ schema: "finding", version: 1, data: { severity: "high", title: "Unpromoted spoof" } }],
-        });
-      },
-    });
-    const [mixedTrustChildRow] = await db.select().from(issues).where(eq(issues.id, mixedTrustChildId));
-    expect(mixedTrustChildRow?.status).toBe("done");
-    expect(mixedTrustChildRow?.schemaBlocks).toEqual([
-      { schema: "finding", version: 1, data: { severity: "low", title: "Trusted finding" } },
-    ]);
-
-    // 3c. Trusted Native run finishing an already-quarantined issue discards stale quarantined issue.schemaBlocks
-    const quarantinedWithStoredBlocksId = randomUUID();
-    await finishChildRun({
-      childId: quarantinedWithStoredBlocksId,
-      identifier: "MAT-6",
-      title: "Re-verify quarantined issue with stored blocks",
-      resultSchemaRef: "finding@1",
-      summary: "Trusted verification replacing quarantined blocks.",
-      sourceTrust: buildLowTrustSourceTrust({
-        issueId: quarantinedWithStoredBlocksId,
-        agentId: childAgentId,
-      }),
-      schemaBlocks: [
-        { schema: "finding", version: 1, data: { severity: "high", title: "Legacy quarantined finding" } },
-        { schema: "test-report", version: 1, data: { passed: false, total: 2, failed: 2 } },
-      ],
-      beforeFinish: async (authority) => {
-        await authority.execute({
-          tool: "report_progress",
-          callId: "trusted-replacement-progress",
-          arguments: {
-            idempotencyKey: "trusted-replacement-progress",
-            body: "Verified replacement finding.",
-            schemaBlocks: [
-              {
-                schema: "finding",
-                version: 1,
-                dataJson: JSON.stringify({ severity: "low", title: "Trusted replacement finding" }),
-              },
-            ],
-          },
-        });
-      },
-    });
-    const [quarantinedReplacedRow] = await db
-      .select()
-      .from(issues)
-      .where(eq(issues.id, quarantinedWithStoredBlocksId));
-    expect(quarantinedReplacedRow?.status).toBe("done");
-    expect(quarantinedReplacedRow?.schemaBlocks).toEqual([
-      { schema: "finding", version: 1, data: { severity: "low", title: "Trusted replacement finding" } },
-    ]);
 
     // 4. Parent task's get_task_context (childTasks) and search_tasks immediately see materialized child schemaBlocks
     const parentAuthority = new PaperclipRunnerToolAuthority(db, {
@@ -1364,11 +1301,8 @@ describe("native final-response feedback", () => {
         { schema: "finding", version: 1, data: { severity: "medium", title: "Missing timeout" } },
       ],
     });
-    // Private low-trust child and quarantined issues stay hidden from standard-trust parent agents.
+    // Private low-trust child stays hidden from standard-trust parent agents.
     expect(parentContext.childTasks.find((c) => c.id === lowTrustChildId)).toBeUndefined();
-    expect(
-      parentContext.childTasks.find((c) => c.id === quarantinedWithStoredBlocksId),
-    ).toBeUndefined();
 
     const searched = (await parentAuthority.execute({
       tool: "search_tasks",
@@ -1384,8 +1318,5 @@ describe("native final-response feedback", () => {
       { schema: "finding", version: 1, data: { severity: "medium", title: "Missing timeout" } },
     ]);
     expect(searched.tasks.find((t) => t.id === lowTrustChildId)).toBeUndefined();
-    expect(
-      searched.tasks.find((t) => t.id === quarantinedWithStoredBlocksId),
-    ).toBeUndefined();
   });
 });

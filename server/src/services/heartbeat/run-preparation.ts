@@ -7,7 +7,7 @@ import { buildReviewPathRecoveryDisposition } from "../recovery/review-path-reco
 import { readByEarlierTurnCommentIds } from "../queued-comment-delivery.js";
 import type { AuthorizationActor } from "../authorization.js";
 import { spekoToolsForSession } from "../voice/speko-agent-tools.js";
-import { githubConfiguredInstructionSources } from "../chat-github-review-policy.js";
+import { githubCommentGuidanceBoundaries, githubConfiguredInstructionSources } from "../chat-github-review-policy.js";
 import { resolveGitHubReviewInstructions } from "../chat-channels/github/review-instructions.js";
 import { CONFIGURED_ENVIRONMENT_KEYS } from "../../vendor/paperclip-runner/index.js";
 import { ASSIGNED_MCP_SERVER_NAME } from "../mcp-tool-names.js";
@@ -112,11 +112,6 @@ import {
   DIRECT_NON_INVOKABLE_STATUSES,
   type AgentOrgRow,
 } from "../agent-invokability.js";
-import {
-  isLowTrustQuarantined,
-  redactQuarantinedBodyForHigherTrust,
-  sanitizeQuarantinedCommentForHigherTrust,
-} from "../source-trust.js";
 import { redactSensitiveText } from "../../redaction.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import {
@@ -232,9 +227,9 @@ const LOW_TRUST_SENSITIVE_ENV_KEY_RE =
 // 3. Any other PAPERCLIP_*-named binding is user data and flows through to
 //    the run env like any non-prefixed binding.
 const FORBIDDEN_ENV_BINDING_KEYS = new Set([
-  "BASH_ENV", "ZDOTDIR", "GH_CONFIG_DIR",
+  "BASH_ENV", "ZDOTDIR", "GH_CONFIG_DIR", "SHELLOPTS", "PS4",
   "NODE_OPTIONS", "NODE_EXTRA_CA_CERTS",
-  "LD_PRELOAD", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
+  "LD_PRELOAD", "LD_AUDIT", "LD_LIBRARY_PATH", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
   "PYTHONPATH", "PYTHONSTARTUP", "RUBYOPT", "PERL5OPT", "ENV", "CDPATH",
   CONFIGURED_ENVIRONMENT_KEYS,
   "PAPERCLIP_AGENT_KEY_ID", "PAPERCLIP_AGENT_PUBLIC_KEY", "PAPERCLIP_AGENT_PRIVATE_KEY",
@@ -2038,6 +2033,29 @@ export function mergeCoalescedContextSnapshot(
   if (existing.refreshTools === true || incoming.refreshTools === true) {
     merged.refreshTools = true;
   }
+  const collectTaskTimers = (sourceObj: Record<string, unknown>) => {
+    const collected: Record<string, unknown>[] = [];
+    if (Array.isArray(sourceObj.taskTimers)) {
+      for (const item of sourceObj.taskTimers) {
+        const parsed = parseObject(item);
+        if (readNonEmptyString(parsed.timerId)) collected.push(parsed);
+      }
+    }
+    const single = parseObject(sourceObj.taskTimer);
+    if (readNonEmptyString(single.timerId)) collected.push(single);
+    return collected;
+  };
+  const mergedTimersById = new Map<string, Record<string, unknown>>();
+  for (const timer of [...collectTaskTimers(existing), ...collectTaskTimers(incoming)]) {
+    const id = readNonEmptyString(timer.timerId);
+    if (id && !mergedTimersById.has(id)) mergedTimersById.set(id, timer);
+  }
+  if (mergedTimersById.size > 0) {
+    const mergedTimers = Array.from(mergedTimersById.values());
+    merged.taskTimers = mergedTimers;
+    merged.taskTimer = mergedTimers[mergedTimers.length - 1];
+    delete merged[PAPERCLIP_WAKE_PAYLOAD_KEY];
+  }
   const mergedCommentIds = mergeWakeCommentIds(existing, incoming);
   if (mergedCommentIds.length > 0) {
     const latestCommentId = mergedCommentIds[mergedCommentIds.length - 1];
@@ -2628,10 +2646,7 @@ export async function buildPaperclipWakePayload(input: {
   let truncated = false;
   let missingCommentCount = 0;
   const cutExistingIds: string[] = [];
-  const safeContinuationSummary =
-    continuationSummary && !input.exposeLowTrustRaw
-      ? redactQuarantinedBodyForHigherTrust(continuationSummary)
-      : continuationSummary;
+  const safeContinuationSummary = continuationSummary;
 
   for (let index = commentIds.length - 1; index >= 0; index -= 1) {
     const commentId = commentIds[index];
@@ -2656,10 +2671,7 @@ export async function buildPaperclipWakePayload(input: {
     }
 
     const deletedAt = row.deletedAt ?? null;
-    const safeRow =
-      deletedAt || input.exposeLowTrustRaw
-        ? row
-        : sanitizeQuarantinedCommentForHigherTrust(row);
+    const safeRow = row;
     const fullBody = deletedAt ? "" : row.origin === "fast_response" ? `[Paperclip acknowledgement; not agent work] ${safeRow.body}` : safeRow.body;
     const body =
       fullBody.length > allowedBodyChars
@@ -2701,10 +2713,7 @@ export async function buildPaperclipWakePayload(input: {
     .slice(0, MAX_WAKE_CUT_COMMENT_IDS);
 
   const attachmentCommentIds = comments.flatMap((comment) =>
-    typeof comment.id === "string" &&
-    comment.deletedAt === null &&
-    (input.exposeLowTrustRaw ||
-      !isLowTrustQuarantined(comment.sourceTrust as SourceTrustMetadata | null))
+    typeof comment.id === "string" && comment.deletedAt === null
       ? [comment.id]
       : [],
   );
@@ -2982,8 +2991,18 @@ export async function buildPaperclipWakePayload(input: {
   const resolvedExecutionContinuation = input.executionContinuationPromise
     ? await input.executionContinuationPromise
     : (input.contextSnapshot.executionContinuation ?? null);
+  const history = parseObject(resolvedExecutionContinuation);
+  const resumeDelta = parseObject(history.resumeDelta);
+  const commentGuidanceBoundaries = externalChatProvider === "github"
+    ? githubCommentGuidanceBoundaries([
+        ...comments,
+        ...(Array.isArray(history.messages) ? history.messages : []),
+        ...(Array.isArray(resumeDelta.messages) ? resumeDelta.messages : []),
+      ])
+    : {};
   const payload = {
     reason: readNonEmptyString(input.contextSnapshot.wakeReason),
+    ...(Object.keys(commentGuidanceBoundaries).length ? { commentGuidanceBoundaries } : {}),
     addressedInteraction,
     executionContinuation: resolvedExecutionContinuation ?? null,
     chatCompletionUpdates: input.contextSnapshot.chatCompletionUpdates ?? null,
@@ -3133,6 +3152,8 @@ export async function buildPaperclipWakePayload(input: {
     executionStage:
       Object.keys(executionStage).length > 0 ? executionStage : null,
     taskWatchdog: (input.contextSnapshot.taskWatchdog ?? null) as unknown,
+    taskTimer: (input.contextSnapshot.taskTimer ?? null) as unknown,
+    taskTimers: (input.contextSnapshot.taskTimers ?? null) as unknown,
     skillTest: (input.contextSnapshot.paperclipSkillTest ?? null) as unknown,
     continuationSummary: safeContinuationSummary
       ? {

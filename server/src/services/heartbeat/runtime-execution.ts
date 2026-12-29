@@ -45,6 +45,7 @@ import { recordLegacyWorkspaceRestoreFailure } from "../legacy-execution-recover
 import { configuredEnvironmentProjection } from "../../vendor/paperclip-runner/index.js";
 import { isRemoteSandboxExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { observabilitySecretValues } from "@paperclipai/adapter-utils/agent-observability";
+import { resolveConfiguredRunnerPublicUrl } from "@paperclipai/adapter-utils/runner-connectivity";
 import { buildAgentIdentityEnv } from "@paperclipai/adapter-utils/server-utils";
 import { externalObjectService } from "../external-objects.js";
 import { isAgentDirectoryCopy } from "../agent-directory-working-copies.js";
@@ -798,6 +799,7 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
             );
             return executePaperclipNativeSession({
               responsibilitiesEnabled: context.paperclipResponsibilitiesEnabled === true,
+              installableRoutinesEnabled: context.paperclipInstallableRoutinesEnabled === true,
               codeModeEnabled: context.paperclipCodeModeEnabled === true,
               interactiveDecisionViewsEnabled: context.paperclipInteractiveDecisionViewsEnabled === true,
               db,
@@ -906,8 +908,19 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               runnerIngressAuthorized: isRunnerIngressAuthorized(
                 nativeRuntimeResolution,
               ),
-              runnerPublicUrl:
-                runtimeEnv.PAPERCLIP_RUNNER_PUBLIC_URL?.trim() || null,
+              runnerPublicUrl: resolveConfiguredRunnerPublicUrl({
+                env: {
+                  PAPERCLIP_RUNNER_PUBLIC_URL:
+                    "PAPERCLIP_RUNNER_PUBLIC_URL" in runtimeEnv
+                      ? runtimeEnv.PAPERCLIP_RUNNER_PUBLIC_URL
+                      : process.env.PAPERCLIP_RUNNER_PUBLIC_URL,
+                  PAPERCLIP_PUBLIC_URL:
+                    "PAPERCLIP_PUBLIC_URL" in runtimeEnv
+                      ? runtimeEnv.PAPERCLIP_PUBLIC_URL
+                      : process.env.PAPERCLIP_PUBLIC_URL,
+                },
+                target: executionTarget,
+              }),
               runnerCaBundlePath:
                 runtimeEnv.PAPERCLIP_RUNNER_CA_BUNDLE_PATH?.trim() ||
                 null,

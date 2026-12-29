@@ -45,6 +45,7 @@ import { materializeNativeInteractionResponses } from "../services/native-runtim
 import { toolAccessService } from "../services/tool-access.js";
 import { toolAccessPolicyService } from "../services/tool-access-policy.js";
 import { connectionIntentService } from "../services/connection-intents.js";
+import { grantConnectionAgentTools } from "../services/connection-agent-access.js";
 import { connectionManagementService, createCapabilityProbeScope } from "../services/connection-management.js";
 import { resolveManagedGitHubIdentitySelection } from "../services/git-credentials.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
@@ -276,7 +277,7 @@ describeEmbeddedPostgres("connectionIntentService", () => {
     const previous = await settings.getExperimental();
     const service = connectionIntentService(db);
     try {
-      await settings.updateExperimental({ enableChatConnectors: false, enableGitHubReviewBots: false });
+      await settings.updateExperimental({ enableChatConnectors: false });
       expect((await service.search(claims, "github")).results).toEqual(expect.arrayContaining([
         expect.objectContaining({ service: "github-code-review-bot" }),
         expect.objectContaining({ service: "github" }),
@@ -2361,6 +2362,263 @@ describeEmbeddedPostgres("connectionIntentService", () => {
     });
     const toolOnlyGrant = await connectionIntentService(db).search(unauthClaims, "boundless");
     expect(toolOnlyGrant.results.find((item) => item.service === "boundless")?.savedConnections).toBeUndefined();
+  });
+
+  it("rejects company-wide connections for low-trust agents with dedicated-connection guidance and allows a second dedicated connection", async () => {
+    const f = await accessFixture("plain");
+    const access = toolAccessService(db);
+
+    // Mark the requesting agent as low_trust_review.
+    await db
+      .update(agents)
+      .set({
+        permissions: {
+          trustPreset: "low_trust_review",
+          authorizationPolicy: {
+            trustPreset: "low_trust_review",
+            reviewPreset: { id: "low_trust_review", version: 1, rawOutputDisposition: "quarantine" },
+            trustBoundary: { companyId: f.company.id, mode: "low_trust_review", issueIds: [f.issue.id] },
+          },
+        },
+      })
+      .where(eq(agents.id, f.agent.id));
+
+    // Install the first Plain connection company-wide ("Any agent").
+    await access.finishGalleryAppConnection(f.company.id, f.connection.id, {
+      enabledCatalogEntryIds: f.catalog.map((tool) => tool.id),
+      askFirstCatalogEntryIds: [],
+      access: "all_agents",
+    }, { actorType: "user", actorId: "grant-user" });
+
+    // 1. Explicitly targeting the company-wide connectionId fails with clear guidance,
+    //    and a normal connection_request must NOT build a dead-end accessRequest card.
+    await expect(
+      f.service.request(f.claims, "plain", { connectionId: f.connection.id }),
+    ).rejects.toMatchObject({
+      status: 409,
+      message: "You can't grant a low-trust agent access to a company-wide connection. Instead, create a dedicated Plain connection and assign it explicitly to this agent.",
+    });
+
+    const req = await f.service.request(f.claims, "plain");
+    expect(req.state).toBe("needs_user_action");
+    const loaded = await f.service.loadIntent(req.interactionId!);
+    expect(loaded.interaction.payload.accessRequest).toBeUndefined();
+
+    // 2. setupOptions must signal requestedAgentLowTrust and exclude the company-wide connection.
+    const setupOpts = await f.service.setupOptions(req.interactionId!, { canManageOrganizationGrant: true });
+    expect(setupOpts.requestedAgentLowTrust).toBe(true);
+    expect(setupOpts.existingConnections).toEqual([]);
+
+    // 3. updatePhase must refuse selecting all_agents audience for a low-trust requester.
+    await expect(
+      f.service.updatePhase(req.interactionId!, "authorizing", "grant-user", {
+        canManageOrganizationGrant: true,
+        setupAccess: { connectionId: f.connection.id, access: "all_agents" },
+      }),
+    ).rejects.toMatchObject({
+      status: 409,
+      message: "You can't grant a low-trust agent access to a company-wide connection. Instead, create a dedicated Plain connection and assign it explicitly to this agent.",
+    });
+
+    // 4. Attempting to complete against the company-wide connection fails with the clear message.
+    await expect(
+      f.service.complete(req.interactionId!, f.connection.id, "grant-user", { canManageOrganizationGrant: true }),
+    ).rejects.toMatchObject({
+      status: 409,
+      message: "You can't grant a low-trust agent access to a company-wide connection. Instead, create a dedicated Plain connection and assign it explicitly to this agent.",
+    });
+
+    // 5. Creating a second dedicated Plain connection (not installed company-wide) works end-to-end:
+    //    setupOptions surfaces ONLY the dedicated connection, complete() assigns it to the low-trust
+    //    agent, and standard agents continue using the original company-wide Plain connection.
+    const [dedicatedConn] = await db.insert(toolConnections).values({
+      companyId: f.company.id,
+      applicationId: f.connection.applicationId,
+      name: "Plain (Support)",
+      uid: `plain-dedicated-${randomUUID()}`,
+      connectionPurpose: "tool",
+      transport: "mcp_remote",
+      authKind: "oauth",
+      credentialPolicy: "shared",
+      healthStatus: "ok",
+      status: "active",
+      enabled: true,
+      config: { sourceTemplateKey: "plain", url: "https://mcp.plain.com/" },
+    }).returning();
+    await db.insert(connectionGrants).values({
+      companyId: f.company.id,
+      connectionId: dedicatedConn!.id,
+      kind: "organization",
+      status: "active",
+      createdByUserId: "grant-user",
+    });
+    const [dedicatedTool] = await db.insert(toolCatalogEntries).values({
+      companyId: f.company.id,
+      applicationId: f.connection.applicationId,
+      connectionId: dedicatedConn!.id,
+      name: "getThreads",
+      toolName: "getThreads",
+      entryKind: "tool",
+      status: "active",
+      riskLevel: "read",
+      versionHash: "v1",
+    }).returning();
+    await access.finishGalleryAppConnection(f.company.id, dedicatedConn!.id, {
+      enabledCatalogEntryIds: [dedicatedTool!.id],
+      askFirstCatalogEntryIds: [],
+      access: { agentIds: [] },
+    }, { actorType: "user", actorId: "grant-user" });
+
+    const setupOptsWithDedicated = await f.service.setupOptions(req.interactionId!, { canManageOrganizationGrant: true });
+    expect(setupOptsWithDedicated.existingConnections.map((c) => c.id)).toEqual([dedicatedConn!.id]);
+
+    const completed = await f.service.complete(req.interactionId!, dedicatedConn!.id, "grant-user", { canManageOrganizationGrant: true });
+    expect(completed.status).toBe("accepted");
+    expect(completed.result).toMatchObject({ outcome: "connected", connectionId: dedicatedConn!.id });
+
+    // Low-trust agent resolves the dedicated connection; standard agent resolves the company-wide connection.
+    await expect(f.service.usableConnectionForAgent({
+      companyId: f.company.id,
+      agentId: f.agent.id,
+      responsibleUserId: "grant-user",
+      serviceSlug: "plain",
+    })).resolves.toMatchObject({ id: dedicatedConn!.id });
+    await expect(f.service.usableConnectionForAgent({
+      companyId: f.company.id,
+      agentId: f.otherAgent.id,
+      responsibleUserId: "grant-user",
+      serviceSlug: "plain",
+    })).resolves.toMatchObject({ id: f.connection.id });
+
+    // 6. A pre-existing accessRequest card targeting the company-wide connection
+    //    also fails with the dedicated-connection message rather than a generic policy block.
+    const staleAccessCard = await issueThreadInteractionService(db).createConnectionIntent(f.issue, {
+      payload: {
+        version: 1,
+        serviceSlug: "plain",
+        serviceName: "Plain",
+        requestingAgentId: f.agent.id,
+        requestingAgentName: f.agent.name,
+        phase: "requested",
+        accessRequest: {
+          connectionId: f.connection.id,
+          connectionName: f.connection.name,
+          tools: [{
+            catalogEntryId: f.catalog[0]!.id,
+            toolName: f.catalog[0]!.toolName,
+            versionHash: f.catalog[0]!.versionHash,
+            permission: "allowed",
+          }],
+        },
+      },
+      sourceRunId: f.claims.run_id,
+      addresseeUserId: "grant-user",
+      idempotencyKey: randomUUID(),
+    });
+    await expect(
+      f.service.complete(staleAccessCard.id, f.connection.id, "grant-user", { canManageOrganizationGrant: true }),
+    ).rejects.toMatchObject({
+      status: 409,
+      message: "You can't grant a low-trust agent access to a company-wide connection. Instead, create a dedicated Plain connection and assign it explicitly to this agent.",
+    });
+
+    // 7. Direct grantConnectionAgentTools without an agent install distinguishes
+    //    deny_connection_not_installed from an explicit blocking policy.
+    await expect(
+      grantConnectionAgentTools(db, {
+        connection: f.connection,
+        agentId: f.agent.id,
+        userId: "grant-user",
+        tools: [{
+          catalogEntryId: f.catalog[0]!.id,
+          toolName: f.catalog[0]!.toolName,
+          versionHash: f.catalog[0]!.versionHash,
+          permission: "allowed",
+        }],
+        context: { issueId: f.issue.id, projectId: null },
+      }),
+    ).rejects.toMatchObject({
+      status: 409,
+      message: "This connection is not installed for this agent. Assign a dedicated connection explicitly to this agent before granting tool access.",
+    });
+  });
+
+  it("enforces dedicated-connection rules for standard agents under task-scoped or run-scoped low_trust_review", async () => {
+    const f = await accessFixture("plain");
+    const access = toolAccessService(db);
+
+    await access.finishGalleryAppConnection(f.company.id, f.connection.id, {
+      enabledCatalogEntryIds: f.catalog.map((tool) => tool.id),
+      askFirstCatalogEntryIds: [],
+      access: "all_agents",
+    }, { actorType: "user", actorId: "grant-user" });
+
+    // Standard agent running with ONLY a run-scoped low_trust_review executionPolicy:
+    // must NOT report the company-wide connection as ready, must exclude it from setupOptions,
+    // and must reject all_agents audience and company-wide completion.
+    await db
+      .update(heartbeatRuns)
+      .set({
+        contextSnapshot: {
+          issueId: f.issue.id,
+          executionPolicy: {
+            mode: "normal",
+            commentRequired: false,
+            stages: [],
+            authorizationPolicy: {
+              trustPreset: "low_trust_review",
+              reviewPreset: { id: "low_trust_review", version: 1, rawOutputDisposition: "quarantine" },
+              trustBoundary: { companyId: f.company.id, mode: "low_trust_review", issueIds: [f.issue.id] },
+            },
+          },
+        },
+      })
+      .where(eq(heartbeatRuns.id, f.claims.run_id));
+
+    const runReq = await f.service.request(f.claims, "plain");
+    expect(runReq.state).toBe("needs_user_action");
+    expect((await f.service.loadIntent(runReq.interactionId!)).interaction.payload.accessRequest).toBeUndefined();
+    const runOpts = await f.service.setupOptions(runReq.interactionId!, { canManageOrganizationGrant: true });
+    expect(runOpts.requestedAgentLowTrust).toBe(true);
+    expect(runOpts.existingConnections).toEqual([]);
+    await expect(
+      f.service.updatePhase(runReq.interactionId!, "authorizing", "grant-user", {
+        canManageOrganizationGrant: true,
+        setupAccess: { connectionId: f.connection.id, access: "all_agents" },
+      }),
+    ).rejects.toMatchObject({ status: 409 });
+    await expect(
+      f.service.complete(runReq.interactionId!, f.connection.id, "grant-user", { canManageOrganizationGrant: true }),
+    ).rejects.toMatchObject({
+      status: 409,
+      message: "You can't grant a low-trust agent access to a company-wide connection. Instead, create a dedicated Plain connection and assign it explicitly to this agent.",
+    });
+
+    // Clear run policy and instead apply task-scoped low_trust_review on the issue:
+    // request() must still return needs_user_action (never ready via company-wide install).
+    await db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issue.id } }).where(eq(heartbeatRuns.id, f.claims.run_id));
+    await db
+      .update(issues)
+      .set({
+        executionPolicy: {
+          mode: "normal",
+          commentRequired: false,
+          stages: [],
+          authorizationPolicy: {
+            trustPreset: "low_trust_review",
+            reviewPreset: { id: "low_trust_review", version: 1, rawOutputDisposition: "quarantine" },
+            trustBoundary: { companyId: f.company.id, mode: "low_trust_review", issueIds: [f.issue.id] },
+          },
+        },
+      })
+      .where(eq(issues.id, f.issue.id));
+
+    const taskReq = await f.service.request(f.claims, "plain");
+    expect(taskReq.state).toBe("needs_user_action");
+    expect((await f.service.loadIntent(taskReq.interactionId!)).interaction.payload.accessRequest).toBeUndefined();
+    const taskOpts = await f.service.setupOptions(taskReq.interactionId!, { canManageOrganizationGrant: true });
+    expect(taskOpts.requestedAgentLowTrust).toBe(true);
+    expect(taskOpts.existingConnections).toEqual([]);
   });
 
 });

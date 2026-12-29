@@ -1,4 +1,5 @@
 import { registerHeldPreparationResumer } from "./interrupted-preparation-hold-settlement.js";
+import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
 import { antigravitySwarmQuotaScope } from "./antigravity-swarm.js";
 import { registerCompletedTurnCleanupResumer } from "./native-runtime/completed-turn-cleanup-hold-settlement.js";
@@ -49,7 +50,8 @@ import { heartbeatExternalProvider, nativeRuntimeHasInstructionFilesystem } from
 import { recordLegacyPreparationSettlement, recordLegacyProcessSettlement, recoverLegacyProcessSettlement } from "./heartbeat/legacy-process-settlement.js";
 import { hasStoppedLocalProcessTree, legacyAdapterNeedsLocalProcessSettlement } from "./heartbeat/process-settlement.js";
 import { dotRunnerBroker } from "./dot-runner-broker.js";
-import { withRunExecutionTiming, measureRunPhase, measureWorkspaceSyncPhase, isWorkspaceSyncDetailPhase, drainRunPreparationPhases } from "./execution-preparation-timing.js";
+import { attemptClass, readRunInputClass } from "./heartbeat/run-history.js";
+import { recordRunHistory, withRunExecutionTiming, measureRunPhase, measureWorkspaceSyncPhase, isWorkspaceSyncDetailPhase, drainRunPreparationPhases } from "./execution-preparation-timing.js";
 import { createHeartbeatPreparationTiming } from "./heartbeat/preparation-timing.js";
 import { beginRunStartupStages, endRunStartup, finishRunStartupStages } from "./run-startup-stage.js";
 import { createHeartbeatInstructionCopyRelease, createHeartbeatInstructionWorkingCopy } from "./heartbeat/instruction-working-copy.js";
@@ -436,6 +438,7 @@ import {
   clearPrefetchedPluginTaskDescriptionForRun,
   dispatchNativeSessionResumptions,
   prefetchLiveAppsForRun,
+  hasIdleWarmPluginTaskSession,
   prefetchPluginTaskDescriptionForRun,
   prepareIdleWarmNativeSessionsForSleep,
   NativeCancellationPendingRecoveryError,
@@ -483,9 +486,11 @@ import {
 } from "./agent-task-run-telemetry.js";
 import { reportRunFailure } from "./run-failure-report.js";
 import {
+  REVIEWED_CHAT_BINDING_NOT_READY,
   ReviewedChatBindingDeniedError,
   type ReviewedChatBindingDenialReason,
 } from "./reviewed-chat-binding-diagnostics.js";
+import { deferResumedRunForReviewedChatBinding } from "./heartbeat/reviewed-chat-binding-wait.js";
 
 import { collectRunFailureSecretValues, type RunFailureReportOptions } from "./run-failure-diagnostics.js";
 import { companySkillService } from "./company-skills.js";
@@ -1109,7 +1114,8 @@ export function heartbeatService(
       // differs from the synchronous budget check below.
       if (outcome && result.outcome === "retry_exhausted") outcome.retryExhausted = true;
       if (outcome && result.outcome === "not_scheduled" && "errorCode" in result
-        && result.errorCode === "continuation_user_authorization_missing") outcome.continuationRefused = true;
+        && (result.errorCode === "continuation_user_authorization_missing"
+          || result.errorCode === "non_retryable_preflight_failure")) outcome.continuationRefused = true;
       return result.outcome === "scheduled" ? result.run : null;
     },
     // Mirrors scheduleBoundedRetryForRun's transient budget check: a failed
@@ -2104,6 +2110,10 @@ export function heartbeatService(
       run = claimed;
     }
 
+    const admittedRun = run;
+    recordRunHistory(runId, attemptClass(admittedRun, Boolean(runOptions.nativeRestartRecovery || runOptions.nativeResumeClaim)),
+      () => readRunInputClass(db, admittedRun));
+
     const releaseInstructionCopy = createHeartbeatInstructionCopyRelease(run, instructionCopies, appendRunEvent);
 
     if (
@@ -2318,7 +2328,7 @@ export function heartbeatService(
       const [loadedAgent, conversationIdentity] = await Promise.all([
         initialAttempt.prefetchedAgent
           ? Promise.resolve(initialAttempt.prefetchedAgent)
-          : timePreparation("agent_read", () => getAgent(run.agentId)),
+          : timePreparation("agent_read", () => retryIdempotentDatabaseOperation(() => getAgent(run.agentId))),
         initialAttempt.conversationIdentity !== undefined
           ? Promise.resolve(initialAttempt.conversationIdentity)
           : dispatchIssueId && !resumingAdmittedConversationTurn
@@ -2642,7 +2652,7 @@ export function heartbeatService(
       const externalProvider = heartbeatExternalProvider({ run, agent }) ?? providerApiPlacement?.provider;
       const contextProjectId = readNonEmptyString(context.projectId);
       const loadProjectContext = async (projectId: string | null | undefined) => projectId
-        ? await timePreparation("project_context", () => db
+        ? await timePreparation("project_context", () => retryIdempotentDatabaseOperation(() => db
             .select({
               id: projects.id,
               executionWorkspacePolicy: projects.executionWorkspacePolicy,
@@ -2669,7 +2679,7 @@ export function heartbeatService(
                 eq(projects.companyId, agent.companyId),
               ),
             )
-            .then((rows) => rows[0] ?? null))
+            .then((rows) => rows[0] ?? null)))
         : null;
       const savedRouterInput = parseObject(parseObject(run.runnerProfileJson).nativeExecutionInput);
       const routerHasPersistedInput = Object.keys(savedRouterInput).length > 0;
@@ -2747,18 +2757,18 @@ export function heartbeatService(
           scope: prefetchScope,
           loadRoutineEnv: () =>
             timePreparation("routine_environment", () =>
-              getRoutineEnvForExecutionIssue(agent.companyId, sourceIssueForPrefetch),
+              retryIdempotentDatabaseOperation(() => getRoutineEnvForExecutionIssue(agent.companyId, sourceIssueForPrefetch)),
             ),
           loadWorkspaceReads: () => readPostCheckoutWorkspaceScope(prefetchScope),
           loadEarlySshAuth:
             !routerHasPersistedInput && !prefetchScope.taskEnvironmentId
               ? () =>
-                  resolveSshAuthenticationBeforeRouting({
+                  retryIdempotentDatabaseOperation(() => resolveSshAuthenticationBeforeRouting({
                     agentDefaultEnvironmentId: agent.defaultEnvironmentId,
                     lowTrustIssueEnvironmentId: null,
                     environmentsSvc,
                     instanceSettings,
-                  })
+                  }))
               : undefined,
         });
         let checkedOutIssue: Awaited<ReturnType<typeof issuesSvc.checkout>> | null = null;
@@ -2875,19 +2885,19 @@ export function heartbeatService(
           reusableCheckoutPrefetch
             ? reusableCheckoutPrefetch.routineEnvPromise
             : timePreparation("routine_environment", () =>
-                getRoutineEnvForExecutionIssue(agent.companyId, issueContext),
+                retryIdempotentDatabaseOperation(() => getRoutineEnvForExecutionIssue(agent.companyId, issueContext)),
               ),
         loadPlanWake: () =>
           issueContext
             ? timePreparation("plan_wake_routing", () =>
-                resolveAcceptedPlanWakeRoutingDecision({
+                retryIdempotentDatabaseOperation(() => resolveAcceptedPlanWakeRoutingDecision({
                   db,
                   companyId: agent.companyId,
                   agentId: agent.id,
                   issueId,
                   acceptedPlanContinuationWake,
                   contextSnapshot: context,
-                }),
+                })),
               )
             : Promise.resolve(null),
         applyPlanWakeBeforeIdentity: applyPlanWakeDecisionToContext,
@@ -2957,10 +2967,10 @@ export function heartbeatService(
             !externalProvider && !boundSourceWorkspace && projectWorkspaceId
               ? executionWorkspaceId
                 ? await timePreparation("workspace_context", () =>
-                    db
+                    retryIdempotentDatabaseOperation(() => db
                       .select({ projectId: projectWorkspaces.projectId })
                       .from(projectWorkspaces)
-                      .where(and(eq(projectWorkspaces.id, projectWorkspaceId), eq(projectWorkspaces.companyId, agent.companyId))),
+                      .where(and(eq(projectWorkspaces.id, projectWorkspaceId), eq(projectWorkspaces.companyId, agent.companyId)))),
                   )
                 : prefetchedWorkspaceSourceRows
               : [];
@@ -2983,11 +2993,13 @@ export function heartbeatService(
               : null);
           const [parsedProjectExecutionWorkspacePolicy, retainedTrust] = await Promise.all([
             workspacePolicyContext?.hasWorkspace
-              ? effectiveProjectWorkspacePolicy(
-                  db,
-                  agent.companyId,
-                  workspacePolicyContext.executionWorkspacePolicy,
-                  workspacePolicyContext.hasGitSource,
+              ? retryIdempotentDatabaseOperation(() =>
+                  effectiveProjectWorkspacePolicy(
+                    db,
+                    agent.companyId,
+                    workspacePolicyContext.executionWorkspacePolicy,
+                    workspacePolicyContext.hasGitSource,
+                  ),
                 )
               : Promise.resolve(sourcelessProjectWorkspacePolicy(workspacePolicyContext?.executionWorkspacePolicy)),
             timePreparation("trust_preset", () =>
@@ -3029,12 +3041,12 @@ export function heartbeatService(
         loadEarlySshAuth: !routerHasPersistedInput && !taskEnvironmentId
           ? () =>
               reusableCheckoutPrefetch?.earlySshAuthPromise ??
-              resolveSshAuthenticationBeforeRouting({
+              retryIdempotentDatabaseOperation(() => resolveSshAuthenticationBeforeRouting({
                 agentDefaultEnvironmentId: agent.defaultEnvironmentId,
                 lowTrustIssueEnvironmentId: null,
                 environmentsSvc,
                 instanceSettings,
-              })
+              }))
           : undefined,
       });
       const {
@@ -3123,11 +3135,11 @@ export function heartbeatService(
         ? null
         : !taskEnvironmentId
           ? earlySshAuth
-          : await resolveSshAuthenticationBeforeRouting({
+          : await retryIdempotentDatabaseOperation(() => resolveSshAuthenticationBeforeRouting({
               agentDefaultEnvironmentId: agent.defaultEnvironmentId,
               lowTrustIssueEnvironmentId: trustPreset.kind === "low_trust_review" ? taskEnvironmentId : null,
               environmentsSvc, instanceSettings,
-            });
+            }));
       // A task that names its own environment left the usage-limit check
       // undecided before workspace preparation. Its account is known now.
       if (taskEnvironmentId && !routerHasPersistedInput && await deferRunForProviderLimit(run, agent, {
@@ -3550,9 +3562,10 @@ export function heartbeatService(
         executionTarget?.kind === "remote" &&
         executionTarget.transport === "sandbox" &&
         executionTarget.runnerTask &&
-        executionTarget.sandboxLeaseAcquisition?.outcome === "created" &&
-        typeof executionTarget.sandboxLeaseAcquisition.providerLeaseId === "string" &&
+        typeof executionTarget.sandboxLeaseAcquisition?.providerLeaseId === "string" &&
         executionTarget.sandboxLeaseAcquisition.providerLeaseId.length > 0 &&
+        (executionTarget.sandboxLeaseAcquisition.outcome === "created" ||
+          hasIdleWarmPluginTaskSession(executionTarget.sandboxLeaseAcquisition.providerLeaseId)) &&
         !activeEnvironmentLease?.pluginTaskDescription &&
         !runOptions.nativeRestartRecovery &&
         !runOptions.nativeLeaseOwner &&
@@ -4213,6 +4226,7 @@ export function heartbeatService(
               managedAiRuntime,
               codeModeEnabled: context.paperclipCodeModeEnabled === true,
               interactiveDecisionViewsEnabled: context.paperclipInteractiveDecisionViewsEnabled === true,
+              installableRoutinesEnabled: context.paperclipInstallableRoutinesEnabled === true,
             },
             recovery: runOptions,
             trace: { providerTraceRequested, providerTraceCapture },
@@ -4490,13 +4504,16 @@ export function heartbeatService(
         if (err instanceof NativeCancellationPendingRecoveryError) {
           await preserveNativeWorkspaceOnFailure();
           // A fresh attempt that never entered dispatch had no provider work and
-          // no other controller, so it settles the recorded Stop itself. A
-          // restart-recovery or reattach attempt may still have a live remote
-          // runner; it keeps waiting for that owner's acknowledgement.
+          // no other controller, so it settles the recorded Stop itself. So does
+          // an attempt whose startup the Stop aborted before any provider turn,
+          // while this process still coordinates the run. A restart-recovery or
+          // reattach attempt may still have a live remote runner; it keeps
+          // waiting for that owner's acknowledgement.
           await cancelRunInternal(
             run.id,
             "Recovered durable native run cancellation",
-            { nativeStopRecovery: { exitedBeforeDispatch: !nativeDispatchMayHaveStarted() } },
+            { nativeStopRecovery: { exitedBeforeDispatch: !nativeDispatchMayHaveStarted(),
+              exitedBeforeProviderTurn: err.beforeProviderTurn } },
           );
           return;
         }
@@ -4713,6 +4730,19 @@ export function heartbeatService(
             );
           },
         );
+      } else if (!preparationHandedOff() && !legacyAdapterEntered && !nativeDispatchStarted
+        && await deferResumedRunForReviewedChatBinding(db, {
+          run, error: outerErr, leaseOwner: runOptions.nativeLeaseOwner, restartRecovery: runOptions.nativeRestartRecovery,
+          schedule: (runId, retryAt, mode) => scheduleNativeSessionResumeDispatch(runId, retryAt, mode),
+          record: retryAt => appendRunEvent(run, { eventType: "lifecycle", stream: "system", level: "info",
+            message: "The chat conversation for this run is not confirmed yet; this run checks again shortly",
+            payload: { retryReasonCode: REVIEWED_CHAT_BINDING_NOT_READY, nextAttemptAt: retryAt.toISOString() } }),
+        }).catch(error => {
+          logger.warn({ err: error, runId: run.id }, "reviewed chat resume wait could not be scheduled; failing the run");
+          return "refused" as const;
+        }) === "deferred") {
+        // The same run re-proves its chat binding on the next claim; no provider work started.
+        nativeSessionResumeScheduled = true;
       } else if (!(await leaveToNextController(outerErr))) {
         const cancelledBeforeDispatch =
           !legacyAdapterEntered &&

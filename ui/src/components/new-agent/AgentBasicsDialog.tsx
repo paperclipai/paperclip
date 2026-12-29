@@ -100,7 +100,6 @@ export function AgentBasicsDialog({
   setupAgentId,
   initialStep,
   onInvite,
-  onHireFoundry,
 }: {
   open: boolean;
   onClose: () => void;
@@ -111,7 +110,6 @@ export function AgentBasicsDialog({
   setupAgentId?: string;
   initialStep?: AgentBasicsStep;
   onInvite?: () => void;
-  onHireFoundry?: () => void;
 }) {
   const id = useId();
   const { selectedCompanyId: companyId } = useCompany();
@@ -160,7 +158,6 @@ export function AgentBasicsDialog({
     candidate: antigravityCandidate,
     available: antigravityAvailable,
   } = getAntigravityAvailability(adapters, {
-    cloud,
     harnessPolicy,
     requireQualifiedOrCandidate: false,
   });
@@ -168,11 +165,11 @@ export function AgentBasicsDialog({
     Boolean(nativeRunner) &&
     (!nativeRunner?.supportedAdapters || nativeRunner.supportedAdapters.includes(harness));
   const copilotAvailable =
-    (!cloud || harnessPolicy.isCloudRunnerProviderAllowed("copilot")) &&
+    harnessPolicy.isCloudRunnerProviderAllowed("copilot") &&
     wrapperSupports("copilot_runtime") &&
     PAPERCLIP_RUNNER_ACPX_PROFILES.some((profile) => profile.value === "copilot" && profile.qualified);
   const kimiAvailable =
-    (!cloud || harnessPolicy.isCloudRunnerProviderAllowed("kimi")) &&
+    harnessPolicy.isCloudRunnerProviderAllowed("kimi") &&
     wrapperSupports("kimi_local") &&
     PAPERCLIP_RUNNER_ACPX_PROFILES.some((profile) => profile.value === "kimi" && profile.qualified);
   const choices = useMemo(
@@ -184,7 +181,6 @@ export function AgentBasicsDialog({
           adapter.supportedRunners?.length !== 0 &&
           adapter.type !== "paperclip_runner" &&
           isNewAgentAdapterAllowed(adapter.type, {
-            cloud,
             harnessPolicy,
             nativeRunnerEnabled: true,
           }) &&
@@ -819,19 +815,15 @@ export function AgentBasicsDialog({
                     onChange={(event) => setName(event.target.value)}
                     className="h-12 text-base"
                   />
-                  {(onInvite || (onHireFoundry && experimental.data?.enableAzureFoundry === true)) && (
-                    <div className="flex flex-wrap items-center gap-4 pt-1">
-                      {onHireFoundry && experimental.data?.enableAzureFoundry === true && (
-                        <Button type="button" variant="link" className="px-0 text-foreground" onClick={onHireFoundry}>
-                          Hire from Microsoft Foundry
-                        </Button>
-                      )}
-                      {onInvite && (
-                        <Button type="button" variant="link" className="px-0 text-muted-foreground" onClick={onInvite}>
-                          Invite an external agent
-                        </Button>
-                      )}
-                    </div>
+                  {onInvite && (
+                    <Button
+                      type="button"
+                      variant="link"
+                      className="px-0 text-muted-foreground"
+                      onClick={onInvite}
+                    >
+                      Invite an external agent
+                    </Button>
                   )}
                 </div>
               ) : (

@@ -125,14 +125,6 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: true,
     selfHostedDefault: true,
   },
-  enableGitHubReviewBots: {
-    title: "GitHub review bots (compatibility)",
-    description:
-      "Deprecated compatibility key. GitHub review bots are always enabled; stored and managed values are ignored.",
-    tier: "managed",
-    cloudDefault: true,
-    selfHostedDefault: true,
-  },
   enableOpenAiDot: {
     title: "OpenAI Dot",
     description: "Add OpenAI Dot as a standalone agent choice with its own experimental opt-in. Requires an authenticated instance with a public HTTPS URL.",
@@ -168,13 +160,6 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
-  enableMemoryConnectors: {
-    title: "Memory connectors (compatibility)",
-    description: "Deprecated compatibility key. Memory connectors are always enabled; stored and managed values are ignored.",
-    tier: "managed",
-    cloudDefault: true,
-    selfHostedDefault: true,
-  },
   enablePaperclipNotebook: {
     title: "Paperclip Notebook",
     description: "Allow Paperclip Notebook connections and publishing through an explicitly enabled instance rollout.",
@@ -188,13 +173,6 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     tier: "managed",
     cloudDefault: false,
     selfHostedDefault: false,
-  },
-  enableDreamdataConnector: {
-    title: "Dreamdata connector (compatibility)",
-    description: "Deprecated compatibility key. The Dreamdata connector is always enabled; stored and managed values are ignored.",
-    tier: "managed",
-    cloudDefault: true,
-    selfHostedDefault: true,
   },
   enableGoogleWorkspaceSelfManagedConnector: {
     title: "Google Workspace Paperclip Closed Beta",
@@ -304,9 +282,17 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     selfHostedDefault: false,
   },
   enableRecords: {
-    title: "Record Databases",
+    title: "Record Databases (compatibility)",
     description:
-      "Show the experimental Record Databases web UI (/records) for browsing and editing typed company databases, Table and Board views, two-way relations, files, and Markdown record pages. Agent APIs, CLI commands, and Runner access remain available when hidden.",
+      "Deprecated compatibility key. Record Databases are always enabled; stored and managed values are ignored.",
+    tier: "managed",
+    cloudDefault: true,
+    selfHostedDefault: true,
+  },
+  enableInstallableRoutines: {
+    title: "Installable routines",
+    description:
+      "Browse and install ready-made routine templates in the Routines Directory, and let agents search and recommend routine templates as inline cards in tasks and chats.",
     tier: "managed",
     cloudDefault: false,
     selfHostedDefault: false,
@@ -318,14 +304,6 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     tier: "managed",
     cloudDefault: true,
     selfHostedDefault: true,
-  },
-  enableSmokeLab: {
-    title: "Smoke Lab",
-    description:
-      "Add the Smoke Lab tab and dashboard card for exercising integration paths against deterministic local fixtures. Private deployments only.",
-    tier: "managed",
-    cloudDefault: false,
-    selfHostedDefault: false,
   },
   enableBuiltInAgents: {
     title: "Built-in Agents",
@@ -342,18 +320,9 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     cloudDefault: false,
     selfHostedDefault: false,
   },
-  enableSummaries: {
-    title: "Summaries (compatibility)",
-    description:
-      "Deprecated compatibility key. Summaries have been removed; stored and managed values are ignored.",
-    tier: "managed",
-    cloudDefault: false,
-    selfHostedDefault: false,
-  },
-  enableDecisions: {
-    title: "Decisions (compatibility)",
-    description:
-      "Deprecated compatibility key. The Decisions sidebar link is retired; stored values are ignored.",
+  enableThreeColumnDecisionInbox: {
+    title: "3-column decision inbox",
+    description: "Show navigation, the decision list and the selected card side by side. On smaller screens, open one decision at a time.",
     tier: "preference",
     cloudDefault: false,
     selfHostedDefault: false,
@@ -408,7 +377,7 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
   enablePaperclipDeveloperMode: {
     title: "Paperclip Developer Mode",
     description:
-      "Show internal Paperclip maintainer tools and observability links, including Honeycomb trace queries on run pages.",
+      "Show internal Paperclip maintainer tools and observability links on run pages.",
     tier: "preference",
     cloudDefault: false,
     selfHostedDefault: false,
@@ -488,7 +457,7 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
   enableCloudTrialInference: {
     title: "Cloud starter inference",
     description:
-      "Lets new Cloud workspaces start their first agent right away (OpenCode / GPT-6 Luna via server proxy) before asking the user to connect a model provider.",
+      "Lets new workspaces start their first agent right away via an authorized starter-inference plugin before asking the user to connect a model provider.",
     tier: "managed",
     cloudDefault: false,
     selfHostedDefault: false,
@@ -497,6 +466,22 @@ export const INSTANCE_FEATURE_CATALOG: Record<InstanceFeatureKey, FeatureCatalog
     title: "Code Mode",
     description:
       "Expose the sandboxed run_paperclip_script tool to Paperclip Runner agents so they can compose multiple Paperclip and connector tool calls, filter payloads, and reduce results in a single JavaScript step.",
+    tier: "managed",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
+  enableDottasRightTask: {
+    title: "Dotta's Right Task",
+    description:
+      "Render tasks opened in the right side panel with the full task view (header, thread, and bottom-aligned composer), an Open task button up top, and in-panel breadcrumb drill-down for documents, files, properties, and nested tasks.",
+    tier: "preference",
+    cloudDefault: false,
+    selfHostedDefault: false,
+  },
+  enableTeams: {
+    title: "Teams",
+    description:
+      "Show the Teams settings page and allow selecting teams alongside people and agents when sharing private record databases, projects, and tasks.",
     tier: "managed",
     cloudDefault: false,
     selfHostedDefault: false,

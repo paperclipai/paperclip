@@ -82,7 +82,7 @@ import { isTransientLockContention, postgresErrorCode } from "../transient-lock-
 import { pendingBudgetRunCancellationPredicate, pendingBudgetRunIdsForScopeQuery } from "./budget-cancellation.js";
 import { notifyBudgetStopsSettled } from "../budget-resume-continuation.js";
 import { withBudgetSpan } from "../budget-tracing.js";
-import { captureException } from "../../sentry.js";
+import { reportServerError } from "../../error-reporter.js";
 import { randomUUID } from "node:crypto";
 import {
   and,
@@ -285,10 +285,13 @@ export async function cancelHeartbeatNativeRun(input: {
   cancellationRequestId?: string;
   /** See CancelRunOptions.nativeStopRecovery. */
   localExecutorExitedBeforeDispatch?: boolean;
+  /** See CancelRunOptions.nativeStopRecovery. */
+  localExecutorExitedBeforeProviderTurn?: boolean;
   cancel?: (
     runId: string,
     reason: string,
-    options: { db: Db; scope: "run"; cancellationRequestId?: string; localExecutorExitedBeforeDispatch?: boolean },
+    options: { db: Db; scope: "run"; cancellationRequestId?: string; localExecutorExitedBeforeDispatch?: boolean;
+      localExecutorExitedBeforeProviderTurn?: boolean },
   ) => Promise<{ decision: unknown | null; auditId: string | null }>;
 }) {
   if (input.runtimeMode !== "native") {
@@ -299,6 +302,7 @@ export async function cancelHeartbeatNativeRun(input: {
     scope: "run" as const,
     ...(input.cancellationRequestId ? { cancellationRequestId: input.cancellationRequestId } : {}),
     ...(input.localExecutorExitedBeforeDispatch ? { localExecutorExitedBeforeDispatch: true } : {}),
+    ...(input.localExecutorExitedBeforeProviderTurn ? { localExecutorExitedBeforeProviderTurn: true } : {}),
   };
   const cancellation = input.cancel
     ? await input.cancel(input.runId, input.reason, options)
@@ -760,9 +764,11 @@ export type CancelRunOptions = {
     terminationGraceMs?: number;
     /** Caller is immediately scheduling an explicit successor path. */
     suppressImmediateRecovery?: boolean;
-    /** Settle a durable Stop. Only a fresh executor that exited before dispatch
-     * can acknowledge it without waiting for another controller. */
-    nativeStopRecovery?: { exitedBeforeDispatch: boolean };
+    /** Settle a durable Stop. Only a fresh executor that exited before dispatch,
+     * or one whose startup the Stop aborted before any provider turn while this
+     * process still coordinates the run, can acknowledge it without waiting for
+     * another controller. */
+    nativeStopRecovery?: { exitedBeforeDispatch: boolean; exitedBeforeProviderTurn?: boolean };
   };
 
 /** The same durable fence protects both individual Stop and budget fan-out.
@@ -2250,6 +2256,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
                   runtimeMode: run.runtimeMode,
                   ...(options.cancellationRequestId ? { cancellationRequestId: options.cancellationRequestId } : {}),
                   ...(options.nativeStopRecovery?.exitedBeforeDispatch ? { localExecutorExitedBeforeDispatch: true } : {}),
+                  ...(options.nativeStopRecovery?.exitedBeforeProviderTurn ? { localExecutorExitedBeforeProviderTurn: true } : {}),
                 });
               } catch (error) {
                 // The durable Stop intent is recorded, but its owner (a native
@@ -2306,7 +2313,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
               // The owned adapter is still settling (for example copying the
               // workspace back) and keeps its Stop proof requirements. Answer
               // this request honestly; report only a Stop that never settles.
-              reportAdapterStopIfUnsettled(control.settled, captureException, stopDiagnostics, control, {
+              reportAdapterStopIfUnsettled(control.settled, reportServerError, stopDiagnostics, control, {
                 stopRequestedAt,
               });
               throw conflict(error.message, { code: "adapter_stop_pending", runId: run.id });

@@ -22,7 +22,11 @@ const base: CompanyMcpSkill = {
 };
 
 let nextId = 1;
-const skill = (overrides: Partial<CompanyMcpSkill>): CompanyMcpSkill => ({ ...base, ...overrides, id: `${base.id.slice(0, -4)}${String(++nextId).padStart(4, "0")}` });
+const skill = (overrides: Partial<CompanyMcpSkill>): CompanyMcpSkill => ({
+  ...base,
+  ...overrides,
+  id: `${base.id.slice(0, -4)}${String(++nextId).padStart(4, "0")}`,
+});
 
 const meta: Meta<typeof ConnectedAppSkillsList> = {
   id: "skills-connectedappskills",
@@ -36,8 +40,14 @@ const meta: Meta<typeof ConnectedAppSkillsList> = {
       boundary: "fixtures",
     },
   },
-  decorators: [(Story) => <div className="max-w-3xl"><Story /></div>],
-  args: { onPreview: () => undefined, onApprove: () => undefined, onDecline: () => undefined },
+  decorators: [(Story) => <div className="mx-auto max-w-4xl"><Story /></div>],
+  args: {
+    showEmptyState: true,
+    initialVisibleCount: 25,
+    onPreview: () => undefined,
+    onApprove: () => undefined,
+    onDecline: () => undefined,
+  },
 };
 export default meta;
 
@@ -46,26 +56,69 @@ type Story = StoryObj<typeof ConnectedAppSkillsList>;
 /** A new skill from an app, waiting for the board. */
 export const NeedsReview: Story = { args: { skills: [base] } };
 
-/** Every state the board can meet, including the declined-by-default dynamic skill. */
+/** Every state the board can meet, grouped into Needs review and Reviewed with status filters. */
 export const AllStates: Story = {
   args: {
     skills: [
       base,
-      skill({ name: "refunds", appName: "Acme Billing", description: "Process customer refund requests per company policy.", fileCount: 3, totalBytes: 4_120,
-        statusReason: "changed" }),
-      skill({ name: "release-notes", appName: "Linear", description: "Write release notes from the cycle's completed issues.", status: "approved", statusReason: null,
-        requestedTools: ["Bash(git:*)", "Read"], allowedToolsApproved: false, reviewedAt: "2026-11-12T17:00:00.000Z" }),
-      skill({ name: "daily", appName: "Acme Billing", description: "Assemble today's operational report from live data.", status: "unavailable", statusReason: "dynamic",
-        manifestDigest: null, fileCount: null, totalBytes: null }),
-      skill({ name: "meeting-notes", appName: "Circleback", description: "Turn a meeting into action items.", status: "unavailable", statusReason: "verification_failed" }),
-      skill({ name: "triage", appName: "Linear", description: "Triage new issues.", status: "declined", statusReason: null }),
+      skill({
+        name: "refunds",
+        appName: "Acme Billing",
+        description: "Process customer refund requests per company policy.",
+        fileCount: 3,
+        totalBytes: 4_120,
+        statusReason: "changed",
+      }),
+      skill({
+        name: "release-notes",
+        appName: "Linear",
+        description: "Write release notes from the cycle's completed issues.",
+        status: "approved",
+        statusReason: null,
+        requestedTools: ["Bash(git:*)", "Read"],
+        allowedToolsApproved: false,
+        reviewedAt: "2026-11-12T17:00:00.000Z",
+      }),
+      skill({
+        name: "daily",
+        appName: "Acme Billing",
+        description: "Assemble today's operational report from live data.",
+        status: "unavailable",
+        statusReason: "dynamic",
+        manifestDigest: null,
+        fileCount: null,
+        totalBytes: null,
+      }),
+      skill({
+        name: "meeting-notes",
+        appName: "Circleback",
+        description: "Turn a meeting into action items.",
+        status: "unavailable",
+        statusReason: "verification_failed",
+      }),
+      skill({
+        name: "triage",
+        appName: "Linear",
+        description: "Triage new issues.",
+        status: "declined",
+        statusReason: null,
+      }),
     ],
   },
 };
 
 /** A skill that asks for tool access: the grant is a separate, explicit choice. */
 export const AsksForTools: Story = {
-  args: { skills: [skill({ name: "deploy", appName: "Vercel", description: "Deploy the current branch.", requestedTools: ["Bash(vercel:*)"] })] },
+  args: {
+    skills: [
+      skill({
+        name: "deploy",
+        appName: "Vercel",
+        description: "Deploy the current branch.",
+        requestedTools: ["Bash(vercel:*)"],
+      }),
+    ],
+  },
 };
 
 /** Two apps publish the same name; each keeps its own namespace. */
@@ -82,6 +135,17 @@ export const NameCollision: Story = {
 export const ReadingInstructions: Story = {
   args: {
     skills: [base],
-    preview: { skillId: base.id, manifestDigest: base.manifestDigest!, markdown: "---\nname: hf-cli\ndescription: Hugging Face Hub CLI\n---\n\n# hf CLI\n\nUse `hf download` to fetch a model.\n" },
+    preview: {
+      skillId: base.id,
+      manifestDigest: base.manifestDigest!,
+      markdown: "---\nname: hf-cli\ndescription: Hugging Face Hub CLI\n---\n\n# hf CLI\n\nUse `hf download` to fetch a model.\n",
+    },
+  },
+};
+
+/** Calm empty state on the Review tab when no connected apps have published skills. */
+export const Empty: Story = {
+  args: {
+    skills: [],
   },
 };

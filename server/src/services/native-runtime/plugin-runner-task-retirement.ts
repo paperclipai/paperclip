@@ -3,6 +3,38 @@ import { environmentTaskResultSchema, type PluginEnvironmentTaskResult } from "@
 
 const DEFAULT_RETIRE_STATUS_POLL_BACKOFF_MS = [50, 100, 200, 350, 500] as const;
 const DEFAULT_RETIRE_STOP_TIMEOUT_MS = 15_000;
+const SAME_TASK_RETIREMENT_OPERATIONS = new Set<string>(["stop", "status", "complete"]);
+
+export type PluginRunnerTaskTransport = (
+  operation: unknown,
+  options?: { expectedTaskId?: string },
+) => Promise<unknown>;
+
+export function createSameTaskRetirementTransport(taskId: string) {
+  let activeTransport: PluginRunnerTaskTransport | null = null;
+  return {
+    resolve(operationKind: string, defaultTask: PluginRunnerTaskTransport): PluginRunnerTaskTransport {
+      return activeTransport !== null && SAME_TASK_RETIREMENT_OPERATIONS.has(operationKind)
+        ? activeTransport
+        : defaultTask;
+    },
+    async runWith<T>(
+      retirementTask: { taskId: string; task: PluginRunnerTaskTransport },
+      work: () => Promise<T>,
+    ): Promise<T> {
+      if (retirementTask.taskId !== taskId) {
+        throw new Error("Plugin Runner physical task mismatch for retirement transport");
+      }
+      const previous = activeTransport;
+      activeTransport = retirementTask.task;
+      try {
+        return await work();
+      } finally {
+        activeTransport = previous;
+      }
+    },
+  };
+}
 
 /**
  * Stops a resumed or exited plugin task, polls `status` with bounded backoff
@@ -14,6 +46,7 @@ export async function retireResumedPluginRunnerTask(
   options?: {
     expectedTaskId?: string;
     requireRetainedSession?: boolean;
+    onStoppedState?: (state: Extract<PluginEnvironmentTaskResult, { kind: "status" }>) => void;
     shouldContinue?: () => boolean;
     signal?: AbortSignal;
     pollMs?: number;
@@ -57,6 +90,7 @@ export async function retireResumedPluginRunnerTask(
         : "Plugin Runner status unavailable; reconcile the saved task",
     );
   }
+  options?.onStoppedState?.(stoppedState);
   if (options?.requireRetainedSession && stoppedState.sessionStateAvailable === false) {
     throw new Error("Plugin Runner retained session state is unavailable after stop");
   }

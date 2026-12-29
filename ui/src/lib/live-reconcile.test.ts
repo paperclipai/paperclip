@@ -34,6 +34,8 @@ describe("live reconcile scope", () => {
       queryKeys.agents.list("company-1"),
       ["issues", "comment-inputs", "chat-1", "batch", ["comment-1"]],
       queryKeys.projects.all("company-1"),
+      // Pins change on other clients, so a reconnect recovers a missed event.
+      queryKeys.sidebarPreferences.pinnedNavigation("company-1", "user-1"),
       queryKeys.routines.list("company-1"),
       queryKeys.tools.profiles("company-1"),
       [...queryKeys.tools.profiles("company-1"), "summary"],

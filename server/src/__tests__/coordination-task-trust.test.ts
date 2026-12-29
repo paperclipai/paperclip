@@ -69,7 +69,7 @@ describe("resolveCoordinatedTaskCreateTrustFields", () => {
 
     const result = resolveCoordinatedTaskCreateTrustFields(context, targetProjectId);
     expect(result).toBeDefined();
-    expect(result?.sourceTrust.disposition).toBe("quarantined");
+    expect(result?.visibility).toBe("private");
     const authPolicy = (
       result?.executionPolicy as {
         authorizationPolicy?: {
@@ -115,7 +115,7 @@ describe("resolveCoordinatedTaskCreateTrustFields", () => {
 
     const result = resolveCoordinatedTaskCreateTrustFields(context, teamProjectId);
     expect(result).toBeDefined();
-    expect(result?.sourceTrust.disposition).toBe("quarantined");
+    expect(result?.visibility).toBe("private");
     const authPolicy = (
       result?.executionPolicy as {
         authorizationPolicy?: {

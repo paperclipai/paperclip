@@ -4,9 +4,11 @@ import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { getActorTeamIds, safeTeamUuidSql } from "./authorization-read-scope.js";
 import type { ToolApprovalClaim } from "./tool-approval-execution.js";
 import { and, asc, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import type { PgInsertValue } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
+  companies,
   heartbeatRuns,
   issues,
   principalPermissionGrants,
@@ -16,8 +18,10 @@ import {
   teams,
   toolAccessAuditEvents,
   toolActionRequests,
+  toolApplications,
   toolCatalogEntries,
   toolCallEvents,
+  toolConnections,
   toolInvocations,
   toolMcpGateways,
   toolMcpGatewayTokens,
@@ -55,6 +59,7 @@ import {
   assertAgentReorderDoesNotRelaxRestrictivePolicies,
 } from "./tool-access/agent-policy-relaxation-guard.js";
 import { isUniqueViolation } from "../db-errors.js";
+import { parentRows, writeOwnedWithParentLocks } from "./parent-locked-write.js";
 import {
   effectiveToolProfileBindings,
   isConnectionAccessProfile,
@@ -841,6 +846,14 @@ function riskRank(value: ToolRiskLevel | null): number {
   if (value === "destructive" || value === "high") return 3;
   if (value === "critical") return 4;
   return 0;
+}
+
+function isLowTrustReadOnlyTool(
+  riskLevel: ToolRiskLevel | null,
+  sideEffecting?: boolean,
+): boolean {
+  if (sideEffecting === true) return false;
+  return riskLevel === "read" || riskLevel === "low";
 }
 
 function boolCondition(value: unknown): boolean | null {
@@ -3149,6 +3162,16 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
               { redactionPlan: redaction.redactionPlan, policyExplanation },
             );
           }
+          if (ctx.lowTrust && !isLowTrustReadOnlyTool(ctx.riskLevel, input.request.sideEffecting)) {
+            return decision(
+              "require_approval",
+              "requires_approval_policy",
+              "Low-trust executions require human approval before running write or destructive app tools.",
+              effectiveProfileIds,
+              [policy.id],
+              { redactionPlan: redaction.redactionPlan, policyExplanation },
+            );
+          }
           if (input.consumeRateLimit === true && !options.admittedInvocationId) {
             await recordTrustRuleHit(policy, ctx, redaction);
           }
@@ -3184,6 +3207,16 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         }
         if (policy.policyType === "allow") {
           if (ctx.lowTrust && blockedByConnectionInstall) continue;
+          if (ctx.lowTrust && !isLowTrustReadOnlyTool(ctx.riskLevel, input.request.sideEffecting)) {
+            return decision(
+              "require_approval",
+              "requires_approval_policy",
+              "Low-trust executions require human approval before running write or destructive app tools.",
+              effectiveProfileIds,
+              [policy.id],
+              { redactionPlan: redaction.redactionPlan, policyExplanation },
+            );
+          }
           return decision("allow", "allow_policy", "Tool access allowed by policy.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
         }
       }
@@ -3236,6 +3269,16 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       }
     }
     if (grantedExplicitly) {
+      if (ctx.lowTrust && !isLowTrustReadOnlyTool(ctx.riskLevel, input.request.sideEffecting)) {
+        return decision(
+          "require_approval",
+          "requires_approval_policy",
+          "Low-trust executions require human approval before running write or destructive app tools.",
+          effectiveProfileIds,
+          [],
+          { redactionPlan: redaction.redactionPlan },
+        );
+      }
       return decision("allow", "allow_explicit_grant", "Tool access allowed by explicit grant.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
     }
     if (blockedByConnectionInstall) {
@@ -3247,6 +3290,16 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       ? selectPermittingProfiles(profileState.profiles, profileState.entriesByProfile, ctx).length > 0
       : permittedByProfile;
     if (allowedByProfile) {
+      if (ctx.lowTrust && !isLowTrustReadOnlyTool(ctx.riskLevel, input.request.sideEffecting)) {
+        return decision(
+          "require_approval",
+          "requires_approval_policy",
+          "Low-trust executions require human approval before running write or destructive app tools.",
+          effectiveProfileIds,
+          [],
+          { redactionPlan: redaction.redactionPlan },
+        );
+      }
       return decision("allow", "allow_profile", "Tool access allowed by effective profile.", effectiveProfileIds, [], { redactionPlan: redaction.redactionPlan });
     }
 
@@ -3308,7 +3361,16 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           rateLimitState: accessDecision.rateLimitState ?? null,
         },
       }).returning();
-      const [toolCallEvent] = await db.insert(toolCallEvents).values({
+      const toolCallEventParents = [
+        ...parentRows(heartbeatRuns, [runId]),
+        ...parentRows(agents, [ctx.agentId]),
+        ...parentRows(issues, [ctx.issueId]),
+        ...parentRows(companies, [input.companyId]),
+        ...parentRows(toolConnections, [ctx.connectionId]),
+        ...parentRows(toolApplications, [ctx.applicationId]),
+        ...parentRows(toolCatalogEntries, [ctx.catalogEntryId]),
+      ];
+      const [toolCallEvent] = await writeOwnedWithParentLocks(db, toolCallEventParents, runner => runner.insert(toolCallEvents).values({
         companyId: input.companyId,
         eventType: eventType as typeof toolCallEvents.$inferInsert["eventType"],
         actorType: ctx.actorType,
@@ -3339,7 +3401,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           upstreamToolName: ctx.upstreamToolName,
           riskLevel: ctx.riskLevel,
         },
-      }).returning();
+      }).returning());
       return { legacyAuditEvent, toolCallEvent };
     } catch (error) {
       await recordToolRuntimeAuditWriteFailure(db, input.companyId);
@@ -3443,7 +3505,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         : accessDecision.decision === "rate_limited"
           ? "rate_limited"
           : "denied";
-    const [invocation] = await db.insert(toolInvocations).values({
+    const gatewayTokenId = input.runContext?.gatewayTokenId ?? null;
+    const invocationValues: PgInsertValue<typeof toolInvocations> = {
       companyId: ctx.companyId,
       idempotencyKey: recordOptions?.claimIdempotencyKey === false ? null : idempotencyKey,
       actorType: ctx.actorType,
@@ -3452,8 +3515,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       issueId: ctx.issueId,
       runId: ctx.heartbeatRunId,
       gatewayId: ctx.gatewayId,
-      ...(input.runContext?.gatewayTokenId ? { gatewayTokenId: sql`(select ${toolMcpGatewayTokens.id} from ${toolMcpGatewayTokens}
-        where ${toolMcpGatewayTokens.id} = ${input.runContext.gatewayTokenId} and ${toolMcpGatewayTokens.companyId} = ${ctx.companyId}
+      ...(gatewayTokenId ? { gatewayTokenId: sql`(select ${toolMcpGatewayTokens.id} from ${toolMcpGatewayTokens}
+        where ${toolMcpGatewayTokens.id} = ${gatewayTokenId} and ${toolMcpGatewayTokens.companyId} = ${ctx.companyId}
           and ${toolMcpGatewayTokens.gatewayId} = ${ctx.gatewayId})` } : {}),
       applicationId: ctx.applicationId,
       connectionId: ctx.connectionId,
@@ -3475,7 +3538,24 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       errorCode: accessDecision.allowed || accessDecision.decision === "require_approval" ? null : accessDecision.reasonCode,
       errorMessage: accessDecision.allowed || accessDecision.decision === "require_approval" ? null : accessDecision.explanation,
       completedAt: accessDecision.allowed || accessDecision.decision === "require_approval" ? null : new Date(),
-    }).returning();
+    };
+    // The insert share-locks these parents. Runner authorization locks the
+    // run and then the agent FOR UPDATE, so parallel calls from one run can
+    // make it a deadlock victim (PAPERCLIP-BACKEND-D7). A lost attempt rolled
+    // back completely and is retried under the parent locks.
+    const invocationParents = [
+      ...parentRows(heartbeatRuns, [ctx.heartbeatRunId]),
+      ...parentRows(agents, [ctx.agentId]),
+      ...parentRows(issues, [ctx.issueId]),
+      ...parentRows(companies, [ctx.companyId]),
+      ...parentRows(toolConnections, [ctx.connectionId]),
+      ...parentRows(toolApplications, [ctx.applicationId]),
+      ...parentRows(toolCatalogEntries, [ctx.catalogEntryId]),
+      ...parentRows(toolMcpGateways, [ctx.gatewayId]),
+      ...parentRows(toolMcpGatewayTokens, [gatewayTokenId]),
+    ];
+    const [invocation] = await writeOwnedWithParentLocks(db, invocationParents,
+      runner => runner.insert(toolInvocations).values(invocationValues).returning());
     let actionRequest = null;
     if (accessDecision.decision === "require_approval") {
       [actionRequest] = await db.insert(toolActionRequests).values({

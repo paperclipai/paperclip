@@ -11,6 +11,7 @@ import { healthRoutes } from "../routes/health.js";
 import * as cloudRuntimeIdentity from "../services/cloud-runtime-identity.js";
 import { isCloudBootstrapBackgroundHeld } from "../services/cloud-warm-standby.js";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
+import { registerFastResponseWork } from "../services/fast-responses.js";
 import { emailChannelService } from "../services/email-channels.js";
 import { createPluginJobScheduler } from "../services/plugin-job-scheduler.js";
 import { createPublicMcpEvents } from "../services/public-mcp/events.js";
@@ -375,6 +376,57 @@ describe("unclaimed Cloud background work", () => {
       await worker.ready;
       expect(ran).toHaveBeenCalledOnce();
     } finally {
+      await coordinator.stop();
+    }
+  });
+
+  it("runs fastResponse worker without waiting for shared delivery concurrency slots", async () => {
+    const db = installDatabaseWorkSignals({ execute: vi.fn(), transaction: vi.fn() }) as unknown as Db;
+    const coordinator = createDeliveryWorkCoordinator({
+      owner: db,
+      canRun: () => true,
+      maxConcurrentRuns: 2,
+      onError: vi.fn(),
+    });
+    const resolvers: Array<() => void> = [];
+    let activeShared = 0;
+    try {
+      for (const queue of [DELIVERY_QUEUES.chatCompletion, DELIVERY_QUEUES.connection]) {
+        coordinator.register(queue, {
+          retryMs: 20,
+          run: () =>
+            new Promise<void>((resolve) => {
+              activeShared += 1;
+              resolvers.push(() => {
+                activeShared -= 1;
+                resolve();
+              });
+            }),
+          hasPending: async () => false,
+        });
+      }
+
+      const deadline = Date.now() + 2_000;
+      while (activeShared < 2 && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      expect(activeShared).toBe(2);
+
+      const sweepPending = vi.fn().mockResolvedValue(undefined);
+      const fastWorker = registerFastResponseWork(coordinator, {
+        sweepPending,
+        hasPending: async () => false,
+      });
+
+      const outcome = await Promise.race([
+        fastWorker.ready.then(() => "ran" as const),
+        new Promise<"starved">((resolve) => setTimeout(() => resolve("starved"), 150)),
+      ]);
+      expect(outcome).toBe("ran");
+      expect(sweepPending).toHaveBeenCalledOnce();
+      expect(activeShared).toBe(2);
+    } finally {
+      for (const resolve of resolvers) resolve();
       await coordinator.stop();
     }
   });

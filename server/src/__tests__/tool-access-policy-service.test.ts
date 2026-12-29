@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
   agents,
@@ -102,7 +102,14 @@ async function createIssue(db: ReturnType<typeof createDb>, companyId: string, t
   }).returning().then((rows) => rows[0]!);
 }
 
-async function createTool(db: ReturnType<typeof createDb>, companyId: string) {
+async function createTool(
+  db: ReturnType<typeof createDb>,
+  companyId: string,
+  options?: {
+    toolName?: string;
+    riskLevel?: "low" | "medium" | "high" | "critical" | "read" | "write" | "destructive";
+  },
+) {
   const application = await db.insert(toolApplications).values({
     companyId,
     applicationKey: `fixture-${randomUUID()}`,
@@ -120,13 +127,14 @@ async function createTool(db: ReturnType<typeof createDb>, companyId: string) {
     enabled: true,
     config: { url: "https://example.invalid/mcp" },
   }).returning().then((rows) => rows[0]!);
+  const toolName = options?.toolName ?? "send_email";
   const catalogEntry = await db.insert(toolCatalogEntries).values({
     companyId,
     applicationId: application.id,
     connectionId: connection.id,
-    name: "send_email",
-    toolName: "send_email",
-    riskLevel: "write",
+    name: toolName,
+    toolName,
+    riskLevel: options?.riskLevel ?? "write",
     versionHash: randomUUID(),
     schemaHash: randomUUID(),
   }).returning().then((rows) => rows[0]!);
@@ -952,6 +960,91 @@ describeEmbeddedPostgres("tool access policy service", () => {
     expect(replay.replayed).toBe(true);
     expect(replay.invocation.id).toBe(first.invocation.id);
   });
+
+  async function writeAgainstRepeatedRunThenAgentLockers(runId: string, agentId: string, write: () => Promise<unknown>) {
+    let writeSettled = false;
+    let firstRunLocked!: () => void;
+    const runLock = new Promise<void>(resolve => { firstRunLocked = resolve; });
+    // Each competitor holds the run row, waits until the insert is blocked on
+    // a row lock, and then asks for the agent row. Its longer deadlock_timeout
+    // makes the insert the loser of any cycle, as in the production event.
+    const competeOnce = (first: boolean) => db.transaction(async tx => {
+      await tx.execute(sql`set local deadlock_timeout = '30s'`);
+      const [self] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+      await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).for("update");
+      if (first) firstRunLocked();
+      await vi.waitFor(async () => {
+        if (writeSettled) return;
+        const [waiting] = await db.execute<{ count: number }>(sql`
+          select count(*)::int as count from pg_stat_activity
+          where datname = current_database() and wait_event_type = 'Lock' and pid <> ${self!.pid}`);
+        expect(waiting?.count).toBeGreaterThan(0);
+      }, { timeout: 10_000, interval: 10 });
+      await tx.select({ id: agents.id }).from(agents).where(eq(agents.id, agentId)).for("update");
+    });
+    const competitors = (async () => {
+      for (let round = 0; round < 8 && !writeSettled; round += 1) await competeOnce(round === 0);
+    })();
+    await runLock;
+
+    const settled = write().then(() => null, (error: unknown) => error).finally(() => { writeSettled = true; });
+    const [competition] = await Promise.allSettled([competitors, settled]);
+    expect(competition.status).toBe("fulfilled");
+    return settled;
+  }
+
+  async function runThenAgentFixture() {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const issue = await createIssue(db, company.id);
+    const run = await createRun(db, company.id, agent.id, { issueId: issue.id });
+    const { connection, catalogEntry } = await createTool(db, company.id, { toolName: "get_file_contents", riskLevel: "read" });
+    await db.insert(principalPermissionGrants).values({ companyId: company.id, principalType: "agent",
+      principalId: agent.id, permissionKey: "tools:use", scope: { toolName: "get_file_contents" } });
+    const input = {
+      companyId: company.id,
+      actor: { actorType: "agent" as const, actorId: agent.id, agentId: agent.id },
+      runContext: { heartbeatRunId: run.id, issueId: issue.id },
+      request: { connectionId: connection.id, catalogEntryId: catalogEntry.id, toolName: "get_file_contents",
+        arguments: { path: "src" }, idempotencyKey: `test-call:${randomUUID()}` },
+    };
+    const svc = toolAccessPolicyService(db);
+    const decision = await svc.decide(input);
+    expect(decision).toMatchObject({ allowed: true, decision: "allow" });
+    return { company, agent, issue, run, input, svc, decision };
+  }
+
+  it("keeps a run's invocation insert from losing to repeated run-then-agent lockers", async () => {
+    const { company, agent, issue, run, input, svc, decision } = await runThenAgentFixture();
+    let recorded!: Awaited<ReturnType<typeof svc.recordInvocation>>;
+
+    expect(await writeAgainstRepeatedRunThenAgentLockers(run.id, agent.id, async () => {
+      recorded = await svc.recordInvocation(input, decision);
+    })).toBeNull();
+    expect(recorded).toMatchObject({ replayed: false, invocation: { runId: run.id, agentId: agent.id,
+      issueId: issue.id, idempotencyKey: input.request.idempotencyKey, status: "authorized" } });
+    const rows = await db.select({ id: toolInvocations.id }).from(toolInvocations)
+      .where(eq(toolInvocations.companyId, company.id));
+    expect(rows).toEqual([{ id: recorded.invocation.id }]);
+  }, 60_000);
+
+  it("keeps a run's policy-decision audit from losing to repeated run-then-agent lockers", async () => {
+    const { company, agent, issue, run, input, svc, decision } = await runThenAgentFixture();
+    let audited!: Awaited<ReturnType<typeof svc.writeAudit>>;
+
+    expect(await writeAgainstRepeatedRunThenAgentLockers(run.id, agent.id, async () => {
+      audited = await svc.writeAudit(input, decision);
+    })).toBeNull();
+    expect(audited.toolCallEvent).toMatchObject({ eventType: "policy_decision", decision: "allow",
+      outcome: "success", runId: run.id, agentId: agent.id, issueId: issue.id,
+      metadata: expect.objectContaining({ legacyAuditEventId: audited.legacyAuditEvent.id }) });
+    const events = await db.select({ id: toolCallEvents.id }).from(toolCallEvents)
+      .where(eq(toolCallEvents.companyId, company.id));
+    expect(events).toEqual([{ id: audited.toolCallEvent.id }]);
+    const legacyAudits = await db.select({ id: toolAccessAuditEvents.id }).from(toolAccessAuditEvents)
+      .where(eq(toolAccessAuditEvents.companyId, company.id));
+    expect(legacyAudits).toEqual([{ id: audited.legacyAuditEvent.id }]);
+  }, 60_000);
 
   it("derives a canonical idempotency key for side-effecting calls without caller-supplied keys", async () => {
     const company = await createCompany(db);
@@ -2645,7 +2738,9 @@ describeEmbeddedPostgres("tool access policy service", () => {
       },
     });
     const orgTool = await createTool(db, company.id);
-    const explicitTool = await createTool(db, company.id);
+    const explicitTool = await createTool(db, company.id, { toolName: "pull_request_read", riskLevel: "read" });
+    const explicitWriteTool = await createTool(db, company.id, { toolName: "update_pull_request", riskLevel: "write" });
+    const explicitDestructiveTool = await createTool(db, company.id, { toolName: "actions_run_trigger", riskLevel: "destructive" });
     const legacyTool = await createTool(db, company.id);
 
     // Give the low-trust agent an unscoped tools:use grant (matching default agent grants)
@@ -2676,12 +2771,49 @@ describeEmbeddedPostgres("tool access policy service", () => {
       access: "all_agents",
     });
 
-    // Install explicitTool specifically for the low-trust agent.
+    // Install explicitTool (read), explicitWriteTool (write), and explicitDestructiveTool (destructive)
+    // specifically for the low-trust agent, with all tools enabled (askFirstCatalogEntryIds: []).
     await accessSvc.finishGalleryAppConnection(company.id, explicitTool.connection.id, {
       enabledCatalogEntryIds: [explicitTool.catalogEntry.id],
       askFirstCatalogEntryIds: [],
       access: { agentIds: [lowTrustAgent.id] },
     });
+    await accessSvc.finishGalleryAppConnection(company.id, explicitWriteTool.connection.id, {
+      enabledCatalogEntryIds: [explicitWriteTool.catalogEntry.id],
+      askFirstCatalogEntryIds: [],
+      access: { agentIds: [lowTrustAgent.id] },
+    });
+    await accessSvc.finishGalleryAppConnection(company.id, explicitDestructiveTool.connection.id, {
+      enabledCatalogEntryIds: [explicitDestructiveTool.catalogEntry.id],
+      askFirstCatalogEntryIds: [],
+      access: { agentIds: [lowTrustAgent.id] },
+    });
+    // Also add a company-wide trust_rule for orgTool and explicit allow policy for explicitWriteTool
+    // to verify neither bypasses low-trust containment.
+    await db.insert(toolPolicies).values([
+      {
+        companyId: company.id,
+        name: "Org trust rule",
+        policyType: "trust_rule",
+        enabled: true,
+        priority: 50,
+        selectors: { connectionId: orgTool.connection.id, catalogEntryId: orgTool.catalogEntry.id },
+        config: {
+          trustRule: {
+            catalogVersionHash: orgTool.catalogEntry.versionHash,
+            schemaHash: orgTool.catalogEntry.schemaHash,
+          },
+        },
+      },
+      {
+        companyId: company.id,
+        name: "Explicit write allow",
+        policyType: "allow",
+        enabled: true,
+        priority: 80,
+        selectors: { connectionId: explicitWriteTool.connection.id, catalogEntryId: explicitWriteTool.catalogEntry.id },
+      },
+    ]);
 
     // Company-wide default profile with defaultAction: "allow" covering legacyTool (no installs).
     const [companyAllowProfile] = await db.insert(toolProfiles).values({
@@ -2709,17 +2841,26 @@ describeEmbeddedPostgres("tool access policy service", () => {
     })).toMatchObject({ allowed: true, decision: "allow" });
 
     // 2. Low-trust agent does NOT get company-wide orgTool or legacyTool in assignments or connections view,
-    //    but DOES get explicitTool.
+    //    but DOES get explicitly installed connections.
     const lowTrustAssignments = await accessSvc.getEffectiveToolAssignmentsForAgent(company.id, lowTrustAgent.id);
-    expect(lowTrustAssignments.installedConnections.map((c) => c.id)).toEqual([explicitTool.connection.id]);
-    expect(lowTrustAssignments.allowedTools.map((t) => t.id)).toEqual([explicitTool.catalogEntry.id]);
+    expect(new Set(lowTrustAssignments.installedConnections.map((c) => c.id))).toEqual(
+      new Set([explicitTool.connection.id, explicitWriteTool.connection.id, explicitDestructiveTool.connection.id]),
+    );
+    expect(new Set(lowTrustAssignments.allowedTools.map((t) => t.id))).toEqual(
+      new Set([explicitTool.catalogEntry.id, explicitWriteTool.catalogEntry.id, explicitDestructiveTool.catalogEntry.id]),
+    );
 
     const lowTrustConnectionsView = await accessSvc.getEffectiveProfilesForAgent(company.id, lowTrustAgent.id, { view: "connections" });
-    expect(lowTrustConnectionsView.installedConnections.map((c) => c.id)).toEqual([explicitTool.connection.id]);
-    expect(lowTrustConnectionsView.allowedConnectionIds).toEqual([explicitTool.connection.id]);
+    expect(new Set(lowTrustConnectionsView.installedConnections.map((c) => c.id))).toEqual(
+      new Set([explicitTool.connection.id, explicitWriteTool.connection.id, explicitDestructiveTool.connection.id]),
+    );
+    expect(new Set(lowTrustConnectionsView.allowedConnectionIds)).toEqual(
+      new Set([explicitTool.connection.id, explicitWriteTool.connection.id, explicitDestructiveTool.connection.id]),
+    );
 
-    // 3. Policy evaluation denies orgTool and legacyTool for low-trust agent (both uncached and cached),
-    //    while allowing explicitTool.
+    // 3. Policy evaluation denies orgTool (even with trust_rule) and legacyTool for low-trust agent,
+    //    allows explicitly installed read-only explicitTool, and requires human approval for
+    //    explicitly installed write and destructive tools even when allow_profile / allow_policy match.
     const cache = new Map();
     await policySvc.prefetchEvaluationContext({
       companyId: company.id,
@@ -2728,7 +2869,13 @@ describeEmbeddedPostgres("tool access policy service", () => {
       routineId: null,
       issueId: null,
       gatewayId: null,
-      boundaryConnectionIds: [orgTool.connection.id, explicitTool.connection.id, legacyTool.connection.id],
+      boundaryConnectionIds: [
+        orgTool.connection.id,
+        explicitTool.connection.id,
+        explicitWriteTool.connection.id,
+        explicitDestructiveTool.connection.id,
+        legacyTool.connection.id,
+      ],
     }, cache);
 
     for (const opts of [{}, { cache }]) {
@@ -2760,6 +2907,26 @@ describeEmbeddedPostgres("tool access policy service", () => {
         allowed: true,
         decision: "allow",
         reasonCode: "allow_profile",
+      });
+
+      expect(await policySvc.decide({
+        companyId: company.id,
+        actor: { actorType: "agent", actorId: lowTrustAgent.id, agentId: lowTrustAgent.id },
+        request: { connectionId: explicitWriteTool.connection.id, catalogEntryId: explicitWriteTool.catalogEntry.id, toolName: explicitWriteTool.catalogEntry.toolName },
+      }, opts)).toMatchObject({
+        allowed: false,
+        decision: "require_approval",
+        reasonCode: "requires_approval_policy",
+      });
+
+      expect(await policySvc.decide({
+        companyId: company.id,
+        actor: { actorType: "agent", actorId: lowTrustAgent.id, agentId: lowTrustAgent.id },
+        request: { connectionId: explicitDestructiveTool.connection.id, catalogEntryId: explicitDestructiveTool.catalogEntry.id, toolName: explicitDestructiveTool.catalogEntry.toolName },
+      }, opts)).toMatchObject({
+        allowed: false,
+        decision: "require_approval",
+        reasonCode: "requires_approval_policy",
       });
     }
 

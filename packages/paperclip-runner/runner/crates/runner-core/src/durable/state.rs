@@ -1721,7 +1721,10 @@ fn sensitive_key(key: &str, value: &Value) -> bool {
     if normalized == "tokenbudgetcontrol" {
         return !value.is_boolean();
     }
-    if matches!(normalized.as_str(), "tokenbudget" | "tokensused") {
+    if matches!(
+        normalized.as_str(),
+        "tokenbudget" | "tokensused" | "pretokens" | "posttokens"
+    ) {
         return !value.is_number() && !value.is_null();
     }
     if matches!(
@@ -1736,8 +1739,6 @@ fn sensitive_key(key: &str, value: &Value) -> bool {
             | "cachedwritetokens"
             | "thoughttokens"
             | "totaltokens"
-            | "pretokens"
-            | "posttokens"
     ) {
         return !value.is_number();
     }

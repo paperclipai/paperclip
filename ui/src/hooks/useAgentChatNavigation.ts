@@ -40,6 +40,31 @@ export function useAgentChatNavigation() {
   return { companyId, userId, enabled, loaded, agents, chats, session };
 }
 
+/**
+ * Count unread agent chats whose agent is still active (non-terminated) in the
+ * company roster — matching the agents visible in the Chat surface and picker so
+ * terminated or removed agents never leave phantom unread badges that cannot be
+ * found or cleared.
+ */
+export function countVisibleUnreadChats(
+  chats: readonly Pick<Issue, "conversationAgentId" | "isUnreadForMe">[] | undefined,
+  agents: readonly Pick<Agent, "id" | "status">[] | undefined,
+): number {
+  if (!chats?.length || !agents?.length) return 0;
+  const activeAgentIds = new Set<string>();
+  for (const agent of agents) {
+    if (agent.status !== "terminated") activeAgentIds.add(agent.id);
+  }
+  if (activeAgentIds.size === 0) return 0;
+  let count = 0;
+  for (const chat of chats) {
+    if (chat.isUnreadForMe && chat.conversationAgentId && activeAgentIds.has(chat.conversationAgentId)) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
 /** Puts a resolved chat where the Chat pages read it, newest first in the list. */
 function rememberChat(client: QueryClient, companyId: string, userId: string | null, agentId: string, chat: Issue) {
   client.setQueryData(queryKeys.agentChats.detail(companyId, userId, agentId), chat);

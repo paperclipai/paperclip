@@ -14,8 +14,6 @@ import { buildExecutionContinuation } from "../execution-continuation.js";
 import { getIssueContinuationSummaryDocument } from "../issue-continuation-summary.js";
 import type { issueService } from "../issues.js";
 import { createRunSecretRedactionRegistry, redactRegisteredSecretValues } from "../run-secret-redaction.js";
-import { forbidden } from "../../errors.js";
-import { isLowTrustQuarantined, redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
 import { getTaskPlanContext } from "../task-plan-context.js";
 import { loadResponsibilityBarGuidance } from "../responsibility-bar-guidance.js";
 import { loadAutomationConversationGuidance } from "../automation-conversation-guidance.js";
@@ -51,7 +49,7 @@ export interface HeartbeatTaskContextInput {
   policy: {
     recovering?: boolean;
     trustPreset: Pick<TrustPresetResolution, "kind">;
-    experimentalInstanceSettings: { enableSimplifiedEnglishInteractions?: boolean; enableConferenceRoomChat?: boolean; enableResponsibilities?: boolean; enableCodeMode?: boolean; enableInteractiveDecisionViews?: boolean };
+    experimentalInstanceSettings: { enableSimplifiedEnglishInteractions?: boolean; enableConferenceRoomChat?: boolean; enableResponsibilities?: boolean; enableInstallableRoutines?: boolean; enableCodeMode?: boolean; enableInteractiveDecisionViews?: boolean };
   };
   services: {
     issuesSvc: Pick<ReturnType<typeof issueService>, "getAncestors">;
@@ -86,11 +84,6 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   }
   const isSkillTest = parseObject(context.paperclipAgentJwtScope).kind === "skill_test";
   const exposeLowTrustRaw = trustPreset.kind === "low_trust_review";
-  if (!exposeLowTrustRaw && isLowTrustQuarantined(issueContext?.sourceTrust)) {
-    throw forbidden(
-      "This task is quarantined low-trust output and requires human promotion before a standard agent can run it.",
-    );
-  }
   const wakeCommentId = deriveCommentId(context, null);
   const commentIds = [...new Set([...extractWakeCommentIds(context), ...(wakeCommentId ? [wakeCommentId] : [])])];
   const onboardingChat = issueContext?.originKind === ONBOARDING_CHAT_ORIGIN_KIND;
@@ -150,10 +143,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
       return null;
     }
     const continuationSummaryValue = summaryRead.value;
-    const safeContinuationSummaryValue =
-      continuationSummaryValue && !exposeLowTrustRaw
-        ? redactQuarantinedBodyForHigherTrust(continuationSummaryValue)
-        : continuationSummaryValue;
+    const safeContinuationSummaryValue = continuationSummaryValue;
     const continuationContext: Record<string, unknown> = { ...context };
     if (continuationSummaryValue) {
       continuationContext.paperclipContinuationSummary = {
@@ -398,14 +388,8 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   const continuationSummary = summary.value;
   const issueAncestors = ancestors.value;
   const pinnedSkillTestContext = pinnedSkillTestRead.value;
-  const safeContinuationSummary =
-    continuationSummary && !exposeLowTrustRaw
-      ? redactQuarantinedBodyForHigherTrust(continuationSummary)
-      : continuationSummary;
-  const safeWakeCommentContext =
-    wakeCommentContext && !exposeLowTrustRaw
-      ? sanitizeQuarantinedCommentForHigherTrust(wakeCommentContext)
-      : wakeCommentContext;
+  const safeContinuationSummary = continuationSummary;
+  const safeWakeCommentContext = wakeCommentContext;
   if (continuationSummary) {
     context.paperclipContinuationSummary = {
       key: safeContinuationSummary!.key,
@@ -609,13 +593,14 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   // must also reach resumed turns. Rebuild it from server records each wake.
   const liveVoiceTaskPrefix = liveVoiceGuidance ? `${liveVoiceGuidance}\n\n` : "";
   context.paperclipResponsibilitiesEnabled = experimentalInstanceSettings.enableResponsibilities === true;
+  context.paperclipInstallableRoutinesEnabled = experimentalInstanceSettings.enableInstallableRoutines === true;
   context.paperclipCodeModeEnabled = experimentalInstanceSettings.enableCodeMode === true;
   context.paperclipInteractiveDecisionViewsEnabled = true;
   const assignmentPrefix = liveVoiceTaskPrefix;
   // Experimental standing checks (enableResponsibilities): a timer wake with
   // no task carries the agent's active standing checks, rebuilt each wake.
   // A wake with no task builds no task markdown; never let that read as "null".
-  const compactPlanBody = !exposeLowTrustRaw && isLowTrustQuarantined(taskPlan?.sourceTrust);
+  const compactPlanBody = false;
   const grokChatOffer = externalProvider === "grok_bot" && context.source === "issue.comment" && context.conversationMode === true
     && issueRef?.workMode === "standard" && isConversation(issueContext) && issueContext?.originKind === "manual"
     && !liveVoiceGuidance && !paperclipWakePayload?.externalChatProvider;

@@ -2,6 +2,7 @@ import { and, desc, eq, gt, sql, ne, or, inArray } from "drizzle-orm";
 import { activityLog, chatActions, heartbeatRuns, toolInvocations, type Db } from "@paperclipai/db";
 import { getSecretProvider } from "../secrets/provider-registry.js";
 import { isDefiniteSlackPreflightRejectionCode } from "./connectors/slack-write-errors.js";
+import { isDefiniteMicrosoftTeamsPreflightRejectionCode } from "./connectors/microsoft-teams-write-errors.js";
 import { recoveryRunAncestry } from "./recovery-run-ancestry.js";
 
 const record = (value: unknown): Record<string, unknown> =>
@@ -61,9 +62,15 @@ export async function unresolvedRecoveryToolInvocation(db: Db, input: {
         where id = ${input.runId} and company_id = ${input.companyId})`,
     ));
   if (priors.length === 0) return null;
-  if (!input.toolName.startsWith("slack-bot.")) {
+  const isSlackBotTool = input.toolName.startsWith("slack-bot.");
+  const isTeamsBotTool = input.toolName.startsWith("teams-bot.");
+  if (!isSlackBotTool && !isTeamsBotTool) {
     return priors[0]!.id;
   }
+  const actionKind = isTeamsBotTool ? "teams_tool_write" : "slack_tool_write";
+  const isDefinitePreflightRejection = isTeamsBotTool
+    ? isDefiniteMicrosoftTeamsPreflightRejectionCode
+    : isDefiniteSlackPreflightRejectionCode;
   const priorIds = priors.map((prior) => prior.id);
   const actionRows = await db
     .select({
@@ -74,7 +81,7 @@ export async function unresolvedRecoveryToolInvocation(db: Db, input: {
     .where(
       and(
         eq(chatActions.companyId, input.companyId),
-        eq(chatActions.kind, "slack_tool_write"),
+        eq(chatActions.kind, actionKind),
         sql<boolean>`${chatActions.payload}->>'invocationId' = any(${sql.param(priorIds)}::text[])`,
       ),
     );
@@ -82,7 +89,7 @@ export async function unresolvedRecoveryToolInvocation(db: Db, input: {
     actionRows.map((row) => [row.invocationId, row.status]),
   );
   for (const prior of priors) {
-    // Check the durable Slack receipt first so an uncertain transport attempt
+    // Check the durable chat receipt first so an uncertain transport attempt
     // is never skipped even if the gateway recorded a generic error code.
     const actionStatus = actionStatusByInvocationId.get(prior.id);
     if (actionStatus !== undefined) {
@@ -90,8 +97,8 @@ export async function unresolvedRecoveryToolInvocation(db: Db, input: {
       return prior.id;
     }
     // Without a durable action row, only an explicitly allowlisted pre-flight
-    // Slack rejection code proves the call was rejected before transport.
-    if (prior.status === "failed" && isDefiniteSlackPreflightRejectionCode(prior.errorCode)) continue;
+    // rejection code proves the call was rejected before transport.
+    if (prior.status === "failed" && isDefinitePreflightRejection(prior.errorCode)) continue;
     return prior.id;
   }
   return null;

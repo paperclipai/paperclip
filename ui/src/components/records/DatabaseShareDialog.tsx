@@ -18,6 +18,8 @@ import {
 } from "@/components/AccessSelectIdentity";
 import { AgentAvatar } from "@/components/AgentAvatar";
 import { Identity } from "@/components/Identity";
+import { TeamBadge } from "@/components/teams/TeamBadge";
+import { useTeamsEnabled } from "@/hooks/useTeamsEnabled";
 import { useQueryView } from "@/components/QueryView";
 import {
   SearchableSelect,
@@ -45,10 +47,16 @@ import { NativeSelect } from "@/components/ui/select";
 import { useToastActions } from "@/context/ToastContext";
 import {
   agentVisibilityFromPermissions,
+  currentBoardAccessQueryOptions,
   isSharedAgentVisibility,
 } from "@/lib/issuePrivacy";
 import { getTrustPreset } from "@/lib/trust-policy-ui";
 import { queryKeys } from "@/lib/queryKeys";
+import {
+  canShareWithTeam,
+  isCompanyAdminAccess,
+  teamsListQueryOptions,
+} from "@/lib/teams-query";
 import { ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 
@@ -103,7 +111,16 @@ export function shareLevelToGrantFlags(level: DatabaseShareLevel): Pick<
 }
 
 export function permissionRowToGrantDto(
-  perm: RecordDatabasePermission,
+  perm: Pick<
+    RecordDatabasePermission,
+    | "principalType"
+    | "principalId"
+    | "canRead"
+    | "canCreate"
+    | "canUpdate"
+    | "canDelete"
+    | "canManageSchema"
+  >,
 ): RecordDatabasePermissionGrantDto {
   return {
     principalType: perm.principalType,
@@ -135,10 +152,12 @@ function isNonHumanRoleId(roleId: string): boolean {
   return normalized === "*" || normalized === "agent" || !HUMAN_ONLY_ROLE_IDS.has(normalized);
 }
 
-function LowTrustWriteLockWarningBanner({
+export function LowTrustWriteLockWarningBanner({
   warning,
+  scopeLabel = "this database",
 }: {
   warning: RecordDatabaseLowTrustWriteLockWarning;
+  scopeLabel?: string;
 }) {
   return (
     <div
@@ -149,8 +168,8 @@ function LowTrustWriteLockWarningBanner({
       <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-warning" aria-hidden="true" />
       <span>
         Granting a standard-trust agent read access will block{" "}
-        <span className="font-semibold">{formatLowTrustAgentNames(warning)}</span> from writing to
-        this database.
+        <span className="font-semibold">{formatLowTrustAgentNames(warning)}</span> from writing to{" "}
+        {scopeLabel}.
       </span>
     </div>
   );
@@ -158,18 +177,26 @@ function LowTrustWriteLockWarningBanner({
 
 export interface OpenDatabaseConfirmDialogProps {
   databaseName: string;
+  title?: string;
+  description?: string;
+  notice?: string | null;
   open: boolean;
   pending?: boolean;
   lowTrustWriteLockWarning?: RecordDatabaseLowTrustWriteLockWarning;
+  lowTrustScopeLabel?: string;
   onOpenChange: (open: boolean) => void;
   onConfirm: () => void;
 }
 
 export function OpenDatabaseConfirmDialog({
   databaseName,
+  title,
+  description,
+  notice = null,
   open,
   pending = false,
   lowTrustWriteLockWarning,
+  lowTrustScopeLabel,
   onOpenChange,
   onConfirm,
 }: OpenDatabaseConfirmDialogProps) {
@@ -180,14 +207,22 @@ export function OpenDatabaseConfirmDialog({
     <AlertDialog open={open} onOpenChange={onOpenChange}>
       <AlertDialogContent className={ANALYTICS_WORK_CONTENT_CLASS}>
         <AlertDialogHeader>
-          <AlertDialogTitle>Open {databaseName} to the company?</AlertDialogTitle>
+          <AlertDialogTitle>{title ?? `Open ${databaseName} to the company?`}</AlertDialogTitle>
           <AlertDialogDescription>
-            Everyone in the company and its agents will be able to browse and edit
-            records in this database.
+            {description ??
+              "Everyone in the company and its agents will be able to browse and edit records in this database."}
           </AlertDialogDescription>
         </AlertDialogHeader>
+        {notice ? (
+          <p className="rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+            {notice}
+          </p>
+        ) : null}
         {showLowTrustWarning && lowTrustWriteLockWarning ? (
-          <LowTrustWriteLockWarningBanner warning={lowTrustWriteLockWarning} />
+          <LowTrustWriteLockWarningBanner
+            warning={lowTrustWriteLockWarning}
+            scopeLabel={lowTrustScopeLabel}
+          />
         ) : null}
         <AlertDialogFooter className="sm:justify-between">
           <AlertDialogCancel disabled={pending}>Cancel</AlertDialogCancel>
@@ -223,6 +258,7 @@ export function DatabaseShareDialog({
 }: DatabaseShareDialogProps) {
   const queryClient = useQueryClient();
   const { pushToast } = useToastActions();
+  const { enabled: teamsEnabled } = useTeamsEnabled();
 
   const [selection, setSelection] = useState("");
   const [inviteLevel, setInviteLevel] = useState<DatabaseShareLevel>("edit");
@@ -246,10 +282,22 @@ export function DatabaseShareDialog({
     queryFn: () => agentsApi.list(companyId),
     enabled: Boolean(open && companyId),
   });
+  const teamsQuery = useQuery({
+    ...teamsListQueryOptions(companyId || "__none__"),
+    enabled: Boolean(open && companyId && teamsEnabled),
+  });
+  const boardAccessQuery = useQuery(
+    currentBoardAccessQueryOptions({ enabled: Boolean(open && companyId && teamsEnabled) }),
+  );
+  const isCompanyAdmin = useMemo(
+    () => isCompanyAdminAccess(boardAccessQuery.data, companyId),
+    [boardAccessQuery.data, companyId],
+  );
 
   const permissionsView = useQueryView(permissionsQuery);
   const directoryView = useQueryView(directoryQuery);
   const agentsView = useQueryView(agentsQuery);
+  const teamsView = useQueryView(teamsQuery);
 
   const accessMode: RecordDatabaseAccessMode =
     permissionsQuery.data?.accessMode ?? database?.accessMode ?? "company_open";
@@ -284,6 +332,14 @@ export function DatabaseShareDialog({
     }
     return map;
   }, [agentsQuery.data]);
+
+  const teamsById = useMemo(() => {
+    const map = new Map<string, NonNullable<typeof teamsQuery.data>["teams"][number]>();
+    for (const team of teamsQuery.data?.teams ?? []) {
+      map.set(team.id, team);
+    }
+    return map;
+  }, [teamsQuery.data?.teams]);
 
   const activePrincipalKeys = useMemo(() => {
     const keys = new Set(
@@ -335,7 +391,29 @@ export function DatabaseShareDialog({
         ),
       }));
 
+    const teamOptions = teamsEnabled
+      ? (teamsQuery.data?.teams ?? [])
+          .filter(
+            (team) =>
+              canShareWithTeam(team, isCompanyAdmin) && !activePrincipalKeys.has(`team:${team.id}`),
+          )
+          .map((team) => ({
+            key: `team:${team.id}`,
+            value: `team:${team.id}`,
+            label: team.name,
+            identity: (
+              <>
+                <TeamBadge size="sm" />
+                <span className="truncate">{team.name}</span>
+              </>
+            ),
+          }))
+      : [];
+
     return [
+      ...(teamOptions.length
+        ? [{ id: "teams", label: "Teams", options: teamOptions }]
+        : []),
       ...(people.length
         ? [{ id: "people", label: "People", options: people }]
         : []),
@@ -343,10 +421,13 @@ export function DatabaseShareDialog({
         ? [{ id: "agents", label: "Agents", options: agentOptions }]
         : []),
     ];
-  }, [activePrincipalKeys, agentsQuery.data, directoryQuery.data?.users]);
+  }, [activePrincipalKeys, agentsQuery.data, directoryQuery.data?.users, isCompanyAdmin, teamsEnabled, teamsQuery.data?.teams]);
 
   const selectedAgent = selection.startsWith("agent:")
     ? agentsById.get(selection.slice("agent:".length)) ?? null
+    : null;
+  const selectedTeam = selection.startsWith("team:")
+    ? teamsById.get(selection.slice("team:".length)) ?? null
     : null;
   const selectedRoleId = selection.startsWith("role:")
     ? selection.slice("role:".length)
@@ -361,6 +442,7 @@ export function DatabaseShareDialog({
   const lowTrustWriteLockWarning = permissionsQuery.data?.lowTrustWriteLockWarning;
   const selectedGrantsStandardTrustRead = Boolean(
     (selectedAgent && getTrustPreset(selectedAgent.permissions) === "standard") ||
+      (selectedTeam && (selectedTeam.standardTrustAgentCount ?? 0) > 0) ||
       (selectedRoleId !== null && isNonHumanRoleId(selectedRoleId)),
   );
   const showAddLowTrustWriteLockWarning = Boolean(
@@ -437,7 +519,7 @@ export function DatabaseShareDialog({
     if (!permissionsReady || !selection) return;
     const colonIdx = selection.indexOf(":");
     if (colonIdx <= 0) return;
-    const principalType = selection.slice(0, colonIdx) as "user" | "agent";
+    const principalType = selection.slice(0, colonIdx) as "user" | "agent" | "team";
     const principalId = selection.slice(colonIdx + 1);
     const nextGrants: RecordDatabasePermissionGrantDto[] = [
       ...currentGrants.filter(
@@ -507,9 +589,11 @@ export function DatabaseShareDialog({
     (perm) => !(perm.principalType === "user" && perm.principalId === ownerUserId),
   );
 
-  const directoryLoading = [directoryView.kind, agentsView.kind].some((kind) =>
-    ["loading", "reconnecting"].includes(kind),
-  );
+  const directoryLoading = [
+    directoryView.kind,
+    agentsView.kind,
+    ...(teamsEnabled ? [teamsView.kind] : []),
+  ].some((kind) => ["loading", "reconnecting"].includes(kind));
   const permissionsWaiting = ["loading", "reconnecting"].includes(
     permissionsView.kind,
   );
@@ -554,7 +638,9 @@ export function DatabaseShareDialog({
                 </div>
                 <div className="text-xs text-muted-foreground">
                   {isPrivate
-                    ? "Only invited people and agents"
+                    ? teamsEnabled
+                      ? "Only invited people, agents, and teams"
+                      : "Only invited people and agents"
                     : "Everyone in the company can access"}
                 </div>
               </div>
@@ -586,13 +672,42 @@ export function DatabaseShareDialog({
               ) : null}
             </div>
 
+            {!isPrivate &&
+            permissionsQuery.data?.parentNamespaceAccessMode === "restricted" &&
+            permissionsQuery.data.parentNamespacePath ? (
+              <p className="rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+                This database is open to the company, overriding the private{" "}
+                <span className="font-mono text-foreground">
+                  {permissionsQuery.data.parentNamespacePath}
+                </span>{" "}
+                namespace.
+              </p>
+            ) : null}
+
             {isPrivate ? (
               <div className="space-y-3">
                 {directoryView.kind === "error" ||
-                agentsView.kind === "error" ? (
-                  <p className="text-xs text-destructive">
-                    Couldn&apos;t load the company directory.
-                  </p>
+                agentsView.kind === "error" ||
+                (teamsEnabled && teamsView.kind === "error") ? (
+                  <div className="flex items-center justify-between gap-2 text-xs text-destructive">
+                    <span>
+                      {teamsEnabled && teamsView.kind === "error" && directoryView.kind !== "error" && agentsView.kind !== "error"
+                        ? "Couldn't load teams."
+                        : "Couldn't load the company directory."}
+                    </span>
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => {
+                        if (directoryView.kind === "error") directoryView.retry();
+                        if (agentsView.kind === "error") agentsView.retry();
+                        if (teamsEnabled && teamsView.kind === "error") teamsView.retry();
+                      }}
+                    >
+                      Retry
+                    </Button>
+                  </div>
                 ) : null}
 
                 {canManage ? (
@@ -603,13 +718,15 @@ export function DatabaseShareDialog({
                       renderValue={(option) =>
                         option
                           ? renderAccessIdentity(option)
-                          : "Add a person or agent"
+                          : teamsEnabled
+                            ? "Add a person, agent, or team"
+                            : "Add a person or agent"
                       }
                       renderOption={renderAccessIdentity}
                       onValueChange={setSelection}
-                      placeholder="Add a person or agent"
-                      triggerAriaLabel="Add a person or agent"
-                      searchPlaceholder="Search people and agents"
+                      placeholder={teamsEnabled ? "Add a person, agent, or team" : "Add a person or agent"}
+                      triggerAriaLabel={teamsEnabled ? "Add a person, agent, or team" : "Add a person or agent"}
+                      searchPlaceholder={teamsEnabled ? "Search people, agents, and teams" : "Search people and agents"}
                       emptyMessage="No more members to add"
                       loading={directoryLoading}
                       disablePortal
@@ -680,12 +797,18 @@ export function DatabaseShareDialog({
                       perm.principalType === "agent"
                         ? agentsById.get(perm.principalId)
                         : undefined;
+                    const team =
+                      perm.principalType === "team"
+                        ? teamsById.get(perm.principalId)
+                        : undefined;
                     const displayLabel =
                       perm.principalType === "user"
                         ? (user?.name ?? perm.principalId)
                         : perm.principalType === "agent"
                           ? (agent?.name ?? perm.principalId)
-                          : `${perm.principalId} role`;
+                          : perm.principalType === "team"
+                            ? (team?.name ?? "Team")
+                            : `${perm.principalId} role`;
 
                     return (
                       <div
@@ -714,6 +837,18 @@ export function DatabaseShareDialog({
                                 </div>
                                 <div className="text-xs text-muted-foreground">
                                   Agent
+                                </div>
+                              </div>
+                            </div>
+                          ) : perm.principalType === "team" ? (
+                            <div className="flex min-w-0 items-center gap-2">
+                              <TeamBadge size="sm" />
+                              <div className="min-w-0">
+                                <div className="truncate text-sm text-foreground">
+                                  {displayLabel}
+                                </div>
+                                <div className="text-xs text-muted-foreground">
+                                  Team
                                 </div>
                               </div>
                             </div>
@@ -787,6 +922,12 @@ export function DatabaseShareDialog({
 
       <OpenDatabaseConfirmDialog
         databaseName={database.name}
+        notice={
+          permissionsQuery.data?.parentNamespaceAccessMode === "restricted" &&
+          permissionsQuery.data.parentNamespacePath
+            ? `This database is inside the private ${permissionsQuery.data.parentNamespacePath} namespace. Opening it overrides namespace privacy for this database only.`
+            : null
+        }
         open={confirmOpenCompany}
         pending={savePermissionsMutation.isPending}
         lowTrustWriteLockWarning={lowTrustWriteLockWarning}

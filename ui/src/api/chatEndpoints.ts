@@ -131,6 +131,7 @@ export interface ChatEndpoint {
   healthMessage?: string | null;
   lastError?: string | null;
   lastActivityAt?: string | null;
+  activatedAt?: string | null;
   resources?: ChatEndpointResource[];
   identityLinks?: ChatIdentityLink[];
   conversations?: ChatConversation[];
@@ -157,6 +158,7 @@ export interface ChatEndpoint {
     telegramTransport?: "webhook" | "long_polling" | null;
     credentialRotationId?: string | null;
     webhookSecretConfigured?: boolean;
+    botTokenConfigured?: boolean;
     callbackSurfaces?: {
       events: ChatCallbackSurfaceState;
       interactivity: ChatCallbackSurfaceState;

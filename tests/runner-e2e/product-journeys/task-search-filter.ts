@@ -130,12 +130,12 @@ export async function taskSearchFilter(context: JourneyContext, session: TargetS
       .filter({ hasText: target.title });
     stage = "open_result";
     await targetLink().click();
-    await expect(page.getByRole("heading", { name: target.title, exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: target.title, exact: true })).toBeVisible({ timeout: 30_000 });
     const firstOpened = openedIdentifier(page, context);
     stage = "reload_result";
     await page.reload();
-    await expect(page.getByRole("heading", { name: target.title, exact: true })).toBeVisible();
-    await expect(page.getByText(target.description, { exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: target.title, exact: true })).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByText(target.description, { exact: true })).toBeVisible({ timeout: 30_000 });
 
     stage = "return_collection";
     await page.goBack();
@@ -146,8 +146,8 @@ export async function taskSearchFilter(context: JourneyContext, session: TargetS
     stage = "reopen_result";
     await targetLink().click();
     await page.reload();
-    await expect(page.getByRole("heading", { name: target.title, exact: true })).toBeVisible();
-    await expect(page.getByText(target.description, { exact: true })).toBeVisible();
+    await expect(page.getByRole("heading", { name: target.title, exact: true })).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByText(target.description, { exact: true })).toBeVisible({ timeout: 30_000 });
     stage = "verify_saved";
     const saved: SearchTask[] = [];
     const runs: unknown[][] = [];

@@ -27,7 +27,7 @@ import { remoteEndpointValue } from "./tool-access/connection-methods.js";
 import { normalizeOAuthProviderError } from "./tool-access/oauth/provider-errors.js";
 import { composioAddOutcomes } from "./composio-app-setup.js";
 import { logger } from "../middleware/logger.js";
-import { getTelemetryClient, trackCloudPostHogEvent } from "../telemetry.js";
+import { emitServerTelemetryPluginEvent, getTelemetryClient } from "../telemetry.js";
 import { withTelemetryCompany } from "../telemetry-company-scope.js";
 
 type ToolConnectionRow = typeof toolConnections.$inferSelect;
@@ -565,7 +565,7 @@ export function emitConnectionError(input: {
       ...(input.serverDomain ? { serverDomain: input.serverDomain } : {}),
     });
 
-    trackCloudPostHogEvent(CONNECTION_ERROR_EVENT, properties, {
+    void emitServerTelemetryPluginEvent(CONNECTION_ERROR_EVENT, properties, {
       ...(input.userId ? { userId: input.userId } : {}),
       ...(input.companyId ? { companyId: input.companyId } : {}),
     });
