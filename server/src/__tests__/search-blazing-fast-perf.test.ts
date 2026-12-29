@@ -62,7 +62,6 @@ describeEmbeddedPostgres("search performance baseline & regression", () => {
   const projectId = randomUUID();
   const totalIssues = 4000;
   const listBase = { listProjection: "index" as const, includeRoutineExecutions: true, includeAgentCreatedTasks: true, limit: 100, offset: 0, sortField: "updated" as const, sortDir: "desc" as const };
-  // Tests that add rows number each attempt, so a Vitest retry never reuses a unique identifier.
   let fixtureAttempt = 0;
 
   beforeAll(async () => {
@@ -373,13 +372,6 @@ describeEmbeddedPostgres("search performance baseline & regression", () => {
       const beforeIssues = meter.read();
       await companySearchService(meteredDb).search(companyId, companySearchQuerySchema.parse({ q: "quantumflux", scope: "issues", limit: 20 }));
       const afterIssues = meter.read();
-      // The company lookup runs beside one search transaction, then one
-      // overlapped enrichment wave (snippets + externalConversationState +
-      // blockerAttention) follows. The driver awaits BEGIN before it sends SET
-      // TRANSACTION, so whether those two statements share the company
-      // lookup's wait depends on timing: 6 waits when both overlap it, 8 when
-      // the lookup returns first. The statement and transaction counts do not
-      // depend on timing.
       expect(afterIssues.transactions - beforeIssues.transactions).toBe(1);
       expect(afterIssues.statements - beforeIssues.statements).toBeLessThanOrEqual(8);
       expect(afterIssues.waits - beforeIssues.waits).toBeLessThanOrEqual(8);
@@ -389,8 +381,6 @@ describeEmbeddedPostgres("search performance baseline & regression", () => {
     }
   }, 180_000);
 
-  // These cases add rows to the shared fixture, so they run after the benchmark
-  // and its query-plan checks. A retry of the benchmark then sees the same data.
   it("keeps company_id and comment token filters on small-company and busy-issue searches", async () => {
     // 4e. Small company alongside the 4,000-issue company keeps company_id inside document body scans.
     const attempt = ++fixtureAttempt;
