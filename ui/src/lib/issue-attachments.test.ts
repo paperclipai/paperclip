@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { IssueAttachment, IssueWorkProduct } from "@paperclipai/shared";
 import {
+  attachmentDownloadPath,
   buildIssueMediaGalleryItems,
   sortAttachmentsChronologically,
 } from "./issue-attachments";
@@ -73,6 +74,20 @@ function makeMediaWorkProduct(
     updatedAt: createdAt,
   };
 }
+
+describe("attachmentDownloadPath", () => {
+  it("preserves blob: and data: URLs without appending ?download=1", () => {
+    expect(attachmentDownloadPath({ contentPath: "blob:https://example.com/123" })).toBe(
+      "blob:https://example.com/123",
+    );
+    expect(attachmentDownloadPath({ contentPath: "data:image/png;base64,AAAA" })).toBe(
+      "data:image/png;base64,AAAA",
+    );
+    expect(attachmentDownloadPath({ contentPath: "/api/attachments/att-1/content" })).toBe(
+      "/api/attachments/att-1/content?download=1",
+    );
+  });
+});
 
 describe("sortAttachmentsChronologically", () => {
   it("orders newest-first API attachments chronologically with deterministic id tie-breaker", () => {
