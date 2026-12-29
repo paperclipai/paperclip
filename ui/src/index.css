@@ -469,13 +469,11 @@
      hardcoded ms / cubic-bezier in components (enforced by a check script).
      ──────────────────────────────────────────────────────────────────────── */
 
-  /* Shared easing and instant/fast duration primitives are in the imported
-     motion-tokens.css so JavaScript motion uses the same defaults.
+  /* Shared easing and instant/fast/base/slow duration primitives are in the
+     imported motion-tokens.css so JavaScript motion uses the same defaults.
      --motion-ease-out is declared by the decision/quicklook block below. */
 
   /* Duration primitives (tunable) */
-  --motion-duration-base: 240ms;
-  --motion-duration-slow: 360ms;
   --motion-duration-deliberate: 520ms;
 
   /* State/component-scoped — grouped for the tweak panel (tunable) */

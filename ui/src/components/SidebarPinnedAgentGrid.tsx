@@ -29,7 +29,7 @@ import type { Sample } from "@paperclipai/shared/cliplab/model";
 import { NavLink } from "@/lib/router";
 import { useSidebar } from "@/context/SidebarContext";
 import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
-import { motionTokenMs } from "@/components/task-chat/motion-tokens";
+import { motionCssValue, motionMilliseconds } from "@/lib/onboarding-motion-tokens";
 import {
   DragInertiaTracker,
   applyDragInertiaToSample,
@@ -56,15 +56,10 @@ interface GridMotionTiming {
 }
 
 function readGridMotionTiming(): GridMotionTiming {
-  if (typeof document === "undefined" || typeof getComputedStyle !== "function") {
-    return { baseMs: 240, settleTotalMs: 480, easeOutExpo: "cubic-bezier(0.16, 1, 0.3, 1)" };
-  }
-  const baseMs = motionTokenMs("--motion-duration-base") || 240;
-  const slowMs = motionTokenMs("--motion-duration-slow") || 360;
-  const instantMs = motionTokenMs("--motion-duration-instant") || 120;
-  const easeOutExpo =
-    getComputedStyle(document.documentElement).getPropertyValue("--motion-ease-out-expo").trim() ||
-    "cubic-bezier(0.16, 1, 0.3, 1)";
+  const baseMs = motionMilliseconds("--motion-duration-base");
+  const slowMs = motionMilliseconds("--motion-duration-slow");
+  const instantMs = motionMilliseconds("--motion-duration-instant");
+  const easeOutExpo = motionCssValue("--motion-ease-out-expo");
   return { baseMs, settleTotalMs: instantMs + slowMs, easeOutExpo };
 }
 
