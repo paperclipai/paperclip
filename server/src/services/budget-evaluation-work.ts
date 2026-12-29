@@ -6,8 +6,10 @@ export type BudgetEvaluationInput = { companyId: string; agentId?: string | null
 
 /** Call only for an actual committed exposure change, on that change's tx. */
 export async function queueBudgetEvaluation(tx: Db, input: BudgetEvaluationInput): Promise<void> {
-  await notifyDeliveryWork(tx, DELIVERY_QUEUES.budgetEnforcement, input.companyId);
-  await tx.insert(budgetEvaluationWork).values(input);
+  await Promise.all([
+    notifyDeliveryWork(tx, DELIVERY_QUEUES.budgetEnforcement, input.companyId),
+    tx.insert(budgetEvaluationWork).values(input),
+  ]);
 }
 
 export function pendingBudgetEvaluationWorkQuery() {

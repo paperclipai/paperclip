@@ -102,12 +102,36 @@ export type ControllerProjectionInput = {
   normalizedSessionId: string;
   root: string;
   readControlState: () => string | null;
+  restoreExternalMarker?: boolean;
 };
+
+function parseExternalControlState(text: string | null): Record<string, unknown> | null {
+  if (text === null) return null;
+  try {
+    const state = record(JSON.parse(text));
+    return state.schema === "paperclip.runner.external-control-plane-state.v1" ? state : null;
+  } catch {
+    return null;
+  }
+}
 
 export async function refreshRetiredWarmOwnerProjection(input: ControllerProjectionInput): Promise<"refreshed" | "unchanged"> {
   const projectedText = input.readControlState();
   const projected = parseFullControlState(projectedText);
-  if (!projected || record(projected.identity).runId !== input.binding.runId) return "unchanged";
+  if (!projected) {
+    if (!input.restoreExternalMarker) return "unchanged";
+    const external = parseExternalControlState(projectedText);
+    if (!external || record(external.identity).runId !== input.binding.runId) return "unchanged";
+    const canonical = await readCanonicalControlState(input.db, input.binding, input.normalizedSessionId);
+    if (!canonical) return "unchanged";
+    if (!sameIdentity(canonical.state.identity, external.identity)) {
+      throw new Error("native_runner_checkpoint_projection_held:retired_owner_journal_diverged");
+    }
+    if (input.readControlState() !== projectedText) throw new Error("native_runner_checkpoint_projection_held:journal_changed");
+    canonical.checkpoint.restoreSessionDirectory(input.root);
+    return "refreshed";
+  }
+  if (record(projected.identity).runId !== input.binding.runId) return "unchanged";
   const canonical = await readCanonicalControlState(input.db, input.binding, input.normalizedSessionId);
   if (!canonical) return "unchanged";
   const canonicalJournal = journal(canonical.state);

@@ -115,10 +115,24 @@ async function withAccountingTransactionRetry<T>(
   for (let attempt = 0; ; attempt++) {
     const publications: ActivityPublication[] = [];
     try {
-      const result = await withBudgetSpan("budget.accounting.transaction", () => targetDb.transaction(async transaction => {
-        const tx = transaction as unknown as Db;
-        return runInTx(tx, publications);
-      }, { isolationLevel: options.isolationLevel ?? "repeatable read" }));
+      // PostgreSQL's default transaction isolation level is already READ COMMITTED.
+      // Omitting `{ isolationLevel: "read committed" }` avoids Drizzle emitting an
+      // extra `SET TRANSACTION ISOLATION LEVEL READ COMMITTED` round-trip after BEGIN.
+      const txOptions =
+        options.isolationLevel === "read committed"
+          ? undefined
+          : { isolationLevel: options.isolationLevel ?? ("repeatable read" as const) };
+      const result = await withBudgetSpan("budget.accounting.transaction", () =>
+        txOptions
+          ? targetDb.transaction(async (transaction) => {
+              const tx = transaction as unknown as Db;
+              return runInTx(tx, publications);
+            }, txOptions)
+          : targetDb.transaction(async (transaction) => {
+              const tx = transaction as unknown as Db;
+              return runInTx(tx, publications);
+            }),
+      );
       publishAccountingActivities(companyId, publications);
       return result;
     } catch (error) {

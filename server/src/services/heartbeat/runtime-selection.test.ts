@@ -1625,7 +1625,7 @@ describe.skipIf(!support.supported)("heartbeat runtime selection boundary", () =
     try {
       const selected = await selectHeartbeatRuntime(db, f.input);
       expect(selected.selected).toBe(true);
-      expect(selectionTxCalls).toBe(3);
+      expect(selectionTxCalls).toBe(2);
       expect(f.input.stopControllerLease).toHaveBeenCalledOnce();
       expect(await read(f.run.id)).toMatchObject({
         runtimeMode: "native",

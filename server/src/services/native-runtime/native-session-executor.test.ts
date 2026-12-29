@@ -198,7 +198,8 @@ const usageDelivery = vi.hoisted(() => ({
   continuationCapture: vi.fn(async (_event: unknown) => undefined),
   createContinuation: vi.fn(async (_db: unknown, _input: unknown) => ({ capture: usageDelivery.continuationCapture })),
 }));
-vi.mock("./native-usage-delivery.js", () => ({
+vi.mock("./native-usage-delivery.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./native-usage-delivery.js")>()),
   createNativeUsageDelivery: vi.fn(async () => ({ capture: async () => undefined })),
   createNativeUsageContinuationDelivery: usageDelivery.createContinuation,
 }));
@@ -30410,8 +30411,9 @@ describe("runnerd provider runtime wiring", () => {
     });
 
   it.each([
-    [1_800_000, undefined, 300_000], [60_000, undefined, 60_000], [1_800_000, "900000", 900_000], [60_000, "900000", 60_000],
-    [1_800_000, "0", 0], [1_800_000, "", 300_000], [1_800_000, "-1", 300_000], [1_800_000, "soon", 300_000],
+    [1_800_000, undefined, 900_000], [600_000, undefined, 600_000], [60_000, undefined, 60_000],
+    [1_800_000, "900000", 900_000], [1_800_000, "300000", 300_000], [60_000, "900000", 60_000],
+    [1_800_000, "0", 0], [1_800_000, "", 900_000], [1_800_000, "-1", 900_000], [1_800_000, "soon", 900_000],
   ])("parks a warm Runner with a %i ms idle window and a configured delay of %s after %i ms", (idleTimeoutMs, configured, expected) => {
     vi.stubEnv("PAPERCLIP_WARM_RUNNER_PARK_DELAY_MS", configured);
     expect(warmRunnerParkDelayMs(idleTimeoutMs)).toBe(expected);
