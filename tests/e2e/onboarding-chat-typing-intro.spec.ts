@@ -7,7 +7,7 @@ import {
   runOnboardingWizard,
   typedFixtureReply,
   welcomeFixtureText,
-} from "./conference-room-onboarding.shared";
+} from "./onboarding-chat.shared";
 
 async function questionCardLayout(page: Page) {
   return page.getByTestId("task-chat-composer-takeover").evaluate(panel => {

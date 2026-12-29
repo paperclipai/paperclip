@@ -2697,6 +2697,7 @@ function invalidateActivityQueries(
         if (
           action === "issue.comment_added" ||
           isBoardCommentAction ||
+          action?.startsWith("issue.comment_reaction_") ||
           action === "issue.conversation_session_started" ||
           visibleConversation
         ) {
@@ -2710,6 +2711,9 @@ function invalidateActivityQueries(
           // visible task too, including attachments bound to an existing comment.
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.attachments(ref) });
           queryClient.invalidateQueries({ queryKey: queryKeys.issues.workProducts(ref) });
+        }
+        if (action === "issue.chat_settings_updated") {
+          queryClient.invalidateQueries({ queryKey: queryKeys.issues.chatSettings(ref) });
         }
         if (action === "issue.conversation_session_started") {
           queryClient.invalidateQueries({ queryKey: ["issues", "tree-control-state", ref] });
@@ -3113,6 +3117,9 @@ function handleLiveEvent(
     markNonVisibleIssueRunQueriesStale(queryClient, expectedCompanyId, payload, visibleRefs);
     if (event.type === "heartbeat.run.status") {
       const runStatus = String(payload.status);
+      if (!unchangedActiveStatus) {
+        invalidateChatDecisionPanels(queryClient, expectedCompanyId, { entityType: "issue", entityId: payload.issueId, action: event.type });
+      }
       if (!unchangedActiveStatus && shouldRefreshAttentionForHeartbeatRun(queryClient, expectedCompanyId, payload)) {
         scheduleAttentionInvalidation(queryClient, expectedCompanyId, { includeHistory: false });
       }
