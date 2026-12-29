@@ -430,7 +430,7 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
         {children}
         </> : children}
       </div>
-      <div className="contents">{pillPhase !== "hidden" ? (
+      {pillPhase !== "hidden" ? (
         <button
           type="button"
           aria-label="Scroll to latest"
@@ -448,7 +448,7 @@ export function TaskMessageScroller({ children, contentKey, className, scrolling
         >
           <ArrowDown className="h-4 w-4" />
         </button>
-      ) : null}</div>
+      ) : null}
     </div>
   );
 }
