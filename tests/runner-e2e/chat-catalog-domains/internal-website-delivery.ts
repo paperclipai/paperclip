@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { expect } from "@playwright/test";
+import { expect, type Page } from "@playwright/test";
 import type { ChatCatalogCase } from "../chat-catalog-contract.js";
 import type { IssueAttachment } from "../../../packages/shared/src/types/issue.js";
 import type { IssueWorkProduct } from "../../../packages/shared/src/types/work-product.js";
@@ -15,6 +15,11 @@ interface Downloaded { id: string; sha256: string; body: string }
 interface DeliveryObservation extends InternalObservation { attachments: IssueAttachment[]; products: IssueWorkProduct[]; downloaded: Downloaded[]; chatIssueId?: string; sourceWorkspaceHash?: string }
 const hash = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
 const headline = (body: string) => /<h1\b[^>]*>([\s\S]*?)<\/h1>/i.exec(body)?.[1]?.replace(/<[^>]+>/g, "").trim() ?? "";
+/** A file in the artifact library: its shown name can be shortened in the middle, and an untyped title gains
+ * its file extension, so match the element's full-name label rather than its text (which is also in a hidden ruler). */
+export function libraryArtifact(page: Page, title: string) {
+  return page.getByTitle(title, { exact: true }).or(page.getByTitle(`${title}.html`, { exact: true })).filter({ visible: true }).first();
+}
 export function websitePrerequisiteSettled(value: { task: Entity; runs: { agentId: string; status: string }[] }, workerId: string, revising: boolean) {
   return value.runs.length === 1 && value.runs[0]?.agentId === workerId && value.runs[0]?.status === "succeeded"
     && value.task.status === (revising ? "done" : "blocked");
@@ -135,11 +140,11 @@ function websiteDelivery(revising: boolean): ChatCatalogCase {
         await ctx.input.page.goto(new URL(`/${ctx.input.fixtures.company.issuePrefix}/artifacts?groupIssueId=${entity(state, "task").id}`, o.origin).href, { waitUntil: "domcontentloaded" });
         const originalTitle = o.products.find(row => row.id === state.originalProductId)?.title;
         if (!originalTitle) throw new Error("The original work product is missing from the observation");
-        await expect(ctx.input.page.getByText(originalTitle, { exact: true }).first()).toBeVisible();
+        await expect(libraryArtifact(ctx.input.page, originalTitle)).toBeVisible();
         const revised = o.products.find(row => row.metadata?.attachmentId === file.id);
         if (!revised) throw new Error("The revised work product is missing from the observation");
         if (revised.issueId !== entity(state, "task").id) await ctx.input.page.goto(new URL(`/${ctx.input.fixtures.company.issuePrefix}/artifacts?groupIssueId=${revised.issueId}`, o.origin).href, { waitUntil: "domcontentloaded" });
-        await expect(ctx.input.page.getByText(revised.title, { exact: true }).first()).toBeVisible();
+        await expect(libraryArtifact(ctx.input.page, revised.title)).toBeVisible();
         await ctx.input.evidence("chat-catalog-website-version-library-opened.json", { taskId: entity(state, "task").id, url: ctx.input.page.url(), originalProductId: state.originalProductId });
       } finally { await ctx.input.page.goto(source, { waitUntil: "domcontentloaded" }); await expect(ctx.input.page.getByTestId("task-chat-composer-input")).toBeVisible(); } }
     },

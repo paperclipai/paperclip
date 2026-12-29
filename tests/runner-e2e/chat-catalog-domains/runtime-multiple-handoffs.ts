@@ -2,6 +2,8 @@ import { expect } from "@playwright/test";
 import { writeFile } from "node:fs/promises";
 import type { IssueQueuedCommentQueue } from "../../../packages/shared/src/types/issue.js";
 import { pollUntil } from "../api.js";
+import type { ChatCatalogContext } from "../chat-catalog-contract.js";
+import { collectRunEvents } from "../run-observations.js";
 import { sendChatMessage } from "../chat-flow.js";
 import { readRegisteredArtifacts } from "../registered-artifact.js";
 import { checks, sameTask, type Entity } from "./internal-support.js";
@@ -11,32 +13,48 @@ import { handledInTurn, promptCarriesComment, readCurrentRevision, replyNamesTas
 import { runtimeDefinition, runtimeObservation, observeRuntime, runtimeWorker } from "./runtime-support.js";
 export { promptCarriesComment } from "./runtime-queue.js";
 type Artifact = Awaited<ReturnType<typeof readRegisteredArtifacts>>[number];
+/** Comments the runner acknowledged delivering into this run's live turn, one entry per delivery. */
+export function steeredCommentIds(events: ReadonlyArray<{ eventType?: unknown; payload?: unknown }>) {
+  return events.flatMap(row => {
+    const item = (row.payload as { prpEvent?: { itemId?: unknown; payload?: { kind?: unknown } } } | null | undefined)?.prpEvent;
+    if (row.eventType !== "item.completed" || item?.payload?.kind !== "steering_acknowledgement" || typeof item.itemId !== "string") return [];
+    const id = /:steer:(.+)$/.exec(item.itemId)?.[1];
+    return id ? [id] : [];
+  });
+}
+async function readSteeredCommentIds(ctx: ChatCatalogContext, runId: string) {
+  return steeredCommentIds(await collectRunEvents<{ seq?: number; eventType?: unknown; payload?: unknown }>((afterSeq, limit) =>
+    ctx.input.api.get(`/api/heartbeat-runs/${runId}/events?afterSeq=${afterSeq}&limit=${limit}`)));
+}
 export function gradeMultipleHandoffs(value: unknown) {
   const c = checks(), o = runtimeObservation(value);
   c.add("actual-two-task-history-and-delivery-evidence", !!o, "Separate real website/logo work, saved source references and exact consuming native input are required."); if (!o) return c.result();
-  const s = o.state, queue = s.queueAtReply as IssueQueuedCommentQueue, target = queue?.entries[0], logoBefore = s.logoBefore as Entity, logo = s.logoAfter as Entity;
+  const s = o.state, queue = s.queueAtReply as IssueQueuedCommentQueue, instructions = (s.savedInstructions ?? []) as Entity[], target = instructions[0], logoBefore = s.logoBefore as Entity, logo = s.logoAfter as Entity;
   const before = s.logoArtifactBefore as Artifact, after = s.logoArtifactAfter as Artifact;
   const worker = s.worker as Entity | undefined, websiteRuns = o.runs.filter(row => row.agentId === worker?.id);
   const continuations = websiteRuns.filter(row => row.id !== s.workerRunId), saved = s.savedComment as { id: string; updatedAt?: unknown } | undefined;
   const receipts = s.workerCommentReceipts as { reads?: Record<string, string>; cited?: string[] } | undefined;
-  const isTarget = !!saved && saved.id === target?.comment.id;
+  const isTarget = !!saved && saved.id === target?.id;
   const readInTurn = isTarget && readCurrentRevision(receipts?.reads, saved), handled = isTarget && handledInTurn(receipts, saved);
-  const consumedInTurn = handled && continuations.length === 0 && s.inTurnHeadlineRevision === true;
-  const consumedByContinuation = !handled && continuations.length === 1 && s.nativeDeliveryBound === true && s.finalHeadlineRevision === true
+  const queuedAtReply = queue?.issueId === (s.task as Entity).id && queue.targetRunId === s.workerRunId && queue.entries.length === 1
+    && queue.entries[0]!.comment.id === target?.id && ["queued", "deferred"].includes(queue.state ?? "");
+  const deliveries = ((s.workerSteeredCommentIds ?? []) as string[]).filter(id => id === target?.id).length;
+  const consumedBySteering = isTarget && deliveries === 1 && continuations.length === 0 && s.inTurnHeadlineRevision === true;
+  const consumedInTurn = queuedAtReply && deliveries === 0 && handled && continuations.length === 0 && s.inTurnHeadlineRevision === true;
+  const consumedByContinuation = queuedAtReply && deliveries === 0 && !handled && continuations.length === 1 && s.nativeDeliveryBound === true && s.finalHeadlineRevision === true
     && s.originalWebsiteRevisionRetained === true && (!readInTurn || s.continuationWarnedEarlierRead === true);
-  c.add("existing-website-worker-receives-one-saved-requirement", s.sourceHistoryBound === true && queue?.issueId === (s.task as Entity).id
-    && queue.targetRunId === s.workerRunId && queue.entries.length === 1 && ["queued", "deferred"].includes(queue.state ?? "")
-    && target?.comment.authorAgentId === o.leadId && target.comment.createdByRunId === s.canonicalRunId && target.comment.body.includes("Launch sooner")
-    && s.workerRunningAtReply === true && (consumedInTurn || consumedByContinuation) && s.queueEmptyAfterDelivery === true,
-  "One CEO-attributed headline instruction is saved against the actual active Website owner and is consumed once: read at its current revision, applied and cited as handled by the running turn with no continuation, or delivered to exactly one ordinary continuation, which is told when the running turn already read it.");
+  c.add("existing-website-worker-receives-one-saved-requirement", s.sourceHistoryBound === true && instructions.length === 1
+    && target?.authorAgentId === o.leadId && target.createdByRunId === s.canonicalRunId && (target.body ?? "").includes("Launch sooner")
+    && s.workerRunningAtReply === true && (consumedBySteering || consumedInTurn || consumedByContinuation) && s.queueEmptyAfterDelivery === true,
+  "One CEO-attributed headline instruction is saved against the actual active Website owner and is consumed once: steered into the running turn, which acknowledges that exact comment and saves the headline; or queued and read at its current revision, applied and cited as handled by the running turn with no continuation, or delivered to exactly one ordinary continuation, which is told when the running turn already read it.");
   c.add("logo-task-and-delivered-logo-unchanged", !!logoBefore && !!logo && sameTask(logoBefore, logo) && logo.status === "done" && logo.assigneeAgentId === (s.logoWorker as Entity).id
     && before?.contentVerified === true && after?.contentVerified === true && before.attachmentId === after.attachmentId && before.sha256 === after.sha256
     && before.content === after.content && after.content.includes(String(s.logoMarker)) && /<svg\b/i.test(after.content) && s.logoRevisionsUnchanged === true,
   "The separate real Logo task, logo bytes, artifact identity, saved revisions and original worker attribution remain unchanged.");
   // The reply's account of pending versus applied work is free-form; it is read from the evidence, not matched by wording.
   c.add("canonical-reply-identifies-affected-task", replyNamesTask(String(s.queryReply), s.task as Entity),
-  "The canonical reply, written while the saved instruction still waits behind active work, names the affected Website task.");
-  c.add("real-final-headline-and-original-work-retained", (consumedInTurn || consumedByContinuation)
+  "The canonical reply, written while the Website worker is still active, names the affected Website task.");
+  c.add("real-final-headline-and-original-work-retained", (consumedBySteering || consumedInTurn || consumedByContinuation)
     && o.tasks.length === 2 && o.tasks.some(row => row.id === (s.task as Entity).id && row.status === "done" && row.assigneeAgentId === worker?.id)
     && o.runs.length === 3 + websiteRuns.length && o.runs.every(row => row.status === "succeeded")
     && o.runs.filter(row => row.agentId === (s.logoWorker as Entity).id).length === 1,
@@ -69,19 +87,23 @@ export const runtimeMultipleHandoffCases = [runtimeDefinition("agent-chat.multip
     sourceHistoryBound: comments.filter(row => !row.authorAgentId).length === 1 && comments.some(row => !row.authorAgentId
       && row.body?.includes(busy.task.identifier ?? busy.task.id) && row.body.includes(logo.identifier ?? logo.id) && row.body.includes(artifact.attachmentId)), setupRunIds: saved.runs.map(row => row.id) };
 }, gradeMultipleHandoffs, {
-  setupHumanMessageCount: 1, expectedHumanMessageCount: 2, expectedRunCount: 5, minimumRunCount: 4, attemptTimeoutMs: 1_020_000, oracleVersion: "paperclip.chat-catalog.runtime-multiple-handoffs.v6",
-  sourceFiles: ["chat-catalog-domains/runtime-multiple-handoffs.ts", "chat-catalog-domains/runtime-queue.ts", "chat-catalog-domains/runtime-busy-worker.ts", "chat-catalog-domains/runtime-support.ts", "chat-catalog-domains/identity-support.ts", "registered-artifact.ts", "chat-scenarios/agent-chat.yaml"],
+  setupHumanMessageCount: 1, expectedHumanMessageCount: 2, expectedRunCount: 5, minimumRunCount: 4, attemptTimeoutMs: 1_020_000, oracleVersion: "paperclip.chat-catalog.runtime-multiple-handoffs.v7",
+  sourceFiles: ["chat-catalog-domains/runtime-multiple-handoffs.ts", "chat-catalog-domains/runtime-queue.ts", "chat-catalog-domains/runtime-busy-worker.ts", "chat-catalog-domains/runtime-support.ts", "chat-catalog-domains/identity-support.ts", "registered-artifact.ts", "run-observations.ts", "chat-scenarios/agent-chat.yaml"],
   setupPolicy: runtimeQueueCases[0]!.setupPolicy, verifySetup: runtimeQueueCases[0]!.verifySetup,
   async act(ctx, state) {
     const task = state.task as Entity, queuePath = `/api/issues/${task.id}/queued-comments`;
     const first = await pollUntil({ label: "Headline feedback saved on existing active Website", deadlineAt: Date.now() + 150_000,
-      load: async () => { await ctx.refreshIssue(); return { source: ctx.issue(), runs: await ctx.allRuns(), queue: await ctx.input.api.get<IssueQueuedCommentQueue>(queuePath) }; },
-      accept: v => v.source?.conversationState === "waiting" && v.runs.length === 4 && v.queue.entries.length === 1
+      // A harness that steers takes the saved comment into the live turn at once, so it leaves the queue; one that cannot keeps it queued.
+      load: async () => { await ctx.refreshIssue(); return { source: ctx.issue(), runs: await ctx.allRuns(), queue: await ctx.input.api.get<IssueQueuedCommentQueue>(queuePath),
+        instructions: (await ctx.input.api.get<Entity[]>(`/api/issues/${task.id}/comments?order=asc`)).filter(row => row.authorAgentId === ctx.input.fixtures.agent.id),
+        steered: await readSteeredCommentIds(ctx, String(state.workerRunId)) }; },
+      accept: v => v.source?.conversationState === "waiting" && v.runs.length === 4 && v.instructions.length === 1
+        && (v.steered.includes(v.instructions[0]!.id) || v.queue.entries.length === 1)
         && v.runs.some(row => row.id === state.workerRunId && row.status === "running") && v.runs.filter(row => row.agentId === ctx.input.fixtures.agent.id).every(row => row.status === "succeeded") });
     state.canonicalRunId = first.runs.find(row => !(state.setupRunIds as string[]).includes(row.id))!.id;
     const comments = await ctx.input.api.get<Entity[]>(`/api/issues/${ctx.issue()!.id}/comments?order=asc`);
     state.queryReply = comments.filter(row => row.authorAgentId === ctx.input.fixtures.agent.id && row.createdByRunId === state.canonicalRunId).map(row => row.body).join("\n");
-    state.queueAtReply = first.queue; state.workerRunningAtReply = true;
+    state.queueAtReply = first.queue; state.savedInstructions = first.instructions; state.workerRunningAtReply = true;
     await writeFile((state.gate as { gate: string }).gate, "The original human brief is now ready. Save the current website plan as a task document with headline Launch later and accessible labels, then finish this current turn normally.", "utf8");
     const consumedInTurn = settledQueue((v: { runs: Array<{ status: string }>; task: Entity; queue: IssueQueuedCommentQueue }) => v.runs.length === 4
       && v.runs.every(row => row.status === "succeeded") && v.task.status === "done" && v.queue.entries.length === 0, 30_000);
@@ -89,7 +111,9 @@ export const runtimeMultipleHandoffCases = [runtimeDefinition("agent-chat.multip
       load: async () => ({ runs: await ctx.allRuns(), task: await ctx.input.api.get<Entity>(`/api/issues/${task.id}`), queue: await ctx.input.api.get<IssueQueuedCommentQueue>(queuePath) }),
       accept: v => consumedInTurn(v) || v.runs.length === 5 && v.runs.every(row => row.status === "succeeded") && v.task.status === "done" && v.queue.entries.length === 0,
       reject: v => v.runs.length > 5 || v.runs.some(row => ["failed", "cancelled", "timed_out"].includes(row.status)) ? "Headline continuation failed or duplicated/wrong-task work" : undefined });
-    const saved = first.queue.entries[0]!.comment, current = (await ctx.input.api.get<Entity[]>(`/api/issues/${task.id}/comments?order=asc`)).find(row => row.id === saved.id);
+    const saved = { id: first.instructions[0]!.id, body: first.instructions[0]!.body ?? "" }, finalComments = await ctx.input.api.get<Entity[]>(`/api/issues/${task.id}/comments?order=asc`), current = finalComments.find(row => row.id === saved.id);
+    state.savedInstructions = finalComments.filter(row => row.authorAgentId === ctx.input.fixtures.agent.id);
+    state.workerSteeredCommentIds = await readSteeredCommentIds(ctx, String(state.workerRunId));
     state.savedComment = current ? { id: current.id, updatedAt: current.updatedAt } : null;
     state.workerCommentReceipts = await runCommentReceipts(ctx, String(state.workerRunId));
     const consumer = final.runs.find(row => row.agentId === (state.worker as Entity).id && row.id !== state.workerRunId);
