@@ -66,6 +66,11 @@ describe("startOwnedDevUi", () => {
   // closeAllConnections(): stop() used to wait for it forever.
   it("stops while a page's unanswered live-updates connection is still open", async () => {
     const devUi = await startOwnedDevUi({ input: { api: { baseURL: "http://127.0.0.1:1" } } as never });
+    // Load as a page does: a dependency is served only once Vite's first dependency build has finished.
+    const main = await (await fetch(new URL("/src/main.tsx", devUi.origin))).text();
+    const dependency = main.match(/"([^"]*\/deps\/[^"]+\.js[^"]*)"/)?.[1];
+    if (!dependency) throw new Error("The app entry imports no bundled dependency");
+    expect((await fetch(new URL(dependency, devUi.origin))).status).toBe(200);
     const { hostname, port } = new URL(devUi.origin);
     const socket = connect(Number(port), hostname);
     socket.on("error", () => {});
