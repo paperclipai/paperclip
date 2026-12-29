@@ -353,6 +353,7 @@ it("keeps Duet opt-in, resumes one named invitation and fences stale and cross-p
     expect((await request(app).post(path).send({ name })).body.agent.id).toBe(agentId);
     const bindingPath = `/companies/${f.companyId}/agents/${agentId}/duet-binding`;
     // Hiring permission alone does not confer control over this agent.
+    expect((await request(app).get(bindingPath).expect(200)).body.canManageBinding).toBe(false);
     await request(app).post(bindingPath).send({}).expect(403);
     await db.insert(principalPermissionGrants).values({ companyId: f.companyId, principalType: "user",
       principalId: f.userId, permissionKey: "agents:configure" });
@@ -360,6 +361,7 @@ it("keeps Duet opt-in, resumes one named invitation and fences stale and cross-p
     expect((await request(app).get(bindingPath).expect(200)).body.resourceUrl).toBeNull();
     await request(app).post(bindingPath).send({}).expect(422);
     currentResource = resource;
+    expect((await request(app).get(bindingPath).expect(200)).body.canManageBinding).toBe(true);
     const first = await request(app).post(bindingPath).send({}).expect(201);
     const other = randomUUID();
     await db.insert(authUsers).values({ id: other, name: "Private owner", email: other + "@example.test", createdAt: new Date(), updatedAt: new Date() });

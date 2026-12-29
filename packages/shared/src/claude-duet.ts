@@ -16,5 +16,7 @@ export interface DuetInvitation extends DotInvitation {
 }
 
 export interface DuetConnection extends DotConnection {
+  /** The signed-in operator has permission to change this agent's configuration. */
+  canManageBinding: boolean;
   binding: DuetBinding | null;
 }

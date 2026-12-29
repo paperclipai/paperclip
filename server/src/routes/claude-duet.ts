@@ -48,11 +48,9 @@ export function claudeDuetRoutes(db: Db, resource: LiveOrigin) {
     const target = { type: "agent" as const, companyId: input.companyId, agentId };
     const read = await access.decide({ actor: req.actor, action: "agent:read", resource: target });
     if (!read.allowed) throw forbidden(read.explanation);
-    if (change) {
-      const update = await access.decide({ actor: req.actor, action: "agent_config:update", resource: target });
-      if (!update.allowed) throw forbidden(update.explanation);
-    }
-    return { ...input, agentId, agent };
+    const update = await access.decide({ actor: req.actor, action: "agent_config:update", resource: target });
+    if (change && !update.allowed) throw forbidden(update.explanation);
+    return { ...input, agentId, agent, canManageBinding: update.allowed };
   }
 
   async function assertSetupAvailable() {
@@ -74,13 +72,13 @@ export function claudeDuetRoutes(db: Db, resource: LiveOrigin) {
     res.set("Cache-Control", "no-store").status(201).json(await invitations.create(companyId, operatorId, details));
   });
   router.get(path, async (req, res) => {
-    const { companyId, agentId, agent } = await scope(req);
+    const { companyId, agentId, agent, canManageBinding } = await scope(req);
     const [enabled, binding] = await Promise.all([broker.enabled(provider), broker.bindingForAgent(companyId, agentId)]);
     const resourceUrl = resolveLiveOrigin(resource);
     res.set("Cache-Control", "no-store").json({
       enabled, resourceUrl: supportsDuetResource(resourceUrl) ? resourceUrl : null,
       agentStatus: agent.status, agentLifecycleState: agent.lifecycleState,
-      canConfigureConnection: canConfigureAgentConnection(agent),
+      canConfigureConnection: canConfigureAgentConnection(agent), canManageBinding,
       binding: binding?.providerKind === provider ? binding : null,
     });
   });

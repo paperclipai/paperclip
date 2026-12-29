@@ -58,14 +58,14 @@ export function DuetConnectionPanel({ companyId, agentId, userId, invite }: {
       const data = query.state.data;
       if (query.state.error || !data?.enabled || isReady(data)) return false;
       if (data.agentStatus === "pending_approval") return invite ? 2500 : false;
-      if (!data.canConfigureConnection || !data.resourceUrl || !data.binding) return false;
+      if (!data.canManageBinding || !data.canConfigureConnection || !data.resourceUrl || !data.binding) return false;
       return data.binding.connected || (data.binding.status === "pairing" && pairing?.bindingId === data.binding.id) ? 2500 : false;
     },
   });
   const data = state.isFetchedAfterMount && state.isSuccess ? state.data : undefined;
   const binding = data?.binding;
   const ready = !!data && isReady(data);
-  const canPair = !!data?.enabled && data.canConfigureConnection && !!data.resourceUrl
+  const canPair = !!data?.enabled && data.canManageBinding && data.canConfigureConnection && !!data.resourceUrl
     && data.agentStatus !== "pending_approval" && (!binding || binding.status === "pairing");
   const refresh = () => cache.invalidateQueries({ queryKey: key });
   const pair = useMutation({
@@ -140,7 +140,12 @@ export function DuetConnectionPanel({ companyId, agentId, userId, invite }: {
         <p>Ask questions and update tasks in {openDuet}. Messages and assignments wait until you ask Duet to check Paperclip. Automatic pickup is unavailable.</p>
         <AgentSetupPrompt agent={duet} prompt={duetPickupPrompt(agentId)} label="Copy pickup prompt"
           title="Collect Paperclip work" description="Send this in Duet to pick up queued work." />
-      </> : binding?.connected && binding.status === "ready" ? <p role="status">Connector verified. Paperclip is finishing agent setup…</p>
+      </> : !data.canManageBinding ? <p role="status">Ask someone with permission to configure this agent to finish connecting Claude Duet.</p>
+      : binding?.connected && binding.status === "ready" ? <>
+        <p role="status">Connector verified. Paperclip is finishing agent setup…</p>
+        <AgentSetupPrompt agent={duet} prompt={duetVerificationPrompt(companyId, agentId)} label="Copy recheck prompt"
+          title="Recheck the connection" description="If setup stalls after access is restored, send this prompt in Duet." />
+      </>
       : binding?.connected ? <>
         <p role="status" className="font-medium">Access approved. Verify the connector in {openDuet}.</p>
         <p>Send this prompt in Duet. It checks the connection without starting a task.</p>
@@ -157,7 +162,7 @@ export function DuetConnectionPanel({ companyId, agentId, userId, invite }: {
       </> : <p role="status">Access ended. {recovery}</p>}
     {!invite && <>
       <p className="text-xs text-muted-foreground">Claude hosts Duet and doesn’t report usage or costs. Stopping a run or revoking access in Paperclip cannot confirm that work stopped in Claude. Check {openDuet} for active work and approvals.</p>
-      {binding && (confirmRevoke === binding.id ? <div className="space-y-2">
+      {data?.canManageBinding && binding && (confirmRevoke === binding.id ? <div className="space-y-2">
         <p>Revoke this agent’s access across your Claude account? To reconnect, sign in again through {connectors}.</p>
         <div className="flex items-center justify-between gap-2">
           <Button type="button" variant="ghost" disabled={busy} onClick={() => setConfirmRevoke(null)}>Cancel</Button>

@@ -164,7 +164,7 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
   const agent = { id: "leo", name: "Leo", status: "idle" };
   const binding = { id: "first", providerKind: "claude_duet", connected: false, status: "pairing", wakeVerified: false };
   const connection = { enabled: true, resourceUrl: "https://qa.example/mcp/runner", agentStatus: "idle",
-    agentLifecycleState: "verifying", canConfigureConnection: true };
+    agentLifecycleState: "verifying", canConfigureConnection: true, canManageBinding: true };
   const button = (text: string) => [...document.body.querySelectorAll("button")].find(el =>
     el.getAttribute("aria-label") === text || el.textContent?.startsWith(text));
 
@@ -238,6 +238,7 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     status = "ready";
     await client.invalidateQueries();
     await vi.waitFor(() => expect(button("Copy verification prompt")).toBeUndefined());
+    expect(button("Copy recheck prompt")).toBeDefined();
     expect(button("Done")).toBeUndefined();
     ready = true;
     await client.invalidateQueries();
@@ -252,6 +253,19 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     expect(pickup).toContain(agent.id);
     expect(pickup).not.toContain(code);
     expect(post).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not request a Duet code for an operator without configuration permission", async () => {
+    vi.spyOn(api, "get").mockImplementation(async path => {
+      if (path === duetApi) return { agent, approvalId: null, binding };
+      if (path !== bindingApi) throw Error("Unexpected read");
+      return { ...connection, canManageBinding: false, binding };
+    });
+    const post = vi.spyOn(api, "post").mockRejectedValue(Error("Unexpected write"));
+    await renderDialog({ experimental: duetSettings, initialPreset: "claude_duet", hiddenSettings: [] });
+    await vi.waitFor(() => expect(document.body.textContent).toContain("permission to configure this agent"));
+    expect(button("Copy pairing code")).toBeUndefined();
+    expect(post).not.toHaveBeenCalled();
   });
 
   it("resumes a pending Duet hire and never rotates an authorized connection", async () => {
