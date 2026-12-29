@@ -250,7 +250,7 @@ import {
   type InboxIssueCacheSnapshot,
 } from "../lib/inboxArchiveCache";
 import {
-  hasBlockingShortcutDialog,
+  isShortcutBlockedByDialog,
   resolveIssueDetailGoKeyAction,
   resolveInboxQuickArchiveKeyAction,
 } from "../lib/keyboardShortcuts";
@@ -7566,7 +7566,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
         ctrlKey: event.ctrlKey,
         altKey: event.altKey,
         target: event.target,
-        hasOpenDialog: hasBlockingShortcutDialog(document),
+        hasOpenDialog: isShortcutBlockedByDialog(event.target),
       });
 
       if (action !== "archive") return;
@@ -7628,7 +7628,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
         ctrlKey: event.ctrlKey,
         altKey: event.altKey,
         target: event.target,
-        hasOpenDialog: hasBlockingShortcutDialog(document),
+        hasOpenDialog: isShortcutBlockedByDialog(event.target),
       });
 
       if (action === "ignore") return;

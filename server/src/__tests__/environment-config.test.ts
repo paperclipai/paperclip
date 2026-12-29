@@ -20,10 +20,90 @@ import {
   normalizeEnvironmentConfigForProbe,
   parseEnvironmentDriverConfig,
 } from "../services/environment-config.ts";
+import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.ts";
-import azureFoundryManifest from "../../../packages/plugins/sandbox-providers/azure-foundry/src/manifest.ts";
-import azureFoundryPlugin from "../../../packages/plugins/sandbox-providers/azure-foundry/src/plugin.ts";
 import { FOUNDRY_CONNECTION_BOUND_BY_USER_ID_KEY } from "../services/microsoft-foundry/environment-hydration.ts";
+
+const azureFoundryManifestFixture: PaperclipPluginManifestV1 = {
+  id: "paperclip-cloud.plugin-byoc",
+  apiVersion: 1,
+  version: "0.1.0",
+  displayName: "Enterprise BYOC Providers",
+  description: "External BYOC sandbox provider fixture",
+  author: "Paperclip",
+  categories: ["automation"],
+  capabilities: ["environment.drivers.register"],
+  entrypoints: { worker: "./dist/worker.js" },
+  environmentDrivers: [
+    {
+      driverKey: "azure-foundry",
+      kind: "sandbox_provider",
+      displayName: "Azure Foundry (Hosted Agents & BYO AKS)",
+      supportsReusableLeases: true,
+      configSchema: {
+        type: "object",
+        properties: {
+          mode: { type: "string", enum: ["computer", "sandbox"], default: "computer" },
+          connectionId: { type: "string" },
+          projectEndpoint: { type: "string" },
+          hostedAgentName: { type: "string", default: "paperclip-foundry-runner" },
+          authMode: {
+            type: "string",
+            enum: ["entra_service_principal", "api_key", "launcher_token"],
+            default: "entra_service_principal",
+          },
+          tenantId: { type: "string" },
+          clientId: { type: "string" },
+          clientSecret: { type: "string", format: "secret-ref" },
+          apiKey: { type: "string", format: "secret-ref" },
+        },
+      },
+    },
+  ],
+};
+
+function validateAzureFoundryConfigFixture(params: {
+  driverKey: string;
+  config: Record<string, unknown>;
+}) {
+  const cfg = { ...params.config };
+  const resolvedConnection =
+    typeof cfg.resolvedConnection === "object" && cfg.resolvedConnection !== null
+      ? (cfg.resolvedConnection as Record<string, unknown>)
+      : null;
+  const credentialBoundByHost = resolvedConnection?.credentialBound === true;
+  delete cfg.resolvedConnection;
+  const authMode = typeof cfg.authMode === "string" ? cfg.authMode : "entra_service_principal";
+  if (authMode === "entra_service_principal") {
+    const secret = typeof cfg.clientSecret === "string" ? cfg.clientSecret.trim() : "";
+    if (!secret && !credentialBoundByHost) {
+      return {
+        ok: false,
+        errors: ["clientSecret is required for entra_service_principal authentication."],
+      };
+    }
+  } else if (authMode === "api_key") {
+    const key = typeof cfg.apiKey === "string" ? cfg.apiKey.trim() : "";
+    if (!key && !credentialBoundByHost) {
+      return {
+        ok: false,
+        errors: ["apiKey is required for api_key authentication."],
+      };
+    }
+  }
+  return {
+    ok: true,
+    normalizedConfig: {
+      ...cfg,
+      mode: typeof cfg.mode === "string" ? cfg.mode : "computer",
+      hostedAgentName:
+        typeof cfg.hostedAgentName === "string" && cfg.hostedAgentName.trim()
+          ? cfg.hostedAgentName.trim()
+          : "paperclip-foundry-runner",
+      authMode,
+    },
+  };
+}
 
 describe("environment config helpers", () => {
   it("uses a connected tailnet within the SSH driver and requires a complete machine selection", () => {
@@ -358,12 +438,12 @@ describe("azure-foundry environment persistence & probe normalization (real plug
   function makeFoundryEnvironmentDb(authMode: "entra_service_principal" | "api_key" = "entra_service_principal"): Db {
     const pluginRow = {
       id: pluginId,
-      pluginKey: azureFoundryManifest.id,
-      packageName: "@paperclipai/plugin-azure-foundry",
-      version: azureFoundryManifest.version,
+      pluginKey: azureFoundryManifestFixture.id,
+      packageName: "paperclip-cloud.plugin-byoc",
+      version: azureFoundryManifestFixture.version,
       status: "ready",
       installOrder: 1,
-      manifestJson: azureFoundryManifest,
+      manifestJson: azureFoundryManifestFixture,
     };
     const foundryRouting =
       authMode === "entra_service_principal"
@@ -452,8 +532,8 @@ describe("azure-foundry environment persistence & probe normalization (real plug
       isRunning: (id: string) => id === pluginId,
       call: vi.fn(async (_id: string, method: string, params: unknown) => {
         if (method === "environmentValidateConfig") {
-          return await azureFoundryPlugin.definition.onEnvironmentValidateConfig!(
-            params as Parameters<NonNullable<typeof azureFoundryPlugin.definition.onEnvironmentValidateConfig>>[0],
+          return validateAzureFoundryConfigFixture(
+            params as { driverKey: string; config: Record<string, unknown> },
           );
         }
         throw new Error(`Unexpected worker call: ${method}`);

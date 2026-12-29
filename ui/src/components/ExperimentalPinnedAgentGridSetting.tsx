@@ -31,7 +31,7 @@ export function ExperimentalPinnedAgentGridSetting() {
       }
     >
       <p id="experimental-pinned-agent-grid-description">
-        Show an agent avatar grid at the top of the sidebar, above New task. Always includes your primary agent, automatically surfaces agents with unread messages, and lets you pin, reorder, or add agents with +.
+        Show an agent avatar grid at the top of the sidebar, above New task. Pin any agents you want, drag to reorder them, automatically surface agents with unread messages, or add agents with +.
       </p>
       <p className="text-xs">
         Applies immediately in this browser. Uses your existing pinned agent chats.

@@ -142,8 +142,8 @@ vi.mock("../context/ToastContext", () => ({
   useOptionalToastActions: () => ({ pushToast: vi.fn() }),
 }));
 
-vi.mock("../hooks/useCloudInstance", () => ({
-  useCloudInstance: () => null,
+vi.mock("../hooks/useDeploymentHealth", () => ({
+  useDeploymentHealth: () => null,
 }));
 
 vi.mock("../hooks/useCompanyLifecycleAccess", () => ({

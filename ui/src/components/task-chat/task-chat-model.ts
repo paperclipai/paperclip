@@ -140,10 +140,12 @@ export type TaskChatLinkedTask = Pick<ConversationTaskHandoff, "id" | "issueId" 
 
 export interface TaskChatMessageItem {
   startedTasks?: readonly TaskChatLinkedTask[];
+  messagedTasks?: readonly TaskChatLinkedTask[];
   reportedTasks?: readonly TaskChatLinkedTask[];
   sourceTask?: TaskChatLinkedTask;
   replyTo?: TaskChatReplyTarget;
   reactions?: import("@paperclipai/shared").CommentReaction[];
+  referencedAttachments?: readonly import("@paperclipai/shared").IssueCommentReferencedAttachment[];
   questionReceipt?: import("@paperclipai/shared").AskUserQuestionsInteraction;
   origin?: "comment" | "fast_response";
   hasContinuation?: boolean;
@@ -550,6 +552,7 @@ export interface TaskChatRuntimeRequestItem {
   id: string;
   kind: "protocol";
   surface: "runtime_request";
+  carried?: boolean;
   runId: string;
   requestId: string;
   requestKind:

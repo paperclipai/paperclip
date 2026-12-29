@@ -2093,6 +2093,29 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(container.textContent).not.toContain("Connecting tools");
   });
 
+  it.each([
+    ["an agent chat", { conversationMode: true }, 1],
+    ["a chat whose run has ended", { conversationMode: true, activeRun: null }, 0],
+    ["a chat with an agent that shows its own progress", { conversationMode: true, own: true }, 0],
+    ["an ordinary task", {}, 0],
+  ])("shows 👀 on a message that waits for the agent's first sign: %s", async (_name, { own, ...extra }: { own?: boolean; conversationMode?: boolean; activeRun?: null }, expected) => {
+    const run = nativeRunningRun();
+    const agent = own ? grokRunnerAgent(run.agentId)
+      : { id: run.agentId, name: "Runner", adapterType: "paperclip_runner", icon: "code" } as Agent;
+    vi.useFakeTimers();
+    try {
+      renderThread({
+        comments: [{ ...createLongThreadComments()[0]!, id: "waiting", body: "Hello", authorType: "user", authorUserId: "board", authorAgentId: null, createdAt: new Date(Date.now() - 60_000), updatedAt: new Date(Date.now() - 60_000) }],
+        onAdd: async () => {}, issueStatus: "in_progress", currentUserId: "board",
+        agentMap: new Map([[agent.id, agent]]), activeRun: run, ...extra,
+      });
+      await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+      expect(container.querySelectorAll('[data-testid="task-chat-seen"]')).toHaveLength(expected);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("offers to check the Grok Bot connection after a personal chat waits to start", async () => {
     const run = { ...nativeRunningRun(), status: "queued" as const, startedAt: null };
     const grok = grokRunnerAgent(run.agentId);
@@ -8153,6 +8176,42 @@ describe("fast-response causal ordering and queued-tray visibility", () => {
     }
   });
 
+  it("reserves reply space above the fast-response header in coordinator mode and hoists the final reply reference above the agent identity", async () => {
+    const { run, linked, prompt, receipt, answer, props } = exchange();
+    const replyAnswer = { ...answer, replyToCommentId: prompt.id };
+
+    render(
+      <CoordinatorPresentation.Provider value>
+        <TaskChatThread {...props} comments={[prompt, receipt]} activeRun={run} />
+      </CoordinatorPresentation.Provider>,
+    );
+    const receiptEl = container.querySelector("#comment-receipt");
+    const spacer = receiptEl?.querySelector('[data-testid="task-chat-reply-slot-spacer"]');
+    const identity = receiptEl?.querySelector('[data-testid="task-chat-agent-identity"]');
+    expect(spacer).not.toBeNull();
+    expect(identity).not.toBeNull();
+    expect(Boolean(spacer && identity && (spacer.compareDocumentPosition(identity) & Node.DOCUMENT_POSITION_FOLLOWING))).toBe(true);
+    // Live continuation tail must not render a second reserved spacer.
+    expect(container.querySelectorAll('[data-testid="task-chat-reply-slot-spacer"]')).toHaveLength(1);
+
+    render(
+      <CoordinatorPresentation.Provider value>
+        <TaskChatThread {...props} comments={[prompt, receipt, replyAnswer]} linkedRuns={[linked]} />
+      </CoordinatorPresentation.Provider>,
+    );
+    await settleThreadLayout();
+    const replyLines = container.querySelectorAll('[data-testid="task-chat-reply-line"]');
+    const identities = container.querySelectorAll('[data-testid="task-chat-agent-identity"]');
+    expect(replyLines).toHaveLength(1);
+    expect(identities).toHaveLength(1);
+    expect(container.querySelectorAll('[data-testid="task-chat-reply-slot-spacer"]')).toHaveLength(0);
+    expect(Boolean(replyLines[0]!.compareDocumentPosition(identities[0]!) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    const text = container.textContent!;
+    expect(text.indexOf(prompt.body, text.indexOf(prompt.body) + 1)).toBeLessThan(text.indexOf(run.agentName));
+    expect(text.indexOf(run.agentName)).toBeLessThan(text.indexOf(receipt.body));
+    expect(text.indexOf(receipt.body)).toBeLessThan(text.indexOf(replyAnswer.body));
+  });
+
   it("aligns the runner status header with the fast-reply text when the agent identity is omitted", () => {
     const { run, prompt, receipt, props } = exchange();
     render(<TaskChatThread {...props} comments={[prompt, receipt]} activeRun={run} />);
@@ -8700,14 +8759,12 @@ it("caps synchronous frame-0 work to the latest 16 viewport-tail items on a 200-
     expect(container.textContent).not.toContain("Conversation message #001");
     expect(container.textContent).not.toContain("Conversation message #184");
 
-    // Flushing animation frames hydrates the remaining older rows once, reaching all 200.
-    await act(async () => {
-      while (rafCallbacks.length > 0) {
-        const next = rafCallbacks.shift()!;
-        next(performance.now());
-      }
-      await Promise.resolve();
-    });
+    for (let frame = 0; frame < 30 && container.querySelectorAll("[data-thread-anchor]").length < TOTAL_MESSAGES; frame += 1) {
+      await act(async () => {
+        rafCallbacks.splice(0).forEach((callback) => callback(performance.now()));
+        await Promise.resolve();
+      });
+    }
 
     const expandedRows = container.querySelectorAll("[data-thread-anchor]");
     expect(expandedRows).toHaveLength(TOTAL_MESSAGES);

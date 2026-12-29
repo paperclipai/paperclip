@@ -9,8 +9,8 @@ import type { ResourceAccessEntity } from "@/components/teams/types";
 vi.mock("@/context/CompanyContext", () => ({
   useCompany: () => ({ selectedCompany: { issuePrefix: "ACME" } }),
 }));
-vi.mock("@/hooks/useCloudHarnessPolicy", () => ({
-  useCloudHarnessPolicy: () => ({ isCloudHarnessAllowed: () => true }),
+vi.mock("@/hooks/useHarnessPolicy", () => ({
+  useHarnessPolicy: () => ({ isCloudHarnessAllowed: () => true }),
 }));
 
 const routine: RoutineDetail = {

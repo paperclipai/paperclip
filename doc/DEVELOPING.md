@@ -765,6 +765,7 @@ tests are the source of truth.
 | Restarts and deploys | [hot-restart-deploys.md](hot-restart-deploys.md) |
 | Heartbeat service and background workers | [heartbeat-internals.md](heartbeat-internals.md) |
 | Paperclip Runner | [RUNNER-INTEGRATION-PLAYBOOK.md](RUNNER-INTEGRATION-PLAYBOOK.md), [runner-internals.md](runner-internals.md) |
+| Personal agents, direct task access and delegated work | [PERSONAL-AGENT-PLAYBOOK.md](PERSONAL-AGENT-PLAYBOOK.md), [Dot](openai-dot-runner.md), [Grok Bot](grok-bot-agent.md), [Muse](muse-personal-agent.md) |
 | Workspace directories, repositories, caches | [workspace-repositories.md](workspace-repositories.md) |
 | Managed-cloud and remote workspace storage | [workspace-storage.md](workspace-storage.md) |
 | Skills and teams catalogs | [skills-and-teams-catalog.md](skills-and-teams-catalog.md) |
