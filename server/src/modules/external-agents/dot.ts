@@ -14,6 +14,7 @@ import { grokChatDecline } from "./grok-chat-decline.js";
 import { dotFeedbackCursorPattern, dotFeedbackDeferredMessage, dotFeedbackNeedsNextTurn, dotFeedbackReceipt,
   dotFeedbackReceiptLimit, dotFeedbackRequired, readDotFeedbackPage } from "./dot-chat-feedback.js";
 import { isActorLowTrustReview } from "../../services/low-trust-privacy.js";
+import { agentVisibleToUserSql } from "../../services/agent-privacy.js";
 import { createGrokIntakeOfferWait, grokIntakeOfferSignals } from "./grok-intake-offer-wait.js";
 import { uploadSchema, type PublicMcpTransfers } from "../../services/public-mcp/file-transfers.js";
 import { grokRoutineService, grokWakeAcknowledgementSchema, isGrokProactiveRequest, lockGrokRoutineAcceptance } from "../../services/grok-bot/routine.js";
@@ -284,6 +285,11 @@ function canAdmit(state: {
     ? state.connected && !!state.readyAt : state.wakeVerified);
 }
 
+function boundAgentCondition(b: typeof bindings.$inferSelect) {
+  return and(eq(agents.id, b.agentId), eq(agents.companyId, b.companyId),
+    b.providerKind === "claude_duet" ? agentVisibleToUserSql(b.operatorId) : undefined);
+}
+
 function createBroker(db: Db) {
   async function enabled(provider: typeof bindings.$inferSelect.providerKind = "openai_dot") {
     return externalBotEnabled(db, provider);
@@ -423,7 +429,8 @@ function createBroker(db: Db) {
       if (input.dotUrl && !/^https:\/\/chatgpt\.com\/dots\/[A-Za-z0-9-]+$/.test(input.dotUrl)) throw fail("Use the Dot's ChatGPT URL.");
       const code = randomBytes(24).toString("base64url");
       const binding = await db.transaction(tx => withExternalAdmissionGuard(tx, input.companyId, input.agentId, async () => {
-        const [agent] = await tx.select().from(agents).where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId))).for("update");
+        const [agent] = await tx.select().from(agents).where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId),
+          provider === "claude_duet" ? agentVisibleToUserSql(input.operatorId) : undefined)).for("update");
         if (!agent || agent.adapterType !== "paperclip_runner" || agent.adapterConfig.provider !== provider || !canConfigureAgentConnection(agent)) throw fail("Choose an approved Paperclip Runner agent.");
         const [existing] = await tx.select().from(bindings).where(and(eq(bindings.companyId, input.companyId), eq(bindings.agentId, input.agentId), isNull(bindings.revokedAt)));
         if (existing) {
@@ -477,7 +484,7 @@ function createBroker(db: Db) {
       let connected = row.connected;
       if (connected && b.providerKind === "claude_duet") {
         try {
-          await authorizeExternalBotOperator(db, b.companyId, b.operatorId);
+          await authorizeExternalBotOperator(db, b.companyId, b.operatorId, b.agentId);
         } catch (error) {
           if (!(error instanceof McpOAuthError)) throw error;
           // A different operator can still revoke this connection from the board.
@@ -658,7 +665,7 @@ function createBroker(db: Db) {
         const [b] = await tx.select().from(bindings).where(and(eq(bindings.id, binding.id),
           eq(bindings.generation, binding.generation), isNull(bindings.revokedAt))).for("update");
         if (!b) throw fail("Binding authority is unavailable.");
-        const [agent] = await tx.select().from(agents).where(eq(agents.id, b.agentId));
+        const [agent] = await tx.select().from(agents).where(boundAgentCondition(b));
         if (!agent || ["terminated", "pending_approval"].includes(agent.status)) throw fail("Agent connection authority is unavailable.");
         const paused = agent.status === "paused";
         const visibleKinds: Array<typeof mailbox.$inferSelect.kind> = canConfigureAgentConnection(agent) ? ["authority_revoked", "readiness_challenge"] : ["authority_revoked"];
@@ -1109,7 +1116,8 @@ function createBroker(db: Db) {
     },
     async capabilities(principal: McpPrincipal) {
       const b = await principalBinding(principal, false);
-      const [agent] = await db.select().from(agents).where(eq(agents.id, b.agentId));
+      const [agent] = await db.select().from(agents).where(boundAgentCondition(b));
+      if (!agent) throw fail("Agent connection authority is unavailable.");
       const state = await this.bindingForAgent(b.companyId, b.agentId);
       const access = await boardAuthService(db).resolveBoardAccess(b.operatorId);
       const grok = b.providerKind === "grok_bot";
@@ -1154,7 +1162,7 @@ function createBroker(db: Db) {
         const [current] = await tx.select().from(bindings).where(eq(bindings.id, b.id)).for("update");
         if (!current || current.revokedAt || current.generation !== b.generation || current.status !== "ready") throw fail("Binding changed before admission.");
         const [company] = await tx.select().from(companies).where(eq(companies.id, b.companyId));
-        const [agent] = await tx.select().from(agents).where(eq(agents.id, b.agentId));
+        const [agent] = await tx.select().from(agents).where(boundAgentCondition(b));
         if (company?.status !== "active" || !agent || ["paused", "terminated", "pending_approval"].includes(agent.status)) {
           throw fail("Company or agent authority is unavailable.");
         }
@@ -1490,7 +1498,7 @@ function createBroker(db: Db) {
         eq(bindings.providerKind, "claude_duet"), eq(bindings.status, "ready"), isNull(bindings.revokedAt),
       ));
       if (!binding) throw fail("The Duet connection changed before admission.");
-      await authorizeExternalBotOperator(db, snapshot.companyId, binding.operatorId);
+      await authorizeExternalBotOperator(db, snapshot.companyId, binding.operatorId, snapshot.agentId);
       return binding.operatorId;
     },
     async assertRunAuthority(execution: { binding: { runId: string }; provider: { kind?: typeof bindings.$inferSelect.providerKind; binding: DotBindingSnapshot } }) {

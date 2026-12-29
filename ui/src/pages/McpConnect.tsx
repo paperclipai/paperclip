@@ -95,7 +95,11 @@ function McpConnectRequest({ id, device = false, agentPairingOnly = false, onEdi
     onSuccess: ({ redirectUrl }) => { setPairingCode(""); window.location.assign(redirectUrl); },
   });
   const grokPairing = pairingPreview?.providerKind === "grok_bot";
-  const needsOngoingAccess = grokPairing && data?.offlineAccess === false;
+  const duetPairing = pairingPreview?.providerKind === "claude_duet";
+  // Hosted Claude agent requests must never fall back to an unpaired Dot grant.
+  const requirePairing = grokPairing || duetPairing ||
+    (data?.agentConnection && !device && data.redirectOrigin === "https://claude.ai");
+  const needsOngoingAccess = (grokPairing || duetPairing) && data?.offlineAccess !== true;
   const canPair = pairingPreview && !needsOngoingAccess && !pairDot.isPending;
   if (deviceResult) return <div className="mx-auto max-w-xl py-10"><Card className="block space-y-4 p-6"><Paperclip className="size-8" /><h1 className="text-xl font-semibold">{deviceResult === "approved" ? "Access approved" : "Connection declined"}</h1><p className="text-sm">{deviceResult === "approved" ? "Return to your assistant. It will finish connecting automatically." : "No access was granted. You can start a new connection from your assistant."}</p><Button variant="outline" asChild><Link to="/">Back to Paperclip</Link></Button></Card></div>;
   const returnPath = device ? `/mcp-device?user_code=${encodeURIComponent(id)}` : `${agentPairingOnly ? "/dot-connect" : "/mcp-connect"}/${id}`;
@@ -113,13 +117,17 @@ function McpConnectRequest({ id, device = false, agentPairingOnly = false, onEdi
       {requestView.kind === "error" && <p className="text-sm text-muted-foreground">Start a new connection from your assistant.</p>}
       {device && requestView.kind === "error" && <Button variant="outline" onClick={onEditCode}>Enter a different code</Button>}
       {data?.agentConnection && !device && <form className="space-y-3" onSubmit={event => { event.preventDefault(); if (canPair) pairDot.mutate(); }}>
-        <p className="text-sm">Enter the one-use code from Paperclip’s agent setup to review this connection’s access. Keep the code out of Bot chat. Access is granted only when you approve the named agent below.</p>
+        <p className="text-sm">Enter the one-use code from Paperclip’s agent setup to review this connection’s access. Keep the code out of chat. Access is granted only when you approve the named agent below.</p>
+        {data.requiresSignIn && requirePairing && <p className="text-sm text-muted-foreground">The pairing code lets you continue without signing in. Close this tab to cancel.</p>}
         <label htmlFor="dot-pairing-code" className="text-sm">Pairing code</label>
         <Input id="dot-pairing-code" type="password" autoComplete="off" value={pairingCode} onChange={event => setPairingCode(event.target.value)} required maxLength={32} />
         {previewPending && <p role="status" className="text-sm text-muted-foreground">Checking pairing code…</p>}
+        {duetPairing && <p className="text-sm">This connector can act as {pairingPreview.agent.name} in {pairingPreview.company.name} across your Claude account. Other Claude conversations can use it too.</p>}
         {needsOngoingAccess
-          ? <p role="alert" className="text-sm text-destructive">Grok Bot needs ongoing access to pick up future assignments. Restart the connection in Grok Bot and request the offline_access scope.</p>
-          : pairingPreview?.providerKind === "grok_bot" && <p className="text-sm font-medium">Allow this connection to work as {pairingPreview.agent.name} in {pairingPreview.company.name}.</p>}
+          ? <p role="alert" className="text-sm text-destructive">{duetPairing
+            ? "Reconnect in Claude using OAuth with offline_access so the agent can renew its access."
+            : "Grok Bot needs ongoing access to pick up future assignments. Restart the connection in Grok Bot and request the offline_access scope."}</p>
+          : grokPairing && <p className="text-sm font-medium">Allow this connection to work as {pairingPreview.agent.name} in {pairingPreview.company.name}.</p>}
         {pairingPreview && <dl className="space-y-2 rounded-md border border-border p-3 text-sm">
           <div><dt className="text-muted-foreground">Company</dt><dd>{pairingPreview.company.name} <span className="text-xs text-muted-foreground">({pairingPreview.company.id})</span></dd></div>
           <div><dt className="text-muted-foreground">Agent</dt><dd>{pairingPreview.agent.name} <span className="text-xs text-muted-foreground">({pairingPreview.agent.id})</span></dd></div>
@@ -132,8 +140,8 @@ function McpConnectRequest({ id, device = false, agentPairingOnly = false, onEdi
         <div className="flex justify-end"><Button type="submit" disabled={!canPair}>{pairDot.isPending ? "Connecting…" : "Allow agent connection"}</Button></div>
       </form>}
       {data && <>
-        {data.requiresSignIn ? !grokPairing && <Button asChild><Link to={`/auth?next=${encodeURIComponent(returnPath)}`}>Sign in / Create account</Link></Button> : <>
-          {!grokPairing && <>
+        {data.requiresSignIn ? !requirePairing && <Button asChild><Link to={`/auth?next=${encodeURIComponent(returnPath)}`}>Sign in / Create account</Link></Button> : <>
+          {!requirePairing && <>
             {data.requestedCompanyId ? <div className="flex items-center gap-4 rounded-md border border-border p-4">
               {company && <CompanyPatternIcon companyName={company.name} logoUrl={company.logoUrl} className="size-14 shrink-0 rounded-lg text-xl" />}
               <div className="min-w-0 space-y-1">
@@ -161,7 +169,7 @@ function McpConnectRequest({ id, device = false, agentPairingOnly = false, onEdi
           {consent.error && <p role="alert" className="text-sm text-destructive">{describeError(consent.error).body}</p>}
           <div className="flex items-center justify-between gap-3">
             <Button variant="outline" disabled={consent.isPending} onClick={() => consent.mutate("deny")}>Cancel</Button>
-            {!grokPairing && <Button className="h-auto min-h-10 min-w-0 shrink whitespace-normal" disabled={!company || (data.agentConnection && !company.canWrite) || consent.isPending} onClick={() => consent.mutate("approve")}>{consent.isPending ? "Connecting…" : data.agentConnection ? "Connect Dot agent" : "Connect organization"}</Button>}
+            {!requirePairing && <Button className="h-auto min-h-10 min-w-0 shrink whitespace-normal" disabled={!company || (data.agentConnection && !company.canWrite) || consent.isPending} onClick={() => consent.mutate("approve")}>{consent.isPending ? "Connecting…" : data.agentConnection ? "Connect Dot agent" : "Connect organization"}</Button>}
           </div>
         </>}
       </>}

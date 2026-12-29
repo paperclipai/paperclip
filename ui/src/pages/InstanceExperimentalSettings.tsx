@@ -538,6 +538,18 @@ export function InstanceExperimentalSettings() {
         />
 
         <ExperimentalToggleCard
+          title="Claude Duet"
+          description="Invite an existing Claude Duet as a named agent. Ask Duet to check Paperclip for new messages and assignments."
+          footnote="Requires Paperclip Runner and an authenticated public HTTPS address. The connector is shared across your Claude account. Claude does not report usage or cost to Paperclip."
+          checked={experimentalQuery.data?.enableClaudeDuet === true}
+          onCheckedChange={(checked) => toggleMutation.mutate({ enableClaudeDuet: checked })}
+          disabled={toggleMutation.isPending}
+          settingKey="enableClaudeDuet"
+          managed={managedKeys.enableClaudeDuet}
+          ariaLabel="Toggle Claude Duet experimental setting"
+        />
+
+        <ExperimentalToggleCard
           title="Muse — Personal agent"
           description="Connect your personal Meta Muse. Pair it, detect its receiver, and verify an independent background reply before assigning tasks."
           footnote="Requires Paperclip Runner and an authenticated instance with a public HTTPS URL. Turning this off blocks new work; cleanup and stop evidence remain available. Provider usage and cost are unavailable."
