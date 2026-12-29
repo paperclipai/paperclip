@@ -882,7 +882,8 @@ beforeEach(() => {
     } else {
       expect(onAdd).toHaveBeenCalledTimes(1);
       expect(localStorage.getItem("held-edit")).toBe("First\n\nSecond\n\nNext");
-      for (const text of ["First", "Second", "Next"]) expect(editable().textContent).toContain(text);
+      for (const text of ["First", "Next"]) expect(editable().textContent).toContain(text);
+      expect(container.querySelector('[data-testid="task-chat-composer-held"]')?.textContent).toContain("Second");
     }
   });
 
@@ -929,21 +930,106 @@ beforeEach(() => {
     expect(localStorage.getItem("held-early")).toBe("First\n\nSecond");
   });
 
-  it("returns waiting messages to the draft when the one before them is refused", async () => {
-    let reject!: (error: Error) => void;
-    const onAdd = vi.fn(() => new Promise<void>((_resolve, fail) => { reject = fail; }));
-    render(<TaskChatComposer onAdd={onAdd} workMode="standard" draftKey="rapid-refused" />);
-    for (const text of ["First", "Second"]) {
+  describe("when a send fails while replies wait", () => {
+    const key = "rapid-failed";
+    const heldList = () => container.querySelector('[data-testid="task-chat-composer-held"]');
+    const press = async (label: string) => {
+      const button = [...container.querySelectorAll("button")].find(item => item.textContent === label)!;
+      flushSync(() => button.click());
+      await flushAsync();
+      await flushAsync();
+    };
+    const send = async (text: string) => {
       typeText(text);
       pressKey("Enter", { metaKey: true });
       await flushAsync();
+      await flushAsync();
+    };
+    async function failFirst(error: Error) {
+      const draft = createReplyDraft();
+      const sent: { body: unknown; id: unknown; to: string | undefined }[] = [];
+      const settle: Array<{ resolve: () => void; reject: (error: Error) => void }> = [];
+      const onAdd = vi.fn((...args: unknown[]) => new Promise<void>((resolve, reject) => {
+        sent.push({ body: args[0], id: args[4], to: draft.begin(args[4] as string) });
+        settle.push({ resolve, reject });
+      }));
+      const control = { draft, composerRef: { current: null }, currentUserId: null, react: vi.fn(), nameOf: () => "" };
+      const view = (confirmed: string[] = []) => render(<MessageThreadProvider control={control}>
+        <TaskChatComposer onAdd={onAdd} workMode="standard" draftKey={key}
+          confirmedSubmissionIds={new Set(confirmed)} />
+      </MessageThreadProvider>);
+      view();
+      for (const id of ["one", "two", "three"]) {
+        act(() => draft.set({ id, authorName: "Agent", excerpt: id }));
+        await send(`To ${id}`);
+      }
+      typeText("Next");
+      settle[0]!.reject(error);
+      await flushAsync();
+      await flushAsync();
+      return { draft, sent, settle, view };
     }
-    reject(new ApiError("Refused", 422, {}));
-    await flushAsync();
-    await flushAsync();
-    expect(onAdd).toHaveBeenCalledTimes(1);
-    expect(localStorage.getItem("rapid-refused")).toBe("First\n\nSecond");
-    expect(container.querySelector('[data-testid="task-chat-composer-held"]')).toBeNull();
+
+    it("sends each one to its own message after the refused one is sent again", async () => {
+      const { draft, sent, settle } = await failFirst(new ApiError("Refused", 422, {}));
+      expect(sent).toHaveLength(1);
+      expect(draft.get()?.id).toBe("one");
+      expect(heldList()?.textContent).toContain("To twoTo three");
+      expect(localStorage.getItem(key)).toBe("To one\n\nTo two\n\nTo three\n\nNext");
+      await send("To one, fixed");
+      for (const index of [1, 2, 3]) {
+        settle[index]!.resolve();
+        await flushAsync();
+        await flushAsync();
+      }
+      expect(sent.slice(1).map(({ body, to }) => [body, to])).toEqual([
+        ["To one, fixed", "one"], ["To two", "two"], ["To three", "three"],
+      ]);
+      expect(heldList()).toBeNull();
+    });
+
+    it("sends them without the refused one on request", async () => {
+      const { sent, settle } = await failFirst(new ApiError("Refused", 422, {}));
+      await press("Send now");
+      settle[1]!.resolve();
+      await flushAsync();
+      await flushAsync();
+      settle[2]!.resolve();
+      await flushAsync();
+      expect(sent.slice(1).map(({ body, to }) => [body, to])).toEqual([["To two", "two"], ["To three", "three"]]);
+      expect(editable().textContent).toContain("To one");
+      expect(localStorage.getItem(key)).toBe("To one\n\nNext");
+    });
+
+    it("moves them to the draft on request", async () => {
+      const { sent } = await failFirst(new ApiError("Refused", 422, {}));
+      await press("Move to draft");
+      expect(sent).toHaveLength(1);
+      expect(heldList()).toBeNull();
+      expect(localStorage.getItem(key)).toBe("To one\n\nTo two\n\nTo three\n\nNext");
+      for (const text of ["To one", "To two", "To three", "Next"]) expect(editable().textContent).toContain(text);
+    });
+
+    it("sends them in order once a send with an unknown result is confirmed", async () => {
+      const { sent, settle, view } = await failFirst(new TypeError("Failed to fetch"));
+      expect(heldList()?.textContent).toBe("To twoTo three");
+      expect(localStorage.getItem(key)).toBe("To one\n\nTo two\n\nTo three\n\nNext");
+      const submission = loadDraftSubmission(key)!;
+      expect(localStorage.getItem(key)!.slice(submission.nextDraftOffset)).toBe("To two\n\nTo three\n\nNext");
+      view([submission.attemptId]);
+      await flushAsync();
+      await flushAsync();
+      for (const index of [sent.length - 1, sent.length]) {
+        settle[index]!.resolve();
+        await flushAsync();
+        await flushAsync();
+      }
+      expect(sent.filter(({ id }) => id !== submission.attemptId).map(({ body, to }) => [body, to]))
+        .toEqual([["To two", "two"], ["To three", "three"]]);
+      expect(editable().textContent).toBe("Next");
+      expect(localStorage.getItem(key)).toBe("Next");
+      expect(loadDraftSubmission(key)).toBeNull();
+    });
   });
 
   it("does not send to the previous agent when another agent is selected while messages are waiting", async () => {
