@@ -1,4 +1,6 @@
+import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
+import type { ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
@@ -141,7 +143,10 @@ it("drains an existing SSE stream after the client stops reading", async () => {
 });
 
 it("retains cancellation and final usage without closing the gateway", async () => {
-  const f = await fixture(), started = deferred<void>(), release = deferred<void>();
+  const f = await fixture(), started = deferred<void>(), release = deferred<void>(), disconnected = deferred<void>();
+  const onRequest = (message: unknown) => { (message as { response: ServerResponse }).response.once("close", () => disconnected.resolve()); };
+  subscribe("http.server.request.start", onRequest);
+  cleanups.push(async () => { unsubscribe("http.server.request.start", onRequest); });
   const transport = vi.fn<typeof fetch>(async (_url, init) => {
     started.resolve();
     await Promise.race([release.promise, new Promise<never>((_resolve, reject) => init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason), { once: true }))]);
@@ -150,7 +155,7 @@ it("retains cancellation and final usage without closing the gateway", async () 
   const gateway = await startEvalGateway({ ...f, transport }); cleanups.push(() => gateway.close());
   const client = new AbortController(), result = request(gateway, "openai", client.signal);
   await started.promise;
-  client.abort(); await result;
+  client.abort(); await result; await disconnected.promise;
   release.resolve();
   await vi.waitFor(() => expect(f.ledger.snapshot().inflight).toBe(0));
   expect(f.receipts.at(-1)).toMatchObject({ outcome: "cancelled", clientDisconnected: true, final: true, costUsd: "0.000070000" });
