@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { NativeExecutionInputV1 } from "./contracts/native-execution.js";
 import type { NativeSession, PersistedNativeSession } from "./contracts/native-session-backend.js";
 import { executeNativeSession } from "./native-session-runtime.js";
-import { providerTurnWaitDeadline, PROVIDER_TURN_WAIT_TIMEOUT_MARGIN_MS, type ProviderTurnWaitOptions } from "./native-provider-turn-wait.js";
+import { PROVIDER_TURN_WAIT_CAP_MS, providerTurnWaitDeadline, PROVIDER_TURN_WAIT_TIMEOUT_MARGIN_MS, type ProviderTurnWaitOptions } from "./native-provider-turn-wait.js";
 import type { PrpEvent, PrpStructuredRunResult } from "./protocol/replay-contract.js";
 
 const identity = {
@@ -331,17 +331,60 @@ describe("the controller consumer with provider-started turn sequences", () => {
     expect(outcome.elapsedMs).toBeGreaterThanOrEqual(90);
   });
 
-  it("does not restart the cap when a later provider-started turn also ends without a result", async () => {
+  it("gives a later provider-started turn a fresh idle wait cap instead of carrying over time from an earlier wait", async () => {
+    let secondWaitStartedAt = 0;
     const outcome = await run({
-      stream: turnOne(true), providerTurnWait: { capMs: 300 },
+      stream: turnOne(true), providerTurnWait: { capMs: 200 },
       after: async (control) => {
-        await new Promise(resolve => setTimeout(resolve, 200));
+        await new Promise(resolve => setTimeout(resolve, 100));
+        secondWaitStartedAt = Date.now();
         control.push(...providerTurn("provider-1", { awaiting: true }));
       },
     });
     expect(outcome.outcome).toContain("native_finalization_missing");
-    expect(outcome.elapsedMs).toBeLessThan(450);
+    expect(outcome.interrupt).toHaveBeenCalledOnce();
+    expect(outcome.interrupt.mock.calls[0]![0]).toMatchObject({ turnId: "provider-1" });
+    expect(Date.now() - secondWaitStartedAt).toBeGreaterThanOrEqual(180);
     expect(outcome.resolveMissingResult).toHaveBeenCalledWith(expect.objectContaining({ turnId: "provider-1" }));
+  });
+
+  it("resets the idle wait cap while a provider-started turn runs so a later background wait succeeds", async () => {
+    const outcome = await run({
+      stream: turnOne(true), providerTurnWait: { capMs: 150 },
+      after: async (control) => {
+        control.push(event("provider-1", "turn.started", { status: "inProgress", origin: "provider" }));
+        await new Promise(resolve => setTimeout(resolve, 250));
+        control.push(
+          event("provider-1", "item.completed", usage),
+          event("provider-1", "turn.completed", { status: "completed", error: null, awaitingProviderTurn: true }),
+        );
+        await new Promise(resolve => setTimeout(resolve, 60));
+        control.push(...providerTurn("provider-2", { result: true }));
+      },
+    });
+    expect(outcome.outcome).toBe("finalized");
+    expect(outcome.interrupt).not.toHaveBeenCalled();
+    expect(outcome.completeRun).toHaveBeenCalledOnce();
+    expect(outcome.appended.filter(value => value.payload.origin === "provider").map(value => value.turnId)).toEqual(["provider-1", "provider-2"]);
+  });
+
+  it("does not reuse a pre-restart wait start time for a later wait after a provider-started turn", async () => {
+    const outcome = await run({
+      stream: turnOne(true), providerTurnWait: { capMs: 200, startedAtMs: Date.now() - 150 },
+      after: async (control) => {
+        control.push(event("provider-1", "turn.started", { status: "inProgress", origin: "provider" }));
+        await new Promise(resolve => setTimeout(resolve, 100));
+        control.push(
+          event("provider-1", "item.completed", usage),
+          event("provider-1", "turn.completed", { status: "completed", error: null, awaitingProviderTurn: true }),
+        );
+        await new Promise(resolve => setTimeout(resolve, 80));
+        control.push(...providerTurn("provider-2", { result: true }));
+      },
+    });
+    expect(outcome.outcome).toBe("finalized");
+    expect(outcome.interrupt).not.toHaveBeenCalled();
+    expect(outcome.completeRun).toHaveBeenCalledOnce();
   });
 
   it.each(["cap", "comment"] as const)("lets a running provider-started turn finish after the %s and settles its result normally", async (trigger) => {
@@ -364,16 +407,17 @@ describe("the controller consumer with provider-started turn sequences", () => {
     expect(outcome.appended.some(value => value.eventType === "turn.cancelled")).toBe(false);
   });
 
-  it.each(["cap", "comment"] as const)("takes today's path at once when a provider-started turn running past the %s ends awaiting again", async (trigger) => {
+  it("takes today's path at once when a provider-started turn running past a person's comment ends awaiting again", async () => {
     let release!: () => void;
     const comment = new Promise<void>(resolve => { release = resolve; });
     const onWait = vi.fn(() => comment);
     let endedAt = 0;
     const outcome = await run({
-      stream: turnOne(true), providerTurnWait: trigger === "cap" ? { capMs: 150 } : { capMs: 60_000, onWait },
+      stream: turnOne(true), providerTurnWait: { capMs: 60_000, onWait },
       after: async (control) => {
         control.push(event("provider-1", "turn.started", { status: "inProgress", origin: "provider" }));
-        if (trigger === "comment") { await waitFor(() => onWait.mock.calls.length === 1); release(); }
+        await waitFor(() => onWait.mock.calls.length === 1);
+        release();
         await new Promise(resolve => setTimeout(resolve, 300));
         endedAt = Date.now();
         control.push(event("provider-1", "item.completed", usage),
@@ -416,7 +460,8 @@ describe("the controller consumer with provider-started turn sequences", () => {
   });
 
   it("resumes the cap from the wait start a previous controller recorded", async () => {
-    const outcome = await run({ stream: turnOne(true), providerTurnWait: { startedAtMs: Date.now() - 599_900 } });
+    expect(PROVIDER_TURN_WAIT_CAP_MS).toBe(1_800_000);
+    const outcome = await run({ stream: turnOne(true), providerTurnWait: { startedAtMs: Date.now() - (PROVIDER_TURN_WAIT_CAP_MS - 100) } });
     expect(outcome.outcome).toContain("native_finalization_missing");
     expect(outcome.elapsedMs).toBeLessThan(2_000);
   });
@@ -549,7 +594,7 @@ describe("the controller consumer with provider-started turn sequences", () => {
     const turn = providerTurn("provider-1", { result: true });
     const outcome = await run({
       stream, restart: { recovery }, turnTimeoutMs: 10_000,
-      providerTurnWait: { startedAtMs: Date.now() - (arrives ? 599_000 : 599_700) },
+      providerTurnWait: { startedAtMs: Date.now() - (PROVIDER_TURN_WAIT_CAP_MS - (arrives ? 1_000 : 300)) },
       after: async (control) => {
         if (!arrives) return;
         await new Promise(resolve => setTimeout(resolve, 200));
@@ -583,7 +628,7 @@ describe("the controller consumer with provider-started turn sequences", () => {
     const recovery = afterTerminalRecovery();
     const outcome = await run({
       stream: [], restart: { recovery }, turnTimeoutMs: 10_000,
-      providerTurnWait: { startedAtMs: Date.now() - (arrives ? 599_000 : 599_700) },
+      providerTurnWait: { startedAtMs: Date.now() - (PROVIDER_TURN_WAIT_CAP_MS - (arrives ? 1_000 : 300)) },
       after: async (control) => {
         if (!arrives) return;
         await new Promise(resolve => setTimeout(resolve, 200));
@@ -609,7 +654,7 @@ describe("the controller consumer with provider-started turn sequences", () => {
   it.each([false, true])("ends a resumed wait at once through the no-result path when its limit passed before the restart (without interrupt: %s)", async (withoutInterrupt) => {
     const outcome = await run({
       stream: [], restart: { recovery: afterTerminalRecovery() }, turnTimeoutMs: 10_000, withoutInterrupt,
-      providerTurnWait: { startedAtMs: Date.now() - 700_000 },
+      providerTurnWait: { startedAtMs: Date.now() - (PROVIDER_TURN_WAIT_CAP_MS + 100_000) },
     });
     expect(outcome.startTurn).not.toHaveBeenCalled();
     expect(outcome.outcome).toContain("native_finalization_missing");
@@ -631,7 +676,7 @@ describe("the controller consumer with provider-started turn sequences", () => {
       event("turn-fresh", "turn.completed", { status: "completed", error: null }),
     ];
     const outcome = await run({
-      stream: [], restart: { recovery }, turnTimeoutMs: 10_000, providerTurnWait: { startedAtMs: Date.now() - 599_000 },
+      stream: [], restart: { recovery }, turnTimeoutMs: 10_000, providerTurnWait: { startedAtMs: Date.now() - (PROVIDER_TURN_WAIT_CAP_MS - 1_000) },
       after: async (control) => {
         await waitFor(() => control.startTurn.mock.calls.length === 1);
         control.push(...fresh);
@@ -645,7 +690,7 @@ describe("the controller consumer with provider-started turn sequences", () => {
   });
 
   it("resumes the wait again after a second restart during a resumed wait", async () => {
-    const startedAtMs = Date.now() - 590_000;
+    const startedAtMs = Date.now() - (PROVIDER_TURN_WAIT_CAP_MS - 10_000);
     const first = await run({
       stream: [], restart: { recovery: afterTerminalRecovery() }, turnTimeoutMs: 10_000, providerTurnWait: { startedAtMs },
       after: async (control) => {
@@ -661,7 +706,7 @@ describe("the controller consumer with provider-started turn sequences", () => {
     const turn = providerTurn("provider-1", { result: true });
     const second = await run({
       stream: [], restart: { recovery: { ...afterTerminalRecovery(), checkpoint: persisted } }, turnTimeoutMs: 10_000,
-      providerTurnWait: { startedAtMs: Date.now() - 599_000 },
+      providerTurnWait: { startedAtMs: Date.now() - (PROVIDER_TURN_WAIT_CAP_MS - 1_000) },
       after: async (control) => {
         await new Promise(resolve => setTimeout(resolve, 200));
         control.push(...turn);
@@ -684,7 +729,7 @@ describe("the controller consumer with provider-started turn sequences", () => {
     const turn = providerTurn("provider-1", { result: true });
     const outcome = await run({
       stream: [], restart: { recovery }, turnTimeoutMs: 10_000,
-      providerTurnWait: { startedAtMs: Date.now() - (arrives ? 599_000 : 599_700) },
+      providerTurnWait: { startedAtMs: Date.now() - (PROVIDER_TURN_WAIT_CAP_MS - (arrives ? 1_000 : 300)) },
       after: async (control) => {
         if (!arrives) return;
         await new Promise(resolve => setTimeout(resolve, 200));
@@ -744,7 +789,7 @@ describe("the controller consumer with provider-started turn sequences", () => {
       stream: [],
       restart: { recovery },
       turnTimeoutMs: 10_000,
-      providerTurnWait: { startedAtMs: Date.now() - 700_000 },
+      providerTurnWait: { startedAtMs: Date.now() - (PROVIDER_TURN_WAIT_CAP_MS + 100_000) },
       after: async (control) => {
         await waitFor(() => control.startTurn.mock.calls.length === 1);
         control.push(...fresh);
@@ -772,7 +817,7 @@ describe("the controller consumer with provider-started turn sequences", () => {
       stream: [],
       restart: { recovery },
       turnTimeoutMs: 10_000,
-      providerTurnWait: { startedAtMs: Date.now() - 700_000 },
+      providerTurnWait: { startedAtMs: Date.now() - (PROVIDER_TURN_WAIT_CAP_MS + 100_000) },
       after: async (control) => {
         await waitFor(() => control.startTurn.mock.calls.length === 1);
         control.push(...fresh);
@@ -799,14 +844,14 @@ describe("the controller consumer with provider-started turn sequences", () => {
       stream: [],
       restart: { recovery },
       turnTimeoutMs: 10_000,
-      providerTurnWait: { startedAtMs: Date.now() - 700_000 },
+      providerTurnWait: { startedAtMs: Date.now() - (PROVIDER_TURN_WAIT_CAP_MS + 100_000) },
     });
     expect(outcome.startTurn).not.toHaveBeenCalled();
     expect(outcome.interrupt).not.toHaveBeenCalled();
     expect(outcome.outcome).toContain("native_finalization_missing");
   });
 
-  it("runs one-shot in-session disposition recovery when a provider-started turn past the wait cap ends awaiting without a semantic result", async () => {
+  it("runs one-shot in-session disposition recovery when a later provider-started turn's idle wait reaches the cap", async () => {
     const turn = dispositionTurn();
     const outcome = await run({
       stream: turnOne(true),
@@ -826,7 +871,8 @@ describe("the controller consumer with provider-started turn sequences", () => {
     expect(outcome.returned).toMatchObject({ result, turnId: "turn-disposition" });
     expect(outcome.startTurn).toHaveBeenCalledTimes(2);
     expect(outcome.startTurn.mock.calls[1]![0]).toMatchObject({ dispositionOnlyRecovery: true });
-    expect(outcome.interrupt).not.toHaveBeenCalled();
+    expect(outcome.interrupt).toHaveBeenCalledOnce();
+    expect(outcome.interrupt.mock.calls[0]![0]).toMatchObject({ turnId: "provider-1" });
     expect(outcome.checkpoints.at(-1)).not.toHaveProperty("awaitingProviderTurn");
   });
 
