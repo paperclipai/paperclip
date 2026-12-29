@@ -13279,15 +13279,24 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           const idempotencyKeyRetentionCutoff = new Date(
             Date.now() - ISSUE_CREATE_IDEMPOTENCY_KEY_RETENTION_MS,
           );
+          // Free the requested key under its lock even if older keys fill the cleanup batch.
           await tx.execute(sql`
             delete from ${issueCreateIdempotencyKeys}
             where ${issueCreateIdempotencyKeys.id} in (
               select ${issueCreateIdempotencyKeys.id}
               from ${issueCreateIdempotencyKeys}
               where ${issueCreateIdempotencyKeys.companyId} = ${companyId}
+                and ${issueCreateIdempotencyKeys.idempotencyKey} = ${idempotencyKey}
                 and ${issueCreateIdempotencyKeys.createdAt} < ${idempotencyKeyRetentionCutoff.toISOString()}::timestamptz
-              order by ${issueCreateIdempotencyKeys.createdAt} asc, ${issueCreateIdempotencyKeys.id} asc
-              limit ${ISSUE_CREATE_IDEMPOTENCY_KEY_CLEANUP_BATCH_SIZE}
+              union all
+              (
+                select ${issueCreateIdempotencyKeys.id}
+                from ${issueCreateIdempotencyKeys}
+                where ${issueCreateIdempotencyKeys.companyId} = ${companyId}
+                  and ${issueCreateIdempotencyKeys.createdAt} < ${idempotencyKeyRetentionCutoff.toISOString()}::timestamptz
+                order by ${issueCreateIdempotencyKeys.createdAt} asc, ${issueCreateIdempotencyKeys.id} asc
+                limit ${ISSUE_CREATE_IDEMPOTENCY_KEY_CLEANUP_BATCH_SIZE}
+              )
             )
           `);
 

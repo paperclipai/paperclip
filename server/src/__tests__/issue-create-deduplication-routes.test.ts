@@ -387,7 +387,7 @@ describeEmbeddedPostgres("issue create deduplication routes", () => {
       ).toHaveLength(1);
     });
 
-    it("creates a new child when the idempotency key is past the retention window", async () => {
+    it("creates a new child when the expired idempotency key is beyond the cleanup batch", async () => {
       const companyId = await seedCompany();
       const parent = await seedParent(companyId);
       const app = createApp();
@@ -401,14 +401,19 @@ describeEmbeddedPostgres("issue create deduplication routes", () => {
         status: "todo",
         priority: "medium",
       });
-      await db.insert(issueCreateIdempotencyKeys).values({
-        companyId,
-        idempotencyKey,
-        issueId: oldChildId,
-        createdAt: new Date(
-          Date.now() - (ISSUE_CREATE_IDEMPOTENCY_KEY_RETENTION_DAYS + 1) * 24 * 60 * 60 * 1000,
-        ),
-      });
+      const expiredAt = new Date(
+        Date.now() - (ISSUE_CREATE_IDEMPOTENCY_KEY_RETENTION_DAYS + 1) * 24 * 60 * 60 * 1000,
+      );
+      const older = new Date(expiredAt.getTime() - 1000);
+      await db.insert(issueCreateIdempotencyKeys).values([
+        ...Array.from({ length: 500 }, (_, index) => ({
+          companyId,
+          idempotencyKey: `older-slice-${index}`,
+          issueId: oldChildId,
+          createdAt: older,
+        })),
+        { companyId, idempotencyKey, issueId: oldChildId, createdAt: expiredAt },
+      ]);
 
       const recreated = await request(app)
         .post(`/api/issues/${parent.id}/children`)
